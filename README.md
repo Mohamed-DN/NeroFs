@@ -106,7 +106,12 @@ flowchart LR
   N --> OPS
 ```
 
-Public-Internet listeners are **off by default** (ADR-0008). Each connection is classified into a
+Public-Internet listeners are **off by default** (ADR-0008). Access from outside the authorized
+networks exists only through the optional **Remote Access plugin, which is disabled by default**:
+enabling it is an explicit, audited, expiring admin action with a one-command kill switch, and it
+allows only encrypted, certificate-authenticated paths (NeroNet/WireGuard, HTTPS with mTLS + MFA,
+SMB over QUIC, NFS over TLS) — never raw SMB or NFS on a public port
+([remote access plugin](docs/REMOTE_ACCESS_PLUGIN.md), [plugin architecture](docs/PLUGIN_ARCHITECTURE.md)). Each connection is classified into a
 network zone (`lan`, `neronet`, `public`, `unknown`) **before any protocol byte is parsed**.
 
 ## 4. Logical architecture
@@ -249,7 +254,7 @@ flowchart LR
 ```
 
 - **Deny by default**, authentication and authorization are separate steps.
-- **Transport:** SMB 3.0.2+ with signing and encryption (2.1 only by explicit opt-in), NFS with
+- **Transport:** SMB 3.1.1 with pre-auth integrity, signing and encryption (3.0.x and 2.1 only by explicit per-share opt-in), NFS with
   Kerberos or NFS-over-TLS outside trusted zones, TLS 1.3 for HTTP.
 - **At rest:** per-dataset encryption of journal, metadata and every data tier; crypto-erase on delete.
 - **NFS file handles are signed** (keyed MAC), so they cannot be guessed or forged.
@@ -365,8 +370,8 @@ Measurable acceptance criteria: [roadmap](docs/ROADMAP.md) · work items: [backl
   against NeroFS (record → diff → gate).
 - **Exact status labels:** Planned · Researching · Experimental · Implemented · Tested ·
   Production-ready. Nothing is production-ready before Phase 7.
-- **Licenses:** code may only come from MIT/BSD/Apache-style sources with notices kept; copyleft
-  projects inform behavior only ([license compliance](docs/LICENSE_COMPLIANCE.md)).
+- **Licenses:** NeroFS is AGPL-3.0-only; copied code comes from compatible licenses with notices
+  kept, preferably permissive ones ([license compliance](docs/LICENSE_COMPLIANCE.md)).
 - Rules for every contributor and AI agent: [`AGENTS.md`](AGENTS.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## 14. Document map
@@ -381,6 +386,7 @@ Measurable acceptance criteria: [roadmap](docs/ROADMAP.md) · work items: [backl
 | Security · threats | [SECURITY_ARCHITECTURE](docs/SECURITY_ARCHITECTURE.md) · [THREAT_MODEL](docs/THREAT_MODEL.md) |
 | Networking · clients | [NERONET_INTEGRATION](docs/NERONET_INTEGRATION.md) · [CROSS_PLATFORM_STRATEGY](docs/CROSS_PLATFORM_STRATEGY.md) |
 | Management · deployment | [MANAGEMENT_PLANE](docs/MANAGEMENT_PLANE.md) · [DEPLOYMENT_ARCHITECTURE](docs/DEPLOYMENT_ARCHITECTURE.md) |
+| Plugins · remote access | [PLUGIN_ARCHITECTURE](docs/PLUGIN_ARCHITECTURE.md) · [REMOTE_ACCESS_PLUGIN](docs/REMOTE_ACCESS_PLUGIN.md) |
 | Research | [COMPETITOR_FEATURE_MATRIX](docs/COMPETITOR_FEATURE_MATRIX.md) · [DITTOFS_FEATURE_INVENTORY](docs/DITTOFS_FEATURE_INVENTORY.md) · [UPSTREAM_CODE_ANALYSIS](docs/UPSTREAM_CODE_ANALYSIS.md) · [RUST_TECHNOLOGY_EVALUATION](docs/RUST_TECHNOLOGY_EVALUATION.md) · [`research/`](research/) |
 | Testing · benchmarks | [TESTING_STRATEGY](docs/TESTING_STRATEGY.md) · [BENCHMARK_STRATEGY](docs/BENCHMARK_STRATEGY.md) |
 | Plan · status | [ROADMAP](docs/ROADMAP.md) · [BACKLOG](docs/BACKLOG.md) · [PROJECT_STATUS](docs/PROJECT_STATUS.md) · [CHANGELOG](CHANGELOG.md) |
@@ -389,5 +395,9 @@ Measurable acceptance criteria: [roadmap](docs/ROADMAP.md) · work items: [backl
 
 ## License
 
-Not chosen yet; the owner decides ([options](docs/LICENSE_COMPLIANCE.md)). Until a license is
-published, all rights are reserved by the author.
+NeroFS is free software licensed under the **GNU Affero General Public License v3.0 only**
+([`LICENSE`](LICENSE)). If you modify NeroFS and distribute it, or let others use your modified
+version over a network, you must share your changes under the same license. Details and what may
+enter the codebase: [license compliance](docs/LICENSE_COMPLIANCE.md).
+
+Copyright (C) 2026 Mohamed-DN and NeroFS contributors.

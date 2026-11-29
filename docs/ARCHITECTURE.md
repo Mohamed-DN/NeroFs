@@ -274,6 +274,15 @@ backend or host and only reports what the backend offers (`BackendCaps`, §4.1).
 | Complete auditing | Native (append-only, hash-chained audit log) | SIEM export | 3–4 |
 | Lifecycle management | Native policy jobs (expiry, tiering; Planned) | Backend lifecycle rules (S3) | 6 |
 
+### 4.11 Plugins and remote access
+
+Extensions use three plugin kinds — built-in (compiled in, off at runtime until enabled),
+WebAssembly components (sandboxed hooks and sinks) and out-of-process gRPC plugins (heavy
+integrations) — all behind capability grants that default to deny (`PLUGIN_ARCHITECTURE.md`,
+ADR-0010). Off-network access is a built-in **Remote Access plugin, disabled by default**; when an
+admin enables it, only encrypted, certificate-authenticated remote paths are allowed and the admin
+API is never exposed (`REMOTE_ACCESS_PLUGIN.md`, ADR-0011, owner decision D15).
+
 ## 5. Write path (Virtual Object Mode, NFS FILE_SYNC example)
 
 ```mermaid
@@ -342,6 +351,6 @@ never the hypervisor itself.
 | Metadata engine choice | ADR-0004 after benchmark in Phase 1 | Phase 2 |
 | I/O backend default | ADR-0003 after benchmark | Phase 2 |
 | Kerberos/GSS implementation | ADR in Phase 3 | SMB, NFS krb5 |
-| License and commercial model | Owner | First public code commit or first external contribution |
+| Contributor agreement (DCO vs CLA, D13) and client-app license (D14) | Owner | First external contribution / Phase 4 |
 | NeroNet interface | Needs NeroNet docs from owner | Phase 4 |
 | HA design | Phase 6 RFC | Phase 6 |

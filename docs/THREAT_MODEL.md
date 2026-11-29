@@ -135,7 +135,7 @@ Residual risk is what remains **after** the mitigation works as designed.
 | TM-AC-01 | A1 | X1 | Access a share with no credentials through a listener that "forgot" to require auth | M | H | Deny by default; every op passes `decide()` (ARCH §4.5); no code path from edge to VFS without a `Principal`; edge crates cannot import VFS directly (crate graph rule, ARCH §6) | `sec_unauth_matrix`: every protocol × every operation without credentials returns the protocol's denied code; crate-graph CI check | Logic error in a new protocol adapter; covered only by the matrix test |
 | TM-AC-02 | A1 | X1, X3 | NFS `AUTH_SYS` (RFC 5531 §8.1; RFC 1057) carries client-asserted uid/gid and no verification. Attacker on the LAN claims uid 0 or the file owner. DittoFS trusts AUTH_UNIX as-is (`UPSTREAM_CODE_ANALYSIS.md` §9.4, `security.md:95-103`) | H | H | AUTH_SYS accepted only on shares whose policy lists `auth_sys` explicitly and only from named CIDR/zone; default for NFS is RPCSEC_GSS krb5/krb5i/krb5p; squash-all by default for AUTH_SYS; AUTH_SYS never confers admin; NFS-over-TLS (RFC 9289) as optional transport hardening | `sec_authsys_default_deny`; `sec_authsys_squash`; interop test with Linux client `sec=sys` vs `sec=krb5p` | AUTH_SYS on a permitted CIDR is still spoofable by any host in that CIDR; an operator who enables it accepts this. Documented, shown as warning in the admin UI |
 | TM-AC-03 | A1 | X1 | NFSv3 file handle is the credential ("the handle is the credential and it outlives restarts", DittoFS `nfs_v3_dispatch.go:94-101`); DittoFS handles are `share:uuid` ASCII, guessable if uuid leaks, share name embedded (`types.go:27-33`) | M | H | Handle = `version|dataset|inode|generation|MAC` with truncated keyed MAC over server secret (ARCH §4.3); per-op `decide()` re-check even for valid handles; MAC key rotation with overlap window; inode ids never reused, generation checked | `sec_handle_forge`: flip each bit, replay across datasets, guess inode/gen; `sec_handle_after_revoke`; `prop_handle_mac_roundtrip` | A leaked **valid** handle still works for a principal the policy allows (same as any NFSv3 server); an on-path observer of unencrypted NFSv3 can harvest handles. Mitigation is policy + TLS/krb5p, not the handle |
-| TM-AC-04 | A1 | X1 | SMB/NFS downgrade: force SMB 2.0.2 or disable signing/encryption, or strip negotiate contexts, to enable relay or tampering | M | H | Minimum dialect SMB 3.0.2 by default, 3.1.1 preauth integrity hash mandatory when negotiated (MS-SMB2 §3.3.5.4, §3.2.5.2; https://learn.microsoft.com/openspecs/windows_protocols/ms-smb2/); signing required by default; encryption configurable per share; VALIDATE_NEGOTIATE_INFO handled for 3.0/3.0.2; SMB1 never implemented | `sec_smb_downgrade`: offered dialect lists, signing-off flags, tampered negotiate response against reference clients | Legacy clients that need SMB 2.0.2 or SMB1 are refused, not accommodated; the operator can enable 2.1 per share with a warning (PC §1.1, D8) |
+| TM-AC-04 | A1 | X1 | SMB/NFS downgrade: force SMB 2.0.2 or disable signing/encryption, or strip negotiate contexts, to enable relay or tampering | M | H | Minimum dialect SMB 3.1.1 by default (3.0/3.0.2 only by per-share opt-in), 3.1.1 preauth integrity hash mandatory (MS-SMB2 §3.3.5.4, §3.2.5.2; https://learn.microsoft.com/openspecs/windows_protocols/ms-smb2/); signing required by default; encryption configurable per share; VALIDATE_NEGOTIATE_INFO handled for 3.0/3.0.2; SMB1 never implemented | `sec_smb_downgrade`: offered dialect lists, signing-off flags, tampered negotiate response against reference clients | Legacy clients that need SMB 2.0.2 or SMB1 are refused, not accommodated; the operator can enable 2.1 per share with a warning (PC §1.1, D8) |
 | TM-AC-05 | A1 | X1 | Guest/anonymous fallback: bad credentials silently become guest (DittoFS NTLM guest fallback, `security.md:119`; spec C6 notes removed "anonymous fallback on bad NFS credentials") | M | H | No fallback path: failed authentication terminates the session; guest is an explicit named principal with its own share grants, off by default; behavior pinned as a parity "known-diff" ADR | `sec_no_guest_fallback`: wrong password, empty password, unknown user across SMB/SFTP/WebDAV/S3 never yields any grant; guest off by default | Operator enables guest on a share by choice |
 | TM-AC-06 | A6 | X2 | Perform an operation that leaves no audit record, or whose record can be tied to no principal | M | M | `Decision{…, audit_id}` returned from every `decide()`; operations without an `audit_id` rejected by the VFS entry point; append-only hash-chained log (ARCH §3) | `sec_audit_complete`: for each op class, one allow and one deny produce one chained record; chain break detected by `nerofs audit verify` | Audit sink down: policy `audit_fail = closed` blocks writes on strict shares; on others, buffered locally. Documented trade-off |
 | TM-AC-07 | A5 | X2, X3 | Use a session/handle after user, device or share grant was revoked | M | H | Revocation epoch in policy snapshot; decisions cache only until epoch change; target revoke latency ≤ 5 s (ARCH §4.5, **target, untested**); open SMB sessions and NFSv4 state torn down on epoch bump | `sec_revoke_latency`: revoke during streaming read/write on each protocol, measure time to first denial; fault-inject control-plane delay | Bounded window up to the target; in-flight single op may complete. NFSv3 stateless clients are cut at next op |
@@ -359,3 +359,27 @@ channel still open, BACKLOG B-OWN-18).
    encryption). TM-CX-03 treats this as delegated to the host in v1; the owner should confirm.
 4. ARCH §4.8 offers an optional out-of-process GSSAPI helper. This model recommends it be
    **mandatory** for the FFI variant (TM-SC-04).
+
+## 9. Plugin and Remote Access threats (registered 2026-11-29)
+
+Defined in detail, with mitigations and tests, in `PLUGIN_ARCHITECTURE.md` §7 and
+`REMOTE_ACCESS_PLUGIN.md` §3. Registered here so every threat has one ID space.
+
+| ID | Threat | Detail |
+|---|---|---|
+| TM-PL-01 | Malicious or trojaned plugin artifact | PLUGIN_ARCHITECTURE §7 |
+| TM-PL-02 | Capability escalation (ungranted host call) | PLUGIN_ARCHITECTURE §7 |
+| TM-PL-03 | Plugin exfiltrates data it can read | PLUGIN_ARCHITECTURE §7 |
+| TM-PL-04 | Plugin denial of service on the hot path | PLUGIN_ARCHITECTURE §7 |
+| TM-PL-05 | Policy hook turns deny into allow | PLUGIN_ARCHITECTURE §7 |
+| TM-PL-06 | Rollback to a vulnerable plugin version | PLUGIN_ARCHITECTURE §7 |
+| TM-PL-07 | Out-of-process plugin socket hijack | PLUGIN_ARCHITECTURE §7 |
+| TM-PL-08 | Host-function / protobuf parsing bug | PLUGIN_ARCHITECTURE §7 |
+| TM-RA-01 | Remote Access enable-flow bypass or silent enablement | REMOTE_ACCESS_PLUGIN §3–4 |
+| TM-RA-02 | Exposure outliving expiry or kill switch | REMOTE_ACCESS_PLUGIN §8 |
+| TM-RA-03 | Remote session survives revocation | REMOTE_ACCESS_PLUGIN §7 |
+| TM-RA-04 | Per-share remote opt-in bypass | REMOTE_ACCESS_PLUGIN §7 |
+| TM-RA-05 | Forged client identity or claims at the edge/proxy boundary | REMOTE_ACCESS_PLUGIN §5 |
+| TM-RA-06 | Downgrade to plaintext NFS or unsigned SMB | REMOTE_ACCESS_PLUGIN §6 |
+| TM-RA-07 | Enrolment abuse (token theft, rogue CA) | REMOTE_ACCESS_PLUGIN §7 |
+| TM-RA-08 | Audit loss while exposed | REMOTE_ACCESS_PLUGIN §9 |
