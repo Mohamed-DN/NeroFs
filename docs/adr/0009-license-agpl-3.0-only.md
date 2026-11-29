@@ -20,7 +20,8 @@ server: most modified deployments would be used over a network rather than distr
 ## Decision
 NeroFS server and libraries: `AGPL-3.0-only`. `LICENSE` holds the official gnu.org text
 (SHA-256 `0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0`). Every source file:
-`// SPDX-License-Identifier: AGPL-3.0-only` and `// Copyright (C) 2026 Mohamed-DN and NeroFS contributors`.
+`// SPDX-License-Identifier: AGPL-3.0-only` and `// Copyright (C) 2026 Mohamed-DN and NeroFS contributors`,
+plus the Plugin Exception line added by ADR-0012 (`LICENSE-EXCEPTION.md`).
 The running server offers its users a link to the corresponding source (`LICENSE_COMPLIANCE.md` §3 rule 6).
 
 ## Consequences

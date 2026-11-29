@@ -18,3 +18,5 @@ once code exists.
   model) and ADR-0011 (Remote Access plugin) accepted; enabling remote access needs one
   owner-role admin, with second-admin approval as an optional policy that is off by default.
 - 2026-11-30 — Owner reconfirmed AGPL-3.0-only for the server after considering MIT/Apache-2.0.
+- 2026-11-30 — NeroFS Plugin Exception 1.0 (`LICENSE-EXCEPTION.md`, ADR-0012): WebAssembly and
+  out-of-process plugins that use only the published plugin interface may use any license.

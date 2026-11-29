@@ -31,7 +31,7 @@ Full design: `PLUGIN_ARCHITECTURE.md`.
 - **Lifecycle:** install, verify signature, review capabilities, enable, health, disable/kill, uninstall. Unsigned artifacts are refused; no skip-verification flag in production builds. Signature scheme (cosign or minisign) remains UNVERIFIED and is settled by the Phase 1 spike (same open item as TM-SC-03); baseline requirement is offline-verifiable signatures with admin-held trust roots.
 - **Versioning:** semver; WIT package versions, protobuf package `v<MAJOR>`, Rust API crate version; host supports current and previous major for at least two minor releases (proposal); a plugin outside the supported range is not started.
 - **Conformance kit** (`nerofs-plugin-conformance`) is mandatory in CI for first-party plugins.
-- **Licence assumption (legal question, UNVERIFIED, counsel):** K1 plugins are part of NeroFS (AGPL-3.0-only). K2 and K3 plugins are assumed to be separate works that talk over defined interfaces; their licence is their author's choice. Interface files (WIT, proto) and the conformance kit are **Apache-2.0** (owner decision D18, 2026-11-30; `LICENSE_COMPLIANCE.md` sec. 5).
+- **Licence:** K1 plugins are part of NeroFS (AGPL-3.0-only). K2 and K3 plugins that use only the published interface are Independent Plugins under the NeroFS Plugin Exception (ADR-0012, `LICENSE-EXCEPTION.md`); their licence is their author's choice. Interface files (WIT, proto) and the conformance kit are **Apache-2.0** (owner decision D18, 2026-11-30; `LICENSE_COMPLIANCE.md` sec. 5).
 - Wasmtime is not added as a dependency until the Phase 1 spike confirms licence, component-model stability and resource limiting (fuel or epoch, memory limiter) and `cargo deny` passes.
 
 ## Consequences
@@ -39,7 +39,7 @@ Full design: `PLUGIN_ARCHITECTURE.md`.
 - Rules out: native `.so` plugins; plugins that rewrite policy or touch journal/metadata directly; "fail open" defaults.
 - Work added: plugin host, capability broker, signature verification, WIT and proto definitions, conformance kit, K3 supervisor, fuzzing of the host boundary. Only the K1 part and grant/audit/kill are on the critical path for Phase 4-5.
 - New threats TM-PL-01..08 are proposed in `PLUGIN_ARCHITECTURE.md` sec. 7 and must be registered in `THREAT_MODEL.md` by its owner.
-- A new ADR is triggered if: the Wasmtime spike fails (then K2 slips or is dropped and K3 takes its use cases); policy-hook latency exceeds the hot-path budget; counsel finds that K2/K3 plugins are derivative works (then the licence assumption and distribution model change); or a plugin escape is demonstrated.
+- A new ADR is triggered if: the Wasmtime spike fails (then K2 slips or is dropped and K3 takes its use cases); policy-hook latency exceeds the hot-path budget; the Plugin Exception wording must change (ADR-0012); or a plugin escape is demonstrated.
 
 ## Acceptance criteria
 1. A K1 plugin is present in the binary and runs no code beyond registration until enabled; default configuration enables none (`plugin_default_disabled`).

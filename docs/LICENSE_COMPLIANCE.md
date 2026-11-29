@@ -97,12 +97,26 @@ moves into these paths.
 |---|---|---|
 | `apps/nerofs-ios`, `apps/nerofs-android` | Apache-2.0 | App-store terms are widely reported to conflict with GPL-family licenses (UNVERIFIED for current Apple terms) |
 | Client SDKs and protocol client libraries | Apache-2.0 | Integrators can embed them in any product; clients talk to the server over the network |
-| Plugin interface files (WIT worlds, `.proto` packages) and `nerofs-plugin-conformance` | Apache-2.0 | Third-party plugin authors can implement them without AGPL obligations (`PLUGIN_ARCHITECTURE.md` §9) |
+| Plugin interface files (`plugin-interfaces/`: WIT worlds, `.proto` packages) and `nerofs-plugin-conformance` | Apache-2.0 | Third-party plugin authors can implement them without AGPL obligations (`PLUGIN_ARCHITECTURE.md` §9) |
 
 Files in these paths start with `// SPDX-License-Identifier: Apache-2.0` and the same copyright
 line; each path gets its own `LICENSE` file with the Apache-2.0 text when it is created. The agent
 (`apps/nerofs-agent`), the web UI and K1 built-in plugins stay AGPL-3.0-only unless a later ADR says
 otherwise.
+
+### 5.1 NeroFS Plugin Exception
+
+**Decided 2026-11-30 (ADR-0012).** NeroFS adds an additional permission under AGPL-3.0 section 7:
+`LICENSE-EXCEPTION.md` ("NeroFS Plugin Exception 1.0"). WebAssembly and out-of-process plugins
+that use only `plugin-interfaces/` and contain no AGPL NeroFS code (Independent Plugins) may use
+any license, including proprietary. NeroFS itself, its modifications and K1 built-in plugins stay
+AGPL-3.0-only. Every AGPL source file carries the exception line as the third header line:
+
+```rust
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+```
 
 ## 6. Upstream projects (classification)
 

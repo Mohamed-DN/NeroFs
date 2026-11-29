@@ -354,27 +354,27 @@ Each record carries: plugin id, version digest, signer, kind, capability, parame
 `system`, and the audit hash-chain fields from `SECURITY_ARCHITECTURE.md` sec. 7. A plugin cannot read or write the audit chain except via
 `audit.emit` (own namespace) and `audit.sink` (read-only copy).
 
-## 9. Licensing note (UNVERIFIED: counsel required)
+## 9. Licensing
 
 This is engineering guidance, **not legal advice** (`LICENSE_COMPLIANCE.md` header).
 
 1. **K1 built-in plugins** are compiled into the NeroFS binary. They are part of NeroFS and are `AGPL-3.0-only` with the SPDX header like
    any other source file. Third-party code linked into them follows `LICENSE_COMPLIANCE.md` sec. 2.
 2. **K2 (WASM) and K3 (out-of-process) plugins** exchange data with NeroFS only over defined interfaces (WIT host functions, gRPC messages).
-   Whether such a plugin is a derivative or "combined" work of NeroFS under AGPL-3.0 is a **legal question that is UNVERIFIED**. The
-   GPL family is generally understood to treat separate programs communicating at arm's length differently from linked code, but the
-   boundary is fact-dependent and not settled here.
-3. **What NeroFS assumes** until counsel advises otherwise:
-   - A K3 plugin is a separate program. Its license is its author's choice.
-   - A K2 plugin is a separate work that is loaded as data by the runtime. Its license is its author's choice.
+   Instead of relying on an uncertain reading of "combined work", NeroFS grants an explicit additional permission under AGPL-3.0
+   section 7: the **NeroFS Plugin Exception 1.0** (`LICENSE-EXCEPTION.md`, ADR-0012, owner decision 2026-11-30).
+3. **What this means:**
+   - A K2 or K3 plugin that uses only the published Plugin Interface (`plugin-interfaces/`, Apache-2.0) and contains no AGPL NeroFS code
+     is an *Independent Plugin*. Its license is its author's choice, including proprietary.
+   - NeroFS itself, modifications of NeroFS and K1 built-in plugins stay AGPL-3.0-only.
    - NeroFS distributions may bundle first-party K2/K3 plugins, which are then AGPL-3.0-only like the rest of the project, with the notices
      of `LICENSE_COMPLIANCE.md` rule 2.
    - The interface definition files (WIT, `.proto`) and the conformance kit are **Apache-2.0** (owner decision D18, 2026-11-30),
      like the client SDKs (`LICENSE_COMPLIANCE.md` sec. 5), so plugin authors can implement them without taking on AGPL obligations.
    - GPL-2.0-only, CDDL and unknown-license code never enters the NeroFS tree through a plugin either; a plugin that needs such a
      component (for example a GPL-2.0 scanner) ships and runs separately and is never bundled in the NeroFS release.
-4. AGPL sec. 13: if someone modifies a K1 plugin and offers it over a network, the source offer applies to the modified NeroFS. A K3 plugin that
-   a third party runs next to an unmodified NeroFS does not trigger that obligation by itself (assumption, UNVERIFIED).
+4. AGPL sec. 13: if someone modifies a K1 plugin and offers it over a network, the source offer applies to the modified NeroFS. An
+   Independent Plugin that a third party runs next to NeroFS does not trigger that obligation (Plugin Exception sec. 2).
 5. Wasmtime's license (Apache-2.0 with LLVM exception per T18, UNVERIFIED in that pass) must be confirmed before the dependency is added;
    `cargo deny` gates it.
 
@@ -397,6 +397,6 @@ maturity (T18 flags both as UNVERIFIED).
 1. Signature scheme (cosign vs minisign); same open item as TM-SC-03.
 2. Whether Windows servers are a target; the K3 sandbox rows above are Linux-first, other platforms UNVERIFIED.
 3. Latency budget for `policy.decide` plugin hooks; needs measurement in Phase 3 (see `BENCHMARK_STRATEGY.md`).
-4. ~~Interface-file license~~ — resolved 2026-11-30: Apache-2.0 (D18). Still open: counsel review of the K2/K3 licensing assumptions (sec. 9).
+4. ~~Interface-file license~~ — resolved 2026-11-30: Apache-2.0 (D18); K2/K3 plugin licensing settled by the Plugin Exception (ADR-0012).
 5. NeroCloud and NeroBrain interfaces: no documentation provided; kinds above are defaults only.
 6. How K1 "no bypass of broker" is enforced mechanically (lint, crate boundary, or review only).

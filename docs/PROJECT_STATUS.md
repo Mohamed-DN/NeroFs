@@ -22,7 +22,7 @@
 | Competitor matrix (15 products + clouds) | `docs/COMPETITOR_FEATURE_MATRIX.md` | Cells marked † are background knowledge, not re-verified |
 | Additional projects (32) | `research/raw/T7-…` | Search snippets; several licenses UNVERIFIED |
 | Ideas (36) and prior-art check | `research/raw/T8-…`, `research/raw/T9-…` | Ideas are proposals; prior art from web search |
-| Design docs, ADRs 0001–0011, roadmap, M1 | `docs/` | ADRs 0001–0011 Accepted; other design docs Proposed unless their banner says otherwise |
+| Design docs, ADRs 0001–0012, roadmap, M1 | `docs/` | ADRs 0001–0012 Accepted; other design docs Proposed unless their banner says otherwise |
 
 ## 3. Missing information (blocking or degrading decisions)
 
@@ -31,7 +31,7 @@
 2. **NeroNet interface documentation and repository** — needed for Phase 4 (`NERONET_INTEGRATION.md` §5).
 3. ~~License direction~~ — **resolved 2026-11-29: AGPL-3.0-only** (ADR-0009); contributor
    agreement (DCO, D13) and client/interface license (Apache-2.0, D14, D18) resolved 2026-11-30.
-   Remaining: counsel review of the K2/K3 plugin licensing assumptions (`PLUGIN_ARCHITECTURE.md` §9).
+   Plugin licensing settled by the NeroFS Plugin Exception (ADR-0012, `LICENSE-EXCEPTION.md`).
 4. **Lab authorization** — which Proxmox VM(s) may be created, on which storage, with which
    network; the owner asked to keep away from Proxmox for now.
 5. **Hardware inventory** of the Lenovo servers (CPU, RAM, disks, NICs) for the benchmark plan.
@@ -71,7 +71,7 @@
 | D15 | Off-network access only via the Remote Access plugin, disabled by default | **Decided by owner 2026-11-29**; design in ADR-0011 | `REMOTE_ACCESS_PLUGIN.md` |
 | D16 | Plugin model: built-in (cargo feature, off at runtime) · WebAssembly components · out-of-process gRPC, with capability grants | **Accepted 2026-11-30** | ADR-0010, `PLUGIN_ARCHITECTURE.md` |
 | D17 | Remote Access design (ADR-0011): third-party public tunnels only by per-tunnel opt-in; who approves enabling | **Accepted 2026-11-30.** One owner-role admin is sufficient (the admin is the accountable person); second-admin approval is an optional policy, off by default | ADR-0011, `REMOTE_ACCESS_PLUGIN.md` §4 |
-| D18 | License of plugin interface files (WIT, protobuf) and the plugin conformance kit | **Decided 2026-11-30: Apache-2.0.** Legal status of WASM/out-of-process plugins under AGPL still to confirm with counsel (UNVERIFIED) | `PLUGIN_ARCHITECTURE.md` §9 |
+| D18 | License of plugin interface files (WIT, protobuf) and the plugin conformance kit | **Decided 2026-11-30: Apache-2.0**, plus the NeroFS Plugin Exception so WASM and out-of-process plugins may use any license | `PLUGIN_ARCHITECTURE.md` §9, ADR-0012 |
 
 ## 5. Technical risks (top 8)
 
