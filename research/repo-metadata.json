@@ -1,0 +1,145 @@
+﻿[
+    {
+        "repo":  "cubbit/dittofs",
+        "lang":  "Go",
+        "license":  "MIT",
+        "stars":  59,
+        "pushed":  "2026-11-29T15:13:29Z",
+        "archived":  false,
+        "branch":  "feat/storage-v2",
+        "latest":  "v0.37.0 (2026-11-27T16:04:13Z)",
+        "desc":  "A modular virtual filesystem written entirely in Go"
+    },
+    {
+        "repo":  "chimera-nas/chimera",
+        "lang":  "C",
+        "license":  "LGPL-2.1",
+        "stars":  82,
+        "pushed":  "2026-11-27T11:33:25Z",
+        "archived":  false,
+        "branch":  "main",
+        "latest":  "none",
+        "desc":  "User-space Virtual File System (VFS) with NFS, SMB, S3 protocol support"
+    },
+    {
+        "repo":  "rustfs/rustfs",
+        "lang":  "Rust",
+        "license":  "Apache-2.0",
+        "stars":  36636,
+        "pushed":  "2026-11-29T15:07:02Z",
+        "archived":  false,
+        "branch":  "main",
+        "latest":  "1.0.7 (2026-11-26T08:09:20Z)",
+        "desc":  "RustFS is an open-source, S3-compatible high-performance object storage system supporting migration and coexistence with other S3-compatible platforms such as MinIO and Ceph."
+    },
+    {
+        "repo":  "glennswest/rocketsmbd",
+        "lang":  "Rust",
+        "license":  "MIT",
+        "stars":  5,
+        "pushed":  "2026-11-21T14:28:42Z",
+        "archived":  false,
+        "branch":  "main",
+        "latest":  "v1.4.1 (2026-10-06T23:16:09Z)",
+        "desc":  "High-performance smbd replacement in Rust: io_uring end-to-end, zero-copy file-to-socket"
+    },
+    {
+        "repo":  "samba-team/samba",
+        "lang":  "C",
+        "license":  "GPL-3.0",
+        "stars":  1158,
+        "pushed":  "2026-11-28T01:46:03Z",
+        "archived":  false,
+        "branch":  "master",
+        "latest":  "none",
+        "desc":  "https://gitlab.com/samba-team/samba is the Official GitLab mirror of https://git.samba.org/samba.git   --   Merge requests should be made on GitLab (not on GitHub)"
+    },
+    {
+        "repo":  "huggingface/nfsserve",
+        "lang":  "Rust",
+        "license":  "BSD-3-Clause",
+        "stars":  775,
+        "pushed":  "2026-10-20T10:23:33Z",
+        "archived":  false,
+        "branch":  "main",
+        "latest":  "none",
+        "desc":  "A Rust NFS Server implementation"
+    },
+    {
+        "repo":  "ceph/ceph",
+        "lang":  "C++",
+        "license":  "NOASSERTION",
+        "stars":  17274,
+        "pushed":  "2026-11-29T13:51:02Z",
+        "archived":  false,
+        "branch":  "main",
+        "latest":  "none",
+        "desc":  "Ceph is a distributed object, block, and file storage platform "
+    },
+    {
+        "repo":  "seaweedfs/seaweedfs",
+        "lang":  "Go",
+        "license":  "Apache-2.0",
+        "stars":  36313,
+        "pushed":  "2026-11-29T08:40:28Z",
+        "archived":  false,
+        "branch":  "master",
+        "latest":  "4.55 (2026-11-23T03:01:13Z)",
+        "desc":  "SeaweedFS is a distributed storage system for object storage (S3), file systems, Iceberg table buckets, and Lance vector buckets, designed to handle billions of files with O(1) disk access and effortless horizontal scaling."
+    },
+    {
+        "repo":  "juicedata/juicefs",
+        "lang":  "Go",
+        "license":  "Apache-2.0",
+        "stars":  14797,
+        "pushed":  "2026-11-27T09:26:35Z",
+        "archived":  false,
+        "branch":  "main",
+        "latest":  "v1.4.2 (2026-10-22T08:55:49Z)",
+        "desc":  "JuiceFS is a distributed POSIX file system built on top of Redis and S3."
+    },
+    {
+        "repo":  "openzfs/zfs",
+        "lang":  "C",
+        "license":  "NOASSERTION",
+        "stars":  12601,
+        "pushed":  "2026-11-27T16:27:49Z",
+        "archived":  false,
+        "branch":  "master",
+        "latest":  "zfs-2.4.4 (2026-08-21T23:34:10Z)",
+        "desc":  "OpenZFS on Linux and FreeBSD"
+    },
+    {
+        "repo":  "nextcloud/server",
+        "lang":  "PHP",
+        "license":  "AGPL-3.0",
+        "stars":  37678,
+        "pushed":  "2026-11-29T15:10:34Z",
+        "archived":  false,
+        "branch":  "master",
+        "latest":  "v35.0.3 (2026-11-12T13:14:08Z)",
+        "desc":  "☁️ Nextcloud server, a safe home for all your data"
+    },
+    {
+        "repo":  "openmediavault/openmediavault",
+        "lang":  "PHP",
+        "license":  "NOASSERTION",
+        "stars":  7122,
+        "pushed":  "2026-11-29T14:22:30Z",
+        "archived":  false,
+        "branch":  "master",
+        "latest":  "none",
+        "desc":  "openmediavault is the next generation network attached storage (NAS) solution based on Debian Linux. Thanks to the modular design of the framework it can be enhanced via plugins. openmediavault is primarily designed to be used in home environments or small home offices."
+    },
+    {
+        "repo":  "truenas/middleware",
+        "lang":  "Python",
+        "license":  "LGPL-3.0",
+        "stars":  2621,
+        "pushed":  "2026-11-26T22:39:04Z",
+        "archived":  false,
+        "branch":  "master",
+        "latest":  "none",
+        "desc":  "TrueNAS CORE/Enterprise/SCALE Middleware Git Repository"
+    }
+]
