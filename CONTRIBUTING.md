@@ -17,7 +17,8 @@ Read `AGENTS.md` first: its rules bind every contributor, human or AI.
   `expect` or `panic!` on paths a client or disk can trigger.
 - `unsafe` only as described in `AGENTS.md`.
 - New protocol code ships with a fuzz target in `fuzz/`.
-- Every source file starts with an SPDX header once the license is approved.
+- Every source file starts with `// SPDX-License-Identifier: AGPL-3.0-only` and
+  `// Copyright (C) 2026 Mohamed-DN and NeroFS contributors`.
 
 ## Commits and reviews
 
@@ -27,5 +28,7 @@ Read `AGENTS.md` first: its rules bind every contributor, human or AI.
 
 ## Licensing of contributions
 
-No license has been chosen yet (owner decision pending). Until then, do not accept outside
-contributions. A contributor agreement (DCO or CLA) will be chosen with the license.
+NeroFS is licensed under `AGPL-3.0-only` (see `LICENSE` and `docs/LICENSE_COMPLIANCE.md`).
+Contributions are accepted under the same license. Until the owner chooses the contributor
+agreement (decision D13: DCO sign-off, or a CLA that also allows the owner to offer commercial
+licenses), external pull requests are not merged.

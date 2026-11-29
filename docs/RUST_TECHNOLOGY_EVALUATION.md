@@ -54,11 +54,13 @@
 
 ## 3. Dependency policy
 
-- New dependency checklist: license (allow-list: MIT, Apache-2.0, BSD-2/3, ISC, Zlib, CC0,
-  BSL-1.0, Unicode, MPL-2.0 file-level only after review), last release < 12 months or a clear
-  owner, `unsafe` count reviewed, transitive tree size, MSRV.
-- `cargo deny` denies AGPL/GPL/LGPL/SSPL/BUSL in the dependency graph by default (T3 found AGPL
-  crates in this space: `gfeh-*`, `zerofs_nfsserve`).
+- New dependency checklist: license (NeroFS is AGPL-3.0-only; allowed without review: MIT,
+  Apache-2.0, BSD-2/3, ISC, Zlib, CC0, BSL-1.0, Unicode, MPL-2.0; allowed after review: LGPL,
+  GPL-3.0, AGPL-3.0), last release < 12 months or a clear owner, `unsafe` count reviewed,
+  transitive tree size, MSRV.
+- `cargo deny` denies GPL-2.0-only, CDDL-1.0, SSPL-1.0, BUSL-1.1 and unknown licenses (incompatible
+  with AGPL-3.0); copyleft crates such as `gfeh-*` or `zerofs_nfsserve` (AGPL) are compatible but
+  need review (`LICENSE_COMPLIANCE.md` §2–3).
 - Pre-1.0 crates are pinned with `=` versions in `Cargo.toml` and upgraded on a monthly cadence.
 
 ---
