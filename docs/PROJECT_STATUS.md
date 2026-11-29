@@ -48,8 +48,9 @@
 > **Owner review 2026-11-30:** D13 DCO, D14 Apache-2.0 for clients, D16 plugin model accepted,
 > D17 Remote Access design accepted with a single accountable admin, D18 Apache-2.0 for plugin
 > interfaces. ADRs 0010 and 0011 are Accepted. **No owner decision is open.**
-> Reminder: a project-wide license change (for example to Apache-2.0) is simple only before the
-> first external contribution is merged (`LICENSE_COMPLIANCE.md` §4).
+> The owner reconsidered MIT/Apache-2.0 for the server on 2026-11-30 and **kept AGPL-3.0-only**
+> (ADR-0009). A later project-wide license change would need every external contributor's
+> consent (`LICENSE_COMPLIANCE.md` §4).
 
 | # | Decision | Recommendation | Doc |
 |---|---|---|---|

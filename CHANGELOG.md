@@ -17,3 +17,4 @@ once code exists.
   client apps, client SDKs, plugin interface files and the plugin conformance kit; ADR-0010 (plugin
   model) and ADR-0011 (Remote Access plugin) accepted; enabling remote access needs one
   owner-role admin, with second-admin approval as an optional policy that is off by default.
+- 2026-11-30 — Owner reconfirmed AGPL-3.0-only for the server after considering MIT/Apache-2.0.

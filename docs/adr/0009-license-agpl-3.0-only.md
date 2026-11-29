@@ -1,6 +1,6 @@
 # ADR-0009: License NeroFS under AGPL-3.0-only
 
-- Status: Accepted (2026-11-29, owner decision)
+- Status: Accepted (2026-11-29, owner decision; reconfirmed 2026-11-30 after reconsidering MIT/Apache-2.0 for the server)
 - Deciders: owner (Mohamed-DN)
 - Phase: 0
 
