@@ -59,13 +59,13 @@ NeroCloud, NeroDB or NeroBrain documentation was provided, so each is a proposal
 
 ## Engineering challenges to the specification
 
-The spec asks us to challenge it. These are the points where we recommend a different framing;
-each one is an open decision until the owner accepts it (`PROJECT_STATUS.md` → Decisions needed).
+The spec asks us to challenge it. These are the points where we recommended a different framing.
+**Owner review 2026-11-29:** C1 and C3–C7 accepted; C2 revised by the owner (see the C2 row).
 
 | # | Spec statement | Problem | Recommendation |
 |---|---|---|---|
 | C1 | All protocols on the same dataset with consistent behavior | Not achievable in full: S3 has no atomic directory rename, no byte-range locks and a flat key space; SMB is case-insensitive with share modes and leases; NFSv3 is stateless. A dataset cannot carry every protocol's full semantics at once. | Per-share **semantic profile** (`posix`, `windows`, `object`, `mixed`) that fixes case handling, ACL authority and which protocols may write. Document a guarantee table; refuse operations instead of silently degrading. |
-| C2 | Remote storage becomes inaccessible when the client leaves authorized networks | Only partially enforceable. OS page caches, Windows offline files, Apple File Provider and Android SAF keep materialized copies the server cannot erase; a compromised client can copy anything it could read. | Guarantee: **no new access** after leaving (server-side session revocation within a bounded time). Client agent unmounts/evicts where the OS allows, with an encrypted, policy-bounded cache on mobile. Document residual risk per OS (`CROSS_PLATFORM_STRATEGY.md`). |
+| C2 | Remote storage becomes inaccessible when the client leaves authorized networks | Only partially enforceable. OS page caches, Windows offline files, Apple File Provider and Android SAF keep materialized copies the server cannot erase; a compromised client can copy anything it could read. | **Owner decision (2026-11-29):** by default storage is reachable only from authorized networks, and leaving them means **no new access** (server-side session revocation within a bounded time; agent unmounts/evicts where the OS allows; encrypted, policy-bounded mobile cache; residual risk per OS in `CROSS_PLATFORM_STRATEGY.md`). Access from outside is possible **only through the Remote Access plugin, disabled by default**, because enabling it puts the network at risk; enabling it is explicit, audited and reversible (`REMOTE_ACCESS_PLUGIN.md`, ADR-0011). |
 | C3 | Enterprise catalogue (erasure coding, HA, federation, geo-replication) | Building Ceph-class distribution and a multiprotocol server at the same time is the most common way such projects fail. DittoFS itself is still single-node. | Single-node excellence first; HA metadata later (replicated log); delegate erasure coding and multi-site replication to object backends (RustFS, Ceph, S3) until there is a measured need to own them. |
 | C4 | Native File Mode and Virtual Object Mode | Native mode allows out-of-band edits by other processes, so NeroFS cannot promise snapshots, dedup, checksums or cross-protocol locks unless the underlying filesystem provides them. | One VFS, metadata and policy core with two data planes; features are **capabilities negotiated per backend** and shown to the admin. Native mode is labelled "compatibility mode" with weaker, documented guarantees. |
 | C5 | Rust everywhere | Correct, but Kerberos/GSSAPI and AD join have no mature pure-Rust implementation; reimplementing them is high-risk crypto work. | Use the system MIT/Heimdal GSSAPI through a narrow FFI boundary that must run out-of-process (`ARCHITECTURE.md` §4.8) until a Rust option is proven. Same rule for any crypto: established libraries only. |
@@ -80,10 +80,11 @@ each one is an open decision until the owner accepts it (`PROJECT_STATUS.md` →
   (io_uring, fanotify, RDMA verbs) behind fallbacks.
 - Public-Internet file serving as a default deployment.
 
-## Commercial model (no decision taken)
+## License and commercial model
 
-Options to evaluate with the owner: Apache-2.0 open source with paid support; open-core (core
-Apache-2.0, enterprise modules proprietary); source-available (BSL-style) converting to open
-source after a delay. Constraint from research: code reused from MIT/BSD/Apache projects is
-compatible with all three; LGPL/GPL/AGPL projects may inform behavior but not contribute code
-(`LICENSE_COMPLIANCE.md`). **No license is chosen until the owner approves.**
+**Decided by the owner on 2026-11-29: NeroFS is free software under `AGPL-3.0-only`** (ADR-0009).
+Anyone who modifies NeroFS and distributes it, or offers it to others over a network, must share
+those changes under the same license — the owner's goal is that improvements flow back.
+Commercial options that remain open to the owner, as copyright holder: support and services,
+hosted offerings, and separate commercial licenses for the owner's own code (requires a
+contributor agreement for external contributions, decision D13). Details: `LICENSE_COMPLIANCE.md`.

@@ -49,8 +49,8 @@ Specification: [MS-SMB2] <https://learn.microsoft.com/en-us/openspecs/windows_pr
 |---|---|---|---|
 | 2.0.2 | Unsupported (never implemented or negotiated) | No | Vista/Server 2008. DittoFS offers it. No leasing, no large MTU, no pre-auth integrity, no encryption (owner ruling R1, D8). |
 | 2.1 | Planned (Phase 3) | No: opt-in per share, with a warning shown | Windows 7 / Server 2008 R2 class. Leases V1, multi-credit large reads/writes. Enabling lowers the security floor: no pre-auth integrity, no encryption. |
-| 3.0 | Planned (Phase 3) | Below the default minimum (3.0.2) unless the share allows it | Encryption (AES-CCM), secure negotiate validation, lease V2; directory leases arrive in Phase 5. |
-| 3.0.2 | Planned (Phase 3) | Yes (default minimum dialect) | Windows 8.1 dialect. Specific delta from 3.0 not re-verified here: `UNVERIFIED`. |
+| 3.0 | Planned (Phase 3) | Below the default minimum (3.1.1); opt-in per share with a warning | Encryption (AES-CCM), secure negotiate validation, lease V2; directory leases arrive in Phase 5. |
+| 3.0.2 | Planned (Phase 3) | Opt-in per share with a warning (below the 3.1.1 default) | Windows 8.1 dialect. Specific delta from 3.0 not re-verified here: `UNVERIFIED`. |
 | 3.1.1 | Planned (Phase 3, preferred) | Yes | Pre-auth integrity (SHA-512), negotiate contexts, AES-GCM, optional AES-256 ciphers, signing algorithm negotiation. |
 
 DittoFS parity (DittoFS README/guide claims, `docs/guide/smb.md`; the maximum dialect is `UNVERIFIED`,
@@ -516,7 +516,7 @@ Test ID `PCT-n` corresponds to rule `PC-n`; details are written when the rule is
 
 ## 10. Open questions (owner or ADR)
 
-1. SMB default `min_dialect`: 3.0.2 proposed (D8); 2.1 opt-in per share with a warning; 2.0.2 and SMB1 never. Windows 7/Server 2008 R2 are out of support (`UNVERIFIED` dates); owner decision.
+1. SMB default `min_dialect`: **3.1.1** (D8, accepted 2026-11-29); 3.0/3.0.2 and 2.1 opt-in per share with a warning; 2.0.2 and SMB1 never. Windows 7/Server 2008 R2 are out of support (`UNVERIFIED` dates); owner decision.
 2. Casefold algorithm and Unicode version pin (PC-11/12): ADR together with `METADATA_ENGINE_DESIGN.md` (index layout).
 3. SMB symlink representation of absolute POSIX targets (section 4.8): ADR after a real-client experiment.
 4. `nfs_lock_enforcement` default (advisory) and whether to offer `mandatory` at all.
@@ -538,7 +538,7 @@ and needs owner confirmation:
    (RFC 7530 `NFS4_FHSIZE`); the 64-byte form works for both. No change requested; noted for completeness.
 4. S3 is read-only on `posix` and `windows` and writable on `object` and `mixed` (owner ruling R6). On `mixed`,
    S3 writes are allowed and PC-5 (unrepresentable keys) is a refusal rule on write.
-5. The default of 35 s lease/oplock break timeout and the default `min_dialect = 3.0.2` are proposals, not in `ARCHITECTURE.md`.
+5. The default of 35 s lease/oplock break timeout and the default `min_dialect = 3.1.1` are owner-accepted defaults (D8, D9), not in `ARCHITECTURE.md`.
 
 ## Primary sources (not exhaustive)
 

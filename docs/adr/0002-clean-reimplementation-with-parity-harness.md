@@ -1,6 +1,6 @@
-﻿# ADR-0002: Clean Rust reimplementation of DittoFS behavior, verified by a parity harness
+# ADR-0002: Clean Rust reimplementation of DittoFS behavior, verified by a parity harness
 
-- Status: Proposed (2026-11-29) — needs owner approval
+- Status: Accepted (2026-11-29, owner review)
 - Phase: 0
 
 ## Context

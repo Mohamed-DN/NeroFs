@@ -9,3 +9,7 @@ once code exists.
 - 2026-11-29 — Phase 0 started: project folder, research reports (`research/raw/`), master
   specification, product vision, competitor matrix, DittoFS feature inventory, architecture and
   design documents, ADRs, roadmap and first milestone definition. No code yet.
+- 2026-11-29 — License: AGPL-3.0-only (ADR-0009, `LICENSE`).
+- 2026-11-29 — Owner review: ADRs 0002–0008 accepted; SMB default minimum dialect raised to 3.1.1;
+  off-network access only through a Remote Access plugin disabled by default; plugin architecture
+  and Remote Access plugin design (ADR-0010, ADR-0011, proposed).

@@ -1,6 +1,6 @@
-﻿# ADR-0004: Metadata engine chosen by spike; journal is the durability source
+# ADR-0004: Metadata engine chosen by spike; journal is the durability source
 
-- Status: Proposed (2026-11-29)
+- Status: Accepted (2026-11-29, owner review) — benchmark-dependent defaults are confirmed or amended by a follow-up ADR after the Phase 1 measurements
 - Phase: 1
 
 ## Context

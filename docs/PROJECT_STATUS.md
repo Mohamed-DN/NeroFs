@@ -29,8 +29,8 @@
 1. **`NeroFS_Architecture_and_Vision.pdf`** — referenced by the spec, not provided. Decisions may
    need revisiting once it is read.
 2. **NeroNet interface documentation and repository** — needed for Phase 4 (`NERONET_INTEGRATION.md` §5).
-3. **License direction** (open source / open-core / source-available) — needed before the first
-   public code commit and before accepting contributions.
+3. ~~License direction~~ — **resolved 2026-11-29: AGPL-3.0-only** (ADR-0009). Still open: the
+   contributor agreement (D13) and the client-app license (D14).
 4. **Lab authorization** — which Proxmox VM(s) may be created, on which storage, with which
    network; the owner asked to keep away from Proxmox for now.
 5. **Hardware inventory** of the Lenovo servers (CPU, RAM, disks, NICs) for the benchmark plan.
@@ -38,7 +38,12 @@
    whether SMB moves ahead of NFSv3 in Phase 3.
 7. **RPO/RTO targets** and supported client OS versions.
 
-## 4. Decisions needed from the owner
+## 4. Owner decisions
+
+> **Owner review 2026-11-29:** D1–D6 and D8–D12 accepted (D1 with challenge C2 revised by the
+> owner: off-network access only through a Remote Access plugin disabled by default; D8 improved to
+> SMB 3.1.1 minimum); D7 decided as **AGPL-3.0-only**. ADRs 0002–0009 are Accepted.
+> Open: D13, D14 below.
 
 | # | Decision | Recommendation | Doc |
 |---|---|---|---|
@@ -48,12 +53,18 @@
 | D4 | NFSv3 first, then SMB 3.1.1 | Accept unless the first customer is Windows-only | ADR-0007 |
 | D5 | Strict namespace durability by default | Accept | ADR-0005 |
 | D6 | Start with 9 crates instead of 19 | Accept | `ARCHITECTURE.md` §6 |
-| D7 | License model | Owner choice | `LICENSE_COMPLIANCE.md` §3 |
-| D8 | SMB default minimum dialect 3.0.2; 2.1 opt-in per share with a warning; 2.0.2 and SMB1 never | Accept | `PROTOCOL_COMPATIBILITY.md` |
+| D7 | License model | **Decided 2026-11-29: AGPL-3.0-only** | ADR-0009, `LICENSE_COMPLIANCE.md` |
+| D8 | SMB default minimum dialect **3.1.1** (improved from the proposed 3.0.2: pre-auth integrity exists only in 3.1.1); 3.0/3.0.2 and 2.1 opt-in per share with a warning; 2.0.2 and SMB1 never. Gate: interop test confirms current Windows, macOS and Linux clients negotiate 3.1.1 (UNVERIFIED for macOS) | **Accepted 2026-11-29** | `PROTOCOL_COMPATIBILITY.md` |
 | D9 | Lease/oplock break timeout 35 s; casefold on NFD with pinned Unicode version; device nodes refused | Accept as defaults, revisit after interop tests | `PROTOCOL_COMPATIBILITY.md` |
 | D10 | NFS `change` attribute as strict per-inode counter (DittoFS freezes it during writes) | Accept, gated on Linux client cache test PCT-60 | `PROTOCOL_COMPATIBILITY.md` |
 | D11 | S3 PUT default durability `local-durable` (opt-in `remote-durable`) | Accept | `ARCHITECTURE.md` §4.2 |
 | D12 | Network zones deny by default, no public listeners; network gate with `StaticFabric` in Phase 3 | Accept | ADR-0008 |
+| D13 | Contributor agreement: DCO sign-off (simple, community-friendly, owner cannot relicense contributions) vs CLA (owner may also offer commercial licenses) | CLA-lite if commercial licensing is wanted, otherwise DCO — **open**, needed before the first external pull request | `LICENSE_COMPLIANCE.md` §4 |
+| D14 | License of iOS/Android apps and client SDKs (app-store terms vs AGPL) | Apache-2.0 or MPL-2.0 for clients — **open**, needed before Phase 4 | `LICENSE_COMPLIANCE.md` §5 |
+| D15 | Off-network access only via the Remote Access plugin, disabled by default | **Decided by owner 2026-11-29**; design in ADR-0011 (proposed) | `REMOTE_ACCESS_PLUGIN.md` |
+| D16 | Accept the plugin model: built-in (cargo feature, off at runtime) · WebAssembly components · out-of-process gRPC, with capability grants | Accept | ADR-0010, `PLUGIN_ARCHITECTURE.md` |
+| D17 | Accept the Remote Access design (ADR-0011) including: third-party public tunnels only by per-tunnel opt-in; two-person approval to enable — optional or mandatory? | Accept; two-person approval **recommended mandatory** when more than one admin exists | ADR-0011, `REMOTE_ACCESS_PLUGIN.md` §4 |
+| D18 | License of plugin interface files (WIT, protobuf) and the plugin conformance kit | Apache-2.0 for interface files and kit so third-party plugins are easy to write; legal status of WASM/out-of-process plugins under AGPL to confirm with counsel | `PLUGIN_ARCHITECTURE.md` §9 |
 
 ## 5. Technical risks (top 8)
 
@@ -64,7 +75,7 @@
 | R3 | Durability bugs in a young journal | Crash harness gate (M1 A4), sticky fsync, property tests |
 | R4 | Cross-protocol semantics produce silent inconsistencies | Semantic profiles + refusal rules + matrix tests |
 | R5 | Scope explosion (spec catalogue ≫ team capacity) | Phase gates; single-node first; delegate EC/replication to backends |
-| R6 | License contamination from AGPL/GPL/LGPL references | `cargo deny`, clean-room rule, notices |
+| R6 | Incompatible licenses (GPL-2.0-only, CDDL, SSPL, BUSL) or unintended copyleft code blocking future relicensing | `cargo deny` policy from `LICENSE_COMPLIANCE.md` §2, ADR needed to copy copyleft code, notices |
 | R7 | Pre-1.0 dependency churn (s3s, russh, opendal, openraft, smb-*) | Pin, monthly upgrades, wrapper traits |
 | R8 | Mobile "inaccessible when off-network" cannot be guaranteed for materialized files | Documented guarantee: no new access; encrypted bounded cache; remote eviction |
 

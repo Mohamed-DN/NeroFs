@@ -1,6 +1,6 @@
-﻿# ADR-0003: Tokio for networking; pluggable storage I/O backend
+# ADR-0003: Tokio for networking; pluggable storage I/O backend
 
-- Status: Proposed (2026-11-29) — provisional until the Phase 1 benchmark
+- Status: Accepted (2026-11-29, owner review) — benchmark-dependent defaults are confirmed or amended by a follow-up ADR after the Phase 1 measurements
 - Phase: 0 → confirmed in 1
 
 ## Context

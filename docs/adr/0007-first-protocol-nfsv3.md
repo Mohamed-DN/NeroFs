@@ -1,6 +1,6 @@
-﻿# ADR-0007: NFSv3 is the first wire protocol; SMB 3.1.1 is the first product protocol
+# ADR-0007: NFSv3 is the first wire protocol; SMB 3.1.1 is the first product protocol
 
-- Status: Proposed (2026-11-29) — needs owner approval
+- Status: Accepted (2026-11-29, owner review)
 - Phase: 3
 
 ## Context

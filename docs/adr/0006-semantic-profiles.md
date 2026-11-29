@@ -1,6 +1,6 @@
-﻿# ADR-0006: Per-share semantic profiles for cross-protocol behavior
+# ADR-0006: Per-share semantic profiles for cross-protocol behavior
 
-- Status: Proposed (2026-11-29) — needs owner approval (challenges spec §8 wording)
+- Status: Accepted (2026-11-29, owner review)
 - Phase: 2
 
 ## Context

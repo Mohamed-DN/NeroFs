@@ -1,6 +1,6 @@
-﻿# ADR-0005: One write-ahead journal per dataset for data and metadata; explicit durability classes
+# ADR-0005: One write-ahead journal per dataset for data and metadata; explicit durability classes
 
-- Status: Proposed (2026-11-29)
+- Status: Accepted (2026-11-29, owner review)
 - Phase: 1 (M1); replicated-durable Phase 6
 
 ## Context

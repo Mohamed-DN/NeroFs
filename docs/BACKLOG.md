@@ -117,7 +117,7 @@ are tracked in the roadmap phases. Phase = inventory phase column (inventory §2
 - AUTH_NULL, AUTH_UNIX; `AUTH_BADCRED` refusal on unusable credentials (§3.1, §3.15)
 - Network gate with `StaticFabric` and deny-by-default listener-zone binding (ADR-0008), before the first protocol listener; until krb5 or NFS-over-TLS exists, NFS listeners only in zones the admin marks trusted
 - NFSv4.1 COMPOUND with ~35 ops and sessions; NFSv4 ACLs (§3.1, scheduled after SMB per ADR-0007). NFSv4.0 is Phase 5 (below)
-- SMB2 command set (19 commands); SMB 2.1 dialect (opt-in per share with a warning; 2.0.2 never); SMB 3.0/3.0.2/3.1.1 with preauth integrity, default minimum 3.0.2 (§3.1)
+- SMB2 command set (19 commands); SMB 2.1 dialect (opt-in per share with a warning; 2.0.2 never); SMB 3.0/3.0.2 (opt-in per share) and 3.1.1 with preauth integrity, default minimum 3.1.1 (§3.1)
 - SMB signing and encryption; SMB oplocks and leases V1/V2; SMB byte-range locks; SMB LSARPC is Phase 5 (below)
 - LDAP identity, idmap_ad / idmap_rid style (§3.6)
 - NTLMv2 and MIC; SPNEGO (§3.6)
