@@ -1,0 +1,27 @@
+# Rust build output
+/target/
+**/target/
+
+# Secrets and local configuration — never commit
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.keytab
+*.secret
+secrets/
+credentials.json
+*.credentials
+
+# Local tooling
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Benchmark raw downloads and scratch
+/benchmarks/results/tmp/
+/research/downloads/
