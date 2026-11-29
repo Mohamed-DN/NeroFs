@@ -351,6 +351,5 @@ never the hypervisor itself.
 | Metadata engine choice | ADR-0004 after benchmark in Phase 1 | Phase 2 |
 | I/O backend default | ADR-0003 after benchmark | Phase 2 |
 | Kerberos/GSS implementation | ADR in Phase 3 | SMB, NFS krb5 |
-| Contributor agreement (DCO vs CLA, D13) and client-app license (D14) | Owner | First external contribution / Phase 4 |
 | NeroNet interface | Needs NeroNet docs from owner | Phase 4 |
 | HA design | Phase 6 RFC | Phase 6 |

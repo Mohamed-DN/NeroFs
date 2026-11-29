@@ -1,6 +1,6 @@
 # NeroFS — Project Status
 
-> Updated: 2026-11-29 · Phase: **0 — Research and architecture** · Code: **none**
+> Updated: 2026-11-30 · Phase: **0 — Research and architecture** · Code: **none**
 
 ## 1. Component status
 
@@ -22,15 +22,16 @@
 | Competitor matrix (15 products + clouds) | `docs/COMPETITOR_FEATURE_MATRIX.md` | Cells marked † are background knowledge, not re-verified |
 | Additional projects (32) | `research/raw/T7-…` | Search snippets; several licenses UNVERIFIED |
 | Ideas (36) and prior-art check | `research/raw/T8-…`, `research/raw/T9-…` | Ideas are proposals; prior art from web search |
-| Design docs, ADRs 0001–0008, roadmap, M1 | `docs/` | Document status: Proposed |
+| Design docs, ADRs 0001–0011, roadmap, M1 | `docs/` | ADRs 0001–0011 Accepted; other design docs Proposed unless their banner says otherwise |
 
 ## 3. Missing information (blocking or degrading decisions)
 
 1. **`NeroFS_Architecture_and_Vision.pdf`** — referenced by the spec, not provided. Decisions may
    need revisiting once it is read.
 2. **NeroNet interface documentation and repository** — needed for Phase 4 (`NERONET_INTEGRATION.md` §5).
-3. ~~License direction~~ — **resolved 2026-11-29: AGPL-3.0-only** (ADR-0009). Still open: the
-   contributor agreement (D13) and the client-app license (D14).
+3. ~~License direction~~ — **resolved 2026-11-29: AGPL-3.0-only** (ADR-0009); contributor
+   agreement (DCO, D13) and client/interface license (Apache-2.0, D14, D18) resolved 2026-11-30.
+   Remaining: counsel review of the K2/K3 plugin licensing assumptions (`PLUGIN_ARCHITECTURE.md` §9).
 4. **Lab authorization** — which Proxmox VM(s) may be created, on which storage, with which
    network; the owner asked to keep away from Proxmox for now.
 5. **Hardware inventory** of the Lenovo servers (CPU, RAM, disks, NICs) for the benchmark plan.
@@ -43,7 +44,12 @@
 > **Owner review 2026-11-29:** D1–D6 and D8–D12 accepted (D1 with challenge C2 revised by the
 > owner: off-network access only through a Remote Access plugin disabled by default; D8 improved to
 > SMB 3.1.1 minimum); D7 decided as **AGPL-3.0-only**. ADRs 0002–0009 are Accepted.
-> Open: D13, D14 below.
+>
+> **Owner review 2026-11-30:** D13 DCO, D14 Apache-2.0 for clients, D16 plugin model accepted,
+> D17 Remote Access design accepted with a single accountable admin, D18 Apache-2.0 for plugin
+> interfaces. ADRs 0010 and 0011 are Accepted. **No owner decision is open.**
+> Reminder: a project-wide license change (for example to Apache-2.0) is simple only before the
+> first external contribution is merged (`LICENSE_COMPLIANCE.md` §4).
 
 | # | Decision | Recommendation | Doc |
 |---|---|---|---|
@@ -59,12 +65,12 @@
 | D10 | NFS `change` attribute as strict per-inode counter (DittoFS freezes it during writes) | Accept, gated on Linux client cache test PCT-60 | `PROTOCOL_COMPATIBILITY.md` |
 | D11 | S3 PUT default durability `local-durable` (opt-in `remote-durable`) | Accept | `ARCHITECTURE.md` §4.2 |
 | D12 | Network zones deny by default, no public listeners; network gate with `StaticFabric` in Phase 3 | Accept | ADR-0008 |
-| D13 | Contributor agreement: DCO sign-off (simple, community-friendly, owner cannot relicense contributions) vs CLA (owner may also offer commercial licenses) | CLA-lite if commercial licensing is wanted, otherwise DCO — **open**, needed before the first external pull request | `LICENSE_COMPLIANCE.md` §4 |
-| D14 | License of iOS/Android apps and client SDKs (app-store terms vs AGPL) | Apache-2.0 or MPL-2.0 for clients — **open**, needed before Phase 4 | `LICENSE_COMPLIANCE.md` §5 |
-| D15 | Off-network access only via the Remote Access plugin, disabled by default | **Decided by owner 2026-11-29**; design in ADR-0011 (proposed) | `REMOTE_ACCESS_PLUGIN.md` |
-| D16 | Accept the plugin model: built-in (cargo feature, off at runtime) · WebAssembly components · out-of-process gRPC, with capability grants | Accept | ADR-0010, `PLUGIN_ARCHITECTURE.md` |
-| D17 | Accept the Remote Access design (ADR-0011) including: third-party public tunnels only by per-tunnel opt-in; two-person approval to enable — optional or mandatory? | Accept; two-person approval **recommended mandatory** when more than one admin exists | ADR-0011, `REMOTE_ACCESS_PLUGIN.md` §4 |
-| D18 | License of plugin interface files (WIT, protobuf) and the plugin conformance kit | Apache-2.0 for interface files and kit so third-party plugins are easy to write; legal status of WASM/out-of-process plugins under AGPL to confirm with counsel | `PLUGIN_ARCHITECTURE.md` §9 |
+| D13 | Contributor agreement | **Decided 2026-11-30: DCO 1.1 sign-off, no CLA.** Contributions cannot be relicensed without their authors' consent | `LICENSE_COMPLIANCE.md` §4, `CONTRIBUTING.md` |
+| D14 | License of iOS/Android apps and client SDKs | **Decided 2026-11-30: Apache-2.0** | `LICENSE_COMPLIANCE.md` §5 |
+| D15 | Off-network access only via the Remote Access plugin, disabled by default | **Decided by owner 2026-11-29**; design in ADR-0011 | `REMOTE_ACCESS_PLUGIN.md` |
+| D16 | Plugin model: built-in (cargo feature, off at runtime) · WebAssembly components · out-of-process gRPC, with capability grants | **Accepted 2026-11-30** | ADR-0010, `PLUGIN_ARCHITECTURE.md` |
+| D17 | Remote Access design (ADR-0011): third-party public tunnels only by per-tunnel opt-in; who approves enabling | **Accepted 2026-11-30.** One owner-role admin is sufficient (the admin is the accountable person); second-admin approval is an optional policy, off by default | ADR-0011, `REMOTE_ACCESS_PLUGIN.md` §4 |
+| D18 | License of plugin interface files (WIT, protobuf) and the plugin conformance kit | **Decided 2026-11-30: Apache-2.0.** Legal status of WASM/out-of-process plugins under AGPL still to confirm with counsel (UNVERIFIED) | `PLUGIN_ARCHITECTURE.md` §9 |
 
 ## 5. Technical risks (top 8)
 

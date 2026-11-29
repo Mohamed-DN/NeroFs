@@ -1,6 +1,6 @@
 # NeroFS - Plugin Architecture
 
-> Status: **Proposed** (Phase 0, task T19, 2026-11-29). Nothing here is implemented.
+> Status: **Accepted** design (ADR-0010, owner decisions D16 and D18, 2026-11-30). Nothing here is implemented; every feature is Planned.
 > Decision record: `adr/0010-plugin-model.md`. First consumer: `REMOTE_ACCESS_PLUGIN.md` (`adr/0011-remote-access-plugin.md`).
 > Evidence: `research/raw/T18-remote-access-options.md` Part B (web search snippets only; most items there are
 > UNVERIFIED and are repeated as UNVERIFIED here). Related: `ARCHITECTURE.md` (sec. 1 driver 6, sec. 3),
@@ -161,7 +161,7 @@ Not offered, deliberately: arbitrary filesystem access, process spawn, raw socke
 1. Grants are **per plugin version digest**. An upgrade that adds a capability does not inherit the grant; the admin reviews the diff.
 2. Grants are scoped (share, host, zone). A scope-less grant is accepted only for `audit.emit`, `event.subscribe`, `kill.self`.
 3. A grant can carry an expiry. Capabilities of risk Critical require an expiry (default 90 days, proposal) and re-confirmation.
-4. Two-person rule is configurable (default on when two or more admins exist) for Critical grants.
+4. Two-person rule is configurable for Critical grants and **off by default**: one owner-role admin is the accountable person (owner decision D17, 2026-11-30).
 5. A grant never bypasses the zone gate, the policy engine or per-share opt-ins. A plugin that has `net.listen` still binds only to
    the zones the admin named.
 6. The effective grant set is readable with `nerofs plugin grants <id>` and exported to the audit log at every start.
@@ -369,9 +369,8 @@ This is engineering guidance, **not legal advice** (`LICENSE_COMPLIANCE.md` head
    - A K2 plugin is a separate work that is loaded as data by the runtime. Its license is its author's choice.
    - NeroFS distributions may bundle first-party K2/K3 plugins, which are then AGPL-3.0-only like the rest of the project, with the notices
      of `LICENSE_COMPLIANCE.md` rule 2.
-   - The interface definition files (WIT, `.proto`) and the conformance kit are intended to be usable by plugin authors without
-     taking on AGPL obligations. Proposal, **owner decision needed**: license them under Apache-2.0 (or MPL-2.0), as already
-     proposed for client SDKs (`LICENSE_COMPLIANCE.md` sec. 5). Until decided, the interface files are AGPL-3.0-only by default.
+   - The interface definition files (WIT, `.proto`) and the conformance kit are **Apache-2.0** (owner decision D18, 2026-11-30),
+     like the client SDKs (`LICENSE_COMPLIANCE.md` sec. 5), so plugin authors can implement them without taking on AGPL obligations.
    - GPL-2.0-only, CDDL and unknown-license code never enters the NeroFS tree through a plugin either; a plugin that needs such a
      component (for example a GPL-2.0 scanner) ships and runs separately and is never bundled in the NeroFS release.
 4. AGPL sec. 13: if someone modifies a K1 plugin and offers it over a network, the source offer applies to the modified NeroFS. A K3 plugin that
@@ -398,6 +397,6 @@ maturity (T18 flags both as UNVERIFIED).
 1. Signature scheme (cosign vs minisign); same open item as TM-SC-03.
 2. Whether Windows servers are a target; the K3 sandbox rows above are Linux-first, other platforms UNVERIFIED.
 3. Latency budget for `policy.decide` plugin hooks; needs measurement in Phase 3 (see `BENCHMARK_STRATEGY.md`).
-4. Interface-file license (sec. 9, owner decision).
+4. ~~Interface-file license~~ — resolved 2026-11-30: Apache-2.0 (D18). Still open: counsel review of the K2/K3 licensing assumptions (sec. 9).
 5. NeroCloud and NeroBrain interfaces: no documentation provided; kinds above are defaults only.
 6. How K1 "no bypass of broker" is enforced mechanically (lint, crate boundary, or review only).

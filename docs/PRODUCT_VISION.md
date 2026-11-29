@@ -85,6 +85,7 @@ The spec asks us to challenge it. These are the points where we recommended a di
 **Decided by the owner on 2026-11-29: NeroFS is free software under `AGPL-3.0-only`** (ADR-0009).
 Anyone who modifies NeroFS and distributes it, or offers it to others over a network, must share
 those changes under the same license — the owner's goal is that improvements flow back.
-Commercial options that remain open to the owner, as copyright holder: support and services,
-hosted offerings, and separate commercial licenses for the owner's own code (requires a
-contributor agreement for external contributions, decision D13). Details: `LICENSE_COMPLIANCE.md`.
+Commercial options that remain open to the owner, as copyright holder: support and services and
+hosted offerings. External contributions come in under the DCO (decision D13), so code that
+contains them stays AGPL-3.0-only. Client apps, SDKs and plugin interfaces are Apache-2.0
+(decisions D14, D18). Details: `LICENSE_COMPLIANCE.md`.

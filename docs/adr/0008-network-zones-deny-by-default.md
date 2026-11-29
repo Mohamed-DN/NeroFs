@@ -1,7 +1,7 @@
 # ADR-0008: Network zones: deny by default, no public listeners
 
-- Status: Accepted (2026-11-29, owner review); to be amended by ADR-0011 (Remote Access plugin, Proposed) for the plugin-enabled case only
-- Deciders: owner (pending)
+- Status: Accepted (2026-11-29, owner review); amended by ADR-0011 (Remote Access plugin, Accepted 2026-11-30) for the plugin-enabled case only
+- Deciders: owner (Mohamed-DN)
 - Phase: 3 (before the first protocol listener); NeroNetFabric Phase 4
 
 ## Context

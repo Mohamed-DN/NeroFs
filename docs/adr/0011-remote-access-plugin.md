@@ -1,7 +1,7 @@
 # ADR-0011: Remote access plugin: disabled by default, explicit, audited, reversible
 
-- Status: Proposed (2026-11-29)
-- Deciders: owner (pending)
+- Status: Accepted (2026-11-30, owner decision D17)
+- Deciders: owner (Mohamed-DN)
 - Phase: 5 (late) to 6; prerequisites in Phase 3-4
 
 ## Context
@@ -21,12 +21,12 @@ Threat references: TM-NW-01..06, TM-AC-04, TM-AC-07, TM-AC-09, TM-CC-01, TM-CC-0
 
 ## Decision
 1. Remote access is a **K1 built-in plugin** (`plugin-remote-access`), **Disabled by default**, in every install and after every upgrade. A config file, environment variable or restart cannot enable it.
-2. **Enabling is a two-step flow** by an `owner`-role admin: arm (preflight, exposure report, cooling-off) then confirm with a typed phrase containing the instance name and a fresh MFA proof bound to the request; optional second-admin approval (default on when two or more admins exist).
+2. **Enabling is a two-step flow** by an `owner`-role admin: arm (preflight, exposure report, cooling-off) then confirm with a typed phrase containing the instance name and a fresh MFA proof bound to the request. **One owner-role admin is sufficient**: the admin is the accountable person (owner decision D17, 2026-11-30). Second-admin approval is an optional policy, **off by default**, that an owner may switch on (`remote.require_second_approval`); switching it off again requires fresh MFA and is audited.
    Preflight requires: MFA enrolled for every admin principal, an off-box audit sink, configured certificates, limits set, kill switch self-tested.
 3. **Automatic expiry** (default 7 days, maximum 30; proposals). Extending requires a new confirm. At expiry or on any trip (audit sink down, certificate invalid, clock rollback, anomaly threshold, edge crash loop) all remote listeners close and remote sessions are revoked; it returns to Disabled, never directly to Enabled.
 4. **Kill switch:** `nerofs remote kill` works locally without network or IdP, is idempotent, closes remote listeners and revokes remote sessions (targets <= 2 s and <= 5 s, to be measured).
 5. **Supported paths, ranked:** (a) NeroNet relay or admin-managed WireGuard, no new NeroFS public port (preferred); (b) HTTPS (WebDAV, S3, REST data routes) with mandatory device mTLS plus OIDC with MFA (WebAuthn preferred); (c) SMB over QUIC where clients support it, client certificate required (Researching); (d) NFS over TLS (RFC 9289) with mandatory mTLS, NFSv4.1+ on one port, no plaintext fallback.
-6. **Forbidden:** raw SMB 445/139, NFS 2049 without TLS, rpcbind/mountd/NLM, NFSv3 remotely, plaintext HTTP, wildcard binds, remote admin API/UI/metrics, NTLM/guest/AUTH_SYS/static long-lived keys on remote paths. Third-party public tunnels (Tailscale Funnel, Cloudflare Tunnel, frp, ngrok) are not offered by default; each may be enabled only per tunnel with its own acknowledgement, and never weakens the device-certificate requirement.
+6. **Forbidden:** raw SMB 445/139, NFS 2049 without TLS, rpcbind/mountd/NLM, NFSv3 remotely, plaintext HTTP, wildcard binds, remote admin API/UI/metrics, NTLM/guest/AUTH_SYS/static long-lived keys on remote paths. Third-party public tunnels (Tailscale Funnel, Cloudflare Tunnel, frp, ngrok) are not offered by default; each may be enabled only per tunnel with its own acknowledgement, and never weakens the device-certificate requirement (per-tunnel opt-in accepted by the owner, D17).
 7. **Public-zone listeners exist only while the plugin is Enabled**, and only on addresses listed in the plugin's grant. This amends ADR-0008 by adding that single, plugin-governed exception; all other ADR-0008 rules stand.
 8. **Per-share and per-principal opt-in**, default deny: `share.remote_access`, `principal.remote_allowed`, plus a remote enrolment flag per device. Zone membership is never a grant (TM-NW-04).
 9. **Edge process:** a separate OS process of the same signed build, own user, no access to data directories or server keys, holds only its TLS key; the core assigns zone `public` from the listener the edge holds and never from traffic content.
@@ -46,7 +46,7 @@ Threat references: TM-NW-01..06, TM-AC-04, TM-AC-07, TM-AC-09, TM-CC-01, TM-CC-0
 ## Acceptance criteria
 Testable list RA-AC-01..RA-AC-23 in `REMOTE_ACCESS_PLUGIN.md` sec. 12. Minimum bar for accepting this ADR's implementation:
 1. Default install and upgrade: no public listener, plugin Disabled, external port scan finds nothing (RA-AC-01, RA-AC-02).
-2. Arm/confirm gates (owner, fresh MFA, preflight, cooling-off, phrase, optional second admin) enforced (RA-AC-03, RA-AC-04).
+2. Arm/confirm gates (owner, fresh MFA, preflight, cooling-off, phrase, second admin only when that policy is switched on) enforced; with the policy off, a single owner-role admin can complete the flow (RA-AC-03, RA-AC-04).
 3. Expiry, kill and trip close all remote listeners and revoke sessions; no re-open after kill (RA-AC-05 to RA-AC-07).
 4. No bytes without a valid client certificate; NFS plaintext fallback and forbidden binds refused (RA-AC-08 to RA-AC-10).
 5. Share and principal opt-in enforced; admin surfaces unreachable remotely (RA-AC-11 to RA-AC-13).

@@ -1,6 +1,6 @@
 # NeroFS - Remote Access Plugin
 
-> Status: **Proposed** (Phase 0, task T19, 2026-11-29). Nothing is implemented. Decision record: `adr/0011-remote-access-plugin.md`.
+> Status: **Accepted** design (ADR-0011, owner decision D17, 2026-11-30). Nothing is implemented; every feature is Planned. Decision record: `adr/0011-remote-access-plugin.md`.
 > Plugin framework: `PLUGIN_ARCHITECTURE.md`. Evidence: `research/raw/T18-remote-access-options.md` (web search snippets; most facts
 > there are UNVERIFIED and stay UNVERIFIED here). Related: `THREAT_MODEL.md` (IDs cited below), `SECURITY_ARCHITECTURE.md`,
 > `NERONET_INTEGRATION.md`, `CROSS_PLATFORM_STRATEGY.md`, `adr/0008-network-zones-deny-by-default.md`.
@@ -27,7 +27,7 @@ management API itself (`MANAGEMENT_PLANE.md`), remote *administration*. **The ad
 
 Baseline (plugin disabled): listeners accept only zones the admin bound (ADR-0008); the `public` zone has no listener (TM-NW-03).
 When enabled, a listener may accept traffic from the `public` zone for the listed protocols. ADR-0008 says "a follow-up ADR is needed if a public listener mode is
-ever added"; ADR-0011 is that follow-up and is Proposed, so **this plugin cannot be accepted before the owner accepts both ADRs**.
+ever added"; ADR-0011 is that follow-up. The owner accepted ADR-0010 and ADR-0011 on 2026-11-30.
 
 | Threat | Existing IDs | What changes when remote is on | Mitigation in this design |
 |---|---|---|---|
@@ -86,7 +86,7 @@ sequenceDiagram
   Note over RA: cooling-off: confirm is refused for 10 minutes (proposal)
   A1->>UI: nerofs remote confirm --phrase "ENABLE REMOTE ACCESS FOR <instance-name>"
   UI->>RA: confirm(phrase, fresh MFA proof)
-  opt two-person rule (default on when 2+ admins)
+  opt two-person rule (off by default; an owner may switch it on)
     RA->>A2: approval request (out-of-band notification)
     A2->>RA: approve with own MFA
   end
@@ -443,6 +443,6 @@ Status labels (NeroFS set): the plugin, each path and each control above are **P
 5. Internal CA implementation vs step-ca (`SECURITY_ARCHITECTURE.md` sec. 11 open item); Authelia/Authentik/WebAuthn flows not researched in T18.
 6. GeoIP data source and licence.
 7. Defaults in sec. 4 and 7.3 (TTL, cooling-off, lockout, caps) are proposals without measurement.
-8. Whether the owner wants a "tunnel opt-in" at all, or prefers to forbid it entirely (sec. 6 forbids by default, allows opt-in per the brief).
-9. Whether the two-person rule should be mandatory instead of default-on when two admins exist.
+8. ~~Tunnel opt-in~~ — resolved 2026-11-30 (D17): third-party tunnels stay off by default, per-tunnel opt-in allowed.
+9. ~~Two-person rule~~ — resolved 2026-11-30 (D17): one owner-role admin is sufficient because the admin is the accountable person; the second-admin approval is an optional policy, off by default.
 10. New threat IDs TM-RA-01..08 need registering in `THREAT_MODEL.md` by the document owner.

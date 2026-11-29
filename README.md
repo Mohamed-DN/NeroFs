@@ -397,7 +397,9 @@ Measurable acceptance criteria: [roadmap](docs/ROADMAP.md) · work items: [backl
 
 NeroFS is free software licensed under the **GNU Affero General Public License v3.0 only**
 ([`LICENSE`](LICENSE)). If you modify NeroFS and distribute it, or let others use your modified
-version over a network, you must share your changes under the same license. Details and what may
-enter the codebase: [license compliance](docs/LICENSE_COMPLIANCE.md).
+version over a network, you must share your changes under the same license. Client apps, client
+SDKs and plugin interface files (WIT, protobuf) are **Apache-2.0**, so apps can ship in app stores
+and anyone can write plugins. Contributions use the DCO sign-off ([`CONTRIBUTING.md`](CONTRIBUTING.md)).
+Details and what may enter the codebase: [license compliance](docs/LICENSE_COMPLIANCE.md).
 
 Copyright (C) 2026 Mohamed-DN and NeroFS contributors.

@@ -70,20 +70,39 @@ AGPL-3.0 can absorb code under compatible licenses. Compatible does not mean pre
 8. Microsoft Open Specifications (MS-SMB2, MS-FSCC, MS-DTYP) come with Microsoft's Open
    Specification Promise — review its terms before a commercial agreement (UNVERIFIED terms).
 
-## 4. Owner-retained options
+## 4. Contributions and owner-retained options
 
-The owner holds the copyright of everything the owner writes, so the owner may additionally offer
-that code under other terms (for example a commercial license for companies that cannot accept
-AGPL). That only works for code the owner can relicense: external contributions need a
-**contributor agreement** that grants this right (decision D13), and copied copyleft code (rule 4)
-can never be relicensed.
+**Decided 2026-11-30 (D13): Developer Certificate of Origin (DCO 1.1, https://developercertificate.org).**
+Every commit in an external contribution carries a `Signed-off-by: Name <email>` line
+(`git commit -s`); a CI check rejects pull requests with unsigned commits (Phase 1). There is no
+CLA. Contributors keep their copyright and license their work under the license of the files they
+touch (AGPL-3.0-only for the server, Apache-2.0 for the paths in §5).
 
-## 5. Clients and mobile apps
+Consequences the owner accepted:
 
-The App Store terms are widely reported to conflict with GPL-family licenses (UNVERIFIED for
-current Apple terms). Because the owner holds the copyright, the iOS/Android apps and client
-SDKs may use a different license (Apache-2.0 or MPL-2.0 proposed) — decision D14, before Phase 4.
-Protocol clients do not need to be AGPL: they talk to the server over the network.
+- The owner holds the copyright of everything the owner writes and may offer *that* code under
+  other terms. Code that contains external contributions cannot be relicensed (for example to a
+  commercial license or to another open-source license) without the consent of every contributor
+  involved. Copied copyleft code (rule 4) can never be relicensed.
+- Therefore **any change of the project license must be decided before the first external
+  contribution is merged.** After that point it needs every affected contributor's agreement.
+
+## 5. Clients, SDKs and plugin interfaces (Apache-2.0)
+
+**Decided 2026-11-30 (D14, D18): Apache-2.0** for the paths below. Apache-2.0 code may be included
+in the AGPL-3.0 server (one-way compatible); the reverse is not possible, so server code never
+moves into these paths.
+
+| Path (planned) | License | Why |
+|---|---|---|
+| `apps/nerofs-ios`, `apps/nerofs-android` | Apache-2.0 | App-store terms are widely reported to conflict with GPL-family licenses (UNVERIFIED for current Apple terms) |
+| Client SDKs and protocol client libraries | Apache-2.0 | Integrators can embed them in any product; clients talk to the server over the network |
+| Plugin interface files (WIT worlds, `.proto` packages) and `nerofs-plugin-conformance` | Apache-2.0 | Third-party plugin authors can implement them without AGPL obligations (`PLUGIN_ARCHITECTURE.md` §9) |
+
+Files in these paths start with `// SPDX-License-Identifier: Apache-2.0` and the same copyright
+line; each path gets its own `LICENSE` file with the Apache-2.0 text when it is created. The agent
+(`apps/nerofs-agent`), the web UI and K1 built-in plugins stay AGPL-3.0-only unless a later ADR says
+otherwise.
 
 ## 6. Upstream projects (classification)
 

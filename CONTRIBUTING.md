@@ -29,6 +29,17 @@ Read `AGENTS.md` first: its rules bind every contributor, human or AI.
 ## Licensing of contributions
 
 NeroFS is licensed under `AGPL-3.0-only` (see `LICENSE` and `docs/LICENSE_COMPLIANCE.md`).
-Contributions are accepted under the same license. Until the owner chooses the contributor
-agreement (decision D13: DCO sign-off, or a CLA that also allows the owner to offer commercial
-licenses), external pull requests are not merged.
+Client apps, client SDKs and plugin interface files are `Apache-2.0`
+(`docs/LICENSE_COMPLIANCE.md` §5). A contribution is licensed under the license of the files it
+changes.
+
+Contributions use the **Developer Certificate of Origin 1.1** (https://developercertificate.org).
+By adding a sign-off line you certify that you wrote the change or otherwise have the right to
+submit it under the project's license:
+
+```text
+Signed-off-by: Your Name <your-email@example.com>
+```
+
+`git commit -s` adds it. Every commit of a pull request must be signed off; CI rejects commits
+without it. There is no CLA, and you keep the copyright of your contribution.

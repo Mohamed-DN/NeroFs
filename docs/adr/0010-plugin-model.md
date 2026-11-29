@@ -1,7 +1,7 @@
 # ADR-0010: Plugin model: built-in, WASM and out-of-process plugins, default deny
 
-- Status: Proposed (2026-11-29)
-- Deciders: owner (pending)
+- Status: Accepted (2026-11-30, owner decisions D16 and D18)
+- Deciders: owner (Mohamed-DN)
 - Phase: 4 (K1 registry, grants, audit, kill); 6 (K2 and K3 hosts, conformance kit)
 
 ## Context
@@ -31,7 +31,7 @@ Full design: `PLUGIN_ARCHITECTURE.md`.
 - **Lifecycle:** install, verify signature, review capabilities, enable, health, disable/kill, uninstall. Unsigned artifacts are refused; no skip-verification flag in production builds. Signature scheme (cosign or minisign) remains UNVERIFIED and is settled by the Phase 1 spike (same open item as TM-SC-03); baseline requirement is offline-verifiable signatures with admin-held trust roots.
 - **Versioning:** semver; WIT package versions, protobuf package `v<MAJOR>`, Rust API crate version; host supports current and previous major for at least two minor releases (proposal); a plugin outside the supported range is not started.
 - **Conformance kit** (`nerofs-plugin-conformance`) is mandatory in CI for first-party plugins.
-- **Licence assumption (legal question, UNVERIFIED, counsel):** K1 plugins are part of NeroFS (AGPL-3.0-only). K2 and K3 plugins are assumed to be separate works that talk over defined interfaces; their licence is their author's choice. Interface files (WIT, proto) and the conformance kit: owner to decide whether to license them Apache-2.0 or MPL-2.0 (default AGPL-3.0-only until decided).
+- **Licence assumption (legal question, UNVERIFIED, counsel):** K1 plugins are part of NeroFS (AGPL-3.0-only). K2 and K3 plugins are assumed to be separate works that talk over defined interfaces; their licence is their author's choice. Interface files (WIT, proto) and the conformance kit are **Apache-2.0** (owner decision D18, 2026-11-30; `LICENSE_COMPLIANCE.md` sec. 5).
 - Wasmtime is not added as a dependency until the Phase 1 spike confirms licence, component-model stability and resource limiting (fuel or epoch, memory limiter) and `cargo deny` passes.
 
 ## Consequences

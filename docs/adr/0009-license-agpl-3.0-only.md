@@ -27,9 +27,12 @@ The running server offers its users a link to the corresponding source (`LICENSE
 - Code from MIT/BSD/Apache/MPL/LGPL/GPL-3.0/AGPL sources is license-compatible; GPL-2.0-only,
   CDDL, SSPL, BUSL are not (`LICENSE_COMPLIANCE.md` §2).
 - Copyleft code copied in can never be relicensed by the owner, so permissive sources stay preferred.
-- Some companies avoid AGPL software; the owner may offer separate commercial licenses for their own
-  code, which requires a contributor agreement (D13).
-- Mobile/client apps may need a different license because of app-store terms (D14).
+- Some companies avoid AGPL software; the owner may offer separate terms only for code the owner
+  wrote. Contributions come in under the DCO (D13, decided 2026-11-30), so code with external
+  contributions cannot be relicensed without its contributors' consent; a project-wide license
+  change must therefore be decided before the first external contribution is merged.
+- Client apps, client SDKs and plugin interface files are Apache-2.0 (D14 and D18, decided
+  2026-11-30; `LICENSE_COMPLIANCE.md` §5).
 
 ## Acceptance criteria
 `LICENSE` present; README, AGENTS, CONTRIBUTING and LICENSE_COMPLIANCE state AGPL-3.0-only;

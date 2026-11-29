@@ -13,3 +13,7 @@ once code exists.
 - 2026-11-29 — Owner review: ADRs 0002–0008 accepted; SMB default minimum dialect raised to 3.1.1;
   off-network access only through a Remote Access plugin disabled by default; plugin architecture
   and Remote Access plugin design (ADR-0010, ADR-0011, proposed).
+- 2026-11-30 — Owner decisions D13–D18: DCO sign-off for contributions (no CLA); Apache-2.0 for
+  client apps, client SDKs, plugin interface files and the plugin conformance kit; ADR-0010 (plugin
+  model) and ADR-0011 (Remote Access plugin) accepted; enabling remote access needs one
+  owner-role admin, with second-admin approval as an optional policy that is off by default.
