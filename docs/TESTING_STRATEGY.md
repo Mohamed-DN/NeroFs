@@ -1,0 +1,74 @@
+# NeroFS — Testing Strategy
+
+> Status: **Planned** (Phase 0). Tool names below are candidates; versions are pinned in Phase 1.
+> Principle: data integrity is tested before features and before performance.
+
+## 1. Test pyramid and where each layer lives
+
+```mermaid
+flowchart TB
+  U[Unit + property tests<br/>crates/*/src, proptest] --> I[Integration tests<br/>tests/integration, real stores in tempdirs]
+  I --> S[Deterministic simulation<br/>tests/sim, turmoil + fault injection]
+  S --> C[Protocol conformance<br/>pjdfstest, pynfs, smbtorture, WPTS]
+  C --> X[Cross-platform interop<br/>Linux / Windows / macOS / iOS / Android clients]
+  X --> P[Parity vs DittoFS<br/>tests/parity record/replay]
+  P --> E[Endurance, chaos, upgrade/rollback<br/>Proxmox lab VMs]
+```
+
+| Layer | What it proves | Tools (candidates) | Runs |
+|---|---|---|---|
+| Unit | Each function's contract, error paths | `cargo test`, `proptest` | every commit |
+| Property-based | Invariants: rename atomicity, link counts, quota accounting, journal replay idempotence | `proptest`, model-based tests against an in-memory reference VFS | every commit |
+| Concurrency | No data races or lost updates in locking, leases, cache | `loom` for lock primitives, stress tests with many tasks | every commit (loom: nightly) |
+| Deterministic simulation | Crash at any point, network partition, slow disk, reordered messages | `turmoil`, custom fault-injecting storage driver | nightly |
+| Fuzzing | Protocol parsers and on-disk decoders never panic or misbehave on hostile input | `cargo-fuzz` (libFuzzer), structure-aware fuzzers per protocol | continuous (OSS-Fuzz later) |
+| POSIX semantics | Filesystem behavior through a real client mount | pjdfstest (as DittoFS uses), xfstests subset, fsx | nightly |
+| NFS conformance | NFSv3/v4.x protocol correctness | pynfs (v4.0/v4.1), Connectathon tests, Linux/macOS/BSD clients | nightly |
+| SMB conformance | SMB2/3 protocol correctness | Samba `smbtorture` (run as an external GPL tool, not linked), Microsoft WindowsProtocolTestSuites (MIT license, to verify) | nightly |
+| Crash recovery | Every acknowledged write survives power loss per its durability class | kill -9 loops, dm-flakey / dm-log-writes on Linux VMs, ALICE-style recorded I/O replay | nightly |
+| Corruption | Bit rot and torn writes are detected, never served | fault-injecting block driver flipping bits / truncating chunks | nightly |
+| Permission isolation | Cross-share, cross-tenant and cross-protocol access is denied by default | generated matrix: principal × device × network × protocol × operation | every commit (subset), nightly (full) |
+| Upgrade / rollback | On-disk format migrations forward and documented-safe rollback | version-matrix job using previous release binaries | per release |
+| Backup / restore | A restore reproduces data and metadata exactly | checksum-tree comparison after restore | nightly |
+| Parity | NeroFS matches DittoFS observable behavior where parity is promised | `tests/parity` record/replay (see §3) | nightly |
+
+## 2. Durability tests are the first gate
+
+Every reply that acknowledges data (NFS `WRITE` with `FILE_SYNC`, `COMMIT`; SMB `FLUSH`, `CLOSE`
+with durability; S3 `PUT` 200) has a documented durability class (`STORAGE_ENGINE_DESIGN.md`).
+The crash harness must show, over at least 10 000 randomized crash points per release candidate,
+that no acknowledged-durable byte is lost and no unacknowledged write is visible half-applied.
+A failure blocks the release; it is never waived for performance.
+
+## 3. Behavioral parity with DittoFS (record → replay)
+
+Adapted from the rust-anything method (see `AGENTS.md`):
+
+1. Run DittoFS v0.37.0 (reference commit in `UPSTREAM_CODE_ANALYSIS.md`) in a lab VM.
+2. Drive it with scripted client workloads (Linux NFS client, Windows/Samba SMB client, `dfsctl`,
+   REST calls). Capture: CLI stdout/exit codes, REST status and bodies, protocol replies
+   (decoded from pcap into a normalized JSON form: opcode, status, attributes).
+3. Run each case twice; differing fields are noise (timestamps, ids) and are normalized in the
+   case, never in NeroFS.
+4. Replay the same workload against NeroFS and diff. Approved deviations live in
+   `tests/parity/known-diffs.jsonl` with the owner's approval and a reason (for example "DittoFS
+   bug #NNN fixed").
+
+Only behavior NeroFS promises to keep is recorded (see `DITTOFS_FEATURE_INVENTORY.md`, strategy
+"Reimplement (parity)").
+
+## 4. Test environments
+
+| Environment | Purpose | Notes |
+|---|---|---|
+| Developer machine / CI container | unit, property, fuzz smoke, integration | Linux x86_64 and aarch64 runners |
+| Proxmox lab VMs | conformance, interop, crash (dm-flakey), endurance | Isolated VMs only; never the hypervisor; **requires owner authorization before first use** |
+| Physical Lenovo servers | HDD/SSD/NVMe and NIC-speed benchmarks | Owner-provided; no production data |
+| Client fleet | Windows 11, Windows Server, macOS, Linux distros, iOS, Android | Real devices for File Provider / SAF |
+
+## 5. Rules
+
+- Never use valuable production data. Test datasets are generated or public.
+- A flaky test is a bug: quarantine with an issue, never silently retry.
+- Coverage is reported, not targeted; mutation testing (`cargo-mutants`) on the storage core.
+- Each bug fix adds a regression test at the lowest layer that reproduces it.

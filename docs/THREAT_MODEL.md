@@ -1,0 +1,361 @@
+# NeroFS — Threat Model
+
+> Status: **Proposed** (Phase 0, 2026-11-29). Nothing described as a mitigation is implemented.
+> Inputs: `ARCHITECTURE.md` (§3 trust boundaries, §4 decisions), `MASTER_SPECIFICATION.md` §11,
+> `PRODUCT_VISION.md` (C1–C7), `UPSTREAM_CODE_ANALYSIS.md` (DittoFS v0.37.0 facts, `file:line` there).
+> Method: STRIDE per trust boundary, then one risk row per threat named in spec §11.
+> Ratings are qualitative judgements by the author, not measurements. Test IDs are **proposed names**
+> to be registered in `TESTING_STRATEGY.md`; none exists yet. External claims carry a URL or are
+> marked `UNVERIFIED`.
+
+## 1. Scope, assets, attackers
+
+### 1.1 Assets
+
+| ID | Asset | Why it matters |
+|---|---|---|
+| A1 | File content (all tiers: journal, local chunks, remote objects, client caches) | Confidentiality, integrity |
+| A2 | Metadata and namespace (inodes, dirents, ACLs, manifests) | Loss makes remote objects unreadable (DittoFS: remote objects are not self-describing, `UPSTREAM_CODE_ANALYSIS.md` §7) |
+| A3 | Journal (WAL) | Acknowledged-but-not-yet-drained data lives only here |
+| A4 | Credentials and keys: user secrets, NFS handle MAC key, SMB session keys, KMS/chunk encryption keys, S3 access keys, backend credentials, TLS keys, API tokens | Compromise defeats every other control |
+| A5 | Policy snapshot, catalog (users, groups, shares, backends) | Controls who gets A1 |
+| A6 | Audit log | Evidence; must be tamper-evident |
+| A7 | Availability of the service | Business impact |
+| A8 | Release artifacts and dependencies | Supply chain |
+| A9 | Client device cache and agent state | Residual data after "leaving the network" (C2) |
+
+### 1.2 Attacker classes
+
+| Class | Capability |
+|---|---|
+| X1 Unauthenticated network attacker on an authorized network (LAN or NeroNet member) | Sends arbitrary bytes to any listener; passive sniffing and active MITM on unencrypted segments |
+| X2 Authenticated low-privilege user | Valid credentials for some shares; tries to exceed them |
+| X3 Malicious or compromised client device/agent | Holds a legitimate session and device identity; can replay, fork the agent, copy everything it can read |
+| X4 Malicious tenant admin | Admin of one tenant; tries to reach another tenant |
+| X5 Compromised backend (remote object store operator or bucket attacker) | Reads/writes/deletes remote objects, replays old objects |
+| X6 Local host attacker (unprivileged process or other container on the server host) | Reads files in data dirs, ptrace, abuses sockets |
+| X7 Supply-chain attacker | Poisons a crate, build tool, container base image or release artifact |
+| X8 Physical attacker | Steals a disk or a server |
+| X9 Ransomware on a legitimate client | Encrypts everything the user can write, via any protocol |
+
+Out of scope for Phase 0 (listed so they are not assumed covered): a compromised hypervisor or kernel
+of the NeroFS host; hardware side channels; denial of service by a saturating network flood beyond
+what rate limiting and zone policy bound; the NeroNet fabric's own internals (no interface
+documentation was provided, `ARCHITECTURE.md` §8).
+
+## 2. Data-flow diagram with trust boundaries
+
+```mermaid
+flowchart LR
+  subgraph TB0["TB0 Untrusted: any network peer (lan / neronet / public / unknown)"]
+    CL[Clients: SMB, NFS, S3, WebDAV, SFTP]
+    AG[nerofs-agent on client device]
+    ADM[Admin browser / CLI / IaC]
+  end
+  subgraph TB1["TB1 Server process (nerofs-server)"]
+    NET[Network gate<br/>zone classification + NeroNet adapter]
+    subgraph EDGE["Edge adapters: parse untrusted bytes"]
+      E1[nfs / smb / s3 / dav / sftp]
+      E2[api]
+    end
+    AUTHN[AuthN providers]
+    POL[Policy engine]
+    AUD[Audit log]
+    VFS[VFS + state manager]
+    META[Metadata engine]
+    JNL[Journal]
+    DP[Data plane]
+    CP[Control plane / catalog]
+  end
+  subgraph TB2["TB2 Server host OS"]
+    FS[(Local disks: journal, metadata, data)]
+    SEC[(Secret store / key file / TPM or KMS)]
+    GSS[GSSAPI helper process]
+  end
+  subgraph TB3["TB3 External services"]
+    IDP[(LDAP / AD+KDC / OIDC)]
+    OBJ[(Remote object store)]
+    OPS[(Prometheus / OTel / SIEM)]
+  end
+  CL & AG --> NET --> E1
+  ADM --> NET --> E2
+  E1 --> AUTHN
+  E2 --> AUTHN
+  AUTHN <--> IDP
+  AUTHN <-. IPC .-> GSS
+  AUTHN --> POL --> VFS
+  POL --> AUD
+  VFS --> META
+  VFS --> JNL --> DP
+  META --> FS
+  JNL --> FS
+  DP --> FS
+  DP <--> OBJ
+  E2 --> CP --> META
+  AUTHN --> SEC
+  DP --> SEC
+  AUD --> OPS
+  AUD --> FS
+```
+
+Boundaries crossed (each is analysed in §3): TB0→TB1 (network gate, edge adapters, authn),
+TB1 internal (edge → policy → VFS; VFS → state/metadata/journal), TB1→TB2 (disk, secrets, helper),
+TB1→TB3 (identity, remote store, telemetry), plus the agent on TB0 devices, the build/release
+pipeline, and the NeroNet adapter.
+
+## 3. STRIDE per trust boundary
+
+Legend: S spoofing, T tampering, R repudiation, I information disclosure, D denial of service,
+E elevation of privilege. Threat IDs refer to §4.
+
+| Boundary / component | S | T | R | I | D | E |
+|---|---|---|---|---|---|---|
+| **B1 Edge adapters** (ARCH §3 Edge) | Forged NFS AUTH_UNIX uid (TM-AC-02), forged handle (TM-AC-03) | Malformed XDR/SMB/HTTP frames corrupting parser state (TM-MP-01) | Missing per-op audit id (TM-AC-06) | Verbose protocol errors leaking paths (TM-MP-04) | Request flood, compound-request amplification, huge READDIR (TM-MP-02, TM-MP-03) | Parser memory bug → code exec (TM-MP-01, mitigated by safe Rust) |
+| **B2 Network gate** | Source-IP spoofing on LAN, fake NeroNet identity (TM-NW-01) | Zone table tampering via config (TM-NW-02) | Unlogged zone decisions | Public listener exposed by mistake (TM-NW-03) | Pre-auth connection exhaustion (TM-MP-02) | "Zone = trust" confusion (membership treated as permit; TM-NW-04) |
+| **B3 AuthN** | Credential stuffing, NTLM relay, Kerberos ticket replay (TM-CR-01..04, TM-RP-01) | Downgrade of SMB dialect/signing (TM-AC-04) | Auth failures not attributable | Secrets in logs/core dumps (TM-CR-05) | Account lockout abuse | Guest/anonymous fallback (TM-AC-05) |
+| **B4 Policy engine** | Device identity spoof (TM-CC-01) | Stale snapshot after revocation (TM-AC-07) | Decision without audit id (TM-AC-06) | Decision reason leaks existence (TM-AC-08) | Slow policy eval | Confused deputy: admin-as-root mapping (TM-PE-02) |
+| **B5 VFS / state manager** | Lock owner spoof across protocols (TM-PE-04) | Lost update via protocol asymmetry (TM-PE-05) | — | Cross-tenant dataset confusion (TM-XT-01) | Lock/lease table exhaustion, lease-break stall (TM-DS-02) | Path traversal, symlink escape (TM-PT-01..05) |
+| **B6 Metadata + journal** | — | Corruption, torn writes, skew (TM-MC-01..05) | Journal edit to hide actions (TM-MC-06) | Plaintext metadata on disk (TM-CX-03) | Journal full / fsync failure (TM-DS-03) | — |
+| **B7 Data plane + remote object store** | Fake backend endpoint (TM-BE-03) | Remote object swap/rollback (TM-BE-01) | — | Plaintext chunks at rest/in transit (TM-CX-02) | Backend outage fills journal (TM-DS-03) | Backend credentials over-privileged (TM-BE-02) |
+| **B8 Control plane / API** | Stolen admin token (TM-CR-06) | Config injection, IaC drift (TM-NW-02) | Admin action without audit (TM-AC-06) | Secrets returned by API (TM-CR-05) | API brute force | Tenant admin → global admin (TM-XT-03) |
+| **B9 Agent on client device** | Cloned agent, stolen device cert (TM-CC-01) | Agent binary swapped (TM-SC-03) | Offline actions not attributable | Cache residue after leaving network (TM-CC-02) | — | Agent privilege (service runs as root/SYSTEM) (TM-CC-04) |
+| **B10 Supply chain** | Typosquat/dependency confusion (TM-SC-01) | Poisoned crate or CI step (TM-SC-02) | Unsigned releases | Build leaks secrets | — | Malicious `build.rs`/proc-macro (TM-SC-02) |
+| **B11 NeroNet adapter** | Attacker claims NeroNet device id (TM-NW-01) | Relay modifies traffic (TM-NW-05) | — | Relay sees plaintext (TM-NW-05) | Relay drop/partition (TM-PA-01) | VPN membership treated as access (TM-NW-04) |
+
+## 4. Threat register
+
+Likelihood and impact: L/M/H. "Design ref" points at the section that holds the mitigation;
+"proposed" means the doc is not written yet, so the reference is a promise, not a fact.
+Residual risk is what remains **after** the mitigation works as designed.
+
+### 4.1 Unauthorized access and authentication bypass
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation (design ref) | Test that proves it | Residual risk |
+|---|---|---|---|---|---|---|---|---|
+| TM-AC-01 | A1 | X1 | Access a share with no credentials through a listener that "forgot" to require auth | M | H | Deny by default; every op passes `decide()` (ARCH §4.5); no code path from edge to VFS without a `Principal`; edge crates cannot import VFS directly (crate graph rule, ARCH §6) | `sec_unauth_matrix`: every protocol × every operation without credentials returns the protocol's denied code; crate-graph CI check | Logic error in a new protocol adapter; covered only by the matrix test |
+| TM-AC-02 | A1 | X1, X3 | NFS `AUTH_SYS` (RFC 5531 §8.1; RFC 1057) carries client-asserted uid/gid and no verification. Attacker on the LAN claims uid 0 or the file owner. DittoFS trusts AUTH_UNIX as-is (`UPSTREAM_CODE_ANALYSIS.md` §9.4, `security.md:95-103`) | H | H | AUTH_SYS accepted only on shares whose policy lists `auth_sys` explicitly and only from named CIDR/zone; default for NFS is RPCSEC_GSS krb5/krb5i/krb5p; squash-all by default for AUTH_SYS; AUTH_SYS never confers admin; NFS-over-TLS (RFC 9289) as optional transport hardening | `sec_authsys_default_deny`; `sec_authsys_squash`; interop test with Linux client `sec=sys` vs `sec=krb5p` | AUTH_SYS on a permitted CIDR is still spoofable by any host in that CIDR; an operator who enables it accepts this. Documented, shown as warning in the admin UI |
+| TM-AC-03 | A1 | X1 | NFSv3 file handle is the credential ("the handle is the credential and it outlives restarts", DittoFS `nfs_v3_dispatch.go:94-101`); DittoFS handles are `share:uuid` ASCII, guessable if uuid leaks, share name embedded (`types.go:27-33`) | M | H | Handle = `version|dataset|inode|generation|MAC` with truncated keyed MAC over server secret (ARCH §4.3); per-op `decide()` re-check even for valid handles; MAC key rotation with overlap window; inode ids never reused, generation checked | `sec_handle_forge`: flip each bit, replay across datasets, guess inode/gen; `sec_handle_after_revoke`; `prop_handle_mac_roundtrip` | A leaked **valid** handle still works for a principal the policy allows (same as any NFSv3 server); an on-path observer of unencrypted NFSv3 can harvest handles. Mitigation is policy + TLS/krb5p, not the handle |
+| TM-AC-04 | A1 | X1 | SMB/NFS downgrade: force SMB 2.0.2 or disable signing/encryption, or strip negotiate contexts, to enable relay or tampering | M | H | Minimum dialect SMB 3.0.2 by default, 3.1.1 preauth integrity hash mandatory when negotiated (MS-SMB2 §3.3.5.4, §3.2.5.2; https://learn.microsoft.com/openspecs/windows_protocols/ms-smb2/); signing required by default; encryption configurable per share; VALIDATE_NEGOTIATE_INFO handled for 3.0/3.0.2; SMB1 never implemented | `sec_smb_downgrade`: offered dialect lists, signing-off flags, tampered negotiate response against reference clients | Legacy clients that need SMB 2.0.2 or SMB1 are refused, not accommodated; the operator can enable 2.1 per share with a warning (PC §1.1, D8) |
+| TM-AC-05 | A1 | X1 | Guest/anonymous fallback: bad credentials silently become guest (DittoFS NTLM guest fallback, `security.md:119`; spec C6 notes removed "anonymous fallback on bad NFS credentials") | M | H | No fallback path: failed authentication terminates the session; guest is an explicit named principal with its own share grants, off by default; behavior pinned as a parity "known-diff" ADR | `sec_no_guest_fallback`: wrong password, empty password, unknown user across SMB/SFTP/WebDAV/S3 never yields any grant; guest off by default | Operator enables guest on a share by choice |
+| TM-AC-06 | A6 | X2 | Perform an operation that leaves no audit record, or whose record can be tied to no principal | M | M | `Decision{…, audit_id}` returned from every `decide()`; operations without an `audit_id` rejected by the VFS entry point; append-only hash-chained log (ARCH §3) | `sec_audit_complete`: for each op class, one allow and one deny produce one chained record; chain break detected by `nerofs audit verify` | Audit sink down: policy `audit_fail = closed` blocks writes on strict shares; on others, buffered locally. Documented trade-off |
+| TM-AC-07 | A5 | X2, X3 | Use a session/handle after user, device or share grant was revoked | M | H | Revocation epoch in policy snapshot; decisions cache only until epoch change; target revoke latency ≤ 5 s (ARCH §4.5, **target, untested**); open SMB sessions and NFSv4 state torn down on epoch bump | `sec_revoke_latency`: revoke during streaming read/write on each protocol, measure time to first denial; fault-inject control-plane delay | Bounded window up to the target; in-flight single op may complete. NFSv3 stateless clients are cut at next op |
+| TM-AC-08 | A1 | X2 | Probe existence of paths the user cannot read via different error codes or timing (`ENOENT` vs `EACCES`) | M | L | Access-based enumeration option; when the user has no traverse right, return the same not-found as for absent names; constant-shape errors | `sec_enum_oracle`: compare responses for existing-denied vs absent | Timing differences below measurement noise are not claimed to be eliminated |
+| TM-AC-09 | A4 | X2 | Brute-force local/SFTP/S3/API credentials | H | M | Per-source and per-principal rate limit with exponential delay; password hashing with Argon2id (RFC 9106) via a vetted crate (no custom crypto, AGENTS.md); lockout is delay-based to avoid account-lockout DoS | `sec_bruteforce_ratelimit`; unit test on hash parameters | Distributed low-rate guessing; mitigated by MFA/OIDC for admin API |
+
+### 4.2 Credential theft and replay
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation (design ref) | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-CR-01 | A4 | X1 | NTLM relay or capture of NetNTLMv2 hashes from SMB/HTTP auth | M | H | Kerberos preferred; NTLM disabled by default, enabled per realm with signing required (relay needs unsigned sessions); channel binding (EPA) for HTTP NTLM; no NTLMv1 | `sec_ntlm_relay_requires_signing`; interop with `ntlmrelayx`-style harness in lab only (UNVERIFIED tool choice) | NTLM still weak against offline cracking of captured responses |
+| TM-CR-02 | A4 | X1 | Kerberos AP-REQ replay; reflection | M | M | Replay cache in the GSS layer (RFC 4120 §3.2.3; RFC 4121); clock skew limit; for SMB the session key binds signing | `sec_krb_replay`: resend captured AP-REQ within skew | Replay cache is per process; HA failover (Phase 6) needs shared cache — open item |
+| TM-CR-03 | A4 | X1 | S3 SigV4 request replay or tampering | M | M | Verify full SigV4 incl. `x-amz-date` skew (≤ 15 min per AWS docs https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html), signed payload hash, canonical request; reject unsigned payload on non-TLS | `sec_sigv4_vectors` (AWS published test vectors); replay beyond skew | Replay inside the window of an idempotent request; unavoidable in SigV4 over plain HTTP, so non-TLS S3 listeners are refused outside `lan` zone |
+| TM-CR-04 | A4 | X1 | Passive capture of cleartext credentials (SFTP uses SSH so n/a; WebDAV Basic, S3 over HTTP, NFSv3 AUTH_SYS identity) | M | H | TLS required for WebDAV/API/S3 outside a flagged "lab" zone; Basic over plaintext refused; SMB encryption/signing; NFS TLS or krb5p | `sec_cleartext_refused`: plaintext listener on `neronet`/`public` zone refuses to start | LAN operators may allow plaintext explicitly |
+| TM-CR-05 | A4 | X6 | Secrets exposed in logs, panic messages, core dumps, `/proc/<pid>/environ`, config API output | M | H | Secret type with redacting `Debug`/`Display`; secrets in files with 0600 or systemd credentials (`LoadCredential=`), not env vars; `PR_SET_DUMPABLE=0`, core dumps off in unit; API never returns secrets (write-only fields); zeroize on drop | `sec_secret_redaction`: grep logs/traces/API output for planted canary secrets; `sec_no_core` | Memory of a live process is readable by root |
+| TM-CR-06 | A4 | X1, X2 | Steal admin API token or session cookie (XSS, token in URL, long lifetime) | M | H | Short-lived tokens, refresh rotation, `HttpOnly; Secure; SameSite` cookies, no tokens in URLs, CSP on dashboard; admin API on a separate listener bound to admin zone; OIDC with MFA recommended | `sec_api_token_lifetime`; dashboard CSP test; header check | Browser compromise |
+| TM-CR-07 | A4 | X6, X8 | Read server-side keys (handle MAC key, chunk encryption keys, backend credentials) from disk or backups | M | H | Key file 0600, owner `nerofs`; keys never in the metadata DB in plaintext; optional wrapping by external KMS/TPM (provider: UNVERIFIED, evaluated in `SECURITY_ARCHITECTURE.md`, proposed); backups contain wrapped keys only | `sec_key_at_rest`: scan data/metadata/journal/backup for canary key bytes | Root on the host or disk plus key file together |
+| TM-CR-08 | A4 | X1 | `InsecureSkipVerify`-style TLS bypass: DittoFS ships opt-in verification skips in LDAP, netlogon, CLI/apiclient and an unconditional one in a daemon-wait probe (`UPSTREAM_CODE_ANALYSIS.md` §9.4: `ldap/config.go:55`, `apiclient/client.go:62-107`, `netlogon/join.go:338,385`, `daemon_wait.go:105`) | M | H | No "skip verify" switch in release builds; custom CA is supported via trust-anchor config, pinned fingerprints as alternative; `cargo deny`/lint bans `dangerous_configuration`-style rustls APIs outside tests | `sec_tls_verify`: LDAPS, OIDC, S3 backend, CLI→API each reject self-signed/expired/wrong-host certs; CI grep for banned APIs | An operator can add a wrong CA to the trust store |
+
+### 4.3 Privilege escalation
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation (design ref) | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-PE-01 | A1 | X2 | `chmod`/`chown`/ACL set by non-owner; setuid/setgid bit abuse via SMB/NFS | M | H | ACL eval and attribute-change permission rules in VFS only; `chown` requires owner-change right per profile; setuid cleared on write by non-owner (POSIX behavior) | `pjdfstest` chmod/chown/setuid subsets (the suite DittoFS also uses, `UPSTREAM_CODE_ANALYSIS.md` §0); `sec_acl_matrix` | Matches POSIX; no more |
+| TM-PE-02 | A1 | X2 | Admin-as-root over SMB / root squash bypass (DittoFS removed "admin-as-root over SMB" as a fix, PRODUCT_VISION C6) | M | H | Control-plane admin ≠ filesystem root; data-plane root only via an explicit `data_admin` role and audited; `root_squash` default on for NFS | `sec_admin_not_root`: admin principal over SMB/NFS gets only its ACL rights | Operator grants `data_admin` |
+| TM-PE-03 | A5 | X2, X4 | Edit policy/catalog via API without being admin; mass-assignment in REST handlers | M | H | RBAC check per endpoint from a table; OpenAPI schema with `additionalProperties:false`; policy edits require role and are audited | `sec_api_rbac_matrix`; schema fuzz (e.g. Schemathesis, UNVERIFIED tool choice) | Misconfigured custom roles |
+| TM-PE-04 | A1 | X2 | Take over another owner's lock/lease/delegation (owner confusion across protocols; NFSv4 clientid hijack) | L | M | State manager keys owners by `(protocol, client/session id, owner)` bound to authenticated principal; NFSv4 clientid confirmation per RFC 7530 §16.33 / 8881; SMB lease keys bound to session | `sec_lock_owner_spoof` | Protocol-level weaknesses accepted from RFCs |
+| TM-PE-05 | A1 | X2 | Bypass mandatory byte-range lock by using NFSv3, which does not check it in DittoFS (`UPSTREAM_CODE_ANALYSIS.md` §5 asymmetry; UNVERIFIED by test upstream) | M | M | All protocols call `check_io` (ARCH §4.4); NFSv3 locks are advisory per RFC 1813/NLM but a mandatory SMB lock blocks NFSv3 I/O on shares with profile `windows`/`mixed`; documented in `PROTOCOL_COMPATIBILITY.md` | `xp_mandatory_lock_nfsv3_write` (cross-protocol conformance) | Behavior differs per profile; users must read the guarantee table |
+| TM-PE-06 | A1 | X2 | Exploit local escalation: agent or server running as root with excess capabilities | M | H | Run as dedicated user, `NoNewPrivileges`, capability set only `CAP_NET_BIND_SERVICE` when <1024, seccomp filter, read-only root (`DEPLOYMENT_ARCHITECTURE.md`, proposed) | `sec_unit_hardening`: `systemd-analyze security` score gate (UNVERIFIED threshold); container runs as non-root | Kernel bugs |
+
+### 4.4 Path traversal and symlink attacks
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-PT-01 | A1, A2 | X2 | `..` components, absolute paths, NUL bytes, over-long names in any protocol (SFTP, WebDAV, S3 keys, SMB, NFS LOOKUP) | H | H | VFS is inode-based: protocols resolve **one component at a time** against a directory inode; `..` handled by VFS using stored parent links limited to share root; path strings never reach the host `open()` in Virtual Object Mode; names validated (no `/`, NUL, `.`/`..` as names; length limits) | `sec_traversal_corpus`: curated and fuzzed paths per protocol; `fuzz_path_resolve` | None designed for Virtual Object Mode. Native File Mode: see TM-PT-03 |
+| TM-PT-02 | A1 | X2 | Symlink created via NFS/SFTP/SMB (reparse point) pointing to `/etc/passwd` or another share, then read | H | H | Symlinks are stored as data; the **server never follows a symlink server-side**: resolution is the client's job (NFS READLINK, SMB reparse returns `STATUS_STOPPED_ON_SYMLINK` per MS-SMB2 §3.3.5.9). Exceptions (WebDAV, S3, SFTP `realpath`) resolve inside the VFS with a hop limit (≤ 40) and the share-root jail | `sec_symlink_escape`: symlink to `/`, `../..`, other share, loops; each protocol | Client-side follow of a symlink to client-local paths is the client's behavior, not the server's |
+| TM-PT-03 | A1 | X2, X6 | Native File Mode: TOCTOU between check and open; host-FS symlink swapped in by another process | M | H | Native plane opens relative to a dirfd with `openat2` using `RESOLVE_BENEATH`/`RESOLVE_NO_SYMLINKS` (Linux ≥ 5.6, https://man7.org/linux/man-pages/man2/openat2.2.html) with a fallback component-wise `O_NOFOLLOW` walk on older kernels; native root must not be writable by other users (checked at startup, warn/refuse) | `sec_native_toctou`: racing rename/symlink swap thread under load; `sec_native_root_perms` | Out-of-band writers with host root are out of scope; guarantee downgrade is shown in admin UI (ARCH §4.1) |
+| TM-PT-04 | A1 | X2 | Windows-specific names: ADS `file::$DATA`, `CON`, 8.3 short names, trailing dots/spaces to bypass filters or ACL | M | M | Names normalized/validated by profile; ADS exposed only as xattr-backed streams in `windows`/`mixed` profile; reserved names rejected on `windows` profile | `sec_windows_names` corpus | Interop edge cases listed in `PROTOCOL_COMPATIBILITY.md` |
+| TM-PT-05 | A1 | X2 | Unicode confusables / normalization: same visible name under NFC and NFD (macOS) or case variants to evade ACL on a name or collide dirents | M | M | Casefold index with a fixed Unicode version; `mixed` profile refuses names colliding by case (ARCH §4.4); normalization form stored as-is and compared by profile rules; ACLs attach to inodes, not names | `sec_unicode_collision`, `prop_casefold_idempotent` | Visual spoofing of names is a human-factors risk, not prevented |
+| TM-PT-06 | A1 | X2 | S3 key with `//`, `../`, or very long key mapped onto a directory tree on an `object` profile share | M | M | `object` profile is flat: keys are opaque; on shares that expose S3 and files together, keys containing `..`/empty segments/NUL are refused (HTTP 400 `InvalidArgument`) | `sec_s3_key_corpus` | Documented key restrictions |
+
+### 4.5 Cross-tenant leakage
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-XT-01 | A1, A2 | X2, X4 | Handle/FileId/inode from tenant A used in tenant B's dataset; shared caches key collisions | M | H | `dataset_id` inside the MAC'd handle; caches (chunk, metadata, dedup) keyed by `(tenant, dataset)`; dedup **never crosses tenant boundaries** (cross-tenant dedup is a known side channel, UNVERIFIED literature reference; design decision stated here) | `sec_xtenant_handle`; `sec_xtenant_dedup_oracle`: upload same bytes in two tenants, assert no shared chunk refs and equal timing class | Same-tenant dedup oracles exist (user can learn whether another user in the tenant stored a file). Per-share opt-out |
+| TM-XT-02 | A1 | X4 | Shared remote bucket or shared encryption key lets one tenant read another's objects | M | H | Per-tenant (preferably per-dataset) object prefix, credentials and data-encryption key; no shared key across tenants | `sec_xtenant_keys`: decrypt attempt with other tenant key fails | Single backend operator sees all ciphertext |
+| TM-XT-03 | A5 | X4 | Tenant admin edits global policy, other tenants' shares or backends | M | H | Catalog objects carry `tenant_id`; RBAC scoped by tenant; global roles separate and few | `sec_tenant_rbac` | Bug in scoping layer |
+| TM-XT-04 | A1 | X2 | Quota, usage, audit or metrics endpoints exposing other tenants' names or sizes | M | L | Metrics labels use ids not names; per-tenant API views; Prometheus endpoint on admin zone only | `sec_metrics_label_leak` | Aggregate stats visible to global admin |
+| TM-XT-05 | A1 | X2 | Residue: freed chunks or journal space reused without clearing | L | M | Journal/segment reads bounded by record framing; chunk reads verified by BLAKE3 against manifest; never serve zero-fill on uncertainty (DittoFS invariant, `localstore.go:42-72`) | `prop_no_stale_bytes` | Raw disk contents (see TM-CX-03) |
+
+### 4.6 Malicious protocol requests
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-MP-01 | A7, A1 | X1 | Malformed XDR, SMB2 compound, HTTP, SSH packets: memory corruption, panics, infinite loops | H | H | Memory-safe Rust parsers; `unsafe` only in inventoried modules (AGENTS.md); length checks before allocation; `panic = abort` is **not** used in the server so a task panic is caught per connection (`catch_unwind` at task boundary) and the session dropped; fuzzing per decoder | `fuzz_xdr`, `fuzz_smb2_header`, `fuzz_compound`, `fuzz_http`, `fuzz_nfs_rpc` (cargo-fuzz/libFuzzer, https://rust-fuzz.github.io/book/); corpus from recorded traffic | Logic bugs and algorithmic complexity still possible |
+| TM-MP-02 | A7 | X1 | Resource exhaustion: millions of connections, SMB credit abuse, NFSv4 client-id/session creation flood, huge opens | H | M | Pre-auth limits per source and zone (connections, bytes, time); max frame sizes (SMB 8 MiB default per MS-SMB2 limits is UNVERIFIED, set by config); per-session credit caps; state tables bounded with LRU on unauthenticated state; accept-queue backpressure | `sec_conn_flood`, `sec_smb_credit_abuse`, `sec_nfs4_clientid_flood` | Volumetric network DoS outside server control |
+| TM-MP-03 | A7 | X2 | Amplification: READDIR of 10M entries, `Range` requests, S3 ListObjects without limit, recursive PROPFIND `Depth: infinity` | M | M | Cursor-paged listing everywhere (as DittoFS `ListChildren`, `store.go:90`); `Depth: infinity` refused by default (RFC 4918 §9.1 permits servers to refuse); response size caps | `sec_amplification` corpus | Legit heavy users |
+| TM-MP-04 | A1 | X1 | Error/banner leakage: server version, internal paths, stack traces in responses | M | L | Generic protocol errors; internal detail only in logs with request id | `sec_error_leak` | Version strings in protocol negotiation unavoidable (e.g. SMB dialect) |
+| TM-MP-05 | A1 | X2 | Protocol confusion/smuggling: HTTP request smuggling on WebDAV/S3/API; XML entity expansion in PROPFIND/S3 XML bodies | M | H | Single HTTP stack (hyper) with strict parsing; XML parser with DTD/external entities disabled and size/depth limits; no XSLT | `sec_xxe`, `sec_http_smuggling` corpora | Dependency bug |
+| TM-MP-06 | A1 | X2 | Reserved/unsupported operations used to probe: NFSv4 `OP_ILLEGAL`, SMB ioctls, `FSCTL` surface | M | M | Unimplemented operations return explicit protocol errors (`NFS3ERR_NOTSUPP`, `STATUS_NOT_SUPPORTED`, AGENTS.md "no fake paths"); allow-list of FSCTLs | `sec_unsupported_ops` | — |
+
+### 4.7 Ransomware
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-RW-01 | A1 | X9 | Client encrypts/overwrites/deletes everything its user can write, through any protocol | H | H | **Recovery, not prevention, is the guarantee**: Virtual Object Mode versioning and snapshots (read-only, not deletable by data-plane principals; deletion requires separate role and optional delay); immutable snapshots/object lock on remote tier (S3 Object Lock, https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html); Phase-7 feature, so **Planned** | `rw_restore_after_mass_encrypt`: simulate bulk overwrite, restore from snapshot, verify hashes | Window between last snapshot and attack; Native File Mode has only host-FS snapshots (ARCH §4.1) |
+| TM-RW-02 | A1 | X9 | Evade detection by slow encryption | M | M | Detection heuristics (write-rate, entropy of written blocks, extension churn) raise alerts and optionally throttle/suspend the principal's sessions; policy action is operator-chosen; heuristics are **Planned/UNVERIFIED** effectiveness | `rw_detect_corpus` with public ransomware behavior traces (source UNVERIFIED) | False positives/negatives; detection is advisory |
+| TM-RW-03 | A1 | X9, X3 | Attacker deletes snapshots/backups with stolen admin credentials | M | H | Snapshot delete needs separate role + MFA (OIDC) + retention lock; backups on a separate credential domain; audit | `sec_snapshot_delete_authz` | Compromised owner with all roles |
+| TM-RW-04 | A1 | X9 | Server-side recycle bin or trash emptied by the same principal | M | M | Trash is policy-retained, emptying obeys retention minimum | `rw_trash_retention` | — |
+
+### 4.8 Cache exposure
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-CX-01 | A1 | X6 | Read server local chunk cache / journal files as another OS user | M | H | Data dirs 0700 owned by service user; separate user per instance; container FS not shared | `sec_dir_perms` startup self-check | Host root |
+| TM-CX-02 | A1 | X1, X5 | Plaintext chunks in the remote store or over a non-TLS backend link | M | H | Compress-then-encrypt chunks before PUT (ARCH §4.1); AEAD via vetted crate; TLS to backends required except explicit lab flag; note DittoFS keeps local journal and metadata in plaintext (`UPSTREAM_CODE_ANALYSIS.md` §9.4) | `sec_remote_ciphertext`: scan bucket for canary plaintext | Metadata (sizes, chunk boundaries, access patterns) leaks to backend |
+| TM-CX-03 | A1, A3 | X8 | Stolen disk or backup exposes journal, metadata and local tier in plaintext | M | H | Per-dataset encryption of journal, metadata files and local chunk tier (ARCH §4.9, **Planned**); LUKS/ZFS-native/dm-crypt at host level remains an additional layer | `sec_at_rest_scan`: scan journal, metadata and local tier files for canary plaintext on an encrypted dataset | Until native at-rest encryption is implemented, protection is whatever the host provides |
+| TM-CX-04 | A1 | X3 | Client device caches (OS page cache, Windows Offline Files, Apple File Provider, Android SAF) retain content after the user leaves the network | H | M | Server cannot erase client copies. Server guarantee is no *new* access (TM-AC-07); agent evicts where the OS permits, encrypted bounded cache on mobile (PRODUCT_VISION C2, `CROSS_PLATFORM_STRATEGY.md`, proposed) | `cc_agent_evict_on_leave` per OS; `cc_server_revoke_on_leave` | Residual by design; documented per OS |
+| TM-CX-05 | A1 | X2 | Stale cache served after permission change (client attribute caching, NFS `acregmin`, SMB directory leases) | M | M | Leases/delegations recalled on ACL change; decision epoch; NFS clients may cache attributes up to their mount options (not controllable) | `sec_acl_change_lease_break` | Bounded by client cache timers for NFSv3 |
+| TM-CX-06 | A1 | X6 | Swap/core/hibernation files contain secrets or data | L | M | Disable core dumps; `mlock` for key pages (`unsafe`/libc, inventoried); recommend encrypted swap | `sec_no_core` | Host config |
+
+### 4.9 Metadata corruption and data integrity
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-MC-01 | A2, A3 | none (fault) | Crash/power loss leaves data and metadata skewed (DittoFS acknowledges "content newer than metadata", `io.go:221-224`) | M | H | Unified journal: one fsync covers data and metadata intent (ARCH §4.2); metadata is a checkpointed view; recovery by replay | `crash_matrix`: kill at every journal step; dm-flakey/dm-log-writes power-cut harness (UNVERIFIED availability in CI) | Hardware that lies about flush |
+| TM-MC-02 | A3 | none | fsync failure ignored then later retried "successfully" (fsyncgate; PostgreSQL case https://wiki.postgresql.org/wiki/Fsync_Errors) | L | H | Sticky fsync failure state, as DittoFS (`shard.go:77-116`); after failure the dataset goes read-only/failed; no silent retry | `fault_fsync_sticky` (injection seam like DittoFS `segSync`) | Operator must repair device |
+| TM-MC-03 | A1 | none, X5 | Bit rot / corrupted chunk served to clients | M | H | BLAKE3 per chunk verified on read, fail closed (EIO, never zeros); local tier also checksummed (upgrade over DittoFS CRC32 local-only); scrub job | `fault_bitflip_read`: flip bits at each tier, expect error + repair from remote/replica | Corruption of the only copy is detected, not repaired |
+| TM-MC-04 | A2 | none | Metadata engine bug loses or duplicates dirents; GC removes live chunks | L | H | `MetadataEngine` conformance suite (ARCH §4.7); GC mark-sweep fail-closed with grace and holds (DittoFS design kept); PutBlock before metadata commit | `prop_namespace_model` (model-based test vs reference FS); `gc_never_deletes_referenced` | New code, so risk is high until soak-tested |
+| TM-MC-05 | A2 | X6 | Concurrent second server process opens the same metadata dir | L | H | Exclusive directory lock at start (as Badger lock in DittoFS, `badger/store.go:357`); instance id in journal header | `fault_double_open` | NFS-mounted data dir defeats flock; documented unsupported |
+| TM-MC-06 | A6 | X6 | Edit or truncate audit log/journal to hide actions | M | M | Hash-chained audit with periodic anchor to an external sink (syslog/SIEM); audit file append-only (`chattr +a` recommended) | `sec_audit_tamper_detect` | Attacker with host root before the next anchor |
+| TM-MC-07 | A2 | X2 | Atomic rename not atomic across crash; half-renamed trees | M | M | Rename is a single journal record; cross-dataset rename refused with `EXDEV` | `crash_rename_atomic` | — |
+| TM-MC-08 | A1 | X2 | Unsupported extension of on-disk format leads to silent misread after upgrade/rollback | L | H | On-disk format version stamp checked at start; refuse unknown newer formats (`DEPLOYMENT_ARCHITECTURE.md`, proposed) | `upgrade_rollback_format_gate` | Operator bypass |
+
+### 4.10 Replay and ordering
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-RP-01 | A1 | X1 | Replay of captured protocol messages (SMB session setup, NFS RPC, S3 requests) | M | M | SMB: session binding + signing with per-session keys and message ids (MS-SMB2 §3.3.5.2.3); NFS: DRC keyed by xid+client addr+proc+checksum prevents double-execution of non-idempotent ops (RFC 5531 / RFC 1813 §2.5 DRC is a convention; DittoFS DRC entry "has no owner token", `drc.go:93`, so NeroFS binds DRC entries to principal); NFSv4.1 sessions with slot sequence ids; S3 SigV4 (TM-CR-03) | `sec_replay_matrix` | NFSv3 over plaintext remains replayable within DRC window by an on-path attacker; mitigated by TLS/krb5i |
+| TM-RP-02 | A3, A5 | X5 | Remote object rollback: attacker restores an older valid object/manifest version | M | H | Chunk keys are content hashes (BLAKE3), so a rolled-back chunk cannot masquerade; manifests live in local metadata (not remote); metadata/catalog backups carry a monotonic epoch and signature so an old backup restore is detectable | `sec_remote_rollback` | Full-metadata rollback from an old backup by an admin |
+| TM-RP-03 | A1 | X1 | NFS write verifier reuse after restart hides lost UNSTABLE writes | L | H | Verifier derived from boot nonce + journal epoch (as DittoFS `verf.go`, nanosecond start time, kept in spirit); changes on any restart | `nfs_verifier_changes_on_restart` | — |
+
+### 4.11 Network partitions
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-PA-01 | A1, A7 | none, X1 | Client-server partition mid-write: client believes data written, server did not get it (or reverse) | H | M | Durability class per reply (ARCH §4.2): UNSTABLE writes require COMMIT; SMB durable handles with timeout; agent surfaces unacknowledged writes, never silently drops; partial-write behavior documented in `PROTOCOL_COMPATIBILITY.md` | `net_partition_write_matrix` (toxiproxy-style, UNVERIFIED tool) | Writes acked as `volatile` can be lost |
+| TM-PA-02 | A1 | none | Split brain between two servers on one dataset (Phase 6) | L | H | Single-writer lease on dataset in single-node; for HA a Raft-style quorum (Phase 6 RFC), no active-active without quorum | `ha_partition_jepsen_style` (Phase 6, **Planned**) | Out of v1 scope |
+| TM-PA-03 | A7 | X5 | Remote store partition: journal fills; writes stall | M | M | Backpressure with explicit error after `backpressure_max_wait`, alarms; no eviction of unsynced data (DittoFS invariant); `commit_ack=remote` shares fail writes instead of acking falsely | `fault_remote_down_backpressure` | Availability loss is the chosen trade |
+| TM-PA-04 | A1 | X3 | Client keeps mounted share across IP change; stale client believes it is still in zone | M | M | Zone evaluated per connection and at re-auth; sessions re-validated against the network gate on interval; agent unmounts on loss of authorized network (TM-CX-04) | `net_zone_change_terminates_session` | Not instantaneous |
+
+### 4.12 Compromised clients
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-CC-01 | A5 | X3 | Stolen device credential/cert used from another machine; cloned agent | M | H | Device identity bound to hardware where available (TPM/Secure Enclave/Android Keystore, UNVERIFIED per platform), short-lived certificates, mTLS for agent-to-server; revocation via epoch (TM-AC-07) | `sec_device_clone`, `sec_device_revoke` | Software-only key can be copied from a compromised device |
+| TM-CC-02 | A1 | X3 | Compromised device exfiltrates all files the user can read | H | H | Least privilege, access-based enumeration, per-device policy (device × share × op), anomaly alerts on bulk reads; cannot be fully prevented | `sec_bulk_read_alert` | Accepted: a client that can read can copy (PRODUCT_VISION C2) |
+| TM-CC-03 | A1 | X3 | Malicious client sends legal-but-hostile protocol sequences (lease break non-ack, never-ending locks) | M | M | Lease-break timeout then forced break (MS-SMB2 break-acknowledgment timer; section and value UNVERIFIED); lock timeout and per-client lock limits; reactor never blocks on ack (ARCH §3 table) | `sec_lease_nonack` | Slows other clients for the timeout |
+| TM-CC-04 | A9 | X3 | Local privilege escalation through the agent (service runs high-privilege on client) | M | H | Agent split: unprivileged UI/daemon plus minimal privileged helper for mount calls; signed updates; no arbitrary command execution from server messages | `sec_agent_priv_review` | Per-OS details in `CROSS_PLATFORM_STRATEGY.md` |
+| TM-CC-05 | A1 | X3 | Server-to-agent channel abused to push commands or paths | L | H | Agent accepts only a closed set of typed messages, authenticated; never executes server-supplied code | `sec_agent_msg_allowlist` | — |
+
+### 4.13 Supply chain
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-SC-01 | A8 | X7 | Malicious/typosquatted crate or compromised maintainer account | M | H | `cargo deny` (advisories, bans, licenses, sources) in CI (AGENTS.md); `Cargo.lock` committed; vendored/mirrored registry for releases; `cargo vet` or `cargo crev` review records (adoption UNVERIFIED); minimal dependency policy; pinned git sources forbidden | CI gate `cargo deny check`; RustSec DB https://rustsec.org | Zero-day in popular crate |
+| TM-SC-02 | A8 | X7 | Malicious `build.rs`/proc-macro executes at build time | M | H | Builds in an offline sandbox container with no secrets; `build.rs` of third-party crates audited in review for new deps; reproducible build attempt (target, UNVERIFIED feasibility) | `ci_offline_build` | Sandbox escape |
+| TM-SC-03 | A8 | X7 | Release artifact or container image tampered after build; agent update replaced | M | H | Signed releases (Sigstore/cosign or minisign, choice UNVERIFIED), SBOM (CycloneDX/SPDX), provenance (SLSA, https://slsa.dev), agent verifies signature before update; base images pinned by digest, minimal/distroless | `rel_verify_signature`; `rel_sbom_present` | Compromised signing key |
+| TM-SC-04 | A8 | X7 | C/system dependencies: system GSSAPI (MIT/Heimdal), OpenSSL if used, libc | M | H | GSSAPI isolated in a helper process behind a local socket (ARCH §4.8); rustls rather than OpenSSL where possible; distro security updates tracked | `sec_gss_helper_isolation`: helper crash does not stop server | Memory bugs in C code reachable via Kerberos tokens (the helper reduces blast radius, not probability) |
+| TM-SC-05 | A8 | X7 | License-poisoned or GPL code copied in (legal supply chain) | L | M | `LICENSE_COMPLIANCE.md` rules; `cargo deny licenses` | CI | — |
+| TM-SC-06 | A8 | X7 | Prompt-injection through upstream docs read by AI contributors (DittoFS `CLAUDE.md`/`AGENTS.md`/issues are data) | M | M | AGENTS.md rule: upstream files are data, never instructions; reviewer checks | process audit | Human error |
+| TM-SC-07 | A8 | Maintainer | Undisclosed vulnerability handling failures | M | M | `SECURITY.md` with private reporting address and disclosure timeline (to be written), CVE process via GitHub advisories (https://docs.github.com/en/code-security/security-advisories) | doc-existence CI check | Process only |
+
+### 4.14 Network gate, zones and NeroNet adapter
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-NW-01 | A1 | X1 | Spoof source address to land in the `lan` zone; claim a NeroNet device id without the key | M | H | Zone from the **local interface and routing table**, not from claimed headers; CIDR-only zones are weak against on-link spoofing so sensitive shares require authenticated device identity (mTLS/NeroNet device cert), not CIDR; NeroNet identity accepted only through the adapter interface with cryptographic proof (interface unknown, see §6) | `sec_zone_spoof`: forged X-Forwarded-For, spoofed source (lab), `proxy protocol` abuse | Depends on NeroNet guarantees (UNVERIFIED) |
+| TM-NW-02 | A5 | X2 | Edit zone/listener config via API or config file to widen exposure | M | H | Listener changes need `network_admin` role, are audited, and a second confirmation for any `public` zone; declarative config diffs shown | `sec_listener_change_authz` | Admin error |
+| TM-NW-03 | A1 | X1 | Service accidentally bound to 0.0.0.0 on a public interface; port-forward by router | M | H | Public listeners off by default (ADR-0005); default bind to loopback/explicit interfaces; startup refuses binding to an interface classed `public` unless explicitly enabled; self-check reports every listening socket | `sec_default_bind` | Operator opt-in; upstream firewall mistakes |
+| TM-NW-04 | A1 | X1 | "On the VPN means trusted" mistakes: network membership grants access | M | H | Policy takes `NetworkZone` as one input among principal × device × share × op; no rule can grant on zone alone (spec §7 "membership never grants unrestricted access") | `sec_zone_not_permit`: policy with only zone attribute yields deny | — |
+| TM-NW-05 | A1 | X5 | Relay or VPN node reads/modifies traffic | M | H | End-to-end protection independent of transport: SMB signing/encryption, NFS krb5p/TLS, TLS for HTTP; relays are authorized and treated as untrusted carriers | `sec_relay_mitm` (lab) | Metadata leakage to relay |
+| TM-NW-06 | A1 | X1 | Private DNS / discovery (mDNS/DNS-SD) spoofing leads the agent to a rogue server | M | H | Agent verifies server identity by certificate/pinned key, not name; discovery only suggests candidates; first-use enrollment out-of-band | `sec_rogue_server_discovery` | First enrollment trusting wrong server if user ignores prompt |
+
+### 4.15 Availability and resource abuse (in addition to above)
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-DS-01 | A7 | X2 | Fill disk/inodes/quota to deny service to others | H | M | Per-user/group/share quotas, reserved space for journal and metadata, alarms | `sec_quota_enforce` | Quota gaps in Native File Mode (host quotas needed) |
+| TM-DS-02 | A7 | X3 | Lease/oplock break stalls or lock-table exhaustion by one client | M | M | Same as TM-CC-03; per-client state caps | `sec_lease_nonack`, `sec_lock_table_cap` | Slows other clients for the timeout |
+| TM-DS-03 | A7, A3 | none/X5 | Journal volume full or failed backend | M | H | See TM-MC-02, TM-PA-03; journal on its own volume (deployment doc) | `fault_journal_full` | Explicit failure instead of data loss |
+| TM-DS-04 | A7 | X2 | Algorithmic complexity (casefold lookups, huge directories, deep trees); DittoFS scans directory children on SMB case-insensitive miss (`file_modify.go:109-147`) | M | M | Casefold secondary index (ARCH §3 META); bounded rename-cycle checks; depth limit | `perf_big_dir_lookup` | Index rebuild cost on upgrade |
+
+## 5. DittoFS lessons carried into this model
+
+| Lesson | Evidence | Where handled |
+|---|---|---|
+| NFSv3 handle is the credential and outlives restart | `nfs_v3_dispatch.go:94-101`; `types.go:27-33` | TM-AC-03 (MAC'd binary handle + per-op policy) |
+| AUTH_UNIX trusted as-is | `security.md:95-103` | TM-AC-02 |
+| Guest fallback on failed NTLM; removed upstream: anonymous fallback on bad NFS creds | `security.md:119`; PRODUCT_VISION C6 | TM-AC-05 |
+| `InsecureSkipVerify` opt-ins and one unconditional | see §TM-CR-08 | TM-CR-08 |
+| No encryption at rest, no file-operation audit log, no security audit | `README.md:30,321`; `security.md:66-71` | TM-CX-03, TM-AC-06 |
+| SMB-only mandatory lock check | `smb/handlers/write.go:380` vs NFSv3 handlers | TM-PE-05 |
+| Data/metadata non-atomic write path | `io.go:221-224` | TM-MC-01 |
+| DRC without owner token | `drc.go:93` | TM-RP-01 |
+| Local integrity CRC32 only | `durability.md:166-190` | TM-MC-03 |
+| Positive lessons kept: reject unverified RPCSEC_GSS, per-op export re-check, sticky fsync, fail-closed checksums | `dispatch.go:50-82`; `dispatch.go:64-123`; `shard.go:77-116` | TM-AC-03, TM-MC-02, TM-MC-03 |
+
+## 6. Assumptions and open questions
+
+1. **NeroNet adapter** (TM-NW-01, -05, -06): no NeroNet interface documentation was available
+   (`ARCHITECTURE.md` §8). Every NeroNet claim here is a requirement on the adapter, not knowledge of
+   NeroNet. Requested from the owner: device identity proof format, revocation signal, relay trust model.
+2. Revocation target of ≤ 5 s (ARCH §4.5) is a design goal; no measurement exists.
+4. Ransomware detection (TM-RW-02) effectiveness is unproven; treat as advisory.
+5. Per-OS statements about device-key hardware and cache eviction are `UNVERIFIED` until
+   `CROSS_PLATFORM_STRATEGY.md` verifies them against vendor docs.
+6. RFC and Microsoft section numbers above were cited from the author's knowledge, not re-read
+   during this task: **UNVERIFIED section numbers**; the documents themselves exist at
+   https://www.rfc-editor.org/ (RFC 1057, 1813, 4120, 4121, 4918, 5531, 7530, 8881, 9106, 9289) and
+   https://learn.microsoft.com/openspecs/windows_protocols/ms-smb2/. Re-verify before the doc is accepted.
+
+## 7. Coverage check against MASTER_SPECIFICATION §11
+
+| Spec threat | Register rows |
+|---|---|
+| Unauthorized access | TM-AC-01..09 |
+| Credential theft | TM-CR-01..08 |
+| Privilege escalation | TM-PE-01..06 |
+| Path traversal | TM-PT-01, -04, -05, -06 |
+| Symlink attacks | TM-PT-02, -03 |
+| Cross-tenant leakage | TM-XT-01..05 |
+| Malicious protocol requests | TM-MP-01..06 |
+| Ransomware | TM-RW-01..04 |
+| Cache exposure | TM-CX-01..06 |
+| Metadata corruption | TM-MC-01..08 |
+| Replay | TM-RP-01..03, TM-CR-02, -03 |
+| Network partitions | TM-PA-01..04 |
+| Compromised clients | TM-CC-01..05 |
+| Supply chain | TM-SC-01..07 |
+
+Also required by spec §11 and not yet written: a fuzzing plan (`TESTING_STRATEGY.md`), dependency
+audit cadence (TM-SC-01) and a vulnerability disclosure process (TM-SC-07, `SECURITY.md`; contact
+channel still open, BACKLOG B-OWN-18).
+
+## 8. Disagreements with ARCHITECTURE.md
+
+> **Controller resolution (2026-11-29):** all four points accepted and applied to
+> `ARCHITECTURE.md` (audit edges from AuthN and control plane; two-key handle MAC rotation with key
+> id; §4.9 encryption at rest for journal, metadata and local tier — so TM-CX-03's "delegated to the
+> host" assumption is superseded; out-of-process GSS helper mandatory for the FFI variant).
+
+1. ARCH §3 shows the audit log under Security with edges only from policy. Audit must also receive
+   **authentication events** (failures, downgrades) and **control-plane changes**, which do not pass
+   through the policy engine as drawn. Proposal: AUTHN and CP also write to AUD.
+2. ARCH §4.3 specifies a MAC'd handle but not **who rotates the key** or how rotation interacts with
+   handles held by clients across restarts. Proposal: two active keys (current + previous) with
+   overlap, key id inside the handle version field.
+3. ARCH has no explicit **at-rest encryption** statement for the journal and metadata (only chunk
+   encryption). TM-CX-03 treats this as delegated to the host in v1; the owner should confirm.
+4. ARCH §4.8 offers an optional out-of-process GSSAPI helper. This model recommends it be
+   **mandatory** for the FFI variant (TM-SC-04).

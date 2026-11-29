@@ -1,0 +1,76 @@
+# NeroFS — Project Status
+
+> Updated: 2026-11-29 · Phase: **0 — Research and architecture** · Code: **none**
+
+## 1. Component status
+
+| Component | Status |
+|---|---|
+| Every crate, app and protocol | Planned |
+| Architecture and design docs | Document status: Proposed (awaiting owner review); not a feature label |
+| Research reports | Researching (static analysis only; nothing built or run) |
+
+## 2. What was done in Phase 0 (and how it was verified)
+
+| Item | Evidence | Limits |
+|---|---|---|
+| Metadata of 13 reference repos (language, license, stars, activity, latest release) | `research/repo-metadata.json` (GitHub API, 2026-11-29) | API metadata; licenses re-checked from LICENSE files only where noted |
+| DittoFS v0.37.0 source inventory (2 654 Go files) | `research/raw/T1-…` | Static reading; no build/test run |
+| All 73 DittoFS releases analysed | `research/raw/T2-…`, `research/dittofs-releases.json` | Many release bodies are commit lists; one T2 claim (metadata backup restored) was contradicted by source check in T6 |
+| DittoFS architecture deep dive | `research/raw/T5-…`, `docs/UPSTREAM_CODE_ANALYSIS.md` | Conformance pass rates are the authors' claims, not re-run |
+| Rust components and crates | `research/raw/T3-…`, `docs/RUST_TECHNOLOGY_EVALUATION.md` | crates.io API + source reading; no compile |
+| Competitor matrix (15 products + clouds) | `docs/COMPETITOR_FEATURE_MATRIX.md` | Cells marked † are background knowledge, not re-verified |
+| Additional projects (32) | `research/raw/T7-…` | Search snippets; several licenses UNVERIFIED |
+| Ideas (36) and prior-art check | `research/raw/T8-…`, `research/raw/T9-…` | Ideas are proposals; prior art from web search |
+| Design docs, ADRs 0001–0008, roadmap, M1 | `docs/` | Document status: Proposed |
+
+## 3. Missing information (blocking or degrading decisions)
+
+1. **`NeroFS_Architecture_and_Vision.pdf`** — referenced by the spec, not provided. Decisions may
+   need revisiting once it is read.
+2. **NeroNet interface documentation and repository** — needed for Phase 4 (`NERONET_INTEGRATION.md` §5).
+3. **License direction** (open source / open-core / source-available) — needed before the first
+   public code commit and before accepting contributions.
+4. **Lab authorization** — which Proxmox VM(s) may be created, on which storage, with which
+   network; the owner asked to keep away from Proxmox for now.
+5. **Hardware inventory** of the Lenovo servers (CPU, RAM, disks, NICs) for the benchmark plan.
+6. **Target customers and first use case** (SMB-first office NAS vs S3/DevOps vs mixed) — affects
+   whether SMB moves ahead of NFSv3 in Phase 3.
+7. **RPO/RTO targets** and supported client OS versions.
+
+## 4. Decisions needed from the owner
+
+| # | Decision | Recommendation | Doc |
+|---|---|---|---|
+| D1 | Accept challenges C1–C7 to the spec | Accept | `PRODUCT_VISION.md` |
+| D2 | Clean reimplementation with parity harness | Accept | ADR-0002 |
+| D3 | Per-share semantic profiles | Accept | ADR-0006 |
+| D4 | NFSv3 first, then SMB 3.1.1 | Accept unless the first customer is Windows-only | ADR-0007 |
+| D5 | Strict namespace durability by default | Accept | ADR-0005 |
+| D6 | Start with 9 crates instead of 19 | Accept | `ARCHITECTURE.md` §6 |
+| D7 | License model | Owner choice | `LICENSE_COMPLIANCE.md` §3 |
+| D8 | SMB default minimum dialect 3.0.2; 2.1 opt-in per share with a warning; 2.0.2 and SMB1 never | Accept | `PROTOCOL_COMPATIBILITY.md` |
+| D9 | Lease/oplock break timeout 35 s; casefold on NFD with pinned Unicode version; device nodes refused | Accept as defaults, revisit after interop tests | `PROTOCOL_COMPATIBILITY.md` |
+| D10 | NFS `change` attribute as strict per-inode counter (DittoFS freezes it during writes) | Accept, gated on Linux client cache test PCT-60 | `PROTOCOL_COMPATIBILITY.md` |
+| D11 | S3 PUT default durability `local-durable` (opt-in `remote-durable`) | Accept | `ARCHITECTURE.md` §4.2 |
+| D12 | Network zones deny by default, no public listeners; network gate with `StaticFabric` in Phase 3 | Accept | ADR-0008 |
+
+## 5. Technical risks (top 8)
+
+| # | Risk | Mitigation |
+|---|---|---|
+| R1 | Kerberos/GSS acceptor and RPCSEC_GSS have no mature Rust server implementation | Early spike: sspi vs libgssapi (isolated); NTLM behind a feature |
+| R2 | No reusable complete Rust SMB/NFS server; NeroFS owns NFSv4 state, SMB leases/durable handles, NT ACLs | Conformance suites from day one; reuse smb-msg types; parity harness |
+| R3 | Durability bugs in a young journal | Crash harness gate (M1 A4), sticky fsync, property tests |
+| R4 | Cross-protocol semantics produce silent inconsistencies | Semantic profiles + refusal rules + matrix tests |
+| R5 | Scope explosion (spec catalogue ≫ team capacity) | Phase gates; single-node first; delegate EC/replication to backends |
+| R6 | License contamination from AGPL/GPL/LGPL references | `cargo deny`, clean-room rule, notices |
+| R7 | Pre-1.0 dependency churn (s3s, russh, opendal, openraft, smb-*) | Pin, monthly upgrades, wrapper traits |
+| R8 | Mobile "inaccessible when off-network" cannot be guaranteed for materialized files | Documented guarantee: no new access; encrypted bounded cache; remote eviction |
+
+## 6. Environment notes
+
+- The Phase 0 machine (Windows) has no git, cargo or rustc. Phase 1 needs a Linux build
+  environment (CI runner or an authorized lab VM).
+- Project files currently live in a temporary folder of the Claude session; move them to a
+  permanent location or a git repository before Phase 1.
