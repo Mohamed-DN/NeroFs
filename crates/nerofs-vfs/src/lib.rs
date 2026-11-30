@@ -6,3 +6,5 @@
 //!
 //! Status: **Planned**. This crate holds documentation only until its work packages land
 //! (WP-1.5a to WP-1.5d, see `docs/EXECUTION_PLAN.md`). It contains no placeholder logic.
+
+pub mod data;
