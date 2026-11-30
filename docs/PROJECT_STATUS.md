@@ -7,7 +7,7 @@
 | Component | Status |
 |---|---|
 | Every storage, protocol and management feature | Planned |
-| Cargo workspace (9 crates, docs only), `nerofs-server --version/--help`, CI gate G1 | Implemented in WP-1.0; Tested on the lab VM (8 tests); CI on GitHub pending first run |
+| Cargo workspace (9 crates, docs only), `nerofs-server --version/--help`, CI gate G1 | Implemented and Tested in WP-1.0 (8 tests; CI green on GitHub for x86_64 and aarch64) |
 | ADRs 0001–0012, ROADMAP, EXECUTION_PLAN | Accepted |
 | Other design docs | Document status: Proposed unless their banner says otherwise; not a feature label |
 | Research reports | Researching (static analysis only; nothing built or run) |
