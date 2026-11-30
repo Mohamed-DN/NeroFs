@@ -114,7 +114,7 @@ E elevation of privilege. Threat IDs refer to §4.
 | **B2 Network gate** | Source-IP spoofing on LAN, fake NeroNet identity (TM-NW-01) | Zone table tampering via config (TM-NW-02) | Unlogged zone decisions | Public listener exposed by mistake (TM-NW-03) | Pre-auth connection exhaustion (TM-MP-02) | "Zone = trust" confusion (membership treated as permit; TM-NW-04) |
 | **B3 AuthN** | Credential stuffing, NTLM relay, Kerberos ticket replay (TM-CR-01..04, TM-RP-01) | Downgrade of SMB dialect/signing (TM-AC-04) | Auth failures not attributable | Secrets in logs/core dumps (TM-CR-05) | Account lockout abuse | Guest/anonymous fallback (TM-AC-05) |
 | **B4 Policy engine** | Device identity spoof (TM-CC-01) | Stale snapshot after revocation (TM-AC-07) | Decision without audit id (TM-AC-06) | Decision reason leaks existence (TM-AC-08) | Slow policy eval | Confused deputy: admin-as-root mapping (TM-PE-02) |
-| **B5 VFS / state manager** | Lock owner spoof across protocols (TM-PE-04) | Lost update via protocol asymmetry (TM-PE-05) | — | Cross-tenant dataset confusion (TM-XT-01) | Lock/lease table exhaustion, lease-break stall (TM-DS-02) | Path traversal, symlink escape (TM-PT-01..05) |
+| **B5 VFS / state manager** | Lock owner spoof across protocols (TM-PE-04) | Lost update via protocol asymmetry (TM-PE-05) | — | Cross-tenant dataset confusion (TM-XT-01) | Lock/lease table exhaustion, lease-break stall (TM-DS-02) | Path traversal, symlink escape (TM-PT-01..05, TM-PT-07) |
 | **B6 Metadata + journal** | — | Corruption, torn writes, skew (TM-MC-01..05) | Journal edit to hide actions (TM-MC-06) | Plaintext metadata on disk (TM-CX-03) | Journal full / fsync failure (TM-DS-03) | — |
 | **B7 Data plane + remote object store** | Fake backend endpoint (TM-BE-03) | Remote object swap/rollback (TM-BE-01) | — | Plaintext chunks at rest/in transit (TM-CX-02) | Backend outage fills journal (TM-DS-03) | Backend credentials over-privileged (TM-BE-02) |
 | **B8 Control plane / API** | Stolen admin token (TM-CR-06) | Config injection, IaC drift (TM-NW-02) | Admin action without audit (TM-AC-06) | Secrets returned by API (TM-CR-05) | API brute force | Tenant admin → global admin (TM-XT-03) |
@@ -176,6 +176,7 @@ Residual risk is what remains **after** the mitigation works as designed.
 | TM-PT-04 | A1 | X2 | Windows-specific names: ADS `file::$DATA`, `CON`, 8.3 short names, trailing dots/spaces to bypass filters or ACL | M | M | Names normalized/validated by profile; ADS exposed only as xattr-backed streams in `windows`/`mixed` profile; reserved names rejected on `windows` profile | `sec_windows_names` corpus | Interop edge cases listed in `PROTOCOL_COMPATIBILITY.md` |
 | TM-PT-05 | A1 | X2 | Unicode confusables / normalization: same visible name under NFC and NFD (macOS) or case variants to evade ACL on a name or collide dirents | M | M | Casefold index with a fixed Unicode version; `mixed` profile refuses names colliding by case (ARCH §4.4); normalization form stored as-is and compared by profile rules; ACLs attach to inodes, not names | `sec_unicode_collision`, `prop_casefold_idempotent` | Visual spoofing of names is a human-factors risk, not prevented |
 | TM-PT-06 | A1 | X2 | S3 key with `//`, `../`, or very long key mapped onto a directory tree on an `object` profile share | M | M | `object` profile is flat: keys are opaque; on shares that expose S3 and files together, keys containing `..`/empty segments/NUL are refused (HTTP 400 `InvalidArgument`) | `sec_s3_key_corpus` | Documented key restrictions |
+| TM-PT-07 | A1, A2 | X2, X6 | Native File Mode path escape: a client path (`..`, absolute, NUL, over-long) or a host tree prepared or changed by another process (symlinks to the outside, absolute symlinks, loops, `/proc/self/...` magic links, a directory swapped for a symlink between or during calls) makes the plane open, create or change a host object outside its root | M | H | `RelPath` validation before any syscall (no `..`, no absolute path, no NUL, name ≤ 255 and path ≤ 4095 bytes); every access resolves from the root descriptor with `openat2(RESOLVE_BENEATH \| RESOLVE_NO_MAGICLINKS \| RESOLVE_NO_SYMLINKS)` or, on `ENOSYS`, a verified `O_PATH \| O_NOFOLLOW` walk checked with `fstat`; final steps are single-name `*at` calls that never follow a symlink; no symlink is ever followed (TM-PT-02); root writable by group or others refused (`plan/phase-1/WP-1.4.md` rulings 6–11) | `crates/nerofs-storage/src/tests/confinement.rs`, `race.rs` (concurrent `RENAME_EXCHANGE` of a directory and a symlink), `props.rs` (10 000 random sequences, both resolvers must agree, outside tree unchanged), fuzz target `storage_path` | Hard links to outside files created on the host by someone with write access to the root are not detected (inode-level, not a path escape); a device node swapped in during `open` may be opened before its type check (needs `CAP_MKNOD` on the host) |
 
 ### 4.5 Cross-tenant leakage
 
@@ -338,8 +339,8 @@ Residual risk is what remains **after** the mitigation works as designed.
 | Unauthorized access | TM-AC-01..09 |
 | Credential theft | TM-CR-01..08 |
 | Privilege escalation | TM-PE-01..06 |
-| Path traversal | TM-PT-01, -04, -05, -06 |
-| Symlink attacks | TM-PT-02, -03 |
+| Path traversal | TM-PT-01, -04, -05, -06, -07 |
+| Symlink attacks | TM-PT-02, -03, -07 |
 | Cross-tenant leakage | TM-XT-01..05 |
 | Malicious protocol requests | TM-MP-01..06 |
 | Ransomware | TM-RW-01..04 |
