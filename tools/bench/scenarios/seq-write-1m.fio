@@ -2,11 +2,12 @@
 ; Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 ; Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 ;
-; Sequential write, 1 MiB blocks, buffered, one fdatasync at the end: sustained write ceiling.
-; TARGET and RUNTIME come from tools/bench/run.sh through the environment.
+; Sequential write, 1 MiB blocks, buffered, over a 1 GiB file that is overwritten when it wraps. fdatasync only at the end (end_fsync), outside the timed window, so bandwidth mostly reflects page-cache and writeback behaviour and is not a durable-write ceiling.
+; RUNTIME comes from tools/bench/run.sh through the environment; fio runs inside the scratch
+; directory of the target, so the file name is relative.
 
 [global]
-filename=${TARGET}/bench.dat
+filename=bench.dat
 size=1g
 time_based=1
 runtime=${RUNTIME}

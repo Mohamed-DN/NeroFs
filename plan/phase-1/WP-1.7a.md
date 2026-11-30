@@ -53,9 +53,10 @@ host metrics sampling, the TOML scenario format and VM provisioning described in
    batching buys, nothing more. The concurrent-writer leader/follower pattern is measured by the
    journal's own benchmark once 1.7b needs it. Why: honest naming and a minimal job file. Cost if
    wrong: add a multi-job scenario; the name `group16` is explicit about what it is.
-6. **The recorded environment contains no host name, user name, address or target path.** The
-   target path is not written to `meta.json`, but `fio` echoes it into `fio.json`, so
-   `scrub.sh` is a required step before committing results and it verifies the result. Why:
+6. **The recorded environment contains no host name, user name, address or path.** `run.sh` runs the
+   tool inside the scratch directory with relative file names, so `fio` never echoes a path, and
+   `scrub.sh` (required before committing) also fails on any leftover identifier, IPv4 address or
+   absolute path outside `/dev`, `/proc`, `/sys` (review finding, fix round 1). Why:
    repository rule on identifiers. Cost if wrong: an identifier is committed and history needs a
    rewrite, which is why the scrub checks and fails.
 7. **One run per result directory; repeats are separate directories.** `summarize.py` aggregates
@@ -84,3 +85,20 @@ host metrics sampling, the TOML scenario format and VM provisioning described in
 6. The committed smoke results contain no IP address, host name, user name or home path
    (`scrub.sh` passes) and are labelled as a dev-VM smoke run.
 7. Nothing in the repository quotes a benchmark number outside `plan/phase-1/reports/bench-smoke/`.
+
+## Fix round 1 (G2 review) rulings
+
+10. **The commit under test may be passed as `NEROFS_COMMIT`** (with `NEROFS_TREE_DIRTY`) when the
+    harness runs from a copy without `.git`; `meta.json` records whether the commit came from `git`
+    or `env`. Why: the dev and lab VMs receive tarballs. Cost if wrong: a caller passes a wrong
+    hash, which is why the source is recorded and the smoke run uses the hash of the committed harness.
+11. **Result directories are append-only (`mkdir` without `-p`); failed captures are `null`.**
+    Why: a reused directory or a fake `0` would silently mix or invent data. Cost if wrong: none.
+12. **Runs are grouped by scenario, filesystem, kernel, requested runtime and commit** in the
+    summary, and the measured runtime comes from fio's `job_runtime`. Why: medians across different
+    configurations are meaningless. Cost if wrong: finer or coarser grouping later.
+13. **The 4 KiB "sequential" scenarios are wrap-around overwrites, not appends**, and `seq-write-1m`
+    bandwidth is not a durable ceiling; the descriptions say so. A true append scenario
+    (`create_on_open`, `fallocate=none`) is left to 1.7b if the journal needs it. Cost if wrong: add one scenario.
+14. **`docs/BENCHMARK_STRATEGY.md` line 3 points to the dev-VM smoke run** (only that sentence
+    changed); the "not publishable" caveat stays.

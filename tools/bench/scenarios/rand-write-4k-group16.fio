@@ -2,11 +2,12 @@
 ; Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 ; Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 ;
-; Random 4 KiB write, buffered, one fdatasync per 16 writes: group-commit-like batch.
-; TARGET and RUNTIME come from tools/bench/run.sh through the environment.
+; Random 4 KiB overwrite in a 1 GiB file, buffered, one fdatasync per 16 writes: group-commit-like batch.
+; RUNTIME comes from tools/bench/run.sh through the environment; fio runs inside the scratch
+; directory of the target, so the file name is relative.
 
 [global]
-filename=${TARGET}/bench.dat
+filename=bench.dat
 size=1g
 time_based=1
 runtime=${RUNTIME}

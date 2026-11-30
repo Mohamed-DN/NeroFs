@@ -84,8 +84,11 @@ def fio_row(result_dir, meta):
         "p999": pct_us(blk, "99.900000"),
         "sync_p99": sync_pct_us(job, "99.000000"),
         "fstype": meta.get("target_fstype") or "n/a",
-        "runtime": meta.get("runtime_s"),
+        "runtime": None if job.get("job_runtime") is None else job["job_runtime"] / 1000.0,
+        "runtime_req": meta.get("runtime_requested_s"),
+        "kernel_rel": (meta.get("kernel") or "n/a").split()[1:2] or ["n/a"],
         "commit": (meta.get("nerofs_commit") or "")[:12] or "n/a",
+        "dirty": meta.get("nerofs_tree_dirty") or "n/a",
         "kernel": meta.get("kernel") or "n/a",
     }
 
@@ -106,42 +109,48 @@ def main(argv):
         return 1
     rows, failed = [], []
     for d in dirs:
-        meta = load(os.path.join(d, "meta.json"))
-        if meta.get("tool") != "fio":
-            failed.append((d, "tool " + str(meta.get("tool")) + " not summarised"))
+        try:
+            meta = load(os.path.join(d, "meta.json"))
+            if meta.get("tool") != "fio":
+                failed.append((d, "tool " + str(meta.get("tool")) + " not summarised"))
+                continue
+            row = fio_row(d, meta)
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError) as exc:
+            failed.append((d, "unreadable result: " + type(exc).__name__))
             continue
-        row = fio_row(d, meta)
         if row is None:
             failed.append((d, "FAILED or no raw fio output"))
         else:
             rows.append(row)
-
     print("## Runs\n")
-    print("| result | scenario | op | IOPS | MiB/s | clat p50 (us) | clat p99 (us) | clat p99.9 (us) | fsync p99 (us) | fs | runtime (s) | commit |")
+    print("| result | scenario | op | IOPS | MiB/s | clat p50 (us) | clat p99 (us) | clat p99.9 (us) | fsync p99 (us) | fs | measured runtime (s) | commit |")
     print("|---|---|---|---:|---:|---:|---:|---:|---:|---|---:|---|")
     for r in rows:
         print(
             f"| {r['dir']} | {r['scenario']} | {r['dir_kind']} | {fmt(r['iops'], 0)} | {fmt(r['mib_s'])} "
             f"| {fmt(r['p50'])} | {fmt(r['p99'])} | {fmt(r['p999'])} | {fmt(r['sync_p99'])} "
-            f"| {r['fstype']} | {r['runtime']} | {r['commit']} |"
+            f"| {r['fstype']} | {fmt(r['runtime'])} | {r['commit']} |"
         )
 
     groups = {}
     for r in rows:
-        groups.setdefault(r["scenario"], []).append(r)
-    print("\n## Per scenario (median and spread over runs)\n")
-    print("| scenario | runs | IOPS median | IOPS min | IOPS max | MiB/s median | clat p99 median (us) |")
-    print("|---|---:|---:|---:|---:|---:|---:|")
-    for name in sorted(groups):
-        g = groups[name]
+        key = (r["scenario"], r["fstype"], r["kernel_rel"][0], r["runtime_req"], r["commit"])
+        groups.setdefault(key, []).append(r)
+    print("\n## Per configuration (median and spread over runs)\n")
+    print("Runs are grouped by scenario, filesystem, kernel, requested runtime and commit.\n")
+    print("| scenario | fs | kernel | runtime (s) | commit | runs | IOPS median | IOPS min | IOPS max | MiB/s median | clat p99 median (us) |")
+    print("|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|")
+    for key in sorted(groups, key=lambda k: tuple(str(x) for x in k)):
+        g = groups[key]
         iops = [r["iops"] for r in g if r["iops"] is not None]
         mibs = [r["mib_s"] for r in g if r["mib_s"] is not None]
         p99 = [r["p99"] for r in g if r["p99"] is not None]
         med = lambda xs, dg=1: fmt(statistics.median(xs), dg) if xs else "n/a"  # noqa: E731
         print(
-            f"| {name} | {len(g)} | {med(iops, 0)} | {fmt(min(iops), 0) if iops else 'n/a'} "
-            f"| {fmt(max(iops), 0) if iops else 'n/a'} | {med(mibs)} | {med(p99)} |"
-        )
+            f"| {key[0]} | {key[1]} | {key[2]} | {key[3]} | {key[4]} | {len(g)} | {med(iops, 0)} "
+            f"| {fmt(min(iops), 0) if iops else 'n/a'} | {fmt(max(iops), 0) if iops else 'n/a'} "
+            f"| {med(mibs)} | {med(p99)} |"
+            )
     if any(len(g) < 5 for g in groups.values()):
         print("\nNote: fewer than 5 runs for some scenarios; BENCHMARK_STRATEGY.md section 1 requires at least 5 before publishing.")
 

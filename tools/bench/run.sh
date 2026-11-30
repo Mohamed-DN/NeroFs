@@ -12,6 +12,8 @@
 #   -t  runtime per scenario in seconds (default 30)
 #   -o  directory that receives the result directory (default ./bench-results)
 #   -l  list scenarios and exit
+# Environment: NEROFS_COMMIT (and optionally NEROFS_TREE_DIRTY=true|false) names the commit under
+# test when the harness runs from a copy without .git; otherwise git is asked.
 # Exit codes: 0 ok, 2 usage, 3 required tool missing, 4 tool failed.
 set -euo pipefail
 
@@ -27,7 +29,9 @@ usage() {
 list_scenarios() {
     local f
     for f in "$scen_dir"/*.fio "$scen_dir"/*.mdtest; do
-        [[ -e "$f" ]] && basename "${f%.*}"
+        if [[ -e "$f" ]]; then
+            basename "${f%.*}"
+        fi
     done
 }
 
@@ -79,16 +83,18 @@ if ! command -v "$tool" >/dev/null 2>&1; then
 fi
 
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$outroot"
+outroot="$(cd "$outroot" && pwd)"
 result="$outroot/$scenario-$stamp"
-mkdir -p "$result"
-result="$(cd "$result" && pwd)"
-work="$target/.nerofs-bench-$scenario-$$"
-mkdir -p "$work"
+# No -p: an existing result directory is an error, results are append-only.
+mkdir "$result"
+work="$target/.bench-work-$scenario-$$"
+mkdir "$work"
 trap 'rm -rf "$work"' EXIT
 
 # --- environment capture (raw files first, meta.json summarises them) -----------------------
 env_dir="$result/env"
-mkdir -p "$env_dir"
+mkdir "$env_dir"
 uname -srvm >"$env_dir/uname.txt"
 if command -v lscpu >/dev/null 2>&1; then
     lscpu >"$env_dir/lscpu.txt" || true
@@ -97,7 +103,14 @@ cp /proc/meminfo "$env_dir/meminfo.txt" 2>/dev/null || true
 if command -v findmnt >/dev/null 2>&1; then
     findmnt -T "$target" -o SOURCE,FSTYPE,OPTIONS -P >"$env_dir/target-mount.txt" || true
 fi
-"$tool" --version >"$env_dir/tool-version.txt" 2>&1 || true
+df -Pk "$target" >"$env_dir/target-df.txt" 2>/dev/null || true
+# Version is recorded only when the version command succeeds.
+if "$tool" --version >"$env_dir/tool-version.txt" 2>/dev/null; then
+    :
+else
+    echo "unknown" >"$env_dir/tool-version.txt"
+fi
+cp "$scen_dir/$scenario.$kind" "$result/scenario.$kind"
 
 json_str() { # escape a string for JSON
     local s="${1//\\/\\\\}"
@@ -105,57 +118,98 @@ json_str() { # escape a string for JSON
     s="${s//$'\t'/\\t}"
     printf '"%s"' "$s"
 }
+json_num() { # a number, or null when the capture failed
+    if [[ "$1" =~ ^[0-9]+$ ]]; then printf '%s' "$1"; else printf 'null'; fi
+}
+json_opt() { # a string, or null when empty
+    if [[ -n "$1" ]]; then json_str "$1"; else printf 'null'; fi
+}
 mount_field() { # field name from findmnt -P output
     local line v=""
     line="$(cat "$env_dir/target-mount.txt" 2>/dev/null || true)"
     if [[ "$line" =~ (^|\ )$1=\"([^\"]*)\" ]]; then v="${BASH_REMATCH[2]}"; fi
     printf '%s' "$v"
 }
+read_first() { # first line of a file, empty on failure
+    local v=""
+    if [[ -r "$1" ]]; then v="$(head -n1 "$1" 2>/dev/null || true)"; fi
+    printf '%s' "$v"
+}
+
 cpu_model="$(sed -n 's/^Model name:[[:space:]]*//p' "$env_dir/lscpu.txt" 2>/dev/null | head -n1 || true)"
-cpu_count="$(nproc 2>/dev/null || echo 0)"
+cpu_count="$(nproc 2>/dev/null || true)"
 mem_kib="$(sed -n 's/^MemTotal:[[:space:]]*\([0-9]*\) kB/\1/p' "$env_dir/meminfo.txt" 2>/dev/null || true)"
-commit="" dirty=""
+free_kib="$(awk 'NR==2 {print $4}' "$env_dir/target-df.txt" 2>/dev/null || true)"
+governor="$(read_first /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+
+# I/O scheduler of the block device behind the target (partition or whole disk).
+scheduler=""
+src="$(mount_field SOURCE)"
+if [[ "$src" == /dev/* ]]; then
+    sysdev="$(readlink -f "/sys/class/block/${src#/dev/}" 2>/dev/null || true)"
+    for cand in "$sysdev/queue/scheduler" "$(dirname "$sysdev")/queue/scheduler"; do
+        if [[ -z "$scheduler" && -r "$cand" ]]; then scheduler="$(read_first "$cand")"; fi
+    done
+fi
+
+scheduler="${scheduler%"${scheduler##*[![:space:]]}"}"
+commit="" dirty="" commit_src=""
 repo_root="$(cd "$here/../.." && pwd)"
-if command -v git >/dev/null 2>&1 && git -C "$repo_root" rev-parse --git-dir >/dev/null 2>&1; then
+if [[ -n "${NEROFS_COMMIT:-}" ]]; then
+    commit="$NEROFS_COMMIT"
+    dirty="${NEROFS_TREE_DIRTY:-unknown}"
+    commit_src="env"
+elif command -v git >/dev/null 2>&1 && git -C "$repo_root" rev-parse --git-dir >/dev/null 2>&1; then
     commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)"
-    if [[ -n "$(git -C "$repo_root" status --porcelain 2>/dev/null || true)" ]]; then dirty="true"; else dirty="false"; fi
+    if [[ -n "$(git -C "$repo_root" status --porcelain --untracked-files=no 2>/dev/null || true)" ]]; then
+        dirty="true"
+    else
+        dirty="false"
+    fi
+    commit_src="git"
 fi
 
 # --- run -------------------------------------------------------------------------------------
+# The tool runs inside the scratch directory with relative file names, so no path is echoed
+# into its output.
 started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 rc=0
 case "$kind" in
     fio)
-        # The job file reads TARGET and RUNTIME from the environment (fio expands ${VAR}).
-        TARGET="$work" RUNTIME="$runtime" fio --output-format=json --output="$result/fio.json" \
-            "$scen_dir/$scenario.fio" 2>"$result/fio.stderr" || rc=$?
+        (cd "$work" && RUNTIME="$runtime" fio --output-format=json --output="$result/fio.json" \
+            "$scen_dir/$scenario.fio") 2>"$result/fio.stderr" || rc=$?
         ;;
     mdtest)
-        # The .mdtest file holds the argument line; -d is appended here.
+        # The .mdtest file holds the argument line; the working directory is the scratch dir.
         read -r -a margs <"$scen_dir/$scenario.mdtest"
-        mdtest "${margs[@]}" -d "$work" >"$result/mdtest.txt" 2>"$result/mdtest.stderr" || rc=$?
+        (cd "$work" && mdtest "${margs[@]}" -d .) >"$result/mdtest.txt" 2>"$result/mdtest.stderr" || rc=$?
         ;;
 esac
 finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 {
     printf '{\n'
-    printf '  "schema": 1,\n'
+    printf '  "schema": 2,\n'
     printf '  "scenario": %s,\n' "$(json_str "$scenario")"
     printf '  "tool": %s,\n' "$(json_str "$tool")"
     printf '  "tool_exit_code": %s,\n' "$rc"
     printf '  "started_utc": %s,\n' "$(json_str "$started")"
     printf '  "finished_utc": %s,\n' "$(json_str "$finished")"
-    printf '  "runtime_s": %s,\n' "$runtime"
+    printf '  "runtime_requested_s": %s,\n' "$runtime"
     printf '  "kernel": %s,\n' "$(json_str "$(cat "$env_dir/uname.txt")")"
-    printf '  "cpu_model": %s,\n' "$(json_str "$cpu_model")"
-    printf '  "cpu_count": %s,\n' "$cpu_count"
-    printf '  "mem_total_kib": %s,\n' "${mem_kib:-0}"
-    printf '  "target_fstype": %s,\n' "$(json_str "$(mount_field FSTYPE)")"
-    printf '  "target_mount_options": %s,\n' "$(json_str "$(mount_field OPTIONS)")"
-    printf '  "target_source_device": %s,\n' "$(json_str "$(mount_field SOURCE)")"
-    printf '  "nerofs_commit": %s,\n' "$(json_str "$commit")"
-    printf '  "nerofs_tree_dirty": %s,\n' "$(json_str "$dirty")"
+    printf '  "cpu_model": %s,\n' "$(json_opt "$cpu_model")"
+    printf '  "cpu_count": %s,\n' "$(json_num "$cpu_count")"
+    printf '  "cpu_governor": %s,\n' "$(json_opt "$governor")"
+    printf '  "mem_total_kib": %s,\n' "$(json_num "$mem_kib")"
+    printf '  "target_fstype": %s,\n' "$(json_opt "$(mount_field FSTYPE)")"
+    printf '  "target_mount_options": %s,\n' "$(json_opt "$(mount_field OPTIONS)")"
+    printf '  "target_source_device": %s,\n' "$(json_opt "$src")"
+    printf '  "target_free_kib": %s,\n' "$(json_num "$free_kib")"
+    printf '  "io_scheduler": %s,\n' "$(json_opt "$scheduler")"
+    printf '  "nerofs_commit": %s,\n' "$(json_opt "$commit")"
+    printf '  "nerofs_commit_source": %s,\n' "$(json_opt "$commit_src")"
+    printf '  "nerofs_tree_dirty": %s,\n' "$(json_opt "$dirty")"
+    printf '  "scenario_file": %s,\n' "$(json_str "scenario.$kind")"
     printf '  "tool_version": %s\n' "$(json_str "$(head -n1 "$env_dir/tool-version.txt")")"
     printf '}\n'
 } >"$result/meta.json"
