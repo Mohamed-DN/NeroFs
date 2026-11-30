@@ -10,6 +10,7 @@
 //! waiter. Records written while a sync runs are covered by the next batch. A failed sync fails
 //! the journal for good (INV-2), and every waiter gets [`ErrorKind::ReadOnly`].
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 use nerofs_core::durability::Durability;
@@ -31,6 +32,8 @@ struct State<D: JournalDir> {
 pub struct GroupCommit<D: JournalDir> {
     state: Mutex<State<D>>,
     synced: Condvar,
+    /// Shadow of the durable LSN for lock-free readers ([`GroupCommit::durable_lsn`], R-1.5-15).
+    durable: AtomicU64,
 }
 
 impl<D: JournalDir> std::fmt::Debug for GroupCommit<D> {
@@ -50,6 +53,7 @@ impl<D: JournalDir> GroupCommit<D> {
     /// Shares `journal`.
     #[must_use]
     pub fn new(journal: Journal<D>) -> Self {
+        let durable = AtomicU64::new(journal.durable_lsn().get());
         Self {
             state: Mutex::new(State {
                 journal,
@@ -57,11 +61,25 @@ impl<D: JournalDir> GroupCommit<D> {
                 exclusive_waiting: 0,
             }),
             synced: Condvar::new(),
+            durable,
         }
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State<D>>> {
         self.state.lock().map_err(|_| poisoned())
+    }
+
+    fn publish(&self, g: &State<D>) {
+        self.durable
+            .fetch_max(g.journal.durable_lsn().get(), Ordering::Release);
+    }
+
+    /// The highest LSN known to be durable, without waiting for an in-flight fsync (for the VFS
+    /// applier, which applies only durable records, R-1.3-3). It may lag the journal briefly but
+    /// never runs ahead of it.
+    #[must_use]
+    pub fn durable_lsn(&self) -> Lsn {
+        Lsn::new(self.durable.load(Ordering::Acquire))
     }
 
     /// As [`Journal::append`], batching the fsync with concurrent callers.
@@ -85,6 +103,8 @@ impl<D: JournalDir> GroupCommit<D> {
             self.synced.notify_all();
         }
         let lsn = g.journal.append_unsynced(kind, payload, durability)?;
+        // A segment roll inside the append can advance the durable LSN.
+        self.publish(&g);
         if durability == Durability::LocalDurable {
             self.wait_durable(g, lsn)?;
         }
@@ -129,6 +149,7 @@ impl<D: JournalDir> GroupCommit<D> {
             };
             g.syncing = false;
             let finished = g.journal.finish_sync(target, result);
+            self.publish(&g);
             self.synced.notify_all();
             finished?;
         }
@@ -151,6 +172,7 @@ impl<D: JournalDir> GroupCommit<D> {
         }
         g.exclusive_waiting -= 1;
         let result = f(&mut g.journal);
+        self.publish(&g);
         // Waiters held back for this call may now start the next fsync.
         self.synced.notify_all();
         result
