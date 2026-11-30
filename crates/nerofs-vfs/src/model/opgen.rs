@@ -137,6 +137,9 @@ pub enum Outcome {
     Done,
     /// The operation failed with this kind.
     Err(ErrorKind),
+    /// The operation hit the model-only file-size cap `MAX_MATERIALIZED`; a correct VFS may
+    /// succeed here, so the harness must never generate such an operation.
+    ModelLimit,
 }
 
 fn fold<T>(r: Result<T, ErrorKind>, ok: impl FnOnce(T) -> Outcome) -> Outcome {
@@ -148,6 +151,16 @@ fn fold<T>(r: Result<T, ErrorKind>, ok: impl FnOnce(T) -> Outcome) -> Outcome {
 
 /// Runs `op` on `model`, reading time from `clock` once if the operation needs it.
 pub fn apply(model: &mut Model, op: &Op, clock: &dyn Clock) -> Outcome {
+    let hits = model.model_limit_hits();
+    let outcome = dispatch(model, op, clock);
+    if model.model_limit_hits() > hits {
+        Outcome::ModelLimit
+    } else {
+        outcome
+    }
+}
+
+fn dispatch(model: &mut Model, op: &Op, clock: &dyn Clock) -> Outcome {
     match op {
         Op::Lookup { dir, name } => fold(model.lookup(*dir, name), Outcome::Attr),
         Op::Getattr { ino } => fold(model.getattr(*ino), Outcome::Attr),
@@ -354,7 +367,7 @@ fn gen_rename(m: &Model, d: &mut Draw<'_>) -> Op {
             dname,
         };
     };
-    match d.below(4) {
+    match d.below(5) {
         // Into itself or a descendant (when the source is a directory).
         0 => {
             let inside: Vec<InodeId> = dirs
@@ -394,6 +407,24 @@ fn gen_rename(m: &Model, d: &mut Draw<'_>) -> Op {
                 sdir,
                 sname,
                 ddir: sdir,
+                dname,
+            }
+        }
+        // Onto the entry that names an ancestor of the source directory.
+        3 => {
+            let ancestors: Vec<(InodeId, Vec<u8>)> = entries
+                .iter()
+                .filter(|(_, _, child)| is_under(m, sdir, *child))
+                .map(|(p, n, _)| (*p, n.clone()))
+                .collect();
+            let (ddir, dname) = d
+                .pick(&ancestors)
+                .cloned()
+                .unwrap_or_else(|| (sdir, gen_name(d)));
+            Op::Rename {
+                sdir,
+                sname,
+                ddir,
                 dname,
             }
         }
@@ -444,20 +475,35 @@ pub fn generate_op(rng: &mut dyn Rng, model: &Model) -> Op {
         }
         29..=40 => {
             let ino = gen_id(model, &mut d, Some(false));
+            let len = if d.chance(1) {
+                usize::try_from(MAX_IO).unwrap_or(0).saturating_add(1)
+            } else {
+                usize::try_from(d.below(20)).unwrap_or(0)
+            };
+            // Never an offset that lands in the model-only size cap: near the maximum the write
+            // is empty (Ok) or ends above MAX_FILE_SIZE (InvalidArgument).
             let offset = if d.chance(2) {
-                MAX_FILE_SIZE.saturating_sub(1)
+                let len64 = u64::try_from(len).unwrap_or(0);
+                MAX_FILE_SIZE
+                    .saturating_add(1)
+                    .saturating_sub(len64)
+                    .saturating_add(d.below(3))
             } else if d.chance(1) {
                 u64::MAX
+            } else if d.chance(5) {
+                d.below(65_536)
             } else {
                 d.below(40)
             };
-            let len = usize::try_from(d.below(20)).unwrap_or(0);
             let mut data = vec![0u8; len];
-            if d.rng.fill_bytes(&mut data).is_err() {
+            // Oversized writes stay zero-filled: they only exercise the length check.
+            if len <= 64 && d.rng.fill_bytes(&mut data).is_err() {
                 data.clear();
             }
-            let class = if d.chance(5) {
+            let class = if d.chance(3) {
                 Durability::ReplicatedDurable
+            } else if d.chance(3) {
+                Durability::RemoteDurable
             } else if d.chance(50) {
                 Durability::Volatile
             } else {
@@ -479,7 +525,11 @@ pub fn generate_op(rng: &mut dyn Rng, model: &Model) -> Op {
             };
             Op::Read {
                 ino,
-                offset: d.below(40),
+                offset: if d.chance(5) {
+                    d.below(65_536)
+                } else {
+                    d.below(40)
+                },
                 len,
             }
         }
@@ -488,6 +538,8 @@ pub fn generate_op(rng: &mut dyn Rng, model: &Model) -> Op {
             let size = if d.chance(40) {
                 Some(if d.chance(2) {
                     MAX_FILE_SIZE.saturating_add(1)
+                } else if d.chance(5) {
+                    d.below(65_536)
                 } else {
                     d.below(40)
                 })

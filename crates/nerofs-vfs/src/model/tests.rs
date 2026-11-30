@@ -1232,6 +1232,19 @@ fn same_seed_gives_same_ops_and_outcomes() {
     assert_ne!(run_sequence(1, 300), run_sequence(2, 300));
 }
 
+/// Failure context, formatted only when an assertion fails (an op may carry megabytes of data).
+struct Ctx<'a>(u64, usize, &'a Op, &'a Outcome);
+
+impl std::fmt::Display for Ctx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "seed {} step {}: {:?} -> {:?}",
+            self.0, self.1, self.2, self.3
+        )
+    }
+}
+
 #[test]
 fn random_sequences_stay_self_consistent() {
     for seed in 0..2_000u64 {
@@ -1245,7 +1258,7 @@ fn random_sequences_stay_self_consistent() {
             let before = model.all_attrs();
             let next_before = model.next_inode();
             let outcome = apply(&mut model, &op, &clock);
-            let ctx = format!("seed {seed} step {step}: {op:?} -> {outcome:?}");
+            let ctx = Ctx(seed, step, &op, &outcome);
             let checked = model.check_invariants();
             assert!(checked.is_ok(), "{ctx}: {checked:?}");
             match (&op, &outcome) {
@@ -1344,4 +1357,44 @@ fn generator_reaches_the_interesting_cases() {
     ] {
         assert!(seen.contains(want), "generator never produced: {want}");
     }
+}
+
+#[test]
+fn generator_never_hits_the_model_limit() {
+    for seed in 0..2_000u64 {
+        let clock = ManualClock::new(T0_SECS * 1_000_000_000);
+        let mut model = Model::new(&clock);
+        let mut rng = SeededRng::new(seed);
+        for _ in 0..50 {
+            let op = generate_op(&mut rng, &model);
+            clock.advance(Duration::from_millis(1));
+            let outcome = apply(&mut model, &op, &clock);
+            assert!(outcome != Outcome::ModelLimit, "seed {seed}");
+        }
+        assert_eq!(model.model_limit_hits(), 0, "seed {seed}");
+    }
+}
+
+#[test]
+fn model_limit_is_reported_distinctly() {
+    let mut fx = Fx::new();
+    let f = fx.create(ROOT, b"f");
+    let far = super::MAX_MATERIALIZED;
+    let w = Op::Write {
+        ino: f.ino,
+        offset: far,
+        data: vec![1],
+        class: Durability::Volatile,
+    };
+    assert_eq!(apply(&mut fx.m, &w, &fx.c), Outcome::ModelLimit);
+    let s = Op::Setattr {
+        ino: f.ino,
+        set: SetAttr {
+            size: Some(far + 1),
+            ..SetAttr::default()
+        },
+    };
+    assert_eq!(apply(&mut fx.m, &s, &fx.c), Outcome::ModelLimit);
+    assert_eq!(fx.m.model_limit_hits(), 2);
+    assert_eq!(fx.attr(f.ino), f, "a refused op changes nothing");
 }

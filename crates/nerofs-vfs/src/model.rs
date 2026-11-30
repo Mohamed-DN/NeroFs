@@ -17,6 +17,12 @@
 //! [`MAX_MATERIALIZED`] bytes is refused with `NoSpace`, a kind the production VFS can also
 //! return. All limits of the brief are still checked first.
 //!
+//! Constraint for the 1.6a harness: [`MAX_MATERIALIZED`] is a limit of the model only. An
+//! operation whose outcome depends on it (a write or size change ending above 256 MiB but at most
+//! [`MAX_FILE_SIZE`]) must never be generated; [`apply`] reports such a case as
+//! [`Outcome::ModelLimit`] and [`Model::model_limit_hits`] counts it. [`generate_op`] never
+//! produces one.
+//!
 //! The module is compiled for tests and under the `test-util` feature only.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -217,6 +223,8 @@ pub struct Model {
     nodes: BTreeMap<InodeId, Node>,
     /// Next id to hand out; `None` once the id space is exhausted.
     next: Option<InodeId>,
+    /// How often an operation hit [`MAX_MATERIALIZED`] (a model limit, not a VFS behaviour).
+    limit_hits: u64,
 }
 
 impl Model {
@@ -244,7 +252,15 @@ impl Model {
         Self {
             nodes,
             next: InodeId::ROOT.checked_next(),
+            limit_hits: 0,
         }
+    }
+
+    /// Number of operations so far that were refused only because of [`MAX_MATERIALIZED`].
+    /// A harness must keep this at 0 (see the module docs).
+    #[must_use]
+    pub fn model_limit_hits(&self) -> u64 {
+        self.limit_hits
     }
 
     /// The id the next `create` or `mkdir` will use (`None` when exhausted).
@@ -523,6 +539,7 @@ impl Model {
             return Ok(written);
         }
         if end > MAX_MATERIALIZED {
+            self.limit_hits += 1;
             return Err(ErrorKind::NoSpace);
         }
         let start = usize::try_from(offset).map_err(|_| ErrorKind::NoSpace)?;
@@ -572,7 +589,10 @@ impl Model {
         }
         let size_changed = set.size.is_some_and(|s| s != node.size);
         let new_len = match set.size {
-            Some(s) if s > MAX_MATERIALIZED => return Err(ErrorKind::NoSpace),
+            Some(s) if s > MAX_MATERIALIZED => {
+                self.limit_hits += 1;
+                return Err(ErrorKind::NoSpace);
+            }
             Some(s) => Some(usize::try_from(s).map_err(|_| ErrorKind::NoSpace)?),
             None => None,
         };
@@ -790,6 +810,12 @@ impl Model {
         for (&id, n) in &self.nodes {
             if n.change == 0 {
                 return Err(format!("{id}: change counter is 0"));
+            }
+            if n.mode > MAX_MODE {
+                return Err(format!("{id}: mode above 0o7777"));
+            }
+            if n.btime > n.ctime {
+                return Err(format!("{id}: btime is after ctime"));
             }
             if self.next.is_some_and(|nx| id >= nx) {
                 return Err(format!("{id}: id is not below the next id"));
