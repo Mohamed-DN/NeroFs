@@ -95,7 +95,7 @@
 
 ## 6. Environment notes
 
-- **Build and test environment (2026-11-30):** lab VM `nerofs-lab` on the owner's Proxmox
+- **Build and test environment (2026-11-30):** the lab VM on the owner's Proxmox
   (authorized by the owner; Debian 13, 8 vCPU, 8 GiB RAM, separate virtual disks for journal,
   metadata and data), Rust 1.100.1 pinned in `rust-toolchain.toml`. GitHub Actions runs the G1
   gate on Linux x86_64 and aarch64 for every push.
