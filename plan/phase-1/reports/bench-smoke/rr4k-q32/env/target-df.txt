@@ -1,2 +1,2 @@
-Filesystem     1024-blocks    Used Available Capacity Mounted on
-/dev/sda1         61713920 3599784  55556380       7% /
+total_kib used_kib available_kib
+61713920 4510168 54645996

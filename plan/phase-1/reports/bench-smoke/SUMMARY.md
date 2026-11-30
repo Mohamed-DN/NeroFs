@@ -2,14 +2,14 @@
 
 | result | scenario | op | IOPS | MiB/s | clat p50 (us) | clat p99 (us) | clat p99.9 (us) | fsync p99 (us) | fs | measured runtime (s) | commit |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|---:|---|
-| rr4k-q1 | rand-read-4k-qd1 | read | 5026 | 19.6 | 109.1 | 782.3 | 1351.7 | n/a | ext4 | 10.0 | b76c0b0c3869 |
-| rr4k-q32 | rand-read-4k-qd32 | read | 116240 | 454.1 | 252.9 | 501.8 | 749.6 | n/a | ext4 | 10.0 | b76c0b0c3869 |
-| rw4k-f | rand-write-4k-fsync | write | 709 | 2.8 | 24.4 | 60.7 | 90.6 | 2670.6 | ext4 | 10.0 | b76c0b0c3869 |
-| rw4k-g16 | rand-write-4k-group16 | write | 6456 | 25.2 | 8.2 | 42.2 | 171.0 | 4620.3 | ext4 | 10.0 | b76c0b0c3869 |
-| sr1m | seq-read-1m | read | 3060 | 3060.0 | 1237.0 | 1908.7 | 2506.8 | n/a | ext4 | 10.0 | b76c0b0c3869 |
-| sw1m | seq-write-1m | write | 233 | 233.2 | 659.5 | 15401.0 | 15925.2 | n/a | ext4 | 13.8 | b76c0b0c3869 |
-| sw4k-f | seq-write-4k-fsync | write | 685 | 2.7 | 13.6 | 43.8 | 110.1 | 3489.8 | ext4 | 10.0 | b76c0b0c3869 |
-| sw4k-g16 | seq-write-4k-group16 | write | 8444 | 33.0 | 6.2 | 35.1 | 75.3 | 3817.5 | ext4 | 10.0 | b76c0b0c3869 |
+| rr4k-q1 | rand-read-4k-qd1 | read | 9385 | 36.7 | 85.5 | 569.3 | 700.4 | n/a | ext4 | 10.0 | 586dd3f45306 |
+| rr4k-q32 | rand-read-4k-qd32 | read | 113196 | 442.2 | 268.3 | 497.7 | 667.6 | n/a | ext4 | 10.0 | 586dd3f45306 |
+| rw4k-f | rand-write-4k-fsync | write | 754 | 2.9 | 15.3 | 51.5 | 288.8 | 2965.5 | ext4 | 10.0 | 586dd3f45306 |
+| rw4k-g16 | rand-write-4k-group16 | write | 6650 | 26.0 | 5.2 | 33.0 | 220.2 | 4489.2 | ext4 | 10.0 | 586dd3f45306 |
+| sr1m | seq-read-1m | read | 3006 | 3006.6 | 1253.4 | 1843.2 | 4816.9 | n/a | ext4 | 10.0 | 586dd3f45306 |
+| sw1m | seq-write-1m | write | 371 | 371.1 | 692.2 | 2834.4 | 23724.0 | n/a | ext4 | 16.4 | 586dd3f45306 |
+| sw4k-f | seq-write-4k-fsync | write | 809 | 3.2 | 12.9 | 44.8 | 78.3 | 1843.2 | ext4 | 10.0 | 586dd3f45306 |
+| sw4k-g16 | seq-write-4k-group16 | write | 11415 | 44.6 | 3.2 | 21.9 | 53.5 | 1925.1 | ext4 | 10.0 | 586dd3f45306 |
 
 ## Per configuration (median and spread over runs)
 
@@ -17,13 +17,13 @@ Runs are grouped by scenario, filesystem, kernel, requested runtime and commit.
 
 | scenario | fs | kernel | runtime (s) | commit | runs | IOPS median | IOPS min | IOPS max | MiB/s median | clat p99 median (us) |
 |---|---|---|---:|---|---:|---:|---:|---:|---:|---:|
-| rand-read-4k-qd1 | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | b76c0b0c3869 | 1 | 5026 | 5026 | 5026 | 19.6 | 782.3 |
-| rand-read-4k-qd32 | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | b76c0b0c3869 | 1 | 116240 | 116240 | 116240 | 454.1 | 501.8 |
-| rand-write-4k-fsync | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | b76c0b0c3869 | 1 | 709 | 709 | 709 | 2.8 | 60.7 |
-| rand-write-4k-group16 | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | b76c0b0c3869 | 1 | 6456 | 6456 | 6456 | 25.2 | 42.2 |
-| seq-read-1m | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | b76c0b0c3869 | 1 | 3060 | 3060 | 3060 | 3060.0 | 1908.7 |
-| seq-write-1m | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | b76c0b0c3869 | 1 | 233 | 233 | 233 | 233.2 | 15401.0 |
-| seq-write-4k-fsync | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | b76c0b0c3869 | 1 | 685 | 685 | 685 | 2.7 | 43.8 |
-| seq-write-4k-group16 | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | b76c0b0c3869 | 1 | 8444 | 8444 | 8444 | 33.0 | 35.1 |
+| rand-read-4k-qd1 | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | 586dd3f45306 | 1 | 9385 | 9385 | 9385 | 36.7 | 569.3 |
+| rand-read-4k-qd32 | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | 586dd3f45306 | 1 | 113196 | 113196 | 113196 | 442.2 | 497.7 |
+| rand-write-4k-fsync | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | 586dd3f45306 | 1 | 754 | 754 | 754 | 2.9 | 51.5 |
+| rand-write-4k-group16 | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | 586dd3f45306 | 1 | 6650 | 6650 | 6650 | 26.0 | 33.0 |
+| seq-read-1m | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | 586dd3f45306 | 1 | 3006 | 3006 | 3006 | 3006.6 | 1843.2 |
+| seq-write-1m | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | 586dd3f45306 | 1 | 371 | 371 | 371 | 371.1 | 2834.4 |
+| seq-write-4k-fsync | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | 586dd3f45306 | 1 | 809 | 809 | 809 | 3.2 | 44.8 |
+| seq-write-4k-group16 | ext4 | 6.12.90+deb13.1-cloud-amd64 | 10 | 586dd3f45306 | 1 | 11415 | 11415 | 11415 | 44.6 | 21.9 |
 
 Note: fewer than 5 runs for some scenarios; BENCHMARK_STRATEGY.md section 1 requires at least 5 before publishing.
