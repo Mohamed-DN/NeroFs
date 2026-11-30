@@ -38,6 +38,8 @@ const DATASET: DatasetId = DatasetId::from_bytes([0x33; 16]);
 const KEYS: u64 = 2_000;
 const BATCH: u64 = 64;
 const CHECKPOINT_EVERY: u64 = 20;
+/// Records replayed per lazy commit during recovery (bounds the write overlay).
+const REPLAY_CHUNK: u64 = 4096;
 const CHILD_ENV: &str = "NEROFS_REPLAY_CHILD_DIR";
 
 fn key(n: u64) -> Vec<u8> {
@@ -68,6 +70,7 @@ fn recover(
     let journal_dir = FsDir::create(root.join("journal")).unwrap();
     let (mut journal, _) = Journal::open(journal_dir, DATASET, options(), applied).unwrap();
     let mut w = engine.write().unwrap();
+    let mut pending = 0u64;
     for record in journal.replay(Lsn::new(applied.get() + 1)).unwrap() {
         let r = record.unwrap();
         assert_eq!(
@@ -78,6 +81,12 @@ fn recover(
         );
         w.put(&key(r.lsn.get()), &r.payload).unwrap();
         w.set_applied_lsn(r.lsn).unwrap();
+        pending += 1;
+        if pending.is_multiple_of(REPLAY_CHUNK) {
+            // bound the overlay: commit lazily every chunk, then take a new transaction
+            w.commit(Commit::Lazy).unwrap();
+            w = engine.write().unwrap();
+        }
     }
     w.commit(Commit::Checkpoint).unwrap();
     let checkpoint = engine.read().unwrap().applied_lsn().unwrap();
@@ -121,6 +130,8 @@ fn replay_child() {
         .unwrap();
         if checkpoint {
             journal.retire_before(Lsn::new(durable.get() + 1)).unwrap();
+            writeln!(out, "CKPT {}", durable.get()).unwrap();
+            out.flush().unwrap();
         }
     }
 }
@@ -138,6 +149,7 @@ fn sigkill_then_replay_rebuilds_the_exact_state() {
     std::fs::create_dir_all(tmp.path().join("meta")).unwrap();
     let exe = std::env::current_exe().unwrap();
     let mut acked = 0u64;
+    let mut checkpointed = 0u64;
     let mut seed = 0x1234_5678_u64;
     for i in 0..iterations {
         let mut child = Command::new(&exe)
@@ -148,17 +160,18 @@ fn sigkill_then_replay_rebuilds_the_exact_state() {
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
-        let seen = Arc::new(Mutex::new(0u64));
+        let seen = Arc::new(Mutex::new((0u64, 0u64)));
         let reader = {
             let seen = Arc::clone(&seen);
             std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if let Some(n) = line
-                        .strip_prefix("ACK ")
-                        .and_then(|n| n.parse::<u64>().ok())
-                    {
-                        let mut s = seen.lock().unwrap();
-                        *s = (*s).max(n);
+                    let parse = |p: &str| line.strip_prefix(p).and_then(|n| n.parse::<u64>().ok());
+                    let mut s = seen.lock().unwrap();
+                    if let Some(n) = parse("ACK ") {
+                        s.0 = s.0.max(n);
+                    }
+                    if let Some(n) = parse("CKPT ") {
+                        s.1 = s.1.max(n);
                     }
                 }
             })
@@ -174,7 +187,19 @@ fn sigkill_then_replay_rebuilds_the_exact_state() {
         child.kill().unwrap();
         child.wait().unwrap();
         reader.join().unwrap();
-        acked = acked.max(*seen.lock().unwrap());
+        let (seen_ack, seen_ckpt) = *seen.lock().unwrap();
+        acked = acked.max(seen_ack);
+        checkpointed = checkpointed.max(seen_ckpt);
+
+        // Crash contract: right after open, before any replay, the engine is at or after the
+        // last checkpoint the child reported.
+        let first = redb_engine::open(&tmp.path().join("meta")).unwrap();
+        let at_open = first.read().unwrap().applied_lsn().unwrap().get();
+        assert!(
+            at_open >= checkpointed,
+            "iteration {i}: engine opened at {at_open}, last checkpoint was {checkpointed}"
+        );
+        drop(first);
 
         let (engine, journal) = recover(tmp.path());
         let end = journal.last_lsn().get();
