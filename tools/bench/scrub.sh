@@ -42,7 +42,7 @@ for pair in "home:$home" "host:$host" "user:$user"; do
 done
 args+=(-e 's#\b[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\b#<ip>#g')
 
-abs_path_re='(^|[[:space:]"=:(])/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]*'
+abs_path_re='(^|[[:space:]"=:(])/[A-Za-z0-9._-]+[A-Za-z0-9._/-]*'
 ip_re='\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b'
 
 for dir in "$@"; do
@@ -58,7 +58,10 @@ for dir in "$@"; do
             echo "scrub: leftover IP address in $f" >&2
             status=1
         fi
-        if grep -E "$abs_path_re" "$f" | grep -qvE '(^|[[:space:]"=:(])/(dev|proc|sys)/'; then
+        # Capture first: a pipe into grep -q can SIGPIPE the producer and hide a leftover.
+        paths="$(grep -oE "$abs_path_re" "$f" || true)"
+        bad="$(printf '%s\n' "$paths" | grep -vE '^[^/]*/(dev|proc|sys)(/|$)' || true)"
+        if [[ -n "${bad//[[:space:]]/}" ]]; then
             echo "scrub: leftover absolute path in $f" >&2
             status=1
         fi

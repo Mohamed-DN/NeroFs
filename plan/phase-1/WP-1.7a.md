@@ -102,3 +102,12 @@ host metrics sampling, the TOML scenario format and VM provisioning described in
     (`create_on_open`, `fallocate=none`) is left to 1.7b if the journal needs it. Cost if wrong: add one scenario.
 14. **`docs/BENCHMARK_STRATEGY.md` line 3 points to the dev-VM smoke run** (only that sentence
     changed); the "not publishable" caveat stays.
+
+## Fix round 2 rulings
+
+15. **`target-df.txt` keeps only total, used and available KiB**, never the mount point, and the
+    scrub treats any absolute path, including single-component ones such as `/srv`, as a leftover
+    (except `/dev`, `/proc`, `/sys`). Why: the first round left a mount point in a raw file. Cost if
+    wrong: none.
+16. **The scratch directory is created before the result directory**, so a failed setup leaves no
+    empty result behind.

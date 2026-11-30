@@ -45,7 +45,7 @@ All `fio` scenarios use one job, a 1 GiB file, 2 s ramp time and `-t` seconds of
 | Scenario | Pattern | Durability |
 |---|---|---|
 | `seq-read-1m` | sequential read 1 MiB, O_DIRECT, QD 4 | n/a |
-| `seq-write-1m` | sequential write 1 MiB, buffered, wraps over 1 GiB | one `fdatasync` at the end, outside the timed window; bandwidth mostly shows page cache and writeback, not a durable ceiling |
+| `seq-write-1m` | sequential write 1 MiB, buffered, wraps over 1 GiB | one `fdatasync` at the end; the flush tail is inside the measured time (it exceeds the requested runtime), so bandwidth mixes cache speed and the final flush, not a durable ceiling |
 | `rand-read-4k-qd1` | random read 4 KiB, O_DIRECT, QD 1 | n/a |
 | `rand-read-4k-qd32` | random read 4 KiB, O_DIRECT, QD 32 | n/a |
 | `rand-write-4k-fsync` | random 4 KiB overwrite, buffered | `fdatasync` after every write |

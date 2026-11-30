@@ -86,11 +86,13 @@ stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$outroot"
 outroot="$(cd "$outroot" && pwd)"
 result="$outroot/$scenario-$stamp"
-# No -p: an existing result directory is an error, results are append-only.
-mkdir "$result"
+# The scratch directory is created first and removed by the trap on any failure, so a failed
+# setup leaves no empty result directory behind.
 work="$target/.bench-work-$scenario-$$"
 mkdir "$work"
 trap 'rm -rf "$work"' EXIT
+# No -p: an existing result directory is an error, results are append-only.
+mkdir "$result"
 
 # --- environment capture (raw files first, meta.json summarises them) -----------------------
 env_dir="$result/env"
@@ -103,7 +105,11 @@ cp /proc/meminfo "$env_dir/meminfo.txt" 2>/dev/null || true
 if command -v findmnt >/dev/null 2>&1; then
     findmnt -T "$target" -o SOURCE,FSTYPE,OPTIONS -P >"$env_dir/target-mount.txt" || true
 fi
-df -Pk "$target" >"$env_dir/target-df.txt" 2>/dev/null || true
+# Only the numbers are kept (total, used, available in KiB), never the mount point.
+{
+    echo "total_kib used_kib available_kib"
+    df -Pk "$target" | awk 'NR==2 {print $2, $3, $4}'
+} >"$env_dir/target-df.txt" 2>/dev/null || true
 # Version is recorded only when the version command succeeds.
 if "$tool" --version >"$env_dir/tool-version.txt" 2>/dev/null; then
     :
@@ -139,7 +145,7 @@ read_first() { # first line of a file, empty on failure
 cpu_model="$(sed -n 's/^Model name:[[:space:]]*//p' "$env_dir/lscpu.txt" 2>/dev/null | head -n1 || true)"
 cpu_count="$(nproc 2>/dev/null || true)"
 mem_kib="$(sed -n 's/^MemTotal:[[:space:]]*\([0-9]*\) kB/\1/p' "$env_dir/meminfo.txt" 2>/dev/null || true)"
-free_kib="$(awk 'NR==2 {print $4}' "$env_dir/target-df.txt" 2>/dev/null || true)"
+free_kib="$(awk 'NR==2 {print $3}' "$env_dir/target-df.txt" 2>/dev/null || true)"
 governor="$(read_first /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
 
 # I/O scheduler of the block device behind the target (partition or whole disk).
