@@ -85,6 +85,7 @@ jobs:
       - run: bash scripts/check-unsafe.sh
       - run: bash scripts/check-crate-graph.sh
       - run: shellcheck scripts/*.sh
+      - run: shellcheck tools/bench/*.sh
 
   fuzz:
     # G5 smoke run of every fuzz target; long runs happen on the lab VM (WP-1.6c).

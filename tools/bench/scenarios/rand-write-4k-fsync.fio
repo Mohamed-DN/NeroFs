@@ -1,0 +1,23 @@
+; SPDX-License-Identifier: AGPL-3.0-only
+; Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+; Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+;
+; Random 4 KiB write, buffered, fdatasync after every write: worst-case durable small write.
+; TARGET and RUNTIME come from tools/bench/run.sh through the environment.
+
+[global]
+filename=${TARGET}/bench.dat
+size=1g
+time_based=1
+runtime=${RUNTIME}
+ramp_time=2
+group_reporting=1
+numjobs=1
+randrepeat=0
+random_generator=tausworthe64
+rw=randwrite
+bs=4k
+direct=0
+ioengine=psync
+fdatasync=1
+[rand-write-4k-fsync]
