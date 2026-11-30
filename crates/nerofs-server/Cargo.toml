@@ -15,6 +15,13 @@ path = "src/main.rs"
 
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
+nerofs-core = { path = "../nerofs-core" }
+# Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std", "ansi", "json"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

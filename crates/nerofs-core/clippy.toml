@@ -1,0 +1,65 @@
+# Clippy settings for nerofs-core only (clippy reads the nearest clippy.toml, so the workspace
+# settings are repeated here).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Determinism and embeddability seams (ROADMAP A11, BACKLOG I-34/I-35): core never reads the
+# clocks, the OS random source, the filesystem or the environment directly. Time goes through
+# `time::Clock`, randomness through `rand::Rng`; I/O belongs to the storage crate's IoBackend and
+# to the application. The two seam implementations carry a local `#[allow]` with a reason.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "use nerofs_core::time::Clock" },
+    { path = "std::time::Instant::now", reason = "use nerofs_core::time::Clock" },
+    { path = "std::thread::sleep", reason = "core never blocks on time" },
+    { path = "getrandom::fill", reason = "use nerofs_core::rand::Rng" },
+    { path = "getrandom::fill_uninit", reason = "use nerofs_core::rand::Rng" },
+    { path = "getrandom::u32", reason = "use nerofs_core::rand::Rng" },
+    { path = "getrandom::u64", reason = "use nerofs_core::rand::Rng" },
+    { path = "std::env::var", reason = "configuration comes from nerofs_core::config" },
+    { path = "std::env::var_os", reason = "configuration comes from nerofs_core::config" },
+    { path = "std::env::vars", reason = "configuration comes from nerofs_core::config" },
+    { path = "std::env::vars_os", reason = "configuration comes from nerofs_core::config" },
+    { path = "std::env::args", reason = "configuration comes from nerofs_core::config" },
+    { path = "std::env::args_os", reason = "configuration comes from nerofs_core::config" },
+    { path = "std::env::current_dir", reason = "core does no I/O" },
+    { path = "std::env::set_current_dir", reason = "core does no I/O" },
+    { path = "std::env::set_var", reason = "no global state in core" },
+    { path = "std::env::remove_var", reason = "no global state in core" },
+    { path = "std::env::temp_dir", reason = "core does no I/O" },
+    { path = "std::fs::read", reason = "core does no I/O" },
+    { path = "std::fs::read_to_string", reason = "core does no I/O" },
+    { path = "std::fs::read_dir", reason = "core does no I/O" },
+    { path = "std::fs::read_link", reason = "core does no I/O" },
+    { path = "std::fs::write", reason = "core does no I/O" },
+    { path = "std::fs::metadata", reason = "core does no I/O" },
+    { path = "std::fs::symlink_metadata", reason = "core does no I/O" },
+    { path = "std::fs::exists", reason = "core does no I/O" },
+    { path = "std::fs::canonicalize", reason = "core does no I/O" },
+    { path = "std::fs::copy", reason = "core does no I/O" },
+    { path = "std::fs::rename", reason = "core does no I/O" },
+    { path = "std::fs::hard_link", reason = "core does no I/O" },
+    { path = "std::fs::create_dir", reason = "core does no I/O" },
+    { path = "std::fs::create_dir_all", reason = "core does no I/O" },
+    { path = "std::fs::remove_file", reason = "core does no I/O" },
+    { path = "std::fs::remove_dir", reason = "core does no I/O" },
+    { path = "std::fs::remove_dir_all", reason = "core does no I/O" },
+    { path = "std::fs::set_permissions", reason = "core does no I/O" },
+    { path = "std::fs::File::open", reason = "core does no I/O" },
+    { path = "std::fs::File::create", reason = "core does no I/O" },
+    { path = "std::fs::File::options", reason = "core does no I/O" },
+    { path = "std::fs::OpenOptions::new", reason = "core does no I/O" },
+    { path = "std::fs::OpenOptions::open", reason = "core does no I/O" },
+    { path = "std::process::Command::new", reason = "core does no I/O" },
+    { path = "std::process::exit", reason = "only the application ends the process" },
+]
+disallowed-types = [
+    { path = "std::time::SystemTime", reason = "use nerofs_core::time::Timestamp" },
+    { path = "std::time::Instant", reason = "use nerofs_core::time::MonoInstant" },
+    { path = "std::fs::File", reason = "core does no I/O" },
+    { path = "std::fs::OpenOptions", reason = "core does no I/O" },
+    { path = "std::fs::DirEntry", reason = "core does no I/O" },
+    { path = "std::process::Command", reason = "core does no I/O" },
+    { path = "std::net::TcpListener", reason = "listeners belong to the application (ADR-0008)" },
+    { path = "std::net::TcpStream", reason = "core does no I/O" },
+    { path = "std::net::UdpSocket", reason = "core does no I/O" },
+]

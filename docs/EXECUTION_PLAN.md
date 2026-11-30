@@ -129,7 +129,7 @@ ends with G6. Steps inside a phase run in the listed order unless marked *parall
 | Step | Work packages | Gates | Depends on |
 |---|---|---|---|
 | **1.0 Build environment and CI** | 1.0a Rust toolchain pinned (`rust-toolchain.toml`, edition 2024, MSRV); 1.0b Cargo workspace with the 9 crates, workspace lints; 1.0c CI workflow (G1 checks), `deny.toml`, header and unsafe check scripts, gitleaks config; 1.0d dev container definition | G1 working on an empty workspace; G3 | Owner choice of local environment (§6) |
-| **1.1 Core** | 1.1a ids and error model; 1.1b `Clock`/`Rng` seams (A11); 1.1c config loading (TOML, schema-validated, unknown keys rejected) + fuzz target; 1.1d durability classes; 1.1e tracing + metrics endpoint | G3, G5 (config decoder fuzz) | 1.0 |
+| **1.1 Core** | 1.1a ids and error model; 1.1b `Clock`/`Rng` seams (A11); 1.1c config loading (TOML, schema-validated, unknown keys rejected) + fuzz target; 1.1d durability classes; 1.1e tracing setup + metrics registry (the HTTP endpoint opens with the network gate in 3.0, ADR-0008) | G3, G5 (config decoder fuzz) | 1.0 |
 | **1.2 Journal** `integrity` | 1.2a segment and record format with version and CRC32C; 1.2b append + group commit; 1.2c sticky fsync failure (A5); 1.2d recovery with torn-tail truncation; 1.2e checkpoints; 1.2f fuzz target for the record decoder | G3, **G4**, G5 | 1.1 |
 | **1.3 Metadata** `integrity` | 1.3a `MetadataEngine` trait + conformance suite; 1.3b engine spike: redb vs RocksDB vs SQLite (report with raw data) → ADR-0004 decision (owner); 1.3c chosen engine implemented, passes conformance | G3, **G4** | 1.1; 1.3b *parallel* with 1.2 |
 | **1.4 Storage** `integrity` `security` | 1.4a `IoBackend` trait + blocking-pool backend; 1.4b Native File Mode plane confined to one directory (`openat2`); 1.4c path-confinement fuzz (A9) | G3, **G4**, G5 | 1.1; *parallel* with 1.3 |
@@ -155,7 +155,7 @@ ends with G6. Steps inside a phase run in the listed order unless marked *parall
 
 | Step | Content | Gates |
 |---|---|---|
-| 3.0 Network gate | `StaticFabric`, listener-to-zone binding, deny by default (ADR-0008) — before any listener | G3, G5 |
+| 3.0 Network gate | `StaticFabric`, listener-to-zone binding, deny by default (ADR-0008) — before any listener; then the Prometheus endpoint on the management zone (moved from 1.1e) | G3, G5 |
 | 3.1 NFSv3 | ONC RPC/XDR, NFSv3, MOUNT, NLM/NSM; parity cases recorded from DittoFS | G3, G5, parity diff |
 | 3.2 Auth | local + LDAP providers; GSS spike → ADR (Kerberos) | G3, G5 |
 | 3.3 SMB 3.1.1 | negotiate/session/tree, signing, encryption, oplocks, leases V1/V2 | G3, G5, interop |

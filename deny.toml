@@ -35,7 +35,11 @@ allow = [
 # Not allowed (LICENSE_COMPLIANCE.md §2): GPL-2.0-only, CDDL-1.0, SSPL-1.0, BUSL-1.1, any
 # "non-commercial" license, and unknown licenses. LGPL/GPL-3.0/AGPL dependencies are compatible
 # but need an ADR first (rule 4), so they are not on the allow-list by default.
-exceptions = []
+# NCSA (University of Illinois/LLVM, permissive, GPL-compatible) only for the libFuzzer wrapper,
+# which lives in the fuzz workspace and is never shipped (LICENSE_COMPLIANCE.md §2).
+exceptions = [
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
 unused-allowed-license = "allow"
 
 [licenses.private]

@@ -1,0 +1,24 @@
+# Fuzz targets (cargo-fuzz, libFuzzer; needs a nightly toolchain: see .github/workflows/ci.yml).
+# Own workspace so the stable workspace never builds libFuzzer.
+[package]
+name = "nerofs-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+nerofs-core = { path = "../crates/nerofs-core" }
+
+[[bin]]
+name = "config_decode"
+path = "fuzz_targets/config_decode.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

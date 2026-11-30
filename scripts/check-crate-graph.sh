@@ -43,6 +43,16 @@ for crate in $members; do
     done
 done
 
+# Test seams (ManualClock, SeededRng) must never reach a production build: the `test-util`
+# feature of nerofs-core may only be enabled by dev-dependencies (WP-1.1 ruling 6).
+leaks="$(jq -r '.packages[] | .name as $p | .dependencies[]
+    | select(.name == "nerofs-core" and .kind != "dev" and (.features | index("test-util")))
+    | $p' <<<"$metadata")"
+for crate in $leaks; do
+    echo "nerofs-core feature test-util enabled by a non-dev dependency in: $crate"
+    failures=$((failures + 1))
+done
+
 if (( failures > 0 )); then
     echo "check-crate-graph: $failures problem(s)"
     exit 1

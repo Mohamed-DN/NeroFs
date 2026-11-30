@@ -68,6 +68,11 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories bans licenses sources
+      - name: fuzz workspace (not shipped; same policy)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: fuzz/Cargo.toml
+          command: check advisories bans licenses sources
 
   hygiene:
     name: headers, unsafe inventory, crate graph
@@ -80,6 +85,32 @@ jobs:
       - run: bash scripts/check-unsafe.sh
       - run: bash scripts/check-crate-graph.sh
       - run: shellcheck scripts/*.sh
+
+  fuzz:
+    # G5 smoke run of every fuzz target; long runs happen on the lab VM (WP-1.6c).
+    name: fuzz smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      NIGHTLY: nightly-2026-11-28 # libFuzzer needs nightly; pinned like the stable toolchain
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - run: cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
+      - name: fuzz/Cargo.lock is up to date
+        run: cargo +"$NIGHTLY" metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
+      - name: config decoder, 60 s
+        run: |
+          mkdir -p fuzz/corpus/config_decode
+          cp config/nerofs.example.toml fuzz/corpus/config_decode/
+          cargo +"$NIGHTLY" fuzz run config_decode -- -max_total_time=60
+      - name: keep the crashing input
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
 
   secrets:
     name: secret scan

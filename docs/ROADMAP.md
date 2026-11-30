@@ -36,7 +36,9 @@ Scope:
 1. Cargo workspace with the 9 crates of `ARCHITECTURE.md` §6 (empty crates allowed only if they
    compile and contain their public trait definitions — no placeholder logic on any execution path).
 2. `nerofs-core`: ids, error model, config loading (TOML, schema-validated, unknown keys rejected),
-   durability classes, tracing setup, Prometheus endpoint.
+   durability classes, tracing setup, metrics registry in Prometheus format (the HTTP endpoint
+   opens with the network gate in Phase 3, step 3.0, because ADR-0008 allows no listener without a
+   bound zone).
 3. `nerofs-journal`: segments, records with CRC32C, group commit, sticky fsync failure, recovery
    with torn-tail truncation, checkpoints.
 4. `nerofs-metadata`: `MetadataEngine` trait, conformance suite, and the **engine spike** (redb,

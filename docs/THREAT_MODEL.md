@@ -198,6 +198,12 @@ Residual risk is what remains **after** the mitigation works as designed.
 | TM-MP-05 | A1 | X2 | Protocol confusion/smuggling: HTTP request smuggling on WebDAV/S3/API; XML entity expansion in PROPFIND/S3 XML bodies | M | H | Single HTTP stack (hyper) with strict parsing; XML parser with DTD/external entities disabled and size/depth limits; no XSLT | `sec_xxe`, `sec_http_smuggling` corpora | Dependency bug |
 | TM-MP-06 | A1 | X2 | Reserved/unsupported operations used to probe: NFSv4 `OP_ILLEGAL`, SMB ioctls, `FSCTL` surface | M | M | Unimplemented operations return explicit protocol errors (`NFS3ERR_NOTSUPP`, `STATUS_NOT_SUPPORTED`, AGENTS.md "no fake paths"); allow-list of FSCTLs | `sec_unsupported_ops` | — |
 
+### 4.6a Configuration input
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-CF-01 | A7, A5 | Admin or operator mistake; X7 through a tampered config-management pipeline | Malformed or hostile `nerofs.toml`: huge file, invalid UTF-8, deep nesting to overflow the parser stack, misspelt or inert keys that silently leave a weaker default in place, a file meant for a newer schema | L | M | Decoder in core (WP-1.1c): 1 MiB cap (the server reads at most limit + 1 bytes), UTF-8 check, TOML parser recursion limit, every table rejects unknown keys, required `config_version` with newer schemas refused; errors carry line and column; the server refuses to start on any error | `fuzz/fuzz_targets/config_decode.rs` (CI smoke + lab runs); `config::tests::deep_nesting_is_bounded_by_the_parser`; CLI tests in `nerofs-server/tests/cli.rs` | Anyone who can write `/etc/nerofs` can also choose valid but weak settings; that is an access-control problem (config directory root-owned, `DEPLOYMENT_ARCHITECTURE.md` §2) |
+
 ### 4.7 Ransomware
 
 | ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |

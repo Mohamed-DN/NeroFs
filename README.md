@@ -7,8 +7,9 @@ same data** over **SMB 3.1.1, NFSv3/v4.x, S3, WebDAV and SFTP**, with one identi
 model, deny-by-default access over private LAN and the NeroNet fabric, and a documented durability
 promise for every acknowledged write.
 
-> **Status: Phase 1 — foundation.** The Cargo workspace and the CI integrity gate exist; no storage
-> or protocol feature is implemented yet, so every feature is *Planned*.
+> **Status: Phase 1 — foundation.** The Cargo workspace, the CI integrity gate and the core types
+> (ids, errors, config decoder, durability classes, determinism seams) exist; no storage or
+> protocol feature is implemented yet, so every product feature is *Planned*.
 > How the work is staged and checked: [`docs/EXECUTION_PLAN.md`](docs/EXECUTION_PLAN.md).
 > Live status: [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md).
 

@@ -68,7 +68,7 @@ The layout is the same on every systemd-based target. Containers mount the same 
 
 ### 2.2 Configuration
 
-- One declarative file, `/etc/nerofs/nerofs.toml`, validated by `nerofs-server check --config <path>` (Planned, command not yet designed).
+- One declarative file, `/etc/nerofs/nerofs.toml`, validated by `nerofs-server check --config <path>` (Implemented in WP-1.1; keys in `CONFIGURATION.md`).
 - Secrets (remote object-store keys, LDAP bind password, KDC keytab) are referenced by path to files under `/etc/nerofs/secrets/` (0600) or by an environment reference, never inlined. Secret store design: `THREAT_MODEL.md` (UNVERIFIED final design).
 - The config directory is read-only to the service (`ReadOnlyPaths=`).
 

@@ -27,3 +27,14 @@ once code exists.
   workspace lints, `nerofs-server --version/--help`, CI gate (fmt, clippy, tests on x86_64 and
   aarch64, cargo-deny, header/unsafe/crate-graph checks, gitleaks, link check, DCO), Dependabot,
   dev container, lab VM on the owner's Proxmox.
+- 2026-11-30 — WP-1.1 (`nerofs-core`):
+  - Identifiers: `InodeId`, `Generation`, `DatasetId`, `Lsn`.
+  - Error model.
+  - Format stamps that refuse newer formats and unknown incompatible features.
+  - Injectable `Clock`/`Rng` seams. Clippy forbids direct clock, filesystem and environment access in the core.
+  - Durability classes.
+  - Strict `nerofs.toml` decoder: unknown keys rejected, newer schema refused, line and column in errors. It has a fuzz target, and CI runs a 60 s smoke test of it.
+  - Metrics registry in OpenMetrics format.
+  - New commands: `nerofs-server check --config <path>` and `nerofs-server --config <path>`, which sets up logging and still refuses to start because no service exists yet.
+  - `docs/CONFIGURATION.md`.
+  - The Prometheus HTTP endpoint moved to step 3.0, after the network gate (ADR-0008).

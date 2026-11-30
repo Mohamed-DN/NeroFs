@@ -1,13 +1,16 @@
 # NeroFS — Project Status
 
-> Updated: 2026-11-30 · Phase: **1 — Foundation** (step 1.0) · Code: workspace skeleton and CI only, no storage logic
+> Updated: 2026-11-30 · Phase: **1 — Foundation** (step 1.1 done, next 1.2) · Code: core types, config and CI; no storage logic yet
 
 ## 1. Component status
 
 | Component | Status |
 |---|---|
 | Every storage, protocol and management feature | Planned |
-| Cargo workspace (9 crates, docs only), `nerofs-server --version/--help`, CI gate G1 | Implemented and Tested in WP-1.0 (8 tests; CI green on GitHub for x86_64 and aarch64) |
+| Cargo workspace (9 crates), `nerofs-server --version/--help`, CI gate G1 | Implemented and Tested in WP-1.0 (CI green on GitHub for x86_64 and aarch64) |
+| `nerofs-core`: ids, error model, format stamps, `Clock`/`Rng` seams, durability classes, config decoder (schema 1), metrics registry | Implemented and Tested in WP-1.1 (unit tests; config decoder fuzzed, see `plan/phase-1/LEDGER.md`) |
+| `nerofs-server check --config`, `--config` (logging setup, then refuses to start: no service yet) | Implemented and Tested in WP-1.1 (CLI integration tests) |
+| Prometheus HTTP endpoint | Planned for step 3.0 (needs the network gate, ADR-0008) |
 | ADRs 0001–0012, ROADMAP, EXECUTION_PLAN | Accepted |
 | Other design docs | Document status: Proposed unless their banner says otherwise; not a feature label |
 | Research reports | Researching (static analysis only; nothing built or run) |
