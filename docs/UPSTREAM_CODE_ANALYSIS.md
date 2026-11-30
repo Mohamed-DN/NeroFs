@@ -1,6 +1,6 @@
 # NeroFS — Upstream Code Analysis (DittoFS)
 
-> Status: **Researching** (Phase 0, 2026-11-29). Static reading of source only; no DittoFS binary,
+> Status: **Proposed (research)** (Phase 0, 2026-11-29). Static reading of source only; no DittoFS binary,
 > build or test suite was run. Every claim carries a `file:line` from the reference tree.
 
 ## 1. Reference selection (decision)

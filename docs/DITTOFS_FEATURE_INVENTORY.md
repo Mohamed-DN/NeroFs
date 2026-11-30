@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Researching |
+| Status | Proposed (research) |
 | Date | 2026-11-29 |
 | Reference | DittoFS v0.37.0 |
 | Commit | `2ba702e30678d4fb3659780708c1c17ea8af78b9` (main HEAD, tag commit "chore(release): v0.37.0", 2026-11-27) |

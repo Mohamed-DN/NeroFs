@@ -1,6 +1,6 @@
 # NeroFS — Product Vision
 
-> Status: **Draft for owner review** (Phase 0, 2026-11-29).
+> Status: **Accepted** (owner review 2026-11-29).
 > Inputs: `MASTER_SPECIFICATION.md`, `COMPETITOR_FEATURE_MATRIX.md`. The vision PDF was not provided.
 
 ## One line

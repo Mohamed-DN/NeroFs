@@ -1,7 +1,7 @@
 # NeroFS — Metadata Engine Design
 
 > Status: **Proposed** (Phase 0, 2026-11-29). Update 2026-11-30: the Phase 1 spike chose **redb 5**
-> (ADR-0004 amendment, `plan/phase-1/reports/metadata-engine-spike.md`). The engine contract that was
+> (ADR-0004, amendment 2026-11-30, `plan/phase-1/reports/metadata-engine-spike.md`). The engine contract that was
 > implemented (WP-1.3a) is the ordered KV + applied LSN of `crates/nerofs-metadata/src/engine.rs`;
 > the trait sketch in §2 is superseded by it.
 

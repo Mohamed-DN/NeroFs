@@ -50,7 +50,7 @@ The project uses the record → port → diff → gate method from the `rust-any
    the conformance harness) into versioned cases under `tests/parity/`.
 2. Implement the NeroFS component from the design docs, not by translating Go line by line.
 3. Diff NeroFS against the recorded cases. A mismatch is a NeroFS bug unless an ADR or
-   `tests/parity/known-diffs.jsonl` entry approved by the owner says otherwise.
+   `tests/parity/known-diffs.jsonl` (not yet created) entry approved by the owner says otherwise.
 4. Gate: fmt, clippy `-D warnings`, tests, `cargo deny`, no `unwrap`/`expect` in fallible paths,
    all recorded cases pass.
 

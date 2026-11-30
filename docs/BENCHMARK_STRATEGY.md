@@ -1,6 +1,6 @@
 # NeroFS — Benchmark Strategy
 
-> Status: **Planned** (Phase 0). **No NeroFS benchmark has been run; the only run so far is a dev-VM smoke run of the harness (`plan/phase-1/reports/bench-smoke/`), which is not publishable.** Every number that appears in any
+> Status: **Proposed** (Phase 0). **No NeroFS benchmark has been run; the only run so far is a dev-VM smoke run of the harness (`plan/phase-1/reports/bench-smoke/`), which is not publishable.** The Phase 1 metadata-engine spike measurements are in `plan/phase-1/reports/metadata-engine-spike.md`. Every number that appears in any
 > NeroFS document must link to a result file produced by this harness.
 
 ## 1. Rules of fair comparison

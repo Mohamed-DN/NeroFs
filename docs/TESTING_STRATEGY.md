@@ -1,6 +1,6 @@
 # NeroFS — Testing Strategy
 
-> Status: **Planned** (Phase 0). Tool names below are candidates; versions are pinned in Phase 1.
+> Status: **Proposed** (Phase 0). Tool names below are candidates; versions are pinned in Phase 1.
 > Principle: data integrity is tested before features and before performance.
 
 ## 1. Test pyramid and where each layer lives
@@ -51,7 +51,7 @@ Adapted from the rust-anything method (see `AGENTS.md`):
 3. Run each case twice; differing fields are noise (timestamps, ids) and are normalized in the
    case, never in NeroFS.
 4. Replay the same workload against NeroFS and diff. Approved deviations live in
-   `tests/parity/known-diffs.jsonl` with the owner's approval and a reason (for example "DittoFS
+   `tests/parity/known-diffs.jsonl` (not yet created) with the owner's approval and a reason (for example "DittoFS
    bug #NNN fixed").
 
 Only behavior NeroFS promises to keep is recorded (see `DITTOFS_FEATURE_INVENTORY.md`, strategy

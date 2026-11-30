@@ -1,6 +1,6 @@
 # NeroFS — Competitor Feature Matrix
 
-> Status: **Researching** (Phase 0, 2026-11-29). Source: research report T4 (esearch/raw/T4-competitor-matrix.md),
+> Status: **Proposed (research)** (Phase 0, 2026-11-29). Source: research report T4 (`research/raw/T4-competitor-matrix.md`),
 > reviewed by the architecture lead. Cells marked `†` are background knowledge **not re-verified** in this pass and must
 > not be quoted as fact. The DittoFS column is superseded by the code-verified DITTOFS_FEATURE_INVENTORY.md.
 > Licensing notes are engineering guidance, not legal advice.
@@ -34,7 +34,7 @@ Known research limits: many vendor docs landing pages do not enumerate features 
 | TrueNAS (SCALE/Community) | Python middleware [m1] (Debian base) | Middleware LGPL-3.0 [m1]; OS = mix of GPL etc. `†` | 25.10.x "Goldeye" (25.10.2 notes exist) [10] | Active | Appliance OS (bare metal/VM) |
 | OpenMediaVault | PHP/Debian [m1] | GPL-3.0 [11] (repo shows NOASSERTION [m1]) | OMV 8 "Synchrony" on Debian 13, released ~2025-12-26 [11]; point version UNVERIFIED (sources conflict: 8.5.12 vs 8.3.1) [11] | Active (push 2026-11-29) [m1] | Debian-based appliance; targets home/small office [m1] |
 | Nextcloud | PHP [m1] | AGPL-3.0 [m1] | Server v35.0.3 tag 2026-11-12 [m1]; Hub 26 Summer announced 2026-09-16 [12] | Active | PHP app + DB + object/external storage |
-| Tailscale Taildrive | Go (inside tailscaled) `†` | Tailscale client BSD-3-Clause `†` | Part of Tailscale >= 1.64.0 [13] | **Alpha** per vendor [13] | Embedded in client; WebDAV on 100.100.100.100:8080 [13] |
+| Tailscale Taildrive | Go (inside tailscaled) `†` | Tailscale client BSD-3-Clause `†` | Part of Tailscale >= 1.64.0 [13] | **Experimental** (the vendor calls it Alpha) [13] | Embedded in client; WebDAV on 100.100.100.100:8080 [13] |
 | Chimera NAS | C [m1] | LGPL-2.1 [m1] | No release ("none") [m1] | Active (push 2026-11-27) but README says "experimental" [14] | Userspace daemon, io_uring, Docker [14] |
 | RustFS | Rust [m1] | Apache-2.0 [m1,15] | 1.0.7, 2026-11-26 [m1] | Very active (36.6k stars) [m1] | Single/distributed; Helm chart [15] |
 | AWS (EFS, FSx, S3, Storage Gateway) | n/a | Proprietary service | n/a | Vendor-managed | Managed cloud / gateway VM appliance [20] |

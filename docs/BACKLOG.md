@@ -1,6 +1,6 @@
 # NeroFS — Backlog
 
-> Status: **Proposed (Phase 0, 2026-11-29)**. Nothing here is scheduled or implemented. Sizes are
+> Status: **Proposed (Phase 0, 2026-11-29)**. Items are scheduled in `plan/phase-1` work packages; status per `PROJECT_STATUS.md` §1. Sizes are
 > author estimates, not measurements (S < 1 engineer-month, M 1–3, L 3–9; not calendar time, since
 > team size is unknown, see `ROADMAP.md`). Phases follow `ROADMAP.md` (1 Foundation … 7 Production).
 > Sources: `ROADMAP.md`, `ARCHITECTURE.md`, `PROJECT_STATUS.md` §3–5, `DITTOFS_FEATURE_INVENTORY.md`,
