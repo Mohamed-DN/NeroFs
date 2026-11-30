@@ -11,9 +11,7 @@ unknown (UNVERIFIED), no comparison system.
 - The result directories were renamed from `<scenario>-<UTC stamp>` to short names (for example
   `rw4k-g16`) only to keep checkout paths under the Windows path limit; `meta.json` in each holds
   the real scenario name and the UTC time, and nothing inside was edited except by the scrub.
-- The harness was copied to the VM as a tarball without `.git`, so `meta.json` has an empty
-  `nerofs_commit`; the harness is the one in the commit that added this directory.
+- The harness was copied to the VM as a tarball of a clean checkout without `.git`; the commit under test was passed as `NEROFS_COMMIT` and is recorded in each `meta.json` (source `env`): it is the harness commit `b76c0b0c3869843386c9ec876cd904ea7151cc29`, which precedes the commit that added these files.
 - `tools/bench/scrub.sh` replaced the home directory, host name and user name with `<home>`,
-  `<host>` and `<user>` and checked that no IP address or identifier remains. The scratch directory
-  name inside `fio.json` was rewritten by this step.
+  `<host>` and `<user>` and checked that no IP address or identifier remains. fio ran inside a relative scratch directory, so no path appears in the results.
 - `SUMMARY.md` is the output of `python3 -I tools/bench/summarize.py` over these directories.

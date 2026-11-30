@@ -1,0 +1,2 @@
+Filesystem     1024-blocks    Used Available Capacity Mounted on
+/dev/sda1         61713920 3599976  55556188       7% /
