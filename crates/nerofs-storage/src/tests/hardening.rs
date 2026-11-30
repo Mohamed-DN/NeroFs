@@ -147,11 +147,26 @@ fn set_user_id_and_set_group_id_bits_are_refused() {
                 ErrorKind::PermissionDenied,
                 "setattr {mode:o}"
             );
-            assert_eq!(
-                kind(plane.setattr(ctx(), &p("sub"), &mode_attr(mode))),
-                ErrorKind::PermissionDenied,
-                "setattr dir {mode:o}"
-            );
+            // Directories: set-user-id refused, set-group-id allowed.
+            let dir_result = plane.setattr(ctx(), &p("sub"), &mode_attr(mode));
+            let mkdir_result = plane.mkdir(&p("newdir"), mode);
+            if mode & 0o4000 != 0 {
+                assert_eq!(
+                    kind(dir_result),
+                    ErrorKind::PermissionDenied,
+                    "setattr dir {mode:o}"
+                );
+                assert_eq!(
+                    kind(mkdir_result),
+                    ErrorKind::PermissionDenied,
+                    "mkdir {mode:o}"
+                );
+                assert!(!sb.root.join("newdir").exists());
+            } else {
+                dir_result.unwrap();
+                mkdir_result.unwrap();
+                plane.rmdir(&p("newdir")).unwrap();
+            }
         }
         // The sticky bit and ordinary modes are fine; bits above 0o7777 stay invalid.
         drop(plane.create(&p("sticky"), 0o1755).unwrap());
@@ -321,4 +336,54 @@ fn a_sync_does_not_wait_for_a_write_submitted_after_it() {
     let write = backend.write_at(ctx(), &file, 0, vec![1]).unwrap();
     sync.wait().unwrap();
     write.wait().unwrap();
+}
+
+#[test]
+fn the_sync_barrier_cannot_deadlock_a_small_saturated_pool() {
+    // One worker and a tiny queue: a sync registered ahead of a write it waits for would hang the
+    // only worker. Registration happens in queue order, so this must finish.
+    let (tx, rx) = mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        let pool: Arc<dyn IoBackend> = Arc::new(
+            crate::BlockingPool::new(crate::BlockingPoolConfig {
+                threads: std::num::NonZeroUsize::MIN,
+                queue_depth: std::num::NonZeroUsize::new(2).unwrap(),
+            })
+            .unwrap(),
+        );
+        let file = crate::IoFile::new(tempfile::tempfile().unwrap());
+        std::thread::scope(|scope| {
+            for t in 0..8u64 {
+                let (pool, file) = (&pool, &file);
+                scope.spawn(move || {
+                    for i in 0..150u64 {
+                        let w = pool
+                            .write_at(ctx(), file, t * 1024 + i, vec![1; 8])
+                            .unwrap();
+                        let s = pool.sync(ctx(), file, SyncKind::Data).unwrap();
+                        let a = pool.allocate(ctx(), file, 0, 4096).unwrap();
+                        s.wait().unwrap();
+                        w.wait().unwrap();
+                        a.wait().unwrap();
+                    }
+                });
+            }
+        });
+        // Dropping the pool joins the worker; a stuck worker would hang here.
+        drop(pool);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("the pool deadlocked or did not shut down within 10 s");
+    runner.join().unwrap();
+}
+
+#[test]
+fn a_root_owned_by_another_user_is_refused() {
+    if rustix::process::geteuid().is_root() {
+        return; // the root directory is owned by the effective user then
+    }
+    let e = NativePlane::open(std::path::Path::new("/"), ResolvePolicy::Auto, pool()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+    assert!(e.message().contains("not owned"), "{e}");
 }

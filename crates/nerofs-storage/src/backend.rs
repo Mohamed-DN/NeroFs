@@ -652,7 +652,13 @@ pub trait IoBackend: Send + Sync + fmt::Debug {
     /// `allocate` on the same file that was submitted before it has completed, on whichever
     /// worker; the caller need not wait for those requests first. Requests submitted after the
     /// sync are not ordered against it. An implementation takes [`IoFile::sync_ticket`] when the
-    /// sync is submitted and holds an [`IoFile::begin_mutation`] guard for every mutation.
+    /// sync is submitted and holds an [`IoFile::begin_mutation`] guard for every mutation; both
+    /// must be taken in the same order as the requests are queued (under the queue lock), or a
+    /// sync could wait for a mutation queued behind it.
+    ///
+    /// A sync may block its worker until earlier requests finish, so it must not be called, and
+    /// its [`Pending`] must not be waited on, from a job that itself runs on the same backend
+    /// (the same re-entrancy rule as `NativePlane::setattr`).
     ///
     /// # Errors
     ///

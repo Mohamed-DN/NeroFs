@@ -157,6 +157,10 @@ the binding as `Arc<dyn IoBackend>` (unsized coercion does not apply through `Ar
 18. **R-1.4-18: sync ordering barrier.** Each `IoFile` tracks its in-flight write, truncate and
     allocate requests; a sync waits until every one submitted before it has completed, then
     syncs. Documented on `IoBackend::sync`.
+    Fix round 2: the mutation registration and the sync ticket are taken under the queue lock in
+    `push`, so queue order equals ticket order and a sync never waits for a request queued behind
+    it. Mode rule: set-user-id refused everywhere; set-group-id refused on files, allowed on
+    directories (`create`, `mkdir`, `setattr` agree).
 
 Minor findings: regular files are checked on an `O_PATH` descriptor before they are opened for
 I/O and compared by (dev, ino) afterwards (a FIFO is never opened); `setattr` must not be called

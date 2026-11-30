@@ -254,13 +254,24 @@ fn check_mode(mode: u32) -> Result<()> {
     }
 }
 
-/// `check_mode` plus R-1.4-17: a client may never set the set-user-id or set-group-id bit.
-fn check_client_mode(mode: u32) -> Result<()> {
+/// `check_mode` plus R-1.4-17, one rule for `create`, `mkdir` and `setattr`: a client may never
+/// set the set-user-id bit (`0o4000`) on anything. The set-group-id bit (`0o2000`) is refused on
+/// regular files (`is_dir` false) and allowed on directories, where it only makes new entries
+/// inherit the group. The sticky bit is always allowed.
+fn check_client_mode(mode: u32, is_dir: bool) -> Result<()> {
     check_mode(mode)?;
-    if mode & 0o6000 != 0 {
+    let refused = if is_dir { 0o4000 } else { 0o6000 };
+    if mode & refused != 0 {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
-            format!("mode {mode:#o} sets the set-user-id or set-group-id bit, which is refused"),
+            format!(
+                "mode {mode:#o} sets a set-id bit that is refused for {}",
+                if is_dir {
+                    "a directory"
+                } else {
+                    "a regular file"
+                }
+            ),
         ));
     }
     Ok(())
@@ -555,7 +566,7 @@ impl NativePlane {
     /// set-group-id bit, R-1.4-17), [`ErrorKind::ReadOnly`] (an earlier sync failed, R-1.4-16),
     /// other mapped host errors.
     pub fn create(&self, path: &RelPath, mode: u32) -> Result<NativeFile> {
-        check_client_mode(mode)?;
+        check_client_mode(mode, false)?;
         self.check_mutable("create")?;
         let (dir, name) = self.parent(path)?;
         let fd = self.open_at(
@@ -623,6 +634,9 @@ impl NativePlane {
 
     /// Syncs the file through the backend (sticky failure, INV-2).
     ///
+    /// The returned completion must not be waited on from a pool worker job (the sync waits for
+    /// earlier requests of the file; see `IoBackend::sync`).
+    ///
     /// # Errors
     ///
     /// As [`IoBackend::sync`].
@@ -683,7 +697,8 @@ impl NativePlane {
     /// (size of a directory), mapped host errors.
     pub fn setattr(&self, ctx: IoContext, path: &RelPath, attrs: &SetAttr) -> Result<Attr> {
         if let Some(mode) = attrs.mode {
-            check_client_mode(mode)?;
+            // The type is not known yet: the directory rule now, the file rule after the lookup.
+            check_client_mode(mode, true)?;
             if path.is_root() && mode & 0o022 != 0 {
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
@@ -713,6 +728,9 @@ impl NativePlane {
                     ));
                 }
             }
+        }
+        if let (Some(mode), FileKind::File) = (attrs.mode, kind) {
+            check_client_mode(mode, false)?;
         }
         if let Some(size) = attrs.size {
             let fd = self.open_regular(dir.as_fd(), name, OFlags::WRONLY)?;
@@ -779,13 +797,16 @@ impl NativePlane {
             .map_err(|e| errno_error("unlink", e, Stage::Other))
     }
 
-    /// Creates a directory.
+    /// Creates a directory. The set-user-id bit is refused; the set-group-id bit is allowed on a
+    /// directory (see `check_client_mode`, R-1.4-17).
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::AlreadyExists`], [`ErrorKind::NotFound`], other mapped host errors.
+    /// [`ErrorKind::AlreadyExists`], [`ErrorKind::NotFound`], [`ErrorKind::PermissionDenied`]
+    /// (set-user-id bit), [`ErrorKind::ReadOnly`] (an earlier sync failed), other mapped host
+    /// errors.
     pub fn mkdir(&self, path: &RelPath, mode: u32) -> Result<()> {
-        check_mode(mode)?;
+        check_client_mode(mode, true)?;
         self.check_mutable("mkdir")?;
         let (dir, name) = self.parent(path)?;
         rustix::fs::mkdirat(&dir, name, Mode::from_raw_mode(mode))

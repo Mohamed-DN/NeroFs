@@ -89,9 +89,14 @@ impl Queue {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Appends a job, blocking while the queue is full. Gives the job back if the queue is
-    /// closed.
-    fn push(&self, job: Job) -> std::result::Result<(), Job> {
+    /// Appends the job built by `make`, blocking while the queue is full. `make` runs under the
+    /// queue lock, after the wait for space and only if the queue is open, so whatever it
+    /// registers (a mutation, a sync ticket) is ordered exactly like the queue: FIFO dequeue then
+    /// guarantees that every earlier-registered mutation is already running or done when a later
+    /// sync starts (R-1.4-18, no pool deadlock). A submitter blocked on a full queue holds no
+    /// registration. `make` must not block. Returns `false` (without calling `make`) when the
+    /// queue is closed.
+    fn push(&self, make: impl FnOnce() -> Job) -> bool {
         let mut state = self.lock();
         while state.jobs.len() >= self.capacity && !state.closed {
             state = self
@@ -100,12 +105,13 @@ impl Queue {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         if state.closed {
-            return Err(job);
+            return false;
         }
+        let job = make();
         state.jobs.push_back(job);
         drop(state);
         self.not_empty.notify_one();
-        Ok(())
+        true
     }
 
     /// Takes the oldest job, blocking while the queue is empty; `None` once it is closed and
@@ -206,17 +212,24 @@ impl BlockingPool {
         self.queue.len()
     }
 
-    fn submit<T, F>(&self, op: F) -> Result<Pending<T>>
+    /// Queues the operation returned by `build`. `build` runs under the queue lock in queue
+    /// order (see `Queue::push`); it registers the request with its file and must not block.
+    fn submit<T, F, B>(&self, build: B) -> Result<Pending<T>>
     where
         T: Send + 'static,
         F: FnOnce() -> Result<T> + Send + 'static,
+        B: FnOnce() -> F,
     {
         let (completer, pending) = pending();
-        let job: Job = Box::new(move || completer.complete(op()));
-        self.queue
-            .push(job)
-            .map_err(|_| Error::new(ErrorKind::Io, "the I/O pool is shut down"))?;
-        Ok(pending)
+        let queued = self.queue.push(move || -> Job {
+            let op = build();
+            Box::new(move || completer.complete(op()))
+        });
+        if queued {
+            Ok(pending)
+        } else {
+            Err(Error::new(ErrorKind::Io, "the I/O pool is shut down"))
+        }
     }
 }
 
@@ -243,7 +256,7 @@ impl IoBackend for BlockingPool {
     ) -> Result<Pending<Vec<u8>>> {
         check_read(offset, len)?;
         let file = file.clone();
-        self.submit(move || file.exec_read(offset, len))
+        self.submit(move || move || file.exec_read(offset, len))
     }
 
     fn write_at(
@@ -255,25 +268,31 @@ impl IoBackend for BlockingPool {
     ) -> Result<Pending<()>> {
         check_write(offset, data.len())?;
         let file = file.clone();
-        let guard = file.begin_mutation();
         self.submit(move || {
-            let _guard = guard;
-            file.exec_write(offset, &data)
+            let guard = file.begin_mutation();
+            move || {
+                let _guard = guard;
+                file.exec_write(offset, &data)
+            }
         })
     }
 
     fn sync(&self, _ctx: IoContext, file: &IoFile, kind: SyncKind) -> Result<Pending<()>> {
         let file = file.clone();
-        let ticket = file.sync_ticket();
-        self.submit(move || file.exec_sync(kind, ticket))
+        self.submit(move || {
+            let ticket = file.sync_ticket();
+            move || file.exec_sync(kind, ticket)
+        })
     }
 
     fn truncate(&self, _ctx: IoContext, file: &IoFile, len: u64) -> Result<Pending<()>> {
         let file = file.clone();
-        let guard = file.begin_mutation();
         self.submit(move || {
-            let _guard = guard;
-            file.exec_truncate(len)
+            let guard = file.begin_mutation();
+            move || {
+                let _guard = guard;
+                file.exec_truncate(len)
+            }
         })
     }
 
@@ -286,10 +305,12 @@ impl IoBackend for BlockingPool {
     ) -> Result<Pending<()>> {
         check_allocate(offset, len)?;
         let file = file.clone();
-        let guard = file.begin_mutation();
         self.submit(move || {
-            let _guard = guard;
-            file.exec_allocate(offset, len)
+            let guard = file.begin_mutation();
+            move || {
+                let _guard = guard;
+                file.exec_allocate(offset, len)
+            }
         })
     }
 }
