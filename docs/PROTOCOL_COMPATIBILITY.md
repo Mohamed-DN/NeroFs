@@ -4,7 +4,7 @@
 > **Planned**. This document implements `ARCHITECTURE.md` §4.4 (semantic profiles) and answers
 > challenge C1 of `PRODUCT_VISION.md`. Inputs: `UPSTREAM_CODE_ANALYSIS.md` (DittoFS v0.37.0 at
 > `2ba702e3`), `DITTOFS_FEATURE_INVENTORY.md`, DittoFS guides under `docs/guide/` (read-only tree
-> `...\dittofs-0.37.0`). Phase 0 wrote no code and ran no client, so every statement about how a
+> of the v0.37.0 source). Phase 0 wrote no code and ran no client, so every statement about how a
 > real client behaves is a design assumption to be proven by the tests in section 9.
 >
 > Status labels follow `AGENTS.md`: Planned · Researching · Experimental · Implemented · Tested ·
@@ -549,6 +549,6 @@ and needs owner confirmation:
 - Microsoft Open Specifications: MS-SMB2, MS-FSCC, MS-FSA, MS-DTYP, MS-ERREF <https://learn.microsoft.com/en-us/openspecs/windows_protocols/>
 - AWS S3 API reference <https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html>
 - SFTP v3 draft <https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02>; OpenSSH `PROTOCOL`
-- DittoFS v0.37.0 (`...\dittofs-0.37.0`): `docs/guide/faq.md`, `smb.md`, `nfs.md`, `smb-acl-fidelity.md`, `security.md`, `durability.md`; paths cited inline.
+- DittoFS v0.37.0 source: `docs/guide/faq.md`, `smb.md`, `nfs.md`, `smb-acl-fidelity.md`, `security.md`, `durability.md`; paths cited inline.
 - Section numbers cited from memory of the RFC/MS texts were not re-opened in Phase 0 (no network research was performed
   for this document); every such citation is a pointer, not a quotation, and a reviewer should confirm it before it is relied on.
