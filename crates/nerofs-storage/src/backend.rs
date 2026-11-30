@@ -15,17 +15,29 @@
 //! (Linux reports a writeback error once and then clears it). Syncs on one file are serialised, so
 //! no sync that starts after a failed one can succeed. Reads stay allowed. Only a new open (a new
 //! [`IoFile`]) after recovery clears the state.
+//!
+//! The host reports a writeback error once per open file description, so a per-file state is not
+//! enough when a file is reopened (R-1.4-16). Files registered with a shared [`FailLatch`]
+//! ([`IoFile::with_latch`]) also fail when *any* sync on the latch failed; the native plane owns
+//! one latch for all its files and directory syncs. `ReadOnly` therefore always means "refused
+//! because of an earlier failure": a sync that fails with `EROFS` is reported as
+//! [`ErrorKind::Io`] (review nit M-8).
+//!
+//! **Ordering (R-1.4-18).** A sync waits until every write, truncate and allocate submitted on the
+//! same [`IoFile`] before it has completed, then syncs. The pool runs requests on several
+//! threads; without the barrier a sync could overtake the write it is meant to make durable.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use nerofs_core::id::DatasetId;
 use nerofs_core::{Error, ErrorKind, Result};
 
-use crate::errno::{Stage, io_error};
+use crate::errno::{Stage, io_error, sync_io_error};
 
 /// Largest single read, in bytes (16 MiB, the journal's payload limit). Larger requests are
 /// refused before any buffer is allocated.
@@ -165,6 +177,31 @@ impl HostFile for std::fs::File {
     }
 }
 
+/// A failure flag shared by several files (R-1.4-16). Once tripped it stays tripped.
+#[derive(Debug, Default)]
+pub struct FailLatch {
+    tripped: AtomicBool,
+}
+
+impl FailLatch {
+    /// A new, untripped latch.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Whether a sync on this latch failed.
+    #[must_use]
+    pub fn is_tripped(&self) -> bool {
+        self.tripped.load(Ordering::SeqCst)
+    }
+
+    /// Records a failed sync; never cleared.
+    pub fn trip(&self) {
+        self.tripped.store(true, Ordering::SeqCst);
+    }
+}
+
 /// A file registered with a backend: a shared handle to the host file plus its sync-failure
 /// state. Clones share the state.
 #[derive(Clone)]
@@ -176,20 +213,81 @@ struct FileInner {
     host: Box<dyn HostFile>,
     /// Set when a sync failed (or its outcome is unknown); never cleared.
     failed: AtomicBool,
+    /// Shared with the other files (and directory syncs) of the same owner, if any.
+    latch: Option<Arc<FailLatch>>,
     /// Serialises syncs and the failed check that precedes each one.
     sync_lock: Mutex<()>,
+    /// Mutations in flight, for the sync barrier.
+    barrier: Barrier,
 }
+
+/// The write, truncate and allocate requests of one file that were submitted and have not
+/// finished, so a later sync can wait for exactly those.
+#[derive(Default)]
+struct Barrier {
+    state: Mutex<BarrierState>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct BarrierState {
+    next: u64,
+    in_flight: BTreeSet<u64>,
+}
+
+/// Held by a queued mutation until it has run (or was dropped unrun); see
+/// [`IoFile::begin_mutation`].
+#[must_use = "the guard marks the mutation as in flight until it is dropped"]
+pub struct MutationGuard {
+    inner: Arc<FileInner>,
+    seq: u64,
+}
+
+impl fmt::Debug for MutationGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MutationGuard")
+            .field("seq", &self.seq)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for MutationGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .barrier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.in_flight.remove(&self.seq);
+        drop(state);
+        self.inner.barrier.done.notify_all();
+    }
+}
+
+/// A sync's position in its file's request order (see [`IoFile::sync_ticket`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncTicket(u64);
 
 /// Marks the file failed if a host sync unwinds instead of returning (its outcome is unknown).
 struct FailOnUnwind<'a> {
-    failed: &'a AtomicBool,
+    file: &'a FileInner,
     armed: bool,
 }
 
 impl Drop for FailOnUnwind<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.failed.store(true, Ordering::SeqCst);
+            self.file.fail();
+        }
+    }
+}
+
+impl FileInner {
+    fn fail(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+        if let Some(latch) = &self.latch {
+            latch.trip();
         }
     }
 }
@@ -207,19 +305,88 @@ impl IoFile {
     /// Registers a host file.
     #[must_use]
     pub fn new(host: impl HostFile + 'static) -> Self {
+        Self::build(Box::new(host), None)
+    }
+
+    /// Registers a host file whose failures are shared through `latch`: a failed sync of this
+    /// file trips the latch, and a tripped latch fails this file (R-1.4-16).
+    #[must_use]
+    pub fn with_latch(host: impl HostFile + 'static, latch: Arc<FailLatch>) -> Self {
+        Self::build(Box::new(host), Some(latch))
+    }
+
+    fn build(host: Box<dyn HostFile>, latch: Option<Arc<FailLatch>>) -> Self {
         Self {
             inner: Arc::new(FileInner {
-                host: Box::new(host),
+                host,
                 failed: AtomicBool::new(false),
+                latch,
                 sync_lock: Mutex::new(()),
+                barrier: Barrier::default(),
             }),
         }
     }
 
-    /// Whether a sync on this file failed; if so, only reads still work.
+    /// Whether a sync on this file (or on its shared latch) failed; if so, only reads still work.
     #[must_use]
     pub fn is_failed(&self) -> bool {
         self.inner.failed.load(Ordering::SeqCst)
+            || self.inner.latch.as_ref().is_some_and(|l| l.is_tripped())
+    }
+
+    /// Registers a write, truncate or allocate as in flight. A backend calls this when the
+    /// request is submitted (before it is queued) and keeps the guard until the request has run;
+    /// a sync submitted later waits for it (R-1.4-18).
+    pub fn begin_mutation(&self) -> MutationGuard {
+        let mut state = self
+            .inner
+            .barrier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let seq = state.next;
+        state.next = state.next.saturating_add(1);
+        state.in_flight.insert(seq);
+        drop(state);
+        MutationGuard {
+            inner: Arc::clone(&self.inner),
+            seq,
+        }
+    }
+
+    /// The barrier position for a sync submitted now: every mutation registered so far is before
+    /// it. A backend takes this at submission and hands it to the sync's execution.
+    #[must_use]
+    pub fn sync_ticket(&self) -> SyncTicket {
+        let state = self
+            .inner
+            .barrier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        SyncTicket(state.next)
+    }
+
+    /// Blocks until every mutation registered before `ticket` has finished.
+    fn wait_for(&self, ticket: SyncTicket) {
+        let mut state = self
+            .inner
+            .barrier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while state
+            .in_flight
+            .first()
+            .is_some_and(|first| *first < ticket.0)
+        {
+            state = self
+                .inner
+                .barrier
+                .done
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Whether both handles share the same registration.
@@ -293,8 +460,10 @@ impl IoFile {
         Ok(())
     }
 
-    /// Syncs on the calling thread; a failure fails the file (ruling 4).
-    pub(crate) fn exec_sync(&self, kind: SyncKind) -> Result<()> {
+    /// Syncs on the calling thread once every mutation submitted before `ticket` has finished;
+    /// a failure fails the file (ruling 4) and its latch.
+    pub(crate) fn exec_sync(&self, kind: SyncKind, ticket: SyncTicket) -> Result<()> {
+        self.wait_for(ticket);
         let _serial = self
             .inner
             .sync_lock
@@ -302,7 +471,7 @@ impl IoFile {
             .unwrap_or_else(PoisonError::into_inner);
         self.check_usable("sync")?;
         let mut guard = FailOnUnwind {
-            failed: &self.inner.failed,
+            file: &self.inner,
             armed: true,
         };
         let result = match kind {
@@ -315,13 +484,12 @@ impl IoFile {
                 Ok(())
             }
             // The guard stays armed: dropping it marks the file failed before the error leaves.
-            Err(e) => Err(io_error(
+            Err(e) => Err(sync_io_error(
                 match kind {
                     SyncKind::Data => "fdatasync",
                     SyncKind::All => "fsync",
                 },
                 e,
-                Stage::Other,
             )),
         }
     }
@@ -479,6 +647,12 @@ pub trait IoBackend: Send + Sync + fmt::Debug {
     ) -> Result<Pending<()>>;
 
     /// `fdatasync` or `fsync`.
+    ///
+    /// **Ordering (R-1.4-18):** the sync runs only after every `write_at`, `truncate` and
+    /// `allocate` on the same file that was submitted before it has completed, on whichever
+    /// worker; the caller need not wait for those requests first. Requests submitted after the
+    /// sync are not ordered against it. An implementation takes [`IoFile::sync_ticket`] when the
+    /// sync is submitted and holds an [`IoFile::begin_mutation`] guard for every mutation.
     ///
     /// # Errors
     ///

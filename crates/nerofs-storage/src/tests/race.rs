@@ -69,7 +69,23 @@ fn a_directory_swapped_for_a_symlink_concurrently_never_lets_an_operation_escape
                 plane.stat(&p(&f)).map(drop),
                 plane.open_file(&p(&f), Access::ReadWrite).map(drop),
                 plane.setattr(ctx(), &p(&f), &mode).map(drop),
-                plane.readdir(&p("victim")).map(drop),
+                plane.readdir(&p("victim")).map(|entries| {
+                    for entry in entries {
+                        assert!(
+                            ![&b"secret"[..], b"dir", b"inner"].contains(&entry.name.as_slice()),
+                            "{policy:?}: listing shows an outside name"
+                        );
+                    }
+                }),
+                // A read that escaped would find outside/secret in victim.
+                {
+                    let r = plane.open_file(&p("victim/secret"), Access::Read);
+                    assert!(
+                        r.is_err(),
+                        "{policy:?}: victim/secret exists inside the root"
+                    );
+                    r.map(drop)
+                },
                 plane.rename(&p(&f), &p(&g)),
                 plane.unlink(&p(&g)),
                 plane.rmdir(&p(&d)),

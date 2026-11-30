@@ -249,9 +249,10 @@ fn magic_links_in_procfs_are_never_followed() {
     // A root inside procfs puts real magic links (fd/N, cwd, root, exe) below the root.
     let backend = pool();
     let held = tempfile::tempfile().unwrap();
+    // /proc/self is itself a symlink, which a root may not be; use the numeric directory.
+    let proc_dir = format!("/proc/{}", std::process::id());
     for policy in POLICIES {
-        let plane =
-            NativePlane::open(Path::new("/proc/self"), policy, Arc::clone(&backend)).unwrap();
+        let plane = NativePlane::open(Path::new(&proc_dir), policy, Arc::clone(&backend)).unwrap();
         let fd = std::os::fd::AsRawFd::as_raw_fd(&held);
         let fd_link = format!("fd/{fd}");
         for link in ["cwd", "root", "exe", fd_link.as_str()] {

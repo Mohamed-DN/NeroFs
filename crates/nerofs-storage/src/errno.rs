@@ -80,6 +80,33 @@ pub(crate) fn io_error(op: &'static str, err: io::Error, stage: Stage) -> Error 
     Error::new(kind, format!("{op} failed")).with_source(err)
 }
 
+/// An error for a failed sync reported as a `std::io::Error`. `EROFS` is [`ErrorKind::Io`] here
+/// (the message says the filesystem is read-only), so [`ErrorKind::ReadOnly`] from a sync always
+/// means "refused because of an earlier failure" (review nit M-8).
+pub(crate) fn sync_io_error(op: &'static str, err: io::Error) -> Error {
+    if kind_of_io(&err, Stage::Other) == ErrorKind::ReadOnly {
+        return Error::new(
+            ErrorKind::Io,
+            format!("{op} failed: the host filesystem is read-only"),
+        )
+        .with_source(err);
+    }
+    io_error(op, err, Stage::Other)
+}
+
+/// As [`sync_io_error`], for an `errno`.
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_errno_error(op: &'static str, errno: rustix::io::Errno) -> Error {
+    if kind_of(errno, Stage::Other) == ErrorKind::ReadOnly {
+        return Error::new(
+            ErrorKind::Io,
+            format!("{op} failed: the host filesystem is read-only"),
+        )
+        .with_source(errno);
+    }
+    errno_error(op, errno, Stage::Other)
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use nerofs_core::ErrorKind;

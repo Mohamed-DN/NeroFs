@@ -255,17 +255,26 @@ impl IoBackend for BlockingPool {
     ) -> Result<Pending<()>> {
         check_write(offset, data.len())?;
         let file = file.clone();
-        self.submit(move || file.exec_write(offset, &data))
+        let guard = file.begin_mutation();
+        self.submit(move || {
+            let _guard = guard;
+            file.exec_write(offset, &data)
+        })
     }
 
     fn sync(&self, _ctx: IoContext, file: &IoFile, kind: SyncKind) -> Result<Pending<()>> {
         let file = file.clone();
-        self.submit(move || file.exec_sync(kind))
+        let ticket = file.sync_ticket();
+        self.submit(move || file.exec_sync(kind, ticket))
     }
 
     fn truncate(&self, _ctx: IoContext, file: &IoFile, len: u64) -> Result<Pending<()>> {
         let file = file.clone();
-        self.submit(move || file.exec_truncate(len))
+        let guard = file.begin_mutation();
+        self.submit(move || {
+            let _guard = guard;
+            file.exec_truncate(len)
+        })
     }
 
     fn allocate(
@@ -277,6 +286,10 @@ impl IoBackend for BlockingPool {
     ) -> Result<Pending<()>> {
         check_allocate(offset, len)?;
         let file = file.clone();
-        self.submit(move || file.exec_allocate(offset, len))
+        let guard = file.begin_mutation();
+        self.submit(move || {
+            let _guard = guard;
+            file.exec_allocate(offset, len)
+        })
     }
 }

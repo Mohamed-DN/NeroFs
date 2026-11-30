@@ -23,6 +23,8 @@ pub struct FaultControl {
     sync_calls: AtomicU64,
     data_syncs: AtomicU64,
     full_syncs: AtomicU64,
+    write_delay_ms: AtomicU64,
+    writes_finished: AtomicU64,
     gate: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
@@ -61,6 +63,17 @@ impl FaultControl {
             self.data_syncs.load(Ordering::SeqCst),
             self.full_syncs.load(Ordering::SeqCst),
         )
+    }
+
+    /// Makes every host write sleep `ms` milliseconds before it writes.
+    pub fn delay_writes(&self, ms: u64) {
+        self.write_delay_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Host writes that completed (after any delay).
+    #[must_use]
+    pub fn writes_finished(&self) -> u64 {
+        self.writes_finished.load(Ordering::SeqCst)
     }
 
     /// Holds every host sync call (after counting it) until the returned gate is dropped.
@@ -122,7 +135,13 @@ impl HostFile for FaultyFile {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
-        self.inner.write_at(buf, offset)
+        let ms = self.control.write_delay_ms.load(Ordering::SeqCst);
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        let r = self.inner.write_at(buf, offset);
+        self.control.writes_finished.fetch_add(1, Ordering::SeqCst);
+        r
     }
 
     fn sync_data(&self) -> io::Result<()> {

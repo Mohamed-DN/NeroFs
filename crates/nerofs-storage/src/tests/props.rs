@@ -8,6 +8,9 @@
 //! must return the same outcome (the walk fallback is verified against `openat2`), and after
 //! every sequence nothing outside either root may have changed.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::Arc;
 
 use nerofs_core::ErrorKind;
@@ -91,7 +94,7 @@ fn outcome<T>(r: nerofs_core::Result<T>, f: impl FnOnce(T) -> Outcome) -> Outcom
     }
 }
 
-fn run(plane: &NativePlane, op: u64, a: &[u8], b: &[u8], byte: u8) -> Outcome {
+fn run(plane: &NativePlane, root: &Path, op: u64, a: &[u8], b: &[u8], byte: u8) -> Outcome {
     let pa = match RelPath::new(a) {
         Ok(p) => p,
         Err(e) => return Outcome::Failed(e.kind()),
@@ -109,7 +112,22 @@ fn run(plane: &NativePlane, op: u64, a: &[u8], b: &[u8], byte: u8) -> Outcome {
             plane
                 .open_file(&pa, Access::Read)
                 .and_then(|f| plane.read(ctx(), &f, 0, 64)?.wait()),
-            Outcome::Data,
+            |data| {
+                // A read must return what is inside root, never what is outside (M-4).
+                let host = std::fs::read(root.join(OsStr::from_bytes(a))).unwrap();
+                assert!(
+                    host.starts_with(&data),
+                    "read returned bytes not in the root"
+                );
+                assert_eq!(data.len(), host.len().min(64));
+                for secret in [&b"top secret"[..], b"inner"] {
+                    assert!(
+                        !data.windows(secret.len()).any(|w| w == secret),
+                        "outside content read"
+                    );
+                }
+                Outcome::Data(data)
+            },
         ),
         2 => outcome(
             plane.open_file(&pa, Access::ReadWrite).and_then(|f| {
@@ -130,6 +148,17 @@ fn run(plane: &NativePlane, op: u64, a: &[u8], b: &[u8], byte: u8) -> Outcome {
             Outcome::Attr(at.kind, size, at.mode)
         }),
         8 => outcome(plane.readdir(&pa), |entries| {
+            // The listing is the host listing of the same directory inside root (M-4).
+            let mut host: Vec<Vec<u8>> = std::fs::read_dir(root.join(OsStr::from_bytes(a)))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+                .collect();
+            host.sort();
+            let names: Vec<Vec<u8>> = entries.iter().map(|e| e.name.clone()).collect();
+            assert_eq!(
+                names, host,
+                "listing differs from the directory inside the root"
+            );
             Outcome::Listing(entries.into_iter().map(|e| (e.name, e.kind)).collect())
         }),
         9 => {
@@ -176,8 +205,8 @@ fn random_hostile_sequences_agree_across_resolvers_and_never_escape() {
             let x = gen_path(&mut rng);
             let y = gen_path(&mut rng);
             let byte = u8::try_from(below(&mut rng, 256)).unwrap();
-            let left = run(&pa, op, &x, &y, byte);
-            let right = run(&pb, op, &x, &y, byte);
+            let left = run(&pa, &a.root, op, &x, &y, byte);
+            let right = run(&pb, &b.root, op, &x, &y, byte);
             assert_eq!(
                 left,
                 right,

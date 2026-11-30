@@ -21,7 +21,7 @@ nerofs-core = { path = "../nerofs-core" }
 [target.'cfg(target_os = "linux")'.dependencies]
 # Safe syscall wrappers: openat2, the *at calls, fallocate (WP-1.4 ruling 15: no `unsafe` here).
 # 1.x is semver-stable, so a caret requirement (only pre-1.0 crates are pinned with `=`).
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [dev-dependencies]
 nerofs-core = { path = "../nerofs-core", features = ["test-util"] }

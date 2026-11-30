@@ -141,6 +141,29 @@ the binding as `Arc<dyn IoBackend>` (unsized coercion does not apply through `Ar
 15. **Unsafe inventory unchanged.** `SECURITY_ARCHITECTURE.md` §9 lists modules with `unsafe`;
     this crate has none (`unsafe_code = "deny"`, `rustix` safe API only).
 
+## Fix round 1 rulings (G2 review of tip 04f0ad3)
+
+16. **R-1.4-16: one failure latch per native backend.** The plane owns one `FailLatch` shared by
+    every `IoFile` it creates and by `sync_dir`. The first failed sync (file or directory) trips
+    it; from then on every mutation (`create`, `mkdir`, `unlink`, `rmdir`, `rename`, `setattr`,
+    write, truncate, allocate) and every sync, on any file or directory of the plane, returns
+    `ReadOnly`. Reads stay allowed. The first failing call returns its own kind (`Io`).
+    A sync that fails with `EROFS` is reported as `Io` (message: read-only filesystem), so
+    `ReadOnly` always means "refused because of an earlier failure".
+17. **R-1.4-17: mode bits.** `create` and `setattr` refuse `S_ISUID` and `S_ISGID` (`0o6000`) with
+    `PermissionDenied`; the sticky bit is allowed. `setattr` on the root refuses any mode with
+    group or other write (`0o022`). The root must also be owned by the effective user and is
+    opened with `O_NOFOLLOW` (a symlinked root is refused).
+18. **R-1.4-18: sync ordering barrier.** Each `IoFile` tracks its in-flight write, truncate and
+    allocate requests; a sync waits until every one submitted before it has completed, then
+    syncs. Documented on `IoBackend::sync`.
+
+Minor findings: regular files are checked on an `O_PATH` descriptor before they are opened for
+I/O and compared by (dev, ino) afterwards (a FIFO is never opened); `setattr` must not be called
+from a pool worker (documented); the host-moves-a-parent residual and the hard-link residual are
+recorded in `THREAT_MODEL.md` TM-PT-07; the clippy bans were extended; the property and race
+tests now compare reads and listings with the host tree inside the root.
+
 ## Acceptance criteria
 
 1. `BlockingPool` runs every operation on its own threads; a full queue blocks `submit` until a

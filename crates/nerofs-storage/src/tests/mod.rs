@@ -17,6 +17,7 @@
 
 mod confinement;
 mod fsync;
+mod hardening;
 mod ops;
 mod pool;
 mod props;

@@ -11,7 +11,6 @@ use nerofs_core::ErrorKind;
 use rustix::io::Errno;
 
 use super::{Sandbox, ctx, kind, p, pool};
-use crate::native::NativeFile;
 use crate::testing::{FaultControl, FaultyFile};
 use crate::{BlockingPool, IoBackend, IoFile, ResolvePolicy, SyncKind};
 
@@ -73,7 +72,7 @@ fn the_errno_of_a_failed_sync_is_mapped_explicitly() {
         (Errno::IO, ErrorKind::Io),
         (Errno::NOSPC, ErrorKind::NoSpace),
         (Errno::DQUOT, ErrorKind::NoSpace),
-        (Errno::ROFS, ErrorKind::ReadOnly),
+        (Errno::ROFS, ErrorKind::Io),
     ] {
         for sync_kind in [SyncKind::Data, SyncKind::All] {
             let (file, control) = faulty();
@@ -191,7 +190,7 @@ fn native_plane_sync_propagates_the_error_once() {
             .open(sb.root.join("data"))
             .unwrap();
         let (host, control) = FaultyFile::new(host);
-        let file = NativeFile::from_io(IoFile::new(host), true);
+        let file = plane.adopt(host, true);
         plane
             .write(ctx(), &file, 0, b"payload".to_vec())
             .unwrap()

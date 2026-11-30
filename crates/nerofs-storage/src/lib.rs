@@ -28,7 +28,10 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
-pub use backend::{HostFile, IoBackend, IoClass, IoContext, IoFile, Pending, SyncKind};
+pub use backend::{
+    FailLatch, HostFile, IoBackend, IoClass, IoContext, IoFile, MutationGuard, Pending, SyncKind,
+    SyncTicket,
+};
 #[cfg(target_os = "linux")]
 pub use native::{
     Access, Attr, DirEntry, FileKind, NativeFile, NativePlane, ResolvePolicy, SetAttr,

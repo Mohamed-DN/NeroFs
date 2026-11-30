@@ -35,15 +35,15 @@ use std::fmt;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Timespec, Timestamps};
 use rustix::io::Errno;
 
-use crate::backend::{IoBackend, IoContext, IoFile, Pending, SyncKind};
-use crate::errno::{Stage, errno_error, io_error};
+use crate::backend::{FailLatch, IoBackend, IoContext, IoFile, Pending, SyncKind};
+use crate::errno::{Stage, errno_error, io_error, sync_errno_error};
 use crate::path::RelPath;
 
 /// The `openat2` resolution flags of every access (ruling 6).
@@ -224,6 +224,10 @@ pub struct NativePlane {
     root: OwnedFd,
     resolver: Resolver,
     backend: Arc<dyn IoBackend>,
+    /// Shared by every file this plane opens and by `sync_dir` (R-1.4-16).
+    latch: Arc<FailLatch>,
+    /// Serialises directory syncs with the latch check before each.
+    dir_sync: Mutex<()>,
 }
 
 impl fmt::Debug for NativePlane {
@@ -248,6 +252,18 @@ fn check_mode(mode: u32) -> Result<()> {
             format!("mode {mode:#o} has bits outside 0o7777"),
         ))
     }
+}
+
+/// `check_mode` plus R-1.4-17: a client may never set the set-user-id or set-group-id bit.
+fn check_client_mode(mode: u32) -> Result<()> {
+    check_mode(mode)?;
+    if mode & 0o6000 != 0 {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("mode {mode:#o} sets the set-user-id or set-group-id bit, which is refused"),
+        ));
+    }
+    Ok(())
 }
 
 fn kind_of_fd(fd: BorrowedFd<'_>) -> Result<FileKind> {
@@ -282,20 +298,42 @@ impl NativePlane {
     /// # Errors
     ///
     /// The mapped host error when `root` cannot be opened as a directory;
-    /// [`ErrorKind::PermissionDenied`] when the root is writable by group or others (ruling 11,
-    /// TM-PT-03); the resolver errors of [`choose_resolver`].
+    /// [`ErrorKind::PermissionDenied`] when the root is a symlink, is not owned by the effective
+    /// user, or is writable by group or others (ruling 11, M-1; TM-PT-03); the resolver errors of [`choose_resolver`].
     #[allow(
         clippy::disallowed_methods,
         reason = "the operator-configured root is the only path the plane opens by name"
     )]
     pub fn open(root: &Path, policy: ResolvePolicy, backend: Arc<dyn IoBackend>) -> Result<Self> {
+        // O_NOFOLLOW: a symlinked root is refused (M-1), not followed.
         let fd = rustix::fs::open(
             root,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|e| errno_error("open native root", e, Stage::Other))?;
         let st = rustix::fs::fstat(&fd).map_err(|e| errno_error("fstat", e, Stage::Other))?;
+        match FileType::from_raw_mode(st.st_mode) {
+            FileType::Directory => {}
+            FileType::Symlink => {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "the native root is a symlink; configure the real directory",
+                ));
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::NotADirectory,
+                    "the native root is not a directory",
+                ));
+            }
+        }
+        if st.st_uid != rustix::process::geteuid().as_raw() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "the native root is not owned by the effective user of the server (THREAT_MODEL TM-PT-03)",
+            ));
+        }
         if st.st_mode & 0o022 != 0 {
             return Err(Error::new(
                 ErrorKind::PermissionDenied,
@@ -319,7 +357,31 @@ impl NativePlane {
             root: fd,
             resolver,
             backend,
+            latch: FailLatch::new(),
+            dir_sync: Mutex::new(()),
         })
+    }
+
+    /// Refuses a mutation once any sync of this plane failed (R-1.4-16).
+    fn check_mutable(&self, op: &'static str) -> Result<()> {
+        if self.latch.is_tripped() {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                format!("{op} refused: an earlier sync failed; restart after recovery"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registers a host file with the failure latch of this plane (tests put a fault-injecting
+    /// host underneath).
+    #[cfg(test)]
+    pub(crate) fn adopt(
+        &self,
+        host: impl crate::backend::HostFile + 'static,
+        writable: bool,
+    ) -> NativeFile {
+        NativeFile::from_io(IoFile::with_latch(host, Arc::clone(&self.latch)), writable)
     }
 
     /// The resolver in use.
@@ -445,21 +507,42 @@ impl NativePlane {
         })
     }
 
-    /// Opens a regular file and checks its type on the descriptor itself.
+    /// Opens a regular file. The type is checked on an `O_PATH` descriptor before the file is
+    /// opened for I/O (so a FIFO or device is never opened, M-2), then the I/O descriptor is
+    /// compared by (dev, ino) with the checked one; a mismatch is retried once.
     fn open_regular(&self, dir: BorrowedFd<'_>, name: &[u8], flags: OFlags) -> Result<OwnedFd> {
-        let fd = self.open_at(
-            dir,
-            name,
-            flags | OFlags::NONBLOCK | OFlags::NOCTTY,
-            Mode::empty(),
-        )?;
-        match kind_of_fd(fd.as_fd())? {
-            FileKind::File => Ok(fd),
-            FileKind::Directory => Err(Error::new(ErrorKind::IsADirectory, "is a directory")),
-            FileKind::Symlink | FileKind::Other => {
-                Err(Error::new(ErrorKind::InvalidArgument, "not a regular file"))
+        for _ in 0..2 {
+            let probe = self.open_at(dir, name, OFlags::PATH, Mode::empty())?;
+            let before =
+                rustix::fs::fstat(&probe).map_err(|e| errno_error("fstat", e, Stage::Other))?;
+            match FileType::from_raw_mode(before.st_mode) {
+                FileType::RegularFile => {}
+                FileType::Directory => {
+                    return Err(Error::new(ErrorKind::IsADirectory, "is a directory"));
+                }
+                // O_PATH | O_NOFOLLOW opens the link itself: refuse it like a followed one.
+                FileType::Symlink => return Err(errno_error("open", Errno::LOOP, Stage::Resolve)),
+                _ => return Err(Error::new(ErrorKind::InvalidArgument, "not a regular file")),
+            }
+            let fd = self.open_at(
+                dir,
+                name,
+                flags | OFlags::NONBLOCK | OFlags::NOCTTY,
+                Mode::empty(),
+            )?;
+            let after =
+                rustix::fs::fstat(&fd).map_err(|e| errno_error("fstat", e, Stage::Other))?;
+            if FileType::from_raw_mode(after.st_mode) == FileType::RegularFile
+                && after.st_dev == before.st_dev
+                && after.st_ino == before.st_ino
+            {
+                return Ok(fd);
             }
         }
+        Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "the file changed while it was being opened",
+        ))
     }
 
     /// Creates a new regular file (fails if the name exists, even as a dangling symlink) and
@@ -468,9 +551,12 @@ impl NativePlane {
     /// # Errors
     ///
     /// [`ErrorKind::AlreadyExists`], [`ErrorKind::NotFound`] (missing parent),
-    /// [`ErrorKind::PermissionDenied`] (the path crosses a symlink), other mapped host errors.
+    /// [`ErrorKind::PermissionDenied`] (the path crosses a symlink, or `mode` has the set-user-id or
+    /// set-group-id bit, R-1.4-17), [`ErrorKind::ReadOnly`] (an earlier sync failed, R-1.4-16),
+    /// other mapped host errors.
     pub fn create(&self, path: &RelPath, mode: u32) -> Result<NativeFile> {
-        check_mode(mode)?;
+        check_client_mode(mode)?;
+        self.check_mutable("create")?;
         let (dir, name) = self.parent(path)?;
         let fd = self.open_at(
             dir.as_fd(),
@@ -479,7 +565,7 @@ impl NativePlane {
             Mode::from_raw_mode(mode),
         )?;
         Ok(NativeFile::from_io(
-            IoFile::new(std::fs::File::from(fd)),
+            IoFile::with_latch(std::fs::File::from(fd), Arc::clone(&self.latch)),
             true,
         ))
     }
@@ -499,7 +585,7 @@ impl NativePlane {
         };
         let fd = self.open_regular(dir.as_fd(), name, flags)?;
         Ok(NativeFile::from_io(
-            IoFile::new(std::fs::File::from(fd)),
+            IoFile::with_latch(std::fs::File::from(fd), Arc::clone(&self.latch)),
             access == Access::ReadWrite,
         ))
     }
@@ -585,13 +671,32 @@ impl NativePlane {
     /// Changes size, mode and times, in that order (ruling 10), and returns the new attributes.
     /// The fields are not applied atomically. A symlink accepts only times.
     ///
+    /// Must not be called from a pool worker thread: a size change waits for the backend to run
+    /// the truncate, which would deadlock a saturated pool (review M-6).
+    ///
     /// # Errors
     ///
     /// [`ErrorKind::InvalidArgument`] (mode above `0o7777`, size or mode on a symlink or a
-    /// special file), [`ErrorKind::IsADirectory`] (size of a directory), mapped host errors.
+    /// special file), [`ErrorKind::PermissionDenied`] (a mode with the set-user-id or set-group-id
+    /// bit, or a mode that gives group or others write access on the root; R-1.4-17),
+    /// [`ErrorKind::ReadOnly`] (an earlier sync failed, R-1.4-16), [`ErrorKind::IsADirectory`]
+    /// (size of a directory), mapped host errors.
     pub fn setattr(&self, ctx: IoContext, path: &RelPath, attrs: &SetAttr) -> Result<Attr> {
         if let Some(mode) = attrs.mode {
-            check_mode(mode)?;
+            check_client_mode(mode)?;
+            if path.is_root() && mode & 0o022 != 0 {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "the native root may not be made writable by group or others",
+                ));
+            }
+        }
+        if attrs.size.is_some()
+            || attrs.mode.is_some()
+            || attrs.atime.is_some()
+            || attrs.mtime.is_some()
+        {
+            self.check_mutable("setattr")?;
         }
         let (dir, name) = self.locate(path)?;
         let kind = {
@@ -611,7 +716,7 @@ impl NativePlane {
         }
         if let Some(size) = attrs.size {
             let fd = self.open_regular(dir.as_fd(), name, OFlags::WRONLY)?;
-            let io = IoFile::new(std::fs::File::from(fd));
+            let io = IoFile::with_latch(std::fs::File::from(fd), Arc::clone(&self.latch));
             self.backend.truncate(ctx, &io, size)?.wait()?;
         }
         if let Some(mode) = attrs.mode {
@@ -655,6 +760,7 @@ impl NativePlane {
     /// [`ErrorKind::NotADirectory`], [`ErrorKind::Unsupported`] (across host filesystems),
     /// other mapped host errors.
     pub fn rename(&self, from: &RelPath, to: &RelPath) -> Result<()> {
+        self.check_mutable("rename")?;
         let (from_dir, from_name) = self.parent(from)?;
         let (to_dir, to_name) = self.parent(to)?;
         rustix::fs::renameat(&from_dir, from_name, &to_dir, to_name)
@@ -667,6 +773,7 @@ impl NativePlane {
     ///
     /// [`ErrorKind::NotFound`], [`ErrorKind::IsADirectory`], other mapped host errors.
     pub fn unlink(&self, path: &RelPath) -> Result<()> {
+        self.check_mutable("unlink")?;
         let (dir, name) = self.parent(path)?;
         rustix::fs::unlinkat(&dir, name, AtFlags::empty())
             .map_err(|e| errno_error("unlink", e, Stage::Other))
@@ -679,6 +786,7 @@ impl NativePlane {
     /// [`ErrorKind::AlreadyExists`], [`ErrorKind::NotFound`], other mapped host errors.
     pub fn mkdir(&self, path: &RelPath, mode: u32) -> Result<()> {
         check_mode(mode)?;
+        self.check_mutable("mkdir")?;
         let (dir, name) = self.parent(path)?;
         rustix::fs::mkdirat(&dir, name, Mode::from_raw_mode(mode))
             .map_err(|e| errno_error("mkdir", e, Stage::Other))
@@ -691,6 +799,7 @@ impl NativePlane {
     /// [`ErrorKind::DirectoryNotEmpty`], [`ErrorKind::NotADirectory`], [`ErrorKind::NotFound`],
     /// other mapped host errors.
     pub fn rmdir(&self, path: &RelPath) -> Result<()> {
+        self.check_mutable("rmdir")?;
         let (dir, name) = self.parent(path)?;
         rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR)
             .map_err(|e| errno_error("rmdir", e, Stage::Other))
@@ -738,12 +847,24 @@ impl NativePlane {
         Ok(out)
     }
 
-    /// Makes the names in a directory durable (`fsync` of the directory).
+    /// Makes the names in a directory durable (`fsync` of the directory). A failure trips the
+    /// failure latch of the plane like a failed file sync (R-1.4-16).
     ///
     /// # Errors
     ///
-    /// Mapped host errors.
+    /// [`ErrorKind::ReadOnly`] after an earlier failed sync; mapped host errors.
     pub fn sync_dir(&self, path: &RelPath) -> Result<()> {
+        self.sync_dir_with(path, |fd| rustix::fs::fsync(fd))
+    }
+
+    /// [`Self::sync_dir`] with the host call replaced (tests inject failures here).
+    pub(crate) fn sync_dir_with(
+        &self,
+        path: &RelPath,
+        fsync: impl FnOnce(&OwnedFd) -> std::result::Result<(), Errno>,
+    ) -> Result<()> {
+        let _serial = self.dir_sync.lock().unwrap_or_else(PoisonError::into_inner);
+        self.check_mutable("sync_dir")?;
         let dir = self.open_dir(path.as_bytes())?;
         let readable = rustix::fs::openat(
             &dir,
@@ -752,7 +873,10 @@ impl NativePlane {
             Mode::empty(),
         )
         .map_err(|e| errno_error("opendir", e, Stage::Other))?;
-        rustix::fs::fsync(&readable).map_err(|e| errno_error("fsync directory", e, Stage::Other))
+        fsync(&readable).map_err(|e| {
+            self.latch.trip();
+            sync_errno_error("fsync directory", e)
+        })
     }
 }
 
