@@ -9,9 +9,16 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+# `SimData` (data files with a crash and fault model) and the reference model (`model`) for
+# property tests. Only dev-dependencies of other crates may enable it;
+# scripts/check-crate-graph.sh fails otherwise (R-1.1-6).
+test-util = ["nerofs-core/test-util"]
+
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
 nerofs-core = { path = "../nerofs-core" }
+nerofs-metadata = { path = "../nerofs-metadata" }
 
 [dev-dependencies]
 nerofs-core = { path = "../nerofs-core", features = ["test-util"] }

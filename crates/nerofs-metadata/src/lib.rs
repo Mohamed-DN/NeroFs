@@ -6,11 +6,12 @@
 //!
 //! Status: **Implemented** in WP-1.3: the engine contract, `BatchEngine`, the in-memory reference
 //! engine and the conformance suite (1.3a), and the production engine on redb 5 chosen by the
-//! spike (1.3b, 1.3c). The schema (key layout) lands with the VFS (step 1.5).
+//! spike (1.3b, 1.3c). The schema v1 codecs ([`schema`], WP-1.5 batch A) define the key layout.
 
 pub mod batch;
 pub mod engine;
 pub mod redb_engine;
+pub mod schema;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod conformance;

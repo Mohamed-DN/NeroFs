@@ -85,6 +85,7 @@ jobs:
       - run: bash scripts/check-unsafe.sh
       - run: bash scripts/check-crate-graph.sh
       - run: shellcheck scripts/*.sh
+      - run: shellcheck tools/bench/*.sh
 
   fuzz:
     # G5 smoke run of every fuzz target; long runs happen on the lab VM (WP-1.6c).
@@ -110,6 +111,8 @@ jobs:
         run: cargo +"$NIGHTLY" fuzz run journal_recover -- -max_total_time=60
       - name: vfs record decoder, 60 s
         run: cargo +"$NIGHTLY" fuzz run vfs_record_decode -- -max_total_time=60
+      - name: storage path confinement, 60 s
+        run: cargo +"$NIGHTLY" fuzz run storage_path -- -max_total_time=60
       - name: keep the crashing input
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

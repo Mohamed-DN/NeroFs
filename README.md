@@ -319,7 +319,7 @@ Later crates: `nerofs-smb` (Phase 3), `nerofs-s3`, `nerofs-webdav`, `nerofs-sftp
 
 Main technology choices (provisional until benchmarked): **tokio** for networking, a pluggable I/O
 backend (thread pool by default, io_uring optional), **aws-lc-rs + rustls** for crypto, metadata
-engine chosen by spike among **redb / RocksDB / SQLite**. Reasons and rejected options:
+engine **redb 5** (Phase 1 spike, ADR-0004 amendment). Reasons and rejected options:
 [technology evaluation](docs/RUST_TECHNOLOGY_EVALUATION.md).
 
 ## 11. Deployment
@@ -349,7 +349,7 @@ for small installs. Details: [deployment architecture](docs/DEPLOYMENT_ARCHITECT
 
 ```mermaid
 flowchart LR
-  P0[0 · Research and<br/>architecture]:::now --> P1[1 · Foundation<br/>M1: durable local core]
+  P0[0 · Research and<br/>architecture] --> P1[1 · Foundation<br/>M1: durable local core]:::now
   P1 --> P2[2 · Filesystem core]
   P2 --> P3[3 · Protocols<br/>network gate · NFSv3 → SMB 3.1.1 → NFSv4.1]
   P3 --> P4[4 · NeroNet +<br/>management]
@@ -409,3 +409,13 @@ any license, while NeroFS itself stays AGPL. Contributions use the DCO sign-off 
 Details and what may enter the codebase: [license compliance](docs/LICENSE_COMPLIANCE.md).
 
 Copyright (C) 2026 Mohamed-DN and NeroFS contributors.
+
+<!-- BEGIN MOHAMED-DN PROJECT CONTEXT -->
+## Project context
+
+NeroFS is the storage project in my NERO vision. Its implemented foundations do not yet provide a working file service; the project status ledger defines current scope.
+
+Related work: [NeroNet](https://github.com/Mohamed-DN/neronet-proxy) (networking under development; adapter integration planned) · [NeroOS](https://github.com/Mohamed-DN/NeroOS) (long-term vision only).
+
+[About Mohamed and the full project map](https://github.com/Mohamed-DN)
+<!-- END MOHAMED-DN PROJECT CONTEXT -->

@@ -15,6 +15,7 @@ libfuzzer-sys = "=0.4.13"
 nerofs-core = { path = "../crates/nerofs-core" }
 nerofs-journal = { path = "../crates/nerofs-journal", features = ["test-util"] }
 nerofs-vfs = { path = "../crates/nerofs-vfs" }
+nerofs-storage = { path = "../crates/nerofs-storage" }
 
 [[bin]]
 name = "config_decode"
@@ -40,6 +41,13 @@ bench = false
 [[bin]]
 name = "vfs_record_decode"
 path = "fuzz_targets/vfs_record_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "storage_path"
+path = "fuzz_targets/storage_path.rs"
 test = false
 doc = false
 bench = false

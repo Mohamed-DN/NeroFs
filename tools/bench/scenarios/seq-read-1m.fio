@@ -1,0 +1,24 @@
+; SPDX-License-Identifier: AGPL-3.0-only
+; Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+; Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+;
+; Sequential read, 1 MiB blocks, O_DIRECT, queue depth 4: device read ceiling (wraps over the 1 GiB file).
+; RUNTIME comes from tools/bench/run.sh through the environment; fio runs inside the scratch
+; directory of the target, so the file name is relative.
+
+[global]
+filename=bench.dat
+size=1g
+time_based=1
+runtime=${RUNTIME}
+ramp_time=2
+group_reporting=1
+numjobs=1
+randrepeat=0
+random_generator=tausworthe64
+rw=read
+bs=1m
+direct=1
+ioengine=libaio
+iodepth=4
+[seq-read-1m]

@@ -254,3 +254,24 @@ fn tiny_segment_size_is_rejected() {
     );
     assert_eq!(r.unwrap_err().kind(), ErrorKind::InvalidArgument);
 }
+
+#[test]
+fn durable_lsn_is_readable_without_the_lock_and_never_ahead() {
+    // R-1.5-15: the VFS applier polls this between batches.
+    let dir = SimDir::new();
+    let gc = GroupCommit::new(open_sim(&dir, Lsn::ZERO));
+    assert_eq!(gc.durable_lsn(), Lsn::ZERO);
+    gc.append(1, b"v", Durability::Volatile).unwrap();
+    assert_eq!(
+        gc.durable_lsn(),
+        Lsn::ZERO,
+        "a volatile append is not durable"
+    );
+    gc.append(1, b"d", Durability::LocalDurable).unwrap();
+    assert_eq!(gc.durable_lsn(), Lsn::new(2));
+    gc.append(1, b"v2", Durability::Volatile).unwrap();
+    gc.sync().unwrap();
+    assert_eq!(gc.durable_lsn(), Lsn::new(3));
+    let inner = gc.with_journal(|j| Ok(j.durable_lsn())).unwrap();
+    assert_eq!(gc.durable_lsn(), inner);
+}

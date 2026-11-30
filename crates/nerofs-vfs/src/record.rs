@@ -6,9 +6,9 @@
 //! engine and data effects.
 //!
 //! A payload is a `u8` payload version (1) followed by big-endian fields. Primitives: `id` = `u64`
-//! (non-zero); `name` = `u8` length (1..=255) + bytes, without NUL or `/`; `inode` = `u16` length +
-//! bytes (an opaque inode record: this module checks only the length, the applier decodes it with
-//! the schema); `bytes` = `u32` length + bytes.
+//! (non-zero); `name` = `u8` length (1..=255) + bytes, without NUL or `/`, and not `.` or `..`;
+//! `inode` = `u16` length (exactly 99 in v1) + an inode record decoded with
+//! [`InodeRecord::decode`]; `bytes` = `u32` length + bytes.
 //!
 //! Every record carries post-images, so applying it is a blind put/delete (R-1.5-2). The decoder
 //! accepts exactly what the encoder emits: any accepted payload re-encodes to the same bytes.
@@ -16,9 +16,30 @@
 //! Kinds `0x0100..=0x01FF` belong to the VFS. An unknown kind in that range is
 //! [`ErrorKind::UnsupportedFormat`] (refuse to open); a kind outside it is [`ErrorKind::Corrupt`].
 //! Every length is checked against the remaining input before anything is allocated.
+//!
+//! # Who checks what (R-1.5-21)
+//!
+//! **Decode owns every structural check that needs no current state**: field syntax, inode
+//! records, the type of each inode image (CREATE child regular, MKDIR child directory, every
+//! parent and directory image a directory, the RENAME `entry_type` equal to the moved inode's
+//! type, WRITE and size-changing SETATTR on a regular file, a WRITE image large enough for the
+//! bytes), the same-directory flag (1 if and only if `src_dir == dst_dir`), id relations (a new
+//! or removed inode is never its parent or the root; a renamed or replaced inode is never the
+//! root, a directory of the rename, or each other; a rename onto its own name), reservation
+//! limits of at least 2, the INIT schema stamp, and the names `.` and `..`.
+//!
+//! **The applier owns every check that needs current state** (R-1.5-12): that a parent exists,
+//! that a dirent is absent or present as the record says, parent links, and that an ALLOC limit
+//! never moves backwards.
+//!
+//! UNLINK deletes the victim inode outright because `nlink` is always 1 in Phase 1. Hard links
+//! (Phase 2) need a victim post-image in the record.
 
-use nerofs_core::id::{DatasetId, InodeId};
+use nerofs_core::id::InodeId;
 use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_metadata::schema::{
+    FORMAT_RECORD_LEN, FileType, FormatRecord, INODE_RECORD_LEN, InodeRecord, SCHEMA_FORMAT,
+};
 
 /// Payload version written and accepted by this codec.
 pub const PAYLOAD_VERSION: u8 = 1;
@@ -49,12 +70,6 @@ pub const KIND_WRITE: u16 = 0x0109;
 pub const MAX_IO: usize = 8 * 1024 * 1024;
 /// Largest file size and largest `offset + len` of a write: 2^63 - 1.
 pub const MAX_FILE_SIZE: u64 = u64::MAX >> 1;
-/// Length of the opaque schema stamp inside INIT.
-pub const STAMP_LEN: usize = 26;
-/// Dirent type byte of a regular file.
-pub const FILE_TYPE_REGULAR: u8 = 1;
-/// Dirent type byte of a directory.
-pub const FILE_TYPE_DIRECTORY: u8 = 2;
 
 const NAME_MAX: usize = 255;
 const SETATTR_SIZE_BIT: u8 = 1;
@@ -64,14 +79,14 @@ const SETATTR_SIZE_BIT: u8 = 1;
 pub struct NewEntry {
     /// Parent directory.
     pub parent: InodeId,
-    /// Entry name (1..=255 bytes, no NUL or `/`).
+    /// Entry name (1..=255 bytes, no NUL or `/`, not `.` or `..`).
     pub name: Vec<u8>,
-    /// The new inode.
+    /// The new inode (never the parent or the root).
     pub child: InodeId,
-    /// Opaque inode record of the child.
-    pub child_inode: Vec<u8>,
-    /// Opaque inode record of the parent after the change.
-    pub parent_inode: Vec<u8>,
+    /// Inode record of the child (regular for CREATE, directory for MKDIR).
+    pub child_inode: InodeRecord,
+    /// Inode record of the parent after the change (a directory).
+    pub parent_inode: InodeRecord,
 }
 
 /// UNLINK and RMDIR payload: a removed entry plus the post-image of the parent.
@@ -79,12 +94,12 @@ pub struct NewEntry {
 pub struct Removal {
     /// Parent directory.
     pub parent: InodeId,
-    /// Entry name (1..=255 bytes, no NUL or `/`).
+    /// Entry name (1..=255 bytes, no NUL or `/`, not `.` or `..`).
     pub name: Vec<u8>,
-    /// The removed inode.
+    /// The removed inode (never the parent or the root).
     pub victim: InodeId,
-    /// Opaque inode record of the parent after the change.
-    pub parent_inode: Vec<u8>,
+    /// Inode record of the parent after the change (a directory).
+    pub parent_inode: InodeRecord,
 }
 
 /// RENAME payload (one record, atomic, PC-6).
@@ -100,18 +115,18 @@ pub struct Rename {
     pub dst_name: Vec<u8>,
     /// The moved inode.
     pub moved: InodeId,
-    /// Opaque inode record of the moved inode after the change.
-    pub moved_inode: Vec<u8>,
-    /// Opaque inode record of the source directory after the change.
-    pub src_dir_inode: Vec<u8>,
-    /// Opaque inode record of the destination directory after the change; `None` when the
+    /// Inode record of the moved inode after the change.
+    pub moved_inode: InodeRecord,
+    /// Inode record of the source directory after the change.
+    pub src_dir_inode: InodeRecord,
+    /// Inode record of the destination directory after the change; `None` exactly when the
     /// source and destination directory are the same (wire flag 1), `Some` otherwise (flag 0).
-    pub dst_dir_inode: Option<Vec<u8>>,
-    /// The inode replaced at the destination, if any.
+    pub dst_dir_inode: Option<InodeRecord>,
+    /// The inode replaced at the destination, if any (wire 0 = none).
     pub replaced: Option<InodeId>,
-    /// Dirent type of the moved entry ([`FILE_TYPE_REGULAR`] or [`FILE_TYPE_DIRECTORY`]). A rename
-    /// only replaces an entry of the same type, so this is also the type of `replaced`.
-    pub entry_type: u8,
+    /// Type of the moved entry, equal to the type of `moved_inode`. A rename only replaces an
+    /// entry of the same type, so this is also the type of `replaced`.
+    pub entry_type: FileType,
 }
 
 /// SETATTR payload.
@@ -119,11 +134,11 @@ pub struct Rename {
 pub struct Setattr {
     /// The inode.
     pub id: InodeId,
-    /// Opaque inode record after the change.
-    pub inode: Vec<u8>,
-    /// New file size when the size changed (wire flag bit 0); the data plane truncates or
-    /// extends to it. At most [`MAX_FILE_SIZE`].
-    pub size: Option<u64>,
+    /// Inode record after the change.
+    pub inode: InodeRecord,
+    /// Wire flag bit 0: the size changed. The data plane then truncates or extends the file to
+    /// the size of `inode`; the record carries no separate size (R-1.5-20).
+    pub size_changed: bool,
 }
 
 /// WRITE payload.
@@ -133,8 +148,8 @@ pub struct Write {
     pub id: InodeId,
     /// Byte offset of the first byte written.
     pub offset: u64,
-    /// Opaque inode record after the write.
-    pub inode: Vec<u8>,
+    /// Inode record after the write (a regular file whose size covers the written range).
+    pub inode: InodeRecord,
     /// The bytes (at most [`MAX_IO`]; `offset + len` at most [`MAX_FILE_SIZE`]).
     pub data: Vec<u8>,
 }
@@ -144,18 +159,16 @@ pub struct Write {
 pub enum Record {
     /// Dataset initialisation.
     Init {
-        /// The dataset.
-        dataset: DatasetId,
-        /// Opaque schema stamp (fixed [`STAMP_LEN`] bytes).
-        stamp: [u8; STAMP_LEN],
-        /// Opaque inode record of the root directory.
-        root_inode: Vec<u8>,
-        /// First inode-id reservation limit.
+        /// Schema stamp and dataset id (the value of key `F`).
+        format: FormatRecord,
+        /// Inode record of the root directory.
+        root_inode: InodeRecord,
+        /// First inode-id reservation limit (at least 2).
         limit: u64,
     },
     /// Inode-id reservation: ids below `limit` may have been handed out.
     Alloc {
-        /// The new limit.
+        /// The new limit (at least 2; never below the current one, which the applier checks).
         limit: u64,
     },
     /// Create a regular file.
@@ -183,7 +196,7 @@ pub enum EngineEffect {
     PutAllocLimit(u64),
     /// Put key `K`: data-synced LSN.
     PutCheckpoint(u64),
-    /// Put key `I` + id: an opaque inode record.
+    /// Put key `I` + id: an encoded inode record (99 bytes).
     PutInode(InodeId, Vec<u8>),
     /// Delete key `I` + id.
     DeleteInode(InodeId),
@@ -195,7 +208,7 @@ pub enum EngineEffect {
         name: Vec<u8>,
         /// Child inode.
         child: InodeId,
-        /// Dirent type byte.
+        /// Dirent type byte (1 regular, 2 directory).
         file_type: u8,
     },
     /// Delete key `D` + parent + name.
@@ -233,12 +246,29 @@ fn corrupt(msg: &'static str) -> Error {
     Error::new(ErrorKind::Corrupt, msg)
 }
 
-fn invalid(msg: &'static str) -> Error {
-    Error::new(ErrorKind::InvalidArgument, msg)
+fn check(ok: bool, msg: &'static str) -> Result<()> {
+    if ok { Ok(()) } else { Err(corrupt(msg)) }
 }
 
-fn check_name(name: &[u8]) -> bool {
-    !name.is_empty() && name.len() <= NAME_MAX && !name.iter().any(|&b| b == 0 || b == b'/')
+fn check_name(name: &[u8]) -> Result<()> {
+    check(
+        !name.is_empty() && name.len() <= NAME_MAX,
+        "VFS record name length is not 1..=255",
+    )?;
+    check(
+        !name.iter().any(|&b| b == 0 || b == b'/'),
+        "VFS record name holds NUL or '/'",
+    )?;
+    check(
+        name != b"." && name != b"..",
+        "VFS record name is '.' or '..'",
+    )
+}
+
+/// The end of a write, or `None` when it passes [`MAX_FILE_SIZE`].
+fn write_end(offset: u64, len: usize) -> Option<u64> {
+    let end = offset.checked_add(u64::try_from(len).ok()?)?;
+    (end <= MAX_FILE_SIZE).then_some(end)
 }
 
 struct Reader<'a> {
@@ -281,24 +311,21 @@ impl<'a> Reader<'a> {
 
     fn name(&mut self) -> Result<Vec<u8>> {
         let len = usize::from(self.u8()?);
-        let bytes = self.take(len)?;
-        if !check_name(bytes) {
-            return Err(corrupt("VFS record holds an invalid name"));
-        }
-        Ok(bytes.to_vec())
-    }
-
-    fn inode(&mut self) -> Result<Vec<u8>> {
-        let len = usize::from(self.u16()?);
         Ok(self.take(len)?.to_vec())
     }
 
+    fn inode(&mut self) -> Result<InodeRecord> {
+        let len = usize::from(self.u16()?);
+        check(
+            len == INODE_RECORD_LEN,
+            "VFS record inode image is not 99 bytes",
+        )?;
+        InodeRecord::decode(self.take(len)?)
+            .map_err(|e| corrupt("VFS record holds an invalid inode image").with_source(e))
+    }
+
     fn finish(self) -> Result<()> {
-        if self.buf.is_empty() {
-            Ok(())
-        } else {
-            Err(corrupt("VFS record payload has trailing bytes"))
-        }
+        check(self.buf.is_empty(), "VFS record payload has trailing bytes")
     }
 }
 
@@ -306,10 +333,13 @@ impl<'a> Reader<'a> {
 ///
 /// # Errors
 ///
-/// [`ErrorKind::UnsupportedFormat`] for an unknown kind inside `0x0100..=0x01FF` or a payload
-/// version other than 1; [`ErrorKind::Corrupt`] for a kind outside that range, truncation,
-/// trailing bytes, id 0, an invalid name, an oversized write, offset + length or size above
-/// [`MAX_FILE_SIZE`], a bad RENAME flag or entry type, or a non-zero reserved SETATTR flag bit.
+/// [`ErrorKind::UnsupportedFormat`] for an unknown kind inside `0x0100..=0x01FF`, a payload
+/// version other than 1, or an INIT schema stamp this binary does not support (newer version or
+/// unknown incompatible bit). [`ErrorKind::Corrupt`] for everything else that is wrong: a kind
+/// outside that range, truncation, trailing bytes, id 0, an invalid name, an invalid or
+/// wrongly typed inode image, an oversized write, a size or offset + length above
+/// [`MAX_FILE_SIZE`], a bad RENAME flag, a same-directory flag that contradicts the ids, an
+/// impossible id relation, a limit below 2, or a non-zero reserved SETATTR flag bit.
 pub fn decode(kind: u16, payload: &[u8]) -> Result<Record> {
     if !(KIND_RANGE_START..=KIND_RANGE_END).contains(&kind) {
         return Err(corrupt("record kind is not a VFS kind"));
@@ -329,8 +359,7 @@ pub fn decode(kind: u16, payload: &[u8]) -> Result<Record> {
     }
     let record = match kind {
         KIND_INIT => Record::Init {
-            dataset: DatasetId::from_bytes(r.array()?),
-            stamp: r.array()?,
+            format: decode_format(&mut r)?,
             root_inode: r.inode()?,
             limit: r.u64()?,
         },
@@ -344,7 +373,20 @@ pub fn decode(kind: u16, payload: &[u8]) -> Result<Record> {
         _ => Record::Write(decode_write(&mut r)?),
     };
     r.finish()?;
+    validate(&record)?;
     Ok(record)
+}
+
+/// INIT carries the dataset id (16 bytes) then the schema stamp (26 bytes); the stamp is checked
+/// against [`SCHEMA_FORMAT`] (a newer or unknown incompatible stamp is `UnsupportedFormat`).
+fn decode_format(r: &mut Reader<'_>) -> Result<FormatRecord> {
+    let dataset = r.array::<16>()?;
+    let stamp = r.array::<{ FORMAT_RECORD_LEN - 16 }>()?;
+    FormatRecord::decode(&cat_format(&stamp, &dataset))
+}
+
+fn cat_format(stamp: &[u8], dataset: &[u8]) -> Vec<u8> {
+    [stamp, dataset].concat()
 }
 
 fn decode_new_entry(r: &mut Reader<'_>) -> Result<NewEntry> {
@@ -380,10 +422,7 @@ fn decode_rename(r: &mut Reader<'_>) -> Result<Rename> {
         _ => return Err(corrupt("RENAME same-directory flag is not 0 or 1")),
     };
     let replaced = InodeId::new(r.u64()?);
-    let entry_type = r.u8()?;
-    if entry_type != FILE_TYPE_REGULAR && entry_type != FILE_TYPE_DIRECTORY {
-        return Err(corrupt("RENAME entry type is not 1 or 2"));
-    }
+    let entry_type = FileType::from_u8(r.u8()?)?;
     Ok(Rename {
         src_dir,
         src_name,
@@ -402,19 +441,15 @@ fn decode_setattr(r: &mut Reader<'_>) -> Result<Setattr> {
     let id = r.id()?;
     let inode = r.inode()?;
     let flags = r.u8()?;
-    if flags & !SETATTR_SIZE_BIT != 0 {
-        return Err(corrupt("SETATTR reserved flag bit is set"));
-    }
-    let size = if flags & SETATTR_SIZE_BIT != 0 {
-        let size = r.u64()?;
-        if size > MAX_FILE_SIZE {
-            return Err(corrupt("SETATTR size exceeds the maximum file size"));
-        }
-        Some(size)
-    } else {
-        None
-    };
-    Ok(Setattr { id, inode, size })
+    check(
+        flags & !SETATTR_SIZE_BIT == 0,
+        "SETATTR reserved flag bit is set",
+    )?;
+    Ok(Setattr {
+        id,
+        inode,
+        size_changed: flags & SETATTR_SIZE_BIT != 0,
+    })
 }
 
 fn decode_write(r: &mut Reader<'_>) -> Result<Write> {
@@ -422,13 +457,8 @@ fn decode_write(r: &mut Reader<'_>) -> Result<Write> {
     let offset = r.u64()?;
     let inode = r.inode()?;
     let len = usize::try_from(r.u32()?).map_err(|_| corrupt("WRITE data is too large"))?;
-    if len > MAX_IO {
-        return Err(corrupt("WRITE data exceeds MAX_IO"));
-    }
+    check(len <= MAX_IO, "WRITE data exceeds MAX_IO")?;
     let data = r.take(len)?.to_vec();
-    if !offset_len_ok(offset, len) {
-        return Err(corrupt("WRITE end exceeds the maximum file size"));
-    }
     Ok(Write {
         id,
         offset,
@@ -437,11 +467,122 @@ fn decode_write(r: &mut Reader<'_>) -> Result<Write> {
     })
 }
 
-fn offset_len_ok(offset: u64, len: usize) -> bool {
-    u64::try_from(len)
-        .ok()
-        .and_then(|l| offset.checked_add(l))
-        .is_some_and(|end| end <= MAX_FILE_SIZE)
+/// Every structural rule that needs no current state (R-1.5-21). Run by [`decode`] and by
+/// [`encode`], so the two accept the same records.
+fn validate(record: &Record) -> Result<()> {
+    match record {
+        Record::Init {
+            format,
+            root_inode,
+            limit,
+        } => {
+            format.stamp.check(SCHEMA_FORMAT)?;
+            check(*limit >= 2, "INIT limit is below 2")?;
+            check(
+                root_inode.file_type == FileType::Directory,
+                "INIT root image is not a directory",
+            )
+        }
+        Record::Alloc { limit } => check(*limit >= 2, "ALLOC limit is below 2"),
+        Record::Create(e) => validate_new_entry(e, FileType::Regular),
+        Record::Mkdir(e) => validate_new_entry(e, FileType::Directory),
+        Record::Unlink(e) | Record::Rmdir(e) => validate_removal(e),
+        Record::Rename(e) => validate_rename(e),
+        Record::Setattr(e) => {
+            if e.size_changed {
+                check(
+                    e.inode.file_type == FileType::Regular,
+                    "SETATTR changes the size of a directory",
+                )?;
+                check(
+                    e.inode.size <= MAX_FILE_SIZE,
+                    "SETATTR size exceeds the maximum file size",
+                )?;
+            }
+            Ok(())
+        }
+        Record::Write(e) => {
+            check(e.data.len() <= MAX_IO, "WRITE data exceeds MAX_IO")?;
+            check(
+                e.inode.file_type == FileType::Regular,
+                "WRITE image is not a regular file",
+            )?;
+            let end = write_end(e.offset, e.data.len())
+                .ok_or_else(|| corrupt("WRITE end exceeds the maximum file size"))?;
+            check(
+                e.inode.size >= end,
+                "WRITE image size does not cover the written range",
+            )
+        }
+    }
+}
+
+fn validate_new_entry(e: &NewEntry, child_type: FileType) -> Result<()> {
+    check_name(&e.name)?;
+    check(
+        e.child != e.parent && e.child != InodeId::ROOT,
+        "new inode is its own parent or the root",
+    )?;
+    check(
+        e.child_inode.file_type == child_type,
+        "new inode image has the wrong type",
+    )?;
+    check(
+        e.parent_inode.file_type == FileType::Directory,
+        "parent image is not a directory",
+    )
+}
+
+fn validate_removal(e: &Removal) -> Result<()> {
+    check_name(&e.name)?;
+    check(
+        e.victim != e.parent && e.victim != InodeId::ROOT,
+        "removed inode is its own parent or the root",
+    )?;
+    check(
+        e.parent_inode.file_type == FileType::Directory,
+        "parent image is not a directory",
+    )
+}
+
+fn validate_rename(e: &Rename) -> Result<()> {
+    check_name(&e.src_name)?;
+    check_name(&e.dst_name)?;
+    check(
+        e.moved_inode.file_type == e.entry_type,
+        "RENAME entry type differs from the moved inode image",
+    )?;
+    check(
+        e.src_dir_inode.file_type == FileType::Directory,
+        "source directory image is not a directory",
+    )?;
+    let same_dir = e.src_dir == e.dst_dir;
+    check(
+        same_dir == e.dst_dir_inode.is_none(),
+        "RENAME same-directory flag contradicts the directory ids",
+    )?;
+    if let Some(dst) = &e.dst_dir_inode {
+        check(
+            dst.file_type == FileType::Directory,
+            "destination directory image is not a directory",
+        )?;
+    }
+    check(
+        !(same_dir && e.src_name == e.dst_name),
+        "RENAME onto its own name",
+    )?;
+    let special = |id: InodeId| id == InodeId::ROOT || id == e.src_dir || id == e.dst_dir;
+    check(
+        !special(e.moved),
+        "RENAME moves the root or one of its directories",
+    )?;
+    if let Some(replaced) = e.replaced {
+        check(
+            replaced != e.moved && !special(replaced),
+            "RENAME replaces itself, the root or one of its directories",
+        )?;
+    }
+    Ok(())
 }
 
 fn put_id(out: &mut Vec<u8>, id: InodeId) {
@@ -449,45 +590,43 @@ fn put_id(out: &mut Vec<u8>, id: InodeId) {
 }
 
 fn put_name(out: &mut Vec<u8>, name: &[u8]) -> Result<()> {
-    if !check_name(name) {
-        return Err(invalid(
-            "name is empty, longer than 255 bytes or holds NUL or '/'",
-        ));
-    }
-    let len = u8::try_from(name.len()).map_err(|_| invalid("name is longer than 255 bytes"))?;
+    let len = u8::try_from(name.len()).map_err(|_| corrupt("name is longer than 255 bytes"))?;
     out.push(len);
     out.extend_from_slice(name);
     Ok(())
 }
 
-fn put_inode(out: &mut Vec<u8>, inode: &[u8]) -> Result<()> {
-    let len = u16::try_from(inode.len())
-        .map_err(|_| invalid("inode record is longer than 65535 bytes"))?;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(inode);
-    Ok(())
+fn put_inode(out: &mut Vec<u8>, inode: &InodeRecord) {
+    // The inode record is a fixed 99 bytes, so the length always fits a u16.
+    out.extend_from_slice(&[0, 99]);
+    out.extend_from_slice(&inode.encode());
 }
 
 /// Encodes a record as `(kind, payload)`; the payload starts with the payload version.
 ///
 /// # Errors
 ///
-/// [`ErrorKind::InvalidArgument`] when the record cannot be represented: an invalid name, an
-/// inode record over 65 535 bytes, WRITE data over [`MAX_IO`], offset + length or SETATTR size
-/// above [`MAX_FILE_SIZE`], or a RENAME entry type other than 1 or 2. These are the conditions
-/// [`decode`] refuses, so what `encode` emits always decodes.
+/// The records [`decode`] refuses are refused here with the same error kind
+/// ([`ErrorKind::Corrupt`], or [`ErrorKind::UnsupportedFormat`] for an INIT stamp), so what
+/// `encode` emits always decodes.
 pub fn encode(record: &Record) -> Result<(u16, Vec<u8>)> {
+    validate(record)?;
+    encode_unchecked(record)
+}
+
+/// The wire form without the structural checks; fails only for lengths the wire cannot hold.
+/// Tests use it to build payloads that [`decode`] must refuse.
+fn encode_unchecked(record: &Record) -> Result<(u16, Vec<u8>)> {
     let mut out = vec![PAYLOAD_VERSION];
     let kind = match record {
         Record::Init {
-            dataset,
-            stamp,
+            format,
             root_inode,
             limit,
         } => {
-            out.extend_from_slice(&dataset.to_bytes());
-            out.extend_from_slice(stamp);
-            put_inode(&mut out, root_inode)?;
+            out.extend_from_slice(&format.dataset.to_bytes());
+            out.extend_from_slice(&format.stamp.encode());
+            put_inode(&mut out, root_inode);
             out.extend_from_slice(&limit.to_be_bytes());
             KIND_INIT
         }
@@ -517,28 +656,16 @@ pub fn encode(record: &Record) -> Result<(u16, Vec<u8>)> {
         }
         Record::Setattr(e) => {
             put_id(&mut out, e.id);
-            put_inode(&mut out, &e.inode)?;
-            match e.size {
-                Some(size) if size <= MAX_FILE_SIZE => {
-                    out.push(SETATTR_SIZE_BIT);
-                    out.extend_from_slice(&size.to_be_bytes());
-                }
-                Some(_) => return Err(invalid("SETATTR size exceeds the maximum file size")),
-                None => out.push(0),
-            }
+            put_inode(&mut out, &e.inode);
+            out.push(if e.size_changed { SETATTR_SIZE_BIT } else { 0 });
             KIND_SETATTR
         }
         Record::Write(e) => {
-            if e.data.len() > MAX_IO || !offset_len_ok(e.offset, e.data.len()) {
-                return Err(invalid(
-                    "WRITE data is too large or ends beyond the maximum file size",
-                ));
-            }
             let len =
-                u32::try_from(e.data.len()).map_err(|_| invalid("WRITE data is too large"))?;
+                u32::try_from(e.data.len()).map_err(|_| corrupt("WRITE data is too large"))?;
             put_id(&mut out, e.id);
             out.extend_from_slice(&e.offset.to_be_bytes());
-            put_inode(&mut out, &e.inode)?;
+            put_inode(&mut out, &e.inode);
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(&e.data);
             KIND_WRITE
@@ -551,37 +678,36 @@ fn encode_new_entry(out: &mut Vec<u8>, e: &NewEntry) -> Result<()> {
     put_id(out, e.parent);
     put_name(out, &e.name)?;
     put_id(out, e.child);
-    put_inode(out, &e.child_inode)?;
-    put_inode(out, &e.parent_inode)
+    put_inode(out, &e.child_inode);
+    put_inode(out, &e.parent_inode);
+    Ok(())
 }
 
 fn encode_removal(out: &mut Vec<u8>, e: &Removal) -> Result<()> {
     put_id(out, e.parent);
     put_name(out, &e.name)?;
     put_id(out, e.victim);
-    put_inode(out, &e.parent_inode)
+    put_inode(out, &e.parent_inode);
+    Ok(())
 }
 
 fn encode_rename(out: &mut Vec<u8>, e: &Rename) -> Result<()> {
-    if e.entry_type != FILE_TYPE_REGULAR && e.entry_type != FILE_TYPE_DIRECTORY {
-        return Err(invalid("RENAME entry type is not 1 or 2"));
-    }
     put_id(out, e.src_dir);
     put_name(out, &e.src_name)?;
     put_id(out, e.dst_dir);
     put_name(out, &e.dst_name)?;
     put_id(out, e.moved);
-    put_inode(out, &e.moved_inode)?;
-    put_inode(out, &e.src_dir_inode)?;
+    put_inode(out, &e.moved_inode);
+    put_inode(out, &e.src_dir_inode);
     match &e.dst_dir_inode {
         None => out.push(1),
         Some(inode) => {
             out.push(0);
-            put_inode(out, inode)?;
+            put_inode(out, inode);
         }
     }
     out.extend_from_slice(&e.replaced.map_or(0, InodeId::get).to_be_bytes());
-    out.push(e.entry_type);
+    out.push(e.entry_type.as_u8());
     Ok(())
 }
 
@@ -591,25 +717,22 @@ pub fn effects(record: &Record) -> Effects {
     let mut fx = Effects::default();
     match record {
         Record::Init {
-            dataset,
-            stamp,
+            format,
             root_inode,
             limit,
         } => {
-            let mut format = stamp.to_vec();
-            format.extend_from_slice(&dataset.to_bytes());
-            fx.engine.push(EngineEffect::PutFormat(format));
             fx.engine
-                .push(EngineEffect::PutInode(InodeId::ROOT, root_inode.clone()));
+                .push(EngineEffect::PutFormat(format.encode().to_vec()));
+            put_inode_effect(&mut fx, InodeId::ROOT, root_inode);
             fx.engine.push(EngineEffect::PutAllocLimit(*limit));
             fx.engine.push(EngineEffect::PutCheckpoint(0));
         }
         Record::Alloc { limit } => fx.engine.push(EngineEffect::PutAllocLimit(*limit)),
         Record::Create(e) => {
-            new_entry_effects(&mut fx, e, FILE_TYPE_REGULAR);
+            new_entry_effects(&mut fx, e, FileType::Regular);
             fx.data.push(DataEffect::CreateEmpty(e.child));
         }
-        Record::Mkdir(e) => new_entry_effects(&mut fx, e, FILE_TYPE_DIRECTORY),
+        Record::Mkdir(e) => new_entry_effects(&mut fx, e, FileType::Directory),
         Record::Unlink(e) => {
             removal_effects(&mut fx, e);
             fx.data.push(DataEffect::Remove(e.victim));
@@ -617,15 +740,13 @@ pub fn effects(record: &Record) -> Effects {
         Record::Rmdir(e) => removal_effects(&mut fx, e),
         Record::Rename(e) => rename_effects(&mut fx, e),
         Record::Setattr(e) => {
-            fx.engine
-                .push(EngineEffect::PutInode(e.id, e.inode.clone()));
-            if let Some(size) = e.size {
-                fx.data.push(DataEffect::Truncate(e.id, size));
+            put_inode_effect(&mut fx, e.id, &e.inode);
+            if e.size_changed {
+                fx.data.push(DataEffect::Truncate(e.id, e.inode.size));
             }
         }
         Record::Write(e) => {
-            fx.engine
-                .push(EngineEffect::PutInode(e.id, e.inode.clone()));
+            put_inode_effect(&mut fx, e.id, &e.inode);
             fx.data
                 .push(DataEffect::WriteAt(e.id, e.offset, e.data.clone()));
         }
@@ -633,17 +754,20 @@ pub fn effects(record: &Record) -> Effects {
     fx
 }
 
-fn new_entry_effects(fx: &mut Effects, e: &NewEntry, file_type: u8) {
+fn put_inode_effect(fx: &mut Effects, id: InodeId, inode: &InodeRecord) {
     fx.engine
-        .push(EngineEffect::PutInode(e.child, e.child_inode.clone()));
+        .push(EngineEffect::PutInode(id, inode.encode().to_vec()));
+}
+
+fn new_entry_effects(fx: &mut Effects, e: &NewEntry, file_type: FileType) {
+    put_inode_effect(fx, e.child, &e.child_inode);
     fx.engine.push(EngineEffect::PutDirent {
         parent: e.parent,
         name: e.name.clone(),
         child: e.child,
-        file_type,
+        file_type: file_type.as_u8(),
     });
-    fx.engine
-        .push(EngineEffect::PutInode(e.parent, e.parent_inode.clone()));
+    put_inode_effect(fx, e.parent, &e.parent_inode);
 }
 
 fn removal_effects(fx: &mut Effects, e: &Removal) {
@@ -652,8 +776,7 @@ fn removal_effects(fx: &mut Effects, e: &Removal) {
         name: e.name.clone(),
     });
     fx.engine.push(EngineEffect::DeleteInode(e.victim));
-    fx.engine
-        .push(EngineEffect::PutInode(e.parent, e.parent_inode.clone()));
+    put_inode_effect(fx, e.parent, &e.parent_inode);
 }
 
 fn rename_effects(fx: &mut Effects, e: &Rename) {
@@ -665,19 +788,16 @@ fn rename_effects(fx: &mut Effects, e: &Rename) {
         parent: e.dst_dir,
         name: e.dst_name.clone(),
         child: e.moved,
-        file_type: e.entry_type,
+        file_type: e.entry_type.as_u8(),
     });
-    fx.engine
-        .push(EngineEffect::PutInode(e.moved, e.moved_inode.clone()));
-    fx.engine
-        .push(EngineEffect::PutInode(e.src_dir, e.src_dir_inode.clone()));
+    put_inode_effect(fx, e.moved, &e.moved_inode);
+    put_inode_effect(fx, e.src_dir, &e.src_dir_inode);
     if let Some(inode) = &e.dst_dir_inode {
-        fx.engine
-            .push(EngineEffect::PutInode(e.dst_dir, inode.clone()));
+        put_inode_effect(fx, e.dst_dir, inode);
     }
     if let Some(replaced) = e.replaced {
         fx.engine.push(EngineEffect::DeleteInode(replaced));
-        if e.entry_type == FILE_TYPE_REGULAR {
+        if e.entry_type == FileType::Regular {
             fx.data.push(DataEffect::Remove(replaced));
         }
     }
@@ -685,7 +805,11 @@ fn rename_effects(fx: &mut Effects, e: &Rename) {
 
 #[cfg(test)]
 mod tests {
+    use nerofs_core::format::FormatStamp;
+    use nerofs_core::id::{DatasetId, Generation};
     use nerofs_core::rand::{Rng, SeededRng};
+    use nerofs_core::time::Timestamp;
+    use nerofs_metadata::schema::Mode;
 
     use super::*;
 
@@ -707,13 +831,75 @@ mod tests {
     const ID4: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 4];
     const ZERO8: &[u8] = &[0; 8];
 
-    fn new_entry() -> NewEntry {
+    fn ts() -> Timestamp {
+        Timestamp::new(0, 0).unwrap()
+    }
+
+    fn file_inode(size: u64) -> InodeRecord {
+        InodeRecord {
+            file_type: FileType::Regular,
+            mode: Mode::new(0o644).unwrap(),
+            uid: 1,
+            gid: 2,
+            size,
+            nlink: 1,
+            generation: Generation::INITIAL,
+            change: 1,
+            parent: None,
+            atime: ts(),
+            mtime: ts(),
+            ctime: ts(),
+            btime: ts(),
+        }
+    }
+
+    fn dir_inode(size: u64) -> InodeRecord {
+        InodeRecord {
+            file_type: FileType::Directory,
+            nlink: 2,
+            parent: Some(id(1)),
+            ..file_inode(size)
+        }
+    }
+
+    /// The 99-byte wire form written by hand (WP-1.5 §2.1), independent of `InodeRecord::encode`.
+    fn inode_wire(dir: bool, size: u64) -> Vec<u8> {
+        let mut v = vec![1, if dir { 2 } else { 1 }, 0, 0];
+        v.extend_from_slice(&[0, 0, 0x01, 0xA4]); // mode 0o644
+        v.extend_from_slice(&[0, 0, 0, 1]); // uid
+        v.extend_from_slice(&[0, 0, 0, 2]); // gid
+        v.extend_from_slice(&size.to_be_bytes());
+        v.extend_from_slice(&(if dir { 2u32 } else { 1u32 }).to_be_bytes());
+        v.extend_from_slice(&[0; 4]); // generation
+        v.extend_from_slice(&1u64.to_be_bytes()); // change
+        v.extend_from_slice(&(if dir { 1u64 } else { 0u64 }).to_be_bytes()); // parent
+        v.extend_from_slice(&[0; 48]); // four timestamps
+        v.push(u8::from(!dir)); // locator tag
+        v.extend_from_slice(&[0, 0]); // locator length
+        assert_eq!(v.len(), 99);
+        v
+    }
+
+    /// An inode image with its `u16` length prefix, as it appears in a payload.
+    fn img(dir: bool, size: u64) -> Vec<u8> {
+        cat(&[&[0, 99], &inode_wire(dir, size)])
+    }
+
+    fn format() -> FormatRecord {
+        FormatRecord::current(DatasetId::from_bytes([0x11; 16]))
+    }
+
+    fn new_entry(child_dir: bool) -> NewEntry {
         NewEntry {
             parent: id(1),
             name: b"a".to_vec(),
             child: id(2),
-            child_inode: vec![0xAA, 0xBB],
-            parent_inode: vec![0xCC],
+            child_inode: if child_dir {
+                dir_inode(0)
+            } else {
+                file_inode(0)
+            },
+            parent_inode: dir_inode(1),
         }
     }
 
@@ -722,7 +908,7 @@ mod tests {
             parent: id(1),
             name: b"a".to_vec(),
             victim: id(2),
-            parent_inode: vec![0xCC],
+            parent_inode: dir_inode(0),
         }
     }
 
@@ -733,11 +919,11 @@ mod tests {
             dst_dir: id(3),
             dst_name: b"bc".to_vec(),
             moved: id(2),
-            moved_inode: vec![0xAA],
-            src_dir_inode: vec![0xBB],
-            dst_dir_inode: Some(vec![0xCC]),
+            moved_inode: file_inode(7),
+            src_dir_inode: dir_inode(0),
+            dst_dir_inode: Some(dir_inode(2)),
             replaced: Some(id(4)),
-            entry_type: FILE_TYPE_REGULAR,
+            entry_type: FileType::Regular,
         }
     }
 
@@ -748,11 +934,11 @@ mod tests {
             dst_dir: id(1),
             dst_name: b"b".to_vec(),
             moved: id(2),
-            moved_inode: vec![0xAA],
-            src_dir_inode: vec![0xBB],
+            moved_inode: dir_inode(0),
+            src_dir_inode: dir_inode(1),
             dst_dir_inode: None,
             replaced: None,
-            entry_type: FILE_TYPE_DIRECTORY,
+            entry_type: FileType::Directory,
         }
     }
 
@@ -760,7 +946,7 @@ mod tests {
         Write {
             id: id(2),
             offset: 0x100,
-            inode: vec![0xAA],
+            inode: file_inode(0x103),
             data: vec![1, 2, 3],
         }
     }
@@ -773,17 +959,17 @@ mod tests {
         vec![
             (
                 Record::Init {
-                    dataset: DatasetId::from_bytes([0x11; 16]),
-                    stamp: [0x22; STAMP_LEN],
-                    root_inode: vec![0xAA, 0xBB],
+                    format: format(),
+                    root_inode: dir_inode(0),
                     limit: 1025,
                 },
                 KIND_INIT,
                 cat(&[
                     &[1],
                     &[0x11; 16],
-                    &[0x22; 26],
-                    &[0, 2, 0xAA, 0xBB],
+                    &[0, 1],
+                    &[0; 24],
+                    &img(true, 0),
                     &[0, 0, 0, 0, 0, 0, 4, 1],
                 ]),
             ),
@@ -793,38 +979,24 @@ mod tests {
                 cat(&[&[1], &[0, 0, 0, 0, 0, 0, 4, 0]]),
             ),
             (
-                Record::Create(new_entry()),
+                Record::Create(new_entry(false)),
                 KIND_CREATE,
-                cat(&[
-                    &[1],
-                    ID1,
-                    &[1, b'a'],
-                    ID2,
-                    &[0, 2, 0xAA, 0xBB],
-                    &[0, 1, 0xCC],
-                ]),
+                cat(&[&[1], ID1, &[1, b'a'], ID2, &img(false, 0), &img(true, 1)]),
             ),
             (
-                Record::Mkdir(new_entry()),
+                Record::Mkdir(new_entry(true)),
                 KIND_MKDIR,
-                cat(&[
-                    &[1],
-                    ID1,
-                    &[1, b'a'],
-                    ID2,
-                    &[0, 2, 0xAA, 0xBB],
-                    &[0, 1, 0xCC],
-                ]),
+                cat(&[&[1], ID1, &[1, b'a'], ID2, &img(true, 0), &img(true, 1)]),
             ),
             (
                 Record::Unlink(removal()),
                 KIND_UNLINK,
-                cat(&[&[1], ID1, &[1, b'a'], ID2, &[0, 1, 0xCC]]),
+                cat(&[&[1], ID1, &[1, b'a'], ID2, &img(true, 0)]),
             ),
             (
                 Record::Rmdir(removal()),
                 KIND_RMDIR,
-                cat(&[&[1], ID1, &[1, b'a'], ID2, &[0, 1, 0xCC]]),
+                cat(&[&[1], ID1, &[1, b'a'], ID2, &img(true, 0)]),
             ),
             (
                 Record::Rename(rename_cross_replacing_file()),
@@ -836,10 +1008,10 @@ mod tests {
                     ID3,
                     &[2, b'b', b'c'],
                     ID2,
-                    &[0, 1, 0xAA],
-                    &[0, 1, 0xBB],
+                    &img(false, 7),
+                    &img(true, 0),
                     &[0],
-                    &[0, 1, 0xCC],
+                    &img(true, 2),
                     ID4,
                     &[1],
                 ]),
@@ -854,8 +1026,8 @@ mod tests {
                     ID1,
                     &[1, b'b'],
                     ID2,
-                    &[0, 1, 0xAA],
-                    &[0, 1, 0xBB],
+                    &img(true, 0),
+                    &img(true, 1),
                     &[1],
                     ZERO8,
                     &[2],
@@ -864,20 +1036,20 @@ mod tests {
             (
                 Record::Setattr(Setattr {
                     id: id(2),
-                    inode: vec![0xAA],
-                    size: Some(0x10),
+                    inode: file_inode(0x10),
+                    size_changed: true,
                 }),
                 KIND_SETATTR,
-                cat(&[&[1], ID2, &[0, 1, 0xAA], &[1], &[0, 0, 0, 0, 0, 0, 0, 0x10]]),
+                cat(&[&[1], ID2, &img(false, 0x10), &[1]]),
             ),
             (
                 Record::Setattr(Setattr {
                     id: id(2),
-                    inode: vec![0xAA],
-                    size: None,
+                    inode: dir_inode(3),
+                    size_changed: false,
                 }),
                 KIND_SETATTR,
-                cat(&[&[1], ID2, &[0, 1, 0xAA], &[0]]),
+                cat(&[&[1], ID2, &img(true, 3), &[0]]),
             ),
             (
                 Record::Write(write_rec()),
@@ -886,11 +1058,22 @@ mod tests {
                     &[1],
                     ID2,
                     &[0, 0, 0, 0, 0, 0, 1, 0],
-                    &[0, 1, 0xAA],
+                    &img(false, 0x103),
                     &[0, 0, 0, 3, 1, 2, 3],
                 ]),
             ),
         ]
+    }
+
+    /// Payload of a record that `encode` would refuse.
+    fn raw(record: &Record) -> (u16, Vec<u8>) {
+        encode_unchecked(record).unwrap()
+    }
+
+    fn assert_refused(record: &Record) {
+        assert!(encode(record).is_err(), "encode accepted {record:?}");
+        let (kind, payload) = raw(record);
+        assert_eq!(err_kind(kind, &payload), ErrorKind::Corrupt, "{record:?}");
     }
 
     #[test]
@@ -956,22 +1139,27 @@ mod tests {
 
     #[test]
     fn id_zero_is_corrupt() {
-        let create = |p: &[u8], c: &[u8]| cat(&[&[1], p, &[1, b'a'], c, &[0, 0], &[0, 0]]);
-        assert!(decode(KIND_CREATE, &create(ID1, ID2)).is_ok());
-        assert_eq!(
-            err_kind(KIND_CREATE, &create(ZERO8, ID2)),
-            ErrorKind::Corrupt
-        );
-        assert_eq!(
-            err_kind(KIND_CREATE, &create(ID1, ZERO8)),
-            ErrorKind::Corrupt
-        );
-        let unlink = cat(&[&[1], ID1, &[1, b'a'], ZERO8, &[0, 0]]);
-        assert_eq!(err_kind(KIND_UNLINK, &unlink), ErrorKind::Corrupt);
-        let setattr = cat(&[&[1], ZERO8, &[0, 0], &[0]]);
-        assert_eq!(err_kind(KIND_SETATTR, &setattr), ErrorKind::Corrupt);
-        let write = cat(&[&[1], ZERO8, ZERO8, &[0, 0], &[0, 0, 0, 0]]);
-        assert_eq!(err_kind(KIND_WRITE, &write), ErrorKind::Corrupt);
+        // Offsets in the CREATE golden: parent at 1, child at 1 + 8 + 2 = 11.
+        let (_, kind, create) = all_golden().remove(2);
+        assert_eq!(&create[1..9], ID1);
+        assert_eq!(&create[11..19], ID2);
+        for at in [1usize, 11] {
+            let mut b = create.clone();
+            b[at..at + 8].fill(0);
+            assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt, "create at {at}");
+        }
+        let (_, kind, unlink) = all_golden().remove(4);
+        let mut b = unlink.clone();
+        b[11..19].fill(0);
+        assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt);
+        let (_, kind, setattr) = all_golden().remove(8);
+        let mut b = setattr.clone();
+        b[1..9].fill(0);
+        assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt);
+        let (_, kind, write) = all_golden().remove(10);
+        let mut b = write.clone();
+        b[1..9].fill(0);
+        assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt);
         // RENAME: src dir at 1, dst dir at 11, moved at 22 (name lengths 1 and 2).
         for at in [1usize, 11, 22] {
             let mut bytes = all_golden().remove(G_RENAME_CROSS).2;
@@ -988,22 +1176,18 @@ mod tests {
     }
 
     #[test]
-    fn bad_names_are_corrupt() {
-        let create = |name: &[u8]| {
-            let mut v = cat(&[&[1], ID1]);
-            v.push(u8::try_from(name.len()).unwrap());
-            v.extend_from_slice(name);
-            v.extend_from_slice(&cat(&[ID2, &[0, 0], &[0, 0]]));
-            v
-        };
-        assert!(decode(KIND_CREATE, &create(b"ok")).is_ok());
-        assert!(decode(KIND_CREATE, &create(&[b'x'; 255])).is_ok());
-        assert_eq!(err_kind(KIND_CREATE, &create(b"")), ErrorKind::Corrupt);
-        assert_eq!(err_kind(KIND_CREATE, &create(b"a\0b")), ErrorKind::Corrupt);
-        assert_eq!(err_kind(KIND_CREATE, &create(b"a/b")), ErrorKind::Corrupt);
-        assert_eq!(err_kind(KIND_CREATE, &create(b"/")), ErrorKind::Corrupt);
-        let unlink = cat(&[&[1], ID1, &[1, b'/'], ID2, &[0, 0]]);
-        assert_eq!(err_kind(KIND_UNLINK, &unlink), ErrorKind::Corrupt);
+    fn bad_wire_names_are_corrupt() {
+        let (_, kind, create) = all_golden().remove(2);
+        // The name is at 9..11 (length 1, byte 'a'); try bad contents of the same length.
+        for bad in [0u8, b'/'] {
+            let mut b = create.clone();
+            b[10] = bad;
+            assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt);
+        }
+        // A zero name length.
+        let mut b = create.clone();
+        b[9] = 0;
+        assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt);
         // First byte of the RENAME destination name (offset 1 + 8 + 2 + 8 + 1).
         let mut rename = all_golden().remove(G_RENAME_CROSS).2;
         assert_eq!(rename[20], b'b');
@@ -1014,23 +1198,69 @@ mod tests {
     }
 
     #[test]
+    fn name_rules_on_records() {
+        for bad in [&b""[..], b"a/b", b"a\0", b".", b"..", &[b'x'; 256]] {
+            let mut e = new_entry(false);
+            e.name = bad.to_vec();
+            if bad.len() > 255 {
+                // Not representable on the wire: encode refuses, nothing to decode.
+                assert!(encode(&Record::Create(e)).is_err());
+                continue;
+            }
+            assert_refused(&Record::Create(e.clone()));
+            assert_refused(&Record::Mkdir(NewEntry {
+                child_inode: dir_inode(0),
+                ..e
+            }));
+            let mut u = removal();
+            u.name = bad.to_vec();
+            assert_refused(&Record::Unlink(u.clone()));
+            assert_refused(&Record::Rmdir(u));
+            let mut r = rename_cross_replacing_file();
+            r.src_name = bad.to_vec();
+            assert_refused(&Record::Rename(r));
+            let mut r = rename_cross_replacing_file();
+            r.dst_name = bad.to_vec();
+            assert_refused(&Record::Rename(r));
+        }
+        let mut e = new_entry(false);
+        e.name = vec![b'x'; 255];
+        assert!(encode(&Record::Create(e)).is_ok());
+        let mut e = new_entry(false);
+        e.name = b"...".to_vec();
+        assert!(encode(&Record::Create(e)).is_ok());
+    }
+
+    #[test]
     fn lengths_beyond_the_remaining_input_are_corrupt() {
         let v = cat(&[&[1], ID1, &[255, b'a']]);
         assert_eq!(err_kind(KIND_CREATE, &v), ErrorKind::Corrupt);
         let v = cat(&[&[1], ID2, &[0xFF, 0xFF, 1, 2]]);
         assert_eq!(err_kind(KIND_SETATTR, &v), ErrorKind::Corrupt);
-        let v = cat(&[&[1], ID2, ZERO8, &[0, 0], &[0x00, 0x7F, 0xFF, 0xFF, 1]]);
+        let v = cat(&[
+            &[1],
+            ID2,
+            ZERO8,
+            &img(false, 0),
+            &[0x00, 0x7F, 0xFF, 0xFF, 1],
+        ]);
         assert_eq!(err_kind(KIND_WRITE, &v), ErrorKind::Corrupt);
-        let v = cat(&[&[1], ID2, ZERO8, &[0, 0], &[0xFF, 0xFF, 0xFF, 0xFF, 1]]);
+        let v = cat(&[
+            &[1],
+            ID2,
+            ZERO8,
+            &img(false, 0),
+            &[0xFF, 0xFF, 0xFF, 0xFF, 1],
+        ]);
         assert_eq!(err_kind(KIND_WRITE, &v), ErrorKind::Corrupt);
     }
 
-    fn write_payload(offset: u64, len: u32, data: &[u8]) -> Vec<u8> {
+    fn write_payload(offset: u64, size: u64, len: u32, data: &[u8]) -> Vec<u8> {
         cat(&[
             &[1],
             ID2,
             &offset.to_be_bytes(),
-            &[0, 0],
+            &img(false, size),
             &len.to_be_bytes(),
             data,
         ])
@@ -1040,41 +1270,83 @@ mod tests {
     fn write_limits() {
         let max = u32::try_from(MAX_IO).unwrap();
         let ok = vec![7u8; MAX_IO];
-        let r = decode(KIND_WRITE, &write_payload(0, max, &ok)).unwrap();
+        let r = decode(KIND_WRITE, &write_payload(0, MAX_IO as u64, max, &ok)).unwrap();
         assert!(matches!(&r, Record::Write(w) if w.data.len() == MAX_IO));
         let (k, again) = encode(&r).unwrap();
         assert_eq!(k, KIND_WRITE);
-        assert_eq!(again, write_payload(0, max, &ok));
+        assert_eq!(again, write_payload(0, MAX_IO as u64, max, &ok));
         let big = vec![7u8; MAX_IO + 1];
         assert_eq!(
-            err_kind(KIND_WRITE, &write_payload(0, max + 1, &big)),
+            err_kind(
+                KIND_WRITE,
+                &write_payload(0, MAX_IO as u64 + 1, max + 1, &big)
+            ),
             ErrorKind::Corrupt
         );
         assert_eq!(
-            err_kind(KIND_WRITE, &write_payload(0, max + 1, &[])),
+            err_kind(KIND_WRITE, &write_payload(0, 100, max + 1, &[])),
             ErrorKind::Corrupt
         );
-        // offset + len boundaries.
-        assert!(decode(KIND_WRITE, &write_payload(MAX_FILE_SIZE - 3, 3, &[1, 2, 3])).is_ok());
+        // offset + len boundaries (the image size must cover the end).
+        assert!(
+            decode(
+                KIND_WRITE,
+                &write_payload(MAX_FILE_SIZE - 3, MAX_FILE_SIZE, 3, &[1, 2, 3])
+            )
+            .is_ok()
+        );
         assert_eq!(
-            err_kind(KIND_WRITE, &write_payload(MAX_FILE_SIZE - 2, 3, &[1, 2, 3])),
+            err_kind(
+                KIND_WRITE,
+                &write_payload(MAX_FILE_SIZE - 2, MAX_FILE_SIZE, 3, &[1, 2, 3])
+            ),
             ErrorKind::Corrupt
         );
         assert_eq!(
-            err_kind(KIND_WRITE, &write_payload(u64::MAX, 1, &[1])),
+            err_kind(KIND_WRITE, &write_payload(u64::MAX, 0, 1, &[1])),
             ErrorKind::Corrupt
         );
-        assert!(decode(KIND_WRITE, &write_payload(MAX_FILE_SIZE, 0, &[])).is_ok());
+        assert!(
+            decode(
+                KIND_WRITE,
+                &write_payload(MAX_FILE_SIZE, MAX_FILE_SIZE, 0, &[])
+            )
+            .is_ok()
+        );
     }
 
     #[test]
-    fn rename_flag_and_type_are_checked() {
+    fn write_image_must_cover_the_range_and_be_a_file() {
+        // Size one byte short of offset + len.
+        assert_eq!(
+            err_kind(KIND_WRITE, &write_payload(0x100, 0x102, 3, &[1, 2, 3])),
+            ErrorKind::Corrupt
+        );
+        assert!(decode(KIND_WRITE, &write_payload(0x100, 0x103, 3, &[1, 2, 3])).is_ok());
+        let mut w = write_rec();
+        w.inode = dir_inode(0x103);
+        assert_refused(&Record::Write(w));
+        let mut w = write_rec();
+        w.inode.size = 0x102;
+        assert_refused(&Record::Write(w));
+        let mut w = write_rec();
+        w.data = vec![0; MAX_IO + 1];
+        w.inode.size = MAX_IO as u64 + 1 + 0x100;
+        assert!(encode(&Record::Write(w)).is_err());
+        let mut w = write_rec();
+        w.offset = MAX_FILE_SIZE;
+        w.inode.size = MAX_FILE_SIZE;
+        assert!(encode(&Record::Write(w)).is_err());
+    }
+
+    #[test]
+    fn rename_flag_and_type_bytes_are_checked() {
         let same = all_golden().remove(G_RENAME_SAME).2;
-        // Flag byte: 1 + 8 + 2 + 8 + 2 + 8 + 3 + 3 = 35.
-        assert_eq!(same[35], 1);
+        let flag_at = same.len() - 10; // flag, replaced (8), type
+        assert_eq!(same[flag_at], 1);
         for flag in [2u8, 3, 255] {
             let mut b = same.clone();
-            b[35] = flag;
+            b[flag_at] = flag;
             assert_eq!(err_kind(KIND_RENAME, &b), ErrorKind::Corrupt);
         }
         for t in [0u8, 3, 255] {
@@ -1083,87 +1355,257 @@ mod tests {
             b[last] = t;
             assert_eq!(err_kind(KIND_RENAME, &b), ErrorKind::Corrupt);
         }
-        // Flag 0 promises a destination inode that is not there.
+        // Flag 0 promises a destination image that is not there.
         let mut b = same;
-        b[35] = 0;
+        b[flag_at] = 0;
         assert_eq!(err_kind(KIND_RENAME, &b), ErrorKind::Corrupt);
     }
 
     #[test]
-    fn setattr_flags_and_size() {
-        let mk = |flags: u8, size: &[u8]| cat(&[&[1], ID2, &[0, 0], &[flags], size]);
-        assert!(decode(KIND_SETATTR, &mk(1, &[0, 0, 0, 0, 0, 0, 0, 5])).is_ok());
-        assert!(decode(KIND_SETATTR, &mk(0, &[])).is_ok());
-        for flags in [2u8, 3, 0x80, 0xFF] {
-            assert_eq!(
-                err_kind(KIND_SETATTR, &mk(flags, &[0, 0, 0, 0, 0, 0, 0, 5])),
-                ErrorKind::Corrupt
-            );
-        }
-        // Size flag set but size absent.
-        assert_eq!(err_kind(KIND_SETATTR, &mk(1, &[])), ErrorKind::Corrupt);
-        assert_eq!(
-            err_kind(KIND_SETATTR, &mk(1, &(MAX_FILE_SIZE + 1).to_be_bytes())),
-            ErrorKind::Corrupt
-        );
-        assert!(decode(KIND_SETATTR, &mk(1, &MAX_FILE_SIZE.to_be_bytes())).is_ok());
+    fn rename_entry_type_must_match_the_moved_inode() {
+        let mut r = rename_cross_replacing_file();
+        r.entry_type = FileType::Directory;
+        assert_refused(&Record::Rename(r));
+        let mut r = rename_same_dir();
+        r.entry_type = FileType::Regular;
+        assert_refused(&Record::Rename(r));
     }
 
     #[test]
-    fn encode_refuses_what_decode_would_refuse() {
-        let mut e = new_entry();
-        for bad in [&b""[..], b"a/b", b"a\0", &[b'x'; 256]] {
-            e.name = bad.to_vec();
-            assert_eq!(
-                encode(&Record::Create(e.clone())).unwrap_err().kind(),
-                ErrorKind::InvalidArgument
-            );
-        }
-        let mut e = new_entry();
-        e.child_inode = vec![0; 65536];
-        assert_eq!(
-            encode(&Record::Mkdir(e)).unwrap_err().kind(),
-            ErrorKind::InvalidArgument
-        );
-        let mut w = write_rec();
-        w.data = vec![0; MAX_IO + 1];
-        assert!(encode(&Record::Write(w)).is_err());
-        let mut w = write_rec();
-        w.offset = MAX_FILE_SIZE;
-        assert!(encode(&Record::Write(w)).is_err());
-        let s = Setattr {
-            id: id(2),
-            inode: vec![],
-            size: Some(MAX_FILE_SIZE + 1),
-        };
-        assert!(encode(&Record::Setattr(s)).is_err());
+    fn same_dir_flag_must_match_the_ids() {
+        // Flag 1 (no destination image) with different directories.
+        let mut r = rename_cross_replacing_file();
+        r.dst_dir_inode = None;
+        assert_refused(&Record::Rename(r));
+        // Flag 0 (destination image) with the same directory.
         let mut r = rename_same_dir();
-        r.entry_type = 0;
-        assert!(encode(&Record::Rename(r)).is_err());
-        // A 65 535-byte inode is the largest that fits.
-        let mut e = new_entry();
-        e.child_inode = vec![0; 65535];
-        let (k, p) = encode(&Record::Create(e.clone())).unwrap();
-        assert_eq!(decode(k, &p).unwrap(), Record::Create(e));
+        r.dst_dir_inode = Some(dir_inode(1));
+        assert_refused(&Record::Rename(r));
+    }
+
+    #[test]
+    fn rename_id_relations_are_checked() {
+        let mut r = rename_cross_replacing_file();
+        r.replaced = Some(r.moved);
+        assert_refused(&Record::Rename(r));
+        for bad in [id(1), id(3)] {
+            // moved: the root, or a directory of the rename (dirs are 1 and 3).
+            let mut r = rename_cross_replacing_file();
+            r.moved = bad;
+            assert_refused(&Record::Rename(r));
+            // replaced.
+            let mut r = rename_cross_replacing_file();
+            r.replaced = Some(bad);
+            assert_refused(&Record::Rename(r));
+        }
+        // The root as moved or replaced when it is not one of the rename's directories.
+        let mut r = rename_cross_replacing_file();
+        r.src_dir = id(5);
+        r.moved = id(1);
+        assert_refused(&Record::Rename(r));
+        let mut r = rename_cross_replacing_file();
+        r.src_dir = id(5);
+        r.replaced = Some(id(1));
+        assert_refused(&Record::Rename(r));
+        // Same directory and the same name.
+        let mut r = rename_same_dir();
+        r.dst_name = r.src_name.clone();
+        assert_refused(&Record::Rename(r));
+        // Same name across directories is fine.
+        let mut r = rename_cross_replacing_file();
+        r.dst_name = r.src_name.clone();
+        assert!(encode(&Record::Rename(r)).is_ok());
+    }
+
+    #[test]
+    fn new_and_removed_ids_are_checked() {
+        // The new or removed inode is the root, or its own parent.
+        for bad in [id(1), id(7)] {
+            let mut e = new_entry(false);
+            e.parent = id(7);
+            e.child = bad;
+            assert_refused(&Record::Create(e));
+            let mut e = new_entry(true);
+            e.parent = id(7);
+            e.child = bad;
+            assert_refused(&Record::Mkdir(e));
+            let mut e = removal();
+            e.parent = id(7);
+            e.victim = bad;
+            assert_refused(&Record::Unlink(e.clone()));
+            assert_refused(&Record::Rmdir(e));
+        }
+    }
+
+    #[test]
+    fn inode_images_are_decoded_and_type_checked() {
+        // Create: the child must be a file, the parent a directory.
+        let mut e = new_entry(false);
+        e.child_inode = dir_inode(0);
+        assert_refused(&Record::Create(e));
+        let mut e = new_entry(true);
+        e.child_inode = file_inode(0);
+        assert_refused(&Record::Mkdir(e));
+        let mut e = new_entry(false);
+        e.parent_inode = file_inode(0);
+        assert_refused(&Record::Create(e));
+        let mut e = new_entry(true);
+        e.parent_inode = file_inode(0);
+        assert_refused(&Record::Mkdir(e));
+        let mut u = removal();
+        u.parent_inode = file_inode(0);
+        assert_refused(&Record::Unlink(u.clone()));
+        assert_refused(&Record::Rmdir(u));
+        let mut r = rename_cross_replacing_file();
+        r.src_dir_inode = file_inode(0);
+        assert_refused(&Record::Rename(r));
+        let mut r = rename_cross_replacing_file();
+        r.dst_dir_inode = Some(file_inode(0));
+        assert_refused(&Record::Rename(r));
+        // INIT root.
+        let rec = Record::Init {
+            format: format(),
+            root_inode: file_inode(0),
+            limit: 1025,
+        };
+        assert_refused(&rec);
+        // SETATTR with a size change on a directory.
+        let rec = Record::Setattr(Setattr {
+            id: id(2),
+            inode: dir_inode(3),
+            size_changed: true,
+        });
+        assert_refused(&rec);
+    }
+
+    #[test]
+    fn malformed_inode_images_are_corrupt() {
+        let (_, kind, good) = all_golden().remove(8); // SETATTR: image at 9..110
+        assert_eq!(&good[9..11], &[0, 99]);
+        // Wrong length prefixes.
+        for len in [0u16, 98, 100, 0xFFFF] {
+            let mut b = good.clone();
+            b[9..11].copy_from_slice(&len.to_be_bytes());
+            assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt, "len {len}");
+        }
+        // Damage inside the image: version, type, flags, mode, locator tag, locator length.
+        for (off, val) in [(0usize, 2u8), (1, 9), (2, 1), (4, 0xFF), (96, 7), (98, 1)] {
+            let mut b = good.clone();
+            b[11 + off] = val;
+            assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt, "off {off}");
+        }
+    }
+
+    #[test]
+    fn setattr_flags() {
+        let mk = |flags: u8| cat(&[&[1], ID2, &img(false, 5), &[flags]]);
+        assert!(decode(KIND_SETATTR, &mk(1)).is_ok());
+        assert!(decode(KIND_SETATTR, &mk(0)).is_ok());
+        for flags in [2u8, 3, 0x80, 0xFF] {
+            assert_eq!(err_kind(KIND_SETATTR, &mk(flags)), ErrorKind::Corrupt);
+        }
+        // A missing flag byte.
+        let b = cat(&[&[1], ID2, &img(false, 5)]);
+        assert_eq!(err_kind(KIND_SETATTR, &b), ErrorKind::Corrupt);
+        // The old trailing size field is now trailing garbage.
+        let b = cat(&[&[1], ID2, &img(false, 5), &[1], &[0, 0, 0, 0, 0, 0, 0, 5]]);
+        assert_eq!(err_kind(KIND_SETATTR, &b), ErrorKind::Corrupt);
+        // A size above MAX_FILE_SIZE in the image.
+        let rec = Record::Setattr(Setattr {
+            id: id(2),
+            inode: file_inode(MAX_FILE_SIZE + 1),
+            size_changed: true,
+        });
+        assert_refused(&rec);
+        let rec = Record::Setattr(Setattr {
+            id: id(2),
+            inode: file_inode(MAX_FILE_SIZE),
+            size_changed: true,
+        });
+        assert!(encode(&rec).is_ok());
+    }
+
+    #[test]
+    fn limits_below_two_are_corrupt() {
+        for limit in [0u64, 1] {
+            assert_refused(&Record::Alloc { limit });
+            assert_refused(&Record::Init {
+                format: format(),
+                root_inode: dir_inode(0),
+                limit,
+            });
+        }
+        assert!(encode(&Record::Alloc { limit: 2 }).is_ok());
+        assert!(encode(&Record::Alloc { limit: u64::MAX }).is_ok());
+    }
+
+    #[test]
+    fn init_stamp_is_checked_against_the_schema() {
+        let with = |stamp: FormatStamp| Record::Init {
+            format: FormatRecord {
+                stamp,
+                dataset: DatasetId::from_bytes([0x11; 16]),
+            },
+            root_inode: dir_inode(0),
+            limit: 1025,
+        };
+        let base = FormatStamp::current(SCHEMA_FORMAT);
+        let bad_stamps = [
+            FormatStamp { version: 2, ..base },
+            FormatStamp { version: 0, ..base },
+            FormatStamp {
+                incompat: 1,
+                ..base
+            },
+            FormatStamp {
+                incompat: 1 << 63,
+                ..base
+            },
+        ];
+        for stamp in bad_stamps {
+            let rec = with(stamp);
+            assert_eq!(
+                encode(&rec).unwrap_err().kind(),
+                ErrorKind::UnsupportedFormat
+            );
+            let (kind, payload) = raw(&rec);
+            assert_eq!(err_kind(kind, &payload), ErrorKind::UnsupportedFormat);
+        }
+        // Unknown compat and ro_compat bits are readable (ro_compat means read-only access).
+        for stamp in [
+            FormatStamp { compat: 5, ..base },
+            FormatStamp {
+                ro_compat: 1,
+                ..base
+            },
+        ] {
+            let rec = with(stamp);
+            let (kind, payload) = encode(&rec).unwrap();
+            assert_eq!(decode(kind, &payload).unwrap(), rec);
+        }
+        // A truncated stamp is corrupt, not unsupported.
+        let (_, kind, good) = all_golden().remove(0);
+        assert_eq!(err_kind(kind, &good[..20]), ErrorKind::Corrupt);
     }
 
     // ----- effects -----
 
-    fn inode_put(n: u64, b: &[u8]) -> EngineEffect {
-        EngineEffect::PutInode(id(n), b.to_vec())
+    fn inode_put(n: u64, i: &InodeRecord) -> EngineEffect {
+        EngineEffect::PutInode(id(n), i.encode().to_vec())
     }
 
     #[test]
     fn effects_init() {
         let rec = all_golden().remove(0).0;
         let fx = effects(&rec);
-        let mut format = vec![0x22; 26];
-        format.extend_from_slice(&[0x11; 16]);
+        let mut f = vec![0, 1];
+        f.extend_from_slice(&[0; 24]);
+        f.extend_from_slice(&[0x11; 16]);
         assert_eq!(
             fx.engine,
             vec![
-                EngineEffect::PutFormat(format),
-                inode_put(1, &[0xAA, 0xBB]),
+                EngineEffect::PutFormat(f),
+                inode_put(1, &dir_inode(0)),
                 EngineEffect::PutAllocLimit(1025),
                 EngineEffect::PutCheckpoint(0),
             ]
@@ -1186,23 +1628,23 @@ mod tests {
             child: id(2),
             file_type: t,
         };
-        let fx = effects(&Record::Create(new_entry()));
+        let fx = effects(&Record::Create(new_entry(false)));
         assert_eq!(
             fx.engine,
             vec![
-                inode_put(2, &[0xAA, 0xBB]),
+                inode_put(2, &file_inode(0)),
                 dirent(1),
-                inode_put(1, &[0xCC])
+                inode_put(1, &dir_inode(1))
             ]
         );
         assert_eq!(fx.data, vec![DataEffect::CreateEmpty(id(2))]);
-        let fx = effects(&Record::Mkdir(new_entry()));
+        let fx = effects(&Record::Mkdir(new_entry(true)));
         assert_eq!(
             fx.engine,
             vec![
-                inode_put(2, &[0xAA, 0xBB]),
+                inode_put(2, &dir_inode(0)),
                 dirent(2),
-                inode_put(1, &[0xCC])
+                inode_put(1, &dir_inode(1))
             ]
         );
         assert!(fx.data.is_empty());
@@ -1216,7 +1658,7 @@ mod tests {
                 name: b"a".to_vec(),
             },
             EngineEffect::DeleteInode(id(2)),
-            inode_put(1, &[0xCC]),
+            inode_put(1, &dir_inode(0)),
         ];
         let fx = effects(&Record::Unlink(removal()));
         assert_eq!(fx.engine, engine);
@@ -1242,8 +1684,8 @@ mod tests {
                     child: id(2),
                     file_type: 2
                 },
-                inode_put(2, &[0xAA]),
-                inode_put(1, &[0xBB]),
+                inode_put(2, &dir_inode(0)),
+                inode_put(1, &dir_inode(1)),
             ]
         );
         assert!(fx.data.is_empty());
@@ -1267,9 +1709,9 @@ mod tests {
                     child: id(2),
                     file_type: 1
                 },
-                inode_put(2, &[0xAA]),
-                inode_put(1, &[0xBB]),
-                inode_put(3, &[0xCC]),
+                inode_put(2, &file_inode(7)),
+                inode_put(1, &dir_inode(0)),
+                inode_put(3, &dir_inode(2)),
             ]
         );
         assert!(fx.data.is_empty());
@@ -1297,20 +1739,20 @@ mod tests {
     fn effects_setattr_and_write() {
         let fx = effects(&Record::Setattr(Setattr {
             id: id(2),
-            inode: vec![0xAA],
-            size: Some(16),
+            inode: file_inode(16),
+            size_changed: true,
         }));
-        assert_eq!(fx.engine, vec![inode_put(2, &[0xAA])]);
+        assert_eq!(fx.engine, vec![inode_put(2, &file_inode(16))]);
         assert_eq!(fx.data, vec![DataEffect::Truncate(id(2), 16)]);
         let fx = effects(&Record::Setattr(Setattr {
             id: id(2),
-            inode: vec![0xAA],
-            size: None,
+            inode: file_inode(16),
+            size_changed: false,
         }));
-        assert_eq!(fx.engine, vec![inode_put(2, &[0xAA])]);
+        assert_eq!(fx.engine, vec![inode_put(2, &file_inode(16))]);
         assert!(fx.data.is_empty());
         let fx = effects(&Record::Write(write_rec()));
-        assert_eq!(fx.engine, vec![inode_put(2, &[0xAA])]);
+        assert_eq!(fx.engine, vec![inode_put(2, &file_inode(0x103))]);
         assert_eq!(
             fx.data,
             vec![DataEffect::WriteAt(id(2), 0x100, vec![1, 2, 3])]
@@ -1355,7 +1797,33 @@ mod tests {
                 }
             }
         }
-        // The structured prefixes make some random payloads valid (for example ALLOC).
         assert!(accepted > 0, "the loop never reached a valid record");
+    }
+
+    #[test]
+    fn mutated_golden_payloads_never_panic_and_stay_canonical() {
+        // Random structure-aware noise: flip bytes of valid payloads, which reaches the inode
+        // and relation checks that fully random bytes almost never get to.
+        let mut rng = SeededRng::new(0xB1_0015);
+        let mut accepted = 0u32;
+        for (_, kind, bytes) in all_golden() {
+            for _ in 0..4000 {
+                let mut b = bytes.clone();
+                for _ in 0..=(rng.next_u64().unwrap() % 3) {
+                    let at = usize::try_from(rng.next_u64().unwrap()).unwrap() % b.len();
+                    let v = u8::try_from(rng.next_u64().unwrap() % 256).unwrap();
+                    if let Some(slot) = b.get_mut(at) {
+                        *slot = v;
+                    }
+                }
+                if let Ok(record) = decode(kind, &b) {
+                    accepted += 1;
+                    let (k, again) = encode(&record).unwrap();
+                    assert_eq!((k, again.as_slice()), (kind, b.as_slice()));
+                    let _ = effects(&record);
+                }
+            }
+        }
+        assert!(accepted > 0);
     }
 }

@@ -4,7 +4,14 @@
 
 //! Virtual file system: operations, semantic profiles, ACL evaluation and the unified state manager.
 //!
-//! Status: **Planned**. This crate holds documentation only until its work packages land
-//! (WP-1.5a to WP-1.5d, see `docs/EXECUTION_PLAN.md`). It contains no placeholder logic.
+//! Status: **Experimental**. So far: the data seam (`data`: `DataStore`, plus `SimData` with
+//! feature `test-util`), the independent reference model (`model`, feature `test-util`) that
+//! the property tests of WP-1.5 compare the production implementation against, and the journal
+//! record codec (`record`). The rest lands with WP-1.5 (`docs/EXECUTION_PLAN.md`).
+
+pub mod data;
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod model;
 
 pub mod record;

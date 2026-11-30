@@ -1,8 +1,8 @@
 # NeroFS — Rust Technology Evaluation
 
 > Status: **Proposed** (Phase 0, 2026-11-29). Versions and licenses from the crates.io API and
-> repository LICENSE files on 2026-11-29 (research report T3). **No benchmark was run**; every
-> performance-dependent choice is provisional until the Phase 1 spikes (`BENCHMARK_STRATEGY.md` §5).
+> repository LICENSE files on 2026-11-29 (research report T3). The metadata engine is decided by the Phase 1 spike (redb 5, ADR-0004, amendment 2026-11-30); other
+> performance-dependent choices stay provisional until the Phase 1 spikes (`BENCHMARK_STRATEGY.md` §5).
 
 ## 1. Decisions and why
 
@@ -13,7 +13,7 @@
 | Storage I/O | `IoBackend` trait: **blocking thread pool** default + **io_uring** (raw `io-uring` 0.7.x on dedicated threads) opt-in on Linux | spec requires operation without io_uring; distro kernels and container policies may disable io_uring (UNVERIFIED per distro, to check) | A runtime-wide io_uring bet | Provisional (ADR-0003), benchmark decides default |
 | Crypto | **aws-lc-rs** as the single provider (via rustls and directly for SMB3 AES-GCM/CMAC, SigV4 HMAC) | rustls default, FIPS build option (certificate status must be checked before any compliance claim), actively released | ring: no release in ~20 months; NTLM needs MD4/MD5 → NTLM gated behind a feature, off in FIPS builds | Proposed |
 | TLS | rustls 0.23 | memory-safe, pluggable provider | OpenSSL bindings | Proposed |
-| Metadata engine | **spike between redb, RocksDB and SQLite (rusqlite)** behind `MetadataEngine` | see `METADATA_ENGINE_DESIGN.md` | sled (alpha for years) | **redb 5 chosen** by the spike (ADR-0004 amendment, `plan/phase-1/reports/metadata-engine-spike.md`) |
+| Metadata engine | **spike between redb, RocksDB and SQLite (rusqlite)** behind `MetadataEngine` | see `METADATA_ENGINE_DESIGN.md` | sled (alpha for years) | **redb 5 chosen** by the spike (ADR-0004, amendment 2026-11-30, `plan/phase-1/reports/metadata-engine-spike.md`) |
 | Consensus (Phase 6) | openraft 0.10 | maintained, async, used in production systems | raft-rs (crate release stale since 2023) | Deferred |
 | Checksums / content hash | BLAKE3 (integrity + dedup key); CRC32C for journal records | fast with SIMD; DittoFS precedent | xxHash3 (BSL-1.0, fine) for non-crypto hot paths if profiling shows need; SHA-256 in FIPS builds | Proposed |
 | Compression | zstd (C libzstd binding) and lz4_flex (pure Rust) | standard, per-chunk | — | Proposed |
@@ -100,7 +100,7 @@ Status labels are used as defined in COMMON.md.
 | NFSv3 procedures dispatched | NULL, GETATTR, LOOKUP, READ, FSINFO, ACCESS, PATHCONF, FSSTAT, READDIR, READDIRPLUS, WRITE, CREATE, SETATTR, REMOVE, RMDIR (routed to the remove handler), RENAME, MKDIR, SYMLINK, READLINK. **Missing: COMMIT, LINK, MKNOD** - they fall to `warn!("Unimplemented message")` + PROC_UNAVAIL. | `src/nfs_handlers.rs:130-154` |
 | Portmap | portmap module exists (`portmap.rs`, `portmap_handlers.rs`); procedure coverage not read in detail - UNVERIFIED. | `src/lib.rs:12-13` |
 | NFSv4 | **No.** No v4 program handling; README states "More things in Mount Protocol and NFS Protocol has to be implemented" and calls itself "incomplete but very functional". Version mismatch replies via `prog_mismatch_reply_message`. | `src/nfs_handlers.rs:127`; README |
-| Locking / auth | No NLM (clients must mount `nolock`, per README mount lines). RPC auth: AUTH_NULL / AUTH_UNIX parsed (`auth_flavor`), no RPCSEC_GSS/Kerberos. | `src/rpc.rs:94-111`; README |
+| Locking / auth | No NLM (clients must mount `nolock`, per README mount lines). RPC auth: AUTH_NULL / AUTH_UNIX parsed (`auth_flavor`), no RPCSEC_GSS/Kerberos. | DittoFS: `src/rpc.rs:94-111`; README |
 | VFS abstraction | Trait `NFSFileSystem` (`src/vfs.rs`), fileid-based (inode-number style) async trait using `async_trait`; examples `demo.rs`, `mirrorfs.rs`. | `src/vfs.rs`; `examples/` |
 | Quality | `unsafe`: 1 real occurrence (`vfs.rs:53`; the other grep hit was a comment). **Test count: 0** (`#[test]`). CI present (fmt, build/test linux), inherited from xet-core workflow naming. | grep; `.github/workflows/ci.yml` |
 
@@ -221,7 +221,7 @@ Platform-limit evidence:
 
 ## Part C - Recommendation (OPINION, not verified fact)
 
-No benchmark numbers were measured or are cited here. The only performance statements in this file are the projects' own claims, quoted as claims.
+As of Phase 0, no benchmark numbers were measured or are cited here. The only performance statements in this file are the projects' own claims, quoted as claims.
 
 **(a) Protocol servers runtime: tokio (multi-thread).** Reasons: every candidate building block (rustls, hyper/axum, tonic, russh, dav-server, s3s, sqlx, opendal, openraft, turmoil) targets tokio; NFS/SMB servers are connection-oriented with modest per-connection CPU, so work-stealing is acceptable; Windows/macOS dev builds keep working. Keep protocol code runtime-agnostic at the VFS boundary (traits returning futures, no tokio types in the VFS API) so a thread-per-core front end can be tried later for SMB/NFS hot paths.
 

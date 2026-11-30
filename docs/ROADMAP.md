@@ -25,7 +25,8 @@ Exit criteria:
 - [x] Architecture, design docs and ADRs 0001–0012
 - [x] **Owner review** of PRODUCT_VISION challenges C1–C7 and ADRs 0002–0012 (2026-11-29/30)
 - [x] License direction (AGPL-3.0-only + Plugin Exception, ADR-0009, ADR-0012)
-- [ ] Owner provides: vision PDF, NeroNet interface docs (needed by Phase 4), lab authorization (needed by M1 A4/A8) — carried forward, not blocking the start of Phase 1
+- [ ] Owner provides: vision PDF, NeroNet interface docs (needed by Phase 4) — carried forward, not blocking the start of Phase 1
+- [x] Owner provides: lab authorization (needed by M1 A4/A8) (given 2026-11-30)
 
 ## Phase 1 — Foundation → Milestone M1 "Durable local core skeleton" (current)
 
@@ -72,7 +73,7 @@ Scope:
 | A11 | Determinism seams: all time and randomness go through injectable `Clock`/`Rng`; every on-disk structure carries a format version; journal records carry a checksum-algorithm id | code review + tests (added from BACKLOG B-M1-08/09/12) |
 
 Dependencies: owner approval of ADR-0002/0005; a Linux build environment (this Windows machine has
-no Rust toolchain; CI or a lab VM is needed); lab VM authorization for A4 (dm-flakey) and A8.
+no Rust toolchain; CI or a lab VM is needed); lab VM authorization for A4 (dm-flakey) and A8 (given 2026-11-30).
 
 Phases 2–7 below carry measurable exit criteria and dependencies (spec §20). Numeric thresholds
 marked "(set in the phase plan)" are fixed before the phase starts, so results cannot be fitted afterwards.
@@ -107,7 +108,7 @@ Dependencies: Phase 2 exit; ADR-0007 and ADR-0008 accepted; GSS ADR (BACKLOG S-0
 Exit criteria:
 - Network gate: a connection from an unbound or unknown zone is closed before any protocol byte is parsed; default configuration opens no public listener (tests).
 - Per protocol (NFSv3, SMB 3.1.1, NFSv4.1): the conformance suite results are recorded with raw logs (pynfs/Connectathon for NFS; smbtorture/WPTS subsets for SMB, tool licenses checked first).
-- Parity cases recorded from DittoFS (`tests/parity/`) pass, or each diff has an owner-approved `known-diffs.jsonl` entry.
+- Parity cases recorded from DittoFS (`tests/parity/`) pass, or each diff has an owner-approved `known-diffs.jsonl` (not yet created) entry.
 - Interop passes with real clients: Linux NFS (v3, v4.1), Windows 10/11 and macOS SMB, listed with versions.
 - Cross-protocol test: an SMB lock or lease conflicts with NFS I/O on the same file (PC-30, PC-31, PC-33).
 - Every refused operation returns the documented protocol error and is listed in `PROTOCOL_COMPATIBILITY.md`.

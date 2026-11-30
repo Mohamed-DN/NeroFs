@@ -1,8 +1,7 @@
 # NeroFS — Architecture
 
-> Status: **Proposed** (Phase 0, 2026-11-29). Nothing here is implemented. ADR-0001 is accepted;
-> ADR-0002…0008 are proposed and bind nobody until the owner accepts them (`PROJECT_STATUS.md` §4);
-> everything else is a proposal for owner review. Management plane: `MANAGEMENT_PLANE.md`.
+> Status: **Proposed** (Phase 0, 2026-11-29; updated 2026-11-30). Feature status: `PROJECT_STATUS.md` §1.
+> ADR-0001–0012 are Accepted (see `adr/` for each one's status). Management plane: `MANAGEMENT_PLANE.md`.
 > Evidence base: `UPSTREAM_CODE_ANALYSIS.md` (DittoFS internals), `COMPETITOR_FEATURE_MATRIX.md`,
 > `RUST_TECHNOLOGY_EVALUATION.md`, `DITTOFS_FEATURE_INVENTORY.md`.
 
@@ -348,7 +347,6 @@ never the hypervisor itself.
 
 | Topic | Where it is decided | Blocking for |
 |---|---|---|
-| Metadata engine choice | ADR-0004 after benchmark in Phase 1 | Phase 2 |
 | I/O backend default | ADR-0003 after benchmark | Phase 2 |
 | Kerberos/GSS implementation | ADR in Phase 3 | SMB, NFS krb5 |
 | NeroNet interface | Needs NeroNet docs from owner | Phase 4 |
