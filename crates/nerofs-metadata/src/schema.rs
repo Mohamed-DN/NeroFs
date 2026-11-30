@@ -203,6 +203,9 @@ pub fn parse_dirent_key(key: &[u8]) -> Result<(InodeId, &[u8])> {
             "directory entry key holds a name of invalid length",
         ));
     }
+    if name.iter().any(|&b| b == 0 || b == b'/') || name == b"." || name == b".." {
+        return Err(corrupt("directory entry key holds an illegal name"));
+    }
     Ok((parent, name))
 }
 
@@ -398,16 +401,44 @@ impl FormatRecord {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Corrupt`] unless `bytes` is exactly 42 bytes.
+    /// The 26-byte stamp is decoded and checked against [`SCHEMA_FORMAT`] first (INV-9), so a
+    /// newer writer's record is refused whatever its length.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::UnsupportedFormat`] for a newer or older version or an unknown `incompat`
+    /// bit, and for an unknown `ro_compat` bit when the length is not the v1 length (the layout
+    /// cannot be trusted). [`ErrorKind::Corrupt`] when fewer than 26 bytes are present or a v1
+    /// record is not exactly 42 bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes, "format record must be 42 bytes");
-        let stamp = r.take::<{ FormatStamp::ENCODED_LEN }>()?;
+        let stamp_bytes = r.take::<{ FormatStamp::ENCODED_LEN }>()?;
+        let stamp = FormatStamp::decode(&stamp_bytes)?;
+        let access = stamp.check(SCHEMA_FORMAT)?;
+        if access == Access::ReadOnly && bytes.len() != FORMAT_RECORD_LEN {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFormat,
+                "format record has unknown ro_compat features and an unknown layout",
+            ));
+        }
         let dataset = r.take::<16>()?;
         r.finish()?;
         Ok(Self {
-            stamp: FormatStamp::decode(&stamp)?,
+            stamp,
             dataset: DatasetId::from_bytes(dataset),
         })
+    }
+
+    /// Open-time sequence of WP-1.5 §2: decode, stamp check, dataset check, in that order.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode`]; [`ErrorKind::Corrupt`] for a different dataset id. An unknown
+    /// `ro_compat` bit yields [`Access::ReadOnly`].
+    pub fn open(bytes: &[u8], configured: DatasetId) -> Result<(Self, Access)> {
+        let rec = Self::decode(bytes)?;
+        let access = rec.check(configured)?;
+        Ok((rec, access))
     }
 
     /// The open-time check of WP-1.5 §2 against [`SCHEMA_FORMAT`] and the configured dataset.
@@ -487,13 +518,55 @@ impl Locator {
     }
 }
 
+/// Permission bits of an inode: at most `0o7777`, so an inode record can never hold an
+/// invalid mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Mode(u32);
+
+impl Mode {
+    /// Largest legal mode.
+    pub const MAX: u32 = 0o7777;
+
+    /// Validates `raw`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidArgument`] above `0o7777`.
+    pub fn new(raw: u32) -> Result<Self> {
+        if raw > Self::MAX {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "mode exceeds 0o7777",
+            ));
+        }
+        Ok(Self(raw))
+    }
+
+    /// The raw permission bits.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// Copies `src` into `out` at `off`; the layout is fixed, so a mismatch cannot happen (it would
+/// leave bytes zero and fail the golden tests).
+fn put(out: &mut [u8; INODE_RECORD_LEN], off: usize, src: &[u8]) {
+    if let Some(dst) = out.get_mut(off..off + src.len()) {
+        dst.copy_from_slice(src);
+    }
+}
+
+// The last field (locator length, 2 bytes at 97) ends at the record length.
+const _: () = assert!(97 + 2 == INODE_RECORD_LEN);
+
 /// The value of `I`: one inode (WP-1.5 §2.1), 99 bytes in v1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InodeRecord {
     /// Inode type.
     pub file_type: FileType,
-    /// Permission bits only, at most `0o7777`.
-    pub mode: u32,
+    /// Permission bits only.
+    pub mode: Mode,
     /// Owner (stored, not enforced).
     pub uid: u32,
     /// Group (stored, not enforced).
@@ -521,36 +594,32 @@ pub struct InodeRecord {
 }
 
 impl InodeRecord {
-    /// Largest legal `mode`.
-    pub const MAX_MODE: u32 = 0o7777;
-
-    /// Encodes the record. The caller is responsible for `mode <= MAX_MODE`; a larger mode
-    /// encodes but fails to decode.
+    /// Encodes the record at fixed offsets (WP-1.5 §2.1). Infallible: every field is already
+    /// valid by construction.
     #[must_use]
     pub fn encode(&self) -> [u8; INODE_RECORD_LEN] {
-        let mut out = Vec::with_capacity(INODE_RECORD_LEN);
-        out.push(INODE_RECORD_VERSION);
-        out.push(self.file_type.as_u8());
-        out.extend_from_slice(&0u16.to_be_bytes());
-        out.extend_from_slice(&self.mode.to_be_bytes());
-        out.extend_from_slice(&self.uid.to_be_bytes());
-        out.extend_from_slice(&self.gid.to_be_bytes());
-        out.extend_from_slice(&self.size.to_be_bytes());
-        out.extend_from_slice(&self.nlink.to_be_bytes());
-        out.extend_from_slice(&self.generation.get().to_be_bytes());
-        out.extend_from_slice(&self.change.to_be_bytes());
-        out.extend_from_slice(&self.parent.map_or(0, InodeId::get).to_be_bytes());
-        for t in [self.atime, self.mtime, self.ctime, self.btime] {
-            out.extend_from_slice(&encode_timestamp(t));
-        }
-        out.push(self.locator.as_u8());
-        out.extend_from_slice(&0u16.to_be_bytes());
-        let mut arr = [0u8; INODE_RECORD_LEN];
-        let n = out.len().min(INODE_RECORD_LEN);
-        if let (Some(dst), Some(src)) = (arr.get_mut(..n), out.get(..n)) {
-            dst.copy_from_slice(src);
-        }
-        arr
+        let mut out = [0u8; INODE_RECORD_LEN];
+        put(&mut out, 0, &[INODE_RECORD_VERSION, self.file_type.as_u8()]);
+        // 2..4 flags: 0.
+        put(&mut out, 4, &self.mode.get().to_be_bytes());
+        put(&mut out, 8, &self.uid.to_be_bytes());
+        put(&mut out, 12, &self.gid.to_be_bytes());
+        put(&mut out, 16, &self.size.to_be_bytes());
+        put(&mut out, 24, &self.nlink.to_be_bytes());
+        put(&mut out, 28, &self.generation.get().to_be_bytes());
+        put(&mut out, 32, &self.change.to_be_bytes());
+        put(
+            &mut out,
+            40,
+            &self.parent.map_or(0, InodeId::get).to_be_bytes(),
+        );
+        put(&mut out, 48, &encode_timestamp(self.atime));
+        put(&mut out, 60, &encode_timestamp(self.mtime));
+        put(&mut out, 72, &encode_timestamp(self.ctime));
+        put(&mut out, 84, &encode_timestamp(self.btime));
+        put(&mut out, 96, &[self.locator.as_u8()]);
+        // 97..99 locator length: 0.
+        out
     }
 
     /// Decodes [`Self::encode`] output.
@@ -558,7 +627,8 @@ impl InodeRecord {
     /// # Errors
     ///
     /// [`ErrorKind::UnsupportedFormat`] for a record version other than 1.
-    /// [`ErrorKind::Corrupt`] for short or trailing input, an unknown type or locator tag,
+    /// [`ErrorKind::Corrupt`] for short or trailing input, an unknown type or locator tag, a type
+    /// and locator that do not pair (regular+native, directory+none),
     /// non-zero flags, mode above `0o7777`, nanoseconds of 10^9 or more, or a non-zero locator
     /// length.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -574,10 +644,7 @@ impl InodeRecord {
         if r.u16()? != 0 {
             return Err(corrupt("inode record flags must be 0 in v1"));
         }
-        let mode = r.u32()?;
-        if mode > Self::MAX_MODE {
-            return Err(corrupt("inode record mode exceeds 0o7777"));
-        }
+        let mode = Mode::new(r.u32()?).map_err(|_| corrupt("inode record mode exceeds 0o7777"))?;
         let uid = r.u32()?;
         let gid = r.u32()?;
         let size = r.u64()?;
@@ -594,6 +661,16 @@ impl InodeRecord {
             return Err(corrupt("inode record locator length must be 0 in v1"));
         }
         r.finish()?;
+        // Type and locator must pair as §2.1 says. Parent links are NOT checked here: decode
+        // does not know the inode's own id (the root is its own special case), so the applier
+        // checks them (R-1.5-12).
+        let paired = matches!(
+            (file_type, locator),
+            (FileType::Regular, Locator::NativeById) | (FileType::Directory, Locator::None)
+        );
+        if !paired {
+            return Err(corrupt("inode record type and locator do not pair"));
+        }
         Ok(Self {
             file_type,
             mode,
@@ -677,7 +754,7 @@ mod tests {
     fn sample_inode() -> InodeRecord {
         InodeRecord {
             file_type: FileType::Regular,
-            mode: 0o644,
+            mode: Mode::new(0o644).unwrap(),
             uid: 1000,
             gid: 100,
             size: 0x0102_0304_0506_0708,
@@ -1069,7 +1146,7 @@ mod tests {
 
         let dir = InodeRecord {
             file_type: FileType::Directory,
-            mode: 0o7777,
+            mode: Mode::new(0o7777).unwrap(),
             parent: Some(InodeId::ROOT),
             locator: Locator::None,
             nlink: 2,
@@ -1157,6 +1234,109 @@ mod tests {
             kind(InodeRecord::decode(&[2; 200])),
             ErrorKind::UnsupportedFormat
         );
+    }
+
+    #[test]
+    fn format_open_refuses_newer_stamp_whatever_the_length() {
+        let ds = DatasetId::from_bytes([1; 16]);
+        let v1 = FormatRecord::current(ds).encode();
+        let stamp_of = |version: u16, ro: u64, inc: u64| {
+            FormatStamp {
+                version,
+                compat: 0,
+                ro_compat: ro,
+                incompat: inc,
+            }
+            .encode()
+        };
+        // v2 stamp followed by 20 extra bytes: UnsupportedFormat, not Corrupt.
+        let mut v2 = stamp_of(2, 0, 0).to_vec();
+        v2.extend_from_slice(&[7; 20]);
+        assert_eq!(
+            kind(FormatRecord::open(&v2, ds)),
+            ErrorKind::UnsupportedFormat
+        );
+        // Stamp only, and stamp plus 16: still the version refusal.
+        assert_eq!(
+            kind(FormatRecord::decode(&stamp_of(2, 0, 0))),
+            ErrorKind::UnsupportedFormat
+        );
+        let mut v2_42 = stamp_of(2, 0, 0).to_vec();
+        v2_42.extend_from_slice(&[0; 16]);
+        assert_eq!(
+            kind(FormatRecord::decode(&v2_42)),
+            ErrorKind::UnsupportedFormat
+        );
+        // Unknown incompat bit with extra bytes.
+        let mut inc = stamp_of(1, 0, 1).to_vec();
+        inc.extend_from_slice(&[0; 30]);
+        assert_eq!(
+            kind(FormatRecord::decode(&inc)),
+            ErrorKind::UnsupportedFormat
+        );
+        // Unknown ro_compat: read-only at the v1 length, refused when the layout differs.
+        let mut ro = stamp_of(1, 2, 0).to_vec();
+        ro.extend_from_slice(&[1; 16]);
+        assert_eq!(FormatRecord::open(&ro, ds).unwrap().1, Access::ReadOnly);
+        ro.push(0);
+        assert_eq!(
+            kind(FormatRecord::decode(&ro)),
+            ErrorKind::UnsupportedFormat
+        );
+        // Fewer than 26 bytes, and v1 with a wrong length: Corrupt.
+        assert_eq!(kind(FormatRecord::decode(&v1[..25])), ErrorKind::Corrupt);
+        assert_eq!(kind(FormatRecord::decode(&v1[..30])), ErrorKind::Corrupt);
+        // Happy path and dataset mismatch through open.
+        let (rec, access) = FormatRecord::open(&v1, ds).unwrap();
+        assert_eq!(
+            (rec, access),
+            (FormatRecord::current(ds), Access::ReadWrite)
+        );
+        assert_eq!(
+            kind(FormatRecord::open(&v1, DatasetId::from_bytes([2; 16]))),
+            ErrorKind::Corrupt
+        );
+    }
+
+    #[test]
+    fn mode_newtype() {
+        assert_eq!(Mode::new(0).unwrap().get(), 0);
+        assert_eq!(Mode::new(0o7777).unwrap().get(), 0o7777);
+        assert_eq!(kind(Mode::new(0o10000)), ErrorKind::InvalidArgument);
+        assert_eq!(kind(Mode::new(u32::MAX)), ErrorKind::InvalidArgument);
+    }
+
+    #[test]
+    fn inode_type_and_locator_must_pair() {
+        let mut dir_none = sample_inode();
+        dir_none.file_type = FileType::Directory;
+        dir_none.locator = Locator::None;
+        assert!(InodeRecord::decode(&dir_none.encode()).is_ok());
+        let mut dir_native = sample_inode();
+        dir_native.file_type = FileType::Directory;
+        assert_eq!(
+            kind(InodeRecord::decode(&dir_native.encode())),
+            ErrorKind::Corrupt
+        );
+        let mut reg_none = sample_inode();
+        reg_none.locator = Locator::None;
+        assert_eq!(
+            kind(InodeRecord::decode(&reg_none.encode())),
+            ErrorKind::Corrupt
+        );
+    }
+
+    #[test]
+    fn dirent_key_rejects_illegal_names_on_parse() {
+        let prefix = [0x44, 0, 0, 0, 0, 0, 0, 0, 1];
+        for name in [&b"a\0b"[..], b"a/b", b"/", b"\0", b".", b".."] {
+            let mut k = prefix.to_vec();
+            k.extend_from_slice(name);
+            assert_eq!(kind(parse_dirent_key(&k)), ErrorKind::Corrupt, "{name:?}");
+        }
+        let mut ok = prefix.to_vec();
+        ok.extend_from_slice(b"...");
+        assert!(parse_dirent_key(&ok).is_ok());
     }
 
     #[test]
