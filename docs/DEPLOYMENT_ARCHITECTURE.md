@@ -33,7 +33,7 @@
 | Bare metal | Planned | Physical Lenovo servers (spec §12 test environment) | As systemd target | Same unit; direct disks |
 | NeroOS service | Planned (future) | Declarative OS image | Service unit shipped by NeroOS | Depends on NeroOS, not started; interface UNKNOWN until owner provides docs |
 
-Architectures: **AMD64** and **ARM64**, both Planned. CI builds and tests AMD64 and ARM64 (WP-1.0 gate).
+Architectures: **AMD64** and **ARM64**. CI builds and tests both (WP-1.0 gate); release packages for both are Planned.
 Performance on ARM64 is UNVERIFIED and must be measured under `BENCHMARK_STRATEGY.md` before any claim.
 
 ## 2. Filesystem layout
@@ -48,7 +48,7 @@ The layout is the same on every systemd-based target. Containers mount the same 
   policy/                               policy snapshot source files (optional)
 /var/lib/nerofs/                        state root (nerofs:nerofs 0700)
   journal/                              unified WAL segments (ARCHITECTURE §4.2); own disk
-  metadata/                             metadata engine files (redb 5, ADR-0004 amendment); own disk
+  metadata/                             metadata engine files (redb 5, ADR-0004, amendment 2026-11-30); own disk
   data/                                 Virtual Object Mode local chunk tier and cache; own disk
   catalog/                              control-plane catalog (shares, users, policies, backends); on metadata disk
 /var/log/nerofs/                        log files if not using journald only (nerofs:nerofs 0750)

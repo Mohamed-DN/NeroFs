@@ -211,4 +211,4 @@ decision.
 | Local Linux build environment (choice: WSL2 on this PC, Rust on Windows, or a lab VM) | fast local iteration on 1.0–1.6 | Decided 2026-11-30: lab VM |
 | GitHub Actions on the public repository | G1, A1 (x86_64 + aarch64) | Implemented; configured in WP 1.0c |
 | Lab VM authorization (Proxmox) | 1.6b dm-flakey, 1.7b io_uring benchmark (A4, A8) | Authorized 2026-11-30 (PROJECT_STATUS §6) |
-| ADR-0004 metadata engine decision | 1.3c | Done: redb 5 (ADR-0004 amendment) |
+| ADR-0004 metadata engine decision | 1.3c | Done: redb 5 (ADR-0004, amendment 2026-11-30) |

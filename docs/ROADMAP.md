@@ -73,7 +73,7 @@ Scope:
 | A11 | Determinism seams: all time and randomness go through injectable `Clock`/`Rng`; every on-disk structure carries a format version; journal records carry a checksum-algorithm id | code review + tests (added from BACKLOG B-M1-08/09/12) |
 
 Dependencies: owner approval of ADR-0002/0005; a Linux build environment (this Windows machine has
-no Rust toolchain; CI or a lab VM is needed); lab VM authorization for A4 (dm-flakey) and A8 [x] (given 2026-11-30).
+no Rust toolchain; CI or a lab VM is needed); lab VM authorization for A4 (dm-flakey) and A8 (given 2026-11-30).
 
 Phases 2–7 below carry measurable exit criteria and dependencies (spec §20). Numeric thresholds
 marked "(set in the phase plan)" are fixed before the phase starts, so results cannot be fitted afterwards.

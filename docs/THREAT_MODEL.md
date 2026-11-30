@@ -310,7 +310,7 @@ Residual risk is what remains **after** the mitigation works as designed.
 | AUTH_UNIX trusted as-is | DittoFS: `security.md:95-103` | TM-AC-02 |
 | Guest fallback on failed NTLM; removed upstream: anonymous fallback on bad NFS creds | DittoFS: `security.md:119`; PRODUCT_VISION C6 | TM-AC-05 |
 | `InsecureSkipVerify` opt-ins and one unconditional | see §TM-CR-08 | TM-CR-08 |
-| No encryption at rest, no file-operation audit log, no security audit | `README.md:30,321`; DittoFS: `security.md:66-71` | TM-CX-03, TM-AC-06 |
+| No encryption at rest, no file-operation audit log, no security audit | DittoFS: `README.md:30,321`, `security.md:66-71` | TM-CX-03, TM-AC-06 |
 | SMB-only mandatory lock check | DittoFS: `smb/handlers/write.go:380` vs NFSv3 handlers | TM-PE-05 |
 | Data/metadata non-atomic write path | DittoFS: `io.go:221-224` | TM-MC-01 |
 | DRC without owner token | DittoFS: `drc.go:93` | TM-RP-01 |
