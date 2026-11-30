@@ -85,7 +85,9 @@ remote copies become unreadable even before GC (idea taken from OCI FSS per-file
   datasets via their CLIs), sparse files (`SEEK_HOLE`/`fallocate`). No NeroFS checksums: integrity
   is the host filesystem's (ZFS/Btrfs) — shown to the admin.
 - Path traversal and symlink safety: every host access uses `openat2` with `RESOLVE_BENEATH |
-  RESOLVE_NO_MAGICLINKS` (Linux ≥ 5.6) or a verified `O_NOFOLLOW` walk fallback.
+  RESOLVE_NO_MAGICLINKS` (Linux ≥ 5.6) or a verified `O_NOFOLLOW` walk fallback. Implemented in
+  WP-1.4 with `RESOLVE_NO_SYMLINKS` added: the plane follows no symlink at all (TM-PT-02), which
+  makes both resolvers give the same answer (`plan/phase-1/WP-1.4.md` ruling 6, TM-PT-07).
 
 ## 6. Snapshots, versioning, recycle bin
 

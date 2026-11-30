@@ -171,6 +171,11 @@ dependencies = [
 [[package]]
 name = "nerofs-storage"
 version = "0.0.0"
+dependencies = [
+ "nerofs-core",
+ "rustix",
+ "tempfile",
+]
 
 [[package]]
 name = "nerofs-vfs"

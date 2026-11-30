@@ -262,7 +262,11 @@ fn durable_lsn_is_readable_without_the_lock_and_never_ahead() {
     let gc = GroupCommit::new(open_sim(&dir, Lsn::ZERO));
     assert_eq!(gc.durable_lsn(), Lsn::ZERO);
     gc.append(1, b"v", Durability::Volatile).unwrap();
-    assert_eq!(gc.durable_lsn(), Lsn::ZERO, "a volatile append is not durable");
+    assert_eq!(
+        gc.durable_lsn(),
+        Lsn::ZERO,
+        "a volatile append is not durable"
+    );
     gc.append(1, b"d", Durability::LocalDurable).unwrap();
     assert_eq!(gc.durable_lsn(), Lsn::new(2));
     gc.append(1, b"v2", Durability::Volatile).unwrap();
