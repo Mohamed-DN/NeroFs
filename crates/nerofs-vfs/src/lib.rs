@@ -6,3 +6,9 @@
 //!
 //! Status: **Planned**. This crate holds documentation only until its work packages land
 //! (WP-1.5a to WP-1.5d, see `docs/EXECUTION_PLAN.md`). It contains no placeholder logic.
+//!
+//! The only module today is `model` (feature `test-util`): the independent reference model of
+//! the VFS that the property tests of WP-1.5 compare the production implementation against.
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod model;
