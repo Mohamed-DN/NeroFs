@@ -744,7 +744,10 @@ impl NativePlane {
                 OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
                 Mode::empty(),
             )?;
-            match kind_of_fd(fd.as_fd())? {
+            // The set-id rule is applied to the type of the descriptor fchmod uses, not to the
+            // earlier lookup: a swap between the two cannot put set-group-id on a file.
+            let fd_kind = kind_of_fd(fd.as_fd())?;
+            match fd_kind {
                 FileKind::File | FileKind::Directory => {}
                 FileKind::Symlink | FileKind::Other => {
                     return Err(Error::new(
@@ -753,6 +756,7 @@ impl NativePlane {
                     ));
                 }
             }
+            check_client_mode(mode, fd_kind == FileKind::Directory)?;
             rustix::fs::fchmod(&fd, Mode::from_raw_mode(mode))
                 .map_err(|e| errno_error("chmod", e, Stage::Other))?;
         }
@@ -906,7 +910,35 @@ mod tests {
     use nerofs_core::ErrorKind;
     use rustix::io::Errno;
 
-    use super::{ResolvePolicy, Resolver, choose_resolver};
+    use super::{ResolvePolicy, Resolver, check_client_mode, choose_resolver};
+
+    #[test]
+    fn the_set_id_rule_depends_on_the_type() {
+        for mode in [0o4000, 0o4755, 0o6000, 0o6755] {
+            for is_dir in [false, true] {
+                assert_eq!(
+                    check_client_mode(mode, is_dir).unwrap_err().kind(),
+                    ErrorKind::PermissionDenied,
+                    "{mode:o} dir {is_dir}"
+                );
+            }
+        }
+        for mode in [0o2000, 0o2755] {
+            assert_eq!(
+                check_client_mode(mode, false).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+            check_client_mode(mode, true).unwrap();
+        }
+        for is_dir in [false, true] {
+            check_client_mode(0o1755, is_dir).unwrap();
+            check_client_mode(0o755, is_dir).unwrap();
+            assert_eq!(
+                check_client_mode(0o10000, is_dir).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+    }
 
     #[test]
     fn resolver_choice_falls_back_only_on_enosys() {
