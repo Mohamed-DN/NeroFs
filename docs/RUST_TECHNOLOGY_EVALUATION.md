@@ -1,8 +1,8 @@
 # NeroFS — Rust Technology Evaluation
 
 > Status: **Proposed** (Phase 0, 2026-11-29). Versions and licenses from the crates.io API and
-> repository LICENSE files on 2026-11-29 (research report T3). **No benchmark was run**; every
-> performance-dependent choice is provisional until the Phase 1 spikes (`BENCHMARK_STRATEGY.md` §5).
+> repository LICENSE files on 2026-11-29 (research report T3). The metadata engine is decided by the Phase 1 spike (redb 5, ADR-0004 amendment); other
+> performance-dependent choices stay provisional until the Phase 1 spikes (`BENCHMARK_STRATEGY.md` §5).
 
 ## 1. Decisions and why
 
@@ -100,7 +100,7 @@ Status labels are used as defined in COMMON.md.
 | NFSv3 procedures dispatched | NULL, GETATTR, LOOKUP, READ, FSINFO, ACCESS, PATHCONF, FSSTAT, READDIR, READDIRPLUS, WRITE, CREATE, SETATTR, REMOVE, RMDIR (routed to the remove handler), RENAME, MKDIR, SYMLINK, READLINK. **Missing: COMMIT, LINK, MKNOD** - they fall to `warn!("Unimplemented message")` + PROC_UNAVAIL. | `src/nfs_handlers.rs:130-154` |
 | Portmap | portmap module exists (`portmap.rs`, `portmap_handlers.rs`); procedure coverage not read in detail - UNVERIFIED. | `src/lib.rs:12-13` |
 | NFSv4 | **No.** No v4 program handling; README states "More things in Mount Protocol and NFS Protocol has to be implemented" and calls itself "incomplete but very functional". Version mismatch replies via `prog_mismatch_reply_message`. | `src/nfs_handlers.rs:127`; README |
-| Locking / auth | No NLM (clients must mount `nolock`, per README mount lines). RPC auth: AUTH_NULL / AUTH_UNIX parsed (`auth_flavor`), no RPCSEC_GSS/Kerberos. | `src/rpc.rs:94-111`; README |
+| Locking / auth | No NLM (clients must mount `nolock`, per README mount lines). RPC auth: AUTH_NULL / AUTH_UNIX parsed (`auth_flavor`), no RPCSEC_GSS/Kerberos. | DittoFS: `src/rpc.rs:94-111`; README |
 | VFS abstraction | Trait `NFSFileSystem` (`src/vfs.rs`), fileid-based (inode-number style) async trait using `async_trait`; examples `demo.rs`, `mirrorfs.rs`. | `src/vfs.rs`; `examples/` |
 | Quality | `unsafe`: 1 real occurrence (`vfs.rs:53`; the other grep hit was a comment). **Test count: 0** (`#[test]`). CI present (fmt, build/test linux), inherited from xet-core workflow naming. | grep; `.github/workflows/ci.yml` |
 
@@ -221,7 +221,7 @@ Platform-limit evidence:
 
 ## Part C - Recommendation (OPINION, not verified fact)
 
-No benchmark numbers were measured or are cited here. The only performance statements in this file are the projects' own claims, quoted as claims.
+As of Phase 0, no benchmark numbers were measured or are cited here. The only performance statements in this file are the projects' own claims, quoted as claims.
 
 **(a) Protocol servers runtime: tokio (multi-thread).** Reasons: every candidate building block (rustls, hyper/axum, tonic, russh, dav-server, s3s, sqlx, opendal, openraft, turmoil) targets tokio; NFS/SMB servers are connection-oriented with modest per-connection CPU, so work-stealing is acceptable; Windows/macOS dev builds keep working. Keep protocol code runtime-agnostic at the VFS boundary (traits returning futures, no tokio types in the VFS API) so a thread-per-core front end can be tried later for SMB/NFS hot paths.
 

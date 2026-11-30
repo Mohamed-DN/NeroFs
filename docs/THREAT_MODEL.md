@@ -1,6 +1,6 @@
 # NeroFS — Threat Model
 
-> Status: **Proposed** (Phase 0, 2026-11-29). Nothing described as a mitigation is implemented.
+> Status: **Proposed** (Phase 0, 2026-11-29). Mitigations are Planned unless their row or PROJECT_STATUS §1 says Implemented.
 > Inputs: `ARCHITECTURE.md` (§3 trust boundaries, §4 decisions), `MASTER_SPECIFICATION.md` §11,
 > `PRODUCT_VISION.md` (C1–C7), `UPSTREAM_CODE_ANALYSIS.md` (DittoFS v0.37.0 facts, `file:line` there).
 > Method: STRIDE per trust boundary, then one risk row per threat named in spec §11.
@@ -306,16 +306,16 @@ Residual risk is what remains **after** the mitigation works as designed.
 
 | Lesson | Evidence | Where handled |
 |---|---|---|
-| NFSv3 handle is the credential and outlives restart | `nfs_v3_dispatch.go:94-101`; `types.go:27-33` | TM-AC-03 (MAC'd binary handle + per-op policy) |
-| AUTH_UNIX trusted as-is | `security.md:95-103` | TM-AC-02 |
-| Guest fallback on failed NTLM; removed upstream: anonymous fallback on bad NFS creds | `security.md:119`; PRODUCT_VISION C6 | TM-AC-05 |
+| NFSv3 handle is the credential and outlives restart | DittoFS: `nfs_v3_dispatch.go:94-101`; `types.go:27-33` | TM-AC-03 (MAC'd binary handle + per-op policy) |
+| AUTH_UNIX trusted as-is | DittoFS: `security.md:95-103` | TM-AC-02 |
+| Guest fallback on failed NTLM; removed upstream: anonymous fallback on bad NFS creds | DittoFS: `security.md:119`; PRODUCT_VISION C6 | TM-AC-05 |
 | `InsecureSkipVerify` opt-ins and one unconditional | see §TM-CR-08 | TM-CR-08 |
-| No encryption at rest, no file-operation audit log, no security audit | `README.md:30,321`; `security.md:66-71` | TM-CX-03, TM-AC-06 |
-| SMB-only mandatory lock check | `smb/handlers/write.go:380` vs NFSv3 handlers | TM-PE-05 |
-| Data/metadata non-atomic write path | `io.go:221-224` | TM-MC-01 |
-| DRC without owner token | `drc.go:93` | TM-RP-01 |
-| Local integrity CRC32 only | `durability.md:166-190` | TM-MC-03 |
-| Positive lessons kept: reject unverified RPCSEC_GSS, per-op export re-check, sticky fsync, fail-closed checksums | `dispatch.go:50-82`; `dispatch.go:64-123`; `shard.go:77-116` | TM-AC-03, TM-MC-02, TM-MC-03 |
+| No encryption at rest, no file-operation audit log, no security audit | `README.md:30,321`; DittoFS: `security.md:66-71` | TM-CX-03, TM-AC-06 |
+| SMB-only mandatory lock check | DittoFS: `smb/handlers/write.go:380` vs NFSv3 handlers | TM-PE-05 |
+| Data/metadata non-atomic write path | DittoFS: `io.go:221-224` | TM-MC-01 |
+| DRC without owner token | DittoFS: `drc.go:93` | TM-RP-01 |
+| Local integrity CRC32 only | DittoFS: `durability.md:166-190` | TM-MC-03 |
+| Positive lessons kept: reject unverified RPCSEC_GSS, per-op export re-check, sticky fsync, fail-closed checksums | DittoFS: `dispatch.go:50-82`; `dispatch.go:64-123`; `shard.go:77-116` | TM-AC-03, TM-MC-02, TM-MC-03 |
 
 ## 6. Assumptions and open questions
 

@@ -1,6 +1,6 @@
 # NeroFS — Master Project Specification
 
-> Status: **authoritative input** from the project owner, received 2026-11-29.
+> Status: **Accepted** (owner input, 2026-11-29), from the project owner.
 > This file is a faithful, condensed restatement of the owner's requirements (same sections,
 > same obligations; wording shortened). Where wording matters, the owner's original text wins. Engineering responses, challenges
 > and decisions live in `ARCHITECTURE.md`, `adr/` and `PROJECT_STATUS.md`, never here.

@@ -57,7 +57,7 @@ DittoFS parity (DittoFS README/guide claims, `docs/guide/smb.md`; the maximum di
 see `DITTOFS_FEATURE_INVENTORY.md` §8.1): 2.0.2–3.1.1 negotiated, signing, encryption, leases V1/V2,
 directory leases, durable handles V1/V2, cross-protocol breaks, server-side copy (`SRV_COPYCHUNK`),
 `VALIDATE_NEGOTIATE_INFO`, CHANGE_NOTIFY. DittoFS lists as **not supported**: compression,
-multichannel, RDMA/SMB Direct, QUIC, DFS referrals (`smb.md:120-131`).
+multichannel, RDMA/SMB Direct, QUIC, DFS referrals (DittoFS: `smb.md:120-131`).
 
 | SMB feature | NeroFS target | Status | Decision |
 |---|---|---|---|
@@ -126,7 +126,7 @@ Microsoft's WebClient quirks (MS-WDVME) are `UNVERIFIED` and tracked as an inter
 
 References: AWS S3 API <https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html>, SigV4
 <https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html>. DittoFS has **no S3 server**
-(S3 only as a block-store client, `pkg/block/remote/s3`); there is no reference behaviour to port.
+(S3 only as a block-store client, DittoFS: `pkg/block/remote/s3`); there is no reference behaviour to port.
 Compatibility is measured against a client matrix and the Ceph `s3-tests` suite
 (<https://github.com/ceph/s3-tests>, license to verify).
 
@@ -212,18 +212,18 @@ flowchart LR
 
 | # | DittoFS fact (evidence) | NeroFS rule |
 |---|---|---|
-| L1 | NFSv4 `change` is derived from `ctime` and **frozen for the write session**, a knowing RFC 7530 §5.8.1.4/§10.3.1 divergence; pynfs `WRT18` listed as expected failure (`faq.md` "Concurrent Writers and the Change Attribute"; `UPSTREAM_CODE_ANALYSIS.md` §6) | `change` is a dedicated per-inode counter incremented by the journal on every data or metadata change (PC-60). No freeze. Client cache retention relies on atomic WCC/pre-op attributes (test PCT-60). |
-| L2 | SMB case-insensitive lookup = exact match, then **O(n) scan** of children; two names differing only by case created over NFS are ambiguous for SMB, behaviour `UNVERIFIED` (`file_modify.go:109-147`) | Casefold secondary index (PC-11); ambiguity is prevented (windows/mixed) or resolved deterministically (posix + SMB, PC-15). |
-| L3 | Handle = `"<share>:<uuid>"`, 27-byte share-name limit, no MAC; "the handle is the credential and it outlives restarts" (`types.go:27-66`, `nfs_v3_dispatch.go:94-101`) | Binary handle with MAC (`ARCHITECTURE.md` §4.3); malformed or forged → `BADHANDLE`, never `STALE` (PC-1). |
-| L4 | SMB checks mandatory byte-range locks on read/write via `CheckLockForIO`; NFSv3 handlers do not (`write.go:380`, `read.go:348`; NFSv4 validates stateids) — enforcement asymmetry, `UNVERIFIED` by test | All protocols call `check_io` (PC-30, PC-31). |
-| L5 | AUTH_UNIX trusted as-is, SMB guest fallback exists (`security.md:95-119`) | AUTH_SYS only from allow-listed zones with identity binding; bad credentials never fall back to guest (PC-80, PC-81). |
-| L6 | Special files created by `MKNOD` are metadata-only and do nothing (`faq.md` "Special Files") | Refuse device nodes by default; FIFO/socket entries are documented as client-interpreted (PC-64). |
-| L7 | `ALLOCATE` is best-effort, no physical reservation (`faq.md` "fallocate") | Keep as the default but declared and visible; `strict` mode refuses (PC-65). |
-| L8 | `NFSv4 xattr namespace is shared with SMB EAs/streams` (`faq.md:640-641`); EA names case-insensitive (`file_types.go:82`) | Separate namespaces with an explicit bridge (PC-50). |
-| L9 | Unrecognized SMB ACE types are **refused**, not silently dropped (`smb-acl-fidelity.md`: `STATUS_INVALID_PARAMETER`); upstream fixed an earlier silent drop (`PRODUCT_VISION.md` C6) | Keep refusal (PC-41). |
-| L10 | Inode and SMB FileIndex derived by truncating SHA-256 / UUID, no collision handling (`types.go:108-114`, `query_directory.go:692-700`) | Allocated 64-bit inode ids, never reused within a dataset (`ARCHITECTURE.md` §4.3). |
-| L11 | NFS WRITE with a failed stable flush is **downgraded to UNSTABLE** and succeeds (`write.go:301-309`) | Allowed by RFC 1813 (the client re-sends after `COMMIT` mismatch) but only if the verifier changes (PC-72). |
-| L12 | Timestamps frozen per write session, SMB 2 s delayed-write window (`write.go:534-538`) | Per-open `-1` freeze semantics from MS-FSCC instead (PC-61). |
+| L1 | NFSv4 `change` is derived from `ctime` and **frozen for the write session**, a knowing RFC 7530 §5.8.1.4/§10.3.1 divergence; pynfs `WRT18` listed as expected failure (DittoFS: `faq.md` "Concurrent Writers and the Change Attribute"; `UPSTREAM_CODE_ANALYSIS.md` §6) | `change` is a dedicated per-inode counter incremented by the journal on every data or metadata change (PC-60). No freeze. Client cache retention relies on atomic WCC/pre-op attributes (test PCT-60). |
+| L2 | SMB case-insensitive lookup = exact match, then **O(n) scan** of children; two names differing only by case created over NFS are ambiguous for SMB, behaviour `UNVERIFIED` (DittoFS: `file_modify.go:109-147`) | Casefold secondary index (PC-11); ambiguity is prevented (windows/mixed) or resolved deterministically (posix + SMB, PC-15). |
+| L3 | Handle = `"<share>:<uuid>"`, 27-byte share-name limit, no MAC; "the handle is the credential and it outlives restarts" (DittoFS: `types.go:27-66`, `nfs_v3_dispatch.go:94-101`) | Binary handle with MAC (`ARCHITECTURE.md` §4.3); malformed or forged → `BADHANDLE`, never `STALE` (PC-1). |
+| L4 | SMB checks mandatory byte-range locks on read/write via `CheckLockForIO`; NFSv3 handlers do not (DittoFS: `write.go:380`, `read.go:348`; NFSv4 validates stateids) — enforcement asymmetry, `UNVERIFIED` by test | All protocols call `check_io` (PC-30, PC-31). |
+| L5 | AUTH_UNIX trusted as-is, SMB guest fallback exists (DittoFS: `security.md:95-119`) | AUTH_SYS only from allow-listed zones with identity binding; bad credentials never fall back to guest (PC-80, PC-81). |
+| L6 | Special files created by `MKNOD` are metadata-only and do nothing (DittoFS: `faq.md` "Special Files") | Refuse device nodes by default; FIFO/socket entries are documented as client-interpreted (PC-64). |
+| L7 | `ALLOCATE` is best-effort, no physical reservation (DittoFS: `faq.md` "fallocate") | Keep as the default but declared and visible; `strict` mode refuses (PC-65). |
+| L8 | `NFSv4 xattr namespace is shared with SMB EAs/streams` (DittoFS: `faq.md:640-641`); EA names case-insensitive (`file_types.go:82`) | Separate namespaces with an explicit bridge (PC-50). |
+| L9 | Unrecognized SMB ACE types are **refused**, not silently dropped (DittoFS: `smb-acl-fidelity.md`: `STATUS_INVALID_PARAMETER`); upstream fixed an earlier silent drop (`PRODUCT_VISION.md` C6) | Keep refusal (PC-41). |
+| L10 | Inode and SMB FileIndex derived by truncating SHA-256 / UUID, no collision handling (DittoFS: `types.go:108-114`, `query_directory.go:692-700`) | Allocated 64-bit inode ids, never reused within a dataset (`ARCHITECTURE.md` §4.3). |
+| L11 | NFS WRITE with a failed stable flush is **downgraded to UNSTABLE** and succeeds (DittoFS: `write.go:301-309`) | Allowed by RFC 1813 (the client re-sends after `COMMIT` mismatch) but only if the verifier changes (PC-72). |
+| L12 | Timestamps frozen per write session, SMB 2 s delayed-write window (DittoFS: `write.go:534-538`) | Per-open `-1` freeze semantics from MS-FSCC instead (PC-61). |
 | L13 | `InsecureSkipVerify` opt-in in LDAP/netlogon/CLI clients, unconditional in one probe (`UPSTREAM_CODE_ANALYSIS.md` §9.4) | Out of scope here; see `SECURITY_ARCHITECTURE.md`. Mentioned because protocol-level TLS (NFS over TLS, WebDAV/S3 HTTPS) must verify peers by default. |
 
 ---
@@ -508,7 +508,7 @@ Tools listed are candidates (`TESTING_STRATEGY.md`). Licenses and exact versions
 | Real clients: Windows 10/11 + Server, macOS (Finder, `mount_smbfs`, `mount_nfs`, `mount_webdav`), Linux (cifs-utils, NFS client), iOS/Android clients | name normalization, case, symlink, lease behaviour | PCT-12, PCT-65, section 4.8 |
 | Custom cross-protocol matrix | Every `PC-*` rule: two clients on two protocols against one dataset, scripted, run on every commit (subset) and nightly (full) | `tests/protocol/` (new) |
 | Crash harness | Section 6 table at 10 000 randomized crash points | `TESTING_STRATEGY.md` §2 |
-| Parity (record → replay vs DittoFS v0.37.0) | Behaviour NeroFS promises to keep; deliberate deviations (L1–L13) go to `tests/parity/known-diffs.jsonl` with owner approval | `TESTING_STRATEGY.md` §3 |
+| Parity (record → replay vs DittoFS v0.37.0) | Behaviour NeroFS promises to keep; deliberate deviations (L1–L13) go to `tests/parity/known-diffs.jsonl` (not yet created) with owner approval | `TESTING_STRATEGY.md` §3 |
 
 Test ID `PCT-n` corresponds to rule `PC-n`; details are written when the rule is implemented.
 

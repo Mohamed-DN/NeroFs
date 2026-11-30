@@ -135,8 +135,10 @@ ends with G6. Steps inside a phase run in the listed order unless marked *parall
 | **1.4 Storage** `integrity` `security` | 1.4a `IoBackend` trait + blocking-pool backend; 1.4b Native File Mode plane confined to one directory (`openat2`); 1.4c path-confinement fuzz (A9) | G3, **G4**, G5 | 1.1; *parallel* with 1.3 |
 | **1.5 Minimal VFS** `integrity` | 1.5a create/lookup/read/write/unlink/mkdir/rmdir; 1.5b setattr (size, mode, times); 1.5c rename (same and cross directory); 1.5d readdir with cursor — all through the journal | G3, **G4** | 1.2, 1.3, 1.4 |
 | **1.6 Harnesses** `integrity` | 1.6a in-memory reference model + proptest (A3); 1.6b crash-injection harness, kill loops in CI (A4); 1.6c 24 h fuzz run (A6) | **G4**, G5 | 1.5 (1.6a can start with 1.5a) |
-| **1.7 Benchmarks** | 1.7a benchmark harness skeleton; 1.7b blocking pool vs io_uring on a lab VM (A8) → ADR-0003 confirmed or amended | G3 | 1.4; lab VM needs **owner authorization** |
+| **1.7 Benchmarks** | 1.7a benchmark harness skeleton; 1.7b blocking pool vs io_uring on a lab VM (A8) → ADR-0003 confirmed or amended | G3 | 1.4; lab VM authorized 2026-11-30 |
 | **1.8 M1 exit** | Evidence for A1–A11, whole-phase review, docs, owner sign-off, tag `phase-1-exit` | **G6** | all above |
+
+- **1.7b (traceability gap A8):** io_uring I/O backend behind the `IoBackend` trait (WP-1.4 seam), benchmarked against the native pool; adopted only if it wins on the lab VM (ADR-0003 is the decision it confirms or amends; a follow-up ADR is still to be written).
 
 ### Phase 2 — Filesystem core
 
@@ -206,7 +208,7 @@ decision.
 
 | Item | Needed for | Status |
 |---|---|---|
-| Local Linux build environment (choice: WSL2 on this PC, Rust on Windows, or a lab VM) | fast local iteration on 1.0–1.6 | **Owner decision** |
-| GitHub Actions on the public repository | G1, A1 (x86_64 + aarch64) | Available; configured in WP 1.0c |
-| Lab VM authorization (Proxmox) | 1.6b dm-flakey, 1.7b io_uring benchmark (A4, A8) | Owner decision; Proxmox stays untouched until then |
-| ADR-0004 metadata engine decision | 1.3c | After the 1.3b spike report |
+| Local Linux build environment (choice: WSL2 on this PC, Rust on Windows, or a lab VM) | fast local iteration on 1.0–1.6 | Decided 2026-11-30: lab VM |
+| GitHub Actions on the public repository | G1, A1 (x86_64 + aarch64) | Implemented; configured in WP 1.0c |
+| Lab VM authorization (Proxmox) | 1.6b dm-flakey, 1.7b io_uring benchmark (A4, A8) | Authorized 2026-11-30 (PROJECT_STATUS §6) |
+| ADR-0004 metadata engine decision | 1.3c | Done: redb 5 (ADR-0004 amendment) |

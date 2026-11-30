@@ -1,6 +1,6 @@
 # NeroFS — Configuration reference
 
-> Status: **Implemented** for schema version 1 (WP-1.1c). Keys are added by the work package that
+> Status: **Accepted**; schema version 1 **Implemented** (WP-1.1c). Keys are added by the work package that
 > first reads them; a key that nothing reads does not exist.
 
 One declarative TOML file, `/etc/nerofs/nerofs.toml` by convention (`DEPLOYMENT_ARCHITECTURE.md`
