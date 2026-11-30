@@ -58,3 +58,8 @@ Sonnet-class for the reference model). One section per batch; rounds in order.
 - Round 2 (8243f8e): all Fixed. Spec ✅ Integrity ✅ Security ✅ Quality ✅. **Accepted.** Open
   Minor: a directory at a data-file name fails the store on `remove` (`IsADirectory`) instead of
   `Corrupt`; `data::MAX_IO` duplicates `model::MAX_IO` (single source in batch C).
+- Round 2 (608f01a): F1–F7 and both spec gaps Fixed; §3.2 amended (R-1.5-20, R-1.5-21). Spec ✅
+  Integrity ✅ Quality ✅. **Accepted** and merged (2ab6855); integration branch green on the dev VM
+  (308 tests, clippy, fmt, crate graph). Follow-up Minor commit in progress: unknown inode version →
+  `UnsupportedFormat`; WRITE image size bound; CREATE/MKDIR child size 0 and MKDIR nlink 2;
+  stateless parent-link checks moved into decode; `INODE_RECORD_LEN` constant.
