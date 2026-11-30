@@ -102,14 +102,26 @@ fn name_rules_apply_in_order() {
     assert_eq!(kind(fx.m.lookup(ROOT, &max)), K::NotFound);
     fx.tick();
     assert!(fx.m.create(ROOT, &max, 0o644, 0, 0, &fx.c).is_ok());
-    assert_eq!(fx.m.lookup(ROOT, &max).unwrap().file_type, FileType::Regular);
+    assert_eq!(
+        fx.m.lookup(ROOT, &max).unwrap().file_type,
+        FileType::Regular
+    );
     // Rule 4: only lookup resolves . and ..
     for op_name in [b".".as_slice(), b"..".as_slice()] {
-        assert_eq!(kind(fx.m.create(ROOT, op_name, 0o644, 0, 0, &fx.c)), K::InvalidArgument);
-        assert_eq!(kind(fx.m.mkdir(ROOT, op_name, 0o755, 0, 0, &fx.c)), K::InvalidArgument);
+        assert_eq!(
+            kind(fx.m.create(ROOT, op_name, 0o644, 0, 0, &fx.c)),
+            K::InvalidArgument
+        );
+        assert_eq!(
+            kind(fx.m.mkdir(ROOT, op_name, 0o755, 0, 0, &fx.c)),
+            K::InvalidArgument
+        );
         assert_eq!(kind(fx.m.unlink(ROOT, op_name, &fx.c)), K::InvalidArgument);
         assert_eq!(kind(fx.m.rmdir(ROOT, op_name, &fx.c)), K::InvalidArgument);
-        assert_eq!(kind(fx.m.readdir(ROOT, Some(op_name), 10)), K::InvalidArgument);
+        assert_eq!(
+            kind(fx.m.readdir(ROOT, Some(op_name), 10)),
+            K::InvalidArgument
+        );
         assert_eq!(
             kind(fx.m.rename(ROOT, op_name, ROOT, b"z", &fx.c)),
             K::InvalidArgument
@@ -121,18 +133,36 @@ fn name_rules_apply_in_order() {
     }
     // Rule 5: non-UTF-8 is refused for new names only.
     let bad = b"\xff\xfe";
-    assert_eq!(kind(fx.m.create(ROOT, bad, 0o644, 0, 0, &fx.c)), K::InvalidArgument);
-    assert_eq!(kind(fx.m.mkdir(ROOT, bad, 0o755, 0, 0, &fx.c)), K::InvalidArgument);
-    assert_eq!(kind(fx.m.rename(ROOT, &max, ROOT, bad, &fx.c)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.create(ROOT, bad, 0o644, 0, 0, &fx.c)),
+        K::InvalidArgument
+    );
+    assert_eq!(
+        kind(fx.m.mkdir(ROOT, bad, 0o755, 0, 0, &fx.c)),
+        K::InvalidArgument
+    );
+    assert_eq!(
+        kind(fx.m.rename(ROOT, &max, ROOT, bad, &fx.c)),
+        K::InvalidArgument
+    );
     assert_eq!(kind(fx.m.lookup(ROOT, bad)), K::NotFound);
     assert_eq!(kind(fx.m.unlink(ROOT, bad, &fx.c)), K::NotFound);
     assert_eq!(kind(fx.m.rmdir(ROOT, bad, &fx.c)), K::NotFound);
     assert_eq!(kind(fx.m.rename(ROOT, bad, ROOT, b"z", &fx.c)), K::NotFound);
     // A readdir cursor is a name shape: bad shapes are InvalidArgument, even too long ones.
     assert_eq!(kind(fx.m.readdir(ROOT, Some(b""), 10)), K::InvalidArgument);
-    assert_eq!(kind(fx.m.readdir(ROOT, Some(&long), 10)), K::InvalidArgument);
-    assert_eq!(kind(fx.m.readdir(ROOT, Some(b"a/b"), 10)), K::InvalidArgument);
-    assert_eq!(kind(fx.m.readdir(ROOT, Some(b"a\0"), 10)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.readdir(ROOT, Some(&long), 10)),
+        K::InvalidArgument
+    );
+    assert_eq!(
+        kind(fx.m.readdir(ROOT, Some(b"a/b"), 10)),
+        K::InvalidArgument
+    );
+    assert_eq!(
+        kind(fx.m.readdir(ROOT, Some(b"a\0"), 10)),
+        K::InvalidArgument
+    );
     assert!(fx.m.readdir(ROOT, Some(bad), 10).is_ok());
     fx.ok();
 }
@@ -146,7 +176,11 @@ fn lookup_dot_and_dotdot() {
     assert_eq!(fx.m.lookup(e.ino, b"..").unwrap().ino, d.ino);
     assert_eq!(fx.m.lookup(d.ino, b"..").unwrap().ino, ROOT);
     assert_eq!(fx.m.lookup(ROOT, b".").unwrap().ino, ROOT);
-    assert_eq!(fx.m.lookup(ROOT, b"..").unwrap().ino, ROOT, "root's parent is root");
+    assert_eq!(
+        fx.m.lookup(ROOT, b"..").unwrap().ino,
+        ROOT,
+        "root's parent is root"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -177,7 +211,11 @@ fn getattr_missing_is_stale() {
     assert_eq!(fx.m.getattr(f.ino).unwrap(), f);
     fx.tick();
     fx.m.unlink(ROOT, b"f", &fx.c).unwrap();
-    assert_eq!(kind(fx.m.getattr(f.ino)), K::Stale, "removed id stays stale");
+    assert_eq!(
+        kind(fx.m.getattr(f.ino)),
+        K::Stale,
+        "removed id stays stale"
+    );
 }
 
 #[test]
@@ -196,16 +234,37 @@ fn create_and_mkdir_errors_and_precedence() {
         // dir Stale before name and mode.
         assert_eq!(kind(make(&mut fx.m, id(99), b"", 0o10000, c)), K::Stale);
         // NotADirectory before name and mode.
-        assert_eq!(kind(make(&mut fx.m, f.ino, b"", 0o10000, c)), K::NotADirectory);
+        assert_eq!(
+            kind(make(&mut fx.m, f.ino, b"", 0o10000, c)),
+            K::NotADirectory
+        );
         // name before mode (NameTooLong vs InvalidArgument tells them apart).
-        assert_eq!(kind(make(&mut fx.m, ROOT, &long, 0o10000, c)), K::NameTooLong);
-        assert_eq!(kind(make(&mut fx.m, ROOT, b"", 0o10000, c)), K::InvalidArgument);
+        assert_eq!(
+            kind(make(&mut fx.m, ROOT, &long, 0o10000, c)),
+            K::NameTooLong
+        );
+        assert_eq!(
+            kind(make(&mut fx.m, ROOT, b"", 0o10000, c)),
+            K::InvalidArgument
+        );
         // mode before AlreadyExists.
-        assert_eq!(kind(make(&mut fx.m, ROOT, b"f", 0o10000, c)), K::InvalidArgument);
-        assert_eq!(kind(make(&mut fx.m, ROOT, b"zz", 0o10000, c)), K::InvalidArgument);
+        assert_eq!(
+            kind(make(&mut fx.m, ROOT, b"f", 0o10000, c)),
+            K::InvalidArgument
+        );
+        assert_eq!(
+            kind(make(&mut fx.m, ROOT, b"zz", 0o10000, c)),
+            K::InvalidArgument
+        );
         // exists, any type.
-        assert_eq!(kind(make(&mut fx.m, ROOT, b"f", 0o644, c)), K::AlreadyExists);
-        assert_eq!(kind(make(&mut fx.m, ROOT, b"d", 0o644, c)), K::AlreadyExists);
+        assert_eq!(
+            kind(make(&mut fx.m, ROOT, b"f", 0o644, c)),
+            K::AlreadyExists
+        );
+        assert_eq!(
+            kind(make(&mut fx.m, ROOT, b"d", 0o644, c)),
+            K::AlreadyExists
+        );
         // The boundary mode is accepted.
         assert!(make(&mut fx.m, ROOT, b"m", 0o7777, c).is_ok());
         fx.ok();
@@ -227,7 +286,10 @@ fn create_ids_exhausted_is_no_space_after_exists() {
     let last = fx.m.create(ROOT, b"last", 0o644, 0, 0, &fx.c).unwrap();
     assert_eq!(last.ino, id(u64::MAX));
     assert_eq!(fx.m.next_inode(), None);
-    assert_eq!(kind(fx.m.create(ROOT, b"x", 0o644, 0, 0, &fx.c)), K::NoSpace);
+    assert_eq!(
+        kind(fx.m.create(ROOT, b"x", 0o644, 0, 0, &fx.c)),
+        K::NoSpace
+    );
     assert_eq!(kind(fx.m.mkdir(ROOT, b"x", 0o755, 0, 0, &fx.c)), K::NoSpace);
     assert_eq!(kind(fx.m.lookup(ROOT, b"x")), K::NotFound);
     fx.m.check_invariants().unwrap();
@@ -247,7 +309,10 @@ fn read_errors_and_precedence() {
     assert_eq!(fx.m.read(f.ino, 0, MAX_IO).unwrap(), b"hello");
     assert_eq!(fx.m.read(f.ino, 1, 3).unwrap(), b"ell");
     assert_eq!(fx.m.read(f.ino, 3, 100).unwrap(), b"lo");
-    assert!(fx.m.read(f.ino, 5, 10).unwrap().is_empty(), "offset == size");
+    assert!(
+        fx.m.read(f.ino, 5, 10).unwrap().is_empty(),
+        "offset == size"
+    );
     assert!(fx.m.read(f.ino, 6, 10).unwrap().is_empty(), "offset > size");
     assert!(fx.m.read(f.ino, u64::MAX, 10).unwrap().is_empty());
     assert!(fx.m.read(f.ino, 0, 0).unwrap().is_empty());
@@ -306,7 +371,8 @@ fn write_errors_and_precedence() {
     // A write exactly MAX_IO long is accepted.
     let exact = vec![7u8; usize::try_from(MAX_IO).unwrap()];
     assert_eq!(
-        fx.m.write(f.ino, 0, &exact, Durability::Volatile, c).unwrap(),
+        fx.m.write(f.ino, 0, &exact, Durability::Volatile, c)
+            .unwrap(),
         MAX_IO
     );
     assert_eq!(fx.attr(f.ino).size, u64::from(MAX_IO));
@@ -350,7 +416,10 @@ fn setattr_errors_and_precedence() {
         ..SetAttr::default()
     };
     assert_eq!(kind(fx.m.setattr(d.ino, both, c)), K::InvalidArgument);
-    assert_eq!(kind(fx.m.setattr(f.ino, md(0o10000), c)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.setattr(f.ino, md(0o10000), c)),
+        K::InvalidArgument
+    );
     // size on a directory -> IsADirectory, before the size limit.
     assert_eq!(kind(fx.m.setattr(d.ino, sz(1), c)), K::IsADirectory);
     assert_eq!(kind(fx.m.setattr(d.ino, sz(0), c)), K::IsADirectory);
@@ -363,7 +432,10 @@ fn setattr_errors_and_precedence() {
         kind(fx.m.setattr(f.ino, sz(MAX_FILE_SIZE + 1), c)),
         K::InvalidArgument
     );
-    assert_eq!(kind(fx.m.setattr(f.ino, sz(u64::MAX), c)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.setattr(f.ino, sz(u64::MAX), c)),
+        K::InvalidArgument
+    );
     // mode on a directory is fine.
     assert!(fx.m.setattr(d.ino, md(0o700), c).is_ok());
     fx.ok();
@@ -419,22 +491,46 @@ fn rename_errors_and_precedence() {
     assert_eq!(kind(fx.m.rename(id(98), b"", id(99), b"", c)), K::Stale);
     assert_eq!(kind(fx.m.rename(id(98), b"f", ROOT, b"g", c)), K::Stale);
     assert_eq!(kind(fx.m.rename(ROOT, b"f", id(99), b"g", c)), K::Stale);
-    assert_eq!(kind(fx.m.rename(f.ino, b"", id(99), b"", c)), K::NotADirectory);
-    assert_eq!(kind(fx.m.rename(ROOT, b"", f.ino, b"", c)), K::NotADirectory);
-    assert_eq!(kind(fx.m.rename(f.ino, b"x", d.ino, b"y", c)), K::NotADirectory);
+    assert_eq!(
+        kind(fx.m.rename(f.ino, b"", id(99), b"", c)),
+        K::NotADirectory
+    );
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"", f.ino, b"", c)),
+        K::NotADirectory
+    );
+    assert_eq!(
+        kind(fx.m.rename(f.ino, b"x", d.ino, b"y", c)),
+        K::NotADirectory
+    );
     // Source name before destination name (NameTooLong vs InvalidArgument tells them apart).
     let long = vec![b'x'; 256];
-    assert_eq!(kind(fx.m.rename(ROOT, b"", ROOT, &long, c)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"", ROOT, &long, c)),
+        K::InvalidArgument
+    );
     assert_eq!(kind(fx.m.rename(ROOT, &long, ROOT, b"", c)), K::NameTooLong);
     // Names before source absence; absence before everything else.
-    assert_eq!(kind(fx.m.rename(ROOT, b"nope", ROOT, b"", c)), K::InvalidArgument);
-    assert_eq!(kind(fx.m.rename(ROOT, b"nope", ROOT, b"nope", c)), K::NotFound);
-    assert_eq!(kind(fx.m.rename(ROOT, b"nope", d.ino, b"f", c)), K::NotFound);
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"nope", ROOT, b"", c)),
+        K::InvalidArgument
+    );
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"nope", ROOT, b"nope", c)),
+        K::NotFound
+    );
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"nope", d.ino, b"f", c)),
+        K::NotFound
+    );
     // Same directory and name is Ok, once the source exists.
     assert!(fx.m.rename(ROOT, b"f", ROOT, b"f", c).is_ok());
     assert!(fx.m.rename(ROOT, b"d", ROOT, b"d", c).is_ok());
     // Descendant check comes before the destination-kind checks.
-    assert_eq!(kind(fx.m.rename(ROOT, b"d", d.ino, b"f", c)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"d", d.ino, b"f", c)),
+        K::InvalidArgument
+    );
     fx.ok();
 }
 
@@ -445,7 +541,10 @@ fn readdir_errors_and_paging() {
     assert_eq!(kind(fx.m.readdir(id(99), None, 0)), K::Stale);
     assert_eq!(kind(fx.m.readdir(f.ino, None, 0)), K::NotADirectory);
     assert_eq!(kind(fx.m.readdir(ROOT, None, 0)), K::InvalidArgument);
-    assert_eq!(kind(fx.m.readdir(ROOT, None, MAX_READDIR + 1)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.readdir(ROOT, None, MAX_READDIR + 1)),
+        K::InvalidArgument
+    );
     assert_eq!(kind(fx.m.readdir(ROOT, Some(b""), 5)), K::InvalidArgument);
     assert!(fx.m.readdir(ROOT, None, MAX_READDIR).is_ok());
 
@@ -483,13 +582,19 @@ fn readdir_errors_and_paging() {
     fx.tick();
     fx.m.unlink(ROOT, b"aa", &fx.c).unwrap();
     let p = fx.m.readdir(ROOT, Some(b"aa"), 10).unwrap();
-    assert_eq!(p.entries.first().map(|e| e.name.as_slice()), Some(&b"ab"[..]));
+    assert_eq!(
+        p.entries.first().map(|e| e.name.as_slice()),
+        Some(&b"ab"[..])
+    );
 
     // Types come with the entries.
     let d = fx.mkdir(ROOT, b"dir");
     let page = fx.m.readdir(ROOT, Some(b"b"), 1).unwrap();
     assert_eq!(page.entries.first().map(|e| e.ino), Some(d.ino));
-    assert_eq!(page.entries.first().map(|e| e.file_type), Some(FileType::Directory));
+    assert_eq!(
+        page.entries.first().map(|e| e.file_type),
+        Some(FileType::Directory)
+    );
 }
 
 #[test]
@@ -582,7 +687,11 @@ fn attr_effects_write() {
     assert_eq!((a.mtime, a.ctime), (t1, t1));
     assert_eq!(a.change, f.change + 1);
     assert_eq!((a.atime, a.btime), (f.atime, f.btime));
-    assert_eq!(fx.attr(ROOT), root_before, "parents are not touched by write");
+    assert_eq!(
+        fx.attr(ROOT),
+        root_before,
+        "parents are not touched by write"
+    );
     // A write inside the file keeps the size.
     fx.write(f.ino, 0, b"z");
     let t2 = fx.c.now();
@@ -593,7 +702,8 @@ fn attr_effects_write() {
     // An empty write is not a change at all.
     fx.tick();
     assert_eq!(
-        fx.m.write(f.ino, 100, b"", Durability::LocalDurable, &fx.c).unwrap(),
+        fx.m.write(f.ino, 100, b"", Durability::LocalDurable, &fx.c)
+            .unwrap(),
         0
     );
     assert_eq!(fx.attr(f.ino), b);
@@ -608,9 +718,15 @@ fn attr_effects_setattr() {
 
     // Truncate: size changes, mtime = ctime = now, change + 1.
     let t = fx.tick();
-    let a = fx
-        .m
-        .setattr(f.ino, SetAttr { size: Some(2), ..SetAttr::default() }, &fx.c)
+    let a =
+        fx.m.setattr(
+            f.ino,
+            SetAttr {
+                size: Some(2),
+                ..SetAttr::default()
+            },
+            &fx.c,
+        )
         .unwrap();
     assert_eq!(a.size, 2);
     assert_eq!((a.mtime, a.ctime), (t, t));
@@ -619,20 +735,29 @@ fn attr_effects_setattr() {
 
     // Extend with zeros.
     let t = fx.tick();
-    let a2 = fx
-        .m
-        .setattr(f.ino, SetAttr { size: Some(4), ..SetAttr::default() }, &fx.c)
+    let a2 =
+        fx.m.setattr(
+            f.ino,
+            SetAttr {
+                size: Some(4),
+                ..SetAttr::default()
+            },
+            &fx.c,
+        )
         .unwrap();
     assert_eq!((a2.size, a2.mtime, a2.ctime), (4, t, t));
     assert_eq!(fx.m.read(f.ino, 0, 10).unwrap(), b"ab\0\0");
 
     // Size and an explicit mtime: the given mtime wins, ctime is still now.
     let t = fx.tick();
-    let a3 = fx
-        .m
-        .setattr(
+    let a3 =
+        fx.m.setattr(
             f.ino,
-            SetAttr { size: Some(1), mtime: Some(ts(5)), ..SetAttr::default() },
+            SetAttr {
+                size: Some(1),
+                mtime: Some(ts(5)),
+                ..SetAttr::default()
+            },
             &fx.c,
         )
         .unwrap();
@@ -641,9 +766,15 @@ fn attr_effects_setattr() {
 
     // Mode only: ctime = now, mtime untouched.
     let t = fx.tick();
-    let a4 = fx
-        .m
-        .setattr(f.ino, SetAttr { mode: Some(0o600), ..SetAttr::default() }, &fx.c)
+    let a4 =
+        fx.m.setattr(
+            f.ino,
+            SetAttr {
+                mode: Some(0o600),
+                ..SetAttr::default()
+            },
+            &fx.c,
+        )
         .unwrap();
     assert_eq!((a4.mode, a4.mtime, a4.ctime), (0o600, ts(5), t));
     assert_eq!(a4.change, a3.change + 1);
@@ -651,18 +782,30 @@ fn attr_effects_setattr() {
 
     // atime only.
     let t = fx.tick();
-    let a5 = fx
-        .m
-        .setattr(f.ino, SetAttr { atime: Some(ts(9)), ..SetAttr::default() }, &fx.c)
+    let a5 =
+        fx.m.setattr(
+            f.ino,
+            SetAttr {
+                atime: Some(ts(9)),
+                ..SetAttr::default()
+            },
+            &fx.c,
+        )
         .unwrap();
     assert_eq!((a5.atime, a5.mtime, a5.ctime), (ts(9), ts(5), t));
     assert_eq!(a5.change, a4.change + 1);
 
     // A size equal to the current size is not a size change: mtime stays, ctime moves.
     let t = fx.tick();
-    let a6 = fx
-        .m
-        .setattr(f.ino, SetAttr { size: Some(1), ..SetAttr::default() }, &fx.c)
+    let a6 =
+        fx.m.setattr(
+            f.ino,
+            SetAttr {
+                size: Some(1),
+                ..SetAttr::default()
+            },
+            &fx.c,
+        )
         .unwrap();
     assert_eq!((a6.mtime, a6.ctime), (ts(5), t));
     assert_eq!(a6.change, a5.change + 1);
@@ -676,15 +819,21 @@ fn attr_effects_setattr() {
     // The same on a directory (mode and times, no size).
     let d = fx.mkdir(ROOT, b"d");
     let t = fx.tick();
-    let da = fx
-        .m
-        .setattr(
+    let da =
+        fx.m.setattr(
             d.ino,
-            SetAttr { mode: Some(0o700), mtime: Some(ts(3)), ..SetAttr::default() },
+            SetAttr {
+                mode: Some(0o700),
+                mtime: Some(ts(3)),
+                ..SetAttr::default()
+            },
             &fx.c,
         )
         .unwrap();
-    assert_eq!((da.mode, da.mtime, da.ctime, da.change), (0o700, ts(3), t, d.change + 1));
+    assert_eq!(
+        (da.mode, da.mtime, da.ctime, da.change),
+        (0o700, ts(3), t, d.change + 1)
+    );
     fx.ok();
 }
 
@@ -702,14 +851,20 @@ fn attr_effects_unlink_and_rmdir() {
     fx.m.unlink(ROOT, b"f", &fx.c).unwrap();
     let r1 = fx.attr(ROOT);
     assert_eq!((r1.mtime, r1.ctime), (t, t));
-    assert_eq!((r1.size, r1.nlink, r1.change), (r0.size - 1, r0.nlink, r0.change + 1));
+    assert_eq!(
+        (r1.size, r1.nlink, r1.change),
+        (r0.size - 1, r0.nlink, r0.change + 1)
+    );
     assert_eq!(kind(fx.m.lookup(ROOT, b"f")), K::NotFound);
 
     let t = fx.tick();
     fx.m.unlink(d.ino, b"g", &fx.c).unwrap();
     assert_eq!(kind(fx.m.getattr(f2.ino)), K::Stale);
     let d1 = fx.attr(d.ino);
-    assert_eq!((d1.mtime, d1.ctime, d1.size, d1.change), (t, t, d0.size - 1, d0.change + 1));
+    assert_eq!(
+        (d1.mtime, d1.ctime, d1.size, d1.change),
+        (t, t, d0.size - 1, d0.change + 1)
+    );
 
     let t = fx.tick();
     fx.m.rmdir(d.ino, b"e", &fx.c).unwrap();
@@ -739,10 +894,16 @@ fn attr_effects_rename_same_dir() {
     let t = fx.tick();
     fx.m.rename(ROOT, b"f", ROOT, b"h", &fx.c).unwrap();
     let r1 = fx.attr(ROOT);
-    assert_eq!((r1.mtime, r1.ctime, r1.size, r1.nlink), (t, t, r0.size, r0.nlink));
+    assert_eq!(
+        (r1.mtime, r1.ctime, r1.size, r1.nlink),
+        (t, t, r0.size, r0.nlink)
+    );
     assert_eq!(r1.change, r0.change + 1);
     let moved = fx.attr(f.ino);
-    assert_eq!((moved.ctime, moved.mtime, moved.change), (t, f.mtime, f.change + 1));
+    assert_eq!(
+        (moved.ctime, moved.mtime, moved.change),
+        (t, f.mtime, f.change + 1)
+    );
     assert_eq!(fx.m.lookup(ROOT, b"h").unwrap().ino, f.ino);
     assert_eq!(kind(fx.m.lookup(ROOT, b"f")), K::NotFound);
 
@@ -773,8 +934,14 @@ fn attr_effects_rename_across_directories() {
     fx.m.rename(s.ino, b"f", t_dir.ino, b"f2", &fx.c).unwrap();
     let s1 = fx.attr(s.ino);
     let t1 = fx.attr(t_dir.ino);
-    assert_eq!((s1.mtime, s1.ctime, s1.size, s1.nlink), (t, t, s0.size - 1, s0.nlink));
-    assert_eq!((t1.mtime, t1.ctime, t1.size, t1.nlink), (t, t, t0.size + 1, t0.nlink));
+    assert_eq!(
+        (s1.mtime, s1.ctime, s1.size, s1.nlink),
+        (t, t, s0.size - 1, s0.nlink)
+    );
+    assert_eq!(
+        (t1.mtime, t1.ctime, t1.size, t1.nlink),
+        (t, t, t0.size + 1, t0.nlink)
+    );
     assert_eq!((s1.change, t1.change), (s0.change + 1, t0.change + 1));
     let mf = fx.attr(f.ino);
     assert_eq!((mf.ctime, mf.change, mf.parent), (t, f.change + 1, None));
@@ -782,13 +949,23 @@ fn attr_effects_rename_across_directories() {
 
     // A directory across: parent link, src nlink - 1, dst nlink + 1.
     let t = fx.tick();
-    fx.m.rename(s.ino, b"sub", t_dir.ino, b"sub", &fx.c).unwrap();
+    fx.m.rename(s.ino, b"sub", t_dir.ino, b"sub", &fx.c)
+        .unwrap();
     let s2 = fx.attr(s.ino);
     let t2 = fx.attr(t_dir.ino);
-    assert_eq!((s2.size, s2.nlink, s2.mtime, s2.ctime), (s1.size - 1, s1.nlink - 1, t, t));
-    assert_eq!((t2.size, t2.nlink, t2.mtime, t2.ctime), (t1.size + 1, t1.nlink + 1, t, t));
+    assert_eq!(
+        (s2.size, s2.nlink, s2.mtime, s2.ctime),
+        (s1.size - 1, s1.nlink - 1, t, t)
+    );
+    assert_eq!(
+        (t2.size, t2.nlink, t2.mtime, t2.ctime),
+        (t1.size + 1, t1.nlink + 1, t, t)
+    );
     let msub = fx.attr(sub.ino);
-    assert_eq!((msub.parent, msub.ctime, msub.change), (Some(t_dir.ino), t, sub.change + 1));
+    assert_eq!(
+        (msub.parent, msub.ctime, msub.change),
+        (Some(t_dir.ino), t, sub.change + 1)
+    );
     assert_eq!(fx.m.lookup(sub.ino, b"..").unwrap().ino, t_dir.ino);
     fx.ok();
 }
@@ -807,13 +984,28 @@ fn rename_into_itself_or_a_descendant() {
     let snapshot = fx.m.all_attrs();
     let cl = &fx.c as &dyn Clock;
     // Into itself.
-    assert_eq!(kind(fx.m.rename(ROOT, b"a", a.ino, b"x", cl)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"a", a.ino, b"x", cl)),
+        K::InvalidArgument
+    );
     // Into a child and a grandchild.
-    assert_eq!(kind(fx.m.rename(ROOT, b"a", b.ino, b"x", cl)), K::InvalidArgument);
-    assert_eq!(kind(fx.m.rename(ROOT, b"a", c.ino, b"x", cl)), K::InvalidArgument);
-    assert_eq!(kind(fx.m.rename(a.ino, b"b", c.ino, b"x", cl)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"a", b.ino, b"x", cl)),
+        K::InvalidArgument
+    );
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"a", c.ino, b"x", cl)),
+        K::InvalidArgument
+    );
+    assert_eq!(
+        kind(fx.m.rename(a.ino, b"b", c.ino, b"x", cl)),
+        K::InvalidArgument
+    );
     // Even with an existing target name below.
-    assert_eq!(kind(fx.m.rename(ROOT, b"a", a.ino, b"b", cl)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"a", a.ino, b"b", cl)),
+        K::InvalidArgument
+    );
     // Nothing changed.
     assert_eq!(fx.m.all_attrs(), snapshot);
     fx.ok();
@@ -830,10 +1022,18 @@ fn rename_over_existing_file() {
     let d0 = fx.attr(d.ino);
     fx.tick();
     fx.m.rename(ROOT, b"f", d.ino, b"g", &fx.c).unwrap();
-    assert_eq!(kind(fx.m.getattr(g.ino)), K::Stale, "replaced file is removed");
+    assert_eq!(
+        kind(fx.m.getattr(g.ino)),
+        K::Stale,
+        "replaced file is removed"
+    );
     assert_eq!(fx.m.lookup(d.ino, b"g").unwrap().ino, f.ino);
     assert_eq!(fx.attr(ROOT).size, r0.size - 1);
-    assert_eq!(fx.attr(d.ino).size, d0.size, "replacing: destination size unchanged");
+    assert_eq!(
+        fx.attr(d.ino).size,
+        d0.size,
+        "replacing: destination size unchanged"
+    );
     assert_eq!(fx.attr(d.ino).nlink, d0.nlink);
     fx.ok();
 }
@@ -849,7 +1049,11 @@ fn rename_directory_over_empty_directory() {
     let t0 = fx.attr(t.ino);
     fx.tick();
     fx.m.rename(s.ino, b"x", t.ino, b"y", &fx.c).unwrap();
-    assert_eq!(kind(fx.m.getattr(y.ino)), K::Stale, "replaced directory is removed");
+    assert_eq!(
+        kind(fx.m.getattr(y.ino)),
+        K::Stale,
+        "replaced directory is removed"
+    );
     assert_eq!(fx.m.lookup(t.ino, b"y").unwrap().ino, x.ino);
     assert_eq!(fx.attr(x.ino).parent, Some(t.ino));
     let (s1, t1) = (fx.attr(s.ino), fx.attr(t.ino));
@@ -893,8 +1097,14 @@ fn rename_kind_mismatches() {
     fx.mkdir(ROOT, b"d");
     fx.tick();
     let c = &fx.c as &dyn Clock;
-    assert_eq!(kind(fx.m.rename(ROOT, b"f", ROOT, b"d", c)), K::IsADirectory);
-    assert_eq!(kind(fx.m.rename(ROOT, b"d", ROOT, b"f", c)), K::NotADirectory);
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"f", ROOT, b"d", c)),
+        K::IsADirectory
+    );
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"d", ROOT, b"f", c)),
+        K::NotADirectory
+    );
     fx.ok();
 }
 
@@ -907,7 +1117,11 @@ fn rename_same_name_is_ok_without_change() {
     fx.tick();
     fx.m.rename(ROOT, b"f", ROOT, b"f", &fx.c).unwrap();
     fx.m.rename(ROOT, b"d", ROOT, b"d", &fx.c).unwrap();
-    assert_eq!(fx.m.all_attrs(), before, "no record, no change counter, no time");
+    assert_eq!(
+        fx.m.all_attrs(),
+        before,
+        "no record, no change counter, no time"
+    );
 }
 
 #[test]
@@ -935,8 +1149,14 @@ fn rename_source_absent() {
     let mut fx = Fx::new();
     let d = fx.mkdir(ROOT, b"d");
     fx.tick();
-    assert_eq!(kind(fx.m.rename(ROOT, b"nope", d.ino, b"x", &fx.c)), K::NotFound);
-    assert_eq!(kind(fx.m.rename(d.ino, b"nope", ROOT, b"d", &fx.c)), K::NotFound);
+    assert_eq!(
+        kind(fx.m.rename(ROOT, b"nope", d.ino, b"x", &fx.c)),
+        K::NotFound
+    );
+    assert_eq!(
+        kind(fx.m.rename(d.ino, b"nope", ROOT, b"d", &fx.c)),
+        K::NotFound
+    );
 }
 
 #[test]
@@ -949,7 +1169,11 @@ fn rename_across_directories_moves_parent_links() {
     fx.tick();
     fx.m.rename(p.ino, b"m", q.ino, b"m2", &fx.c).unwrap();
     assert_eq!(fx.attr(m.ino).parent, Some(q.ino));
-    assert_eq!(fx.attr(leaf.ino).parent, Some(m.ino), "descendants keep their parent");
+    assert_eq!(
+        fx.attr(leaf.ino).parent,
+        Some(m.ino),
+        "descendants keep their parent"
+    );
     assert_eq!(fx.attr(p.ino).nlink, 2);
     assert_eq!(fx.attr(q.ino).nlink, 3);
     // The moved subtree now counts as inside q: moving q into leaf is refused.
@@ -1022,9 +1246,8 @@ fn random_sequences_stay_self_consistent() {
             let next_before = model.next_inode();
             let outcome = apply(&mut model, &op, &clock);
             let ctx = format!("seed {seed} step {step}: {op:?} -> {outcome:?}");
-            if let Err(why) = model.check_invariants() {
-                panic!("{ctx}: {why}");
-            }
+            let checked = model.check_invariants();
+            assert!(checked.is_ok(), "{ctx}: {checked:?}");
             match (&op, &outcome) {
                 (Op::Create { .. } | Op::Mkdir { .. }, Outcome::Attr(a)) => {
                     assert!(a.ino > max_created, "{ctx}: ids must strictly increase");
@@ -1036,7 +1259,11 @@ fn random_sequences_stay_self_consistent() {
                         !matches!(k, K::Corrupt | K::Io | K::ReadOnly),
                         "{ctx}: impossible kind"
                     );
-                    assert_eq!(model.all_attrs(), before, "{ctx}: a failed op changed state");
+                    assert_eq!(
+                        model.all_attrs(),
+                        before,
+                        "{ctx}: a failed op changed state"
+                    );
                     assert_eq!(model.next_inode(), next_before, "{ctx}");
                 }
                 _ => {}

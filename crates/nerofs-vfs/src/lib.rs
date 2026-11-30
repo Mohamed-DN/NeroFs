@@ -12,3 +12,8 @@
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod model;
+
+// The dependency is used by `model` only; keep production builds free of an unused-dependency
+// warning until the first production module uses the core types.
+#[cfg(not(any(test, feature = "test-util")))]
+use nerofs_core as _;

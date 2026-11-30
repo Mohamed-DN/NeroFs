@@ -189,14 +189,12 @@ pub fn apply(model: &mut Model, op: &Op, clock: &dyn Clock) -> Outcome {
             sname,
             ddir,
             dname,
-        } => fold(
-            model.rename(*sdir, sname, *ddir, dname, clock),
-            |()| Outcome::Done,
-        ),
-        Op::Readdir { dir, after, limit } => fold(
-            model.readdir(*dir, after.as_deref(), *limit),
-            Outcome::Page,
-        ),
+        } => fold(model.rename(*sdir, sname, *ddir, dname, clock), |()| {
+            Outcome::Done
+        }),
+        Op::Readdir { dir, after, limit } => {
+            fold(model.readdir(*dir, after.as_deref(), *limit), Outcome::Page)
+        }
         Op::Sync => fold(model.sync(), |()| Outcome::Done),
     }
 }
@@ -364,7 +362,10 @@ fn gen_rename(m: &Model, d: &mut Draw<'_>) -> Op {
                 .copied()
                 .filter(|&x| is_under(m, x, moved))
                 .collect();
-            let ddir = d.pick(&inside).copied().unwrap_or_else(|| gen_id(m, d, Some(true)));
+            let ddir = d
+                .pick(&inside)
+                .copied()
+                .unwrap_or_else(|| gen_id(m, d, Some(true)));
             let dname = gen_name_in(m, d, ddir);
             Op::Rename {
                 sdir,
@@ -375,11 +376,10 @@ fn gen_rename(m: &Model, d: &mut Draw<'_>) -> Op {
         }
         // Over an existing entry (replace cases and their errors).
         1 => {
-            let (ddir, dname, _) = d.pick(&entries).cloned().unwrap_or((
-                InodeId::ROOT,
-                gen_name(d),
-                InodeId::ROOT,
-            ));
+            let (ddir, dname, _) =
+                d.pick(&entries)
+                    .cloned()
+                    .unwrap_or((InodeId::ROOT, gen_name(d), InodeId::ROOT));
             Op::Rename {
                 sdir,
                 sname,
