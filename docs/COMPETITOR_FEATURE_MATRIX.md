@@ -1,6 +1,6 @@
 # NeroFS — Competitor Feature Matrix
 
-> Status: **Proposed (research)** (Phase 0, 2026-11-29). Source: research report T4 (esearch/raw/T4-competitor-matrix.md),
+> Status: **Proposed (research)** (Phase 0, 2026-11-29). Source: research report T4 (`research/raw/T4-competitor-matrix.md`),
 > reviewed by the architecture lead. Cells marked `†` are background knowledge **not re-verified** in this pass and must
 > not be quoted as fact. The DittoFS column is superseded by the code-verified DITTOFS_FEATURE_INVENTORY.md.
 > Licensing notes are engineering guidance, not legal advice.
