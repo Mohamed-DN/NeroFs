@@ -29,6 +29,8 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 
+# The redb open (metadata engine) relies on panic=unwind: a panic on a damaged file is caught and
+# reported as a Corrupt error. Do not set panic = "abort" without revisiting that.
 [profile.release]
 lto = "thin"
 codegen-units = 1

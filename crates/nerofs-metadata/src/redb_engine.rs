@@ -141,6 +141,9 @@ impl std::fmt::Debug for RedbBackend {
 /// [`ErrorKind::UnsupportedFormat`] for a newer format; [`ErrorKind::Corrupt`] for data without a
 /// format stamp, malformed metadata or a damaged file; I/O errors (including another process
 /// holding the file).
+///
+/// `catch_unwind` guards only the redb open call; see [`open_with_options`] for what covers later
+/// panics on a corrupted file.
 pub fn open(dir: &Path) -> Result<BatchEngine<RedbBackend>> {
     open_with_options(dir, &RedbOptions::default())
 }
@@ -162,6 +165,10 @@ pub fn open_with_cache(dir: &Path, cache_bytes: usize) -> Result<BatchEngine<Red
 
 /// As [`open`], with explicit [`RedbOptions`].
 ///
+/// `catch_unwind` guards only the redb open call. A file altered after a successful open can still
+/// make later reads or writes panic; that is covered by `check_integrity_on_open` and the periodic
+/// scrub of step 1.6, not by this function.
+///
 /// # Errors
 ///
 /// As [`open`].
@@ -181,10 +188,17 @@ fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
     }));
     let db = match opened {
         Ok(result) => result.map_err(map)?,
-        Err(_) => {
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned());
             return Err(Error::new(
                 ErrorKind::Corrupt,
-                "metadata file damaged; run integrity check",
+                match detail {
+                    Some(d) => format!("metadata file damaged ({d}); run integrity check"),
+                    None => "metadata file damaged; run integrity check".to_owned(),
+                },
             ));
         }
     };
@@ -281,15 +295,21 @@ impl Snapshot for RedbSnap {
 }
 
 impl RedbBackend {
-    /// Latches the fail-stop flag and returns the error the failing call reports.
-    fn latch(&self, cause: &dyn std::fmt::Display) -> Error {
+    /// Latches the fail-stop flag and returns the error the failing call reports, with the kind
+    /// of `cause` (an error classified as Corrupt stays Corrupt; unclassified ones are Io).
+    fn latch(&self, cause: Error) -> Error {
         self.failed.store(true, Ordering::Release);
         Error::new(
-            ErrorKind::Io,
+            cause.kind(),
             format!(
-                "metadata commit failed ({cause}); the batch may or may not be durable; reopen the engine and replay the journal"
+                "metadata write failed ({cause}); the batch may or may not be durable; reopen the engine and replay the journal"
             ),
         )
+    }
+
+    /// Fail-stop on a redb error inside `apply` (commit or any mid-batch operation).
+    fn stop(&self, e: impl Into<redb::Error>) -> Error {
+        self.latch(map(e))
     }
 }
 
@@ -311,31 +331,32 @@ impl Backend for RedbBackend {
                 "metadata engine stopped after a failed commit; reopen it and replay the journal",
             ));
         }
-        let mut tx = self.db.begin_write().map_err(map)?;
+        let mut tx = self.db.begin_write().map_err(|e| self.stop(e))?;
         tx.set_durability(match mode {
             Commit::Lazy => Durability::None,
             Commit::Checkpoint => Durability::Immediate,
         })
-        .map_err(map)?;
+        .map_err(|e| self.stop(e))?;
         {
-            let mut meta = tx.open_table(META).map_err(map)?;
+            let mut meta = tx.open_table(META).map_err(|e| self.stop(e))?;
             let stored = {
-                let raw = meta.get(LSN_KEY).map_err(map)?;
+                let raw = meta.get(LSN_KEY).map_err(|e| self.stop(e))?;
                 decode_lsn(raw.as_ref().map(|v| v.value()))?
             };
             if stored != expected {
                 return Err(lsn_conflict(expected, stored));
             }
             meta.insert(LSN_KEY, lsn.get().to_be_bytes().as_slice())
-                .map_err(map)?;
-            let mut kv = tx.open_table(KV).map_err(map)?;
+                .map_err(|e| self.stop(e))?;
+            let mut kv = tx.open_table(KV).map_err(|e| self.stop(e))?;
             for (k, v) in batch {
                 match v {
                     Some(v) => {
-                        kv.insert(k.as_slice(), v.as_slice()).map_err(map)?;
+                        kv.insert(k.as_slice(), v.as_slice())
+                            .map_err(|e| self.stop(e))?;
                     }
                     None => {
-                        kv.remove(k.as_slice()).map_err(map)?;
+                        kv.remove(k.as_slice()).map_err(|e| self.stop(e))?;
                     }
                 }
             }
@@ -345,9 +366,9 @@ impl Backend for RedbBackend {
         #[cfg(test)]
         if self.fail_next_commit.swap(false, Ordering::AcqRel) {
             drop(tx);
-            return Err(self.latch(&"injected commit failure"));
+            return Err(self.latch(io("injected commit failure")));
         }
-        tx.commit().map_err(|e| self.latch(&map(e)))
+        tx.commit().map_err(|e| self.stop(e))
     }
 
     fn format(&self) -> FormatStamp {

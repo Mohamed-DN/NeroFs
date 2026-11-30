@@ -203,6 +203,8 @@ fn sigkill_then_replay_rebuilds_the_exact_state() {
 
         let (engine, journal) = recover(tmp.path());
         let end = journal.last_lsn().get();
+        // recover() ends with a checkpoint at the journal end
+        checkpointed = end;
         assert!(
             end >= acked,
             "iteration {i}: acknowledged {acked}, journal ends at {end}"
