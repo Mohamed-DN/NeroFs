@@ -1,7 +1,6 @@
 # Changelog
 
-All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versions follow SemVer
-once code exists.
+All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versions follow SemVer.
 
 ## [Unreleased]
 
@@ -54,3 +53,6 @@ once code exists.
   - Spike: redb, SQLite, RocksDB and fjall measured on the lab VM (raw data in `plan/phase-1/reports/`); **redb 5 chosen** (ADR-0004 amendment).
   - Production engine on redb 5 with its own format stamp and bounded cache; crash-replay test with the journal under SIGKILL.
 - 2026-11-30 — CI: `actions/checkout` 7.0.1 and `gitleaks-action` 3.0.0 (Dependabot PRs #1 and #2, reviewed).
+- 2026-11-30 — WP-1.7a benchmark harness skeleton (`tools/bench/`): `fio` scenarios for sequential,
+  random and fsync-bound I/O, an `mdtest` slot, environment capture, a scrub that keeps host
+  identifiers out of results, a summary tool, and a dev-VM smoke run (not publishable).
