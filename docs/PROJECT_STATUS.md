@@ -1,6 +1,6 @@
 # NeroFS — Project Status
 
-> Updated: 2026-11-30 · Phase: **1 — Foundation** (steps 1.0–1.3 and 1.7a done; 1.4 and 1.5 in progress) · Code: core types, config, journal, metadata engine and CI; no file service yet
+> Updated: 2026-11-30 · Phase: **1 — Foundation** (steps 1.0–1.4 and 1.7a done; 1.5 in progress) · Code: core types, config, journal, metadata engine, storage plane, benchmark harness and CI; no file service yet
 
 ## 1. Component status
 
@@ -11,6 +11,7 @@
 | `nerofs-core`: ids, error model, format stamps, `Clock`/`Rng` seams, durability classes, config decoder (schema 1), metrics registry | Implemented and Tested in WP-1.1 (unit tests; config decoder fuzzed, see `plan/phase-1/LEDGER.md`) |
 | `nerofs-server check --config`, `--config` (logging setup, then refuses to start: no service yet) | Implemented and Tested in WP-1.1 (CLI integration tests) |
 | Benchmark harness skeleton (`tools/bench/`: `fio` scenarios, environment capture, scrub, summary) | Implemented in WP-1.7a; dev-VM smoke run only, lab baselines in 1.7b |
+| `nerofs-storage`: `IoBackend`, blocking pool, confined native plane (Linux, `openat2`), failure latch, sync barrier | Implemented and Tested in WP-1.4 (51 tests incl. confinement and race suites under both resolvers; fuzz `storage_path` 10 min) |
 | Prometheus HTTP endpoint | Planned for step 3.0 (needs the network gate, ADR-0008) |
 | `nerofs-metadata`: engine contract (ordered KV + applied LSN), `BatchEngine`, conformance suite, production engine on redb 5 | Implemented and Tested in WP-1.3 (conformance suite; crash-replay with the journal under SIGKILL on the lab VM; spike report with raw data). Schema and VFS use come in step 1.5 |
 | `nerofs-journal`: segments with CRC32C records, group commit, sticky fsync failure, crash recovery with torn-tail truncation, replay, checkpoint retirement | Implemented and Tested in WP-1.2 (unit tests; G4: simulated power-loss/kill crash points and a real SIGKILL loop on the lab VM's ext4 journal disk; fuzzed decoders; evidence in `plan/phase-1/LEDGER.md`). Not yet used by a file service (VFS, step 1.5) |

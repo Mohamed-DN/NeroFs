@@ -56,3 +56,9 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-11-30 — WP-1.7a benchmark harness skeleton (`tools/bench/`): `fio` scenarios for sequential,
   random and fsync-bound I/O, an `mdtest` slot, environment capture, a scrub that keeps host
   identifiers out of results, a summary tool, and a dev-VM smoke run (not publishable).
+- 2026-11-30 — WP-1.4 (`nerofs-storage`): `IoBackend` with completion handles and a bounded blocking
+  pool; the confined native plane (`openat2` beneath the dataset root, verified-walk fallback, no
+  symlink ever followed, descriptor-only `setattr`, set-id modes refused); one failure latch per
+  plane and a per-file sync barrier; explicit errno table; fuzz target `storage_path`.
+- 2026-11-30 — Metadata engine: fail-stop after any redb error, damaged-file panic caught at open,
+  optional integrity check on open (review of WP-1.3c).
