@@ -467,6 +467,15 @@ pub enum FileType {
 }
 
 impl FileType {
+    /// The locator v1 stores for this type: native by id for files, none for directories.
+    #[must_use]
+    pub const fn locator(self) -> Locator {
+        match self {
+            Self::Regular => Locator::NativeById,
+            Self::Directory => Locator::None,
+        }
+    }
+
     /// The stored byte.
     #[must_use]
     pub const fn as_u8(self) -> u8 {
@@ -589,8 +598,6 @@ pub struct InodeRecord {
     pub ctime: Timestamp,
     /// Birth time.
     pub btime: Timestamp,
-    /// Data locator.
-    pub locator: Locator,
 }
 
 impl InodeRecord {
@@ -617,7 +624,7 @@ impl InodeRecord {
         put(&mut out, 60, &encode_timestamp(self.mtime));
         put(&mut out, 72, &encode_timestamp(self.ctime));
         put(&mut out, 84, &encode_timestamp(self.btime));
-        put(&mut out, 96, &[self.locator.as_u8()]);
+        put(&mut out, 96, &[self.file_type.locator().as_u8()]);
         // 97..99 locator length: 0.
         out
     }
@@ -664,10 +671,7 @@ impl InodeRecord {
         // Type and locator must pair as §2.1 says. Parent links are NOT checked here: decode
         // does not know the inode's own id (the root is its own special case), so the applier
         // checks them (R-1.5-12).
-        let paired = matches!(
-            (file_type, locator),
-            (FileType::Regular, Locator::NativeById) | (FileType::Directory, Locator::None)
-        );
+        let paired = file_type.locator() == locator;
         if !paired {
             return Err(corrupt("inode record type and locator do not pair"));
         }
@@ -685,7 +689,6 @@ impl InodeRecord {
             mtime,
             ctime,
             btime,
-            locator,
         })
     }
 }
@@ -766,7 +769,6 @@ mod tests {
             mtime: ts(3, 4),
             ctime: ts(5, 6),
             btime: ts(-7, 8),
-            locator: Locator::NativeById,
         }
     }
 
@@ -1148,7 +1150,6 @@ mod tests {
             file_type: FileType::Directory,
             mode: Mode::new(0o7777).unwrap(),
             parent: Some(InodeId::ROOT),
-            locator: Locator::None,
             nlink: 2,
             generation: Generation::new(3),
             ..rec
@@ -1307,23 +1308,24 @@ mod tests {
     }
 
     #[test]
-    fn inode_type_and_locator_must_pair() {
-        let mut dir_none = sample_inode();
-        dir_none.file_type = FileType::Directory;
-        dir_none.locator = Locator::None;
-        assert!(InodeRecord::decode(&dir_none.encode()).is_ok());
-        let mut dir_native = sample_inode();
-        dir_native.file_type = FileType::Directory;
-        assert_eq!(
-            kind(InodeRecord::decode(&dir_native.encode())),
-            ErrorKind::Corrupt
-        );
-        let mut reg_none = sample_inode();
-        reg_none.locator = Locator::None;
-        assert_eq!(
-            kind(InodeRecord::decode(&reg_none.encode())),
-            ErrorKind::Corrupt
-        );
+    fn inode_locator_follows_type() {
+        // Every constructible record round-trips: the locator is derived from the type.
+        for ft in [FileType::Regular, FileType::Directory] {
+            let rec = InodeRecord {
+                file_type: ft,
+                ..sample_inode()
+            };
+            let enc = rec.encode();
+            assert_eq!(enc.get(96), Some(&ft.locator().as_u8()));
+            assert_eq!(InodeRecord::decode(&enc).unwrap(), rec);
+        }
+        assert_eq!(FileType::Regular.locator(), Locator::NativeById);
+        assert_eq!(FileType::Directory.locator(), Locator::None);
+        // A mismatched tag on decode is Corrupt.
+        let dir_native = mutate(|v| v[1] = 2);
+        assert_eq!(kind(InodeRecord::decode(&dir_native)), ErrorKind::Corrupt);
+        let reg_none = mutate(|v| v[96] = 0);
+        assert_eq!(kind(InodeRecord::decode(&reg_none)), ErrorKind::Corrupt);
     }
 
     #[test]
