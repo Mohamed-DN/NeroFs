@@ -70,6 +70,9 @@ use nerofs_core::id::InodeId;
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
 
+/// Largest `len` a [`DataStore::read_at`] accepts: 8 MiB, the same bound as the record codec.
+pub const MAX_IO: usize = 8 * 1024 * 1024;
+
 /// How a data effect treats a missing host file; see the module docs (R-1.5-19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyMode {
@@ -117,9 +120,11 @@ pub trait DataStore: Send + Sync {
     fn remove(&self, id: InodeId, mode: ApplyMode) -> Result<()>;
 
     /// Reads up to `len` bytes at `off`; the result is short at end of file and empty past it.
+    /// `len` is at most [`MAX_IO`] (8 MiB, as the record codec and the reference model).
     ///
     /// # Errors
     ///
+    /// `InvalidArgument` if `len` exceeds [`MAX_IO`] (checked before the file is looked up);
     /// `NotFound` if the file does not exist.
     fn read_at(&self, id: InodeId, off: u64, len: usize) -> Result<Vec<u8>>;
 
@@ -631,6 +636,12 @@ mod sim {
         }
 
         fn read_at(&self, id: InodeId, off: u64, len: usize) -> Result<Vec<u8>> {
+            if len > super::MAX_IO {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "simulated: read length above MAX_IO",
+                ));
+            }
             let s = self.lock()?;
             let f = s.live(id.get())?;
             let size = f.current.len();

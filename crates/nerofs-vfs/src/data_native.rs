@@ -36,14 +36,29 @@
 //! That is safe, because data effects are applied only from records already durable in the
 //! journal, and replay of any suffix converges (R-1.5-5).
 //!
+//! # Threading
+//!
+//! The state mutex is held across I/O: every mutation and `sync_dirty` waits for the backend
+//! while holding it, so mutations are serialised (the plane's ordering rules, R-1.4-18, then
+//! hold trivially). Use one dedicated applier thread for mutations, and never call them from a
+//! backend pool worker (a wait on a worker job can deadlock a saturated pool). Reads take no
+//! lock. Writes copy the payload once (`to_vec`) because the storage API takes an owned
+//! `Vec<u8>` for a request that outlives the call; a borrowed slice cannot be queued.
+//!
 //! # Durability
+//!
+//! The first time a process resolves an id by any mutation (create, write, truncate, remove,
+//! including a removal that finds nothing), its leaf shard directory, its mid shard directory
+//! and the root are marked dirty (R-1.5-22), once per directory per process. Entries that a
+//! killed predecessor created in the page cache therefore reach the disk with the next sync,
+//! even though replay finds the files already there.
 //!
 //! `sync_dirty` calls `fdatasync` on every kept descriptor (all submitted first, then awaited),
 //! then `fsync` on every directory whose entries changed, deepest first: the leaf shard
-//! directory for each create and unlink, plus the parent of every shard directory this process
-//! has not yet made durable (a shard directory that was just created, or that exists from an
-//! earlier process whose sync never ran). The dirty sets are empty after a restart; replay from
-//! the last checkpoint rewrites every effect after it (see [`crate::data`]).
+//! directory for each create and unlink, the parent of every shard directory this process
+//! creates, and the directories covered by R-1.5-22 (above). The dirty sets are empty after a
+//! restart; replay from the last checkpoint rewrites every effect after it (see
+//! [`crate::data`]).
 //!
 //! # Failure
 //!
@@ -67,7 +82,7 @@ use nerofs_storage::{
     ResolvePolicy, SyncKind,
 };
 
-use crate::data::{ApplyMode, DataStore};
+use crate::data::{ApplyMode, DataStore, MAX_IO};
 
 /// Most descriptors kept for unsynced files; reaching it triggers an internal sync.
 pub const MAX_DIRTY_FILES: usize = 512;
@@ -92,10 +107,9 @@ struct State {
     files: BTreeMap<u64, NativeFile>,
     /// Directories (path bytes, empty for the root) whose entries changed since the last sync.
     dirty_dirs: BTreeSet<Vec<u8>>,
-    /// Shard directories whose own entry in their parent is known to be durable.
-    known_dirs: BTreeSet<Vec<u8>>,
-    /// Shard directories noted since the last sync; they join `known_dirs` when it succeeds.
-    pending_known: BTreeSet<Vec<u8>>,
+    /// Directories this process already marked dirty once (R-1.5-22): entries that a previous
+    /// process left in the page cache reach the disk with the first sync after the first resolve.
+    covered: BTreeSet<Vec<u8>>,
 }
 
 fn corrupt() -> Error {
@@ -164,7 +178,9 @@ impl NativeData {
         Ok(Self::new(plane, dataset))
     }
 
-    /// A store over an already opened plane; its sticky failure latch is the plane's.
+    /// A store over an already opened plane. The failure state is two things: this store's own
+    /// flag (set by any failed `write`, `truncate`, `create` or `unlink`) and the plane's latch
+    /// (tripped by a failed file or directory sync). A mutation is refused if either is set.
     #[must_use]
     pub fn new(plane: NativePlane, dataset: DatasetId) -> Self {
         Self {
@@ -191,10 +207,12 @@ impl NativeData {
         }
     }
 
-    /// Fails the store on every error except the two precondition errors.
+    /// Fails the store on every error except `Corrupt`. The adapter's own argument checks
+    /// (`InvalidArgument`) run before this and never reach it; any other error from the host
+    /// counts, including an `InvalidArgument` that the plane itself reports.
     fn track<T>(st: &mut State, r: Result<T>) -> Result<T> {
         if let Err(e) = &r
-            && !matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::InvalidArgument)
+            && e.kind() != ErrorKind::Corrupt
         {
             st.failed = true;
         }
@@ -217,10 +235,13 @@ impl NativeData {
         }
     }
 
-    fn make_shards(&self, id: InodeId) -> Result<()> {
-        for dir in [shard1(id), shard2(id)] {
+    fn make_shards(&self, st: &mut State, id: InodeId) -> Result<()> {
+        for (dir, parent) in [(shard1(id), String::new()), (shard2(id), shard1(id))] {
             match self.plane.mkdir(&rel(&dir)?, DIR_MODE) {
-                Ok(()) => {}
+                Ok(()) => {
+                    // The new directory is an entry of its parent.
+                    st.dirty_dirs.insert(parent.into_bytes());
+                }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
@@ -228,16 +249,48 @@ impl NativeData {
         Ok(())
     }
 
-    /// Records the directory changes of a created file.
-    fn note_created(st: &mut State, id: InodeId) {
-        let (s1, s2) = (shard1(id).into_bytes(), shard2(id).into_bytes());
-        for (dir, parent) in [(&s1, Vec::new()), (&s2, s1.clone())] {
-            if !st.known_dirs.contains(dir) {
-                st.dirty_dirs.insert(parent);
-                st.pending_known.insert(dir.clone());
+    /// R-1.5-22: the first time this process resolves an id by any mutation, its leaf shard
+    /// directory, its mid shard directory and the root are marked dirty, so entries (or shard
+    /// directories) that a killed process left in the page cache reach the disk with the next
+    /// sync. Each directory is covered once per process.
+    fn cover(st: &mut State, id: InodeId) {
+        for dir in [Vec::new(), shard1(id).into_bytes(), shard2(id).into_bytes()] {
+            if !st.covered.contains(&dir) {
+                st.covered.insert(dir.clone());
+                st.dirty_dirs.insert(dir);
             }
         }
-        st.dirty_dirs.insert(s2);
+    }
+
+    /// As `cover`, for a removal that found no file: only directories that exist.
+    fn cover_existing(&self, st: &mut State, id: InodeId) -> Result<()> {
+        for dir in [Vec::new(), shard1(id).into_bytes(), shard2(id).into_bytes()] {
+            if !dir.is_empty() {
+                match self.plane.stat(&rel_bytes(&dir)?) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            if !st.covered.contains(&dir) {
+                st.covered.insert(dir.clone());
+                st.dirty_dirs.insert(dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens a data file; anything that is not a regular file is `Corrupt`.
+    fn open_regular(&self, id: InodeId, access: Access) -> Result<NativeFile> {
+        self.plane
+            .open_file(&rel(&file_name(id))?, access)
+            .map_err(|e| match e.kind() {
+                ErrorKind::InvalidArgument | ErrorKind::IsADirectory => Error::new(
+                    ErrorKind::Corrupt,
+                    "a data file name holds something that is not a regular file",
+                ),
+                _ => e,
+            })
     }
 
     /// The kept descriptor of a file that is being created or truncated to 0, creating the file
@@ -250,18 +303,19 @@ impl NativeData {
         let path = rel(&file_name(id))?;
         let first = match self.try_create(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                self.make_shards(id)?;
+                self.make_shards(st, id)?;
                 self.try_create(&path)?
             }
             other => other?,
         };
         let (file, created) = match first {
             Some(f) => (f, true),
-            None => (self.plane.open_file(&path, Access::ReadWrite)?, false),
+            None => (self.open_regular(id, Access::ReadWrite)?, false),
         };
         if created {
-            Self::note_created(st, id);
+            st.dirty_dirs.insert(shard2(id).into_bytes());
         }
+        Self::cover(st, id);
         st.files.insert(id.get(), file.clone());
         Ok((file, created))
     }
@@ -272,12 +326,10 @@ impl NativeData {
             return Ok(f.clone());
         }
         self.make_room(st)?;
-        match self
-            .plane
-            .open_file(&rel(&file_name(id))?, Access::ReadWrite)
-        {
+        match self.open_regular(id, Access::ReadWrite) {
             Ok(f) => {
                 st.files.insert(id.get(), f.clone());
+                Self::cover(st, id);
                 Ok(f)
             }
             Err(e) if e.kind() == ErrorKind::NotFound => match mode {
@@ -323,8 +375,6 @@ impl NativeData {
         }
         st.files.clear();
         st.dirty_dirs.clear();
-        let noted = std::mem::take(&mut st.pending_known);
-        st.known_dirs.extend(noted);
         Ok(())
     }
 
@@ -363,10 +413,12 @@ impl NativeData {
             Ok(()) => {
                 st.files.remove(&id.get());
                 st.dirty_dirs.insert(shard2(id).into_bytes());
+                Self::cover(st, id);
                 Ok(())
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 st.files.remove(&id.get());
+                self.cover_existing(st, id)?;
                 match mode {
                     ApplyMode::Steady => Err(corrupt()),
                     ApplyMode::Recovery => Ok(()),
@@ -413,8 +465,14 @@ impl DataStore for NativeData {
     }
 
     fn read_at(&self, id: InodeId, off: u64, len: usize) -> Result<Vec<u8>> {
+        if len > MAX_IO {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "read length above MAX_IO",
+            ));
+        }
         // A fresh read-only descriptor sees the page cache, so no lock and no kept handle.
-        let file = self.plane.open_file(&rel(&file_name(id))?, Access::Read)?;
+        let file = self.open_regular(id, Access::Read)?;
         let mut out = Vec::new();
         let mut at = off;
         let mut remaining = len;
@@ -472,6 +530,7 @@ mod tests {
     use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
     use super::{MAX_DIRTY_FILES, NativeData};
+    use crate::data::MAX_IO;
     use crate::data::{ApplyMode, DataStore, SimData};
 
     use ApplyMode::{Recovery, Steady};
@@ -615,15 +674,134 @@ mod tests {
     }
 
     #[test]
-    fn large_reads_are_chunked() {
+    fn reads_are_bounded_by_max_io_in_both_stores() {
         let fx = Fixture::new();
         let d = fx.open();
-        d.create_empty(id(3)).unwrap();
-        d.write_at(id(3), 20 * 1024 * 1024, b"end", Steady).unwrap();
-        let all = d.read_at(id(3), 0, usize::MAX).unwrap();
-        assert_eq!(all.len(), 20 * 1024 * 1024 + 3);
-        assert_eq!(&all[all.len() - 3..], b"end");
-        assert!(all[..all.len() - 3].iter().all(|b| *b == 0));
+        let sim = SimData::new();
+        for s in [&d as &dyn DataStore, &sim] {
+            s.create_empty(id(3)).unwrap();
+            s.write_at(id(3), MAX_IO as u64, b"end", Steady).unwrap();
+            let all = s.read_at(id(3), 0, MAX_IO).unwrap();
+            assert_eq!(all.len(), MAX_IO);
+            assert_eq!(s.read_at(id(3), MAX_IO as u64, MAX_IO).unwrap(), b"end");
+            assert_eq!(
+                kind(s.read_at(id(3), 0, MAX_IO + 1)),
+                ErrorKind::InvalidArgument
+            );
+            assert_eq!(
+                kind(s.read_at(id(3), 0, usize::MAX)),
+                ErrorKind::InvalidArgument
+            );
+            // The bound is checked before the lookup.
+            assert_eq!(
+                kind(s.read_at(id(4), 0, MAX_IO + 1)),
+                ErrorKind::InvalidArgument
+            );
+            assert_eq!(kind(s.read_at(id(4), 0, 1)), ErrorKind::NotFound);
+            // A refused read does not fail the store.
+            s.write_at(id(3), 0, b"x", Steady).unwrap();
+        }
+    }
+
+    #[test]
+    fn entries_left_by_a_killed_process_are_covered_by_the_next_sync() {
+        let fx = Fixture::new();
+        let dirs = |d: &NativeData| d.state.lock().unwrap().dirty_dirs.clone();
+        let want: std::collections::BTreeSet<Vec<u8>> = [&b""[..], b"01", b"01/01"]
+            .iter()
+            .map(|s| s.to_vec())
+            .collect();
+        {
+            // Process A: creates shard 01/01 and file 0x0101, then is killed before any sync.
+            let a = fx.open();
+            a.create_empty(id(0x0101)).unwrap();
+            a.write_at(id(0x0101), 0, b"abc", Steady).unwrap();
+        }
+        // Process B replays the same effects; the file is already there.
+        for variant in 0..4u64 {
+            let b = fx.open();
+            assert!(dirs(&b).is_empty());
+            match variant {
+                0 => b.create_empty(id(0x0101)).unwrap(),
+                1 => b.write_at(id(0x0101), 0, b"abc", Steady).unwrap(),
+                2 => b.truncate(id(0x0101), 3, Steady).unwrap(),
+                _ => b.write_at(id(0x0101), 0, b"abc", Recovery).unwrap(),
+            }
+            assert_eq!(dirs(&b), want, "variant {variant}");
+            b.sync_dirty().unwrap();
+            assert!(dirs(&b).is_empty());
+            // Covered once per process: a second resolve adds nothing.
+            b.write_at(id(0x0101), 1, b"z", Steady).unwrap();
+            assert!(dirs(&b).is_empty());
+            // Another id in the same shard directories needs no extra coverage either.
+            b.create_empty(id(0x1_0101 + variant * 0x1_0000)).unwrap();
+            assert_eq!(dirs(&b), std::iter::once(b"01/01".to_vec()).collect());
+            b.sync_dirty().unwrap();
+        }
+        // A removal: the leaf is covered even when the file is already gone (Recovery).
+        let c = fx.open();
+        c.remove(id(0x0101), Recovery).unwrap();
+        assert_eq!(dirs(&c), want);
+        c.sync_dirty().unwrap();
+        let e = fx.open();
+        e.remove(id(0x0101), Recovery).unwrap();
+        assert_eq!(dirs(&e), want);
+        e.sync_dirty().unwrap();
+        // A removal whose shard directories do not exist covers nothing that is missing.
+        let g = fx.open();
+        g.remove(id(0x0202), Recovery).unwrap();
+        assert_eq!(dirs(&g), std::iter::once(Vec::new()).collect());
+        g.sync_dirty().unwrap();
+        assert_eq!(kind(g.remove(id(0x0203), Steady)), ErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn a_non_regular_data_file_is_corrupt_and_does_not_fail_the_store() {
+        let fx = Fixture::new();
+        let d = fx.open();
+        d.create_empty(id(0xcdef)).unwrap();
+        d.sync_dirty().unwrap();
+        fs::remove_file(fx.root.join("ef/cd/000000000000cdef")).unwrap();
+        fs::create_dir(fx.root.join("ef/cd/000000000000cdef")).unwrap();
+        assert_eq!(kind(d.read_at(id(0xcdef), 0, 1)), ErrorKind::Corrupt);
+        assert_eq!(kind(d.size(id(0xcdef))), ErrorKind::Corrupt);
+        assert_eq!(
+            kind(d.write_at(id(0xcdef), 0, b"a", Steady)),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            kind(d.truncate(id(0xcdef), 1, Recovery)),
+            ErrorKind::Corrupt
+        );
+        d.create_empty(id(1)).unwrap();
+    }
+
+    /// A shard directory replaced by a regular file makes the host refuse, a real fault.
+    fn shard_replaced_by_file(fx: &Fixture) {
+        fs::rename(fx.root.join("ef/cd"), fx.root.join("ef/cd.moved")).unwrap();
+        fs::write(fx.root.join("ef/cd"), b"not a directory").unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_truncate_or_unlink_fails_the_store() {
+        for op in 0..3 {
+            let fx = Fixture::new();
+            let d = fx.open();
+            d.create_empty(id(0xcdef)).unwrap();
+            d.create_empty(id(1)).unwrap();
+            d.write_at(id(1), 0, b"one", Steady).unwrap();
+            d.sync_dirty().unwrap();
+            shard_replaced_by_file(&fx);
+            let e = match op {
+                0 => kind(d.write_at(id(0xcdef), 0, b"a", Steady)),
+                1 => kind(d.truncate(id(0xcdef), 1, Steady)),
+                _ => kind(d.remove(id(0xcdef), Steady)),
+            };
+            assert_ne!(e, ErrorKind::Corrupt, "op {op}");
+            assert_eq!(kind(d.create_empty(id(2))), ErrorKind::ReadOnly, "op {op}");
+            assert_eq!(kind(d.sync_dirty()), ErrorKind::ReadOnly, "op {op}");
+            assert_eq!(d.read_at(id(1), 0, 9).unwrap(), b"one");
+        }
     }
 
     #[test]
