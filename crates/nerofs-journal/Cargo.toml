@@ -1,0 +1,16 @@
+[package]
+name = "nerofs-journal"
+description = "Ordered per-dataset write-ahead journal: segments, checksummed records, group commit, recovery and checkpoints."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
+
+[lints]
+workspace = true

@@ -7,8 +7,9 @@ same data** over **SMB 3.1.1, NFSv3/v4.x, S3, WebDAV and SFTP**, with one identi
 model, deny-by-default access over private LAN and the NeroNet fabric, and a documented durability
 promise for every acknowledged write.
 
-> **Status: Phase 0 — research and architecture. There is no code yet.**
-> Every component is *Planned*; every design is *Proposed* until the owner accepts it.
+> **Status: Phase 1 — foundation.** The Cargo workspace and the CI integrity gate exist; no storage
+> or protocol feature is implemented yet, so every feature is *Planned*.
+> How the work is staged and checked: [`docs/EXECUTION_PLAN.md`](docs/EXECUTION_PLAN.md).
 > Live status: [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md).
 
 ---
@@ -389,7 +390,7 @@ Measurable acceptance criteria: [roadmap](docs/ROADMAP.md) · work items: [backl
 | Plugins · remote access | [PLUGIN_ARCHITECTURE](docs/PLUGIN_ARCHITECTURE.md) · [REMOTE_ACCESS_PLUGIN](docs/REMOTE_ACCESS_PLUGIN.md) |
 | Research | [COMPETITOR_FEATURE_MATRIX](docs/COMPETITOR_FEATURE_MATRIX.md) · [DITTOFS_FEATURE_INVENTORY](docs/DITTOFS_FEATURE_INVENTORY.md) · [UPSTREAM_CODE_ANALYSIS](docs/UPSTREAM_CODE_ANALYSIS.md) · [RUST_TECHNOLOGY_EVALUATION](docs/RUST_TECHNOLOGY_EVALUATION.md) · [`research/`](research/) |
 | Testing · benchmarks | [TESTING_STRATEGY](docs/TESTING_STRATEGY.md) · [BENCHMARK_STRATEGY](docs/BENCHMARK_STRATEGY.md) |
-| Plan · status | [ROADMAP](docs/ROADMAP.md) · [BACKLOG](docs/BACKLOG.md) · [PROJECT_STATUS](docs/PROJECT_STATUS.md) · [CHANGELOG](CHANGELOG.md) |
+| Plan · status | [ROADMAP](docs/ROADMAP.md) · [EXECUTION_PLAN](docs/EXECUTION_PLAN.md) (phases, review and integrity gates) · [Phase 1 ledger](plan/phase-1/LEDGER.md) · [BACKLOG](docs/BACKLOG.md) · [PROJECT_STATUS](docs/PROJECT_STATUS.md) · [CHANGELOG](CHANGELOG.md) |
 | Licensing | [LICENSE_COMPLIANCE](docs/LICENSE_COMPLIANCE.md) · [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) |
 | Glossary · rules | [GLOSSARY](docs/GLOSSARY.md) · [RULES](docs/RULES.md) |
 

@@ -35,8 +35,8 @@ AGPL-3.0 can absorb code under compatible licenses. Compatible does not mean pre
 
 | Source license | Copy or port code into NeroFS? | Dependency (crate / library)? | Notes |
 |---|---|---|---|
-| MIT, BSD-2/3, ISC, Zlib, CC0, BSL-1.0, Unicode | Yes, keep notices | Yes | e.g. DittoFS (MIT), nfsserve (BSD-3) |
-| Apache-2.0 | Yes, keep NOTICE | Yes | Compatible with GPLv3-family (one-way) |
+| MIT, MIT-0, BSD-2/3, ISC, Zlib, CC0, BSL-1.0, Unicode-3.0 / Unicode-DFS-2016, CDLA-Permissive-2.0 | Yes, keep notices | Yes | e.g. DittoFS (MIT), nfsserve (BSD-3); CDLA-Permissive-2.0 covers data such as root-certificate bundles |
+| Apache-2.0, Apache-2.0 WITH LLVM-exception | Yes, keep NOTICE | Yes | Compatible with GPLv3-family (one-way) |
 | MPL-2.0 | Yes, MPL files stay MPL | Yes | File-level copyleft |
 | LGPL-2.1-or-later, LGPL-3.0 | Possible, see rule 4 | Yes (dynamic or static, AGPL is stronger) | e.g. Chimera NAS (LGPL-2.1, other texts in `LICENSES/` not audited) |
 | GPL-3.0(-or-later) | Possible, see rule 4 | Yes | AGPL-3.0 §13 explicitly allows combining with GPL-3.0 code, e.g. Samba (GPL-3.0-or-later) |

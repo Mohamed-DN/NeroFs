@@ -1,0 +1,6 @@
+# Pinned toolchain (WP-1.0a). Upgrades are a dedicated commit that also updates
+# `rust-version` in Cargo.toml and passes the full G1 gate.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -24,7 +24,9 @@ Read this before changing anything. It applies to humans and AI agents alike.
 - **No fake paths.** No mocks, stubs or placeholders reachable from production execution paths.
   Unimplemented operations return an explicit protocol error (for example `NFS3ERR_NOTSUPP`,
   `STATUS_NOT_SUPPORTED`) and are listed in `PROTOCOL_COMPATIBILITY.md`.
-- **Safe Rust by default.** Each `unsafe` block has a `// SAFETY:` comment, lives in a module named
+- **Safe Rust by default.** Each `unsafe` block, `unsafe impl`, `unsafe extern` block and
+  `#[unsafe(...)]` attribute has a `// SAFETY:` comment (each `unsafe fn`/`unsafe trait` a
+  `/// # Safety` doc section or `// SAFETY:` comment; checked by `scripts/check-unsafe.sh`), lives in a module named
   in `docs/SECURITY_ARCHITECTURE.md` → Unsafe inventory, and has a test or fuzz target.
 - **No custom cryptography.** Use the crypto providers named in `RUST_TECHNOLOGY_EVALUATION.md`.
 - **License:** NeroFS is `AGPL-3.0-only` with the NeroFS Plugin Exception (`LICENSE-EXCEPTION.md`);

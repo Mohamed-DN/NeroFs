@@ -1,0 +1,14 @@
+{
+  "name": "NeroFS (Debian, Rust)",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/common-utils:2": {}
+  },
+  "postCreateCommand": "rustup toolchain install && cargo install --locked cargo-deny && sudo apt-get update && sudo apt-get install -y shellcheck",
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"]
+    }
+  },
+  "remoteUser": "vscode"
+}

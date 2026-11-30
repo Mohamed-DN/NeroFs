@@ -1,0 +1,16 @@
+[package]
+name = "nerofs-nfs"
+description = "ONC RPC, XDR and the NFS protocol family (NFSv3, MOUNT, NLM/NSM, later NFSv4.x)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
+
+[lints]
+workspace = true

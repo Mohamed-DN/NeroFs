@@ -1,0 +1,16 @@
+[package]
+name = "nerofs-storage"
+description = "Data planes (Native File Mode, Virtual Object Mode), the IoBackend abstraction, chunking, cache and remote drivers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
+
+[lints]
+workspace = true

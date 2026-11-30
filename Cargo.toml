@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "AGPL-3.0-only"
+repository = "https://github.com/Mohamed-DN/NeroFs"
+authors = ["Mohamed-DN and NeroFS contributors"]
+publish = false
+
+# [workspace.dependencies] is added with the first shared dependency. Internal crate edges
+# appear when code first uses them (cargo >= 1.100 warns on unused dependencies); which edges
+# are allowed is enforced by scripts/check-crate-graph.sh (ARCHITECTURE.md §6 dependency rule).
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unused_must_use = "deny"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

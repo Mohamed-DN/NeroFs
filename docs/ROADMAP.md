@@ -1,7 +1,8 @@
 # NeroFS — Roadmap
 
-> Status: **Proposed** (Phase 0, 2026-11-29). Phases follow spec §20. Durations are not estimated
-> until team size is known; each phase ends on its exit criteria, not on a date.
+> Status: **Accepted** (owner review 2026-11-29/30). Phases follow spec §20. Durations are not
+> estimated until team size is known; each phase ends on its exit criteria, not on a date.
+> How the work flows, step by step, with review and integrity gates: `EXECUTION_PLAN.md`.
 
 ```mermaid
 flowchart LR
@@ -15,17 +16,18 @@ flowchart LR
   P6 --> P7[Phase 7<br/>Production readiness]
 ```
 
-## Phase 0 — Research and architecture (current)
+## Phase 0 — Research and architecture (done 2026-11-30)
 
 Exit criteria:
 - [x] Competitor matrix with sources (`COMPETITOR_FEATURE_MATRIX.md`)
 - [x] DittoFS feature inventory and reference commit (`DITTOFS_FEATURE_INVENTORY.md`, `UPSTREAM_CODE_ANALYSIS.md`)
 - [x] Rust technology evaluation (`RUST_TECHNOLOGY_EVALUATION.md`)
-- [x] Proposed architecture, design docs and ADRs 0001–0008
-- [ ] **Owner review** of PRODUCT_VISION challenges C1–C7 and ADRs 0002, 0006, 0007
-- [ ] Owner provides: vision PDF, NeroNet interface docs, license direction, lab authorization
+- [x] Architecture, design docs and ADRs 0001–0012
+- [x] **Owner review** of PRODUCT_VISION challenges C1–C7 and ADRs 0002–0012 (2026-11-29/30)
+- [x] License direction (AGPL-3.0-only + Plugin Exception, ADR-0009, ADR-0012)
+- [ ] Owner provides: vision PDF, NeroNet interface docs (needed by Phase 4), lab authorization (needed by M1 A4/A8) — carried forward, not blocking the start of Phase 1
 
-## Phase 1 — Foundation → Milestone M1 "Durable local core skeleton"
+## Phase 1 — Foundation → Milestone M1 "Durable local core skeleton" (current)
 
 Goal: the smallest testable vertical slice of the storage core, with the safety net (CI, crash
 harness, benchmarks) in place before any protocol exists.

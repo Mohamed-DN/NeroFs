@@ -1,0 +1,5 @@
+# Files allowed to contain `unsafe` code, one repository-relative path per line.
+# Must match the unsafe inventory in docs/SECURITY_ARCHITECTURE.md §9.
+# Adding a line needs: justification in that inventory, // SAFETY: comments, tests or fuzz
+# targets, and an independent reviewer's approval (EXECUTION_PLAN.md G2, tag `security`).
+# (empty: no unsafe code yet)

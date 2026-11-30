@@ -1,13 +1,15 @@
 # NeroFS — Project Status
 
-> Updated: 2026-11-30 · Phase: **0 — Research and architecture** · Code: **none**
+> Updated: 2026-11-30 · Phase: **1 — Foundation** (step 1.0) · Code: workspace skeleton and CI only, no storage logic
 
 ## 1. Component status
 
 | Component | Status |
 |---|---|
-| Every crate, app and protocol | Planned |
-| Architecture and design docs | Document status: Proposed (awaiting owner review); not a feature label |
+| Every storage, protocol and management feature | Planned |
+| Cargo workspace (9 crates, docs only), `nerofs-server --version/--help`, CI gate G1 | Implemented in WP-1.0; Tested on the lab VM (8 tests); CI on GitHub pending first run |
+| ADRs 0001–0012, ROADMAP, EXECUTION_PLAN | Accepted |
+| Other design docs | Document status: Proposed unless their banner says otherwise; not a feature label |
 | Research reports | Researching (static analysis only; nothing built or run) |
 
 ## 2. What was done in Phase 0 (and how it was verified)
@@ -88,7 +90,9 @@
 
 ## 6. Environment notes
 
-- The Phase 0 machine (Windows) has no git, cargo or rustc. Phase 1 needs a Linux build
-  environment (CI runner or an authorized lab VM).
-- Project files currently live in a temporary folder of the Claude session; move them to a
-  permanent location or a git repository before Phase 1.
+- **Build and test environment (2026-11-30):** lab VM `nerofs-lab` on the owner's Proxmox
+  (authorized by the owner; Debian 13, 8 vCPU, 8 GiB RAM, separate virtual disks for journal,
+  metadata and data), Rust 1.100.1 pinned in `rust-toolchain.toml`. GitHub Actions runs the G1
+  gate on Linux x86_64 and aarch64 for every push.
+- The Windows workstation only edits files and pushes; it has no Rust toolchain.
+- The durable copy of the project is the GitHub repository.

@@ -20,3 +20,10 @@ once code exists.
 - 2026-11-30 — Owner reconfirmed AGPL-3.0-only for the server after considering MIT/Apache-2.0.
 - 2026-11-30 — NeroFS Plugin Exception 1.0 (`LICENSE-EXCEPTION.md`, ADR-0012): WebAssembly and
   out-of-process plugins that use only the published plugin interface may use any license.
+- 2026-11-30 — Phase 0 closed; Phase 1 started. `docs/EXECUTION_PLAN.md`: work-package life cycle
+  and gates G1–G6 (automated, review, checkpoint, non-waivable data integrity, security, phase
+  exit) with step plans for Phases 1–7.
+- 2026-11-30 — WP-1.0: Cargo workspace (9 crates, Rust 1.100.1 pinned, edition 2024), strict
+  workspace lints, `nerofs-server --version/--help`, CI gate (fmt, clippy, tests on x86_64 and
+  aarch64, cargo-deny, header/unsafe/crate-graph checks, gitleaks, link check, DCO), Dependabot,
+  dev container, lab VM on the owner's Proxmox.

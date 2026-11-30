@@ -1,0 +1,57 @@
+# cargo-deny policy (G1 gate). Mirrors docs/LICENSE_COMPLIANCE.md §2.
+# Adding a license here, or an exception below, needs a reviewed change to that document.
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisory database: any vulnerability or unmaintained/unsound notice fails the gate
+# unless it is listed in `ignore` with a reason and an expiry noted in the comment.
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# NeroFS's own crates are covered by [licenses.private] below; AGPL is deliberately NOT allowed
+# for third-party dependencies (needs an ADR, LICENSE_COMPLIANCE.md §3 rule 4).
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+# Not allowed (LICENSE_COMPLIANCE.md §2): GPL-2.0-only, CDDL-1.0, SSPL-1.0, BUSL-1.1, any
+# "non-commercial" license, and unknown licenses. LGPL/GPL-3.0/AGPL dependencies are compatible
+# but need an ADR first (rule 4), so they are not on the allow-list by default.
+exceptions = []
+unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # Rejected native plugin loading mechanisms (ADR-0010).
+    { name = "libloading", reason = "ADR-0010: no in-process native plugins" },
+    { name = "abi_stable", reason = "ADR-0010: no in-process native plugins" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
