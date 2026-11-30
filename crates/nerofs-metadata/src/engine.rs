@@ -107,7 +107,10 @@ pub trait WriteTxn: ReadTxn {
     ///
     /// # Errors
     ///
-    /// Engine I/O errors; then nothing of this transaction is visible.
+    /// [`ErrorKind::Corrupt`] if a second writer moved the applied LSN (nothing is visible then).
+    /// On an I/O error during the commit the batch may or may not be durable and the engine may
+    /// stop accepting writes (later commits return [`ErrorKind::ReadOnly`]; reads continue). The
+    /// stored applied LSN tells which; the caller must reopen the engine and replay the journal.
     fn commit(self, mode: Commit) -> Result<()>;
 }
 

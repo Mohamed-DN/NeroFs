@@ -71,8 +71,11 @@ pub trait Backend: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Corrupt`] if the stored LSN is not `expected`; backend errors. In both cases
-    /// nothing of the batch is visible.
+    /// [`ErrorKind::Corrupt`] if the stored LSN is not `expected` (nothing of the batch is
+    /// visible then). A backend error during the commit itself leaves it unknown whether the batch
+    /// became durable: the stored applied LSN tells which. A backend that cannot continue after
+    /// such an error must refuse every later apply with [`ErrorKind::ReadOnly`] (fail-stop,
+    /// R-1.3-8); the caller then reopens the engine and replays the journal.
     fn apply(&self, batch: &Batch, expected: Lsn, lsn: Lsn, mode: Commit) -> Result<()>;
 
     /// The backend's format stamp.
