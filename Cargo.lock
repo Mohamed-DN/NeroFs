@@ -175,6 +175,9 @@ version = "0.0.0"
 [[package]]
 name = "nerofs-vfs"
 version = "0.0.0"
+dependencies = [
+ "nerofs-core",
+]
 
 [[package]]
 name = "nu-ansi-term"

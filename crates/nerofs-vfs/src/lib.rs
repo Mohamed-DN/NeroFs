@@ -4,5 +4,7 @@
 
 //! Virtual file system: operations, semantic profiles, ACL evaluation and the unified state manager.
 //!
-//! Status: **Planned**. This crate holds documentation only until its work packages land
-//! (WP-1.5a to WP-1.5d, see `docs/EXECUTION_PLAN.md`). It contains no placeholder logic.
+//! Status: **Experimental**. Only the data seam (`data`: `DataStore`, `SimData`) exists so far; the
+//! rest lands with WP-1.5a to WP-1.5d (`docs/EXECUTION_PLAN.md`).
+
+pub mod data;
