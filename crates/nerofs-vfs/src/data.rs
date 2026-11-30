@@ -7,25 +7,38 @@
 //! The VFS never touches host files directly. It applies **data effects** (a write, a truncate, a
 //! create, a remove) through [`DataStore`], and only from records that are already durable in the
 //! journal (§4.3). Every effect is an idempotent "set": a write puts bytes at an offset, a
-//! truncate sets the size, a create (re)sets the file to empty and removing an absent file
-//! succeeds. Replaying a suffix of effects over any partially persisted state therefore converges
-//! on the same final bytes and sizes (R-1.5-5). Host names derive **only** from the inode id
-//! (R-1.5-6); no client-supplied name reaches the host.
+//! truncate sets the size, a create (re)sets the file to empty and a remove leaves the file absent.
+//! Replaying a suffix of effects over any partially persisted state therefore converges on the
+//! same final bytes and sizes (R-1.5-5). Host names derive **only** from the inode id (R-1.5-6);
+//! no client-supplied name reaches the host.
 //!
-//! # Modes
+//! # Modes (R-1.5-19)
 //!
-//! [`ApplyMode::Steady`] is normal operation: a missing host file for a live inode means the data
-//! plane lost it, which is [`nerofs_core::ErrorKind::Corrupt`]. [`ApplyMode::Recovery`] is journal
-//! replay: a missing file is created by `write_at` and `truncate`, because a later record in the
-//! replayed range may remove it again.
+//! A synced file that has gone missing is real data loss (INV-3), and the store must not hide it
+//! by creating the file again, because a replayed write would then zero-fill the lost prefix.
+//!
+//! - [`ApplyMode::Steady`] is the default for every effect. A missing host file for a live inode
+//!   is [`nerofs_core::ErrorKind::Corrupt`] for `write_at`, `truncate` and `remove`, and nothing
+//!   changes.
+//! - [`ApplyMode::Recovery`] is for journal replay of an id that a **later record in the replayed
+//!   range removes**. For such an id the file may legitimately be missing (the removal reached
+//!   the disk before the crash), so `write_at` and `truncate` create it and `remove` of an absent
+//!   file succeeds.
+//!
+//! The caller (the VFS replayer) computes the set of ids removed by a later record in the range
+//! and passes `Recovery` for those ids only, `Steady` for all others. It must never use
+//! `Recovery` for an id it has no reason to believe is removed later.
 //!
 //! # Failure contract
 //!
-//! Any failed write, truncate, create or sync makes the store **sticky-failed** (INV-2, §4.6):
-//! every later mutation, including `sync_dirty`, returns [`nerofs_core::ErrorKind::ReadOnly`]
-//! until the dataset is reopened (a new store instance). A failed `fsync` may have dropped dirty
-//! pages, so a later successful sync would prove nothing. Whether reads keep being served is the
-//! VFS's decision (data reads return `Io` after a data-plane failure); the store still answers them.
+//! Any failed write, truncate, create, remove or sync (the host refused: `Io`, `NoSpace`) makes
+//! the store **sticky-failed** (INV-2, §4.6): every later mutation, including `sync_dirty`,
+//! returns [`nerofs_core::ErrorKind::ReadOnly`] until the dataset is reopened (a new store
+//! instance). A failed `fsync` may have dropped dirty pages, so a later successful sync would
+//! prove nothing. `Corrupt` (a missing file in `Steady` mode) and `InvalidArgument` are
+//! precondition errors and do **not** set the flag; the VFS itself fails the dataset on any
+//! data-plane error it receives (§4.6). Whether reads keep being served is also the VFS's
+//! decision (data reads return `Io` after a data-plane failure); the store still answers them.
 //!
 //! # Production adapter (not yet written)
 //!
@@ -38,13 +51,18 @@
 //!   can come from a client;
 //! - `pwrite` at an offset and `pread` at an offset (short at end of file);
 //! - `ftruncate` to a size, which also serves `create_empty` (truncate to 0 after open-or-create);
-//! - `unlink`, treating "not found" as success;
+//! - `unlink` (not found is success only in `Recovery` mode, `Corrupt` in `Steady`);
 //! - the size of a file by id (`fstat`);
 //! - `fdatasync` of every file written, created or truncated since the last checkpoint, and
 //!   `fsync` of every host directory whose entries changed (creates and unlinks), both behind the
-//!   single `sync_dirty` call;
+//!   single `sync_dirty` call. Creating a shard directory changes its **parent's** entries, so
+//!   the parent needs an fsync too;
 //! - error mapping: `ENOSPC` to `NoSpace`, other failures to `Io`, and one sticky failed flag shared
 //!   by all mutations (INV-2).
+//!
+//! The adapter's dirty set is empty after a restart. That is safe only because replay from K + 1
+//! rewrites every page that was dirtied after the last good sync, so no page of unknown
+//! durability survives into steady operation.
 
 use nerofs_core::Result;
 use nerofs_core::id::InodeId;
@@ -52,16 +70,21 @@ use nerofs_core::id::InodeId;
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
 
-/// How a data effect treats a missing host file.
+/// How a data effect treats a missing host file; see the module docs (R-1.5-19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyMode {
-    /// Normal operation: a missing file for a live inode is [`nerofs_core::ErrorKind::Corrupt`].
+    /// Default: a missing file for a live inode is [`nerofs_core::ErrorKind::Corrupt`].
     Steady,
-    /// Journal replay: `write_at` and `truncate` create a missing file.
+    /// Replay of an id removed by a later record in the replayed range: a missing file is
+    /// created by `write_at` and `truncate`, and `remove` of a missing file succeeds. Never use
+    /// it for an id without that reason.
     Recovery,
 }
 
 /// Host storage for file contents, keyed by inode id.
+///
+/// `Corrupt` and `InvalidArgument` do not set the sticky failed flag; every other error from a
+/// mutation does, and the VFS fails the dataset on any data-plane error.
 pub trait DataStore: Send + Sync {
     /// Creates the file, or truncates an existing one to 0.
     ///
@@ -84,12 +107,14 @@ pub trait DataStore: Send + Sync {
     /// As [`DataStore::write_at`].
     fn truncate(&self, id: InodeId, size: u64, mode: ApplyMode) -> Result<()>;
 
-    /// Removes the file; an absent file is `Ok`.
+    /// Removes the file. A missing file is `Ok` in [`ApplyMode::Recovery`] and `Corrupt` in
+    /// [`ApplyMode::Steady`].
     ///
     /// # Errors
     ///
-    /// `ReadOnly` if the store has failed; `Io` (and the store fails) if the host refuses.
-    fn remove(&self, id: InodeId) -> Result<()>;
+    /// `ReadOnly` if the store has failed; `Corrupt` as above; `Io` (and the store fails) if the
+    /// host refuses.
+    fn remove(&self, id: InodeId, mode: ApplyMode) -> Result<()>;
 
     /// Reads up to `len` bytes at `off`; the result is short at end of file and empty past it.
     ///
@@ -140,7 +165,8 @@ mod sim {
 
     const PAGE: usize = 4096;
     const SECTOR: usize = 512;
-    /// Largest simulated file; keeps a bad size from exhausting memory.
+    /// Largest simulated file (a `SimData`-only limit, not part of the `DataStore` contract);
+    /// keeps a bad size from exhausting memory.
     const MAX_FILE: usize = 1 << 30;
 
     /// How a simulated crash treats unsynced state.
@@ -163,6 +189,9 @@ mod sim {
         /// removal is not durable.
         exists: bool,
         durable_exists: bool,
+        /// Set when this file was created over a removed, durably existing inode: the old file
+        /// is what the disk still holds until the next successful sync.
+        prev: Option<Box<SimFile>>,
     }
 
     #[derive(Debug, Default)]
@@ -172,6 +201,8 @@ mod sim {
         syncs: u64,
         fail_sync_in: Option<u64>,
         fail_write_in: Option<u64>,
+        /// Bytes of the next failing `write_at` that still reach the file.
+        partial_len: Option<usize>,
     }
 
     fn io_err(msg: &str) -> Error {
@@ -323,10 +354,30 @@ mod sim {
                     "simulated: data file missing for a live inode",
                 )),
                 ApplyMode::Recovery => {
-                    self.files.entry(id).or_default().reset();
+                    self.create(id);
                     Ok(())
                 }
             }
+        }
+
+        /// Creates the file. A live file is truncated to 0 (same inode). Otherwise this is a new
+        /// inode: it has no durable bytes of the removed one, which the disk keeps until sync.
+        fn create(&mut self, id: u64) {
+            let e = self.files.entry(id).or_default();
+            if e.exists {
+                e.reset();
+                return;
+            }
+            let old = if e.durable_exists {
+                Some(std::mem::take(e))
+            } else {
+                e.prev.take().map(|p| *p)
+            };
+            *e = SimFile {
+                exists: true,
+                prev: old.map(Box::new),
+                ..SimFile::default()
+            };
         }
 
         fn live(&self, id: u64) -> Result<&SimFile> {
@@ -381,21 +432,34 @@ mod sim {
             s.failed = false;
             s.fail_sync_in = None;
             s.fail_write_in = None;
+            s.partial_len = None;
             if mode == CrashMode::ProcessKill {
                 // The page cache survives as it is; what is durable does not change.
                 return Ok(());
             }
             let mut gone = Vec::new();
             for (&id, f) in &mut s.files {
-                let keep = if f.exists == f.durable_exists {
-                    f.exists
+                // Which file does the disk hold afterwards: none, the old inode that a
+                // create-over replaced, or the file as it is now.
+                let chosen = if let Some(prev) = f.prev.take() {
+                    match pick(rng, if f.exists { 3 } else { 2 })? {
+                        0 => None,
+                        1 => Some(*prev),
+                        _ => Some(std::mem::take(f)),
+                    }
                 } else {
-                    coin(rng)?
+                    let keep = if f.exists == f.durable_exists {
+                        f.exists
+                    } else {
+                        coin(rng)?
+                    };
+                    keep.then(|| std::mem::take(f))
                 };
-                if keep {
-                    f.crash(rng)?;
-                    f.exists = true;
-                    f.durable_exists = true;
+                if let Some(mut file) = chosen {
+                    file.crash(rng)?;
+                    file.exists = true;
+                    file.durable_exists = true;
+                    *f = file;
                 } else {
                     gone.push(id);
                 }
@@ -416,14 +480,29 @@ mod sim {
             Ok(())
         }
 
-        /// Makes the write, truncate or create `n` calls from now fail (0 = the next one); a
-        /// failed `write_at` leaves a partial write behind.
+        /// Makes the mutation `n` calls from now fail (0 = the next one). Every `write_at`,
+        /// `truncate`, `create_empty` and `remove` that reaches the host counts (a `Corrupt` or
+        /// `InvalidArgument` refusal does not); there is no separate remove hook. A failed
+        /// `write_at` leaves half of its bytes behind.
         ///
         /// # Errors
         ///
         /// Only if the simulator's lock is poisoned.
         pub fn fail_write_in(&self, n: u64) -> Result<()> {
             self.lock()?.fail_write_in = Some(n);
+            Ok(())
+        }
+
+        /// As [`SimData::fail_write_in`], but a failed `write_at` leaves exactly its first
+        /// `prefix` bytes behind (capped at the write length).
+        ///
+        /// # Errors
+        ///
+        /// Only if the simulator's lock is poisoned.
+        pub fn fail_write_keeping(&self, n: u64, prefix: usize) -> Result<()> {
+            let mut s = self.lock()?;
+            s.fail_write_in = Some(n);
+            s.partial_len = Some(prefix);
             Ok(())
         }
 
@@ -443,10 +522,13 @@ mod sim {
         /// Only if the simulator's lock is poisoned.
         pub fn durable_bytes(&self, id: InodeId) -> Result<Option<Vec<u8>>> {
             let s = self.lock()?;
-            Ok(s.files
-                .get(&id.get())
-                .filter(|f| f.durable_exists)
-                .map(|f| f.durable.clone()))
+            Ok(s.files.get(&id.get()).and_then(|f| {
+                if f.durable_exists {
+                    Some(f.durable.clone())
+                } else {
+                    f.prev.as_ref().map(|p| p.durable.clone())
+                }
+            }))
         }
 
         /// The ids of the files that exist now, in ascending order.
@@ -471,7 +553,7 @@ mod sim {
             if s.write_fault() {
                 return Err(io_err("injected create failure"));
             }
-            s.files.entry(id.get()).or_default().reset();
+            s.create(id.get());
             Ok(())
         }
 
@@ -479,7 +561,7 @@ mod sim {
             let mut s = self.lock()?;
             s.writable()?;
             let start = to_size(off)?;
-            let full_end = start
+            let _full_end = start
                 .checked_add(bytes.len())
                 .filter(|&e| e <= MAX_FILE)
                 .ok_or_else(|| {
@@ -488,20 +570,26 @@ mod sim {
             s.ensure(id.get(), mode)?;
             let fail = s.write_fault();
             // A failed write may still have written a prefix.
-            let n = if fail { bytes.len() / 2 } else { bytes.len() };
+            let n = if fail {
+                let keep = s.partial_len.take().unwrap_or(bytes.len() / 2);
+                keep.min(bytes.len())
+            } else {
+                bytes.len()
+            };
             let end = start + n;
             let f = s.live_mut(id.get())?;
-            if f.current.len() < end {
+            let old_len = f.current.len();
+            if old_len < end {
                 f.current.resize(end, 0);
             }
             if let (Some(dst), Some(src)) = (f.current.get_mut(start..end), bytes.get(..n)) {
                 dst.copy_from_slice(src);
             }
-            f.mark_dirty(start, end.max(start + 1));
+            // The zero-filled gap old_len..start is part of the change.
+            f.mark_dirty(old_len.min(start), end.max(start + 1));
             if fail {
                 return Err(io_err("injected write failure"));
             }
-            debug_assert_eq!(end, full_end);
             Ok(())
         }
 
@@ -517,17 +605,26 @@ mod sim {
             Ok(())
         }
 
-        fn remove(&self, id: InodeId) -> Result<()> {
+        fn remove(&self, id: InodeId, mode: ApplyMode) -> Result<()> {
             let mut s = self.lock()?;
             s.writable()?;
-            let Some(f) = s.files.get_mut(&id.get()) else {
-                return Ok(());
-            };
-            if !f.exists {
-                return Ok(());
+            if !s.files.get(&id.get()).is_some_and(|f| f.exists) {
+                return match mode {
+                    ApplyMode::Steady => Err(Error::new(
+                        ErrorKind::Corrupt,
+                        "simulated: data file missing for a live inode",
+                    )),
+                    ApplyMode::Recovery => Ok(()),
+                };
             }
-            f.exists = false;
-            if !f.durable_exists {
+            if s.write_fault() {
+                return Err(io_err("injected remove failure"));
+            }
+            let keep = s.files.get_mut(&id.get()).is_some_and(|f| {
+                f.exists = false;
+                f.durable_exists || f.prev.is_some()
+            });
+            if !keep {
                 s.files.remove(&id.get());
             }
             Ok(())
@@ -570,6 +667,7 @@ mod sim {
             }
             s.files.retain(|_, f| f.exists);
             for f in s.files.values_mut() {
+                f.prev = None;
                 f.sync();
                 f.durable_exists = true;
             }
@@ -618,11 +716,12 @@ mod tests {
         assert_eq!(d.size(id(2)).unwrap(), Some(0));
         d.write_at(id(2), 0, b"x", Steady).unwrap();
         assert_eq!(d.files().unwrap(), vec![id(2)]);
-        d.remove(id(2)).unwrap();
+        d.remove(id(2), Steady).unwrap();
         assert_eq!(d.size(id(2)).unwrap(), None);
         assert!(d.files().unwrap().is_empty());
-        d.remove(id(2)).unwrap(); // absent is Ok
-        d.remove(id(99)).unwrap();
+        assert_eq!(kind(d.remove(id(2), Steady)), ErrorKind::Corrupt);
+        d.remove(id(2), Recovery).unwrap(); // absent is Ok in Recovery
+        d.remove(id(99), Recovery).unwrap();
     }
 
     #[test]
@@ -633,7 +732,7 @@ mod tests {
         // Corrupt is not a data-plane failure: the store stays writable.
         d.write_at(id(5), 1, b"a", Recovery).unwrap();
         assert_eq!(d.read_at(id(5), 0, 9).unwrap(), b"\0a");
-        d.remove(id(5)).unwrap();
+        d.remove(id(5), Steady).unwrap();
         d.truncate(id(5), 3, Recovery).unwrap();
         assert_eq!(d.size(id(5)).unwrap(), Some(3));
         // Recovery on an existing file keeps its bytes.
@@ -671,7 +770,7 @@ mod tests {
         );
         assert_eq!(kind(d.truncate(id(1), 0, Steady)), ErrorKind::ReadOnly);
         assert_eq!(kind(d.create_empty(id(2))), ErrorKind::ReadOnly);
-        assert_eq!(kind(d.remove(id(1))), ErrorKind::ReadOnly);
+        assert_eq!(kind(d.remove(id(1), Steady)), ErrorKind::ReadOnly);
         assert_eq!(kind(d.sync_dirty()), ErrorKind::ReadOnly);
         // Reads are still answered by the store.
         assert_eq!(d.size(id(1)).unwrap(), Some(4));
@@ -688,7 +787,7 @@ mod tests {
         d.fail_write_in(0).unwrap();
         assert_eq!(kind(d.truncate(id(1), 5, Steady)), ErrorKind::Io);
         assert_eq!(d.size(id(1)).unwrap(), Some(0), "nothing applied");
-        assert_eq!(kind(d.remove(id(1))), ErrorKind::ReadOnly);
+        assert_eq!(kind(d.remove(id(1), Steady)), ErrorKind::ReadOnly);
 
         let d = SimData::new();
         d.fail_write_in(0).unwrap();
@@ -717,7 +816,7 @@ mod tests {
         assert_eq!(d.durable_bytes(id(3)).unwrap(), None);
         d.sync_dirty().unwrap();
         assert_eq!(d.durable_bytes(id(3)).unwrap().unwrap(), b"hello");
-        d.remove(id(3)).unwrap();
+        d.remove(id(3), Steady).unwrap();
         assert_eq!(
             d.durable_bytes(id(3)).unwrap().unwrap(),
             b"hello",
@@ -768,7 +867,7 @@ mod tests {
             d.write_at(id(1), 0, b"x", Steady).unwrap();
             d.sync_dirty().unwrap();
             d.create_empty(id(2)).unwrap();
-            d.remove(id(1)).unwrap();
+            d.remove(id(1), Steady).unwrap();
             d.crash(CrashMode::PowerLoss, &mut SeededRng::new(seed))
                 .unwrap();
             let files = d.files().unwrap();
@@ -846,6 +945,101 @@ mod tests {
         assert_eq!(d.read_at(id(1), 0, 100).unwrap(), vec![1u8; 100]);
     }
 
+    #[test]
+    fn steady_write_to_a_missing_file_is_corrupt_and_changes_nothing() {
+        // A synced file lost by the host must not be recreated and zero-filled (R-1.5-19).
+        let d = SimData::new();
+        assert_eq!(
+            kind(d.write_at(id(7), 100, b"x", Steady)),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(kind(d.truncate(id(7), 5, Steady)), ErrorKind::Corrupt);
+        assert_eq!(kind(d.remove(id(7), Steady)), ErrorKind::Corrupt);
+        assert!(d.files().unwrap().is_empty());
+        assert_eq!(d.size(id(7)).unwrap(), None);
+        assert_eq!(d.durable_bytes(id(7)).unwrap(), None);
+        // And the store is not failed by it.
+        d.create_empty(id(7)).unwrap();
+        d.sync_dirty().unwrap();
+    }
+
+    #[test]
+    fn remove_failure_is_io_and_sticky() {
+        let d = SimData::new();
+        d.create_empty(id(1)).unwrap();
+        d.sync_dirty().unwrap();
+        d.fail_write_in(0).unwrap();
+        assert_eq!(kind(d.remove(id(1), Steady)), ErrorKind::Io);
+        assert_eq!(d.size(id(1)).unwrap(), Some(0), "nothing applied");
+        assert_eq!(kind(d.remove(id(1), Steady)), ErrorKind::ReadOnly);
+        assert_eq!(kind(d.sync_dirty()), ErrorKind::ReadOnly);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_a_random_prefix() {
+        let mut rng = SeededRng::new(77);
+        for _ in 0..200 {
+            let len = usize::try_from(1 + below(&mut rng, 3_000)).unwrap();
+            let keep = usize::try_from(below(&mut rng, u64::try_from(len).unwrap() + 1)).unwrap();
+            let bytes: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+            let d = SimData::new();
+            d.create_empty(id(1)).unwrap();
+            d.fail_write_keeping(0, keep).unwrap();
+            assert_eq!(kind(d.write_at(id(1), 0, &bytes, Steady)), ErrorKind::Io);
+            assert_eq!(d.read_at(id(1), 0, 10_000).unwrap(), &bytes[..keep]);
+            assert_eq!(
+                kind(d.write_at(id(1), 0, b"x", Steady)),
+                ErrorKind::ReadOnly
+            );
+        }
+    }
+
+    #[test]
+    fn remove_then_create_is_a_new_inode_without_the_old_bytes() {
+        let (mut absent, mut old, mut new) = (false, false, false);
+        for seed in 0..200 {
+            let d = SimData::new();
+            d.create_empty(id(1)).unwrap();
+            d.write_at(id(1), 0, &[0xAA; 8192], Steady).unwrap();
+            d.sync_dirty().unwrap();
+            d.remove(id(1), Steady).unwrap();
+            d.create_empty(id(1)).unwrap();
+            d.write_at(id(1), 0, &[0xBB; 100], Steady).unwrap();
+            assert_eq!(d.read_at(id(1), 0, 9_000).unwrap(), vec![0xBB; 100]);
+            assert_eq!(
+                d.durable_bytes(id(1)).unwrap().unwrap(),
+                vec![0xAA; 8192],
+                "the disk still holds the old file until sync"
+            );
+            d.crash(CrashMode::PowerLoss, &mut SeededRng::new(seed))
+                .unwrap();
+            if d.files().unwrap().is_empty() {
+                absent = true;
+                assert_eq!(d.durable_bytes(id(1)).unwrap(), None);
+                continue;
+            }
+            let bytes = d.read_at(id(1), 0, 9_000).unwrap();
+            if bytes == vec![0xAA; 8192] {
+                old = true; // neither the remove nor the create persisted
+            } else {
+                new = true;
+                assert!(bytes.iter().all(|&b| b == 0 || b == 0xBB), "seed {seed}");
+                assert!(bytes.len() <= 100);
+            }
+        }
+        assert!(absent && old && new);
+
+        // A sync makes the new inode the only one.
+        let d = SimData::new();
+        d.create_empty(id(1)).unwrap();
+        d.write_at(id(1), 0, &[0xAA; 10], Steady).unwrap();
+        d.sync_dirty().unwrap();
+        d.remove(id(1), Steady).unwrap();
+        d.create_empty(id(1)).unwrap();
+        d.sync_dirty().unwrap();
+        assert_eq!(d.durable_bytes(id(1)).unwrap().unwrap(), b"");
+    }
+
     #[derive(Debug, Clone)]
     enum Effect {
         Create(u64),
@@ -854,12 +1048,32 @@ mod tests {
         Remove(u64),
     }
 
+    impl Effect {
+        fn ino(&self) -> u64 {
+            match self {
+                Self::Create(i) | Self::Write(i, ..) | Self::Truncate(i, _) | Self::Remove(i) => *i,
+            }
+        }
+    }
+
     fn apply(d: &SimData, e: &Effect, mode: ApplyMode) {
         match e {
             Effect::Create(i) => d.create_empty(id(*i)).unwrap(),
             Effect::Write(i, off, b) => d.write_at(id(*i), *off, b, mode).unwrap(),
             Effect::Truncate(i, sz) => d.truncate(id(*i), *sz, mode).unwrap(),
-            Effect::Remove(i) => d.remove(id(*i)).unwrap(),
+            Effect::Remove(i) => d.remove(id(*i), mode).unwrap(),
+        }
+    }
+
+    /// Replays `seq[from..to]` the way the VFS replayer must: `Recovery` only for ids that a
+    /// record at or after the effect (anywhere in `seq`, the journal range) removes.
+    fn replay(d: &SimData, seq: &[Effect], from: usize, to: usize) {
+        for (i, e) in seq.iter().enumerate().take(to).skip(from) {
+            let removed_later = seq
+                .iter()
+                .skip(i)
+                .any(|l| matches!(l, Effect::Remove(r) if *r == e.ino()));
+            apply(d, e, if removed_later { Recovery } else { Steady });
         }
     }
 
@@ -867,7 +1081,7 @@ mod tests {
         rng.next_u64().unwrap() % n
     }
 
-    /// A valid effect sequence: writes and truncates only target live inodes.
+    /// A valid effect sequence: writes, truncates and removes only target live inodes.
     fn generate(rng: &mut SeededRng) -> Vec<Effect> {
         let mut live = [false; 4];
         let mut out = Vec::new();
@@ -875,13 +1089,7 @@ mod tests {
             let slot = usize::try_from(below(rng, 4)).unwrap();
             let ino = u64::try_from(slot).unwrap() + 2;
             let is_live = live.get(slot).copied().unwrap_or(false);
-            let e = if !is_live {
-                if below(rng, 5) == 0 {
-                    Effect::Remove(ino) // removing an absent file
-                } else {
-                    Effect::Create(ino)
-                }
-            } else {
+            let e = if is_live {
                 match below(rng, 8) {
                     0 => Effect::Remove(ino),
                     1 => Effect::Create(ino),
@@ -892,10 +1100,11 @@ mod tests {
                         Effect::Write(ino, below(rng, 12_000), vec![fill; len])
                     }
                 }
+            } else {
+                Effect::Create(ino)
             };
-            let now = !matches!(e, Effect::Remove(_));
             if let Some(l) = live.get_mut(slot) {
-                *l = now;
+                *l = !matches!(e, Effect::Remove(_));
             }
             out.push(e);
         }
@@ -913,7 +1122,16 @@ mod tests {
             .collect()
     }
 
-    fn idempotency_run(seed: u64, mode: CrashMode) {
+    #[derive(Debug, Clone, Copy)]
+    enum Scenario {
+        Crash(CrashMode),
+        /// A failed sync, then a process kill.
+        FailedSyncThenKill,
+        /// A power loss, a partial replay, a second power loss.
+        CrashDuringReplay,
+    }
+
+    fn idempotency_run(seed: u64, scenario: Scenario) {
         let mut rng = SeededRng::new(seed);
         let seq = generate(&mut rng);
         let n = seq.len();
@@ -935,39 +1153,66 @@ mod tests {
                 synced = i + 1;
             }
         }
-        d.crash(mode, &mut rng).unwrap();
-
-        // Recovery replays the whole journal suffix from the last sync point (K + 1).
-        for e in seq.iter().skip(synced) {
-            apply(&d, e, Recovery);
+        match scenario {
+            Scenario::Crash(mode) => d.crash(mode, &mut rng).unwrap(),
+            Scenario::FailedSyncThenKill => {
+                d.fail_sync_in(0).unwrap();
+                assert_eq!(kind(d.sync_dirty()), ErrorKind::Io);
+                d.crash(CrashMode::ProcessKill, &mut rng).unwrap();
+            }
+            Scenario::CrashDuringReplay => {
+                d.crash(CrashMode::PowerLoss, &mut rng).unwrap();
+                let cut = synced
+                    + usize::try_from(below(&mut rng, u64::try_from(n - synced).unwrap() + 1))
+                        .unwrap();
+                replay(&d, &seq, synced, cut);
+                d.crash(CrashMode::PowerLoss, &mut rng).unwrap();
+            }
         }
+
+        // Recovery replays the whole journal suffix from the last good sync point (K + 1).
+        replay(&d, &seq, synced, n);
         d.sync_dirty().unwrap();
-        assert_eq!(snapshot(&d), snapshot(&reference), "seed {seed} {mode:?}");
-        for i in d.files().unwrap() {
+        let ctx = format!("seed {seed} {scenario:?}");
+        assert_eq!(snapshot(&d), snapshot(&reference), "{ctx}");
+        for ino in 1..=6 {
             assert_eq!(
-                d.durable_bytes(i).unwrap().unwrap(),
-                d.read_at(i, 0, 1 << 20).unwrap(),
-                "seed {seed}"
+                d.durable_bytes(id(ino)).unwrap(),
+                reference.durable_bytes(id(ino)).unwrap(),
+                "{ctx} durable {ino}"
             );
         }
         // Applying the whole sequence a second time changes nothing.
-        for e in &seq {
-            apply(&d, e, Recovery);
-        }
-        assert_eq!(snapshot(&d), snapshot(&reference), "seed {seed} twice");
+        replay(&d, &seq, 0, n);
+        d.sync_dirty().unwrap();
+        assert_eq!(snapshot(&d), snapshot(&reference), "{ctx} once more");
     }
 
     #[test]
     fn replay_from_the_last_sync_point_is_idempotent_after_power_loss() {
         for seed in 0..2_000 {
-            idempotency_run(seed, CrashMode::PowerLoss);
+            idempotency_run(seed, Scenario::Crash(CrashMode::PowerLoss));
         }
     }
 
     #[test]
     fn replay_from_the_last_sync_point_is_idempotent_after_process_kill() {
         for seed in 0..500 {
-            idempotency_run(seed, CrashMode::ProcessKill);
+            idempotency_run(seed, Scenario::Crash(CrashMode::ProcessKill));
+        }
+    }
+
+    #[test]
+    fn replay_after_a_failed_sync_and_a_kill_restores_the_reference() {
+        for seed in 0..1_000 {
+            idempotency_run(seed, Scenario::FailedSyncThenKill);
+        }
+    }
+
+    #[test]
+    fn a_second_crash_during_replay_still_converges() {
+        for seed in 0..1_000 {
+            idempotency_run(seed, Scenario::CrashDuringReplay);
         }
     }
 
