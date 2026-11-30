@@ -1,0 +1,1260 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Schema version 1 of the metadata engine: key layout and value codecs (WP-1.5 §2, §3.2, §7.1).
+//!
+//! All integers are big-endian. Every decoder consumes its input exactly: short or trailing input
+//! is [`ErrorKind::Corrupt`]. v1 writes only the prefixes `F`, `N`, `K`, `I` and `D`.
+//!
+//! | Key | Value |
+//! |---|---|
+//! | `F` | [`FormatRecord`] (42 bytes) |
+//! | `N` | `u64` inode-id reservation limit |
+//! | `K` | `u64` data-synced LSN |
+//! | `I` ‖ inode id | [`InodeRecord`] (99 bytes) |
+//! | `D` ‖ parent id ‖ name | [`Dirent`] (9 bytes) |
+
+use std::ops::Bound;
+
+use nerofs_core::error::{Error, ErrorKind, Result};
+use nerofs_core::format::{Access, FormatStamp, FormatSupport};
+use nerofs_core::id::{DatasetId, Generation, InodeId, Lsn};
+use nerofs_core::time::Timestamp;
+
+/// Key prefix of the schema stamp.
+pub const PREFIX_FORMAT: u8 = b'F';
+/// Key prefix of the inode-id reservation limit.
+pub const PREFIX_ALLOC: u8 = b'N';
+/// Key prefix of the data-synced LSN.
+pub const PREFIX_CHECKPOINT: u8 = b'K';
+/// Key prefix of inode records.
+pub const PREFIX_INODE: u8 = b'I';
+/// Key prefix of directory entries.
+pub const PREFIX_DIRENT: u8 = b'D';
+
+/// What this binary understands of the schema stamp (`F`).
+pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
+    min_version: 1,
+    max_version: 1,
+    known_ro_compat: 0,
+    known_incompat: 0,
+};
+
+/// Longest entry name in bytes (PC-3).
+pub const MAX_NAME: usize = 255;
+
+/// Encoded size of a [`FormatRecord`].
+pub const FORMAT_RECORD_LEN: usize = FormatStamp::ENCODED_LEN + 16;
+/// Encoded size of an [`InodeRecord`] in v1.
+pub const INODE_RECORD_LEN: usize = 99;
+/// Encoded size of a [`Dirent`].
+pub const DIRENT_VALUE_LEN: usize = 9;
+/// Encoded size of a [`Timestamp`].
+pub const TIMESTAMP_LEN: usize = 12;
+
+const INODE_RECORD_VERSION: u8 = 1;
+const INODE_KEY_LEN: usize = 9;
+const DIRENT_KEY_PREFIX_LEN: usize = 9;
+
+fn corrupt(msg: &'static str) -> Error {
+    Error::new(ErrorKind::Corrupt, msg)
+}
+
+/// Cursor over an input that must be consumed exactly.
+struct Reader<'a> {
+    rest: &'a [u8],
+    what: &'static str,
+}
+
+impl<'a> Reader<'a> {
+    const fn new(bytes: &'a [u8], what: &'static str) -> Self {
+        Self { rest: bytes, what }
+    }
+
+    fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let (head, rest) = self
+            .rest
+            .split_first_chunk::<N>()
+            .ok_or_else(|| corrupt(self.what))?;
+        self.rest = rest;
+        Ok(*head)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(u8::from_be_bytes(self.take::<1>()?))
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_be_bytes(self.take::<2>()?))
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.take::<4>()?))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(self.take::<8>()?))
+    }
+
+    fn timestamp(&mut self) -> Result<Timestamp> {
+        let secs = i64::from_be_bytes(self.take::<8>()?);
+        let nanos = self.u32()?;
+        Timestamp::new(secs, nanos).ok_or_else(|| corrupt("timestamp nanoseconds out of range"))
+    }
+
+    fn finish(self) -> Result<()> {
+        if self.rest.is_empty() {
+            Ok(())
+        } else {
+            Err(corrupt(self.what))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------------------------
+
+/// The key of the schema stamp.
+#[must_use]
+pub fn format_key() -> Vec<u8> {
+    vec![PREFIX_FORMAT]
+}
+
+/// The key of the inode-id reservation limit.
+#[must_use]
+pub fn alloc_key() -> Vec<u8> {
+    vec![PREFIX_ALLOC]
+}
+
+/// The key of the data-synced LSN.
+#[must_use]
+pub fn checkpoint_key() -> Vec<u8> {
+    vec![PREFIX_CHECKPOINT]
+}
+
+/// The key of one inode record.
+#[must_use]
+pub fn inode_key(id: InodeId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(INODE_KEY_LEN);
+    key.push(PREFIX_INODE);
+    key.extend_from_slice(&id.to_be_bytes());
+    key
+}
+
+/// Parses an inode key.
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] for a wrong prefix or length, or inode id 0.
+pub fn parse_inode_key(key: &[u8]) -> Result<InodeId> {
+    let mut r = Reader::new(key, "inode key has the wrong length");
+    if r.u8()? != PREFIX_INODE {
+        return Err(corrupt("inode key has the wrong prefix"));
+    }
+    let raw = r.u64()?;
+    r.finish()?;
+    InodeId::new(raw).ok_or_else(|| corrupt("inode key holds inode id 0"))
+}
+
+/// The key of one directory entry.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidArgument`] for an empty name, [`ErrorKind::NameTooLong`] above
+/// [`MAX_NAME`]. Other name rules are [`validate_name`]'s business.
+pub fn dirent_key(parent: InodeId, name: &[u8]) -> Result<Vec<u8>> {
+    if name.is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "entry name is empty",
+        ));
+    }
+    if name.len() > MAX_NAME {
+        return Err(Error::new(
+            ErrorKind::NameTooLong,
+            "entry name is longer than 255 bytes",
+        ));
+    }
+    let mut key = Vec::with_capacity(DIRENT_KEY_PREFIX_LEN + name.len());
+    key.push(PREFIX_DIRENT);
+    key.extend_from_slice(&parent.to_be_bytes());
+    key.extend_from_slice(name);
+    Ok(key)
+}
+
+/// Parses a directory-entry key into the parent id and the name.
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] for a wrong prefix, parent id 0, or a name that is empty or longer
+/// than [`MAX_NAME`].
+pub fn parse_dirent_key(key: &[u8]) -> Result<(InodeId, &[u8])> {
+    let mut r = Reader::new(key, "directory entry key is too short");
+    if r.u8()? != PREFIX_DIRENT {
+        return Err(corrupt("directory entry key has the wrong prefix"));
+    }
+    let parent =
+        InodeId::new(r.u64()?).ok_or_else(|| corrupt("directory entry key holds parent id 0"))?;
+    let name = r.rest;
+    if name.is_empty() || name.len() > MAX_NAME {
+        return Err(corrupt(
+            "directory entry key holds a name of invalid length",
+        ));
+    }
+    Ok((parent, name))
+}
+
+fn dir_range_raw(parent: u64) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    let mut start = Vec::with_capacity(DIRENT_KEY_PREFIX_LEN);
+    start.push(PREFIX_DIRENT);
+    start.extend_from_slice(&parent.to_be_bytes());
+    let end = match parent.checked_add(1) {
+        Some(next) => {
+            let mut end = Vec::with_capacity(DIRENT_KEY_PREFIX_LEN);
+            end.push(PREFIX_DIRENT);
+            end.extend_from_slice(&next.to_be_bytes());
+            end
+        }
+        // No `D` key sorts above `D‖0xFF..`; the next prefix byte (`E`) ends the range.
+        None => vec![PREFIX_DIRENT + 1],
+    };
+    (Bound::Included(start), Bound::Excluded(end))
+}
+
+/// The key range holding exactly the entries of directory `parent`: `[D‖p, D‖(p+1))`, and for
+/// `p = u64::MAX` the end is `Excluded([0x45])`.
+#[must_use]
+pub fn dir_range(parent: InodeId) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    dir_range_raw(parent.get())
+}
+
+/// The start bound of a readdir page (WP-1.5 §2.2): `Excluded(D‖p)` for the first page (no key
+/// equals it, names are non-empty) and `Excluded(D‖p‖cursor)` after `cursor`.
+///
+/// # Errors
+///
+/// A cursor that is not a valid name shape fails as [`validate_name`] with
+/// [`NameUse::Other`] does (`.` and `..` included).
+pub fn readdir_start(parent: InodeId, cursor: Option<&[u8]>) -> Result<Bound<Vec<u8>>> {
+    match cursor {
+        None => {
+            let mut key = Vec::with_capacity(DIRENT_KEY_PREFIX_LEN);
+            key.push(PREFIX_DIRENT);
+            key.extend_from_slice(&parent.to_be_bytes());
+            Ok(Bound::Excluded(key))
+        }
+        Some(name) => {
+            validate_name(name, NameUse::Other)?;
+            Ok(Bound::Excluded(dirent_key(parent, name)?))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------------------------
+
+/// What a name is used for; only affects `.`, `..` and the UTF-8 rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NameUse {
+    /// `lookup`: `.` and `..` are legal (the caller resolves them); no UTF-8 check.
+    Lookup,
+    /// A name that will be created (create, mkdir, rename destination): must be UTF-8.
+    NewName,
+    /// Every other operation and a readdir cursor: `.` and `..` are refused; no UTF-8 check.
+    Other,
+}
+
+/// Validates a name in the order of WP-1.5 §7.1.
+///
+/// # Errors
+///
+/// 1. empty: [`ErrorKind::InvalidArgument`]; 2. over 255 bytes: [`ErrorKind::NameTooLong`];
+/// 3. NUL or `/`: [`ErrorKind::InvalidArgument`]; 4. `.` or `..` unless `usage` is
+///    [`NameUse::Lookup`]: [`ErrorKind::InvalidArgument`]; 5. not UTF-8 when `usage` is
+///    [`NameUse::NewName`]: [`ErrorKind::InvalidArgument`].
+pub fn validate_name(name: &[u8], usage: NameUse) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidArgument, "name is empty"));
+    }
+    if name.len() > MAX_NAME {
+        return Err(Error::new(
+            ErrorKind::NameTooLong,
+            "name is longer than 255 bytes",
+        ));
+    }
+    if name.iter().any(|&b| b == 0 || b == b'/') {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "name contains NUL or '/'",
+        ));
+    }
+    if usage != NameUse::Lookup && (name == b"." || name == b"..") {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "'.' and '..' are not valid here",
+        ));
+    }
+    if usage == NameUse::NewName && std::str::from_utf8(name).is_err() {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "new names must be valid UTF-8",
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------------------------
+
+/// Encodes a timestamp: `i64` seconds then `u32` nanoseconds.
+#[must_use]
+pub fn encode_timestamp(t: Timestamp) -> [u8; TIMESTAMP_LEN] {
+    let mut out = [0u8; TIMESTAMP_LEN];
+    let (s, n) = out.split_at_mut(8);
+    s.copy_from_slice(&t.secs().to_be_bytes());
+    n.copy_from_slice(&t.subsec_nanos().to_be_bytes());
+    out
+}
+
+/// Decodes [`encode_timestamp`] output.
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] for a wrong length or nanoseconds of 10^9 or more.
+pub fn decode_timestamp(bytes: &[u8]) -> Result<Timestamp> {
+    let mut r = Reader::new(bytes, "timestamp must be 12 bytes");
+    let t = r.timestamp()?;
+    r.finish()?;
+    Ok(t)
+}
+
+/// Encodes a `u64` value (the `N` limit).
+#[must_use]
+pub fn encode_limit(limit: u64) -> [u8; 8] {
+    limit.to_be_bytes()
+}
+
+/// Decodes the value of `N`.
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] unless `bytes` is exactly 8 bytes.
+pub fn decode_limit(bytes: &[u8]) -> Result<u64> {
+    let mut r = Reader::new(bytes, "u64 value must be 8 bytes");
+    let v = r.u64()?;
+    r.finish()?;
+    Ok(v)
+}
+
+/// Encodes the value of `K`.
+#[must_use]
+pub fn encode_data_lsn(lsn: Lsn) -> [u8; 8] {
+    lsn.get().to_be_bytes()
+}
+
+/// Decodes the value of `K`.
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] unless `bytes` is exactly 8 bytes.
+pub fn decode_data_lsn(bytes: &[u8]) -> Result<Lsn> {
+    decode_limit(bytes).map(Lsn::new)
+}
+
+/// The value of `F`: schema stamp and dataset id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FormatRecord {
+    /// Schema stamp.
+    pub stamp: FormatStamp,
+    /// The dataset this metadata belongs to.
+    pub dataset: DatasetId,
+}
+
+impl FormatRecord {
+    /// The record a new dataset starts with: current schema version, no feature bits.
+    #[must_use]
+    pub const fn current(dataset: DatasetId) -> Self {
+        Self {
+            stamp: FormatStamp::current(SCHEMA_FORMAT),
+            dataset,
+        }
+    }
+
+    /// Encodes as stamp (26 bytes) then dataset id (16 bytes).
+    #[must_use]
+    pub fn encode(&self) -> [u8; FORMAT_RECORD_LEN] {
+        let mut out = [0u8; FORMAT_RECORD_LEN];
+        let (s, d) = out.split_at_mut(FormatStamp::ENCODED_LEN);
+        s.copy_from_slice(&self.stamp.encode());
+        d.copy_from_slice(&self.dataset.to_bytes());
+        out
+    }
+
+    /// Decodes [`Self::encode`] output.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Corrupt`] unless `bytes` is exactly 42 bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes, "format record must be 42 bytes");
+        let stamp = r.take::<{ FormatStamp::ENCODED_LEN }>()?;
+        let dataset = r.take::<16>()?;
+        r.finish()?;
+        Ok(Self {
+            stamp: FormatStamp::decode(&stamp)?,
+            dataset: DatasetId::from_bytes(dataset),
+        })
+    }
+
+    /// The open-time check of WP-1.5 §2 against [`SCHEMA_FORMAT`] and the configured dataset.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::UnsupportedFormat`] for a newer version or an unknown `incompat` bit (the
+    /// stamp is checked first); [`ErrorKind::Corrupt`] for a different dataset id. An unknown
+    /// `ro_compat` bit yields [`Access::ReadOnly`].
+    pub fn check(&self, configured: DatasetId) -> Result<Access> {
+        let access = self.stamp.check(SCHEMA_FORMAT)?;
+        if self.dataset != configured {
+            return Err(corrupt("schema stamp belongs to a different dataset"));
+        }
+        Ok(access)
+    }
+}
+
+/// The type of an inode, as stored in inode records and directory entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileType {
+    /// Regular file.
+    Regular = 1,
+    /// Directory.
+    Directory = 2,
+}
+
+impl FileType {
+    /// The stored byte.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes the stored byte; 3..=5 are reserved (symlink, fifo, socket) and unknown in v1.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Corrupt`] for every value except 1 and 2.
+    pub fn from_u8(raw: u8) -> Result<Self> {
+        match raw {
+            1 => Ok(Self::Regular),
+            2 => Ok(Self::Directory),
+            3..=5 => Err(corrupt("inode type is reserved and unsupported in v1")),
+            _ => Err(corrupt("unknown inode type")),
+        }
+    }
+}
+
+/// Where the bytes of a file live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Locator {
+    /// No locator (directories).
+    None = 0,
+    /// Native data plane, file named by inode id (regular files).
+    NativeById = 1,
+}
+
+impl Locator {
+    /// The stored tag.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes the stored tag.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Corrupt`] for an unknown tag.
+    pub fn from_u8(raw: u8) -> Result<Self> {
+        match raw {
+            0 => Ok(Self::None),
+            1 => Ok(Self::NativeById),
+            _ => Err(corrupt("unknown locator tag")),
+        }
+    }
+}
+
+/// The value of `I`: one inode (WP-1.5 §2.1), 99 bytes in v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InodeRecord {
+    /// Inode type.
+    pub file_type: FileType,
+    /// Permission bits only, at most `0o7777`.
+    pub mode: u32,
+    /// Owner (stored, not enforced).
+    pub uid: u32,
+    /// Group (stored, not enforced).
+    pub gid: u32,
+    /// File: bytes; directory: number of entries.
+    pub size: u64,
+    /// File: 1; directory: 2 + subdirectories.
+    pub nlink: u32,
+    /// Generation.
+    pub generation: Generation,
+    /// Per-inode change counter.
+    pub change: u64,
+    /// Directory: parent id (root: 1); file: `None` (stored as 0).
+    pub parent: Option<InodeId>,
+    /// Access time.
+    pub atime: Timestamp,
+    /// Modification time.
+    pub mtime: Timestamp,
+    /// Change time.
+    pub ctime: Timestamp,
+    /// Birth time.
+    pub btime: Timestamp,
+    /// Data locator.
+    pub locator: Locator,
+}
+
+impl InodeRecord {
+    /// Largest legal `mode`.
+    pub const MAX_MODE: u32 = 0o7777;
+
+    /// Encodes the record. The caller is responsible for `mode <= MAX_MODE`; a larger mode
+    /// encodes but fails to decode.
+    #[must_use]
+    pub fn encode(&self) -> [u8; INODE_RECORD_LEN] {
+        let mut out = Vec::with_capacity(INODE_RECORD_LEN);
+        out.push(INODE_RECORD_VERSION);
+        out.push(self.file_type.as_u8());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&self.mode.to_be_bytes());
+        out.extend_from_slice(&self.uid.to_be_bytes());
+        out.extend_from_slice(&self.gid.to_be_bytes());
+        out.extend_from_slice(&self.size.to_be_bytes());
+        out.extend_from_slice(&self.nlink.to_be_bytes());
+        out.extend_from_slice(&self.generation.get().to_be_bytes());
+        out.extend_from_slice(&self.change.to_be_bytes());
+        out.extend_from_slice(&self.parent.map_or(0, InodeId::get).to_be_bytes());
+        for t in [self.atime, self.mtime, self.ctime, self.btime] {
+            out.extend_from_slice(&encode_timestamp(t));
+        }
+        out.push(self.locator.as_u8());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        let mut arr = [0u8; INODE_RECORD_LEN];
+        let n = out.len().min(INODE_RECORD_LEN);
+        if let (Some(dst), Some(src)) = (arr.get_mut(..n), out.get(..n)) {
+            dst.copy_from_slice(src);
+        }
+        arr
+    }
+
+    /// Decodes [`Self::encode`] output.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::UnsupportedFormat`] for a record version other than 1.
+    /// [`ErrorKind::Corrupt`] for short or trailing input, an unknown type or locator tag,
+    /// non-zero flags, mode above `0o7777`, nanoseconds of 10^9 or more, or a non-zero locator
+    /// length.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes, "inode record must be 99 bytes");
+        let version = r.u8()?;
+        if version != INODE_RECORD_VERSION {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFormat,
+                format!("inode record version {version} is not supported (expected 1)"),
+            ));
+        }
+        let file_type = FileType::from_u8(r.u8()?)?;
+        if r.u16()? != 0 {
+            return Err(corrupt("inode record flags must be 0 in v1"));
+        }
+        let mode = r.u32()?;
+        if mode > Self::MAX_MODE {
+            return Err(corrupt("inode record mode exceeds 0o7777"));
+        }
+        let uid = r.u32()?;
+        let gid = r.u32()?;
+        let size = r.u64()?;
+        let nlink = r.u32()?;
+        let generation = Generation::new(r.u32()?);
+        let change = r.u64()?;
+        let parent = InodeId::new(r.u64()?);
+        let atime = r.timestamp()?;
+        let mtime = r.timestamp()?;
+        let ctime = r.timestamp()?;
+        let btime = r.timestamp()?;
+        let locator = Locator::from_u8(r.u8()?)?;
+        if r.u16()? != 0 {
+            return Err(corrupt("inode record locator length must be 0 in v1"));
+        }
+        r.finish()?;
+        Ok(Self {
+            file_type,
+            mode,
+            uid,
+            gid,
+            size,
+            nlink,
+            generation,
+            change,
+            parent,
+            atime,
+            mtime,
+            ctime,
+            btime,
+            locator,
+        })
+    }
+}
+
+/// The value of `D`: child id and its type byte (9 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Dirent {
+    /// The child inode.
+    pub child: InodeId,
+    /// Equals the child's inode type.
+    pub file_type: FileType,
+}
+
+impl Dirent {
+    /// Encodes as child id (8 bytes) then type (1 byte).
+    #[must_use]
+    pub fn encode(&self) -> [u8; DIRENT_VALUE_LEN] {
+        let mut out = [0u8; DIRENT_VALUE_LEN];
+        let (c, t) = out.split_at_mut(8);
+        c.copy_from_slice(&self.child.to_be_bytes());
+        if let Some(b) = t.first_mut() {
+            *b = self.file_type.as_u8();
+        }
+        out
+    }
+
+    /// Decodes [`Self::encode`] output.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Corrupt`] for a wrong length, child id 0 or an unknown type.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes, "directory entry value must be 9 bytes");
+        let child = InodeId::new(r.u64()?).ok_or_else(|| corrupt("directory entry child is 0"))?;
+        let file_type = FileType::from_u8(r.u8()?)?;
+        r.finish()?;
+        Ok(Self { child, file_type })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{bounds_valid, in_bounds};
+
+    fn id(n: u64) -> InodeId {
+        InodeId::new(n).unwrap()
+    }
+
+    fn kind<T: std::fmt::Debug>(r: Result<T>) -> ErrorKind {
+        r.unwrap_err().kind()
+    }
+
+    fn ts(s: i64, n: u32) -> Timestamp {
+        Timestamp::new(s, n).unwrap()
+    }
+
+    fn as_ref_bound(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+        match b {
+            Bound::Included(v) => Bound::Included(v.as_slice()),
+            Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+
+    fn sample_inode() -> InodeRecord {
+        InodeRecord {
+            file_type: FileType::Regular,
+            mode: 0o644,
+            uid: 1000,
+            gid: 100,
+            size: 0x0102_0304_0506_0708,
+            nlink: 1,
+            generation: Generation::INITIAL,
+            change: 7,
+            parent: None,
+            atime: ts(1, 2),
+            mtime: ts(3, 4),
+            ctime: ts(5, 6),
+            btime: ts(-7, 8),
+            locator: Locator::NativeById,
+        }
+    }
+
+    fn sample_inode_bytes() -> Vec<u8> {
+        let mut v = vec![1, 1, 0, 0];
+        v.extend_from_slice(&[0, 0, 0x01, 0xA4]); // mode 0o644
+        v.extend_from_slice(&1000u32.to_be_bytes());
+        v.extend_from_slice(&100u32.to_be_bytes());
+        v.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        v.extend_from_slice(&1u32.to_be_bytes());
+        v.extend_from_slice(&0u32.to_be_bytes());
+        v.extend_from_slice(&7u64.to_be_bytes());
+        v.extend_from_slice(&0u64.to_be_bytes());
+        for (s, n) in [(1i64, 2u32), (3, 4), (5, 6), (-7, 8)] {
+            v.extend_from_slice(&s.to_be_bytes());
+            v.extend_from_slice(&n.to_be_bytes());
+        }
+        v.push(1);
+        v.extend_from_slice(&[0, 0]);
+        v
+    }
+
+    fn mutate(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut v = sample_inode_bytes();
+        f(&mut v);
+        v
+    }
+
+    #[test]
+    fn constants() {
+        assert_eq!(PREFIX_FORMAT, 0x46);
+        assert_eq!(PREFIX_ALLOC, 0x4E);
+        assert_eq!(PREFIX_CHECKPOINT, 0x4B);
+        assert_eq!(PREFIX_INODE, 0x49);
+        assert_eq!(PREFIX_DIRENT, 0x44);
+        assert_eq!(MAX_NAME, 255);
+        assert_eq!(sample_inode_bytes().len(), INODE_RECORD_LEN);
+        assert_eq!(SCHEMA_FORMAT.min_version, 1);
+        assert_eq!(SCHEMA_FORMAT.max_version, 1);
+        assert_eq!(SCHEMA_FORMAT.known_ro_compat, 0);
+        assert_eq!(SCHEMA_FORMAT.known_incompat, 0);
+    }
+
+    #[test]
+    fn golden_keys() {
+        assert_eq!(format_key(), [0x46]);
+        assert_eq!(alloc_key(), [0x4E]);
+        assert_eq!(checkpoint_key(), [0x4B]);
+        assert_eq!(inode_key(id(1)), [0x49, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(
+            inode_key(id(0x0102_0304_0506_0708)),
+            [0x49, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(
+            dirent_key(id(2), b"ab").unwrap(),
+            [0x44, 0, 0, 0, 0, 0, 0, 0, 2, b'a', b'b']
+        );
+        assert_eq!(dirent_key(id(1), &[b'x'; 255]).unwrap().len(), 264);
+        assert_eq!(dirent_key(id(1), b"x").unwrap().len(), 10);
+    }
+
+    #[test]
+    fn key_round_trips_and_rejections() {
+        for n in [1, 2, 255, 256, u64::MAX] {
+            assert_eq!(parse_inode_key(&inode_key(id(n))).unwrap(), id(n));
+            let k = dirent_key(id(n), b"name").unwrap();
+            assert_eq!(parse_dirent_key(&k).unwrap(), (id(n), &b"name"[..]));
+        }
+        assert_eq!(kind(parse_inode_key(&[])), ErrorKind::Corrupt);
+        assert_eq!(kind(parse_inode_key(&[0x49; 8])), ErrorKind::Corrupt);
+        assert_eq!(kind(parse_inode_key(&[0x49; 10])), ErrorKind::Corrupt);
+        assert_eq!(
+            kind(parse_inode_key(&[0x4A, 0, 0, 0, 0, 0, 0, 0, 1])),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            kind(parse_inode_key(&[0x49, 0, 0, 0, 0, 0, 0, 0, 0])),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(kind(parse_dirent_key(&[])), ErrorKind::Corrupt);
+        assert_eq!(kind(parse_dirent_key(&[0x44; 9])), ErrorKind::Corrupt);
+        assert_eq!(
+            kind(parse_dirent_key(&[0x44, 0, 0, 0, 0, 0, 0, 0, 0, b'a'])),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            kind(parse_dirent_key(&[0x43, 0, 0, 0, 0, 0, 0, 0, 1, b'a'])),
+            ErrorKind::Corrupt
+        );
+        let mut long = vec![0x44, 0, 0, 0, 0, 0, 0, 0, 1];
+        long.extend_from_slice(&[b'a'; 256]);
+        assert_eq!(kind(parse_dirent_key(&long)), ErrorKind::Corrupt);
+        assert_eq!(kind(dirent_key(id(1), b"")), ErrorKind::InvalidArgument);
+        assert_eq!(
+            kind(dirent_key(id(1), &[b'a'; 256])),
+            ErrorKind::NameTooLong
+        );
+    }
+
+    #[test]
+    fn key_order_equals_parent_then_name_order() {
+        let parents = [1u64, 2, 255, 256, 257, 1 << 32, u64::MAX - 1, u64::MAX];
+        let names: [&[u8]; 8] = [b"a", b"b", b"ab", b"abc", b"B", b"\xff", b"\x01", b"a\x01"];
+        let mut tuples = Vec::new();
+        for &p in &parents {
+            for n in names {
+                tuples.push((p, n.to_vec()));
+            }
+        }
+        let mut by_key: Vec<_> = tuples
+            .iter()
+            .map(|(p, n)| (dirent_key(id(*p), n).unwrap(), (*p, n.clone())))
+            .collect();
+        by_key.sort();
+        tuples.sort();
+        let from_keys: Vec<_> = by_key.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(from_keys, tuples);
+    }
+
+    #[test]
+    fn dir_range_bounds_checked_against_real_keys() {
+        // Parent 0 is not an InodeId; the raw helper still has to be right for it.
+        let (s0, e0) = dir_range_raw(0);
+        assert_eq!(s0, Bound::Included(vec![0x44, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(e0, Bound::Excluded(vec![0x44, 0, 0, 0, 0, 0, 0, 0, 1]));
+        let mut raw0_key = vec![0x44, 0, 0, 0, 0, 0, 0, 0, 0, b'a'];
+        assert!(in_bounds(&raw0_key, as_ref_bound(&s0), as_ref_bound(&e0)));
+        raw0_key[8] = 1;
+        assert!(!in_bounds(&raw0_key, as_ref_bound(&s0), as_ref_bound(&e0)));
+
+        let (s1, e1) = dir_range(id(1));
+        assert_eq!(s1, Bound::Included(vec![0x44, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert_eq!(e1, Bound::Excluded(vec![0x44, 0, 0, 0, 0, 0, 0, 0, 2]));
+
+        let (sm, em) = dir_range(id(u64::MAX));
+        assert_eq!(
+            sm,
+            Bound::Included(vec![0x44, 255, 255, 255, 255, 255, 255, 255, 255])
+        );
+        assert_eq!(em, Bound::Excluded(vec![0x45]));
+
+        let all_parents = [1u64, 2, 3, u64::MAX - 1, u64::MAX];
+        let names: [&[u8]; 4] = [b"a", b"zzz", b"\xff\xff", &[0xff; 255]];
+        let mut keys = Vec::new();
+        for &p in &all_parents {
+            for n in names {
+                keys.push((p, dirent_key(id(p), n).unwrap()));
+            }
+        }
+        let foreign = [
+            format_key(),
+            alloc_key(),
+            checkpoint_key(),
+            inode_key(id(1)),
+            inode_key(id(u64::MAX)),
+            vec![0x43],
+            vec![0x44],
+            vec![0x45],
+            vec![0x45, 0],
+            vec![0xff],
+        ];
+        for &p in &all_parents {
+            let (s, e) = dir_range(id(p));
+            let (s, e) = (as_ref_bound(&s), as_ref_bound(&e));
+            assert!(bounds_valid(s, e));
+            for (kp, k) in &keys {
+                assert_eq!(in_bounds(k, s, e), *kp == p, "parent {p} key {k:?}");
+            }
+            for k in &foreign {
+                assert!(!in_bounds(k, s, e), "parent {p} foreign {k:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn readdir_start_bounds() {
+        let first = readdir_start(id(5), None).unwrap();
+        assert_eq!(first, Bound::Excluded(vec![0x44, 0, 0, 0, 0, 0, 0, 0, 5]));
+        let (_, end) = dir_range(id(5));
+        let end = as_ref_bound(&end);
+        let k_low = dirent_key(id(5), b"\x01").unwrap();
+        assert!(in_bounds(&k_low, as_ref_bound(&first), end));
+
+        let after = readdir_start(id(5), Some(b"m")).unwrap();
+        assert_eq!(
+            after,
+            Bound::Excluded(vec![0x44, 0, 0, 0, 0, 0, 0, 0, 5, b'm'])
+        );
+        let a = as_ref_bound(&after);
+        assert!(!in_bounds(&dirent_key(id(5), b"m").unwrap(), a, end));
+        assert!(in_bounds(&dirent_key(id(5), b"ma").unwrap(), a, end));
+        assert!(in_bounds(&dirent_key(id(5), b"n").unwrap(), a, end));
+        assert!(!in_bounds(&dirent_key(id(5), b"l").unwrap(), a, end));
+        assert!(!in_bounds(&dirent_key(id(6), b"a").unwrap(), a, end));
+
+        assert_eq!(
+            kind(readdir_start(id(5), Some(b""))),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            kind(readdir_start(id(5), Some(b"."))),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            kind(readdir_start(id(5), Some(b".."))),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            kind(readdir_start(id(5), Some(b"a/b"))),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            kind(readdir_start(id(5), Some(&[b'a'; 256]))),
+            ErrorKind::NameTooLong
+        );
+        // Non-UTF-8 cursors are accepted (existing names may be arbitrary bytes).
+        assert!(readdir_start(id(5), Some(b"\xff")).is_ok());
+    }
+
+    #[test]
+    fn name_rules_in_precedence_order() {
+        use NameUse::{Lookup, NewName, Other};
+        for u in [Lookup, NewName, Other] {
+            assert_eq!(kind(validate_name(b"", u)), ErrorKind::InvalidArgument);
+            assert!(validate_name(&[b'a'; 255], u).is_ok());
+            assert_eq!(kind(validate_name(&[b'a'; 256], u)), ErrorKind::NameTooLong);
+            assert_eq!(kind(validate_name(b"a\0b", u)), ErrorKind::InvalidArgument);
+            assert_eq!(kind(validate_name(b"a/b", u)), ErrorKind::InvalidArgument);
+            assert_eq!(kind(validate_name(b"/", u)), ErrorKind::InvalidArgument);
+            assert!(validate_name(b"plain", u).is_ok());
+            assert!(validate_name(b"...", u).is_ok());
+            // Rule 2 beats rule 3.
+            let mut long_nul = vec![0u8; 256];
+            long_nul.push(b'/');
+            assert_eq!(kind(validate_name(&long_nul, u)), ErrorKind::NameTooLong);
+        }
+        // Rule 4.
+        assert!(validate_name(b".", Lookup).is_ok());
+        assert!(validate_name(b"..", Lookup).is_ok());
+        for u in [NewName, Other] {
+            assert_eq!(kind(validate_name(b".", u)), ErrorKind::InvalidArgument);
+            assert_eq!(kind(validate_name(b"..", u)), ErrorKind::InvalidArgument);
+        }
+        // Rule 5.
+        assert_eq!(
+            kind(validate_name(b"\xff", NewName)),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            kind(validate_name(b"\xc3\x28", NewName)),
+            ErrorKind::InvalidArgument
+        );
+        assert!(validate_name(b"\xff", Lookup).is_ok());
+        assert!(validate_name(b"\xff", Other).is_ok());
+        assert!(validate_name("caf\u{e9}".as_bytes(), NewName).is_ok());
+        // Rule 3 beats rule 5.
+        assert_eq!(
+            kind(validate_name(b"\xff/", NewName)),
+            ErrorKind::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn timestamp_codec() {
+        let t = ts(-1, 999_999_999);
+        let enc = encode_timestamp(t);
+        assert_eq!(
+            enc,
+            [
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3B, 0x9A, 0xC9, 0xFF
+            ]
+        );
+        assert_eq!(decode_timestamp(&enc).unwrap(), t);
+        assert_eq!(
+            encode_timestamp(ts(0x0102_0304_0506_0708, 0x0A0B_0C0D)),
+            [1, 2, 3, 4, 5, 6, 7, 8, 0x0A, 0x0B, 0x0C, 0x0D]
+        );
+        for secs in [i64::MIN, -1, 0, 1, i64::MAX] {
+            let t = ts(secs, 5);
+            assert_eq!(decode_timestamp(&encode_timestamp(t)).unwrap(), t);
+        }
+        let mut bad = [0u8; 12];
+        bad[8..].copy_from_slice(&1_000_000_000u32.to_be_bytes());
+        assert_eq!(kind(decode_timestamp(&bad)), ErrorKind::Corrupt);
+        bad[8..].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(kind(decode_timestamp(&bad)), ErrorKind::Corrupt);
+        assert_eq!(kind(decode_timestamp(&[0; 11])), ErrorKind::Corrupt);
+        assert_eq!(kind(decode_timestamp(&[0; 13])), ErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn u64_values() {
+        assert_eq!(
+            encode_limit(0x0102_0304_0506_0708),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(
+            decode_limit(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap(),
+            0x0102_0304_0506_0708
+        );
+        assert_eq!(encode_data_lsn(Lsn::new(9)), [0, 0, 0, 0, 0, 0, 0, 9]);
+        assert_eq!(
+            decode_data_lsn(&[0, 0, 0, 0, 0, 0, 0, 9]).unwrap(),
+            Lsn::new(9)
+        );
+        for n in [0usize, 7, 9] {
+            assert_eq!(kind(decode_limit(&vec![0; n])), ErrorKind::Corrupt);
+            assert_eq!(kind(decode_data_lsn(&vec![0; n])), ErrorKind::Corrupt);
+        }
+    }
+
+    #[test]
+    fn format_record_golden_and_corrupt() {
+        let ds = DatasetId::from_bytes([0xAB; 16]);
+        let rec = FormatRecord::current(ds);
+        let enc = rec.encode();
+        assert_eq!(enc.len(), 42);
+        let mut expected = vec![0, 1];
+        expected.extend_from_slice(&[0; 24]);
+        expected.extend_from_slice(&[0xAB; 16]);
+        assert_eq!(enc.as_slice(), expected.as_slice());
+        assert_eq!(FormatRecord::decode(&enc).unwrap(), rec);
+        assert_eq!(kind(FormatRecord::decode(&enc[..41])), ErrorKind::Corrupt);
+        let mut long = enc.to_vec();
+        long.push(0);
+        assert_eq!(kind(FormatRecord::decode(&long)), ErrorKind::Corrupt);
+        assert_eq!(kind(FormatRecord::decode(&[])), ErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn format_check_outcomes() {
+        let ds = DatasetId::from_bytes([1; 16]);
+        let other = DatasetId::from_bytes([2; 16]);
+        let base = FormatRecord::current(ds);
+        assert_eq!(base.check(ds).unwrap(), Access::ReadWrite);
+
+        let with = |stamp: FormatStamp| FormatRecord { stamp, ..base };
+        let newer = with(FormatStamp {
+            version: 2,
+            ..base.stamp
+        });
+        assert_eq!(kind(newer.check(ds)), ErrorKind::UnsupportedFormat);
+        let older = with(FormatStamp {
+            version: 0,
+            ..base.stamp
+        });
+        assert_eq!(kind(older.check(ds)), ErrorKind::UnsupportedFormat);
+        let incompat = with(FormatStamp {
+            incompat: 1 << 40,
+            ..base.stamp
+        });
+        assert_eq!(kind(incompat.check(ds)), ErrorKind::UnsupportedFormat);
+        let ro = with(FormatStamp {
+            ro_compat: 1,
+            ..base.stamp
+        });
+        assert_eq!(ro.check(ds).unwrap(), Access::ReadOnly);
+        let compat = with(FormatStamp {
+            compat: u64::MAX,
+            ..base.stamp
+        });
+        assert_eq!(compat.check(ds).unwrap(), Access::ReadWrite);
+
+        assert_eq!(kind(base.check(other)), ErrorKind::Corrupt);
+        assert_eq!(kind(ro.check(other)), ErrorKind::Corrupt);
+        // Version refusal wins over a dataset mismatch.
+        assert_eq!(kind(newer.check(other)), ErrorKind::UnsupportedFormat);
+    }
+
+    #[test]
+    fn inode_golden_and_round_trip() {
+        let rec = sample_inode();
+        let enc = rec.encode();
+        assert_eq!(enc.len(), 99);
+        assert_eq!(enc.as_slice(), sample_inode_bytes().as_slice());
+        assert_eq!(InodeRecord::decode(&enc).unwrap(), rec);
+
+        let dir = InodeRecord {
+            file_type: FileType::Directory,
+            mode: 0o7777,
+            parent: Some(InodeId::ROOT),
+            locator: Locator::None,
+            nlink: 2,
+            generation: Generation::new(3),
+            ..rec
+        };
+        let enc = dir.encode();
+        assert_eq!(enc.get(1), Some(&2));
+        assert_eq!(enc.get(28..32), Some(&[0, 0, 0, 3][..]));
+        assert_eq!(enc.get(40..48), Some(&[0, 0, 0, 0, 0, 0, 0, 1][..]));
+        assert_eq!(enc.get(96), Some(&0));
+        assert_eq!(InodeRecord::decode(&enc).unwrap(), dir);
+    }
+
+    #[test]
+    fn inode_corrupt_cases() {
+        let good = sample_inode_bytes();
+        assert_eq!(kind(InodeRecord::decode(&[])), ErrorKind::Corrupt);
+        for n in 1..good.len() {
+            assert_eq!(
+                kind(InodeRecord::decode(&good[..n])),
+                ErrorKind::Corrupt,
+                "len {n}"
+            );
+        }
+        let mut long = good.clone();
+        long.push(0);
+        assert_eq!(kind(InodeRecord::decode(&long)), ErrorKind::Corrupt);
+        for t in [0u8, 3, 4, 5, 6, 255] {
+            assert_eq!(
+                kind(InodeRecord::decode(&mutate(|v| v[1] = t))),
+                ErrorKind::Corrupt
+            );
+        }
+        assert_eq!(
+            kind(InodeRecord::decode(&mutate(|v| v[2] = 1))),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            kind(InodeRecord::decode(&mutate(|v| v[3] = 1))),
+            ErrorKind::Corrupt
+        );
+        let set_mode = |m: u32| mutate(|v| v[4..8].copy_from_slice(&m.to_be_bytes()));
+        assert!(InodeRecord::decode(&set_mode(0o7777)).is_ok());
+        assert_eq!(
+            kind(InodeRecord::decode(&set_mode(0o10000))),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            kind(InodeRecord::decode(&set_mode(u32::MAX))),
+            ErrorKind::Corrupt
+        );
+        for off in [48usize, 60, 72, 84] {
+            let bad = mutate(|v| {
+                v[off + 8..off + 12].copy_from_slice(&1_000_000_000u32.to_be_bytes());
+            });
+            assert_eq!(kind(InodeRecord::decode(&bad)), ErrorKind::Corrupt);
+        }
+        assert_eq!(
+            kind(InodeRecord::decode(&mutate(|v| v[96] = 2))),
+            ErrorKind::Corrupt
+        );
+        let bad_len = mutate(|v| v[97..99].copy_from_slice(&1u16.to_be_bytes()));
+        assert_eq!(kind(InodeRecord::decode(&bad_len)), ErrorKind::Corrupt);
+        let with_body = mutate(|v| {
+            v[97..99].copy_from_slice(&2u16.to_be_bytes());
+            v.extend_from_slice(&[9, 9]);
+        });
+        assert_eq!(kind(InodeRecord::decode(&with_body)), ErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn inode_unknown_version_is_unsupported_format() {
+        for ver in [0u8, 2, 255] {
+            assert_eq!(
+                kind(InodeRecord::decode(&mutate(|v| v[0] = ver))),
+                ErrorKind::UnsupportedFormat
+            );
+        }
+        assert_eq!(
+            kind(InodeRecord::decode(&[2])),
+            ErrorKind::UnsupportedFormat
+        );
+        assert_eq!(
+            kind(InodeRecord::decode(&[2; 200])),
+            ErrorKind::UnsupportedFormat
+        );
+    }
+
+    #[test]
+    fn dirent_golden_and_corrupt() {
+        let d = Dirent {
+            child: id(0x0102),
+            file_type: FileType::Directory,
+        };
+        let enc = d.encode();
+        assert_eq!(enc, [0, 0, 0, 0, 0, 0, 1, 2, 2]);
+        assert_eq!(Dirent::decode(&enc).unwrap(), d);
+        let f = Dirent {
+            child: id(9),
+            file_type: FileType::Regular,
+        };
+        assert_eq!(f.encode(), [0, 0, 0, 0, 0, 0, 0, 9, 1]);
+        assert_eq!(Dirent::decode(&f.encode()).unwrap(), f);
+        assert_eq!(kind(Dirent::decode(&enc[..8])), ErrorKind::Corrupt);
+        assert_eq!(kind(Dirent::decode(&[])), ErrorKind::Corrupt);
+        let mut long = enc.to_vec();
+        long.push(0);
+        assert_eq!(kind(Dirent::decode(&long)), ErrorKind::Corrupt);
+        for t in [0u8, 3, 5, 9] {
+            assert_eq!(
+                kind(Dirent::decode(&[0, 0, 0, 0, 0, 0, 0, 1, t])),
+                ErrorKind::Corrupt
+            );
+        }
+        assert_eq!(
+            kind(Dirent::decode(&[0, 0, 0, 0, 0, 0, 0, 0, 1])),
+            ErrorKind::Corrupt
+        );
+    }
+
+    #[test]
+    fn file_type_and_locator_codes() {
+        assert_eq!(FileType::Regular.as_u8(), 1);
+        assert_eq!(FileType::Directory.as_u8(), 2);
+        assert_eq!(Locator::None.as_u8(), 0);
+        assert_eq!(Locator::NativeById.as_u8(), 1);
+        assert_eq!(kind(FileType::from_u8(4)), ErrorKind::Corrupt);
+        assert_eq!(kind(Locator::from_u8(7)), ErrorKind::Corrupt);
+    }
+
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    #[test]
+    fn decoders_never_panic_on_arbitrary_bytes() {
+        let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
+        let seeds: [Vec<u8>; 3] = [
+            sample_inode_bytes(),
+            FormatRecord::current(DatasetId::from_bytes([3; 16]))
+                .encode()
+                .to_vec(),
+            vec![0x44, 0, 0, 0, 0, 0, 0, 0, 1, b'a'],
+        ];
+        for round in 0..30_000u32 {
+            let len = (rng.next() % 130) as usize;
+            let mut buf: Vec<u8> = (0..len).map(|_| rng.next().to_le_bytes()[0]).collect();
+            // Every third round mutates a valid encoding, to get past the first checks.
+            if round % 3 == 0 {
+                let mut m = seeds[(round / 3) as usize % seeds.len()].clone();
+                for _ in 0..=(rng.next() % 3) {
+                    let i = (rng.next() as usize) % m.len();
+                    m[i] = rng.next().to_le_bytes()[0];
+                }
+                if rng.next().is_multiple_of(4) {
+                    m.truncate((rng.next() as usize) % (m.len() + 1));
+                }
+                buf = m;
+            }
+            let _ = decode_timestamp(&buf);
+            let _ = decode_limit(&buf);
+            let _ = decode_data_lsn(&buf);
+            let _ = parse_inode_key(&buf);
+            let _ = parse_dirent_key(&buf);
+            for u in [NameUse::Lookup, NameUse::NewName, NameUse::Other] {
+                let _ = validate_name(&buf, u);
+            }
+            // Anything that decodes must re-encode to the same bytes.
+            if let Ok(r) = InodeRecord::decode(&buf) {
+                assert_eq!(r.encode().as_slice(), buf.as_slice());
+            }
+            if let Ok(r) = Dirent::decode(&buf) {
+                assert_eq!(r.encode().as_slice(), buf.as_slice());
+            }
+            if let Ok(r) = FormatRecord::decode(&buf) {
+                assert_eq!(r.encode().as_slice(), buf.as_slice());
+            }
+        }
+    }
+}
