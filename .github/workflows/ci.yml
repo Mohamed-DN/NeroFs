@@ -108,6 +108,8 @@ jobs:
         run: cargo +"$NIGHTLY" fuzz run journal_record -- -max_total_time=60
       - name: journal recovery, 60 s
         run: cargo +"$NIGHTLY" fuzz run journal_recover -- -max_total_time=60
+      - name: vfs record decoder, 60 s
+        run: cargo +"$NIGHTLY" fuzz run vfs_record_decode -- -max_total_time=60
       - name: keep the crashing input
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

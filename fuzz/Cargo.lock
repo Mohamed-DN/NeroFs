@@ -144,6 +144,7 @@ dependencies = [
  "libfuzzer-sys",
  "nerofs-core",
  "nerofs-journal",
+ "nerofs-vfs",
 ]
 
 [[package]]
@@ -151,6 +152,13 @@ name = "nerofs-journal"
 version = "0.0.0"
 dependencies = [
  "crc32c",
+ "nerofs-core",
+]
+
+[[package]]
+name = "nerofs-vfs"
+version = "0.0.0"
+dependencies = [
  "nerofs-core",
 ]
 

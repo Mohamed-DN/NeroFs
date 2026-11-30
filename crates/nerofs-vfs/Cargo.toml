@@ -11,6 +11,10 @@ publish.workspace = true
 
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
+nerofs-core = { path = "../nerofs-core" }
+
+[dev-dependencies]
+nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
 
 [lints]
 workspace = true
