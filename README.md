@@ -409,3 +409,13 @@ any license, while NeroFS itself stays AGPL. Contributions use the DCO sign-off 
 Details and what may enter the codebase: [license compliance](docs/LICENSE_COMPLIANCE.md).
 
 Copyright (C) 2026 Mohamed-DN and NeroFS contributors.
+
+<!-- BEGIN MOHAMED-DN PROJECT CONTEXT -->
+## Project context
+
+NeroFS is the storage project in my NERO vision. Its implemented foundations do not yet provide a working file service; the project status ledger defines current scope.
+
+Related work: [NeroNet](https://github.com/Mohamed-DN/neronet-proxy) (networking under development; adapter integration planned) · [NeroOS](https://github.com/Mohamed-DN/NeroOS) (long-term vision only).
+
+[About Mohamed and the full project map](https://github.com/Mohamed-DN)
+<!-- END MOHAMED-DN PROJECT CONTEXT -->
