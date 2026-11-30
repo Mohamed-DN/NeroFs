@@ -9,8 +9,20 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+# In-memory reference engine and the conformance suite, for tests of this and other crates.
+test-util = ["nerofs-core/test-util"]
+
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
+nerofs-core = { path = "../nerofs-core" }
+# Production metadata engine chosen by the WP-1.3b spike (ADR-0004 amendment).
+redb = "5.0.0"
+
+[dev-dependencies]
+nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
+nerofs-journal = { path = "../nerofs-journal" }
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

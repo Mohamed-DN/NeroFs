@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Crash-replay test of the journal + redb engine protocol (WP-1.3 criterion 4, R-1.3-3,
+//! R-1.2-13), with real files and SIGKILL.
+//!
+//! The child appends durable journal records (record `n` puts key `n % KEYS` = value of `n`),
+//! applies each durable batch to the engine with lazy commits, checkpoints now and then and
+//! retires the journal below the checkpoint, and prints `ACK <lsn>` after each durable batch. The
+//! parent kills it at random moments, then recovers exactly as the server will: open the engine,
+//! read the applied LSN `L`, open the journal with `known_durable = L`, replay from `L + 1`, apply,
+//! checkpoint. The recovered state must equal the model for the recovered journal end, and that end
+//! must cover every acknowledged record.
+//!
+//! `NEROFS_REPLAY_ITERS` sets the number of kills (default 15).
+
+#![cfg(unix)]
+#![allow(
+    clippy::unwrap_used,
+    reason = "test helpers outside #[test] functions; a failure must abort the test"
+)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nerofs_core::durability::Durability;
+use nerofs_core::id::{DatasetId, Lsn};
+use nerofs_journal::dir::FsDir;
+use nerofs_journal::{Journal, JournalOptions};
+use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::redb_engine;
+
+const DATASET: DatasetId = DatasetId::from_bytes([0x33; 16]);
+const KEYS: u64 = 2_000;
+const BATCH: u64 = 64;
+const CHECKPOINT_EVERY: u64 = 20;
+const CHILD_ENV: &str = "NEROFS_REPLAY_CHILD_DIR";
+
+fn key(n: u64) -> Vec<u8> {
+    format!("k{:06}", n % KEYS).into_bytes()
+}
+
+fn value(n: u64) -> Vec<u8> {
+    let mut v = n.to_be_bytes().to_vec();
+    v.resize(48, (n % 251) as u8);
+    v
+}
+
+fn options() -> JournalOptions {
+    JournalOptions {
+        segment_bytes: 256 * 1024,
+    }
+}
+
+/// Opens both stores and brings the engine up to the journal's end (the recovery protocol).
+fn recover(
+    root: &Path,
+) -> (
+    nerofs_metadata::batch::BatchEngine<redb_engine::RedbBackend>,
+    Journal<FsDir>,
+) {
+    let engine = redb_engine::open(&root.join("meta")).unwrap();
+    let applied = engine.read().unwrap().applied_lsn().unwrap();
+    let journal_dir = FsDir::create(root.join("journal")).unwrap();
+    let (mut journal, _) = Journal::open(journal_dir, DATASET, options(), applied).unwrap();
+    let mut w = engine.write().unwrap();
+    for record in journal.replay(Lsn::new(applied.get() + 1)).unwrap() {
+        let r = record.unwrap();
+        assert_eq!(
+            r.payload,
+            value(r.lsn.get()),
+            "journal record {} corrupted",
+            r.lsn
+        );
+        w.put(&key(r.lsn.get()), &r.payload).unwrap();
+        w.set_applied_lsn(r.lsn).unwrap();
+    }
+    w.commit(Commit::Checkpoint).unwrap();
+    let checkpoint = engine.read().unwrap().applied_lsn().unwrap();
+    journal
+        .retire_before(Lsn::new(checkpoint.get() + 1))
+        .unwrap();
+    (engine, journal)
+}
+
+/// The child: append, make durable, apply, checkpoint, forever.
+#[test]
+fn replay_child() {
+    let Some(root) = std::env::var_os(CHILD_ENV) else {
+        return;
+    };
+    let root = Path::new(&root);
+    let (engine, mut journal) = recover(root);
+    let mut out = std::io::stdout().lock();
+    let mut batches = 0u64;
+    loop {
+        let first = journal.last_lsn().get() + 1;
+        for n in first..first + BATCH {
+            journal.append(1, &value(n), Durability::Volatile).unwrap();
+        }
+        let durable = journal.sync().unwrap();
+        writeln!(out, "ACK {}", durable.get()).unwrap();
+        out.flush().unwrap();
+        // Write-ahead rule: only records that are durable in the journal are applied.
+        let mut w = engine.write().unwrap();
+        for n in first..=durable.get() {
+            w.put(&key(n), &value(n)).unwrap();
+        }
+        w.set_applied_lsn(durable).unwrap();
+        batches += 1;
+        let checkpoint = batches.is_multiple_of(CHECKPOINT_EVERY);
+        w.commit(if checkpoint {
+            Commit::Checkpoint
+        } else {
+            Commit::Lazy
+        })
+        .unwrap();
+        if checkpoint {
+            journal.retire_before(Lsn::new(durable.get() + 1)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn sigkill_then_replay_rebuilds_the_exact_state() {
+    let iterations: u64 = std::env::var("NEROFS_REPLAY_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15);
+    let tmp = match std::env::var_os("NEROFS_REPLAY_DIR") {
+        Some(base) => tempfile::tempdir_in(base).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    std::fs::create_dir_all(tmp.path().join("meta")).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut acked = 0u64;
+    let mut seed = 0x1234_5678_u64;
+    for i in 0..iterations {
+        let mut child = Command::new(&exe)
+            .args(["replay_child", "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, tmp.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let seen = Arc::new(Mutex::new(0u64));
+        let reader = {
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Some(n) = line
+                        .strip_prefix("ACK ")
+                        .and_then(|n| n.parse::<u64>().ok())
+                    {
+                        let mut s = seen.lock().unwrap();
+                        *s = (*s).max(n);
+                    }
+                }
+            })
+        };
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        std::thread::sleep(Duration::from_millis(200 + seed % 1500));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "iteration {i}: child exited early"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        reader.join().unwrap();
+        acked = acked.max(*seen.lock().unwrap());
+
+        let (engine, journal) = recover(tmp.path());
+        let end = journal.last_lsn().get();
+        assert!(
+            end >= acked,
+            "iteration {i}: acknowledged {acked}, journal ends at {end}"
+        );
+        let r = engine.read().unwrap();
+        assert_eq!(
+            r.applied_lsn().unwrap().get(),
+            end,
+            "iteration {i}: not fully applied"
+        );
+        for j in 0..KEYS {
+            // the last record n <= end with n % KEYS == j, if any
+            let want = (end >= j.max(1))
+                .then(|| end - ((end - j) % KEYS))
+                .filter(|&n| n >= 1)
+                .map(value);
+            let got = r.get(&key(j)).unwrap();
+            assert_eq!(got, want, "iteration {i}: key {j} at journal end {end}");
+        }
+    }
+    assert!(acked > 0, "the child never acknowledged anything");
+    println!("crash replay: {iterations} SIGKILLs, last acknowledged LSN {acked}");
+}

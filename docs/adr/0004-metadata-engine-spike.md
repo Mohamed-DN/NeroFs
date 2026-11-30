@@ -11,3 +11,6 @@ The unified journal (ADR-0005) is the source of durability; the metadata engine 
 
 ## Acceptance criteria
 Spike report with throughput, p99, disk use, recovery time and build cost for each candidate; chosen engine passes the conformance suite and the crash-replay test.
+
+## Amendment 2026-11-30: engine chosen (controller decision under the owner's delegation R-P-1; flagged for owner review)
+The spike (`plan/phase-1/reports/metadata-engine-spike.md`, raw data alongside) measured redb 5, SQLite, RocksDB and fjall behind the same contract. All four passed the conformance suite and 20 SIGKILL crash checks. **redb 5 is the metadata engine**: it meets the targets (create 47–65 k ops/s, stat p99 ≤ 1 ms at 8 readers, recovery under 0.1 s) with the lowest operational risk (pure Rust, one file, fastest recovery and readdir, 14 s build). RocksDB was faster on writes and smaller on disk but needs a C++ toolchain and a 12.6 MiB binary; fjall was fast on writes but recovers in 2–3 s. Revisit triggers and limits are listed in the report (decision R-1.3-5).

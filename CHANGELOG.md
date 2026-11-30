@@ -47,3 +47,10 @@ once code exists.
   - Streaming replay and checkpoint retirement.
   - Gate G4: simulated power-loss and process-kill crashes with faults, and a real SIGKILL loop on an ext4 disk. Gate G5: fuzz targets for the record decoder and for recovery.
   - `plan/DECISIONS.md` records every controller decision.
+- 2026-11-30 — WP-1.3 (`nerofs-metadata`):
+  - Metadata engine contract: transactional ordered key-value store with an applied journal LSN; lazy and checkpoint commits; write-ahead rule (only durable journal records are applied).
+  - `BatchEngine`: one implementation of the single-writer, overlay and atomic-commit rules for every engine, with a compare-and-set on the applied LSN.
+  - Conformance suite (14 checks plus clean-reopen persistence) and an in-memory reference engine with a crash model.
+  - Spike: redb, SQLite, RocksDB and fjall measured on the lab VM (raw data in `plan/phase-1/reports/`); **redb 5 chosen** (ADR-0004 amendment).
+  - Production engine on redb 5 with its own format stamp and bounded cache; crash-replay test with the journal under SIGKILL.
+- 2026-11-30 — CI: `actions/checkout` 7.0.1 and `gitleaks-action` 3.0.0 (Dependabot PRs #1 and #2, reviewed).

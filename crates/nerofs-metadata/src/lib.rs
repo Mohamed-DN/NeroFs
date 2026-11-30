@@ -2,7 +2,17 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! Metadata engine abstraction (MetadataEngine trait), schema, engines and their conformance suite.
+//! Metadata engine abstraction ([`engine::MetadataEngine`]), its conformance suite and engines.
 //!
-//! Status: **Planned**. This crate holds documentation only until its work packages land
-//! (WP-1.3a to WP-1.3c, see `docs/EXECUTION_PLAN.md`). It contains no placeholder logic.
+//! Status: **Implemented** in WP-1.3: the engine contract, `BatchEngine`, the in-memory reference
+//! engine and the conformance suite (1.3a), and the production engine on redb 5 chosen by the
+//! spike (1.3b, 1.3c). The schema (key layout) lands with the VFS (step 1.5).
+
+pub mod batch;
+pub mod engine;
+pub mod redb_engine;
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod conformance;
+#[cfg(any(test, feature = "test-util"))]
+pub mod mem;

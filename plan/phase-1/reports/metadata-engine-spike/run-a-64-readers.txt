@@ -1,0 +1,102 @@
+host: 8 vCPU, 7 GiB RAM, kernel 6.12.90+deb13.1-cloud-amd64, metadata disk: ext4 rw,noatime
+=== redb full
+RESULT engine=redb metric=stat_reads_total value=9077133
+RESULT engine=redb metric=create_ops_per_s value=47184
+RESULT engine=redb metric=create_secs value=21.19
+RESULT engine=redb metric=stat_p50_us value=8.4
+RESULT engine=redb metric=stat_p99_us value=2122.4
+RESULT engine=redb metric=stat_p999_us value=5102.0
+RESULT engine=redb metric=disk_after_create_mib value=544
+RESULT engine=redb metric=rename_ops_per_s value=26927
+RESULT engine=redb metric=readdir_p50_us value=27.9
+RESULT engine=redb metric=readdir_p99_us value=97.2
+RESULT engine=redb metric=readdir_entries value=99679
+RESULT engine=redb metric=delete_ops_per_s value=36789
+RESULT engine=redb metric=disk_after_delete_mib value=1088
+RESULT engine=redb metric=full_peak_rss_mib value=720504
+=== redb crash
+RESULT engine=redb metric=crash_kills value=20
+RESULT engine=redb metric=crash_max_open_ms value=54
+RESULT engine=redb metric=crash_avg_open_ms value=44
+RESULT engine=redb metric=crash_final_lsn value=1200000
+RESULT engine=redb metric=crash_last_checkpoint value=1200000
+RESULT engine=redb metric=crash_files_checked value=100060
+RESULT engine=redb metric=crash_prefix_violations value=0
+=== sqlite full
+RESULT engine=sqlite metric=stat_reads_total value=47371412
+RESULT engine=sqlite metric=create_ops_per_s value=4910
+RESULT engine=sqlite metric=create_secs value=203.68
+RESULT engine=sqlite metric=stat_p50_us value=19.1
+RESULT engine=sqlite metric=stat_p99_us value=4370.9
+RESULT engine=sqlite metric=stat_p999_us value=38021.6
+RESULT engine=sqlite metric=disk_after_create_mib value=2688
+RESULT engine=sqlite metric=rename_ops_per_s value=10713
+RESULT engine=sqlite metric=readdir_p50_us value=75.0
+RESULT engine=sqlite metric=readdir_p99_us value=173.7
+RESULT engine=sqlite metric=readdir_entries value=99679
+RESULT engine=sqlite metric=delete_ops_per_s value=14688
+RESULT engine=sqlite metric=disk_after_delete_mib value=4642
+RESULT engine=sqlite metric=full_peak_rss_mib value=281156
+=== sqlite crash
+RESULT engine=sqlite metric=crash_kills value=20
+RESULT engine=sqlite metric=crash_max_open_ms value=107
+RESULT engine=sqlite metric=crash_avg_open_ms value=44
+RESULT engine=sqlite metric=crash_final_lsn value=1982000
+RESULT engine=sqlite metric=crash_last_checkpoint value=1900000
+RESULT engine=sqlite metric=crash_files_checked value=100060
+RESULT engine=sqlite metric=crash_prefix_violations value=0
+=== rocksdb full
+RESULT engine=rocksdb metric=stat_reads_total value=19773630
+RESULT engine=rocksdb metric=create_ops_per_s value=27179
+RESULT engine=rocksdb metric=create_secs value=36.79
+RESULT engine=rocksdb metric=stat_p50_us value=12.9
+RESULT engine=rocksdb metric=stat_p99_us value=2133.9
+RESULT engine=rocksdb metric=stat_p999_us value=6377.4
+RESULT engine=rocksdb metric=disk_after_create_mib value=90
+RESULT engine=rocksdb metric=rename_ops_per_s value=117829
+RESULT engine=rocksdb metric=readdir_p50_us value=115.3
+RESULT engine=rocksdb metric=readdir_p99_us value=217.0
+RESULT engine=rocksdb metric=readdir_entries value=99679
+RESULT engine=rocksdb metric=delete_ops_per_s value=225044
+RESULT engine=rocksdb metric=disk_after_delete_mib value=51
+RESULT engine=rocksdb metric=full_peak_rss_mib value=300944
+=== rocksdb crash
+RESULT engine=rocksdb metric=crash_kills value=20
+RESULT engine=rocksdb metric=crash_max_open_ms value=1262
+RESULT engine=rocksdb metric=crash_avg_open_ms value=751
+RESULT engine=rocksdb metric=crash_final_lsn value=3709000
+RESULT engine=rocksdb metric=crash_last_checkpoint value=3700000
+RESULT engine=rocksdb metric=crash_files_checked value=100060
+RESULT engine=rocksdb metric=crash_prefix_violations value=0
+=== fjall full
+RESULT engine=fjall metric=stat_reads_total value=6075992
+RESULT engine=fjall metric=create_ops_per_s value=101817
+RESULT engine=fjall metric=create_secs value=9.82
+RESULT engine=fjall metric=stat_p50_us value=9.3
+RESULT engine=fjall metric=stat_p99_us value=1694.4
+RESULT engine=fjall metric=stat_p999_us value=4470.0
+RESULT engine=fjall metric=disk_after_create_mib value=550
+RESULT engine=fjall metric=rename_ops_per_s value=64209
+RESULT engine=fjall metric=readdir_p50_us value=118.8
+RESULT engine=fjall metric=readdir_p99_us value=244.6
+RESULT engine=fjall metric=readdir_entries value=99679
+RESULT engine=fjall metric=delete_ops_per_s value=159394
+RESULT engine=fjall metric=disk_after_delete_mib value=606
+RESULT engine=fjall metric=full_peak_rss_mib value=343676
+=== fjall crash
+RESULT engine=fjall metric=crash_kills value=20
+RESULT engine=fjall metric=crash_max_open_ms value=2854
+RESULT engine=fjall metric=crash_avg_open_ms value=1957
+RESULT engine=fjall metric=crash_final_lsn value=545000
+RESULT engine=fjall metric=crash_last_checkpoint value=500000
+RESULT engine=fjall metric=crash_files_checked value=100060
+RESULT engine=fjall metric=crash_prefix_violations value=0
+RESULT engine=redb metric=clean_build_secs value=14
+RESULT engine=redb metric=bench_binary_kib value=2047
+RESULT engine=sqlite metric=clean_build_secs value=83
+RESULT engine=sqlite metric=bench_binary_kib value=2862
+RESULT engine=rocksdb metric=clean_build_secs value=346
+RESULT engine=rocksdb metric=bench_binary_kib value=12857
+RESULT engine=fjall metric=clean_build_secs value=15
+RESULT engine=fjall metric=bench_binary_kib value=2496
+SPIKE DONE
