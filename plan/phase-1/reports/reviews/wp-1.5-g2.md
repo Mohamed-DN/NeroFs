@@ -45,3 +45,16 @@ Sonnet-class for the reference model). One section per batch; rounds in order.
   cross-checks, no checks of id relations, limits below 2, unchecked INIT stamp. Replay
   idempotency and post-image property confirmed. Rulings R-1.5-20 (layout) and R-1.5-21 (decode
   owns stateless structural checks, the applier owns state-dependent ones).
+
+## D — native `DataStore` adapter (`nerofs-vfs::data_native`), tags `integrity`, `security`
+
+- Round 1 (caa3bd9): Spec ✅ Security ✅ (names only from ids, modes 0700/0600, everything through
+  the confined plane) Quality ✅, Integrity ❌: directory entries created by a previous process were
+  never fsynced after a replay, so a later power loss could drop a synced file's entry (or bring
+  back a removed one). Ruling R-1.5-22. Minor: host `EINVAL`/`EFBIG` did not fail the store; reads
+  unbounded (cap `MAX_IO`); doc; copy and lock notes. Deviations accepted: low-byte shards, local
+  flag plus plane latch, real host faults in tests, no 1 GiB cap, kept descriptors with an internal
+  sync at 512 (safe under R-1.3-3: it only makes already-applied durable records durable earlier).
+- Round 2 (8243f8e): all Fixed. Spec ✅ Integrity ✅ Security ✅ Quality ✅. **Accepted.** Open
+  Minor: a directory at a data-file name fails the store on `remove` (`IsADirectory`) instead of
+  `Corrupt`; `data::MAX_IO` duplicates `model::MAX_IO` (single source in batch C).
