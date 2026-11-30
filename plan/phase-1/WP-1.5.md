@@ -216,11 +216,13 @@ checkpoint and fsync every host directory whose entries changed. 2. Engine trans
 Operations the VFS needs, implemented for production by a thin adapter over WP-1.4's confined native
 plane and for tests by `SimData` (feature `test-util`; unsynced writes, truncates, creates and
 removes are dropped, kept or partly kept per 4 KiB page at a simulated crash):
-`create_empty(id)`, `write_at(id, off, bytes, mode)`, `truncate(id, size, mode)`, `remove(id)`
-(absent is `Ok`), `read_at(id, off, len)`, `sync_dirty()`. Host names derive **only from the inode
-id** (R-1.5-6); no client-supplied name reaches the host filesystem (TM-PT-01/03). In
-`mode = Recovery` a missing host file is created (a later record in the range may remove it); in
-`mode = Steady` a missing host file for a live inode is `Corrupt`.
+`create_empty(id)`, `write_at(id, off, bytes, mode)`, `truncate(id, size, mode)`,
+`remove(id, mode)`, `read_at(id, off, len)`, `size(id)`, `sync_dirty()`. Host names derive **only
+from the inode id** (R-1.5-6); no client-supplied name reaches the host filesystem (TM-PT-01/03).
+In `mode = Steady` a missing host file for a live inode is `Corrupt` (also for `remove`). The
+replayer passes `mode = Recovery` **only** for an id that the record being replayed or a later
+record in the range removes; then a missing host file is created and `remove` of an absent file is
+`Ok` (R-1.5-19, review finding: otherwise a lost synced file would be silently zero-filled, INV-3).
 
 ### 4.6 Failure states (sticky until the dataset is reopened)
 

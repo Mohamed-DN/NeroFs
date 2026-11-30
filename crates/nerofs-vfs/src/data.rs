@@ -20,14 +20,14 @@
 //! - [`ApplyMode::Steady`] is the default for every effect. A missing host file for a live inode
 //!   is [`nerofs_core::ErrorKind::Corrupt`] for `write_at`, `truncate` and `remove`, and nothing
 //!   changes.
-//! - [`ApplyMode::Recovery`] is for journal replay of an id that a **later record in the replayed
-//!   range removes**. For such an id the file may legitimately be missing (the removal reached
+//! - [`ApplyMode::Recovery`] is for journal replay of an id that **a record at or after the one
+//!   being replayed removes** (the removal itself included). For such an id the file may legitimately be missing (the removal reached
 //!   the disk before the crash), so `write_at` and `truncate` create it and `remove` of an absent
 //!   file succeeds.
 //!
-//! The caller (the VFS replayer) computes the set of ids removed by a later record in the range
-//! and passes `Recovery` for those ids only, `Steady` for all others. It must never use
-//! `Recovery` for an id it has no reason to believe is removed later.
+//! The caller (the VFS replayer) computes, for each replayed record, whether that record or a
+//! later one in the range removes the id, and passes `Recovery` only then, `Steady` otherwise
+//! (R-1.5-19). It must never use `Recovery` for an id it has no reason to believe is removed.
 //!
 //! # Failure contract
 //!
@@ -75,9 +75,9 @@ pub use sim::{CrashMode, SimData};
 pub enum ApplyMode {
     /// Default: a missing file for a live inode is [`nerofs_core::ErrorKind::Corrupt`].
     Steady,
-    /// Replay of an id removed by a later record in the replayed range: a missing file is
-    /// created by `write_at` and `truncate`, and `remove` of a missing file succeeds. Never use
-    /// it for an id without that reason.
+    /// Replay of an id removed by this record or a later one in the replayed range: a missing
+    /// file is created by `write_at` and `truncate`, and `remove` of a missing file succeeds.
+    /// Never use it for an id without that reason.
     Recovery,
 }
 
