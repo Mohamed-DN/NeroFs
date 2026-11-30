@@ -18,6 +18,7 @@ test-util = ["nerofs-core/test-util"]
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
 nerofs-core = { path = "../nerofs-core" }
+nerofs-metadata = { path = "../nerofs-metadata" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The production DataStore adapter (`data_native`) sits on the confined native plane.

@@ -137,15 +137,32 @@ values), never deltas, so applying it is a blind put/delete (R-1.5-2).
 
 | Kind | Name | Payload after version | Engine effects | Data effects |
 |---|---|---|---|---|
-| 0x0101 | INIT | dataset id (16), schema stamp (26), root `inode`, limit `u64` | put F, I(1), N, K = 0 | — |
-| 0x0102 | ALLOC | limit `u64` | put N | — |
+| 0x0101 | INIT | dataset id (16), schema stamp (26), root `inode`, limit `u64` (≥ 2) | put F, I(1), N, K = 0 | — |
+| 0x0102 | ALLOC | limit `u64` (≥ 2) | put N | — |
 | 0x0103 | CREATE | parent `id`, `name`, child `id`, child `inode`, parent `inode` | put I(child), D(parent,name) → (child, 1), I(parent) | `create_empty(child)` |
 | 0x0104 | MKDIR | as CREATE | put I(child), D → (child, 2), I(parent) | — |
 | 0x0105 | UNLINK | parent `id`, `name`, victim `id`, parent `inode` | delete D(parent,name), I(victim); put I(parent) | `remove(victim)` |
 | 0x0106 | RMDIR | as UNLINK | as UNLINK | — |
-| 0x0107 | RENAME | src dir `id`, src `name`, dst dir `id`, dst `name`, moved `id`, moved `inode`, src dir `inode`, `u8` same-dir flag (+ dst dir `inode` if 0), replaced `id` (0 = none), replaced type `u8` | delete D(src); put D(dst) → (moved, type), I(moved), I(src dir), [I(dst dir)]; [delete I(replaced)] | [`remove(replaced)` if a file] |
-| 0x0108 | SETATTR | `id`, `inode`, `u8` flags (bit 0: size changed; other bits 0) | put I(id) | `truncate(id, size)` if bit 0 |
+| 0x0107 | RENAME | src dir `id`, src `name`, dst dir `id`, dst `name`, moved `id`, moved `inode`, src dir `inode`, `u8` same-dir flag (1 iff src dir = dst dir; + dst dir `inode` if 0), replaced `id` (0 = none), `entry_type` `u8` (type of the moved entry, = type of `moved inode`; a replaced entry has the same type) | delete D(src); put D(dst) → (moved, type), I(moved), I(src dir), [I(dst dir)]; [delete I(replaced)] | [`remove(replaced)` if a file] |
+| 0x0108 | SETATTR | `id`, `inode`, `u8` flags (bit 0: size changed; other bits 0) | put I(id) | `truncate(id, inode.size)` if bit 0 |
 | 0x0109 | WRITE | `id`, offset `u64`, `inode`, `bytes` | put I(id) | `write_at(id, offset, bytes)` |
+
+R-1.5-20: the rename record carries `entry_type` because the engine put of the destination dirent
+needs the moved entry's type and a blind applier must not have to guess it; it equals the type of the
+moved inode image, and a replaced entry has the same type (a rename never changes a type). SETATTR
+has no separate size field: the new size is the `size` of the post-image inode, so the engine and
+the data plane share one source of truth.
+
+R-1.5-21: decode owns every structural check that needs no current state. Each `inode` decodes with
+the schema (exactly 99 bytes) and has the type its kind requires (CREATE child regular, MKDIR child
+directory, parent and directory images directories, WRITE and a size-changing SETATTR on a regular
+file, WRITE image size ≥ offset + len, `entry_type` = moved type). The same-dir flag is 1 iff
+`src dir = dst dir`. Ids are consistent: a new or removed inode is not its parent or the root;
+`moved` and `replaced` are not the root, a directory of the rename or each other; same dir and same
+name is no rename. Limits are ≥ 2, the INIT stamp passes the schema check (newer version or unknown
+incompat bit: `UnsupportedFormat`), and `.` and `..` are never names. The applier owns the checks that
+need state (R-1.5-12, including a monotonic ALLOC limit). UNLINK deletes the victim inode because
+`nlink` is always 1 in Phase 1; hard links (Phase 2) need a victim post-image.
 
 Rename stays one record (PC-6, `STORAGE_ENGINE_DESIGN.md` §3). Same-name rename produces no record.
 
