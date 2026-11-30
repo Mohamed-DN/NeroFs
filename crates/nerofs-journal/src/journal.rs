@@ -1,0 +1,755 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The per-dataset journal: append, sync, segment roll, sticky failure, recovery, replay and
+//! retirement (`plan/phase-1/WP-1.2.md`).
+//!
+//! Invariants kept here:
+//! - **INV-1:** `append(.., LocalDurable)` and `sync()` return only after the covering fsync
+//!   succeeded.
+//! - **INV-2:** after any failed write, fsync or segment creation the journal is failed for good;
+//!   every later call returns [`ErrorKind::ReadOnly`] until the process reopens it (recovery).
+//! - **Ruling 3:** before the first byte goes into a new segment, the previous segment is fsynced,
+//!   and the new file's header and directory entry are fsynced. So only the last segment can have a
+//!   torn tail.
+
+use nerofs_core::durability::Durability;
+use nerofs_core::id::{DatasetId, Lsn};
+use nerofs_core::{Error, ErrorKind, Result};
+
+use crate::dir::{JournalDir, JournalFile, SyncHandle};
+use crate::format::{
+    Decoded, MAX_PAYLOAD, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, decode_record,
+    encode_record,
+};
+
+/// File-name suffix of journal segments.
+pub const SEGMENT_SUFFIX: &str = ".nerojrnl";
+
+/// Journal tuning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalOptions {
+    /// A segment is rolled when the next record would make it larger than this (a single record
+    /// larger than a segment still gets a segment of its own).
+    pub segment_bytes: u64,
+}
+
+impl Default for JournalOptions {
+    fn default() -> Self {
+        Self {
+            segment_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// One owned record, as returned by replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// Position in the log.
+    pub lsn: Lsn,
+    /// Record type (never 0).
+    pub kind: u16,
+    /// Opaque payload.
+    pub payload: Vec<u8>,
+}
+
+/// What [`Journal::open`] found and repaired.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// The directory had no segment, so a new journal was started.
+    pub initialized: bool,
+    /// Segments kept.
+    pub segments: usize,
+    /// Records found in kept segments.
+    pub records: u64,
+    /// Bytes cut from the end of the last segment (torn tail).
+    pub truncated_bytes: u64,
+    /// Why the tail was cut, if it was.
+    pub truncation_reason: Option<&'static str>,
+    /// A last segment that was being created during the crash and was removed.
+    pub removed_segment: Option<String>,
+    /// Directory entries that are not segments (left untouched).
+    pub ignored_entries: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Segment {
+    first_lsn: Lsn,
+    name: String,
+}
+
+/// Segment file name for a first LSN: 20 digits, so names sort in LSN order.
+#[must_use]
+pub fn segment_name(first_lsn: Lsn) -> String {
+    format!("{:020}{SEGMENT_SUFFIX}", first_lsn.get())
+}
+
+fn parse_segment_name(name: &str) -> Option<Lsn> {
+    let digits = name.strip_suffix(SEGMENT_SUFFIX)?;
+    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|&v| v > 0).map(Lsn::new)
+}
+
+fn corrupt(msg: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Corrupt, msg.into())
+}
+
+fn to_u64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// Largest accepted `segment_bytes` option.
+pub const MAX_SEGMENT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Upper bound of a legitimate segment file: a full segment of the largest allowed size plus one
+/// maximal record. Independent of the current option, so lowering `segment_bytes` never makes
+/// older, larger segments unreadable.
+const MAX_SEGMENT_FILE: u64 =
+    MAX_SEGMENT_BYTES + (SEGMENT_HEADER_LEN + RECORD_HEADER_LEN + MAX_PAYLOAD) as u64;
+
+/// Reads a whole segment, refusing (before allocating) a file larger than any legitimate one.
+fn read_segment<F: JournalFile>(file: &F, name: &str) -> Result<Vec<u8>> {
+    let len = file.len()?;
+    if len > MAX_SEGMENT_FILE {
+        return Err(corrupt(format!(
+            "{name} is {len} bytes; a segment is at most {MAX_SEGMENT_FILE}"
+        )));
+    }
+    file.read_all()
+}
+
+/// A dataset's journal over a [`JournalDir`].
+pub struct Journal<D: JournalDir> {
+    dir: D,
+    dataset: DatasetId,
+    options: JournalOptions,
+    segments: Vec<Segment>,
+    active: D::File,
+    active_len: u64,
+    active_records: u64,
+    last_lsn: Lsn,
+    durable_lsn: Lsn,
+    failed: Option<String>,
+    buf: Vec<u8>,
+}
+
+impl<D: JournalDir> std::fmt::Debug for Journal<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Journal")
+            .field("dataset", &self.dataset)
+            .field("segments", &self.segments.len())
+            .field("last_lsn", &self.last_lsn)
+            .field("durable_lsn", &self.durable_lsn)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Streaming replay returned by [`Journal::replay`].
+pub struct Replay<'a, D: JournalDir> {
+    journal: &'a Journal<D>,
+    from: Lsn,
+    segment: usize,
+    bytes: Vec<u8>,
+    pos: usize,
+    expected: Lsn,
+    /// Last LSN this segment holds (inclusive).
+    end: Lsn,
+    loaded: bool,
+    done: bool,
+}
+
+impl<D: JournalDir> std::fmt::Debug for Replay<'_, D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Replay")
+            .field("from", &self.from)
+            .field("segment", &self.segment)
+            .field("expected", &self.expected)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D: JournalDir> Replay<'_, D> {
+    fn load(&mut self) -> Result<bool> {
+        let segments = &self.journal.segments;
+        let Some(seg) = segments.get(self.segment) else {
+            return Ok(false);
+        };
+        let bytes = read_segment(&self.journal.dir.open(&seg.name)?, &seg.name)?;
+        let header = SegmentHeader::decode(&bytes)?;
+        self.end = match segments.get(self.segment + 1) {
+            Some(next) => Lsn::new(next.first_lsn.get().saturating_sub(1)),
+            None => self.journal.last_lsn,
+        };
+        self.bytes = bytes;
+        self.pos = SEGMENT_HEADER_LEN;
+        self.expected = header.first_lsn;
+        self.loaded = true;
+        Ok(true)
+    }
+
+    fn step(&mut self) -> Result<Option<Record>> {
+        loop {
+            if !self.loaded && !self.load()? {
+                return Ok(None);
+            }
+            if self.expected > self.end {
+                self.segment += 1;
+                self.loaded = false;
+                self.bytes = Vec::new();
+                continue;
+            }
+            let name = self
+                .journal
+                .segments
+                .get(self.segment)
+                .map_or("segment", |s| s.name.as_str());
+            let rest = self.bytes.get(self.pos..).unwrap_or_default();
+            let Decoded::Record(r) = decode_record(rest) else {
+                return Err(corrupt(format!(
+                    "{name}: record {} no longer decodes",
+                    self.expected
+                )));
+            };
+            if r.lsn != self.expected {
+                return Err(corrupt(format!(
+                    "{name}: LSN {} where {} was expected",
+                    r.lsn, self.expected
+                )));
+            }
+            let record = (r.lsn >= self.from).then(|| Record {
+                lsn: r.lsn,
+                kind: r.kind,
+                payload: r.payload.to_vec(),
+            });
+            self.pos += r.encoded_len();
+            self.expected = Lsn::new(self.expected.get().saturating_add(1));
+            if record.is_some() {
+                return Ok(record);
+            }
+        }
+    }
+}
+
+impl<D: JournalDir> Iterator for Replay<'_, D> {
+    type Item = Result<Record>;
+
+    fn next(&mut self) -> Option<Result<Record>> {
+        if self.done {
+            return None;
+        }
+        match self.step() {
+            Ok(Some(r)) => Some(Ok(r)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+/// Result of scanning one segment's records.
+struct Scan {
+    records: u64,
+    last_lsn: Lsn,
+    valid_len: usize,
+    stop: Option<&'static str>,
+}
+
+fn scan(bytes: &[u8], header: &SegmentHeader, name: &str) -> Result<Scan> {
+    let mut pos = SEGMENT_HEADER_LEN;
+    let mut expected = header.first_lsn;
+    let mut records = 0u64;
+    let mut stop = None;
+    while pos < bytes.len() {
+        let rest = bytes.get(pos..).unwrap_or_default();
+        match decode_record(rest) {
+            Decoded::Record(r) => {
+                if r.lsn != expected {
+                    return Err(corrupt(format!(
+                        "{name}: record at offset {pos} has LSN {} but {expected} was expected",
+                        r.lsn
+                    )));
+                }
+                pos += r.encoded_len();
+                records += 1;
+                expected = expected
+                    .checked_next()
+                    .ok_or_else(|| corrupt(format!("{name}: LSN overflow")))?;
+            }
+            Decoded::Incomplete => {
+                stop = Some("incomplete record");
+                break;
+            }
+            Decoded::Invalid(why) => {
+                stop = Some(why);
+                break;
+            }
+        }
+    }
+    Ok(Scan {
+        records,
+        last_lsn: Lsn::new(expected.get() - 1),
+        valid_len: pos,
+        stop,
+    })
+}
+
+impl<D: JournalDir> Journal<D> {
+    /// Opens (or, in an empty directory, starts) the journal of `dataset`, repairing what a crash
+    /// may have left (WP-1.2d).
+    ///
+    /// `known_durable` is the highest LSN the caller knows was durable (at least the checkpoint
+    /// LSN); a log that ends before it is refused instead of silently losing records.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Corrupt`] for damage outside a torn tail, LSN gaps, a segment of another
+    /// dataset or a log ending before `known_durable`; [`ErrorKind::UnsupportedFormat`] for a
+    /// newer format; I/O errors.
+    pub fn open(
+        dir: D,
+        dataset: DatasetId,
+        options: JournalOptions,
+        known_durable: Lsn,
+    ) -> Result<(Self, RecoveryReport)> {
+        let min_segment = to_u64(SEGMENT_HEADER_LEN + RECORD_HEADER_LEN);
+        if !(min_segment..=MAX_SEGMENT_BYTES).contains(&options.segment_bytes) {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!("segment_bytes must be between {min_segment} and {MAX_SEGMENT_BYTES}"),
+            ));
+        }
+        let mut report = RecoveryReport::default();
+        let mut segments = Vec::new();
+        for name in dir.list()? {
+            match parse_segment_name(&name) {
+                Some(first_lsn) => segments.push(Segment { first_lsn, name }),
+                None => report.ignored_entries.push(name),
+            }
+        }
+        segments.sort_by_key(|s| s.first_lsn);
+
+        // A last segment whose header never became durable was being created: remove it. Only a
+        // damaged header counts; a valid header of a newer format is refused below (INV-9).
+        if let Some(last) = segments.last() {
+            let file = dir.open(&last.name)?;
+            if file.len()? <= to_u64(SEGMENT_HEADER_LEN)
+                && SegmentHeader::decode(&file.read_all()?)
+                    .is_err_and(|e| e.kind() == ErrorKind::Corrupt)
+            {
+                dir.remove(&last.name)?;
+                dir.sync_dir()?;
+                report.removed_segment = Some(last.name.clone());
+                segments.pop();
+            }
+        }
+
+        if segments.is_empty() {
+            if known_durable > Lsn::ZERO {
+                return Err(corrupt(format!(
+                    "journal is empty but LSN {known_durable} was durable"
+                )));
+            }
+            let first = Lsn::new(1);
+            let active = Self::create_segment(&dir, dataset, first)?;
+            report.initialized = true;
+            report.segments = 1;
+            let journal = Self {
+                dir,
+                dataset,
+                options,
+                segments: vec![Segment {
+                    first_lsn: first,
+                    name: segment_name(first),
+                }],
+                active,
+                active_len: to_u64(SEGMENT_HEADER_LEN),
+                active_records: 0,
+                last_lsn: Lsn::ZERO,
+                durable_lsn: Lsn::ZERO,
+                failed: None,
+                buf: Vec::new(),
+            };
+            return Ok((journal, report));
+        }
+
+        let count = segments.len();
+        let mut prev_last: Option<Lsn> = None;
+        let mut tail = None;
+        for (i, seg) in segments.iter().enumerate() {
+            let is_last = i + 1 == count;
+            let file = dir.open(&seg.name)?;
+            let bytes = read_segment(&file, &seg.name)?;
+            let header = SegmentHeader::decode(&bytes)
+                .map_err(|e| Error::new(e.kind(), format!("{}: {}", seg.name, e.message())))?;
+            if header.dataset != dataset {
+                return Err(corrupt(format!(
+                    "{} belongs to dataset {}, not {dataset}",
+                    seg.name, header.dataset
+                )));
+            }
+            if header.first_lsn != seg.first_lsn {
+                return Err(corrupt(format!(
+                    "{} header says first LSN {}",
+                    seg.name, header.first_lsn
+                )));
+            }
+            if let Some(p) = prev_last
+                && p.checked_next() != Some(header.first_lsn)
+            {
+                return Err(corrupt(format!(
+                    "LSN gap: previous segment ends at {p}, {} starts at {}",
+                    seg.name, header.first_lsn
+                )));
+            }
+            let s = scan(&bytes, &header, &seg.name)?;
+            if !is_last && let Some(why) = s.stop {
+                return Err(corrupt(format!(
+                    "{}: {why} at offset {} in a sealed segment",
+                    seg.name, s.valid_len
+                )));
+            }
+            report.records += s.records;
+            prev_last = Some(s.last_lsn);
+            if is_last {
+                tail = Some((file, bytes, s));
+            }
+        }
+        let Some((mut active, bytes, s)) = tail else {
+            return Err(corrupt("journal has no active segment"));
+        };
+        // Refuse before repairing anything: the bytes past the cut stay for investigation.
+        if s.last_lsn < known_durable {
+            return Err(corrupt(format!(
+                "journal ends at LSN {} but LSN {known_durable} was durable{}",
+                s.last_lsn,
+                s.stop
+                    .map(|why| format!(" ({why} at offset {})", s.valid_len))
+                    .unwrap_or_default()
+            )));
+        }
+        let len = bytes.len();
+        if s.valid_len < len {
+            active.truncate(to_u64(s.valid_len))?;
+            report.truncated_bytes = to_u64(len - s.valid_len);
+            report.truncation_reason = s.stop;
+        }
+        // What we read may exist only in the page cache: unsynced pages after a process kill, or
+        // pages whose writeback failed before the restart (Linux keeps them cached but clean, so a
+        // plain fsync would not write them; G2 finding F1). Rewriting the kept bytes marks every
+        // page dirty again, then one fsync makes exactly what recovery saw durable.
+        let kept = bytes.get(..s.valid_len).unwrap_or_default();
+        active.write_at(0, kept)?;
+        active.sync_data()?;
+        // The segment names may not be durable either (a kill during a roll, F3).
+        dir.sync_dir()?;
+        report.segments = segments.len();
+        let journal = Self {
+            dir,
+            dataset,
+            options,
+            segments,
+            active,
+            active_len: to_u64(s.valid_len),
+            active_records: s.records,
+            last_lsn: s.last_lsn,
+            durable_lsn: s.last_lsn,
+            failed: None,
+            buf: Vec::new(),
+        };
+        Ok((journal, report))
+    }
+
+    fn create_segment(dir: &D, dataset: DatasetId, first_lsn: Lsn) -> Result<D::File> {
+        let mut file = dir.create_new(&segment_name(first_lsn))?;
+        file.write_at(0, &SegmentHeader::new(dataset, first_lsn).encode())?;
+        file.sync_data()?;
+        dir.sync_dir()?;
+        Ok(file)
+    }
+
+    /// The dataset this journal belongs to.
+    #[must_use]
+    pub const fn dataset(&self) -> DatasetId {
+        self.dataset
+    }
+
+    /// LSN of the last appended record (`Lsn::ZERO` when empty).
+    #[must_use]
+    pub const fn last_lsn(&self) -> Lsn {
+        self.last_lsn
+    }
+
+    /// Highest LSN known to be durable.
+    #[must_use]
+    pub const fn durable_lsn(&self) -> Lsn {
+        self.durable_lsn
+    }
+
+    /// LSN of the oldest record still kept (after retirement).
+    #[must_use]
+    pub fn first_lsn(&self) -> Lsn {
+        self.segments.first().map_or(Lsn::new(1), |s| s.first_lsn)
+    }
+
+    /// Number of segment files.
+    #[must_use]
+    pub fn segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// The error every call returns after a failure (INV-2).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ReadOnly`] once the journal has failed.
+    pub fn check_failed(&self) -> Result<()> {
+        match &self.failed {
+            None => Ok(()),
+            Some(why) => Err(Error::new(
+                ErrorKind::ReadOnly,
+                format!("journal is read-only after an earlier failure ({why}); reopen to recover"),
+            )),
+        }
+    }
+
+    fn fail(&mut self, e: Error) -> Error {
+        let why = e.to_string();
+        self.failed = Some(why.clone());
+        Error::new(
+            ErrorKind::ReadOnly,
+            format!("journal failed and is now read-only: {why}"),
+        )
+        .with_source(e)
+    }
+
+    /// Writes one record. With [`Durability::LocalDurable`] it returns only after an fsync covered
+    /// it; with [`Durability::Volatile`] it returns at once.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unsupported`] for replicated or remote durability (WP-1.2 ruling 7);
+    /// [`ErrorKind::InvalidArgument`] for kind 0 or an oversized payload; [`ErrorKind::ReadOnly`]
+    /// after any failure.
+    pub fn append(&mut self, kind: u16, payload: &[u8], durability: Durability) -> Result<Lsn> {
+        let lsn = self.append_unsynced(kind, payload, durability)?;
+        if durability == Durability::LocalDurable {
+            self.sync()?;
+        }
+        Ok(lsn)
+    }
+
+    /// Writes a record without syncing; the caller syncs (group commit).
+    pub(crate) fn append_unsynced(
+        &mut self,
+        kind: u16,
+        payload: &[u8],
+        durability: Durability,
+    ) -> Result<Lsn> {
+        self.check_failed()?;
+        match durability {
+            Durability::Volatile | Durability::LocalDurable => {}
+            Durability::ReplicatedDurable | Durability::RemoteDurable => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!("durability class {durability} is not available yet"),
+                ));
+            }
+        }
+        if kind == 0 || payload.len() > MAX_PAYLOAD {
+            let mut scratch = Vec::new();
+            encode_record(Lsn::ZERO, kind, payload, &mut scratch)?;
+        }
+        let lsn = self
+            .last_lsn
+            .checked_next()
+            .ok_or_else(|| Error::new(ErrorKind::NoSpace, "LSN space exhausted"))?;
+        let len = to_u64(RECORD_HEADER_LEN + payload.len());
+        if self.would_roll(payload.len()) {
+            self.roll(lsn)?;
+        }
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        encode_record(lsn, kind, payload, &mut buf)?;
+        let written = self.active.write_at(self.active_len, &buf);
+        self.buf = buf;
+        if let Err(e) = written {
+            return Err(self.fail(e));
+        }
+        self.active_len += len;
+        self.active_records += 1;
+        self.last_lsn = lsn;
+        Ok(lsn)
+    }
+
+    /// Whether appending a payload of `payload_len` bytes would roll to a new segment.
+    pub(crate) fn would_roll(&self, payload_len: usize) -> bool {
+        let len = to_u64(RECORD_HEADER_LEN + payload_len);
+        self.active_records > 0 && self.active_len.saturating_add(len) > self.options.segment_bytes
+    }
+
+    /// Seals the active segment and starts a new one whose first record is `first`.
+    fn roll(&mut self, first: Lsn) -> Result<()> {
+        if let Err(e) = self.active.sync_data() {
+            return Err(self.fail(e));
+        }
+        self.durable_lsn = self.last_lsn;
+        match Self::create_segment(&self.dir, self.dataset, first) {
+            Ok(file) => {
+                self.active = file;
+                self.active_len = to_u64(SEGMENT_HEADER_LEN);
+                self.active_records = 0;
+                self.segments.push(Segment {
+                    first_lsn: first,
+                    name: segment_name(first),
+                });
+                Ok(())
+            }
+            Err(e) => Err(self.fail(e)),
+        }
+    }
+
+    /// Makes every appended record durable and returns the durable LSN.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ReadOnly`] if this or an earlier fsync failed.
+    pub fn sync(&mut self) -> Result<Lsn> {
+        if let Some((target, handle)) = self.begin_sync()? {
+            let result = handle.sync_data();
+            self.finish_sync(target, result)?;
+        }
+        Ok(self.durable_lsn)
+    }
+
+    /// Starts a sync outside the caller's lock: returns the LSN it will cover and the handle, or
+    /// `None` when everything is already durable.
+    pub(crate) fn begin_sync(&mut self) -> Result<Option<(Lsn, Box<dyn SyncHandle>)>> {
+        self.check_failed()?;
+        if self.durable_lsn >= self.last_lsn {
+            return Ok(None);
+        }
+        match self.active.sync_handle() {
+            Ok(h) => Ok(Some((self.last_lsn, h))),
+            Err(e) => Err(self.fail(e)),
+        }
+    }
+
+    /// Completes a sync started with [`Journal::begin_sync`].
+    pub(crate) fn finish_sync(&mut self, target: Lsn, result: Result<()>) -> Result<()> {
+        match result {
+            Ok(()) => {
+                self.check_failed()?;
+                if target > self.durable_lsn {
+                    self.durable_lsn = target;
+                }
+                Ok(())
+            }
+            Err(e) => Err(self.fail(e)),
+        }
+    }
+
+    /// Streams the records from `from` (inclusive) to the last appended record, in LSN order,
+    /// holding at most one segment in memory (WP-1.2e). `Lsn::ZERO` means "from the start".
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidArgument`] if `from` is before the oldest kept record (it was retired).
+    /// The iterator yields [`ErrorKind::Corrupt`] if a segment no longer decodes, or I/O errors,
+    /// and then ends.
+    pub fn replay(&self, from: Lsn) -> Result<Replay<'_, D>> {
+        let from = if from == Lsn::ZERO { Lsn::new(1) } else { from };
+        if from < self.first_lsn() {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "records before LSN {} were retired; cannot replay from {from}",
+                    self.first_lsn()
+                ),
+            ));
+        }
+        // First segment that can hold `from`: the last one whose first LSN is <= from.
+        let start = self
+            .segments
+            .iter()
+            .rposition(|s| s.first_lsn <= from)
+            .unwrap_or(0);
+        Ok(Replay {
+            journal: self,
+            from,
+            segment: start,
+            bytes: Vec::new(),
+            pos: 0,
+            expected: Lsn::ZERO,
+            end: Lsn::ZERO,
+            loaded: false,
+            done: false,
+        })
+    }
+
+    /// [`Journal::replay`] collected into a vector (for small logs and tests).
+    ///
+    /// # Errors
+    ///
+    /// As [`Journal::replay`] and its iterator.
+    pub fn replay_all(&self, from: Lsn) -> Result<Vec<Record>> {
+        self.replay(from)?.collect()
+    }
+
+    /// Deletes whole segments whose records are all below `lsn` (exclusive bound). The active
+    /// segment is never deleted. Returns how many segments were removed (WP-1.2e).
+    ///
+    /// Checkpoint convention: a checkpoint `C` means every record up to and including `C` is
+    /// applied to the metadata engine. After persisting `C`, call `retire_before(C + 1)`; on the
+    /// next start call [`Journal::open`] with `known_durable >= C` and replay from `C + 1`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidArgument`] if `lsn` is beyond the durable log;
+    /// [`ErrorKind::ReadOnly`] after a failure; I/O errors.
+    pub fn retire_before(&mut self, lsn: Lsn) -> Result<usize> {
+        self.check_failed()?;
+        if lsn.get() > self.durable_lsn.get().saturating_add(1) {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "cannot retire up to {lsn}: only {} is durable",
+                    self.durable_lsn
+                ),
+            ));
+        }
+        // Oldest first, one durable removal at a time: a crash can then only bring back the oldest
+        // removed segments, which are still contiguous with the rest (never a gap). A segment
+        // leaves the in-memory list only after its file is gone; if removing it fails, nothing
+        // newer is removed (that would open an LSN gap behind it).
+        let mut removed = 0;
+        while self.segments.len() > 1
+            && self
+                .segments
+                .get(1)
+                .is_some_and(|next| next.first_lsn <= lsn)
+        {
+            let Some(oldest) = self.segments.first() else {
+                break;
+            };
+            self.dir.remove(&oldest.name)?;
+            self.segments.remove(0);
+            // If this directory fsync fails, whether the removal is durable is unknown; another
+            // removal could then persist without it and open an LSN gap at the front. So a failed
+            // directory fsync is sticky like any other (G2 finding F4).
+            if let Err(e) = self.dir.sync_dir() {
+                return Err(self.fail(e));
+            }
+            removed += 1;
+        }
+        Ok(removed)
+    }
+}

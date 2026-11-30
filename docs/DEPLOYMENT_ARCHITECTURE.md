@@ -59,7 +59,7 @@ The layout is the same on every systemd-based target. Containers mount the same 
 
 | Path | Owner durability domain | Backed up as | Placement | Notes |
 |---|---|---|---|---|
-| `journal/` | journal (`local-durable`) | Yes, with metadata and catalog as one set (section 12) | Dedicated virtual disk, ext4 or XFS | Fsync-heavy; must honor flush |
+| `journal/` | journal (`local-durable`) | Yes, with metadata and catalog as one set (section 12) | Dedicated virtual disk, ext4 (`data=ordered`, the default) or XFS; never ext4 `data=writeback`, which can expose stale blocks after a crash (decision R-1.2-10) | Fsync-heavy; must honor flush |
 | `metadata/` | metadata engine | Yes, same checkpoint as journal | Dedicated virtual disk | Checkpointed view of journal |
 | `catalog/` | control plane | Yes, same set | Same disk as `metadata/` | ARCHITECTURE §3: catalog must not sit in a separate durability domain without a backup story |
 | `data/` | data plane (local tier) | Cache is not backed up; chunk tier is | Dedicated virtual disk | Losing `data/` without the remote tier loses data |

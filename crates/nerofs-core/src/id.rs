@@ -104,8 +104,9 @@ impl fmt::Display for Generation {
     }
 }
 
-/// Log sequence number: the position of a record in a dataset's journal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Log sequence number: the position of a record in a dataset's journal. The default is
+/// [`Lsn::ZERO`] (an empty journal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Lsn(u64);
 
 impl Lsn {

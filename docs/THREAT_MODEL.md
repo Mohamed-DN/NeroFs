@@ -204,6 +204,12 @@ Residual risk is what remains **after** the mitigation works as designed.
 |---|---|---|---|---|---|---|---|---|
 | TM-CF-01 | A7, A5 | Admin or operator mistake; X7 through a tampered config-management pipeline | Malformed or hostile `nerofs.toml`: huge file, invalid UTF-8, deep nesting to overflow the parser stack, misspelt or inert keys that silently leave a weaker default in place, a file meant for a newer schema | L | M | Decoder in core (WP-1.1c): 1 MiB cap (the server reads at most limit + 1 bytes), UTF-8 check, TOML parser recursion limit, every table rejects unknown keys, required `config_version` with newer schemas refused; errors carry line and column; the server refuses to start on any error | `fuzz/fuzz_targets/config_decode.rs` (CI smoke + lab runs); `config::tests::deep_nesting_is_bounded_by_the_parser`; CLI tests in `nerofs-server/tests/cli.rs` | Anyone who can write `/etc/nerofs` can also choose valid but weak settings; that is an access-control problem (config directory root-owned, `DEPLOYMENT_ARCHITECTURE.md` §2) |
 
+### 4.6b On-disk journal
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-JR-01 | A3, A7 | X6, X8, or failing hardware | Damaged or crafted journal segments: torn writes, bit flips, huge length fields, foreign or newer-format segments, missing segments (LSN gaps), a journal directory pointed at the wrong place | M | H | CRC32C on every record and header; payload length capped (16 MiB) before allocation; format stamp refuses newer formats; dataset id in every segment header; LSN continuity checked; torn tail only accepted in the last segment, damage elsewhere refused; recovery refuses a log that ends before a known-durable LSN, before truncating anything (WP-1.2) | fuzz targets `journal_record`, `journal_recover`; `nerofs-journal` recovery tests; G4 crash harness | Damage inside the unsynced tail of the last segment is indistinguishable from a torn write and is cut (by design, R-1.2-4); data encryption of the journal is Phase 2 (`ARCHITECTURE.md` §4.9) |
+
 ### 4.7 Ransomware
 
 | ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |

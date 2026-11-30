@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Group commit (WP-1.2b): many threads append, one fsync covers a whole batch.
+//!
+//! Each caller writes its record under the lock. A durable caller then waits until the durable
+//! LSN reaches its own. If no sync is running, it becomes the leader: it takes a sync handle and
+//! the current last LSN as target, releases the lock, fsyncs, and publishes the result to every
+//! waiter. Records written while a sync runs are covered by the next batch. A failed sync fails
+//! the journal for good (INV-2), and every waiter gets [`ErrorKind::ReadOnly`].
+
+use std::sync::{Condvar, Mutex, MutexGuard};
+
+use nerofs_core::durability::Durability;
+use nerofs_core::id::Lsn;
+use nerofs_core::{Error, ErrorKind, Result};
+
+use crate::dir::JournalDir;
+use crate::journal::Journal;
+
+struct State<D: JournalDir> {
+    journal: Journal<D>,
+    syncing: bool,
+    /// Callers of `with_journal` waiting for the in-flight fsync; no new leader starts while
+    /// one waits, so retirement and checkpoint work cannot starve (re-review finding N2).
+    exclusive_waiting: usize,
+}
+
+/// A [`Journal`] shared by threads, with one fsync per batch of durable appends.
+pub struct GroupCommit<D: JournalDir> {
+    state: Mutex<State<D>>,
+    synced: Condvar,
+}
+
+impl<D: JournalDir> std::fmt::Debug for GroupCommit<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupCommit").finish_non_exhaustive()
+    }
+}
+
+fn poisoned() -> Error {
+    Error::new(
+        ErrorKind::ReadOnly,
+        "journal lock poisoned by a panic; reopen to recover",
+    )
+}
+
+impl<D: JournalDir> GroupCommit<D> {
+    /// Shares `journal`.
+    #[must_use]
+    pub fn new(journal: Journal<D>) -> Self {
+        Self {
+            state: Mutex::new(State {
+                journal,
+                syncing: false,
+                exclusive_waiting: 0,
+            }),
+            synced: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, State<D>>> {
+        self.state.lock().map_err(|_| poisoned())
+    }
+
+    /// As [`Journal::append`], batching the fsync with concurrent callers.
+    ///
+    /// # Errors
+    ///
+    /// As [`Journal::append`].
+    pub fn append(&self, kind: u16, payload: &[u8], durability: Durability) -> Result<Lsn> {
+        let mut g = self.lock()?;
+        // Never roll (which fsyncs and seals the active segment) while a leader is fsyncing that
+        // segment outside the lock: the two fsyncs would race for the same writeback error
+        // (G2 finding F2).
+        // The rolling caller also holds back new leaders, so it cannot be passed over forever.
+        if g.syncing && g.journal.would_roll(payload.len()) {
+            g.exclusive_waiting += 1;
+            while g.syncing {
+                g = self.synced.wait(g).map_err(|_| poisoned())?;
+            }
+            g.exclusive_waiting -= 1;
+            // Waiters held back for this caller may start the next fsync once we release.
+            self.synced.notify_all();
+        }
+        let lsn = g.journal.append_unsynced(kind, payload, durability)?;
+        if durability == Durability::LocalDurable {
+            self.wait_durable(g, lsn)?;
+        }
+        Ok(lsn)
+    }
+
+    /// Makes everything appended so far durable; returns the durable LSN.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ReadOnly`] after a failure.
+    pub fn sync(&self) -> Result<Lsn> {
+        let g = self.lock()?;
+        let target = g.journal.last_lsn();
+        self.wait_durable(g, target)?;
+        Ok(target)
+    }
+
+    fn wait_durable<'a>(&'a self, mut g: MutexGuard<'a, State<D>>, lsn: Lsn) -> Result<()> {
+        loop {
+            g.journal.check_failed()?;
+            if g.journal.durable_lsn() >= lsn {
+                return Ok(());
+            }
+            if g.syncing || g.exclusive_waiting > 0 {
+                g = self.synced.wait(g).map_err(|_| poisoned())?;
+                continue;
+            }
+            let Some((target, handle)) = g.journal.begin_sync()? else {
+                continue;
+            };
+            g.syncing = true;
+            drop(g);
+            let result = handle.sync_data();
+            g = match self.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    // Wake the waiters so they see the poisoned lock instead of hanging (F7).
+                    self.synced.notify_all();
+                    return Err(e);
+                }
+            };
+            g.syncing = false;
+            let finished = g.journal.finish_sync(target, result);
+            self.synced.notify_all();
+            finished?;
+        }
+    }
+
+    /// Runs `f` with exclusive access to the journal (replay, retirement, inspection). Waits until
+    /// no group fsync is in flight, so `f` may also append or sync directly.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ReadOnly`] if the lock was poisoned; otherwise what `f` returns.
+    pub fn with_journal<T>(&self, f: impl FnOnce(&mut Journal<D>) -> Result<T>) -> Result<T> {
+        let mut g = self.lock()?;
+        g.exclusive_waiting += 1;
+        while g.syncing {
+            match self.synced.wait(g) {
+                Ok(next) => g = next,
+                Err(_) => return Err(poisoned()),
+            }
+        }
+        g.exclusive_waiting -= 1;
+        let result = f(&mut g.journal);
+        // Waiters held back for this call may now start the next fsync.
+        self.synced.notify_all();
+        result
+    }
+
+    /// Takes the journal back.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ReadOnly`] if the lock was poisoned.
+    pub fn into_inner(self) -> Result<Journal<D>> {
+        self.state
+            .into_inner()
+            .map(|s| s.journal)
+            .map_err(|_| poisoned())
+    }
+}

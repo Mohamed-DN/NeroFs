@@ -38,3 +38,12 @@ once code exists.
   - New commands: `nerofs-server check --config <path>` and `nerofs-server --config <path>`, which sets up logging and still refuses to start because no service exists yet.
   - `docs/CONFIGURATION.md`.
   - The Prometheus HTTP endpoint moved to step 3.0, after the network gate (ADR-0008).
+- 2026-11-30 — WP-1.2 (`nerofs-journal`), the per-dataset write-ahead log:
+  - On-disk format version 1: segment header with format stamp, dataset id and checksum-algorithm id; records with CRC32C and bounded lengths.
+  - Append with `volatile` or `local-durable`; stronger classes are refused until they exist.
+  - Group commit: concurrent writers share one fsync per batch.
+  - Sticky failure: after any failed write or fsync, every later call fails until the journal is reopened.
+  - Crash recovery: torn tail cut in the last segment only, damage elsewhere refused, a log ending before a known-durable LSN refused before anything is changed, kept bytes rewritten and fsynced.
+  - Streaming replay and checkpoint retirement.
+  - Gate G4: simulated power-loss and process-kill crashes with faults, and a real SIGKILL loop on an ext4 disk. Gate G5: fuzz targets for the record decoder and for recovery.
+  - `plan/DECISIONS.md` records every controller decision.

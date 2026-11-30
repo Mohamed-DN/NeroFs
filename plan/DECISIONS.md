@@ -1,0 +1,36 @@
+# Decision log (controller rulings)
+
+The owner delegated day-to-day decisions on 2026-11-30: work continues step after step without
+waiting for approval, and every decision is written here for later review. Owner decisions
+(D1–D18) stay in `docs/PROJECT_STATUS.md` §4; architectural decisions with lasting impact still get
+an ADR in `docs/adr/`.
+
+Each entry: what was decided, why, what it costs if wrong, and where it is applied. To challenge a
+decision, the owner writes its id (for example "R-1.1-1") and what to change. Newest last.
+
+| Id | Date | Decision | Why | Cost if wrong | Where |
+|---|---|---|---|---|---|
+| R-1.0-1 | 2026-11-30 | The `ARCHITECTURE.md` §6 crate dependency rule is enforced by `scripts/check-crate-graph.sh` (allowed-edge table) instead of declaring unused dependencies | cargo 1.100 warns on every unused dependency, which breaks `-D warnings` | replace the script with declared edges | `plan/phase-1/WP-1.0.md` |
+| R-1.1-1 | 2026-11-30 | The Prometheus HTTP endpoint moves from step 1.1e to step 3.0 | ADR-0008: no listener without a bound network zone; the network gate is built in 3.0 | one small WP earlier | `WP-1.1.md` ruling 1, EXECUTION_PLAN, ROADMAP |
+| R-1.1-2 | 2026-11-30 | No global state in core: the server installs the tracing subscriber; the metrics registry is passed as a value | embeddable library mode (I-34) | — | `WP-1.1.md` ruling 2 |
+| R-1.1-3 | 2026-11-30 | A config key exists only when code reads it; schema 1 = `config_version` + `[log]` | DittoFS kept inert keys that did nothing | keys added later anyway | `docs/CONFIGURATION.md` |
+| R-1.1-4 | 2026-11-30 | `From<std::io::Error>` always maps to `ErrorKind::Io` | a host `ENOENT` must not silently become a client "not found" | callers map explicitly | `crates/nerofs-core/src/error.rs` |
+| R-1.1-5 | 2026-11-30 | `Durability` has a partial order (`satisfies`), no `Ord` | replicated-durable and remote-durable are different promises | — | `crates/nerofs-core/src/durability.rs` |
+| R-1.1-6 | 2026-11-30 | `ManualClock`/`SeededRng` only with feature `test-util` or in core's tests; CI fails if a normal dependency enables it | test seams must not reach production | — | `scripts/check-crate-graph.sh` |
+| R-1.1-7 | 2026-11-30 | Format stamps carry `compat`/`ro_compat`/`incompat` sets with a fixed 26-byte layout | avoids a second format change the first time a feature is read-safe but not write-safe | one layout change before 1.2 persists it | `crates/nerofs-core/src/format.rs` |
+| R-1.1-8 | 2026-11-30 | NCSA license allowed only for `libfuzzer-sys` (fuzz workspace, never shipped) | libFuzzer is NCSA; permissive and GPL-compatible | — | `deny.toml`, `LICENSE_COMPLIANCE.md` §2 |
+| R-P-1 | 2026-11-30 | Owner instruction: proceed step after step without asking; decisions logged here; ledger per phase; commit and push after each WP | owner request | — | this file |
+| R-P-2 | 2026-11-30 | Lab VM disks formatted ext4 and mounted: journal disk at `/srv/nerofs/journal`, metadata at `/srv/nerofs/metadata`, data at `/srv/nerofs/data` (inside the VM only) | crash and benchmark tests need real separate filesystems (`DEPLOYMENT_ARCHITECTURE.md` §2.1) | reformat later if another filesystem is chosen | lab VM `/etc/fstab` |
+| R-1.2-1 | 2026-11-30 | The journal owns a small file seam (`JournalDir`/`JournalFile`) with `FsDir` (production) and `SimDir` (crash/fault model, `test-util`) | the journal may depend only on core; the storage crate's `IoBackend` comes later (1.4) | merge with `IoBackend` later | `crates/nerofs-journal/src/dir.rs` |
+| R-1.2-2 | 2026-11-30 | Checksum-algorithm id is stored per segment (1 = CRC32C), not per record | A11 satisfied with a 24-byte record header | add a per-record id with a format version bump | `WP-1.2.md` |
+| R-1.2-3 | 2026-11-30 | A roll fsyncs the old segment, then the new header, then the directory, before any record goes into the new segment; so only the last segment can be torn, and damage elsewhere is refused as corruption | makes "torn tail" and "corruption" distinguishable | — | `journal.rs` |
+| R-1.2-4 | 2026-11-30 | The first invalid record in the last segment ends the log; `open` takes a known-durable LSN and refuses (before truncating anything) a log that ends earlier | unsynced pages persist out of order, so later valid records are not trustworthy; the lower bound turns silent loss into an error | — | `journal.rs` |
+| R-1.2-5 | 2026-11-30 | No segment footer and no preallocation yet | not needed for correctness (R-1.2-3); preallocation is a benchmark question (1.7) | a `compat` feature later | `WP-1.2.md` |
+| R-1.2-6 | 2026-11-30 | `replicated-durable` and `remote-durable` appends are refused with `Unsupported` | never claim a class the system cannot deliver (INV-1) | — | `journal.rs` |
+| R-1.2-7 | 2026-11-30 | G4 evidence for step 1.2: ≥ 10 000 simulated power-loss/kill crash points (out-of-order and torn pages, faults during recovery) plus a real SIGKILL loop on the lab VM's ext4 journal disk; the CI-wide kill harness stays in 1.6b | the simulator is stricter than a process kill; the real loop checks the real filesystem | — | `src/tests/crash.rs`, `src/tests/kill.rs` |
+| R-1.2-8 | 2026-11-30 | `retire_before` removes the oldest segment first, one durable removal at a time, and keeps a segment in its list until its file is really gone | found by the G4 harness: a failed removal followed by a later retirement left an LSN gap | — | `journal.rs`, regression test `failed_retirement_never_leaves_an_lsn_gap` |
+| R-1.2-10 | 2026-11-30 | The journal filesystem must never expose stale blocks after a crash: ext4 with `data=ordered` (default) or `data=journal`, or XFS; ext4 `data=writeback` is not supported. A CRC-valid record with the wrong LSN is then corruption, not a torn tail | under that assumption a crash can only leave zeros or our own bytes past the synced end | revisit if a supported filesystem violates it | `DEPLOYMENT_ARCHITECTURE.md` §2.1, G2 finding F9 |
+| R-1.2-11 | 2026-11-30 | Recovery rewrites the kept bytes of the last segment before fsyncing it, and fsyncs the directory | after an fsync error Linux keeps the pages cached but clean, so a plain fsync would not write them; names may be unsynced after a kill during a roll | one segment rewritten per start (bounded by `segment_bytes`) | `journal.rs`, G2 findings F1, F3 |
+| R-1.2-12 | 2026-11-30 | Group commit never rolls a segment while a leader fsyncs it; sync handles are separate open file descriptions, not dups | Linux reports a writeback error once per open file description; two fsyncs racing on one description could let one of them miss it | slightly less batching around rolls | `group.rs`, `dir.rs`, G2 finding F2 |
+| R-1.2-13 | 2026-11-30 | Checkpoint convention: checkpoint C = every record ≤ C applied; then `retire_before(C + 1)`; restart with `open(known_durable ≥ C)` and replay from C + 1 | one definition for the metadata engine (1.3) and the journal | — | `journal.rs` docs |
+| R-1.2-9 | 2026-11-30 | `Journal::open` on an empty directory starts a new journal (no separate `create`) | crash during first creation is then handled like any other; the known-durable bound catches a wrongly pointed empty directory once anything was checkpointed | add an explicit create if misuse shows up | `journal.rs` |
