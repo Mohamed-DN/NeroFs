@@ -424,6 +424,12 @@ impl NativeData {
                     ApplyMode::Recovery => Ok(()),
                 }
             }
+            // A directory at a data-file name is damage, not a host fault: `Corrupt`, which
+            // does not fail the store (as for every other non-regular data file).
+            Err(e) if e.kind() == ErrorKind::IsADirectory => Err(Error::new(
+                ErrorKind::Corrupt,
+                "a data file name holds something that is not a regular file",
+            )),
             Err(e) => Err(e),
         }
     }
@@ -773,6 +779,8 @@ mod tests {
             kind(d.truncate(id(0xcdef), 1, Recovery)),
             ErrorKind::Corrupt
         );
+        assert_eq!(kind(d.remove(id(0xcdef), Steady)), ErrorKind::Corrupt);
+        assert_eq!(kind(d.remove(id(0xcdef), Recovery)), ErrorKind::Corrupt);
         d.create_empty(id(1)).unwrap();
     }
 

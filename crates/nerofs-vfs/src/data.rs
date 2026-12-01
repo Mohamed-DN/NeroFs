@@ -70,8 +70,9 @@ use nerofs_core::id::InodeId;
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
 
-/// Largest `len` a [`DataStore::read_at`] accepts: 8 MiB, the same bound as the record codec.
-pub const MAX_IO: usize = 8 * 1024 * 1024;
+/// Largest `len` a [`DataStore::read_at`] accepts: 8 MiB. The one definition is
+/// [`crate::record::MAX_IO`] (the largest WRITE payload); this is the same constant.
+pub use crate::record::MAX_IO;
 
 /// How a data effect treats a missing host file; see the module docs (R-1.5-19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
