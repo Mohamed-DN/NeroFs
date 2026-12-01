@@ -16,6 +16,7 @@
 )]
 
 mod crash;
+mod prop;
 mod unit;
 
 use std::collections::BTreeMap;
