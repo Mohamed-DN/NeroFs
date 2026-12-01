@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Startup and recovery (`WP-1.5.md` §5).
+//!
+//! 1. The caller opened the engine (its own stamp is checked there).
+//! 2. One snapshot: `F` absent requires applied LSN 0; `F` present is checked (stamp, dataset id).
+//! 3. `L` = applied LSN, `K` = data-synced LSN (absent = 0); `K > L` is `Corrupt`.
+//! 4. `Journal::open(.., known_durable = L)`; 5. `K + 1 < first_lsn` is `Corrupt`.
+//! 6. Pass 1 over `(K, last]` builds the removal set of R-1.5-19; pass 2 replays: every record's
+//!    data effects (`Recovery` only for an id this record or a later one removes, `Steady`
+//!    otherwise); records above `L` also get their preconditions and engine effects, committed
+//!    lazily every `recovery_commit_records` records. An empty engine whose first record is not
+//!    INIT is `Corrupt`.
+//! 7. Empty engine and empty journal: INIT is appended (`local-durable`) and applied.
+//! 8. Every recovered record is durable after `open` (R-1.2-11), so applied = last LSN; a
+//!    checkpoint runs unless `K` already equals it. 9. `next = limit = N`; the applier starts.
+//!
+//! The replay never reads the clock (A11): times come from the records. With an unknown
+//! `ro_compat` feature bit nothing is written: the records from `K + 1` are loaded into the
+//! overlay, readers see the whole logged state, and mutations return `ReadOnly`.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+
+use nerofs_core::durability::Durability;
+use nerofs_core::format::Access;
+use nerofs_core::id::{DatasetId, Generation, InodeId, Lsn};
+use nerofs_core::time::Clock;
+use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_journal::dir::JournalDir;
+use nerofs_journal::{GroupCommit, Journal};
+use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::schema::{
+    FileType, FormatRecord, InodeRecord, Mode, alloc_key, checkpoint_key, decode_data_lsn,
+    decode_limit, format_key,
+};
+
+use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint};
+use super::overlay::{Overlay, Pending};
+use super::{
+    Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
+    VfsOptions, applier,
+};
+use crate::data::{ApplyMode, DataStore};
+use crate::record::{self, Record};
+
+fn corrupt(msg: impl Into<std::borrow::Cow<'static, str>>) -> Error {
+    Error::new(ErrorKind::Corrupt, msg)
+}
+
+/// What the engine says before replay.
+struct EngineStart {
+    /// `None` for an empty engine (no `F`).
+    access: Option<Access>,
+    applied: Lsn,
+    checkpoint: Lsn,
+}
+
+fn read_start<E: MetadataEngine>(engine: &E, dataset: DatasetId) -> Result<EngineStart> {
+    let snap = engine.read()?;
+    let applied = snap.applied_lsn()?;
+    let access = match snap.get(&format_key())? {
+        None => {
+            if applied != Lsn::ZERO {
+                return Err(corrupt(format!(
+                    "metadata has no schema stamp but applied LSN {applied}"
+                )));
+            }
+            None
+        }
+        Some(bytes) => Some(FormatRecord::open(&bytes, dataset)?.1),
+    };
+    let checkpoint = snap
+        .get(&checkpoint_key())?
+        .map(|b| decode_data_lsn(&b))
+        .transpose()?
+        .unwrap_or(Lsn::ZERO);
+    if checkpoint > applied {
+        return Err(corrupt(format!(
+            "data-synced LSN {checkpoint} is above the applied LSN {applied}"
+        )));
+    }
+    Ok(EngineStart {
+        access,
+        applied,
+        checkpoint,
+    })
+}
+
+/// R-1.5-19: for every id removed by a record in `(k, last]`, the highest such LSN. A data effect
+/// of the record at LSN `x` on `id` runs in `Recovery` mode exactly when `removed[id] >= x`.
+fn removal_set<D: JournalDir>(journal: &Journal<D>, k: Lsn) -> Result<BTreeMap<InodeId, Lsn>> {
+    let mut removed = BTreeMap::new();
+    for rec in journal.replay(next(k))? {
+        let rec = rec?;
+        match record::decode(rec.kind, &rec.payload)? {
+            Record::Unlink(e) => {
+                removed.insert(e.victim, rec.lsn);
+            }
+            Record::Rename(e) => {
+                if let Some(id) = e.replaced {
+                    removed.insert(id, rec.lsn);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(removed)
+}
+
+fn next(lsn: Lsn) -> Lsn {
+    Lsn::new(lsn.get().saturating_add(1))
+}
+
+/// Pass 2 (§5 step 6); returns whether the engine now holds a schema stamp.
+fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
+    engine: &E,
+    journal: &Journal<D>,
+    data: &S,
+    start: &EngineStart,
+    removed: &BTreeMap<InodeId, Lsn>,
+    commit_every: usize,
+) -> Result<bool> {
+    let mut initialised = start.access.is_some();
+    let mut txn: Option<E::Write<'_>> = None;
+    let mut in_txn = 0usize;
+    for rec in journal.replay(next(start.checkpoint))? {
+        let rec = rec?;
+        let lsn = rec.lsn;
+        let r = record::decode(rec.kind, &rec.payload)?;
+        if lsn > start.applied {
+            if !initialised && !matches!(r, Record::Init { .. }) {
+                return Err(corrupt(format!(
+                    "empty metadata engine but journal record {lsn} is not INIT"
+                )));
+            }
+            initialised = true;
+        }
+        apply_data(data, &r, |id| {
+            if removed.get(&id).is_some_and(|&at| at >= lsn) {
+                ApplyMode::Recovery
+            } else {
+                ApplyMode::Steady
+            }
+        })?;
+        if lsn > start.applied {
+            let mut w = match txn.take() {
+                Some(w) => w,
+                None => engine.write()?,
+            };
+            check_preconditions(&w, &r)?;
+            apply_engine(&mut w, &r)?;
+            w.set_applied_lsn(lsn)?;
+            in_txn += 1;
+            if in_txn >= commit_every {
+                w.commit(Commit::Lazy)?;
+                in_txn = 0;
+            } else {
+                txn = Some(w);
+            }
+        }
+    }
+    if let Some(w) = txn {
+        w.commit(Commit::Lazy)?;
+    }
+    Ok(initialised)
+}
+
+/// INIT on a new dataset (§5 step 7): appended `local-durable`, then applied.
+fn initialise<E: MetadataEngine, D: JournalDir>(
+    engine: &E,
+    journal: &mut Journal<D>,
+    dataset: DatasetId,
+    clock: &dyn Clock,
+) -> Result<()> {
+    let now = clock.now();
+    let root_inode = InodeRecord {
+        file_type: FileType::Directory,
+        mode: Mode::new(0o755)?,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        nlink: 2,
+        generation: Generation::INITIAL,
+        change: 1,
+        parent: Some(InodeId::ROOT),
+        atime: now,
+        mtime: now,
+        ctime: now,
+        btime: now,
+    };
+    let init = Record::Init {
+        format: FormatRecord::current(dataset),
+        root_inode,
+        limit: INIT_LIMIT,
+    };
+    let (kind, payload) = record::encode(&init)?;
+    let lsn = journal.append(kind, &payload, Durability::LocalDurable)?;
+    let mut w = engine.write()?;
+    check_preconditions(&w, &init)?;
+    apply_engine(&mut w, &init)?;
+    w.set_applied_lsn(lsn)?;
+    w.commit(Commit::Lazy)
+}
+
+fn check_options(o: &VfsOptions) -> Result<()> {
+    if o.batch_records == 0 || o.recovery_commit_records == 0 || o.batch_bytes == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            "applier batch and recovery commit sizes must be at least 1",
+        ));
+    }
+    Ok(())
+}
+
+impl<E, D, S> Vfs<E, D, S>
+where
+    E: MetadataEngine + 'static,
+    D: JournalDir + 'static,
+    S: DataStore + 'static,
+{
+    /// Opens (or, on an empty engine and journal, initialises) the dataset `dataset` and
+    /// recovers it from the journal (§5). `engine` must already be open (its own format stamp is
+    /// checked there); `data` is the dataset's data plane.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` for an inconsistent start state (see the module docs), a damaged journal or a
+    /// record that violates a precondition; `UnsupportedFormat` for a newer schema or payload
+    /// version; `InvalidConfig` for bad options; engine, journal and data-plane errors.
+    pub fn open(
+        engine: Arc<E>,
+        journal_dir: D,
+        data: Arc<S>,
+        dataset: DatasetId,
+        clock: Arc<dyn Clock>,
+        options: VfsOptions,
+    ) -> Result<Self> {
+        check_options(&options)?;
+        let start = read_start(&*engine, dataset)?;
+        let (mut journal, _report) =
+            Journal::open(journal_dir, dataset, options.journal, start.applied)?;
+        if next(start.checkpoint) < journal.first_lsn() {
+            return Err(corrupt(format!(
+                "journal starts at {} but replay must start at {}",
+                journal.first_lsn(),
+                next(start.checkpoint)
+            )));
+        }
+        if start.access == Some(Access::ReadOnly) {
+            return Self::open_read_only(engine, journal, data, clock, options, &start);
+        }
+        let removed = removal_set(&journal, start.checkpoint)?;
+        let initialised = replay(
+            &*engine,
+            &journal,
+            &*data,
+            &start,
+            &removed,
+            options.recovery_commit_records,
+        )?;
+        drop(removed);
+        if !initialised {
+            initialise(&*engine, &mut journal, dataset, &*clock)?;
+        }
+        let last = journal.last_lsn();
+        let applied = engine.read()?.applied_lsn()?;
+        if applied != last {
+            return Err(corrupt(format!(
+                "recovery ended at applied LSN {applied}, journal ends at {last}"
+            )));
+        }
+        if start.checkpoint != last {
+            data.sync_dirty()?;
+            write_checkpoint(&*engine, last)?;
+            journal.retire_before(next(last))?;
+        }
+        let limit = engine
+            .read()?
+            .get(&alloc_key())?
+            .map(|b| decode_limit(&b))
+            .transpose()?
+            .ok_or_else(|| corrupt("metadata has no inode reservation limit"))?;
+        let inner = Inner {
+            engine,
+            journal: GroupCommit::new(journal),
+            data,
+            options,
+            mutation: Mutex::new(Alloc { next: limit, limit }),
+            overlay: RwLock::new(Overlay::default()),
+            pending_bytes: AtomicU64::new(0),
+            last_lsn: AtomicU64::new(last.get()),
+            failures: Failures::default(),
+            applier: Mutex::new(ApplierState {
+                applied: last,
+                checkpoint: last,
+                bytes_since_checkpoint: 0,
+                last_checkpoint: clock.monotonic(),
+            }),
+            clock,
+            control: Mutex::new(Control::default()),
+            wake: Condvar::new(),
+            drained: Condvar::new(),
+        };
+        Self::start(inner)
+    }
+
+    /// Starts the applier thread (unless manual) and wraps `inner`.
+    fn start(inner: Inner<E, D, S>) -> Result<Self> {
+        let inner = Arc::new(inner);
+        let thread = match inner.options.applier {
+            ApplierMode::Thread if !inner.failures.any() => {
+                let shared = Arc::clone(&inner);
+                let handle = std::thread::Builder::new()
+                    .name("nerofs-vfs-applier".into())
+                    .spawn(move || applier::run(&shared))
+                    .map_err(|e| {
+                        Error::new(ErrorKind::Io, "cannot start the applier thread").with_source(e)
+                    })?;
+                Some(handle)
+            }
+            _ => None,
+        };
+        Ok(Self { inner, thread })
+    }
+
+    /// Unknown `ro_compat` bit: no replay, no writes; the records from `K + 1` go into the
+    /// overlay, so reads show the whole logged state.
+    fn open_read_only(
+        engine: Arc<E>,
+        journal: Journal<D>,
+        data: Arc<S>,
+        clock: Arc<dyn Clock>,
+        options: VfsOptions,
+        start: &EngineStart,
+    ) -> Result<Self> {
+        let mut overlay = Overlay::default();
+        for rec in journal.replay(next(start.checkpoint))? {
+            let rec = rec?;
+            let record = record::decode(rec.kind, &rec.payload)?;
+            overlay.insert(Pending {
+                lsn: rec.lsn,
+                record: Arc::new(record),
+                bytes: rec.payload.len() as u64,
+                logged: clock.monotonic(),
+            })?;
+            if overlay.bytes() > options.max_pending_bytes {
+                return Err(Error::new(
+                    ErrorKind::ReadOnly,
+                    "read-only dataset has more unapplied journal than fits in memory; open it with a binary that knows its features",
+                ));
+            }
+        }
+        let last = journal.last_lsn();
+        let failures = Failures::default();
+        failures.set(
+            FailureCause::ReadOnlyFormat,
+            &Error::new(
+                ErrorKind::ReadOnly,
+                "the schema stamp has unknown ro_compat features",
+            ),
+        );
+        let pending = overlay.bytes();
+        let inner = Inner {
+            engine,
+            journal: GroupCommit::new(journal),
+            data,
+            options,
+            mutation: Mutex::new(Alloc { next: 0, limit: 0 }),
+            overlay: RwLock::new(overlay),
+            pending_bytes: AtomicU64::new(pending),
+            last_lsn: AtomicU64::new(last.get()),
+            failures,
+            applier: Mutex::new(ApplierState {
+                applied: start.applied,
+                checkpoint: start.checkpoint,
+                bytes_since_checkpoint: 0,
+                last_checkpoint: clock.monotonic(),
+            }),
+            clock,
+            control: Mutex::new(Control::default()),
+            wake: Condvar::new(),
+            drained: Condvar::new(),
+        };
+        let vfs = Self::start(inner)?;
+        vfs.inner.last_lsn.store(last.get(), Ordering::SeqCst);
+        Ok(vfs)
+    }
+}

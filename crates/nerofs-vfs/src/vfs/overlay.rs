@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The overlay (`WP-1.5.md` §4.2, R-1.5-7): records that are logged but not yet applied, and the
+//! merged view every read uses.
+//!
+//! The overlay holds each pending record once (`Arc<Record>`) and indexes it three ways: the
+//! newest pending value of every engine key it touches, the pending records per inode that has a
+//! data effect (for reads of file bytes), and the queue the applier takes batches from. Readers
+//! take the overlay read lock, then an engine snapshot, then apply overlay entries on top. The
+//! applier commits a batch to the engine first and prunes it here afterwards, so a reader never
+//! misses a change; it may see an applied change twice, with equal values.
+//!
+//! Pruning removes exactly the keys and inode entries of the pruned records whose newest pending
+//! LSN is the pruned one, so its cost is proportional to the batch, not to the overlay.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
+use std::sync::Arc;
+
+use nerofs_core::id::{InodeId, Lsn};
+use nerofs_core::time::MonoInstant;
+use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
+use nerofs_metadata::schema::{
+    Dirent, FileType, InodeRecord, alloc_key, checkpoint_key, dirent_key, encode_data_lsn,
+    encode_limit, format_key, inode_key,
+};
+
+use crate::record::{self, EngineEffect, Record};
+
+/// One data effect of a record, borrowing the record's bytes (mirrors
+/// [`record::effects`]`(..).data`, without copying WRITE data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataOp<'a> {
+    /// Create the file, or truncate it to 0.
+    Create(InodeId),
+    /// Write bytes at an offset.
+    Write(InodeId, u64, &'a [u8]),
+    /// Set the file size.
+    Truncate(InodeId, u64),
+    /// Remove the file.
+    Remove(InodeId),
+}
+
+impl DataOp<'_> {
+    pub(crate) const fn id(&self) -> InodeId {
+        match *self {
+            Self::Create(id) | Self::Write(id, ..) | Self::Truncate(id, _) | Self::Remove(id) => id,
+        }
+    }
+}
+
+/// The data effects of `r` in application order.
+pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
+    match r {
+        Record::Create(e) => vec![DataOp::Create(e.child)],
+        Record::Unlink(e) => vec![DataOp::Remove(e.victim)],
+        Record::Rename(e) => match e.replaced {
+            Some(id) if e.entry_type == FileType::Regular => vec![DataOp::Remove(id)],
+            _ => Vec::new(),
+        },
+        Record::Setattr(e) if e.size_changed => vec![DataOp::Truncate(e.id, e.inode.size)],
+        Record::Write(e) => vec![DataOp::Write(e.id, e.offset, &e.data)],
+        Record::Init { .. }
+        | Record::Alloc { .. }
+        | Record::Mkdir(_)
+        | Record::Rmdir(_)
+        | Record::Setattr(_) => Vec::new(),
+    }
+}
+
+/// The engine effects of `r` in application order (as [`record::effects`], without copying the
+/// data of a WRITE).
+pub(crate) fn engine_effects(r: &Record) -> Vec<EngineEffect> {
+    match r {
+        Record::Write(w) => vec![EngineEffect::PutInode(w.id, w.inode.encode().to_vec())],
+        _ => record::effects(r).engine,
+    }
+}
+
+/// The key and value (`None` = delete) of one engine effect.
+pub(crate) fn effect_kv(e: &EngineEffect) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    Ok(match e {
+        EngineEffect::PutFormat(v) => (format_key(), Some(v.clone())),
+        EngineEffect::PutAllocLimit(l) => (alloc_key(), Some(encode_limit(*l).to_vec())),
+        EngineEffect::PutCheckpoint(k) => (
+            checkpoint_key(),
+            Some(encode_data_lsn(Lsn::new(*k)).to_vec()),
+        ),
+        EngineEffect::PutInode(id, v) => (inode_key(*id), Some(v.clone())),
+        EngineEffect::DeleteInode(id) => (inode_key(*id), None),
+        EngineEffect::PutDirent {
+            parent,
+            name,
+            child,
+            file_type,
+        } => {
+            let dirent = Dirent {
+                child: *child,
+                file_type: FileType::from_u8(*file_type)?,
+            };
+            (dirent_key(*parent, name)?, Some(dirent.encode().to_vec()))
+        }
+        EngineEffect::DeleteDirent { parent, name } => (dirent_key(*parent, name)?, None),
+    })
+}
+
+/// A logged record waiting for the applier.
+#[derive(Debug, Clone)]
+pub(crate) struct Pending {
+    pub(crate) lsn: Lsn,
+    pub(crate) record: Arc<Record>,
+    /// Payload length (what counts against the pending bound).
+    pub(crate) bytes: u64,
+    /// When it was logged (monotonic), for the flush interval.
+    pub(crate) logged: MonoInstant,
+}
+
+/// Logged, not yet applied records (§4.2).
+#[derive(Debug, Default)]
+pub(crate) struct Overlay {
+    /// Newest pending value per engine key: `(lsn, Some(value))` put, `(lsn, None)` delete.
+    keys: BTreeMap<Vec<u8>, (Lsn, Option<Vec<u8>>)>,
+    /// Pending records with a data effect, per inode, in LSN order.
+    data: BTreeMap<InodeId, VecDeque<(Lsn, Arc<Record>)>>,
+    /// Every pending record in LSN order.
+    queue: VecDeque<Pending>,
+    bytes: u64,
+}
+
+impl Overlay {
+    /// Adds a record logged at `lsn` (LSNs arrive in increasing order).
+    pub(crate) fn insert(&mut self, p: Pending) -> Result<()> {
+        if self.queue.back().is_some_and(|b| b.lsn >= p.lsn) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "overlay: records must arrive in increasing LSN order",
+            ));
+        }
+        let mut kvs = Vec::new();
+        for e in engine_effects(&p.record) {
+            kvs.push(effect_kv(&e)?);
+        }
+        for (k, v) in kvs {
+            self.keys.insert(k, (p.lsn, v));
+        }
+        let mut ids: Vec<InodeId> = data_ops(&p.record).iter().map(DataOp::id).collect();
+        ids.dedup();
+        for id in ids {
+            self.data
+                .entry(id)
+                .or_default()
+                .push_back((p.lsn, Arc::clone(&p.record)));
+        }
+        self.bytes = self.bytes.saturating_add(p.bytes);
+        self.queue.push_back(p);
+        Ok(())
+    }
+
+    /// Removes every record up to and including `applied`; returns the pending bytes left.
+    pub(crate) fn prune(&mut self, applied: Lsn) -> u64 {
+        while let Some(front) = self.queue.front() {
+            if front.lsn > applied {
+                break;
+            }
+            let Some(p) = self.queue.pop_front() else {
+                break;
+            };
+            for e in engine_effects(&p.record) {
+                // A key that no longer maps (cannot happen: it was inserted) is skipped.
+                if let Ok((k, _)) = effect_kv(&e)
+                    && self.keys.get(&k).is_some_and(|(lsn, _)| *lsn <= applied)
+                {
+                    self.keys.remove(&k);
+                }
+            }
+            for op in data_ops(&p.record) {
+                let id = op.id();
+                if let Some(list) = self.data.get_mut(&id) {
+                    while list.front().is_some_and(|(lsn, _)| *lsn <= applied) {
+                        list.pop_front();
+                    }
+                    if list.is_empty() {
+                        self.data.remove(&id);
+                    }
+                }
+            }
+            self.bytes = self.bytes.saturating_sub(p.bytes);
+        }
+        self.bytes
+    }
+
+    /// Up to `max_records` records (and `max_bytes`, at least one record) in `(after, upto]`.
+    pub(crate) fn take(
+        &self,
+        after: Lsn,
+        upto: Lsn,
+        max_records: usize,
+        max_bytes: u64,
+    ) -> Vec<Pending> {
+        let mut out = Vec::new();
+        let mut bytes = 0u64;
+        for p in &self.queue {
+            if p.lsn <= after {
+                continue;
+            }
+            if p.lsn > upto || out.len() >= max_records.max(1) {
+                break;
+            }
+            if !out.is_empty() && bytes.saturating_add(p.bytes) > max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(p.bytes);
+            out.push(p.clone());
+        }
+        out
+    }
+
+    /// The newest pending record.
+    pub(crate) fn newest(&self) -> Option<&Pending> {
+        self.queue.back()
+    }
+
+    /// The oldest pending record above `lsn`.
+    pub(crate) fn first_after(&self, lsn: Lsn) -> Option<&Pending> {
+        self.queue.iter().find(|p| p.lsn > lsn)
+    }
+
+    /// Pending payload bytes.
+    pub(crate) const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Number of pending records.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Pending records with a data effect on `id`, in LSN order.
+    pub(crate) fn data_of(&self, id: InodeId) -> Option<&VecDeque<(Lsn, Arc<Record>)>> {
+        self.data.get(&id)
+    }
+}
+
+/// Engine snapshot with the overlay on top: what every read and every validation sees.
+pub(crate) struct View<'a, R> {
+    pub(crate) overlay: &'a Overlay,
+    pub(crate) snap: R,
+}
+
+impl<R: ReadTxn> ReadTxn for View<'_, R> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.overlay.keys.get(key) {
+            Some((_, v)) => Ok(v.clone()),
+            None => self.snap.get(key),
+        }
+    }
+
+    fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>, limit: usize) -> Result<Vec<Entry>> {
+        if !bounds_valid(start, end) || limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Each overlay entry in range hides at most one engine entry, so fetching that many
+        // more from the engine is enough to fill `limit` after the merge.
+        let changes: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = self
+            .overlay
+            .keys
+            .range::<[u8], _>((start, end))
+            .map(|(k, (_, v))| (k, v))
+            .collect();
+        let base = self
+            .snap
+            .range(start, end, limit.saturating_add(changes.len()))?;
+        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = base.into_iter().collect();
+        for (k, v) in changes {
+            match v {
+                Some(v) => {
+                    merged.insert(k.clone(), v.clone());
+                }
+                None => {
+                    merged.remove(k);
+                }
+            }
+        }
+        Ok(merged.into_iter().take(limit).collect())
+    }
+
+    fn applied_lsn(&self) -> Result<Lsn> {
+        self.snap.applied_lsn()
+    }
+}
+
+/// The inode record of `id`, if it exists.
+pub(crate) fn get_inode<R: ReadTxn>(r: &R, id: InodeId) -> Result<Option<InodeRecord>> {
+    r.get(&inode_key(id))?
+        .map(|v| InodeRecord::decode(&v))
+        .transpose()
+}
+
+/// The entry `name` of directory `parent`, if it exists.
+pub(crate) fn get_dirent<R: ReadTxn>(
+    r: &R,
+    parent: InodeId,
+    name: &[u8],
+) -> Result<Option<Dirent>> {
+    r.get(&dirent_key(parent, name)?)?
+        .map(|v| Dirent::decode(&v))
+        .transpose()
+}
+
+/// Whether directory `dir` has at least one entry.
+pub(crate) fn has_entries<R: ReadTxn>(r: &R, dir: InodeId) -> Result<bool> {
+    let (start, end) = nerofs_metadata::schema::dir_range(dir);
+    Ok(!r.range(as_ref(&start), as_ref(&end), 1)?.is_empty())
+}
+
+/// `Bound<Vec<u8>>` as `Bound<&[u8]>`.
+pub(crate) fn as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    match b {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}

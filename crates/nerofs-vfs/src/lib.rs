@@ -4,11 +4,12 @@
 
 //! Virtual file system: operations, semantic profiles, ACL evaluation and the unified state manager.
 //!
-//! Status: **Experimental**. So far: the data seam (`data`: `DataStore`, plus `SimData` with
-//! feature `test-util`), its production adapter over the native storage plane (`data_native`,
-//! Linux), the journal record codec (`record`) and the independent reference model (`model`,
-//! feature `test-util`) that the property tests of WP-1.5 compare the production implementation
-//! against. The rest lands with WP-1.5 (`docs/EXECUTION_PLAN.md`).
+//! Status: **Experimental**. So far: the VFS of one `posix` dataset (`vfs`: operations, mutation
+//! path, overlay, applier, checkpoint, failure states and recovery, WP-1.5), the data seam
+//! (`data`: `DataStore`, plus `SimData` with feature `test-util`), its production adapter over the
+//! native storage plane (`data_native`, Linux), the journal record codec (`record`) and the
+//! independent reference model (`model`, feature `test-util`) that the property tests compare the
+//! production implementation against.
 
 pub mod data;
 #[cfg(target_os = "linux")]
@@ -18,3 +19,9 @@ pub mod data_native;
 pub mod model;
 
 pub mod record;
+pub mod vfs;
+
+pub use vfs::{
+    ApplierMode, Attr, DirEntry, DirPage, FailureCause, FileType, SetAttr, Vfs, VfsOptions,
+    WriteReply,
+};

@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Applying records: state-dependent preconditions (R-1.5-12), engine effects, data effects, the
+//! applier batch (§4.3) and the checkpoint (§4.4).
+//!
+//! Shared by the steady-state applier and by recovery, so both apply a record the same way.
+
+use nerofs_core::id::{InodeId, Lsn};
+use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_journal::dir::JournalDir;
+use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::schema::{
+    FileType, alloc_key, checkpoint_key, decode_limit, encode_data_lsn, format_key,
+};
+
+use super::overlay::{DataOp, Pending, data_ops, effect_kv, engine_effects, get_dirent, get_inode};
+use super::{ApplierState, FailureCause, Inner};
+use crate::data::{ApplyMode, DataStore};
+use crate::record::Record;
+
+fn violated(what: &str) -> Error {
+    Error::new(
+        ErrorKind::Corrupt,
+        format!("journal record violates a precondition (R-1.5-12): {what}"),
+    )
+}
+
+fn require(ok: bool, what: &str) -> Result<()> {
+    if ok { Ok(()) } else { Err(violated(what)) }
+}
+
+/// `id` exists and is a directory.
+fn require_dir<R: ReadTxn>(r: &R, id: InodeId, what: &str) -> Result<()> {
+    let inode = get_inode(r, id)?;
+    require(
+        inode.is_some_and(|i| i.file_type == FileType::Directory),
+        what,
+    )
+}
+
+/// The entry `name` of `parent` exists, names `child` and has type `t`.
+fn require_entry<R: ReadTxn>(
+    r: &R,
+    parent: InodeId,
+    name: &[u8],
+    child: InodeId,
+    t: FileType,
+    what: &str,
+) -> Result<()> {
+    let e = get_dirent(r, parent, name)?;
+    require(
+        e.is_some_and(|e| e.child == child && e.file_type == t),
+        what,
+    )?;
+    let inode = get_inode(r, child)?;
+    require(inode.is_some_and(|i| i.file_type == t), what)
+}
+
+/// Checks the state-dependent preconditions of `rec` against the state before it (R-1.5-12).
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] for a violation; engine read errors.
+pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()> {
+    match rec {
+        Record::Init { .. } => {
+            require(
+                r.get(&format_key())?.is_none(),
+                "INIT on an initialised dataset",
+            )?;
+            require(
+                get_inode(r, InodeId::ROOT)?.is_none(),
+                "INIT over an existing root",
+            )
+        }
+        Record::Alloc { limit } => {
+            let current = r
+                .get(&alloc_key())?
+                .ok_or_else(|| violated("ALLOC on a dataset without a limit"))?;
+            require(
+                *limit >= decode_limit(&current)?,
+                "ALLOC moves the reservation limit backwards",
+            )
+        }
+        Record::Create(e) | Record::Mkdir(e) => {
+            require_dir(r, e.parent, "parent of a new entry is not a directory")?;
+            require(
+                get_dirent(r, e.parent, &e.name)?.is_none(),
+                "new entry already exists",
+            )?;
+            require(get_inode(r, e.child)?.is_none(), "new inode already exists")
+        }
+        Record::Unlink(e) | Record::Rmdir(e) => {
+            let t = if matches!(rec, Record::Rmdir(_)) {
+                FileType::Directory
+            } else {
+                FileType::Regular
+            };
+            require_dir(r, e.parent, "parent of a removed entry is not a directory")?;
+            require_entry(r, e.parent, &e.name, e.victim, t, "removed entry")?;
+            if t == FileType::Directory {
+                require(
+                    !super::overlay::has_entries(r, e.victim)?,
+                    "removed directory has entries",
+                )?;
+            }
+            Ok(())
+        }
+        Record::Rename(e) => {
+            require_dir(r, e.src_dir, "rename source directory")?;
+            require_dir(r, e.dst_dir, "rename destination directory")?;
+            require_entry(
+                r,
+                e.src_dir,
+                &e.src_name,
+                e.moved,
+                e.entry_type,
+                "rename source entry",
+            )?;
+            match e.replaced {
+                Some(victim) => {
+                    require_entry(
+                        r,
+                        e.dst_dir,
+                        &e.dst_name,
+                        victim,
+                        e.entry_type,
+                        "rename replaced entry",
+                    )?;
+                    if e.entry_type == FileType::Directory {
+                        require(
+                            !super::overlay::has_entries(r, victim)?,
+                            "rename replaces a directory with entries",
+                        )?;
+                    }
+                    Ok(())
+                }
+                None => require(
+                    get_dirent(r, e.dst_dir, &e.dst_name)?.is_none(),
+                    "rename destination exists but the record replaces nothing",
+                ),
+            }
+        }
+        Record::Setattr(e) => {
+            let inode = get_inode(r, e.id)?;
+            require(
+                inode.is_some_and(|i| i.file_type == e.inode.file_type),
+                "SETATTR of a missing inode or with another type",
+            )
+        }
+        Record::Write(e) => {
+            let inode = get_inode(r, e.id)?;
+            require(
+                inode.is_some_and(|i| i.file_type == FileType::Regular),
+                "WRITE to a missing inode or a directory",
+            )
+        }
+    }
+}
+
+/// Puts and deletes the engine effects of `rec` in order.
+///
+/// # Errors
+///
+/// Engine errors.
+pub(crate) fn apply_engine<W: WriteTxn>(w: &mut W, rec: &Record) -> Result<()> {
+    for e in engine_effects(rec) {
+        let (k, v) = effect_kv(&e)?;
+        match v {
+            Some(v) => w.put(&k, &v)?,
+            None => w.delete(&k)?,
+        }
+    }
+    Ok(())
+}
+
+/// Applies the data effects of `rec` in order; `mode` decides `Steady` or `Recovery` per id.
+///
+/// # Errors
+///
+/// Data-store errors.
+pub(crate) fn apply_data<S: DataStore + ?Sized>(
+    data: &S,
+    rec: &Record,
+    mode: impl Fn(InodeId) -> ApplyMode,
+) -> Result<()> {
+    for op in data_ops(rec) {
+        match op {
+            DataOp::Create(id) => data.create_empty(id)?,
+            DataOp::Write(id, off, bytes) => data.write_at(id, off, bytes, mode(id))?,
+            DataOp::Truncate(id, size) => data.truncate(id, size, mode(id))?,
+            DataOp::Remove(id) => data.remove(id, mode(id))?,
+        }
+    }
+    Ok(())
+}
+
+/// Applies one batch of durable records (§4.3): preconditions and engine effects into one write
+/// transaction, then every data effect in LSN order, then `set_applied_lsn(last)` and a lazy
+/// commit. Any failure fails the dataset with its cause and is returned.
+///
+/// # Errors
+///
+/// The first error; the dataset is failed then.
+pub(crate) fn apply_batch<E, D, S>(
+    inner: &Inner<E, D, S>,
+    st: &mut ApplierState,
+    batch: &[Pending],
+) -> Result<()>
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
+    let Some(last) = batch.last().map(|p| p.lsn) else {
+        return Ok(());
+    };
+    let fail = |cause: FailureCause, e: Error| {
+        inner.fail(cause, &e);
+        e
+    };
+    let mut expected = st.applied;
+    for p in batch {
+        expected = expected
+            .checked_next()
+            .ok_or_else(|| fail(FailureCause::Precondition, violated("LSN overflow")))?;
+        if p.lsn != expected {
+            return Err(fail(
+                FailureCause::Precondition,
+                violated("applier batch is not contiguous with the applied LSN"),
+            ));
+        }
+    }
+    let mut w = inner
+        .engine
+        .write()
+        .map_err(|e| fail(FailureCause::Engine, e))?;
+    for p in batch {
+        check_preconditions(&w, &p.record).map_err(|e| {
+            let cause = if e.kind() == ErrorKind::Corrupt {
+                FailureCause::Precondition
+            } else {
+                FailureCause::Engine
+            };
+            fail(cause, e)
+        })?;
+        apply_engine(&mut w, &p.record).map_err(|e| fail(FailureCause::Engine, e))?;
+    }
+    for p in batch {
+        apply_data(&*inner.data, &p.record, |_| ApplyMode::Steady)
+            .map_err(|e| fail(FailureCause::DataPlane, e))?;
+    }
+    w.set_applied_lsn(last)
+        .map_err(|e| fail(FailureCause::Engine, e))?;
+    w.commit(Commit::Lazy)
+        .map_err(|e| fail(FailureCause::Engine, e))?;
+    st.applied = last;
+    let bytes: u64 = batch.iter().map(|p| p.bytes).sum();
+    st.bytes_since_checkpoint = st.bytes_since_checkpoint.saturating_add(bytes);
+    Ok(())
+}
+
+/// Checkpoint at C = the applied LSN (§4.4): (1) `sync_dirty` on the data plane, (2) an engine
+/// transaction putting `K = C` committed with [`Commit::Checkpoint`], (3) `retire_before(C + 1)`.
+///
+/// The order is what makes it safe: `K = C` claims the host holds every data effect up to C
+/// durably, so the host sync comes first; the journal records up to C are the only other copy of
+/// that state, so they are retired only after both the host data and the engine state are
+/// durable. Nothing runs while the dataset is failed (§4.6). Skipped when `K` already is C.
+///
+/// # Errors
+///
+/// `ReadOnly` if the dataset has failed; the error of the failing step (which fails the
+/// dataset).
+pub(crate) fn checkpoint<E, D, S>(inner: &Inner<E, D, S>, st: &mut ApplierState) -> Result<()>
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
+    inner.failures.check_mutable()?;
+    let c = st.applied;
+    if c == st.checkpoint {
+        return Ok(());
+    }
+    let fail = |cause: FailureCause, e: Error| {
+        inner.fail(cause, &e);
+        e
+    };
+    inner
+        .data
+        .sync_dirty()
+        .map_err(|e| fail(FailureCause::DataPlane, e))?;
+    write_checkpoint(&*inner.engine, c).map_err(|e| fail(FailureCause::Engine, e))?;
+    inner
+        .journal
+        .with_journal(|j| j.retire_before(Lsn::new(c.get().saturating_add(1))))
+        .map_err(|e| fail(FailureCause::Journal, e))?;
+    st.checkpoint = c;
+    st.bytes_since_checkpoint = 0;
+    st.last_checkpoint = inner.clock.monotonic();
+    Ok(())
+}
+
+/// Step 2 of the checkpoint: `K = c`, applied LSN `c`, durable commit.
+///
+/// # Errors
+///
+/// Engine errors.
+pub(crate) fn write_checkpoint<E: MetadataEngine>(engine: &E, c: Lsn) -> Result<()> {
+    let mut w = engine.write()?;
+    w.put(&checkpoint_key(), &encode_data_lsn(c))?;
+    w.set_applied_lsn(c)?;
+    w.commit(Commit::Checkpoint)
+}
