@@ -490,3 +490,113 @@ payload versions; property test vs the model per OQ-6. Engine power-cut tests st
 Work split (parallel, R-P-4): batch **A1** schema codecs (`nerofs-metadata::schema`) and batch
 **A2** reference model (`nerofs-vfs::model` + proptest generator) by agents in their own worktrees;
 record codec, overlay, applier, recovery and operations by the controller.
+
+## Batch C1 design (VFS core)
+
+Scope: `Vfs` for one dataset with every operation of §1, the mutation path (§4.1), overlay (§4.2),
+applier (§4.3), checkpoint (§4.4), failure states (§4.6) and recovery (§5), plus the property test
+and the crash tests of §8.2–8.3.
+
+**Modules** (`crates/nerofs-vfs/src/vfs/`): `mod.rs` (`Vfs<E, D, S>`, `VfsOptions`, `Attr`,
+`SetAttr`, `DirEntry`, `DirPage`, `WriteReply`, `FailureCause`), `ops.rs` (operations and the
+mutation path), `overlay.rs` (`Overlay`, the merged `View` used by every read), `apply.rs`
+(precondition checks, engine and data effects of a batch, checkpoint), `applier.rs` (the applier
+thread), `recovery.rs` (open and replay), `tests/` (unit, property, crash and real-file tests).
+`Vfs` holds an `Arc<Inner>` shared with the applier thread: `Arc<E>` engine, `GroupCommit<D>`,
+`Arc<S>` data store, `Arc<dyn Clock>`, the mutation lock (which also guards the id allocator
+`{next, limit}`), the overlay (`RwLock`), the sticky failure set and the applier state (`Mutex`:
+applied LSN, K, bytes and time since the last checkpoint).
+
+**Threading.** One dedicated applier thread per dataset (`std::thread`), never a storage-pool
+worker: it is the only caller of `MetadataEngine::write()` and of data-plane mutations
+(R-1.3-2). Protocol threads call the operations; reads run on the caller's thread. In tests the
+applier can be run by hand (`ApplierMode::Manual`, feature `test-util`), which makes the order of
+all I/O calls deterministic for the crash sweep.
+
+**Lock order** (a thread takes locks only in this order, and never waits for the applier while
+holding one): mutation lock → overlay (read for validation, write for insert); the journal's
+internal lock is taken only inside `GroupCommit` calls. The applier: applier state → engine write
+transaction → data store → overlay write lock (prune). Readers: overlay read lock → engine
+snapshot → data store reads. The applier never takes the mutation lock, and a mutator never takes
+the applier state, so neither can wait for the other. A mutator that finds the pending bound
+exceeded waits *before* taking the mutation lock.
+
+**Overlay bound.** Every logged, not yet applied record sits in the overlay: newest pending value
+per engine key, pending records per inode (for reads), and the queue for the applier; each record
+is held once (`Arc<Record>`). Its size is the sum of the payload lengths. Above
+`max_pending_bytes` (256 MiB) mutators wait (back-pressure) and the applier syncs the journal;
+above half of it the applier syncs on its own (soft limit). Pruning removes exactly the keys and
+data entries of the applied records (no scan of the whole overlay).
+
+**Applier.** A step: if the oldest pending record is older than `flush_interval` or the soft limit
+is exceeded, `GroupCommit::sync()`; read `d = durable_lsn()`; take records in `(applied, d]`
+(≤ 1 000 records, ≤ 8 MiB); open one engine write transaction; for each record check the
+state-dependent preconditions (R-1.5-12) on the transaction and apply its engine effects; then
+apply every data effect in LSN order (`Steady`); `set_applied_lsn(last)`; `commit(Lazy)`; then
+prune the overlay under its write lock. Data effects come before the commit, so the host is never
+behind the engine's lazy state except by a crash, which the K cursor covers (R-1.5-5).
+
+**Checkpoint order** (C = applied LSN): (1) `DataStore::sync_dirty()`, (2) engine transaction
+putting `K = C` with `set_applied_lsn(C)` and `commit(Checkpoint)`, (3) `retire_before(C + 1)`.
+Why: K = C claims that the host holds every data effect ≤ C durably, so the host sync must come
+first; the journal records ≤ C are the only other copy of that state, so they may go only after
+both the host data and the engine state containing C are durable. Any other order has a crash
+window in which a record needed by replay is gone. Cadence: 64 MiB of applied payload or 30 s
+(monotonic clock), after recovery and at `close`.
+
+**Recovery** (§5): read `F`, `L` and `K` from one engine snapshot; open the journal with
+`known_durable = L`; refuse `K + 1 < first_lsn`. Pass 1 streams the records from `K + 1` and
+builds the removal set R-1.5-19: `removed[id]` = the highest LSN in `(K, last]` of a record that
+removes `id` (UNLINK victim, a RENAME's replaced file). Pass 2 streams the records again: data
+effects of every record with mode `Recovery` exactly when `removed[id] ≥ lsn` (the removal is this
+record or a later one), `Steady` otherwise; for records above `L` the preconditions and engine
+effects go into a write transaction that is committed `Lazy` every `recovery_commit_records`
+(bounded memory). The removal set holds one entry per removed id in the replayed range, which the
+checkpoint cadence bounds. Then INIT on an empty dataset, the final checkpoint unless `K` equals
+the last LSN, `next = limit = N`, and the applier starts. With an unknown `ro_compat` bit nothing
+is replayed or written: the records from `K + 1` are loaded into the overlay (readers see the full
+logged state; the host bytes are replayed in memory on read) and mutations return `ReadOnly`.
+
+**Property test.** The same random operation sequence (`model::generate_op`) runs on `Vfs`
+(`MemEngine` + `SimDir` + `SimData`, manual applier, applier steps and checkpoints at random
+points so reads see the overlay) and on the model, with one shared `ManualClock` advanced between
+operations. Every outcome is compared; the full state (attributes, names, bytes, structure) is
+compared every few steps and at the end. The CI default is 1 000 sequences;
+`NEROFS_VFS_PROPTEST_CASES` scales it.
+
+**Crash sweep.** Test wrappers around `SimDir`, `MemEngine` and `SimData` share one I/O countdown;
+when it reaches zero, that call and every later one fails without touching the simulator, so
+"crash just before I/O call n" is exact and reproducible. A run generates a workload, runs it with
+a random crash point, then crashes the three simulators (`PowerLoss` or `ProcessKill`), reopens
+(optionally crashing again during recovery) and checks: the recovered journal end `R` covers every
+operation acknowledged `local-durable`; the state equals the model after the last operation whose
+record LSN is ≤ `R`; the engine holds no unreachable inode or dirent; the data plane holds exactly
+the live files. `NEROFS_VFS_CRASH_POINTS` scales the number of points. The SIGKILL loop runs the
+same comparison with `redb` + `FsDir` + `NativeData`: the parent generates operations with the
+model, streams them to a child process that runs them and reports each result, kills it, recovers
+and compares (`NEROFS_VFS_KILL_ITERS`, `NEROFS_VFS_KILL_DIR`).
+
+## Batch C1 rulings
+
+Choices the brief left open, decided by the batch C1 implementer (to be confirmed by review).
+
+| Id | What | Why | Cost if wrong |
+|---|---|---|---|
+| C1-1 | INIT writes the reservation limit 2 (`INIT_LIMIT`): no id is reserved yet, so the first create appends ALLOC(2 + 1024) and syncs it | one rule everywhere (`next = limit = N` after every open, §3.4); ids start at 2 like the model's | one extra fsync at the first create of a dataset |
+| C1-2 | Inside an applier batch the preconditions and engine effects go into the open write transaction first, then all data effects, then the lazy commit | a record that violates a precondition never reaches the host; the host is still written before the commit (§4.3 order of data before engine commit kept) | the engine write transaction stays open during data I/O (single writer, so no contention) |
+| C1-3 | `read` takes the file length from the host read itself (`off + bytes returned`), never from a separate `size` call | a size read and a data read at different moments can see two different host states while the applier writes; one call gives one state | none known; a missing host file for a live inode without a pending create is `Corrupt` |
+| C1-4 | Unknown `ro_compat` bit: no replay and no checkpoint; the records from `K + 1` are loaded into the overlay so reads show the logged state; the open fails with `ReadOnly` if they exceed `max_pending_bytes`. `Journal::open` still repairs a torn journal tail (the journal's own format, not the schema's) | ro_compat forbids writes by an older binary, but readers must not lose acknowledged records | a large unapplied journal cannot be opened read-only; a newer binary must open it |
+| C1-5 | A journal error in append or sync is reported as `ReadOnly` (the cause is kept in the message and in `Vfs::failures`) | §7.2 says journal failures are `ReadOnly`; one kind for every mutation after the failure (A5) | callers cannot tell the first failure from later refusals by kind alone |
+| C1-6 | If the overlay insert fails after a successful append (only possible through an internal bug), the dataset fails with cause `Precondition` | the logged record could not be shown or applied; continuing would let the views diverge | a bug stops the dataset instead of being hidden |
+| C1-7 | A checkpoint is skipped when `K` already equals the applied LSN; no checkpoint runs while the dataset is failed | §4.4 and §5 step 8; nothing new to make durable | none |
+| C1-8 | The removal set of R-1.5-19 keeps, per removed id, the highest removing LSN in `(K, last]` (UNLINK victims and replaced files of RENAME); `Recovery` iff `removed[id] >= lsn` | ids are never reused, so "this record or a later one removes the id" is exactly that comparison | memory proportional to the removals in the replay range (bounded by the checkpoint cadence) |
+| C1-9 | Back-pressure waits before the mutation lock; with the hand-driven applier (tests) the waiting mutator runs applier steps itself | waiting under the mutation lock would block every other mutator; the manual mode has no thread to wait for | a mutator may overshoot the bound by one record (≤ 8 MiB + 122 bytes) |
+| C1-10 | Directory emptiness (rmdir, rename over a directory, and the applier's precondition) is decided by the dirent range, not by the directory's size field | the entries are the truth; the size is derived from them | one range read of one key per check |
+| C1-11 | The ALLOC precondition accepts a limit equal to the current one (monotonic, not strictly increasing) | the brief asks for "never moves backwards" | none |
+| C1-12 | The applier thread wakes on a signal or every 10 ms of real time; the flush interval and the checkpoint interval are measured on `Clock::monotonic` | a test clock can drive both intervals; the tick only bounds the reaction time | up to 10 ms extra delay for a volatile flush |
+| C1-13 | `Vfs::close` is the clean shutdown (sync, apply everything, checkpoint); dropping a `Vfs` stops the applier thread without a checkpoint | the next open replays from `K + 1` either way; a destructor should not do fallible I/O | a dropped dataset replays more on the next open |
+| C1-14 | Recovery decodes every record from `K + 1`, also those ≤ `L` whose engine effects are not reapplied | a record that no longer decodes is damage that must stop the open, wherever it is | none |
+| C1-15 | `ApplierMode::Manual`, `Vfs::apply_pending` and `Vfs::next_inode_id` exist only with feature `test-util` (crate-graph check, R-1.1-6); `Vfs::checkpoint` is public in production | deterministic simulation needs a hand-driven applier; a production build has only the thread | none |
+| C1-16 | The crash sweep's countdown fails a call before it reaches the simulator (a crash between two calls); torn writes and partial persistence come from the `SimDir` and `SimData` power-loss models, and the engine always crashes with `MemEngine::crash` (any commit at or after its last checkpoint), also for a process kill | exact, reproducible crash points; the harshest engine model is the safest | a crash inside one call is not modelled beyond what the simulators' power-loss models already cover |
+| C1-17 | `MAX_IO` has one definition, `record::MAX_IO`; `data::MAX_IO` re-exports it; the model keeps its own `u32` for independence (R-1.5-13), pinned by the test `max_io_has_one_value_everywhere` | brief item 7 | none |
+| C1-18 | `NativeData::remove` of a directory at a data-file name is `Corrupt` (does not fail the store), as every other non-regular data file | review leftover; damage is not a host fault | none |
