@@ -10,7 +10,8 @@ The journal, the metadata engine and the data plane each get an ext4 file system
 device over a sparse loop file. At the random moment a kill would come, the harness:
 
 1. stops the child (`SIGSTOP`) and waits until no thread of it runs user code (each one is
-   stopped or inside a system call, such as an `fdatasync` the cut may then interrupt): from
+   stopped or in uninterruptible sleep inside a system call, such as an `fdatasync` the cut
+   may then interrupt): from
    here on it reports nothing, so every operation it reported was acknowledged after a
    completed sync;
 2. runs the cut helper: `dmsetup suspend --nolockfs` on the three devices (in one of the six
@@ -63,5 +64,6 @@ A cut lands between whole device writes: torn sectors and reordering inside one 
 cache are not simulated (dm-log-writes replay, Phase 2; R-1.6-3). The three devices are
 suspended one after the other (the order rotates through all six), so a later device may accept
 writes for a few milliseconds after an earlier one stopped; a real power loss with independent
-caches can produce the same state. While the child is stopped, kernel writeback still runs, so
-the set of dirty pages that reach the devices before the cut varies from cut to cut.
+caches can produce the same state. The cut can land inside an in-flight sync, checkpoint or
+retirement of the stopped child, so how much of its last operations reaches the devices varies
+from cut to cut.

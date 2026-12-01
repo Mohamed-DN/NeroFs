@@ -45,7 +45,7 @@
 //! With `NEROFS_VFS_CUT_CMD` and `NEROFS_VFS_RESTORE_CMD` both set (each run with `sh -c`; a
 //! non-zero exit fails the test with its output), each kill becomes a power cut, at the same
 //! random moment: the parent stops the child (`SIGSTOP`, then waits until the stop is under way:
-//! every thread stopped or inside a system call, so none runs user code), runs the cut command
+//! every thread stopped or in uninterruptible sleep, so none runs user code), runs the cut command
 //! (all three devices start dropping writes; the command gets the cut number in
 //! `NEROFS_VFS_CUT_INDEX`), SIGKILLs the child, runs the restore command (unmount, normal
 //! tables, mount: the page cache is gone) and then recovers and checks as above. The child, the

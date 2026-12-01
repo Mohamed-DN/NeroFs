@@ -163,7 +163,7 @@ The Opus G2 review (Spec ✅, Integrity: changes needed; 2 Important, 8 Minor) i
 fix (the parallel-agent window had closed):
 
 - **P-1 replaced (I1).** The parent stops the child (`SIGSTOP`, then waits until every thread is
-  stopped or inside a system call; see P-10) before the cut command; every reported `DONE`
+  stopped or in uninterruptible sleep; see P-10) before the cut command; every reported `DONE`
   line then counts as an acknowledgement, as in the kill mode. Why: the snapshot of P-1 was
   taken before the cut helper started, so acknowledgements made in the 10–20 ms until the
   journal device was suspended were never checked, which hid every ack-before-sync race
