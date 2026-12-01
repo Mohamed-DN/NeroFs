@@ -72,6 +72,9 @@ pub const MAX_IO: usize = 8 * 1024 * 1024;
 pub const MAX_FILE_SIZE: u64 = u64::MAX >> 1;
 
 const NAME_MAX: usize = 255;
+/// The `u16` length written before every inode image.
+const INODE_LEN_PREFIX: [u8; 2] = (INODE_RECORD_LEN as u16).to_be_bytes();
+const _: () = assert!(INODE_RECORD_LEN <= u16::MAX as usize);
 const SETATTR_SIZE_BIT: u8 = 1;
 
 /// CREATE and MKDIR payload: a new child entry plus the post-images of the child and the parent.
@@ -320,8 +323,14 @@ impl<'a> Reader<'a> {
             len == INODE_RECORD_LEN,
             "VFS record inode image is not 99 bytes",
         )?;
-        InodeRecord::decode(self.take(len)?)
-            .map_err(|e| corrupt("VFS record holds an invalid inode image").with_source(e))
+        InodeRecord::decode(self.take(len)?).map_err(|e| {
+            if e.kind() == ErrorKind::UnsupportedFormat {
+                // An unknown inode record version is a format question (INV-9), not damage.
+                e
+            } else {
+                corrupt("VFS record holds an invalid inode image").with_source(e)
+            }
+        })
     }
 
     fn finish(self) -> Result<()> {
@@ -499,13 +508,18 @@ fn validate(record: &Record) -> Result<()> {
                     "SETATTR size exceeds the maximum file size",
                 )?;
             }
-            Ok(())
+            check_file_parent(&e.inode)
         }
         Record::Write(e) => {
             check(e.data.len() <= MAX_IO, "WRITE data exceeds MAX_IO")?;
             check(
                 e.inode.file_type == FileType::Regular,
                 "WRITE image is not a regular file",
+            )?;
+            check_file_parent(&e.inode)?;
+            check(
+                e.inode.size <= MAX_FILE_SIZE,
+                "WRITE image size exceeds the maximum file size",
             )?;
             let end = write_end(e.offset, e.data.len())
                 .ok_or_else(|| corrupt("WRITE end exceeds the maximum file size"))?;
@@ -517,8 +531,33 @@ fn validate(record: &Record) -> Result<()> {
     }
 }
 
+/// A regular file's image has no parent link (stored as 0 in v1; hard links come in Phase 2).
+fn check_file_parent(inode: &InodeRecord) -> Result<()> {
+    check(
+        inode.file_type != FileType::Regular || inode.parent.is_none(),
+        "regular file image holds a parent link",
+    )
+}
+
 fn validate_new_entry(e: &NewEntry, child_type: FileType) -> Result<()> {
     check_name(&e.name)?;
+    check(
+        e.child_inode.size == 0,
+        "new inode image has a non-zero size",
+    )?;
+    match child_type {
+        FileType::Regular => check_file_parent(&e.child_inode)?,
+        FileType::Directory => {
+            check(
+                e.child_inode.nlink == 2,
+                "new directory image nlink is not 2",
+            )?;
+            check(
+                e.child_inode.parent == Some(e.parent),
+                "new directory image does not name its parent",
+            )?;
+        }
+    }
     check(
         e.child != e.parent && e.child != InodeId::ROOT,
         "new inode is its own parent or the root",
@@ -552,6 +591,14 @@ fn validate_rename(e: &Rename) -> Result<()> {
         e.moved_inode.file_type == e.entry_type,
         "RENAME entry type differs from the moved inode image",
     )?;
+    match e.entry_type {
+        FileType::Regular => check_file_parent(&e.moved_inode)?,
+        // For a move within one directory `dst_dir` is also the source directory.
+        FileType::Directory => check(
+            e.moved_inode.parent == Some(e.dst_dir),
+            "moved directory image does not name its new parent",
+        )?,
+    }
     check(
         e.src_dir_inode.file_type == FileType::Directory,
         "source directory image is not a directory",
@@ -597,8 +644,7 @@ fn put_name(out: &mut Vec<u8>, name: &[u8]) -> Result<()> {
 }
 
 fn put_inode(out: &mut Vec<u8>, inode: &InodeRecord) {
-    // The inode record is a fixed 99 bytes, so the length always fits a u16.
-    out.extend_from_slice(&[0, 99]);
+    out.extend_from_slice(&INODE_LEN_PREFIX);
     out.extend_from_slice(&inode.encode());
 }
 
@@ -1488,12 +1534,82 @@ mod tests {
             b[9..11].copy_from_slice(&len.to_be_bytes());
             assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt, "len {len}");
         }
-        // Damage inside the image: version, type, flags, mode, locator tag, locator length.
-        for (off, val) in [(0usize, 2u8), (1, 9), (2, 1), (4, 0xFF), (96, 7), (98, 1)] {
+        // Damage inside the image: type, flags, mode, locator tag, locator length.
+        for (off, val) in [(1usize, 9u8), (2, 1), (4, 0xFF), (96, 7), (98, 1)] {
             let mut b = good.clone();
             b[11 + off] = val;
             assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt, "off {off}");
         }
+        // An unknown inode record version is a format question, not damage (INV-9).
+        for v in [0u8, 2, 255] {
+            let mut b = good.clone();
+            b[11] = v;
+            assert_eq!(
+                err_kind(kind, &b),
+                ErrorKind::UnsupportedFormat,
+                "version {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_sizes_and_parent_links_are_checked() {
+        // WRITE image size above MAX_FILE_SIZE (the range itself is small).
+        let mut w = write_rec();
+        w.inode.size = MAX_FILE_SIZE + 1;
+        assert_refused(&Record::Write(w));
+        // CREATE and MKDIR: the child starts empty.
+        let mut e = new_entry(false);
+        e.child_inode.size = 1;
+        assert_refused(&Record::Create(e));
+        let mut e = new_entry(true);
+        e.child_inode.size = 1;
+        assert_refused(&Record::Mkdir(e));
+        // MKDIR: nlink 2, and the child names its parent.
+        for nlink in [0u32, 1, 3] {
+            let mut e = new_entry(true);
+            e.child_inode.nlink = nlink;
+            assert_refused(&Record::Mkdir(e));
+        }
+        for parent in [None, Some(id(5))] {
+            let mut e = new_entry(true);
+            e.child_inode.parent = parent;
+            assert_refused(&Record::Mkdir(e));
+        }
+        // Regular file images carry no parent link: CREATE child, moved file, WRITE, SETATTR.
+        let mut e = new_entry(false);
+        e.child_inode.parent = Some(id(1));
+        assert_refused(&Record::Create(e));
+        let mut r = rename_cross_replacing_file();
+        r.moved_inode.parent = Some(id(3));
+        assert_refused(&Record::Rename(r));
+        let mut w = write_rec();
+        w.inode.parent = Some(id(1));
+        assert_refused(&Record::Write(w));
+        for size_changed in [false, true] {
+            let mut inode = file_inode(4);
+            inode.parent = Some(id(1));
+            assert_refused(&Record::Setattr(Setattr {
+                id: id(2),
+                inode,
+                size_changed,
+            }));
+        }
+        // A moved directory names its new parent: the destination directory, which is also
+        // the source directory for a move within one directory.
+        let mut r = rename_same_dir();
+        r.moved_inode.parent = Some(id(9));
+        assert_refused(&Record::Rename(r));
+        let mut r = rename_same_dir();
+        r.moved_inode.parent = None;
+        assert_refused(&Record::Rename(r));
+        let mut r = rename_cross_replacing_file();
+        r.entry_type = FileType::Directory;
+        r.replaced = None;
+        r.moved_inode = dir_inode(0); // parent is 1 = the source, not the destination (3)
+        assert_refused(&Record::Rename(r.clone()));
+        r.moved_inode.parent = Some(id(3));
+        assert!(encode(&Record::Rename(r)).is_ok());
     }
 
     #[test]
