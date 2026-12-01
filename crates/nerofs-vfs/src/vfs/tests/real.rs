@@ -21,7 +21,11 @@
 //!
 //! `NEROFS_VFS_KILL_ITERS` sets the number of kills (default 3), `NEROFS_VFS_KILL_DIR` the
 //! directory under which the dataset lives (default: the system temporary directory) and
-//! `NEROFS_VFS_KILL_SEED` the seed (printed at the start). One run uses one disk; the lab run of
+//! `NEROFS_VFS_KILL_SEED` the seed (printed at the start). The parent stays small: the generator
+//! truncates when the live file bytes exceed 64 MiB, a fresh dataset starts every
+//! `NEROFS_VFS_KILL_EPOCH` kills (default 250; the sequence stays deterministic), a progress line
+//! goes to stderr every 100 kills, and the parent's resident memory must stay below
+//! `NEROFS_VFS_KILL_MAX_RSS_MIB` (default 1024). One run uses one disk; the lab run of
 //! step 1.5's G4 is three runs, one per ext4 disk of R-P-2, for example:
 //!
 //! ```text
@@ -67,6 +71,35 @@ const WALL_ENV: &str = "NEROFS_VFS_KILL_CHILD_WALL";
 /// Operations generated per child at most; the pipe keeps planning just ahead of the child.
 const OPS_PER_CHILD: usize = 20_000;
 const WALL_STEP: i64 = 1_000_003;
+/// Live file bytes above which the generator truncates instead of growing the dataset further.
+const LIVE_CAP: u64 = 64 * 1024 * 1024;
+/// A fresh dataset after this many kills by default (`NEROFS_VFS_KILL_EPOCH`).
+const DEFAULT_EPOCH: u64 = 250;
+/// Default bound on the parent's resident memory (`NEROFS_VFS_KILL_MAX_RSS_MIB`).
+const DEFAULT_MAX_RSS_MIB: u64 = 1024;
+/// A progress line on stderr every this many kills.
+const PROGRESS_EVERY: u64 = 100;
+
+/// The parent's resident set size in MiB (`VmRSS` of `/proc/self/status`).
+fn rss_mib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let kib: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.trim().strip_suffix("kB"))
+        .and_then(|v| v.trim().parse().ok())
+        .expect("VmRSS in /proc/self/status");
+    kib / 1024
+}
+
+/// Bytes held by the regular files of the model.
+fn live_bytes(m: &Model) -> u64 {
+    m.all_attrs()
+        .iter()
+        .filter(|a| a.file_type == model::FileType::Regular)
+        .map(|a| a.size)
+        .sum()
+}
 
 /// Wall time set per operation (so the parent's model sees the same times); monotonic time
 /// from the system, so the applier's flush interval and checkpoint cadence run for real.
@@ -215,18 +248,39 @@ fn dec_time(s: &str) -> Timestamp {
 /// over a long run (M-5).
 fn plan_op(rng: &mut SeededRng, m: &Model, fresh: &mut u64) -> Op {
     let roll = rng.next_u64().unwrap() % 1000;
-    let files: Vec<InodeId> = m
+    let regular: Vec<(InodeId, u64)> = m
         .all_attrs()
         .into_iter()
         .filter(|a| a.file_type == model::FileType::Regular)
-        .map(|a| a.ino)
+        .map(|a| (a.ino, a.size))
         .collect();
+    let files: Vec<InodeId> = regular.iter().map(|&(ino, _)| ino).collect();
+    let live: u64 = regular.iter().map(|&(_, size)| size).sum();
     let salt = (rng.next_u64().unwrap() % 251) as u8;
     let class = if rng.next_u64().unwrap().is_multiple_of(2) {
         Durability::Volatile
     } else {
         Durability::LocalDurable
     };
+    if live > LIVE_CAP {
+        // Over the cap: truncate the largest file (the first one of equal size) to nothing.
+        // Deterministic, and it keeps the parent's copies of the model small.
+        let mut biggest = regular[0];
+        for &(ino, size) in &regular {
+            if size > biggest.1 {
+                biggest = (ino, size);
+            }
+        }
+        return Op::Setattr {
+            ino: biggest.0,
+            set: SetAttr {
+                size: Some(0),
+                mode: None,
+                atime: None,
+                mtime: None,
+            },
+        };
+    }
     match roll {
         0..=31 if !files.is_empty() => {
             let ino = files[(rng.next_u64().unwrap() % files.len() as u64) as usize];
@@ -504,7 +558,8 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         Some(base) => tempfile::tempdir_in(base).unwrap(),
         None => tempfile::tempdir().unwrap(),
     };
-    prepare(tmp.path());
+    let root = tmp.path().join("dataset");
+    prepare(&root);
     let exe = std::env::current_exe().unwrap();
     let clock = Arc::new(ManualClock::new(START_NANOS));
     let mut model = Model::new(&*clock);
@@ -513,7 +568,22 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
     let mut total_done = 0usize;
     let (mut checkpoints, mut retired) = (0u64, 0u64);
     let mut last_acked = Lsn::ZERO;
+    let epoch = env_count("NEROFS_VFS_KILL_EPOCH", DEFAULT_EPOCH).max(1);
+    let max_rss = env_count("NEROFS_VFS_KILL_MAX_RSS_MIB", DEFAULT_MAX_RSS_MIB);
+    let (mut peak_rss, mut epochs, mut live) = (0u64, 1u64, 0u64);
     for iter in 0..iterations {
+        if iter > 0 && iter % epoch == 0 {
+            // A fresh dataset: the old one, its model and its checkpoints are dropped. The
+            // sequence stays deterministic (the seed, the wall clock and the generator carry on).
+            std::fs::remove_dir_all(&root).unwrap();
+            prepare(&root);
+            // The new root is stamped with the wall time at which the next child starts.
+            clock.set_wall(wall);
+            model = Model::new(&*clock);
+            fresh = 0;
+            last_acked = Lsn::ZERO;
+            epochs += 1;
+        }
         let ctx = format!("seed {seed:#x} iteration {iter}");
         let start_wall = wall;
         let mut child = Command::new(&exe)
@@ -523,7 +593,7 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(CHILD_ENV, tmp.path())
+            .env(CHILD_ENV, &root)
             .env(WALL_ENV, start_wall.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -616,7 +686,7 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         }
         // Recover exactly as the server does, and compare.
         let (v, engine) = open_parts(
-            tmp.path(),
+            &root,
             Arc::clone(&clock) as Arc<dyn Clock>,
             ApplierMode::Manual,
         );
@@ -629,18 +699,21 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         let state = vfs_state(&v).unwrap();
         let mut candidate = model_after(&model, &plan, covered, &clock);
         let mut matched = covered;
-        if model_state(&candidate) != state && covered == done.len() && covered < plan.len() {
+        let mut want = model_state(&candidate);
+        if want != state && covered == done.len() && covered < plan.len() {
             // The operation that was running when the kill came may be in the journal.
-            candidate = model_after(&model, &plan, covered + 1, &clock);
+            clock.set_wall(plan[covered].wall);
+            model::apply(&mut candidate, &plan[covered].op, &*clock);
             matched = covered + 1;
+            want = model_state(&candidate);
         }
-        let want = model_state(&candidate);
         assert_eq!(
             want,
             state,
             "{ctx}: recovered state (journal end {end}) is not the model after {matched} of {} reported operations",
             done.len()
         );
+        drop(state);
         candidate.check_invariants().unwrap();
         // I-2: no id the model handed out (a reader may have seen it) is reissued.
         let next = v.next_inode_id().unwrap();
@@ -659,18 +732,38 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         );
         assert_eq!(dirents, entries, "{ctx}: orphan or missing dirent keys");
         assert!(
-            host_files(&tmp.path().join("data")) == want.files,
+            host_files(&root.join("data")) == want.files,
             "{ctx}: host data files differ from the model"
         );
         assert!(candidate.set_next_inode(InodeId::new(next).unwrap()));
         v.close().unwrap();
+        // The parent's memory is at its highest here: the model, its candidate, both states.
+        let rss = rss_mib();
+        peak_rss = peak_rss.max(rss);
+        assert!(
+            rss <= max_rss,
+            "{ctx}: the parent holds {rss} MiB, above the {max_rss} MiB bound"
+        );
+        // History older than this verified point is not needed any more.
+        drop(want);
+        drop(plan);
+        let done_len = done.len();
+        drop(done);
         model = candidate;
         last_acked = end;
-        total_done += done.len();
+        total_done += done_len;
+        live = live_bytes(&model);
+        let kills = iter + 1;
+        if kills % PROGRESS_EVERY == 0 {
+            eprintln!(
+                "vfs sigkill: {kills} kills, {total_done} operations checked, {checkpoints} checkpoints, {retired} retirements, {live} live bytes, {} MiB resident (peak {peak_rss}), dataset {epochs}",
+                rss_mib()
+            );
+        }
     }
     let dir_entries = model.dir_entries(InodeId::ROOT).map_or(0, |e| e.len());
     println!(
-        "vfs sigkill: {iterations} kills, {total_done} operations reported, last journal end {last_acked}, {checkpoints} checkpoints and {retired} segment retirements in the children, {dir_entries} root entries"
+        "vfs sigkill: {iterations} kills, {total_done} operations reported, last journal end {last_acked}, {checkpoints} checkpoints and {retired} segment retirements in the children, {dir_entries} root entries, {live} live bytes, {epochs} datasets, peak {peak_rss} MiB resident"
     );
     if iterations > 0 {
         assert!(checkpoints > 0, "no checkpoint ran in any child");
