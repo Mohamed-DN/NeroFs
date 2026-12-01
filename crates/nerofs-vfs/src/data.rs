@@ -40,11 +40,10 @@
 //! data-plane error it receives (§4.6). Whether reads keep being served is also the VFS's
 //! decision (data reads return `Io` after a data-plane failure); the store still answers them.
 //!
-//! # Production adapter (not yet written)
+//! # Production adapter
 //!
-//! The storage crate (WP-1.4) is still on its own branch, so there is no `NativeData` yet (brief
-//! OQ-2, R-1.5-16). The adapter will be a thin layer over WP-1.4's confined native plane and needs
-//! these calls from it; gaps found then go back to the storage crate as a follow-up work package:
+//! The production adapter is `data_native::NativeData` (Linux), a thin layer over WP-1.4's
+//! confined native plane (brief OQ-2, R-1.5-16). It relies on these calls from the plane:
 //!
 //! - open-or-create a regular file named from the inode id alone (for example a fixed-width hex
 //!   rendering below a sharded directory), confined to the dataset root so that no path component
