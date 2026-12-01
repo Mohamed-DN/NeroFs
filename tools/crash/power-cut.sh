@@ -7,8 +7,9 @@
 #
 # Runs the VFS SIGKILL loop (vfs::tests::real) in power-cut mode: the journal, the metadata
 # engine and the data plane each live on their own ext4 file system on a dm-flakey device over
-# a loop file. Each cut suspends all three devices (--nolockfs), loads drop_writes tables and
-# resumes them, then the test SIGKILLs its child; the restore unmounts the three file systems
+# a loop file. The test stops its child (SIGSTOP); each cut then suspends the three devices
+# (--nolockfs, in an order chosen by the cut number), loads drop_writes tables and resumes them,
+# and the test SIGKILLs its child; the restore unmounts the three file systems
 # (their dirty page cache goes to devices that drop it), loads the normal tables and mounts
 # again, so the stores hold exactly what reached the devices before the cut.
 #
@@ -19,7 +20,7 @@
 # decimal u64 (default: the test's own). Optional environment:
 #   NEROFS_PC_PREFIX     device name prefix (default nerofs-pc; devices <prefix>-journal, ...)
 #   NEROFS_PC_SIZE_MIB   size of each loop file in MiB (default 2048; sparse)
-#   NEROFS_PC_KEEP_IMAGES=1  keep the loop files after the run
+#   NEROFS_PC_KEEP_IMAGES=1  keep the loop files after the run (after a failure they hold the dataset)
 # Every other NEROFS_VFS_KILL_* variable (for example NEROFS_VFS_KILL_EPOCH) is passed through.
 # Everything the script creates is removed on exit, also after a failure or a signal.
 set -euo pipefail
@@ -30,7 +31,7 @@ die() {
 }
 
 usage() {
-    sed -n '15,24p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '16,25p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -38,7 +39,9 @@ usage() {
 backing_arg=$1
 iterations=$2
 seed=${3:-}
-[[ $iterations =~ ^[0-9]+$ ]] || die "ITERATIONS must be a decimal number"
+if ! [[ $iterations =~ ^[0-9]+$ ]] || ((10#$iterations == 0)); then
+    die "ITERATIONS must be a decimal number above 0"
+fi
 [[ -z $seed || $seed =~ ^[0-9]+$ ]] || die "SEED must be a decimal number"
 [[ $(uname -s) == Linux ]] || die "Linux only"
 ((EUID == 0)) || die "must run as root (dmsetup, losetup, mount)"
@@ -52,16 +55,20 @@ if ! [[ $size_mib =~ ^[0-9]+$ ]] || ((size_mib < 64)); then
     die "NEROFS_PC_SIZE_MIB must be a number of at least 64"
 fi
 
-for tool in dmsetup losetup mkfs.ext4 blockdev mount umount mountpoint realpath truncate; do
+for tool in dmsetup losetup mkfs.ext4 blockdev mount umount mountpoint realpath truncate setsid; do
     command -v "$tool" >/dev/null || die "missing tool: $tool"
 done
-if ! dmsetup targets | grep -q '^flakey'; then
+targets=$(dmsetup targets)
+if ! grep -q '^flakey' <<<"$targets"; then
     modprobe dm_flakey || die "the dm-flakey target is not available"
 fi
 
 stores=(journal meta data)
 mkdir -p "$backing_arg"
 backing=$(realpath "$backing_arg")
+# The helpers are run as `bash <path>` through `sh -c`: keep the path free of characters a shell
+# would interpret.
+[[ $backing =~ ^[A-Za-z0-9_./-]+$ ]] || die "BACKING_DIR may hold only letters, digits, '_', '.', '/', '-'"
 
 # Refuse before touching anything if a name or a mount point is already in use.
 for s in "${stores[@]}"; do
@@ -82,9 +89,11 @@ cleanup() {
     set +e
     trap - EXIT INT TERM
     if [[ -n $test_pid ]] && kill -0 "$test_pid" 2>/dev/null; then
-        kill -TERM "$test_pid" 2>/dev/null
+        # The test runs in its own process group (setsid): this also reaches its child and a
+        # cut or restore helper that may be running.
+        kill -TERM -- "-$test_pid" 2>/dev/null
         sleep 1
-        kill -KILL "$test_pid" 2>/dev/null
+        kill -KILL -- "-$test_pid" 2>/dev/null
         wait "$test_pid" 2>/dev/null
     fi
     # A failed cut may leave a device suspended, and an unmount would then hang.
@@ -137,20 +146,42 @@ for s in "${stores[@]}"; do
     mount "/dev/mapper/$prefix-$s" "$backing/mnt/$s"
 done
 
-# The helpers the test runs with `sh -c` (both are bash scripts with the tables written in).
+# The helpers the test runs as `bash <helper>` (both have the device names and tables written in).
 {
     echo '#!/usr/bin/env bash'
-    echo '# Power cut: all three devices start dropping writes (R-1.6-3).'
+    echo '# Power cut: all three devices start dropping writes (R-1.6-3). The suspend (and resume)'
+    echo '# order is one of the six orders of the devices, chosen by the cut number'
+    echo '# (NEROFS_VFS_CUT_INDEX), so every order of "one device stops before the others" is tried.'
     echo 'set -euo pipefail'
-    for s in "${stores[@]}"; do
-        printf 'dmsetup suspend --nolockfs %q\n' "$prefix-$s"
-    done
-    for s in "${stores[@]}"; do
-        printf 'dmsetup load %q --table %q\n' "$prefix-$s" "${drop_table[$s]}"
-    done
-    for s in "${stores[@]}"; do
-        printf 'dmsetup resume %q\n' "$prefix-$s"
-    done
+    printf 'devs=(%q %q %q)\n' "$prefix-journal" "$prefix-meta" "$prefix-data"
+    printf 'drop=(%q %q %q)\n' "${drop_table[journal]}" "${drop_table[meta]}" "${drop_table[data]}"
+    cat <<'EOF'
+# On a failure, resume every device: a device left suspended would hang the stopped child's
+# reaping and every later unmount. A drop table that was already loaded becomes active, which
+# is harmless: the test fails anyway.
+on_exit() {
+    local status=$? d
+    if ((status != 0)); then
+        for d in "${devs[@]}"; do
+            dmsetup resume "$d" || true
+        done
+    fi
+}
+trap on_exit EXIT
+orders=("0 1 2" "0 2 1" "1 0 2" "1 2 0" "2 0 1" "2 1 0")
+index=${NEROFS_VFS_CUT_INDEX:-0}
+[[ $index =~ ^[0-9]+$ ]] || { echo "NEROFS_VFS_CUT_INDEX must be a decimal number" >&2; exit 2; }
+read -r -a order <<<"${orders[$((10#$index % 6))]}"
+for i in "${order[@]}"; do
+    dmsetup suspend --nolockfs "${devs[$i]}"
+done
+for i in 0 1 2; do
+    dmsetup load "${devs[$i]}" --table "${drop[$i]}"
+done
+for i in "${order[@]}"; do
+    dmsetup resume "${devs[$i]}"
+done
+EOF
 } >"$backing/cut.sh"
 {
     echo '#!/usr/bin/env bash'
@@ -193,10 +224,10 @@ export NEROFS_VFS_KILL_ITERS=$iterations
 if [[ -n $seed ]]; then
     export NEROFS_VFS_KILL_SEED=$seed
 fi
-NEROFS_VFS_CUT_CMD=$(printf '%q' "$backing/cut.sh")
-NEROFS_VFS_RESTORE_CMD=$(printf '%q' "$backing/restore.sh")
+NEROFS_VFS_CUT_CMD="bash $backing/cut.sh"
+NEROFS_VFS_RESTORE_CMD="bash $backing/restore.sh"
 export NEROFS_VFS_CUT_CMD NEROFS_VFS_RESTORE_CMD
-"$bin" vfs::tests::real::sigkill_then_recover_keeps_every_acknowledged_operation \
+setsid "$bin" vfs::tests::real::sigkill_then_recover_keeps_every_acknowledged_operation \
     --exact --nocapture --test-threads=1 &
 test_pid=$!
 status=0

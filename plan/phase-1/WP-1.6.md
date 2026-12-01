@@ -155,3 +155,41 @@ Made by the batch P implementer within the brief of §4; each is open to the rev
   reported, reported after the cut, recovered, lost, journal end), and the run ends with a
   summary with the number of cuts that lost reported operations: a run in which no cut ever
   loses anything would show that the cut does not reach the page cache.
+
+## Batch P fix round 1 rulings (G2 review of `bb321b2`, controller)
+
+The Opus G2 review (Spec ✅, Integrity: changes needed; 2 Important, 8 Minor) is recorded in
+`plan/phase-1/reports/reviews/wp-1.6-g2.md`. Rulings, made by the controller, who also wrote the
+fix (the parallel-agent window had closed):
+
+- **P-1 replaced (I1).** The parent stops the child (`SIGSTOP`, then waits until every thread is
+  stopped) before the cut command; every reported `DONE` line then counts as an
+  acknowledgement, as in the kill mode. Why: the snapshot of P-1 was taken before the cut helper
+  started, so acknowledgements made in the 10–20 ms until the journal device was suspended were
+  never checked, which hid every ack-before-sync race shorter than that. A stopped child writes
+  no line, and a sync the cut catches returns only after the drop starts, with the stop taking
+  effect at its return. Cost if wrong: none in the false-failure direction (no reported line
+  can follow a dropped sync); the stop adds about a millisecond per cut.
+- **P-2 amended (M1, M3).** With the child stopped there are no reports after the cut, so the
+  outcome comparison and the checkpoint/retirement counters cover only work done before the cut.
+- **P-6 amended (I2, M5).** A failing cut helper resumes all three devices before it exits
+  (`trap … EXIT`); `run_hook` prints a failing command's output before it reaps the child. The
+  script runs the test in its own process group (`setsid`) and signals the whole group on
+  teardown, so no orphaned helper or child can race the unmounts.
+- **P-7 amended (M4).** Power-cut mode asserts that the three stores are on three distinct file
+  systems, none of them the system temporary directory's; before each cut (child stopped) it
+  writes an unsynced canary file on each of the three file systems and fails if more than a
+  tenth of them survive the cuts. A first version asserted that some cut lost a reported
+  operation; the lab run showed this is rare (1 cut in 60: most writes are followed by a
+  durable operation that syncs the journal), so it would fail by chance. The canary tests the
+  cut directly.
+- **P-8 (M2).** The cut helper suspends and resumes the devices in one of the six orders,
+  chosen by the cut number (`NEROFS_VFS_CUT_INDEX`), so every "one device stops first" case is
+  covered.
+- **P-9 (M6, M7, M8).** On a failure in power-cut mode the test keeps its dataset on the stores
+  (`TempDir::disable_cleanup`); a passing run removes it. `ITERATIONS` must be above 0; the
+  backing path is limited to shell-safe characters and the helpers run as `bash <path>`
+  (works on `noexec` mounts, no `printf %q` quoting); `prepare` also syncs the directory
+  holding the tempdir; `dmsetup targets` is read into a variable before `grep` (no SIGPIPE under
+  `pipefail`). The I-2 check's reliance on `local-durable` creates is stated in the module
+  docs.
