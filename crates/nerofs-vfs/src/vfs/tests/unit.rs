@@ -834,6 +834,8 @@ fn recovery_refuses_unknown_payloads_and_bad_records() {
     let (k, payload) = record::encode(&create_under(id(77))).unwrap();
     append_raw(&s, k, &payload);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::Corrupt);
+    // Minor-5: the violating record's data effect (create the child file) never ran.
+    assert!(!s.data.files().unwrap().contains(&id(5000)));
     // An empty engine whose first journal record is not INIT.
     let s = Stack::new();
     let mut alloc = vec![record::PAYLOAD_VERSION];
@@ -919,19 +921,37 @@ fn a_synced_file_that_vanished_is_corrupt_at_recovery() {
     s.data.remove(f, ApplyMode::Steady).unwrap();
     s.data.sync_dirty().unwrap();
     assert_eq!(kind(s.open(manual_options())), ErrorKind::Corrupt);
-    // The same file removed by a later record replays in Recovery mode.
-    let (mut s, v) = fresh();
-    let f = v.create(ROOT, b"f", 0o644, 0, 0).unwrap().ino;
-    v.write(f, 0, b"synced", Durability::LocalDurable).unwrap();
-    v.checkpoint().unwrap();
-    v.write(f, 6, b"+more", Durability::LocalDurable).unwrap();
-    v.unlink(ROOT, b"f").unwrap();
-    v.apply_pending().unwrap();
-    drop(v);
-    s.crash(false, &mut SeededRng::new(3));
-    let v = s.open(manual_options()).unwrap();
-    assert_eq!(kind(v.lookup(ROOT, b"f")), ErrorKind::NotFound);
-    assert!(s.data.files().unwrap().is_empty());
+    // The same file removed by a later record replays in Recovery mode. M-4: deterministic,
+    // with K < unlink <= L (the engine keeps its lazy commit) and the host losing unsynced
+    // state; over the seeds the unsynced removal both survives and is lost.
+    let mut outcomes = std::collections::BTreeSet::new();
+    for seed in 0..16u64 {
+        let (mut s, v) = fresh();
+        let f = v.create(ROOT, b"f", 0o644, 0, 0).unwrap().ino;
+        v.write(f, 0, b"synced", Durability::LocalDurable).unwrap();
+        v.checkpoint().unwrap();
+        v.write(f, 6, b"+more", Durability::LocalDurable).unwrap();
+        v.unlink(ROOT, b"f").unwrap();
+        let unlink = v.last_lsn();
+        v.apply_pending().unwrap();
+        drop(v);
+        s.crash_keep_engine(false, true, &mut SeededRng::new(seed));
+        let (l, k) = {
+            let r = s.engine.inner.read().unwrap();
+            let k = decode_data_lsn(&r.get(&checkpoint_key()).unwrap().unwrap()).unwrap();
+            (r.applied_lsn().unwrap(), k)
+        };
+        assert!(k < unlink && unlink <= l, "K {k}, unlink {unlink}, L {l}");
+        outcomes.insert(s.data.files().unwrap().contains(&f));
+        let v = s.open(manual_options()).unwrap();
+        assert_eq!(kind(v.lookup(ROOT, b"f")), ErrorKind::NotFound);
+        assert!(s.data.files().unwrap().is_empty());
+    }
+    assert_eq!(
+        outcomes.len(),
+        2,
+        "both host outcomes of the lost removal are covered"
+    );
 }
 
 #[test]
@@ -957,4 +977,110 @@ fn engine_and_data_reads_after_open_match_for_a_new_dataset() {
     assert!(s.data.files().unwrap().is_empty());
     let d: &dyn DataStore = &s.data;
     assert_eq!(d.size(id(2)).unwrap(), None);
+}
+
+fn root_image() -> nerofs_metadata::schema::InodeRecord {
+    let t = Timestamp::new(1, 0).unwrap();
+    nerofs_metadata::schema::InodeRecord {
+        file_type: FileType::Directory,
+        mode: nerofs_metadata::schema::Mode::new(0o755).unwrap(),
+        uid: 0,
+        gid: 0,
+        size: 0,
+        nlink: 2,
+        generation: nerofs_core::id::Generation::INITIAL,
+        change: 1,
+        parent: Some(ROOT),
+        atime: t,
+        mtime: t,
+        ctime: t,
+        btime: t,
+    }
+}
+
+/// Minor-2: on an empty engine, the INIT that replay would apply is checked (stamp and dataset)
+/// before anything is written.
+#[test]
+fn a_replayed_init_is_checked_before_anything_is_written() {
+    // Unknown ro_compat bit: opens read-only, the engine stays empty.
+    let s = Stack::new();
+    let mut stamp = FormatStamp::current(SCHEMA_FORMAT);
+    stamp.ro_compat = 1 << 9;
+    let init = Record::Init {
+        format: FormatRecord {
+            stamp,
+            dataset: DATASET,
+        },
+        root_inode: root_image(),
+        limit: 2,
+    };
+    let (k, payload) = record::encode(&init).unwrap();
+    append_raw(&s, k, &payload);
+    let v = s.open(manual_options()).unwrap();
+    assert_eq!(v.failures(), vec![FailureCause::ReadOnlyFormat]);
+    assert_eq!(v.getattr(ROOT).unwrap().mode, 0o755);
+    assert_eq!(kind(v.mkdir(ROOT, b"d", 0o755, 0, 0)), ErrorKind::ReadOnly);
+    let r = s.engine.inner.read().unwrap();
+    assert_eq!(r.applied_lsn().unwrap(), Lsn::ZERO);
+    assert!(r.get(&format_key()).unwrap().is_none());
+    drop(r);
+    // A foreign dataset id in INIT: refused, nothing written.
+    let s = Stack::new();
+    let init = Record::Init {
+        format: FormatRecord::current(DatasetId::from_bytes([9; 16])),
+        root_inode: root_image(),
+        limit: 2,
+    };
+    let (k, payload) = record::encode(&init).unwrap();
+    append_raw(&s, k, &payload);
+    assert_eq!(kind(s.open(manual_options())), ErrorKind::Corrupt);
+    assert_eq!(
+        s.engine.inner.read().unwrap().applied_lsn().unwrap(),
+        Lsn::ZERO
+    );
+}
+
+/// Read-only ruling (C1-19): an `ro_compat` open does not repair the host, so host bytes that a
+/// record after K changes are served only through the overlay replay of `(K, end]`. After a
+/// power loss on the data plane the reads still show the logged state.
+#[test]
+fn read_only_open_after_data_power_loss_serves_the_logged_bytes() {
+    let mut seen_stale_host = false;
+    for seed in 0..24u64 {
+        let (mut s, v) = fresh();
+        let f = v.create(ROOT, b"f", 0o644, 0, 0).unwrap().ino;
+        let g = v.create(ROOT, b"g", 0o644, 0, 0).unwrap().ino;
+        v.write(f, 0, &[b'a'; 9000], Durability::LocalDurable)
+            .unwrap();
+        v.write(g, 0, b"untouched", Durability::LocalDurable)
+            .unwrap();
+        v.checkpoint().unwrap();
+        let size = |n| SetAttr {
+            size: Some(n),
+            ..SetAttr::default()
+        };
+        v.setattr(f, size(4)).unwrap();
+        v.write(f, 6000, b"XY", Durability::LocalDurable).unwrap();
+        v.setattr(f, size(7000)).unwrap();
+        v.apply_pending().unwrap();
+        let want = v.read(f, 0, 10_000).unwrap();
+        drop(v);
+        s.crash_keep_engine(false, true, &mut SeededRng::new(seed));
+        seen_stale_host |= s.data.read_at(f, 0, 10_000).unwrap() != want;
+        let mut stamp = FormatStamp::current(SCHEMA_FORMAT);
+        stamp.ro_compat = 1 << 3;
+        let rec = FormatRecord {
+            stamp,
+            dataset: DATASET,
+        };
+        poke(&s.engine.inner, &format_key(), &rec.encode());
+        let v = s.open(manual_options()).unwrap();
+        assert_eq!(v.failures(), vec![FailureCause::ReadOnlyFormat]);
+        assert_eq!(v.read(f, 0, 10_000).unwrap(), want, "seed {seed}");
+        assert_eq!(v.read(g, 0, 100).unwrap(), b"untouched", "seed {seed}");
+    }
+    assert!(
+        seen_stale_host,
+        "the power loss never left stale host bytes"
+    );
 }
