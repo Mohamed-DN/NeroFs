@@ -108,3 +108,23 @@ CI runs all of them with their small defaults on every push.
 - A4: power-cut harness merged and reviewed; 1 000-cut lab run with zero failures; nightly
   workflow green on its first manual dispatch; A4 report links all crash evidence.
 - A6: all five targets ran 24 h with no crash (or every crash fixed with a regression test).
+
+## Batch N rulings
+
+- **N-1 (counts).** Release mode on two pinned cores, per unit: journal crash points 0.65 s per
+  10 000; VFS crash sweep 4.5 s per 10 000; VFS property test 7 s per 10 000 sequences; journal
+  SIGKILL 0.039 s per kill; metadata replay 0.93 s per kill; VFS SIGKILL 1.76 s per kill. The
+  three 10 000 targets cost seconds, so the nightly runs 100 000 of each (about 3 minutes in all)
+  and puts the remaining time into the kill loops: 5 000 journal kills, 1 000 metadata kills,
+  1 000 VFS kills. Test time is about 51 minutes; with an assumed 10-minute build the job ends in
+  about 61 minutes, leaving 29 minutes (a 1.5x slowdown) before the 90-minute line. Why: cheap
+  coverage should not stay at the floor. Cost if wrong: a timed-out night; halve the kill loops.
+- **N-2 (seeds).** The VFS crash sweep, property test and SIGKILL loop take one base seed per
+  day, `days since the epoch * 1 000 000`, printed in the log (or the `seed` dispatch input). The
+  property test and sweep use base+0 … base+count-1, so counts below 1 000 000 never overlap
+  between days. The journal crash points and the journal and metadata kill loops have no seed
+  knob (fixed seeds in the harness), so they repeat the same schedule each night; only the
+  timing of the kills varies. Cost if wrong: less novelty from those three; a seed knob is a
+  small change in the harness if wanted.
+- **N-3 (no SPDX header).** `ci.yml` carries none and `scripts/check-headers.sh` checks Rust
+  files only; `nightly.yml` carries the repository's comment-form header anyway.

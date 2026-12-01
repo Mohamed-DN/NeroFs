@@ -25,7 +25,7 @@ flowchart TB
 | POSIX semantics | Filesystem behavior through a real client mount | pjdfstest (as DittoFS uses), xfstests subset, fsx | nightly |
 | NFS conformance | NFSv3/v4.x protocol correctness | pynfs (v4.0/v4.1), Connectathon tests, Linux/macOS/BSD clients | nightly |
 | SMB conformance | SMB2/3 protocol correctness | Samba `smbtorture` (run as an external GPL tool, not linked), Microsoft WindowsProtocolTestSuites (MIT license, to verify) | nightly |
-| Crash recovery | Every acknowledged write survives power loss per its durability class | kill -9 loops, dm-flakey / dm-log-writes on Linux VMs, ALICE-style recorded I/O replay | nightly |
+| Crash recovery | Every acknowledged write survives power loss per its durability class | kill -9 loops, dm-flakey / dm-log-writes on Linux VMs, ALICE-style recorded I/O replay | nightly (`.github/workflows/nightly.yml`) |
 | Corruption | Bit rot and torn writes are detected, never served | fault-injecting block driver flipping bits / truncating chunks | nightly |
 | Permission isolation | Cross-share, cross-tenant and cross-protocol access is denied by default | generated matrix: principal × device × network × protocol × operation | every commit (subset), nightly (full) |
 | Upgrade / rollback | On-disk format migrations forward and documented-safe rollback | version-matrix job using previous release binaries | per release |
