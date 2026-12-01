@@ -63,3 +63,19 @@ Sonnet-class for the reference model). One section per batch; rounds in order.
   (308 tests, clippy, fmt, crate graph). Follow-up Minor commit in progress: unknown inode version →
   `UnsupportedFormat`; WRITE image size bound; CREATE/MKDIR child size 0 and MKDIR nlink 2;
   stateless parent-link checks moved into decode; `INODE_RECORD_LEN` constant.
+
+## C1 — VFS core (`nerofs-vfs::vfs`), tag `integrity` — two reviewers (production code; tests)
+
+- Round 1 (888fe1b..48f0ec0). Production: Spec ✅ Integrity ✅ Quality ✅ — write-ahead, append and
+  publish race, overlay read order and INV-3 rebuild, checkpoint order, recovery cursors, the
+  R-1.5-19 removal set, id allocation, failure bits and INV-1 verified; Important-1: an applier
+  panic or poisoned lock did not fail the dataset and could hang mutators (R-1.5-23); Minor-1…8;
+  read-only open could serve stale host bytes after a power loss (ruling, C1-19). Tests: §8.3 ✅,
+  Oracle ❌ — host bytes and sizes not checked after recovery, id reuse checked in one scenario,
+  SIGKILL loop almost never killed during a checkpoint, late acknowledgements ignored,
+  `known_durable` untested (I-1…I-5, M-1…M-5).
+- Round 2 (1fdc5e6..2cbee29): every finding Fixed. Production Spec ✅ Integrity ✅ Quality ✅; tests
+  §8.3 ✅ Oracle ✅. Mutation checks: a no-op host truncate fails 10 tests, id reuse fails 13.
+- Round 3 (ad19523, reviewed by the controller): a differing result after the crash point must be
+  an error; a poisoned overlay fails the dataset but metadata reads are still served (C1-20).
+  **Accepted.**
