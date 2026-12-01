@@ -62,3 +62,9 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   plane and a per-file sync barrier; explicit errno table; fuzz target `storage_path`.
 - 2026-11-30 — Metadata engine: fail-stop after any redb error, damaged-file panic caught at open,
   optional integrity check on open (review of WP-1.3c).
+- 2026-12-01 — WP-1.5 (`nerofs-vfs`): the VFS core for one dataset — create, mkdir, lookup, getattr,
+  setattr, read, write, unlink, rmdir, rename, readdir, sync — over the journal, the redb metadata
+  engine and the confined storage plane; write-ahead applier with an overlay for logged but
+  unapplied records, checkpoints, two-cursor crash recovery, inode ids never reused; schema v1 and
+  journal record v1 with strict decoders (fuzz target `vfs_record_decode`); `NativeData` and
+  `SimData`; an independent reference model with property, crash-sweep and SIGKILL tests.

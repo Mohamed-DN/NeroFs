@@ -78,6 +78,24 @@ remote copies become unreadable even before GC (idea taken from OCI FSS per-file
   generation + mtime/size fingerprint).
 - Writes still go through the journal for ordering and durability, then are applied to the host
   file with `pwrite` + `fdatasync` at the class required.
+- **Phase 1 as implemented (WP-1.5, status Implemented; Linux only).** The VFS reaches the plane
+  through the `DataStore` trait in `nerofs-vfs` (`create_empty`, `write_at`, `truncate`, `remove`,
+  `read_at`, `size`, `sync_dirty`; each mutation takes an `ApplyMode`). `NativeData` is the production
+  adapter over the confined plane of WP-1.4; `SimData` (feature `test-util`) simulates power loss per
+  4 KiB page for the tests. Phase 1 stores one host file per inode, **named from the inode id alone**
+  (R-1.5-6): the file of id `i` is `<lo>/<mid>/<i:016x>`, where `lo` and `mid` are the low and the
+  next byte of `i` as two lowercase hex digits (for example `ef/cd/000000000000cdef`); directories are
+  created with mode 0700 and files with 0600. The namespace lives only in the metadata engine, so the
+  mapping above (host inode, device, fingerprint) is not used yet: the locator is "native by id" and
+  sharing an existing host tree in place is a Phase 2 item (R-1.5-17). Writes reach the host file only
+  from durable journal records (R-1.5-4). `sync_dirty` runs `fdatasync` on every file written since the
+  last checkpoint and then `fsync` on every directory whose entries changed, deepest first; because a
+  killed process can leave entries in the page cache that replay then finds already present, the first
+  mutation of an id in a process also marks its leaf shard directory, its mid shard directory and the
+  root dirty (R-1.5-22). In `Steady` mode a missing host file for a live inode is `Corrupt`; `Recovery`
+  mode, used only for an id that the replayed range removes, creates it or accepts the missing file
+  (R-1.5-19). Tests: `shard_layout_and_names_stay_inside_the_root` (`crates/nerofs-vfs/src/data_native.rs`),
+  `crash_engine_ahead_of_data` and `crash_during_checkpoint` (`crates/nerofs-vfs/src/vfs/tests/crash.rs`).
 - Out-of-band change detection: fanotify (Linux, preferred: catches all writers) or inotify
   fallback, plus fingerprint checks on open. Detected external change → invalidate leases/cache,
   bump change attribute, log an audit event.

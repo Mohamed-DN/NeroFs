@@ -473,6 +473,41 @@ and must be listed in the status table of this document when built (`AGENTS.md`)
 6. Locks and share modes are one table, enforced on I/O from all protocols (PC-31, PC-32).
 7. No zero-fill on uncertainty; no unverified bytes served (PC-63).
 
+### 7.2 VFS semantics that the protocol adapters will inherit (Phase 1, WP-1.5)
+
+Status: **Implemented** in `nerofs-vfs` (`plan/phase-1/WP-1.5.md` §7, §7.3, §6; no protocol adapter
+exists yet, so every protocol row above stays Planned). The protocol-neutral VFS fixes the following;
+a Phase 3 adapter maps these kinds to its protocol's codes and may not widen them. Whether each rule
+matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases (PCT-n) run.
+
+- **Names (PC-2, PC-3), `posix` profile only.** Checked in this order: empty → `InvalidArgument`;
+  longer than 255 bytes → `NameTooLong`; containing NUL or `/` → `InvalidArgument`. `.` and `..` resolve in `lookup` only (root's parent is root);
+  every other operation and any readdir cursor refuses them with `InvalidArgument`. A name that is not
+  valid UTF-8 is refused only when it would be created (create, mkdir, rename destination);
+  elsewhere it is simply `NotFound`. Case folding and the `windows`/`mixed` profiles are absent
+  (§2 stays Planned). Test: `name_rules_in_order` (`crates/nerofs-vfs/src/vfs/tests/unit.rs`).
+- **Error kinds per operation.** The VFS checks in a fixed order (WP-1.5 §7.2) and the reference model
+  uses the same order. `Stale` means the inode id does not exist (a handle to a removed object,
+  R-1.5-14); `NotFound` means the name is absent; host I/O errors stay `Io` and never become
+  `NotFound`. Others: `AlreadyExists`, `NotADirectory`, `IsADirectory`, `DirectoryNotEmpty`,
+  `InvalidArgument` (rename into itself or a descendant, mode above `0o7777`, request above
+  `MAX_IO` = 8 MiB), `Unsupported` for the durability classes `replicated-durable` and
+  `remote-durable`, `ReadOnly` after a sticky journal, data-plane or engine failure (PC-71),
+  `Corrupt` for a byte that cannot be verified (never zero-filled, PC-63).
+- **`readdir` (PC-4).** Entries come in byte order of the name. The cursor is the last name returned,
+  so a cursor whose entry was deleted keeps working. At most 1 024 entries per call. Mapping to
+  protocol `u64` cookies and verifiers is not done (Phase 3).
+- **Directory size = entry count; directory `nlink` = 2 + subdirectories** (WP-1.5 §2.1, §7.3).
+  Both are `UNVERIFIED` against Linux and DittoFS behaviour until the Phase 3 parity cases.
+- **No hard links in Phase 1.** A regular file has `nlink` 1 and unlink removes its inode; hard links
+  and symlinks are absent, not stubbed (Phase 2).
+- **Durability per operation (section 6).** create, mkdir, unlink, rmdir, rename and setattr
+  are acknowledged `local-durable`, always; `write` is acknowledged `volatile` or `local-durable` as
+  the caller chooses; `sync()` makes every earlier record `local-durable` (NFS `COMMIT`, SMB `FLUSH`).
+  A no-op (write of 0 bytes, setattr with no field, rename onto the same name) logs nothing. Readers
+  see logged state before it is durable. Tests: `crash_random_workload`, `crash_rename_is_atomic`,
+  `crash_during_recovery` (`crates/nerofs-vfs/src/vfs/tests/crash.rs`).
+
 ---
 
 ## 8. Non-guarantees (inherent to the protocols)

@@ -14,6 +14,7 @@ cargo-fuzz = true
 libfuzzer-sys = "=0.4.13"
 nerofs-core = { path = "../crates/nerofs-core" }
 nerofs-journal = { path = "../crates/nerofs-journal", features = ["test-util"] }
+nerofs-vfs = { path = "../crates/nerofs-vfs" }
 nerofs-storage = { path = "../crates/nerofs-storage" }
 
 [[bin]]
@@ -33,6 +34,13 @@ bench = false
 [[bin]]
 name = "journal_recover"
 path = "fuzz_targets/journal_recover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vfs_record_decode"
+path = "fuzz_targets/vfs_record_decode.rs"
 test = false
 doc = false
 bench = false

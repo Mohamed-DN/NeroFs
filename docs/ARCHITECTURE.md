@@ -160,9 +160,41 @@ Default namespace durability is **strict** (`local-durable`), unlike DittoFS's r
 default; group commit amortizes the cost. Relaxing it is an explicit per-share setting shown as a
 warning.
 
+**Implemented in Phase 1 (WP-1.5, `crates/nerofs-vfs`), for one `posix` dataset; the native data
+plane adapter `NativeData` is Linux only.** The metadata flow is:
+
+1. *Write-ahead.* Every mutation is one self-contained journal record that holds post-images
+   (resulting values, never deltas), so applying it is a blind put or delete and replay is idempotent
+   (R-1.5-2). The data bytes of a `write` travel inside the WRITE record together with the inode
+   post-image (R-1.5-3); a request above `MAX_IO` (8 MiB) is refused. Data and metadata therefore
+   share one fsync.
+2. *Overlay.* A record that is logged but not yet applied lives in an in-memory overlay; readers see
+   the engine plus the overlay, so a `volatile` write is readable before it is durable (R-1.5-7). The
+   overlay is bounded (`max_pending_bytes`; mutators wait above it).
+3. *Applier.* One thread per dataset, the only writer of the metadata engine and of the data plane,
+   applies only records at or below the durable LSN: data effects first, then one engine transaction
+   committed `Lazy` (R-1.5-4, C1-2). A data-plane or engine failure fails the dataset: mutations
+   return `ReadOnly`, data reads `Io`, metadata reads stay served (R-1.5-10).
+4. *Checkpoint,* in this order: sync the dirty host files and directories; put key `K` = applied LSN
+   and commit `Checkpoint` in the engine; retire journal segments below `K + 1`. Cadence: 64 MiB of
+   applied payload or 30 s, after recovery and at `close`.
+5. *Recovery with two cursors* (R-1.5-5). The engine replays from its applied LSN + 1; the data plane
+   replays from `K + 1`, because a kept lazy engine commit can be ahead of host pages that a power cut
+   dropped. A missing host file for a live inode is `Corrupt`; only a file that the replayed range
+   itself removes may be absent (R-1.5-19).
+
+Tests: `vfs_agrees_with_the_model` (property test against an independent reference model), the crash
+sweep `crash_random_workload` and the targeted crash tests in `crates/nerofs-vfs/src/vfs/tests/`
+(`TESTING_STRATEGY.md` §2). The lab evidence for G4 is recorded in the phase ledger.
+
 ### 4.3 File identity and handles
 
 - Inode ids are allocated (64-bit, never reused within a dataset) plus a 32-bit generation.
+  Implemented in WP-1.5: ids come from blocks of 1 024 reserved by an ALLOC record that is synced
+  *before* any id of the block is used, so an id a reader may have seen is never reissued after a
+  crash (R-1.5-8); the generation is always `Generation::INITIAL` in Phase 1 because ids are never
+  reused. In the native data plane the host file is named from the inode id alone, never from a
+  client-supplied name (R-1.5-6, `STORAGE_ENGINE_DESIGN.md` §5).
 - NFS file handle (≤ 64 bytes, opaque): `version | dataset_id | inode | generation | MAC`, where
   MAC is a truncated keyed MAC over the preceding fields. Key rotation: two active keys (current +
   previous) with an overlap period; the version field carries the key id, so handles minted before a

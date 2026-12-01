@@ -40,6 +40,33 @@ The crash harness must show, over at least 10 000 randomized crash points per re
 that no acknowledged-durable byte is lost and no unacknowledged write is visible half-applied.
 A failure blocks the release; it is never waived for performance.
 
+**Phase 1 status (WP-1.5, VFS core; Implemented).** Three harnesses exist in `crates/nerofs-vfs/src/vfs/tests/`
+(brief: `plan/phase-1/WP-1.5.md`, "Batch C1 design"):
+
+- **Model-based property test** `vfs_agrees_with_the_model` (`prop.rs`): the same random operation
+  sequence runs on the VFS (`MemEngine`, `SimDir`, `SimData`, hand-driven applier, applier steps and
+  checkpoints at random points) and on an independent reference model, and every outcome and the full
+  state are compared, including after close and reopen. `NEROFS_VFS_PROPTEST_CASES` sets the number of
+  sequences (default 1 000, the CI value; the G4 run uses at least 10 000), `NEROFS_VFS_PROPTEST_OPS`
+  their length (default 60) and `NEROFS_VFS_PROPTEST_SEED` the first seed.
+- **Simulated crash sweep** `crash_random_workload` (`crash.rs`): a shared I/O countdown fails one call
+  and every later one of the journal, engine and data simulators, which then apply their power-loss
+  models; the stack reopens (optionally crashing again during recovery) and must hold every operation
+  acknowledged `local-durable` and equal the model after the last operation whose record survived.
+  `NEROFS_VFS_CRASH_POINTS` sets the number of crash points (default 300; the G4 run uses at least
+  10 000) and `NEROFS_VFS_CRASH_SEED` the seed. Targeted tests cover each transition:
+  `crash_during_init`, `crash_ids_never_reused`, `crash_rename_is_atomic`,
+  `crash_between_data_and_engine_apply`, `crash_engine_ahead_of_data`, `crash_during_checkpoint`,
+  `crash_during_recovery` and `fail_then_reopen_*` (journal, data plane, engine).
+- **Real SIGKILL loop** `sigkill_then_recover_keeps_every_acknowledged_operation` (`real.rs`): a child
+  process runs model-generated operations on the real engine, `FsDir` and `NativeData` and is killed;
+  the parent recovers and compares. `NEROFS_VFS_KILL_ITERS` (default 3), `NEROFS_VFS_KILL_DIR` and
+  `NEROFS_VFS_KILL_SEED` control it; one run uses one disk.
+
+The fuzz target `vfs_record_decode` covers the journal record decoder. The counts that G4 requires are
+evidence in the phase ledger, not in this document. Engine power-cut tests and the A3 report belong to
+step 1.6.
+
 ## 3. Behavioral parity with DittoFS (record → replay)
 
 Adapted from the rust-anything method (see `AGENTS.md`):

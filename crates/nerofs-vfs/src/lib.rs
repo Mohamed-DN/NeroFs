@@ -4,5 +4,24 @@
 
 //! Virtual file system: operations, semantic profiles, ACL evaluation and the unified state manager.
 //!
-//! Status: **Planned**. This crate holds documentation only until its work packages land
-//! (WP-1.5a to WP-1.5d, see `docs/EXECUTION_PLAN.md`). It contains no placeholder logic.
+//! Status: **Experimental**. So far: the VFS of one `posix` dataset (`vfs`: operations, mutation
+//! path, overlay, applier, checkpoint, failure states and recovery, WP-1.5), the data seam
+//! (`data`: `DataStore`, plus `SimData` with feature `test-util`), its production adapter over the
+//! native storage plane (`data_native`, Linux), the journal record codec (`record`) and the
+//! independent reference model (`model`, feature `test-util`) that the property tests compare the
+//! production implementation against.
+
+pub mod data;
+#[cfg(target_os = "linux")]
+pub mod data_native;
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod model;
+
+pub mod record;
+pub mod vfs;
+
+pub use vfs::{
+    ApplierMode, Attr, DirEntry, DirPage, FailureCause, FileType, SetAttr, Vfs, VfsOptions,
+    VfsStats, WriteReply,
+};
