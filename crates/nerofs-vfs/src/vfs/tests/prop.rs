@@ -8,7 +8,7 @@
 //! hand-driven applier) and on the model, with one `ManualClock` that only moves forward between
 //! operations. Applier steps and checkpoints happen at random points, so reads see the overlay
 //! in every mix of applied and pending records. Every outcome is compared (including the ids
-//! of created inodes), the full state every eight steps and at the end, and again after a clean
+//! of created inodes), the full state after every step and again after a clean
 //! close and reopen. `NEROFS_VFS_PROPTEST_CASES` sets the number of sequences (CI default
 //! 1 000; the lab run uses ≥ 10 000), `NEROFS_VFS_PROPTEST_OPS` their length (default 60).
 
@@ -57,13 +57,12 @@ fn sequence(seed: u64, ops: u64) {
             3 => v.checkpoint().unwrap(),
             _ => {}
         }
-        if step % 8 == 7 {
-            assert_eq!(
-                vfs_state(&v).unwrap(),
-                model_state(&m),
-                "seed {seed} step {step}"
-            );
-        }
+        // The full state after every step (WP-1.5 8.2, M-2).
+        assert_eq!(
+            vfs_state(&v).unwrap(),
+            model_state(&m),
+            "seed {seed} step {step}"
+        );
     }
     assert_eq!(m.model_limit_hits(), 0);
     m.check_invariants().unwrap();
