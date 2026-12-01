@@ -163,10 +163,11 @@ The Opus G2 review (Spec ✅, Integrity: changes needed; 2 Important, 8 Minor) i
 fix (the parallel-agent window had closed):
 
 - **P-1 replaced (I1).** The parent stops the child (`SIGSTOP`, then waits until every thread is
-  stopped) before the cut command; every reported `DONE` line then counts as an
-  acknowledgement, as in the kill mode. Why: the snapshot of P-1 was taken before the cut helper
-  started, so acknowledgements made in the 10–20 ms until the journal device was suspended were
-  never checked, which hid every ack-before-sync race shorter than that. A stopped child writes
+  stopped or inside a system call; see P-10) before the cut command; every reported `DONE`
+  line then counts as an acknowledgement, as in the kill mode. Why: the snapshot of P-1 was
+  taken before the cut helper started, so acknowledgements made in the 10–20 ms until the
+  journal device was suspended were never checked, which hid every ack-before-sync race
+  shorter than that. A stopped child writes
   no line, and a sync the cut catches returns only after the drop starts, with the stop taking
   effect at its return. Cost if wrong: none in the false-failure direction (no reported line
   can follow a dropped sync); the stop adds about a millisecond per cut.
@@ -193,3 +194,20 @@ fix (the parallel-agent window had closed):
   holding the tempdir; `dmsetup targets` is read into a variable before `grep` (no SIGPIPE under
   `pipefail`). The I-2 check's reliance on `local-durable` creates is stated in the module
   docs.
+
+## Batch P fix round 2 rulings (G2 re-review of `805d3f4`, controller)
+
+The Opus re-review found all ten round-1 findings resolved (I1 sound, the canary an accepted
+alternative for M4) and one new Important finding plus three Minor ones.
+
+- **P-10 (N1).** `stop_child` returns once at least one thread is stopped and every thread is
+  stopped or in uninterruptible sleep (`T`, `t` or `D`), instead of waiting for all threads to
+  stop. Why: waiting for every thread let each in-flight `fdatasync`, checkpoint and retirement
+  finish before the cut, so torn journal tails and half-done checkpoints were never produced.
+  No thread runs user code in either case (a thread inside a call stops when the call returns,
+  before it can report), so P-1's acknowledgement rule is unchanged. Cost if wrong: none in
+  the false-failure direction.
+- **P-11 (N2–N4).** A failure in `stop_child` or in a canary write kills and reaps the child
+  before failing (it would otherwise stay stopped under a direct `cargo test`); the summary's
+  cut timing is labelled "cut command" (it does not include the stop); the canary bound allows
+  at least one surviving canary, so runs of one to three cuts are not held to zero.

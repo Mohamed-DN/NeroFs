@@ -44,16 +44,19 @@
 //!
 //! With `NEROFS_VFS_CUT_CMD` and `NEROFS_VFS_RESTORE_CMD` both set (each run with `sh -c`; a
 //! non-zero exit fails the test with its output), each kill becomes a power cut, at the same
-//! random moment: the parent stops the child (`SIGSTOP`, then waits until every thread of it is
-//! stopped), runs the cut command (all three devices start dropping writes; the command gets the
-//! cut number in `NEROFS_VFS_CUT_INDEX`), SIGKILLs the child, runs the restore command (unmount,
-//! normal tables, mount: the page cache is gone) and then recovers and checks as above. The
-//! child, the generator and the checks are shared with the kill mode:
+//! random moment: the parent stops the child (`SIGSTOP`, then waits until the stop is under way:
+//! every thread stopped or inside a system call, so none runs user code), runs the cut command
+//! (all three devices start dropping writes; the command gets the cut number in
+//! `NEROFS_VFS_CUT_INDEX`), SIGKILLs the child, runs the restore command (unmount, normal
+//! tables, mount: the page cache is gone) and then recovers and checks as above. The child, the
+//! generator and the checks are shared with the kill mode:
 //!
 //! - Every reported `DONE` line counts as an acknowledgement, exactly as in the kill mode. A
-//!   stopped child runs no code, so each line it wrote followed a sync that completed before
-//!   the cut started; a sync the cut catches returns only after the devices drop writes, and the
-//!   stop takes effect at its return, before any report.
+//!   stopped child runs no user code, so each line it wrote followed a sync that completed
+//!   before the cut started; a sync the cut catches returns only after the devices drop writes,
+//!   and the stop takes effect at its return, before any report. A sync still in flight when
+//!   the child is stopped is not waited for, so the cut can land in the middle of it (torn
+//!   journal tails, half-done checkpoints and retirements).
 //! - The prefix check needs no change: the recovered journal is a prefix of the records, so the
 //!   recovered state is the model after the reported operations whose LSN it covers, or after
 //!   all of them plus the one running at the stop (a cut can lose reported `volatile` writes,
@@ -723,26 +726,43 @@ fn thread_states(pid: u32) -> Vec<char> {
         .collect()
 }
 
-/// Stops the child with `SIGSTOP` and waits until every thread of it is stopped, so it runs no
-/// code (and reports nothing) from here on. A thread inside a system call stops when the call
-/// returns; the devices still accept writes, so every such call returns.
-fn stop_child(child: &Child, ctx: &str) {
+/// Kills and reaps the child, then fails the test (the child must not stay stopped).
+fn fail_with_child(child: &mut Child, msg: &str) -> ! {
+    eprintln!("{msg}");
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("{msg}");
+}
+
+/// Stops the child with `SIGSTOP` and returns once the group stop is under way: at least one
+/// thread is stopped and every other one is stopped or in uninterruptible sleep (inside a system
+/// call, for example an `fdatasync`). From here on no thread runs user code, so the child
+/// reports nothing more: a thread inside a call stops when the call returns, before it can
+/// report. A sync still in flight is left running, so the cut can land in the middle of it (torn
+/// journal tails, half-done checkpoints and retirements stay reachable crash states).
+fn stop_child(child: &mut Child, ctx: &str) {
     let pid = child.id();
-    let status = Command::new("kill")
+    match Command::new("kill")
         .args(["-STOP", &pid.to_string()])
         .status()
-        .unwrap();
-    assert!(status.success(), "{ctx}: kill -STOP {pid} failed: {status}");
+    {
+        Ok(s) if s.success() => {}
+        other => fail_with_child(child, &format!("{ctx}: kill -STOP {pid} failed: {other:?}")),
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let states = thread_states(pid);
-        if !states.is_empty() && states.iter().all(|s| matches!(s, 'T' | 't')) {
+        if states.iter().any(|s| matches!(s, 'T' | 't'))
+            && states.iter().all(|s| matches!(s, 'T' | 't' | 'D'))
+        {
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "{ctx}: the child did not stop within 10 s (thread states {states:?})"
-        );
+        if Instant::now() >= deadline {
+            fail_with_child(
+                child,
+                &format!("{ctx}: the child did not stop within 10 s (thread states {states:?})"),
+            );
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -935,9 +955,12 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             // Stopped first: every report the child wrote followed a sync that completed
             // before the cut, so every report is an acknowledgement, as with a kill.
             let cycle = Instant::now();
-            stop_child(&child, &ctx);
+            stop_child(&mut child, &ctx);
             for c in &canaries {
-                std::fs::write(c, b"dropped by the cut").unwrap();
+                if let Err(e) = std::fs::write(c, b"dropped by the cut") {
+                    let msg = format!("{ctx}: canary {} not written: {e}", c.display());
+                    fail_with_child(&mut child, &msg);
+                }
             }
             cut_time.add(run_hook("cut", &pc.cut, iter, &mut child, &ctx));
             child.kill().unwrap();
@@ -1071,13 +1094,14 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
     );
     if cut.is_some() {
         println!(
-            "vfs power cut: {iterations} cuts, {lossy_cuts} cuts lost reported operations ({lost_ops} in all), {canaries_kept} of {} unsynced canary files survived; stop and cut {cut_time}; restore command {restore_time}; stop to restored {cycle_time}",
+            "vfs power cut: {iterations} cuts, {lossy_cuts} cuts lost reported operations ({lost_ops} in all), {canaries_kept} of {} unsynced canary files survived; cut command {cut_time}; restore command {restore_time}; stop to restored {cycle_time}",
             iterations * canaries.len() as u64
         );
         // A cut that reaches the page cache drops nearly every canary; one that does not keeps
-        // them all.
+        // them all. At most a tenth may survive (at least one, for very short runs).
+        let canaries_written = iterations * canaries.len() as u64;
         assert!(
-            canaries_kept * 10 <= iterations * canaries.len() as u64,
+            canaries_kept <= (canaries_written / 10).max(1),
             "{canaries_kept} of {} unsynced canary files survived the cuts: the cut does not drop the page cache",
             iterations * canaries.len() as u64
         );

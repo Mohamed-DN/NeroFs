@@ -9,8 +9,10 @@ The VFS SIGKILL loop (`crates/nerofs-vfs/src/vfs/tests/real.rs`, module docs) in
 The journal, the metadata engine and the data plane each get an ext4 file system on a dm-flakey
 device over a sparse loop file. At the random moment a kill would come, the harness:
 
-1. stops the child (`SIGSTOP`) and waits until all its threads are stopped: from here on it
-   reports nothing, so every operation it reported was acknowledged after a completed sync;
+1. stops the child (`SIGSTOP`) and waits until no thread of it runs user code (each one is
+   stopped or inside a system call, such as an `fdatasync` the cut may then interrupt): from
+   here on it reports nothing, so every operation it reported was acknowledged after a
+   completed sync;
 2. runs the cut helper: `dmsetup suspend --nolockfs` on the three devices (in one of the six
    orders, chosen by the cut number), `load` of a `drop_writes` table, `resume` of all three
    (from here on, every write is dropped);
