@@ -6,18 +6,32 @@
 //! temporary directories.
 //!
 //! The SIGKILL loop follows `nerofs-metadata/tests/crash_replay.rs`. The parent generates
-//! operations with the reference model and streams them to a child process (this test binary,
-//! test `kill_child`), which runs them on the real stack with the applier thread and reports
-//! `DONE <n> <last LSN> <outcome hash>` after each one. The parent checks every reported outcome
-//! against the model, kills the child at a random moment, recovers the dataset itself and checks
-//! that the recovered journal end covers every `local-durable` acknowledgement and that the
-//! state equals the model after the last reported operation whose LSN it covers (or after the
-//! operation that was running when the kill came). Then the next child continues.
+//! operations with the reference model (plus some large writes and many entries in one
+//! directory) and streams them to a child process (this test binary, test `kill_child`), which
+//! runs them on the real stack with the applier thread and reports `DONE <n> <last LSN> <outcome
+//! hash> <checkpoints> <retired segments>` after each one. The parent checks every reported
+//! outcome against the model, kills the child at a random moment, recovers the dataset itself
+//! and checks: the recovered journal end covers every `local-durable` acknowledgement; the state
+//! equals the model after the last reported operation whose LSN it covers (or after the
+//! operation that was running when the kill came); the next inode id is above every id the model
+//! handed out; the engine holds no orphan inode or entry; the host files are exactly the live
+//! files, with the model's bytes. Then the next child continues. Checkpoints run every 16 KiB of
+//! journal or 100 ms and segments are 16 KiB, so kills land in checkpoints and retirements too;
+//! the run asserts that both happened.
 //!
-//! `NEROFS_VFS_KILL_ITERS` sets the number of kills (default 3; the lab run uses ≥ 10 000) and
-//! `NEROFS_VFS_KILL_DIR` the directory under which the dataset lives (default: the system
-//! temporary directory; the lab run points it at an ext4 disk).
+//! `NEROFS_VFS_KILL_ITERS` sets the number of kills (default 3), `NEROFS_VFS_KILL_DIR` the
+//! directory under which the dataset lives (default: the system temporary directory) and
+//! `NEROFS_VFS_KILL_SEED` the seed (printed at the start). One run uses one disk; the lab run of
+//! step 1.5's G4 is three runs, one per ext4 disk of R-P-2, for example:
+//!
+//! ```text
+//! for d in /mnt/disk1 /mnt/disk2 /mnt/disk3; do
+//!   NEROFS_VFS_KILL_ITERS=3400 NEROFS_VFS_KILL_DIR=$d \
+//!     cargo test --release -p nerofs-vfs --lib vfs::tests::real::sigkill -- --nocapture
+//! done
+//! ```
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -29,7 +43,7 @@ use std::time::Duration;
 
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{InodeId, Lsn};
-use nerofs_core::rand::SeededRng;
+use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::{Clock, ManualClock, MonoInstant, SystemClock, Timestamp};
 use nerofs_journal::JournalOptions;
 use nerofs_journal::dir::FsDir;
@@ -37,16 +51,20 @@ use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::redb_engine::{self, RedbBackend};
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
-use super::{DATASET, START_NANOS, acks_durably, env_count, model_state, run_vfs, vfs_state};
+use super::crash::model_next;
+use super::{
+    DATASET, START_NANOS, acks_durably, engine_counts, env_count, model_state, run_vfs, vfs_state,
+};
 use crate::data_native::NativeData;
 use crate::model::{self, Model, Op, Outcome, SetAttr};
 use crate::vfs::{ApplierMode, Vfs, VfsOptions};
 
-type RealVfs = Vfs<BatchEngine<RedbBackend>, FsDir, NativeData>;
+type RealEngine = BatchEngine<RedbBackend>;
+type RealVfs = Vfs<RealEngine, FsDir, NativeData>;
 
 const CHILD_ENV: &str = "NEROFS_VFS_KILL_CHILD_DIR";
 const WALL_ENV: &str = "NEROFS_VFS_KILL_CHILD_WALL";
-/// Operations generated per child; a child is killed long before it runs them all.
+/// Operations generated per child at most; the pipe keeps planning just ahead of the child.
 const OPS_PER_CHILD: usize = 20_000;
 const WALL_STEP: i64 = 1_000_003;
 
@@ -68,12 +86,15 @@ impl Clock for OpClock {
     }
 }
 
+/// Small segments and a fast checkpoint cadence (I-3), so kills land in checkpoints and
+/// retirements.
 fn real_options(applier: ApplierMode) -> VfsOptions {
     VfsOptions {
         journal: JournalOptions {
-            segment_bytes: 256 * 1024,
+            segment_bytes: 16 * 1024,
         },
-        checkpoint_bytes: 512 * 1024,
+        checkpoint_bytes: 16 * 1024,
+        checkpoint_interval: Duration::from_millis(100),
         applier,
         ..VfsOptions::default()
     }
@@ -87,13 +108,46 @@ fn prepare(root: &Path) {
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn open_real(root: &Path, clock: Arc<dyn Clock>, applier: ApplierMode) -> RealVfs {
+fn open_parts(
+    root: &Path,
+    clock: Arc<dyn Clock>,
+    applier: ApplierMode,
+) -> (RealVfs, Arc<RealEngine>) {
     let engine = Arc::new(redb_engine::open(&root.join("meta")).unwrap());
     let journal = FsDir::create(root.join("journal")).unwrap();
     let backend: Arc<dyn IoBackend> =
         Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
     let data = Arc::new(NativeData::open(&root.join("data"), DATASET, backend).unwrap());
-    Vfs::open(engine, journal, data, DATASET, clock, real_options(applier)).unwrap()
+    let v = Vfs::open(
+        Arc::clone(&engine),
+        journal,
+        data,
+        DATASET,
+        clock,
+        real_options(applier),
+    )
+    .unwrap();
+    (v, engine)
+}
+
+fn open_real(root: &Path, clock: Arc<dyn Clock>, applier: ApplierMode) -> RealVfs {
+    open_parts(root, clock, applier).0
+}
+
+/// Every host data file below `data`: `<lo>/<mid>/<16 hex digits of the id>` (M-5).
+fn host_files(data: &Path) -> BTreeMap<InodeId, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for lo in std::fs::read_dir(data).unwrap() {
+        for mid in std::fs::read_dir(lo.unwrap().path()).unwrap() {
+            for file in std::fs::read_dir(mid.unwrap().path()).unwrap() {
+                let file = file.unwrap();
+                let name = file.file_name().into_string().unwrap();
+                let id = InodeId::new(u64::from_str_radix(&name, 16).unwrap()).unwrap();
+                out.insert(id, std::fs::read(file.path()).unwrap());
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -109,11 +163,21 @@ fn hex(b: &[u8]) -> String {
     s
 }
 
-/// Bytes: `x<hex>`, or `z<len>` for an all-zero buffer longer than 64 bytes (the generator's
-/// oversized writes, which only exercise the length check).
+/// The deterministic bytes of a large planned write (`salt < 251`).
+fn pattern(len: usize, salt: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i * 31 + usize::from(salt)) % 251) as u8)
+        .collect()
+}
+
+/// Bytes: `x<hex>`; `z<len>` for an all-zero buffer longer than 64 bytes (the generator's
+/// oversized writes, which only exercise the length check); `p<len>:<salt>` for a planned
+/// large write.
 fn enc_bytes(b: &[u8]) -> String {
     if b.len() > 64 && b.iter().all(|&x| x == 0) {
         format!("z{}", b.len())
+    } else if b.len() > 64 && b[0] < 251 && *b == pattern(b.len(), b[0]) {
+        format!("p{}:{}", b.len(), b[0])
     } else {
         hex(b)
     }
@@ -122,6 +186,10 @@ fn enc_bytes(b: &[u8]) -> String {
 fn dec_bytes(s: &str) -> Vec<u8> {
     if let Some(n) = s.strip_prefix('z') {
         return vec![0; n.parse().unwrap()];
+    }
+    if let Some(p) = s.strip_prefix('p') {
+        let (len, salt) = p.split_once(':').unwrap();
+        return pattern(len.parse().unwrap(), salt.parse().unwrap());
     }
     let h = s.strip_prefix('x').unwrap();
     (0..h.len() / 2)
@@ -140,6 +208,52 @@ fn enc_time(t: Timestamp) -> String {
 fn dec_time(s: &str) -> Timestamp {
     let (a, b) = s.split_once(':').unwrap();
     Timestamp::new(a.parse().unwrap(), b.parse().unwrap()).unwrap()
+}
+
+/// The next planned operation: mostly the model's generator, plus large writes (> 4 KiB, a
+/// few near `MAX_IO`) and creates of fresh names in the root, so readdir needs several pages
+/// over a long run (M-5).
+fn plan_op(rng: &mut SeededRng, m: &Model, fresh: &mut u64) -> Op {
+    let roll = rng.next_u64().unwrap() % 1000;
+    let files: Vec<InodeId> = m
+        .all_attrs()
+        .into_iter()
+        .filter(|a| a.file_type == model::FileType::Regular)
+        .map(|a| a.ino)
+        .collect();
+    let salt = (rng.next_u64().unwrap() % 251) as u8;
+    let class = if rng.next_u64().unwrap().is_multiple_of(2) {
+        Durability::Volatile
+    } else {
+        Durability::LocalDurable
+    };
+    match roll {
+        0..=31 if !files.is_empty() => {
+            let ino = files[(rng.next_u64().unwrap() % files.len() as u64) as usize];
+            let len = if roll < 2 {
+                crate::data::MAX_IO - (rng.next_u64().unwrap() % 4096) as usize
+            } else {
+                4097 + (rng.next_u64().unwrap() % 61_440) as usize
+            };
+            Op::Write {
+                ino,
+                offset: rng.next_u64().unwrap() % 70_000,
+                data: pattern(len, salt),
+                class,
+            }
+        }
+        32..=81 => {
+            *fresh += 1;
+            Op::Create {
+                dir: InodeId::ROOT,
+                name: format!("n{fresh}").into_bytes(),
+                mode: 0o644,
+                uid: 1,
+                gid: 1,
+            }
+        }
+        _ => model::generate_op(rng, m),
+    }
 }
 
 fn encode_op(op: &Op) -> String {
@@ -280,8 +394,9 @@ fn op_text_format_round_trips() {
     let mut m = Model::new(&ManualClock::new(START_NANOS));
     let clock = ManualClock::new(START_NANOS);
     let mut rng = SeededRng::new(42);
+    let mut fresh = 0;
     for _ in 0..3000 {
-        let op = model::generate_op(&mut rng, &m);
+        let op = plan_op(&mut rng, &m, &mut fresh);
         assert_eq!(decode_op(&encode_op(&op)), op);
         model::apply(&mut m, &op, &clock);
     }
@@ -351,11 +466,14 @@ fn kill_child() {
         let (n, wall) = head.split_once(' ').unwrap();
         clock.wall.store(wall.parse().unwrap(), Ordering::SeqCst);
         let outcome = run_vfs(&v, &decode_op(op));
+        let stats = v.stats();
         writeln!(
             out,
-            "DONE {n} {} {}",
+            "DONE {n} {} {} {} {}",
             v.last_lsn().get(),
-            outcome_hash(&outcome)
+            outcome_hash(&outcome),
+            stats.checkpoints,
+            stats.retired_segments
         )
         .unwrap();
         out.flush().unwrap();
@@ -374,9 +492,14 @@ struct Planned {
     acks: bool,
 }
 
+/// One `DONE` line: operation number, last LSN, outcome hash, checkpoints, retired segments.
+type Done = (usize, u64, u64, u64, u64);
+
 #[test]
 fn sigkill_then_recover_keeps_every_acknowledged_operation() {
     let iterations = env_count("NEROFS_VFS_KILL_ITERS", 3);
+    let mut seed = env_count("NEROFS_VFS_KILL_SEED", 0x1234_5678);
+    println!("vfs sigkill: seed {seed:#x}, {iterations} kills");
     let tmp = match std::env::var_os("NEROFS_VFS_KILL_DIR") {
         Some(base) => tempfile::tempdir_in(base).unwrap(),
         None => tempfile::tempdir().unwrap(),
@@ -386,10 +509,12 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
     let clock = Arc::new(ManualClock::new(START_NANOS));
     let mut model = Model::new(&*clock);
     let mut wall = START_NANOS;
-    let mut seed = 0x1234_5678_u64;
+    let mut fresh = 0u64;
     let mut total_done = 0usize;
+    let (mut checkpoints, mut retired) = (0u64, 0u64);
     let mut last_acked = Lsn::ZERO;
     for iter in 0..iterations {
+        let ctx = format!("seed {seed:#x} iteration {iter}");
         let start_wall = wall;
         let mut child = Command::new(&exe)
             .args([
@@ -413,13 +538,13 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             let plan = Arc::clone(&plan);
             let mut plan_model = model.clone();
             let mut rng = SeededRng::new(seed);
-            let mut wall = wall;
+            let (mut wall, mut fresh) = (wall, fresh);
             std::thread::spawn(move || {
                 let clock = ManualClock::new(wall);
                 for n in 0..OPS_PER_CHILD {
                     wall += WALL_STEP;
                     clock.set_wall(wall);
-                    let op = model::generate_op(&mut rng, &plan_model);
+                    let op = plan_op(&mut rng, &plan_model, &mut fresh);
                     let outcome = model::apply(&mut plan_model, &op, &clock);
                     assert_ne!(outcome, Outcome::ModelLimit);
                     let line = format!("{n} {wall} | {}\n", encode_op(&op));
@@ -433,11 +558,11 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
                         break;
                     }
                 }
-                wall
+                (wall, fresh)
             })
         };
         let stdout = child.stdout.take().unwrap();
-        let done = Arc::new(Mutex::new(Vec::<(usize, u64, u64)>::new()));
+        let done = Arc::new(Mutex::new(Vec::<Done>::new()));
         let reader = {
             let done = Arc::clone(&done);
             std::thread::spawn(move || {
@@ -447,11 +572,13 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
                         continue;
                     };
                     let f: Vec<&str> = line[at..].split(' ').collect();
-                    if f.len() == 4 {
+                    if f.len() == 6 {
                         done.lock().unwrap().push((
                             f[1].parse().unwrap(),
                             f[2].parse().unwrap(),
                             f[3].parse().unwrap(),
+                            f[4].parse().unwrap(),
+                            f[5].parse().unwrap(),
                         ));
                     }
                 }
@@ -463,28 +590,32 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         std::thread::sleep(Duration::from_millis(200 + seed % 1500));
         assert!(
             child.try_wait().unwrap().is_none(),
-            "iteration {iter}: child exited early"
+            "{ctx}: child exited early"
         );
         child.kill().unwrap();
         child.wait().unwrap();
         reader.join().unwrap();
-        wall = writer.join().unwrap();
+        (wall, fresh) = writer.join().unwrap();
         let plan = std::mem::take(&mut *plan.lock().unwrap());
         let done = std::mem::take(&mut *done.lock().unwrap());
         let mut acked = last_acked;
-        for (i, &(n, lsn, hash)) in done.iter().enumerate() {
-            assert_eq!(n, i, "iteration {iter}: operations reported out of order");
+        for (i, &(n, lsn, hash, _, _)) in done.iter().enumerate() {
+            assert_eq!(n, i, "{ctx}: operations reported out of order");
             assert_eq!(
                 hash, plan[n].hash,
-                "iteration {iter}: outcome of {:?} differs from the model",
+                "{ctx}: outcome of {:?} differs from the model",
                 plan[n].op
             );
             if plan[n].acks {
                 acked = acked.max(Lsn::new(lsn));
             }
         }
+        if let Some(&(_, _, _, c, r)) = done.last() {
+            checkpoints += c;
+            retired += r;
+        }
         // Recover exactly as the server does, and compare.
-        let v = open_real(
+        let (v, engine) = open_parts(
             tmp.path(),
             Arc::clone(&clock) as Arc<dyn Clock>,
             ApplierMode::Manual,
@@ -492,12 +623,9 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         let end = v.last_lsn();
         assert!(
             end >= acked,
-            "iteration {iter}: acknowledged {acked}, journal ends at {end}"
+            "{ctx}: acknowledged {acked}, journal ends at {end}"
         );
-        let covered = done
-            .iter()
-            .take_while(|(_, lsn, _)| Lsn::new(*lsn) <= end)
-            .count();
+        let covered = done.iter().take_while(|d| Lsn::new(d.1) <= end).count();
         let state = vfs_state(&v).unwrap();
         let mut candidate = model_after(&model, &plan, covered, &clock);
         let mut matched = covered;
@@ -506,22 +634,48 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             candidate = model_after(&model, &plan, covered + 1, &clock);
             matched = covered + 1;
         }
+        let want = model_state(&candidate);
         assert_eq!(
-            model_state(&candidate),
+            want,
             state,
-            "iteration {iter}: recovered state (journal end {end}) is not the model after {matched} of {} reported operations",
+            "{ctx}: recovered state (journal end {end}) is not the model after {matched} of {} reported operations",
             done.len()
         );
         candidate.check_invariants().unwrap();
-        assert!(candidate.set_next_inode(InodeId::new(v.next_inode_id().unwrap()).unwrap()));
+        // I-2: no id the model handed out (a reader may have seen it) is reissued.
+        let next = v.next_inode_id().unwrap();
+        assert!(
+            next >= model_next(&candidate),
+            "{ctx}: next id {next} is below the model's {}",
+            model_next(&candidate)
+        );
+        // M-5: no orphan keys in the engine, and the host files are exactly the live files.
+        let (inodes, dirents) = engine_counts(&*engine);
+        let entries: usize = want.dirs.values().map(Vec::len).sum();
+        assert_eq!(
+            inodes,
+            want.attrs.len(),
+            "{ctx}: orphan or missing inode keys"
+        );
+        assert_eq!(dirents, entries, "{ctx}: orphan or missing dirent keys");
+        assert!(
+            host_files(&tmp.path().join("data")) == want.files,
+            "{ctx}: host data files differ from the model"
+        );
+        assert!(candidate.set_next_inode(InodeId::new(next).unwrap()));
         v.close().unwrap();
         model = candidate;
         last_acked = end;
         total_done += done.len();
     }
+    let dir_entries = model.dir_entries(InodeId::ROOT).map_or(0, |e| e.len());
     println!(
-        "vfs sigkill: {iterations} kills, {total_done} operations reported, last journal end {last_acked}"
+        "vfs sigkill: {iterations} kills, {total_done} operations reported, last journal end {last_acked}, {checkpoints} checkpoints and {retired} segment retirements in the children, {dir_entries} root entries"
     );
+    if iterations > 0 {
+        assert!(checkpoints > 0, "no checkpoint ran in any child");
+        assert!(retired > 0, "no segment was retired in any child");
+    }
 }
 
 /// The model after the first `count` planned operations.
