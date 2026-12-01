@@ -190,6 +190,8 @@ fn rebuild<S: DataStore>(
         known: vec![false; n],
         len: 0,
     };
+    // PERF (1.7): the host window is always read and a byte map of the window kept, even when
+    // a pending operation overwrites the whole window or nothing is pending for the inode.
     match data.read_at(id, off, n) {
         Ok(bytes) => {
             let got = bytes.len().min(n);
@@ -594,6 +596,8 @@ where
                         id: ino,
                         offset,
                         inode: image,
+                        // PERF (1.7): the payload is copied into the record and then encoded, two
+                        // copies of up to 8 MiB per write (R-1.5-3 cost, measured in 1.7).
                         data: data.to_vec(),
                     }),
                 )?;

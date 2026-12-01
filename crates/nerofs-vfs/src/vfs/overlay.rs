@@ -168,6 +168,8 @@ impl Overlay {
             let Some(p) = self.queue.pop_front() else {
                 break;
             };
+            // PERF (1.7): the keys are recomputed (inode images re-encoded) for every pruned record;
+            // keeping them from `insert` would avoid the second encoding.
             for e in engine_effects(&p.record) {
                 // A key that no longer maps (cannot happen: it was inserted) is skipped.
                 if let Ok((k, _)) = effect_kv(&e)
@@ -225,6 +227,8 @@ impl Overlay {
 
     /// The oldest pending record above `lsn`.
     pub(crate) fn first_after(&self, lsn: Lsn) -> Option<&Pending> {
+        // PERF (1.7): linear in the durable-but-unapplied prefix of the queue; an index by LSN
+        // (the queue is sorted) would make it a binary search.
         self.queue.iter().find(|p| p.lsn > lsn)
     }
 
@@ -274,6 +278,7 @@ impl<R: ReadTxn> ReadTxn for View<'_, R> {
         let base = self
             .snap
             .range(start, end, limit.saturating_add(changes.len()))?;
+        // PERF (1.7): every range read builds a merged map, even when no overlay key is in range.
         let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = base.into_iter().collect();
         for (k, v) in changes {
             match v {

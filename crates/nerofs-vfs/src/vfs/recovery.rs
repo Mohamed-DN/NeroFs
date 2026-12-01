@@ -109,6 +109,8 @@ fn scan<D: JournalDir>(
 ) -> Result<Scan> {
     let mut removed = BTreeMap::new();
     let mut init_access = None;
+    // PERF (1.7): every record is decoded twice (here and in pass 2); a pass-1 decoder that
+    // only reads removal fields would halve the recovery CPU cost.
     for rec in journal.replay(next(start.checkpoint))? {
         let rec = rec?;
         match record::decode(rec.kind, &rec.payload)? {

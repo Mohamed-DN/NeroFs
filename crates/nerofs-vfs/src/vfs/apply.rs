@@ -250,6 +250,8 @@ where
         })?;
         apply_engine(&mut w, &p.record).map_err(|e| fail(FailureCause::Engine, e))?;
     }
+    // PERF (1.7): data effects run one call at a time; writes to the same file could be
+    // coalesced per batch.
     for p in batch {
         apply_data(&*inner.data, &p.record, |_| ApplyMode::Steady)
             .map_err(|e| fail(FailureCause::DataPlane, e))?;
