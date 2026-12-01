@@ -28,6 +28,7 @@ use nerofs_journal::dir::{JournalDir, JournalFile, SyncHandle};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir, SimFileHandle};
 use nerofs_metadata::engine::{Commit, Entry, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::{MemEngine, MemRead, MemWrite};
+use nerofs_metadata::schema::{alloc_key, checkpoint_key, decode_data_lsn, decode_limit};
 
 use super::{
     State, acks_durably, clock, dyn_clock, engine_counts, env_count, id, manual_options,
@@ -57,6 +58,8 @@ struct CdState {
 #[derive(Debug, Default)]
 pub(crate) struct Countdown {
     state: Mutex<CdState>,
+    /// Name of the thread of every data-plane sync (Minor-6: the applier thread).
+    pub(crate) sync_threads: Mutex<Vec<String>>,
 }
 
 fn crashed() -> Error {
@@ -204,6 +207,8 @@ pub(crate) struct CrashEngine {
     pub(crate) inner: MemEngine,
     cd: Arc<Countdown>,
     pub(crate) fail_next_commit: AtomicBool,
+    /// One-shot panic inside the next commit (R-1.5-23 injection).
+    pub(crate) panic_next_commit: AtomicBool,
 }
 
 pub(crate) struct CrashWrite<'a> {
@@ -242,6 +247,9 @@ impl WriteTxn for CrashWrite<'_> {
         self.engine.cd.tick(Io::Engine)?;
         if self.engine.fail_next_commit.swap(false, Ordering::SeqCst) {
             return Err(Error::new(ErrorKind::Io, "injected engine commit failure"));
+        }
+        if self.engine.panic_next_commit.swap(false, Ordering::SeqCst) {
+            panic!("injected panic inside an engine commit");
         }
         self.w.commit(mode)
     }
@@ -305,6 +313,11 @@ impl DataStore for CrashData {
 
     fn sync_dirty(&self) -> Result<()> {
         self.cd.tick(Io::Data)?;
+        let name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.cd.sync_threads.lock().unwrap().push(name);
         self.inner.sync_dirty()
     }
 }
@@ -330,6 +343,7 @@ impl Stack {
                 inner: MemEngine::new(),
                 cd: Arc::clone(&cd),
                 fail_next_commit: AtomicBool::new(false),
+                panic_next_commit: AtomicBool::new(false),
             }),
             cd,
             clock: clock(),
@@ -362,6 +376,7 @@ impl Stack {
             inner: engine,
             cd: Arc::clone(&self.cd),
             fail_next_commit: AtomicBool::new(false),
+            panic_next_commit: AtomicBool::new(false),
         });
     }
 
@@ -398,6 +413,9 @@ pub(crate) struct Trace {
     pub(crate) inflight: Option<(Lsn, Model)>,
     /// Every record up to here was acknowledged `local-durable`.
     pub(crate) acked: Lsn,
+    /// Every inode id below this was visible to readers at some point (I-2): none of them may be
+    /// handed out again after a crash.
+    pub(crate) visible_next: u64,
 }
 
 impl Trace {
@@ -406,8 +424,25 @@ impl Trace {
             snaps: vec![(v.last_lsn(), m.clone())],
             inflight: None,
             acked: v.last_lsn(),
+            visible_next: model_next(m),
         }
     }
+
+    /// Records that the newest id the model handed out is visible, if a reader can see it.
+    pub(crate) fn probe(&mut self, v: &TVfs, m: &Model) {
+        let next = model_next(m);
+        if next > self.visible_next
+            && let Some(newest) = InodeId::new(next - 1)
+            && v.getattr(newest).is_ok()
+        {
+            self.visible_next = next;
+        }
+    }
+}
+
+/// The model's next id as a number.
+pub(crate) fn model_next(m: &Model) -> u64 {
+    m.next_inode().map_or(u64::MAX, InodeId::get)
 }
 
 /// How a workload mixes operations and applier work.
@@ -474,8 +509,18 @@ pub(crate) fn step(s: &Stack, v: &TVfs, m: &mut Model, op: &Op, t: &mut Trace) -
     );
     let got = run_vfs(v, op);
     let after = v.last_lsn();
+    t.probe(v, m);
     if s.cd.fired() {
-        if after > before {
+        if got == want {
+            // Completed although the crash fired meanwhile (I-4): a durable success is an
+            // acknowledgement like any other.
+            if after > before {
+                t.snaps.push((after, m.clone()));
+            }
+            if acks_durably(op, &got) {
+                t.acked = after;
+            }
+        } else if after > before {
             t.inflight = Some((before, m.clone()));
         }
         return true;
@@ -570,6 +615,96 @@ pub(crate) fn check_recovered(s: &Stack, v: &TVfs, t: &Trace, ctx: &str) {
         files,
         "{ctx}: data plane files differ"
     );
+    // I-1: the host files themselves (the API stops at the inode size, so a stale tail would
+    // stay hidden until an extend exposes it).
+    for (&ino, bytes) in &state.files {
+        assert_eq!(
+            s.data.size(ino).unwrap(),
+            Some(bytes.len() as u64),
+            "{ctx}: host size of {ino}"
+        );
+        assert_eq!(
+            &host_bytes(&s.data, ino, bytes.len()),
+            bytes,
+            "{ctx}: host bytes of {ino}"
+        );
+    }
+    // M-1: recovery ends fully applied and checkpointed, with the limit at or above the next id.
+    assert_eq!(v.applied_lsn().unwrap(), r, "{ctx}: not fully applied");
+    let engine = s.engine.inner.read().unwrap();
+    let k = decode_data_lsn(&engine.get(&checkpoint_key()).unwrap().unwrap()).unwrap();
+    assert_eq!(k, r, "{ctx}: K is not the journal end");
+    let limit = decode_limit(&engine.get(&alloc_key()).unwrap().unwrap()).unwrap();
+    drop(engine);
+    let next = v.next_inode_id().unwrap();
+    assert!(
+        limit >= next,
+        "{ctx}: limit {limit} below the next id {next}"
+    );
+    // I-2: no id a reader saw is handed out again.
+    assert!(
+        next >= t.visible_next,
+        "{ctx}: next id {next} would reuse ids below {}",
+        t.visible_next
+    );
+    // I-1: extending every file exposes no stale host bytes, through the API and on the host.
+    let mut m = expected.clone();
+    for (&ino, bytes) in &state.files {
+        let grown = bytes.len() + 5000;
+        let ops = [
+            Op::Setattr {
+                ino,
+                set: model::SetAttr {
+                    size: Some(grown as u64),
+                    ..model::SetAttr::default()
+                },
+            },
+            Op::Read {
+                ino,
+                offset: 0,
+                len: u32::try_from(grown).unwrap(),
+            },
+        ];
+        for op in ops {
+            assert_eq!(
+                run_vfs(v, &op),
+                model::apply(&mut m, &op, &*s.clock),
+                "{ctx}: {op:?} after recovery"
+            );
+        }
+    }
+    v.apply_pending().unwrap();
+    for &ino in state.files.keys() {
+        let want = m.file_bytes(ino).unwrap();
+        assert_eq!(
+            host_bytes(&s.data, ino, want.len()),
+            want,
+            "{ctx}: host bytes of {ino} after the extend"
+        );
+    }
+    // I-2: a create after recovery gets a fresh id.
+    let fresh = v
+        .create(InodeId::ROOT, b"fresh-after-recovery", 0o644, 0, 0)
+        .unwrap_or_else(|e| panic!("{ctx}: create after recovery: {e}"))
+        .ino;
+    assert!(
+        fresh.get() >= t.visible_next && !state.attrs.iter().any(|a| a.ino == fresh),
+        "{ctx}: id {fresh} handed out again"
+    );
+}
+
+/// The whole host file, up to `len` bytes (small test files).
+fn host_bytes(data: &SimData, ino: InodeId, len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    while out.len() < len {
+        let want = (len - out.len()).min(crate::data::MAX_IO);
+        let chunk = data.read_at(ino, out.len() as u64, want).unwrap();
+        if chunk.is_empty() {
+            break;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    out
 }
 
 /// Opens after a crash, optionally crashing again during recovery first.
@@ -656,8 +791,10 @@ fn crash_random_workload() {
     let points = env_count("NEROFS_VFS_CRASH_POINTS", 300);
     let base = env_count("NEROFS_VFS_CRASH_SEED", 0x00c0_ffee);
     for p in 0..points {
-        let mix = &MIXES[(p % 3) as usize];
-        sweep_point(base.wrapping_add(p), mix);
+        // The mix follows from the seed, so NEROFS_VFS_CRASH_SEED=<seed> with one point
+        // reproduces any failure (M-3).
+        let seed = base.wrapping_add(p);
+        sweep_point(seed, &MIXES[(seed % 3) as usize]);
     }
     println!("crash sweep: {points} crash points passed");
 }
@@ -795,6 +932,7 @@ fn crash_during_init() {
                 snaps: vec![(Lsn::new(1), m)],
                 inflight: None,
                 acked: Lsn::ZERO,
+                visible_next: 2,
             };
             check_recovered(&s, &v, &t, &format!("init point {point} power {power}"));
         }
@@ -1158,4 +1296,167 @@ fn fail_then_reopen_engine() {
     s.crash(false, &mut rng);
     let v = s.open(manual_options()).unwrap();
     check_recovered(&s, &v, &t, "engine failure");
+}
+
+/// I-2: as `crash_ids_never_reused`, with the armed region spanning a block refill (the
+/// allocator sits one id below its limit, so the second create appends and syncs an ALLOC).
+#[test]
+fn crash_ids_never_reused_across_a_block_refill() {
+    let options = manual_options();
+    let prepare = || {
+        let s = Stack::new();
+        let v = s.open(options).unwrap();
+        let mut m = Model::new(&*s.clock);
+        let mut t = Trace::new(&v, &m);
+        assert!(!step(&s, &v, &mut m, &create(1, b"a"), &mut t));
+        v.apply_pending().unwrap();
+        let limit = {
+            let mut a = v.lock_mutation().unwrap();
+            a.next = a.limit - 1;
+            a.limit
+        };
+        assert!(m.set_next_inode(id(limit - 1)));
+        (s, v, m, t, limit)
+    };
+    let action = |s: &Stack, v: &TVfs, m: &mut Model, t: &mut Trace| {
+        for op in [create(1, b"b"), create(1, b"c"), mkdir(1, b"d")] {
+            if step(s, v, m, &op, t) {
+                return true;
+            }
+        }
+        let _ = v.apply_pending();
+        s.cd.fired()
+    };
+    let total = {
+        let (s, v, mut m, mut t, limit) = prepare();
+        let start = s.cd.calls();
+        assert!(!action(&s, &v, &mut m, &mut t));
+        assert_eq!(
+            v.lookup(InodeId::ROOT, b"c").unwrap().ino.get(),
+            limit,
+            "refill"
+        );
+        s.cd.calls() - start
+    };
+    for point in 1..=total {
+        for power in [false, true] {
+            let (mut s, v, mut m, mut t, _) = prepare();
+            s.cd.arm(point, None);
+            action(&s, &v, &mut m, &mut t);
+            drop(v);
+            let mut rng = SeededRng::new(point * 3 + u64::from(power));
+            s.crash(power, &mut rng);
+            let v = reopen(&mut s, &mut rng, options, false);
+            check_recovered(
+                &s,
+                &v,
+                &t,
+                &format!("refill point {point}/{total} power {power}"),
+            );
+        }
+    }
+}
+
+/// I-5: `known_durable`. A damaged record that the engine already applied must not be cut off
+/// as a torn tail: the open is refused.
+#[test]
+fn a_damaged_applied_record_is_corrupt_not_truncated() {
+    let s = Stack::new();
+    let v = s.open(manual_options()).unwrap();
+    let f = v.create(InodeId::ROOT, b"f", 0o644, 0, 0).unwrap().ino;
+    v.write(f, 0, b"durable and applied", Durability::LocalDurable)
+        .unwrap();
+    v.apply_pending().unwrap();
+    assert_eq!(v.applied_lsn().unwrap(), v.last_lsn());
+    drop(v);
+    let last = s.dir.list().unwrap().into_iter().max().unwrap();
+    let mut bytes = s.dir.durable_bytes(&last).unwrap().unwrap();
+    let n = bytes.len();
+    bytes[n - 1] ^= 0xff;
+    s.dir.put_durable(&last, bytes).unwrap();
+    assert_eq!(kind_of(s.open(manual_options())), ErrorKind::Corrupt);
+}
+
+/// R-1.5-23: a panic in the applier thread fails the dataset; mutators waiting for room and
+/// later ones get `ReadOnly` instead of hanging.
+#[test]
+fn an_applier_panic_fails_the_dataset_and_wakes_waiters() {
+    let mut s = Stack::new();
+    let options = VfsOptions {
+        applier: crate::vfs::ApplierMode::Thread,
+        max_pending_bytes: 3000,
+        ..manual_options()
+    };
+    let v = Arc::new(s.open(options).unwrap());
+    let f = v.create(InodeId::ROOT, b"f", 0o644, 0, 0).unwrap().ino;
+    v.write(f, 0, b"before", Durability::LocalDurable).unwrap();
+    for _ in 0..500 {
+        if v.applied_lsn().unwrap() == v.last_lsn() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    s.engine.panic_next_commit.store(true, Ordering::SeqCst);
+    let writers: Vec<_> = (0..3u64)
+        .map(|w| {
+            let v = Arc::clone(&v);
+            std::thread::spawn(move || {
+                for n in 0u64.. {
+                    if let Err(e) =
+                        v.write(f, (w * 1000 + n + 1) * 100, &[7; 100], Durability::Volatile)
+                    {
+                        return e.kind();
+                    }
+                }
+                ErrorKind::Io
+            })
+        })
+        .collect();
+    for w in writers {
+        assert_eq!(w.join().unwrap(), ErrorKind::ReadOnly);
+    }
+    assert!(v.failures().contains(&crate::vfs::FailureCause::Engine));
+    assert_eq!(
+        kind_of(v.create(InodeId::ROOT, b"g", 0o644, 0, 0)),
+        ErrorKind::ReadOnly
+    );
+    assert_eq!(kind_of(v.checkpoint()), ErrorKind::ReadOnly);
+    assert_eq!(v.getattr(f).unwrap().ino, f);
+    assert_eq!(kind_of(v.read(f, 0, 6)), ErrorKind::Io);
+    drop(Arc::try_unwrap(v).unwrap());
+    let mut rng = SeededRng::new(11);
+    s.crash(false, &mut rng);
+    let v = s.open(manual_options()).unwrap();
+    assert_eq!(v.read(f, 0, 6).unwrap(), b"before");
+}
+
+/// Minor-6: with the applier thread, `checkpoint` and `close` sync the data plane on that
+/// thread, never on the caller's.
+#[test]
+fn thread_mode_checkpoint_and_close_run_on_the_applier_thread() {
+    let s = Stack::new();
+    let options = VfsOptions {
+        applier: crate::vfs::ApplierMode::Thread,
+        ..manual_options()
+    };
+    let v = s.open(options).unwrap();
+    s.cd.sync_threads.lock().unwrap().clear();
+    let f = v.create(InodeId::ROOT, b"f", 0o644, 0, 0).unwrap().ino;
+    v.write(f, 0, b"one", Durability::Volatile).unwrap();
+    v.checkpoint().unwrap();
+    assert_eq!(v.stats().checkpoints, 1);
+    v.write(f, 3, b"two", Durability::Volatile).unwrap();
+    v.close().unwrap();
+    let threads = s.cd.sync_threads.lock().unwrap().clone();
+    assert_eq!(threads.len(), 2, "{threads:?}");
+    assert!(
+        threads.iter().all(|t| t == "nerofs-vfs-applier"),
+        "{threads:?}"
+    );
+    let r = s.engine.inner.read().unwrap();
+    let k = decode_data_lsn(&r.get(&checkpoint_key()).unwrap().unwrap()).unwrap();
+    assert_eq!(k, r.applied_lsn().unwrap());
+    drop(r);
+    let v = s.open(manual_options()).unwrap();
+    assert_eq!(v.read(f, 0, 10).unwrap(), b"onetwo");
 }
