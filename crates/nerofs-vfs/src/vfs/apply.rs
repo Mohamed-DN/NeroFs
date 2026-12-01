@@ -7,6 +7,8 @@
 //!
 //! Shared by the steady-state applier and by recovery, so both apply a record the same way.
 
+use std::sync::atomic::Ordering;
+
 use nerofs_core::id::{InodeId, Lsn};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
@@ -294,10 +296,14 @@ where
         .sync_dirty()
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
     write_checkpoint(&*inner.engine, c).map_err(|e| fail(FailureCause::Engine, e))?;
-    inner
+    let retired = inner
         .journal
         .with_journal(|j| j.retire_before(Lsn::new(c.get().saturating_add(1))))
         .map_err(|e| fail(FailureCause::Journal, e))?;
+    inner.checkpoints.fetch_add(1, Ordering::SeqCst);
+    inner
+        .retired_segments
+        .fetch_add(retired as u64, Ordering::SeqCst);
     st.checkpoint = c;
     st.bytes_since_checkpoint = 0;
     st.last_checkpoint = inner.clock.monotonic();

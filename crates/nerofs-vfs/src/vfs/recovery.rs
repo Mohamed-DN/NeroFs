@@ -90,11 +90,26 @@ fn read_start<E: MetadataEngine>(engine: &E, dataset: DatasetId) -> Result<Engin
     })
 }
 
-/// R-1.5-19: for every id removed by a record in `(k, last]`, the highest such LSN. A data effect
-/// of the record at LSN `x` on `id` runs in `Recovery` mode exactly when `removed[id] >= x`.
-fn removal_set<D: JournalDir>(journal: &Journal<D>, k: Lsn) -> Result<BTreeMap<InodeId, Lsn>> {
+/// What pass 1 learns before anything is written.
+struct Scan {
+    /// R-1.5-19: for every id removed by a record in `(K, last]`, the highest such LSN. A data
+    /// effect of the record at LSN `x` on `id` runs in `Recovery` mode exactly when
+    /// `removed[id] >= x`.
+    removed: BTreeMap<InodeId, Lsn>,
+    /// On an empty engine: how the stamp of the INIT that replay will apply may be opened
+    /// (Minor-2). Checked here, so a foreign or read-only INIT stops the open before any write.
+    init_access: Option<Access>,
+}
+
+/// Pass 1 over `(K, last]`.
+fn scan<D: JournalDir>(
+    journal: &Journal<D>,
+    start: &EngineStart,
+    dataset: DatasetId,
+) -> Result<Scan> {
     let mut removed = BTreeMap::new();
-    for rec in journal.replay(next(k))? {
+    let mut init_access = None;
+    for rec in journal.replay(next(start.checkpoint))? {
         let rec = rec?;
         match record::decode(rec.kind, &rec.payload)? {
             Record::Unlink(e) => {
@@ -105,10 +120,18 @@ fn removal_set<D: JournalDir>(journal: &Journal<D>, k: Lsn) -> Result<BTreeMap<I
                     removed.insert(id, rec.lsn);
                 }
             }
+            Record::Init { format, .. }
+                if start.access.is_none() && rec.lsn > start.applied && init_access.is_none() =>
+            {
+                init_access = Some(format.check(dataset)?);
+            }
             _ => {}
         }
     }
-    Ok(removed)
+    Ok(Scan {
+        removed,
+        init_access,
+    })
 }
 
 fn next(lsn: Lsn) -> Lsn {
@@ -139,19 +162,25 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             }
             initialised = true;
         }
-        apply_data(data, &r, |id| {
+        let mode = |id: InodeId| {
             if removed.get(&id).is_some_and(|&at| at >= lsn) {
                 ApplyMode::Recovery
             } else {
                 ApplyMode::Steady
             }
-        })?;
-        if lsn > start.applied {
+        };
+        if lsn <= start.applied {
+            // Already in the engine: only the data plane is redone (from K + 1, R-1.5-5).
+            apply_data(data, &r, mode)?;
+        } else {
             let mut w = match txn.take() {
                 Some(w) => w,
                 None => engine.write()?,
             };
+            // As in the applier: a record that violates a precondition never reaches the host
+            // (Minor-5).
             check_preconditions(&w, &r)?;
+            apply_data(data, &r, mode)?;
             apply_engine(&mut w, &r)?;
             w.set_applied_lsn(lsn)?;
             in_txn += 1;
@@ -253,16 +282,19 @@ where
         if start.access == Some(Access::ReadOnly) {
             return Self::open_read_only(engine, journal, data, clock, options, &start);
         }
-        let removed = removal_set(&journal, start.checkpoint)?;
+        let pass1 = scan(&journal, &start, dataset)?;
+        if pass1.init_access == Some(Access::ReadOnly) {
+            return Self::open_read_only(engine, journal, data, clock, options, &start);
+        }
         let initialised = replay(
             &*engine,
             &journal,
             &*data,
             &start,
-            &removed,
+            &pass1.removed,
             options.recovery_commit_records,
         )?;
-        drop(removed);
+        drop(pass1);
         if !initialised {
             initialise(&*engine, &mut journal, dataset, &*clock)?;
         }
@@ -304,6 +336,9 @@ where
             control: Mutex::new(Control::default()),
             wake: Condvar::new(),
             drained: Condvar::new(),
+            served: Condvar::new(),
+            checkpoints: AtomicU64::new(0),
+            retired_segments: AtomicU64::new(0),
         };
         Self::start(inner)
     }
@@ -384,6 +419,9 @@ where
             control: Mutex::new(Control::default()),
             wake: Condvar::new(),
             drained: Condvar::new(),
+            served: Condvar::new(),
+            checkpoints: AtomicU64::new(0),
+            retired_segments: AtomicU64::new(0),
         };
         let vfs = Self::start(inner)?;
         vfs.inner.last_lsn.store(last.get(), Ordering::SeqCst);

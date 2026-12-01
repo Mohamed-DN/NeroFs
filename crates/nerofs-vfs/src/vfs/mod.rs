@@ -19,6 +19,16 @@
 //! overlay write lock; readers take the overlay read lock, then an engine snapshot, then host
 //! bytes. No thread waits for another while holding a lock that the other needs.
 //!
+//! With the applier thread, [`Vfs::checkpoint`] and [`Vfs::close`] hand the work to that thread
+//! and wait for it, so data-plane mutations and syncs never run on a caller's thread. No public
+//! call of [`Vfs`] may be made from a storage-pool worker: reads and the waits of the mutation
+//! path block on the data plane and the journal, and a saturated pool would deadlock.
+//!
+//! The applier thread runs under `catch_unwind` (R-1.5-23): a panic, a poisoned lock, an
+//! unexpected error or an unexpected exit of the thread fails the dataset (cause
+//! [`FailureCause::Engine`]), so every waiting mutator returns [`ErrorKind::ReadOnly`] instead
+//! of hanging.
+//!
 //! # Failure (§4.6)
 //!
 //! A journal, data-plane, engine or precondition failure fails the dataset until it is reopened:
@@ -348,6 +358,16 @@ struct Control {
     kick: bool,
     /// A mutator waits for room: sync the journal before applying.
     flush: bool,
+    /// Checkpoints requested from the thread (a generation counter).
+    checkpoint_requested: u64,
+    /// Sync the journal first for the requested checkpoint (clean shutdown).
+    checkpoint_force: bool,
+    /// The last request generation the thread served.
+    checkpoint_served: u64,
+    /// Result of the last served checkpoint: `None` for success.
+    checkpoint_error: Option<(ErrorKind, String)>,
+    /// The applier thread has ended.
+    exited: bool,
 }
 
 struct Inner<E, D: JournalDir, S> {
@@ -370,6 +390,21 @@ struct Inner<E, D: JournalDir, S> {
     wake: Condvar,
     /// Signals mutators waiting for the overlay to drain.
     drained: Condvar,
+    /// Signals callers waiting for a checkpoint served by the thread.
+    served: Condvar,
+    /// Checkpoints completed since open.
+    checkpoints: AtomicU64,
+    /// Journal segments retired since open.
+    retired_segments: AtomicU64,
+}
+
+/// Counters since the dataset was opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VfsStats {
+    /// Checkpoints completed (the one at the end of recovery not included).
+    pub checkpoints: u64,
+    /// Journal segments retired by those checkpoints.
+    pub retired_segments: u64,
 }
 
 fn poisoned(what: &str) -> Error {
@@ -405,6 +440,7 @@ where
         self.failures.set(cause, err);
         // Waiters for the overlay to drain must see the failure instead of waiting forever.
         self.drained.notify_all();
+        self.served.notify_all();
         self.wake.notify_all();
     }
 }
@@ -489,11 +525,55 @@ where
     /// `ReadOnly` if the dataset has failed (nothing is lost: the journal holds every durable
     /// record and the next open replays it); errors of the final sync, apply or checkpoint.
     pub fn close(mut self) -> Result<()> {
-        self.stop_thread();
         self.inner.failures.check_mutable()?;
         self.sync()?;
-        applier::drain(&self.inner)?;
-        apply::checkpoint(&self.inner, &mut *self.inner.lock_applier()?)
+        // With the thread, the thread applies and checkpoints (Minor-6); then it stops.
+        let result = self.run_checkpoint(true);
+        self.stop_thread();
+        result
+    }
+
+    /// Counters since open (checkpoints and retired journal segments).
+    #[must_use]
+    pub fn stats(&self) -> VfsStats {
+        VfsStats {
+            checkpoints: self.inner.checkpoints.load(Ordering::SeqCst),
+            retired_segments: self.inner.retired_segments.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Applies what is durable (everything, with `force_sync`) and checkpoints: on the applier
+    /// thread when there is one (the caller waits), else on the caller's thread.
+    fn run_checkpoint(&self, force_sync: bool) -> Result<()> {
+        if self.thread.is_none() {
+            return applier::checkpoint_now(&self.inner, force_sync);
+        }
+        let mut c = self.inner.lock_control()?;
+        c.checkpoint_requested += 1;
+        c.checkpoint_force |= force_sync;
+        let generation = c.checkpoint_requested;
+        self.inner.wake.notify_all();
+        loop {
+            if c.checkpoint_served >= generation {
+                return match &c.checkpoint_error {
+                    None => Ok(()),
+                    Some((kind, msg)) => Err(Error::new(*kind, msg.clone())),
+                };
+            }
+            if c.exited {
+                return Err(Error::new(
+                    ErrorKind::ReadOnly,
+                    "the applier thread has stopped; reopen the dataset",
+                ));
+            }
+            // The timeout covers a notification sent before this wait began.
+            c = self
+                .inner
+                .served
+                .wait_timeout(c, Duration::from_millis(10))
+                .map_err(|_| poisoned("applier control"))?
+                .0;
+        }
     }
 
     fn stop_thread(&mut self) {

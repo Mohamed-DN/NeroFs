@@ -33,7 +33,7 @@ use super::overlay::{
 };
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, MAX_PARENT_STEPS,
-    MAX_READDIR, SetAttr, Vfs, WriteReply, applier, poisoned,
+    MAX_READDIR, SetAttr, Vfs, WriteReply, poisoned,
 };
 use crate::data::{DataStore, MAX_IO};
 use crate::record::{self, MAX_FILE_SIZE, NewEntry, Record, Removal, Rename, Setattr, Write};
@@ -239,18 +239,32 @@ where
         self.inner.mutation.lock().map_err(|_| poisoned("mutation"))
     }
 
-    /// First steps of every mutation: `ReadOnly` if failed, then back-pressure.
-    fn begin(&self) -> Result<()> {
-        self.inner.failures.check_mutable()?;
-        self.wait_for_room()
+    /// First steps of every mutation: `ReadOnly` if failed, back-pressure, then the mutation
+    /// lock. The failure state and the overlay bound are checked again under the lock (Minor-1,
+    /// Minor-4), so a mutation never logs after a failure and the bound is exceeded by at most
+    /// the records of one mutation (an ALLOC and its CREATE).
+    fn begin(&self) -> Result<MutexGuard<'_, Alloc>> {
+        let max = self.inner.options.max_pending_bytes;
+        loop {
+            self.inner.failures.check_mutable()?;
+            let room = self.wait_for_room()?;
+            let lock = self.lock_mutation()?;
+            self.inner.failures.check_mutable()?;
+            if !room || self.inner.pending_bytes.load(Ordering::SeqCst) <= max {
+                return Ok(lock);
+            }
+        }
     }
 
     /// Waits while the overlay holds more than `max_pending_bytes` (§4.2 back-pressure).
-    fn wait_for_room(&self) -> Result<()> {
+    /// Returns `false` when no room can be made (hand-driven applier with nothing left to
+    /// apply); every wake-up re-checks the failure state, so a failed dataset never leaves a
+    /// mutator waiting (R-1.5-23).
+    fn wait_for_room(&self) -> Result<bool> {
         let max = self.inner.options.max_pending_bytes;
         loop {
             if self.inner.pending_bytes.load(Ordering::SeqCst) <= max {
-                return Ok(());
+                return Ok(true);
             }
             self.inner.failures.check_mutable()?;
             match self.inner.options.applier {
@@ -267,9 +281,10 @@ where
                 }
                 #[cfg(any(test, feature = "test-util"))]
                 ApplierMode::Manual => {
-                    if applier::run_steps(&self.inner, true)? == 0 {
+                    if super::applier::run_steps(&self.inner, true)? == 0 {
                         // Nothing could be applied (the dataset failed or nothing is pending).
-                        return self.inner.failures.check_mutable();
+                        self.inner.failures.check_mutable()?;
+                        return Ok(false);
                     }
                 }
             }
@@ -301,11 +316,12 @@ where
             bytes: payload.len() as u64,
             logged: self.inner.clock.monotonic(),
         };
-        let mut ov = self
-            .inner
-            .overlay
-            .write()
-            .map_err(|_| poisoned("overlay"))?;
+        let Ok(mut ov) = self.inner.overlay.write() else {
+            // Logged but cannot be shown: the views would diverge (Minor-7).
+            let e = poisoned("overlay");
+            self.inner.fail(FailureCause::Precondition, &e);
+            return Err(e);
+        };
         if let Err(e) = ov.insert(pending) {
             // The record is logged but cannot be shown: stop before the views diverge.
             self.inner.fail(FailureCause::Precondition, &e);
@@ -427,9 +443,8 @@ where
         gid: u32,
         file_type: FileType,
     ) -> Result<Attr> {
-        self.begin()?;
         let attr = {
-            let mut lock = self.lock_mutation()?;
+            let mut lock = self.begin()?;
             let (parent, mode) = {
                 let ov = self.overlay_read()?;
                 let v = View {
@@ -544,9 +559,8 @@ where
                 format!("durability class {class} is not available"),
             ));
         }
-        self.wait_for_room()?;
         let written = {
-            let lock = self.lock_mutation()?;
+            let lock = self.begin()?;
             let inode = {
                 let ov = self.overlay_read()?;
                 let v = View {
@@ -603,9 +617,8 @@ where
     /// §7.2: `ReadOnly`, `Stale`, `InvalidArgument` (mode, size), `IsADirectory` (size of a
     /// directory).
     pub fn setattr(&self, ino: InodeId, set: SetAttr) -> Result<Attr> {
-        self.begin()?;
         let attr = {
-            let lock = self.lock_mutation()?;
+            let lock = self.begin()?;
             let inode = {
                 let ov = self.overlay_read()?;
                 let v = View {
@@ -686,9 +699,8 @@ where
     }
 
     fn remove_entry(&self, dir: InodeId, name: &[u8], want_dir: bool) -> Result<()> {
-        self.begin()?;
         {
-            let lock = self.lock_mutation()?;
+            let lock = self.begin()?;
             let (parent, victim) = {
                 let ov = self.overlay_read()?;
                 let v = View {
@@ -772,9 +784,8 @@ where
     /// §7.2: `ReadOnly`, `Stale`, `NotADirectory`, name errors, `NotFound`, `InvalidArgument`
     /// (into itself or a descendant), `IsADirectory`, `NotADirectory`, `DirectoryNotEmpty`.
     pub fn rename(&self, sdir: InodeId, sname: &[u8], ddir: InodeId, dname: &[u8]) -> Result<()> {
-        self.begin()?;
         {
-            let lock = self.lock_mutation()?;
+            let lock = self.begin()?;
             let plan = {
                 let ov = self.overlay_read()?;
                 let v = View {
@@ -934,7 +945,7 @@ where
     /// The error of a failed batch (the dataset is failed then).
     #[cfg(any(test, feature = "test-util"))]
     pub fn apply_pending(&self) -> Result<usize> {
-        applier::run_steps(&self.inner, false)
+        super::applier::run_steps(&self.inner, false)
     }
 
     /// Runs a checkpoint now (§4.4), after applying what is durable.
@@ -943,8 +954,6 @@ where
     ///
     /// `ReadOnly` if the dataset has failed; the error of the failing step (which fails it).
     pub fn checkpoint(&self) -> Result<()> {
-        let mut st = self.inner.lock_applier()?;
-        while applier::step(&self.inner, &mut st, false)? > 0 {}
-        super::apply::checkpoint(&self.inner, &mut st)
+        self.run_checkpoint(false)
     }
 }

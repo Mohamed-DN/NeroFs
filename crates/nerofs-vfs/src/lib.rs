@@ -23,5 +23,5 @@ pub mod vfs;
 
 pub use vfs::{
     ApplierMode, Attr, DirEntry, DirPage, FailureCause, FileType, SetAttr, Vfs, VfsOptions,
-    WriteReply,
+    VfsStats, WriteReply,
 };
