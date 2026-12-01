@@ -10,7 +10,7 @@
 # hosted runner). If a night times out, halve the kill-loop counts (R-1.6-6).
 #
 #   step                      count   measured cost
-#   journal crash points      100000  ~6.5 s per 10 000 points
+#   journal crash points      100000  ~0.65 s per 10 000 points
 #   journal SIGKILL loop        5000  ~0.04 s per kill (5000 = 3.3 min)
 #   metadata replay loop        1000  ~0.93 s per kill (1000 = 15.5 min)
 #   VFS crash sweep           100000  ~4.5 s per 10 000 points
@@ -61,6 +61,9 @@ jobs:
           # A decimal seed that changes every day; sequences use seed+0 .. seed+count-1, so two
           # days never overlap (the count stays below the day stride of 1 000 000).
           if [ -n "$INPUT_SEED" ]; then
+            case "$INPUT_SEED" in
+              *[!0-9]*) echo "seed must be a decimal number: $INPUT_SEED"; exit 1 ;;
+            esac
             seed="$INPUT_SEED"
           else
             days=$(( $(date -u +%s) / 86400 ))
@@ -73,26 +76,31 @@ jobs:
           echo "journal crash points: seeds 0.. (fixed by the harness), 100000 points"
           NEROFS_CRASH_POINTS=100000 cargo test --release --locked -p nerofs-journal crash_points_never_lose_acknowledged_records -- --nocapture
       - name: journal SIGKILL loop
+        if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         run: |
           echo "journal SIGKILL loop: seed fixed by the harness, 5000 kills"
           NEROFS_KILL_ITERS=5000 cargo test --release --locked -p nerofs-journal sigkill_never_loses_acknowledged_records -- --nocapture
       - name: metadata replay SIGKILL loop
+        if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         run: |
           echo "metadata replay loop: seed fixed by the harness, 1000 kills"
           NEROFS_REPLAY_ITERS=1000 cargo test --release --locked -p nerofs-metadata --test crash_replay sigkill_then_replay -- --nocapture
       - name: VFS crash sweep
+        if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         env:
           SEED: ${{ steps.seed.outputs.seed }}
         run: |
           echo "vfs crash sweep: seed $SEED, 100000 points"
           NEROFS_VFS_CRASH_SEED="$SEED" NEROFS_VFS_CRASH_POINTS=100000 cargo test --release --locked -p nerofs-vfs crash_random_workload -- --nocapture
       - name: VFS property test
+        if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         env:
           SEED: ${{ steps.seed.outputs.seed }}
         run: |
           echo "vfs property test: seed $SEED, 100000 sequences"
           NEROFS_VFS_PROPTEST_SEED="$SEED" NEROFS_VFS_PROPTEST_CASES=100000 cargo test --release --locked -p nerofs-vfs vfs_agrees_with_the_model -- --nocapture
       - name: VFS SIGKILL loop
+        if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         env:
           SEED: ${{ steps.seed.outputs.seed }}
         run: |
