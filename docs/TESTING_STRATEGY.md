@@ -25,7 +25,7 @@ flowchart TB
 | POSIX semantics | Filesystem behavior through a real client mount | pjdfstest (as DittoFS uses), xfstests subset, fsx | nightly |
 | NFS conformance | NFSv3/v4.x protocol correctness | pynfs (v4.0/v4.1), Connectathon tests, Linux/macOS/BSD clients | nightly |
 | SMB conformance | SMB2/3 protocol correctness | Samba `smbtorture` (run as an external GPL tool, not linked), Microsoft WindowsProtocolTestSuites (MIT license, to verify) | nightly |
-| Crash recovery | Every acknowledged write survives power loss per its durability class | kill -9 loops, dm-flakey / dm-log-writes on Linux VMs, ALICE-style recorded I/O replay | nightly |
+| Crash recovery | Every acknowledged write survives power loss per its durability class | kill -9 loops; dm-flakey power cuts on three devices (`tools/crash/power-cut.sh`, Implemented, lab only); dm-log-writes and ALICE-style recorded I/O replay (Planned) | nightly (kill loops), lab VM (power cuts) |
 | Corruption | Bit rot and torn writes are detected, never served | fault-injecting block driver flipping bits / truncating chunks | nightly |
 | Permission isolation | Cross-share, cross-tenant and cross-protocol access is denied by default | generated matrix: principal × device × network × protocol × operation | every commit (subset), nightly (full) |
 | Upgrade / rollback | On-disk format migrations forward and documented-safe rollback | version-matrix job using previous release binaries | per release |
@@ -61,7 +61,15 @@ A failure blocks the release; it is never waived for performance.
 - **Real SIGKILL loop** `sigkill_then_recover_keeps_every_acknowledged_operation` (`real.rs`): a child
   process runs model-generated operations on the real engine, `FsDir` and `NativeData` and is killed;
   the parent recovers and compares. `NEROFS_VFS_KILL_ITERS` (default 3), `NEROFS_VFS_KILL_DIR` and
-  `NEROFS_VFS_KILL_SEED` control it; one run uses one disk.
+  `NEROFS_VFS_KILL_SEED` control it; `NEROFS_VFS_KILL_JOURNAL_DIR`, `NEROFS_VFS_KILL_META_DIR` and
+  `NEROFS_VFS_KILL_DATA_DIR` put the three stores on separate disks.
+- **Power-cut harness** (WP-1.6 batch P, R-1.6-3/R-1.6-4; Implemented, root-only, not run in GitHub
+  CI): `tools/crash/power-cut.sh` puts the journal, the engine and the data plane on three ext4 file
+  systems over dm-flakey devices and runs the SIGKILL loop in power-cut mode (`NEROFS_VFS_CUT_CMD`,
+  `NEROFS_VFS_RESTORE_CMD`): at each kill all three devices start dropping writes, and the file
+  systems are unmounted and mounted again, so the page cache is lost. Only operations acknowledged
+  before the cut must survive; the recovered state must be the model after a prefix of the issued
+  operations. Usage in `tools/crash/README.md`.
 
 The fuzz target `vfs_record_decode` covers the journal record decoder. The counts that G4 requires are
 evidence in the phase ledger, not in this document. Engine power-cut tests and the A3 report belong to

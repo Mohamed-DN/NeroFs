@@ -108,3 +108,50 @@ CI runs all of them with their small defaults on every push.
 - A4: power-cut harness merged and reviewed; 1 000-cut lab run with zero failures; nightly
   workflow green on its first manual dispatch; A4 report links all crash evidence.
 - A6: all five targets ran 24 h with no crash (or every crash fixed with a regression test).
+
+## Batch P rulings
+
+Made by the batch P implementer within the brief of §4; each is open to the reviewer.
+
+- **P-1 (acknowledgement cut-off).** In power-cut mode only the `DONE` lines the parent has read
+  before the cut command starts count as acknowledgements (`end >= acked`); lines read later are
+  issued, not acknowledged. Why: a later line may acknowledge an fsync whose writes went to a
+  device that already dropped them; a line read before the cut was written by the child after
+  its fsync returned, so its data reached the device. Lines still in the pipe at the cut are
+  counted as unacknowledged, which only weakens the check by the pipe's lag. Cost if wrong:
+  none in the false-failure direction; a missed loss of an operation acknowledged in the last
+  instant before the cut.
+- **P-2 (prefix check unchanged).** The "model after the reported operations whose LSN the
+  journal covers, or plus the one running at the kill" check needs no change for cuts: the
+  recovered journal is a prefix of the appended records, every reported operation (also after
+  the cut) carries the last LSN appended when it finished, and at most one operation runs at a
+  time in the child. What changes is only that a cut can lose many reported operations (a kill
+  loses none: records are written to the page cache before the report). The outcome of every
+  reported operation, also of those after the cut, is still compared with the model. Cost if
+  wrong: a false failure if a child re-reads a page whose dropped write left it stale on the
+  device after the page cache evicted it, within the ~0.1 s between cut and kill (not seen).
+- **P-3 (three directories).** One tempdir per distinct base directory
+  (`NEROFS_VFS_KILL_{JOURNAL,META,DATA}_DIR`, each falling back to `NEROFS_VFS_KILL_DIR`), each
+  store at `<tempdir>/dataset/<store>`; with one base the layout is the WP-1.5 one and the kill
+  mode's sequence for a seed is unchanged. The child gets the three paths in three variables.
+- **P-4 (durable dataset setup).** `prepare` fsyncs each store directory, its parent and the
+  tempdir, in both modes. Why: without it, a cut soon after a new epoch could bring back the
+  removed dataset or lose the new directories, a harness artefact rather than a VFS failure.
+  Cost if wrong: a few fsyncs per epoch.
+- **P-5 (device tables and restore).** The xfstests dm-flakey tables: `flakey <dev> 0 180 0`
+  (up) and `flakey <dev> 0 0 180 1 drop_writes` (cut). The restore unmounts all three, runs
+  `blockdev --flushbufs` on each device while writes are still dropped (so no cached block of
+  the block device survives), then suspends, loads the up table, resumes and mounts. `mkfs.ext4`
+  runs with lazy inode-table and journal initialisation off, so no background initialisation
+  writes land in a cut. Cost if wrong: none for correctness of the VFS check.
+- **P-6 (hook failures and teardown).** Both commands run with `sh -c`; a failure kills the
+  child first, then fails the test with the command's status, stdout and stderr, so no child
+  keeps a mount busy. The script runs the test binary in the background and waits, so a signal
+  reaches its trap at once; the trap resumes the devices it created (an unmount of a suspended
+  device would hang), kills processes on its mounts (`fuser -km`), unmounts and removes
+  everything it created. Cost if wrong: a leaked device after an abnormal exit, removable by
+  hand.
+- **P-7 (evidence output).** Each cut prints one stderr line (cut and restore time, operations
+  reported, reported after the cut, recovered, lost, journal end), and the run ends with a
+  summary with the number of cuts that lost reported operations: a run in which no cut ever
+  loses anything would show that the cut does not reach the page cache.
