@@ -390,24 +390,7 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
     let mut total_done = 0usize;
     let mut last_acked = Lsn::ZERO;
     for iter in 0..iterations {
-        // Plan the child's operations with the model.
-        let mut rng = SeededRng::new(seed);
-        let mut plan_model = model.clone();
-        let mut plan = Vec::with_capacity(OPS_PER_CHILD);
         let start_wall = wall;
-        for _ in 0..OPS_PER_CHILD {
-            wall += WALL_STEP;
-            clock.set_wall(wall);
-            let op = model::generate_op(&mut rng, &plan_model);
-            let outcome = model::apply(&mut plan_model, &op, &*clock);
-            assert_ne!(outcome, Outcome::ModelLimit);
-            plan.push(Planned {
-                acks: acks_durably(&op, &outcome),
-                hash: outcome_hash(&outcome),
-                op,
-                wall,
-            });
-        }
         let mut child = Command::new(&exe)
             .args([
                 "vfs::tests::real::kill_child",
@@ -423,18 +406,36 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        let lines: Vec<String> = plan
-            .iter()
-            .enumerate()
-            .map(|(n, p)| format!("{n} {} | {}\n", p.wall, encode_op(&p.op)))
-            .collect();
-        let writer = std::thread::spawn(move || {
-            for l in lines {
-                if stdin.write_all(l.as_bytes()).is_err() {
-                    return;
+        // Plan the child's operations with the model while it runs them; the pipe bounds how
+        // far planning runs ahead.
+        let plan = Arc::new(Mutex::new(Vec::<Planned>::new()));
+        let writer = {
+            let plan = Arc::clone(&plan);
+            let mut plan_model = model.clone();
+            let mut rng = SeededRng::new(seed);
+            let mut wall = wall;
+            std::thread::spawn(move || {
+                let clock = ManualClock::new(wall);
+                for n in 0..OPS_PER_CHILD {
+                    wall += WALL_STEP;
+                    clock.set_wall(wall);
+                    let op = model::generate_op(&mut rng, &plan_model);
+                    let outcome = model::apply(&mut plan_model, &op, &clock);
+                    assert_ne!(outcome, Outcome::ModelLimit);
+                    let line = format!("{n} {wall} | {}\n", encode_op(&op));
+                    plan.lock().unwrap().push(Planned {
+                        acks: acks_durably(&op, &outcome),
+                        hash: outcome_hash(&outcome),
+                        op,
+                        wall,
+                    });
+                    if stdin.write_all(line.as_bytes()).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+                wall
+            })
+        };
         let stdout = child.stdout.take().unwrap();
         let done = Arc::new(Mutex::new(Vec::<(usize, u64, u64)>::new()));
         let reader = {
@@ -467,7 +468,8 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         child.kill().unwrap();
         child.wait().unwrap();
         reader.join().unwrap();
-        writer.join().unwrap();
+        wall = writer.join().unwrap();
+        let plan = std::mem::take(&mut *plan.lock().unwrap());
         let done = std::mem::take(&mut *done.lock().unwrap());
         let mut acked = last_acked;
         for (i, &(n, lsn, hash)) in done.iter().enumerate() {
