@@ -1084,3 +1084,29 @@ fn read_only_open_after_data_power_loss_serves_the_logged_bytes() {
         "the power loss never left stale host bytes"
     );
 }
+
+/// C1-20: a panic while the overlay write lock is held poisons it; the dataset fails, metadata
+/// reads are still served (§4.6), data reads return `Io`, mutations `ReadOnly`, and nothing more
+/// is logged.
+#[test]
+fn a_poisoned_overlay_fails_the_dataset_but_metadata_reads_are_served() {
+    let (_s, v) = fresh();
+    let f = v.create(ROOT, b"f", 0o644, 0, 0).unwrap().ino;
+    v.write(f, 0, b"pending", Durability::Volatile).unwrap();
+    std::thread::scope(|scope| {
+        let poisoner = scope.spawn(|| {
+            let _guard = v.inner.overlay.write().unwrap();
+            panic!("injected panic while holding the overlay write lock");
+        });
+        assert!(poisoner.join().is_err());
+    });
+    assert!(v.inner.overlay.is_poisoned());
+    assert_eq!(v.getattr(f).unwrap().size, 7);
+    assert_eq!(v.lookup(ROOT, b"f").unwrap().ino, f);
+    assert_eq!(v.readdir(ROOT, None, 10).unwrap().entries.len(), 1);
+    assert!(v.failures().contains(&FailureCause::Engine));
+    assert_eq!(kind(v.read(f, 0, 7)), ErrorKind::Io);
+    let last = v.last_lsn();
+    assert_eq!(kind(v.create(ROOT, b"g", 0o644, 0, 0)), ErrorKind::ReadOnly);
+    assert_eq!(v.last_lsn(), last);
+}

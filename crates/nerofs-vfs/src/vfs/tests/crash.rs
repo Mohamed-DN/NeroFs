@@ -520,8 +520,16 @@ pub(crate) fn step(s: &Stack, v: &TVfs, m: &mut Model, op: &Op, t: &mut Trace) -
             if acks_durably(op, &got) {
                 t.acked = after;
             }
-        } else if after > before {
-            t.inflight = Some((before, m.clone()));
+        } else {
+            // A result that differs from the model is acceptable only as the failure the crash
+            // caused; a wrong success must not pass as the interrupted operation.
+            assert!(
+                matches!(got, Outcome::Err(_)),
+                "crash fired but {op:?} returned {got:?}, the model says {want:?}"
+            );
+            if after > before {
+                t.inflight = Some((before, m.clone()));
+            }
         }
         return true;
     }

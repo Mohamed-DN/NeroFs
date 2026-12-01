@@ -233,8 +233,20 @@ where
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
+    /// The overlay for reading. A poisoned lock (a panic while a writer held it) fails the
+    /// dataset and the overlay is still served, so metadata reads keep working as §4.6 requires
+    /// (C1-20). That is safe because a writer can only stop in a consistent state: `insert`
+    /// computes everything fallible before it changes the maps, and `prune` runs after the
+    /// engine commit, so a partly pruned record's keys and data operations are all already in
+    /// the engine and on the host. Mutations are refused before they log anything.
     fn overlay_read(&self) -> Result<RwLockReadGuard<'_, Overlay>> {
-        self.inner.overlay.read().map_err(|_| poisoned("overlay"))
+        match self.inner.overlay.read() {
+            Ok(g) => Ok(g),
+            Err(poison) => {
+                self.inner.fail(FailureCause::Engine, &poisoned("overlay"));
+                Ok(poison.into_inner())
+            }
+        }
     }
 
     pub(super) fn lock_mutation(&self) -> Result<MutexGuard<'_, Alloc>> {
@@ -296,6 +308,8 @@ where
     /// Appends `record` (`volatile`) and inserts it into the overlay. The caller holds the
     /// mutation lock (`_lock`), so LSN order and overlay order are the same.
     pub(super) fn log(&self, _lock: &MutexGuard<'_, Alloc>, record: Record) -> Result<Lsn> {
+        // The dataset may have failed during validation (a poisoned overlay, C1-20).
+        self.inner.failures.check_mutable()?;
         let (kind, payload) = record::encode(&record)?;
         let lsn = match self
             .inner
