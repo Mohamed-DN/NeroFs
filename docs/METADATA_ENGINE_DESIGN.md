@@ -60,6 +60,23 @@ crash at random points then replay, and format-version refusal.
 | `Q` | quota subject | limits + usage |
 | `P` | protocol + key | persisted protocol state (durable handles, NFSv4 clients) |
 
+**Schema version 1 as implemented (WP-1.5 §2, `nerofs-metadata::schema`; status Implemented).** All
+integers are big-endian. Version 1 writes only five prefixes; the others above stay reserved.
+
+| Prefix | Key | Value |
+|---|---|---|
+| `F` | (none) | format stamp (26 bytes) + dataset id (16 bytes); refused if newer, an unknown `incompat` bit refuses the open, an unknown `ro_compat` bit opens read-only |
+| `N` | (none) | `u64` inode-id reservation limit: ids below it may have been handed out and are never reissued (R-1.5-8) |
+| `K` | (none) | `u64` data-synced LSN: the native data plane is durable up to this LSN, which is the last checkpoint (R-1.5-5) |
+| `I` | inode id (`u64`) | inode record, 99 bytes, version 1: type (regular or directory), mode, uid, gid, size (file: bytes; directory: entry count), nlink (file 1; directory 2 + subdirectories), generation, change counter, parent (directories; 0 for files), four timestamps, locator tag (none for a directory, native-by-id for a file) |
+| `D` | parent id (`u64`) + name bytes | child id (`u64`) + type (`u8`), the same type byte as the inode, so `readdir` needs no inode fetch |
+
+The entries of directory `p` are the keys in `[D‖p, D‖(p+1))`, so a `range` scan returns them in name
+byte order; the readdir cursor is the last name returned (exclusive start). `K` is separate from the
+engine's applied LSN `L`: `L` moves with every `Lazy` commit, `K` only with a checkpoint, and recovery
+replays the data plane from `K + 1` and the engine from `L + 1`. Every decoder consumes its input
+exactly (trailing bytes are `Corrupt`). Golden-byte tests live in `nerofs-metadata::schema`.
+
 Casefolding uses Unicode full case folding with a fixed Unicode version recorded in the dataset
 format (changing it is a format migration). Normalization (NFC vs NFD, macOS clients) policy is in
 `PROTOCOL_COMPATIBILITY.md`.
