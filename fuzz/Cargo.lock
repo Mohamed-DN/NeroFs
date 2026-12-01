@@ -193,7 +193,9 @@ name = "nerofs-vfs"
 version = "0.0.0"
 dependencies = [
  "nerofs-core",
+ "nerofs-journal",
  "nerofs-metadata",
+ "nerofs-storage",
 ]
 
 [[package]]
