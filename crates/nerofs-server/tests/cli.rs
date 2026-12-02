@@ -61,10 +61,10 @@ fn help_succeeds_and_prints_usage() -> io::Result<()> {
 }
 
 #[test]
-fn no_arguments_refuses_to_start() -> io::Result<()> {
+fn no_arguments_is_a_usage_error() -> io::Result<()> {
     let out = run(&[])?;
-    assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("no service is implemented yet"));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("no command given"));
     assert!(out.stdout.is_empty());
     Ok(())
 }
@@ -101,7 +101,7 @@ fn check_reports_unknown_keys_with_their_line() -> io::Result<()> {
 
 #[test]
 fn check_refuses_a_newer_config_version() -> io::Result<()> {
-    let out = run_with_file(&["check", "--config"], "config_version = 2\n")?;
+    let out = run_with_file(&["check", "--config"], "config_version = 3\n")?;
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("newer"), "{}", stderr(&out));
     Ok(())
@@ -118,66 +118,98 @@ fn check_reports_a_missing_file() -> io::Result<()> {
 }
 
 #[test]
-fn run_with_config_logs_text_and_refuses_to_start() -> io::Result<()> {
+fn bare_config_flag_does_not_start_a_service() -> io::Result<()> {
     let out = run(&["--config", &example_config()])?;
-    assert_eq!(out.status.code(), Some(1));
-    let err = stderr(&out);
-    assert!(err.contains("nerofs-server starting"), "{err}");
-    assert!(err.contains("no service is implemented yet"), "{err}");
-    assert!(
-        !err.lines().any(|l| l.starts_with('{')),
-        "text mode wrote JSON: {err}"
-    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("serve --config"), "{}", stderr(&out));
     assert!(out.stdout.is_empty());
     Ok(())
 }
 
 #[test]
-fn log_level_filters_messages() -> io::Result<()> {
-    let out = run_with_file(
-        &["--config"],
-        "config_version = 1\n[log]\nlevel = \"error\"\n",
-    )?;
-    assert_eq!(out.status.code(), Some(1));
-    let err = stderr(&out);
-    assert!(
-        !err.contains("nerofs-server starting"),
-        "info leaked at level error: {err}"
-    );
-    assert!(err.contains("no service is implemented yet"), "{err}");
+fn serve_without_config_is_a_usage_error() -> io::Result<()> {
+    let out = run(&["serve"])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("serve requires --config"));
     Ok(())
 }
 
 #[test]
-fn run_with_json_logging_writes_json_lines() -> io::Result<()> {
-    let out = run_with_file(
-        &["--config"],
-        "config_version = 1\n[log]\nformat = \"json\"\n",
-    )?;
-    assert_eq!(out.status.code(), Some(1));
-    let err = stderr(&out);
-    let lines: Vec<&str> = err.lines().filter(|l| !l.is_empty()).collect();
-    assert_eq!(lines.len(), 2, "{err}");
-    assert!(
-        lines.iter().all(|l| l.starts_with('{') && l.ends_with('}')),
-        "{err}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("\"level\":\"ERROR\"")
-                && l.contains("no service is implemented yet")),
-        "{err}"
-    );
-    Ok(())
-}
-
-#[test]
-fn run_with_an_invalid_config_fails_before_logging() -> io::Result<()> {
-    let out = run_with_file(&["--config"], "config_version = 1\nbogus = 1\n")?;
+fn serve_with_an_invalid_config_fails_before_logging() -> io::Result<()> {
+    let out = run_with_file(&["serve", "--config"], "config_version = 1\nbogus = 1\n")?;
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
     assert!(err.contains("bogus"), "{err}");
     assert!(!err.contains("starting"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn check_accepts_a_schema_one_file() -> io::Result<()> {
+    let out = run_with_file(
+        &["check", "--config"],
+        "config_version = 1\n[log]\nlevel = \"warn\"\n",
+    )?;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    Ok(())
+}
+
+const ZONE: &str = "[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"192.168.1.0/24\"]\n";
+
+#[test]
+fn check_accepts_zones_and_a_listener() -> io::Result<()> {
+    let text = format!(
+        "config_version = 2\n{ZONE}[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"192.168.1.10\"\nport = 2049\nzones = [\"lan\"]\n"
+    );
+    let out = run_with_file(&["check", "--config"], &text)?;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    Ok(())
+}
+
+#[test]
+fn check_refuses_a_listener_without_zones() -> io::Result<()> {
+    let text = format!(
+        "config_version = 2\n{ZONE}[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"192.168.1.10\"\nport = 2049\nzones = []\n"
+    );
+    let out = run_with_file(&["check", "--config"], &text)?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("no zones"), "{}", stderr(&out));
+    Ok(())
+}
+
+#[test]
+fn check_refuses_an_nfs_listener_on_an_untrusted_zone() -> io::Result<()> {
+    let text = "config_version = 2\n[[zone]]\nname = \"guest\"\ncidrs = [\"10.0.0.0/8\"]\n[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"10.0.0.1\"\nport = 2049\nzones = [\"guest\"]\n";
+    let out = run_with_file(&["check", "--config"], text)?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("not marked trusted"),
+        "{}",
+        stderr(&out)
+    );
+    Ok(())
+}
+
+#[test]
+fn check_refuses_overlapping_prefixes_of_different_zones() -> io::Result<()> {
+    let text = "config_version = 2\n[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.0/8\"]\n[[zone]]\nname = \"b\"\ncidrs = [\"10.0.0.0/8\"]\n";
+    let out = run_with_file(&["check", "--config"], text)?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("ambiguous"), "{}", stderr(&out));
+    Ok(())
+}
+
+#[test]
+fn check_refuses_an_unknown_zone_name_in_a_listener() -> io::Result<()> {
+    let text = format!(
+        "config_version = 2\n{ZONE}[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"192.168.1.10\"\nport = 2049\nzones = [\"lna\"]\n"
+    );
+    let out = run_with_file(&["check", "--config"], &text)?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("unknown zone \"lna\""),
+        "{}",
+        stderr(&out)
+    );
     Ok(())
 }

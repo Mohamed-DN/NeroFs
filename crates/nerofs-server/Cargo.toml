@@ -9,6 +9,10 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[lib]
+name = "nerofs_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "nerofs-server"
 path = "src/main.rs"
@@ -16,12 +20,16 @@ path = "src/main.rs"
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
 nerofs-core = { path = "../nerofs-core" }
+nerofs-security = { path = "../nerofs-security" }
 # Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std", "ansi", "json"] }
+# ADR-0003: Tokio runs the protocol servers. Only the features the listeners use.
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros", "io-util"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros", "io-util"] }
 
 [lints]
 workspace = true

@@ -2,12 +2,13 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! NeroFS server binary: the composition root that will wire the core, data planes, protocols
-//! and management plane together.
+//! NeroFS server binary: the composition root that wires the core, the network gate and (in later
+//! work packages) the data planes and protocol handlers together.
 //!
-//! Status: **Implemented** for the command line, config validation and logging setup (WP-1.0,
-//! WP-1.1). No storage or protocol service exists yet, so the server refuses to start; it never
-//! pretends to serve anything.
+//! Status: **Implemented** for the command line, config validation, logging, the network gate
+//! and the server lifecycle (WP-1.0, WP-1.1, WP-MB1). No protocol handler exists yet, so a config
+//! with a listener is refused at start ("no handler for protocol"); the default configuration
+//! opens nothing and waits for a signal. The server never pretends to serve anything.
 
 use std::fs::File;
 use std::io::{IsTerminal, Read};
@@ -15,18 +16,20 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nerofs_core::config::{Config, LogConfig, LogFormat, LogLevel, MAX_CONFIG_BYTES};
+use nerofs_server::{HandlerRegistry, Server, ServerOptions};
 
-/// Exit status for an invalid config or when asked to run while no service exists yet.
+/// Exit status for an invalid config or a server that could not start.
 const EXIT_FAILURE: u8 = 1;
 /// Exit status for invalid command-line usage.
 const EXIT_USAGE: u8 = 2;
 
 const USAGE: &str = "\
-Usage: nerofs-server [OPTIONS]
-       nerofs-server --config <PATH>
+Usage: nerofs-server serve --config <PATH>
        nerofs-server check --config <PATH>
+       nerofs-server --version | --help
 
 Commands:
+  serve          Start the server: open the configured listeners and run until SIGTERM
   check          Validate the configuration file and exit
 
 Options:
@@ -34,15 +37,15 @@ Options:
   -V, --version    Print version and exit
   -h, --help       Print this help and exit
 
-NeroFS is in Phase 1 (foundation). No storage or protocol service is implemented yet.";
+A listener accepts only peers of the zones bound to it (ADR-0008). The default configuration
+opens no listener. NFS is not implemented yet (mini-beta lane MB-2): a listener is refused.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Version,
     Help,
-    RunWithoutConfig,
-    Run(PathBuf),
+    Serve(PathBuf),
     Check(PathBuf),
     Invalid(String),
 }
@@ -51,21 +54,22 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Command {
     let args: Vec<String> = args.into_iter().collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
-        [] => Command::RunWithoutConfig,
+        [] => Command::Invalid("no command given (use `serve --config <PATH>`)".to_owned()),
         ["-V" | "--version"] => Command::Version,
         ["-h" | "--help"] => Command::Help,
-        ["--config", path] => Command::Run(PathBuf::from(path)),
+        ["serve", "--config", path] => Command::Serve(PathBuf::from(path)),
         ["check", "--config", path] => Command::Check(PathBuf::from(path)),
-        ["--config"] | ["check", "--config"] => {
-            Command::Invalid("--config requires a path".to_owned())
+        ["--config", ..] => {
+            Command::Invalid("use `serve --config <PATH>` to start the server".to_owned())
         }
+        ["serve" | "check", "--config"] => Command::Invalid("--config requires a path".to_owned()),
+        ["serve"] => Command::Invalid("serve requires --config <PATH>".to_owned()),
         ["check"] => Command::Invalid("check requires --config <PATH>".to_owned()),
         ["-V" | "--version" | "-h" | "--help", extra, ..]
-        | ["--config", _, extra, ..]
-        | ["check", "--config", _, extra, ..] => {
+        | ["serve" | "check", "--config", _, extra, ..] => {
             Command::Invalid(format!("unexpected argument: {extra}"))
         }
-        ["check", other, ..] | [other, ..] => {
+        ["serve" | "check", other, ..] | [other, ..] => {
             Command::Invalid(format!("unknown argument: {other}"))
         }
     }
@@ -106,7 +110,59 @@ fn init_logging(log: &LogConfig) -> Result<(), String> {
     installed.map_err(|e| format!("cannot start logging: {e}"))
 }
 
-fn run(path: &Path) -> ExitCode {
+/// Completes on SIGTERM or SIGINT (Ctrl-C elsewhere). The handlers are installed when this is
+/// called, so a signal that arrives afterwards is never lost.
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => tracing::info!("SIGTERM received"),
+            _ = int.recv() => tracing::info!("SIGINT received"),
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("Ctrl-C received");
+    })
+}
+
+async fn serve_async(config: Config) -> Result<(), String> {
+    // No protocol handler exists in this build (NFS arrives with MB-2): a listener is refused.
+    let handlers = HandlerRegistry::new();
+    let signal = shutdown_signal().map_err(|e| format!("cannot install signal handlers: {e}"))?;
+    let server = Server::start(&config, &handlers, ServerOptions::default())
+        .await
+        .map_err(|e| e.to_string())?;
+    if config.listeners.is_empty() {
+        tracing::warn!("no listener configured; nothing is served");
+    }
+    for dataset in &config.datasets {
+        tracing::warn!(
+            dataset = %dataset.name,
+            "dataset configured but not opened: this build has no data service"
+        );
+    }
+    let handle = server.shutdown_handle();
+    tokio::spawn(async move {
+        signal.await;
+        handle.shutdown();
+    });
+    tracing::info!(listeners = config.listeners.len(), "nerofs-server ready");
+    let report = server.run().await;
+    // Datasets are closed here (journal sync, apply, checkpoint) once the NFS composition opens
+    // them (MB-2); nothing is open in this build.
+    tracing::info!(aborted = report.aborted, "nerofs-server stopped");
+    Ok(())
+}
+
+fn serve(path: &Path) -> ExitCode {
     let config = match load_config(path) {
         Ok(c) => c,
         Err(message) => {
@@ -123,8 +179,23 @@ fn run(path: &Path) -> ExitCode {
         config = %path.display(),
         "nerofs-server starting"
     );
-    tracing::error!("no service is implemented yet (Phase 1); refusing to start");
-    ExitCode::from(EXIT_FAILURE)
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot start the async runtime");
+            return ExitCode::from(EXIT_FAILURE);
+        }
+    };
+    match runtime.block_on(serve_async(config)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            tracing::error!("{message}");
+            ExitCode::from(EXIT_FAILURE)
+        }
+    }
 }
 
 fn check(path: &Path) -> ExitCode {
@@ -161,11 +232,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Command::RunWithoutConfig => {
-            eprintln!("nerofs-server: no service is implemented yet (Phase 1); refusing to start");
-            ExitCode::from(EXIT_FAILURE)
-        }
-        Command::Run(path) => run(&path),
+        Command::Serve(path) => serve(&path),
         Command::Check(path) => check(&path),
         Command::Invalid(message) => {
             eprintln!("nerofs-server: {message}\n\n{USAGE}");
@@ -192,8 +259,8 @@ mod tests {
     }
 
     #[test]
-    fn no_arguments_means_run_without_config() {
-        assert_eq!(parse(args(&[])), Command::RunWithoutConfig);
+    fn no_arguments_is_a_usage_error() {
+        assert!(invalid(&[]).contains("no command"));
     }
 
     #[test]
@@ -205,10 +272,10 @@ mod tests {
     }
 
     #[test]
-    fn config_and_check() {
+    fn serve_and_check() {
         assert_eq!(
-            parse(args(&["--config", "/etc/nerofs/nerofs.toml"])),
-            Command::Run(PathBuf::from("/etc/nerofs/nerofs.toml"))
+            parse(args(&["serve", "--config", "/etc/nerofs/nerofs.toml"])),
+            Command::Serve(PathBuf::from("/etc/nerofs/nerofs.toml"))
         );
         assert_eq!(
             parse(args(&["check", "--config", "a.toml"])),
@@ -220,14 +287,22 @@ mod tests {
     fn usage_errors() {
         assert_eq!(invalid(&["--serve"]), "unknown argument: --serve");
         assert_eq!(invalid(&["--version", "x"]), "unexpected argument: x");
-        assert_eq!(invalid(&["--config"]), "--config requires a path");
+        assert_eq!(invalid(&["serve", "--config"]), "--config requires a path");
         assert_eq!(invalid(&["check", "--config"]), "--config requires a path");
+        assert_eq!(invalid(&["serve"]), "serve requires --config <PATH>");
         assert_eq!(invalid(&["check"]), "check requires --config <PATH>");
         assert_eq!(invalid(&["check", "a.toml"]), "unknown argument: a.toml");
-        assert_eq!(invalid(&["--config", "a", "b"]), "unexpected argument: b");
+        assert_eq!(invalid(&["serve", "a.toml"]), "unknown argument: a.toml");
+        assert_eq!(
+            invalid(&["serve", "--config", "a", "b"]),
+            "unexpected argument: b"
+        );
         assert_eq!(
             invalid(&["check", "--config", "a", "b"]),
             "unexpected argument: b"
         );
+        // A bare --config must not start a network service.
+        assert!(invalid(&["--config", "a.toml"]).contains("serve --config"));
+        assert!(invalid(&["--config"]).contains("serve --config"));
     }
 }

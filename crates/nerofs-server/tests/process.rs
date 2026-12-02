@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Black-box tests of `nerofs-server serve`: default configuration, signals, refusals
+//! (WP-MB1 acceptance criteria 3 and 7, ADR-0008 test 3).
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use tempfile::NamedTempFile;
+
+fn config_file(contents: &str) -> io::Result<NamedTempFile> {
+    let mut file = NamedTempFile::new()?;
+    file.write_all(contents.as_bytes())?;
+    Ok(file)
+}
+
+struct Serving {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+}
+
+fn spawn_serve(config: &Path) -> io::Result<Serving> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nerofs-server"))
+        .args(["serve", "--config"])
+        .arg(config)
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("no stderr"))?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(Serving { child, lines: rx })
+}
+
+impl Serving {
+    /// Reads stderr lines until one contains `needle` (or the process ends / 10 s pass).
+    fn wait_for(&self, needle: &str) -> io::Result<Vec<String>> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    let hit = line.contains(needle);
+                    seen.push(line);
+                    if hit {
+                        return Ok(seen);
+                    }
+                }
+                Err(_) => {
+                    return Err(io::Error::other(format!(
+                        "`{needle}` not seen; stderr so far: {seen:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn signal(&self, name: &str) -> io::Result<()> {
+        let status = Command::new("kill")
+            .arg(format!("-{name}"))
+            .arg(self.child.id().to_string())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other("kill failed"))
+        }
+    }
+
+    fn wait_exit(&mut self) -> io::Result<Option<i32>> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status.code());
+            }
+            if Instant::now() > deadline {
+                self.child.kill()?;
+                return Err(io::Error::other("the server did not exit"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Listening TCP sockets owned by `pid` (Linux: match socket inodes of the fd table against
+/// `/proc/net/tcp{,6}` entries in state LISTEN, `0A`).
+#[cfg(target_os = "linux")]
+fn listening_sockets(pid: u32) -> io::Result<usize> {
+    let mut inodes = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+        let target = std::fs::read_link(entry?.path())?;
+        if let Some(inode) = target
+            .to_string_lossy()
+            .strip_prefix("socket:[")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            inodes.insert(inode.to_owned());
+        }
+    }
+    let mut listening = 0;
+    for table in ["tcp", "tcp6"] {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/net/{table}"))?;
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.get(3) == Some(&"0A") && cols.get(9).is_some_and(|i| inodes.contains(*i)) {
+                listening += 1;
+            }
+        }
+    }
+    Ok(listening)
+}
+
+#[test]
+fn the_default_configuration_serves_nothing_and_exits_zero_on_sigterm() -> io::Result<()> {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/nerofs.example.toml");
+    let mut s = spawn_serve(&example)?;
+    let seen = s.wait_for("nerofs-server ready")?;
+    assert!(
+        seen.iter().any(|l| l.contains("no listener configured")),
+        "{seen:?}"
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        listening_sockets(s.child.id())?,
+        0,
+        "the default config opened a socket"
+    );
+    s.signal("TERM")?;
+    let rest = s.wait_for("nerofs-server stopped")?;
+    assert!(
+        rest.iter().any(|l| l.contains("SIGTERM received")),
+        "{rest:?}"
+    );
+    assert_eq!(s.wait_exit()?, Some(0));
+    Ok(())
+}
+
+#[test]
+fn sigint_also_stops_the_server_cleanly() -> io::Result<()> {
+    let file = config_file("config_version = 2\n")?;
+    let mut s = spawn_serve(file.path())?;
+    s.wait_for("nerofs-server ready")?;
+    s.signal("INT")?;
+    s.wait_for("nerofs-server stopped")?;
+    assert_eq!(s.wait_exit()?, Some(0));
+    Ok(())
+}
+
+#[test]
+fn a_listener_is_refused_because_no_protocol_handler_exists_yet() -> io::Result<()> {
+    let file = config_file(
+        "config_version = 2\n[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"127.0.0.0/8\"]\n[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n",
+    )?;
+    let mut s = spawn_serve(file.path())?;
+    let seen = s.wait_for("no handler for protocol nfs")?;
+    assert!(!seen.iter().any(|l| l.contains("listening")), "{seen:?}");
+    assert_eq!(s.wait_exit()?, Some(1));
+    Ok(())
+}
+
+#[test]
+fn an_invalid_config_is_refused_before_logging_starts() -> io::Result<()> {
+    let file = config_file(
+        "config_version = 2\n[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = []\n",
+    )?;
+    let mut s = spawn_serve(file.path())?;
+    let seen = s.wait_for("no zones")?;
+    assert!(!seen.iter().any(|l| l.contains("starting")), "{seen:?}");
+    assert_eq!(s.wait_exit()?, Some(1));
+    Ok(())
+}
+
+#[test]
+fn json_logging_writes_json_lines() -> io::Result<()> {
+    let file = config_file("config_version = 2\n[log]\nformat = \"json\"\n")?;
+    let mut s = spawn_serve(file.path())?;
+    let seen = s.wait_for("nerofs-server ready")?;
+    assert!(
+        seen.iter().all(|l| l.starts_with('{') && l.ends_with('}')),
+        "{seen:?}"
+    );
+    s.signal("TERM")?;
+    assert_eq!(s.wait_exit()?, Some(0));
+    Ok(())
+}
+
+#[test]
+fn log_level_filters_messages() -> io::Result<()> {
+    let file = config_file("config_version = 2\n[log]\nlevel = \"error\"\n")?;
+    let mut s = spawn_serve(file.path())?;
+    // Nothing is logged at error level; give the server time to be up, then stop it.
+    std::thread::sleep(Duration::from_millis(500));
+    s.signal("TERM")?;
+    assert_eq!(s.wait_exit()?, Some(0));
+    assert!(
+        s.lines.try_iter().next().is_none(),
+        "info leaked at level error"
+    );
+    Ok(())
+}

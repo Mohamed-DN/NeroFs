@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The server: bind every listener, accept behind the network gate, enforce limits, drain.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use nerofs_core::config::{Config, ListenerConfig};
+use nerofs_core::net::canonical;
+use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_security::{Admission, DenyReason, ListenerBinding, NetworkGate, StaticFabric};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+use crate::conn::{AcceptedConnection, ConnStream, HandlerRegistry, ProtocolHandler};
+
+/// How long [`Server::run`] waits for handlers after shutdown is requested before it aborts them
+/// (R-MB1-12).
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Pause after a failed `accept()` (for example out of file descriptors) so the loop cannot spin.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(50);
+
+/// Tuning of [`Server::start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServerOptions {
+    /// Time handlers get to finish after shutdown is requested.
+    pub drain_timeout: Duration,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            drain_timeout: DRAIN_TIMEOUT,
+        }
+    }
+}
+
+impl ServerOptions {
+    /// Options with a different drain timeout.
+    #[must_use]
+    pub const fn with_drain_timeout(mut self, drain_timeout: Duration) -> Self {
+        self.drain_timeout = drain_timeout;
+        self
+    }
+}
+
+/// Counters of what the gate did, shared by all listeners.
+#[derive(Debug, Default)]
+pub struct GateStats {
+    accepted: AtomicU64,
+    denied_unknown: AtomicU64,
+    denied_unbound: AtomicU64,
+    limited: AtomicU64,
+    handled: AtomicU64,
+}
+
+/// A copy of the [`GateStats`] counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct StatsSnapshot {
+    /// TCP connections accepted from the OS.
+    pub accepted: u64,
+    /// Closed because no zone rule matched the peer.
+    pub denied_unknown: u64,
+    /// Closed because the peer's zone is not bound to the listener (or not trusted for NFS).
+    pub denied_unbound: u64,
+    /// Closed at a connection limit.
+    pub limited: u64,
+    /// Handed to a protocol handler.
+    pub handled: u64,
+}
+
+impl GateStats {
+    /// The counters now.
+    #[must_use]
+    pub fn snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            accepted: self.accepted.load(Ordering::Relaxed),
+            denied_unknown: self.denied_unknown.load(Ordering::Relaxed),
+            denied_unbound: self.denied_unbound.load(Ordering::Relaxed),
+            limited: self.limited.load(Ordering::Relaxed),
+            handled: self.handled.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Asks a running [`Server`] to stop: accept nothing more, drain, return.
+#[derive(Debug, Clone)]
+pub struct ShutdownHandle(Arc<watch::Sender<bool>>);
+
+impl ShutdownHandle {
+    /// Requests shutdown (idempotent).
+    pub fn shutdown(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// What [`Server::run`] reports when it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DrainReport {
+    /// Connections still running when the drain timeout ended; they were aborted.
+    pub aborted: usize,
+}
+
+struct ReadyListener {
+    tcp: TcpListener,
+    name: Arc<str>,
+    local: SocketAddr,
+    binding: ListenerBinding,
+    handler: Arc<dyn ProtocolHandler>,
+    limits: Arc<Limits>,
+    max_connections: usize,
+    max_per_peer: usize,
+    idle: Duration,
+}
+
+/// A started server: every listener is bound, nothing is accepted until [`Server::run`].
+pub struct Server {
+    listeners: Vec<ReadyListener>,
+    gate: NetworkGate,
+    stats: Arc<GateStats>,
+    shutdown: Arc<watch::Sender<bool>>,
+    options: ServerOptions,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("listeners", &self.local_addrs())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Server {
+    /// Validates the config again, builds the gate and binds every listener. All or nothing: if
+    /// anything fails no socket stays open. A config without listeners starts a server that
+    /// opens nothing (the default).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidConfig` when the config breaks a rule of `Config::validate` (for example a
+    /// listener without zones) or the zones are ambiguous; `Unsupported` when a listener's
+    /// protocol has no handler in `handlers`; `Io` when a bind fails.
+    pub async fn start(
+        config: &Config,
+        handlers: &HandlerRegistry,
+        options: ServerOptions,
+    ) -> Result<Self> {
+        config.validate()?;
+        let fabric = StaticFabric::new(&config.zones)
+            .map_err(|e| Error::new(ErrorKind::InvalidConfig, e.to_string()))?;
+        let gate = NetworkGate::new(Arc::new(fabric));
+
+        // Everything that can be refused is refused before the first socket opens.
+        let mut planned = Vec::new();
+        for l in &config.listeners {
+            let Some(handler) = handlers.get(l.protocol) else {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "listener \"{}\": no handler for protocol {} in this build",
+                        l.name, l.protocol
+                    ),
+                ));
+            };
+            let binding =
+                ListenerBinding::new(&l.name, &l.zones, l.protocol.requires_trusted_zone())
+                    .map_err(|e| Error::new(ErrorKind::InvalidConfig, e.to_string()))?;
+            planned.push((l, handler, binding));
+        }
+
+        let mut listeners = Vec::new();
+        for (l, handler, binding) in planned {
+            listeners.push(bind(l, handler, binding).await?);
+        }
+        let (shutdown, _) = watch::channel(false);
+        Ok(Self {
+            listeners,
+            gate,
+            stats: Arc::new(GateStats::default()),
+            shutdown: Arc::new(shutdown),
+            options,
+        })
+    }
+
+    /// Listener names with the address each one is bound to (resolves port 0).
+    #[must_use]
+    pub fn local_addrs(&self) -> Vec<(String, SocketAddr)> {
+        self.listeners
+            .iter()
+            .map(|l| (l.name.to_string(), l.local))
+            .collect()
+    }
+
+    /// A handle that makes [`Server::run`] return.
+    #[must_use]
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        ShutdownHandle(Arc::clone(&self.shutdown))
+    }
+
+    /// The gate counters.
+    #[must_use]
+    pub fn stats(&self) -> Arc<GateStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Accepts until shutdown is requested, then stops accepting (the listening sockets close),
+    /// tells every handler, waits up to the drain timeout for them and aborts the rest.
+    pub async fn run(self) -> DrainReport {
+        let mut stop = self.shutdown.subscribe();
+        let mut tasks = JoinSet::new();
+        for listener in self.listeners {
+            tasks.spawn(accept_loop(
+                listener,
+                self.gate.clone(),
+                Arc::clone(&self.stats),
+                self.shutdown.subscribe(),
+                self.options.drain_timeout,
+            ));
+        }
+        let mut aborted = 0usize;
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(n) => aborted = aborted.saturating_add(n),
+                Err(e) => tracing::error!(error = %e, "listener task failed"),
+            }
+        }
+        // With no listener there is nothing to join: still run until asked to stop.
+        wait_for_shutdown(&mut stop).await;
+        if aborted > 0 {
+            tracing::warn!(aborted, "connections aborted after the drain timeout");
+        }
+        DrainReport { aborted }
+    }
+}
+
+async fn bind(
+    l: &ListenerConfig,
+    handler: Arc<dyn ProtocolHandler>,
+    binding: ListenerBinding,
+) -> Result<ReadyListener> {
+    let tcp = TcpListener::bind(SocketAddr::new(l.address, l.port))
+        .await
+        .map_err(|e| {
+            Error::new(
+                ErrorKind::Io,
+                format!(
+                    "listener \"{}\": cannot bind {}:{}: {e}",
+                    l.name, l.address, l.port
+                ),
+            )
+            .with_source(e)
+        })?;
+    let local = tcp.local_addr().map_err(|e| {
+        Error::new(
+            ErrorKind::Io,
+            format!("listener \"{}\": no local address: {e}", l.name),
+        )
+        .with_source(e)
+    })?;
+    tracing::info!(
+        listener = %l.name,
+        protocol = %l.protocol,
+        address = %local,
+        zones = ?l.zones,
+        max_connections = l.max_connections,
+        max_connections_per_peer = l.max_connections_per_peer,
+        pre_auth_idle_timeout_secs = l.pre_auth_idle_timeout_secs,
+        "listening"
+    );
+    Ok(ReadyListener {
+        tcp,
+        name: Arc::from(l.name.as_str()),
+        local,
+        binding,
+        handler,
+        limits: Arc::new(Limits::default()),
+        max_connections: usize::try_from(l.max_connections).unwrap_or(usize::MAX),
+        max_per_peer: usize::try_from(l.max_connections_per_peer).unwrap_or(usize::MAX),
+        idle: Duration::from_secs(u64::from(l.pre_auth_idle_timeout_secs)),
+    })
+}
+
+/// Connection counts of one listener (only connections that passed the gate are counted).
+#[derive(Debug, Default)]
+struct Limits {
+    total: AtomicUsize,
+    per_peer: Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// A slot in the limits; released on drop.
+struct Slot {
+    limits: Arc<Limits>,
+    peer: IpAddr,
+}
+
+impl Limits {
+    fn try_acquire(
+        self: &Arc<Self>,
+        peer: IpAddr,
+        max_total: usize,
+        max_per_peer: usize,
+    ) -> Option<Slot> {
+        let mut per_peer = self.per_peer.lock().unwrap_or_else(PoisonError::into_inner);
+        let used = per_peer.get(&peer).copied().unwrap_or(0);
+        if used >= max_per_peer || self.total.load(Ordering::Acquire) >= max_total {
+            return None;
+        }
+        per_peer.insert(peer, used.saturating_add(1));
+        self.total.fetch_add(1, Ordering::AcqRel);
+        Some(Slot {
+            limits: Arc::clone(self),
+            peer,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut per_peer = self
+            .limits
+            .per_peer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = per_peer.get_mut(&self.peer) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                per_peer.remove(&self.peer);
+            }
+        }
+        self.limits.total.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    // A closed channel (the server is gone) also means stop.
+    let _ = rx.wait_for(|stopping| *stopping).await;
+}
+
+/// Runs one listener until shutdown, then drains; returns how many connections were aborted.
+async fn accept_loop(
+    listener: ReadyListener,
+    gate: NetworkGate,
+    stats: Arc<GateStats>,
+    mut shutdown: watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> usize {
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown) => break,
+            Some(finished) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Err(e) = finished
+                    && e.is_panic()
+                {
+                    tracing::error!(listener = %listener.name, "a connection handler panicked");
+                }
+            }
+            accepted = listener.tcp.accept() => match accepted {
+                Ok((stream, peer)) => {
+                    stats.accepted.fetch_add(1, Ordering::Relaxed);
+                    admit(&listener, &gate, &stats, &shutdown, &mut tasks, stream, peer);
+                }
+                Err(e) => {
+                    tracing::warn!(listener = %listener.name, error = %e, "accept failed");
+                    tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+                }
+            },
+        }
+    }
+    // Stop accepting: the listening socket closes before anything else happens.
+    let name = Arc::clone(&listener.name);
+    drop(listener);
+    tracing::info!(listener = %name, in_flight = tasks.len(), "listener stopped, draining");
+    let drained = tokio::time::timeout(drain_timeout, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_ok() {
+        return 0;
+    }
+    let left = tasks.len();
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    left
+}
+
+/// The gate decision and the hand-over for one accepted connection. Synchronous on purpose: it
+/// never reads from the stream.
+fn admit(
+    listener: &ReadyListener,
+    gate: &NetworkGate,
+    stats: &GateStats,
+    shutdown: &watch::Receiver<bool>,
+    tasks: &mut JoinSet<()>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+) {
+    let ip = canonical(peer.ip());
+    let zone = match gate.admit(&listener.binding, ip) {
+        Admission::Allow(zone) => zone,
+        Admission::Deny { reason, .. } => {
+            let counter = if reason == DenyReason::UnknownZone {
+                &stats.denied_unknown
+            } else {
+                &stats.denied_unbound
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            // Dropping the stream closes it; it was never read.
+            drop(stream);
+            return;
+        }
+    };
+    let Some(slot) =
+        listener
+            .limits
+            .try_acquire(ip, listener.max_connections, listener.max_per_peer)
+    else {
+        stats.limited.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            listener = %listener.name,
+            peer = %ip,
+            zone = %zone.name,
+            "connection limit reached; closing"
+        );
+        drop(stream);
+        return;
+    };
+    stats.handled.fetch_add(1, Ordering::Relaxed);
+    let conn = AcceptedConnection {
+        stream: ConnStream::new(stream, listener.idle),
+        peer,
+        zone,
+        listener: Arc::clone(&listener.name),
+        shutdown: shutdown.clone(),
+    };
+    let handler = Arc::clone(&listener.handler);
+    tasks.spawn(async move {
+        let _slot = slot;
+        handler.serve(conn).await;
+    });
+}
