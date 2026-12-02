@@ -164,13 +164,62 @@ fn sigint_also_stops_the_server_cleanly() -> io::Result<()> {
     Ok(())
 }
 
+fn nfs_config(root: &Path) -> String {
+    let r = root.display();
+    format!(
+        "config_version = 2\n\
+         [[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"127.0.0.0/8\"]\n\
+         [[dataset]]\nname = \"tank\"\njournal_dir = \"{r}/j\"\nmetadata_dir = \"{r}/m\"\ndata_dir = \"{r}/d\"\n\
+         [[export]]\nname = \"tank\"\ndataset = \"tank\"\nzones = [\"lan\"]\n\
+         [[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n\
+         [[listener]]\nname = \"portmap\"\nprotocol = \"rpcbind\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n"
+    )
+}
+
 #[test]
-fn a_listener_is_refused_because_no_protocol_handler_exists_yet() -> io::Result<()> {
-    let file = config_file(
-        "config_version = 2\n[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"127.0.0.0/8\"]\n[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n",
-    )?;
+fn nfs_listeners_open_the_datasets_and_close_them_on_sigterm() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let file = config_file(&nfs_config(dir.path()))?;
     let mut s = spawn_serve(file.path())?;
-    let seen = s.wait_for("no handler for protocol nfs")?;
+    s.wait_for("nerofs-server ready")?;
+    #[cfg(target_os = "linux")]
+    assert_eq!(listening_sockets(s.child.id())?, 2);
+    s.signal("TERM")?;
+    s.wait_for("nerofs-server stopped")?;
+    assert_eq!(s.wait_exit()?, Some(0));
+    for name in ["dataset-id", "nfs-handle-keys"] {
+        let mode = std::fs::metadata(dir.path().join("m").join(name))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+    }
+    // A second run reuses the identity and the keys and recovers a closed dataset.
+    let id = std::fs::read_to_string(dir.path().join("m/dataset-id"))?;
+    let mut s = spawn_serve(file.path())?;
+    s.wait_for("nerofs-server ready")?;
+    s.signal("TERM")?;
+    assert_eq!(s.wait_exit()?, Some(0));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("m/dataset-id"))?,
+        id
+    );
+    Ok(())
+}
+
+#[test]
+fn a_handle_key_file_that_others_can_read_stops_startup() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let file = config_file(&nfs_config(dir.path()))?;
+    let mut s = spawn_serve(file.path())?;
+    s.wait_for("nerofs-server ready")?;
+    s.signal("TERM")?;
+    assert_eq!(s.wait_exit()?, Some(0));
+    let keys = dir.path().join("m/nfs-handle-keys");
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o644))?;
+    let mut s = spawn_serve(file.path())?;
+    let seen = s.wait_for("nfs-handle-keys")?;
     assert!(!seen.iter().any(|l| l.contains("listening")), "{seen:?}");
     assert_eq!(s.wait_exit()?, Some(1));
     Ok(())

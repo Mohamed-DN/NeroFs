@@ -6,9 +6,9 @@
 //! server lifecycle (WP-MB1). The binary (`main.rs`) is the composition root that registers
 //! handlers and installs signals.
 //!
-//! Status: **Implemented** (listeners, gate, limits, idle timeout, drain). No protocol handler
-//! exists yet: the NFS adapter (MB-2) registers itself through [`HandlerRegistry`]; a listener
-//! whose protocol has no handler refuses to start.
+//! Status: **Implemented** (listeners, gate, limits, idle timeout, drain; MB-2a: the RPC adapter,
+//! MOUNT v3 and rpcbind through [`NfsStack`], datasets opened at start and closed at shutdown). A
+//! listener whose protocol has no handler refuses to start.
 //!
 //! Order of events for every connection (ADR-0008, TM-NW-01, TM-MP-02):
 //! 1. `accept()` returns the stream and the peer address.
@@ -21,13 +21,17 @@
 //!    given to the protocol handler.
 
 mod conn;
+mod datasets;
 mod logging;
+mod nfs_stack;
 mod server;
 
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };
+pub use datasets::{DATASET_ID_FILE, OpenDataset, RealEngine, RealVfs};
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
+pub use nfs_stack::{NfsHandler, NfsStack};
 pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,
 };

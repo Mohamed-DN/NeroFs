@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The NFS composition (WP-MB2, R-MB2-1, R-MB2-18): open the datasets, build the export table and
+//! the RPC services, adapt them to the handler seam, publish the listener ports to rpcbind and
+//! close everything on shutdown.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use nerofs_core::config::{Config, Protocol};
+use nerofs_core::{Error, Result};
+use nerofs_nfs::conn::{CloseReason, ConnOptions, serve_connection};
+use nerofs_nfs::handle::HandleRegistry;
+use nerofs_nfs::{
+    BlockingGate, ConnContext, Dataset, ExportTable, MountProgram, MountTable, NfsEndpoint,
+    NfsProgram, PortTable, RpcService, RpcbindProgram,
+};
+use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
+
+use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHandler};
+use crate::datasets::OpenDataset;
+
+/// Serves RPC on accepted connections (the adapter between the handler seam and the driver).
+pub struct NfsHandler {
+    service: Arc<RpcService>,
+    options: ConnOptions,
+}
+
+impl std::fmt::Debug for NfsHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NfsHandler")
+            .field("service", &self.service)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NfsHandler {
+    /// A handler for `service` with the default connection limits.
+    #[must_use]
+    pub fn new(service: Arc<RpcService>) -> Self {
+        Self {
+            service,
+            options: ConnOptions::default(),
+        }
+    }
+
+    /// The same handler with other limits (tests use short ones).
+    #[must_use]
+    pub fn with_options(mut self, options: ConnOptions) -> Self {
+        self.options = options;
+        self
+    }
+}
+
+impl ProtocolHandler for NfsHandler {
+    fn serve(&self, conn: AcceptedConnection) -> HandlerFuture {
+        let service = Arc::clone(&self.service);
+        let options = self.options;
+        Box::pin(async move {
+            let shutdown = conn.shutdown_signal();
+            let auth = conn.stream.auth_handle();
+            let ctx = Arc::new(ConnContext::new(
+                conn.peer,
+                conn.local,
+                Arc::clone(&conn.zone.name),
+                Arc::clone(&conn.listener),
+                move || auth.mark_authenticated(),
+            ));
+            // Small replies should not wait for a full segment.
+            let _ = conn.stream.set_nodelay(true);
+            let peer = conn.peer.ip();
+            let reason = serve_connection(conn.stream, ctx, service, options, shutdown).await;
+            match reason {
+                CloseReason::PeerClosed | CloseReason::Shutdown => {
+                    tracing::debug!(%peer, ?reason, "RPC connection closed");
+                }
+                _ => tracing::info!(%peer, ?reason, "RPC connection closed"),
+            }
+        })
+    }
+}
+
+/// Everything MB-2 puts behind the `nfs` and `rpcbind` protocols.
+pub struct NfsStack {
+    datasets: Vec<OpenDataset>,
+    nfs: Arc<NfsHandler>,
+    rpcbind: Arc<NfsHandler>,
+    ports: Arc<PortTable>,
+    /// `nfs` listeners in configuration order: name and bound zones.
+    listeners: Vec<(String, Vec<String>)>,
+}
+
+impl std::fmt::Debug for NfsStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NfsStack")
+            .field("datasets", &self.datasets)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NfsStack {
+    /// Opens every `[[dataset]]` (journal recovery runs here) and builds the services. When
+    /// anything fails, the datasets already opened are closed again.
+    ///
+    /// # Errors
+    ///
+    /// A dataset that does not open, a handle-key file that is refused, or an export naming a
+    /// dataset that is not open.
+    pub fn open(config: &Config) -> Result<Self> {
+        let backend: Arc<dyn IoBackend> =
+            Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
+        let mut datasets: Vec<OpenDataset> = Vec::new();
+        for cfg in &config.datasets {
+            match OpenDataset::open(cfg, &backend) {
+                Ok(d) => datasets.push(d),
+                Err(e) => {
+                    close_all(datasets);
+                    return Err(e);
+                }
+            }
+        }
+        match Self::build(config, datasets) {
+            Ok(stack) => Ok(stack),
+            Err((e, datasets)) => {
+                close_all(datasets);
+                Err(e)
+            }
+        }
+    }
+
+    fn build(
+        config: &Config,
+        datasets: Vec<OpenDataset>,
+    ) -> std::result::Result<Self, (Error, Vec<OpenDataset>)> {
+        let mut by_name: HashMap<String, Arc<dyn Dataset>> = HashMap::new();
+        let mut handles = HandleRegistry::new();
+        for d in &datasets {
+            by_name.insert(d.name().to_owned(), d.dataset());
+            handles.insert(d.id(), d.keys());
+        }
+        let exports = match ExportTable::from_config(&config.exports, &by_name, Arc::new(handles)) {
+            Ok(t) => Arc::new(t),
+            Err(e) => return Err((e, datasets)),
+        };
+        let ports = Arc::new(PortTable::new());
+        let mount = MountProgram::new(
+            exports,
+            Arc::new(MountTable::new()),
+            BlockingGate::default(),
+        );
+        let nfs_service = Arc::new(RpcService::new(vec![
+            Arc::new(mount),
+            Arc::new(NfsProgram::new()),
+        ]));
+        let rpcbind_service = Arc::new(RpcService::new(vec![Arc::new(RpcbindProgram::new(
+            Arc::clone(&ports),
+        ))]));
+        let listeners = config
+            .listeners
+            .iter()
+            .filter(|l| l.protocol == Protocol::Nfs)
+            .map(|l| (l.name.clone(), l.zones.clone()))
+            .collect();
+        Ok(Self {
+            datasets,
+            nfs: Arc::new(NfsHandler::new(nfs_service)),
+            rpcbind: Arc::new(NfsHandler::new(rpcbind_service)),
+            ports,
+            listeners,
+        })
+    }
+
+    /// Registers the `nfs` and `rpcbind` handlers.
+    pub fn register(&self, registry: &mut HandlerRegistry) {
+        registry.register(
+            Protocol::Nfs,
+            Arc::clone(&self.nfs) as Arc<dyn ProtocolHandler>,
+        );
+        registry.register(
+            Protocol::Rpcbind,
+            Arc::clone(&self.rpcbind) as Arc<dyn ProtocolHandler>,
+        );
+    }
+
+    /// Tells rpcbind where the `nfs` listeners are (call after the server started, so listeners
+    /// on port 0 report the port they got).
+    pub fn publish_ports(&self, local_addrs: &[(String, SocketAddr)]) {
+        let endpoints = self
+            .listeners
+            .iter()
+            .filter_map(|(name, zones)| {
+                local_addrs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, addr)| NfsEndpoint {
+                        port: addr.port(),
+                        zones: zones.clone(),
+                    })
+            })
+            .collect();
+        self.ports.set(endpoints);
+    }
+
+    /// An opened dataset by name.
+    #[must_use]
+    pub fn dataset(&self, name: &str) -> Option<&OpenDataset> {
+        self.datasets.iter().find(|d| d.name() == name)
+    }
+
+    /// Closes every dataset (journal sync, apply, checkpoint). Drop the `HandlerRegistry` and the
+    /// `Server` first: they hold the handlers that hold the datasets.
+    ///
+    /// # Errors
+    ///
+    /// The first close error (every dataset is still attempted).
+    pub fn close(self) -> Result<()> {
+        let Self {
+            datasets,
+            nfs,
+            rpcbind,
+            ..
+        } = self;
+        drop(nfs);
+        drop(rpcbind);
+        let mut first: Option<Error> = None;
+        for d in datasets {
+            if let Err(e) = d.close() {
+                tracing::error!(error = %e, "dataset not closed cleanly");
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
+fn close_all(datasets: Vec<OpenDataset>) {
+    for d in datasets {
+        if let Err(e) = d.close() {
+            tracing::error!(error = %e, "dataset not closed cleanly");
+        }
+    }
+}

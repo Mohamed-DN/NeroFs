@@ -21,6 +21,11 @@ path = "src/main.rs"
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
 nerofs-core = { path = "../nerofs-core" }
 nerofs-security = { path = "../nerofs-security" }
+nerofs-nfs = { path = "../nerofs-nfs" }
+nerofs-vfs = { path = "../nerofs-vfs" }
+nerofs-metadata = { path = "../nerofs-metadata" }
+nerofs-storage = { path = "../nerofs-storage" }
+nerofs-journal = { path = "../nerofs-journal" }
 # Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std", "ansi", "json"] }

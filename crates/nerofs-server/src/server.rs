@@ -480,6 +480,7 @@ fn admit(
     let conn = AcceptedConnection {
         stream: ConnStream::new(stream, listener.idle),
         peer,
+        local,
         zone,
         listener: Arc::clone(&listener.name),
         shutdown: shutdown.clone(),

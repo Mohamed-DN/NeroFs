@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES};
-use nerofs_server::{HandlerRegistry, Server, ServerOptions, log_filter};
+use nerofs_server::{HandlerRegistry, NfsStack, Server, ServerOptions, log_filter};
 
 /// Exit status for an invalid config or a server that could not start.
 const EXIT_FAILURE: u8 = 1;
@@ -38,7 +38,8 @@ Options:
   -h, --help       Print this help and exit
 
 A listener accepts only peers of the zones bound to it (ADR-0008). The default configuration
-opens no listener. NFS is not implemented yet (mini-beta lane MB-2): a listener is refused.";
+opens no listener. The nfs protocol serves MOUNT v3 and rpcbind; the NFSv3 file procedures
+are not implemented yet (mini-beta lane MB-2b).";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -136,21 +137,34 @@ fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
 }
 
 async fn serve_async(config: Config) -> Result<(), String> {
-    // No protocol handler exists in this build (NFS arrives with MB-2): a listener is refused.
-    let handlers = HandlerRegistry::new();
-    let signal = shutdown_signal().map_err(|e| format!("cannot install signal handlers: {e}"))?;
-    let server = Server::start(&config, &handlers, ServerOptions::default())
-        .await
-        .map_err(|e| e.to_string())?;
+    // Datasets open (and recover) before any listener binds: a dataset that does not open is a
+    // startup failure, not a half-running server.
+    let stack = NfsStack::open(&config).map_err(|e| e.to_string())?;
+    let mut handlers = HandlerRegistry::new();
+    stack.register(&mut handlers);
+    let started = async {
+        let signal =
+            shutdown_signal().map_err(|e| format!("cannot install signal handlers: {e}"))?;
+        let server = Server::start(&config, &handlers, ServerOptions::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((signal, server))
+    }
+    .await;
+    let (signal, server) = match started {
+        Ok(v) => v,
+        Err(message) => {
+            drop(handlers);
+            if let Err(e) = stack.close() {
+                tracing::error!(error = %e, "dataset not closed cleanly");
+            }
+            return Err(message);
+        }
+    };
     if config.listeners.is_empty() {
         tracing::warn!("no listener configured; nothing is served");
     }
-    for dataset in &config.datasets {
-        tracing::warn!(
-            dataset = %dataset.name,
-            "dataset configured but not opened: this build has no data service"
-        );
-    }
+    stack.publish_ports(&server.local_addrs());
     let handle = server.shutdown_handle();
     tokio::spawn(async move {
         signal.await;
@@ -158,10 +172,11 @@ async fn serve_async(config: Config) -> Result<(), String> {
     });
     tracing::info!(listeners = config.listeners.len(), "nerofs-server ready");
     let report = server.run().await;
-    // Datasets are closed here (journal sync, apply, checkpoint) once the NFS composition opens
-    // them (MB-2); nothing is open in this build.
+    // The handlers hold the datasets: release them, then close (journal sync, apply, checkpoint).
+    drop(handlers);
+    let closed = stack.close();
     tracing::info!(aborted = report.aborted, "nerofs-server stopped");
-    Ok(())
+    closed.map_err(|e| format!("shutdown: {e}"))
 }
 
 fn serve(path: &Path) -> ExitCode {

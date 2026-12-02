@@ -71,6 +71,8 @@ pub struct AcceptedConnection {
     pub stream: ConnStream,
     /// The peer's socket address (the TCP peer, never a claimed one).
     pub peer: SocketAddr,
+    /// The local address the peer connected to (the interface the connection arrived on).
+    pub local: SocketAddr,
     /// The zone the peer was classified into (bound to this listener).
     pub zone: ZoneInfo,
     /// Name of the listener that accepted the connection.
@@ -90,6 +92,15 @@ impl AcceptedConnection {
     #[must_use]
     pub fn is_shutdown_requested(&self) -> bool {
         *self.shutdown.borrow()
+    }
+
+    /// A future that completes when the server starts to shut down, independent of this value
+    /// (so the stream can be moved out while a driver waits for the signal).
+    pub fn shutdown_signal(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut rx = self.shutdown.clone();
+        async move {
+            let _ = rx.wait_for(|stopping| *stopping).await;
+        }
     }
 
     /// Completes when the server starts to shut down (immediately if it already has). A handler
