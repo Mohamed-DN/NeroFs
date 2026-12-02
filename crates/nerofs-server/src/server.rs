@@ -298,15 +298,6 @@ enum LimitKind {
     Listener,
 }
 
-/// The key the per-peer limit counts by: the address itself for IPv4, the /64 network for IPv6
-/// (a host with a /64 can pick as many addresses as it likes, R-MB1-23).
-fn peer_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
-        IpAddr::V4(_) => ip,
-    }
-}
-
 /// Connection counts of one listener (only connections that passed the gate are counted).
 #[derive(Debug, Default)]
 struct Limits {
@@ -327,7 +318,6 @@ impl Limits {
         max_total: usize,
         max_per_peer: usize,
     ) -> Result<Slot, LimitKind> {
-        let peer = peer_key(peer);
         let mut per_peer = self.per_peer.lock().unwrap_or_else(PoisonError::into_inner);
         let used = per_peer.get(&peer).copied().unwrap_or(0);
         if used >= max_per_peer {
@@ -370,7 +360,10 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
 /// Errors of `accept` that belong to one dead connection, not to the listener.
 fn is_per_connection_error(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, TimedOut};
-    matches!(e.kind(), ConnectionAborted | ConnectionReset | Interrupted | TimedOut)
+    matches!(
+        e.kind(),
+        ConnectionAborted | ConnectionReset | Interrupted | TimedOut
+    )
 }
 
 /// Runs one listener until shutdown, then drains; returns how many connections were aborted.
@@ -399,10 +392,12 @@ async fn accept_loop(
                     admit(&listener, &gate, &stats, &shutdown, &mut tasks, stream, peer);
                 }
                 Err(e) => {
-                    tracing::warn!(listener = %listener.name, error = %e, "accept failed");
-                    // A connection that died before accept returned says nothing about the
-                    // listener: no pause. Anything else (out of descriptors or memory) backs off.
-                    if !is_per_connection_error(&e) {
+                    if is_per_connection_error(&e) {
+                        // One dead connection says nothing about the listener: debug, no pause.
+                        tracing::debug!(listener = %listener.name, error = %e, "accept failed for one connection");
+                    } else {
+                        // Out of descriptors or memory and the like: loud, and back off.
+                        tracing::warn!(listener = %listener.name, error = %e, "accept failed");
                         tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
                     }
                 }
@@ -455,31 +450,32 @@ fn admit(
             return;
         }
     };
-    let slot = match listener
-        .limits
-        .try_acquire(ip, listener.max_connections, listener.max_per_peer)
-    {
-        Ok(slot) => slot,
-        Err(kind) => {
-        stats.limited.fetch_add(1, Ordering::Relaxed);
-        // The gate already logged this peer as allowed; the closure is its own audit event.
-        tracing::warn!(
-            target: "audit",
-            event = "connection_limited",
-            listener = %listener.name,
-            peer = %ip,
-            zone = %zone.name,
-            decision = "deny",
-            reason = match kind {
-                LimitKind::PerPeer => "per_peer_limit",
-                LimitKind::Listener => "listener_limit",
-            },
-            "connection limit reached"
-        );
-        drop(stream);
-        return;
-        }
-    };
+    let slot =
+        match listener
+            .limits
+            .try_acquire(ip, listener.max_connections, listener.max_per_peer)
+        {
+            Ok(slot) => slot,
+            Err(kind) => {
+                stats.limited.fetch_add(1, Ordering::Relaxed);
+                // The gate already logged this peer as allowed; the closure is its own audit event.
+                tracing::warn!(
+                    target: "audit",
+                    event = "connection_limited",
+                    listener = %listener.name,
+                    peer = %ip,
+                    zone = %zone.name,
+                    decision = "deny",
+                    reason = match kind {
+                        LimitKind::PerPeer => "per_peer_limit",
+                        LimitKind::Listener => "listener_limit",
+                    },
+                    "connection limit reached"
+                );
+                drop(stream);
+                return;
+            }
+        };
     stats.handled.fetch_add(1, Ordering::Relaxed);
     let conn = AcceptedConnection {
         stream: ConnStream::new(stream, listener.idle),
@@ -499,7 +495,7 @@ fn admit(
 mod tests {
     use std::net::IpAddr;
 
-    use super::{LimitKind, Limits, is_per_connection_error, peer_key};
+    use super::{LimitKind, Limits, is_per_connection_error};
     use std::sync::Arc;
 
     fn ip(s: &str) -> IpAddr {
@@ -507,38 +503,36 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_peers_are_counted_by_their_slash_64() {
-        assert_eq!(peer_key(ip("2001:db8:1:2:aaaa:bbbb:cccc:dddd")), ip("2001:db8:1:2::"));
-        assert_eq!(peer_key(ip("2001:db8:1:2::1")), peer_key(ip("2001:db8:1:2:ffff::9")));
-        assert_ne!(peer_key(ip("2001:db8:1:2::1")), peer_key(ip("2001:db8:1:3::1")));
-        assert_eq!(peer_key(ip("192.168.1.9")), ip("192.168.1.9"));
-    }
-
-    #[test]
-    fn the_per_peer_limit_holds_across_addresses_of_one_slash_64() {
+    fn the_per_peer_limit_counts_each_peer_address_separately() {
         let limits = Arc::new(Limits::default());
         let a = limits.try_acquire(ip("2001:db8::1"), 100, 2).unwrap();
-        let _b = limits.try_acquire(ip("2001:db8::2"), 100, 2).unwrap();
+        let _b = limits.try_acquire(ip("2001:db8::1"), 100, 2).unwrap();
         assert_eq!(
-            limits.try_acquire(ip("2001:db8::3"), 100, 2).err(),
+            limits.try_acquire(ip("2001:db8::1"), 100, 2).err(),
             Some(LimitKind::PerPeer)
         );
-        // Another /64 and the listener-wide limit.
-        let _c = limits.try_acquire(ip("2001:db8:0:1::1"), 3, 2).unwrap();
+        // Other hosts of the same /64 have their own budget (an IPv6 LAN is one /64).
+        let _c = limits.try_acquire(ip("2001:db8::2"), 3, 2).unwrap();
         assert_eq!(
-            limits.try_acquire(ip("2001:db8:0:2::1"), 3, 2).err(),
+            limits.try_acquire(ip("2001:db8::3"), 3, 2).err(),
             Some(LimitKind::Listener)
         );
         drop(a);
-        limits.try_acquire(ip("2001:db8::4"), 100, 2).unwrap();
+        limits.try_acquire(ip("2001:db8::1"), 100, 2).unwrap();
     }
 
     #[test]
     fn only_per_connection_accept_errors_skip_the_pause() {
         use std::io::{Error, ErrorKind};
-        assert!(is_per_connection_error(&Error::from(ErrorKind::ConnectionAborted)));
-        assert!(is_per_connection_error(&Error::from(ErrorKind::ConnectionReset)));
-        assert!(!is_per_connection_error(&Error::from(ErrorKind::OutOfMemory)));
+        assert!(is_per_connection_error(&Error::from(
+            ErrorKind::ConnectionAborted
+        )));
+        assert!(is_per_connection_error(&Error::from(
+            ErrorKind::ConnectionReset
+        )));
+        assert!(!is_per_connection_error(&Error::from(
+            ErrorKind::OutOfMemory
+        )));
         assert!(!is_per_connection_error(&Error::from_raw_os_error(24))); // EMFILE
     }
 }

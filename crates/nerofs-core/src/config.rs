@@ -1120,25 +1120,49 @@ data_dir = \"/srv/nerofs/data/main\"
 
     #[test]
     fn trusted_zones_may_not_overlap_link_local_ranges() {
-        for cidr in ["fe80::/10", "fe80::/64", "fe80::1/128", "fe00::/8", "fc00::/6", "169.254.0.0/16", "169.254.7.0/24", "169.254.0.0/15", "128.0.0.0/1"] {
-            let e = refused(&format!("[[zone]]
+        for cidr in [
+            "fe80::/10",
+            "fe80::/64",
+            "fe80::1/128",
+            "fe00::/8",
+            "fc00::/6",
+            "169.254.0.0/16",
+            "169.254.7.0/24",
+            "169.254.0.0/15",
+            "128.0.0.0/1",
+        ] {
+            let e = refused(&format!(
+                "[[zone]]
 name = \"a\"
 trusted = true
 cidrs = [\"{cidr}\"]
-"));
+"
+            ));
             assert!(e.contains("link-local"), "{cidr}: {e}");
             // An untrusted zone may list it.
-            Config::from_toml_str(&v2(&format!("[[zone]]
+            Config::from_toml_str(&v2(&format!(
+                "[[zone]]
 name = \"a\"
 cidrs = [\"{cidr}\"]
-"))).unwrap();
+"
+            )))
+            .unwrap();
         }
-        for cidr in ["fd00::/8", "fec0::/10", "169.253.0.0/16", "169.255.0.0/16", "192.168.1.0/24"] {
-            Config::from_toml_str(&v2(&format!("[[zone]]
+        for cidr in [
+            "fd00::/8",
+            "fec0::/10",
+            "169.253.0.0/16",
+            "169.255.0.0/16",
+            "192.168.1.0/24",
+        ] {
+            Config::from_toml_str(&v2(&format!(
+                "[[zone]]
 name = \"a\"
 trusted = true
 cidrs = [\"{cidr}\"]
-"))).unwrap();
+"
+            )))
+            .unwrap();
         }
     }
 

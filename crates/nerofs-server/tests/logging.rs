@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use nerofs_core::config::{LogLevel, ZoneConfig};
 use nerofs_core::net::Cidr;
 use nerofs_security::{ListenerBinding, NetworkGate, PeerInfo, StaticFabric};
-use nerofs_server::log_targets;
+use nerofs_server::log_filter;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::{Layer, Registry};
@@ -40,7 +40,7 @@ impl<S: Subscriber> Layer<S> for Capture {
 fn run(level: LogLevel) -> Vec<(String, tracing::Level)> {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let subscriber =
-        Registry::default().with(Capture(Arc::clone(&seen)).with_filter(log_targets(level)));
+        Registry::default().with(Capture(Arc::clone(&seen)).with_filter(log_filter(level)));
     tracing::subscriber::with_default(subscriber, || {
         let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.168.1.0/24").unwrap()]);
         let gate = NetworkGate::new(Arc::new(StaticFabric::new(&[zone]).unwrap()));
@@ -64,7 +64,11 @@ fn count(v: &[(String, tracing::Level)], target: &str) -> usize {
 fn level_error_still_writes_the_audit_record_and_nothing_else() {
     let v = run(LogLevel::Error);
     assert_eq!(count(&v, "audit"), 2, "{v:?}");
-    assert_eq!(v.len(), 2, "ordinary events leaked through level error: {v:?}");
+    assert_eq!(
+        v.len(),
+        2,
+        "ordinary events leaked through level error: {v:?}"
+    );
 }
 
 #[test]
@@ -73,6 +77,21 @@ fn level_warn_keeps_allow_events_too() {
     assert_eq!(count(&v, "audit"), 2, "{v:?}");
     // Only the ordinary warn passes besides the audit events.
     assert_eq!(v.len(), 3, "{v:?}");
+}
+
+#[test]
+fn a_target_that_only_starts_with_audit_gets_no_privilege() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = Registry::default()
+        .with(Capture(Arc::clone(&seen)).with_filter(log_filter(LogLevel::Error)));
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(target: "audit_other", "not audit");
+        tracing::info!(target: "audit::nested", "not audit either");
+        tracing::info!(target: "audit", "audit");
+    });
+    let v = seen.lock().unwrap().clone();
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(count(&v, "audit"), 1);
 }
 
 #[test]

@@ -297,7 +297,9 @@ async fn an_ipv4_peer_on_a_dual_stack_listener_is_classified_as_ipv4() {
             std::env::var_os("NEROFS_REQUIRE_IPV6").is_none(),
             "NEROFS_REQUIRE_IPV6 is set but a listener on :: cannot start"
         );
-        eprintln!("SKIPPED dual-stack test: no listener on :: (set NEROFS_REQUIRE_IPV6 to fail instead)");
+        eprintln!(
+            "SKIPPED dual-stack test: no listener on :: (set NEROFS_REQUIRE_IPV6 to fail instead)"
+        );
         return;
     };
     let port = server.local_addrs()[0].1.port();
@@ -568,7 +570,11 @@ async fn the_idle_timeout_is_sticky() {
         [io::ErrorKind::TimedOut, io::ErrorKind::TimedOut]
     );
     // The second read failed at once; a fresh window would have taken another second.
-    assert!(t0.elapsed() < Duration::from_millis(1700), "{:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < Duration::from_millis(1700),
+        "{:?}",
+        t0.elapsed()
+    );
     srv.handle.shutdown();
     srv.task.await.unwrap();
 }
@@ -615,7 +621,10 @@ async fn denied_peers_are_reset_without_being_read() {
         );
     }
     assert_eq!(state.entries(), 0);
-    assert_eq!(stats.snapshot().denied_unknown + stats.snapshot().denied_unbound, 3);
+    assert_eq!(
+        stats.snapshot().denied_unknown + stats.snapshot().denied_unbound,
+        3
+    );
     handle.shutdown();
     task.await.unwrap();
 }

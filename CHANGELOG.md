@@ -109,6 +109,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-02 — WP-MB1 fix round 1 (G2 review): the `audit` log target is always written at `info`
   whatever `log.level` is; a trusted zone may not contain a link-local prefix; reads, writes and
   flushes of an unauthenticated connection share the pre-authentication timeout, which is now
-  sticky; deny events are rate limited; a connection closed at a limit is audited as such; IPv6
-  peers are limited per /64; per-connection accept errors no longer pause the listener;
+  sticky; deny events are rate limited; a connection closed at a limit is audited as such; per-connection accept errors no longer pause the listener;
   `Fabric::classify` takes both socket addresses (`PeerInfo`).

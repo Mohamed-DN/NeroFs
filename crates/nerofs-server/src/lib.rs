@@ -27,7 +27,7 @@ mod server;
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };
-pub use logging::{AUDIT_TARGET, level_filter, log_targets};
+pub use logging::{AUDIT_TARGET, level_filter, log_filter};
 pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,
 };

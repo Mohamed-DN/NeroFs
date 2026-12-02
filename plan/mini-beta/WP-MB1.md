@@ -215,11 +215,14 @@ pub struct AcceptedConnection { pub stream: ConnStream, pub peer: SocketAddr, pu
     decision never depends on the limiter. *Why:* a peer that connects and closes at line rate must
     not fill the log or make a log pipeline drop the allow events (G2 M-1). *Cost if wrong:* a
     suppressed denial is counted in the next event and in `GateStats`, not lost.
-25. **R-MB1-25: a connection closed at a limit has its own audit event, and IPv6 peers are counted
-    by /64.** Event: target `audit`, `event="connection_limited"`, `decision="deny"`, `reason` =
+25. **R-MB1-25: a connection closed at a limit has its own audit event, and the per-peer
+    limit is keyed by the full address.** Event: target `audit`, `event="connection_limited"`, `decision="deny"`, `reason` =
     `per_peer_limit` | `listener_limit` (the gate's earlier `allow` event for the same peer stays,
-    it was classified). The per-peer limit counts IPv6 peers by their /64, IPv4 by address
-    (G2 M-2, M-3).
+    it was classified). The per-peer limit counts the full peer address (IPv4 and IPv6; round 2 reverted an
+    IPv6 /64 key, which let one /64 LAN hold only 16 connections in total). *Residual:* a host that
+    owns an IPv6 /64 can rotate source addresses to exceed the per-peer limit; `max_connections`
+    still bounds the listener and only trusted zones reach NFS. No new key (R-1.1-3). (G2 M-2,
+    R2-I1.)
 26. **R-MB1-26: accept errors.** `ConnectionAborted`, `ConnectionReset`, `Interrupted` and
     `TimedOut` belong to one dead connection: no pause. Any other error (out of descriptors or
     memory, unknown) is logged and the loop pauses 50 ms. No escalation for a persistent error
@@ -334,3 +337,20 @@ pub struct AcceptedConnection { pub stream: ConnStream, pub peer: SocketAddr, pu
 - N-7 (no escalation for a persistent accept error) and N-8 (very short trusted prefixes such as
   `0.0.0.0/1`): policy choices for the owner; only the link-local overlap rule was ruled.
 - M-10 (deferred work tracking) is the controller's.
+
+### Fix round 2 (G2 re-review `mb1-g2-r2.md`, controller rulings)
+
+- R2-I1: per-peer limit keyed by the full peer address (R-MB1-25 amended above).
+- R2-I2: the tree is formatted with `cargo fmt --all` on the lab VM and the full gate is run on the
+  exact final commit (hash in the report).
+- R2-M1: ruling references corrected. R2-M2: the write-side slow reader (a pre-auth peer that reads a
+  few bytes per interval) is a TM-MP-02 residual. A single absolute pre-auth reply deadline was not
+  added: the seam sees partial writes, not replies, so a total bound needs the request boundary
+  and belongs to the MB-2 per-request time limit.
+- R2-N1: the log filter matches the `audit` target exactly (a `filter_fn`, not a prefix `Targets`).
+- R2-N4: `NetworkGate::with_deny_log_rate` is crate-private and refuses (clamps) a burst of 0; its
+  test is a unit test in `gate.rs`.
+- R2-N2: a per-connection accept error is logged at `debug`, other accept errors at `warn`
+  (no flood from aborted handshakes).
+- R2-N3 (a small window between releasing the probe port and binding `first` in
+  `a_failed_bind_leaves_no_listener_open`) is a known, low-probability test flake; kept.

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES};
-use nerofs_server::{HandlerRegistry, Server, ServerOptions, log_targets};
+use nerofs_server::{HandlerRegistry, Server, ServerOptions, log_filter};
 
 /// Exit status for an invalid config or a server that could not start.
 const EXIT_FAILURE: u8 = 1;
@@ -96,7 +96,7 @@ fn init_logging(log: &LogConfig) -> Result<(), String> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let filter = log_targets(log.level);
+    let filter = log_filter(log.level);
     let ansi = std::io::stderr().is_terminal();
     let layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)

@@ -226,27 +226,3 @@ fn every_decision_writes_an_audit_event() {
     // The peer is logged in its canonical IPv4 form.
     assert_eq!(events[3].fields["peer"], "192.168.1.21");
 }
-
-#[test]
-fn denials_are_rate_limited_and_allows_are_not() {
-    let fabric = StaticFabric::new(&[zone("lan", true, &["192.168.1.0/24"])]).unwrap();
-    let g = NetworkGate::with_deny_log_rate(Arc::new(fabric), 3, 0);
-    let b = binding(&["lan"], true);
-    let (admissions, events) = capture(|| {
-        let mut out = Vec::new();
-        for _ in 0..10 {
-            out.push(g.admit(&b, &ip("203.0.113.9")).is_allowed());
-        }
-        for _ in 0..30 {
-            out.push(g.admit(&b, &ip("192.168.1.20")).is_allowed());
-        }
-        out
-    });
-    // The decision never depends on the log limit.
-    assert_eq!(admissions.iter().filter(|a| **a).count(), 30);
-    let denies = events.iter().filter(|e| e.fields["decision"] == "deny").count();
-    let allows = events.iter().filter(|e| e.fields["decision"] == "allow").count();
-    assert_eq!(denies, 3, "{events:?}");
-    assert_eq!(allows, 30);
-    assert_eq!(events[0].fields["suppressed_before"], "0");
-}

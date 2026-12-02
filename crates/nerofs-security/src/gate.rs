@@ -117,7 +117,7 @@ pub struct NetworkGate {
     deny_log: Arc<DenyLogLimiter>,
 }
 
-/// Most deny events logged in a burst (R-MB1-21).
+/// Most deny events logged in a burst (R-MB1-24).
 pub const DENY_LOG_BURST: u32 = 20;
 /// Deny events logged per second once the burst is used up.
 pub const DENY_LOG_PER_SECOND: u32 = 10;
@@ -178,10 +178,14 @@ impl NetworkGate {
 
     /// A gate whose deny events are limited to `burst` at once and `per_second` afterwards.
     #[must_use]
-    pub fn with_deny_log_rate(fabric: Arc<dyn Fabric>, burst: u32, per_second: u32) -> Self {
+    pub(crate) fn with_deny_log_rate(fabric: Arc<dyn Fabric>, burst: u32, per_second: u32) -> Self {
         Self {
             fabric,
-            deny_log: Arc::new(DenyLogLimiter::new(burst, per_second, Instant::now())),
+            deny_log: Arc::new(DenyLogLimiter::new(
+                burst.max(1),
+                per_second,
+                Instant::now(),
+            )),
         }
     }
 
@@ -240,7 +244,90 @@ impl NetworkGate {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::DenyLogLimiter;
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+
+    use nerofs_core::config::ZoneConfig;
+    use nerofs_core::net::Cidr;
+    use tracing::{Event, Subscriber};
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::{Layer, Registry};
+
+    use super::{DenyLogLimiter, ListenerBinding, NetworkGate};
+    use crate::{PeerInfo, StaticFabric};
+
+    /// Counts the `audit` events by their `decision` field.
+    struct Count(Arc<Mutex<(usize, usize)>>);
+
+    struct Decision(Option<String>);
+
+    impl tracing::field::Visit for Decision {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "decision" {
+                self.0 = Some(value.to_owned());
+            }
+        }
+
+        fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    impl<S: Subscriber> Layer<S> for Count {
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            let mut d = Decision(None);
+            event.record(&mut d);
+            if let Ok(mut c) = self.0.lock() {
+                match d.0.as_deref() {
+                    Some("allow") => c.0 += 1,
+                    Some("deny") => c.1 += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn peer(ip: [u8; 4]) -> PeerInfo {
+        PeerInfo::new(
+            SocketAddr::from(([192, 168, 1, 10], 2049)),
+            SocketAddr::from((ip, 40000)),
+        )
+    }
+
+    #[test]
+    fn denials_are_rate_limited_and_allows_are_not() {
+        let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.168.1.0/24").unwrap()]);
+        let fabric = StaticFabric::new(&[zone]).unwrap();
+        let gate = NetworkGate::with_deny_log_rate(Arc::new(fabric), 3, 0);
+        let binding = ListenerBinding::new("l", &["lan".to_owned()], true).unwrap();
+        let counts = Arc::new(Mutex::new((0, 0)));
+        let subscriber = Registry::default().with(Count(Arc::clone(&counts)));
+        let allowed = tracing::subscriber::with_default(subscriber, || {
+            let denied = (0..10)
+                .filter(|_| gate.admit(&binding, &peer([203, 0, 113, 9])).is_allowed())
+                .count();
+            let ok = (0..30)
+                .filter(|_| gate.admit(&binding, &peer([192, 168, 1, 20])).is_allowed())
+                .count();
+            (denied, ok)
+        });
+        // The decision never depends on the log limit.
+        assert_eq!(allowed, (0, 30));
+        let (allow_events, deny_events) = *counts.lock().unwrap();
+        assert_eq!((allow_events, deny_events), (30, 3));
+    }
+
+    #[test]
+    fn a_burst_of_zero_is_clamped_so_denials_are_still_logged() {
+        let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.168.1.0/24").unwrap()]);
+        let gate =
+            NetworkGate::with_deny_log_rate(Arc::new(StaticFabric::new(&[zone]).unwrap()), 0, 0);
+        let binding = ListenerBinding::new("l", &["lan".to_owned()], true).unwrap();
+        let counts = Arc::new(Mutex::new((0, 0)));
+        let subscriber = Registry::default().with(Count(Arc::clone(&counts)));
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = gate.admit(&binding, &peer([203, 0, 113, 9]));
+        });
+        assert_eq!(counts.lock().unwrap().1, 1);
+    }
 
     #[test]
     fn deny_log_limiter_allows_a_burst_then_counts_what_it_suppresses() {

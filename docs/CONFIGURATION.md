@@ -98,7 +98,7 @@ a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and
 | `port` | integer 0-65535 | required | TCP port; `0` lets the OS choose (logged) |
 | `zones` | array of zone names | required | 1 to 64 zones whose peers may connect; every name must be a `[[zone]]`; an NFS listener needs every named zone to be `trusted` |
 | `max_connections` | integer ≥ 1 | `256` | Most simultaneous connections on this listener |
-| `max_connections_per_peer` | integer ≥ 1, ≤ `max_connections` | `16` | Most simultaneous connections from one peer address on this listener (IPv6 peers are counted by their /64) |
+| `max_connections_per_peer` | integer ≥ 1, ≤ `max_connections` | `16` | Most simultaneous connections from one peer address on this listener |
 | `pre_auth_idle_timeout_secs` | integer 1-3600 | `30` | A connection that stays silent this long, or that a peer stops reading from, before its protocol has authenticated it is closed; once it fires, the connection stays failed |
 
 Two listeners may not use the same address and non-zero port. Only connections that passed the gate

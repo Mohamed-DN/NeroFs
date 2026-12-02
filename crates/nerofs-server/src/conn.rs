@@ -139,10 +139,7 @@ pub struct ConnStream {
 }
 
 fn timeout_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "pre-authentication idle timeout",
-    )
+    io::Error::new(io::ErrorKind::TimedOut, "pre-authentication idle timeout")
 }
 
 impl ConnStream {
