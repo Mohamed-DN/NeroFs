@@ -7,6 +7,11 @@
 //!
 //! Zones are told apart by source address: `127.0.0.2` is zone `lan`, `127.0.0.3` is zone `lab`,
 //! both reach the listeners on `127.0.0.1`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers; a failure is a failed test"
+)]
 
 use std::net::SocketAddr;
 use std::path::Path;

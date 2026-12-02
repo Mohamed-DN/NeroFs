@@ -5,6 +5,11 @@
 //! The RPC stack end to end over in-memory streams (WP-MB2a): golden replies of every message
 //! type, zone filtering, authentication, limits and deadlines. The dataset is a fixed tree; the
 //! real VFS is exercised by `nerofs-server/tests/nfs.rs`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers; a failure is a failed test"
+)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

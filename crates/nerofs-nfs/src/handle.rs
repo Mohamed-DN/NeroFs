@@ -120,10 +120,9 @@ fn decode_key_hex(text: &str) -> Option<[u8; KEY_LEN]> {
         return None;
     }
     let mut out = [0u8; KEY_LEN];
-    for (slot, pair) in out.iter_mut().zip(b.chunks_exact(2)) {
-        let hi = hex_value(*pair.first()?)?;
-        let lo = hex_value(*pair.get(1)?)?;
-        *slot = (hi << 4) | lo;
+    let (pairs, _) = b.as_chunks::<2>();
+    for (slot, [hi, lo]) in out.iter_mut().zip(pairs) {
+        *slot = (hex_value(*hi)? << 4) | hex_value(*lo)?;
     }
     Some(out)
 }
