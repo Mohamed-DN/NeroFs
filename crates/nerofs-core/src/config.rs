@@ -68,6 +68,15 @@ pub const DEFAULT_PRE_AUTH_IDLE_TIMEOUT_SECS: u32 = 30;
 /// Largest accepted `pre_auth_idle_timeout_secs`.
 pub const MAX_PRE_AUTH_IDLE_TIMEOUT_SECS: u32 = 3600;
 
+/// Most `[[export]]` tables (R-MB2-13).
+pub const MAX_EXPORTS: usize = 256;
+/// Longest export `path` in bytes (R-MB2-13).
+pub const MAX_EXPORT_PATH_BYTES: usize = 1024;
+/// Longest component of an export `path` in bytes.
+pub const MAX_EXPORT_COMPONENT_BYTES: usize = 255;
+/// Default `anon_uid` and `anon_gid` of an export (`nobody`).
+pub const DEFAULT_ANON_ID: u32 = 65534;
+
 /// A validated server configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +96,9 @@ pub struct Config {
     /// Datasets (`[[dataset]]`), schema 2.
     #[serde(default, rename = "dataset")]
     pub datasets: Vec<DatasetConfig>,
+    /// NFS exports (`[[export]]`), schema 2 (WP-MB2, R-MB2-13).
+    #[serde(default, rename = "export")]
+    pub exports: Vec<ExportConfig>,
 }
 
 impl Default for Config {
@@ -97,6 +109,7 @@ impl Default for Config {
             zones: Vec::new(),
             listeners: Vec::new(),
             datasets: Vec::new(),
+            exports: Vec::new(),
         }
     }
 }
@@ -134,8 +147,12 @@ impl ZoneConfig {
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Protocol {
-    /// NFS (MB-2). AUTH_SYS trusts the network, so trusted zones only.
+    /// NFS: MOUNT v3 and NFSv3 over ONC RPC (MB-2). AUTH_SYS trusts the network, so trusted zones
+    /// only.
     Nfs,
+    /// The minimal rpcbind of WP-MB2 (R-MB2-16): tells a client in a bound zone the port of the
+    /// `nfs` listener it may use. Trusted zones only, like NFS.
+    Rpcbind,
 }
 
 impl Protocol {
@@ -144,6 +161,7 @@ impl Protocol {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Nfs => "nfs",
+            Self::Rpcbind => "rpcbind",
         }
     }
 
@@ -151,7 +169,7 @@ impl Protocol {
     #[must_use]
     pub const fn requires_trusted_zone(self) -> bool {
         match self {
-            Self::Nfs => true,
+            Self::Nfs | Self::Rpcbind => true,
         }
     }
 }
@@ -213,6 +231,43 @@ pub struct DatasetConfig {
     pub metadata_dir: PathBuf,
     /// Data directory (absolute).
     pub data_dir: PathBuf,
+}
+
+/// An `[[export]]` table: a directory of a dataset offered to NFS clients (R-MB2-13).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ExportConfig {
+    /// Export name (same syntax as zone names; unique). Clients mount `/<name>`.
+    pub name: String,
+    /// The `[[dataset]]` the export lives in.
+    pub dataset: String,
+    /// Export root inside the dataset: absolute, normalised (default `/`, the dataset root).
+    #[serde(default = "default_export_path")]
+    pub path: String,
+    /// Zones whose peers may see and mount the export; each must be a trusted zone.
+    pub zones: Vec<String>,
+    /// Map uid 0 and gid 0 of AUTH_SYS callers to `anon_uid` and `anon_gid` (default `true`).
+    #[serde(default = "default_root_squash")]
+    pub root_squash: bool,
+    /// Identity of squashed and AUTH_NULL callers (default 65534).
+    #[serde(default = "default_anon_id")]
+    pub anon_uid: u32,
+    /// Group of squashed and AUTH_NULL callers (default 65534).
+    #[serde(default = "default_anon_id")]
+    pub anon_gid: u32,
+}
+
+fn default_export_path() -> String {
+    "/".to_owned()
+}
+
+const fn default_root_squash() -> bool {
+    true
+}
+
+const fn default_anon_id() -> u32 {
+    DEFAULT_ANON_ID
 }
 
 /// The `[log]` table.
@@ -359,6 +414,7 @@ struct V2Tables {
     zone: Option<toml::Value>,
     listener: Option<toml::Value>,
     dataset: Option<toml::Value>,
+    export: Option<toml::Value>,
 }
 
 /// Only `config_version`, read leniently so a newer file gets the upgrade message.
@@ -440,12 +496,15 @@ impl Config {
             Err(e) => {
                 // A schema-2 table in a schema-1 file is a missing version bump, not a typo.
                 if let Ok(t) = toml::from_str::<V2Tables>(text)
-                    && (t.zone.is_some() || t.listener.is_some() || t.dataset.is_some())
+                    && (t.zone.is_some()
+                        || t.listener.is_some()
+                        || t.dataset.is_some()
+                        || t.export.is_some())
                 {
                     return Err(ConfigError::at(
                         text,
                         at,
-                        "[[zone]], [[listener]] and [[dataset]] need config_version = 2",
+                        "[[zone]], [[listener]], [[dataset]] and [[export]] need config_version = 2",
                     ));
                 }
                 Err(from_toml_error(text, &e))
@@ -462,11 +521,13 @@ impl Config {
     /// duplicate name; a listener without zones or naming an unknown zone; an NFS listener bound to
     /// a zone that is not trusted; the same network in two zones; two listeners on one address and
     /// port; a trusted zone containing a `/0` prefix; a limit of zero; dataset directories that
-    /// are relative, shared or nested.
+    /// are relative, shared or nested; an export with a bad name, path or unknown dataset or zone,
+    /// or in a zone that is not trusted.
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_zones(&self.zones)?;
         validate_listeners(&self.listeners, &self.zones)?;
-        validate_datasets(&self.datasets)
+        validate_datasets(&self.datasets)?;
+        validate_exports(&self.exports, &self.zones, &self.datasets)
     }
 }
 
@@ -683,6 +744,89 @@ fn validate_datasets(datasets: &[DatasetConfig]) -> Result<(), ConfigError> {
                 )));
             }
             dirs.push((label, dir));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` is a normalised export path (R-MB2-13).
+fn export_path_error(path: &str) -> Option<&'static str> {
+    if !path.starts_with('/') {
+        return Some("must start with /");
+    }
+    if path.len() > MAX_EXPORT_PATH_BYTES {
+        return Some("is too long");
+    }
+    if path == "/" {
+        return None;
+    }
+    if path.ends_with('/') {
+        return Some("must not end with /");
+    }
+    for part in path.split('/').skip(1) {
+        if part.is_empty() {
+            return Some("has an empty component");
+        }
+        if part == "." || part == ".." {
+            return Some("must not contain . or .. components");
+        }
+        if part.contains('\0') {
+            return Some("must not contain NUL");
+        }
+        if part.len() > MAX_EXPORT_COMPONENT_BYTES {
+            return Some("has a component longer than 255 bytes");
+        }
+    }
+    None
+}
+
+fn validate_exports(
+    exports: &[ExportConfig],
+    zones: &[ZoneConfig],
+    datasets: &[DatasetConfig],
+) -> Result<(), ConfigError> {
+    check_count("export", exports.len(), MAX_EXPORTS)?;
+    let mut names = BTreeSet::new();
+    for e in exports {
+        check_name("export", &e.name)?;
+        if !names.insert(e.name.as_str()) {
+            return Err(ConfigError::new(format!(
+                "[[export]] name \"{}\" is used twice",
+                e.name
+            )));
+        }
+        if !datasets.iter().any(|d| d.name == e.dataset) {
+            return Err(ConfigError::new(format!(
+                "export \"{}\" names unknown dataset \"{}\" (define it with [[dataset]])",
+                e.name, e.dataset
+            )));
+        }
+        if let Some(why) = export_path_error(&e.path) {
+            return Err(ConfigError::new(format!(
+                "export \"{}\": path {:?} {why}",
+                e.name, e.path
+            )));
+        }
+        if e.zones.is_empty() || e.zones.len() > MAX_ZONES_PER_LISTENER {
+            return Err(ConfigError::new(format!(
+                "export \"{}\": zones must list 1 to {MAX_ZONES_PER_LISTENER} zones (it lists {})",
+                e.name,
+                e.zones.len()
+            )));
+        }
+        for zone_name in &e.zones {
+            let Some(zone) = zones.iter().find(|z| &z.name == zone_name) else {
+                return Err(ConfigError::new(format!(
+                    "export \"{}\" names unknown zone \"{zone_name}\" (define it with [[zone]])",
+                    e.name
+                )));
+            };
+            if !zone.trusted {
+                return Err(ConfigError::new(format!(
+                    "export \"{}\" is offered to zone \"{zone_name}\", which is not marked trusted: exports are served with AUTH_SYS, which trusts the network (ADR-0008)",
+                    e.name
+                )));
+            }
         }
     }
     Ok(())
@@ -1285,5 +1429,106 @@ cidrs = [\"{cidr}\"]
                 .message()
                 .contains("not marked trusted")
         );
+    }
+
+    const DATASET_A: &str = "[[dataset]]\nname = \"tank\"\njournal_dir = \"/j/t\"\nmetadata_dir = \"/m/t\"\ndata_dir = \"/d/t\"\n";
+
+    fn export_body(extra: &str) -> String {
+        format!(
+            "{TRUSTED_ZONE}{DATASET_A}[[export]]\nname = \"proj\"\ndataset = \"tank\"\nzones = [\"lan\"]\n{extra}"
+        )
+    }
+
+    #[test]
+    fn exports_are_read_with_documented_defaults() {
+        let c = Config::from_toml_str(&v2(&export_body(""))).unwrap();
+        let e = &c.exports[0];
+        assert_eq!(
+            (e.name.as_str(), e.dataset.as_str(), e.path.as_str()),
+            ("proj", "tank", "/")
+        );
+        assert!(e.root_squash);
+        assert_eq!((e.anon_uid, e.anon_gid), (65534, 65534));
+        let c = Config::from_toml_str(&v2(&export_body(
+            "path = \"/a/b\"\nroot_squash = false\nanon_uid = 1000\nanon_gid = 1001\n",
+        )))
+        .unwrap();
+        let e = &c.exports[0];
+        assert_eq!(e.path, "/a/b");
+        assert!(!e.root_squash);
+        assert_eq!((e.anon_uid, e.anon_gid), (1000, 1001));
+    }
+
+    #[test]
+    fn rpcbind_is_a_protocol_that_needs_a_trusted_zone() {
+        let ok = format!(
+            "{TRUSTED_ZONE}[[listener]]\nname = \"pm\"\nprotocol = \"rpcbind\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n"
+        );
+        let c = Config::from_toml_str(&v2(&ok)).unwrap();
+        assert_eq!(c.listeners[0].protocol, Protocol::Rpcbind);
+        assert_eq!(Protocol::Rpcbind.as_str(), "rpcbind");
+        let bad = "[[zone]]\nname = \"guest\"\ncidrs = [\"192.168.50.0/24\"]\n[[listener]]\nname = \"pm\"\nprotocol = \"rpcbind\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"guest\"]\n";
+        assert!(refused(bad).contains("not marked trusted"));
+    }
+
+    #[test]
+    fn export_rules() {
+        for (extra, msg) in [
+            ("path = \"a\"\n", "must start with /"),
+            ("path = \"/a/\"\n", "must not end with /"),
+            ("path = \"/a//b\"\n", "empty component"),
+            ("path = \"/a/../b\"\n", "must not contain . or .."),
+            ("path = \"/a/./b\"\n", "must not contain . or .."),
+            ("path = \"/a\\u0000b\"\n", "NUL"),
+            ("unknown_key = 1\n", "unknown field"),
+        ] {
+            let e = refused(&export_body(extra));
+            assert!(e.contains(msg), "{extra}: {e}");
+        }
+        let long = format!("path = \"/{}\"\n", "x".repeat(256));
+        assert!(refused(&export_body(&long)).contains("longer than 255"));
+        let long = format!("path = \"/{}\"\n", "x/".repeat(600));
+        assert!(refused(&export_body(&long)).contains("too long"));
+        let missing = |text: &str| refused(text);
+        assert!(
+            missing(&format!(
+                "{TRUSTED_ZONE}[[export]]\nname = \"p\"\ndataset = \"nope\"\nzones = [\"lan\"]\n"
+            ))
+            .contains("unknown dataset")
+        );
+        assert!(
+            missing(&format!(
+                "{TRUSTED_ZONE}{DATASET_A}[[export]]\nname = \"p\"\ndataset = \"tank\"\nzones = [\"nope\"]\n"
+            ))
+            .contains("unknown zone")
+        );
+        assert!(
+            missing(&format!(
+                "{TRUSTED_ZONE}{DATASET_A}[[export]]\nname = \"p\"\ndataset = \"tank\"\nzones = []\n"
+            ))
+            .contains("zones must list")
+        );
+        let untrusted = "[[zone]]\nname = \"guest\"\ncidrs = [\"192.168.50.0/24\"]\n";
+        assert!(
+            missing(&format!(
+                "{untrusted}{DATASET_A}[[export]]\nname = \"p\"\ndataset = \"tank\"\nzones = [\"guest\"]\n"
+            ))
+            .contains("not marked trusted")
+        );
+        let twice = format!(
+            "{}[[export]]\nname = \"proj\"\ndataset = \"tank\"\nzones = [\"lan\"]\n",
+            export_body("")
+        );
+        assert!(refused(&twice).contains("used twice"));
+        assert!(refused(&export_body("").replace("proj", "Bad")).contains("name"));
+    }
+
+    #[test]
+    fn schema_one_with_an_export_says_to_bump_the_version() {
+        let e = Config::from_toml_str(
+            "config_version = 1\n[[export]]\nname = \"a\"\ndataset = \"b\"\nzones = [\"c\"]\n",
+        )
+        .unwrap_err();
+        assert!(e.message().contains("need config_version = 2"), "{e}");
     }
 }
