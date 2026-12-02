@@ -68,3 +68,9 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   unapplied records, checkpoints, two-cursor crash recovery, inode ids never reused; schema v1 and
   journal record v1 with strict decoders (fuzz target `vfs_record_decode`); `NativeData` and
   `SimData`; an independent reference model with property, crash-sweep and SIGKILL tests.
+- 2026-12-02 — WP-1.6 (harnesses): power-cut harness (`tools/crash/power-cut.sh`): the VFS
+  SIGKILL loop in a mode where each kill is a dm-flakey power cut on three separate ext4 devices
+  (journal, metadata, data), with the page cache lost; 1 000 cuts on the lab VM without a lost
+  acknowledgement. Nightly CI workflow (`.github/workflows/nightly.yml`) running the long crash
+  and property harnesses. Reports for A3 (property test vs model) and A4 (crash evidence) in
+  `plan/phase-1/reports/`.
