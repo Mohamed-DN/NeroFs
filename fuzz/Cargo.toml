@@ -16,6 +16,7 @@ nerofs-core = { path = "../crates/nerofs-core" }
 nerofs-journal = { path = "../crates/nerofs-journal", features = ["test-util"] }
 nerofs-vfs = { path = "../crates/nerofs-vfs" }
 nerofs-storage = { path = "../crates/nerofs-storage" }
+nerofs-nfs = { path = "../crates/nerofs-nfs" }
 
 [[bin]]
 name = "config_decode"
@@ -53,3 +54,24 @@ doc = false
 bench = false
 
 [workspace]
+
+[[bin]]
+name = "rpc_call"
+path = "fuzz_targets/rpc_call.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mount3_args"
+path = "fuzz_targets/mount3_args.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpcbind_args"
+path = "fuzz_targets/rpcbind_args.rs"
+test = false
+doc = false
+bench = false
