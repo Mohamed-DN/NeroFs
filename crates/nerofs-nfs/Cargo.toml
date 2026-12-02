@@ -11,6 +11,18 @@ publish.workspace = true
 
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
+nerofs-core = { path = "../nerofs-core" }
+# HMAC-SHA-256 for file handles (MB-Q7; RUST_TECHNOLOGY_EVALUATION.md: the single crypto provider).
+aws-lc-rs = "1.18.1"
+# Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
+tracing = "=0.1.44"
+# ADR-0003: Tokio runs the protocol servers. Only the features the connection driver uses.
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "sync", "io-util", "macros"] }
+
+[dev-dependencies]
+nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 
 [lints]
 workspace = true

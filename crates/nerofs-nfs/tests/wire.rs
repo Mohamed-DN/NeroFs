@@ -1,0 +1,887 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The RPC stack end to end over in-memory streams (WP-MB2a): golden replies of every message
+//! type, zone filtering, authentication, limits and deadlines. The dataset is a fixed tree; the
+//! real VFS is exercised by `nerofs-server/tests/nfs.rs`.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use nerofs_core::id::{DatasetId, Generation, InodeId};
+use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_nfs::conn::{CloseReason, ConnOptions, serve_connection};
+use nerofs_nfs::export::{
+    BlockingGate, ConnContext, Dataset, Export, ExportTable, MountTable, NfsEndpoint, NodeRef,
+    PortTable, Resolved,
+};
+use nerofs_nfs::handle::{FileHandle, HandleKeys, HandleRegistry};
+use nerofs_nfs::program::{CallCtx, ProcOutcome, Program, ProgramFuture, RpcService};
+use nerofs_nfs::record::{MAX_RECORD_BYTES, RecordError, frame};
+use nerofs_nfs::rpc::{SquashPolicy, encode_auth_sys, encode_call};
+use nerofs_nfs::xdr::XdrWriter;
+use nerofs_nfs::{MountProgram, NfsProgram, RpcbindProgram};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::{Semaphore, oneshot};
+
+const MOUNT: u32 = 100_005;
+const NFS: u32 = 100_003;
+const RPCBIND: u32 = 100_000;
+const KEY: [u8; 32] = [0x42; 32];
+
+fn dataset_id() -> DatasetId {
+    DatasetId::from_bytes([0xd5; 16])
+}
+
+/// A fixed tree: `/` (1), `/sub` (7, generation 3), `/file` (9, a regular file).
+struct FakeDataset {
+    nodes: HashMap<Vec<String>, (u64, u32, bool)>,
+}
+
+impl Dataset for FakeDataset {
+    fn id(&self) -> DatasetId {
+        dataset_id()
+    }
+
+    fn resolve(&self, components: &[String]) -> Result<Resolved> {
+        let (ino, generation, is_dir) = self
+            .nodes
+            .get(components)
+            .copied()
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
+        Ok(Resolved {
+            node: NodeRef {
+                ino: InodeId::new(ino).unwrap(),
+                generation: Generation::new(generation),
+            },
+            is_dir,
+        })
+    }
+}
+
+struct Fixture {
+    handles: Arc<HandleRegistry>,
+    mounts: Arc<MountTable>,
+    nfs: Arc<RpcService>,
+    rpcbind: Arc<RpcService>,
+}
+
+fn export(dataset: &Arc<FakeDataset>, name: &str, path: &str, zones: &[&str]) -> Export {
+    Export {
+        name: name.to_owned(),
+        dataset: Arc::clone(dataset) as Arc<dyn Dataset>,
+        components: path
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        zones: zones.iter().map(|z| (*z).to_owned()).collect(),
+        policy: SquashPolicy {
+            root_squash: true,
+            anon_uid: 65534,
+            anon_gid: 65534,
+        },
+    }
+}
+
+fn fixture() -> Fixture {
+    let mut nodes = HashMap::new();
+    nodes.insert(vec![], (1, 0, true));
+    nodes.insert(vec!["sub".to_owned()], (7, 3, true));
+    nodes.insert(vec!["file".to_owned()], (9, 0, false));
+    let dataset = Arc::new(FakeDataset { nodes });
+    let mut handles = HandleRegistry::new();
+    handles.insert(dataset_id(), Arc::new(HandleKeys::from_single(1, &KEY)));
+    let handles = Arc::new(handles);
+    let exports = Arc::new(ExportTable::new(
+        vec![
+            export(&dataset, "proj", "/sub", &["lan"]),
+            export(&dataset, "pub", "/", &["lan", "lab"]),
+            export(&dataset, "secret", "/", &["lab"]),
+            export(&dataset, "afile", "/file", &["lan"]),
+            export(&dataset, "gone", "/missing", &["lan"]),
+        ],
+        Arc::clone(&handles),
+    ));
+    let mounts = Arc::new(MountTable::new());
+    let ports = Arc::new(PortTable::new());
+    ports.set(vec![
+        NfsEndpoint {
+            port: 2049,
+            zones: vec!["lan".to_owned()],
+        },
+        NfsEndpoint {
+            port: 2050,
+            zones: vec!["lab".to_owned()],
+        },
+    ]);
+    let mount = MountProgram::new(exports, Arc::clone(&mounts), BlockingGate::default());
+    Fixture {
+        handles,
+        mounts,
+        nfs: Arc::new(RpcService::new(vec![
+            Arc::new(mount),
+            Arc::new(NfsProgram::new()),
+        ])),
+        rpcbind: Arc::new(RpcService::new(vec![Arc::new(RpcbindProgram::new(ports))])),
+    }
+}
+
+fn context(zone: &str, last_octet: u8, hook: Arc<AtomicUsize>) -> Arc<ConnContext> {
+    let peer = SocketAddr::from(([10, 0, 0, last_octet], 40_000));
+    let local = SocketAddr::from(([127, 0, 0, 1], 2049));
+    Arc::new(ConnContext::new(
+        peer,
+        local,
+        zone.into(),
+        "nfs-lan".into(),
+        move || {
+            hook.fetch_add(1, Ordering::SeqCst);
+        },
+    ))
+}
+
+struct Conn {
+    client: DuplexStream,
+    done: tokio::task::JoinHandle<CloseReason>,
+    shutdown: Option<oneshot::Sender<()>>,
+    auth_calls: Arc<AtomicUsize>,
+}
+
+fn connect(service: &Arc<RpcService>, zone: &str, opts: ConnOptions, pipe: usize) -> Conn {
+    let (client, server) = tokio::io::duplex(pipe);
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let ctx = context(zone, 5, Arc::clone(&auth_calls));
+    let (tx, rx) = oneshot::channel::<()>();
+    let service = Arc::clone(service);
+    let done = tokio::spawn(async move {
+        serve_connection(server, ctx, service, opts, async move {
+            let _ = rx.await;
+        })
+        .await
+    });
+    Conn {
+        client,
+        done,
+        shutdown: Some(tx),
+        auth_calls,
+    }
+}
+
+fn opts() -> ConnOptions {
+    ConnOptions {
+        max_inflight: 16,
+        record_timeout: Duration::from_millis(300),
+        write_timeout: Duration::from_millis(300),
+        post_auth_idle: Duration::from_millis(300),
+    }
+}
+
+fn call(xid: u32, program: u32, version: u32, procedure: u32, args: &[u8]) -> Vec<u8> {
+    frame(&encode_call(
+        xid,
+        program,
+        version,
+        procedure,
+        (0, &[]),
+        args,
+    ))
+    .unwrap()
+}
+
+fn call_with(xid: u32, program: u32, procedure: u32, cred: (u32, &[u8]), args: &[u8]) -> Vec<u8> {
+    frame(&encode_call(xid, program, 3, procedure, cred, args)).unwrap()
+}
+
+fn string_arg(s: &[u8]) -> Vec<u8> {
+    let mut w = XdrWriter::new();
+    w.string(s);
+    w.finish().unwrap()
+}
+
+/// One whole record from the server, record mark included.
+async fn read_record(c: &mut DuplexStream) -> Vec<u8> {
+    let mut mark = [0u8; 4];
+    c.read_exact(&mut mark).await.unwrap();
+    let len = usize::try_from(u32::from_be_bytes(mark) & 0x7fff_ffff).unwrap();
+    let mut body = vec![0u8; len];
+    c.read_exact(&mut body).await.unwrap();
+    let mut out = mark.to_vec();
+    out.extend(body);
+    out
+}
+
+async fn ask(conn: &mut Conn, request: &[u8]) -> Vec<u8> {
+    conn.client.write_all(request).await.unwrap();
+    read_record(&mut conn.client).await
+}
+
+/// Checks the header of an accepted `SUCCESS` reply and returns the results.
+fn success_results(reply: &[u8], xid: u32) -> Vec<u8> {
+    let mut expect = Vec::new();
+    expect.extend(xid.to_be_bytes());
+    expect.extend([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(reply[4..28], expect[..], "reply header {reply:02x?}");
+    let mark = (u32::try_from(reply.len() - 4).unwrap() | 0x8000_0000).to_be_bytes();
+    assert_eq!(reply[..4], mark, "record mark");
+    reply[28..].to_vec()
+}
+
+/// An accepted reply that is not `SUCCESS`, as a full record.
+fn accepted_error(xid: u32, stat: u32, tail: &[u32]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for w in [xid, 1, 0, 0, 0, stat] {
+        body.extend(w.to_be_bytes());
+    }
+    for w in tail {
+        body.extend(w.to_be_bytes());
+    }
+    frame(&body).unwrap()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Golden replies
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn null_procedures_answer_success_with_no_results() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    for (xid, prog) in [(1u8, MOUNT), (2, NFS)] {
+        let reply = ask(&mut c, &call(u32::from(xid), prog, 3, 0, &[])).await;
+        assert_eq!(
+            reply,
+            [
+                0x80, 0, 0, 24, 0, 0, 0, xid, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0
+            ]
+        );
+    }
+    // NULL takes no arguments: trailing bytes are GARBAGE_ARGS.
+    let reply = ask(&mut c, &call(3, MOUNT, 3, 0, &[0, 0, 0, 1])).await;
+    assert_eq!(reply, accepted_error(3, 4, &[]));
+    let mut r = connect(&f.rpcbind, "lan", opts(), 4096);
+    for vers in 2..=4 {
+        let reply = ask(&mut r, &call(10 + vers, RPCBIND, vers, 0, &[])).await;
+        assert_eq!(success_results(&reply, 10 + vers), Vec::<u8>::new());
+    }
+    assert_eq!(
+        c.auth_calls.load(Ordering::SeqCst),
+        0,
+        "NULL authenticates nothing"
+    );
+    assert_eq!(r.auth_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn error_replies_are_exact() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    // PROG_UNAVAIL: rpcbind is not served on the NFS listener; neither is an unknown number.
+    assert_eq!(
+        ask(&mut c, &call(1, RPCBIND, 2, 0, &[])).await,
+        accepted_error(1, 1, &[])
+    );
+    assert_eq!(
+        ask(&mut c, &call(2, 300_000, 1, 0, &[])).await,
+        accepted_error(2, 1, &[])
+    );
+    // PROG_MISMATCH(3, 3) for MOUNT v1 and v2 and for NFS v2 and v4.
+    for (xid, prog, vers) in [(3, MOUNT, 1), (4, MOUNT, 2), (5, NFS, 2), (6, NFS, 4)] {
+        assert_eq!(
+            ask(&mut c, &call(xid, prog, vers, 0, &[])).await,
+            accepted_error(xid, 2, &[3, 3])
+        );
+    }
+    // PROC_UNAVAIL: MOUNT 6 and NFS 1..=22 (MB-2a answers NULL only).
+    assert_eq!(
+        ask(&mut c, &call(7, MOUNT, 3, 6, &[])).await,
+        accepted_error(7, 3, &[])
+    );
+    for procedure in [1, 3, 21, 22] {
+        assert_eq!(
+            ask(&mut c, &call(8, NFS, 3, procedure, &[])).await,
+            accepted_error(8, 3, &[])
+        );
+    }
+    // GARBAGE_ARGS: MNT with no argument, with a truncated string, with trailing bytes, with a
+    // path over 1024 bytes.
+    let mut trailing = string_arg(b"/proj");
+    trailing.extend([0; 4]);
+    for (i, args) in [
+        vec![],
+        vec![0, 0, 0, 9, b'a'],
+        trailing,
+        string_arg(&[b'a'; 1025]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let xid = 20 + u32::try_from(i).unwrap();
+        assert_eq!(
+            ask(&mut c, &call(xid, MOUNT, 3, 1, &args)).await,
+            accepted_error(xid, 4, &[])
+        );
+    }
+    // RPC version 3: MSG_DENIED / RPC_MISMATCH(2, 2).
+    let mut v3 = encode_call(30, MOUNT, 3, 0, (0, &[]), &[]);
+    v3[11] = 3;
+    assert_eq!(
+        ask(&mut c, &frame(&v3).unwrap()).await,
+        [
+            0x80, 0, 0, 24, 0, 0, 0, 30, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2
+        ]
+    );
+    // AUTH_BADCRED: RPCSEC_GSS and a broken AUTH_SYS body; no fallback to anonymous.
+    for (xid, flavor, body) in [(31u8, 6u32, vec![0u8; 8]), (32, 1, vec![1, 2, 3, 4])] {
+        assert_eq!(
+            ask(
+                &mut c,
+                &call_with(u32::from(xid), MOUNT, 0, (flavor, &body), &[])
+            )
+            .await,
+            [
+                0x80, 0, 0, 20, 0, 0, 0, xid, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1
+            ]
+        );
+    }
+    assert!(
+        !c.done.is_finished(),
+        "errors that can be answered keep the connection"
+    );
+    assert_eq!(c.auth_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn auth_sys_and_auth_null_are_both_accepted() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    let sys = encode_auth_sys(5, b"client", 1000, 1000, &[4, 24]);
+    let reply = ask(&mut c, &call_with(1, MOUNT, 5, (1, &sys), &[])).await;
+    assert!(!success_results(&reply, 1).is_empty());
+    // Root asks too: squashing happens on the NFS procedures; MOUNT answers the same.
+    let root = encode_auth_sys(5, b"client", 0, 0, &[0]);
+    let reply = ask(&mut c, &call_with(2, MOUNT, 5, (1, &root), &[])).await;
+    assert!(!success_results(&reply, 2).is_empty());
+    let reply = ask(&mut c, &call(3, MOUNT, 3, 5, &[])).await;
+    assert!(!success_results(&reply, 3).is_empty());
+}
+
+#[tokio::test]
+async fn export_lists_only_what_the_zone_may_see() {
+    let f = fixture();
+    let mut lan = connect(&f.nfs, "lan", opts(), 4096);
+    let mut lab = connect(&f.nfs, "lab", opts(), 4096);
+    let mut guest = connect(&f.nfs, "guest", opts(), 4096);
+    let lab_list = success_results(&ask(&mut lab, &call(1, MOUNT, 3, 5, &[])).await, 1);
+    assert_eq!(
+        lab_list,
+        [
+            0, 0, 0, 1, 0, 0, 0, 4, b'/', b'p', b'u', b'b', 0, 0, 0, 0, // "/pub", no groups
+            0, 0, 0, 1, 0, 0, 0, 7, b'/', b's', b'e', b'c', b'r', b'e', b't', 0, 0, 0, 0,
+            0, // "/secret"
+            0, 0, 0, 0, // end
+        ]
+    );
+    let lan_list = success_results(&ask(&mut lan, &call(2, MOUNT, 3, 5, &[])).await, 2);
+    let text = String::from_utf8_lossy(&lan_list);
+    for name in ["/afile", "/gone", "/proj", "/pub"] {
+        assert!(text.contains(name), "{name} in {text}");
+    }
+    assert!(!text.contains("secret"));
+    // A zone with no export sees an empty list.
+    let none = success_results(&ask(&mut guest, &call(3, MOUNT, 3, 5, &[])).await, 3);
+    assert_eq!(none, [0, 0, 0, 0]);
+    // EXPORT takes no arguments.
+    assert_eq!(
+        ask(&mut lan, &call(4, MOUNT, 3, 5, &[0, 0, 0, 0])).await,
+        accepted_error(4, 4, &[])
+    );
+}
+
+#[tokio::test]
+async fn mnt_returns_the_verified_root_handle_and_authenticates() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    let reply = ask(&mut c, &call(1, MOUNT, 3, 1, &string_arg(b"/proj"))).await;
+    let results = success_results(&reply, 1);
+    // MNT3_OK, fhandle3 (46 bytes + 2 padding), one flavour: AUTH_SYS.
+    assert_eq!(results.len(), 4 + 4 + 48 + 8);
+    assert_eq!(results[..8], [0, 0, 0, 0, 0, 0, 0, 46]);
+    assert_eq!(results[54..56], [0, 0]);
+    assert_eq!(results[56..], [0, 0, 0, 1, 0, 0, 0, 1]);
+    let fh = f.handles.decode(&results[8..54]).unwrap();
+    assert_eq!(
+        fh,
+        FileHandle {
+            dataset: dataset_id(),
+            ino: InodeId::new(7).unwrap(),
+            generation: Generation::new(3),
+        }
+    );
+    assert_eq!(c.auth_calls.load(Ordering::SeqCst), 1);
+    // Mounting the whole-dataset export gives the root inode; a trailing slash is tolerated.
+    let reply = ask(&mut c, &call(2, MOUNT, 3, 1, &string_arg(b"/pub/"))).await;
+    let results = success_results(&reply, 2);
+    assert_eq!(
+        f.handles.decode(&results[8..54]).unwrap().ino,
+        InodeId::ROOT
+    );
+    assert_eq!(c.auth_calls.load(Ordering::SeqCst), 1, "the hook runs once");
+}
+
+#[tokio::test]
+async fn mnt_refuses_with_the_same_answer_for_missing_and_hidden_exports() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    let noent = [0, 0, 0, 2];
+    let paths: [&[u8]; 7] = [
+        b"/secret",   // exists, hidden from this zone
+        b"/nosuch",   // does not exist
+        b"/proj/sub", // a sub-directory is not an export
+        b"/",         // no name
+        b"proj",      // not absolute
+        b"/../proj",  // traversal
+        b"/pro\xffj", // not UTF-8
+    ];
+    for (i, path) in paths.into_iter().enumerate() {
+        let xid = 1 + u32::try_from(i).unwrap();
+        let reply = ask(&mut c, &call(xid, MOUNT, 3, 1, &string_arg(path))).await;
+        assert_eq!(success_results(&reply, xid), noent, "{path:?}");
+    }
+    // An export whose directory is gone: NOENT; a regular file: NOTDIR (20).
+    let reply = ask(&mut c, &call(20, MOUNT, 3, 1, &string_arg(b"/gone"))).await;
+    assert_eq!(success_results(&reply, 20), [0, 0, 0, 2]);
+    let reply = ask(&mut c, &call(21, MOUNT, 3, 1, &string_arg(b"/afile"))).await;
+    assert_eq!(success_results(&reply, 21), [0, 0, 0, 20]);
+    assert_eq!(
+        c.auth_calls.load(Ordering::SeqCst),
+        0,
+        "a refused mount authenticates nothing"
+    );
+    assert!(f.mounts.is_empty());
+}
+
+#[tokio::test]
+async fn dump_umnt_and_umntall_work_on_the_callers_own_mounts() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    for (xid, p) in [(1, &b"/proj"[..]), (2, b"/pub")] {
+        ask(&mut c, &call(xid, MOUNT, 3, 1, &string_arg(p))).await;
+    }
+    // Another client (10.0.0.9) has a mount of its own.
+    f.mounts.add("10.0.0.9".parse().unwrap(), "pub");
+    let dump = success_results(&ask(&mut c, &call(3, MOUNT, 3, 2, &[])).await, 3);
+    let mut want = Vec::new();
+    for path in ["/proj", "/pub"] {
+        want.extend([0u8, 0, 0, 1, 0, 0, 0, 8]);
+        want.extend(b"10.0.0.5");
+        want.extend(u32::try_from(path.len()).unwrap().to_be_bytes());
+        want.extend(path.as_bytes());
+        want.extend(vec![0u8; (4 - path.len() % 4) % 4]);
+    }
+    want.extend([0, 0, 0, 0]);
+    assert_eq!(dump, want, "only the caller's own entries, never 10.0.0.9");
+    // UMNT answers void whether or not the mount existed.
+    let r = ask(&mut c, &call(4, MOUNT, 3, 3, &string_arg(b"/proj"))).await;
+    assert_eq!(success_results(&r, 4), Vec::<u8>::new());
+    let r = ask(&mut c, &call(5, MOUNT, 3, 3, &string_arg(b"/nosuch"))).await;
+    assert_eq!(success_results(&r, 5), Vec::<u8>::new());
+    assert_eq!(f.mounts.list_for("10.0.0.5".parse().unwrap()), ["pub"]);
+    let r = ask(&mut c, &call(6, MOUNT, 3, 4, &[])).await;
+    assert_eq!(success_results(&r, 6), Vec::<u8>::new());
+    assert!(f.mounts.list_for("10.0.0.5".parse().unwrap()).is_empty());
+    assert_eq!(f.mounts.list_for("10.0.0.9".parse().unwrap()), ["pub"]);
+    let dump = success_results(&ask(&mut c, &call(7, MOUNT, 3, 2, &[])).await, 7);
+    assert_eq!(dump, [0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn rpcbind_answers_only_for_a_bound_zone() {
+    let f = fixture();
+    let getport = |prog: u32, vers: u32, prot: u32| {
+        let mut w = XdrWriter::new();
+        w.u32(prog).u32(vers).u32(prot).u32(0);
+        w.finish().unwrap()
+    };
+    let mut lan = connect(&f.rpcbind, "lan", opts(), 4096);
+    let mut lab = connect(&f.rpcbind, "lab", opts(), 4096);
+    let mut guest = connect(&f.rpcbind, "guest", opts(), 4096);
+    // GETPORT (v2): NFS v3 and MOUNT v3 over TCP.
+    for (prog, port) in [(NFS, 2049u32), (MOUNT, 2049)] {
+        let r = ask(&mut lan, &call(1, RPCBIND, 2, 3, &getport(prog, 3, 6))).await;
+        assert_eq!(success_results(&r, 1), port.to_be_bytes());
+    }
+    let r = ask(&mut lab, &call(2, RPCBIND, 2, 3, &getport(NFS, 3, 6))).await;
+    assert_eq!(success_results(&r, 2), 2050u32.to_be_bytes());
+    // Not registered: a zone with no listener, UDP, other versions and programs.
+    let guest_query = (NFS, 3, 6);
+    let r = ask(
+        &mut guest,
+        &call(
+            3,
+            RPCBIND,
+            2,
+            3,
+            &getport(guest_query.0, guest_query.1, guest_query.2),
+        ),
+    )
+    .await;
+    assert_eq!(
+        success_results(&r, 3),
+        [0, 0, 0, 0],
+        "zone without a listener"
+    );
+    for (prog, vers, prot) in [
+        (NFS, 3, 17),
+        (NFS, 2, 6),
+        (NFS, 4, 6),
+        (MOUNT, 1, 6),
+        (100_021, 4, 6),
+    ] {
+        let r = ask(
+            &mut lan,
+            &call(3, RPCBIND, 2, 3, &getport(prog, vers, prot)),
+        )
+        .await;
+        assert_eq!(
+            success_results(&r, 3),
+            [0, 0, 0, 0],
+            "{prog} v{vers} prot {prot}"
+        );
+    }
+    // GETADDR (v3 and v4): the universal address of the local address the client reached.
+    let getaddr = |prog: u32, vers: u32, netid: &[u8]| {
+        let mut w = XdrWriter::new();
+        w.u32(prog).u32(vers).string(netid).string(b"").string(b"");
+        w.finish().unwrap()
+    };
+    for vers in [3, 4] {
+        let r = ask(
+            &mut lan,
+            &call(4, RPCBIND, vers, 3, &getaddr(NFS, 3, b"tcp")),
+        )
+        .await;
+        let mut want = vec![0u8, 0, 0, 13];
+        want.extend(b"127.0.0.1.8.1");
+        want.extend([0, 0, 0]);
+        assert_eq!(success_results(&r, 4), want);
+    }
+    // Empty string when unregistered, in the wrong family or for UDP.
+    let r = ask(
+        &mut guest,
+        &call(5, RPCBIND, 3, 3, &getaddr(NFS, 3, b"tcp")),
+    )
+    .await;
+    assert_eq!(success_results(&r, 5), [0, 0, 0, 0]);
+    for netid in [&b"udp"[..], b"tcp6"] {
+        let r = ask(&mut lan, &call(5, RPCBIND, 3, 3, &getaddr(NFS, 3, netid))).await;
+        assert_eq!(success_results(&r, 5), [0, 0, 0, 0], "{netid:?}");
+    }
+    // Procedures that are not implemented.
+    for (vers, procedure) in [
+        (2, 1),
+        (2, 2),
+        (2, 4),
+        (2, 5),
+        (3, 1),
+        (3, 4),
+        (4, 9),
+        (4, 12),
+    ] {
+        let r = ask(&mut lan, &call(6, RPCBIND, vers, procedure, &[])).await;
+        assert_eq!(r, accepted_error(6, 3, &[]), "v{vers} proc {procedure}");
+    }
+    // A v2 argument in a v3 GETADDR does not decode.
+    let r = ask(&mut lan, &call(7, RPCBIND, 3, 3, &getport(NFS, 3, 6))).await;
+    assert_eq!(r, accepted_error(7, 4, &[]));
+    // rpcbind v1 and v5 do not exist.
+    for vers in [1, 5] {
+        let r = ask(&mut lan, &call(8, RPCBIND, vers, 0, &[])).await;
+        assert_eq!(r, accepted_error(8, 2, &[2, 4]));
+    }
+    // MOUNT is not served by the rpcbind listener.
+    let r = ask(&mut lan, &call(9, MOUNT, 3, 0, &[])).await;
+    assert_eq!(r, accepted_error(9, 1, &[]));
+    assert_eq!(
+        lan.auth_calls.load(Ordering::SeqCst),
+        0,
+        "rpcbind never authenticates"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connection behaviour
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_reply_that_is_not_read_closes_the_connection_at_the_write_deadline() {
+    let f = fixture();
+    // A 64-byte pipe: the client never reads, so a later reply cannot be written.
+    let mut c = connect(&f.nfs, "lan", opts(), 64);
+    // Authenticate first, so the test shows the deadline holds after authentication (R-MB1-22).
+    let mut request = call(1, MOUNT, 3, 1, &string_arg(b"/pub"));
+    for xid in 2..12 {
+        request.extend(call(xid, MOUNT, 3, 0, &[]));
+    }
+    c.client.write_all(&request).await.unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(5), &mut c.done)
+        .await
+        .expect("the connection must end by itself")
+        .unwrap();
+    assert_eq!(reason, CloseReason::WriteTimeout);
+    assert_eq!(
+        c.auth_calls.load(Ordering::SeqCst),
+        1,
+        "it was authenticated"
+    );
+}
+
+#[tokio::test]
+async fn a_record_that_stalls_after_its_first_byte_is_closed() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    // A header claiming 100 bytes, then 10 of them, then silence.
+    let mut partial = 0x8000_0064u32.to_be_bytes().to_vec();
+    partial.extend([0u8; 10]);
+    c.client.write_all(&partial).await.unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(5), &mut c.done)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reason, CloseReason::RecordTimeout);
+}
+
+#[tokio::test]
+async fn a_slow_drip_does_not_extend_the_record_deadline() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    c.client
+        .write_all(&0x8000_0064u32.to_be_bytes())
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let drip = async {
+        // One byte every 50 ms keeps the socket busy but must not keep the record alive.
+        for _ in 0..40 {
+            if c.client.write_all(&[0]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let reason = tokio::select! {
+        r = &mut c.done => r.unwrap(),
+        () = drip => panic!("the connection must have been closed"),
+    };
+    assert_eq!(reason, CloseReason::RecordTimeout);
+    assert!(started.elapsed() < Duration::from_millis(1500));
+}
+
+#[tokio::test]
+async fn an_authenticated_connection_that_goes_silent_is_closed_and_others_are_not() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    ask(&mut c, &call(1, MOUNT, 3, 1, &string_arg(b"/pub"))).await;
+    let reason = tokio::time::timeout(Duration::from_secs(5), &mut c.done)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reason, CloseReason::IdleTimeout);
+    // An unauthenticated connection is bounded by the stream (the server's pre-auth timeout),
+    // not by this driver: here it stays open.
+    let mut r = connect(&f.rpcbind, "lan", opts(), 4096);
+    ask(&mut r, &call(1, RPCBIND, 2, 0, &[])).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(700), &mut r.done)
+            .await
+            .is_err()
+    );
+    drop(r.client);
+    assert_eq!(r.done.await.unwrap(), CloseReason::PeerClosed);
+}
+
+#[tokio::test]
+async fn invalid_record_marking_closes_the_connection() {
+    let f = fixture();
+    let too_big = u32::try_from(MAX_RECORD_BYTES).unwrap() + 1;
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    c.client
+        .write_all(&(too_big | 0x8000_0000).to_be_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        c.done.await.unwrap(),
+        CloseReason::Record(RecordError::RecordTooLarge)
+    );
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    let mut many = Vec::new();
+    for _ in 0..257 {
+        many.extend([0u8, 0, 0, 0]);
+    }
+    c.client.write_all(&many).await.unwrap();
+    assert_eq!(
+        c.done.await.unwrap(),
+        CloseReason::Record(RecordError::TooManyFragments)
+    );
+}
+
+#[tokio::test]
+async fn a_record_too_short_to_be_a_call_closes_and_a_reply_message_is_ignored() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    c.client.write_all(&frame(b"abc").unwrap()).await.unwrap();
+    assert_eq!(c.done.await.unwrap(), CloseReason::Protocol);
+    // A message that is a REPLY: dropped, the connection stays and the next call is answered.
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    let mut not_a_call = encode_call(1, MOUNT, 3, 0, (0, &[]), &[]);
+    not_a_call[7] = 1;
+    let mut stream = frame(&not_a_call).unwrap();
+    stream.extend(call(2, MOUNT, 3, 0, &[]));
+    let reply = ask(&mut c, &stream).await;
+    assert_eq!(success_results(&reply, 2), Vec::<u8>::new());
+}
+
+#[tokio::test]
+async fn many_records_in_one_write_and_fragmented_records_are_all_answered() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 1 << 16);
+    let mut stream = Vec::new();
+    for xid in 1..=40 {
+        stream.extend(call(xid, MOUNT, 3, 0, &[]));
+    }
+    // And one call split into three fragments (the middle one empty).
+    let body = encode_call(100, MOUNT, 3, 0, (0, &[]), &[]);
+    let (a, b) = body.split_at(10);
+    stream.extend(10u32.to_be_bytes());
+    stream.extend(a);
+    stream.extend(0u32.to_be_bytes());
+    stream.extend((0x8000_0000u32 | u32::try_from(b.len()).unwrap()).to_be_bytes());
+    stream.extend(b);
+    c.client.write_all(&stream).await.unwrap();
+    let mut xids = Vec::new();
+    for _ in 0..41 {
+        let r = read_record(&mut c.client).await;
+        xids.push(u32::from_be_bytes(r[4..8].try_into().unwrap()));
+    }
+    xids.sort_unstable();
+    let mut want: Vec<u32> = (1..=40).collect();
+    want.push(100);
+    assert_eq!(xids, want);
+}
+
+/// A program that blocks until released, to observe the in-flight bound.
+struct Gated {
+    started: Arc<AtomicUsize>,
+    release: Arc<Semaphore>,
+}
+
+impl Program for Gated {
+    fn number(&self) -> u32 {
+        400_000
+    }
+
+    fn versions(&self) -> (u32, u32) {
+        (1, 1)
+    }
+
+    fn call<'a>(&'a self, _ctx: &'a CallCtx, _proc: u32, _args: &'a [u8]) -> ProgramFuture<'a> {
+        Box::pin(async move {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            if let Ok(p) = self.release.acquire().await {
+                p.forget();
+            }
+            ProcOutcome::Results(Vec::new())
+        })
+    }
+}
+
+fn gated() -> (Arc<RpcService>, Arc<AtomicUsize>, Arc<Semaphore>) {
+    let started = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let service = Arc::new(RpcService::new(vec![Arc::new(Gated {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    })]));
+    (service, started, release)
+}
+
+#[tokio::test]
+async fn at_most_sixteen_requests_run_at_once_and_the_rest_wait_unread() {
+    let (service, started, release) = gated();
+    let mut c = connect(&service, "lan", ConnOptions::default(), 1 << 16);
+    let mut stream = Vec::new();
+    for xid in 1..=20 {
+        stream.extend(call(xid, 400_000, 1, 0, &[]));
+    }
+    c.client.write_all(&stream).await.unwrap();
+    for _ in 0..100 {
+        if started.load(Ordering::SeqCst) >= 16 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        16,
+        "the 17th request must wait"
+    );
+    release.add_permits(20);
+    for _ in 0..20 {
+        read_record(&mut c.client).await;
+    }
+    assert_eq!(started.load(Ordering::SeqCst), 20);
+}
+
+#[tokio::test]
+async fn shutdown_answers_what_is_in_flight_then_closes() {
+    let (service, started, release) = gated();
+    let mut c = connect(&service, "lan", ConnOptions::default(), 4096);
+    c.client
+        .write_all(&call(1, 400_000, 1, 0, &[]))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if started.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if let Some(tx) = c.shutdown.take() {
+        let _ = tx.send(());
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !c.done.is_finished(),
+        "the request in flight is still being served"
+    );
+    release.add_permits(1);
+    let reply = read_record(&mut c.client).await;
+    assert_eq!(success_results(&reply, 1), Vec::<u8>::new());
+    assert_eq!(c.done.await.unwrap(), CloseReason::Shutdown);
+    let mut rest = Vec::new();
+    c.client.read_to_end(&mut rest).await.unwrap();
+    assert!(
+        rest.is_empty(),
+        "the server closes its side after the last reply"
+    );
+}
+
+#[tokio::test]
+async fn the_peer_closing_after_its_requests_still_gets_the_replies() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 4096);
+    let mut stream = call(1, MOUNT, 3, 0, &[]);
+    stream.extend(call(2, MOUNT, 3, 0, &[]));
+    c.client.write_all(&stream).await.unwrap();
+    c.client.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    c.client.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got.len(), 2 * 28);
+    assert_eq!(c.done.await.unwrap(), CloseReason::PeerClosed);
+}

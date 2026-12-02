@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The asynchronous connection driver (WP-MB2: R-MB2-6, R-MB2-9, R-MB2-10).
+//!
+//! One reader loop (records, bounded in-flight requests, back-pressure), one task per request,
+//! one writer task with a deadline per reply. Generic over the stream, so tests use in-memory
+//! pipes and the server hands it the accepted `ConnStream`.
+
+use std::future::Future;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use crate::export::ConnContext;
+use crate::program::{Handling, RpcService};
+use crate::record::{RecordDecoder, RecordError};
+
+/// Requests processed at once per connection (R-MB2-10).
+pub const MAX_INFLIGHT: usize = 16;
+/// A record that has started must complete within this time (R-MB2-6).
+pub const RECORD_TIMEOUT: Duration = Duration::from_secs(30);
+/// A reply must be written within this time (R-MB1-22, R-MB2-9).
+pub const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// An authenticated connection that sends nothing for this long is closed (R-MB2-9).
+pub const POST_AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Bytes read from the socket at a time.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// Limits of one connection; the defaults are the constants above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnOptions {
+    /// Requests processed at once.
+    pub max_inflight: usize,
+    /// Time a started record has to complete.
+    pub record_timeout: Duration,
+    /// Time one reply has to be written completely.
+    pub write_timeout: Duration,
+    /// Silence tolerated on an authenticated connection.
+    pub post_auth_idle: Duration,
+}
+
+impl Default for ConnOptions {
+    fn default() -> Self {
+        Self {
+            max_inflight: MAX_INFLIGHT,
+            record_timeout: RECORD_TIMEOUT,
+            write_timeout: REPLY_WRITE_TIMEOUT,
+            post_auth_idle: POST_AUTH_IDLE_TIMEOUT,
+        }
+    }
+}
+
+/// Why [`serve_connection`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CloseReason {
+    /// The peer closed its side; requests in flight were answered first.
+    PeerClosed,
+    /// The server is shutting down; requests in flight were answered first.
+    Shutdown,
+    /// The byte stream is not valid record marking.
+    Record(RecordError),
+    /// A started record did not complete in time.
+    RecordTimeout,
+    /// An authenticated connection stayed silent too long.
+    IdleTimeout,
+    /// A reply could not be written within the deadline (the peer is not reading).
+    WriteTimeout,
+    /// A write failed.
+    WriteError,
+    /// A read failed (including the pre-authentication idle timeout of the stream).
+    ReadError(io::ErrorKind),
+    /// A message that cannot be answered and leaves the stream suspect.
+    Protocol,
+    /// A request task failed (panicked).
+    TaskFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteEnd {
+    Done,
+    Timeout,
+    Error,
+}
+
+async fn write_loop<W>(
+    mut out: W,
+    mut replies: mpsc::Receiver<Vec<u8>>,
+    deadline: Duration,
+) -> WriteEnd
+where
+    W: AsyncWrite + Unpin,
+{
+    while let Some(reply) = replies.recv().await {
+        // The whole reply, not "progress": a peer that reads a byte a second is closed too.
+        let sent = tokio::time::timeout(deadline, async {
+            out.write_all(&reply).await?;
+            out.flush().await
+        })
+        .await;
+        match sent {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return WriteEnd::Error,
+            Err(_) => return WriteEnd::Timeout,
+        }
+    }
+    // Every sender is gone: everything was written. Close our side.
+    let _ = tokio::time::timeout(deadline, out.shutdown()).await;
+    WriteEnd::Done
+}
+
+fn write_reason(end: WriteEnd) -> CloseReason {
+    match end {
+        WriteEnd::Timeout => CloseReason::WriteTimeout,
+        WriteEnd::Done | WriteEnd::Error => CloseReason::WriteError,
+    }
+}
+
+async fn read_some<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    limit: Option<Duration>,
+) -> Result<io::Result<usize>, tokio::time::error::Elapsed> {
+    match limit {
+        Some(d) => tokio::time::timeout(d, reader.read(buf)).await,
+        None => Ok(reader.read(buf).await),
+    }
+}
+
+/// Serves one connection until it ends. Replies to the requests in flight are written (within
+/// the deadline) when the peer closes or `shutdown` completes; on every other reason the
+/// connection is dropped at once.
+pub async fn serve_connection<S, F>(
+    stream: S,
+    ctx: Arc<ConnContext>,
+    service: Arc<RpcService>,
+    opts: ConnOptions,
+    shutdown: F,
+) -> CloseReason
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Future<Output = ()> + Send,
+{
+    let inflight = opts.max_inflight.max(1);
+    let (mut reader, out) = tokio::io::split(stream);
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(inflight);
+    let mut writer = tokio::spawn(write_loop(out, rx, opts.write_timeout));
+    let mut writer_end: Option<WriteEnd> = None;
+    let permits = Arc::new(Semaphore::new(inflight));
+    let closing = Arc::new(Notify::new());
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut decoder = RecordDecoder::new();
+    let mut chunk = vec![0u8; READ_CHUNK];
+    let mut partial_since: Option<Instant> = None;
+    tokio::pin!(shutdown);
+
+    let reason = 'conn: loop {
+        // A request task that failed ends the connection (TM-MP-01).
+        while let Some(done) = tasks.try_join_next() {
+            if done.is_err() {
+                service.protocol_error(&ctx, "request task failed");
+                break 'conn CloseReason::TaskFailed;
+            }
+        }
+
+        // Every complete record waits for a permit before it runs: while all permits are taken
+        // nothing more is read, so the client feels TCP back-pressure and nothing is dropped.
+        while let Some(record) = decoder.next_record() {
+            let permit = tokio::select! {
+                p = Arc::clone(&permits).acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => break 'conn CloseReason::TaskFailed,
+                },
+                () = &mut shutdown => break 'conn CloseReason::Shutdown,
+                () = closing.notified() => break 'conn CloseReason::Protocol,
+                end = &mut writer => {
+                    let end = end.unwrap_or(WriteEnd::Error);
+                    writer_end = Some(end);
+                    break 'conn write_reason(end);
+                }
+            };
+            let (tx, service, ctx, closing) = (
+                tx.clone(),
+                Arc::clone(&service),
+                Arc::clone(&ctx),
+                Arc::clone(&closing),
+            );
+            tasks.spawn(async move {
+                let _permit = permit;
+                match service.handle_record(&ctx, &record).await {
+                    Handling::Reply(bytes) => {
+                        // A closed queue means the writer is gone; the connection is ending.
+                        let _ = tx.send(bytes).await;
+                    }
+                    Handling::Drop => {}
+                    Handling::Close => closing.notify_one(),
+                }
+            });
+        }
+
+        // How long may the next read stay pending? A started record has a deadline; an
+        // authenticated connection has an idle limit; an unauthenticated one is bounded by the
+        // stream itself (R-MB1-11).
+        let limit = if decoder.has_partial_record() {
+            let since = *partial_since.get_or_insert_with(Instant::now);
+            let used = since.elapsed();
+            if used >= opts.record_timeout {
+                break CloseReason::RecordTimeout;
+            }
+            Some((
+                opts.record_timeout.saturating_sub(used),
+                CloseReason::RecordTimeout,
+            ))
+        } else {
+            partial_since = None;
+            ctx.is_authenticated()
+                .then_some((opts.post_auth_idle, CloseReason::IdleTimeout))
+        };
+
+        let read = tokio::select! {
+            r = read_some(&mut reader, &mut chunk, limit.map(|(d, _)| d)) => r,
+            () = &mut shutdown => break CloseReason::Shutdown,
+            () = closing.notified() => break CloseReason::Protocol,
+            // A request just authenticated the connection: the idle limit now applies.
+            () = ctx.authenticated(), if !ctx.is_authenticated() => continue,
+            end = &mut writer => {
+                let end = end.unwrap_or(WriteEnd::Error);
+                writer_end = Some(end);
+                break write_reason(end);
+            }
+        };
+        match read {
+            Err(_elapsed) => break limit.map_or(CloseReason::IdleTimeout, |(_, why)| why),
+            Ok(Err(e)) => break CloseReason::ReadError(e.kind()),
+            Ok(Ok(0)) => break CloseReason::PeerClosed,
+            Ok(Ok(n)) => {
+                let Some(bytes) = chunk.get(..n) else {
+                    break CloseReason::Protocol;
+                };
+                if let Err(e) = decoder.push(bytes) {
+                    service.protocol_error(&ctx, "bad record marking");
+                    break CloseReason::Record(e);
+                }
+            }
+        }
+    };
+
+    let graceful = matches!(reason, CloseReason::PeerClosed | CloseReason::Shutdown);
+    if !graceful {
+        tasks.abort_all();
+    }
+    drop(tx);
+    while tasks.join_next().await.is_some() {}
+    let end = match writer_end {
+        Some(end) => end,
+        None if graceful => (&mut writer).await.unwrap_or(WriteEnd::Error),
+        None => {
+            writer.abort();
+            WriteEnd::Done
+        }
+    };
+    if graceful && end != WriteEnd::Done {
+        return write_reason(end);
+    }
+    reason
+}

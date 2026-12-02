@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! A minimal rpcbind (RFC 1833; WP-MB2: R-MB2-16): versions 2 to 4, NULL, GETPORT (v2) and
+//! GETADDR (v3, v4), read-only, TCP only, zone bound.
+//!
+//! The registry is not writable (SET, UNSET, CALLIT and DUMP are `PROC_UNAVAIL`) and answers only
+//! for NFS v3 and MOUNT v3. The port is the one of the first `nfs` listener whose bound zones
+//! include the caller's zone; no such listener, or any other question, answers "not registered"
+//! (port 0, an empty universal address).
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use crate::export::PortTable;
+use crate::mount::{MOUNT_PROGRAM, MOUNT_VERSION};
+use crate::nfs::{NFS_PROGRAM, NFS_VERSION};
+use crate::program::{CallCtx, ProcOutcome, Program, ProgramFuture};
+use crate::xdr::{XdrError, XdrReader, XdrWriter};
+
+/// The rpcbind program number.
+pub const RPCBIND_PROGRAM: u32 = 100_000;
+/// `IPPROTO_TCP` as portmap v2 spells the protocol.
+pub const IPPROTO_TCP: u32 = 6;
+/// Longest netid, address or owner string in a v3/v4 `rpcb` (a bound of this decoder).
+pub const MAX_RPCB_STRING: usize = 255;
+
+const PROC_NULL: u32 = 0;
+const PROC_GETPORT_OR_GETADDR: u32 = 3;
+
+/// A decoded portmap v2 `GETPORT` argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PmapMapping {
+    /// Program number.
+    pub program: u32,
+    /// Version.
+    pub version: u32,
+    /// Protocol (6 = TCP, 17 = UDP).
+    pub protocol: u32,
+    /// Port (ignored in a query).
+    pub port: u32,
+}
+
+/// Decodes the v2 `GETPORT` argument.
+///
+/// # Errors
+///
+/// An XDR error for truncation or trailing bytes.
+pub fn decode_getport(args: &[u8]) -> Result<PmapMapping, XdrError> {
+    let mut r = XdrReader::new(args);
+    let m = PmapMapping {
+        program: r.u32()?,
+        version: r.u32()?,
+        protocol: r.u32()?,
+        port: r.u32()?,
+    };
+    r.finish()?;
+    Ok(m)
+}
+
+/// A decoded v3/v4 `rpcb` argument of `GETADDR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rpcb {
+    /// Program number.
+    pub program: u32,
+    /// Version.
+    pub version: u32,
+    /// Network id (`tcp`, `tcp6`, `udp`, ...), at most [`MAX_RPCB_STRING`] bytes.
+    pub netid: Vec<u8>,
+    /// The caller's address (ignored by this server).
+    pub addr_len: usize,
+    /// The caller's owner string length (ignored).
+    pub owner_len: usize,
+}
+
+/// Decodes the v3/v4 `GETADDR` argument.
+///
+/// # Errors
+///
+/// An XDR error for a string over [`MAX_RPCB_STRING`] bytes, truncation or trailing bytes.
+pub fn decode_getaddr(args: &[u8]) -> Result<Rpcb, XdrError> {
+    let mut r = XdrReader::new(args);
+    let program = r.u32()?;
+    let version = r.u32()?;
+    let netid = r.string(MAX_RPCB_STRING)?.to_vec();
+    let addr_len = r.string(MAX_RPCB_STRING)?.len();
+    let owner_len = r.string(MAX_RPCB_STRING)?.len();
+    r.finish()?;
+    Ok(Rpcb {
+        program,
+        version,
+        netid,
+        addr_len,
+        owner_len,
+    })
+}
+
+/// The universal address `host.p1.p2` of RFC 1833 for `ip` and `port` (`p1 = port / 256`).
+#[must_use]
+pub fn universal_address(ip: IpAddr, port: u16) -> String {
+    format!("{ip}.{}.{}", port >> 8, port & 0xff)
+}
+
+fn registered(program: u32, version: u32) -> bool {
+    (program == NFS_PROGRAM && version == NFS_VERSION)
+        || (program == MOUNT_PROGRAM && version == MOUNT_VERSION)
+}
+
+/// The rpcbind program.
+#[derive(Debug)]
+pub struct RpcbindProgram {
+    ports: Arc<PortTable>,
+}
+
+impl RpcbindProgram {
+    /// The program answering from `ports`.
+    #[must_use]
+    pub fn new(ports: Arc<PortTable>) -> Self {
+        Self { ports }
+    }
+
+    fn getport(&self, ctx: &CallCtx, args: &[u8]) -> ProcOutcome {
+        let Ok(m) = decode_getport(args) else {
+            return ProcOutcome::GarbageArgs;
+        };
+        let port = if m.protocol == IPPROTO_TCP && registered(m.program, m.version) {
+            self.ports.port_for_zone(&ctx.conn.zone).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut w = XdrWriter::new();
+        w.u32(u32::from(port));
+        w.finish()
+            .map_or(ProcOutcome::SystemErr, ProcOutcome::Results)
+    }
+
+    fn getaddr(&self, ctx: &CallCtx, args: &[u8]) -> ProcOutcome {
+        let Ok(q) = decode_getaddr(args) else {
+            return ProcOutcome::GarbageArgs;
+        };
+        let local = nerofs_core::net::canonical(ctx.conn.local.ip());
+        let family_matches = match q.netid.as_slice() {
+            b"tcp" => local.is_ipv4(),
+            b"tcp6" => local.is_ipv6(),
+            _ => false,
+        };
+        let address = if family_matches && registered(q.program, q.version) {
+            self.ports
+                .port_for_zone(&ctx.conn.zone)
+                .map(|port| universal_address(local, port))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut w = XdrWriter::new();
+        w.string(address.as_bytes());
+        w.finish()
+            .map_or(ProcOutcome::SystemErr, ProcOutcome::Results)
+    }
+}
+
+impl Program for RpcbindProgram {
+    fn number(&self) -> u32 {
+        RPCBIND_PROGRAM
+    }
+
+    fn versions(&self) -> (u32, u32) {
+        (2, 4)
+    }
+
+    fn call<'a>(&'a self, ctx: &'a CallCtx, procedure: u32, args: &'a [u8]) -> ProgramFuture<'a> {
+        Box::pin(async move {
+            match (procedure, ctx.version) {
+                (PROC_NULL, _) => match XdrReader::new(args).finish() {
+                    Ok(()) => ProcOutcome::Results(Vec::new()),
+                    Err(_) => ProcOutcome::GarbageArgs,
+                },
+                (PROC_GETPORT_OR_GETADDR, 2) => self.getport(ctx, args),
+                (PROC_GETPORT_OR_GETADDR, _) => self.getaddr(ctx, args),
+                _ => ProcOutcome::ProcUnavail,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::{decode_getaddr, decode_getport, universal_address};
+    use crate::xdr::XdrWriter;
+
+    #[test]
+    fn golden_getport_argument() {
+        let mut w = XdrWriter::new();
+        w.u32(100_003).u32(3).u32(6).u32(0);
+        let bytes = w.finish().unwrap();
+        assert_eq!(
+            bytes,
+            [0, 1, 0x86, 0xa3, 0, 0, 0, 3, 0, 0, 0, 6, 0, 0, 0, 0]
+        );
+        let m = decode_getport(&bytes).unwrap();
+        assert_eq!(
+            (m.program, m.version, m.protocol, m.port),
+            (100_003, 3, 6, 0)
+        );
+        assert!(decode_getport(&bytes[..15]).is_err());
+        let mut long = bytes.clone();
+        long.extend([0; 4]);
+        assert!(decode_getport(&long).is_err());
+    }
+
+    #[test]
+    fn golden_getaddr_argument() {
+        let mut w = XdrWriter::new();
+        w.u32(100_005)
+            .u32(3)
+            .string(b"tcp")
+            .string(b"")
+            .string(b"root");
+        let bytes = w.finish().unwrap();
+        assert_eq!(
+            bytes,
+            [
+                0, 1, 0x86, 0xa5, 0, 0, 0, 3, // program, version
+                0, 0, 0, 3, b't', b'c', b'p', 0, // netid
+                0, 0, 0, 0, // addr
+                0, 0, 0, 4, b'r', b'o', b'o', b't', // owner
+            ]
+        );
+        let q = decode_getaddr(&bytes).unwrap();
+        assert_eq!(
+            (q.program, q.version, q.netid.as_slice()),
+            (100_005, 3, &b"tcp"[..])
+        );
+        let mut w = XdrWriter::new();
+        w.u32(1).u32(1).string(&[b'x'; 256]).string(b"").string(b"");
+        assert!(decode_getaddr(&w.finish().unwrap()).is_err());
+        assert!(decode_getaddr(&bytes[..bytes.len() - 4]).is_err());
+    }
+
+    #[test]
+    fn universal_addresses() {
+        assert_eq!(
+            universal_address(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 2049),
+            "192.168.1.10.8.1"
+        );
+        assert_eq!(
+            universal_address(IpAddr::V4(Ipv4Addr::LOCALHOST), 111),
+            "127.0.0.1.0.111"
+        );
+        assert_eq!(
+            universal_address(IpAddr::V6(Ipv6Addr::LOCALHOST), 65535),
+            "::1.255.255"
+        );
+    }
+}
