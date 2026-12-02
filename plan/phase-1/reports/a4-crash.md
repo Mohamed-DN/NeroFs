@@ -59,9 +59,19 @@ above the 10 000 of A4.
 - The VFS simulated sweep's 10 000-point run was on the dev VM (destroyed 2026-12-02); the
   nightly workflow is configured to repeat it with 100 000 points every day, but it has not run yet.
   The 10 000-point sweep is rerun on the lab VM at the exit commit.
-  Exit-commit rerun: pending (the numbers are added here when the run finishes).
+  Exit-commit rerun (lab VM, `72862fa`, seed 20261202): 10 000 crash points passed (4.3 s).
 - Retained logs: most rows above have no committed run log; their source is this report and the
   ledger (`plan/phase-1/LEDGER.md`). Only the power-cut output (above) is quoted verbatim.
 - The io_uring runs (300 kills, 200 power cuts, WP-1.7b) were made at `db9afbd`, before the sync
-  change of `53ad400`; they are repeated at the exit commit and added here (pending).
+  change of `53ad400`. They were repeated at the exit commit `72862fa` (lab VM, 2026-12-02), after
+  the G6 fixes, together with the pool:
+  - pool, SIGKILL: 1 000 kills, 1 144 716 operations checked, 40 858 checkpoints, 58 936
+    retirements, peak 755 MiB; zero lost acknowledgements;
+  - io_uring, SIGKILL: 300 kills, 341 850 operations checked, 11 900 checkpoints, 17 569
+    retirements, peak 672 MiB; zero lost acknowledgements;
+  - pool, dm-flakey: 200 cuts (seed 20261204), 9 cuts lost reported non-durable operations (25),
+    21 of 600 unsynced canaries survived (bound 10 %), cut mean 80 ms, restore mean 229 ms;
+  - io_uring, dm-flakey: 200 cuts (seed 20261204), 8 cuts lost reported non-durable operations
+    (35), 15 of 600 unsynced canaries survived, cut mean 81 ms, restore mean 238 ms;
+  - property test (A3): 10 000 sequences of 60 operations agree with the model.
 - Hard links, symlinks and xattrs are not in Phase 1's VFS and so not in these harnesses.
