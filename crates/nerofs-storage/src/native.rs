@@ -661,6 +661,78 @@ impl NativePlane {
         self.backend.truncate(ctx, &file.io, len)
     }
 
+    /// The soft `RLIMIT_FSIZE` limit, or `i64::MAX` (`off_t` is signed) when there is none: the
+    /// largest file size a process may create without raising `SIGXFSZ`.
+    #[must_use]
+    pub fn fsize_limit() -> u64 {
+        rustix::process::getrlimit(rustix::process::Resource::Fsize)
+            .current
+            .map_or(u64::MAX >> 1, |c| c.min(u64::MAX >> 1))
+    }
+
+    /// Measures the largest file size the host file system accepts (R-1.8-6): the largest
+    /// `len` for which `ftruncate` succeeds on a scratch file created at `scratch` (a name in
+    /// the plane's root that nothing else uses; a leftover from an earlier crash is replaced).
+    /// The scratch file is sparse and removed again; nothing is synced.
+    ///
+    /// The probe never goes above the soft `RLIMIT_FSIZE` limit, because a call past it raises
+    /// `SIGXFSZ`, whose default action ends the process. With no limit it stops at `i64::MAX`
+    /// (`off_t` is signed). A host limit that changes later (a remount) is not seen.
+    ///
+    /// Must not be called from a pool worker thread (it waits for the backend, as `setattr`).
+    ///
+    /// # Errors
+    ///
+    /// Host errors from creating, sizing or removing the scratch file, and
+    /// [`ErrorKind::InvalidArgument`] if the host refuses every size above 0.
+    pub fn probe_max_file_size(&self, ctx: IoContext, scratch: &RelPath) -> Result<u64> {
+        let cap = Self::fsize_limit();
+        let file = match self.create(scratch, 0o600) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                self.unlink(scratch)?;
+                self.create(scratch, 0o600)?
+            }
+            other => other?,
+        };
+        let found = self.search_max_len(ctx, &file, cap);
+        let removed = self.unlink(scratch);
+        let max = found?;
+        removed?;
+        if max == 0 && cap > 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "the host file system refused every file size above 0",
+            ));
+        }
+        Ok(max)
+    }
+
+    /// The largest `len <= cap` that `ftruncate` accepts, by bisection (sizes only fail
+    /// monotonically: if `len` is refused, so is every larger one).
+    fn search_max_len(&self, ctx: IoContext, file: &NativeFile, cap: u64) -> Result<u64> {
+        let fits = |len: u64| -> Result<bool> {
+            match self.set_len(ctx, file, len)?.wait() {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == ErrorKind::InvalidArgument => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+        if fits(cap)? {
+            return Ok(cap);
+        }
+        // Invariant: `lo` is accepted (0 always is), `hi` is refused.
+        let (mut lo, mut hi) = (0u64, cap);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid)? {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(lo)
+    }
+
     /// Reserves space in an open file without changing its size.
     ///
     /// # Errors

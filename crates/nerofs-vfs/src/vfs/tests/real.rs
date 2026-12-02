@@ -101,6 +101,7 @@ use super::crash::model_next;
 use super::{
     DATASET, START_NANOS, acks_durably, engine_counts, env_count, model_state, run_vfs, vfs_state,
 };
+use crate::data::DataStore as _;
 use crate::data_native::NativeData;
 use crate::model::{self, Model, Op, Outcome, SetAttr};
 use crate::vfs::{ApplierMode, Vfs, VfsOptions};
@@ -598,6 +599,76 @@ fn real_stack_agrees_with_the_model_and_recovers() {
     drop(v);
     let v = open_real(&layout, dyn_clock, ApplierMode::Manual);
     assert_eq!(vfs_state(&v).unwrap(), model_state(&m));
+}
+
+/// R-1.8-6: a size or write end above what the host file system takes is refused before it is
+/// logged, so the dataset stays healthy and reopens (ext4 with 4 KiB blocks caps a file at
+/// 16 TiB; on a file system with no limit below `MAX_FILE_SIZE` there is nothing to refuse and
+/// the test says so and returns; `NEROFS_VFS_KILL_DIR` points it at the disk to test).
+#[test]
+fn a_size_above_the_host_limit_is_refused_and_the_dataset_stays_healthy() {
+    let tmp = match std::env::var_os("NEROFS_VFS_KILL_DIR") {
+        Some(b) => tempfile::tempdir_in(b).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let layout = Layout::under(tmp.path());
+    prepare(&layout);
+    let host_max = NativeData::open(&layout.data, DATASET, io_backend())
+        .unwrap()
+        .max_file_size();
+    eprintln!("host maximum file size: {host_max}");
+    if host_max >= crate::record::MAX_FILE_SIZE {
+        eprintln!("no host limit below MAX_FILE_SIZE here: nothing to refuse, skipped");
+        return;
+    }
+    let clock = Arc::new(ManualClock::new(START_NANOS));
+    let dyn_clock: Arc<dyn Clock> = Arc::clone(&clock) as Arc<dyn Clock>;
+    let v = open_real(&layout, Arc::clone(&dyn_clock), ApplierMode::Thread);
+    let f = v.create(InodeId::ROOT, b"f", 0o644, 0, 0).unwrap().ino;
+    v.write(f, 0, b"before", Durability::LocalDurable).unwrap();
+    let last = v.last_lsn();
+    let grow = crate::vfs::SetAttr {
+        size: Some(host_max + 1),
+        ..crate::vfs::SetAttr::default()
+    };
+    assert_eq!(
+        v.setattr(f, grow).unwrap_err().kind(),
+        nerofs_core::ErrorKind::InvalidArgument
+    );
+    for class in [Durability::Volatile, Durability::LocalDurable] {
+        assert_eq!(
+            v.write(f, host_max, b"x", class).unwrap_err().kind(),
+            nerofs_core::ErrorKind::InvalidArgument
+        );
+    }
+    assert_eq!(v.last_lsn(), last, "nothing was logged");
+    // The largest accepted size is applied by the host (sparse), and the dataset stays healthy.
+    let top = crate::vfs::SetAttr {
+        size: Some(host_max),
+        ..crate::vfs::SetAttr::default()
+    };
+    assert_eq!(v.setattr(f, top).unwrap().size, host_max);
+    v.setattr(
+        f,
+        crate::vfs::SetAttr {
+            size: Some(6),
+            ..crate::vfs::SetAttr::default()
+        },
+    )
+    .unwrap();
+    v.write(f, 6, b"-after", Durability::LocalDurable).unwrap();
+    v.sync().unwrap();
+    for _ in 0..500 {
+        if v.applied_lsn().unwrap() == v.last_lsn() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(v.failures().is_empty(), "{:?}", v.failures());
+    v.close().unwrap();
+    let v = open_real(&layout, dyn_clock, ApplierMode::Manual);
+    assert!(v.failures().is_empty());
+    assert_eq!(v.read(f, 0, 100).unwrap(), b"before-after");
 }
 
 /// The child: runs the operations it reads on stdin, forever.
