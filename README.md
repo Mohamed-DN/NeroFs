@@ -7,9 +7,15 @@ same data** over **SMB 3.1.1, NFSv3/v4.x, S3, WebDAV and SFTP**, with one identi
 model, deny-by-default access over private LAN and the NeroNet fabric, and a documented durability
 promise for every acknowledged write.
 
-> **Status: Phase 1 — foundation.** The Cargo workspace, the CI integrity gate, the core types
-> (ids, errors, config decoder, durability classes, determinism seams) and the crash-tested
-> write-ahead journal exist; no file service or protocol is implemented yet, so every product
+> **Status: Phase 1 — foundation, in its exit review.** What exists: the Cargo workspace and the CI
+> integrity gate; the core types (ids, errors, config decoder, durability classes, determinism
+> seams); the crash-tested write-ahead journal; the metadata engine (redb 5 behind a tested
+> contract); the storage plane (a blocking-pool backend and an opt-in io_uring backend, the first
+> `unsafe` code, confined to one module; confined access to one local directory); a minimal VFS core
+> (11 operations through the journal, tested against a reference model); and the harnesses: property
+> tests, simulated crashes, SIGKILL loops, dm-flakey power cuts, fuzz targets and a benchmark
+> harness. Still pending in Phase 1: the 24 h fuzz report, the io_uring benchmark and the owner
+> sign-off. No network protocol or user-facing file service is implemented, so every product
 > feature is *Planned*. Every controller decision is logged in
 > [`plan/DECISIONS.md`](plan/DECISIONS.md).
 > How the work is staged and checked: [`docs/EXECUTION_PLAN.md`](docs/EXECUTION_PLAN.md).
@@ -319,7 +325,7 @@ Later crates: `nerofs-smb` (Phase 3), `nerofs-s3`, `nerofs-webdav`, `nerofs-sftp
 
 Main technology choices (provisional until benchmarked): **tokio** for networking, a pluggable I/O
 backend (thread pool by default, io_uring optional), **aws-lc-rs + rustls** for crypto, metadata
-engine **redb 5** (Phase 1 spike, ADR-0004 amendment). Reasons and rejected options:
+engine **redb 5** (Phase 1 spike, ADR-0004 amendment, owner review pending). Reasons and rejected options:
 [technology evaluation](docs/RUST_TECHNOLOGY_EVALUATION.md).
 
 ## 11. Deployment

@@ -74,3 +74,21 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   acknowledgement. Nightly CI workflow (`.github/workflows/nightly.yml`) running the long crash
   and property harnesses. Reports for A3 (property test vs model) and A4 (crash evidence) in
   `plan/phase-1/reports/`.
+- 2026-12-02 — WP-1.6 (evidence): property test against the reference model (A3, 10 000 sequences ×
+  60 and × 400 operations, zero divergence) and the 24 h fuzz run of the five decoder targets
+  (A6, started at `0ec2a2e`; report pending); the nightly workflow has not run yet.
+- 2026-12-02 — WP-1.7b (`nerofs-storage`, `tools/bench/`): opt-in io_uring `IoBackend`
+  (`UringBackend`, cargo feature `io-uring`, Linux only, off by default) with the contract of the
+  blocking pool (ordering, sticky sync failure, back-pressure, drain on drop); the first `unsafe`
+  code, three blocks in `uring.rs`, the only module in `scripts/unsafe-allowlist.txt` and listed in
+  `docs/SECURITY_ARCHITECTURE.md` §9; threat TM-SC-08. The backend test suite runs on both backends,
+  plus 15 io_uring-specific tests; CI runs the storage suite and the VFS real-file tests on io_uring
+  without a skip. Benchmark program `io_backend_bench` and runner `tools/bench/io-backend.sh`
+  (pool with 4 and 16 threads against io_uring); the lab-VM run and ADR-0013 are pending.
+- 2026-12-02 — Phase 1 exit review (G6), documentation and tooling: `plan/phase-1/reports/m1-evidence.md`
+  (evidence per exit criterion); `cargo deny check advisories` stands in for `cargo audit` and the
+  SBOM moves to the first release (R-1.8-9); licence headers on scripts and workflows, checked by
+  `scripts/check-headers.sh`; `tools/bench/run.sh` no longer records the device name and
+  `scrub.sh` catches dash-doubled volume names; the owner's direct commits are exempt from the DCO
+  check (R-1.8-11); corrected claims about redb's recovery and point reads in the spike report and
+  ADR-0004; Phase 2/3 backlog items B-P2-01…11 and B-P3-01…02.
