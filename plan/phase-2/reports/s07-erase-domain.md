@@ -2,8 +2,8 @@
 
 - Date: 2026-12-02 · Author: agent (spike S-07) · For: owner review at Phase 2 step 2.0
 - Decision proposed: **ADR-0014** (`docs/adr/0014-erase-domains-encryption-and-dedup.md`), status Proposed
-- Model: `spikes/s07-erase-domain/` (std-only Rust; **not yet executed**: this machine has no Rust
-  toolchain, so it runs later on the lab VM)
+- Model: `spikes/s07-erase-domain/` (std-only Rust; executed on the lab VM on 2026-12-02: 9 of 9 tests pass, `cargo run` exits 0;
+  raw output in `spikes/s07-erase-domain/output.txt`)
 - Backlog: S-07 (I-12, I-21, I-31; R2-01). `BACKLOG.md` §5 has no status column, so it is not
   edited
 
@@ -80,11 +80,12 @@ run, as for the metadata-engine spike.
 
 ## 4. Results
 
-**Not yet executed.** Everything below comes from reasoning over the model code and the design. No
-number in this section is a measurement. The model's tests encode these expectations; if a run
-disagrees, the run wins and this section is corrected.
+**Executed 2026-12-02 on the lab VM** (output: `spikes/s07-erase-domain/output.txt`). The run
+agrees with the expectations below: the erase claim HOLDS for `proposed` and FAILS for
+`proposed-no-roll`, `plain-hash-dataset` and `convergent`. The numbers are counts in the model,
+not measurements of a system.
 
-### 4.1 Expected model outcome
+### 4.1 Model outcome (expected, confirmed by the 2026-12-02 run)
 
 | Check | proposed | proposed-no-roll | plain-hash-dataset | convergent |
 |---|---|---|---|---|
