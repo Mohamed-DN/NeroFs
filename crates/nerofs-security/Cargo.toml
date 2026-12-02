@@ -11,6 +11,13 @@ publish.workspace = true
 
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
+nerofs-core = { path = "../nerofs-core" }
+# Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
+tracing = "=0.1.44"
+
+[dev-dependencies]
+nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["std", "registry"] }
 
 [lints]
 workspace = true
