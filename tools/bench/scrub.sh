@@ -25,8 +25,17 @@ user="$(id -un)"
 home="$HOME"
 status=0
 
+# device-mapper doubles every dash in a volume name (vg--name-lv--name), so a host name with a
+# dash also appears in its doubled form; both forms are substituted and checked.
+host2="${host//-/--}"
+user2="${user//-/--}"
+
+pairs=("home:$home" "host:$host" "user:$user")
+[[ $host2 == "$host" ]] || pairs+=("host:$host2")
+[[ $user2 == "$user" ]] || pairs+=("user:$user2")
+
 args=()
-for pair in "home:$home" "host:$host" "user:$user"; do
+for pair in "${pairs[@]}"; do
     name="${pair%%:*}"
     val="${pair#*:}"
     if (( ${#val} < 3 )); then
@@ -48,7 +57,7 @@ ip_re='\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b'
 for dir in "$@"; do
     while IFS= read -r -d '' f; do
         sed -i "${args[@]}" "$f"
-        for needle in "$host" "$user" "$home"; do
+        for needle in "$host" "$user" "$home" "$host2" "$user2"; do
             if (( ${#needle} >= 3 )) && grep -qwF -e "$needle" "$f"; then
                 echo "scrub: leftover identifier in $f" >&2
                 status=1
