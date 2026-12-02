@@ -37,15 +37,17 @@ two on the lab VM, so that ADR-0003's default is confirmed or amended by measure
   does (R-1.4-18); a full inbox blocks the submitter (WP-1.4 ruling 3). An `eventfd` with a read
   always queued on the ring wakes the thread for new requests.
 - **R-1.7b-3 (operations).** `read_at`, `write_at` and `sync` (`fdatasync`/`fsync`) go through the
-  ring; short transfers are resubmitted for the remainder, `EINTR` and `EAGAIN` are retried, a
-  zero-byte write is `WriteZero`, every other errno goes through the WP-1.4 table (`errno.rs`).
+  ring; short transfers are resubmitted for the remainder, `EINTR` on a transfer is retried
+  (never on a sync; fix round 1), a zero-byte write is `WriteZero`, every other errno goes
+  through the WP-1.4 table (`errno.rs`).
   `truncate`, `allocate`, and every operation on a host file without a file descriptor (test
   doubles), run inline on the ring thread with the same `exec_*` code as the pool. Why: they are
   rare in the data path, and `IORING_OP_FTRUNCATE` needs kernel 6.9. Cost if wrong: a slow
   truncate stalls the ring for its duration.
 - **R-1.7b-4 (sync ordering and failure).** A sync waits in the ring thread (never blocking it)
-  until every mutation registered before its ticket has finished and no other sync of the same
-  file is in flight; then the failed state is checked and the sync is submitted. A sync error,
+  until every mutation registered before its ticket has finished and it holds its file's sync
+  slot, which syncs on every backend share (fix round 1); then the failed state is checked and
+  the sync is submitted. A sync error,
   or a sync whose outcome is lost (thread exit, panic), fails the file and its latch (INV-2,
   R-1.4-16). While some sync waits on mutations of another backend, the ring wakes at least
   every millisecond to re-check.
@@ -67,9 +69,10 @@ two on the lab VM, so that ADR-0003's default is confirmed or amended by measure
   (`NEROFS_VFS_IO_BACKEND=uring`). If io_uring is unavailable on a runner, these tests fail;
   they never skip.
 - **R-1.7b-9 (benchmark).** The benchmark drives `IoBackend` directly (not fio): random 4 KiB
-  reads and writes at queue depths 1, 8 and 32, 1 MiB sequential writes and reads, and a
-  write+`fdatasync` loop (the journal's pattern), on the lab VM's ext4 data disk, page cache
-  dropped before each read scenario, 3 runs per point, alone on the VM (no fuzz or other run).
+  reads and writes at queue depths 1, 8 and 32, 1 MiB sequential writes and reads at depth 8,
+  and a write+`fdatasync` loop (the journal's pattern), on the lab VM's ext4 data disk; dirty
+  pages written back and the page cache dropped before every run, the backend order rotated per
+  run, 5 runs per point, alone on the VM (no fuzz or other run).
   Output: one CSV row per run (ops/s, MiB/s, p50/p99/p99.9 latency) plus the environment capture
   of `tools/bench/` (R-1.7a). The default backend changes only if io_uring wins by ≥ 15 % on the
   journal pattern or the random-read pattern without losing > 5 % elsewhere (ADR-0013 records
@@ -81,3 +84,43 @@ two on the lab VM, so that ADR-0003's default is confirmed or amended by measure
 2. G2: Opus review with integrity and security tags; every `unsafe` block justified.
 3. Benchmark raw data committed; ADR-0013 Accepted by the controller (owner delegation); A8 row
    in the ledger.
+
+## 4. Fix round 1 rulings (G2 review of `6714b8a`, controller)
+
+The Opus G2 review (Spec ❌, Integrity/Security: changes needed; 0 Critical, 9 Important,
+13 Minor) found the memory-safety core sound and the contract divergent in places. Rulings
+(logged as R-1.7b-10…13; the others amend the text above):
+
+- **I-1** The ring exits only when the inbox is closed *and* empty; with requests left in the
+  inbox and nothing in flight it loops without waiting (a consumed wake-up must not stall it).
+- **I-2** A ring sync is never retried: every negative result fails the file, as the pool.
+- **I-3 → R-1.7b-10.** Each `IoFile` has one sync slot (`sync_busy` + condvar) shared by every
+  backend: the pool claims it blocking, the ring with `try_claim_sync` (parking the sync while
+  it is held). The outcome is recorded before the slot is released.
+- **I-4 → R-1.7b-11.** `NativePlane::open_regular` clears `O_NONBLOCK` once the regular file is
+  verified; `EAGAIN` on a ring transfer is an error, only `EINTR` is retried.
+- **I-5** `UringBackend::new` returns `Unsupported` unless the kernel has `IORING_FEAT_EXT_ARG`
+  (5.11) and the read, write and fsync opcodes (probe); `ENOMEM` at setup (older kernels'
+  `RLIMIT_MEMLOCK`) is `Unsupported` too (M-13); fewer than 2 entries is `InvalidArgument` (M-2);
+  a failing eventfd read backs off instead of spinning.
+- **I-6 → R-1.7b-12.** The descriptor is no longer a `HostFile` method: `IoFile` records it at
+  registration only when the host is a `std::fs::File` (downcast), so no safe implementation
+  can hand the ring an arbitrary number.
+- **I-7** New ring tests: 64 concurrent ring syncs on a failing file (one error, 63 `ReadOnly`),
+  a ring and a pool syncing one failing file (serialised), a sync that unwinds on the ring
+  thread, a drop with inline requests queued behind a full ring (nothing failed, latch clean),
+  the abnormal exit through a test hook (every waiter answered, the file failed, later submits
+  refused), and the blocking descriptors of the native plane. Short writes on a regular file
+  cannot be provoked portably; their path is the short-read path's twin.
+- **I-8, I-9, M-8, M-10 → R-1.7b-13.** The benchmark waits for the oldest request *before*
+  submitting (depth exactly as stated); dirty pages are written back and the cache dropped
+  before every run (no `sudo -n`, no run); the backend order rotates per run; the mount capture
+  omits the device; the latency method and what `rand-write-4k` measures are documented.
+- **M-1, M-3, M-5, M-6, M-12** A request whose entry cannot be built is failed, never left
+  counted in flight; a zero-length read completes without a request; the table leaks the file
+  handle of an in-flight request too and fails only writes and syncs; the eventfd buffer is a raw
+  allocation, freed only after its read was reaped; tests assert the mapped error kinds.
+- **M-4** The ring takes from the inbox only what it can start soon (`limit − live + 8`, bounded
+  by the queue depth minus what it already holds), and `queued()` documents the remainder.
+- **M-7, M-9, M-11** Documented (module docs, R-1.7b-9 text); the threat-model entry and
+  ADR-0013 come with the benchmark results.

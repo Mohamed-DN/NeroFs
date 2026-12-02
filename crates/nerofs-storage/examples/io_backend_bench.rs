@@ -18,7 +18,11 @@
 //! `seq-write-1m` (a fresh file, 1 MiB blocks, one `fdatasync` at the end, counted), and
 //! `journal-4k` (append 4 KiB, then `fdatasync`, one at a time: the journal's pattern; the queue
 //! depth must be 1). `queue_depth` requests are kept in flight; a request's latency is the time
-//! from its submission to the return of its wait, waited in submission order.
+//! from its submission to the return of its wait, waited in submission order. Waiting in submission
+//! order adds head-of-line time to a request that finished before an older one, so p99 and
+//! p99.9 at queue depths above 1 overstate service latency; throughput and depth-1 latency are
+//! not affected. `rand-write-4k` is buffered and never synced: it measures the page-cache copy
+//! and dirty-page throttling of each backend, not the disk.
 
 #![allow(
     clippy::unwrap_used,
@@ -94,11 +98,14 @@ impl<T> Window<T> {
         }
     }
 
-    /// Adds a request; waits for the oldest first if the window is full.
-    fn push(&mut self, submitted: Instant, p: Pending<T>) -> Res<()> {
+    /// Waits for the oldest request if the window is full, then submits one more, so at most
+    /// `depth` requests are ever outstanding (WP-1.7b G2 I-8).
+    fn submit(&mut self, f: impl FnOnce() -> Res<Pending<T>>) -> Res<()> {
         if self.queue.len() >= self.depth {
             self.pop()?;
         }
+        let submitted = Instant::now();
+        let p = f()?;
         self.queue.push_back((submitted, p));
         Ok(())
     }
@@ -181,7 +188,7 @@ fn run(
                 } else {
                     ((rng.next() % blocks_4k) * BLOCK_4K as u64, BLOCK_4K)
                 };
-                w.push(Instant::now(), b.read_at(ctx(), &file, at, len)?)?;
+                w.submit(|| Ok(b.read_at(ctx(), &file, at, len)?))?;
                 ops += 1;
                 bytes += len as u64;
             }
@@ -194,7 +201,7 @@ fn run(
             while start.elapsed() < deadline {
                 let at = (rng.next() % blocks_4k) * BLOCK_4K as u64;
                 let data = vec![(ops % 251) as u8; BLOCK_4K];
-                w.push(Instant::now(), b.write_at(ctx(), &file, at, data)?)?;
+                w.submit(|| Ok(b.write_at(ctx(), &file, at, data)?))?;
                 ops += 1;
                 bytes += BLOCK_4K as u64;
             }
@@ -207,7 +214,7 @@ fn run(
             let mut at = 0u64;
             while start.elapsed() < deadline {
                 let data = vec![(ops % 251) as u8; BLOCK_1M];
-                w.push(Instant::now(), b.write_at(ctx(), &file, at, data)?)?;
+                w.submit(|| Ok(b.write_at(ctx(), &file, at, data)?))?;
                 at += BLOCK_1M as u64;
                 ops += 1;
                 bytes += BLOCK_1M as u64;

@@ -174,7 +174,7 @@ fn a_failed_ring_sync_fails_the_file_once_and_for_good() {
         .unwrap()
         .wait()
         .unwrap_err();
-    assert_ne!(err.kind(), ErrorKind::ReadOnly, "{err}");
+    assert_eq!(err.kind(), ErrorKind::InvalidArgument, "EINVAL: {err}");
     assert!(file.is_failed());
     for kind_ in [SyncKind::Data, SyncKind::All] {
         assert_eq!(
@@ -200,7 +200,7 @@ fn a_ring_write_error_reaches_its_waiter_and_does_not_fail_the_file() {
         .unwrap()
         .wait()
         .unwrap_err();
-    assert_ne!(err.kind(), ErrorKind::ReadOnly, "{err}");
+    assert_eq!(err.kind(), ErrorKind::Io, "EBADF: {err}");
     assert!(!file.is_failed(), "only a sync failure fails a file");
     assert_eq!(b.read_at(ctx(), &file, 0, 8).unwrap().wait().unwrap(), b"x");
 }
@@ -331,4 +331,222 @@ fn invalid_ranges_are_refused_before_queueing() {
         kind(b.allocate(ctx(), &file, 0, 0)),
         ErrorKind::InvalidArgument
     );
+}
+
+#[test]
+fn files_opened_by_the_native_plane_have_blocking_descriptors() {
+    // I-4: a reopened file must not keep the O_NONBLOCK of its open, or io_uring could answer
+    // EAGAIN forever on a file system without FMODE_NOWAIT.
+    let b: Arc<dyn IoBackend> = Arc::new(ring(8, 16));
+    let sb = super::Sandbox::new();
+    let plane = sb.plane(crate::ResolvePolicy::Auto, Arc::clone(&b));
+    let path = crate::RelPath::try_from("f").unwrap();
+    plane.create(&path, 0o600).unwrap();
+    for access in [crate::Access::Read, crate::Access::ReadWrite] {
+        let f = plane.open_file(&path, access).unwrap();
+        let fd = f.io().raw_fd().unwrap();
+        // The descriptor's flags as the kernel reports them in /proc.
+        let flags = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+        let octal = flags
+            .lines()
+            .find_map(|l| l.strip_prefix("flags:"))
+            .unwrap()
+            .trim();
+        let bits = u32::from_str_radix(octal, 8).unwrap();
+        assert_eq!(
+            bits & rustix::fs::OFlags::NONBLOCK.bits(),
+            0,
+            "{access:?} descriptor is O_NONBLOCK ({octal})"
+        );
+    }
+    let f = plane.open_file(&path, crate::Access::ReadWrite).unwrap();
+    b.write_at(ctx(), f.io(), 0, b"blocking".to_vec())
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        b.read_at(ctx(), f.io(), 0, 8).unwrap().wait().unwrap(),
+        b"blocking"
+    );
+}
+
+fn pipe_file() -> (std::io::PipeReader, IoFile) {
+    let (reader, writer) = std::io::pipe().unwrap();
+    (reader, IoFile::new(File::from(OwnedFd::from(writer))))
+}
+
+#[test]
+fn concurrent_ring_syncs_report_the_error_exactly_once() {
+    // The ring version of the fsync suite's test: 64 syncs of one file that fails its first
+    // sync; exactly one waiter sees the error, every other one ReadOnly (never success).
+    let b = Arc::new(ring(16, 128));
+    let (_reader, file) = pipe_file();
+    let start = Arc::new(Barrier::new(64));
+    let handles: Vec<_> = (0..64)
+        .map(|_| {
+            let (b, file, start) = (Arc::clone(&b), file.clone(), Arc::clone(&start));
+            std::thread::spawn(move || {
+                start.wait();
+                b.sync(ctx(), &file, SyncKind::Data).unwrap().wait()
+            })
+        })
+        .collect();
+    let kinds: Vec<ErrorKind> = handles
+        .into_iter()
+        .map(|h| h.join().unwrap().unwrap_err().kind())
+        .collect();
+    let first = kinds.iter().filter(|k| **k != ErrorKind::ReadOnly).count();
+    assert_eq!(first, 1, "{kinds:?}");
+    assert!(kinds.contains(&ErrorKind::InvalidArgument), "{kinds:?}");
+}
+
+#[test]
+fn ring_and_pool_syncs_of_one_file_are_serialised() {
+    // I-3: the sync slot is shared by the backends, so of two syncs that race on a failing file,
+    // one reports the error and the other ReadOnly, whichever backend each ran on.
+    for _ in 0..20 {
+        let ring_b = Arc::new(ring(8, 16));
+        let pool_b = super::pool();
+        let (_reader, file) = pipe_file();
+        let start = Arc::new(Barrier::new(2));
+        let backends: [Arc<dyn IoBackend>; 2] = [ring_b, pool_b];
+        let handles: Vec<_> = backends
+            .into_iter()
+            .map(|b| {
+                let (file, start) = (file.clone(), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    b.sync(ctx(), &file, SyncKind::Data).unwrap().wait()
+                })
+            })
+            .collect();
+        let kinds: Vec<ErrorKind> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap_err().kind())
+            .collect();
+        assert_eq!(
+            kinds.iter().filter(|k| **k == ErrorKind::ReadOnly).count(),
+            1,
+            "{kinds:?}"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct Unwinding;
+
+impl crate::HostFile for Unwinding {
+    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> std::io::Result<usize> {
+        Ok(0)
+    }
+    fn write_at(&self, buf: &[u8], _offset: u64) -> std::io::Result<usize> {
+        Ok(buf.len())
+    }
+    #[allow(clippy::panic, reason = "simulates a host call that unwinds")]
+    fn sync_data(&self) -> std::io::Result<()> {
+        panic!("host sync unwinds");
+    }
+    fn sync_all(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn set_len(&self, _len: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn allocate(&self, _offset: u64, _len: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_sync_that_unwinds_on_the_ring_thread_is_an_error_and_fails_the_file() {
+    let b = ring(8, 16);
+    let file = IoFile::new(Unwinding);
+    let e = b
+        .sync(ctx(), &file, SyncKind::Data)
+        .unwrap()
+        .wait()
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Io);
+    assert!(file.is_failed());
+    assert_eq!(
+        kind(b.sync(ctx(), &file, SyncKind::All).unwrap().wait()),
+        ErrorKind::ReadOnly
+    );
+    // The ring thread survived and serves other files.
+    let other = IoFile::new(tempfile::tempfile().unwrap());
+    b.sync(ctx(), &other, SyncKind::All)
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+#[test]
+fn dropping_the_backend_runs_inline_requests_queued_behind_a_full_ring() {
+    // I-1: a ring of 4 entries (3 in flight), a burst of writes followed by many truncates and
+    // syncs, then a drop. Every request must run; nothing fails and the shared latch stays clean.
+    for _ in 0..20 {
+        let b = ring(4, 16);
+        let latch = crate::FailLatch::new();
+        let host = tempfile::tempfile().unwrap();
+        let file = IoFile::with_latch(host.try_clone().unwrap(), Arc::clone(&latch));
+        let mut pendings = Vec::new();
+        for i in 0..12u64 {
+            pendings.push(
+                b.write_at(ctx(), &file, i * 4096, vec![i as u8; 4096])
+                    .unwrap(),
+            );
+        }
+        for _ in 0..24 {
+            pendings.push(b.truncate(ctx(), &file, 12 * 4096).unwrap());
+        }
+        let syncs: Vec<_> = (0..8)
+            .map(|_| b.sync(ctx(), &file, SyncKind::Data).unwrap())
+            .collect();
+        drop(b);
+        for p in pendings {
+            p.wait().unwrap();
+        }
+        for s in syncs {
+            s.wait().unwrap();
+        }
+        assert!(!latch.is_tripped());
+        assert!(!file.is_failed());
+        assert_eq!(host_bytes(&host).len(), 12 * 4096);
+    }
+}
+
+#[test]
+fn a_ring_thread_that_dies_leaves_no_waiter_hanging_and_fails_what_it_held() {
+    // The abnormal-exit path (R-1.7b-5): the ring thread panics after 3 completions, with
+    // requests in flight, started and queued. Every waiter gets an answer, the file is failed
+    // (a write or sync outcome is unknown), and later submits are refused.
+    let b = UringBackend::with_panic_after(
+        UringConfig {
+            entries: NonZeroU32::new(4).unwrap(),
+            queue_depth: NonZeroUsize::new(64).unwrap(),
+        },
+        3,
+    )
+    .unwrap();
+    let file = IoFile::new(tempfile::tempfile().unwrap());
+    let mut results = Vec::new();
+    for i in 0..40u64 {
+        results.push(b.write_at(ctx(), &file, i * 512, vec![1; 512]).unwrap());
+    }
+    let sync = b.sync(ctx(), &file, SyncKind::Data);
+    let mut failures = 0;
+    for p in results {
+        if p.wait().is_err() {
+            failures += 1;
+        }
+    }
+    if let Ok(s) = sync {
+        assert!(
+            s.wait().is_err(),
+            "a sync after the thread died cannot succeed"
+        );
+    }
+    assert!(failures > 0);
+    assert!(file.is_failed());
+    assert!(b.write_at(ctx(), &file, 0, vec![2]).is_err());
 }

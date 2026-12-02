@@ -7,28 +7,35 @@
 //! One ring, driven by one named thread (`nerofs-uring-0`). Submitters push requests to a bounded
 //! inbox, registering mutation guards and sync tickets under the inbox lock exactly as the
 //! blocking pool does (R-1.4-18); a full inbox blocks the submitter. An `eventfd`, with a read
-//! always queued on the ring, wakes the thread for new requests.
+//! always queued on the ring while it is open, wakes the thread for new requests.
 //!
 //! Reads, writes and syncs of files with a descriptor go through the ring (short transfers are
-//! resubmitted for the remainder); truncate, allocate and every request on a host file without a
-//! descriptor run inline on the ring thread with the pool's code (R-1.7b-3). A sync waits, without
-//! blocking the thread, until every mutation registered before it has finished and no other sync
-//! of its file is in flight (R-1.7b-4).
+//! resubmitted for the remainder, `EINTR` is retried); truncate, allocate and every request on a
+//! host file without a descriptor run inline on the ring thread with the pool's code (R-1.7b-3).
+//! A sync waits, without blocking the thread, until every mutation registered before it has
+//! finished and it holds its file's sync slot, which syncs on every backend share (R-1.7b-4). A
+//! sync error is final: the file is failed before the error reaches the waiter, and a sync is
+//! never retried.
+//!
+//! Only host files that are a `std::fs::File` have a descriptor here ([`IoFile`] recognises them
+//! at registration); no other `HostFile` implementation can hand the ring a descriptor.
 //!
 //! This is the only module with `unsafe` code (`SECURITY_ARCHITECTURE.md` §9): pushing an entry
 //! hands the kernel raw pointers. The invariant that makes it sound (R-1.7b-5): every buffer,
 //! descriptor and file handle an entry refers to is owned by the in-flight table from before the
 //! push until its completion has been reaped, and is neither freed nor moved in between (the
 //! table holds heap buffers whose addresses do not change when the table grows). If the table is
-//! dropped while entries are still in flight, it leaks their buffers rather than free memory the
-//! kernel may still write.
+//! dropped while entries are still in flight, it leaks their buffers and file handles rather than
+//! free what the kernel may still use, and fails the files of in-flight writes and syncs (their
+//! outcome is unknown). On that abnormal path, every sync that never started also fails its file
+//! and latch (conservative: its waiter is told it failed).
 
 #![allow(
     unsafe_code,
     reason = "io_uring submission; see the module docs and R-1.7b-5"
 )]
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -38,12 +45,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use io_uring::{IoUring, opcode, types};
+use io_uring::{IoUring, Probe, opcode, types};
 use nerofs_core::{Error, ErrorKind, Result};
+use rustix::io::Errno;
 
 use crate::backend::{
-    Completer, IoBackend, IoContext, IoFile, MutationGuard, Pending, SyncKind, SyncTicket,
-    check_allocate, check_read, check_write, pending,
+    Completer, IoBackend, IoContext, IoFile, MutationGuard, Pending, SyncClaim, SyncKind,
+    SyncTicket, check_allocate, check_read, check_write, pending,
 };
 use crate::errno::{Stage, io_error, sync_io_error};
 
@@ -65,8 +73,8 @@ const fn non_zero(n: usize) -> NonZeroUsize {
 /// benchmark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UringConfig {
-    /// Submission-queue entries of the ring (the kernel rounds up to a power of two); at most
-    /// this many requests minus one are in flight at once.
+    /// Submission-queue entries of the ring (at least 2; the kernel rounds up to a power of two);
+    /// at most this many requests minus one are in flight at once.
     pub entries: NonZeroU32,
     /// Requests that may wait in the inbox before submitters block.
     pub queue_depth: NonZeroUsize,
@@ -124,6 +132,25 @@ enum Op {
     },
 }
 
+fn stopped() -> Error {
+    Error::new(ErrorKind::Io, "the io_uring backend stopped")
+}
+
+/// Fails a request that was never started. A sync also fails its file: its waiter is told it
+/// failed, so no later sync may succeed (INV-2).
+fn fail_op(op: Op) {
+    match op {
+        Op::Read { done, .. } => done.complete(Err(stopped())),
+        Op::Write { done, .. } | Op::Truncate { done, .. } | Op::Allocate { done, .. } => {
+            done.complete(Err(stopped()));
+        }
+        Op::Sync { file, done, .. } => {
+            file.mark_failed();
+            done.complete(Err(stopped()));
+        }
+    }
+}
+
 struct InboxState {
     ops: VecDeque<Op>,
     closed: bool,
@@ -162,17 +189,18 @@ impl Inbox {
         true
     }
 
-    /// Moves up to `room` requests to `into`; returns whether the inbox is closed.
-    fn take(&self, into: &mut VecDeque<Op>, room: usize) -> bool {
+    /// Moves up to `room` requests to `into`; returns whether the inbox is closed and how many
+    /// requests are still in it.
+    fn take(&self, into: &mut VecDeque<Op>, room: usize) -> (bool, usize) {
         let mut state = self.lock();
         let n = room.min(state.ops.len());
         into.extend(state.ops.drain(..n));
-        let closed = state.closed;
+        let result = (state.closed, state.ops.len());
         drop(state);
         if n > 0 {
             self.not_full.notify_all();
         }
-        closed
+        result
     }
 
     fn close(&self) {
@@ -185,8 +213,8 @@ impl Inbox {
         self.lock().ops.len()
     }
 
-    /// After the ring thread ended: closes the inbox and fails every request still in it (a sync
-    /// that never ran also fails its file: its waiter is told it failed, INV-2).
+    /// After the ring thread ended abnormally: closes the inbox and fails every request still
+    /// in it.
     fn fail_remaining(&self) {
         let ops: Vec<Op> = {
             let mut state = self.lock();
@@ -204,21 +232,6 @@ impl Inbox {
     /// ring thread also re-reads the inbox after each completion.
     fn signal(&self) {
         let _ = rustix::io::write(&self.wake, &1u64.to_ne_bytes());
-    }
-}
-
-/// Fails a request that was never started.
-fn fail_op(op: Op) {
-    let err = || Error::new(ErrorKind::Io, "the io_uring backend stopped");
-    match op {
-        Op::Read { done, .. } => done.complete(Err(err())),
-        Op::Write { done, .. } | Op::Truncate { done, .. } | Op::Allocate { done, .. } => {
-            done.complete(Err(err()))
-        }
-        Op::Sync { file, done, .. } => {
-            file.mark_failed();
-            done.complete(Err(err()));
-        }
     }
 }
 
@@ -243,23 +256,17 @@ enum InFlight {
     },
     Sync {
         file: IoFile,
+        fd: RawFd,
         kind: SyncKind,
+        claim: SyncClaim,
         done: Completer<()>,
     },
-}
-
-impl InFlight {
-    fn file(&self) -> &IoFile {
-        match self {
-            Self::Read { file, .. } | Self::Write { file, .. } | Self::Sync { file, .. } => file,
-        }
-    }
 }
 
 /// `user_data` of the eventfd read; in-flight requests use their slot index plus one.
 const WAKE: u64 = 0;
 
-/// The in-flight requests, by slot. Dropping it with entries left leaks their buffers.
+/// The in-flight requests, by slot. Dropping it with entries left leaks their memory.
 #[derive(Default)]
 struct Table {
     slots: Vec<Option<InFlight>>,
@@ -269,15 +276,16 @@ struct Table {
 
 impl Table {
     fn insert(&mut self, op: InFlight) -> u64 {
-        let slot = if let Some(slot) = self.free.pop() {
-            if let Some(s) = self.slots.get_mut(slot) {
-                *s = Some(op);
+        let slot = match self.free.pop() {
+            Some(slot) if slot < self.slots.len() => slot,
+            _ => {
+                self.slots.push(None);
+                self.slots.len() - 1
             }
-            slot
-        } else {
-            self.slots.push(Some(op));
-            self.slots.len() - 1
         };
+        if let Some(s) = self.slots.get_mut(slot) {
+            *s = Some(op);
+        }
         self.live += 1;
         slot as u64 + 1
     }
@@ -299,14 +307,39 @@ impl Table {
 impl Drop for Table {
     fn drop(&mut self) {
         for op in self.slots.drain(..).flatten() {
-            // The kernel may still use the memory of an entry whose completion was not reaped:
-            // leak it. Its outcome is unknown, so its file is failed (INV-2); the completer is
-            // dropped, so the waiter gets an error.
-            op.file().mark_failed();
+            // The kernel may still use the memory and file of an entry whose completion was not
+            // reaped: leak them. A write or sync has an unknown outcome, so its file is failed
+            // (INV-2) before its waiter, whose completer is dropped, gets an error. Guards and
+            // claims are released (the file is failed, so nothing after them can succeed).
             match op {
-                InFlight::Read { buf, .. } => std::mem::forget(buf),
-                InFlight::Write { data, .. } => std::mem::forget(data),
-                InFlight::Sync { .. } => {}
+                InFlight::Read {
+                    file, buf, done, ..
+                } => {
+                    std::mem::forget(file);
+                    std::mem::forget(buf);
+                    drop(done);
+                }
+                InFlight::Write {
+                    file,
+                    data,
+                    guard,
+                    done,
+                    ..
+                } => {
+                    file.mark_failed();
+                    std::mem::forget(file);
+                    std::mem::forget(data);
+                    drop(guard);
+                    drop(done);
+                }
+                InFlight::Sync {
+                    file, claim, done, ..
+                } => {
+                    file.mark_failed();
+                    std::mem::forget(file);
+                    drop(claim);
+                    drop(done);
+                }
             }
         }
     }
@@ -329,19 +362,48 @@ impl fmt::Debug for UringBackend {
     }
 }
 
-fn unsupported(what: &str, e: io::Error) -> Error {
-    let kind = match e.raw_os_error() {
-        Some(code)
-            if code == rustix::io::Errno::NOSYS.raw_os_error()
-                || code == rustix::io::Errno::PERM.raw_os_error()
-                || code == rustix::io::Errno::ACCESS.raw_os_error()
-                || code == rustix::io::Errno::OPNOTSUPP.raw_os_error() =>
-        {
-            ErrorKind::Unsupported
-        }
+fn setup_error(e: &io::Error) -> ErrorKind {
+    let refused = [
+        Errno::NOSYS,
+        Errno::PERM,
+        Errno::ACCESS,
+        Errno::OPNOTSUPP,
+        // Kernels before 5.12 charge rings to RLIMIT_MEMLOCK (M-13).
+        Errno::NOMEM,
+    ];
+    match e.raw_os_error() {
+        Some(code) if refused.iter().any(|r| r.raw_os_error() == code) => ErrorKind::Unsupported,
         _ => ErrorKind::Io,
-    };
-    Error::new(kind, format!("io_uring backend: {what}")).with_source(e)
+    }
+}
+
+fn unsupported(what: &str) -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        format!("io_uring backend: the kernel lacks {what}; use the blocking pool"),
+    )
+}
+
+/// Checks that the kernel offers what the ring uses (R-1.7b-7): waits with a timeout
+/// (`IORING_FEAT_EXT_ARG`, 5.11) and the read, write and fsync operations.
+fn check_kernel(ring: &IoUring) -> Result<()> {
+    if !ring.params().is_feature_ext_arg() {
+        return Err(unsupported("IORING_FEAT_EXT_ARG (Linux 5.11)"));
+    }
+    let mut probe = Probe::new();
+    ring.submitter()
+        .register_probe(&mut probe)
+        .map_err(|e| unsupported("the opcode probe").with_source(e))?;
+    for (code, name) in [
+        (opcode::Read::CODE, "IORING_OP_READ"),
+        (opcode::Write::CODE, "IORING_OP_WRITE"),
+        (opcode::Fsync::CODE, "IORING_OP_FSYNC"),
+    ] {
+        if !probe.is_supported(code) {
+            return Err(unsupported(name));
+        }
+    }
+    Ok(())
 }
 
 impl UringBackend {
@@ -349,19 +411,40 @@ impl UringBackend {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Unsupported`] when the kernel refuses io_uring (disabled, not built, or
-    /// forbidden by a sandbox): the caller chooses the blocking pool instead (R-1.7b-7);
+    /// [`ErrorKind::Unsupported`] when the kernel refuses io_uring or lacks an operation the ring
+    /// needs (disabled, too old, or forbidden by a sandbox): the caller chooses the blocking pool
+    /// instead (R-1.7b-7); [`ErrorKind::InvalidArgument`] for fewer than 2 ring entries;
     /// [`ErrorKind::Io`] for other setup failures.
     pub fn new(config: UringConfig) -> Result<Self> {
-        let ring = IoUring::new(config.entries.get()).map_err(|e| unsupported("setup", e))?;
+        Self::start(config, None)
+    }
+
+    /// As [`UringBackend::new`], with the ring thread panicking after `n` completions, to test the
+    /// abnormal-exit path.
+    #[cfg(test)]
+    pub(crate) fn with_panic_after(config: UringConfig, n: u64) -> Result<Self> {
+        Self::start(config, Some(n))
+    }
+
+    fn start(config: UringConfig, panic_after: Option<u64>) -> Result<Self> {
+        if config.entries.get() < 2 {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "io_uring backend: the ring needs at least 2 entries",
+            ));
+        }
+        let ring = IoUring::new(config.entries.get()).map_err(|e| {
+            Error::new(setup_error(&e), "io_uring backend: setup failed").with_source(e)
+        })?;
+        check_kernel(&ring)?;
         let entries = ring.params().sq_entries();
-        let wake = rustix::event::eventfd(
-            0,
-            // Blocking on purpose: io_uring answers a read of a non-blocking descriptor with
-            // EAGAIN at once instead of waiting for it.
-            rustix::event::EventfdFlags::CLOEXEC,
-        )
-        .map_err(|e| unsupported("eventfd", e.into()))?;
+        // Blocking on purpose: io_uring answers a read of a non-blocking descriptor with EAGAIN at
+        // once instead of waiting for it.
+        let wake =
+            rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC).map_err(|e| {
+                Error::new(ErrorKind::Io, "io_uring backend: eventfd failed")
+                    .with_source(io::Error::from(e))
+            })?;
         let inbox = Arc::new(Inbox {
             state: Mutex::new(InboxState {
                 ops: VecDeque::with_capacity(config.queue_depth.get()),
@@ -376,10 +459,10 @@ impl UringBackend {
             .name("nerofs-uring-0".to_owned())
             .spawn(move || {
                 let inbox = Arc::clone(&thread_inbox);
-                // The thread never unwinds by design; if it does, the ring state is dropped (leaking
-                // what the kernel may still use) and no request is left waiting forever.
+                // The thread never unwinds by design; if it does, the ring state is dropped
+                // (leaking what the kernel may still use) and no request is left waiting forever.
                 let _ = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                    Ring::new(ring, entries, thread_inbox).run();
+                    Ring::new(ring, entries, thread_inbox, panic_after).run();
                 }));
                 inbox.fail_remaining();
             })
@@ -393,7 +476,9 @@ impl UringBackend {
         })
     }
 
-    /// Requests waiting in the inbox (not yet taken by the ring thread).
+    /// Requests waiting in the inbox, not yet taken by the ring thread. The ring thread holds a
+    /// few more that it has taken but not started; the bound on both together is about twice the
+    /// queue depth.
     #[must_use]
     pub fn queued(&self) -> usize {
         self.inbox.len()
@@ -431,6 +516,10 @@ impl IoBackend for UringBackend {
         len: usize,
     ) -> Result<Pending<Vec<u8>>> {
         check_read(offset, len)?;
+        if len == 0 {
+            // As the pool: no request reaches the host (M-3).
+            return Ok(Pending::ready(Ok(Vec::new())));
+        }
         let (done, waiter) = pending();
         let file = file.clone();
         self.submit(waiter, move || Op::Read {
@@ -502,12 +591,34 @@ impl IoBackend for UringBackend {
     }
 }
 
-/// A sync that waits for earlier mutations of its file or for another sync of it.
+/// A sync that waits for earlier mutations of its file or for its file's sync slot.
 struct WaitingSync {
     file: IoFile,
     kind: SyncKind,
     ticket: SyncTicket,
     done: Completer<()>,
+}
+
+/// The eventfd read's 8-byte buffer, as a raw allocation: the kernel writes it while a read is
+/// queued, so no Rust reference to it exists in that time (M-6). Freed only after the read's
+/// completion was reaped, leaked otherwise.
+struct WakeBuf(*mut [u8; 8]);
+
+impl WakeBuf {
+    fn new() -> Self {
+        Self(Box::into_raw(Box::new([0u8; 8])))
+    }
+
+    fn ptr(&self) -> *mut u8 {
+        self.0.cast()
+    }
+
+    /// Frees the buffer; only with no read of it queued.
+    fn free(self) {
+        // SAFETY: `self.0` came from `Box::into_raw` in `new` and is freed exactly once, here;
+        // the caller guarantees that no queued read refers to it any more.
+        drop(unsafe { Box::from_raw(self.0) });
+    }
 }
 
 /// The ring thread's state.
@@ -518,15 +629,16 @@ struct Ring {
     inbox: Arc<Inbox>,
     /// Requests taken from the inbox, not yet started (FIFO).
     ready: VecDeque<Op>,
-    /// Syncs waiting for their barrier or for another sync of the same file.
+    /// Syncs waiting for their barrier or their file's sync slot.
     waiting: Vec<WaitingSync>,
-    /// Files with a sync in flight.
-    syncing: HashSet<usize>,
-    /// The eventfd read's buffer; boxed so its address stays put while the read is queued.
-    wake_buf: Box<[u8; 8]>,
+    /// `None` once freed (normal exit) or leaked (abnormal exit with the read queued).
+    wake_buf: Option<WakeBuf>,
     wake_armed: bool,
     closed: bool,
-    /// Declared last: dropped after the ring, so a leak decision happens with the ring closed.
+    /// Test hook: panic after this many completions (abnormal-exit tests).
+    panic_after: Option<u64>,
+    completions: u64,
+    /// Declared last: dropped after the ring.
     table: Table,
 }
 
@@ -534,9 +646,8 @@ fn errno_of(res: i32) -> io::Error {
     io::Error::from_raw_os_error(res.saturating_neg())
 }
 
-fn is_retry(res: i32) -> bool {
-    let e = res.saturating_neg();
-    e == rustix::io::Errno::INTR.raw_os_error() || e == rustix::io::Errno::AGAIN.raw_os_error()
+fn is_eintr(res: i32) -> bool {
+    res.saturating_neg() == Errno::INTR.raw_os_error()
 }
 
 fn sync_name(kind: SyncKind) -> &'static str {
@@ -553,7 +664,7 @@ fn inline(f: impl FnOnce()) {
 }
 
 impl Ring {
-    fn new(ring: IoUring, entries: u32, inbox: Arc<Inbox>) -> Self {
+    fn new(ring: IoUring, entries: u32, inbox: Arc<Inbox>, panic_after: Option<u64>) -> Self {
         let limit = usize::try_from(entries)
             .unwrap_or(usize::MAX)
             .saturating_sub(1)
@@ -564,26 +675,36 @@ impl Ring {
             inbox,
             ready: VecDeque::new(),
             waiting: Vec::new(),
-            syncing: HashSet::new(),
-            wake_buf: Box::new([0; 8]),
+            wake_buf: Some(WakeBuf::new()),
             wake_armed: false,
             closed: false,
+            panic_after,
+            completions: 0,
             table: Table::default(),
         }
     }
 
     fn run(mut self) {
         loop {
-            let room = self.inbox.capacity.saturating_sub(self.ready.len());
-            self.closed = self.inbox.take(&mut self.ready, room);
+            // Take only what can start soon, so back-pressure stays close to the pool's (M-4).
+            let held = self.ready.len() + self.waiting.len();
+            let room = self
+                .limit
+                .saturating_sub(self.table.live)
+                .saturating_add(8)
+                .min(self.inbox.capacity.saturating_sub(held));
+            let (closed, left) = self.inbox.take(&mut self.ready, room);
+            self.closed = closed;
             self.start_waiting_syncs();
             self.start_ready();
-            if self.closed
-                && self.ready.is_empty()
-                && self.waiting.is_empty()
-                && self.table.live == 0
-            {
+            let idle = self.ready.is_empty() && self.waiting.is_empty() && self.table.live == 0;
+            if idle && left == 0 && closed {
                 break;
+            }
+            if idle && left > 0 {
+                // More requests and nothing in flight: take them now instead of waiting for a
+                // wake-up that may already have been consumed (I-1).
+                continue;
             }
             if !self.wake_armed && !self.closed {
                 self.arm_wake();
@@ -592,24 +713,29 @@ impl Ring {
             self.reap();
         }
         self.disarm_wake();
+        if let Some(buf) = self.wake_buf.take() {
+            buf.free();
+        }
     }
 
     /// Queues the eventfd read that wakes the thread for new requests.
     fn arm_wake(&mut self) {
+        let Some(buf) = &self.wake_buf else {
+            return;
+        };
         let fd = self.inbox.wake.as_raw_fd();
-        let entry = opcode::Read::new(types::Fd(fd), self.wake_buf.as_mut_ptr(), 8)
+        let entry = opcode::Read::new(types::Fd(fd), buf.ptr(), 8)
             .build()
             .user_data(WAKE);
-        // SAFETY: `wake_buf` is a heap allocation owned by `self` that is neither freed nor moved
-        // until the read's completion has been reaped (`disarm_wake` runs before `self` drops);
-        // the eventfd is owned by the inbox, which `self` keeps alive.
+        // SAFETY: the buffer is a raw heap allocation owned by `self` that is freed only after
+        // this read's completion was reaped (or leaked); the eventfd is owned by the inbox.
         if unsafe { self.ring.submission().push(&entry) }.is_ok() {
             self.wake_armed = true;
         }
     }
 
     /// Completes the queued eventfd read (by signalling it) and reaps it, so the kernel no longer
-    /// refers to `wake_buf` when the thread exits.
+    /// refers to the buffer when the thread exits.
     fn disarm_wake(&mut self) {
         while self.wake_armed {
             self.inbox.signal();
@@ -620,18 +746,24 @@ impl Ring {
         }
     }
 
-    /// Starts every sync whose barrier has passed and whose file has no sync in flight.
+    /// Starts every sync whose barrier has passed and whose file's sync slot is free.
     fn start_waiting_syncs(&mut self) {
         let mut i = 0;
         while i < self.waiting.len() {
-            let ready = self.waiting.get(i).is_some_and(|w| {
-                !self.syncing.contains(&w.file.id()) && w.file.barrier_passed(w.ticket)
-            });
-            if ready && self.table.live < self.limit {
-                let w = self.waiting.swap_remove(i);
-                self.start_sync(w);
-            } else {
-                i += 1;
+            if self.table.live >= self.limit {
+                return;
+            }
+            let claim = self
+                .waiting
+                .get(i)
+                .filter(|w| w.file.barrier_passed(w.ticket))
+                .and_then(|w| w.file.try_claim_sync());
+            match claim {
+                Some(claim) => {
+                    let w = self.waiting.swap_remove(i);
+                    self.start_sync(w, claim);
+                }
+                None => i += 1,
             }
         }
     }
@@ -653,17 +785,14 @@ impl Ring {
                 len,
                 done,
             } => match file.raw_fd() {
-                Some(fd) => {
-                    let op = InFlight::Read {
-                        file,
-                        fd,
-                        offset,
-                        buf: vec![0; len],
-                        filled: 0,
-                        done,
-                    };
-                    self.push(op);
-                }
+                Some(fd) => self.push(InFlight::Read {
+                    file,
+                    fd,
+                    offset,
+                    buf: vec![0; len],
+                    filled: 0,
+                    done,
+                }),
                 None => inline(move || done.complete(file.exec_read(offset, len))),
             },
             Op::Write {
@@ -681,7 +810,7 @@ impl Ring {
                         drop(guard);
                         done.complete(Ok(()));
                     } else {
-                        let op = InFlight::Write {
+                        self.push(InFlight::Write {
                             file,
                             fd,
                             offset,
@@ -689,8 +818,7 @@ impl Ring {
                             written: 0,
                             guard,
                             done,
-                        };
-                        self.push(op);
+                        });
                     }
                 }
                 None => inline(move || {
@@ -710,10 +838,14 @@ impl Ring {
                     ticket,
                     done,
                 };
-                if !self.syncing.contains(&w.file.id()) && w.file.barrier_passed(w.ticket) {
-                    self.start_sync(w);
+                let claim = if w.file.barrier_passed(w.ticket) {
+                    w.file.try_claim_sync()
                 } else {
-                    self.waiting.push(w);
+                    None
+                };
+                match claim {
+                    Some(claim) => self.start_sync(w, claim),
+                    None => self.waiting.push(w),
                 }
             }
             Op::Truncate {
@@ -738,25 +870,28 @@ impl Ring {
         }
     }
 
-    /// Starts a sync whose barrier has passed: checks the failed state, then submits it (or runs
-    /// it inline for a file without a descriptor; its barrier has passed, so that never blocks).
-    fn start_sync(&mut self, w: WaitingSync) {
+    /// Starts a sync whose barrier has passed and whose sync slot it holds: checks the failed
+    /// state, then submits it (or runs it inline for a file without a descriptor).
+    fn start_sync(&mut self, w: WaitingSync, claim: SyncClaim) {
         let WaitingSync {
-            file,
-            kind,
-            ticket,
-            done,
+            file, kind, done, ..
         } = w;
         match file.raw_fd() {
-            Some(_) => {
+            Some(fd) => {
                 if let Err(e) = file.check_usable("sync") {
+                    drop(claim);
                     done.complete(Err(e));
                     return;
                 }
-                self.syncing.insert(file.id());
-                self.push(InFlight::Sync { file, kind, done });
+                self.push(InFlight::Sync {
+                    file,
+                    fd,
+                    kind,
+                    claim,
+                    done,
+                });
             }
-            None => inline(move || done.complete(file.exec_sync(kind, ticket))),
+            None => inline(move || done.complete(file.exec_sync_claimed(kind, claim))),
         }
     }
 
@@ -765,19 +900,24 @@ impl Ring {
     fn push(&mut self, op: InFlight) {
         let user_data = self.table.insert(op);
         let Some(entry) = self.entry(user_data) else {
+            // Cannot happen (the request was just stored); fail it rather than leave it counted
+            // in flight forever (M-1).
+            if let Some(op) = self.table.take(user_data) {
+                Self::fail(op, "io_uring backend: could not build the request");
+            }
             return;
         };
         // The entry points into the request just stored in `self.table` (its buffer's heap
-        // allocation and its file, whose descriptor stays open while the `IoFile` lives). The
-        // table keeps both, unmoved and unfreed, until `reap` takes the request out after its
-        // completion; if the thread ends with the request still in flight, `Table::drop` leaks
-        // the buffer (R-1.7b-5).
+        // allocation and its file, whose descriptor stays open while the `IoFile` lives: only a
+        // `std::fs::File` owned by the registration supplies one). The table keeps both, unmoved
+        // and unfreed, until `reap` takes the request out after its completion; if the thread
+        // ends with the request still in flight, `Table::drop` leaks both (R-1.7b-5).
         // SAFETY: as above, everything the entry refers to outlives its completion.
         let pushed = unsafe { self.ring.submission().push(&entry) };
         if pushed.is_err() {
             // Cannot happen (see above); fail the request rather than lose it.
             if let Some(op) = self.table.take(user_data) {
-                self.fail(op, "the io_uring submission queue is full");
+                Self::fail(op, "the io_uring submission queue is full");
             }
         }
     }
@@ -806,16 +946,15 @@ impl Ring {
                 written,
                 ..
             } => {
+                let at = offset.checked_add(u64::try_from(*written).ok()?)?;
                 let rest = data.get(*written..)?;
                 let len = u32::try_from(rest.len()).unwrap_or(u32::MAX);
-                let at = offset.checked_add(u64::try_from(*written).ok()?)?;
                 opcode::Write::new(types::Fd(*fd), rest.as_ptr(), len)
                     .offset(at)
                     .build()
             }
-            InFlight::Sync { file, kind, .. } => {
-                let fd = file.raw_fd()?;
-                let sync = opcode::Fsync::new(types::Fd(fd));
+            InFlight::Sync { fd, kind, .. } => {
+                let sync = opcode::Fsync::new(types::Fd(*fd));
                 match kind {
                     SyncKind::Data => sync.flags(types::FsyncFlags::DATASYNC).build(),
                     SyncKind::All => sync.build(),
@@ -826,7 +965,7 @@ impl Ring {
     }
 
     /// Submits queued entries and waits for at least one completion; with syncs waiting on a
-    /// barrier another thread may move, wakes up after at most a millisecond (R-1.7b-4).
+    /// barrier or a slot another thread may free, wakes up after at most a millisecond.
     fn wait(&mut self) {
         let result = if self.waiting.is_empty() {
             self.ring.submit_and_wait(1)
@@ -837,10 +976,9 @@ impl Ring {
         };
         if let Err(e) = result {
             let code = e.raw_os_error().unwrap_or(0);
-            let expected = code == rustix::io::Errno::TIME.raw_os_error()
-                || code == rustix::io::Errno::INTR.raw_os_error()
-                || code == rustix::io::Errno::AGAIN.raw_os_error()
-                || code == rustix::io::Errno::BUSY.raw_os_error();
+            let expected = [Errno::TIME, Errno::INTR, Errno::AGAIN, Errno::BUSY]
+                .iter()
+                .any(|x| x.raw_os_error() == code);
             if !expected {
                 // Nothing better to do than retry; avoid a busy loop.
                 std::thread::sleep(Duration::from_millis(1));
@@ -858,10 +996,30 @@ impl Ring {
         for (user_data, res) in completions {
             if user_data == WAKE {
                 self.wake_armed = false;
+                if res < 0 && !is_eintr(res) {
+                    // The probe checked IORING_OP_READ, so this is unexpected: back off instead
+                    // of re-arming in a tight loop (I-5).
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 continue;
             }
+            self.count_completion();
             self.complete(user_data, res);
         }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::panic, reason = "test hook: drives the abnormal-exit path")]
+    fn count_completion(&mut self) {
+        self.completions += 1;
+        if self.panic_after.is_some_and(|n| self.completions > n) {
+            panic!("io_uring test hook: ring thread panics");
+        }
+    }
+
+    #[cfg(not(test))]
+    fn count_completion(&mut self) {
+        let _ = (self.panic_after, &mut self.completions);
     }
 
     fn complete(&mut self, user_data: u64, res: i32) {
@@ -877,12 +1035,13 @@ impl Ring {
                 filled,
                 done,
             } => {
-                if res < 0 && !is_retry(res) {
+                if res < 0 && !is_eintr(res) {
+                    // EAGAIN included: descriptors are blocking (I-4), so it is a real error.
                     done.complete(Err(io_error("read", errno_of(res), Stage::Other)));
                     return;
                 }
                 let filled = filled.saturating_add(usize::try_from(res).unwrap_or(0));
-                if (res == 0 && !is_retry(res)) || filled >= buf.len() {
+                if res == 0 || filled >= buf.len() {
                     buf.truncate(filled);
                     done.complete(Ok(buf));
                     return;
@@ -905,7 +1064,7 @@ impl Ring {
                 guard,
                 done,
             } => {
-                if res < 0 && !is_retry(res) {
+                if res < 0 && !is_eintr(res) {
                     drop(guard);
                     done.complete(Err(io_error("write", errno_of(res), Stage::Other)));
                     return;
@@ -935,17 +1094,21 @@ impl Ring {
                     done,
                 });
             }
-            InFlight::Sync { file, kind, done } => {
-                if is_retry(res) {
-                    self.push(InFlight::Sync { file, kind, done });
-                    return;
-                }
-                self.syncing.remove(&file.id());
+            InFlight::Sync {
+                file,
+                kind,
+                claim,
+                done,
+                ..
+            } => {
                 if res < 0 {
-                    // INV-2: the file is failed before the error reaches its waiter.
+                    // INV-2: every sync error is final (never retried, I-2); the file is failed
+                    // before the slot is released and before the error reaches its waiter.
                     file.mark_failed();
+                    drop(claim);
                     done.complete(Err(sync_io_error(sync_name(kind), errno_of(res))));
                 } else {
+                    drop(claim);
                     done.complete(Ok(()));
                 }
             }
@@ -953,14 +1116,19 @@ impl Ring {
     }
 
     /// Fails a request that could not be submitted.
-    fn fail(&mut self, op: InFlight, why: &'static str) {
+    fn fail(op: InFlight, why: &'static str) {
         let err = Error::new(ErrorKind::Io, why);
         match op {
             InFlight::Read { done, .. } => done.complete(Err(err)),
-            InFlight::Write { done, .. } => done.complete(Err(err)),
-            InFlight::Sync { file, done, .. } => {
-                self.syncing.remove(&file.id());
+            InFlight::Write { guard, done, .. } => {
+                drop(guard);
+                done.complete(Err(err));
+            }
+            InFlight::Sync {
+                file, claim, done, ..
+            } => {
                 file.mark_failed();
+                drop(claim);
                 done.complete(Err(err));
             }
         }
@@ -970,20 +1138,21 @@ impl Ring {
 impl Drop for Ring {
     fn drop(&mut self) {
         // Only reached with work left when the thread unwinds (`run` returns with everything
-        // reaped). Requests not started are failed (a sync also fails its file); the eventfd
-        // buffer is leaked if its read may still be queued; `table` leaks what is in flight.
+        // reaped and the buffer freed). Requests not started are failed (a sync also fails its
+        // file); the eventfd buffer is leaked if its read may still be queued; `table` leaks
+        // what is in flight.
         if self.wake_armed {
-            std::mem::forget(std::mem::replace(&mut self.wake_buf, Box::new([0; 8])));
+            // `WakeBuf` has no `Drop`: discarding it without `free` leaks the allocation.
+            self.wake_buf = None;
+        } else if let Some(buf) = self.wake_buf.take() {
+            buf.free();
         }
         for op in self.ready.drain(..) {
             fail_op(op);
         }
         for w in self.waiting.drain(..) {
             w.file.mark_failed();
-            w.done.complete(Err(Error::new(
-                ErrorKind::Io,
-                "the io_uring backend stopped",
-            )));
+            w.done.complete(Err(stopped()));
         }
     }
 }

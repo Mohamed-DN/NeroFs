@@ -7,7 +7,8 @@
 //! An [`IoBackend`] executes positional reads and writes, `fdatasync`/`fsync`, truncation and
 //! space allocation on an [`IoFile`] and returns a [`Pending`] completion (WP-1.4 ruling 1: no
 //! async runtime in this crate, BACKLOG I-34). The default backend is the blocking pool
-//! ([`crate::pool::BlockingPool`]); an io_uring backend follows in step 1.7.
+//! ([`crate::pool::BlockingPool`]); the opt-in io_uring backend (`uring`, feature `io-uring`,
+//! Linux) implements the same trait.
 //!
 //! **Sticky sync failure (INV-2, ruling 4).** A failed sync is returned exactly once, to the request
 //! that issued it. The [`IoFile`] is then *failed*: every later write, truncate, allocate and sync
@@ -141,14 +142,6 @@ pub trait HostFile: Send + Sync + fmt::Debug {
     ///
     /// Host errors; `EOPNOTSUPP` where the filesystem cannot do it.
     fn allocate(&self, offset: u64, len: u64) -> io::Result<()>;
-
-    /// The open file descriptor, for backends that submit requests to the kernel themselves
-    /// (the io_uring backend). `None` (the default) makes such a backend run the calls above on
-    /// its own thread instead; test doubles that inject faults return `None`.
-    #[cfg(unix)]
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        None
-    }
 }
 
 #[cfg(unix)]
@@ -167,10 +160,6 @@ impl HostFile for std::fs::File {
 
     fn sync_all(&self) -> io::Result<()> {
         Self::sync_all(self)
-    }
-
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        Some(std::os::fd::AsRawFd::as_raw_fd(self))
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
@@ -227,8 +216,17 @@ struct FileInner {
     failed: AtomicBool,
     /// Shared with the other files (and directory syncs) of the same owner, if any.
     latch: Option<Arc<FailLatch>>,
-    /// Serialises syncs and the failed check that precedes each one.
-    sync_lock: Mutex<()>,
+    /// Whether a sync of this file is running, on any backend; serialises syncs and the failed
+    /// check that precedes each one (a backend that must not block claims it with
+    /// [`IoFile::try_claim_sync`], R-1.7b-4).
+    sync_busy: Mutex<bool>,
+    sync_free: Condvar,
+    /// The host descriptor, when the host file is a `std::fs::File` (recognised at registration;
+    /// no other `HostFile` can supply one, so the io_uring backend never trusts an arbitrary
+    /// implementation's number). Valid while this registration lives: the `File` is owned by
+    /// `host` and never replaced.
+    #[cfg(unix)]
+    fd: Option<std::os::fd::RawFd>,
     /// Mutations in flight, for the sync barrier.
     barrier: Barrier,
 }
@@ -277,6 +275,45 @@ impl Drop for MutationGuard {
     }
 }
 
+/// The claim on a file's sync slot (see [`IoFile::try_claim_sync`]); released on drop.
+pub(crate) struct SyncClaim {
+    inner: Arc<FileInner>,
+}
+
+impl Drop for SyncClaim {
+    fn drop(&mut self) {
+        let mut busy = self
+            .inner
+            .sync_busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *busy = false;
+        drop(busy);
+        self.inner.sync_free.notify_all();
+    }
+}
+
+/// The host descriptor type recorded at registration.
+#[cfg(unix)]
+type HostFd = std::os::fd::RawFd;
+#[cfg(not(unix))]
+type HostFd = i32;
+
+/// The descriptor of `host` if it is a `std::fs::File`, the only host type trusted to supply one.
+fn fd_of<H: HostFile + 'static>(host: &H) -> Option<HostFd> {
+    #[cfg(unix)]
+    {
+        (host as &dyn std::any::Any)
+            .downcast_ref::<std::fs::File>()
+            .map(std::os::fd::AsRawFd::as_raw_fd)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = host;
+        None
+    }
+}
+
 /// A sync's position in its file's request order (see [`IoFile::sync_ticket`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncTicket(u64);
@@ -317,23 +354,30 @@ impl IoFile {
     /// Registers a host file.
     #[must_use]
     pub fn new(host: impl HostFile + 'static) -> Self {
-        Self::build(Box::new(host), None)
+        let fd = fd_of(&host);
+        Self::build(Box::new(host), None, fd)
     }
 
     /// Registers a host file whose failures are shared through `latch`: a failed sync of this
     /// file trips the latch, and a tripped latch fails this file (R-1.4-16).
     #[must_use]
     pub fn with_latch(host: impl HostFile + 'static, latch: Arc<FailLatch>) -> Self {
-        Self::build(Box::new(host), Some(latch))
+        let fd = fd_of(&host);
+        Self::build(Box::new(host), Some(latch), fd)
     }
 
-    fn build(host: Box<dyn HostFile>, latch: Option<Arc<FailLatch>>) -> Self {
+    fn build(host: Box<dyn HostFile>, latch: Option<Arc<FailLatch>>, fd: Option<HostFd>) -> Self {
+        #[cfg(not(unix))]
+        let _ = fd;
         Self {
             inner: Arc::new(FileInner {
                 host,
                 failed: AtomicBool::new(false),
                 latch,
-                sync_lock: Mutex::new(()),
+                sync_busy: Mutex::new(false),
+                sync_free: Condvar::new(),
+                #[cfg(unix)]
+                fd,
                 barrier: Barrier::default(),
             }),
         }
@@ -421,19 +465,52 @@ impl IoFile {
     #[cfg(unix)]
     #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
     pub(crate) fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        self.inner.host.raw_fd()
+        self.inner.fd
+    }
+
+    /// Claims this file's sync slot without blocking: `None` while a sync of the file runs on
+    /// any backend. The claim is released when the returned guard drops; record the sync's
+    /// outcome (`mark_failed`) before that (R-1.7b-4).
+    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
+    pub(crate) fn try_claim_sync(&self) -> Option<SyncClaim> {
+        let mut busy = self
+            .inner
+            .sync_busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(SyncClaim {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Claims this file's sync slot, waiting while another sync of it runs.
+    fn claim_sync(&self) -> SyncClaim {
+        let mut busy = self
+            .inner
+            .sync_busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while *busy {
+            busy = self
+                .inner
+                .sync_free
+                .wait(busy)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *busy = true;
+        SyncClaim {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     /// Marks the file (and its latch) failed: a sync failed or its outcome is unknown.
     #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
     pub(crate) fn mark_failed(&self) {
         self.inner.fail();
-    }
-
-    /// An identity for this registration, stable while any clone lives.
-    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
-    pub(crate) fn id(&self) -> usize {
-        Arc::as_ptr(&self.inner) as usize
     }
 
     /// Whether both handles share the same registration.
@@ -511,11 +588,15 @@ impl IoFile {
     /// a failure fails the file (ruling 4) and its latch.
     pub(crate) fn exec_sync(&self, kind: SyncKind, ticket: SyncTicket) -> Result<()> {
         self.wait_for(ticket);
-        let _serial = self
-            .inner
-            .sync_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let claim = self.claim_sync();
+        self.exec_sync_claimed(kind, claim)
+    }
+
+    /// Syncs on the calling thread with the sync slot already claimed and the barrier passed
+    /// (the io_uring backend's inline path for host files without a descriptor).
+    pub(crate) fn exec_sync_claimed(&self, kind: SyncKind, claim: SyncClaim) -> Result<()> {
+        // Bound before the unwind guard, so it is released after a failure was recorded.
+        let _claim = claim;
         self.check_usable("sync")?;
         let mut guard = FailOnUnwind {
             file: &self.inner,

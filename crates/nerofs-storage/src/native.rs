@@ -547,6 +547,13 @@ impl NativePlane {
                 && after.st_dev == before.st_dev
                 && after.st_ino == before.st_ino
             {
+                // O_NONBLOCK only guarded the open itself (a FIFO swapped in must not block it).
+                // Clear it now: positional I/O ignores it, but io_uring answers EAGAIN on a
+                // non-blocking descriptor of a file system without `FMODE_NOWAIT` (WP-1.7b I-4).
+                let fl = rustix::fs::fcntl_getfl(&fd)
+                    .map_err(|e| errno_error("fcntl", e, Stage::Other))?;
+                rustix::fs::fcntl_setfl(&fd, fl.difference(OFlags::NONBLOCK))
+                    .map_err(|e| errno_error("fcntl", e, Stage::Other))?;
                 return Ok(fd);
             }
         }

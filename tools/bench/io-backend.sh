@@ -9,9 +9,10 @@
 # Usage: tools/bench/io-backend.sh [-t SECONDS] [-r RUNS] [-s FILE_MIB] [-o OUTDIR] TARGET_DIR
 #
 # Writes <OUTDIR>/io-backend-<UTC stamp>/ with results.csv (one row per run, raw), meta.json and
-# env/ (as run.sh). Before every read scenario the page cache is dropped when `sudo -n` allows
-# it; meta.json records whether it was. The target should be the disk under test, and nothing
-# else should run on the machine. Defaults: 10 s per run, 5 runs, an 8 GiB data file.
+# env/ (as run.sh, without the device name). Before every run the dirty pages are written back and
+# the page cache is dropped, which needs `sudo -n`; without it the script stops. The backend order
+# rotates from run to run. The target should be the disk under test, and nothing else should run
+# on the machine. Defaults: 10 s per run, 5 runs, an 8 GiB data file.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -59,7 +60,8 @@ uname -srvm >"$env_dir/uname.txt"
 if command -v lscpu >/dev/null 2>&1; then lscpu >"$env_dir/lscpu.txt" || true; fi
 cp /proc/meminfo "$env_dir/meminfo.txt" 2>/dev/null || true
 if command -v findmnt >/dev/null 2>&1; then
-    findmnt -T "$target" -o SOURCE,FSTYPE,OPTIONS -P >"$env_dir/target-mount.txt" || true
+    # No SOURCE: a device or volume name can carry the host name (WP-1.7b G2 M-10).
+    findmnt -T "$target" -o FSTYPE,OPTIONS -P >"$env_dir/target-mount.txt" || true
 fi
 {
     echo "total_kib used_kib available_kib"
@@ -67,16 +69,14 @@ fi
 } >"$env_dir/target-df.txt" 2>/dev/null || true
 rustc --version >"$env_dir/rustc-version.txt" 2>/dev/null || echo unknown >"$env_dir/rustc-version.txt"
 
-drop_caches() {
-    if sudo -n true 2>/dev/null; then
-        sync
-        sudo -n sh -c 'echo 3 > /proc/sys/vm/drop_caches'
-        return 0
-    fi
-    return 1
+settle() { # write back dirty pages and drop the page cache; the run is invalid without it
+    sync
+    sudo -n sh -c 'echo 3 > /proc/sys/vm/drop_caches'
 }
-dropped=false
-if drop_caches; then dropped=true; fi
+if ! sudo -n true 2>/dev/null; then
+    echo "io-backend.sh: dropping the page cache needs passwordless sudo; refusing to run" >&2
+    exit 3
+fi
 
 commit="" dirty=""
 if git -C "$repo_root" rev-parse --git-dir >/dev/null 2>&1; then
@@ -92,8 +92,11 @@ started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "io-backend.sh: preparing a ${file_mib} MiB data file"
 "$bench" prepare "$work" "$file_mib"
 "$bench" header >"$result/results.csv"
-backends=(pool4 pool16 uring)
+all_backends=(pool4 pool16 uring)
 for run in $(seq 1 "$runs"); do
+    # Rotate the order, so no backend always runs after another one's writes.
+    shift_by=$(( (run - 1) % 3 ))
+    backends=("${all_backends[@]:shift_by}" "${all_backends[@]:0:shift_by}")
     for scenario in rand-read-4k rand-write-4k seq-read-1m seq-write-1m journal-4k; do
         case "$scenario" in
             rand-*) depths=(1 8 32) ;;
@@ -102,7 +105,7 @@ for run in $(seq 1 "$runs"); do
         esac
         for qd in "${depths[@]}"; do
             for b in "${backends[@]}"; do
-                if [[ $scenario == *read* ]]; then drop_caches || true; fi
+                settle
                 "$bench" "$b" "$scenario" "$qd" "$secs" "$work" "$file_mib" "$run" | tee -a "$result/results.csv"
             done
         done
@@ -119,7 +122,8 @@ finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf '  "seconds_per_run": %s,\n' "$secs"
     printf '  "runs": %s,\n' "$runs"
     printf '  "file_mib": %s,\n' "$file_mib"
-    printf '  "page_cache_dropped_before_reads": %s,\n' "$dropped"
+    printf '  "page_cache_dropped_before_every_run": true,\n'
+    printf '  "backend_order": "rotated per run",\n'
     printf '  "kernel": "%s",\n' "$(cat "$env_dir/uname.txt")"
     printf '  "cpu_count": %s,\n' "$(nproc)"
     printf '  "nerofs_commit": "%s",\n' "$commit"
