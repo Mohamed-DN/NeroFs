@@ -148,6 +148,7 @@ version = "0.0.0"
 dependencies = [
  "crc32c",
  "nerofs-core",
+ "rustix",
  "tempfile",
 ]
 
@@ -198,6 +199,7 @@ dependencies = [
  "nerofs-metadata",
  "nerofs-storage",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

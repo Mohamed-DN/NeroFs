@@ -24,6 +24,14 @@
 //! the host accepts anything the file system does, up to `i64::MAX`; beyond that the call is an
 //! `InvalidArgument` that does not fail the store.
 //!
+//! # Maximum file size (R-1.8-6)
+//!
+//! [`DataStore::max_file_size`] is measured once when the store opens: a sparse scratch file in
+//! the plane root is sized by bisection to the largest length the host accepts (16 TiB on ext4
+//! with 4 KiB blocks), never above the soft `RLIMIT_FSIZE`, so the probe cannot raise `SIGXFSZ`.
+//! The VFS refuses a larger size or write end before it logs the record. A limit that changes
+//! after open (a remount) is still only caught when the effect is applied.
+//!
 //! # Descriptors
 //!
 //! A file that has been written, truncated or created since the last sync keeps its open
@@ -91,6 +99,8 @@ const FILE_MODE: u32 = 0o600;
 const DIR_MODE: u32 = 0o700;
 /// Largest offset or size the host takes (`off_t` is signed).
 const MAX_HOST: u64 = u64::MAX >> 1;
+/// Scratch file for the size probe, in the plane root (outside the `<lo>/<mid>/<id>` layout).
+const PROBE_NAME: &str = ".max-file-size-probe";
 
 /// The production [`DataStore`] over a [`NativePlane`]; see the module docs.
 #[derive(Debug)]
@@ -98,6 +108,8 @@ pub struct NativeData {
     plane: NativePlane,
     ctx: IoContext,
     state: Mutex<State>,
+    /// The host limit, measured once at open (R-1.8-6).
+    max_file_size: u64,
 }
 
 #[derive(Debug, Default)]
@@ -175,19 +187,26 @@ impl NativeData {
     /// As [`NativePlane::open`].
     pub fn open(root: &Path, dataset: DatasetId, backend: Arc<dyn IoBackend>) -> Result<Self> {
         let plane = NativePlane::open(root, ResolvePolicy::Auto, backend)?;
-        Ok(Self::new(plane, dataset))
+        Self::new(plane, dataset)
     }
 
     /// A store over an already opened plane. The failure state is two things: this store's own
     /// flag (set by any failed `write`, `truncate`, `create` or `unlink`) and the plane's latch
     /// (tripped by a failed file or directory sync). A mutation is refused if either is set.
-    #[must_use]
-    pub fn new(plane: NativePlane, dataset: DatasetId) -> Self {
-        Self {
+    /// It measures the host's maximum file size (see the module docs).
+    ///
+    /// # Errors
+    ///
+    /// Host errors from the size probe.
+    pub fn new(plane: NativePlane, dataset: DatasetId) -> Result<Self> {
+        let ctx = IoContext::new(dataset, IoClass::Foreground);
+        let max_file_size = plane.probe_max_file_size(ctx, &rel(PROBE_NAME)?)?;
+        Ok(Self {
             plane,
-            ctx: IoContext::new(dataset, IoClass::Foreground),
+            ctx,
             state: Mutex::new(State::default()),
-        }
+            max_file_size,
+        })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
@@ -436,6 +455,10 @@ impl NativeData {
 }
 
 impl DataStore for NativeData {
+    fn max_file_size(&self) -> u64 {
+        self.max_file_size
+    }
+
     fn create_empty(&self, id: InodeId) -> Result<()> {
         let mut st = self.lock()?;
         Self::writable(&st)?;
@@ -597,6 +620,25 @@ mod tests {
                 out.push(rel);
             }
         }
+    }
+
+    #[test]
+    fn max_file_size_is_measured_once_and_leaves_no_scratch_file() {
+        // R-1.8-6: the host limit is a property of the open store; the probe file is gone.
+        let fx = Fixture::new();
+        let d = fx.open();
+        assert!(d.max_file_size() >= 1 << 30, "{}", d.max_file_size());
+        assert!(d.max_file_size() <= super::MAX_HOST);
+        let mut seen = Vec::new();
+        walk(&fx.root, "", &mut seen);
+        assert!(seen.is_empty(), "nothing is left in the root: {seen:?}");
+        // A leftover from a killed probe does not stop the next open.
+        drop(d);
+        fs::write(fx.root.join(super::PROBE_NAME), b"stale").unwrap();
+        assert!(fx.open().max_file_size() >= 1 << 30);
+        let mut seen = Vec::new();
+        walk(&fx.root, "", &mut seen);
+        assert!(seen.is_empty(), "{seen:?}");
     }
 
     #[test]

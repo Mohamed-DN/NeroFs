@@ -180,6 +180,14 @@ impl<D: JournalDir> Replay<'_, D> {
         };
         let bytes = read_segment(&self.journal.dir.open(&seg.name)?, &seg.name)?;
         let header = SegmentHeader::decode(&bytes)?;
+        // CJ-7 / R-1.8-7: `open` validated this list; the file is read again later, so a replaced
+        // or swapped segment must not be trusted a second time.
+        if header.first_lsn != seg.first_lsn || header.dataset != self.journal.dataset {
+            return Err(corrupt(format!(
+                "{}: header changed since open (first LSN {} dataset {} where {} dataset {} was validated)",
+                seg.name, header.first_lsn, header.dataset, seg.first_lsn, self.journal.dataset
+            )));
+        }
         self.end = match segments.get(self.segment + 1) {
             Some(next) => Lsn::new(next.first_lsn.get().saturating_sub(1)),
             None => self.journal.last_lsn,
@@ -519,6 +527,12 @@ impl<D: JournalDir> Journal<D> {
                 format!("journal is read-only after an earlier failure ({why}); reopen to recover"),
             )),
         }
+    }
+
+    /// Marks the journal failed after a panic unwound through code that held or was about to
+    /// publish its state (R-1.8-7): nothing can be assumed about what was written.
+    pub(crate) fn fail_after_panic(&mut self, what: &str) {
+        let _ = self.fail(Error::new(ErrorKind::Io, format!("panic in {what}")));
     }
 
     fn fail(&mut self, e: Error) -> Error {

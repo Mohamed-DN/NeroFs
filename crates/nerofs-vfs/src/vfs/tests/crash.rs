@@ -283,6 +283,10 @@ pub(crate) struct CrashData {
 }
 
 impl DataStore for CrashData {
+    fn max_file_size(&self) -> u64 {
+        self.inner.max_file_size()
+    }
+
     fn create_empty(&self, id: InodeId) -> Result<()> {
         self.cd.tick(Io::Data)?;
         self.inner.create_empty(id)

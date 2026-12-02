@@ -23,6 +23,9 @@ io-uring = ["nerofs-storage/io-uring"]
 nerofs-core = { path = "../nerofs-core" }
 nerofs-journal = { path = "../nerofs-journal" }
 nerofs-metadata = { path = "../nerofs-metadata" }
+# Recovery reports what the journal cut off (R-1.8-4); the application installs the subscriber.
+# Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
+tracing = "=0.1.44"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The production DataStore adapter (`data_native`) sits on the confined native plane.

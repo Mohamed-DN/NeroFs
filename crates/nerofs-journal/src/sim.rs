@@ -61,6 +61,7 @@ struct State {
     fail_sync_in: Option<u64>,
     fail_write_in: Option<u64>,
     fail_dir_in: Option<u64>,
+    panic_sync_in: Option<u64>,
     sync_delay: std::time::Duration,
 }
 
@@ -198,6 +199,7 @@ impl SimDir {
         s.fail_sync_in = None;
         s.fail_write_in = None;
         s.fail_dir_in = None;
+        s.panic_sync_in = None;
         if mode == CrashMode::ProcessKill {
             // Names stay as the kernel shows them; what is durable does not change (F3).
             let live: BTreeSet<u64> = s
@@ -274,6 +276,18 @@ impl SimDir {
     /// Only if the simulator's lock is poisoned.
     pub fn fail_dir_op_in(&self, n: u64) -> Result<()> {
         self.lock()?.fail_dir_in = Some(n);
+        Ok(())
+    }
+
+    /// Makes the group-commit sync (the one made through a [`SyncHandle`], outside the journal lock)
+    /// `n` calls from now panic (0 = the next one), to test that a panicking leader does not hang
+    /// the waiters.
+    ///
+    /// # Errors
+    ///
+    /// Only if the simulator's lock is poisoned.
+    pub fn panic_sync_in(&self, n: u64) -> Result<()> {
+        self.lock()?.panic_sync_in = Some(n);
         Ok(())
     }
 
@@ -508,6 +522,14 @@ impl SyncHandle for SimSync {
         let delay = self.dir.lock()?.sync_delay;
         if !delay.is_zero() {
             std::thread::sleep(delay);
+        }
+        let panic_now = countdown(&mut self.dir.lock()?.panic_sync_in);
+        #[allow(
+            clippy::panic,
+            reason = "fault injection: models a panicking host sync"
+        )]
+        if panic_now {
+            panic!("simulated: panic during fsync");
         }
         let h = SimFileHandle {
             dir: self.dir.clone(),

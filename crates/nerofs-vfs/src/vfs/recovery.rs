@@ -20,6 +20,23 @@
 //! The replay never reads the clock (A11): times come from the records. With an unknown
 //! `ro_compat` feature bit nothing is written: the records from `K + 1` are loaded into the
 //! overlay, readers see the whole logged state, and mutations return `ReadOnly`.
+//!
+//! # What the journal repaired (R-1.8-4)
+//!
+//! `Journal::open` returns a `RecoveryReport`. The VFS logs a cut tail or a removed half-created
+//! segment at `warn` (with the applied LSN and the journal end) and keeps the report, see
+//! `Vfs::recovery_report`. The journal cannot tell a torn unsynced tail from damage to records
+//! that were acknowledged past the engine's applied LSN; protecting those is backlog item B-P2-01
+//! (Phase 2), so until then a cut is visible but not refused.
+//!
+//! # Replay and the host's file size limit (R-1.8-6)
+//!
+//! `write` and `setattr` refuse a size above the data store's `max_file_size` before logging, so
+//! a record the host refuses for good is not written by this binary. If replay still meets one
+//! (a journal from a host with a higher limit, or a limit that changed), the data plane error
+//! fails `Vfs::open` and the dataset stays closed with that error: nothing is dropped and no
+//! record is skipped. The operator moves the dataset to a file system that takes the size, as
+//! for `ENOSPC` (OQ-5, R-1.5-10).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +48,7 @@ use nerofs_core::id::{DatasetId, Generation, InodeId, Lsn};
 use nerofs_core::time::Clock;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
-use nerofs_journal::{GroupCommit, Journal};
+use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
     FileType, FormatRecord, InodeRecord, Mode, alloc_key, checkpoint_key, decode_data_lsn,
@@ -39,13 +56,35 @@ use nerofs_metadata::schema::{
 };
 
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint};
-use super::overlay::{Overlay, Pending};
+use super::overlay::{Overlay, Pending, charged};
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
     VfsOptions, applier,
 };
 use crate::data::{ApplyMode, DataStore};
 use crate::record::{self, Record};
+
+/// Reports what `Journal::open` repaired (R-1.8-4, CJ-1). A cut tail may hold records that were
+/// acknowledged `local-durable` but are past the engine's applied LSN (a bit flip inside one
+/// checkpoint interval looks the same as a torn write), so a cut is never silent.
+fn log_recovery(report: &RecoveryReport, applied: Lsn, journal_last: Lsn) {
+    if report.truncated_bytes > 0 {
+        tracing::warn!(
+            truncated_bytes = report.truncated_bytes,
+            reason = report.truncation_reason.unwrap_or("unknown"),
+            applied_lsn = applied.get(),
+            journal_last_lsn = journal_last.get(),
+            "journal recovery cut bytes from the end of the last segment; \
+             records in the cut part that were acknowledged local-durable are lost"
+        );
+    }
+    if let Some(name) = &report.removed_segment {
+        tracing::warn!(
+            segment = name.as_str(),
+            "journal recovery removed a segment whose creation did not finish"
+        );
+    }
+}
 
 fn corrupt(msg: impl Into<std::borrow::Cow<'static, str>>) -> Error {
     Error::new(ErrorKind::Corrupt, msg)
@@ -272,8 +311,9 @@ where
     ) -> Result<Self> {
         check_options(&options)?;
         let start = read_start(&*engine, dataset)?;
-        let (mut journal, _report) =
+        let (mut journal, report) =
             Journal::open(journal_dir, dataset, options.journal, start.applied)?;
+        log_recovery(&report, start.applied, journal.last_lsn());
         if next(start.checkpoint) < journal.first_lsn() {
             return Err(corrupt(format!(
                 "journal starts at {} but replay must start at {}",
@@ -282,11 +322,11 @@ where
             )));
         }
         if start.access == Some(Access::ReadOnly) {
-            return Self::open_read_only(engine, journal, data, clock, options, &start);
+            return Self::open_read_only(engine, journal, report, data, clock, options, &start);
         }
         let pass1 = scan(&journal, &start, dataset)?;
         if pass1.init_access == Some(Access::ReadOnly) {
-            return Self::open_read_only(engine, journal, data, clock, options, &start);
+            return Self::open_read_only(engine, journal, report, data, clock, options, &start);
         }
         let initialised = replay(
             &*engine,
@@ -321,6 +361,7 @@ where
         let inner = Inner {
             engine,
             journal: GroupCommit::new(journal),
+            recovery: report,
             data,
             options,
             mutation: Mutex::new(Alloc { next: limit, limit }),
@@ -369,6 +410,7 @@ where
     fn open_read_only(
         engine: Arc<E>,
         journal: Journal<D>,
+        report: RecoveryReport,
         data: Arc<S>,
         clock: Arc<dyn Clock>,
         options: VfsOptions,
@@ -381,7 +423,7 @@ where
             overlay.insert(Pending {
                 lsn: rec.lsn,
                 record: Arc::new(record),
-                bytes: rec.payload.len() as u64,
+                bytes: charged(rec.payload.len()),
                 logged: clock.monotonic(),
             })?;
             if overlay.bytes() > options.max_pending_bytes {
@@ -404,6 +446,7 @@ where
         let inner = Inner {
             engine,
             journal: GroupCommit::new(journal),
+            recovery: report,
             data,
             options,
             mutation: Mutex::new(Alloc { next: 0, limit: 0 }),

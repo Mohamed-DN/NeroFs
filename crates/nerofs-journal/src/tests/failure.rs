@@ -270,3 +270,87 @@ fn concurrent_waiters_never_see_success_after_a_failed_fsync() {
         }
     }
 }
+
+/// Runs `f` on a thread and waits at most `secs`; a hang fails the test instead of the run.
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(secs))
+        .expect("a waiter hung instead of getting ReadOnly")
+}
+
+#[test]
+#[allow(clippy::panic, reason = "the test injects a panicking closure")]
+fn panic_in_with_journal_wakes_a_queued_waiter() {
+    // CJ-2 / R-1.8-7: a leader is fsyncing, appenders queue behind it, then a checkpoint-like
+    // `with_journal` queues too, and its closure panics. The appenders went back to sleep because
+    // the exclusive caller was waiting; every one must get ReadOnly instead of sleeping forever.
+    let dir = SimDir::new();
+    dir.set_sync_delay(std::time::Duration::from_millis(500))
+        .unwrap();
+    let gc = Arc::new(GroupCommit::new(open_sim(&dir, Lsn::ZERO)));
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(60));
+    let leader = {
+        let gc = Arc::clone(&gc);
+        std::thread::spawn(move || gc.append(1, b"leader", Durability::LocalDurable))
+    };
+    pause();
+    let waiters: Vec<_> = (0..4u8)
+        .map(|i| {
+            let gc = Arc::clone(&gc);
+            let t = std::thread::spawn(move || gc.append(1, &[i], Durability::LocalDurable));
+            pause();
+            t
+        })
+        .collect();
+    let exclusive = {
+        let gc = Arc::clone(&gc);
+        std::thread::spawn(move || {
+            let _ = gc.with_journal(|_| -> nerofs_core::Result<()> {
+                panic!("closure panics");
+            });
+        })
+    };
+    assert!(
+        leader.join().unwrap().is_ok(),
+        "the leader's own fsync finished"
+    );
+    assert!(
+        exclusive.join().is_err(),
+        "the panic propagates to its caller"
+    );
+    for w in waiters {
+        assert_read_only(within(10, move || w.join().unwrap()));
+    }
+    assert_read_only(within(10, move || {
+        gc.append(1, b"x", Durability::LocalDurable)
+    }));
+}
+
+#[test]
+fn panic_in_the_leader_fsync_fails_the_journal_and_wakes_waiters() {
+    // CJ-2 / R-1.8-7: the leader's fsync panics outside the lock; `syncing` must not stay set.
+    let dir = SimDir::new();
+    dir.set_sync_delay(std::time::Duration::from_millis(300))
+        .unwrap();
+    let gc = Arc::new(GroupCommit::new(open_sim(&dir, Lsn::ZERO)));
+    dir.panic_sync_in(0).unwrap();
+    let leader = {
+        let gc = Arc::clone(&gc);
+        std::thread::spawn(move || gc.append(1, b"leader", Durability::LocalDurable))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let waiter = {
+        let gc = Arc::clone(&gc);
+        std::thread::spawn(move || gc.append(1, b"waiter", Durability::LocalDurable))
+    };
+    assert!(leader.join().is_err(), "the leader's panic propagates");
+    assert_read_only(within(10, move || waiter.join().unwrap()));
+    assert_read_only(within(10, {
+        let gc = Arc::clone(&gc);
+        move || gc.sync()
+    }));
+    assert_read_only(within(10, move || gc.with_journal(|j| j.sync())));
+}

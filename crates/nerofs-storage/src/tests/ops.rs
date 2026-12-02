@@ -521,3 +521,71 @@ fn auto_policy_uses_openat2_on_this_kernel() {
     assert_eq!(walk.resolver(), crate::native::Resolver::Walk);
     assert!(format!("{plane:?}").contains("Openat2"));
 }
+
+#[test]
+fn probe_measures_the_host_limit_and_leaves_no_scratch_file() {
+    // R-1.8-6: the probe sizes a sparse scratch file and removes it again.
+    each(|sb, plane| {
+        let scratch = p(".probe");
+        let max = plane.probe_max_file_size(ctx(), &scratch).unwrap();
+        assert!(
+            max >= 1 << 30,
+            "every file system the tests run on takes 1 GiB: {max}"
+        );
+        assert!(!sb.root.join(".probe").exists(), "scratch file removed");
+        // A leftover from a crashed earlier probe is replaced, not an error.
+        fs::write(sb.root.join(".probe"), b"stale").unwrap();
+        assert_eq!(plane.probe_max_file_size(ctx(), &scratch).unwrap(), max);
+        assert!(!sb.root.join(".probe").exists());
+    });
+}
+
+const RLIMIT_CHILD: &str = "NEROFS_PROBE_RLIMIT_CHILD";
+
+/// The probe stays at or below the soft `RLIMIT_FSIZE`: a call past it would raise `SIGXFSZ` and
+/// end the process. The limit is process-wide, so the check runs in a child process that
+/// re-executes this test; a signal death of the child fails the parent.
+#[test]
+fn probe_never_goes_above_rlimit_fsize() {
+    const LIMIT: u64 = 3 * 1024 * 1024 + 17;
+    if std::env::var_os(RLIMIT_CHILD).is_some() {
+        let current = rustix::process::getrlimit(rustix::process::Resource::Fsize);
+        rustix::process::setrlimit(
+            rustix::process::Resource::Fsize,
+            rustix::process::Rlimit {
+                current: Some(LIMIT),
+                maximum: current.maximum,
+            },
+        )
+        .unwrap();
+        each(|_, plane| {
+            assert_eq!(
+                plane.probe_max_file_size(ctx(), &p(".probe")).unwrap(),
+                LIMIT
+            );
+        });
+        return;
+    }
+    let name = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("{name}::probe_never_goes_above_rlimit_fsize"),
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(RLIMIT_CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child failed ({:?}): {}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "the child must have run the test"
+    );
+}

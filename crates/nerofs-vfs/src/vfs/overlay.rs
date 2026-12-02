@@ -107,12 +107,29 @@ pub(crate) fn effect_kv(e: &EngineEffect) -> Result<(Vec<u8>, Option<Vec<u8>>)> 
     })
 }
 
+/// Memory charged to the pending bound for every record on top of its payload (R-1.8-6/VF-2).
+///
+/// The bound has to bound memory, not payload bytes: a 1-byte WRITE has a 123-byte payload but
+/// the overlay holds an `Arc<Record>` (the size of the largest variant, a RENAME with several
+/// inode images and two names), the `Pending` queue entry, the per-inode data queue entry and one
+/// `keys` B-tree entry per engine effect (a key of 9 to 40 bytes and a value of about 100 bytes
+/// each, plus node and allocator overhead). Summed for a record with a few effects that is a few
+/// hundred bytes to about 1 KiB. The constant is an estimate from those sizes, not a measurement,
+/// and errs on the high side (a test checks it covers the struct sizes); it makes the bound
+/// trigger early rather than let a stream of small records grow past the memory it names.
+pub(crate) const PER_RECORD_OVERHEAD: u64 = 1024;
+
+/// What a record with a payload of `payload_len` bytes counts against the pending bound.
+pub(crate) fn charged(payload_len: usize) -> u64 {
+    (payload_len as u64).saturating_add(PER_RECORD_OVERHEAD)
+}
+
 /// A logged record waiting for the applier.
 #[derive(Debug, Clone)]
 pub(crate) struct Pending {
     pub(crate) lsn: Lsn,
     pub(crate) record: Arc<Record>,
-    /// Payload length (what counts against the pending bound).
+    /// Payload length plus [`PER_RECORD_OVERHEAD`] (what counts against the pending bound).
     pub(crate) bytes: u64,
     /// When it was logged (monotonic), for the flush interval.
     pub(crate) logged: MonoInstant,

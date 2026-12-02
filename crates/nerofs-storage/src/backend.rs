@@ -154,10 +154,24 @@ impl HostFile for std::fs::File {
         std::os::unix::fs::FileExt::write_at(self, buf, offset)
     }
 
+    // R-1.8-5: one syscall, no retry. std's `File::sync_data`/`sync_all` loop on `EINTR`, and a
+    // retried fsync can report success for data whose writeback error the first call consumed.
+    #[cfg(target_os = "linux")]
+    fn sync_data(&self) -> io::Result<()> {
+        rustix::fs::fdatasync(self).map_err(io::Error::from)
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn sync_data(&self) -> io::Result<()> {
         Self::sync_data(self)
     }
 
+    #[cfg(target_os = "linux")]
+    fn sync_all(&self) -> io::Result<()> {
+        rustix::fs::fsync(self).map_err(io::Error::from)
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn sync_all(&self) -> io::Result<()> {
         Self::sync_all(self)
     }
