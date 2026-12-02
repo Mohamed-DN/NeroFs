@@ -1,12 +1,41 @@
 # NeroFS server configuration (docs/CONFIGURATION.md).
-# Every key is shown with its default value. Unknown keys are rejected.
+# Every key is shown with its default value; the zone, listener and dataset examples are commented
+# out, so this file as written opens NO network listener. Unknown keys are rejected.
 # Validate with: nerofs-server check --config <path>
+# Run with:      nerofs-server serve --config <path>
 
-# Schema version of this file. Required. This release reads version 1.
-config_version = 1
+# Schema version of this file. Required. This release reads versions 1 and 2; new files use 2.
+config_version = 2
 
 [log]
 # Most verbose level written: error | warn | info | debug | trace
 level = "info"
 # Output on standard error: text | json (one JSON object per line)
 format = "text"
+
+# --- Network gate (ADR-0008): deny by default -------------------------------------------------
+# A connection is accepted only from a zone that is bound to the listener it reached. The peer is
+# classified by its address before any byte is read; any other peer is closed immediately.
+# Most specific (longest) prefix wins. Peers no zone matches are zone "unknown", which nothing
+# can bind. NFS (AUTH_SYS trusts the network) may only be bound to zones marked trusted.
+#
+# [[zone]]
+# name = "lan"                          # [a-z][a-z0-9_-]{0,31}; "unknown" is reserved
+# trusted = true                        # default false
+# cidrs = ["192.168.1.0/24", "fd00::/8"] # address/prefix; host bits must be zero
+#
+# [[listener]]
+# name = "nfs-lan"                      # unique
+# protocol = "nfs"                      # the only protocol in this release
+# address = "192.168.1.10"              # required: use 0.0.0.0 or :: only on purpose
+# port = 2049                           # 0 = let the OS choose
+# zones = ["lan"]                       # required, at least one zone
+# max_connections = 256                 # default
+# max_connections_per_peer = 16         # default
+# pre_auth_idle_timeout_secs = 30       # default
+#
+# [[dataset]]
+# name = "main"
+# journal_dir = "/srv/nerofs/journal/main"    # absolute; the three directories must be separate
+# metadata_dir = "/srv/nerofs/metadata/main"
+# data_dir = "/srv/nerofs/data/main"

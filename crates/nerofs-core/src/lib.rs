@@ -18,6 +18,7 @@ pub mod error;
 pub mod format;
 pub mod id;
 pub mod metrics;
+pub mod net;
 pub mod rand;
 pub mod time;
 

@@ -7,40 +7,86 @@
 //! Rules:
 //! - The Rust types below are the schema. Every table rejects unknown keys, so a misspelt key is an
 //!   error, never a silently ignored setting (DittoFS kept inert keys; WP-1.1 ruling 3).
-//! - `config_version` is required at the top level. A syntactically valid file written for a
-//!   newer schema is refused with an upgrade message before any schema check (unknown keys,
-//!   values), so new keys in it are not reported as typos.
+//! - `config_version` is required at the top level. This binary reads schema 1 (`[log]` only) and
+//!   schema 2 (adds `[[zone]]`, `[[listener]]`, `[[dataset]]`; WP-MB1 ruling R-MB1-1). A
+//!   syntactically valid file written for a newer schema is refused with an upgrade message before
+//!   any schema check (unknown keys, values), so new keys in it are not reported as typos.
 //! - Input is bounded ([`MAX_CONFIG_BYTES`]) and must be UTF-8. Errors carry line and column
 //!   whenever the problem has a position. Nesting depth is bounded by the TOML parser's recursion
 //!   limit (tested at the size limit).
+//! - Cross-table rules (a listener needs bound zones, NFS only in trusted zones, no ambiguous
+//!   prefixes, disjoint dataset directories) are checked by [`Config::validate`], which the
+//!   decoder always runs (ADR-0008).
 //! - Core does no I/O: the caller reads the file and passes the bytes.
 //!
-//! Threat: a hostile or malformed config file (THREAT_MODEL TM-CF-01). The decoder is fuzzed
+//! Threat: a hostile or malformed config file (THREAT_MODEL TM-CF-01), and a zone table that
+//! widens exposure by mistake (TM-NW-02, TM-NW-03). The decoder is fuzzed
 //! (`fuzz/fuzz_targets/config_decode.rs`, ROADMAP A6).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::IpAddr;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::error::{Error, ErrorKind};
+use crate::net::Cidr;
 
 /// Largest accepted config file.
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
-/// The schema version this binary reads.
-pub const CONFIG_VERSION: u32 = 1;
+/// The newest schema version this binary reads (and the one new files should declare).
+pub const CONFIG_VERSION: u32 = 2;
+
+/// The oldest schema version this binary still reads. Schema 1 is the subset `config_version`
+/// plus `[log]` of schema 2 (WP-MB1 ruling R-MB1-1).
+pub const MIN_CONFIG_VERSION: u32 = 1;
+
+/// Most `[[zone]]` tables.
+pub const MAX_ZONES: usize = 64;
+/// Most CIDRs in one zone.
+pub const MAX_CIDRS_PER_ZONE: usize = 256;
+/// Most `[[listener]]` tables.
+pub const MAX_LISTENERS: usize = 32;
+/// Most zones bound to one listener.
+pub const MAX_ZONES_PER_LISTENER: usize = 64;
+/// Most `[[dataset]]` tables.
+pub const MAX_DATASETS: usize = 64;
+/// Longest zone, listener or dataset name.
+pub const MAX_NAME_LEN: usize = 32;
+/// The reserved name of the zone no rule matched (ADR-0008); nothing can bind it.
+pub const UNKNOWN_ZONE: &str = "unknown";
+
+/// Default `max_connections` of a listener (`MINI-BETA.md` T-L6).
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
+/// Default `max_connections_per_peer` of a listener (T-L6).
+pub const DEFAULT_MAX_CONNECTIONS_PER_PEER: u32 = 16;
+/// Default `pre_auth_idle_timeout_secs` of a listener (T-L6).
+pub const DEFAULT_PRE_AUTH_IDLE_TIMEOUT_SECS: u32 = 30;
+/// Largest accepted `pre_auth_idle_timeout_secs`.
+pub const MAX_PRE_AUTH_IDLE_TIMEOUT_SECS: u32 = 3600;
 
 /// A validated server configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
-    /// Schema version of the file; always [`CONFIG_VERSION`] after decoding.
+    /// Schema version the file declared: [`MIN_CONFIG_VERSION`] to [`CONFIG_VERSION`].
     pub config_version: u32,
     /// Logging (`[log]`).
     #[serde(default)]
     pub log: LogConfig,
+    /// Network zones (`[[zone]]`), schema 2.
+    #[serde(default, rename = "zone")]
+    pub zones: Vec<ZoneConfig>,
+    /// Listeners (`[[listener]]`), schema 2. None by default: nothing is opened.
+    #[serde(default, rename = "listener")]
+    pub listeners: Vec<ListenerConfig>,
+    /// Datasets (`[[dataset]]`), schema 2.
+    #[serde(default, rename = "dataset")]
+    pub datasets: Vec<DatasetConfig>,
 }
 
 impl Default for Config {
@@ -48,8 +94,125 @@ impl Default for Config {
         Self {
             config_version: CONFIG_VERSION,
             log: LogConfig::default(),
+            zones: Vec::new(),
+            listeners: Vec::new(),
+            datasets: Vec::new(),
         }
     }
+}
+
+/// A `[[zone]]` table: a named set of network prefixes (ADR-0008).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ZoneConfig {
+    /// Zone name (`[a-z][a-z0-9_-]{0,31}`, not `unknown`).
+    pub name: String,
+    /// Prefixes that belong to the zone (`address/prefix`, 1 to [`MAX_CIDRS_PER_ZONE`]).
+    pub cidrs: Vec<Cidr>,
+    /// Whether the admin marks the zone trusted: only trusted zones may carry NFS (AUTH_SYS) until
+    /// Kerberos or TLS exists (ADR-0008). Default `false`.
+    #[serde(default)]
+    pub trusted: bool,
+}
+
+impl ZoneConfig {
+    /// A zone built in code (tests, tools). Not validated: [`Config::validate`] and the network
+    /// gate check names, prefixes and conflicts.
+    #[must_use]
+    pub fn new(name: impl Into<String>, trusted: bool, cidrs: Vec<Cidr>) -> Self {
+        Self {
+            name: name.into(),
+            cidrs,
+            trusted,
+        }
+    }
+}
+
+/// The protocol a listener speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Protocol {
+    /// NFS (MB-2). AUTH_SYS trusts the network, so trusted zones only.
+    Nfs,
+}
+
+impl Protocol {
+    /// The name used in the config file and in logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nfs => "nfs",
+        }
+    }
+
+    /// Whether the protocol may only be bound to trusted zones (ADR-0008).
+    #[must_use]
+    pub const fn requires_trusted_zone(self) -> bool {
+        match self {
+            Self::Nfs => true,
+        }
+    }
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A `[[listener]]` table: one socket, the zones allowed to connect to it and its limits.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ListenerConfig {
+    /// Listener name (same syntax as zone names; unique).
+    pub name: String,
+    /// Protocol served.
+    pub protocol: Protocol,
+    /// Address to bind (an IP literal; `0.0.0.0` and `::` are explicit choices).
+    pub address: IpAddr,
+    /// TCP port; 0 asks the OS for a free one.
+    pub port: u16,
+    /// Zones whose peers may connect; at least one. A peer from any other zone is closed unread.
+    pub zones: Vec<String>,
+    /// Most simultaneous connections on this listener (default 256).
+    #[serde(default = "default_max_connections")]
+    pub max_connections: u32,
+    /// Most simultaneous connections from one peer address on this listener (default 16).
+    #[serde(default = "default_max_connections_per_peer")]
+    pub max_connections_per_peer: u32,
+    /// Seconds a connection may stay silent before its owner has authenticated it (default 30).
+    #[serde(default = "default_pre_auth_idle_timeout_secs")]
+    pub pre_auth_idle_timeout_secs: u32,
+}
+
+const fn default_max_connections() -> u32 {
+    DEFAULT_MAX_CONNECTIONS
+}
+
+const fn default_max_connections_per_peer() -> u32 {
+    DEFAULT_MAX_CONNECTIONS_PER_PEER
+}
+
+const fn default_pre_auth_idle_timeout_secs() -> u32 {
+    DEFAULT_PRE_AUTH_IDLE_TIMEOUT_SECS
+}
+
+/// A `[[dataset]]` table: the three directories of one dataset (`DEPLOYMENT_ARCHITECTURE.md` §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct DatasetConfig {
+    /// Dataset name (same syntax as zone names; unique).
+    pub name: String,
+    /// Journal directory (absolute).
+    pub journal_dir: PathBuf,
+    /// Metadata directory (absolute).
+    pub metadata_dir: PathBuf,
+    /// Data directory (absolute).
+    pub data_dir: PathBuf,
 }
 
 /// The `[log]` table.
@@ -181,6 +344,23 @@ fn from_toml_error(text: &str, err: &toml::de::Error) -> ConfigError {
     }
 }
 
+/// Schema 1: `config_version` and `[log]` only. Its keys are a subset of schema 2.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigV1 {
+    config_version: u32,
+    #[serde(default)]
+    log: LogConfig,
+}
+
+/// The schema-2 tables, detected in a file that declares schema 1.
+#[derive(Deserialize)]
+struct V2Tables {
+    zone: Option<toml::Value>,
+    listener: Option<toml::Value>,
+    dataset: Option<toml::Value>,
+}
+
 /// Only `config_version`, read leniently so a newer file gets the upgrade message.
 #[derive(Deserialize)]
 struct VersionProbe {
@@ -193,7 +373,8 @@ impl Config {
     /// # Errors
     ///
     /// A [`ConfigError`] when the input is too large, not UTF-8, not TOML, has an unknown key or
-    /// a wrong value, or declares an unsupported `config_version`.
+    /// a wrong value, declares an unsupported `config_version`, or breaks a rule of
+    /// [`Config::validate`].
     pub fn from_toml_bytes(bytes: &[u8]) -> Result<Self, ConfigError> {
         check_size(bytes.len())?;
         let text = std::str::from_utf8(bytes).map_err(|e| {
@@ -217,7 +398,7 @@ impl Config {
         let probe: VersionProbe = toml::from_str(text).map_err(|e| from_toml_error(text, &e))?;
         let Some(version) = probe.config_version else {
             return Err(ConfigError::new(format!(
-                "missing required top-level key `config_version` (it must come before the first [table]; this binary reads version {CONFIG_VERSION})"
+                "missing required top-level key `config_version` (it must come before the first [table]; this binary reads versions {MIN_CONFIG_VERSION} to {CONFIG_VERSION})"
             )));
         };
         let at = version.span().start;
@@ -231,16 +412,61 @@ impl Config {
                 ),
             ));
         }
-        if v != i64::from(CONFIG_VERSION) {
+        if v < i64::from(MIN_CONFIG_VERSION) {
             return Err(ConfigError::at(
                 text,
                 at,
                 format!(
-                    "config_version {v} is not valid; this binary reads version {CONFIG_VERSION}"
+                    "config_version {v} is not valid; this binary reads versions {MIN_CONFIG_VERSION} to {CONFIG_VERSION}"
                 ),
             ));
         }
-        toml::from_str(text).map_err(|e| from_toml_error(text, &e))
+        let config = if v == i64::from(MIN_CONFIG_VERSION) {
+            Self::decode_v1(text, at)?
+        } else {
+            toml::from_str(text).map_err(|e| from_toml_error(text, &e))?
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn decode_v1(text: &str, at: usize) -> Result<Self, ConfigError> {
+        match toml::from_str::<ConfigV1>(text) {
+            Ok(v1) => Ok(Self {
+                config_version: v1.config_version,
+                log: v1.log,
+                ..Self::default()
+            }),
+            Err(e) => {
+                // A schema-2 table in a schema-1 file is a missing version bump, not a typo.
+                if let Ok(t) = toml::from_str::<V2Tables>(text)
+                    && (t.zone.is_some() || t.listener.is_some() || t.dataset.is_some())
+                {
+                    return Err(ConfigError::at(
+                        text,
+                        at,
+                        "[[zone]], [[listener]] and [[dataset]] need config_version = 2",
+                    ));
+                }
+                Err(from_toml_error(text, &e))
+            }
+        }
+    }
+
+    /// Checks the rules that span tables (ADR-0008, WP-MB1 ruling R-MB1-3). The decoder runs it;
+    /// a caller that builds or edits a `Config` in memory runs it again before using the value.
+    ///
+    /// # Errors
+    ///
+    /// A [`ConfigError`] (without a position) naming the table, the item and the rule: a bad or
+    /// duplicate name; a listener without zones or naming an unknown zone; an NFS listener bound to
+    /// a zone that is not trusted; the same network in two zones; two listeners on one address and
+    /// port; a trusted zone containing a `/0` prefix; a limit of zero; dataset directories that
+    /// are relative, shared or nested.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_zones(&self.zones)?;
+        validate_listeners(&self.listeners, &self.zones)?;
+        validate_datasets(&self.datasets)
     }
 }
 
@@ -253,9 +479,207 @@ fn check_size(len: usize) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// `[a-z][a-z0-9_-]{0,31}`.
+fn valid_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() <= MAX_NAME_LEN
+        && b.first().is_some_and(u8::is_ascii_lowercase)
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
+
+fn check_name(table: &str, name: &str) -> Result<(), ConfigError> {
+    if !valid_name(name) {
+        return Err(ConfigError::new(format!(
+            "[[{table}]] name {name:?} is not valid (use 1 to {MAX_NAME_LEN} characters of [a-z0-9_-], starting with a letter)"
+        )));
+    }
+    Ok(())
+}
+
+fn check_count(table: &str, count: usize, max: usize) -> Result<(), ConfigError> {
+    if count > max {
+        return Err(ConfigError::new(format!(
+            "{count} [[{table}]] tables; the limit is {max}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_zones(zones: &[ZoneConfig]) -> Result<(), ConfigError> {
+    check_count("zone", zones.len(), MAX_ZONES)?;
+    let mut seen = BTreeSet::new();
+    // (family is v4, network address, prefix length) -> the zone that owns it.
+    let mut owner: BTreeMap<(bool, IpAddr, u8), &str> = BTreeMap::new();
+    for zone in zones {
+        check_name("zone", &zone.name)?;
+        if zone.name == UNKNOWN_ZONE {
+            return Err(ConfigError::new(format!(
+                "[[zone]] name \"{UNKNOWN_ZONE}\" is reserved for peers no rule matches"
+            )));
+        }
+        if !seen.insert(zone.name.as_str()) {
+            return Err(ConfigError::new(format!(
+                "[[zone]] name \"{}\" is used twice",
+                zone.name
+            )));
+        }
+        if zone.cidrs.is_empty() || zone.cidrs.len() > MAX_CIDRS_PER_ZONE {
+            return Err(ConfigError::new(format!(
+                "zone \"{}\": cidrs must list 1 to {MAX_CIDRS_PER_ZONE} prefixes (it lists {})",
+                zone.name,
+                zone.cidrs.len()
+            )));
+        }
+        for cidr in &zone.cidrs {
+            if zone.trusted && cidr.prefix_len() == 0 {
+                return Err(ConfigError::new(format!(
+                    "zone \"{}\": a trusted zone may not contain {cidr} (that is every address; trust a specific network instead)",
+                    zone.name
+                )));
+            }
+            let key = (cidr.is_ipv4(), cidr.addr(), cidr.prefix_len());
+            if let Some(other) = owner.insert(key, zone.name.as_str())
+                && other != zone.name
+            {
+                return Err(ConfigError::new(format!(
+                    "zones \"{other}\" and \"{}\" both list {cidr}; equal prefixes of different zones are ambiguous",
+                    zone.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_listeners(
+    listeners: &[ListenerConfig],
+    zones: &[ZoneConfig],
+) -> Result<(), ConfigError> {
+    check_count("listener", listeners.len(), MAX_LISTENERS)?;
+    let mut names = BTreeSet::new();
+    let mut sockets = BTreeSet::new();
+    for l in listeners {
+        check_name("listener", &l.name)?;
+        if !names.insert(l.name.as_str()) {
+            return Err(ConfigError::new(format!(
+                "[[listener]] name \"{}\" is used twice",
+                l.name
+            )));
+        }
+        if l.zones.is_empty() {
+            return Err(ConfigError::new(format!(
+                "listener \"{}\" has no zones: a listener with no bound zone does not start (ADR-0008)",
+                l.name
+            )));
+        }
+        if l.zones.len() > MAX_ZONES_PER_LISTENER {
+            return Err(ConfigError::new(format!(
+                "listener \"{}\" binds {} zones; the limit is {MAX_ZONES_PER_LISTENER}",
+                l.name,
+                l.zones.len()
+            )));
+        }
+        for zone_name in &l.zones {
+            let Some(zone) = zones.iter().find(|z| &z.name == zone_name) else {
+                return Err(ConfigError::new(format!(
+                    "listener \"{}\" binds unknown zone \"{zone_name}\" (define it with [[zone]])",
+                    l.name
+                )));
+            };
+            if l.protocol.requires_trusted_zone() && !zone.trusted {
+                return Err(ConfigError::new(format!(
+                    "listener \"{}\" ({}) is bound to zone \"{zone_name}\", which is not marked trusted: {} listeners are allowed only in trusted zones (ADR-0008)",
+                    l.name, l.protocol, l.protocol
+                )));
+            }
+        }
+        if l.max_connections == 0 || l.max_connections_per_peer == 0 {
+            return Err(ConfigError::new(format!(
+                "listener \"{}\": max_connections and max_connections_per_peer must be at least 1",
+                l.name
+            )));
+        }
+        if l.max_connections_per_peer > l.max_connections {
+            return Err(ConfigError::new(format!(
+                "listener \"{}\": max_connections_per_peer ({}) is larger than max_connections ({})",
+                l.name, l.max_connections_per_peer, l.max_connections
+            )));
+        }
+        if l.pre_auth_idle_timeout_secs == 0
+            || l.pre_auth_idle_timeout_secs > MAX_PRE_AUTH_IDLE_TIMEOUT_SECS
+        {
+            return Err(ConfigError::new(format!(
+                "listener \"{}\": pre_auth_idle_timeout_secs must be 1 to {MAX_PRE_AUTH_IDLE_TIMEOUT_SECS}",
+                l.name
+            )));
+        }
+        if l.port != 0 && !sockets.insert((l.address, l.port)) {
+            return Err(ConfigError::new(format!(
+                "listener \"{}\": {}:{} is already used by another listener",
+                l.name, l.address, l.port
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `a` and `b` are the same directory or one is inside the other (lexical, by component).
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn validate_datasets(datasets: &[DatasetConfig]) -> Result<(), ConfigError> {
+    check_count("dataset", datasets.len(), MAX_DATASETS)?;
+    let mut names = BTreeSet::new();
+    let mut dirs: Vec<(String, &Path)> = Vec::new();
+    for d in datasets {
+        check_name("dataset", &d.name)?;
+        if !names.insert(d.name.as_str()) {
+            return Err(ConfigError::new(format!(
+                "[[dataset]] name \"{}\" is used twice",
+                d.name
+            )));
+        }
+        for (key, dir) in [
+            ("journal_dir", &d.journal_dir),
+            ("metadata_dir", &d.metadata_dir),
+            ("data_dir", &d.data_dir),
+        ] {
+            if !dir.is_absolute() {
+                return Err(ConfigError::new(format!(
+                    "dataset \"{}\": {key} must be an absolute path",
+                    d.name
+                )));
+            }
+            if dir
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            {
+                return Err(ConfigError::new(format!(
+                    "dataset \"{}\": {key} must not contain `..`",
+                    d.name
+                )));
+            }
+            let label = format!("dataset \"{}\" {key}", d.name);
+            if let Some((other, _)) = dirs.iter().find(|(_, p)| overlaps(p, dir)) {
+                return Err(ConfigError::new(format!(
+                    "{label} is the same as or inside {other} (journal, metadata and data directories must be separate)"
+                )));
+            }
+            dirs.push((label, dir));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CONFIG_VERSION, Config, LogFormat, LogLevel, MAX_CONFIG_BYTES};
+    use super::{
+        CONFIG_VERSION, Config, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_PEER,
+        DEFAULT_PRE_AUTH_IDLE_TIMEOUT_SECS, LogFormat, LogLevel, MAX_CONFIG_BYTES,
+        MIN_CONFIG_VERSION, Protocol,
+    };
     use crate::error::{Error, ErrorKind};
 
     const EXAMPLE: &str = include_str!("../../../config/nerofs.example.toml");
@@ -334,11 +758,11 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused_before_unknown_keys() {
-        let e = Config::from_toml_str("# new\nconfig_version = 2\nnew_key = true\n[new_table]\n")
+        let e = Config::from_toml_str("# new\nconfig_version = 3\nnew_key = true\n[new_table]\n")
             .unwrap_err();
         assert!(e.message().contains("newer"), "{e}");
         assert!(
-            e.message().contains('1') && e.message().contains('2'),
+            e.message().contains('2') && e.message().contains('3'),
             "{e}"
         );
         assert_eq!(e.line(), Some(2), "{e}");
@@ -425,5 +849,378 @@ mod tests {
     fn converts_to_core_error() {
         let e: Error = Config::from_toml_str("").unwrap_err().into();
         assert_eq!(e.kind(), ErrorKind::InvalidConfig);
+    }
+
+    const TRUSTED_ZONE: &str =
+        "[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"192.168.1.0/24\"]\n";
+
+    fn v2(body: &str) -> String {
+        format!("config_version = 2\n{body}")
+    }
+
+    fn refused(body: &str) -> String {
+        Config::from_toml_str(&v2(body)).unwrap_err().to_string()
+    }
+
+    const FULL: &str = "\
+config_version = 2
+
+[[zone]]
+name = \"lan\"
+trusted = true
+cidrs = [\"192.168.1.0/24\", \"fd00::/8\"]
+
+[[zone]]
+name = \"guest\"
+cidrs = [\"192.168.50.0/24\"]
+
+[[listener]]
+name = \"nfs-lan\"
+protocol = \"nfs\"
+address = \"192.168.1.10\"
+port = 2049
+zones = [\"lan\"]
+max_connections = 100
+max_connections_per_peer = 4
+pre_auth_idle_timeout_secs = 10
+
+[[dataset]]
+name = \"main\"
+journal_dir = \"/srv/nerofs/journal/main\"
+metadata_dir = \"/srv/nerofs/metadata/main\"
+data_dir = \"/srv/nerofs/data/main\"
+";
+
+    #[test]
+    fn schema_two_tables_are_read() {
+        let c = Config::from_toml_str(FULL).unwrap();
+        assert_eq!(c.config_version, 2);
+        assert_eq!(c.zones.len(), 2);
+        assert!(c.zones[0].trusted && !c.zones[1].trusted);
+        assert_eq!(c.zones[0].cidrs.len(), 2);
+        let l = &c.listeners[0];
+        assert_eq!(
+            (l.name.as_str(), l.protocol, l.port),
+            ("nfs-lan", Protocol::Nfs, 2049)
+        );
+        assert_eq!(l.address.to_string(), "192.168.1.10");
+        assert_eq!(
+            (
+                l.max_connections,
+                l.max_connections_per_peer,
+                l.pre_auth_idle_timeout_secs
+            ),
+            (100, 4, 10)
+        );
+        assert_eq!(c.datasets[0].name, "main");
+    }
+
+    #[test]
+    fn listener_limits_have_documented_defaults() {
+        let body = format!(
+            "{TRUSTED_ZONE}[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 0\nzones = [\"lan\"]\n"
+        );
+        let c = Config::from_toml_str(&v2(&body)).unwrap();
+        let l = &c.listeners[0];
+        assert_eq!(l.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(l.max_connections_per_peer, DEFAULT_MAX_CONNECTIONS_PER_PEER);
+        assert_eq!(
+            l.pre_auth_idle_timeout_secs,
+            DEFAULT_PRE_AUTH_IDLE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            (
+                DEFAULT_MAX_CONNECTIONS,
+                DEFAULT_MAX_CONNECTIONS_PER_PEER,
+                DEFAULT_PRE_AUTH_IDLE_TIMEOUT_SECS
+            ),
+            (256, 16, 30)
+        );
+    }
+
+    #[test]
+    fn default_config_has_no_zone_listener_or_dataset() {
+        for text in ["config_version = 2\n", "config_version = 1\n"] {
+            let c = Config::from_toml_str(text).unwrap();
+            assert!(c.zones.is_empty() && c.listeners.is_empty() && c.datasets.is_empty());
+        }
+        Config::default().validate().unwrap();
+    }
+
+    #[test]
+    fn schema_one_files_still_load() {
+        let c = Config::from_toml_str("config_version = 1\n[log]\nlevel = \"debug\"\n").unwrap();
+        assert_eq!(c.config_version, MIN_CONFIG_VERSION);
+        assert_eq!(c.log.level, LogLevel::Debug);
+        assert!(c.listeners.is_empty());
+    }
+
+    #[test]
+    fn schema_one_with_new_tables_says_to_bump_the_version() {
+        for table in [
+            "[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.0/8\"]\n",
+            "[[listener]]\nname = \"a\"\n",
+            "[[dataset]]\nname = \"a\"\n",
+        ] {
+            let e = Config::from_toml_str(&format!("config_version = 1\n{table}")).unwrap_err();
+            assert!(e.message().contains("need config_version = 2"), "{e}");
+            assert_eq!(e.line(), Some(1), "{e}");
+        }
+        // A real typo in a schema-1 file is still reported as an unknown key.
+        let typo = Config::from_toml_str("config_version = 1\nlogg = 1\n").unwrap_err();
+        assert!(typo.message().contains("logg"), "{typo}");
+    }
+
+    #[test]
+    fn unknown_keys_in_the_new_tables_are_rejected_with_their_line() {
+        let e = Config::from_toml_str(&v2(
+            "[[zone]]\nname = \"lan\"\ncidrs = [\"10.0.0.0/8\"]\ntrustd = true\n",
+        ))
+        .unwrap_err();
+        assert_eq!(e.line(), Some(5), "{e}");
+        assert!(e.message().contains("trustd"), "{e}");
+        let e = Config::from_toml_str(&v2(&format!(
+            "{TRUSTED_ZONE}[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = [\"lan\"]\nexport = 1\n"
+        )))
+        .unwrap_err();
+        assert!(e.message().contains("export"), "{e}");
+    }
+
+    #[test]
+    fn missing_and_wrong_listener_keys_are_rejected() {
+        let zone = TRUSTED_ZONE;
+        for tail in [
+            "name = \"a\"\nprotocol = \"nfs\"\nport = 1\nzones = [\"lan\"]\n", // no address
+            "name = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nzones = [\"lan\"]\n", // no port
+            "name = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 65536\nzones = [\"lan\"]\n",
+            "name = \"a\"\nprotocol = \"smb\"\naddress = \"::1\"\nport = 1\nzones = [\"lan\"]\n",
+            "name = \"a\"\nprotocol = \"nfs\"\naddress = \"localhost\"\nport = 1\nzones = [\"lan\"]\n",
+            "protocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = [\"lan\"]\n", // no name
+        ] {
+            let body = format!("{zone}[[listener]]\n{tail}");
+            assert!(Config::from_toml_str(&v2(&body)).is_err(), "{tail}");
+        }
+    }
+
+    #[test]
+    fn a_listener_without_zones_is_refused() {
+        let e = refused(&format!(
+            "{TRUSTED_ZONE}[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = []\n"
+        ));
+        assert!(
+            e.contains("no zones") && e.contains("does not start"),
+            "{e}"
+        );
+        let e = refused(
+            "[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = []\n",
+        );
+        assert!(e.contains("no zones"), "{e}");
+    }
+
+    #[test]
+    fn a_listener_naming_an_unknown_zone_is_refused() {
+        let e = refused(&format!(
+            "{TRUSTED_ZONE}[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = [\"lan\", \"lna\"]\n"
+        ));
+        assert!(e.contains("unknown zone \"lna\""), "{e}");
+        // `unknown` can never be bound, even though it is a zone name in the audit log.
+        let e = refused(&format!(
+            "{TRUSTED_ZONE}[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = [\"unknown\"]\n"
+        ));
+        assert!(e.contains("unknown zone \"unknown\""), "{e}");
+    }
+
+    #[test]
+    fn an_nfs_listener_on_a_zone_that_is_not_trusted_is_refused() {
+        let e = refused(
+            "[[zone]]\nname = \"guest\"\ncidrs = [\"10.0.0.0/8\"]\n[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = [\"guest\"]\n",
+        );
+        assert!(
+            e.contains("not marked trusted") && e.contains("ADR-0008"),
+            "{e}"
+        );
+        // One untrusted zone among trusted ones is enough to refuse.
+        let e = refused(&format!(
+            "{TRUSTED_ZONE}[[zone]]\nname = \"guest\"\ncidrs = [\"10.0.0.0/8\"]\n[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = [\"lan\", \"guest\"]\n"
+        ));
+        assert!(e.contains("\"guest\""), "{e}");
+    }
+
+    #[test]
+    fn equal_prefixes_in_different_zones_are_refused() {
+        let e = refused(
+            "[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.0/8\"]\n[[zone]]\nname = \"b\"\ncidrs = [\"10.0.0.0/8\"]\n",
+        );
+        assert!(e.contains("ambiguous") && e.contains("10.0.0.0/8"), "{e}");
+        // Different lengths nest legitimately (the longer prefix wins), and the same prefix twice
+        // in one zone is only redundant.
+        Config::from_toml_str(&v2(
+            "[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.0/8\", \"10.0.0.0/8\"]\n[[zone]]\nname = \"b\"\ncidrs = [\"10.1.0.0/16\"]\n",
+        ))
+        .unwrap();
+        // The same bits in different families are different networks.
+        Config::from_toml_str(&v2(
+            "[[zone]]\nname = \"a\"\ncidrs = [\"0.0.0.0/8\"]\n[[zone]]\nname = \"b\"\ncidrs = [\"::/8\"]\n",
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn zone_rules() {
+        // A trusted zone may not be the whole address space; an untrusted one may be.
+        let e = refused("[[zone]]\nname = \"a\"\ntrusted = true\ncidrs = [\"0.0.0.0/0\"]\n");
+        assert!(e.contains("trusted zone may not contain"), "{e}");
+        let e = refused("[[zone]]\nname = \"a\"\ntrusted = true\ncidrs = [\"::/0\"]\n");
+        assert!(e.contains("trusted zone may not contain"), "{e}");
+        Config::from_toml_str(&v2("[[zone]]\nname = \"a\"\ncidrs = [\"0.0.0.0/0\"]\n")).unwrap();
+        // Names.
+        for bad in [
+            "",
+            "Lan",
+            "1lan",
+            "a b",
+            "a.b",
+            "unknown",
+            "a".repeat(33).as_str(),
+        ] {
+            let e = refused(&format!(
+                "[[zone]]\nname = \"{bad}\"\ncidrs = [\"10.0.0.0/8\"]\n"
+            ));
+            assert!(e.contains("name"), "{bad:?}: {e}");
+        }
+        Config::from_toml_str(&v2(&format!(
+            "[[zone]]\nname = \"{}\"\ncidrs = [\"10.0.0.0/8\"]\n",
+            "a".repeat(32)
+        )))
+        .unwrap();
+        let e = refused(
+            "[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.0/8\"]\n[[zone]]\nname = \"a\"\ncidrs = [\"11.0.0.0/8\"]\n",
+        );
+        assert!(e.contains("used twice"), "{e}");
+        let e = refused("[[zone]]\nname = \"a\"\ncidrs = []\n");
+        assert!(e.contains("cidrs must list"), "{e}");
+        let e = refused("[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.1/8\"]\n");
+        assert!(e.contains("host bits"), "{e}");
+    }
+
+    #[test]
+    fn counts_are_bounded() {
+        let zones: String = (0..65)
+            .map(|i| format!("[[zone]]\nname = \"z{i}\"\ncidrs = [\"10.{i}.0.0/16\"]\n"))
+            .collect();
+        assert!(refused(&zones).contains("limit is 64"));
+        let cidrs = (0..257)
+            .map(|i| format!("\"10.{}.{}.0/24\"", i / 256, i % 256))
+            .collect::<Vec<_>>();
+        let e = refused(&format!(
+            "[[zone]]\nname = \"a\"\ncidrs = [{}]\n",
+            cidrs.join(", ")
+        ));
+        assert!(e.contains("1 to 256"), "{e}");
+    }
+
+    #[test]
+    fn listener_rules() {
+        let listener = |extra: &str| {
+            format!(
+                "{TRUSTED_ZONE}[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 2049\nzones = [\"lan\"]\n{extra}"
+            )
+        };
+        for (extra, msg) in [
+            ("max_connections = 0\n", "at least 1"),
+            ("max_connections_per_peer = 0\n", "at least 1"),
+            (
+                "max_connections = 4\nmax_connections_per_peer = 5\n",
+                "larger than",
+            ),
+            ("pre_auth_idle_timeout_secs = 0\n", "1 to 3600"),
+            ("pre_auth_idle_timeout_secs = 3601\n", "1 to 3600"),
+        ] {
+            let e = refused(&listener(extra));
+            assert!(e.contains(msg), "{extra}: {e}");
+        }
+        Config::from_toml_str(&v2(&listener("pre_auth_idle_timeout_secs = 3600\n"))).unwrap();
+        // The same socket twice (port 0 is exempt: the OS picks different ports).
+        let twice = format!(
+            "{}[[listener]]\nname = \"b\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 2049\nzones = [\"lan\"]\n",
+            listener("")
+        );
+        assert!(refused(&twice).contains("already used"));
+        let same_name = format!(
+            "{}[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 2050\nzones = [\"lan\"]\n",
+            listener("")
+        );
+        assert!(refused(&same_name).contains("used twice"));
+        let zero = |n: &str| {
+            format!(
+                "[[listener]]\nname = \"{n}\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n"
+            )
+        };
+        Config::from_toml_str(&v2(&format!("{TRUSTED_ZONE}{}{}", zero("a"), zero("b")))).unwrap();
+    }
+
+    #[test]
+    fn dataset_rules() {
+        let ds = |name: &str, j: &str, m: &str, d: &str| {
+            format!(
+                "[[dataset]]\nname = \"{name}\"\njournal_dir = \"{j}\"\nmetadata_dir = \"{m}\"\ndata_dir = \"{d}\"\n"
+            )
+        };
+        Config::from_toml_str(&v2(&format!(
+            "{}{}",
+            ds("a", "/j/a", "/m/a", "/d/a"),
+            ds("b", "/j/b", "/m/b", "/d/b")
+        )))
+        .unwrap();
+        for (body, msg) in [
+            (ds("a", "j/a", "/m/a", "/d/a"), "absolute"),
+            (ds("a", "/j/a", "/m/a", "/d/../a"), ".."),
+            (ds("a", "/x", "/x", "/d"), "same as or inside"),
+            (ds("a", "/x", "/x/m", "/d"), "same as or inside"),
+            (ds("a", "/x/j", "/x", "/d"), "same as or inside"),
+            (
+                format!(
+                    "{}{}",
+                    ds("a", "/j/a", "/m/a", "/d/a"),
+                    ds("b", "/j/b", "/m/b", "/d/a/sub")
+                ),
+                "same as or inside",
+            ),
+            (
+                format!(
+                    "{}{}",
+                    ds("a", "/j/a", "/m/a", "/d/a"),
+                    ds("a", "/j/b", "/m/b", "/d/b")
+                ),
+                "used twice",
+            ),
+            (ds("Bad", "/j", "/m", "/d"), "name"),
+        ] {
+            let e = refused(&body);
+            assert!(e.contains(msg), "{body}: {e}");
+        }
+        // Siblings whose names merely share a prefix are not nested.
+        Config::from_toml_str(&v2(&format!(
+            "{}{}",
+            ds("a", "/j/a", "/m/a", "/d/a"),
+            ds("b", "/j/ab", "/m/ab", "/d/ab")
+        )))
+        .unwrap();
+    }
+
+    #[test]
+    fn validate_catches_an_edited_config() {
+        let mut c = Config::from_toml_str(FULL).unwrap();
+        c.validate().unwrap();
+        c.listeners[0].zones.clear();
+        assert!(c.validate().unwrap_err().message().contains("no zones"));
+        let mut c = Config::from_toml_str(FULL).unwrap();
+        c.zones[0].trusted = false;
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .message()
+                .contains("not marked trusted")
+        );
     }
 }
