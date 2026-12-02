@@ -19,24 +19,28 @@ use std::time::Duration;
 
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{Generation, InodeId, Lsn};
+use nerofs_core::principal::{AccessMask, Principal};
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
-    Dirent, FileType, InodeRecord, Mode, NameUse, dir_range, parse_dirent_key, readdir_start,
-    validate_name,
+    CREATE_VERIFIER_LEN, CookieEntry, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse,
+    cookie_range, parse_cookie_key, validate_name,
 };
 
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, get_dirent, get_inode, has_entries,
 };
 use super::{
-    Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, MAX_PARENT_STEPS,
-    MAX_READDIR, SetAttr, Vfs, WriteReply, poisoned,
+    Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
+    MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply, perm, poisoned,
 };
 use crate::data::{DataStore, MAX_IO};
-use crate::record::{self, MAX_FILE_SIZE, NewEntry, Record, Removal, Rename, Setattr, Write};
+use crate::record::{
+    self, LINK_MAX, MAX_FILE_SIZE, MIN_COOKIE, NewEntry, Record, Removal, Rename, Replaced, Setattr,
+    Unlink, Write, Link,
+};
 
 fn stale(id: InodeId) -> Error {
     Error::new(ErrorKind::Stale, format!("inode {id} does not exist"))
@@ -87,6 +91,134 @@ fn bump(i: &mut InodeRecord) -> Result<()> {
         .change
         .checked_add(1)
         .ok_or_else(|| corrupt("change counter overflow"))?;
+    Ok(())
+}
+
+/// What `make` creates.
+enum Make<'a> {
+    /// A regular file, optionally with an exclusive-create verifier.
+    File {
+        mode: u32,
+        verifier: Option<[u8; CREATE_VERIFIER_LEN]>,
+    },
+    /// A directory.
+    Dir { mode: u32 },
+    /// A symbolic link to the given target.
+    Symlink(&'a [u8]),
+}
+
+/// Symlink target rules (R-MB3-7): empty or NUL is `InvalidArgument`, longer than 4 096 bytes is
+/// `NameTooLong`. The target is never interpreted.
+fn check_target(target: &[u8]) -> Result<()> {
+    if target.is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "symlink target is empty",
+        ));
+    }
+    if target.len() > MAX_SYMLINK_TARGET {
+        return Err(Error::new(
+            ErrorKind::NameTooLong,
+            "symlink target is longer than 4096 bytes",
+        ));
+    }
+    if target.contains(&0) {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "symlink target holds NUL",
+        ));
+    }
+    Ok(())
+}
+
+/// The cookie of an entry the directory with post-image `dir` just gained (R-MB3-4).
+fn next_cookie(dir: &InodeRecord) -> Result<u64> {
+    dir.change
+        .checked_add(1)
+        .filter(|&c| c >= MIN_COOKIE)
+        .ok_or_else(|| corrupt("directory change counter gives no valid cookie"))
+}
+
+/// The inode image that stays when one name of `victim` goes (`None` when it was the last).
+fn survivor_of(mut victim: InodeRecord, now: Timestamp) -> Result<Option<InodeRecord>> {
+    if victim.nlink <= 1 {
+        return Ok(None);
+    }
+    victim.nlink -= 1;
+    victim.ctime = now;
+    bump(&mut victim)?;
+    Ok(Some(victim))
+}
+
+/// `read` and `write` apply to regular files only.
+fn check_data_file(inode: &InodeRecord, what: &'static str) -> Result<()> {
+    match inode.file_type {
+        FileType::Regular => Ok(()),
+        FileType::Directory => Err(Error::new(
+            ErrorKind::IsADirectory,
+            format!("{what} of a directory"),
+        )),
+        FileType::Symlink => Err(Error::new(
+            ErrorKind::InvalidArgument,
+            format!("{what} of a symlink"),
+        )),
+    }
+}
+
+/// The cookie verifier of a directory: a fixed function of its id and birth time, so it never
+/// changes while the directory lives and differs between directories (R-MB3-4). FNV-1a, 64 bit.
+fn dir_verifier(dir: InodeId, btime: Timestamp) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(&dir.to_be_bytes());
+    feed(&btime.secs().to_be_bytes());
+    feed(&btime.subsec_nanos().to_be_bytes());
+    h
+}
+
+/// The rights `setattr` needs for the fields in `set`, in the order of R-MB3-11: size, mode,
+/// owner, group, times.
+fn check_setattr_rights(p: &Principal, inode: &InodeRecord, set: &SetAttr) -> Result<()> {
+    let not_permitted = |what: &'static str| Error::new(ErrorKind::NotPermitted, what);
+    let owner = perm::owner_or_root(p, inode);
+    let is_owner = p.uid() == inode.uid;
+    if set.size.is_some() {
+        perm::require(p, inode, perm::W, "write permission denied")?;
+    }
+    if set.mode.is_some() && !owner {
+        return Err(not_permitted("only the owner may change the mode"));
+    }
+    if let Some(u) = set.uid
+        && !(p.is_root() || (is_owner && u == inode.uid))
+    {
+        return Err(not_permitted("only uid 0 may change the owner"));
+    }
+    if let Some(g) = set.gid
+        && !(p.is_root() || (is_owner && (g == inode.gid || p.in_group(g))))
+    {
+        return Err(not_permitted(
+            "the owner may only set a group it belongs to",
+        ));
+    }
+    for t in [set.atime, set.mtime].into_iter().flatten() {
+        match t {
+            SetTime::At(_) if !owner => {
+                return Err(not_permitted("only the owner may set explicit times"));
+            }
+            SetTime::Now if !(owner || perm::may(p, inode, perm::W)) => {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "setting times to now needs ownership or write permission",
+                ));
+            }
+            SetTime::At(_) | SetTime::Now => {}
+        }
+    }
     Ok(())
 }
 
@@ -393,105 +525,219 @@ where
         Ok(id)
     }
 
-    /// `lookup(dir, name)`: `.` is the directory itself, `..` its parent (the root's parent is
-    /// the root, PC-2).
-    ///
-    /// # Errors
-    ///
-    /// §7.2: `Stale`, `NotADirectory`, `InvalidArgument`, `NameTooLong`, `NotFound`; engine
-    /// errors; `Corrupt` for a dangling entry.
-    pub fn lookup(&self, dir: InodeId, name: &[u8]) -> Result<Attr> {
+    /// Runs `f` on the merged view (overlay over an engine snapshot) the reads and the
+    /// validations of every operation use.
+    fn with_view<T>(&self, f: impl FnOnce(&View<'_, E::Read<'_>>) -> Result<T>) -> Result<T> {
         let ov = self.overlay_read()?;
         let v = View {
             overlay: &ov,
             snap: self.inner.engine.read()?,
         };
-        let d = dir_inode(&v, dir)?;
-        validate_name(name, NameUse::Lookup)?;
-        if name == b"." {
-            return Ok(Attr::new(dir, &d));
-        }
-        if name == b".." {
-            let p = d
-                .parent
-                .ok_or_else(|| corrupt("directory without a parent"))?;
-            return Ok(Attr::new(p, &named_inode(&v, p)?));
-        }
-        let e = get_dirent(&v, dir, name)?
-            .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
-        Ok(Attr::new(e.child, &named_inode(&v, e.child)?))
+        f(&v)
     }
 
-    /// `getattr(ino)`.
+    /// `lookup(p, dir, name)`: `.` is the directory itself, `..` its parent (the root's parent is
+    /// the root, PC-2). The entry itself is returned, a symlink is never followed (TM-PT-02).
+    ///
+    /// # Errors
+    ///
+    /// R-MB3-9 order: `Stale`, `NotADirectory`, `PermissionDenied` (x on the directory),
+    /// `InvalidArgument`, `NameTooLong`, `NotFound`; engine errors; `Corrupt` for a dangling
+    /// entry.
+    pub fn lookup(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Attr> {
+        self.with_view(|v| {
+            let d = dir_inode(v, dir)?;
+            perm::require(p, &d, perm::X, "search permission denied on the directory")?;
+            validate_name(name, NameUse::Lookup)?;
+            if name == b"." {
+                return Ok(Attr::new(dir, &d));
+            }
+            if name == b".." {
+                let parent = d
+                    .parent
+                    .ok_or_else(|| corrupt("directory without a parent"))?;
+                return Ok(Attr::new(parent, &named_inode(v, parent)?));
+            }
+            let e = get_dirent(v, dir, name)?
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
+            Ok(Attr::new(e.child, &named_inode(v, e.child)?))
+        })
+    }
+
+    /// `getattr(ino)`; no permission is needed (the protocol adapter has the handle).
     ///
     /// # Errors
     ///
     /// `Stale` when the id does not exist; engine errors.
     pub fn getattr(&self, ino: InodeId) -> Result<Attr> {
-        let ov = self.overlay_read()?;
-        let v = View {
-            overlay: &ov,
-            snap: self.inner.engine.read()?,
-        };
-        Ok(Attr::new(
-            ino,
-            &get_inode(&v, ino)?.ok_or_else(|| stale(ino))?,
-        ))
+        self.with_view(|v| Ok(Attr::new(ino, &get_inode(v, ino)?.ok_or_else(|| stale(ino))?)))
     }
 
-    /// `create(dir, name, mode, uid, gid)`: a regular file, acknowledged `local-durable`.
+    /// `access(p, ino, requested)`: the subset of `requested` the caller is granted (R-MB3-12).
     ///
     /// # Errors
     ///
-    /// §7.2: `ReadOnly`, `Stale`, `NotADirectory`, name errors, `InvalidArgument` (mode),
-    /// `AlreadyExists`, `NoSpace`.
-    pub fn create(&self, dir: InodeId, name: &[u8], mode: u32, uid: u32, gid: u32) -> Result<Attr> {
-        self.make(dir, name, mode, uid, gid, FileType::Regular)
+    /// `Stale` when the id does not exist; engine errors.
+    pub fn access(&self, p: &Principal, ino: InodeId, requested: AccessMask) -> Result<AccessMask> {
+        self.with_view(|v| {
+            let inode = get_inode(v, ino)?.ok_or_else(|| stale(ino))?;
+            Ok(perm::access_mask(p, &inode, requested))
+        })
     }
 
-    /// `mkdir(dir, name, mode, uid, gid)`, acknowledged `local-durable`.
+    /// `create(p, dir, name, mode)`: a regular file owned by the caller, acknowledged
+    /// `local-durable`.
+    ///
+    /// # Errors
+    ///
+    /// R-MB3-9 order: `ReadOnly`, `Stale`, `NotADirectory`, `PermissionDenied`, name errors,
+    /// `InvalidArgument` (mode), `AlreadyExists`, `PermissionDenied` (w+x), `NoSpace`.
+    pub fn create(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr> {
+        Ok(self.make(p, dir, name, Make::File { mode, verifier: None })?.0)
+    }
+
+    /// `mkdir(p, dir, name, mode)`, acknowledged `local-durable`.
     ///
     /// # Errors
     ///
     /// As [`Vfs::create`].
-    pub fn mkdir(&self, dir: InodeId, name: &[u8], mode: u32, uid: u32, gid: u32) -> Result<Attr> {
-        self.make(dir, name, mode, uid, gid, FileType::Directory)
+    pub fn mkdir(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr> {
+        Ok(self.make(p, dir, name, Make::Dir { mode })?.0)
+    }
+
+    /// `create_exclusive(p, dir, name, mode, verifier)`: creates the file and keeps `verifier`
+    /// durably, or, when the name is a regular file with the same verifier, returns it with
+    /// `false` without logging (a retransmission, R-MB3-13).
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::create`]; `AlreadyExists` for any other existing entry.
+    pub fn create_exclusive(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        name: &[u8],
+        mode: u32,
+        verifier: [u8; CREATE_VERIFIER_LEN],
+    ) -> Result<(Attr, bool)> {
+        self.make(
+            p,
+            dir,
+            name,
+            Make::File {
+                mode,
+                verifier: Some(verifier),
+            },
+        )
+    }
+
+    /// `symlink(p, dir, name, target)`: a symbolic link with mode 0o777 owned by the caller;
+    /// the target is stored verbatim and never interpreted (R-MB3-7).
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::create`]; `InvalidArgument` for an empty target or one with NUL,
+    /// `NameTooLong` above 4 096 bytes.
+    pub fn symlink(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        name: &[u8],
+        target: &[u8],
+    ) -> Result<Attr> {
+        Ok(self.make(p, dir, name, Make::Symlink(target))?.0)
+    }
+
+    /// `readlink(ino)`: the target of a symlink; no permission is checked (R-MB3-7).
+    ///
+    /// # Errors
+    ///
+    /// `Stale`, `InvalidArgument` for an inode that is not a symlink.
+    pub fn readlink(&self, ino: InodeId) -> Result<Vec<u8>> {
+        self.with_view(|v| {
+            let inode = get_inode(v, ino)?.ok_or_else(|| stale(ino))?;
+            if inode.file_type != FileType::Symlink {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "readlink of something that is not a symlink",
+                ));
+            }
+            inode
+                .target
+                .ok_or_else(|| corrupt("symlink inode without a target"))
+        })
     }
 
     fn make(
         &self,
+        p: &Principal,
         dir: InodeId,
         name: &[u8],
-        mode: u32,
-        uid: u32,
-        gid: u32,
-        file_type: FileType,
-    ) -> Result<Attr> {
-        let attr = {
+        what: Make<'_>,
+    ) -> Result<(Attr, bool)> {
+        let result = {
             let mut lock = self.begin()?;
-            let (parent, mode) = {
-                let ov = self.overlay_read()?;
-                let v = View {
-                    overlay: &ov,
-                    snap: self.inner.engine.read()?,
-                };
-                let parent = dir_inode(&v, dir)?;
+            let (parent, existing) = self.with_view(|v| {
+                let parent = dir_inode(v, dir)?;
+                perm::require(p, &parent, perm::X, "search permission denied on the directory")?;
                 validate_name(name, NameUse::NewName)?;
-                let mode = Mode::new(mode)?;
-                if get_dirent(&v, dir, name)?.is_some() {
-                    return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
+                match &what {
+                    Make::File { mode, .. } | Make::Dir { mode } => {
+                        Mode::new(*mode)?;
+                    }
+                    Make::Symlink(target) => check_target(target)?,
                 }
-                (parent, mode)
-            };
+                let existing = match get_dirent(v, dir, name)? {
+                    None => None,
+                    Some(e) => Some((e.child, named_inode(v, e.child)?)),
+                };
+                Ok((parent, existing))
+            })?;
+            if let Some((child, inode)) = existing {
+                // A retransmitted exclusive create finds its own file and needs no new right.
+                if let Make::File {
+                    verifier: Some(v), ..
+                } = &what
+                    && inode.file_type == FileType::Regular
+                    && inode.create_verifier == Some(*v)
+                {
+                    return {
+                        drop(lock);
+                        // The original may still be logged but not durable: make it so.
+                        self.make_durable()?;
+                        Ok((Attr::new(child, &inode), false))
+                    };
+                }
+                return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
+            }
+            perm::require(
+                p,
+                &parent,
+                perm::W | perm::X,
+                "write permission denied on the directory",
+            )?;
             let id = self.alloc_id(&mut lock)?;
             let now = self.inner.clock.now();
+            let (file_type, mode, size, target, create_verifier) = match &what {
+                Make::File { mode, verifier } => {
+                    (FileType::Regular, Mode::new(*mode)?, 0, None, *verifier)
+                }
+                Make::Dir { mode } => (FileType::Directory, Mode::new(*mode)?, 0, None, None),
+                Make::Symlink(target) => (
+                    FileType::Symlink,
+                    Mode::new(0o777)?,
+                    u64::try_from(target.len()).map_err(|_| corrupt("target length"))?,
+                    Some(target.to_vec()),
+                    None,
+                ),
+            };
             let is_dir = file_type == FileType::Directory;
             let child = InodeRecord {
                 file_type,
                 mode,
-                uid,
-                gid,
-                size: 0,
+                uid: p.uid(),
+                gid: p.gid(),
+                size,
                 nlink: if is_dir { 2 } else { 1 },
                 generation: Generation::INITIAL,
                 change: 1,
@@ -500,47 +746,115 @@ where
                 mtime: now,
                 ctime: now,
                 btime: now,
+                target,
+                create_verifier,
             };
             let mut parent_inode = parent;
             touch_dir(&mut parent_inode, now, 1, i32::from(is_dir))?;
+            let cookie = next_cookie(&parent_inode)?;
             let entry = NewEntry {
                 parent: dir,
                 name: name.to_vec(),
                 child: id,
-                child_inode: child,
+                child_inode: child.clone(),
                 parent_inode,
+                cookie,
             };
             self.log(
                 &lock,
-                if is_dir {
-                    Record::Mkdir(entry)
-                } else {
-                    Record::Create(entry)
+                match file_type {
+                    FileType::Regular => Record::Create(entry),
+                    FileType::Directory => Record::Mkdir(entry),
+                    FileType::Symlink => Record::Symlink(entry),
                 },
             )?;
-            Attr::new(id, &child)
+            (Attr::new(id, &child), true)
+        };
+        self.make_durable()?;
+        Ok(result)
+    }
+
+    /// `link(p, ino, dir, name)`: a new name for a file or symlink; the directory gains an entry
+    /// and the inode a link (R-MB3-6).
+    ///
+    /// # Errors
+    ///
+    /// R-MB3-9 order: `ReadOnly`, `Stale` (directory, then inode), `NotADirectory`,
+    /// `PermissionDenied`, name errors, `AlreadyExists`, `PermissionDenied` (w+x),
+    /// `IsADirectory` (target), `TooManyLinks`.
+    pub fn link(&self, p: &Principal, ino: InodeId, dir: InodeId, name: &[u8]) -> Result<Attr> {
+        let attr = {
+            let lock = self.begin()?;
+            let (parent, target) = self.with_view(|v| {
+                let parent = dir_inode(v, dir)?;
+                let target = get_inode(v, ino)?.ok_or_else(|| stale(ino))?;
+                perm::require(p, &parent, perm::X, "search permission denied on the directory")?;
+                validate_name(name, NameUse::NewName)?;
+                if get_dirent(v, dir, name)?.is_some() {
+                    return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
+                }
+                perm::require(
+                    p,
+                    &parent,
+                    perm::W | perm::X,
+                    "write permission denied on the directory",
+                )?;
+                if target.file_type == FileType::Directory {
+                    return Err(Error::new(
+                        ErrorKind::IsADirectory,
+                        "a directory cannot have a second name",
+                    ));
+                }
+                if target.nlink >= LINK_MAX {
+                    return Err(Error::new(ErrorKind::TooManyLinks, "link count at its maximum"));
+                }
+                Ok((parent, target))
+            })?;
+            let now = self.inner.clock.now();
+            let mut target_inode = target;
+            target_inode.nlink = target_inode
+                .nlink
+                .checked_add(1)
+                .ok_or_else(|| corrupt("nlink overflow"))?;
+            target_inode.ctime = now;
+            bump(&mut target_inode)?;
+            let mut parent_inode = parent;
+            touch_dir(&mut parent_inode, now, 1, 0)?;
+            let cookie = next_cookie(&parent_inode)?;
+            self.log(
+                &lock,
+                Record::Link(Link {
+                    parent: dir,
+                    name: name.to_vec(),
+                    target: ino,
+                    target_inode: target_inode.clone(),
+                    parent_inode,
+                    cookie,
+                }),
+            )?;
+            Attr::new(ino, &target_inode)
         };
         self.make_durable()?;
         Ok(attr)
     }
 
-    /// `read(ino, offset, len)`: sees every logged record, durable or not; at or past the end
+    /// `read(p, ino, offset, len)`: sees every logged record, durable or not; at or past the end
     /// it returns no bytes.
     ///
     /// # Errors
     ///
-    /// §7.2: `Stale`, `IsADirectory`, `InvalidArgument` (`len > MAX_IO`); `Io` after a
-    /// data-plane or engine failure; `Corrupt` for a byte that no source determines.
-    pub fn read(&self, ino: InodeId, offset: u64, len: u32) -> Result<Vec<u8>> {
+    /// `Stale`, `IsADirectory`, `InvalidArgument` (a symlink, or `len > MAX_IO`),
+    /// `PermissionDenied` (r); `Io` after a data-plane or engine failure; `Corrupt` for a byte
+    /// that no source determines.
+    pub fn read(&self, p: &Principal, ino: InodeId, offset: u64, len: u32) -> Result<Vec<u8>> {
         let ov = self.overlay_read()?;
         let v = View {
             overlay: &ov,
             snap: self.inner.engine.read()?,
         };
         let inode = get_inode(&v, ino)?.ok_or_else(|| stale(ino))?;
-        if inode.file_type == FileType::Directory {
-            return Err(Error::new(ErrorKind::IsADirectory, "read of a directory"));
-        }
+        check_data_file(&inode, "read")?;
+        perm::require(p, &inode, perm::R, "read permission denied")?;
         let len = usize::try_from(len).unwrap_or(usize::MAX);
         if len > MAX_IO {
             return Err(Error::new(
@@ -561,17 +875,19 @@ where
         rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n)
     }
 
-    /// `write(ino, offset, data, class)` with `class` volatile (NFS UNSTABLE) or
+    /// `write(p, ino, offset, data, class)` with `class` volatile (NFS UNSTABLE) or
     /// `local-durable`. A write of zero bytes logs nothing (with `local-durable`, earlier records
-    /// are synced first, §6).
+    /// are synced first, §6). A write by a caller other than uid 0 clears the set-user-id and
+    /// set-group-id bits of the file.
     ///
     /// # Errors
     ///
-    /// §7.2: `ReadOnly`, `Unsupported` (class), `Stale`, `IsADirectory`, `InvalidArgument`
-    /// (`len > MAX_IO` or `offset + len` above [`MAX_FILE_SIZE`] or the data store's maximum file
-    /// size, R-1.8-6).
+    /// `ReadOnly`, `Unsupported` (class), `Stale`, `IsADirectory`, `InvalidArgument` (a symlink,
+    /// or `len > MAX_IO`), `PermissionDenied` (w), `FileTooLarge` (`offset + len` above
+    /// [`MAX_FILE_SIZE`] or the data store's maximum file size, R-1.8-6, B-P3-01).
     pub fn write(
         &self,
+        p: &Principal,
         ino: InodeId,
         offset: u64,
         data: &[u8],
@@ -586,31 +902,26 @@ where
         }
         let written = {
             let lock = self.begin()?;
-            let inode = {
-                let ov = self.overlay_read()?;
-                let v = View {
-                    overlay: &ov,
-                    snap: self.inner.engine.read()?,
-                };
-                get_inode(&v, ino)?.ok_or_else(|| stale(ino))?
-            };
-            if inode.file_type == FileType::Directory {
-                return Err(Error::new(ErrorKind::IsADirectory, "write to a directory"));
-            }
-            let invalid = || Error::new(ErrorKind::InvalidArgument, "write beyond the limits");
+            let inode = self.with_view(|v| get_inode(v, ino)?.ok_or_else(|| stale(ino)))?;
+            check_data_file(&inode, "write")?;
+            perm::require(p, &inode, perm::W, "write permission denied")?;
             if data.len() > MAX_IO {
-                return Err(invalid());
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "write length above MAX_IO",
+                ));
             }
+            let too_large = || Error::new(ErrorKind::FileTooLarge, "write beyond the limits");
             let end = offset
                 .checked_add(data.len() as u64)
                 .filter(|&e| e <= MAX_FILE_SIZE)
-                .ok_or_else(invalid)?;
-            let written = u32::try_from(data.len()).map_err(|_| invalid())?;
+                .ok_or_else(too_large)?;
+            let written = u32::try_from(data.len()).map_err(|_| too_large())?;
             // R-1.8-6: an empty write logs nothing, so only a write that would be logged is
             // checked against the data plane (before the record exists).
             if written > 0 && end > self.max_file_size() {
                 return Err(Error::new(
-                    ErrorKind::InvalidArgument,
+                    ErrorKind::FileTooLarge,
                     "write beyond the maximum file size of the data store",
                 ));
             }
@@ -620,6 +931,9 @@ where
                 image.size = image.size.max(end);
                 image.mtime = now;
                 image.ctime = now;
+                if !p.is_root() {
+                    image.mode = Mode::new(image.mode.get() & !perm::SETID)?;
+                }
                 bump(&mut image)?;
                 self.log(
                     &lock,
@@ -644,35 +958,41 @@ where
         })
     }
 
-    /// `setattr(ino, set)`: size (truncate or extend with zeros), mode, atime, mtime;
-    /// acknowledged `local-durable`. Setting no field logs nothing.
+    /// `setattr(p, ino, set)`: size (truncate or extend with zeros), mode, owner, group, atime,
+    /// mtime; acknowledged `local-durable`. Setting no field logs nothing. The rules are
+    /// R-MB3-11: `_POSIX_CHOWN_RESTRICTED`, and a caller other than uid 0 clears the set-id
+    /// bits on a size or owner change and the set-group-id bit of a mode it sets when the file's
+    /// group is not one of its own.
     ///
     /// # Errors
     ///
-    /// §7.2: `ReadOnly`, `Stale`, `InvalidArgument` (mode, size), `IsADirectory` (size of a
-    /// directory).
-    pub fn setattr(&self, ino: InodeId, set: SetAttr) -> Result<Attr> {
+    /// `ReadOnly`, `Stale`, `InvalidArgument` (mode above `0o7777`, size of a symlink),
+    /// `IsADirectory` (size of a directory), `FileTooLarge`, `PermissionDenied` (size without
+    /// w, times `Now` without w), `NotPermitted` (mode, owner, group, explicit times).
+    pub fn setattr(&self, p: &Principal, ino: InodeId, set: SetAttr) -> Result<Attr> {
         let attr = {
             let lock = self.begin()?;
-            let inode = {
-                let ov = self.overlay_read()?;
-                let v = View {
-                    overlay: &ov,
-                    snap: self.inner.engine.read()?,
-                };
-                get_inode(&v, ino)?.ok_or_else(|| stale(ino))?
-            };
+            let inode = self.with_view(|v| get_inode(v, ino)?.ok_or_else(|| stale(ino)))?;
             let mode = set.mode.map(Mode::new).transpose()?;
             if let Some(size) = set.size {
-                if inode.file_type == FileType::Directory {
-                    return Err(Error::new(
-                        ErrorKind::IsADirectory,
-                        "size of a directory cannot be set",
-                    ));
+                match inode.file_type {
+                    FileType::Directory => {
+                        return Err(Error::new(
+                            ErrorKind::IsADirectory,
+                            "size of a directory cannot be set",
+                        ));
+                    }
+                    FileType::Symlink => {
+                        return Err(Error::new(
+                            ErrorKind::InvalidArgument,
+                            "size of a symlink cannot be set",
+                        ));
+                    }
+                    FileType::Regular => {}
                 }
                 if size > self.max_file_size() {
                     return Err(Error::new(
-                        ErrorKind::InvalidArgument,
+                        ErrorKind::FileTooLarge,
                         "size above the maximum file size",
                     ));
                 }
@@ -680,20 +1000,41 @@ where
             if set == SetAttr::default() {
                 Attr::new(ino, &inode)
             } else {
+                check_setattr_rights(p, &inode, &set)?;
                 let now = self.inner.clock.now();
                 let size_changed = set.size.is_some_and(|s| s != inode.size);
                 let mut image = inode;
                 if let Some(s) = set.size {
                     image.size = s;
                 }
-                if let Some(m) = mode {
-                    image.mode = m;
+                if let Some(u) = set.uid {
+                    image.uid = u;
                 }
+                if let Some(g) = set.gid {
+                    image.gid = g;
+                }
+                let mut bits = mode.map_or(image.mode.get(), Mode::get);
+                if !p.is_root() {
+                    if mode.is_some() {
+                        if !p.in_group(image.gid) {
+                            bits &= !perm::SETGID;
+                        }
+                    } else if image.file_type == FileType::Regular
+                        && (size_changed || set.uid.is_some() || set.gid.is_some())
+                    {
+                        bits &= !perm::SETID;
+                    }
+                }
+                image.mode = Mode::new(bits)?;
+                let resolve = |t: SetTime| match t {
+                    SetTime::Now => now,
+                    SetTime::At(t) => t,
+                };
                 if let Some(t) = set.atime {
-                    image.atime = t;
+                    image.atime = resolve(t);
                 }
                 match set.mtime {
-                    Some(t) => image.mtime = t,
+                    Some(t) => image.mtime = resolve(t),
                     None if size_changed => image.mtime = now,
                     None => {}
                 }
@@ -703,7 +1044,7 @@ where
                     &lock,
                     Record::Setattr(Setattr {
                         id: ino,
-                        inode: image,
+                        inode: image.clone(),
                         size_changed,
                     }),
                 )?;
@@ -714,47 +1055,51 @@ where
         Ok(attr)
     }
 
-    /// `unlink(dir, name)`: removes a regular file (its host file at apply time).
+    /// `unlink(p, dir, name)`: removes a name of a file or symlink. The inode and its host file
+    /// go with the last name (R-MB3-6).
     ///
     /// # Errors
     ///
-    /// §7.2: `ReadOnly`, `Stale`, `NotADirectory`, name errors, `NotFound`, `IsADirectory`.
-    pub fn unlink(&self, dir: InodeId, name: &[u8]) -> Result<()> {
-        self.remove_entry(dir, name, false)
+    /// R-MB3-9 order: `ReadOnly`, `Stale`, `NotADirectory`, `PermissionDenied`, name errors,
+    /// `NotFound`, `PermissionDenied` (w+x), `NotPermitted` (sticky), `IsADirectory`.
+    pub fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
+        self.remove_entry(p, dir, name, false)
     }
 
-    /// `rmdir(dir, name)`: removes an empty directory.
+    /// `rmdir(p, dir, name)`: removes an empty directory.
     ///
     /// # Errors
     ///
-    /// §7.2: `ReadOnly`, `Stale`, `NotADirectory`, name errors, `NotFound`, `NotADirectory`
-    /// (target), `DirectoryNotEmpty`.
-    pub fn rmdir(&self, dir: InodeId, name: &[u8]) -> Result<()> {
-        self.remove_entry(dir, name, true)
+    /// As [`Vfs::unlink`], with `NotADirectory` (target) and `DirectoryNotEmpty`.
+    pub fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
+        self.remove_entry(p, dir, name, true)
     }
 
-    fn remove_entry(&self, dir: InodeId, name: &[u8], want_dir: bool) -> Result<()> {
+    fn remove_entry(&self, p: &Principal, dir: InodeId, name: &[u8], want_dir: bool) -> Result<()> {
         {
             let lock = self.begin()?;
-            let (parent, victim) = {
-                let ov = self.overlay_read()?;
-                let v = View {
-                    overlay: &ov,
-                    snap: self.inner.engine.read()?,
-                };
-                let parent = dir_inode(&v, dir)?;
+            let (parent, entry, victim) = self.with_view(|v| {
+                let parent = dir_inode(v, dir)?;
+                perm::require(p, &parent, perm::X, "search permission denied on the directory")?;
                 validate_name(name, NameUse::Other)?;
-                let e = get_dirent(&v, dir, name)?
+                let e = get_dirent(v, dir, name)?
                     .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
-                let victim = named_inode(&v, e.child)?;
+                perm::require(
+                    p,
+                    &parent,
+                    perm::W | perm::X,
+                    "write permission denied on the directory",
+                )?;
+                let victim = named_inode(v, e.child)?;
+                perm::require_sticky(p, &parent, &victim)?;
                 match (victim.file_type, want_dir) {
                     (FileType::Directory, false) => {
                         return Err(Error::new(ErrorKind::IsADirectory, "unlink of a directory"));
                     }
-                    (FileType::Regular, true) => {
+                    (FileType::Regular | FileType::Symlink, true) => {
                         return Err(Error::new(ErrorKind::NotADirectory, "rmdir of a file"));
                     }
-                    (FileType::Directory, true) if has_entries(&v, e.child)? => {
+                    (FileType::Directory, true) if has_entries(v, e.child)? => {
                         return Err(Error::new(
                             ErrorKind::DirectoryNotEmpty,
                             "directory has entries",
@@ -762,25 +1107,38 @@ where
                     }
                     _ => {}
                 }
-                (parent, e.child)
-            };
+                Ok((parent, e, victim))
+            })?;
             let now = self.inner.clock.now();
             let mut parent_inode = parent;
             touch_dir(&mut parent_inode, now, -1, -i32::from(want_dir))?;
-            let removal = Removal {
-                parent: dir,
-                name: name.to_vec(),
-                victim,
-                parent_inode,
-            };
-            self.log(
-                &lock,
-                if want_dir {
-                    Record::Rmdir(removal)
-                } else {
-                    Record::Unlink(removal)
-                },
-            )?;
+            if want_dir {
+                self.log(
+                    &lock,
+                    Record::Rmdir(Removal {
+                        parent: dir,
+                        name: name.to_vec(),
+                        victim: entry.child,
+                        cookie: entry.cookie,
+                        parent_inode,
+                    }),
+                )?;
+            } else {
+                let victim_type = victim.file_type;
+                let survivor = survivor_of(victim, now)?;
+                self.log(
+                    &lock,
+                    Record::Unlink(Unlink {
+                        parent: dir,
+                        name: name.to_vec(),
+                        victim: entry.child,
+                        victim_type,
+                        cookie: entry.cookie,
+                        survivor,
+                        parent_inode,
+                    }),
+                )?;
+            }
         }
         self.make_durable()?;
         Ok(())
@@ -810,74 +1168,98 @@ where
         }
     }
 
-    /// `rename(sdir, sname, ddir, dname)`: one atomic record (PC-6), replacing a file or an
-    /// empty directory of the same type; acknowledged `local-durable`. The same directory and
-    /// name logs nothing.
+    /// `rename(p, sdir, sname, ddir, dname)`: one atomic record (PC-6). A non-directory replaces
+    /// a non-directory, a directory an empty directory; a rename onto a name of the same inode
+    /// (two links) changes nothing and logs nothing (R-MB3-6). Acknowledged `local-durable`.
     ///
     /// # Errors
     ///
-    /// §7.2: `ReadOnly`, `Stale`, `NotADirectory`, name errors, `NotFound`, `InvalidArgument`
-    /// (into itself or a descendant), `IsADirectory`, `NotADirectory`, `DirectoryNotEmpty`.
-    pub fn rename(&self, sdir: InodeId, sname: &[u8], ddir: InodeId, dname: &[u8]) -> Result<()> {
+    /// R-MB3-9 order: `ReadOnly`, `Stale`, `NotADirectory`, `PermissionDenied` (x on both),
+    /// name errors, `NotFound`, `InvalidArgument` (into itself or a descendant),
+    /// `PermissionDenied` (w+x on both directories, w on a moved directory), `NotPermitted`
+    /// (sticky), `IsADirectory`, `NotADirectory`, `DirectoryNotEmpty`.
+    pub fn rename(
+        &self,
+        p: &Principal,
+        sdir: InodeId,
+        sname: &[u8],
+        ddir: InodeId,
+        dname: &[u8],
+    ) -> Result<()> {
         {
             let lock = self.begin()?;
-            let plan = {
-                let ov = self.overlay_read()?;
-                let v = View {
-                    overlay: &ov,
-                    snap: self.inner.engine.read()?,
-                };
-                let src_dir = dir_inode(&v, sdir)?;
-                let dst_dir = dir_inode(&v, ddir)?;
+            let plan = self.with_view(|v| {
+                let src_dir = dir_inode(v, sdir)?;
+                let dst_dir = dir_inode(v, ddir)?;
+                perm::require(p, &src_dir, perm::X, "search permission denied on the source")?;
+                perm::require(p, &dst_dir, perm::X, "search permission denied on the target")?;
                 validate_name(sname, NameUse::Other)?;
                 validate_name(dname, NameUse::NewName)?;
-                let src = get_dirent(&v, sdir, sname)?
+                let src = get_dirent(v, sdir, sname)?
                     .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
-                if sdir == ddir && sname == dname {
-                    None
-                } else {
-                    let moved = named_inode(&v, src.child)?;
-                    let moved_is_dir = moved.file_type == FileType::Directory;
-                    if moved_is_dir {
-                        Self::check_not_inside(&v, src.child, ddir)?;
-                    }
-                    let replaced: Option<Dirent> = get_dirent(&v, ddir, dname)?;
-                    if let Some(r) = replaced {
-                        let target = named_inode(&v, r.child)?;
-                        match (moved_is_dir, target.file_type) {
-                            (false, FileType::Directory) => {
-                                return Err(Error::new(
-                                    ErrorKind::IsADirectory,
-                                    "a file cannot replace a directory",
-                                ));
-                            }
-                            (true, FileType::Regular) => {
-                                return Err(Error::new(
-                                    ErrorKind::NotADirectory,
-                                    "a directory cannot replace a file",
-                                ));
-                            }
-                            (true, FileType::Directory) if has_entries(&v, r.child)? => {
-                                return Err(Error::new(
-                                    ErrorKind::DirectoryNotEmpty,
-                                    "the replaced directory has entries",
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some((
-                        src_dir,
-                        dst_dir,
-                        src.child,
-                        moved,
-                        replaced.map(|r| r.child),
-                    ))
+                let dst = get_dirent(v, ddir, dname)?;
+                if dst.is_some_and(|d| d.child == src.child) {
+                    // The same inode under both names (or the same name): nothing to do.
+                    return Ok(None);
                 }
-            };
-            if let Some((src_dir, dst_dir, moved_id, moved, replaced)) = plan {
+                let moved = named_inode(v, src.child)?;
+                let moved_is_dir = moved.file_type == FileType::Directory;
+                if moved_is_dir {
+                    Self::check_not_inside(v, src.child, ddir)?;
+                }
+                perm::require(
+                    p,
+                    &src_dir,
+                    perm::W | perm::X,
+                    "write permission denied on the source directory",
+                )?;
+                perm::require_sticky(p, &src_dir, &moved)?;
+                perm::require(
+                    p,
+                    &dst_dir,
+                    perm::W | perm::X,
+                    "write permission denied on the target directory",
+                )?;
+                let replaced = match dst {
+                    Some(d) => {
+                        let target = named_inode(v, d.child)?;
+                        perm::require_sticky(p, &dst_dir, &target)?;
+                        Some((d, target))
+                    }
+                    None => None,
+                };
+                if moved_is_dir && sdir != ddir {
+                    perm::require(p, &moved, perm::W, "write permission denied on the moved directory")?;
+                }
+                if let Some((d, target)) = &replaced {
+                    match (moved_is_dir, target.file_type) {
+                        (false, FileType::Directory) => {
+                            return Err(Error::new(
+                                ErrorKind::IsADirectory,
+                                "a file cannot replace a directory",
+                            ));
+                        }
+                        (true, FileType::Regular | FileType::Symlink) => {
+                            return Err(Error::new(
+                                ErrorKind::NotADirectory,
+                                "a directory cannot replace a file",
+                            ));
+                        }
+                        (true, FileType::Directory) if has_entries(v, d.child)? => {
+                            return Err(Error::new(
+                                ErrorKind::DirectoryNotEmpty,
+                                "the replaced directory has entries",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Some((src_dir, dst_dir, src, moved, replaced)))
+            })?;
+            if let Some((src_dir, dst_dir, src, moved, replaced)) = plan {
                 let now = self.inner.clock.now();
                 let moved_is_dir = moved.file_type == FileType::Directory;
+                let entry_type = moved.file_type;
                 let mut moved_inode = moved;
                 moved_inode.ctime = now;
                 bump(&mut moved_inode)?;
@@ -885,7 +1267,9 @@ where
                     moved_inode.parent = Some(ddir);
                 }
                 let cross = moved_is_dir && sdir != ddir;
-                let replaced_dir = replaced.is_some() && moved_is_dir;
+                let replaced_dir = replaced
+                    .as_ref()
+                    .is_some_and(|(_, t)| t.file_type == FileType::Directory);
                 let src_nlink = -i32::from(cross);
                 let dst_nlink = i32::from(cross) - i32::from(replaced_dir);
                 let dst_size = i64::from(replaced.is_none());
@@ -899,19 +1283,39 @@ where
                     touch_dir(&mut d, now, dst_size, dst_nlink)?;
                     Some(d)
                 };
+                let dst_cookie = next_cookie(dst_dir_inode.as_ref().unwrap_or(&src_dir_inode))?;
+                let replaced = match replaced {
+                    None => None,
+                    Some((d, target)) => {
+                        let file_type = target.file_type;
+                        let survivor = if file_type == FileType::Directory {
+                            None
+                        } else {
+                            survivor_of(target, now)?
+                        };
+                        Some(Replaced {
+                            id: d.child,
+                            cookie: d.cookie,
+                            file_type,
+                            survivor,
+                        })
+                    }
+                };
                 self.log(
                     &lock,
                     Record::Rename(Rename {
                         src_dir: sdir,
                         src_name: sname.to_vec(),
+                        src_cookie: src.cookie,
                         dst_dir: ddir,
                         dst_name: dname.to_vec(),
-                        moved: moved_id,
+                        dst_cookie,
+                        moved: src.child,
                         moved_inode,
                         src_dir_inode,
                         dst_dir_inode,
                         replaced,
-                        entry_type: moved.file_type,
+                        entry_type,
                     }),
                 )?;
             }
@@ -920,44 +1324,93 @@ where
         Ok(())
     }
 
-    /// `readdir(dir, after, limit)`: up to `limit` entries with a name strictly after `after`,
-    /// in name byte order (R-1.5-11); `next` is the last name when `limit` entries came back.
+    /// `readdir(p, dir, cookie, verifier, limit)`: up to `limit` entries whose cookie is above
+    /// `cookie`, in cookie order (R-MB3-4). Cookie 0 starts at the beginning; any other cookie
+    /// needs the `verifier` of an earlier page of this directory. `eof` is true when nothing
+    /// follows the last entry returned.
     ///
     /// # Errors
     ///
-    /// §7.2: `Stale`, `NotADirectory`, `InvalidArgument` (limit 0 or above [`MAX_READDIR`], a
-    /// cursor that is not a valid name shape).
-    pub fn readdir(&self, dir: InodeId, after: Option<&[u8]>, limit: u32) -> Result<DirPage> {
-        let ov = self.overlay_read()?;
-        let v = View {
-            overlay: &ov,
-            snap: self.inner.engine.read()?,
-        };
-        dir_inode(&v, dir)?;
-        if limit == 0 || limit > MAX_READDIR {
-            return Err(Error::new(
-                ErrorKind::InvalidArgument,
-                format!("readdir limit must be 1..={MAX_READDIR}"),
-            ));
+    /// `Stale`, `NotADirectory`, `PermissionDenied` (r), `InvalidArgument` (limit 0 or above
+    /// [`MAX_READDIR`]), `BadCookie` (a non-zero cookie with another directory's verifier).
+    pub fn readdir(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        cookie: u64,
+        verifier: u64,
+        limit: u32,
+    ) -> Result<DirPage> {
+        self.with_view(|v| {
+            let d = dir_inode(v, dir)?;
+            perm::require(p, &d, perm::R, "read permission denied on the directory")?;
+            if limit == 0 || limit > MAX_READDIR {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    format!("readdir limit must be 1..={MAX_READDIR}"),
+                ));
+            }
+            let expect = dir_verifier(dir, d.btime);
+            if cookie != 0 && verifier != expect {
+                return Err(Error::new(
+                    ErrorKind::BadCookie,
+                    "cookie verifier does not belong to this directory",
+                ));
+            }
+            let (start, end) = cookie_range(dir, cookie);
+            let take = usize::try_from(limit).unwrap_or(usize::MAX);
+            let rows = v.range(as_ref(&start), as_ref(&end), take.saturating_add(1))?;
+            let eof = rows.len() <= take;
+            let mut entries = Vec::new();
+            for (k, val) in rows.into_iter().take(take) {
+                let (_, cookie) = parse_cookie_key(&k)?;
+                let e = CookieEntry::decode(&val)?;
+                entries.push(DirEntry {
+                    name: e.name,
+                    ino: e.child,
+                    file_type: e.file_type,
+                    cookie,
+                });
+            }
+            Ok(DirPage {
+                entries,
+                eof,
+                verifier: expect,
+            })
+        })
+    }
+
+    /// `statfs()`: space of the file system under the data plane (R-MB3-16).
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the host cannot answer.
+    pub fn statfs(&self) -> Result<StatFs> {
+        self.inner.data.space()
+    }
+
+    /// `pathconf()`: the static limits of the dataset (R-MB3-16).
+    #[must_use]
+    pub fn pathconf(&self) -> PathConf {
+        PathConf {
+            link_max: LINK_MAX,
+            name_max: 255,
+            no_trunc: true,
+            chown_restricted: true,
+            case_insensitive: false,
+            case_preserving: true,
+            symlink_max: 4096,
         }
-        let start = readdir_start(dir, after)
-            .map_err(|e| Error::new(ErrorKind::InvalidArgument, e.message().to_owned()))?;
-        let (_, end) = dir_range(dir);
-        let take = usize::try_from(limit).unwrap_or(usize::MAX);
-        let mut entries = Vec::new();
-        for (k, val) in v.range(as_ref(&start), as_ref(&end), take)? {
-            let (_, name) = parse_dirent_key(&k)?;
-            let d = Dirent::decode(&val)?;
-            entries.push(DirEntry {
-                name: name.to_vec(),
-                ino: d.child,
-                file_type: d.file_type,
-            });
+    }
+
+    /// `limits()`: the I/O, readdir and file size limits (R-MB3-16).
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        Limits {
+            max_io: u32::try_from(MAX_IO).unwrap_or(u32::MAX),
+            max_readdir: MAX_READDIR,
+            max_file_size: self.max_file_size(),
         }
-        let next = (entries.len() == take)
-            .then(|| entries.last().map(|e| e.name.clone()))
-            .flatten();
-        Ok(DirPage { entries, next })
     }
 
     /// `sync()` (NFS COMMIT, SMB FLUSH): every record appended before the call is durable when

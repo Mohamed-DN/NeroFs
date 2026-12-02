@@ -40,14 +40,14 @@ fn sequence(seed: u64, ops: u64) {
     let mut m = Model::new(&*s.clock);
     let mut rng = SeededRng::new(seed);
     for step in 0..ops {
-        let op = model::generate_op(&mut rng, &m);
-        let want = model::apply(&mut m, &op, &*s.clock);
+        let call = model::generate_call(&mut rng, &m);
+        let want = model::apply(&mut m, &call, &*s.clock);
         if want == Outcome::ModelLimit {
             // The generator never produces one; stop rather than compare a model artefact.
             break;
         }
-        let got = run_vfs(&v, &op);
-        assert_eq!(got, want, "seed {seed} step {step}: {op:?}");
+        let got = run_vfs(&v, &call);
+        assert_eq!(got, want, "seed {seed} step {step}: {call:?}");
         s.clock
             .advance(Duration::from_millis(rng.next_u64().unwrap() % 1500));
         match rng.next_u64().unwrap() % 10 {

@@ -37,7 +37,7 @@ pub use backend::{
 };
 #[cfg(target_os = "linux")]
 pub use native::{
-    Access, Attr, DirEntry, FileKind, NativeFile, NativePlane, ResolvePolicy, SetAttr,
+    Access, Attr, DirEntry, FileKind, HostSpace, NativeFile, NativePlane, ResolvePolicy, SetAttr,
 };
 pub use path::RelPath;
 pub use pool::{BlockingPool, BlockingPoolConfig};

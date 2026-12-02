@@ -52,7 +52,7 @@ use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
     FileType, FormatRecord, InodeRecord, Mode, alloc_key, checkpoint_key, decode_data_lsn,
-    decode_limit, format_key,
+    decode_limit, encode_limit, epoch_key, format_key,
 };
 
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint};
@@ -153,12 +153,16 @@ fn scan<D: JournalDir>(
     for rec in journal.replay(next(start.checkpoint))? {
         let rec = rec?;
         match record::decode(rec.kind, &rec.payload)? {
-            Record::Unlink(e) => {
+            // Only a removal of the last name of a regular file removes its host file (R-MB3-23).
+            Record::Unlink(e) if e.survivor.is_none() && e.victim_type == FileType::Regular => {
                 removed.insert(e.victim, rec.lsn);
             }
             Record::Rename(e) => {
-                if let Some(id) = e.replaced {
-                    removed.insert(id, rec.lsn);
+                if let Some(rep) = &e.replaced
+                    && rep.survivor.is_none()
+                    && rep.file_type == FileType::Regular
+                {
+                    removed.insert(rep.id, rec.lsn);
                 }
             }
             Record::Init { format, .. }
@@ -288,6 +292,8 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
         mtime: now,
         ctime: now,
         btime: now,
+        target: None,
+        create_verifier: None,
     };
     let init = Record::Init {
         format: FormatRecord::current(dataset),
@@ -301,6 +307,28 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
     apply_engine(&mut w, &init)?;
     w.set_applied_lsn(lsn)?;
     w.commit(Commit::Lazy)
+}
+
+/// The boot counter of the engine key `E` (absent = 0).
+fn read_boot<R: ReadTxn>(r: &R) -> Result<u64> {
+    Ok(r.get(&epoch_key())?
+        .map(|b| decode_limit(&b))
+        .transpose()?
+        .unwrap_or(0))
+}
+
+/// Increments the boot counter and commits it durably (`Commit::Checkpoint`, R-MB3-14). The
+/// applied LSN stays `applied`; no journal record is written, so the journal's LSN space is not
+/// touched. Returns the new value.
+fn bump_boot<E: MetadataEngine>(engine: &E, applied: Lsn) -> Result<u64> {
+    let mut w = engine.write()?;
+    let next = read_boot(&w)?
+        .checked_add(1)
+        .ok_or_else(|| corrupt("boot counter overflow"))?;
+    w.put(&epoch_key(), &encode_limit(next))?;
+    w.set_applied_lsn(applied)?;
+    w.commit(Commit::Checkpoint)?;
+    Ok(next)
 }
 
 fn check_options(o: &VfsOptions) -> Result<()> {
@@ -379,6 +407,7 @@ where
             write_checkpoint(&*engine, last)?;
             journal.retire_before(next(last))?;
         }
+        let boot = bump_boot(&*engine, last)?;
         let limit = engine
             .read()?
             .get(&alloc_key())?
@@ -392,6 +421,7 @@ where
             data,
             options,
             mutation: Mutex::new(Alloc { next: limit, limit }),
+            boot,
             overlay: RwLock::new(Overlay::default()),
             pending_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
@@ -470,6 +500,7 @@ where
             ),
         );
         let pending = overlay.bytes();
+        let boot = read_boot(&engine.read()?)?;
         let inner = Inner {
             engine,
             journal: GroupCommit::new(journal),
@@ -477,6 +508,7 @@ where
             data,
             options,
             mutation: Mutex::new(Alloc { next: 0, limit: 0 }),
+            boot,
             overlay: RwLock::new(overlay),
             pending_bytes: AtomicU64::new(pending),
             last_lsn: AtomicU64::new(last.get()),

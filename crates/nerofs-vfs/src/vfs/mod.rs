@@ -40,11 +40,12 @@ mod applier;
 mod apply;
 mod ops;
 mod overlay;
+mod perm;
 mod recovery;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -60,7 +61,7 @@ use nerofs_metadata::schema::InodeRecord;
 
 pub use nerofs_metadata::schema::FileType;
 
-use crate::data::DataStore;
+use crate::data::{DataSpace, DataStore};
 use overlay::Overlay;
 
 /// Largest number of entries one `readdir` call returns.
@@ -166,17 +167,26 @@ impl FailureCause {
 #[derive(Debug, Default)]
 struct Failures {
     bits: AtomicU8,
+    /// Failure causes newly set since open, read-only format excluded (feeds the epoch).
+    events: AtomicU32,
     first: Mutex<Option<String>>,
 }
 
 impl Failures {
     fn set(&self, cause: FailureCause, err: &Error) {
-        self.bits.fetch_or(cause.bit(), Ordering::SeqCst);
+        let before = self.bits.fetch_or(cause.bit(), Ordering::SeqCst);
+        if before & cause.bit() == 0 && cause != FailureCause::ReadOnlyFormat {
+            self.events.fetch_add(1, Ordering::SeqCst);
+        }
         if let Ok(mut first) = self.first.lock()
             && first.is_none()
         {
             *first = Some(format!("{cause:?}: {err}"));
         }
+    }
+
+    fn events(&self) -> u32 {
+        self.events.load(Ordering::SeqCst)
     }
 
     fn any(&self) -> bool {
@@ -237,23 +247,23 @@ impl Failures {
 pub struct Attr {
     /// Inode id.
     pub ino: InodeId,
-    /// Regular file or directory.
+    /// Regular file, directory or symbolic link.
     pub file_type: FileType,
     /// Permission bits (at most `0o7777`).
     pub mode: u32,
-    /// Owner (stored, not enforced).
+    /// Owner.
     pub uid: u32,
-    /// Group (stored, not enforced).
+    /// Group.
     pub gid: u32,
-    /// File: bytes; directory: number of entries.
+    /// File: bytes; directory: number of entries; symlink: target length.
     pub size: u64,
-    /// File: 1; directory: 2 + subdirectories.
+    /// File and symlink: number of names; directory: 2 + subdirectories.
     pub nlink: u32,
     /// Always the initial generation (ids are never reused).
     pub generation: Generation,
     /// Per-inode change counter (PC-60).
     pub change: u64,
-    /// Directory: parent id (the root's parent is the root); file: `None`.
+    /// Directory: parent id (the root's parent is the root); file and symlink: `None`.
     pub parent: Option<InodeId>,
     /// Access time.
     pub atime: Timestamp,
@@ -286,17 +296,30 @@ impl Attr {
     }
 }
 
+/// A time `setattr` is asked to set (R-MB3-20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetTime {
+    /// The VFS clock, read once for the operation (NFS `SET_TO_SERVER_TIME`).
+    Now,
+    /// An explicit time.
+    At(Timestamp),
+}
+
 /// Fields `setattr` may set; `None` leaves a field alone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SetAttr {
-    /// New size (truncate or extend with zeros); files only.
+    /// New size (truncate or extend with zeros); regular files only.
     pub size: Option<u64>,
     /// New permission bits (at most `0o7777`).
     pub mode: Option<u32>,
+    /// New owner.
+    pub uid: Option<u32>,
+    /// New group.
+    pub gid: Option<u32>,
     /// New access time.
-    pub atime: Option<Timestamp>,
+    pub atime: Option<SetTime>,
     /// New modification time.
-    pub mtime: Option<Timestamp>,
+    pub mtime: Option<SetTime>,
 }
 
 /// One entry of a directory page.
@@ -308,16 +331,52 @@ pub struct DirEntry {
     pub ino: InodeId,
     /// Type of that inode.
     pub file_type: FileType,
+    /// The cookie of this entry: pass it to continue after it (at least 3, R-MB3-4).
+    pub cookie: u64,
 }
 
 /// One page of `readdir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirPage {
-    /// Entries in byte order of their names.
+    /// Entries in cookie order (the order they were added to the directory).
     pub entries: Vec<DirEntry>,
-    /// `Some(last name)` when `limit` entries were returned, else `None`. Pass it as the cursor
-    /// of the next call.
-    pub next: Option<Vec<u8>>,
+    /// Nothing follows the last entry returned.
+    pub eof: bool,
+    /// The verifier of the directory: pass it with every non-zero cookie.
+    pub verifier: u64,
+}
+
+/// Space of the file system under the data plane (`statfs`, R-MB3-16).
+pub type StatFs = DataSpace;
+
+/// Static limits of the dataset (`pathconf`, R-MB3-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathConf {
+    /// Largest link count of a file.
+    pub link_max: u32,
+    /// Longest entry name.
+    pub name_max: u32,
+    /// Names longer than `name_max` are refused, never truncated.
+    pub no_trunc: bool,
+    /// Only the owner or uid 0 may change the owner.
+    pub chown_restricted: bool,
+    /// Names are case sensitive.
+    pub case_insensitive: bool,
+    /// Names keep the case they were created with.
+    pub case_preserving: bool,
+    /// Longest symlink target.
+    pub symlink_max: u32,
+}
+
+/// Size limits of the dataset (`limits`, R-MB3-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Largest data length of one `read` or `write`.
+    pub max_io: u32,
+    /// Largest number of entries of one `readdir`.
+    pub max_readdir: u32,
+    /// Largest file size and write end.
+    pub max_file_size: u64,
 }
 
 /// Reply of a `write`.
@@ -383,6 +442,8 @@ struct Inner<E, D: JournalDir, S> {
     overlay: RwLock<Overlay>,
     /// Mirror of the overlay's pending bytes, read without the overlay lock.
     pending_bytes: AtomicU64,
+    /// Boot counter of this open: the engine key `E` after the bump of this open (R-MB3-14).
+    boot: u64,
     /// LSN of the last appended record.
     last_lsn: AtomicU64,
     failures: Failures,
@@ -478,6 +539,15 @@ where
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
+    /// The write epoch (B-P3-02, R-MB3-14): `(boot << 8) | min(failure events, 255)`. It differs
+    /// after every restart and after every new failure cause, so a client write verifier built
+    /// from it changes whenever volatile data may have been lost.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        let events = u64::from(self.inner.failures.events().min(255));
+        (self.inner.boot << 8) | events
+    }
+
     /// The causes of the dataset's failure; empty while it is healthy.
     #[must_use]
     pub fn failures(&self) -> Vec<FailureCause> {

@@ -24,8 +24,8 @@ use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
 use nerofs_metadata::schema::{
-    Dirent, FileType, InodeRecord, alloc_key, checkpoint_key, dirent_key, encode_data_lsn,
-    encode_limit, format_key, inode_key,
+    CookieEntry, Dirent, FileType, InodeRecord, alloc_key, checkpoint_key, cookie_key, dirent_key,
+    encode_data_lsn, encode_limit, format_key, inode_key,
 };
 
 use crate::record::{self, EngineEffect, Record};
@@ -56,9 +56,14 @@ impl DataOp<'_> {
 pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
     match r {
         Record::Create(e) => vec![DataOp::Create(e.child)],
-        Record::Unlink(e) => vec![DataOp::Remove(e.victim)],
-        Record::Rename(e) => match e.replaced {
-            Some(id) if e.entry_type == FileType::Regular => vec![DataOp::Remove(id)],
+        // A regular file's host file goes with its last name (R-MB3-23); a survivor keeps it.
+        Record::Unlink(e) if e.survivor.is_none() && e.victim_type == FileType::Regular => {
+            vec![DataOp::Remove(e.victim)]
+        }
+        Record::Rename(e) => match &e.replaced {
+            Some(rep) if rep.survivor.is_none() && rep.file_type == FileType::Regular => {
+                vec![DataOp::Remove(rep.id)]
+            }
             _ => Vec::new(),
         },
         Record::Setattr(e) if e.size_changed => vec![DataOp::Truncate(e.id, e.inode.size)],
@@ -66,6 +71,9 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
         Record::Init { .. }
         | Record::Alloc { .. }
         | Record::Mkdir(_)
+        | Record::Symlink(_)
+        | Record::Link(_)
+        | Record::Unlink(_)
         | Record::Rmdir(_)
         | Record::Setattr(_) => Vec::new(),
     }
@@ -75,35 +83,57 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
 /// data of a WRITE).
 pub(crate) fn engine_effects(r: &Record) -> Vec<EngineEffect> {
     match r {
-        Record::Write(w) => vec![EngineEffect::PutInode(w.id, w.inode.encode().to_vec())],
+        Record::Write(w) => vec![EngineEffect::PutInode(w.id, w.inode.encode())],
         _ => record::effects(r).engine,
     }
 }
 
-/// The key and value (`None` = delete) of one engine effect.
-pub(crate) fn effect_kv(e: &EngineEffect) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+/// The keys and values (`None` = delete) of one engine effect: one, or two for a directory entry
+/// (the `D` key and its `R` cookie-index key).
+pub(crate) fn effect_kvs(e: &EngineEffect) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
     Ok(match e {
-        EngineEffect::PutFormat(v) => (format_key(), Some(v.clone())),
-        EngineEffect::PutAllocLimit(l) => (alloc_key(), Some(encode_limit(*l).to_vec())),
-        EngineEffect::PutCheckpoint(k) => (
+        EngineEffect::PutFormat(v) => vec![(format_key(), Some(v.clone()))],
+        EngineEffect::PutAllocLimit(l) => vec![(alloc_key(), Some(encode_limit(*l).to_vec()))],
+        EngineEffect::PutCheckpoint(k) => vec![(
             checkpoint_key(),
             Some(encode_data_lsn(Lsn::new(*k)).to_vec()),
-        ),
-        EngineEffect::PutInode(id, v) => (inode_key(*id), Some(v.clone())),
-        EngineEffect::DeleteInode(id) => (inode_key(*id), None),
+        )],
+        EngineEffect::PutInode(id, v) => vec![(inode_key(*id), Some(v.clone()))],
+        EngineEffect::DeleteInode(id) => vec![(inode_key(*id), None)],
         EngineEffect::PutDirent {
             parent,
             name,
             child,
             file_type,
+            cookie,
         } => {
+            let file_type = FileType::from_u8(*file_type)?;
             let dirent = Dirent {
                 child: *child,
-                file_type: FileType::from_u8(*file_type)?,
+                file_type,
+                cookie: *cookie,
             };
-            (dirent_key(*parent, name)?, Some(dirent.encode().to_vec()))
+            let entry = CookieEntry {
+                child: *child,
+                file_type,
+                name: name.clone(),
+            };
+            vec![
+                (dirent_key(*parent, name)?, Some(dirent.encode().to_vec())),
+                (cookie_key(*parent, *cookie), Some(entry.encode())),
+            ]
         }
-        EngineEffect::DeleteDirent { parent, name } => (dirent_key(*parent, name)?, None),
+        EngineEffect::DeleteDirent {
+            parent,
+            name,
+            cookie,
+        } => vec![
+            (dirent_key(*parent, name)?, None),
+            (cookie_key(*parent, *cookie), None),
+        ],
+        EngineEffect::DeleteCookie { parent, cookie } => {
+            vec![(cookie_key(*parent, *cookie), None)]
+        }
     })
 }
 
@@ -114,10 +144,11 @@ pub(crate) fn effect_kv(e: &EngineEffect) -> Result<(Vec<u8>, Option<Vec<u8>>)> 
 /// inode images and two names), the `Pending` queue entry, the per-inode data queue entry and one
 /// `keys` B-tree entry per engine effect (a key of 9 to 40 bytes and a value of about 100 bytes
 /// each, plus node and allocator overhead). Summed for a record with a few effects that is a few
-/// hundred bytes to about 1 KiB. The constant is an estimate from those sizes, not a measurement,
+/// hundred bytes to about 1.5 KiB (the inode images now carry symlink targets and the cookie
+/// index doubles the keys of a directory entry). The constant is an estimate from those sizes, not a measurement,
 /// and errs on the high side (a test checks it covers the struct sizes); it makes the bound
 /// trigger early rather than let a stream of small records grow past the memory it names.
-pub(crate) const PER_RECORD_OVERHEAD: u64 = 1024;
+pub(crate) const PER_RECORD_OVERHEAD: u64 = 2048;
 
 /// What a record with a payload of `payload_len` bytes counts against the pending bound.
 pub(crate) fn charged(payload_len: usize) -> u64 {
@@ -158,7 +189,7 @@ impl Overlay {
         }
         let mut kvs = Vec::new();
         for e in engine_effects(&p.record) {
-            kvs.push(effect_kv(&e)?);
+            kvs.extend(effect_kvs(&e)?);
         }
         for (k, v) in kvs {
             self.keys.insert(k, (p.lsn, v));
@@ -189,10 +220,10 @@ impl Overlay {
             // keeping them from `insert` would avoid the second encoding.
             for e in engine_effects(&p.record) {
                 // A key that no longer maps (cannot happen: it was inserted) is skipped.
-                if let Ok((k, _)) = effect_kv(&e)
-                    && self.keys.get(&k).is_some_and(|(lsn, _)| *lsn <= applied)
-                {
-                    self.keys.remove(&k);
+                for (k, _) in effect_kvs(&e).unwrap_or_default() {
+                    if self.keys.get(&k).is_some_and(|(lsn, _)| *lsn <= applied) {
+                        self.keys.remove(&k);
+                    }
                 }
             }
             for op in data_ops(&p.record) {

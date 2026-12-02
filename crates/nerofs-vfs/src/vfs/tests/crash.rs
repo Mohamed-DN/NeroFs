@@ -31,11 +31,11 @@ use nerofs_metadata::mem::{MemEngine, MemRead, MemWrite};
 use nerofs_metadata::schema::{alloc_key, checkpoint_key, decode_data_lsn, decode_limit};
 
 use super::{
-    State, acks_durably, clock, dyn_clock, engine_counts, env_count, id, manual_options,
+    State, acks_durably, clock, dyn_clock, engine_counts, env_count, id, manual_options, root,
     model_state, run_vfs, vfs_state,
 };
-use crate::data::{ApplyMode, CrashMode as DataCrash, DataStore, SimData};
-use crate::model::{self, Model, Op, Outcome};
+use crate::data::{ApplyMode, CrashMode as DataCrash, DataSpace, DataStore, SimData};
+use crate::model::{self, Call, Model, Op, Outcome};
 use crate::vfs::{Vfs, VfsOptions};
 
 /// Which component an I/O call belongs to.
@@ -317,6 +317,10 @@ impl DataStore for CrashData {
         self.inner.size(id)
     }
 
+    fn space(&self) -> Result<DataSpace> {
+        self.inner.space()
+    }
+
     fn sync_dirty(&self) -> Result<()> {
         self.cd.tick(Io::Data)?;
         let name = std::thread::current()
@@ -461,20 +465,20 @@ pub(crate) fn model_next(m: &Model) -> u64 {
 #[derive(Clone, Copy)]
 pub(crate) struct Mix {
     pub(crate) ops: usize,
-    pub(crate) keep: fn(&Op) -> bool,
+    pub(crate) keep: fn(&Call) -> bool,
     /// Percent of steps followed by `apply_pending`.
     pub(crate) apply: u64,
     /// Percent of steps followed by an explicit checkpoint.
     pub(crate) checkpoint: u64,
 }
 
-fn any_op(_: &Op) -> bool {
+fn any_op(_: &Call) -> bool {
     true
 }
 
-fn data_heavy(op: &Op) -> bool {
+fn data_heavy(call: &Call) -> bool {
     matches!(
-        op,
+        call.op,
         Op::Create { .. }
             | Op::Write { .. }
             | Op::Setattr { .. }
@@ -483,9 +487,9 @@ fn data_heavy(op: &Op) -> bool {
     )
 }
 
-fn namespace_heavy(op: &Op) -> bool {
+fn namespace_heavy(call: &Call) -> bool {
     matches!(
-        op,
+        call.op,
         Op::Create { .. }
             | Op::Mkdir { .. }
             | Op::Rename { .. }
@@ -499,19 +503,19 @@ fn below(rng: &mut SeededRng, n: u64) -> u64 {
     rng.next_u64().unwrap() % n.max(1)
 }
 
-fn generate(rng: &mut SeededRng, m: &Model, keep: fn(&Op) -> bool) -> Op {
-    let mut op = model::generate_op(rng, m);
+fn generate(rng: &mut SeededRng, m: &Model, keep: fn(&Call) -> bool) -> Call {
+    let mut op = model::generate_call(rng, m);
     for _ in 0..50 {
         if keep(&op) {
             break;
         }
-        op = model::generate_op(rng, m);
+        op = model::generate_call(rng, m);
     }
     op
 }
 
 /// Runs one operation on both sides and records it in the trace; `true` if the crash fired.
-pub(crate) fn step(s: &Stack, v: &TVfs, m: &mut Model, op: &Op, t: &mut Trace) -> bool {
+pub(crate) fn step(s: &Stack, v: &TVfs, m: &mut Model, op: &Call, t: &mut Trace) -> bool {
     let before = v.last_lsn();
     let want = model::apply(m, op, &*s.clock);
     assert_ne!(
@@ -621,7 +625,7 @@ pub(crate) fn check_recovered(s: &Stack, v: &TVfs, t: &Trace, ctx: &str) {
     }
     expected.check_invariants().unwrap();
     let state: State = model_state(expected);
-    let (inodes, dirents) = engine_counts(&s.engine.inner);
+    let (inodes, dirents, cookies) = engine_counts(&s.engine.inner);
     let entries: usize = state.dirs.values().map(Vec::len).sum();
     assert_eq!(
         inodes,
@@ -629,6 +633,7 @@ pub(crate) fn check_recovered(s: &Stack, v: &TVfs, t: &Trace, ctx: &str) {
         "{ctx}: orphan or missing inode keys"
     );
     assert_eq!(dirents, entries, "{ctx}: orphan or missing dirent keys");
+    assert_eq!(cookies, entries, "{ctx}: cookie index differs from the dirents");
     let files: Vec<InodeId> = state.files.keys().copied().collect();
     assert_eq!(
         s.data.files().unwrap(),
@@ -672,18 +677,18 @@ pub(crate) fn check_recovered(s: &Stack, v: &TVfs, t: &Trace, ctx: &str) {
     for (&ino, bytes) in &state.files {
         let grown = bytes.len() + 5000;
         let ops = [
-            Op::Setattr {
+            rc(Op::Setattr {
                 ino,
                 set: model::SetAttr {
                     size: Some(grown as u64),
                     ..model::SetAttr::default()
                 },
-            },
-            Op::Read {
+            }),
+            rc(Op::Read {
                 ino,
                 offset: 0,
                 len: u32::try_from(grown).unwrap(),
-            },
+            }),
         ];
         for op in ops {
             assert_eq!(
@@ -704,7 +709,7 @@ pub(crate) fn check_recovered(s: &Stack, v: &TVfs, t: &Trace, ctx: &str) {
     }
     // I-2: a create after recovery gets a fresh id.
     let fresh = v
-        .create(InodeId::ROOT, b"fresh-after-recovery", 0o644, 0, 0)
+        .create(&root(), InodeId::ROOT, b"fresh-after-recovery", 0o644)
         .unwrap_or_else(|e| panic!("{ctx}: create after recovery: {e}"))
         .ino;
     assert!(
@@ -823,7 +828,7 @@ fn crash_random_workload() {
 /// (both crash modes) and checks the recovered state.
 fn every_point(
     name: &str,
-    setup: &[Op],
+    setup: &[Call],
     action: impl Fn(&Stack, &TVfs, &mut Model, &mut Trace) -> bool,
 ) {
     let options = manual_options();
@@ -864,47 +869,47 @@ fn every_point(
     }
 }
 
-fn create(dir: u64, name: &[u8]) -> Op {
-    Op::Create {
+fn rc(op: Op) -> Call {
+    Call { who: root(), op }
+}
+
+fn create(dir: u64, name: &[u8]) -> Call {
+    rc(Op::Create {
         dir: id(dir),
         name: name.to_vec(),
         mode: 0o644,
-        uid: 1,
-        gid: 2,
-    }
+    })
 }
 
-fn mkdir(dir: u64, name: &[u8]) -> Op {
-    Op::Mkdir {
+fn mkdir(dir: u64, name: &[u8]) -> Call {
+    rc(Op::Mkdir {
         dir: id(dir),
         name: name.to_vec(),
         mode: 0o755,
-        uid: 1,
-        gid: 2,
-    }
+    })
 }
 
-fn write(ino: u64, offset: u64, data: &[u8], class: Durability) -> Op {
-    Op::Write {
+fn write(ino: u64, offset: u64, data: &[u8], class: Durability) -> Call {
+    rc(Op::Write {
         ino: id(ino),
         offset,
         data: data.to_vec(),
         class,
-    }
+    })
 }
 
-fn rename(sdir: u64, sname: &[u8], ddir: u64, dname: &[u8]) -> Op {
-    Op::Rename {
+fn rename(sdir: u64, sname: &[u8], ddir: u64, dname: &[u8]) -> Call {
+    rc(Op::Rename {
         sdir: id(sdir),
         sname: sname.to_vec(),
         ddir: id(ddir),
         dname: dname.to_vec(),
-    }
+    })
 }
 
 /// Root (1) holds d1 (2) and d2 (3); d1 holds f (4, 9000 bytes) and sub (6); d2 holds g (5) and
 /// the empty directory e (7).
-fn tree() -> Vec<Op> {
+fn tree() -> Vec<Call> {
     vec![
         mkdir(1, b"d1"),
         mkdir(1, b"d2"),
@@ -914,12 +919,12 @@ fn tree() -> Vec<Op> {
         write(5, 100, b"gg", Durability::Volatile),
         mkdir(2, b"sub"),
         mkdir(3, b"e"),
-        Op::Sync,
+        rc(Op::Sync),
     ]
 }
 
 /// One operation, then apply and checkpoint: every I/O call of the whole transition.
-fn op_then_apply(op: Op) -> impl Fn(&Stack, &TVfs, &mut Model, &mut Trace) -> bool {
+fn op_then_apply(op: Call) -> impl Fn(&Stack, &TVfs, &mut Model, &mut Trace) -> bool {
     move |s, v, m, t| {
         if step(s, v, m, &op, t) {
             return true;
@@ -966,18 +971,18 @@ fn crash_ids_never_reused() {
     let total = {
         let s = Stack::new();
         let v = s.open(options).unwrap();
-        v.create(InodeId::ROOT, b"a", 0o644, 0, 0).unwrap();
+        v.create(&root(), InodeId::ROOT, b"a", 0o644).unwrap();
         let start = s.cd.calls();
-        v.create(InodeId::ROOT, b"b", 0o644, 0, 0).unwrap();
+        v.create(&root(), InodeId::ROOT, b"b", 0o644).unwrap();
         s.cd.calls() - start
     };
     for point in 1..=total {
         for power in [false, true] {
             let mut s = Stack::new();
             let v = s.open(options).unwrap();
-            let a = v.create(InodeId::ROOT, b"a", 0o644, 0, 0).unwrap().ino;
+            let a = v.create(&root(), InodeId::ROOT, b"a", 0o644).unwrap().ino;
             s.cd.arm(point, None);
-            let b = v.create(InodeId::ROOT, b"b", 0o644, 0, 0);
+            let b = v.create(&root(), InodeId::ROOT, b"b", 0o644);
             assert!(b.is_err(), "point {point}");
             // The id the lost create took (readers could have seen it).
             let seen = v.next_inode_id().unwrap() - 1;
@@ -986,14 +991,14 @@ fn crash_ids_never_reused() {
             s.crash(power, &mut rng);
             let v = s.open(options).unwrap();
             assert_eq!(v.getattr(a).unwrap().ino, a);
-            match v.lookup(InodeId::ROOT, b"b") {
+            match v.lookup(&root(), InodeId::ROOT, b"b") {
                 Ok(attr) => assert_eq!(attr.ino.get(), seen),
                 Err(e) => {
                     assert_eq!(e.kind(), ErrorKind::NotFound);
                     assert_eq!(kind_of(v.getattr(id(seen))), ErrorKind::Stale);
                 }
             }
-            let c = v.create(InodeId::ROOT, b"c", 0o644, 0, 0).unwrap().ino;
+            let c = v.create(&root(), InodeId::ROOT, b"c", 0o644).unwrap().ino;
             assert!(c.get() > seen, "id {c} reissued (seen {seen})");
             assert!(c.get() >= crate::vfs::INIT_LIMIT + crate::vfs::ID_BLOCK);
         }
@@ -1094,7 +1099,7 @@ fn crash_during_checkpoint() {
     for i in 0..6u64 {
         setup.push(write(4, i * 3000, &[i as u8; 3000], Durability::Volatile));
     }
-    setup.push(Op::Sync);
+    setup.push(rc(Op::Sync));
     every_point("checkpoint", &setup, |s, v, _m, _t| {
         let _ = v.checkpoint();
         s.cd.fired()
@@ -1164,7 +1169,7 @@ fn fail_then_reopen_journal() {
     s.dir.fail_sync_in(0).unwrap();
     let before = v.last_lsn();
     let e = v
-        .write(id(4), 0, b"lost?", Durability::LocalDurable)
+        .write(&root(), id(4), 0, b"lost?", Durability::LocalDurable)
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::ReadOnly);
     model::apply(
@@ -1175,13 +1180,13 @@ fn fail_then_reopen_journal() {
     t.inflight = Some((before, m.clone()));
     assert_eq!(v.failures(), vec![crate::vfs::FailureCause::Journal]);
     assert_eq!(
-        kind_of(v.create(InodeId::ROOT, b"z", 0o644, 0, 0)),
+        kind_of(v.create(&root(), InodeId::ROOT, b"z", 0o644)),
         ErrorKind::ReadOnly
     );
     assert_eq!(kind_of(v.sync()), ErrorKind::ReadOnly);
     // Metadata and data reads are still served after a journal-only failure.
     assert_eq!(v.getattr(id(4)).unwrap().size, 9000);
-    assert_eq!(v.read(id(4), 0, 5).unwrap(), b"lost?");
+    assert_eq!(v.read(&root(), id(4), 0, 5).unwrap(), b"lost?");
     // The applier still applies what is durable, and no checkpoint runs.
     v.apply_pending().unwrap();
     assert_eq!(kind_of(v.checkpoint()), ErrorKind::ReadOnly);
@@ -1204,7 +1209,7 @@ fn fail_then_reopen_journal_concurrent_waiters() {
     let v = Arc::new(s.open(options).unwrap());
     let files: Vec<InodeId> = (0..6u8)
         .map(|i| {
-            v.create(InodeId::ROOT, &[b'f', b'0' + i], 0o644, 0, 0)
+            v.create(&root(), InodeId::ROOT, &[b'f', b'0' + i], 0o644)
                 .unwrap()
                 .ino
         })
@@ -1221,7 +1226,7 @@ fn fail_then_reopen_journal_concurrent_waiters() {
             let ack = Arc::clone(ack);
             std::thread::spawn(move || {
                 for n in 0u64.. {
-                    match v.write(f, n * 8, &n.to_be_bytes(), Durability::LocalDurable) {
+                    match v.write(&root(), f, n * 8, &n.to_be_bytes(), Durability::LocalDurable) {
                         Ok(_) => *ack.lock().unwrap() = n + 1,
                         Err(e) => {
                             assert_eq!(e.kind(), ErrorKind::ReadOnly);
@@ -1246,7 +1251,7 @@ fn fail_then_reopen_journal_concurrent_waiters() {
     for (f, ack) in files.iter().zip(&acked) {
         let n = *ack.lock().unwrap();
         assert!(n > 0, "a writer never got an acknowledgement");
-        let bytes = v.read(*f, 0, (n * 8) as u32).unwrap();
+        let bytes = v.read(&root(), *f, 0, (n * 8) as u32).unwrap();
         for i in 0..n {
             let at = (i * 8) as usize;
             assert_eq!(
@@ -1279,11 +1284,11 @@ fn fail_then_reopen_data() {
         }
         assert!(v.failures().contains(&crate::vfs::FailureCause::DataPlane));
         assert_eq!(
-            kind_of(v.create(InodeId::ROOT, b"z", 0o644, 0, 0)),
+            kind_of(v.create(&root(), InodeId::ROOT, b"z", 0o644)),
             ErrorKind::ReadOnly
         );
         assert_eq!(v.getattr(id(4)).unwrap().size, 9000);
-        assert_eq!(kind_of(v.read(id(4), 0, 5)), ErrorKind::Io);
+        assert_eq!(kind_of(v.read(&root(), id(4), 0, 5)), ErrorKind::Io);
         drop(v);
         let mut rng = SeededRng::new(3);
         s.crash(sync_failure, &mut rng);
@@ -1306,11 +1311,11 @@ fn fail_then_reopen_engine() {
     assert!(v.apply_pending().is_err());
     assert_eq!(v.failures(), vec![crate::vfs::FailureCause::Engine]);
     assert_eq!(
-        kind_of(v.mkdir(InodeId::ROOT, b"z", 0o755, 0, 0)),
+        kind_of(v.mkdir(&root(), InodeId::ROOT, b"z", 0o755)),
         ErrorKind::ReadOnly
     );
-    assert_eq!(v.lookup(InodeId::ROOT, b"d1").unwrap().ino, id(2));
-    assert_eq!(kind_of(v.read(id(4), 0, 5)), ErrorKind::Io);
+    assert_eq!(v.lookup(&root(), InodeId::ROOT, b"d1").unwrap().ino, id(2));
+    assert_eq!(kind_of(v.read(&root(), id(4), 0, 5)), ErrorKind::Io);
     drop(v);
     let mut rng = SeededRng::new(4);
     s.crash(false, &mut rng);
@@ -1352,7 +1357,7 @@ fn crash_ids_never_reused_across_a_block_refill() {
         let start = s.cd.calls();
         assert!(!action(&s, &v, &mut m, &mut t));
         assert_eq!(
-            v.lookup(InodeId::ROOT, b"c").unwrap().ino.get(),
+            v.lookup(&root(), InodeId::ROOT, b"c").unwrap().ino.get(),
             limit,
             "refill"
         );
@@ -1383,8 +1388,8 @@ fn crash_ids_never_reused_across_a_block_refill() {
 fn a_damaged_applied_record_is_corrupt_not_truncated() {
     let s = Stack::new();
     let v = s.open(manual_options()).unwrap();
-    let f = v.create(InodeId::ROOT, b"f", 0o644, 0, 0).unwrap().ino;
-    v.write(f, 0, b"durable and applied", Durability::LocalDurable)
+    let f = v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
+    v.write(&root(), f, 0, b"durable and applied", Durability::LocalDurable)
         .unwrap();
     v.apply_pending().unwrap();
     assert_eq!(v.applied_lsn().unwrap(), v.last_lsn());
@@ -1408,8 +1413,8 @@ fn an_applier_panic_fails_the_dataset_and_wakes_waiters() {
         ..manual_options()
     };
     let v = Arc::new(s.open(options).unwrap());
-    let f = v.create(InodeId::ROOT, b"f", 0o644, 0, 0).unwrap().ino;
-    v.write(f, 0, b"before", Durability::LocalDurable).unwrap();
+    let f = v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
+    v.write(&root(), f, 0, b"before", Durability::LocalDurable).unwrap();
     for _ in 0..500 {
         if v.applied_lsn().unwrap() == v.last_lsn() {
             break;
@@ -1423,7 +1428,7 @@ fn an_applier_panic_fails_the_dataset_and_wakes_waiters() {
             std::thread::spawn(move || {
                 for n in 0u64.. {
                     if let Err(e) =
-                        v.write(f, (w * 1000 + n + 1) * 100, &[7; 100], Durability::Volatile)
+                        v.write(&root(), f, (w * 1000 + n + 1) * 100, &[7; 100], Durability::Volatile)
                     {
                         return e.kind();
                     }
@@ -1437,17 +1442,17 @@ fn an_applier_panic_fails_the_dataset_and_wakes_waiters() {
     }
     assert!(v.failures().contains(&crate::vfs::FailureCause::Engine));
     assert_eq!(
-        kind_of(v.create(InodeId::ROOT, b"g", 0o644, 0, 0)),
+        kind_of(v.create(&root(), InodeId::ROOT, b"g", 0o644)),
         ErrorKind::ReadOnly
     );
     assert_eq!(kind_of(v.checkpoint()), ErrorKind::ReadOnly);
     assert_eq!(v.getattr(f).unwrap().ino, f);
-    assert_eq!(kind_of(v.read(f, 0, 6)), ErrorKind::Io);
+    assert_eq!(kind_of(v.read(&root(), f, 0, 6)), ErrorKind::Io);
     drop(Arc::try_unwrap(v).unwrap());
     let mut rng = SeededRng::new(11);
     s.crash(false, &mut rng);
     let v = s.open(manual_options()).unwrap();
-    assert_eq!(v.read(f, 0, 6).unwrap(), b"before");
+    assert_eq!(v.read(&root(), f, 0, 6).unwrap(), b"before");
 }
 
 /// Minor-6: with the applier thread, `checkpoint` and `close` sync the data plane on that
@@ -1461,11 +1466,11 @@ fn thread_mode_checkpoint_and_close_run_on_the_applier_thread() {
     };
     let v = s.open(options).unwrap();
     s.cd.sync_threads.lock().unwrap().clear();
-    let f = v.create(InodeId::ROOT, b"f", 0o644, 0, 0).unwrap().ino;
-    v.write(f, 0, b"one", Durability::Volatile).unwrap();
+    let f = v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
+    v.write(&root(), f, 0, b"one", Durability::Volatile).unwrap();
     v.checkpoint().unwrap();
     assert_eq!(v.stats().checkpoints, 1);
-    v.write(f, 3, b"two", Durability::Volatile).unwrap();
+    v.write(&root(), f, 3, b"two", Durability::Volatile).unwrap();
     v.close().unwrap();
     let threads = s.cd.sync_threads.lock().unwrap().clone();
     assert_eq!(threads.len(), 2, "{threads:?}");
@@ -1478,5 +1483,5 @@ fn thread_mode_checkpoint_and_close_run_on_the_applier_thread() {
     assert_eq!(k, r.applied_lsn().unwrap());
     drop(r);
     let v = s.open(manual_options()).unwrap();
-    assert_eq!(v.read(f, 0, 10).unwrap(), b"onetwo");
+    assert_eq!(v.read(&root(), f, 0, 10).unwrap(), b"onetwo");
 }
