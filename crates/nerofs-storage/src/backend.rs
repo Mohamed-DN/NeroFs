@@ -595,6 +595,10 @@ impl IoFile {
     /// Syncs on the calling thread with the sync slot already claimed and the barrier passed
     /// (the io_uring backend's inline path for host files without a descriptor).
     pub(crate) fn exec_sync_claimed(&self, kind: SyncKind, claim: SyncClaim) -> Result<()> {
+        debug_assert!(
+            Arc::ptr_eq(&claim.inner, &self.inner),
+            "the sync claim belongs to another file"
+        );
         // Bound before the unwind guard, so it is released after a failure was recorded.
         let _claim = claim;
         self.check_usable("sync")?;

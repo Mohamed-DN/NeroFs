@@ -19,7 +19,7 @@ use nerofs_core::ErrorKind;
 
 use super::{ctx, kind};
 use crate::testing::FaultyFile;
-use crate::{IoBackend, IoFile, SyncKind, UringBackend, UringConfig};
+use crate::{IoBackend, IoFile, Pending, SyncKind, UringBackend, UringConfig};
 
 fn ring(entries: u32, depth: usize) -> UringBackend {
     UringBackend::new(UringConfig {
@@ -529,14 +529,14 @@ fn a_ring_thread_that_dies_leaves_no_waiter_hanging_and_fails_what_it_held() {
     )
     .unwrap();
     let file = IoFile::new(tempfile::tempfile().unwrap());
-    let mut results = Vec::new();
-    for i in 0..40u64 {
-        results.push(b.write_at(ctx(), &file, i * 512, vec![1; 512]).unwrap());
-    }
+    // Once the thread is dying the inbox is closed, so a submit may already be refused.
+    let results: Vec<_> = (0..40u64)
+        .map(|i| b.write_at(ctx(), &file, i * 512, vec![1; 512]))
+        .collect();
     let sync = b.sync(ctx(), &file, SyncKind::Data);
     let mut failures = 0;
-    for p in results {
-        if p.wait().is_err() {
+    for r in results {
+        if r.and_then(Pending::wait).is_err() {
             failures += 1;
         }
     }

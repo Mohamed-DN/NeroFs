@@ -213,8 +213,8 @@ impl Inbox {
         self.lock().ops.len()
     }
 
-    /// After the ring thread ended abnormally: closes the inbox and fails every request still
-    /// in it.
+    /// After the ring thread ended: closes the inbox and fails every request still in it (none
+    /// after a normal exit, which drains the inbox first).
     fn fail_remaining(&self) {
         let ops: Vec<Op> = {
             let mut state = self.lock();
@@ -692,6 +692,7 @@ impl Ring {
                 .limit
                 .saturating_sub(self.table.live)
                 .saturating_add(8)
+                .saturating_sub(self.ready.len())
                 .min(self.inbox.capacity.saturating_sub(held));
             let (closed, left) = self.inbox.take(&mut self.ready, room);
             self.closed = closed;
@@ -1137,6 +1138,8 @@ impl Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
+        // Closed first, so no submit is accepted once any waiter below has been answered (G2 N-1).
+        self.inbox.close();
         // Only reached with work left when the thread unwinds (`run` returns with everything
         // reaped and the buffer freed). Requests not started are failed (a sync also fails its
         // file); the eventfd buffer is leaked if its read may still be queued; `table` leaks

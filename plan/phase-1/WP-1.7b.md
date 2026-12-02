@@ -54,8 +54,8 @@ two on the lab VM, so that ADR-0003's default is confirmed or amended by measure
 - **R-1.7b-5 (memory safety).** Every buffer and file handle used by a submitted entry is owned
   by the in-flight table until its completion has been reaped; nothing in flight is freed or
   moved. If the table is dropped with entries still in flight (unwinding), it leaks their
-  buffers instead of freeing memory the kernel may still write, and fails the files of in-flight
-  syncs. The ring thread never unwinds by design (no `unwrap`, `expect` or panics; per-request
+  buffers and file handles instead of freeing what the kernel may still use, and fails the files
+  of in-flight writes and syncs (fix round 1). The ring thread never unwinds by design (no `unwrap`, `expect` or panics; per-request
   work runs under `catch_unwind`).
 - **R-1.7b-6 (shutdown).** Dropping the backend closes the inbox, wakes the thread, which runs
   every queued request and reaps every completion before it exits; the drop joins it (not from
@@ -72,7 +72,7 @@ two on the lab VM, so that ADR-0003's default is confirmed or amended by measure
   reads and writes at queue depths 1, 8 and 32, 1 MiB sequential writes and reads at depth 8,
   and a write+`fdatasync` loop (the journal's pattern), on the lab VM's ext4 data disk; dirty
   pages written back and the page cache dropped before every run, the backend order rotated per
-  run, 5 runs per point, alone on the VM (no fuzz or other run).
+  run, 6 runs per point (a multiple of the 3 backend orders; fix round 2), alone on the VM (no fuzz or other run).
   Output: one CSV row per run (ops/s, MiB/s, p50/p99/p99.9 latency) plus the environment capture
   of `tools/bench/` (R-1.7a). The default backend changes only if io_uring wins by ≥ 15 % on the
   journal pattern or the random-read pattern without losing > 5 % elsewhere (ADR-0013 records
@@ -124,3 +124,13 @@ The Opus G2 review (Spec ❌, Integrity/Security: changes needed; 0 Critical, 9 
   by the queue depth minus what it already holds), and `queued()` documents the remainder.
 - **M-7, M-9, M-11** Documented (module docs, R-1.7b-9 text); the threat-model entry and
   ADR-0013 come with the benchmark results.
+
+## 5. Fix round 2 (G2 re-review of `db9afbd`, controller)
+
+The Opus re-review approved the round (Spec ✅, Integrity/Security approved; 18 findings
+resolved, M-4 partially, M-7/M-8/M-11 accepted as ruled; new: 2 Minor, 3 Nit). All five were
+fixed: `Ring::drop` closes the inbox before it answers any waiter (N-1, a test race); the ring
+takes from the inbox at most `limit − live + 8 − ready`, so what it holds stays near what it can
+start (N-2, completing M-4); the documentation drift is corrected and R-1.7b-14 records that a
+sync is never retried (N-3); `exec_sync_claimed` asserts in debug builds that the claim is its
+own file's (N-4); the benchmark default is 6 runs, a multiple of the three backend orders (N-5).

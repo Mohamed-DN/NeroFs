@@ -12,12 +12,13 @@
 # env/ (as run.sh, without the device name). Before every run the dirty pages are written back and
 # the page cache is dropped, which needs `sudo -n`; without it the script stops. The backend order
 # rotates from run to run. The target should be the disk under test, and nothing else should run
-# on the machine. Defaults: 10 s per run, 5 runs, an 8 GiB data file.
+# on the machine. Defaults: 10 s per run, 6 runs (a multiple of the 3 backend orders), an 8 GiB
+# data file.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 repo_root="$(cd "$here/../.." && pwd)"
-secs=10 runs=5 file_mib=8192 outdir=./bench-results
+secs=10 runs=6 file_mib=8192 outdir=./bench-results
 
 usage() {
     sed -n '9,14p' "$0" | sed 's/^# \{0,1\}//' >&2
