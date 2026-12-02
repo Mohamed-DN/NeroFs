@@ -218,7 +218,8 @@ impl NativeData {
                 tracing::warn!(
                     error = %e,
                     fallback_max_file_size = fallback,
-                    "cannot measure the host's maximum file size; using the format maximum \n                     bounded by RLIMIT_FSIZE"
+                    "cannot measure the host's maximum file size; using the format maximum \
+                     bounded by RLIMIT_FSIZE"
                 );
                 fallback
             }

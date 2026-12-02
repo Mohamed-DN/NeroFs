@@ -257,7 +257,8 @@ fn check_replay_limit<S: DataStore + ?Sized>(data: &S, lsn: Lsn, r: &Record) -> 
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 format!(
-                    "journal record {lsn} needs a file of {needed} bytes but the data store takes at \n                     most {limit}; move the dataset to a file system that takes this size"
+                    "journal record {lsn} needs a file of {needed} bytes but the data store takes at \
+                     most {limit}; move the dataset to a file system that takes this size"
                 ),
             ));
         }
