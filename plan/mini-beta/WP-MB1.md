@@ -1,0 +1,227 @@
+# WP-MB1 — Network gate and server lifecycle
+
+- Lane / step: mini-beta lane MB-1 (`plan/phase-2/MINI-BETA.md` §2), pulled from step 3.0 ·
+  Tags: `security`
+- Gates: G1, G2 (Opus reviewer), G3, G5
+- Design sources: ADR-0008 (zones, deny by default), ADR-0003 (Tokio for protocol servers),
+  `THREAT_MODEL.md` TM-NW-01..04 and TM-MP-02, `SECURITY_ARCHITECTURE.md` §1 and §4,
+  `ARCHITECTURE.md` §6 (crate rules), `NERONET_INTEGRATION.md` §3 (the fabric seam),
+  `CONFIGURATION.md`, `MINI-BETA.md` §3 threshold T-L6 and §MB-1 proposed rulings 1-5 (accepted)
+- Crates: `nerofs-core` (config schema 2, `Cidr`), `nerofs-security` (edge: core only; `Fabric`,
+  `StaticFabric`, `NetworkGate`), `nerofs-server` (Tokio, listeners, lifecycle)
+
+## Goal
+
+No listener opens without a bound zone, and no connection reaches a protocol parser before the
+network gate has classified its peer address and found the zone bound to that listener. A
+connection from an unbound or unknown zone is closed with zero protocol bytes read. The default
+configuration opens nothing. The server starts, serves and stops (SIGTERM: stop accepting, drain,
+exit 0) with bounded connection counts and a bounded pre-authentication idle time, so that MB-2
+plugs the NFS adapter into a finished seam.
+
+## Scope
+
+| Sub-WP | Deliverable |
+|---|---|
+| MB1-a | `nerofs-core`: `net::Cidr` (strict parse, `contains`); config schema 2 with `[[zone]]`, `[[listener]]`, `[[dataset]]`; schema 1 files still load; `Config::validate` (all cross-table rules); decoder tests; `config_decode` fuzz target asserts the schema-2 invariants |
+| MB1-b | `nerofs-security`: `Fabric` trait, `ZoneInfo`, `StaticFabric` (most specific prefix, IPv4-mapped IPv6 as IPv4, unmatched is `unknown`), `NetworkGate::admit` (binding check plus the `audit` event); property test against a naive reference over ≥ 10 000 seeded random CIDR tables |
+| MB1-c | `nerofs-server`: library with `ProtocolHandler` seam, `Server::start`/`run`, listeners that classify before any read, connection limits, pre-authentication idle timeout (`ConnStream`), drain; binary `serve --config`; integration tests with a counting test handler (tests only) and a process test (SIGTERM, default config) |
+| MB1-d | Docs: `CONFIGURATION.md` (schema 2), `THREAT_MODEL.md` TM-NW-01..04 and TM-MP-02 linked to tests, `config/nerofs.example.toml`, `CHANGELOG.md` Unreleased |
+
+Out of scope: any protocol parser (MB-2), rpcbind (MB-Q1), the hash-chained audit stream (MB-Q2),
+the Prometheus endpoint (MB-Q6), `NeroNetFabric` (Phase 4), TLS, per-principal policy, opening
+datasets (see R-MB1-12), runtime config reload (a listener change needs a restart).
+
+## Interfaces
+
+```rust
+// nerofs-core::net
+pub struct Cidr { /* addr: IpAddr, prefix: u8 */ }
+impl Cidr { pub fn parse(s: &str) -> Result<Self, CidrError>; pub fn contains(&self, ip: IpAddr) -> bool; }
+
+// nerofs-security
+pub struct ZoneInfo { pub name: Arc<str>, pub trusted: bool }   // ZoneInfo::unknown()
+pub trait Fabric: Send + Sync + Debug { fn classify(&self, peer: IpAddr) -> ZoneInfo; }
+pub struct StaticFabric; // StaticFabric::new(&[ZoneConfig]) -> Result<Self, FabricError>
+pub struct NetworkGate;  // NetworkGate::new(Arc<dyn Fabric>)
+impl NetworkGate { pub fn admit(&self, listener: &ListenerBinding, peer: IpAddr) -> Admission; }
+pub enum Admission { Allow(ZoneInfo), Deny(DenyReason /* Unknown | Unbound */) }
+
+// nerofs-server (library)
+pub trait ProtocolHandler: Send + Sync + 'static { fn serve(&self, conn: AcceptedConnection) -> HandlerFuture; }
+pub struct HandlerRegistry;                       // register(Protocol, Arc<dyn ProtocolHandler>)
+pub struct Server;                                // start(&Config, HandlerRegistry, ServerOptions), run(self)
+pub struct AcceptedConnection { pub stream: ConnStream, pub peer: SocketAddr, pub zone: ZoneInfo, pub listener: Arc<str>, .. }
+```
+
+## Rulings (to be logged in `plan/DECISIONS.md` as R-MB1-n)
+
+1. **R-MB1-1: schema 2 is the written schema; schema 1 files keep loading.** `CONFIG_VERSION` is 2.
+   A binary reads versions 1 and 2. A schema-1 file is exactly the schema-2 keys `config_version`
+   and `[log]`, so it decodes to a schema-2 `Config` with no zones, listeners or datasets
+   (`config_version` keeps the value the file declared). A schema-1 file that contains `[[zone]]`,
+   `[[listener]]` or `[[dataset]]` is refused with "these tables need config_version = 2" (not
+   with a bare unknown-key error). Keys added later within schema 2 are additive until the first
+   release; after it, a key change bumps the version. *Why:* the only schema-1 file in existence
+   is the Phase 1 example; refusing it gains nothing and breaks `check` for nobody. *Cost if wrong:*
+   a one-line change to refuse version 1.
+2. **R-MB1-2: keys.** `[[zone]]`: `name` (required; `[a-z][a-z0-9_-]{0,31}`; `unknown` is
+   reserved), `cidrs` (required, 1..=256 CIDRs), `trusted` (default `false`). `[[listener]]`:
+   `name` (same syntax; unique), `protocol` (`"nfs"`, the only value; required), `address` (an IP
+   literal; required, no default), `port` (0..=65535; required; 0 means "ephemeral", logged),
+   `zones` (required, 1..=64 zone names), `max_connections` (default 256),
+   `max_connections_per_peer` (default 16), `pre_auth_idle_timeout_secs` (default 30, 1..=3600).
+   `[[dataset]]`: `name` (same syntax; unique), `journal_dir`, `metadata_dir`, `data_dir` (absolute;
+   all required). No `[[export]]`: nothing in MB-1 reads it (R-1.1-3); MB-2 adds it additively.
+   Bounds: ≤ 64 zones, ≤ 32 listeners, ≤ 64 datasets. *Why:* every key is read by `check`,
+   `start` or the listener loop; the limits are T-L6 values as per-listener keys so MB-4 can tune
+   them without code. *Cost if wrong:* renaming a key before the first release.
+3. **R-MB1-3: all cross-table rules live in `Config::validate` in core**, called by the decoder
+   (so `check`, `serve` and the fuzz target share it) and again by `Server::start` (a `Config`
+   built or edited in memory is not trusted). Refused: a listener with no zones; an unknown zone
+   name in a listener; duplicate zone, listener or dataset names; an NFS listener bound to a zone
+   that is not `trusted`; the same network (equal prefix length) listed in two different zones;
+   two listeners on the same non-zero address and port; a `trusted` zone containing a `/0`
+   prefix (it would trust the whole Internet); a dataset directory that is relative, shared with
+   or nested inside another directory of any dataset; limits of 0 or a per-peer limit above
+   `max_connections`. Errors name the table, the item and the rule. *Why:* ADR-0008 and
+   MINI-BETA §MB-1 acceptance. *Cost if wrong:* a rule relaxed later without harm; a missing rule
+   is a security gap, so the list errs strict.
+4. **R-MB1-4: CIDR syntax is strict.** `address/prefix` with an explicit prefix, host bits zero
+   (`192.168.1.5/24` is an error, not silently `192.168.1.0/24`), no IPv6 zone id, no
+   IPv4-mapped IPv6 network (write the IPv4 form), prefix ≤ 32 or ≤ 128. The same network twice in
+   one zone is accepted (deduplicated). *Why:* a typo that silently widens a trusted zone is a
+   security bug (TM-NW-02). *Cost if wrong:* the admin writes one more character.
+5. **R-MB1-5: classification.** The most specific (longest) matching prefix wins; ties are
+   impossible after R-MB1-3 (equal-length equal-network entries in different zones are refused,
+   also by `StaticFabric::new`). An IPv4-mapped IPv6 peer (`::ffff:a.b.c.d`) is classified as
+   `a.b.c.d`. An address no prefix matches is zone `unknown`, `trusted = false`, and no listener
+   can bind it (the name is reserved). IPv6 scope ids and link-local addresses: the scope id is
+   ignored, `fe80::/10` is matched like any other prefix. *Cost if wrong:* a stricter scope rule
+   later (additive).
+6. **R-MB1-6: `Fabric` is a synchronous classification seam over an `IpAddr`.** `fn
+   classify(&self, peer: IpAddr) -> ZoneInfo`. It takes the address and nothing else, so it cannot
+   read the connection (this is the type-level half of "before any byte is read", R-MB1-8).
+   `NeroNetFabric` (Phase 4) implements the same trait; the asynchronous adapter of
+   `NERONET_INTEGRATION.md` §3 (events, advertise, device identity) is a separate, later trait
+   that wraps a `Fabric`. If device identity must influence the zone, a method with a default body
+   is added (additive). *Why:* MINI-BETA ruling 5, with no async or I/O in the gate. *Cost if
+   wrong:* one defaulted method.
+7. **R-MB1-7: where the peer address comes from.** `TcpListener::accept()` returns the stream and
+   the peer address together; the loop calls `NetworkGate::admit(listener, peer.ip())` first.
+   Only an `Allow` result builds an `AcceptedConnection`; a `Deny` drops the stream unread.
+   No `PROXY` protocol and no header-derived address exist (TM-NW-01). The address is the
+   TCP peer address of the accepted socket, never a claimed one.
+8. **R-MB1-8: "zero protocol bytes parsed" is shown three ways.** (a) By construction: `classify`
+   takes an `IpAddr`; the stream is wrapped and handed to a handler only after `Allow`. (b) By
+   counter: the test handler counts `serve` entries and bytes read; for a denied connection whose
+   client has already sent bytes both stay 0 after the server closed it, while the same client from
+   a bound zone gives 1 entry and the bytes sent (positive control, so the counter is proven to
+   work). (c) By the server's own counters (`GateStats`): `denied_unknown` and `denied_unbound` rise,
+   `handled` does not. *Why:* ADR-0008 acceptance test 1. *Cost if wrong:* none known.
+9. **R-MB1-9: a denied or over-limit connection is closed by dropping the socket.** No banner, no
+   reply, no read (if the client had sent data the kernel sends a reset). Denials are
+   `audit` events, never an answer. *Why:* nothing for an attacker to parse or fingerprint
+   (TM-MP-02). *Cost if wrong:* none.
+10. **R-MB1-10: limits.** Counted only for connections that passed the gate, so a denied peer
+    never occupies a slot. `max_connections` per listener (256) and `max_connections_per_peer`
+    per listener, counted by canonical peer IP (16); at a limit the new connection is closed at
+    once and an event is logged. Both are `(tune)` values of T-L6, set by MB-4. *Cost if wrong:* a
+    key default changes.
+11. **R-MB1-11: pre-authentication idle timeout is enforced by the server, on the stream.**
+    `ConnStream` wraps the `TcpStream`; until its owner calls `mark_authenticated()`, a read that
+    stays pending longer than `pre_auth_idle_timeout_secs` fails with `TimedOut` (the timer restarts
+    after every read that returns data). A handler decides what "authenticated" means (MB-2: its
+    ruling). Slow-drip clients that send one byte per interval are not stopped by this alone;
+    per-request size and time bounds belong to the parser (MB-2) and are listed as a residual in
+    TM-MP-02. *Cost if wrong:* an additional total-time bound later (additive).
+12. **R-MB1-12: lifecycle and datasets.** `Server::start` binds every listener before any
+    accepts (all-or-nothing: a bind failure stops the start, nothing stays open). `run` accepts
+    until shutdown is requested; then it drops the listening sockets (nothing new is accepted),
+    tells handlers (`AcceptedConnection::shutdown_requested`), waits up to 30 s (constant
+    `DRAIN_TIMEOUT`; `ServerOptions` overrides it in tests), aborts what is left (warn, count
+    reported) and returns. `serve` maps SIGTERM and SIGINT to this and exits 0. The `[[dataset]]`
+    keys are decoded and validated, but opening datasets and the checkpoint on close are done by
+    the NFS composition in MB-2: it needs MB-3's VFS interface, and `run` returning after the drain
+    is the point where the caller closes them (stated in the docs, and `serve` logs the configured
+    datasets as "not opened by this build"). *Why:* MB-3 changes the VFS signatures in parallel;
+    opening the VFS here would be rewritten. *Cost if wrong:* the dataset keys are validated before
+    anything reads them (a mild breach of R-1.1-3, accepted: the lane scope lists them).
+13. **R-MB1-13: no handler, no listener.** The production `main` registers no handler. A listener
+    whose protocol has no registered handler makes `start` fail ("no handler for protocol nfs in
+    this build"), exit 1: the server never accepts connections it cannot serve and never
+    answers with a fake. The counting handler exists in the integration tests only (AGENTS.md: no
+    mocks reachable from production). *Cost if wrong:* none.
+14. **R-MB1-14: the default configuration opens nothing and the server still runs.** With no
+    listener `serve` logs a warning ("no listener configured; nothing is served") and waits for a
+    signal. Tested in process (`local_addrs` empty) and as a process (no LISTEN socket owned by
+    it). *Why:* ADR-0008 acceptance test 3. *Cost if wrong:* none.
+15. **R-MB1-15: command line.** `nerofs-server serve --config <path>` runs; `check --config` is
+    unchanged. A bare `--config <path>` and no arguments are usage errors (exit 2) that name
+    `serve`. *Why:* a bare flag should not start a network service. *Cost if wrong:* an alias.
+16. **R-MB1-16: audit event.** One `tracing` event per accepted TCP connection, target `audit`,
+    message `zone classification`, fields `event="zone_classified"`, `listener`, `peer` (IP only),
+    `zone`, `trusted`, `decision` (`allow` | `deny`), `reason` (`unknown_zone` | `zone_not_bound`,
+    present on deny). Allow is `info`, deny is `warn`. Counted as met for the lane by MINI-BETA
+    MB-Q2 and re-proven when the hash-chained stream exists. The test installs a capturing layer
+    and asserts the fields. *Cost if wrong:* field names change with the audit stream.
+17. **R-MB1-17: wildcard binds are allowed, there is no default bind.** `address` is required
+    (`0.0.0.0` and `::` are explicit choices); the gate classifies every connection on every
+    address, so a wildcard bind is as safe as its zone list. TM-NW-03's "refuse a bind to a
+    public interface" needs interface classification (Phase 3 `public` zone) and stays open
+    there; MB-1 covers "default config opens nothing" and "unmatched peers are `unknown`". *Cost if
+    wrong:* a refusal rule later.
+18. **R-MB1-18: dependencies.** `tokio` 1.54.1 in `nerofs-server` with `rt-multi-thread`, `net`,
+    `time`, `signal`, `sync`, `macros`, `io-util` (no default features); `tracing` in
+    `nerofs-security`; no CIDR crate (`Cidr` is 80 lines and fuzzed through the decoder);
+    `unsafe` none. *Cost if wrong:* swap a crate.
+19. **R-MB1-19: how tests make a peer "come from a zone".** Linux loopback answers on all of
+    `127.0.0.0/8`: the client socket binds `127.0.0.2` (zone `lan`), `127.0.0.3` (zone `guest`,
+    untrusted), `127.0.0.4` (unmatched, `unknown`) and connects to a listener on `127.0.0.1`. No
+    root, no network namespace. *Cost if wrong:* the lab runs them in a namespace.
+20. **R-MB1-20: the property test.** A seeded generator (`SeededRng`, as in the VFS property
+    tests) draws a table of 1..=12 CIDRs over IPv4 and IPv6 with short prefixes biased to overlap,
+    then 16 peers (random, network and broadcast addresses, one past the edges, IPv4-mapped
+    forms); the reference checks one bit at a time (naive) and `StaticFabric` uses masks.
+    ≥ 10 000 tables; also: construction fails exactly when the reference finds an equal-network
+    conflict between zones. *Cost if wrong:* more cases.
+
+## Acceptance criteria
+
+1. (ADR-0008 test 1) A connection from an unbound zone and one from `unknown` are closed with
+   zero parser entries and zero bytes read although the client sent data; the positive control
+   from a bound zone shows 1 entry (R-MB1-8).
+2. (test 2) A listener with no zones is refused at `check` and by `Server::start`; so is an NFS
+   listener bound to an untrusted zone, an unknown zone name, and overlapping equal-length
+   prefixes in different zones.
+3. (test 3) The default config opens no listener (in process and as a process).
+4. (test 4) Every classification (allow and deny) emits the `audit` event with the fields of
+   R-MB1-16.
+5. Property test of ≥ 10 000 random CIDR tables agrees with the reference; IPv4-mapped IPv6 and
+   most-specific-prefix cases are also fixed examples.
+6. Per-listener and per-peer connection limits close the excess connection; the pre-auth idle
+   timeout closes an idle connection and does not apply after `mark_authenticated`.
+7. SIGTERM: accepting stops, in-flight handlers are told and drained, exit 0; a handler that
+   ignores the signal is aborted after the drain timeout.
+8. Schema 1 files still load; schema-1 files with the new tables, unknown keys and newer versions
+   are refused with clear messages; the fuzz target `config_decode` (schema-2 invariants) ran
+   ≥ 10 minutes on the lab VM without a crash.
+9. `THREAT_MODEL.md` TM-NW-01..04 and TM-MP-02 list the tests; `CONFIGURATION.md`, the example
+   and `CHANGELOG.md` are updated.
+10. G1 on the lab VM: fmt, clippy with and without `--all-features` (`-D warnings`), tests, deny,
+    headers, unsafe, crate graph, shellcheck for touched scripts.
+
+## Test list
+
+- `nerofs-core` config: schema-2 example decodes; schema 1 loads; schema 1 with `[[zone]]` is
+  refused with the hint; each refusal of R-MB1-3 (one test per rule) with its message; CIDR parse
+  table (valid, host bits, no prefix, mapped, zone id, too long); bounds; unknown keys in new
+  tables report their line; limits and defaults.
+- `nerofs-security`: fixed classification examples (most specific wins, nested zones, mapped
+  IPv6, unmatched is unknown, link-local with scope id); construction refuses equal-network
+  conflicts; gate allow, unbound and unknown; audit event fields; property test (10 000+ tables).
+- `nerofs-server` integration (`tests/gate.rs`): unbound/unknown zero parser bytes with positive
+  control; listener limits; idle timeout and `mark_authenticated`; drain and abort; start refuses
+  missing handler and a config edited to have no zones; default config opens nothing.
+  Process test (`tests/process.rs`, Linux): `serve` with the default config stays up, owns no
+  LISTEN socket, exits 0 on SIGTERM; with an NFS listener it exits 1 (no handler); CLI usage.
