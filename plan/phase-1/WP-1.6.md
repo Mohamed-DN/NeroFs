@@ -131,6 +131,12 @@ CI runs all of them with their small defaults on every push.
 
 ## Batch P rulings
 
+Index (G6 HX-9): P-1…P-11 are the rulings of batch P. The ones in force at the end of step 1.6b are: P-1
+as **replaced** in fix round 1; P-2, P-6 and P-7 as **amended** in fix round 1; P-3, P-4 and P-5
+unchanged; P-8 and P-9 from round 1; P-10 and P-11 from round 2. They are accepted as one batch in
+`plan/DECISIONS.md` (R-1.6-8). Each ruling below keeps its original text; the replacing or amending
+ruling follows in the fix-round sections.
+
 Made by the batch P implementer within the brief of §4; each is open to the reviewer.
 
 - **P-1 (acknowledgement cut-off).** In power-cut mode only the `DONE` lines the parent has read

@@ -1,9 +1,13 @@
 # NeroFS — Metadata Engine Design
 
-> Status: **Proposed** (Phase 0, 2026-11-29). Update 2026-11-30: the Phase 1 spike chose **redb 5**
-> (ADR-0004, amendment 2026-11-30, `plan/phase-1/reports/metadata-engine-spike.md`). The engine contract that was
-> implemented (WP-1.3a) is the ordered KV + applied LSN of `crates/nerofs-metadata/src/engine.rs`;
-> the trait sketch in §2 is superseded by it.
+> Status: **Proposed** (Phase 0, 2026-11-29); the parts below marked "Implemented" were built in Phase 1.
+> Update 2026-11-30: the Phase 1 spike chose **redb 5** (ADR-0004, amendment 2026-11-30, owner review
+> pending, `plan/phase-1/reports/metadata-engine-spike.md`). **Implemented in Phase 1:** the engine
+> contract (ordered KV + applied LSN, `crates/nerofs-metadata/src/engine.rs`), `BatchEngine`, the
+> redb engine, the in-memory reference engine and the key-value conformance suite, and the schema v1
+> key layout of §3 for the VFS records (`crates/nerofs-metadata/src/schema.rs`). **Not implemented:**
+> the catalog, `backup_to`, snapshots, quotas, ACL and xattr records, chunk locators. The trait sketch
+> in §2 is superseded by the implemented contract.
 
 ## 1. What metadata holds
 
@@ -15,7 +19,8 @@ handles, NFSv4 client records, lock reclaim info), GC state, journal checkpoint 
 
 Catalog (control plane, one per server): shares, datasets, backends, users/groups (local),
 identity-provider config, policies, keys metadata (wrapped keys only), jobs, adapter settings.
-**Decision:** the catalog uses the same engine and the same backup mechanism as dataset metadata
+**Decision:** the catalog uses the same engine type and the same backup mechanism as dataset metadata,
+in its own engine instance and journal (one writer per instance, R-1.3-2)
 (DittoFS has three stores — Badger, GORM SQLite/Postgres, and remote — which complicates DR;
 `UPSTREAM_CODE_ANALYSIS.md` §10.2).
 
@@ -27,8 +32,10 @@ pub trait MetadataEngine: Send + Sync + 'static {
     type Txn<'a>: MetadataTxn where Self: 'a;
     /// Read-only snapshot transaction (consistent view).
     fn read(&self) -> Result<Self::Txn<'_>, MetaError>;
-    /// Single writer per dataset keyspace (the journal applier); catalog keys are written by the
-    /// control plane through a separate transaction path.
+    /// Single writer per dataset keyspace (the journal applier). Catalog keys must not be written
+    /// through a second transaction path on the same engine instance: that would break the
+    /// single-writer rule and the applied-LSN compare-and-set (R-1.3-2). The catalog (Phase 4)
+    /// goes through the journal applier or uses its own engine instance.
     fn write(&self) -> Result<Self::Txn<'_>, MetaError>;
     /// Durably record that all journal records <= lsn are applied.
     fn checkpoint(&self, lsn: Lsn) -> Result<(), MetaError>;
@@ -42,9 +49,7 @@ Because the journal is the source of durability (`STORAGE_ENGINE_DESIGN.md` §3)
 **not** need to fsync on every transaction: it is a materialized view that must be crash-consistent
 at checkpoints. This widens the engine choice and makes engines swappable (rebuild by replay).
 
-A conformance suite (`nerofs-metadata/tests/conformance`) runs against every engine: namespace
-operations, rename cycles, hard links, readdir pagination with concurrent mutation, xattr limits,
-crash at random points then replay, and format-version refusal.
+A conformance suite runs against every engine. **Implemented:** `crates/nerofs-metadata/src/conformance.rs`, a key-value level suite (14 checks plus `run_reopen` for clean-reopen persistence: visibility, rollback, ranges and paging, snapshot isolation, the applied LSN with compare-and-set, key and value limits, binary keys, the single-writer rule). Namespace operations, rename cycles, readdir with concurrent mutation and crash-then-replay are not engine-level checks: they live in the VFS tests (`crates/nerofs-vfs`) and in `crates/nerofs-metadata/tests/crash_replay.rs` (journal replay under SIGKILL), and format-version refusal in the engine's own tests. Hard links, xattr limits and a conformance suite at the namespace level come with Phase 2 (step 2.4).
 
 ## 3. Key layout (KV engines)
 

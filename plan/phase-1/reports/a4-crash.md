@@ -27,7 +27,7 @@ are exactly the live files with the model's bytes.
 | VFS (1.5) | `vfs::tests::crash` simulated sweep | crash at a random I/O of the simulated journal, engine and data plane | 10 000 points | dev VM | ✅ |
 | VFS (1.5) | `vfs::tests::real` SIGKILL loop | process kill of the full stack (redb, `FsDir`, `NativeData`) | 10 000 kills, 11 869 055 operations, 302 744 checkpoints, 613 776 segment retirements | lab VM, ext4 data disk (R-1.5-25) | ✅ |
 | VFS (1.6b) | `tools/crash/power-cut.sh` (dm-flakey) | power cut: page cache lost, three separate ext4 devices (journal, metadata, data), cut inside in-flight syncs, six device orders | **1 000 cuts**, 1 052 883 operations, 26 691 checkpoints, 53 652 segment retirements | lab VM, loop-backed ext4 on dm-flakey | ✅ |
-| All (1.6b) | `.github/workflows/nightly.yml` | the simulated and kill harnesses above, daily | 100 000 + 100 000 points, 5 000 + 1 000 + 1 000 kills per night | GitHub-hosted runner | first run pending at the time of writing |
+| All (1.6b) | `.github/workflows/nightly.yml` | the simulated and kill harnesses above, daily | 100 000 + 100 000 points, 5 000 + 1 000 + 1 000 kills per night (configured, not run) | GitHub-hosted runner | **has not run**: the first scheduled run did not start (ledger, 2026-12-02); not evidence for A4 |
 
 Crash points across the table: 100 000 + 10 000 + 200 + 10 000 + 10 000 + 1 000 = 131 200,
 above the 10 000 of A4.
@@ -57,5 +57,11 @@ above the 10 000 of A4.
 - Torn sectors and reordering inside one device's write cache are not simulated (dm-log-writes
   replay, Phase 2; R-1.6-3).
 - The VFS simulated sweep's 10 000-point run was on the dev VM (destroyed 2026-12-02); the
-  nightly workflow repeats it with 100 000 points every day.
+  nightly workflow is configured to repeat it with 100 000 points every day, but it has not run yet.
+  The 10 000-point sweep is rerun on the lab VM at the exit commit.
+  Exit-commit rerun: pending (the numbers are added here when the run finishes).
+- Retained logs: most rows above have no committed run log; their source is this report and the
+  ledger (`plan/phase-1/LEDGER.md`). Only the power-cut output (above) is quoted verbatim.
+- The io_uring runs (300 kills, 200 power cuts, WP-1.7b) were made at `db9afbd`, before the sync
+  change of `53ad400`; they are repeated at the exit commit and added here (pending).
 - Hard links, symlinks and xattrs are not in Phase 1's VFS and so not in these harnesses.

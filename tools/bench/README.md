@@ -2,7 +2,8 @@
 
 Status: **Experimental**. Implements WP-1.7a (`plan/phase-1/WP-1.7a.md`) from
 `docs/BENCHMARK_STRATEGY.md`. It currently measures the **hardware ceiling** of a target
-directory with `fio`; it does not benchmark NeroFS itself yet.
+directory with `fio` (`run.sh`) and compares the NeroFS I/O backends on one target directory
+(`io-backend.sh`, WP-1.7b). Neither script benchmarks the file service as a whole yet.
 
 ## Rule: no number without its raw files
 
@@ -29,8 +30,8 @@ tools/bench/scrub.sh ./bench-results/<result>          # before committing resul
 | `fio.json` / `mdtest.txt` | raw tool output, untouched |
 | `scenario.fio` / `scenario.mdtest` | copy of the scenario definition that ran (for mdtest: the argument line) |
 | `fio.stderr` / `mdtest.stderr` | raw tool diagnostics |
-| `env/` | `uname`, `lscpu`, `meminfo`, target mount line, `df` of the target, tool version (`unknown` if the version command fails) |
-| `meta.json` | scenario, runtime, kernel, CPU model and count, memory, CPU governor, target filesystem type, mount options, source device, free space and I/O scheduler, NeroFS commit (with its source: `git` or `env`) and dirty flag, tool version, tool exit code, requested runtime. A capture that fails is `null`, never 0. The measured runtime is read from fio's `job_runtime` by `summarize.py` |
+| `env/` | `uname`, `lscpu`, `meminfo`, target mount line (file system type, options and device number, no device name), `df` of the target, tool version (`unknown` if the version command fails) |
+| `meta.json` | scenario, runtime, kernel, CPU model and count, memory, CPU governor, target filesystem type, mount options, free space and I/O scheduler (no device name: it can carry the host name), NeroFS commit (with its source: `git` or `env`) and dirty flag, tool version, tool exit code, requested runtime. A capture that fails is `null`, never 0. The measured runtime is read from fio's `job_runtime` by `summarize.py` |
 
 The job runs inside a scratch directory in the target (relative file names, so fio never echoes a
 path) and removes it afterwards. The target path itself is not recorded. An existing result
@@ -38,7 +39,37 @@ directory is an error. When the harness is copied without `.git`, pass the commi
 `NEROFS_COMMIT=<hash>` (and `NEROFS_TREE_DIRTY=true|false`); otherwise `meta.json` has no commit. Exit codes: 2 usage error, 3 required tool missing (nothing is run and no
 result directory is created), 4 the tool failed.
 
-## Scenarios
+## I/O backend comparison (`io-backend.sh`)
+
+Status: **Experimental** (WP-1.7b, R-1.7b-9). Compares the blocking pool (4 and 16 threads, `pool4`
+and `pool16`) with the opt-in io_uring backend (`uring`) of `nerofs-storage`, through the
+`io_backend_bench` example (built in release mode with the `io-uring` feature). It is the A8
+measurement (ADR-0003 follow-up); it needs Linux, `cargo` and passwordless `sudo` to drop the page
+cache.
+
+```sh
+tools/bench/io-backend.sh [-t SECONDS] [-r RUNS] [-s FILE_MIB] [-o OUTDIR] TARGET_DIR
+```
+
+Defaults: 10 s per run, 6 runs (a multiple of the 3 backend orders), an 8 GiB data file, output
+under `./bench-results`. It creates `<OUTDIR>/io-backend-<UTC stamp>/` with:
+
+| File | Content |
+|---|---|
+| `results.csv` | one raw row per run: `backend,scenario,queue_depth,run,seconds,ops,bytes,ops_per_s,mib_per_s,p50_us,p99_us,p999_us,max_us` |
+| `env/` | `uname`, `lscpu`, `meminfo`, target mount line (file system type and options only), `df` numbers, `rustc` version |
+| `meta.json` | schema, runtime per run, runs, data file size, kernel, CPU count, NeroFS commit and dirty flag |
+
+Scenarios: `rand-read-4k` and `rand-write-4k` (queue depths 1, 8, 32), `seq-read-1m` and
+`seq-write-1m` (depth 8), `journal-4k` (append 4 KiB then `fdatasync`, depth 1: the journal's
+pattern). Before every run the dirty pages are written back and the page cache is dropped (the
+script stops without `sudo -n`), and the backend order rotates from run to run. The commit comes
+from `NEROFS_COMMIT` when set, otherwise from git (as `run.sh`). Scrub the directory with
+`scrub.sh` before committing it, as for `run.sh` results. The target should be the disk under test
+and nothing else should run on the machine; `rand-write-4k` is buffered and never synced, so it
+measures the page-cache copy and not the disk.
+
+## Scenarios of `run.sh`
 
 All `fio` scenarios use one job, a 1 GiB file, 2 s ramp time and `-t` seconds of measured time.
 

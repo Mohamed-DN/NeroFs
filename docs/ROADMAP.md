@@ -50,8 +50,9 @@ Scope:
    and cross directory), unlink, mkdir, rmdir, readdir with cursor — through the journal.
 7. Test harness: property tests against an in-memory reference model, crash-injection harness
    (kill -9 loops in CI; dm-flakey in the lab VM later), fuzz targets for journal and config decoders.
-8. CI: fmt, clippy `-D warnings`, tests, `cargo deny`, `cargo audit`, aarch64 + x86_64 builds,
-   SBOM generation.
+8. CI: fmt, clippy `-D warnings`, tests, `cargo deny` (its advisories check reads the RustSec
+   database and stands in for `cargo audit`, R-1.8-9), aarch64 + x86_64 builds. SBOM generation
+   moves to the first release pipeline (B-M1-04, R-1.8-9).
 9. Dev container (rootless Podman/Docker) and a lab VM definition (not deployed without owner
    authorization).
 10. Benchmark harness skeleton with the I/O backend comparison (ADR-0003) on a VM.

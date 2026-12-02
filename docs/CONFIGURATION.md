@@ -14,6 +14,9 @@ One declarative TOML file, `/etc/nerofs/nerofs.toml` by convention (`DEPLOYMENT_
 - **`config_version` is required** and must be a top-level key (before the first `[table]`). A
   syntactically valid file written for a newer schema is refused with an upgrade message before
   any schema check, so its new keys are not reported as typos.
+- **`config_version` is an integer in every schema.** The version probe reads it as an integer
+  before any schema check, so a binary that meets a newer schema can say "newer than this binary
+  supports". A future schema may change the other keys but not the type of `config_version`.
 - The file must be UTF-8 and at most 1 MiB. Errors give the line and column when the problem has
   a position.
 - Secrets are never inlined (`DEPLOYMENT_ARCHITECTURE.md` §2.2); schema version 1 has none.

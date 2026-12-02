@@ -28,7 +28,7 @@ layer above the engine, not to the engine).
 | `commit(Commit::Checkpoint)` | atomic and durable together with every earlier commit |
 | `format()` | the engine's `FormatStamp`; a newer stamp is refused at open (INV-9) |
 
-Crash contract (checked by the suite): after a crash the engine shows **exactly the state after some
+Crash contract (checked by each engine's own crash test, not by the shared suite; acceptance criterion 2): after a crash the engine shows **exactly the state after some
 commit** (never a partial transaction), and that commit is at or after the last checkpoint. Because
 `applied_lsn` is written in the same transaction as the data, replaying the journal from
 `applied_lsn + 1` restores the state (INV-8; checkpoint convention R-1.2-13).

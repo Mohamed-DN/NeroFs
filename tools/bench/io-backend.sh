@@ -21,7 +21,7 @@ repo_root="$(cd "$here/../.." && pwd)"
 secs=10 runs=6 file_mib=8192 outdir=./bench-results
 
 usage() {
-    sed -n '9,14p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n "9,16p" "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -42,6 +42,20 @@ done
 target=$1
 [[ -d $target ]] || { echo "io-backend.sh: $target is not a directory" >&2; exit 2; }
 command -v cargo >/dev/null || { echo "io-backend.sh: cargo is missing" >&2; exit 3; }
+
+json_str() { # escape a string for JSON (as run.sh)
+    local s="${1//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    printf '"%s"' "$s"
+}
+
+json_str() { # escape a string for JSON (as run.sh)
+    local s="${1//\/\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'	'/\t}"
+    printf '"%s"' "$s"
+}
 
 echo "io-backend.sh: building the benchmark (release, feature io-uring)"
 (cd "$repo_root" && cargo build --release --locked -p nerofs-storage --features io-uring \
@@ -80,12 +94,12 @@ if ! sudo -n true 2>/dev/null; then
 fi
 
 commit="" dirty=""
-if git -C "$repo_root" rev-parse --git-dir >/dev/null 2>&1; then
-    commit="$(git -C "$repo_root" rev-parse HEAD)"
-    if [[ -n "$(git -C "$repo_root" status --porcelain --untracked-files=no)" ]]; then dirty=true; else dirty=false; fi
-elif [[ -n "${NEROFS_COMMIT:-}" ]]; then
+if [[ -n "${NEROFS_COMMIT:-}" ]]; then # same precedence as run.sh: the environment first
     commit=$NEROFS_COMMIT
     dirty=${NEROFS_TREE_DIRTY:-unknown}
+elif git -C "$repo_root" rev-parse --git-dir >/dev/null 2>&1; then
+    commit="$(git -C "$repo_root" rev-parse HEAD)"
+    if [[ -n "$(git -C "$repo_root" status --porcelain --untracked-files=no)" ]]; then dirty=true; else dirty=false; fi
 fi
 
 # --- runs ------------------------------------------------------------------------------------
@@ -125,10 +139,10 @@ finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf '  "file_mib": %s,\n' "$file_mib"
     printf '  "page_cache_dropped_before_every_run": true,\n'
     printf '  "backend_order": "rotated per run",\n'
-    printf '  "kernel": "%s",\n' "$(cat "$env_dir/uname.txt")"
+    printf '  "kernel": %s,\n' "$(json_str "$(cat "$env_dir/uname.txt")")"
     printf '  "cpu_count": %s,\n' "$(nproc)"
-    printf '  "nerofs_commit": "%s",\n' "$commit"
-    printf '  "nerofs_tree_dirty": "%s"\n' "$dirty"
+    printf '  "nerofs_commit": %s,\n' "$(json_str "$commit")"
+    printf '  "nerofs_tree_dirty": %s\n' "$(json_str "$dirty")"
     printf '}\n'
 } >"$result/meta.json"
 echo "io-backend.sh: wrote $result"

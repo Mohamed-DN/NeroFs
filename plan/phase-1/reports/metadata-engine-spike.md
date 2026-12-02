@@ -58,21 +58,38 @@ Targets from `WP-1.3.md`: create ≥ 20 000/s sustained, stat p99 ≤ 1 ms under
   (346 s clean build, cross-compiling for aarch64), a 12.6 MiB binary and about 1.2 s recovery.
 - **fjall writes fast and is pure Rust**, but recovery takes 2–3 s per open and it is the youngest
   candidate; its readdir is the slowest.
-- **SQLite** has the best tooling and fast recovery, but its write throughput is the lowest and its
-  WAL grew to 4.6 GiB without a checkpoint of its own in this setup.
-- **redb** has the fastest recovery, the best readdir and point reads, one file, pure Rust, and the
-  shortest build; its writes (47–65 k/s) clear the target with margin. Weak points: the file grows
+- **SQLite** has the best tooling and opens as fast as redb after a kill, but its write throughput is
+  the lowest and its directory grew to 2 688 MiB after the creates and 4 642 MiB after the renames
+  and deletes (`disk_after_create_mib`, `disk_after_delete_mib`). The raw data records only the
+  directory total, so this report does not say how much of it is the WAL.
+- **redb** opens as fast as SQLite after a kill (maximum 94 ms against 88 ms, average 46 against
+  44 ms, run B: a tie; RocksDB 1 179 ms, fjall 2 626 ms), has the best readdir (p50 27 µs, p99 63 µs,
+  run B), one file, pure Rust and the shortest build (14 s); its writes (47–65 k/s) clear the target
+  with margin. It is **not** the best on point reads: in run B fjall (p99 58 µs) and RocksDB (p99
+  63 µs) beat redb (p99 201 µs), and in run A fjall's p99 is lower (1 694 against 2 122 µs); the
+  p50 values (5.6 to 7.6 µs) are close. Weak points: the file grows
   after deletes (544 → 1 088 MiB; copy-on-write pages are reused only after durable commits) and
   its default cache drives memory use (704 MiB peak; the production engine bounds the cache to
   256 MiB, R-1.3-6).
+- **"Recovery" in this table is the time to open the engine after a kill, not the time to recover
+  the dataset.** In both redb crash runs the final applied LSN equals the last checkpoint (run B:
+  1 400 000 and 1 400 000): redb loses every lazy commit on a process kill. SQLite, RocksDB and fjall
+  kept lazy commits past the last checkpoint in every run (run B final LSN above the checkpoint:
+  1 674 000 over 1 600 000, 3 874 000 over 3 800 000, 221 000 over 200 000). With redb a real
+  recovery therefore replays the journal for up to one checkpoint interval (64 MiB or 30 s,
+  `WP-1.5.md` §4.4) on top of the open time; that replay cost is not in these numbers and is
+  measured at realistic sizes in step 2.6 (B-P2-03).
 
 ## Decision
 
 **redb 5** becomes the metadata engine (R-1.3-5, ADR-0004 amendment). Rule applied from
 `METADATA_ENGINE_DESIGN.md` §4: the engine that meets the targets with the lowest operational risk;
-ties go to pure Rust. redb and fjall both meet the targets in pure Rust; redb wins on recovery
-time, readdir, simplicity (one file, no background compaction threads) and maturity of its file
-format. Because every engine sits behind `BatchEngine`, switching later is a contained change.
+ties go to pure Rust. redb and fjall both meet the targets in pure Rust; redb wins on engine
+open time after a kill (2.6 s for fjall, 94 ms for redb; a tie with SQLite), readdir, simplicity
+(one file, no background compaction threads), build time and maturity of its file format. Point
+reads and write throughput do not decide it: fjall and RocksDB are better on both. The cost of
+redb's lost lazy commits (journal replay, see above) is accepted because the journal is the source
+of durability (ADR-0005) and the replay is bounded by the checkpoint cadence. Because every engine sits behind `BatchEngine`, switching later is a contained change.
 
 Revisit triggers: create throughput limits the Phase 2 baseline (1 M small files), the file growth
 after deletes is not bounded by redb's page reuse in the 1.7 runs, or the power-loss tests of step
