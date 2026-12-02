@@ -259,6 +259,8 @@ write in Phase 1; each has the step that owns it. "Finding" is the G6 finding id
 | B-P2-09 | Crash and model test with concurrent client threads | the Phase 1 VFS test drivers are single-client | VF-4 | 2.3 |
 | B-P2-10 | `SimData` is more lenient than `NativeData` across a process kill (writeback of unsynced data) | affects test fidelity only, not the real plane | VF-5 | 2.1 |
 | B-P2-11 | Metadata test gaps: a real redb failure in the fail-stop test, `single_writer` conformance proving that it blocks, small redb backend cases | test depth, no known defect | MD-3, MD-8, MD-9 | 2.5 |
+| B-P2-12 | redb commits sync through std (`File::sync_data`), which retries on `EINTR`; make the metadata engine's fsync single-shot (upstream option, a wrapped storage backend, or a ruling that the fail-stop engine plus journal replay bounds the effect) | R-1.8-5 covers the pool and the journal only | G6 code-wave review | 2.5 |
+| B-P2-13 | The data plane's maximum-file-size probe allocates real space on file systems without sparse files (vfat, exfat) | ext4/xfs are the Phase 1 targets (R-P-2) | G6 code-wave review M-2 | 2.1 |
 | B-P3-01 | A "file too large" error kind (NFS3ERR_FBIG); until then the VFS answers `InvalidArgument` for a write end or size above the data plane's limit (R-1.8-6) | the NFS protocol layer is Phase 3 | VF-1 | 3.1 |
 | B-P3-02 | VFS-level write epoch ("unstable data may have been lost") for PC-72 | needs the NFS write verifier of Phase 3 | VF-6 | 3.1 |
 
