@@ -34,7 +34,7 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - Durability classes.
   - Strict `nerofs.toml` decoder: unknown keys rejected, newer schema refused, line and column in errors. It has a fuzz target, and CI runs a 60 s smoke test of it.
   - Metrics registry in OpenMetrics format.
-  - New commands: `nerofs-server check --config <path>` and `nerofs-server --config <path>`, which sets up logging and still refuses to start because no service exists yet.
+  - New commands: `nerofs-server check --config <path>` and `nerofs-server --config <path>`, which sets up logging and still refuses to start because no service exists yet (the second became `serve --config` in WP-MB1).
   - `docs/CONFIGURATION.md`.
   - The Prometheus HTTP endpoint moved to step 3.0, after the network gate (ADR-0008).
 - 2026-11-30 — WP-1.2 (`nerofs-journal`), the per-dataset write-ahead log:
@@ -92,3 +92,17 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   `scrub.sh` catches dash-doubled volume names; the owner's direct commits are exempt from the DCO
   check (R-1.8-11); corrected claims about redb's recovery and point reads in the spike report and
   ADR-0004; Phase 2/3 backlog items B-P2-01…11 and B-P3-01…02.
+- 2026-12-02 — WP-MB1 (mini-beta lane), network gate and server lifecycle:
+  - Config schema 2: `[[zone]]` (CIDR rules, `trusted`), `[[listener]]` (protocol, address, port,
+    bound zones, connection limits, pre-authentication idle timeout) and `[[dataset]]`; schema 1
+    files still load. `check` refuses a listener without zones, an NFS listener on a zone that is
+    not trusted, equal prefixes in different zones, unknown zone names and overlapping dataset
+    directories. The `config_decode` fuzz target asserts these rules on every accepted input.
+  - `nerofs-security`: `Fabric` trait, `StaticFabric` (longest prefix wins, IPv4-mapped IPv6 is
+    IPv4, unmatched peers are zone `unknown`) and `NetworkGate`, which writes an `audit` event for
+    every decision. Property test over 12 000 random CIDR tables against a naive reference.
+  - `nerofs-server serve --config <path>` (Tokio): peers are classified before any byte is read and
+    unbound or unknown peers are closed unread; per-listener and per-peer connection limits;
+    pre-authentication idle timeout; SIGTERM/SIGINT stop accepting, drain and exit 0. The protocol
+    handler seam is in place; no handler exists yet, so a listener is refused and the default
+    configuration opens nothing. A bare `--config` is now a usage error.

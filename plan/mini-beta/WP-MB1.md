@@ -153,8 +153,9 @@ pub struct AcceptedConnection { pub stream: ConnStream, pub peer: SocketAddr, pu
     answers with a fake. The counting handler exists in the integration tests only (AGENTS.md: no
     mocks reachable from production). *Cost if wrong:* none.
 14. **R-MB1-14: the default configuration opens nothing and the server still runs.** With no
-    listener `serve` logs a warning ("no listener configured; nothing is served") and waits for a
-    signal. Tested in process (`local_addrs` empty) and as a process (no LISTEN socket owned by
+    listener `serve` logs a warning ("no listener configured; nothing is served") and `Server::run` waits
+    for the shutdown request like any other server (found by the process test: it first returned at
+    once). Tested in process (`local_addrs` empty) and as a process (no LISTEN socket owned by
     it). *Why:* ADR-0008 acceptance test 3. *Cost if wrong:* none.
 15. **R-MB1-15: command line.** `nerofs-server serve --config <path>` runs; `check --config` is
     unchanged. A bare `--config <path>` and no arguments are usage errors (exit 2) that name
@@ -211,17 +212,52 @@ pub struct AcceptedConnection { pub stream: ConnStream, pub peer: SocketAddr, pu
 10. G1 on the lab VM: fmt, clippy with and without `--all-features` (`-D warnings`), tests, deny,
     headers, unsafe, crate graph, shellcheck for touched scripts.
 
-## Test list
+## Test list (as implemented)
 
-- `nerofs-core` config: schema-2 example decodes; schema 1 loads; schema 1 with `[[zone]]` is
-  refused with the hint; each refusal of R-MB1-3 (one test per rule) with its message; CIDR parse
-  table (valid, host bits, no prefix, mapped, zone id, too long); bounds; unknown keys in new
-  tables report their line; limits and defaults.
-- `nerofs-security`: fixed classification examples (most specific wins, nested zones, mapped
-  IPv6, unmatched is unknown, link-local with scope id); construction refuses equal-network
-  conflicts; gate allow, unbound and unknown; audit event fields; property test (10 000+ tables).
-- `nerofs-server` integration (`tests/gate.rs`): unbound/unknown zero parser bytes with positive
-  control; listener limits; idle timeout and `mark_authenticated`; drain and abort; start refuses
-  missing handler and a config edited to have no zones; default config opens nothing.
-  Process test (`tests/process.rs`, Linux): `serve` with the default config stays up, owns no
-  LISTEN socket, exits 0 on SIGTERM; with an NFS listener it exits 1 (no handler); CLI usage.
+`nerofs-core` (`config::tests`, `net::tests`):
+- `net`: `valid_prefixes_round_trip`, `invalid_prefixes_are_refused_with_a_reason` (17 inputs),
+  `host_bits_error_suggests_the_network`, `contains_respects_the_prefix_and_the_family`,
+  `mapped_peers_are_ipv4`.
+- `config`: `schema_two_tables_are_read`, `listener_limits_have_documented_defaults`,
+  `default_config_has_no_zone_listener_or_dataset`, `schema_one_files_still_load`,
+  `schema_one_with_new_tables_says_to_bump_the_version`,
+  `unknown_keys_in_the_new_tables_are_rejected_with_their_line`,
+  `missing_and_wrong_listener_keys_are_rejected`, `a_listener_without_zones_is_refused`,
+  `a_listener_naming_an_unknown_zone_is_refused`,
+  `an_nfs_listener_on_a_zone_that_is_not_trusted_is_refused`,
+  `equal_prefixes_in_different_zones_are_refused`, `zone_rules`, `counts_are_bounded`,
+  `listener_rules`, `dataset_rules`, `validate_catches_an_edited_config`; the Phase 1 tests kept
+  (newer version is now 3, example decodes to the defaults).
+- Fuzz target `config_decode`: any input is `Ok` or `Err`; an accepted config has a supported
+  version, passes `validate` again and obeys the gate rules (listener zones exist, are non-empty,
+  trusted for NFS, none called `unknown`).
+
+`nerofs-security`:
+- `fabric::tests`: `most_specific_prefix_wins`, `order_of_the_tables_does_not_matter`,
+  `unmatched_peers_are_unknown_and_untrusted`, `mapped_ipv6_is_classified_as_ipv4`,
+  `link_local_peers_match_on_the_address`, `equal_networks_in_two_zones_are_refused`,
+  `the_name_unknown_is_reserved`.
+- `tests/gate.rs`: `a_bound_zone_is_allowed`, `an_unbound_zone_is_denied`,
+  `an_unknown_peer_is_denied_whatever_the_binding`,
+  `a_protocol_that_needs_trust_refuses_an_untrusted_zone_even_if_bound`,
+  `a_binding_needs_a_zone_and_never_binds_unknown`,
+  `zone_unknown_is_never_admitted_even_from_a_misbehaving_fabric`,
+  `every_decision_writes_an_audit_event` (ADR-0008 test 4).
+- `tests/property.rs`: `classification_agrees_with_the_reference_over_random_tables` (12 000
+  seeded tables, about 16 peers each, conflict detection checked both ways).
+
+`nerofs-server`:
+- `tests/gate.rs` (counting test handler): `unbound_and_unknown_zones_are_closed_with_zero_protocol_bytes_parsed`
+  (ADR-0008 test 1, with positive control), `an_ipv4_peer_on_a_dual_stack_listener_is_classified_as_ipv4`,
+  `the_default_configuration_opens_no_listener` (test 3), `a_listener_without_a_bound_zone_does_not_start`
+  (test 2), `a_listener_without_a_handler_does_not_start`, `a_failed_bind_leaves_no_listener_open`,
+  `connection_limits_close_the_excess_connection`,
+  `a_silent_connection_is_closed_after_the_pre_auth_idle_timeout`,
+  `data_resets_the_timer_and_authentication_ends_it`,
+  `shutdown_stops_accepting_and_drains_in_flight_connections`,
+  `a_handler_that_ignores_shutdown_is_aborted_after_the_drain_timeout`.
+- `tests/process.rs` (the real binary): default config serves nothing, owns no LISTEN socket and
+  exits 0 on SIGTERM; SIGINT; a listener is refused (no handler, exit 1); invalid config refused
+  before logging; JSON logging; log level filtering.
+- `tests/cli.rs`: usage errors (bare `--config`, no command), schema-1 and schema-2 `check` cases,
+  one refusal test per ADR-0008 config rule.
