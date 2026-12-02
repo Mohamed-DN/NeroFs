@@ -141,6 +141,14 @@ pub trait HostFile: Send + Sync + fmt::Debug {
     ///
     /// Host errors; `EOPNOTSUPP` where the filesystem cannot do it.
     fn allocate(&self, offset: u64, len: u64) -> io::Result<()>;
+
+    /// The open file descriptor, for backends that submit requests to the kernel themselves
+    /// (the io_uring backend). `None` (the default) makes such a backend run the calls above on
+    /// its own thread instead; test doubles that inject faults return `None`.
+    #[cfg(unix)]
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
 }
 
 #[cfg(unix)]
@@ -159,6 +167,10 @@ impl HostFile for std::fs::File {
 
     fn sync_all(&self) -> io::Result<()> {
         Self::sync_all(self)
+    }
+
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        Some(std::os::fd::AsRawFd::as_raw_fd(self))
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
@@ -389,13 +401,48 @@ impl IoFile {
         }
     }
 
+    /// Whether every mutation registered before `ticket` has finished (the non-blocking form of
+    /// the sync barrier, for a backend that must not block its thread).
+    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
+    pub(crate) fn barrier_passed(&self, ticket: SyncTicket) -> bool {
+        let state = self
+            .inner
+            .barrier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state
+            .in_flight
+            .first()
+            .is_none_or(|first| *first >= ticket.0)
+    }
+
+    /// The host file descriptor, if the host file has one.
+    #[cfg(unix)]
+    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
+    pub(crate) fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.inner.host.raw_fd()
+    }
+
+    /// Marks the file (and its latch) failed: a sync failed or its outcome is unknown.
+    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
+    pub(crate) fn mark_failed(&self) {
+        self.inner.fail();
+    }
+
+    /// An identity for this registration, stable while any clone lives.
+    #[cfg_attr(not(all(target_os = "linux", feature = "io-uring")), allow(dead_code))]
+    pub(crate) fn id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     /// Whether both handles share the same registration.
     #[must_use]
     pub fn same_file(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
-    fn check_usable(&self, op: &'static str) -> Result<()> {
+    pub(crate) fn check_usable(&self, op: &'static str) -> Result<()> {
         if self.is_failed() {
             return Err(Error::new(
                 ErrorKind::ReadOnly,

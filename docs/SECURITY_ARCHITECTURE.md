@@ -85,7 +85,9 @@ builds; SBOM (CycloneDX) and signed artifacts (Sigstore/cosign) per release; `ca
 
 | Module | Reason | Mitigation |
 |---|---|---|
-| *(none yet)* | — | Every future entry needs: justification, `// SAFETY:` comments, tests, fuzzing, reviewer sign-off |
+| `crates/nerofs-storage/src/uring.rs` (feature `io-uring`, Linux, opt-in; WP-1.7b) | Pushing an io_uring submission entry hands the kernel raw pointers to a buffer and a file descriptor (two `unsafe` blocks: the request entries and the wake-up read of the `eventfd`) | Every buffer, descriptor and file handle an entry refers to is owned by the in-flight table from before the push until its completion is reaped, never freed or moved in between; on an abnormal thread exit the table leaks what may still be in flight and fails the affected files (R-1.7b-5). Tests: `src/tests/uring.rs`, the whole storage suite and the VFS real-file tests on this backend (`NEROFS_TEST_BACKEND=uring`, `NEROFS_VFS_IO_BACKEND=uring`, also in CI), the VFS SIGKILL loop and power cuts on the lab VM. G2 review with the `security` tag. No fuzz target: the module parses no input |
+
+Every future entry needs: justification, `// SAFETY:` comments, tests, fuzzing where it parses input, reviewer sign-off.
 
 ## 10. Vulnerability handling
 

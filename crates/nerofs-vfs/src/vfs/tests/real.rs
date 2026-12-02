@@ -72,6 +72,9 @@
 //!
 //! `tools/crash/power-cut.sh` sets up three dm-flakey devices and runs this test in that mode;
 //! each cut prints one `vfs power cut` line (timings, reported, recovered and lost operations).
+//!
+//! With the feature `io-uring` and `NEROFS_VFS_IO_BACKEND=uring`, the real stack (parent and child)
+//! uses the io_uring backend instead of the blocking pool (WP-1.7b).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -229,6 +232,18 @@ fn prepare(layout: &Layout) {
     }
 }
 
+/// The I/O backend of the real stack: the blocking pool, or with `NEROFS_VFS_IO_BACKEND=uring`
+/// (feature `io-uring`) the io_uring backend (WP-1.7b). The child inherits the variable.
+fn io_backend() -> Arc<dyn IoBackend> {
+    #[cfg(feature = "io-uring")]
+    if std::env::var("NEROFS_VFS_IO_BACKEND").as_deref() == Ok("uring") {
+        return Arc::new(
+            nerofs_storage::UringBackend::new(nerofs_storage::UringConfig::default()).unwrap(),
+        );
+    }
+    Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap())
+}
+
 fn open_parts(
     layout: &Layout,
     clock: Arc<dyn Clock>,
@@ -236,8 +251,7 @@ fn open_parts(
 ) -> (RealVfs, Arc<RealEngine>) {
     let engine = Arc::new(redb_engine::open(&layout.meta).unwrap());
     let journal = FsDir::create(layout.journal.clone()).unwrap();
-    let backend: Arc<dyn IoBackend> =
-        Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
+    let backend = io_backend();
     let data = Arc::new(NativeData::open(&layout.data, DATASET, backend).unwrap());
     let v = Vfs::open(
         Arc::clone(&engine),

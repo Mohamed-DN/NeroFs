@@ -14,6 +14,9 @@ publish.workspace = true
 # property tests and the hand-driven applier (`ApplierMode::Manual`). Only dev-dependencies of
 # other crates may enable it; scripts/check-crate-graph.sh fails otherwise (R-1.1-6).
 test-util = ["nerofs-core/test-util"]
+# Lets the real-file tests (SIGKILL loop, power cuts) run on the io_uring backend
+# (`NEROFS_VFS_IO_BACKEND=uring`, WP-1.7b). Opt-in like the storage feature it forwards to.
+io-uring = ["nerofs-storage/io-uring"]
 
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.

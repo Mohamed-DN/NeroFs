@@ -22,6 +22,8 @@ mod ops;
 mod pool;
 mod props;
 mod race;
+#[cfg(feature = "io-uring")]
+mod uring;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -72,7 +74,14 @@ pub(crate) fn kind<T: Debug>(r: Result<T>) -> ErrorKind {
     r.unwrap_err().kind()
 }
 
+/// The backend under test: the blocking pool, or with `NEROFS_TEST_BACKEND=uring` (feature
+/// `io-uring`) the io_uring backend, so the whole suite runs against both (R-1.7b-8). A requested
+/// io_uring backend that the kernel refuses fails the test instead of skipping it.
 pub(crate) fn pool() -> Arc<dyn IoBackend> {
+    #[cfg(feature = "io-uring")]
+    if std::env::var("NEROFS_TEST_BACKEND").as_deref() == Ok("uring") {
+        return Arc::new(crate::UringBackend::new(crate::UringConfig::default()).unwrap());
+    }
     Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap())
 }
 
