@@ -19,8 +19,8 @@ confinement, A10 docs).
 |---|---|---|---|---|---|
 | B-M1-01 | Cargo workspace with the 9 crates; empty crates contain public trait definitions only, no placeholder logic on any execution path | all | A1 | B-OWN-09, B-OWN-13, B-OWN-14, B-OWN-15 | M |
 | B-M1-02 | CI: `cargo build/test --workspace` on Linux x86_64 and aarch64 | CI | A1 | B-M1-01, B-OWN-14 | M |
-| B-M1-03 | CI gates: fmt, clippy `-D warnings`, `cargo deny` with license allow-list, `cargo audit` | CI | A2 | B-M1-02 | S |
-| B-M1-04 | SBOM generation and crate-graph check (core never imports a protocol crate; `ARCHITECTURE.md` §6) | CI | A2 | B-M1-02 | S |
+| B-M1-03 | CI gates: fmt, clippy `-D warnings`, `cargo deny` with license allow-list, `cargo audit` (met by `cargo deny check advisories`, R-1.8-9) | CI | A2 | B-M1-02 | S |
+| B-M1-04 | SBOM generation (moved to the first release pipeline, R-1.8-9) and crate-graph check (core never imports a protocol crate; `ARCHITECTURE.md` §6) | CI | A2 | B-M1-02 | S |
 | B-M1-05 | Core: ids (64-bit inode, never reused in a dataset, plus 32-bit generation) and error model | nerofs-core | A1 | B-M1-01 | S |
 | B-M1-06 | Core: TOML config loader, schema-validated, unknown keys rejected | nerofs-core | A1, A6 | B-M1-05 | M |
 | B-M1-07 | Core: durability classes (`volatile`, `local-durable`, …), tracing setup, Prometheus endpoint | nerofs-core | A1 | B-M1-05, B-OWN-12 | M |
@@ -239,6 +239,30 @@ so results cannot be fitted afterwards. All results go to `research/` or `docs/`
 - R3 (journal durability bugs) is the main schedule risk: B-M1-14 and B-M1-23 are the largest items and gate everything above them.
 - The `(+)` items add roughly three S-size tasks to M1; if the owner declines them (B-OWN-16), Phase 1 format work becomes more expensive later (T8 §11).
 - Sizes and the critical path are estimates; none was derived from measured velocity. Re-estimate after the first two M1 items finish.
+
+## Phase 2/3 items from the Phase 1 exit review
+
+Source: the G6 whole-phase review (`plan/phase-1/reports/reviews/phase-1-g6.md`) and the rulings
+R-1.8-4, R-1.8-6, R-1.8-8 and R-1.8-10 (`plan/DECISIONS.md`). None of these affects an acknowledged
+write in Phase 1; each has the step that owns it. "Finding" is the G6 finding id.
+
+| ID | Item | Why it is deferred | Finding | Owner step |
+|---|---|---|---|---|
+| B-P2-01 | Protect acknowledged journal records past the engine's applied LSN against a bit flip in the last segment: each record batch carries the durable LSN known when it was written, so a valid later record proves an earlier damaged one was acknowledged (journal format v2). Until then recovery logs every truncation (R-1.8-4) | needs a journal format change and its own G4 run; step 2.2 reworks journal truncation anyway; no user data exists in Phase 1 | CJ-1 | 2.2 |
+| B-P2-02 | Periodic metadata scrub with `Database::check_integrity` (promised by R-1.3-9) | scrub is Phase 2 scope; until it exists a metadata file damaged after a clean close can panic a read instead of returning `Corrupt` | MD-1 | 2.5 |
+| B-P2-03 | Metadata recovery time at realistic sizes and the quick-repair decision (promised by R-1.3-10) | needs the 1M-file baseline, which Phase 1 does not produce | MD-1 | 2.6 |
+| B-P2-04 | Extend the clock, randomness, environment and file-system call bans (today only `nerofs-core`) to every crate that must be deterministic | one lint configuration per crate and a decision on which crates are exempt | CJ-3 | 2.1 |
+| B-P2-05 | Journal fuzz targets over multi-segment recovery and a committed seed corpus | needs the journal truncation rework of B-P2-01 first | CJ-4 | 2.2 |
+| B-P2-06 | Real-kernel `EIO` injection (dm-flakey `error_writes`) for the sticky-failure path, today proven only on the simulator | the Phase 2 corruption-injection gate owns real-kernel fault injection | CJ-5 | 2.5 |
+| B-P2-07 | Bound on io_uring in-flight read bytes (today `entries` × 16 MiB, about 4 GiB, against 64 MiB on the pool) | the backend is opt-in; the bound is required before io_uring can become a default | ST-2 | before any default change (ADR-0013 follow-up) |
+| B-P2-08 | `setattr(mode)` on a file whose owner read bit is clear (non-root server) | needs the semantics work on mode and ACL handling | ST-3 | 2.4 |
+| B-P2-09 | Crash and model test with concurrent client threads | the Phase 1 VFS test drivers are single-client | VF-4 | 2.3 |
+| B-P2-10 | `SimData` is more lenient than `NativeData` across a process kill (writeback of unsynced data) | affects test fidelity only, not the real plane | VF-5 | 2.1 |
+| B-P2-11 | Metadata test gaps: a real redb failure in the fail-stop test, `single_writer` conformance proving that it blocks, small redb backend cases | test depth, no known defect | MD-3, MD-8, MD-9 | 2.5 |
+| B-P2-12 | redb commits sync through std (`File::sync_data`), which retries on `EINTR`; make the metadata engine's fsync single-shot (upstream option, a wrapped storage backend, or a ruling that the fail-stop engine plus journal replay bounds the effect) | R-1.8-5 covers the pool and the journal only | G6 code-wave review | 2.5 |
+| B-P2-13 | The data plane's maximum-file-size probe allocates real space on file systems without sparse files (vfat, exfat) | ext4/xfs are the Phase 1 targets (R-P-2) | G6 code-wave review M-2 | 2.1 |
+| B-P3-01 | A "file too large" error kind (NFS3ERR_FBIG); until then the VFS answers `InvalidArgument` for a write end or size above the data plane's limit (R-1.8-6) | the NFS protocol layer is Phase 3 | VF-1 | 3.1 |
+| B-P3-02 | VFS-level write epoch ("unstable data may have been lost") for PC-72 | needs the NFS write verifier of Phase 3 | VF-6 | 3.1 |
 
 ## Round 2 ideas (R2-01…R2-12) — verification results
 

@@ -54,7 +54,7 @@ use nerofs_core::id::{Generation, InodeId, Lsn};
 use nerofs_core::time::{Clock, MonoInstant, Timestamp};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
-use nerofs_journal::{GroupCommit, JournalOptions};
+use nerofs_journal::{GroupCommit, JournalOptions, RecoveryReport};
 use nerofs_metadata::engine::MetadataEngine;
 use nerofs_metadata::schema::InodeRecord;
 
@@ -374,6 +374,8 @@ struct Inner<E, D: JournalDir, S> {
     engine: Arc<E>,
     journal: GroupCommit<D>,
     data: Arc<S>,
+    /// What the journal repaired when the dataset opened (R-1.8-4).
+    recovery: RecoveryReport,
     clock: Arc<dyn Clock>,
     options: VfsOptions,
     /// The mutation lock (§4.1); also guards id allocation.
@@ -480,6 +482,15 @@ where
     #[must_use]
     pub fn failures(&self) -> Vec<FailureCause> {
         self.inner.failures.causes()
+    }
+
+    /// What the journal found and repaired when this dataset was opened: bytes cut from the end
+    /// of the last segment (with the reason), a half-created segment removed. A non-zero
+    /// `truncated_bytes` means records after the journal end were dropped; recovery also logs it
+    /// at `warn` (R-1.8-4).
+    #[must_use]
+    pub fn recovery_report(&self) -> &RecoveryReport {
+        &self.inner.recovery
     }
 
     /// LSN of the last record appended to the journal.

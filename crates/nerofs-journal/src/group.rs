@@ -10,8 +10,9 @@
 //! waiter. Records written while a sync runs are covered by the next batch. A failed sync fails
 //! the journal for good (INV-2), and every waiter gets [`ErrorKind::ReadOnly`].
 
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use nerofs_core::durability::Durability;
 use nerofs_core::id::Lsn;
@@ -42,6 +43,58 @@ impl<D: JournalDir> std::fmt::Debug for GroupCommit<D> {
     }
 }
 
+/// Runs while a panic unwinds out of a `with_journal` closure (R-1.8-7, CJ-2). It owns the lock
+/// guard, so it can still fail the journal, then wakes every waiter; the unwind then poisons the
+/// lock, and a waiter that wakes gets `ReadOnly` either way.
+struct ExclusiveGuard<'a, D: JournalDir> {
+    g: MutexGuard<'a, State<D>>,
+    synced: &'a Condvar,
+    armed: bool,
+}
+
+impl<D: JournalDir> Deref for ExclusiveGuard<'_, D> {
+    type Target = State<D>;
+    fn deref(&self) -> &State<D> {
+        &self.g
+    }
+}
+
+impl<D: JournalDir> DerefMut for ExclusiveGuard<'_, D> {
+    fn deref_mut(&mut self) -> &mut State<D> {
+        &mut self.g
+    }
+}
+
+impl<D: JournalDir> Drop for ExclusiveGuard<'_, D> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.g.syncing = false;
+            self.g.journal.fail_after_panic("a journal closure");
+            self.synced.notify_all();
+        }
+    }
+}
+
+/// Runs while a panic unwinds out of the leader's fsync, outside the lock (R-1.8-7, CJ-2): the
+/// lock is not poisoned then, so `syncing` would stay set and every waiter would sleep forever.
+struct LeaderGuard<'a, D: JournalDir> {
+    state: &'a Mutex<State<D>>,
+    synced: &'a Condvar,
+    armed: bool,
+}
+
+impl<D: JournalDir> Drop for LeaderGuard<'_, D> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            g.syncing = false;
+            g.journal.fail_after_panic("the group fsync");
+            drop(g);
+            self.synced.notify_all();
+        }
+    }
+}
+
 fn poisoned() -> Error {
     Error::new(
         ErrorKind::ReadOnly,
@@ -66,7 +119,25 @@ impl<D: JournalDir> GroupCommit<D> {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State<D>>> {
-        self.state.lock().map_err(|_| poisoned())
+        self.state.lock().map_err(|p| self.poison_exit(p, false))
+    }
+
+    /// A poisoned lock means a panic unwound while the journal state was in use. Fails the
+    /// journal if its state is reachable, gives back the caller's exclusive-waiter slot and wakes
+    /// every waiter, so none that went back to sleep for this caller can hang (M-3, R-1.8-7).
+    fn poison_exit(
+        &self,
+        p: PoisonError<MutexGuard<'_, State<D>>>,
+        release_exclusive: bool,
+    ) -> Error {
+        let mut g = p.into_inner();
+        g.journal.fail_after_panic("a panic under the journal lock");
+        if release_exclusive {
+            g.exclusive_waiting = g.exclusive_waiting.saturating_sub(1);
+        }
+        drop(g);
+        self.synced.notify_all();
+        poisoned()
     }
 
     fn publish(&self, g: &State<D>) {
@@ -96,7 +167,7 @@ impl<D: JournalDir> GroupCommit<D> {
         if g.syncing && g.journal.would_roll(payload.len()) {
             g.exclusive_waiting += 1;
             while g.syncing {
-                g = self.synced.wait(g).map_err(|_| poisoned())?;
+                g = self.synced.wait(g).map_err(|p| self.poison_exit(p, true))?;
             }
             g.exclusive_waiting -= 1;
             // Waiters held back for this caller may start the next fsync once we release.
@@ -130,7 +201,10 @@ impl<D: JournalDir> GroupCommit<D> {
                 return Ok(());
             }
             if g.syncing || g.exclusive_waiting > 0 {
-                g = self.synced.wait(g).map_err(|_| poisoned())?;
+                g = self
+                    .synced
+                    .wait(g)
+                    .map_err(|p| self.poison_exit(p, false))?;
                 continue;
             }
             let Some((target, handle)) = g.journal.begin_sync()? else {
@@ -138,7 +212,13 @@ impl<D: JournalDir> GroupCommit<D> {
             };
             g.syncing = true;
             drop(g);
+            let mut leader = LeaderGuard {
+                state: &self.state,
+                synced: &self.synced,
+                armed: true,
+            };
             let result = handle.sync_data();
+            leader.armed = false;
             g = match self.lock() {
                 Ok(g) => g,
                 Err(e) => {
@@ -167,15 +247,27 @@ impl<D: JournalDir> GroupCommit<D> {
         while g.syncing {
             match self.synced.wait(g) {
                 Ok(next) => g = next,
-                Err(_) => return Err(poisoned()),
+                Err(p) => return Err(self.poison_exit(p, true)),
             }
         }
         g.exclusive_waiting -= 1;
+        let mut g = ExclusiveGuard {
+            g,
+            synced: &self.synced,
+            armed: true,
+        };
         let result = f(&mut g.journal);
+        g.armed = false;
         self.publish(&g);
         // Waiters held back for this call may now start the next fsync.
         self.synced.notify_all();
         result
+    }
+
+    /// Callers of `with_journal` currently waiting for an fsync (tests).
+    #[cfg(test)]
+    pub(crate) fn exclusive_waiting(&self) -> usize {
+        self.lock().map_or(0, |g| g.exclusive_waiting)
     }
 
     /// Takes the journal back.

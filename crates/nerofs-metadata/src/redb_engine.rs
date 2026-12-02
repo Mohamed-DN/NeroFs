@@ -166,8 +166,9 @@ pub fn open_with_cache(dir: &Path, cache_bytes: usize) -> Result<BatchEngine<Red
 /// As [`open`], with explicit [`RedbOptions`].
 ///
 /// `catch_unwind` guards only the redb open call. A file altered after a successful open can still
-/// make later reads or writes panic; that is covered by `check_integrity_on_open` and the periodic
-/// scrub of step 1.6, not by this function.
+/// make later reads or writes panic. That is covered by `check_integrity_on_open`, which is off by
+/// default; the periodic scrub of the metadata file is deferred to Phase 2 step 2.5 (R-1.8-8, B-P2-02),
+/// so until then such a panic is not turned into `Corrupt` by this function.
 ///
 /// # Errors
 ///

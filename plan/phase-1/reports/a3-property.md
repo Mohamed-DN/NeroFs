@@ -52,4 +52,4 @@ Output lines: `property test: 10000 sequences of 60 operations agree with the mo
   operation that reaches the cap.
 - The property test uses simulated stores; the same model checks the real stores (redb, `FsDir`,
   `NativeData`) in the SIGKILL loop and the power-cut harness (A4 report).
-- CI runs 1 000 sequences on every push; the nightly workflow runs 10 000 (R-1.6-6).
+- CI runs 1 000 sequences on every push; the nightly workflow is configured to run 100 000 (R-1.6-6) but has not run yet.

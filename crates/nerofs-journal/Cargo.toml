@@ -19,6 +19,10 @@ nerofs-core = { path = "../nerofs-core" }
 # Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
 crc32c = "=0.6.9"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# One-shot fdatasync/fsync without std's EINTR retry (R-1.8-5). Same requirement as nerofs-storage.
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [dev-dependencies]
 nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
 tempfile = "3.27.0"

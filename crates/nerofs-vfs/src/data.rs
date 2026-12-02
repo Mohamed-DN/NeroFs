@@ -89,6 +89,12 @@ pub enum ApplyMode {
 /// `Corrupt` and `InvalidArgument` do not set the sticky failed flag; every other error from a
 /// mutation does, and the VFS fails the dataset on any data-plane error.
 pub trait DataStore: Send + Sync {
+    /// The largest file size, and the largest write end, this store takes (R-1.8-6). The VFS
+    /// refuses a larger size or write end with `InvalidArgument` before it logs anything, because a
+    /// record the host refuses permanently would fail the dataset at apply time and again at every
+    /// replay. It is a fixed property of the store, measured once when the store opens.
+    fn max_file_size(&self) -> u64;
+
     /// Creates the file, or truncates an existing one to 0.
     ///
     /// # Errors
@@ -170,8 +176,8 @@ mod sim {
 
     const PAGE: usize = 4096;
     const SECTOR: usize = 512;
-    /// Largest simulated file (a `SimData`-only limit, not part of the `DataStore` contract);
-    /// keeps a bad size from exhausting memory.
+    /// Largest simulated file; keeps a bad size from exhausting memory. Reported by
+    /// `DataStore::max_file_size` (R-1.8-6).
     const MAX_FILE: usize = 1 << 30;
 
     /// How a simulated crash treats unsynced state.
@@ -552,6 +558,10 @@ mod sim {
     }
 
     impl DataStore for SimData {
+        fn max_file_size(&self) -> u64 {
+            MAX_FILE as u64
+        }
+
         fn create_empty(&self, id: InodeId) -> Result<()> {
             let mut s = self.lock()?;
             s.writable()?;

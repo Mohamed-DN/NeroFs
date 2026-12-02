@@ -27,7 +27,7 @@ The storage engine is everything below the VFS: the per-dataset **journal**, the
 
 ```mermaid
 flowchart LR
-  W[VFS mutation] --> R[Record: header{len, type, lsn, dataset, crc32c}<br/>payload{data extent and/or metadata intent}]
+  W[VFS mutation] --> R[Record: header{crc32c, len, kind, flags, lsn}<br/>payload{data extent and/or metadata intent}]
   R --> A[Append to active segment<br/>one ordered log, single LSN sequence]
   A --> G{Durability requested?}
   G -- volatile --> OK1[reply]
@@ -39,9 +39,15 @@ flowchart LR
   CV --> TR[Truncate journal below<br/>min(checkpoint, drained) lsn]
 ```
 
-- Segments: fixed size *(tune: 64–256 MiB)*, preallocated, `O_DIRECT` optional, sealed with a footer
-  (record count, last lsn, segment checksum). Records carry CRC32C (hardware-accelerated) for torn
-  write detection; data payloads also carry BLAKE3 of the extent once carved.
+- Segments (format version 1, implemented in `nerofs-journal`, `plan/phase-1/WP-1.2.md` "On-disk format"):
+  each segment is a file with a 64-byte header (magic, format stamp, **dataset id**, first lsn,
+  checksum-algorithm id 1 = CRC32C, header CRC32C) followed by records of a 24-byte header (CRC32C,
+  payload length, kind, flags, lsn) and the payload. The dataset id lives only in the segment header,
+  not in each record; the checksum-algorithm id is per segment, not per record (R-1.2-2). Segments
+  grow by appending, roll at a size limit and have **no footer and no preallocation yet**: both are
+  deferred (R-1.2-5; preallocation is a benchmark question). Planned and not yet implemented: fixed
+  segment size *(tune: 64–256 MiB)*, preallocation, `O_DIRECT` optional, a footer (record count, last
+  lsn, segment checksum) and a BLAKE3 of the extent once data is carved.
 - **One ordered log per dataset with a single LSN sequence.** Parallelism comes from group commit and
   from multiple datasets, not from sharding the log. Sharding of the log may be revisited by ADR after
   benchmarks (owner ruling R7).

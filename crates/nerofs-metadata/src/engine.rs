@@ -17,9 +17,13 @@
 //! crash the engine shows exactly the state after one commit (never part of a transaction), at or
 //! after the last checkpoint.
 //!
-//! In NeroFS every commit that changes data also advances the applied LSN (the applier commits
-//! journal records); the backends' compare-and-set on the stored LSN relies on that to detect a
-//! second writer. Because the applied LSN is written in the same transaction as the data,
+//! In NeroFS every commit that applies journal records also advances the applied LSN (the applier
+//! commits them). The VFS checkpoint commit is the exception: it changes data (the data-synced LSN
+//! `K`) and keeps the applied LSN where it is, which `check_lsn` accepts. So the backends'
+//! compare-and-set on the stored LSN is defence in depth for a second applier, not a complete
+//! second-writer check; what stops a second writer is the exclusive file lock of the disk engine
+//! (a second process cannot open the files) and the writer mutex (a second writer in the process
+//! waits). Because the applied LSN is written in the same transaction as the data it covers,
 //! replaying the journal from `applied_lsn + 1` restores the state (INV-8; journal checkpoint
 //! convention R-1.2-13).
 //!

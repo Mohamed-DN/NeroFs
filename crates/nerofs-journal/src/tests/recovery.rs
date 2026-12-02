@@ -193,3 +193,47 @@ fn foreign_entries_are_ignored_and_reported() {
         vec!["1.nerojrnl".to_owned(), "lost+found".to_owned()]
     );
 }
+
+/// Replaces the header of `name` (keeping its records) between `open` and replay.
+fn swap_header(dir: &SimDir, name: &str, dataset: DatasetId, first: Lsn) {
+    let mut bytes = dir.durable_bytes(name).unwrap().unwrap();
+    let header = crate::format::SegmentHeader::new(dataset, first).encode();
+    bytes[..header.len()].copy_from_slice(&header);
+    dir.put_durable(name, bytes).unwrap();
+}
+
+#[test]
+fn replay_refuses_a_segment_replaced_with_another_dataset_after_open() {
+    // CJ-7: `open` validated the header; replay must not trust the file a second time.
+    let (dir, names) = filled(60);
+    let j = open_sim(&dir, Lsn::ZERO);
+    assert_eq!(
+        j.replay_all(Lsn::ZERO).unwrap().len(),
+        60,
+        "intact before the swap"
+    );
+    swap_header(
+        &dir,
+        &names[1],
+        DatasetId::from_bytes([9; 16]),
+        segment_first(&names[1]),
+    );
+    let e = j.replay_all(Lsn::ZERO).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+    assert!(e.message().contains("header changed"), "{e}");
+}
+
+#[test]
+fn replay_refuses_a_segment_whose_first_lsn_changed_after_open() {
+    let (dir, names) = filled(60);
+    let j = open_sim(&dir, Lsn::ZERO);
+    let first = segment_first(&names[1]);
+    swap_header(&dir, &names[1], DATASET, Lsn::new(first.get() + 1));
+    let e = j.replay_all(Lsn::ZERO).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+    assert!(e.message().contains("header changed"), "{e}");
+}
+
+fn segment_first(name: &str) -> Lsn {
+    Lsn::new(name[..20].parse().unwrap())
+}
