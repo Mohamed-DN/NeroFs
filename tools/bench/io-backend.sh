@@ -50,13 +50,6 @@ json_str() { # escape a string for JSON (as run.sh)
     printf '"%s"' "$s"
 }
 
-json_str() { # escape a string for JSON (as run.sh)
-    local s="${1//\/\\}"
-    s="${s//\"/\\\"}"
-    s="${s//$'	'/\t}"
-    printf '"%s"' "$s"
-}
-
 echo "io-backend.sh: building the benchmark (release, feature io-uring)"
 (cd "$repo_root" && cargo build --release --locked -p nerofs-storage --features io-uring \
     --example io_backend_bench -q)
