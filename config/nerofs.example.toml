@@ -26,7 +26,7 @@ format = "text"
 #
 # [[listener]]
 # name = "nfs-lan"                      # unique
-# protocol = "nfs"                      # the only protocol in this release
+# protocol = "nfs"                      # "nfs" (MOUNT v3; NFSv3 from MB-2b) or "rpcbind"
 # address = "192.168.1.10"              # required: use 0.0.0.0 or :: only on purpose
 # port = 2049                           # 0 = let the OS choose
 # zones = ["lan"]                       # required, at least one zone
@@ -39,3 +39,19 @@ format = "text"
 # journal_dir = "/srv/nerofs/journal/main"    # absolute; the three directories must be separate
 # metadata_dir = "/srv/nerofs/metadata/main"
 # data_dir = "/srv/nerofs/data/main"
+#
+# [[export]]                            # a directory of a dataset offered to NFS clients
+# name = "projects"                     # clients mount /projects
+# dataset = "main"                      # a [[dataset]] name
+# path = "/"                            # default; directory inside the dataset
+# zones = ["lan"]                       # trusted zones that see and may mount it
+# root_squash = true                    # default
+# anon_uid = 65534                      # default
+# anon_gid = 65534                      # default
+#
+# [[listener]]                          # optional: minimal rpcbind (TCP) for clients that ask it
+# name = "rpcbind-lan"
+# protocol = "rpcbind"
+# address = "192.168.1.10"
+# port = 111
+# zones = ["lan"]

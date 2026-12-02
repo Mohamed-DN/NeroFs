@@ -281,4 +281,51 @@ policy beyond owner/mode checks (the VFS owns those, MB-3).
 
 ## Test list
 
-Filled in with the implementation (see the end of this file).
+Implemented tests by file (names are the test function names; run `cargo test -p nerofs-nfs -p
+nerofs-server -p nerofs-core`). Golden bytes follow the RFCs and were written by hand or computed
+independently (the handle MAC with Python `hmac`); none was captured from a real client
+(UNVERIFIED until MB-4).
+
+- `nerofs-nfs/src/xdr.rs`: `golden_string`, `integers_are_big_endian`, `opaque_is_padded_to_four_bytes`,
+  `non_zero_padding_is_refused`, `lengths_are_checked_before_use`, `array_counts_must_fit_in_the_input`,
+  `booleans_other_than_zero_and_one_are_refused`, `trailing_bytes_fail_finish`, `record_mark_is_filled_in`,
+  `random_values_round_trip_and_every_truncation_fails` (20 000 random cases, every prefix of every
+  encoding is refused).
+- `nerofs-nfs/src/record.rs` (record-marking edge cases): `golden_single_fragment`,
+  `fragments_are_joined_and_empty_ones_are_legal`, `a_lone_empty_last_fragment_is_an_empty_record`,
+  `two_records_in_one_push`, `arbitrary_chunking_gives_the_same_records`,
+  `a_truncated_record_yields_nothing_and_is_reported_partial`, `a_record_of_the_maximum_size_is_accepted`,
+  `one_byte_over_the_maximum_is_refused_at_the_header`, `the_cap_counts_all_fragments_of_a_record`,
+  `many_fragments_up_to_the_limit`, `one_fragment_too_many_is_refused`,
+  `a_claimed_fragment_allocates_only_what_arrived`.
+- `nerofs-nfs/src/rpc.rs`: `golden_call_header`, `golden_replies`, `golden_auth_sys`,
+  `header_errors_are_classified`, `unusable_credentials_are_badcred`, `root_squash_maps_root_and_leaves_others`.
+- `nerofs-nfs/src/handle.rs`: `golden_handle_bytes` (MAC computed independently),
+  `every_bit_flip_is_refused`, `every_other_length_is_refused`, `handles_from_another_key_or_dataset_are_refused`,
+  `inode_zero_is_refused_even_with_a_valid_mac`, `rotation_signs_with_the_first_key_and_verifies_with_all`,
+  `key_text_rules`, `error_reasons`, and the key-file tests `a_missing_file_is_created_0600_and_read_back`,
+  `a_group_readable_file_is_refused`, `a_symlink_or_directory_is_refused`,
+  `a_malformed_file_is_refused_and_not_overwritten`.
+- `nerofs-nfs/src/mount.rs`, `rpcbind.rs`, `export.rs`, `audit.rs`: golden MOUNT results
+  (`golden_mnt_ok_result`, `golden_export_list`, `golden_dump_list`, `golden_dirpath_argument`),
+  `export_paths` (including NUL), golden rpcbind arguments and `universal_addresses`, the mount table
+  bound, the zone-keyed port table, the blocking gate, the authenticate hook, the audit rate limiter.
+- `nerofs-nfs/tests/wire.rs` (18 tests over in-memory pipes): golden NULL replies; exact
+  PROG_UNAVAIL, PROG_MISMATCH, PROC_UNAVAIL, GARBAGE_ARGS, RPC_MISMATCH and AUTH_BADCRED replies;
+  AUTH_SYS and AUTH_NULL; EXPORT filtered per zone; MNT handle and authentication; hidden and missing
+  exports answer alike; DUMP, UMNT, UMNTALL; rpcbind per zone; the write deadline, the record
+  deadline, the slow drip, the post-authentication idle limit; invalid record marking; short records
+  and ignored replies; many and fragmented records; the in-flight bound of 16; shutdown drain;
+  peer half-close.
+- `nerofs-server/tests/nfs.rs` (real sockets, real dataset, two zones by source address):
+  `zones_see_their_own_ports_exports_and_handles` (rpcbind per zone, EXPORT, MNT handle verified with
+  the dataset key, flipped bit refused, NOENT for other paths, outsider closed unread, clean close and
+  reopen finds the directory) and `an_export_naming_a_missing_directory_is_noent_not_an_error`.
+- `nerofs-server/tests/process.rs` (real binary): `nfs_listeners_open_the_datasets_and_close_them_on_sigterm`
+  (exit 0, `dataset-id` and `nfs-handle-keys` mode 0600, identity stable across a restart) and
+  `a_handle_key_file_that_others_can_read_stops_startup` (exit 1).
+- `nerofs-core/src/config.rs`: `exports_are_read_with_documented_defaults`, `export_rules`,
+  `rpcbind_is_a_protocol_that_needs_a_trusted_zone`, `schema_one_with_an_export_says_to_bump_the_version`.
+- Fuzz (`fuzz/fuzz_targets`): `rpc_call`, `mount3_args`, `rpcbind_args`, 10 minutes each (results in
+  the report). The first `mount3_args` run found that `export_name_of` accepted a NUL byte; fixed with
+  a regression case in `export_paths`.

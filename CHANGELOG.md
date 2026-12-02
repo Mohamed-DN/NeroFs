@@ -111,3 +111,14 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   flushes of an unauthenticated connection share the pre-authentication timeout, which is now
   sticky; deny events are rate limited; a connection closed at a limit is audited as such; per-connection accept errors no longer pause the listener;
   `Fabric::classify` takes both socket addresses (`PeerInfo`).
+- 2026-12-02 — WP-MB2a (mini-beta MB-2, first half): `nerofs-nfs` gets the ONC RPC layer. Bounded
+  XDR, record marking (1 MiB + 64 KiB, 256 fragments, per-record and per-reply deadlines, at most 16
+  requests in flight per connection), AUTH_NULL/AUTH_SYS with root squash, a 46-byte HMAC-SHA-256
+  file handle (aws-lc-rs, per-dataset key file, rotation overlap), MOUNT v3 (NULL, MNT, UMNT,
+  UMNTALL, EXPORT, DUMP; exports filtered by zone, hidden and missing exports answer alike) and a
+  minimal rpcbind (GETPORT/GETADDR, answer bound to the caller's zone). `nerofs-server` opens the
+  configured datasets before binding, closes them on SIGTERM, and serves the `nfs` and `rpcbind`
+  protocols. New config: `[[export]]` and `protocol = "rpcbind"`. The NFSv3 procedures are MB-2b.
+  Three fuzz targets (`rpc_call`, `mount3_args`, `rpcbind_args`); the fuzzer found that an export
+  name could contain a NUL byte (harmless, now refused). Linux-client behaviour is UNVERIFIED
+  until MB-4.

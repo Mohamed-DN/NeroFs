@@ -510,6 +510,24 @@ matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases
 
 ---
 
+### 7.1 Status of the RPC, MOUNT and rpcbind layer (MB-2a)
+
+Implemented in `nerofs-nfs` and wired by `nerofs-server` (WP-MB2). The NFSv3 procedures themselves
+(MB-2b) answer `PROC_UNAVAIL` except NULL. Behaviour against a Linux client is UNVERIFIED until
+MB-4; the golden bytes in `crates/nerofs-nfs/tests/wire.rs` follow RFC 5531, RFC 1813 appendix I
+and RFC 1833 and were not captured from a real client.
+
+| Item | Behaviour | Test |
+|---|---|---|
+| ONC RPC v2 over TCP only | Record marking (1 MiB + 64 KiB cap, 256 fragments); UDP is not offered | `record.rs`, `wire.rs` |
+| Replies | `PROG_UNAVAIL`, `PROG_MISMATCH` (with the supported range), `PROC_UNAVAIL`, `GARBAGE_ARGS`, `RPC_MISMATCH` (2..2), `AUTH_ERROR` | `wire.rs` golden replies |
+| Credentials (PC-80, PC-81) | AUTH_NULL gives the anonymous principal, AUTH_SYS is parsed strictly, root and gid 0 are squashed by default per export; every other flavour (RPCSEC_GSS included) gets `AUTH_BADCRED`, with no fallback | `wire.rs`, `rpc.rs` |
+| MOUNT v3 | NULL, MNT, UMNT, UMNTALL, EXPORT, DUMP. MNT of a missing or a zone-hidden export both answer `MNT3ERR_NOENT` (PC-1 family: no probing of hidden names); the real reason is audited. Only `/<name>` mounts (one trailing slash tolerated); a sub-directory mount is refused | `wire.rs`, `nerofs-server/tests/nfs.rs` |
+| MOUNT v1, v2 | Refused: `PROG_MISMATCH` | `wire.rs` |
+| rpcbind v2 | NULL, GETPORT. v3 and v4: NULL, GETADDR. Only NFS v3 and MOUNT v3 over TCP are known; the answer is the port of the `nfs` listener bound to the caller's zone, else 0 | `wire.rs`, `nerofs-server/tests/nfs.rs` |
+| rpcbind SET, UNSET, DUMP, CALLIT, GETVERSADDR, GETSTAT | Refused: `PROC_UNAVAIL` (no registration by clients, no reflection or amplification) | `wire.rs` |
+| File handle | 46 bytes, versioned, HMAC-SHA-256 truncated to 16 bytes, per-dataset keys | `handle.rs` |
+
 ## 8. Non-guarantees (inherent to the protocols)
 
 | Item | Why | Evidence |

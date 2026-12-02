@@ -18,7 +18,7 @@ listener.
   newer schema is refused with an upgrade message before any schema check, so its new keys are not
   reported as typos.
 - **Schema 1 files keep loading.** Schema 1 is exactly `config_version` and `[log]`, which are also
-  schema-2 keys with the same meaning. A schema-1 file that contains `[[zone]]`, `[[listener]]` or
+  schema-2 keys with the same meaning. A schema-1 file that contains `[[zone]]`, `[[listener]]`, `[[export]]` or
   `[[dataset]]` is refused with "need config_version = 2".
 - **`config_version` is an integer in every schema.** The version probe reads it as an integer
   before any schema check, so a binary that meets a newer schema can say "newer than this binary
@@ -93,10 +93,10 @@ a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `name` | string | required | Same syntax as zone names; unique |
-| `protocol` | `nfs` | required | Protocol served (only `nfs` exists) |
+| `protocol` | `nfs`, `rpcbind` | required | Protocol served: `nfs` (MOUNT v3, NFSv3 from MB-2b) or the minimal `rpcbind` |
 | `address` | IP address | required | Address to bind. There is no default: `0.0.0.0` and `::` are explicit choices (every peer is classified on every address) |
 | `port` | integer 0-65535 | required | TCP port; `0` lets the OS choose (logged) |
-| `zones` | array of zone names | required | 1 to 64 zones whose peers may connect; every name must be a `[[zone]]`; an NFS listener needs every named zone to be `trusted` |
+| `zones` | array of zone names | required | 1 to 64 zones whose peers may connect; every name must be a `[[zone]]`; an `nfs` or `rpcbind` listener needs every named zone to be `trusted` |
 | `max_connections` | integer ≥ 1 | `256` | Most simultaneous connections on this listener |
 | `max_connections_per_peer` | integer ≥ 1, ≤ `max_connections` | `16` | Most simultaneous connections from one peer address on this listener |
 | `pre_auth_idle_timeout_secs` | integer 1-3600 | `30` | A connection that stays silent this long, or that a peer stops reading from, before its protocol has authenticated it is closed; once it fires, the connection stays failed |
@@ -116,13 +116,38 @@ byte per interval is bounded by the protocol parser's own request limits (MB-2).
 | `data_dir` | absolute path | required | Data directory |
 
 The directories must be absolute, contain no `..`, and be pairwise separate: none may equal or lie
-inside another directory of the same or another dataset. In this release the file only declares
-datasets: `serve` validates and logs them but does not open them; the NFS composition (MB-2) opens
-them and closes them (journal sync, checkpoint) after the drain.
+inside another directory of the same or another dataset. `serve` opens every dataset before it
+binds a listener (creating the three directories with mode 0700, replaying the journal when the last run did not close) and closes it (journal sync, checkpoint) after the drain on SIGTERM.
 
 Peers that are IPv4-compatible (`::a.b.c.d`) or NAT64 (`64:ff9b::/96`) addresses are classified as IPv6 and so never match an IPv4 rule (fail closed).
 
+### `[[export]]` (repeatable, at most 256)
+
+A directory of a dataset offered to NFS clients. A client mounts `/<name>`: the export name is the
+only path it can use, and a sub-directory mount is refused.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | string | required | Same syntax as zone names; unique; the client path is `/<name>` |
+| `dataset` | string | required | A `[[dataset]]` name |
+| `path` | string | `"/"` | Directory of the dataset that is exported: absolute, no `.` or `..`, at most 1024 bytes, each component at most 255 bytes |
+| `zones` | array of zone names | required | 1 to 64 zones that see and may mount the export; each must be a trusted `[[zone]]` (AUTH_SYS trusts the network). Peers of other zones get the same answer as for an export that does not exist |
+| `root_squash` | boolean | `true` | Map uid 0 and gid 0 of AUTH_SYS to the anonymous ids (and drop gid 0 from the supplementary groups) |
+| `anon_uid` | integer | `65534` | uid of the anonymous principal (AUTH_NULL, squashed root) |
+| `anon_gid` | integer | `65534` | gid of the anonymous principal |
+
+`protocol = "rpcbind"` (a `[[listener]]` protocol, trusted zones only) serves a minimal rpcbind
+(v2 GETPORT, v3 and v4 GETADDR) that tells a client the port of the `nfs` listener bound to its zone;
+use it on port 111 only when the clients need it (a mount with `port=` and `mountport=` does not).
+The `nfs` listener serves MOUNT v3 and, from MB-2b, NFSv3.
+
+Two small files per dataset are created on first start in `metadata_dir`, with mode 0600, and read
+on every later start: `dataset-id` (the dataset's random identity; if it is lost, a new one is made that does not match
+the metadata stamp and the start is refused) and `nfs-handle-keys` (up to four lines `<key id 1-255> <64 hex digits>`;
+the first line signs new file handles and every line verifies; to rotate, add a line at the top).
+A key file that group or others can read, a symlink, or a malformed file stops the start.
+Back both files up with the metadata directory: handles signed with a lost key are refused.
+
 ### Not in schema 2 yet
 
-`[[export]]` (which dataset paths NFS exports, with squash options) arrives with MB-2, which is the
-first code to read it.
+Nothing is reserved at the moment: every key of schema 2 is read by code.
