@@ -19,8 +19,8 @@ confinement, A10 docs).
 |---|---|---|---|---|---|
 | B-M1-01 | Cargo workspace with the 9 crates; empty crates contain public trait definitions only, no placeholder logic on any execution path | all | A1 | B-OWN-09, B-OWN-13, B-OWN-14, B-OWN-15 | M |
 | B-M1-02 | CI: `cargo build/test --workspace` on Linux x86_64 and aarch64 | CI | A1 | B-M1-01, B-OWN-14 | M |
-| B-M1-03 | CI gates: fmt, clippy `-D warnings`, `cargo deny` with license allow-list, `cargo audit` | CI | A2 | B-M1-02 | S |
-| B-M1-04 | SBOM generation and crate-graph check (core never imports a protocol crate; `ARCHITECTURE.md` §6) | CI | A2 | B-M1-02 | S |
+| B-M1-03 | CI gates: fmt, clippy `-D warnings`, `cargo deny` with license allow-list, `cargo audit` (met by `cargo deny check advisories`, R-1.8-9) | CI | A2 | B-M1-02 | S |
+| B-M1-04 | SBOM generation (moved to the first release pipeline, R-1.8-9) and crate-graph check (core never imports a protocol crate; `ARCHITECTURE.md` §6) | CI | A2 | B-M1-02 | S |
 | B-M1-05 | Core: ids (64-bit inode, never reused in a dataset, plus 32-bit generation) and error model | nerofs-core | A1 | B-M1-01 | S |
 | B-M1-06 | Core: TOML config loader, schema-validated, unknown keys rejected | nerofs-core | A1, A6 | B-M1-05 | M |
 | B-M1-07 | Core: durability classes (`volatile`, `local-durable`, …), tracing setup, Prometheus endpoint | nerofs-core | A1 | B-M1-05, B-OWN-12 | M |

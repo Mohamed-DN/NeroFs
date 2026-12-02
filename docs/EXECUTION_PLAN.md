@@ -106,7 +106,8 @@ Required at every checkpoint that touches the journal, metadata, storage or VFS:
 ### 3.5 G5 — security gate (each phase exit, and each step that adds an attack surface)
 
 Fuzz targets for every new decoder (time budget per phase plan), threat-model entries for every
-new surface with a linked test, unsafe review, `cargo audit` clean, and for protocol phases a
+new surface with a linked test, unsafe review, advisories clean (`cargo deny check advisories`, the RustSec database; R-1.8-9 lets it
+stand in for `cargo audit`), and for protocol phases a
 default-deny check (no listener opens without a bound zone).
 
 ### 3.6 G6 — phase exit audit

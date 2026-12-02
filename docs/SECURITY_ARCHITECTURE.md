@@ -76,7 +76,7 @@ OTLP logs, JSON files. Retention and integrity verifiable with `nerofs audit ver
 
 ## 8. Supply chain and build
 
-`cargo deny` (advisories, licenses, bans, sources) and `cargo audit` in CI; dependency review for
+`cargo deny` (advisories from the RustSec database, licenses, bans, sources) in CI, which stands in for `cargo audit` (R-1.8-9); dependency review for
 every new crate (maintenance, `unsafe` count, license); pinned CI actions by SHA; reproducible
 builds; SBOM (CycloneDX) and signed artifacts (Sigstore/cosign) per release; `cargo vet` or
 `cargo crev` evaluation in Phase 1.
