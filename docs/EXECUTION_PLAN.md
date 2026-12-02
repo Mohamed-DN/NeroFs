@@ -60,7 +60,7 @@ the owner.
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` plus workspace lints (`unwrap_used`, `expect_used`, `panic` denied in library code) | any warning |
 | Tests | `cargo test --workspace` (Linux x86_64; aarch64 from WP 1.0) | any failure |
 | Dependencies | `cargo deny check` (licenses, bans, advisories, sources) | denied license (GPL-2.0-only, CDDL, SSPL, BUSL, unknown), banned crate, known vulnerability, unknown registry |
-| Headers | `scripts/check-headers` | a source file without the SPDX + copyright (+ Plugin Exception for AGPL files) header |
+| Headers | `scripts/check-headers` | a Rust, shell or Python source file, or a workflow, without the SPDX + copyright (+ Plugin Exception for AGPL files) header |
 | Unsafe inventory | `scripts/check-unsafe` | an `unsafe` block outside the modules listed in `SECURITY_ARCHITECTURE.md` or without `// SAFETY:` |
 | Secrets | gitleaks | any finding not in the reviewed allow-list |
 | DCO | sign-off check on pull requests | a commit without `Signed-off-by` |

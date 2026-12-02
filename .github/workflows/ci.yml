@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
 # G1 automated integrity gate (docs/EXECUTION_PLAN.md §3.1).
 # Actions are pinned by commit SHA (tag in the comment); Dependabot proposes updates.
 name: ci
