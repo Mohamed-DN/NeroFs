@@ -1,0 +1,284 @@
+# WP-MB2 — ONC RPC/XDR, rpcbind, MOUNT v3 and the NFSv3 adapter
+
+- Lane / step: mini-beta lane MB-2 (`plan/phase-2/MINI-BETA.md` §2), pulled from step 3.1 (no
+  NLM/NSM) · Tags: `security`, `integrity`
+- Gates: G1, G2 (Opus reviewer), G3, **G4**, G5
+- Design sources: ADR-0003 (Tokio for protocol servers), ADR-0008 (zones), `MINI-BETA.md` §MB-2,
+  §3 (T-L1, T-L2, T-L6) and §7 (MB-Q1, MB-Q7: decided as recommended), `WP-MB1.md` (the handler
+  seam, R-MB1-22), `PROTOCOL_COMPATIBILITY.md` (PC-1, PC-8, PC-71, PC-72, PC-81, §6, §7),
+  `THREAT_MODEL.md` TM-MP-01..03, TM-AC-02/03, TM-RP-01, TM-RP-03, `RUST_TECHNOLOGY_EVALUATION.md`
+  (NFS row: own codec, nfsserve studied, not depended on; crypto: aws-lc-rs), RFC 5531 (ONC RPC
+  v2), RFC 4506 (XDR), RFC 1833 (rpcbind), RFC 1813 (NFSv3, appendix I MOUNT v3)
+- Crates: `nerofs-nfs` (edges: core, vfs, security), `nerofs-server` (composition root),
+  `nerofs-core` (config: `[[export]]`, protocol `rpcbind`)
+
+## Goal
+
+A Linux NFS client can talk RPC to NeroFS through the network gate: it finds the services through
+a minimal rpcbind, lists the exports its zone may see, and mounts one with MOUNT v3 to receive a
+MAC-protected root file handle, and nothing else works yet. Every byte parsed on the way is
+bounded and consumed exactly, no connection holds a slot after its peer stops reading, and a
+forged or foreign handle is refused. MB-2b (after MB-3 lands) adds the 22 NFSv3 procedures on
+top of the same seam.
+
+## Scope split
+
+| Part | Deliverable |
+|---|---|
+| **MB-2a** (this brief, implemented now) | XDR codec; RPC record marking, call and reply headers, AUTH_NULL and AUTH_SYS (squash, anonymous ids); the connection driver (bounded in-flight, per-reply write deadline); the file handle module (HMAC key file); MOUNT v3 (NULL, MNT, UMNT, UMNTALL, EXPORT, DUMP); rpcbind v2/v3/v4 (NULL, GETPORT, GETADDR); `[[export]]` config and `protocol = "rpcbind"`; the server opens the datasets and closes them (checkpoint) on SIGTERM; NFS program 100003 answers a stub NULL and `PROC_UNAVAIL` for the rest; fuzz targets `rpc_call`, `mount3_args`, `rpcbind_args` |
+| **MB-2b** (after MB-3) | NFSv3 procedures 0-21 (`MKNOD`: `NFS3ERR_NOTSUPP`), the VFS-to-`nfsstat3` table, WCC, write verifier, durable exclusive `CREATE`, the duplicate request cache (designed here, R-MB2-12), READDIR/READDIRPLUS with cookies, fuzz target `nfs3_args`, the Linux-client interop evidence is MB-4 |
+
+Out of scope for both: NLM, NSM, RPCSEC_GSS, UDP, portmap `SET`/`UNSET`/`CALLIT`/`DUMP`,
+AUTH_DH, MOUNT v1/v2, NFSv2, NFSv4, a mount of a sub-directory of an export, per-principal
+policy beyond owner/mode checks (the VFS owns those, MB-3).
+
+## Rulings (to be logged in `plan/DECISIONS.md` as R-MB2-n)
+
+### Crate layout and seams
+
+1. **R-MB2-1: layout.** `nerofs-nfs` holds everything protocol: `xdr` (reader, writer), `rpc`
+   (constants, call and reply headers, credentials), `record` (sans-io record-marking decoder and
+   encoder), `handle` (file handle, HMAC keys, key file), `export` (export table, the `Dataset`
+   trait, `PortTable`, `MountTable`), `program` (the `Program` trait, `RpcService`), `mount`,
+   `rpcbind`, `nfs` (the stub program MB-2b fills), `conn` (the asynchronous connection driver).
+   `nerofs-nfs` knows nothing of `nerofs-server`: the driver is generic over `AsyncRead +
+   AsyncWrite`, and `nerofs-server` adapts it to `ProtocolHandler` (`nfs_handler.rs`) and owns
+   dataset opening (`datasets.rs`). The decoders are pure functions on `&[u8]`, so the fuzz targets
+   call them directly. *Why:* the crate graph forbids `nfs -> server`; sans-io parsers are
+   testable and fuzzable without sockets. *Cost if wrong:* moving a module.
+2. **R-MB2-2: the `Dataset` trait is the only VFS surface `nerofs-nfs` sees.** `trait Dataset:
+   Send + Sync { fn id(&self) -> DatasetId; fn resolve_dir(&self, path: &[&str]) ->
+   Result<NodeRef>; }` with `NodeRef { ino, generation }`. `nerofs-server` implements it for the
+   real stack (`Vfs<BatchEngine<RedbBackend>, FsDir, NativeData>`, a newtype, because the orphan
+   rule forbids implementing a `nerofs-nfs` trait on a foreign type and `nerofs-nfs` may not name
+   the metadata engine). MB-2b extends the trait. *Why:* MB-3 changes the `nerofs-vfs`
+   signatures in parallel (a `Principal` on every call); the adapter that has to change is one
+   file in `nerofs-server`, not the protocol code. MB-2a uses `lookup` and `getattr` only; **no
+   change to `nerofs-vfs`** and no new VFS API is needed. *Cost if wrong:* a trait method.
+3. **R-MB2-3: the `Program` seam.** `trait Program: Send + Sync { fn number(&self) -> u32; fn
+   versions(&self) -> (u32, u32); fn call<'a>(&'a self, ctx: &'a CallCtx, procedure: u32, args:
+   &'a [u8]) -> ProgramFuture<'a>; }` returns `ProcOutcome::{Results(Vec<u8>), ProcUnavail,
+   GarbageArgs, SystemErr}`. `RpcService` is a list of programs; the `nfs` listener serves MOUNT
+   (100005) and NFS (100003), the `rpcbind` listener serves rpcbind (100000) only; a program a
+   listener does not serve is `PROG_UNAVAIL` there. MB-2b adds the procedures inside the NFS
+   program and nothing else changes. *Cost if wrong:* a trait change.
+4. **R-MB2-4: dependencies.** `nerofs-nfs`: `tokio` (same pin as the server; `io-util`, `time`,
+   `sync`, `rt`, `macros` for tests), `tracing` (audit events), `aws-lc-rs` (HMAC; MB-Q7 and
+   `RUST_TECHNOLOGY_EVALUATION.md` name it the single crypto provider). `nerofs-server` gains
+   edges to `nerofs-nfs`, `nerofs-vfs`, `nerofs-metadata`, `nerofs-storage`, `nerofs-journal`
+   (all allowed by `scripts/check-crate-graph.sh`). `aws-lc-sys` carries the `OpenSSL` licence
+   expression, which `deny.toml` does not allow: the exception is added for `aws-lc-sys` only,
+   with the reason (`LICENSE_COMPLIANCE.md` §2 is updated in the same commit). No `unsafe`.
+   *Cost if wrong:* a crate swap.
+
+### XDR
+
+5. **R-MB2-5: XDR API.** `XdrReader<'a>` over a `&[u8]`: `u32`, `i32`, `u64`, `i64`, `bool` (only 0
+   and 1), `enum_u32`, `fixed_opaque(n) -> &[u8]`, `opaque(max) -> &[u8]`, `string(max) ->
+   &[u8]` (bytes: NFS names are not UTF-8), `array_len(max, min_item_bytes) -> usize` (the count
+   times the smallest possible item must fit in the bytes that remain, so a hostile count cannot
+   cause a large allocation or a long loop), `remaining`, `finish()` (an error unless every byte
+   was consumed). Every length is checked against its bound and against `remaining` before any
+   slice, `Vec` or loop uses it; the reader never allocates (it returns slices). Padding bytes
+   must be zero (RFC 4506 §3.9 says they are; a strict decoder is canonical, which the round-trip
+   property test needs; a client that sends non-zero padding is refused with `GARBAGE_ARGS`).
+   `XdrWriter` builds into a `Vec<u8>` (`u32`, `u64`, `bool`, `fixed_opaque`, `opaque`, `string`)
+   and is infallible except that a variable item longer than `u32::MAX` is refused (unreachable in
+   practice, the type returns `Result`). *Cost if wrong:* a lenient flag.
+
+### Record marking, headers, authentication
+
+6. **R-MB2-6: record marking (RFC 5531 §11).** `RecordDecoder` is sans-io: `push(&mut self,
+   bytes) -> Result<(), RecordError>` and `next_record() -> Option<Vec<u8>>`. Limits: a record is
+   at most `MAX_RECORD_BYTES` = 1 MiB + 64 KiB (rtmax/wtmax 1 MiB, T-L6, plus header room: an
+   AUTH_SYS call header is at most about 850 bytes); a record has at most `MAX_FRAGMENTS` = 256
+   fragments; a zero-length fragment is legal (it counts toward the 256); the fragment length is
+   checked against the record cap **before** a byte of the fragment is accepted, and the buffer
+   grows only with bytes that actually arrived (a claimed 1 MiB fragment costs nothing until sent).
+   Any violation is fatal for the connection (the stream cannot be resynchronised): close, no
+   reply, one `warn` event. A record that has started must complete within `RECORD_TIMEOUT`
+   (30 s from its first byte): the slow-drip bound R-MB1-11 left to MB-2. *Cost if wrong:* a
+   constant.
+7. **R-MB2-7: call and reply headers.** `parse_call(&[u8]) -> Result<Call, CallError>` reads xid,
+   `mtype`, `rpcvers`, program, version, procedure, credential and verifier. Outcomes: a record too
+   short to hold the xid and the six words (24 bytes), or a `mtype` that is not CALL: no reply,
+   the record is dropped (a REPLY from a client is meaningless; a short record cannot be
+   answered), counted, and for a short record the connection is closed. `rpcvers != 2` answers
+   `MSG_DENIED / RPC_MISMATCH(2, 2)`. A credential or verifier whose body is longer than 400
+   bytes or than the record: `MSG_DENIED / AUTH_ERROR` with `AUTH_BADCRED` (credential) or
+   `AUTH_BADVERF` (verifier). Replies: `PROG_UNAVAIL`, `PROG_MISMATCH(low, high)`, `PROC_UNAVAIL`,
+   `GARBAGE_ARGS` (arguments that do not decode, **including trailing bytes**), `SYSTEM_ERR`
+   (an internal failure; never a panic, never a path in the message). Every reply carries an
+   AUTH_NULL verifier. Replies are built in one `Vec<u8>` and written as a single-fragment record.
+8. **R-MB2-8: credentials.** AUTH_NULL and AUTH_SYS are the only flavours. AUTH_SYS (RFC 5531
+   appendix A): `stamp`, `machinename` (at most 255 bytes), `uid`, `gid`, at most 16 `gids`, the
+   body consumed exactly; anything else (bad lengths, trailing bytes, 17 gids) is `AUTH_BADCRED`.
+   Any other flavour (AUTH_SHORT, AUTH_DH, RPCSEC_GSS, unknown) is `AUTH_BADCRED` too: there is no
+   downgrade and no guest fallback (PC-80). AUTH_NULL means the **anonymous** principal (the
+   export's `anon_uid`/`anon_gid`, never root) and is accepted on every procedure of MOUNT and
+   rpcbind. Root squash is applied by `Principal::squash(&ExportPolicy)`: with `root_squash` (the
+   default) uid 0 becomes `anon_uid`, gid 0 becomes `anon_gid`, and gid 0 is dropped from the
+   supplementary list; without it root stays root. The squash is done where the export is known
+   (MB-2b applies it on every NFS call; MB-2a applies and tests it for MOUNT's audit identity).
+   AUTH_SYS only travels over a listener bound to trusted zones (MB-1): the zone is the
+   trust (TM-AC-02, residual unchanged).
+9. **R-MB2-9: "authenticated" and the write deadline (R-MB1-22).** The connection is marked
+   authenticated (`AuthHandle`, which ends the seam's pre-auth idle timeout) when a **MNT
+   succeeded** in MB-2a, and in MB-2b when the first NFS procedure with a valid handle succeeded.
+   NULL, rpcbind calls, EXPORT, DUMP and refused MNTs never authenticate: an rpcbind
+   connection stays under the 30 s pre-auth idle timeout for its whole life. After
+   authentication the driver enforces: (a) **a write deadline per reply**, `REPLY_WRITE_TIMEOUT`
+   30 s for the whole record (not "per progress": a peer that reads one byte per second is
+   closed), applied also before authentication so that the total bound R2-M2 asked for exists;
+   (b) **an idle timeout** `POST_AUTH_IDLE_TIMEOUT` 1 800 s with no request in flight (Linux
+   clients reconnect transparently, RFC 5531 does not require connection persistence); (c) the
+   record timeout of R-MB2-6. All durations are fields of `ConnOptions` so tests use short ones;
+   the defaults are `(tune)` values for MB-4, constants (not config keys, R-1.1-3).
+10. **R-MB2-10: in-flight bound and back-pressure.** At most `MAX_INFLIGHT` = 16 requests per
+    connection are processed at once (a semaphore; the reader waits for a permit before reading
+    the next record, so TCP back-pressure reaches the client and nothing is dropped); the reply
+    queue is a bounded channel of the same size; a single writer task writes replies in
+    completion order (RPC matches by xid). Each request runs on its own task; VFS calls (MB-2b,
+    and the path resolution of MNT) go through `BlockingGate`, a process-wide semaphore of 64
+    permits around `spawn_blocking`, because the VFS is synchronous (I-34) and the Tokio blocking
+    pool is not bounded by the connection count. On server shutdown the reader stops, in-flight
+    requests finish, their replies are flushed (within the write deadline) and the task ends.
+
+### Handles
+
+11. **R-MB2-11: file handle (PC-1, MB-Q7).** 46 bytes:
+    `layout_version u8 (=1) | key_id u8 | dataset_id [16] | inode u64 BE | generation u32 BE |
+    mac [16]`. `mac` = HMAC-SHA-256 (`aws_lc_rs::hmac`) over the ASCII label `"NeroFS NFS
+    handle v1"` followed by the first 30 bytes, truncated to 16 bytes. Decoding: a length other
+    than 46, a `layout_version` other than 1, a `key_id` the dataset has no key for, an unknown
+    `dataset_id`, a zero inode or a failing MAC (verified with `hmac::verify`, constant time) is
+    `BadHandle` (NFS3ERR_BADHANDLE); the dataset id is read before the MAC only to pick the key
+    (it is not a secret). A handle that verifies but names a removed inode or a different
+    generation is `STALE` (MB-2b, from the VFS). **Keys are per dataset**, stored in
+    `<metadata_dir>/nfs-handle-keys` (so a restored dataset keeps its handles, and a handle from
+    dataset A is also refused by the key of dataset B): a text file of lines `<key_id 1..=255>
+    <64 hex digits>` (at most 4 lines); the first line signs, every line verifies (rotation:
+    prepend a line, restart; remove the old line after clients remounted). When the file does
+    not exist the server creates it (`create_new`, mode 0600, one random key of 32 bytes from
+    `OsRng`, file and directory fsynced). An existing file is refused with a message unless it is
+    a regular file (no symlink), its mode has no group or other bits, and every line parses (a
+    malformed or duplicate id, an all-zero key). Key bytes are never logged and live in
+    `hmac::Key` after parsing. The dataset id comes from `<metadata_dir>/dataset-id` (32 hex
+    digits, created the same way with `OsRng`) because `Vfs::open` takes it as input and the
+    metadata stamp refuses a different one. *Why:* the key must survive restarts (handles
+    outlive them, PC-1) and must not live in the config file that admins copy around. *Cost if
+    wrong:* the file name or location.
+
+### Duplicate request cache (design; built in MB-2b)
+
+12. **R-MB2-12: DRC.** One cache per server (shared by connections, so a reconnecting client
+    still hits it). Key: `(client IP canonical, xid, program, version, procedure, 64-bit keyed
+    hash of the argument bytes, principal uid and gid after squash)`; the hash is SipHash with a
+    per-process random key (`std::hash::RandomState`), so a client cannot craft collisions. Only
+    non-idempotent procedures are cached (SETATTR, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR,
+    RENAME, LINK); WRITE and COMMIT are idempotent and are re-executed. Entry states: `InProgress`
+    (a duplicate that arrives meanwhile is dropped, no second execution) and `Done(reply bytes)`
+    (a duplicate gets the stored reply). Bounds: 4 096 entries, 16 MiB of stored reply bytes, 256
+    entries per client IP, a reply over 64 KiB is not stored, entries expire after 120 s; eviction
+    is least recently used, never an `InProgress` entry. A cache miss is always safe (the
+    procedure runs again as it would for a client that never retried). MB-2a ships the key type and
+    its tests only if MB-2b needs the hook; the cache itself is MB-2b's. *Cost if wrong:* bounds.
+
+### Exports, zones, MOUNT, rpcbind
+
+13. **R-MB2-13: `[[export]]` keys (schema 2, additive).** `name` (required; `[a-z][a-z0-9_-]{0,31}`;
+    unique; the client mounts `/<name>`), `dataset` (required; must name a `[[dataset]]`), `path`
+    (default `"/"`; the export root inside the dataset: absolute, no empty, `.` or `..` component,
+    no NUL, each component at most 255 bytes, at most 1 024 bytes in all, no trailing slash except
+    the root), `zones` (required; 1..=64; each a known zone and **trusted**: an export is served
+    over AUTH_SYS), `root_squash` (default `true`), `anon_uid` and `anon_gid` (default 65534).
+    At most 256 exports. `[[export]]` in a schema-1 file gets the "needs config_version = 2"
+    message. Protocol value `rpcbind` is added next to `nfs`; it also requires trusted zones.
+    *Why:* MINI-BETA §MB-2 (`[[export]]` is "filled by MB-2"). *Cost if wrong:* pre-release key
+    renames.
+14. **R-MB2-14: how a connection's zone reaches export filtering.** The accepted connection
+    carries the zone the gate classified (`AcceptedConnection::zone`). The server adapter copies
+    it, the peer and local addresses and the listener name into `ConnContext`, and every
+    `Program::call` receives `&CallCtx` with it. `ExportTable::visible(zone)` is the only way
+    MOUNT lists or resolves exports: EXPORT lists the visible ones (the group list is empty: zone
+    names are not disclosed); MNT of a name that does not exist **and** of a name the caller's
+    zone may not see both answer `MNT3ERR_NOENT` (no existence oracle; audited with the real
+    reason). The zone name is never taken from the wire.
+15. **R-MB2-15: MOUNT v3 behaviour.** Only version 3 (`PROG_MISMATCH(3,3)` otherwise). MNT: the
+    path must equal `/<name>` of a visible export (one trailing `/` is ignored; no resolution of
+    `.`/`..`, no sub-directory mount: `NOENT`); the export root is resolved in the VFS at each MNT
+    (a removed or renamed export directory gives `NOENT`; a non-directory `NOTDIR`; a VFS failure
+    `IO`); the reply holds the 46-byte handle and `[AUTH_SYS]` as the flavour list. A `dirpath`
+    over 1 024 bytes is `GARBAGE_ARGS`. UMNT and UMNTALL change the mount list only. DUMP returns
+    the **caller's own** entries (host = the peer IP as text, never another client's: the mount
+    list is not disclosed across clients). The mount list is bounded (4 096 entries keyed by
+    peer IP and export name; when full MNT still succeeds and the entry is not recorded, counted).
+    The list is informational: nothing is authorised by it. Audit: every MNT writes target `audit`,
+    `event="mount"`, fields `listener`, `peer`, `zone`, `export`, `decision`, `reason` (allow at
+    `info`; deny at `warn`, rate limited like the gate's, R-MB1-24).
+16. **R-MB2-16: rpcbind (MB-Q1, minimal).** Versions 2, 3 and 4 on the same port, `rpcbind`
+    listeners only. v2 (portmap): NULL, GETPORT. v3 and v4: NULL, GETADDR. Everything else is
+    `PROC_UNAVAIL` (SET, UNSET, DUMP, CALLIT are absent: the registry is read-only and cannot
+    be used to register or to amplify). Only TCP exists (`prot = 6` / netid `tcp` and `tcp6`);
+    only program 100003 version 3 and 100005 version 3 are known; anything else answers port 0
+    (`""` for GETADDR), which is the protocol's "not registered". **Zone binding:** the answer is
+    the port of the first `nfs` listener, in config order, whose bound zones include the
+    caller's zone; none gives 0. Ports are filled into a `PortTable` after `Server::start` (port
+    0 listeners get their real port); until then answers are 0. GETADDR returns the universal
+    address `a.b.c.d.p1.p2` (or the IPv6 text form with `.p1.p2`) using the **local** address the
+    client connected to. Port 111 needs `CAP_NET_BIND_SERVICE`; tests use high ports; `rpcinfo` and
+    `mount` against 111 are MB-4. `AcceptedConnection` gains the `local` address for this.
+17. **R-MB2-17: NFS program stub.** Program 100003: version 3 only (`PROG_MISMATCH(3,3)`); procedure
+    0 answers; procedures 1..=21 answer `PROC_UNAVAIL`; others `PROC_UNAVAIL`. MB-2b replaces
+    the stub inside the same `Program`. It does **not** authenticate the connection (R-MB2-9).
+18. **R-MB2-18: datasets opened and closed by the server.** `serve` opens every `[[dataset]]`
+    before it binds a listener (journal recovery runs at open; a failure stops the start with
+    exit 1 and the dataset name), builds one `Dataset` per dataset and one export table, then
+    starts. After `Server::run` returns (drain finished or aborted) the server drops the handlers,
+    unwraps each dataset and calls `Vfs::close` (journal sync, apply, checkpoint); a dataset that
+    is still referenced is logged at `error` and skipped (the journal replays at the next open:
+    nothing is lost); a close error is logged and makes the exit status 1. `serve` no longer logs
+    "not opened by this build". Opening needs the blocking pool of `nerofs-storage`
+    (`BlockingPool`) as the `IoBackend` (the io_uring backend stays opt-in and unused here).
+    A dataset without a `[[export]]` is still opened (the admin configured it).
+19. **R-MB2-19: audit and logging of RPC errors.** Protocol errors (bad record, bad header) log at
+    `warn` with `peer`, `listener` and the reason only, rate limited (burst 20, 10 per second per
+    process, with `suppressed_before`); no payload bytes and no paths in logs (TM-MP-04).
+
+## Acceptance criteria
+
+1. XDR: every decoder bounds each length before use; a property test (random values, 20 000
+   cases) round-trips every type and every truncation of an encoding fails with an error, never a
+   panic; trailing bytes fail `finish`.
+2. Record marking: zero-length fragments, a maximum-size record, 256 fragments, 257 fragments (refused),
+   a fragment that would exceed the cap (refused before reading it), a truncated record (no
+   output, then the timeout), a record split across arbitrary read sizes (property test): all pass.
+3. Golden byte tests exist for every message type implemented (call header, each reply kind,
+   AUTH_SYS, record header, MOUNT NULL/MNT/UMNT/UMNTALL/EXPORT/DUMP arguments and results,
+   rpcbind NULL/GETPORT/GETADDR arguments and results, the file handle with a fixed key whose MAC was
+   computed independently).
+4. Forged (each of the 46 bytes changed), garbled (every shorter and longer length), foreign
+   (another dataset's key, an unknown dataset id) and zero-inode handles are refused; the key file
+   is created 0600, a group-readable file is refused, a symlink is refused, a malformed file is
+   refused.
+5. End to end over a real socket, from a trusted zone and from another trusted zone whose
+   export list differs: rpcbind returns the port only for a bound zone; EXPORT is filtered; MNT
+   of a visible export returns a handle that decodes to the export root; MNT of a hidden export is
+   `NOENT` and audited; AUTH_NULL, AUTH_SYS, a bad credential (`AUTH_BADCRED`), a wrong program,
+   version and procedure, garbage arguments, an `rpcvers` of 3: each gets the exact reply.
+6. R-MB1-22: a peer that never reads is closed by the per-reply write deadline, after
+   authentication too; a record that stalls after its first byte is closed by the record
+   timeout; the post-authentication idle timeout closes a silent authenticated connection.
+7. In-flight bound: with 16 requests blocked inside a program, the 17th record is not read until
+   one finishes (counter-based test).
+8. Server: SIGTERM closes every dataset (a second `serve` start after SIGTERM finds a checkpointed
+   dataset: no replay), a start with an unopenable dataset fails with exit 1.
+9. Fuzz targets `rpc_call`, `mount3_args` and `rpcbind_args`, 10 minutes each on the lab VM, no crash;
+   `THREAT_MODEL.md` TM-MP-01/02/03 (partly), TM-AC-02/03, TM-RP-01 (design), `PROTOCOL_COMPATIBILITY.md`
+   (PC-1, PC-81, §7 entries, MB-2a status) and `CONFIGURATION.md` updated.
+10. G1: fmt, clippy with and without `--all-features` (`-D warnings`), tests, `cargo deny` (both
+    manifests), headers, unsafe, crate graph, shellcheck for touched scripts, on the final commit.
+
+## Test list
+
+Filled in with the implementation (see the end of this file).
