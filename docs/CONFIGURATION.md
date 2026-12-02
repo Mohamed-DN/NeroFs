@@ -58,7 +58,7 @@ A connection is served only if the peer's zone is bound to the listener it reach
 4. Every decision is logged as a structured event with target `audit`, message
    `zone classification` and the fields `event` (`zone_classified`), `listener`, `peer`, `zone`,
    `trusted`, `decision` (`allow` or `deny`) and, for a deny, `reason` (`unknown_zone`,
-   `zone_not_bound`, `zone_not_trusted`). Allow is level `info`, deny is `warn`. (This is the
+   `zone_not_bound`, `zone_not_trusted`). Allow is level `info`, deny is `warn`. The `audit` target is always written at `info` and above, whatever `log.level` is; deny events are rate limited (20 in a burst, then 10 per second) and each carries `suppressed_before`, the number of denials left out since the previous one. A connection closed at a limit is its own event: `event` `connection_limited`, `decision` `deny`, `reason` `per_peer_limit` or `listener_limit`. (This is the
    interim audit record; the hash-chained audit stream replaces it later.)
 5. Only then are the per-listener connection limits checked, and the stream handed to the protocol.
 
@@ -86,7 +86,7 @@ A prefix needs its length, must have no host bits set (`192.168.1.5/24` is an er
 suggests `192.168.1.0/24`), may not carry an IPv6 zone id, and may not be an IPv4-mapped IPv6
 network (write the IPv4 network). The same network twice in one zone is accepted; the same network
 (equal prefix length) in two different zones is refused as ambiguous. A trusted zone may not contain
-a `/0` prefix.
+a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and `169.254.0.0/16` (self-assigned addresses; the arrival interface is not part of the match, so on a host with several networks any on-link neighbour could join). An untrusted zone may list them.
 
 ### `[[listener]]` (repeatable, at most 32)
 
@@ -98,12 +98,12 @@ a `/0` prefix.
 | `port` | integer 0-65535 | required | TCP port; `0` lets the OS choose (logged) |
 | `zones` | array of zone names | required | 1 to 64 zones whose peers may connect; every name must be a `[[zone]]`; an NFS listener needs every named zone to be `trusted` |
 | `max_connections` | integer ≥ 1 | `256` | Most simultaneous connections on this listener |
-| `max_connections_per_peer` | integer ≥ 1, ≤ `max_connections` | `16` | Most simultaneous connections from one peer address on this listener |
-| `pre_auth_idle_timeout_secs` | integer 1-3600 | `30` | A connection that stays silent this long before its protocol has authenticated it is closed |
+| `max_connections_per_peer` | integer ≥ 1, ≤ `max_connections` | `16` | Most simultaneous connections from one peer address on this listener (IPv6 peers are counted by their /64) |
+| `pre_auth_idle_timeout_secs` | integer 1-3600 | `30` | A connection that stays silent this long, or that a peer stops reading from, before its protocol has authenticated it is closed; once it fires, the connection stays failed |
 
 Two listeners may not use the same address and non-zero port. Only connections that passed the gate
 count against the limits, so a denied peer never uses a slot. The three limits are starting values
-(`(tune)`, `MINI-BETA.md` T-L6). The idle timeout stops silent connections; a client that sends one
+(`(tune)`, `MINI-BETA.md` T-L6). The idle timeout stops silent connections and peers that stop reading (reads and writes are both timed until the protocol marks the connection authenticated; the protocol must keep its own write deadline afterwards); a client that sends one
 byte per interval is bounded by the protocol parser's own request limits (MB-2).
 
 ### `[[dataset]]` (repeatable, at most 64)
@@ -119,6 +119,8 @@ The directories must be absolute, contain no `..`, and be pairwise separate: non
 inside another directory of the same or another dataset. In this release the file only declares
 datasets: `serve` validates and logs them but does not open them; the NFS composition (MB-2) opens
 them and closes them (journal sync, checkpoint) after the drain.
+
+Peers that are IPv4-compatible (`::a.b.c.d`) or NAT64 (`64:ff9b::/96`) addresses are classified as IPv6 and so never match an IPv4 rule (fail closed).
 
 ### Not in schema 2 yet
 

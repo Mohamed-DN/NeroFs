@@ -41,11 +41,12 @@ impl Cidr { pub fn parse(s: &str) -> Result<Self, CidrError>; pub fn contains(&s
 
 // nerofs-security
 pub struct ZoneInfo { pub name: Arc<str>, pub trusted: bool }   // ZoneInfo::unknown()
-pub trait Fabric: Send + Sync + Debug { fn classify(&self, peer: IpAddr) -> ZoneInfo; }
+pub trait Fabric: Send + Sync + Debug { fn classify(&self, conn: &PeerInfo) -> ZoneInfo; }
+pub struct PeerInfo { pub local: SocketAddr, pub peer: SocketAddr } // R-MB1-27
 pub struct StaticFabric; // StaticFabric::new(&[ZoneConfig]) -> Result<Self, FabricError>
 pub struct NetworkGate;  // NetworkGate::new(Arc<dyn Fabric>)
-impl NetworkGate { pub fn admit(&self, listener: &ListenerBinding, peer: IpAddr) -> Admission; }
-pub enum Admission { Allow(ZoneInfo), Deny(DenyReason /* Unknown | Unbound */) }
+impl NetworkGate { pub fn admit(&self, listener: &ListenerBinding, conn: &PeerInfo) -> Admission; }
+pub enum Admission { Allow(ZoneInfo), Deny { reason: DenyReason /* UnknownZone | ZoneNotBound | ZoneNotTrusted */, zone: ZoneInfo } }
 
 // nerofs-server (library)
 pub trait ProtocolHandler: Send + Sync + 'static { fn serve(&self, conn: AcceptedConnection) -> HandlerFuture; }
@@ -117,7 +118,7 @@ pub struct AcceptedConnection { pub stream: ConnStream, pub peer: SocketAddr, pu
    counter: the test handler counts `serve` entries and bytes read; for a denied connection whose
    client has already sent bytes both stay 0 after the server closed it, while the same client from
    a bound zone gives 1 entry and the bytes sent (positive control, so the counter is proven to
-   work). (c) By the server's own counters (`GateStats`): `denied_unknown` and `denied_unbound` rise,
+   work). (c) By the server's own counters (`GateStats`): `denied_unknown` and `denied_unbound` (which also counts a zone that is bound but not trusted) rise,
    `handled` does not. *Why:* ADR-0008 acceptance test 1. *Cost if wrong:* none known.
 9. **R-MB1-9: a denied or over-limit connection is closed by dropping the socket.** No banner, no
    reply, no read (if the client had sent data the kernel sends a reset). Denials are
@@ -162,8 +163,7 @@ pub struct AcceptedConnection { pub stream: ConnStream, pub peer: SocketAddr, pu
     `serve`. *Why:* a bare flag should not start a network service. *Cost if wrong:* an alias.
 16. **R-MB1-16: audit event.** One `tracing` event per accepted TCP connection, target `audit`,
     message `zone classification`, fields `event="zone_classified"`, `listener`, `peer` (IP only),
-    `zone`, `trusted`, `decision` (`allow` | `deny`), `reason` (`unknown_zone` | `zone_not_bound`,
-    present on deny). Allow is `info`, deny is `warn`. Counted as met for the lane by MINI-BETA
+    `zone`, `trusted`, `decision` (`allow` | `deny`), `reason` (`unknown_zone` | `zone_not_bound` | `zone_not_trusted`, present on deny; amended by R-MB1-21, R-MB1-24, R-MB1-25). Allow is `info`, deny is `warn`. Counted as met for the lane by MINI-BETA
     MB-Q2 and re-proven when the hash-chained stream exists. The test installs a capturing layer
     and asserts the fields. *Cost if wrong:* field names change with the audit stream.
 17. **R-MB1-17: wildcard binds are allowed, there is no default bind.** `address` is required
@@ -186,6 +186,54 @@ pub struct AcceptedConnection { pub stream: ConnStream, pub peer: SocketAddr, pu
     forms); the reference checks one bit at a time (naive) and `StaticFabric` uses masks.
     ≥ 10 000 tables; also: construction fails exactly when the reference finds an equal-network
     conflict between zones. *Cost if wrong:* more cases.
+
+### Fix round 1 rulings (G2 review `mb1-g2.md`, controller rulings)
+
+21. **R-MB1-21: the audit record is independent of `log.level`.** The subscriber installs a
+    per-target filter: everything at `log.level`, except target `audit`, which is always written at
+    `info` and above (`nerofs_server::log_targets`). Tested with the real filter and the real gate for
+    levels `error` to `trace`. *Why:* until the hash-chained stream exists (MB-Q2) this event is the
+    audit record; an operator quieting a noisy log must not lose it (G2 I-1). *Cost if wrong:* none.
+22. **R-MB1-22: the pre-authentication timeout also bounds writes and is sticky.** While a
+    connection is not authenticated, a write or flush that stays pending for
+    `pre_auth_idle_timeout_secs` fails with `TimedOut` (separate timer, reset by progress), so a peer
+    that stops reading is closed. Once the timeout has fired, every later read and write fails with
+    `TimedOut` (a handler cannot get a fresh window by retrying). **Obligation for MB-2:** after
+    authentication the seam enforces nothing; the NFS handler must keep its own write deadline per
+    reply (and test it with a peer that never reads), or a stalled authenticated client holds a
+    connection slot. Listed in TM-MP-02. *Cost if wrong:* none (G2 I-3, M-4).
+23. **R-MB1-23: no link-local prefix in a trusted zone.** `Config::validate` refuses a trusted zone
+    that contains a prefix overlapping `fe80::/10` or `169.254.0.0/16` (the prefix is inside, equal
+    to, or contains the range, so `fe00::/8` and `128.0.0.0/1` are refused too); untrusted zones may
+    list them. *Why:* link-local addresses are self-assigned and the arrival interface is not part of
+    a CIDR match, so on a multi-homed host any on-link neighbour of any interface could join the
+    trusted zone (G2 I-2). *Cost if wrong:* an admin who needs link-local NFS waits for an
+    interface-aware rule (the `PeerInfo` seam, R-MB1-27, carries the data for it).
+24. **R-MB1-24: deny events are rate limited, allow events are not.** A token bucket (burst 20,
+    10 per second, one for the gate) limits the deny events; each logged deny carries
+    `suppressed_before`, the number of denials not logged since the previous deny event. The
+    decision never depends on the limiter. *Why:* a peer that connects and closes at line rate must
+    not fill the log or make a log pipeline drop the allow events (G2 M-1). *Cost if wrong:* a
+    suppressed denial is counted in the next event and in `GateStats`, not lost.
+25. **R-MB1-25: a connection closed at a limit has its own audit event, and IPv6 peers are counted
+    by /64.** Event: target `audit`, `event="connection_limited"`, `decision="deny"`, `reason` =
+    `per_peer_limit` | `listener_limit` (the gate's earlier `allow` event for the same peer stays,
+    it was classified). The per-peer limit counts IPv6 peers by their /64, IPv4 by address
+    (G2 M-2, M-3).
+26. **R-MB1-26: accept errors.** `ConnectionAborted`, `ConnectionReset`, `Interrupted` and
+    `TimedOut` belong to one dead connection: no pause. Any other error (out of descriptors or
+    memory, unknown) is logged and the loop pauses 50 ms. No escalation for a persistent error
+    (G2 N-7, listed, not built).
+27. **R-MB1-27: `Fabric::classify` takes `&PeerInfo { local, peer }`** (both socket addresses of the
+    accepted connection, IPv6 scope id included, nothing else), amending R-MB1-6; `NetworkGate::admit`
+    takes the same. `StaticFabric` uses the canonical peer IP only; the local address and scope id
+    are for fabrics that distinguish interfaces (NeroNet) and for a later interface-aware rule.
+    `docs/NERONET_INTEGRATION.md` §3 points here. `AcceptedConnection::peer_ip()` returns the
+    canonical IP (G2 M-6, N-3).
+28. **R-MB1-28: the schema-2 fuzz seeds are not committed**: `fuzz/.gitignore` ignores `corpus/`
+    (the repo commits no corpus). The two seeds (the example and a full schema-2 file) are the
+    `FULL` constant of the config tests and `config/nerofs.example.toml`. CIDR prefixes with a
+    leading zero (`/08`) are refused (G2 N-1).
 
 ## Acceptance criteria
 
@@ -261,3 +309,28 @@ pub struct AcceptedConnection { pub stream: ConnStream, pub peer: SocketAddr, pu
   before logging; JSON logging; log level filtering.
 - `tests/cli.rs`: usage errors (bare `--config`, no command), schema-1 and schema-2 `check` cases,
   one refusal test per ADR-0008 config rule.
+
+### Added by fix round 1
+
+- core: `trusted_zones_may_not_overlap_link_local_ranges`; `/08`-style prefixes refused.
+- security: `deny_log_limiter_allows_a_burst_then_counts_what_it_suppresses`,
+  `denials_are_rate_limited_and_allows_are_not`.
+- server unit: `ipv6_peers_are_counted_by_their_slash_64`,
+  `the_per_peer_limit_holds_across_addresses_of_one_slash_64`,
+  `only_per_connection_accept_errors_skip_the_pause`.
+- server `tests/logging.rs`: level `error`/`warn`/`info`/`debug`/`trace` keep the audit events.
+- server `tests/gate.rs`: `denied_peers_are_reset_without_being_read` (data sent before the server
+  accepts; a reset, not a clean close, proves nothing was read),
+  `data_resets_the_timer_while_unauthenticated`, `authentication_ends_the_idle_timeout`,
+  `the_idle_timeout_is_sticky`, `a_peer_that_never_reads_is_closed_by_the_pre_auth_timeout`,
+  `start_refuses_an_edited_config_with_an_unknown_or_ambiguous_zone`; the bind-failure test now
+  checks that `first` closed; the dual-stack test prints SKIPPED (or fails with
+  `NEROFS_REQUIRE_IPV6`).
+- server `tests/process.rs`: `the_listening_socket_counter_sees_a_real_listener` (positive control).
+
+### G2 findings not fixed in this round
+- N-2 (`check` does not catch wildcard/dual-stack port clashes): needs OS knowledge; `serve` fails
+  all-or-nothing with a clear error.
+- N-7 (no escalation for a persistent accept error) and N-8 (very short trusted prefixes such as
+  `0.0.0.0/1`): policy choices for the owner; only the link-local overlap rule was ruled.
+- M-10 (deferred work tracking) is the controller's.

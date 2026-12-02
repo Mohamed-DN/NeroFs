@@ -43,6 +43,8 @@ pub struct Classification {
 }
 ```
 
+**As built in the mini-beta lane (WP-MB1 R-MB1-6, R-MB1-22): `nerofs_security::Fabric` is the synchronous classification seam, `fn classify(&self, conn: &PeerInfo) -> ZoneInfo`, where `PeerInfo { local, peer }` holds both socket addresses of the accepted connection (peer scope id included) and nothing else, so an implementation cannot read the stream. `StaticFabric` implements it today. The asynchronous `NetworkFabric` above (events, advertise, device identity, path, epoch) is the Phase 4 adapter that wraps a `Fabric`; `Classification` fields beyond the zone are added to `ZoneInfo` or a defaulted method then.**
+
 Implementations: `StaticFabric` (config-only CIDR rules; Phase 3, before the first protocol listener, ADR-0008),
 `NeroNetFabric` (Phase 4, after interface docs), and possibly adapters for other fabrics (WireGuard config, Tailscale/Headscale, NetBird) if
 the owner wants NeroFS usable outside the Nero ecosystem.

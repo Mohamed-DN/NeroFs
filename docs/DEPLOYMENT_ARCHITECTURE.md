@@ -108,7 +108,7 @@ After=network-online.target
 RequiresMountsFor=/var/lib/nerofs
 
 [Service]
-Type=notify
+Type=exec
 User=nerofs
 Group=nerofs
 ExecStart=/usr/local/bin/nerofs-server serve --config /etc/nerofs/nerofs.toml
@@ -155,7 +155,7 @@ WantedBy=multi-user.target
 ```
 
 Notes on the unit:
-- `Type=notify` requires the server to send `READY=1` only after journal recovery and listener bind (section 10). This is a requirement on the binary.
+- The unit is `Type=exec` until the server can send `READY=1` (sd_notify, not implemented in WP-MB1). `Type=notify` then requires the server to send `READY=1` only after journal recovery and listener bind (section 10). This is a requirement on the binary.
 - `TimeoutStopSec=120s` must be at least the drain budget in section 11. Otherwise systemd sends SIGKILL during checkpoint.
 - `MemoryDenyWriteExecute=` is intentionally not set here; enable it after the binary is verified not to need it.
 
