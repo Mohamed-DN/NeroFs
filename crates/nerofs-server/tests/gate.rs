@@ -41,6 +41,10 @@ enum Mode {
     WaitForShutdown,
     /// Never return and never look at shutdown.
     IgnoreShutdown,
+    /// Write until the write fails (the peer never reads).
+    WriteForever,
+    /// Read, and read again after the first error (is the timeout sticky?).
+    ReadTwice,
 }
 
 /// What the test handler observed: parser entries and bytes read (R-MB1-8).
@@ -120,6 +124,31 @@ impl ProtocolHandler for Counting {
                     let _ = conn.stream.shutdown().await;
                 }
                 Mode::IgnoreShutdown => pending::<()>().await,
+                Mode::WriteForever => {
+                    let chunk = [0u8; 65536];
+                    loop {
+                        match conn.stream.write_all(&chunk).await {
+                            Ok(()) => {
+                                st.bytes.fetch_add(chunk.len(), Ordering::SeqCst);
+                            }
+                            Err(e) => {
+                                st.errors.lock().unwrap().push(e.kind());
+                                break;
+                            }
+                        }
+                    }
+                }
+                Mode::ReadTwice => {
+                    let mut buf = [0u8; 16];
+                    for _ in 0..2 {
+                        match conn.stream.read(&mut buf).await {
+                            Err(e) => st.errors.lock().unwrap().push(e.kind()),
+                            Ok(n) => {
+                                st.bytes.fetch_add(n, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
             }
             st.active.fetch_sub(1, Ordering::SeqCst);
         })
@@ -159,11 +188,16 @@ fn config_with(listener_extra: &str) -> Config {
     Config::from_toml_str(&text).unwrap()
 }
 
-async fn start(config: &Config, mode: Mode, options: ServerOptions) -> (Running, Arc<State>) {
+async fn prepare(config: &Config, mode: Mode, options: ServerOptions) -> (Server, Arc<State>) {
     let (handler, state) = Counting::new(mode);
     let mut registry = HandlerRegistry::new();
     registry.register(Protocol::Nfs, Arc::new(handler));
     let server = Server::start(config, &registry, options).await.unwrap();
+    (server, state)
+}
+
+async fn start(config: &Config, mode: Mode, options: ServerOptions) -> (Running, Arc<State>) {
+    let (server, state) = prepare(config, mode, options).await;
     let addr = server.local_addrs()[0].1;
     let running = Running {
         addr,
@@ -259,16 +293,30 @@ async fn an_ipv4_peer_on_a_dual_stack_listener_is_classified_as_ipv4() {
     let mut registry = HandlerRegistry::new();
     registry.register(Protocol::Nfs, Arc::new(handler));
     let Ok(server) = Server::start(&config, &registry, ServerOptions::default()).await else {
+        assert!(
+            std::env::var_os("NEROFS_REQUIRE_IPV6").is_none(),
+            "NEROFS_REQUIRE_IPV6 is set but a listener on :: cannot start"
+        );
+        eprintln!("SKIPPED dual-stack test: no listener on :: (set NEROFS_REQUIRE_IPV6 to fail instead)");
         return;
     };
     let port = server.local_addrs()[0].1.port();
     let handle = server.shutdown_handle();
     let task = tokio::spawn(server.run());
     let target = SocketAddr::from(([127, 0, 0, 1], port));
-    if let Ok(mut c) = connect_from("127.0.0.2", target).await {
-        c.write_all(b"x").await.unwrap();
-        eventually("dual-stack peer served", || state.entries() == 1).await;
-        assert_eq!(state.zones.lock().unwrap().as_slice(), ["lan"]);
+    match connect_from("127.0.0.2", target).await {
+        Ok(mut c) => {
+            c.write_all(b"x").await.unwrap();
+            eventually("dual-stack peer served", || state.entries() == 1).await;
+            assert_eq!(state.zones.lock().unwrap().as_slice(), ["lan"]);
+        }
+        Err(e) => {
+            assert!(
+                std::env::var_os("NEROFS_REQUIRE_IPV6").is_none(),
+                "NEROFS_REQUIRE_IPV6 is set but the connect failed: {e}"
+            );
+            eprintln!("SKIPPED dual-stack test: connect failed ({e})");
+        }
     }
     handle.shutdown();
     task.await.unwrap();
@@ -337,8 +385,13 @@ async fn a_listener_without_a_handler_does_not_start() {
 async fn a_failed_bind_leaves_no_listener_open() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
+    // A free port for `first`, found by binding and releasing one.
+    let first_port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
     let text = format!(
-        "{ZONES}\n[[listener]]\nname = \"first\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n\n[[listener]]\nname = \"second\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = {port}\nzones = [\"lan\"]\n"
+        "{ZONES}\n[[listener]]\nname = \"first\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = {first_port}\nzones = [\"lan\"]\n\n[[listener]]\nname = \"second\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = {port}\nzones = [\"lan\"]\n"
     );
     let config = Config::from_toml_str(&text).unwrap();
     let (handler, _) = Counting::new(Mode::ReadAll);
@@ -349,6 +402,11 @@ async fn a_failed_bind_leaves_no_listener_open() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Io);
     assert!(err.to_string().contains("\"second\""), "{err}");
+    // `first` was bound before `second` failed, and is closed again.
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", first_port)).is_err(),
+        "the first listener stayed open after the failed start"
+    );
 }
 
 #[tokio::test]
@@ -408,7 +466,7 @@ async fn a_silent_connection_is_closed_after_the_pre_auth_idle_timeout() {
 }
 
 #[tokio::test]
-async fn data_resets_the_timer_and_authentication_ends_it() {
+async fn authentication_ends_the_idle_timeout() {
     let config = config_with("pre_auth_idle_timeout_secs = 1\n");
     let (srv, state) = start(&config, Mode::AuthAfterFirstByte, ServerOptions::default()).await;
     let mut client = connect_from("127.0.0.2", srv.addr).await.unwrap();
@@ -476,4 +534,111 @@ async fn a_handler_that_ignores_shutdown_is_aborted_after_the_drain_timeout() {
         t0.elapsed()
     );
     assert_closed(&mut client).await;
+}
+
+#[tokio::test]
+async fn data_resets_the_timer_while_unauthenticated() {
+    let config = config_with("pre_auth_idle_timeout_secs = 1\n");
+    let (srv, state) = start(&config, Mode::ReadAll, ServerOptions::default()).await;
+    let mut client = connect_from("127.0.0.2", srv.addr).await.unwrap();
+    // One byte every 600 ms for 3 s: never silent for the full second.
+    for _ in 0..5 {
+        client.write_all(b"x").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    assert!(state.errors().is_empty(), "{:?}", state.errors());
+    assert_eq!(state.bytes(), 5);
+    assert_eq!(state.active(), 1);
+    // ... and then silence does time out.
+    eventually("idle after the last byte", || !state.errors().is_empty()).await;
+    assert_eq!(state.errors(), [io::ErrorKind::TimedOut]);
+    srv.handle.shutdown();
+    srv.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_idle_timeout_is_sticky() {
+    let config = config_with("pre_auth_idle_timeout_secs = 1\n");
+    let (srv, state) = start(&config, Mode::ReadTwice, ServerOptions::default()).await;
+    let t0 = Instant::now();
+    let _client = connect_from("127.0.0.2", srv.addr).await.unwrap();
+    eventually("both reads failed", || state.errors().len() == 2).await;
+    assert_eq!(
+        state.errors(),
+        [io::ErrorKind::TimedOut, io::ErrorKind::TimedOut]
+    );
+    // The second read failed at once; a fresh window would have taken another second.
+    assert!(t0.elapsed() < Duration::from_millis(1700), "{:?}", t0.elapsed());
+    srv.handle.shutdown();
+    srv.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_peer_that_never_reads_is_closed_by_the_pre_auth_timeout() {
+    let config = config_with("pre_auth_idle_timeout_secs = 1\n");
+    let (srv, state) = start(&config, Mode::WriteForever, ServerOptions::default()).await;
+    // The client connects and never reads: its receive window fills up.
+    let _client = connect_from("127.0.0.2", srv.addr).await.unwrap();
+    eventually("write timeout", || !state.errors().is_empty()).await;
+    assert_eq!(state.errors(), [io::ErrorKind::TimedOut]);
+    assert!(state.bytes() > 0, "the handler never managed a write");
+    eventually("slot released", || state.active() == 0).await;
+    srv.handle.shutdown();
+    srv.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn denied_peers_are_reset_without_being_read() {
+    // The data is in the kernel's receive buffer before the server accepts anything. Closing a
+    // socket with unread data sends a reset; had anything read it (a header sniff, a peek), the
+    // close would be a clean FIN. So a reset proves the server read nothing (M-7).
+    let (server, state) = prepare(&config_with(""), Mode::ReadAll, ServerOptions::default()).await;
+    let addr = server.local_addrs()[0].1;
+    let stats = server.stats();
+    let handle = server.shutdown_handle();
+    let mut clients = Vec::new();
+    for src in ["127.0.0.3", "127.0.0.5", "127.0.0.4"] {
+        let mut c = connect_from(src, addr).await.unwrap();
+        c.write_all(&[0xCD; 64]).await.unwrap();
+        clients.push(c);
+    }
+    let task = tokio::spawn(server.run());
+    for c in &mut clients {
+        let mut buf = [0u8; 8];
+        let r = tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf))
+            .await
+            .expect("not closed");
+        assert_eq!(
+            r.unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset,
+            "a denied peer's data was consumed (clean close instead of reset)"
+        );
+    }
+    assert_eq!(state.entries(), 0);
+    assert_eq!(stats.snapshot().denied_unknown + stats.snapshot().denied_unbound, 3);
+    handle.shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn start_refuses_an_edited_config_with_an_unknown_or_ambiguous_zone() {
+    let (handler, _) = Counting::new(Mode::ReadAll);
+    let mut registry = HandlerRegistry::new();
+    registry.register(Protocol::Nfs, Arc::new(handler));
+    let mut config = config_with("");
+    config.listeners[0].zones.push("lna".to_owned());
+    let err = Server::start(&config, &registry, ServerOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidConfig);
+    assert!(err.to_string().contains("unknown zone \"lna\""), "{err}");
+
+    let mut config = config_with("");
+    let lan = config.zones[0].cidrs.clone();
+    config.zones[1].cidrs = lan;
+    let err = Server::start(&config, &registry, ServerOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidConfig);
+    assert!(err.to_string().contains("ambiguous"), "{err}");
 }

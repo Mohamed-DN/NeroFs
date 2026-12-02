@@ -18,5 +18,7 @@
 mod fabric;
 mod gate;
 
-pub use fabric::{Fabric, FabricError, StaticFabric, ZoneInfo};
-pub use gate::{Admission, DenyReason, ListenerBinding, NetworkGate};
+pub use fabric::{Fabric, FabricError, PeerInfo, StaticFabric, ZoneInfo};
+pub use gate::{
+    Admission, DENY_LOG_BURST, DENY_LOG_PER_SECOND, DenyReason, ListenerBinding, NetworkGate,
+};

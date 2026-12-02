@@ -12,12 +12,12 @@
     reason = "test helpers; a failure is a failed test"
 )]
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use nerofs_core::config::ZoneConfig;
 use nerofs_core::net::Cidr;
 use nerofs_core::rand::{Rng, SeededRng};
-use nerofs_security::{Fabric, FabricError, StaticFabric};
+use nerofs_security::{Fabric, FabricError, PeerInfo, StaticFabric};
 
 const TABLES: u64 = 12_000;
 const PEERS_PER_TABLE: usize = 16;
@@ -268,7 +268,10 @@ fn classification_agrees_with_the_reference_over_random_tables() -> R {
                     nested += 1;
                 }
                 for ip in peers(&mut rng, &zones)? {
-                    let got = fabric.classify(ip);
+                    let got = fabric.classify(&PeerInfo::new(
+                        SocketAddr::from(([10, 0, 0, 1], 2049)),
+                        SocketAddr::new(ip, 40000),
+                    ));
                     let want = reference(&zones, ip);
                     assert_eq!(&*got.name, want.as_str(), "case {case}: {ip} in {zones:?}");
                     if want == "unknown" {

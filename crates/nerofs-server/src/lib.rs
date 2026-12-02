@@ -21,11 +21,13 @@
 //!    given to the protocol handler.
 
 mod conn;
+mod logging;
 mod server;
 
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };
+pub use logging::{AUDIT_TARGET, level_filter, log_targets};
 pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,
 };

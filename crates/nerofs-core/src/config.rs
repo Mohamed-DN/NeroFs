@@ -506,6 +506,13 @@ fn check_count(table: &str, count: usize, max: usize) -> Result<(), ConfigError>
     Ok(())
 }
 
+/// The link-local range `cidr` overlaps, if any (IPv6 `fe80::/10`, IPv4 `169.254.0.0/16`).
+fn link_local_overlap(cidr: &Cidr) -> Option<&'static str> {
+    ["fe80::/10", "169.254.0.0/16"].into_iter().find(|text| {
+        Cidr::parse(text).is_ok_and(|ll| cidr.contains(ll.addr()) || ll.contains(cidr.addr()))
+    })
+}
+
 fn validate_zones(zones: &[ZoneConfig]) -> Result<(), ConfigError> {
     check_count("zone", zones.len(), MAX_ZONES)?;
     let mut seen = BTreeSet::new();
@@ -535,6 +542,14 @@ fn validate_zones(zones: &[ZoneConfig]) -> Result<(), ConfigError> {
             if zone.trusted && cidr.prefix_len() == 0 {
                 return Err(ConfigError::new(format!(
                     "zone \"{}\": a trusted zone may not contain {cidr} (that is every address; trust a specific network instead)",
+                    zone.name
+                )));
+            }
+            if zone.trusted
+                && let Some(link_local) = link_local_overlap(cidr)
+            {
+                return Err(ConfigError::new(format!(
+                    "zone \"{}\": a trusted zone may not contain {cidr}, which overlaps the link-local range {link_local} (link-local addresses are self-assigned and the interface is not part of the match, so any on-link host could join; use a routed network)",
                     zone.name
                 )));
             }
@@ -1101,6 +1116,30 @@ data_dir = \"/srv/nerofs/data/main\"
         assert!(e.contains("cidrs must list"), "{e}");
         let e = refused("[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.1/8\"]\n");
         assert!(e.contains("host bits"), "{e}");
+    }
+
+    #[test]
+    fn trusted_zones_may_not_overlap_link_local_ranges() {
+        for cidr in ["fe80::/10", "fe80::/64", "fe80::1/128", "fe00::/8", "fc00::/6", "169.254.0.0/16", "169.254.7.0/24", "169.254.0.0/15", "128.0.0.0/1"] {
+            let e = refused(&format!("[[zone]]
+name = \"a\"
+trusted = true
+cidrs = [\"{cidr}\"]
+"));
+            assert!(e.contains("link-local"), "{cidr}: {e}");
+            // An untrusted zone may list it.
+            Config::from_toml_str(&v2(&format!("[[zone]]
+name = \"a\"
+cidrs = [\"{cidr}\"]
+"))).unwrap();
+        }
+        for cidr in ["fd00::/8", "fec0::/10", "169.253.0.0/16", "169.255.0.0/16", "192.168.1.0/24"] {
+            Config::from_toml_str(&v2(&format!("[[zone]]
+name = \"a\"
+trusted = true
+cidrs = [\"{cidr}\"]
+"))).unwrap();
+        }
     }
 
     #[test]

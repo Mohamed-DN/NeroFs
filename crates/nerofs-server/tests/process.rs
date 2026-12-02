@@ -103,7 +103,10 @@ impl Serving {
 fn listening_sockets(pid: u32) -> io::Result<usize> {
     let mut inodes = std::collections::HashSet::new();
     for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
-        let target = std::fs::read_link(entry?.path())?;
+        // A descriptor closed by another thread between listing and reading is simply gone.
+        let Ok(target) = entry.and_then(|e| std::fs::read_link(e.path())) else {
+            continue;
+        };
         if let Some(inode) = target
             .to_string_lossy()
             .strip_prefix("socket:[")
@@ -211,5 +214,16 @@ fn log_level_filters_messages() -> io::Result<()> {
         s.lines.try_iter().next().is_none(),
         "info leaked at level error"
     );
+    Ok(())
+}
+
+/// Positive control for `listening_sockets`: it must see a socket this test process listens on,
+/// or the "default config opens nothing" test could pass on a parsing bug.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_listening_socket_counter_sees_a_real_listener() -> io::Result<()> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    assert!(listening_sockets(std::process::id())? >= 1);
+    drop(listener);
     Ok(())
 }

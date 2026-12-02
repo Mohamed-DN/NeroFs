@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use nerofs_core::config::{UNKNOWN_ZONE, ZoneConfig};
@@ -38,15 +38,50 @@ impl ZoneInfo {
     }
 }
 
+/// What the network gate knows about a connection before it reads anything: both ends of the
+/// accepted socket. The local address tells a fabric which interface or network the peer arrived
+/// on; the peer address carries the IPv6 scope id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerInfo {
+    /// The address the connection was accepted on.
+    pub local: SocketAddr,
+    /// The peer's socket address (scope id included for IPv6).
+    pub peer: SocketAddr,
+}
+
+impl PeerInfo {
+    /// A connection from `peer` to `local`.
+    #[must_use]
+    pub const fn new(local: SocketAddr, peer: SocketAddr) -> Self {
+        Self { local, peer }
+    }
+
+    /// The peer's IP address with an IPv4-mapped IPv6 form reduced to IPv4.
+    #[must_use]
+    pub fn peer_ip(&self) -> IpAddr {
+        canonical(self.peer.ip())
+    }
+
+    /// The IPv6 scope id of the peer (0 for IPv4 or when absent).
+    #[must_use]
+    pub const fn peer_scope_id(&self) -> u32 {
+        match self.peer {
+            SocketAddr::V6(v6) => v6.scope_id(),
+            SocketAddr::V4(_) => 0,
+        }
+    }
+}
+
 /// Classifies the address of a connecting peer into a zone.
 ///
 /// The one seam between the network gate and a fabric: `StaticFabric` (config-only CIDR rules)
-/// today, `NeroNetFabric` in Phase 4 (`docs/NERONET_INTEGRATION.md`). It takes an address and
-/// nothing else, so an implementation cannot read from the connection; it must answer without
+/// today, `NeroNetFabric` in Phase 4 (`docs/NERONET_INTEGRATION.md`). It takes the two socket
+/// addresses and nothing else, so an implementation cannot read from the connection; it must answer without
 /// blocking (no I/O on the accept path).
 pub trait Fabric: Send + Sync + fmt::Debug {
     /// The zone of `peer`. An address the fabric cannot place is [`ZoneInfo::unknown`].
-    fn classify(&self, peer: IpAddr) -> ZoneInfo;
+    fn classify(&self, conn: &PeerInfo) -> ZoneInfo;
 }
 
 /// Why a [`StaticFabric`] could not be built.
@@ -160,8 +195,8 @@ impl StaticFabric {
 }
 
 impl Fabric for StaticFabric {
-    fn classify(&self, peer: IpAddr) -> ZoneInfo {
-        let peer = canonical(peer);
+    fn classify(&self, conn: &PeerInfo) -> ZoneInfo {
+        let peer = conn.peer_ip();
         self.rules
             .iter()
             .find(|r| r.cidr.contains(peer))
@@ -171,12 +206,12 @@ impl Fabric for StaticFabric {
 
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
+    use std::net::{IpAddr, SocketAddr};
 
     use nerofs_core::config::ZoneConfig;
     use nerofs_core::net::Cidr;
 
-    use super::{Fabric, FabricError, StaticFabric, ZoneInfo};
+    use super::{Fabric, FabricError, PeerInfo, StaticFabric, ZoneInfo};
 
     fn zone(name: &str, trusted: bool, cidrs: &[&str]) -> ZoneConfig {
         ZoneConfig::new(
@@ -186,8 +221,16 @@ mod tests {
         )
     }
 
+    fn info(ip: &str) -> PeerInfo {
+        let ip: IpAddr = ip.parse().unwrap();
+        PeerInfo::new(
+            SocketAddr::from(([127, 0, 0, 1], 2049)),
+            SocketAddr::new(ip, 40000),
+        )
+    }
+
     fn name(f: &StaticFabric, ip: &str) -> String {
-        f.classify(ip.parse::<IpAddr>().unwrap()).name.to_string()
+        f.classify(&info(ip)).name.to_string()
     }
 
     #[test]
@@ -204,8 +247,8 @@ mod tests {
         assert_eq!(name(&f, "10.1.2.9"), "rack");
         assert_eq!(name(&f, "10.1.2.3"), "host");
         assert_eq!(name(&f, "fd12::1"), "rack");
-        assert!(f.classify("10.1.2.3".parse().unwrap()).trusted);
-        assert!(!f.classify("10.1.2.4".parse().unwrap()).trusted);
+        assert!(f.classify(&info("10.1.2.3")).trusted);
+        assert!(!f.classify(&info("10.1.2.4")).trusted);
     }
 
     #[test]
@@ -222,12 +265,12 @@ mod tests {
     #[test]
     fn unmatched_peers_are_unknown_and_untrusted() {
         let f = StaticFabric::new(&[zone("lan", true, &["192.168.1.0/24"])]).unwrap();
-        let z = f.classify("8.8.8.8".parse().unwrap());
+        let z = f.classify(&info("8.8.8.8"));
         assert!(z.is_unknown() && !z.trusted);
         assert_eq!(z, ZoneInfo::unknown());
-        assert!(f.classify("2001:db8::1".parse().unwrap()).is_unknown());
+        assert!(f.classify(&info("2001:db8::1")).is_unknown());
         let empty = StaticFabric::new(&[]).unwrap();
-        assert!(empty.classify("127.0.0.1".parse().unwrap()).is_unknown());
+        assert!(empty.classify(&info("127.0.0.1")).is_unknown());
         assert_eq!(empty.rule_count(), 0);
     }
 

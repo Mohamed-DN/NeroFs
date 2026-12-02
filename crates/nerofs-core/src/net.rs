@@ -66,6 +66,7 @@ impl Cidr {
         if prefix_text.is_empty()
             || prefix_text.len() > 3
             || !prefix_text.bytes().all(|b| b.is_ascii_digit())
+            || (prefix_text.len() > 1 && prefix_text.starts_with('0'))
         {
             return Err(CidrError::new(format!(
                 "`{text}`: `{prefix_text}` is not a prefix length"
@@ -223,7 +224,8 @@ mod tests {
             ("192.168.1.0/ 8", "not a prefix length"),
             ("192.168.1.0/+8", "not a prefix length"),
             ("192.168.1.0/-1", "not a prefix length"),
-            ("192.168.1.0/033333", "not a prefix length"),
+            ("10.0.0.0/08", "not a prefix length"),
+            ("10.0.0.0/00", "not a prefix length"),
             ("192.168.1.0/33", "larger than 32"),
             ("::/129", "larger than 128"),
             ("192.168.1.5/24", "host bits"),

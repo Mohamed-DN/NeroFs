@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nerofs_core::config::{Config, ListenerConfig};
-use nerofs_core::net::canonical;
 use nerofs_core::{Error, ErrorKind, Result};
-use nerofs_security::{Admission, DenyReason, ListenerBinding, NetworkGate, StaticFabric};
+use nerofs_security::{
+    Admission, DenyReason, ListenerBinding, NetworkGate, PeerInfo, StaticFabric,
+};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -290,6 +291,22 @@ async fn bind(
     })
 }
 
+/// Which limit closed a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitKind {
+    PerPeer,
+    Listener,
+}
+
+/// The key the per-peer limit counts by: the address itself for IPv4, the /64 network for IPv6
+/// (a host with a /64 can pick as many addresses as it likes, R-MB1-23).
+fn peer_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 /// Connection counts of one listener (only connections that passed the gate are counted).
 #[derive(Debug, Default)]
 struct Limits {
@@ -309,15 +326,19 @@ impl Limits {
         peer: IpAddr,
         max_total: usize,
         max_per_peer: usize,
-    ) -> Option<Slot> {
+    ) -> Result<Slot, LimitKind> {
+        let peer = peer_key(peer);
         let mut per_peer = self.per_peer.lock().unwrap_or_else(PoisonError::into_inner);
         let used = per_peer.get(&peer).copied().unwrap_or(0);
-        if used >= max_per_peer || self.total.load(Ordering::Acquire) >= max_total {
-            return None;
+        if used >= max_per_peer {
+            return Err(LimitKind::PerPeer);
+        }
+        if self.total.load(Ordering::Acquire) >= max_total {
+            return Err(LimitKind::Listener);
         }
         per_peer.insert(peer, used.saturating_add(1));
         self.total.fetch_add(1, Ordering::AcqRel);
-        Some(Slot {
+        Ok(Slot {
             limits: Arc::clone(self),
             peer,
         })
@@ -344,6 +365,12 @@ impl Drop for Slot {
 async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     // A closed channel (the server is gone) also means stop.
     let _ = rx.wait_for(|stopping| *stopping).await;
+}
+
+/// Errors of `accept` that belong to one dead connection, not to the listener.
+fn is_per_connection_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, TimedOut};
+    matches!(e.kind(), ConnectionAborted | ConnectionReset | Interrupted | TimedOut)
 }
 
 /// Runs one listener until shutdown, then drains; returns how many connections were aborted.
@@ -373,7 +400,11 @@ async fn accept_loop(
                 }
                 Err(e) => {
                     tracing::warn!(listener = %listener.name, error = %e, "accept failed");
-                    tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+                    // A connection that died before accept returned says nothing about the
+                    // listener: no pause. Anything else (out of descriptors or memory) backs off.
+                    if !is_per_connection_error(&e) {
+                        tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+                    }
                 }
             },
         }
@@ -406,8 +437,11 @@ fn admit(
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
 ) {
-    let ip = canonical(peer.ip());
-    let zone = match gate.admit(&listener.binding, ip) {
+    // Both addresses come from the accepted socket; nothing is read.
+    let local = stream.local_addr().unwrap_or(listener.local);
+    let info = PeerInfo::new(local, peer);
+    let ip = info.peer_ip();
+    let zone = match gate.admit(&listener.binding, &info) {
         Admission::Allow(zone) => zone,
         Admission::Deny { reason, .. } => {
             let counter = if reason == DenyReason::UnknownZone {
@@ -421,20 +455,30 @@ fn admit(
             return;
         }
     };
-    let Some(slot) =
-        listener
-            .limits
-            .try_acquire(ip, listener.max_connections, listener.max_per_peer)
-    else {
+    let slot = match listener
+        .limits
+        .try_acquire(ip, listener.max_connections, listener.max_per_peer)
+    {
+        Ok(slot) => slot,
+        Err(kind) => {
         stats.limited.fetch_add(1, Ordering::Relaxed);
+        // The gate already logged this peer as allowed; the closure is its own audit event.
         tracing::warn!(
+            target: "audit",
+            event = "connection_limited",
             listener = %listener.name,
             peer = %ip,
             zone = %zone.name,
-            "connection limit reached; closing"
+            decision = "deny",
+            reason = match kind {
+                LimitKind::PerPeer => "per_peer_limit",
+                LimitKind::Listener => "listener_limit",
+            },
+            "connection limit reached"
         );
         drop(stream);
         return;
+        }
     };
     stats.handled.fetch_add(1, Ordering::Relaxed);
     let conn = AcceptedConnection {
@@ -449,4 +493,52 @@ fn admit(
         let _slot = slot;
         handler.serve(conn).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::{LimitKind, Limits, is_per_connection_error, peer_key};
+    use std::sync::Arc;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn ipv6_peers_are_counted_by_their_slash_64() {
+        assert_eq!(peer_key(ip("2001:db8:1:2:aaaa:bbbb:cccc:dddd")), ip("2001:db8:1:2::"));
+        assert_eq!(peer_key(ip("2001:db8:1:2::1")), peer_key(ip("2001:db8:1:2:ffff::9")));
+        assert_ne!(peer_key(ip("2001:db8:1:2::1")), peer_key(ip("2001:db8:1:3::1")));
+        assert_eq!(peer_key(ip("192.168.1.9")), ip("192.168.1.9"));
+    }
+
+    #[test]
+    fn the_per_peer_limit_holds_across_addresses_of_one_slash_64() {
+        let limits = Arc::new(Limits::default());
+        let a = limits.try_acquire(ip("2001:db8::1"), 100, 2).unwrap();
+        let _b = limits.try_acquire(ip("2001:db8::2"), 100, 2).unwrap();
+        assert_eq!(
+            limits.try_acquire(ip("2001:db8::3"), 100, 2).err(),
+            Some(LimitKind::PerPeer)
+        );
+        // Another /64 and the listener-wide limit.
+        let _c = limits.try_acquire(ip("2001:db8:0:1::1"), 3, 2).unwrap();
+        assert_eq!(
+            limits.try_acquire(ip("2001:db8:0:2::1"), 3, 2).err(),
+            Some(LimitKind::Listener)
+        );
+        drop(a);
+        limits.try_acquire(ip("2001:db8::4"), 100, 2).unwrap();
+    }
+
+    #[test]
+    fn only_per_connection_accept_errors_skip_the_pause() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_per_connection_error(&Error::from(ErrorKind::ConnectionAborted)));
+        assert!(is_per_connection_error(&Error::from(ErrorKind::ConnectionReset)));
+        assert!(!is_per_connection_error(&Error::from(ErrorKind::OutOfMemory)));
+        assert!(!is_per_connection_error(&Error::from_raw_os_error(24))); // EMFILE
+    }
 }

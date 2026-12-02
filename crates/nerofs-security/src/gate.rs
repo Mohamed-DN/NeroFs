@@ -6,13 +6,12 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use nerofs_core::config::UNKNOWN_ZONE;
-use nerofs_core::net::canonical;
 
-use crate::fabric::{Fabric, FabricError, ZoneInfo};
+use crate::fabric::{Fabric, FabricError, PeerInfo, ZoneInfo};
 
 /// The zones one listener serves.
 #[derive(Debug, Clone)]
@@ -115,22 +114,86 @@ impl Admission {
 #[derive(Debug, Clone)]
 pub struct NetworkGate {
     fabric: Arc<dyn Fabric>,
+    deny_log: Arc<DenyLogLimiter>,
+}
+
+/// Most deny events logged in a burst (R-MB1-21).
+pub const DENY_LOG_BURST: u32 = 20;
+/// Deny events logged per second once the burst is used up.
+pub const DENY_LOG_PER_SECOND: u32 = 10;
+
+/// Token bucket for the deny events: a peer that connects and closes at line rate must not flood
+/// the log (and make a log pipeline drop the allow events with it). Suppressed denials are
+/// counted and the count is written with the next event that gets through.
+#[derive(Debug)]
+struct DenyLogLimiter {
+    burst: f64,
+    per_second: f64,
+    state: Mutex<Bucket>,
+}
+
+#[derive(Debug)]
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+    suppressed: u64,
+}
+
+impl DenyLogLimiter {
+    fn new(burst: u32, per_second: u32, now: Instant) -> Self {
+        Self {
+            burst: f64::from(burst),
+            per_second: f64::from(per_second),
+            state: Mutex::new(Bucket {
+                tokens: f64::from(burst),
+                last: now,
+                suppressed: 0,
+            }),
+        }
+    }
+
+    /// `Some(n)`: log this denial (n denials were suppressed since the last logged one);
+    /// `None`: suppress it.
+    fn check(&self, now: Instant) -> Option<u64> {
+        let mut b = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+        b.last = now;
+        b.tokens = (b.tokens + elapsed * self.per_second).min(self.burst);
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            Some(std::mem::take(&mut b.suppressed))
+        } else {
+            b.suppressed = b.suppressed.saturating_add(1);
+            None
+        }
+    }
 }
 
 impl NetworkGate {
     /// A gate over `fabric`.
     #[must_use]
     pub fn new(fabric: Arc<dyn Fabric>) -> Self {
-        Self { fabric }
+        Self::with_deny_log_rate(fabric, DENY_LOG_BURST, DENY_LOG_PER_SECOND)
+    }
+
+    /// A gate whose deny events are limited to `burst` at once and `per_second` afterwards.
+    #[must_use]
+    pub fn with_deny_log_rate(fabric: Arc<dyn Fabric>, burst: u32, per_second: u32) -> Self {
+        Self {
+            fabric,
+            deny_log: Arc::new(DenyLogLimiter::new(burst, per_second, Instant::now())),
+        }
     }
 
     /// Decides whether `listener` may serve `peer`, and logs the decision: target `audit`, message
     /// `zone classification`, fields `event`, `listener`, `peer`, `zone`, `trusted`, `decision`
-    /// (`allow` or `deny`) and, on a deny, `reason`.
+    /// (`allow` or `deny`) and, on a deny, `reason` and `suppressed_before` (denials not logged
+    /// because of the rate limit since the previous deny event; the first events of a burst are
+    /// always logged).
     #[must_use]
-    pub fn admit(&self, listener: &ListenerBinding, peer: IpAddr) -> Admission {
-        let peer = canonical(peer);
-        let zone = self.fabric.classify(peer);
+    pub fn admit(&self, listener: &ListenerBinding, conn: &PeerInfo) -> Admission {
+        let peer = conn.peer_ip();
+        let zone = self.fabric.classify(conn);
         let reason = if zone.is_unknown() {
             Some(DenyReason::UnknownZone)
         } else if !listener.zones.contains(&*zone.name) {
@@ -141,6 +204,9 @@ impl NetworkGate {
             None
         };
         if let Some(reason) = reason {
+            let Some(suppressed) = self.deny_log.check(Instant::now()) else {
+                return Admission::Deny { reason, zone };
+            };
             tracing::warn!(
                 target: "audit",
                 event = "zone_classified",
@@ -150,6 +216,7 @@ impl NetworkGate {
                 trusted = zone.trusted,
                 decision = "deny",
                 reason = reason.as_str(),
+                suppressed_before = suppressed,
                 "zone classification"
             );
             Admission::Deny { reason, zone }
@@ -166,5 +233,33 @@ impl NetworkGate {
             );
             Admission::Allow(zone)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::DenyLogLimiter;
+
+    #[test]
+    fn deny_log_limiter_allows_a_burst_then_counts_what_it_suppresses() {
+        let t0 = Instant::now();
+        let l = DenyLogLimiter::new(3, 1, t0);
+        assert_eq!(l.check(t0), Some(0));
+        assert_eq!(l.check(t0), Some(0));
+        assert_eq!(l.check(t0), Some(0));
+        for _ in 0..7 {
+            assert_eq!(l.check(t0), None);
+        }
+        // One second later one token is back: the event carries the suppressed count.
+        assert_eq!(l.check(t0 + Duration::from_secs(1)), Some(7));
+        assert_eq!(l.check(t0 + Duration::from_secs(1)), None);
+        // The bucket never holds more than the burst, however long it idles.
+        let later = t0 + Duration::from_secs(3600);
+        assert_eq!(l.check(later), Some(1));
+        assert_eq!(l.check(later), Some(0));
+        assert_eq!(l.check(later), Some(0));
+        assert_eq!(l.check(later), None);
     }
 }

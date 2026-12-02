@@ -79,6 +79,13 @@ pub struct AcceptedConnection {
 }
 
 impl AcceptedConnection {
+    /// The peer's IP address in canonical form (an IPv4-mapped IPv6 address reduced to IPv4), the
+    /// form zones and export host rules are matched on.
+    #[must_use]
+    pub fn peer_ip(&self) -> std::net::IpAddr {
+        nerofs_core::net::canonical(self.peer.ip())
+    }
+
     /// Whether the server has started to shut down.
     #[must_use]
     pub fn is_shutdown_requested(&self) -> bool {
@@ -112,17 +119,30 @@ impl AuthHandle {
     }
 }
 
-/// The accepted TCP stream with a pre-authentication idle timeout (TM-MP-02, R-MB1-11).
+/// The accepted TCP stream with a pre-authentication idle timeout (TM-MP-02, R-MB1-11, R-MB1-22).
 ///
-/// Until the owner marks the connection authenticated, a read that stays pending for longer than
-/// the listener's `pre_auth_idle_timeout_secs` fails with [`io::ErrorKind::TimedOut`]; the timer
-/// restarts after every read that returns. Writes are not timed here.
+/// Until the owner marks the connection authenticated, a read, write or flush that stays pending
+/// for longer than the listener's `pre_auth_idle_timeout_secs` fails with
+/// [`io::ErrorKind::TimedOut`]; each timer restarts after an operation that makes progress. A
+/// stalled peer that stops reading is therefore closed like a silent one. The timeout is sticky:
+/// once it has fired, every later read and write fails with `TimedOut` too, so a handler that
+/// ignores the first error cannot get a fresh window. After authentication the protocol must bound
+/// its own writes (a deadline per reply); this type does not.
 #[derive(Debug)]
 pub struct ConnStream {
     inner: TcpStream,
     idle: Duration,
     authenticated: Arc<AtomicBool>,
-    timer: Option<Pin<Box<Sleep>>>,
+    read_timer: Option<Pin<Box<Sleep>>>,
+    write_timer: Option<Pin<Box<Sleep>>>,
+    timed_out: bool,
+}
+
+fn timeout_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "pre-authentication idle timeout",
+    )
 }
 
 impl ConnStream {
@@ -131,7 +151,9 @@ impl ConnStream {
             inner,
             idle,
             authenticated: Arc::new(AtomicBool::new(false)),
-            timer: None,
+            read_timer: None,
+            write_timer: None,
+            timed_out: false,
         }
     }
 
@@ -160,6 +182,29 @@ impl ConnStream {
     pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
         self.inner.set_nodelay(nodelay)
     }
+
+    /// The operation returned `Pending`: keep waiting, or fail with `TimedOut` once the
+    /// unauthenticated connection has been stuck for the idle time.
+    fn stalled<T>(
+        authenticated: &AtomicBool,
+        timed_out: &mut bool,
+        timer: &mut Option<Pin<Box<Sleep>>>,
+        idle: Duration,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<T>> {
+        if authenticated.load(Ordering::Acquire) {
+            *timer = None;
+            return Poll::Pending;
+        }
+        let sleep = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(idle)));
+        if sleep.as_mut().poll(cx).is_ready() {
+            *timer = None;
+            *timed_out = true;
+            Poll::Ready(Err(timeout_error()))
+        } else {
+            Poll::Pending
+        }
+    }
 }
 
 impl AsyncRead for ConnStream {
@@ -169,30 +214,21 @@ impl AsyncRead for ConnStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.timed_out {
+            return Poll::Ready(Err(timeout_error()));
+        }
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(result) => {
-                this.timer = None;
+                this.read_timer = None;
                 Poll::Ready(result)
             }
-            Poll::Pending => {
-                if this.authenticated.load(Ordering::Acquire) {
-                    this.timer = None;
-                    return Poll::Pending;
-                }
-                let idle = this.idle;
-                let timer = this
-                    .timer
-                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle)));
-                if timer.as_mut().poll(cx).is_ready() {
-                    this.timer = None;
-                    Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "pre-authentication idle timeout",
-                    )))
-                } else {
-                    Poll::Pending
-                }
-            }
+            Poll::Pending => Self::stalled(
+                &this.authenticated,
+                &mut this.timed_out,
+                &mut this.read_timer,
+                this.idle,
+                cx,
+            ),
         }
     }
 }
@@ -203,11 +239,43 @@ impl AsyncWrite for ConnStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        if this.timed_out {
+            return Poll::Ready(Err(timeout_error()));
+        }
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(result) => {
+                this.write_timer = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => Self::stalled(
+                &this.authenticated,
+                &mut this.timed_out,
+                &mut this.write_timer,
+                this.idle,
+                cx,
+            ),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        if this.timed_out {
+            return Poll::Ready(Err(timeout_error()));
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(result) => {
+                this.write_timer = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => Self::stalled(
+                &this.authenticated,
+                &mut this.timed_out,
+                &mut this.write_timer,
+                this.idle,
+                cx,
+            ),
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -219,7 +287,23 @@ impl AsyncWrite for ConnStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        if this.timed_out {
+            return Poll::Ready(Err(timeout_error()));
+        }
+        match Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(result) => {
+                this.write_timer = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => Self::stalled(
+                &this.authenticated,
+                &mut this.timed_out,
+                &mut this.write_timer,
+                this.idle,
+                cx,
+            ),
+        }
     }
 
     fn is_write_vectored(&self) -> bool {

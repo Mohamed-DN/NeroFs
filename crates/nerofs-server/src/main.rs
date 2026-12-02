@@ -15,8 +15,8 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use nerofs_core::config::{Config, LogConfig, LogFormat, LogLevel, MAX_CONFIG_BYTES};
-use nerofs_server::{HandlerRegistry, Server, ServerOptions};
+use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES};
+use nerofs_server::{HandlerRegistry, Server, ServerOptions, log_targets};
 
 /// Exit status for an invalid config or a server that could not start.
 const EXIT_FAILURE: u8 = 1;
@@ -92,20 +92,22 @@ fn load_config(path: &Path) -> Result<Config, String> {
 
 /// Installs the process-wide tracing subscriber (the application owns globals, not the core).
 fn init_logging(log: &LogConfig) -> Result<(), String> {
-    let level = match log.level {
-        LogLevel::Error => tracing::Level::ERROR,
-        LogLevel::Warn => tracing::Level::WARN,
-        LogLevel::Info => tracing::Level::INFO,
-        LogLevel::Debug => tracing::Level::DEBUG,
-        LogLevel::Trace => tracing::Level::TRACE,
-    };
-    let builder = tracing_subscriber::fmt()
-        .with_max_level(level)
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let filter = log_targets(log.level);
+    let ansi = std::io::stderr().is_terminal();
+    let layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal());
+        .with_ansi(ansi);
     let installed = match log.format {
-        LogFormat::Text => builder.try_init(),
-        LogFormat::Json => builder.json().try_init(),
+        LogFormat::Text => tracing_subscriber::registry()
+            .with(layer.with_filter(filter))
+            .try_init(),
+        LogFormat::Json => tracing_subscriber::registry()
+            .with(layer.json().with_filter(filter))
+            .try_init(),
     };
     installed.map_err(|e| format!("cannot start logging: {e}"))
 }
