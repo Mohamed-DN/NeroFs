@@ -44,8 +44,18 @@ pub enum ErrorKind {
     NoSpace,
     /// The dataset is read-only (by configuration or after a sticky fsync failure).
     ReadOnly,
-    /// The caller is not allowed to perform the operation.
+    /// The caller lacks the access the mode bits require (POSIX `EACCES`, `NFS3ERR_ACCES`).
     PermissionDenied,
+    /// The operation is reserved for the owner or uid 0 (POSIX `EPERM`, `NFS3ERR_PERM`): chown,
+    /// chmod, setting times, the sticky-directory rule (MB-3, R-MB3-15).
+    NotPermitted,
+    /// A size, offset or write end above the largest file size of the format or the data plane
+    /// (`EFBIG`, `NFS3ERR_FBIG`, B-P3-01).
+    FileTooLarge,
+    /// The link count of an inode is at its maximum (`EMLINK`, `NFS3ERR_MLINK`).
+    TooManyLinks,
+    /// A readdir cookie verifier does not belong to the directory (`NFS3ERR_BAD_COOKIE`).
+    BadCookie,
     /// A handle refers to an object that no longer exists (for example a reused generation).
     Stale,
     /// The operation is not implemented or refused by design.
@@ -75,6 +85,10 @@ impl ErrorKind {
             Self::NoSpace => "no space",
             Self::ReadOnly => "read-only",
             Self::PermissionDenied => "permission denied",
+            Self::NotPermitted => "operation not permitted",
+            Self::FileTooLarge => "file too large",
+            Self::TooManyLinks => "too many links",
+            Self::BadCookie => "bad cookie",
             Self::Stale => "stale",
             Self::Unsupported => "unsupported",
             Self::Corrupt => "corrupt",
@@ -202,6 +216,10 @@ mod tests {
             ErrorKind::NoSpace,
             ErrorKind::ReadOnly,
             ErrorKind::PermissionDenied,
+            ErrorKind::NotPermitted,
+            ErrorKind::FileTooLarge,
+            ErrorKind::TooManyLinks,
+            ErrorKind::BadCookie,
             ErrorKind::Stale,
             ErrorKind::Unsupported,
             ErrorKind::Corrupt,
