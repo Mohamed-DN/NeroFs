@@ -34,16 +34,55 @@
 //!     cargo test --release -p nerofs-vfs --lib vfs::tests::real::sigkill -- --nocapture
 //! done
 //! ```
+//!
+//! # Three directories and power cuts (`WP-1.6.md` §4, R-1.6-3, R-1.6-4)
+//!
+//! `NEROFS_VFS_KILL_JOURNAL_DIR`, `NEROFS_VFS_KILL_META_DIR` and `NEROFS_VFS_KILL_DATA_DIR` put
+//! the journal, the metadata engine and the data plane under three directories (each falls back
+//! to `NEROFS_VFS_KILL_DIR`); the store directories, and the removal of the previous dataset at
+//! each new epoch, are synced before a child starts.
+//!
+//! With `NEROFS_VFS_CUT_CMD` and `NEROFS_VFS_RESTORE_CMD` both set (each run with `sh -c`; a
+//! non-zero exit fails the test with its output), each kill becomes a power cut, at the same
+//! random moment: the parent stops the child (`SIGSTOP`, then waits until the stop is under way:
+//! every thread stopped or in uninterruptible sleep, so none runs user code), runs the cut command
+//! (all three devices start dropping writes; the command gets the cut number in
+//! `NEROFS_VFS_CUT_INDEX`), SIGKILLs the child, runs the restore command (unmount, normal
+//! tables, mount: the page cache is gone) and then recovers and checks as above. The child, the
+//! generator and the checks are shared with the kill mode:
+//!
+//! - Every reported `DONE` line counts as an acknowledgement, exactly as in the kill mode. A
+//!   stopped child runs no user code, so each line it wrote followed a sync that completed
+//!   before the cut started; a sync the cut catches returns only after the devices drop writes,
+//!   and the stop takes effect at its return, before any report. A sync still in flight when
+//!   the child is stopped is not waited for, so the cut can land in the middle of it (torn
+//!   journal tails, half-done checkpoints and retirements).
+//! - The prefix check needs no change: the recovered journal is a prefix of the records, so the
+//!   recovered state is the model after the reported operations whose LSN it covers, or after
+//!   all of them plus the one running at the stop (a cut can lose reported `volatile` writes,
+//!   where a kill loses none, because the page cache survives a kill).
+//! - The inode-id check (I-2) relies on every id-allocating operation (`create`, `mkdir`)
+//!   acknowledging `local-durable`, so every reported id is covered by the recovered journal.
+//!   A weaker-class create would need the check against every id handed out.
+//! - The run asserts that the three store directories are on three distinct file systems, none
+//!   of them the system temporary directory's; before each cut it writes an unsynced canary
+//!   file on each of the three file systems, and fails if more than a tenth of them survive the
+//!   cuts, so a cut that does not drop the page cache cannot pass as one. On a failure the
+//!   dataset is kept on the stores for inspection.
+//!
+//! `tools/crash/power-cut.sh` sets up three dm-flakey devices and runs this test in that mode;
+//! each cut prints one `vfs power cut` line (timings, reported, recovered and lost operations).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{InodeId, Lsn};
@@ -66,7 +105,21 @@ use crate::vfs::{ApplierMode, Vfs, VfsOptions};
 type RealEngine = BatchEngine<RedbBackend>;
 type RealVfs = Vfs<RealEngine, FsDir, NativeData>;
 
-const CHILD_ENV: &str = "NEROFS_VFS_KILL_CHILD_DIR";
+const CHILD_JOURNAL_ENV: &str = "NEROFS_VFS_KILL_CHILD_JOURNAL";
+const CHILD_META_ENV: &str = "NEROFS_VFS_KILL_CHILD_META";
+const CHILD_DATA_ENV: &str = "NEROFS_VFS_KILL_CHILD_DATA";
+/// Store directories of the kill loop; each falls back to `NEROFS_VFS_KILL_DIR`.
+const JOURNAL_DIR_ENV: &str = "NEROFS_VFS_KILL_JOURNAL_DIR";
+const META_DIR_ENV: &str = "NEROFS_VFS_KILL_META_DIR";
+const DATA_DIR_ENV: &str = "NEROFS_VFS_KILL_DATA_DIR";
+/// Power-cut mode: both commands set (run with `sh -c`).
+const CUT_ENV: &str = "NEROFS_VFS_CUT_CMD";
+const RESTORE_ENV: &str = "NEROFS_VFS_RESTORE_CMD";
+/// The cut number, passed to both commands (the cut helper derives its suspend order from it).
+const CUT_INDEX_ENV: &str = "NEROFS_VFS_CUT_INDEX";
+/// Written, never synced, on each store's file system just before each cut; a cut that reaches
+/// the page cache drops it.
+const CANARY: &str = "power-cut-canary";
 const WALL_ENV: &str = "NEROFS_VFS_KILL_CHILD_WALL";
 /// Operations generated per child at most; the pipe keeps planning just ahead of the child.
 const OPS_PER_CHILD: usize = 20_000;
@@ -133,24 +186,59 @@ fn real_options(applier: ApplierMode) -> VfsOptions {
     }
 }
 
-fn prepare(root: &Path) {
-    std::fs::create_dir_all(root.join("meta")).unwrap();
-    std::fs::create_dir_all(root.join("journal")).unwrap();
-    let data = root.join("data");
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+/// Where the three stores of one dataset live: under one directory (`under`) or on three.
+#[derive(Debug, Clone)]
+struct Layout {
+    journal: PathBuf,
+    meta: PathBuf,
+    data: PathBuf,
+}
+
+impl Layout {
+    fn under(root: &Path) -> Self {
+        Self {
+            journal: root.join("journal"),
+            meta: root.join("meta"),
+            data: root.join("data"),
+        }
+    }
+
+    fn dirs(&self) -> [&Path; 3] {
+        [&self.journal, &self.meta, &self.data]
+    }
+}
+
+/// `fsync` of a directory, so the creates and removes of its entries survive a power cut.
+fn sync_dir(dir: &Path) {
+    std::fs::File::open(dir).unwrap().sync_all().unwrap();
+}
+
+/// Creates the three store directories and makes them durable, together with the removal of
+/// an older dataset under the same names: each directory, its parent, the harness's tempdir and
+/// the directory holding the tempdir are synced, so a power cut neither loses the new
+/// directories nor brings back the old dataset.
+fn prepare(layout: &Layout) {
+    for dir in layout.dirs() {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::set_permissions(&layout.data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for dir in layout.dirs() {
+        for d in dir.ancestors().take(4) {
+            sync_dir(d);
+        }
+    }
 }
 
 fn open_parts(
-    root: &Path,
+    layout: &Layout,
     clock: Arc<dyn Clock>,
     applier: ApplierMode,
 ) -> (RealVfs, Arc<RealEngine>) {
-    let engine = Arc::new(redb_engine::open(&root.join("meta")).unwrap());
-    let journal = FsDir::create(root.join("journal")).unwrap();
+    let engine = Arc::new(redb_engine::open(&layout.meta).unwrap());
+    let journal = FsDir::create(layout.journal.clone()).unwrap();
     let backend: Arc<dyn IoBackend> =
         Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
-    let data = Arc::new(NativeData::open(&root.join("data"), DATASET, backend).unwrap());
+    let data = Arc::new(NativeData::open(&layout.data, DATASET, backend).unwrap());
     let v = Vfs::open(
         Arc::clone(&engine),
         journal,
@@ -163,8 +251,8 @@ fn open_parts(
     (v, engine)
 }
 
-fn open_real(root: &Path, clock: Arc<dyn Clock>, applier: ApplierMode) -> RealVfs {
-    open_parts(root, clock, applier).0
+fn open_real(layout: &Layout, clock: Arc<dyn Clock>, applier: ApplierMode) -> RealVfs {
+    open_parts(layout, clock, applier).0
 }
 
 /// Every host data file below `data`: `<lo>/<mid>/<16 hex digits of the id>` (M-5).
@@ -468,11 +556,12 @@ fn real_stack_agrees_with_the_model_and_recovers() {
         Some(b) => tempfile::tempdir_in(b).unwrap(),
         None => tempfile::tempdir().unwrap(),
     };
-    prepare(tmp.path());
+    let layout = Layout::under(tmp.path());
+    prepare(&layout);
     let clock = Arc::new(ManualClock::new(START_NANOS));
     let dyn_clock: Arc<dyn Clock> = Arc::clone(&clock) as Arc<dyn Clock>;
     let mut m = Model::new(&*clock);
-    let v = open_real(tmp.path(), Arc::clone(&dyn_clock), ApplierMode::Thread);
+    let v = open_real(&layout, Arc::clone(&dyn_clock), ApplierMode::Thread);
     let mut rng = SeededRng::new(7);
     for step in 0..400 {
         let op = model::generate_op(&mut rng, &m);
@@ -482,7 +571,7 @@ fn real_stack_agrees_with_the_model_and_recovers() {
     }
     assert_eq!(vfs_state(&v).unwrap(), model_state(&m));
     v.close().unwrap();
-    let v = open_real(tmp.path(), Arc::clone(&dyn_clock), ApplierMode::Thread);
+    let v = open_real(&layout, Arc::clone(&dyn_clock), ApplierMode::Thread);
     assert_eq!(vfs_state(&v).unwrap(), model_state(&m));
     // Unclean: more operations, then drop without close; the journal replays them.
     assert!(m.set_next_inode(InodeId::new(v.next_inode_id().unwrap()).unwrap()));
@@ -493,15 +582,20 @@ fn real_stack_agrees_with_the_model_and_recovers() {
     }
     v.sync().unwrap();
     drop(v);
-    let v = open_real(tmp.path(), dyn_clock, ApplierMode::Manual);
+    let v = open_real(&layout, dyn_clock, ApplierMode::Manual);
     assert_eq!(vfs_state(&v).unwrap(), model_state(&m));
 }
 
 /// The child: runs the operations it reads on stdin, forever.
 #[test]
 fn kill_child() {
-    let Some(root) = std::env::var_os(CHILD_ENV) else {
+    let Some(journal) = std::env::var_os(CHILD_JOURNAL_ENV) else {
         return;
+    };
+    let layout = Layout {
+        journal: journal.into(),
+        meta: std::env::var_os(CHILD_META_ENV).unwrap().into(),
+        data: std::env::var_os(CHILD_DATA_ENV).unwrap().into(),
     };
     let wall: i64 = std::env::var(WALL_ENV).unwrap().parse().unwrap();
     let clock = Arc::new(OpClock {
@@ -509,7 +603,7 @@ fn kill_child() {
         sys: SystemClock::new(),
     });
     let v = open_real(
-        Path::new(&root),
+        &layout,
         Arc::clone(&clock) as Arc<dyn Clock>,
         ApplierMode::Thread,
     );
@@ -549,17 +643,208 @@ struct Planned {
 /// One `DONE` line: operation number, last LSN, outcome hash, checkpoints, retired segments.
 type Done = (usize, u64, u64, u64, u64);
 
+/// The kill loop's stores: one tempdir per distinct base directory (`NEROFS_VFS_KILL_JOURNAL_DIR`,
+/// `NEROFS_VFS_KILL_META_DIR`, `NEROFS_VFS_KILL_DATA_DIR`, each falling back to
+/// `NEROFS_VFS_KILL_DIR`, then to the system temporary directory), each store at
+/// `<tempdir>/dataset/<store>`. With one base this is the single-disk layout of WP-1.5.
+fn kill_layout() -> (Vec<tempfile::TempDir>, Layout) {
+    let common = std::env::var_os("NEROFS_VFS_KILL_DIR");
+    let mut tmps: BTreeMap<Option<OsString>, tempfile::TempDir> = BTreeMap::new();
+    let mut place = |var: &str, store: &str| -> PathBuf {
+        let base = std::env::var_os(var).or_else(|| common.clone());
+        let tmp = tmps.entry(base.clone()).or_insert_with(|| match base {
+            Some(b) => tempfile::tempdir_in(b).unwrap(),
+            None => tempfile::tempdir().unwrap(),
+        });
+        tmp.path().join("dataset").join(store)
+    };
+    let layout = Layout {
+        journal: place(JOURNAL_DIR_ENV, "journal"),
+        meta: place(META_DIR_ENV, "meta"),
+        data: place(DATA_DIR_ENV, "data"),
+    };
+    (tmps.into_values().collect(), layout)
+}
+
+/// The power-cut mode's two commands (`NEROFS_VFS_CUT_CMD`, `NEROFS_VFS_RESTORE_CMD`).
+struct PowerCut {
+    cut: String,
+    restore: String,
+}
+
+fn power_cut() -> Option<PowerCut> {
+    match (std::env::var(CUT_ENV).ok(), std::env::var(RESTORE_ENV).ok()) {
+        (Some(cut), Some(restore)) => Some(PowerCut { cut, restore }),
+        (None, None) => None,
+        _ => panic!("{CUT_ENV} and {RESTORE_ENV} must be set together"),
+    }
+}
+
+/// Runs a power-cut command with `sh -c` (with the cut number in `NEROFS_VFS_CUT_INDEX`) and
+/// returns how long it took. A failure prints the command's output first (so it is visible even
+/// if the child cannot be reaped), then kills the child and fails the test.
+fn run_hook(what: &str, cmd: &str, index: u64, child: &mut Child, ctx: &str) -> Duration {
+    let start = Instant::now();
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .env(CUT_INDEX_ENV, index.to_string())
+        .stdin(Stdio::null())
+        .output();
+    let elapsed = start.elapsed();
+    if matches!(&out, Ok(o) if o.status.success()) {
+        return elapsed;
+    }
+    let msg = match out {
+        Ok(o) => format!(
+            "{ctx}: {what} command `{cmd}` failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            o.status,
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ),
+        Err(e) => format!("{ctx}: {what} command `{cmd}` did not start: {e}"),
+    };
+    eprintln!("{msg}");
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("{msg}");
+}
+
+/// The run state (third field of `/proc/<pid>/task/<tid>/stat`) of every thread of `pid`.
+fn thread_states(pid: u32) -> Vec<char> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    tasks
+        .filter_map(Result::ok)
+        // A thread that exited between the listing and the read is gone; skip it.
+        .filter_map(|t| std::fs::read_to_string(t.path().join("stat")).ok())
+        .filter_map(|s| {
+            s.rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim_start().chars().next())
+        })
+        .collect()
+}
+
+/// Kills and reaps the child, then fails the test (the child must not stay stopped).
+fn fail_with_child(child: &mut Child, msg: &str) -> ! {
+    eprintln!("{msg}");
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("{msg}");
+}
+
+/// Stops the child with `SIGSTOP` and returns once the group stop is under way: at least one
+/// thread is stopped and every other one is stopped or in uninterruptible sleep (inside a system
+/// call, for example an `fdatasync`). From here on no thread runs user code, so the child
+/// reports nothing more: a thread inside a call stops when the call returns, before it can
+/// report. A sync still in flight is left running, so the cut can land in the middle of it (torn
+/// journal tails, half-done checkpoints and retirements stay reachable crash states).
+fn stop_child(child: &mut Child, ctx: &str) {
+    let pid = child.id();
+    match Command::new("kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+    {
+        Ok(s) if s.success() => {}
+        other => fail_with_child(child, &format!("{ctx}: kill -STOP {pid} failed: {other:?}")),
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let states = thread_states(pid);
+        if states.iter().any(|s| matches!(s, 'T' | 't'))
+            && states.iter().all(|s| matches!(s, 'T' | 't' | 'D'))
+        {
+            return;
+        }
+        if Instant::now() >= deadline {
+            fail_with_child(
+                child,
+                &format!("{ctx}: the child did not stop within 10 s (thread states {states:?})"),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The device id of the file system holding `p`.
+fn dev_of(p: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(p).unwrap().dev()
+}
+
+/// Minimum, mean and maximum of a series of durations.
+#[derive(Default)]
+struct Timing {
+    count: u32,
+    total: Duration,
+    min: Duration,
+    max: Duration,
+    last: Duration,
+}
+
+impl Timing {
+    fn add(&mut self, d: Duration) {
+        self.min = if self.count == 0 { d } else { self.min.min(d) };
+        self.max = self.max.max(d);
+        self.last = d;
+        self.total += d;
+        self.count += 1;
+    }
+}
+
+impl std::fmt::Display for Timing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mean = self.total.checked_div(self.count).unwrap_or_default();
+        write!(
+            f,
+            "min {} ms, mean {} ms, max {} ms",
+            self.min.as_millis(),
+            mean.as_millis(),
+            self.max.as_millis()
+        )
+    }
+}
+
 #[test]
 fn sigkill_then_recover_keeps_every_acknowledged_operation() {
     let iterations = env_count("NEROFS_VFS_KILL_ITERS", 3);
     let mut seed = env_count("NEROFS_VFS_KILL_SEED", 0x1234_5678);
+    let cut = power_cut();
     println!("vfs sigkill: seed {seed:#x}, {iterations} kills");
-    let tmp = match std::env::var_os("NEROFS_VFS_KILL_DIR") {
-        Some(base) => tempfile::tempdir_in(base).unwrap(),
-        None => tempfile::tempdir().unwrap(),
-    };
-    let root = tmp.path().join("dataset");
-    prepare(&root);
+    let (mut tmps, layout) = kill_layout();
+    if cut.is_some() {
+        println!(
+            "vfs sigkill: power-cut mode; journal {}, metadata {}, data {}",
+            layout.journal.display(),
+            layout.meta.display(),
+            layout.data.display()
+        );
+        // A failed cut is not reproducible from the seed (writeback timing varies): keep the
+        // recovered dataset for inspection; a passing run removes it at the end.
+        for t in &mut tmps {
+            t.disable_cleanup(true);
+        }
+    }
+    prepare(&layout);
+    if cut.is_some() {
+        let devs = layout.dirs().map(dev_of);
+        let tmp_dev = dev_of(&std::env::temp_dir());
+        assert!(
+            devs[0] != devs[1] && devs[1] != devs[2] && devs[0] != devs[2],
+            "power-cut mode needs the three stores on three file systems (devices {devs:?})"
+        );
+        assert!(
+            !devs.contains(&tmp_dev),
+            "power-cut mode: a store is on the system temporary directory's file system"
+        );
+    }
+    let (mut cut_time, mut restore_time, mut cycle_time) =
+        (Timing::default(), Timing::default(), Timing::default());
+    // Power-cut mode: reported operations the cut lost, cuts that lost any, and canary files
+    // (one per store file system and cut) that survived a cut.
+    let (mut lost_ops, mut lossy_cuts, mut canaries_kept) = (0usize, 0u64, 0u64);
+    let canaries: Vec<PathBuf> = tmps.iter().map(|t| t.path().join(CANARY)).collect();
     let exe = std::env::current_exe().unwrap();
     let clock = Arc::new(ManualClock::new(START_NANOS));
     let mut model = Model::new(&*clock);
@@ -575,8 +860,10 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         if iter > 0 && iter % epoch == 0 {
             // A fresh dataset: the old one, its model and its checkpoints are dropped. The
             // sequence stays deterministic (the seed, the wall clock and the generator carry on).
-            std::fs::remove_dir_all(&root).unwrap();
-            prepare(&root);
+            for dir in layout.dirs() {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+            prepare(&layout);
             // The new root is stamped with the wall time at which the next child starts.
             clock.set_wall(wall);
             model = Model::new(&*clock);
@@ -593,7 +880,9 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(CHILD_ENV, &root)
+            .env(CHILD_JOURNAL_ENV, &layout.journal)
+            .env(CHILD_META_ENV, &layout.meta)
+            .env(CHILD_DATA_ENV, &layout.data)
             .env(WALL_ENV, start_wall.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -662,8 +951,35 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             child.try_wait().unwrap().is_none(),
             "{ctx}: child exited early"
         );
-        child.kill().unwrap();
-        child.wait().unwrap();
+        if let Some(pc) = &cut {
+            // Stopped first: every report the child wrote followed a sync that completed
+            // before the cut, so every report is an acknowledgement, as with a kill.
+            let cycle = Instant::now();
+            stop_child(&mut child, &ctx);
+            for c in &canaries {
+                if let Err(e) = std::fs::write(c, b"dropped by the cut") {
+                    let msg = format!("{ctx}: canary {} not written: {e}", c.display());
+                    fail_with_child(&mut child, &msg);
+                }
+            }
+            cut_time.add(run_hook("cut", &pc.cut, iter, &mut child, &ctx));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            restore_time.add(run_hook("restore", &pc.restore, iter, &mut child, &ctx));
+            cycle_time.add(cycle.elapsed());
+            for c in &canaries {
+                if c.exists() {
+                    // Rare (a file-system commit between the write and the cut); removed
+                    // durably so it cannot count again.
+                    canaries_kept += 1;
+                    std::fs::remove_file(c).unwrap();
+                    sync_dir(c.parent().unwrap());
+                }
+            }
+        } else {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
         reader.join().unwrap();
         (wall, fresh) = writer.join().unwrap();
         let plan = std::mem::take(&mut *plan.lock().unwrap());
@@ -686,7 +1002,7 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         }
         // Recover exactly as the server does, and compare.
         let (v, engine) = open_parts(
-            &root,
+            &layout,
             Arc::clone(&clock) as Arc<dyn Clock>,
             ApplierMode::Manual,
         );
@@ -714,6 +1030,17 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             done.len()
         );
         drop(state);
+        if cut.is_some() {
+            let lost = done.len().saturating_sub(matched);
+            lost_ops += lost;
+            lossy_cuts += u64::from(lost > 0);
+            eprintln!(
+                "vfs power cut {iter}: cut {} ms, restore {} ms, {} reported, recovered {matched}, lost {lost}, journal end {end}",
+                cut_time.last.as_millis(),
+                restore_time.last.as_millis(),
+                done.len()
+            );
+        }
         candidate.check_invariants().unwrap();
         // I-2: no id the model handed out (a reader may have seen it) is reissued.
         let next = v.next_inode_id().unwrap();
@@ -732,7 +1059,7 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         );
         assert_eq!(dirents, entries, "{ctx}: orphan or missing dirent keys");
         assert!(
-            host_files(&root.join("data")) == want.files,
+            host_files(&layout.data) == want.files,
             "{ctx}: host data files differ from the model"
         );
         assert!(candidate.set_next_inode(InodeId::new(next).unwrap()));
@@ -765,9 +1092,29 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
     println!(
         "vfs sigkill: {iterations} kills, {total_done} operations reported, last journal end {last_acked}, {checkpoints} checkpoints and {retired} segment retirements in the children, {dir_entries} root entries, {live} live bytes, {epochs} datasets, peak {peak_rss} MiB resident"
     );
+    if cut.is_some() {
+        println!(
+            "vfs power cut: {iterations} cuts, {lossy_cuts} cuts lost reported operations ({lost_ops} in all), {canaries_kept} of {} unsynced canary files survived; cut command {cut_time}; restore command {restore_time}; stop to restored {cycle_time}",
+            iterations * canaries.len() as u64
+        );
+        // A cut that reaches the page cache drops nearly every canary; one that does not keeps
+        // them all. At most a tenth may survive (at least one, for very short runs).
+        let canaries_written = iterations * canaries.len() as u64;
+        assert!(
+            canaries_kept <= (canaries_written / 10).max(1),
+            "{canaries_kept} of {} unsynced canary files survived the cuts: the cut does not drop the page cache",
+            iterations * canaries.len() as u64
+        );
+    }
     if iterations > 0 {
         assert!(checkpoints > 0, "no checkpoint ran in any child");
         assert!(retired > 0, "no segment was retired in any child");
+    }
+    if cut.is_some() {
+        // Passed: the kept datasets are not needed.
+        for t in &tmps {
+            std::fs::remove_dir_all(t.path()).unwrap();
+        }
     }
 }
 
