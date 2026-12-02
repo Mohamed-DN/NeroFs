@@ -49,5 +49,10 @@ submit it under the project's license:
 Signed-off-by: Your Name <your-email@example.com>
 ```
 
-`git commit -s` adds it. Every commit of a pull request must be signed off; CI rejects commits
-without it. There is no CLA, and you keep the copyright of your contribution.
+`git commit -s` adds it. Every commit of a pull request from a contributor must be signed off; CI
+rejects pull request commits without it. There is no CLA, and you keep the copyright of your
+contribution.
+
+The project owner holds the copyright of the project and needs no certification for the owner's own
+commits: commits pushed directly to `main` by the owner are exempt from the DCO check, which runs
+on pull requests only (R-1.8-11). The owner signs off anyway (`git commit -s`).
