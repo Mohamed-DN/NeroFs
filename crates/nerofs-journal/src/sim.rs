@@ -21,7 +21,8 @@
 //! not bring them back (INV-2).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -169,10 +170,20 @@ fn pick(rng: &mut SeededRng, n: usize) -> Result<usize> {
     Ok(usize::try_from(rng.next_u64()? % n64).unwrap_or(0))
 }
 
+/// A gate that holds group-commit syncs until released, so a test can queue callers behind a
+/// sync without timing assumptions.
+#[derive(Debug, Default)]
+struct Gate {
+    held: Mutex<bool>,
+    open: Condvar,
+    in_flight: AtomicU64,
+}
+
 /// The in-memory directory; clone it to keep a handle across crashes.
 #[derive(Debug, Clone, Default)]
 pub struct SimDir {
     state: Arc<Mutex<State>>,
+    gate: Arc<Gate>,
 }
 
 impl SimDir {
@@ -180,6 +191,19 @@ impl SimDir {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn wait_at_gate(&self) -> Result<()> {
+        self.gate.in_flight.fetch_add(1, Ordering::SeqCst);
+        let mut held = self.gate.held.lock().map_err(|_| io_err("gate poisoned"))?;
+        while *held {
+            held = self
+                .gate
+                .open
+                .wait(held)
+                .map_err(|_| io_err("gate poisoned"))?;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
@@ -289,6 +313,34 @@ impl SimDir {
     pub fn panic_sync_in(&self, n: u64) -> Result<()> {
         self.lock()?.panic_sync_in = Some(n);
         Ok(())
+    }
+
+    /// Holds every group-commit sync (through a [`SyncHandle`]) at its start until
+    /// [`SimDir::release_syncs`], so callers can be queued behind it deterministically.
+    ///
+    /// # Errors
+    ///
+    /// Only if the gate's lock is poisoned.
+    pub fn hold_syncs(&self) -> Result<()> {
+        *self.gate.held.lock().map_err(|_| io_err("gate poisoned"))? = true;
+        Ok(())
+    }
+
+    /// Lets the held syncs go, and every later one.
+    ///
+    /// # Errors
+    ///
+    /// Only if the gate's lock is poisoned.
+    pub fn release_syncs(&self) -> Result<()> {
+        *self.gate.held.lock().map_err(|_| io_err("gate poisoned"))? = false;
+        self.gate.open.notify_all();
+        Ok(())
+    }
+
+    /// How many group-commit syncs have reached [`SimDir::hold_syncs`]'s gate so far.
+    #[must_use]
+    pub fn syncs_started(&self) -> u64 {
+        self.gate.in_flight.load(Ordering::SeqCst)
     }
 
     /// Makes every group-commit sync take `d` (device latency), so batching can be observed.
@@ -523,6 +575,7 @@ impl SyncHandle for SimSync {
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
+        self.dir.wait_at_gate()?;
         let panic_now = countdown(&mut self.dir.lock()?.panic_sync_in);
         #[allow(
             clippy::panic,

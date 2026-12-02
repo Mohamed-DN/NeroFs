@@ -1217,3 +1217,29 @@ fn every_pending_record_is_charged_its_payload_plus_the_overhead() {
         "{structs} bytes of structs"
     );
 }
+
+#[test]
+fn replay_refuses_a_record_above_the_data_stores_limit_before_the_host() {
+    // R-1.8-6, M-1: a durable record the data plane can no longer take keeps the dataset closed
+    // with a clear error; the host is never called (a lowered RLIMIT_FSIZE would raise SIGXFSZ).
+    let (s, v) = fresh();
+    let f = v.create(ROOT, b"f", 0o644, 0, 0).unwrap().ino;
+    v.write(f, 1000, b"x", Durability::LocalDurable).unwrap();
+    let grow = SetAttr {
+        size: Some(4000),
+        ..SetAttr::default()
+    };
+    v.setattr(f, grow).unwrap();
+    drop(v);
+    for limit in [500, 1000, 3999] {
+        let Err(e) = s.open_limited(manual_options(), Some(limit)) else {
+            panic!("open must fail with limit {limit}");
+        };
+        assert_eq!(e.kind(), ErrorKind::InvalidArgument, "limit {limit}: {e}");
+        assert!(e.message().contains("journal record"), "{e}");
+        assert!(e.message().contains("move the dataset"), "{e}");
+    }
+    // The records are intact: with a limit that takes them the dataset opens.
+    let v = s.open_limited(manual_options(), Some(4000)).unwrap();
+    assert_eq!(v.getattr(f).unwrap().size, 4000);
+}

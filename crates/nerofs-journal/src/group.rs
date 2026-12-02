@@ -119,7 +119,25 @@ impl<D: JournalDir> GroupCommit<D> {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State<D>>> {
-        self.state.lock().map_err(|_| poisoned())
+        self.state.lock().map_err(|p| self.poison_exit(p, false))
+    }
+
+    /// A poisoned lock means a panic unwound while the journal state was in use. Fails the
+    /// journal if its state is reachable, gives back the caller's exclusive-waiter slot and wakes
+    /// every waiter, so none that went back to sleep for this caller can hang (M-3, R-1.8-7).
+    fn poison_exit(
+        &self,
+        p: PoisonError<MutexGuard<'_, State<D>>>,
+        release_exclusive: bool,
+    ) -> Error {
+        let mut g = p.into_inner();
+        g.journal.fail_after_panic("a panic under the journal lock");
+        if release_exclusive {
+            g.exclusive_waiting = g.exclusive_waiting.saturating_sub(1);
+        }
+        drop(g);
+        self.synced.notify_all();
+        poisoned()
     }
 
     fn publish(&self, g: &State<D>) {
@@ -149,7 +167,7 @@ impl<D: JournalDir> GroupCommit<D> {
         if g.syncing && g.journal.would_roll(payload.len()) {
             g.exclusive_waiting += 1;
             while g.syncing {
-                g = self.synced.wait(g).map_err(|_| poisoned())?;
+                g = self.synced.wait(g).map_err(|p| self.poison_exit(p, true))?;
             }
             g.exclusive_waiting -= 1;
             // Waiters held back for this caller may start the next fsync once we release.
@@ -183,7 +201,10 @@ impl<D: JournalDir> GroupCommit<D> {
                 return Ok(());
             }
             if g.syncing || g.exclusive_waiting > 0 {
-                g = self.synced.wait(g).map_err(|_| poisoned())?;
+                g = self
+                    .synced
+                    .wait(g)
+                    .map_err(|p| self.poison_exit(p, false))?;
                 continue;
             }
             let Some((target, handle)) = g.journal.begin_sync()? else {
@@ -226,7 +247,7 @@ impl<D: JournalDir> GroupCommit<D> {
         while g.syncing {
             match self.synced.wait(g) {
                 Ok(next) => g = next,
-                Err(_) => return Err(poisoned()),
+                Err(p) => return Err(self.poison_exit(p, true)),
             }
         }
         g.exclusive_waiting -= 1;
@@ -241,6 +262,12 @@ impl<D: JournalDir> GroupCommit<D> {
         // Waiters held back for this call may now start the next fsync.
         self.synced.notify_all();
         result
+    }
+
+    /// Callers of `with_journal` currently waiting for an fsync (tests).
+    #[cfg(test)]
+    pub(crate) fn exclusive_waiting(&self) -> usize {
+        self.lock().map_or(0, |g| g.exclusive_waiting)
     }
 
     /// Takes the journal back.

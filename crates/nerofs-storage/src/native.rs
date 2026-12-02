@@ -661,6 +661,15 @@ impl NativePlane {
         self.backend.truncate(ctx, &file.io, len)
     }
 
+    /// The soft `RLIMIT_FSIZE` limit, or `i64::MAX` (`off_t` is signed) when there is none: the
+    /// largest file size a process may create without raising `SIGXFSZ`.
+    #[must_use]
+    pub fn fsize_limit() -> u64 {
+        rustix::process::getrlimit(rustix::process::Resource::Fsize)
+            .current
+            .map_or(u64::MAX >> 1, |c| c.min(u64::MAX >> 1))
+    }
+
     /// Measures the largest file size the host file system accepts (R-1.8-6): the largest
     /// `len` for which `ftruncate` succeeds on a scratch file created at `scratch` (a name in
     /// the plane's root that nothing else uses; a leftover from an earlier crash is replaced).
@@ -675,11 +684,9 @@ impl NativePlane {
     /// # Errors
     ///
     /// Host errors from creating, sizing or removing the scratch file, and
-    /// [`ErrorKind::Io`] if the host refuses every size above 0.
+    /// [`ErrorKind::InvalidArgument`] if the host refuses every size above 0.
     pub fn probe_max_file_size(&self, ctx: IoContext, scratch: &RelPath) -> Result<u64> {
-        let cap = rustix::process::getrlimit(rustix::process::Resource::Fsize)
-            .current
-            .map_or(u64::MAX >> 1, |c| c.min(u64::MAX >> 1));
+        let cap = Self::fsize_limit();
         let file = match self.create(scratch, 0o600) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 self.unlink(scratch)?;
@@ -693,7 +700,7 @@ impl NativePlane {
         removed?;
         if max == 0 && cap > 0 {
             return Err(Error::new(
-                ErrorKind::Io,
+                ErrorKind::InvalidArgument,
                 "the host file system refused every file size above 0",
             ));
         }

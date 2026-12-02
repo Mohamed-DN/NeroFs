@@ -30,7 +30,10 @@
 //! the plane root is sized by bisection to the largest length the host accepts (16 TiB on ext4
 //! with 4 KiB blocks), never above the soft `RLIMIT_FSIZE`, so the probe cannot raise `SIGXFSZ`.
 //! The VFS refuses a larger size or write end before it logs the record. A limit that changes
-//! after open (a remount) is still only caught when the effect is applied.
+//! after open (a remount) is still only caught when the effect is applied. If the
+//! scratch file cannot be created or sized for another reason (a read-only or full data root),
+//! the open does not fail: it logs a warning and uses the format maximum bounded by the soft
+//! `RLIMIT_FSIZE`.
 //!
 //! # Descriptors
 //!
@@ -197,10 +200,29 @@ impl NativeData {
     ///
     /// # Errors
     ///
-    /// Host errors from the size probe.
+    /// [`ErrorKind::InvalidArgument`] if the host takes no size above 0. A probe that cannot run
+    /// at all (read-only root, no space, permission) is logged at `warn` and the limit becomes
+    /// the format maximum bounded by `RLIMIT_FSIZE`; the open still succeeds.
     pub fn new(plane: NativePlane, dataset: DatasetId) -> Result<Self> {
         let ctx = IoContext::new(dataset, IoClass::Foreground);
-        let max_file_size = plane.probe_max_file_size(ctx, &rel(PROBE_NAME)?)?;
+        let max_file_size = match plane.probe_max_file_size(ctx, &rel(PROBE_NAME)?) {
+            Ok(max) => max,
+            // The host answered "too large" to every size: nothing can be stored here.
+            Err(e) if e.kind() == ErrorKind::InvalidArgument => return Err(e),
+            // The probe could not run at all (read-only root, no space, no permission, no free
+            // inode): open anyway, so a damaged or read-only dataset can still be inspected
+            // (M-2). Without a measurement the limit is the format maximum, bounded by the soft
+            // `RLIMIT_FSIZE` so a later write cannot raise `SIGXFSZ`.
+            Err(e) => {
+                let fallback = MAX_HOST.min(NativePlane::fsize_limit());
+                tracing::warn!(
+                    error = %e,
+                    fallback_max_file_size = fallback,
+                    "cannot measure the host's maximum file size; using the format maximum \n                     bounded by RLIMIT_FSIZE"
+                );
+                fallback
+            }
+        };
         Ok(Self {
             plane,
             ctx,
@@ -561,6 +583,7 @@ mod tests {
     use super::{MAX_DIRTY_FILES, NativeData};
     use crate::data::MAX_IO;
     use crate::data::{ApplyMode, DataStore, SimData};
+    use nerofs_storage::NativePlane;
 
     use ApplyMode::{Recovery, Steady};
 
@@ -591,6 +614,14 @@ mod tests {
                 root,
                 backend,
             }
+        }
+
+        fn open_result(&self) -> nerofs_core::Result<NativeData> {
+            NativeData::open(
+                &self.root,
+                DatasetId::from_bytes([7; 16]),
+                Arc::clone(&self.backend),
+            )
         }
 
         fn open(&self) -> NativeData {
@@ -639,6 +670,24 @@ mod tests {
         let mut seen = Vec::new();
         walk(&fx.root, "", &mut seen);
         assert!(seen.is_empty(), "{seen:?}");
+    }
+
+    #[test]
+    fn a_probe_that_cannot_run_falls_back_instead_of_failing_the_open() {
+        // M-2: a data root that cannot take the scratch file (here: no write permission) must
+        // not stop the open; the limit falls back to the format maximum under RLIMIT_FSIZE.
+        let fx = Fixture::new();
+        fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::File::create(fx.root.join("w")).is_ok() {
+            return; // root ignores the permission bits
+        }
+        let opened = fx.open_result();
+        fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o700)).unwrap();
+        let d = opened.unwrap();
+        assert_eq!(
+            d.max_file_size(),
+            super::MAX_HOST.min(NativePlane::fsize_limit())
+        );
     }
 
     #[test]

@@ -280,11 +280,13 @@ impl MetadataEngine for CrashEngine {
 pub(crate) struct CrashData {
     inner: SimData,
     cd: Arc<Countdown>,
+    /// A lower limit than `SimData`'s, to model a host that takes less than before.
+    limit: Option<u64>,
 }
 
 impl DataStore for CrashData {
     fn max_file_size(&self) -> u64 {
-        self.inner.max_file_size()
+        self.limit.unwrap_or_else(|| self.inner.max_file_size())
     }
 
     fn create_empty(&self, id: InodeId) -> Result<()> {
@@ -355,6 +357,11 @@ impl Stack {
     }
 
     pub(crate) fn open(&self, options: VfsOptions) -> Result<TVfs> {
+        self.open_limited(options, None)
+    }
+
+    /// As `open`, over a data plane whose maximum file size is `limit` (R-1.8-6, M-1).
+    pub(crate) fn open_limited(&self, options: VfsOptions, limit: Option<u64>) -> Result<TVfs> {
         Vfs::open(
             Arc::clone(&self.engine),
             CrashDir {
@@ -363,6 +370,7 @@ impl Stack {
             },
             Arc::new(CrashData {
                 inner: self.data.clone(),
+                limit,
                 cd: Arc::clone(&self.cd),
             }),
             super::DATASET,

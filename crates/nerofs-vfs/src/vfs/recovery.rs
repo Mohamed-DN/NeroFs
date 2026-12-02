@@ -56,7 +56,7 @@ use nerofs_metadata::schema::{
 };
 
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint};
-use super::overlay::{Overlay, Pending, charged};
+use super::overlay::{DataOp, Overlay, Pending, charged, data_ops};
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
     VfsOptions, applier,
@@ -212,6 +212,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
         };
         if lsn <= start.applied {
             // Already in the engine: only the data plane is redone (from K + 1, R-1.5-5).
+            check_replay_limit(data, lsn, &r)?;
             apply_data(data, &r, mode)?;
         } else {
             let mut w = match txn.take() {
@@ -221,6 +222,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             // As in the applier: a record that violates a precondition never reaches the host
             // (Minor-5).
             check_preconditions(&w, &r)?;
+            check_replay_limit(data, lsn, &r)?;
             apply_data(data, &r, mode)?;
             apply_engine(&mut w, &r)?;
             w.set_applied_lsn(lsn)?;
@@ -237,6 +239,30 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
         w.commit(Commit::Lazy)?;
     }
     Ok(initialised)
+}
+
+/// Refuses a record whose write end or size is above the data store's maximum file size before
+/// the host is touched (R-1.8-6, M-1): the host would answer `EFBIG`, or raise `SIGXFSZ` under a
+/// lowered `RLIMIT_FSIZE` and end the process on every start. The dataset stays closed; nothing
+/// is dropped.
+fn check_replay_limit<S: DataStore + ?Sized>(data: &S, lsn: Lsn, r: &Record) -> Result<()> {
+    let limit = data.max_file_size();
+    for op in data_ops(r) {
+        let needed = match op {
+            DataOp::Write(_, off, bytes) => off.saturating_add(bytes.len() as u64),
+            DataOp::Truncate(_, size) => size,
+            DataOp::Create(_) | DataOp::Remove(_) => continue,
+        };
+        if needed > limit {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "journal record {lsn} needs a file of {needed} bytes but the data store takes at \n                     most {limit}; move the dataset to a file system that takes this size"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// INIT on a new dataset (§5 step 7): appended `local-durable`, then applied.

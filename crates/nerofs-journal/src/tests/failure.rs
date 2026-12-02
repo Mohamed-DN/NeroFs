@@ -287,21 +287,21 @@ fn panic_in_with_journal_wakes_a_queued_waiter() {
     // CJ-2 / R-1.8-7: a leader is fsyncing, appenders queue behind it, then a checkpoint-like
     // `with_journal` queues too, and its closure panics. The appenders went back to sleep because
     // the exclusive caller was waiting; every one must get ReadOnly instead of sleeping forever.
+    // The leader's sync is held at a gate until everyone is queued, so no timing margin matters.
     let dir = SimDir::new();
-    dir.set_sync_delay(std::time::Duration::from_millis(500))
-        .unwrap();
+    dir.hold_syncs().unwrap();
     let gc = Arc::new(GroupCommit::new(open_sim(&dir, Lsn::ZERO)));
-    let pause = || std::thread::sleep(std::time::Duration::from_millis(60));
     let leader = {
         let gc = Arc::clone(&gc);
         std::thread::spawn(move || gc.append(1, b"leader", Durability::LocalDurable))
     };
-    pause();
+    wait_until(|| dir.syncs_started() >= 1);
     let waiters: Vec<_> = (0..4u8)
         .map(|i| {
             let gc = Arc::clone(&gc);
             let t = std::thread::spawn(move || gc.append(1, &[i], Durability::LocalDurable));
-            pause();
+            // Time for the thread to reach its wait on the condvar (microseconds in practice).
+            std::thread::sleep(std::time::Duration::from_millis(300));
             t
         })
         .collect();
@@ -313,6 +313,8 @@ fn panic_in_with_journal_wakes_a_queued_waiter() {
             });
         })
     };
+    wait_until(|| gc.exclusive_waiting() == 1);
+    dir.release_syncs().unwrap();
     assert!(
         leader.join().unwrap().is_ok(),
         "the leader's own fsync finished"
@@ -333,19 +335,20 @@ fn panic_in_with_journal_wakes_a_queued_waiter() {
 fn panic_in_the_leader_fsync_fails_the_journal_and_wakes_waiters() {
     // CJ-2 / R-1.8-7: the leader's fsync panics outside the lock; `syncing` must not stay set.
     let dir = SimDir::new();
-    dir.set_sync_delay(std::time::Duration::from_millis(300))
-        .unwrap();
+    dir.hold_syncs().unwrap();
     let gc = Arc::new(GroupCommit::new(open_sim(&dir, Lsn::ZERO)));
     dir.panic_sync_in(0).unwrap();
     let leader = {
         let gc = Arc::clone(&gc);
         std::thread::spawn(move || gc.append(1, b"leader", Durability::LocalDurable))
     };
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    wait_until(|| dir.syncs_started() >= 1);
     let waiter = {
         let gc = Arc::clone(&gc);
         std::thread::spawn(move || gc.append(1, b"waiter", Durability::LocalDurable))
     };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    dir.release_syncs().unwrap();
     assert!(leader.join().is_err(), "the leader's panic propagates");
     assert_read_only(within(10, move || waiter.join().unwrap()));
     assert_read_only(within(10, {
@@ -353,4 +356,16 @@ fn panic_in_the_leader_fsync_fails_the_journal_and_wakes_waiters() {
         move || gc.sync()
     }));
     assert_read_only(within(10, move || gc.with_journal(|j| j.sync())));
+}
+
+/// Polls `cond` for up to 20 s; a condition that never comes true fails the test.
+fn wait_until(cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !cond() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "condition not reached in 20 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
