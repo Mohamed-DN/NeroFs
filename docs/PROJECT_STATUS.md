@@ -65,7 +65,7 @@
 **M1 (Phase 1 exit) sign-off — owner only.** Evidence: `plan/phase-1/reports/m1-evidence.md`
 (A1–A11 ✅); whole-phase review `plan/phase-1/reports/reviews/phase-1-g6.md` and scoped re-review
 `phase-1-g6-rereview.md` (approved); no ADR Proposed on main. To sign off, the owner replaces the
-line below with "Signed off by the owner on <date>", answering or deferring the open items 1–8,
+line below with "Signed off by the owner on <date>", answering or deferring the open items 1–9,
 then tags the signed commit: `git tag -a phase-1-exit -m "M1 Foundation"` and pushes the tag.
 
 > M1 sign-off: **pending (owner)**
@@ -80,6 +80,7 @@ then tags the signed commit: `git tag -a phase-1-exit -m "M1 Foundation"` and pu
 6. **ADR-0014 (S-07: encryption, dedup, erase domains)** stays Proposed on branch `spike-s07`; it is decided at step 2.0 and merges to main only after the `phase-1-exit` tag (R-1.8-2, R-1.8-11).
 7. **ADR-0013: the blocking pool stays the default I/O backend** (controller decision under R-P-1, 2026-12-03). io_uring missed the rule fixed before the run (journal +0.9 %, needs ≥ 15 %; it loses 7–37 % on buffered writes and sequential reads); io_uring stays opt-in, pool size tuning moves to step 2.6 (B-P2-14). The owner confirms or amends it.
 8. **Mini-beta lane (R-1.8-15, R-1.8-16):** network gate, then NFSv3 over the native file mode, before the rest of Phase 2 (`plan/phase-2/MINI-BETA.md` on branch `phase2-plan`); its branches merge only after the tag.
+9. **First nightly run: the VFS SIGKILL loop failed** on the GitHub runner after 5 s (2026-12-03, `65f4b98`); every other nightly harness passed and the same seed passes on the lab VM. The log needs a GitHub sign-in (cause UNVERIFIED); investigation open (`plan/phase-1/reports/m1-evidence.md`, open item 3). The owner decides whether it blocks the sign-off.
 
 | # | Decision | Recommendation | Doc |
 |---|---|---|---|
