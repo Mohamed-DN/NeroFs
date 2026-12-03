@@ -51,6 +51,48 @@
 - **R-PA1-16 JSON floats.** `serde_json` is built with `float_roundtrip` so a saved report reads
   back exactly equal.
 
+### G2 fix-round rulings (controller, 2026-12-03; review record `reports/reviews/pa1-g2.md`)
+
+- **R-PA1-17 `disk.saturated` needs latency (I1, M2).** Utilisation and queue size alone measure
+  the load generator's concurrency, not a backlog (research §1.3, §7.4). The rule fires on a store
+  only when util ≥ 90 %, queue ≥ 4 **and** r_await or w_await ≥ `disk_await_ms` (heuristic default
+  5 ms; `disk_await_rotational_ms` 20 ms for rotational devices). A device that is busy but answers
+  under the await threshold produces no finding; the `none` verdict notes it. The PSI-only arm is
+  Low confidence and names no store unless that device's own util and await are in the evidence.
+  PERF-ADVISOR §4 is amended to match. Cost if wrong: a real backlog on a very fast device is
+  missed until await rises, which it does as the queue grows.
+- **R-PA1-18 Hot-core arm (I3).** When one CPU is saturated while the others are not, the advice is
+  to remove the confinement (affinity, cpuset, cgroup quota) or parallelise the hot stage (T0/T1).
+  Adding vCPUs is recommended only on the all-vCPUs arm.
+- **R-PA1-19 Journal flush (I4, M1, M6, M8).** The T3 purchase (PLP NVMe) is recommended only when
+  the measured fsync p99 crosses the threshold. The volatile-cache arms recommend a measurement
+  (repeat `bench.fsync` with more iterations; a power-cut test per research §8). High confidence
+  needs two latency signals (fsync p99 and the journal device's w_await under load); a volatile
+  cache is a precondition, not a second signal. On a virtualised platform the "flush ignored" floor
+  rises from p50 < 20 µs to p50 < 100 µs (UNVERIFIED heuristic, labelled), and a flush between that
+  floor and p99 0.5 ms gives a Low-confidence "confirm the host cache mode" finding. The §2.1 source
+  label is corrected.
+- **R-PA1-20 fio is opt-in (I5, N4).** fio runs only with `--fio quick|full`. It may reserve at
+  most a quarter of `--max-bytes`; the split is a pure, tested function. Results already gathered
+  for one store are kept when a later store is refused.
+- **R-PA1-21 Evidence on the store disks (I2, M7).** A third evidence run uses scratch
+  directories two levels below each `/srv/nerofs/{journal,metadata,data}` mount, so per-store
+  attribution has real evidence. It runs only on a quiet lab (outside the nightly bench window, no
+  other build or test running, checked and recorded). The report records when the byte cap was
+  reached and the per-CPU user/system split. The reports README says why the first two runs used
+  the root disk and that their "separate device" advice is an artifact of that layout.
+- **R-PA1-22 Scrubber (M3).** Scrubbing replaces whole words in values only, never JSON keys; the
+  exemption covers the exact word `nerofs` only; the output is checked again after scrubbing, and
+  the README claims only what the code does.
+- **R-PA1-23 Smaller fixes.** Relative scratch paths are made absolute before the dataset check
+  (M4); a debug build skips `bench.checksum` with the reason (M5, replaces the R-PA1-15 workaround);
+  real `fio` and `iperf3 -J` outputs captured on the lab are committed as fixtures (M9);
+  `network.saturated` says that receive drops may not be congestion (M10); the io_uring advice needs
+  the platform fact (N1); `Rule::evaluate` returns recommendations already in tier order (N2); the
+  per-CPU pairing uses CPU ids (N3); the README scratch example sits two levels down (N5).
+- **R-PA1-24 Architecture doc accepted (N6).** The R-PA1-13 row in `docs/ARCHITECTURE.md` §6 is
+  accepted by the controller: it records an existing edge and changes no rule.
+
 ## Limits
 
 Only the lab VM has been measured. Thresholds are heuristics with a printed source label. No

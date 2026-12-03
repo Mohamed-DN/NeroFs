@@ -81,8 +81,8 @@ journal pattern and random reads/writes on the scratch directories). The advisor
 | `hypervisor.steal` | steal ≥ 10 % of CPU time (§1.2) | host contention | T4 move the VM or reduce neighbours; T2 dedicated cores (operator, Proxmox) |
 | `cpu.saturated` | PSI cpu some avg10 ≥ 20 % and user+system ≥ 85 % of vCPUs | CPU bound | T0 pool size (B-P2-14); T2 more vCPUs; T1 profile hot paths |
 | `memory.pressure` | PSI memory some avg10 ≥ 10 % or major faults rising with available < 10 % | memory bound | T2 more RAM; T0 cache sizes |
-| `disk.journal_fsync` | fsync p99 on the journal store ≥ 2 ms, or `write_cache` volatile with no PLP evidence | journal latency bound | T3 PLP NVMe for journal + metadata (§2.1, §2.3); T1 separate stores; never writeback cache (§8) |
-| `disk.saturated` | utilisation ≥ 90 % and queue ≥ 4 on a store, or PSI io full ≥ 10 % | disk bound (names the store) | T1 separate the stores; T1 io_uring backend; T3 faster or more disks (§2.2) |
+| `disk.journal_fsync` | fsync p99 on the journal store ≥ 2 ms, or `write_cache` volatile with no PLP evidence (R-PA1-19) | journal latency bound | T1 separate stores; T3 PLP NVMe for journal + metadata only when p99 crossed (§2.1, §2.3); otherwise a measurement first; never writeback cache (§8) |
+| `disk.saturated` | utilisation ≥ 90 %, queue ≥ 4 **and** r/w await ≥ 5 ms (20 ms rotational) on a store (§1.3, §7.4; R-PA1-17), or PSI io full ≥ 10 % (Low, no store named) | disk bound (names the store) | T1 separate the stores; T1 io_uring backend; T3 faster or more disks (§2.2) |
 | `disk.virtual_settings` | virtualised and the virtual disk shows a host-side cache or no iothread (when detectable) | hypervisor I/O path | T2 `cache=none`, iothread, `aio=io_uring` (report-only, §1.5) |
 | `network.saturated` | NIC throughput ≥ 80 % of link speed, or drops/retransmits rising | network bound | T0 client `nconnect=4` (§3); T3 10/25 GbE with multiqueue/RSS; jumbo frames only end to end |
 | `network.single_queue` | one RX queue and NET_RX softirq concentrated on one CPU | NIC/IRQ bound | T2 multiqueue virtio-net; RSS |
