@@ -308,6 +308,33 @@ policy beyond owner/mode checks (the VFS owns those, MB-3).
     answer `AUTH_BADVERF` waits for the Linux-client evidence of MB-4. TM-RP-01: the DRC key has
     the client IP, not the port (R-MB2-12 as written); the TM text is corrected.
 
+### G2 re-review of round 1 (controller rulings, 2026-12-03)
+
+27. **R-MB2-27: what lifts the pre-auth record cap (amends R-MB2-21 and R-MB2-9 for MB-2b).** A
+    successful MNT proves only that the peer's zone sees an export, so the 8 KiB cap is a filter
+    against idle peers, not a security boundary; and a Linux client's NFS connection never sends
+    MNT, so after a reconnect its first record is often a 1 MiB WRITE. Ruling, applied in MB-2b:
+    (a) a connection is authenticated after a successful MNT **or** after any NFS call whose
+    handle passes `decode_handle`; (b) before that, a record up to the 1 MiB protocol cap is
+    accepted, but a connection's pre-auth records count against a **process-wide pre-auth byte
+    budget** (default 64 MiB, fixed constant until a config key is read); a record that does not
+    fit makes the connection stop reading (back-pressure) until budget frees, and a connection
+    that waits longer than the record deadline is closed; the 8 KiB per-connection cap is removed.
+    The budget was chosen over "peek the first 8 KiB for a valid handle" because it needs no
+    streaming parse and bounds memory for every program. MB-2b test: reconnect, then a 1 MiB WRITE
+    with no MNT on that connection, succeeds; many idle peers sending 1 MiB records cannot exceed
+    the budget. MB-2b routes **every** handle through `decode_handle`. TM-MP-02 says the cap is a
+    filter, not a boundary.
+28. **R-MB2-28: AC5 exact-reply matrix stays on in-memory pipes.** The real-socket tests cover
+    zone filtering, rpcbind, EXPORT, MNT and the hidden-export answer; the reply bytes do not
+    depend on the transport. Accepted; MB-4's Linux-client interop covers the real socket.
+29. **MB-2b obligations from the re-review:** N-1 TM-AC-03 still says a 46-byte handle (it is 50);
+    N-3 remove stale `.{name}.tmp{pid}` files of the secret writers at start; N-4 document that
+    creating the secret files needs hard links in the metadata directory's file system; N-5 the
+    residual of R-MB2-20 adds that renaming an export makes its handles stale and reusing an old
+    name revives them under the new export's policy; N-6 the export-id collision check may move to
+    `nerofs-server check` (optional).
+
 ## Acceptance criteria
 
 1. XDR: every decoder bounds each length before use; a property test (random values, 20 000
