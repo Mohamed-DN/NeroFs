@@ -154,12 +154,12 @@ fn check_accepts_a_schema_one_file() -> io::Result<()> {
     Ok(())
 }
 
-const ZONE: &str = "[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"192.168.1.0/24\"]\n";
+const ZONE: &str = "[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"192.0.2.0/24\"]\n";
 
 #[test]
 fn check_accepts_zones_and_a_listener() -> io::Result<()> {
     let text = format!(
-        "config_version = 2\n{ZONE}[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"192.168.1.10\"\nport = 2049\nzones = [\"lan\"]\n"
+        "config_version = 2\n{ZONE}[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"192.0.2.10\"\nport = 2049\nzones = [\"lan\"]\n"
     );
     let out = run_with_file(&["check", "--config"], &text)?;
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -169,7 +169,7 @@ fn check_accepts_zones_and_a_listener() -> io::Result<()> {
 #[test]
 fn check_refuses_a_listener_without_zones() -> io::Result<()> {
     let text = format!(
-        "config_version = 2\n{ZONE}[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"192.168.1.10\"\nport = 2049\nzones = []\n"
+        "config_version = 2\n{ZONE}[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"192.0.2.10\"\nport = 2049\nzones = []\n"
     );
     let out = run_with_file(&["check", "--config"], &text)?;
     assert_eq!(out.status.code(), Some(1));
@@ -202,7 +202,7 @@ fn check_refuses_overlapping_prefixes_of_different_zones() -> io::Result<()> {
 #[test]
 fn check_refuses_an_unknown_zone_name_in_a_listener() -> io::Result<()> {
     let text = format!(
-        "config_version = 2\n{ZONE}[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"192.168.1.10\"\nport = 2049\nzones = [\"lna\"]\n"
+        "config_version = 2\n{ZONE}[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"192.0.2.10\"\nport = 2049\nzones = [\"lna\"]\n"
     );
     let out = run_with_file(&["check", "--config"], &text)?;
     assert_eq!(out.status.code(), Some(1));

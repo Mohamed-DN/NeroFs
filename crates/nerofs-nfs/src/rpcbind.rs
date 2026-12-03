@@ -253,8 +253,8 @@ mod tests {
     #[test]
     fn universal_addresses() {
         assert_eq!(
-            universal_address(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 2049),
-            "192.168.1.10.8.1"
+            universal_address(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 2049),
+            "192.0.2.10.8.1"
         );
         assert_eq!(
             universal_address(IpAddr::V4(Ipv4Addr::LOCALHOST), 111),

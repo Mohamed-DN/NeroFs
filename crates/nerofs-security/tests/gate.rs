@@ -82,8 +82,8 @@ fn zone(name: &str, trusted: bool, cidrs: &[&str]) -> ZoneConfig {
 
 fn gate() -> NetworkGate {
     let fabric = StaticFabric::new(&[
-        zone("lan", true, &["192.168.1.0/24"]),
-        zone("guest", false, &["192.168.50.0/24"]),
+        zone("lan", true, &["192.0.2.0/24"]),
+        zone("guest", false, &["198.51.100.0/24"]),
         zone("lab", true, &["10.0.0.0/8"]),
     ])
     .unwrap();
@@ -98,7 +98,7 @@ fn binding(zones: &[&str], require_trusted: bool) -> ListenerBinding {
 fn ip(s: &str) -> PeerInfo {
     let ip: IpAddr = s.parse().unwrap();
     PeerInfo::new(
-        SocketAddr::from(([192, 168, 1, 10], 2049)),
+        SocketAddr::from(([192, 0, 2, 10], 2049)),
         SocketAddr::new(ip, 40000),
     )
 }
@@ -107,12 +107,12 @@ fn ip(s: &str) -> PeerInfo {
 fn a_bound_zone_is_allowed() {
     let g = gate();
     let b = binding(&["lan"], true);
-    let Admission::Allow(z) = g.admit(&b, &ip("192.168.1.20")) else {
+    let Admission::Allow(z) = g.admit(&b, &ip("192.0.2.20")) else {
         unreachable!("a bound trusted zone is allowed");
     };
     assert_eq!((&*z.name, z.trusted), ("lan", true));
     // A mapped peer on a dual-stack socket is the same host.
-    assert!(g.admit(&b, &ip("::ffff:192.168.1.20")).is_allowed());
+    assert!(g.admit(&b, &ip("::ffff:192.0.2.20")).is_allowed());
 }
 
 #[test]
@@ -146,16 +146,16 @@ fn an_unknown_peer_is_denied_whatever_the_binding() {
 fn a_protocol_that_needs_trust_refuses_an_untrusted_zone_even_if_bound() {
     let g = gate();
     let strict = binding(&["lan", "guest"], true);
-    assert!(g.admit(&strict, &ip("192.168.1.2")).is_allowed());
+    assert!(g.admit(&strict, &ip("192.0.2.2")).is_allowed());
     assert!(matches!(
-        g.admit(&strict, &ip("192.168.50.2")),
+        g.admit(&strict, &ip("198.51.100.2")),
         Admission::Deny {
             reason: DenyReason::ZoneNotTrusted,
             ..
         }
     ));
     let lenient = binding(&["guest"], false);
-    assert!(g.admit(&lenient, &ip("192.168.50.2")).is_allowed());
+    assert!(g.admit(&lenient, &ip("198.51.100.2")).is_allowed());
 }
 
 #[test]
@@ -182,7 +182,7 @@ impl Fabric for Liar {
 fn zone_unknown_is_never_admitted_even_from_a_misbehaving_fabric() {
     let g = NetworkGate::new(Arc::new(Liar));
     assert!(
-        !g.admit(&binding(&["lan"], false), &ip("192.168.1.1"))
+        !g.admit(&binding(&["lan"], false), &ip("192.0.2.1"))
             .is_allowed()
     );
 }
@@ -192,10 +192,10 @@ fn every_decision_writes_an_audit_event() {
     let g = gate();
     let b = binding(&["lan"], true);
     let (_, events) = capture(|| {
-        let _ = g.admit(&b, &ip("192.168.1.20"));
+        let _ = g.admit(&b, &ip("192.0.2.20"));
         let _ = g.admit(&b, &ip("10.1.1.1"));
         let _ = g.admit(&b, &ip("203.0.113.9"));
-        let _ = g.admit(&b, &ip("::ffff:192.168.1.21"));
+        let _ = g.admit(&b, &ip("::ffff:192.0.2.21"));
     });
     assert_eq!(events.len(), 4, "{events:?}");
     for e in &events {
@@ -208,7 +208,7 @@ fn every_decision_writes_an_audit_event() {
     assert_eq!(allow.level, Level::INFO);
     assert_eq!(allow.fields["decision"], "allow");
     assert_eq!(allow.fields["zone"], "lan");
-    assert_eq!(allow.fields["peer"], "192.168.1.20");
+    assert_eq!(allow.fields["peer"], "192.0.2.20");
     assert_eq!(allow.fields["trusted"], "true");
     assert!(!allow.fields.contains_key("reason"));
 
@@ -224,5 +224,5 @@ fn every_decision_writes_an_audit_event() {
     assert_eq!(unknown.fields["trusted"], "false");
 
     // The peer is logged in its canonical IPv4 form.
-    assert_eq!(events[3].fields["peer"], "192.168.1.21");
+    assert_eq!(events[3].fields["peer"], "192.0.2.21");
 }

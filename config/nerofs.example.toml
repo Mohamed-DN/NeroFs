@@ -22,12 +22,12 @@ format = "text"
 # [[zone]]
 # name = "lan"                          # [a-z][a-z0-9_-]{0,31}; "unknown" is reserved
 # trusted = true                        # default false
-# cidrs = ["192.168.1.0/24", "fd00::/8"] # address/prefix; host bits must be zero
+# cidrs = ["192.0.2.0/24", "fd00::/8"] # address/prefix; host bits must be zero
 #
 # [[listener]]
 # name = "nfs-lan"                      # unique
 # protocol = "nfs"                      # "nfs" (MOUNT v3; NFSv3 from MB-2b) or "rpcbind"
-# address = "192.168.1.10"              # required: use 0.0.0.0 or :: only on purpose
+# address = "192.0.2.10"              # required: use 0.0.0.0 or :: only on purpose
 # port = 2049                           # 0 = let the OS choose
 # zones = ["lan"]                       # required, at least one zone
 # max_connections = 256                 # default
@@ -52,6 +52,6 @@ format = "text"
 # [[listener]]                          # optional: minimal rpcbind (TCP) for clients that ask it
 # name = "rpcbind-lan"
 # protocol = "rpcbind"
-# address = "192.168.1.10"
+# address = "192.0.2.10"
 # port = 111
 # zones = ["lan"]

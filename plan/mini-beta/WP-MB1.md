@@ -89,7 +89,7 @@ pub struct AcceptedConnection { pub stream: ConnStream, pub peer: SocketAddr, pu
    MINI-BETA §MB-1 acceptance. *Cost if wrong:* a rule relaxed later without harm; a missing rule
    is a security gap, so the list errs strict.
 4. **R-MB1-4: CIDR syntax is strict.** `address/prefix` with an explicit prefix, host bits zero
-   (`192.168.1.5/24` is an error, not silently `192.168.1.0/24`), no IPv6 zone id, no
+   (`192.0.2.5/24` is an error, not silently `192.0.2.0/24`), no IPv6 zone id, no
    IPv4-mapped IPv6 network (write the IPv4 form), prefix ≤ 32 or ≤ 128. The same network twice in
    one zone is accepted (deduplicated). *Why:* a typo that silently widens a trusted zone is a
    security bug (TM-NW-02). *Cost if wrong:* the admin writes one more character.

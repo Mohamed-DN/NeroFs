@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn unmatched_peers_are_unknown_and_untrusted() {
-        let f = StaticFabric::new(&[zone("lan", true, &["192.168.1.0/24"])]).unwrap();
+        let f = StaticFabric::new(&[zone("lan", true, &["192.0.2.0/24"])]).unwrap();
         let z = f.classify(&info("8.8.8.8"));
         assert!(z.is_unknown() && !z.trusted);
         assert_eq!(z, ZoneInfo::unknown());
@@ -277,11 +277,11 @@ mod tests {
     #[test]
     fn mapped_ipv6_is_classified_as_ipv4() {
         let f = StaticFabric::new(&[
-            zone("lan", true, &["192.168.1.0/24"]),
+            zone("lan", true, &["192.0.2.0/24"]),
             zone("v6", false, &["::/0"]),
         ])
         .unwrap();
-        assert_eq!(name(&f, "::ffff:192.168.1.7"), "lan");
+        assert_eq!(name(&f, "::ffff:192.0.2.7"), "lan");
         // A mapped peer matches no IPv6 rule, not even ::/0.
         assert_eq!(name(&f, "::ffff:10.0.0.1"), "unknown");
         assert_eq!(name(&f, "2001:db8::1"), "v6");

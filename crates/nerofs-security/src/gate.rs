@@ -287,14 +287,14 @@ mod tests {
 
     fn peer(ip: [u8; 4]) -> PeerInfo {
         PeerInfo::new(
-            SocketAddr::from(([192, 168, 1, 10], 2049)),
+            SocketAddr::from(([192, 0, 2, 10], 2049)),
             SocketAddr::from((ip, 40000)),
         )
     }
 
     #[test]
     fn denials_are_rate_limited_and_allows_are_not() {
-        let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.168.1.0/24").unwrap()]);
+        let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.0.2.0/24").unwrap()]);
         let fabric = StaticFabric::new(&[zone]).unwrap();
         let gate = NetworkGate::with_deny_log_rate(Arc::new(fabric), 3, 0);
         let binding = ListenerBinding::new("l", &["lan".to_owned()], true).unwrap();
@@ -305,7 +305,7 @@ mod tests {
                 .filter(|_| gate.admit(&binding, &peer([203, 0, 113, 9])).is_allowed())
                 .count();
             let ok = (0..30)
-                .filter(|_| gate.admit(&binding, &peer([192, 168, 1, 20])).is_allowed())
+                .filter(|_| gate.admit(&binding, &peer([192, 0, 2, 20])).is_allowed())
                 .count();
             (denied, ok)
         });
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_burst_of_zero_is_clamped_so_denials_are_still_logged() {
-        let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.168.1.0/24").unwrap()]);
+        let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.0.2.0/24").unwrap()]);
         let gate =
             NetworkGate::with_deny_log_rate(Arc::new(StaticFabric::new(&[zone]).unwrap()), 0, 0);
         let binding = ListenerBinding::new("l", &["lan".to_owned()], true).unwrap();

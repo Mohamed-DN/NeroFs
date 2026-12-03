@@ -79,11 +79,11 @@ any user id; keep trusted zones to networks you control.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `name` | string | required | 1 to 32 characters of `[a-z0-9_-]`, starting with a letter; unique; `unknown` is reserved |
-| `cidrs` | array of strings | required | 1 to 256 prefixes written `address/prefix` (`192.168.1.0/24`, `fd00::/8`, `10.0.0.5/32`) |
+| `cidrs` | array of strings | required | 1 to 256 prefixes written `address/prefix` (`192.0.2.0/24`, `fd00::/8`, `10.0.0.5/32`) |
 | `trusted` | boolean | `false` | The admin marks the zone trusted; NFS listeners may be bound to trusted zones only |
 
-A prefix needs its length, must have no host bits set (`192.168.1.5/24` is an error and the message
-suggests `192.168.1.0/24`), may not carry an IPv6 zone id, and may not be an IPv4-mapped IPv6
+A prefix needs its length, must have no host bits set (`192.0.2.5/24` is an error and the message
+suggests `192.0.2.0/24`), may not carry an IPv6 zone id, and may not be an IPv4-mapped IPv6
 network (write the IPv4 network). The same network twice in one zone is accepted; the same network
 (equal prefix length) in two different zones is refused as ambiguous. A trusted zone may not contain
 a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and `169.254.0.0/16` (self-assigned addresses; the arrival interface is not part of the match, so on a host with several networks any on-link neighbour could join). An untrusted zone may list them.

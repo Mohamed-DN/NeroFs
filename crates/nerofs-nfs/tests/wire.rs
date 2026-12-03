@@ -318,7 +318,7 @@ fn fixture() -> Fixture {
 }
 
 fn context(zone: &str, last_octet: u8, hook: Arc<AtomicUsize>) -> Arc<ConnContext> {
-    let peer = SocketAddr::from(([10, 0, 0, last_octet], 40_000));
+    let peer = SocketAddr::from(([192, 0, 2, last_octet], 40_000));
     let local = SocketAddr::from(([127, 0, 0, 1], 2049));
     Arc::new(ConnContext::new(
         peer,
@@ -668,29 +668,30 @@ async fn dump_umnt_and_umntall_work_on_the_callers_own_mounts() {
     for (xid, p) in [(1, &b"/proj"[..]), (2, b"/pub")] {
         ask(&mut c, &call(xid, MOUNT, 3, 1, &string_arg(p))).await;
     }
-    // Another client (10.0.0.9) has a mount of its own.
-    f.mounts.add("10.0.0.9".parse().unwrap(), "pub");
+    // Another client (192.0.2.9) has a mount of its own.
+    f.mounts.add("192.0.2.9".parse().unwrap(), "pub");
     let dump = success_results(&ask(&mut c, &call(3, MOUNT, 3, 2, &[])).await, 3);
     let mut want = Vec::new();
     for path in ["/proj", "/pub"] {
-        want.extend([0u8, 0, 0, 1, 0, 0, 0, 8]);
-        want.extend(b"10.0.0.5");
+        want.extend([0u8, 0, 0, 1, 0, 0, 0, 9]);
+        // Nine characters and three bytes of padding.
+        want.extend(b"192.0.2.5\0\0\0");
         want.extend(u32::try_from(path.len()).unwrap().to_be_bytes());
         want.extend(path.as_bytes());
         want.extend(vec![0u8; (4 - path.len() % 4) % 4]);
     }
     want.extend([0, 0, 0, 0]);
-    assert_eq!(dump, want, "only the caller's own entries, never 10.0.0.9");
+    assert_eq!(dump, want, "only the caller's own entries, never 192.0.2.9");
     // UMNT answers void whether or not the mount existed.
     let r = ask(&mut c, &call(4, MOUNT, 3, 3, &string_arg(b"/proj"))).await;
     assert_eq!(success_results(&r, 4), Vec::<u8>::new());
     let r = ask(&mut c, &call(5, MOUNT, 3, 3, &string_arg(b"/nosuch"))).await;
     assert_eq!(success_results(&r, 5), Vec::<u8>::new());
-    assert_eq!(f.mounts.list_for("10.0.0.5".parse().unwrap()), ["pub"]);
+    assert_eq!(f.mounts.list_for("192.0.2.5".parse().unwrap()), ["pub"]);
     let r = ask(&mut c, &call(6, MOUNT, 3, 4, &[])).await;
     assert_eq!(success_results(&r, 6), Vec::<u8>::new());
-    assert!(f.mounts.list_for("10.0.0.5".parse().unwrap()).is_empty());
-    assert_eq!(f.mounts.list_for("10.0.0.9".parse().unwrap()), ["pub"]);
+    assert!(f.mounts.list_for("192.0.2.5".parse().unwrap()).is_empty());
+    assert_eq!(f.mounts.list_for("192.0.2.9".parse().unwrap()), ["pub"]);
     let dump = success_results(&ask(&mut c, &call(7, MOUNT, 3, 2, &[])).await, 7);
     assert_eq!(dump, [0, 0, 0, 0]);
 }
@@ -1226,7 +1227,7 @@ async fn an_authenticated_connection_is_not_counted_and_small_calls_give_their_b
 
 fn conn_ctx(zone: &str) -> ConnContext {
     ConnContext::new(
-        SocketAddr::from(([10, 0, 0, 5], 40_000)),
+        SocketAddr::from(([192, 0, 2, 5], 40_000)),
         SocketAddr::from(([127, 0, 0, 1], 2049)),
         zone.into(),
         "nfs-lan".into(),

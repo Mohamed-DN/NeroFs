@@ -1017,7 +1017,7 @@ mod tests {
     }
 
     const TRUSTED_ZONE: &str =
-        "[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"192.168.1.0/24\"]\n";
+        "[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"192.0.2.0/24\"]\n";
 
     fn v2(body: &str) -> String {
         format!("config_version = 2\n{body}")
@@ -1033,16 +1033,16 @@ config_version = 2
 [[zone]]
 name = \"lan\"
 trusted = true
-cidrs = [\"192.168.1.0/24\", \"fd00::/8\"]
+cidrs = [\"192.0.2.0/24\", \"fd00::/8\"]
 
 [[zone]]
 name = \"guest\"
-cidrs = [\"192.168.50.0/24\"]
+cidrs = [\"198.51.100.0/24\"]
 
 [[listener]]
 name = \"nfs-lan\"
 protocol = \"nfs\"
-address = \"192.168.1.10\"
+address = \"192.0.2.10\"
 port = 2049
 zones = [\"lan\"]
 max_connections = 100
@@ -1068,7 +1068,7 @@ data_dir = \"/srv/nerofs/data/main\"
             (l.name.as_str(), l.protocol, l.port),
             ("nfs-lan", Protocol::Nfs, 2049)
         );
-        assert_eq!(l.address.to_string(), "192.168.1.10");
+        assert_eq!(l.address.to_string(), "192.0.2.10");
         assert_eq!(
             (
                 l.max_connections,
@@ -1303,7 +1303,7 @@ cidrs = [\"{cidr}\"]
             "fec0::/10",
             "169.253.0.0/16",
             "169.255.0.0/16",
-            "192.168.1.0/24",
+            "192.0.2.0/24",
         ] {
             Config::from_toml_str(&v2(&format!(
                 "[[zone]]
@@ -1473,7 +1473,7 @@ cidrs = [\"{cidr}\"]
         let c = Config::from_toml_str(&v2(&ok)).unwrap();
         assert_eq!(c.listeners[0].protocol, Protocol::Rpcbind);
         assert_eq!(Protocol::Rpcbind.as_str(), "rpcbind");
-        let bad = "[[zone]]\nname = \"guest\"\ncidrs = [\"192.168.50.0/24\"]\n[[listener]]\nname = \"pm\"\nprotocol = \"rpcbind\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"guest\"]\n";
+        let bad = "[[zone]]\nname = \"guest\"\ncidrs = [\"198.51.100.0/24\"]\n[[listener]]\nname = \"pm\"\nprotocol = \"rpcbind\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"guest\"]\n";
         assert!(refused(bad).contains("not marked trusted"));
     }
 
@@ -1523,7 +1523,7 @@ cidrs = [\"{cidr}\"]
             ))
             .contains("zones must list")
         );
-        let untrusted = "[[zone]]\nname = \"guest\"\ncidrs = [\"192.168.50.0/24\"]\n";
+        let untrusted = "[[zone]]\nname = \"guest\"\ncidrs = [\"198.51.100.0/24\"]\n";
         assert!(
             missing(&format!(
                 "{untrusted}{DATASET_A}[[export]]\nname = \"p\"\ndataset = \"tank\"\nzones = [\"guest\"]\n"

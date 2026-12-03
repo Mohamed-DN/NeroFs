@@ -53,7 +53,7 @@ impl Cidr {
     pub fn parse(text: &str) -> Result<Self, CidrError> {
         let Some((addr_text, prefix_text)) = text.split_once('/') else {
             return Err(CidrError::new(format!(
-                "`{text}` has no prefix length (write address/prefix, for example 192.168.1.0/24, or /32 for one host)"
+                "`{text}` has no prefix length (write address/prefix, for example 192.0.2.0/24, or /32 for one host)"
             )));
         };
         if addr_text.contains('%') {
@@ -204,8 +204,8 @@ mod tests {
         for text in [
             "0.0.0.0/0",
             "10.0.0.0/8",
-            "192.168.1.0/24",
-            "192.168.1.7/32",
+            "192.0.2.0/24",
+            "192.0.2.7/32",
             "::/0",
             "fd00::/8",
             "fe80::/10",
@@ -219,16 +219,16 @@ mod tests {
     #[test]
     fn invalid_prefixes_are_refused_with_a_reason() {
         let cases = [
-            ("192.168.1.0", "no prefix length"),
-            ("192.168.1.0/", "not a prefix length"),
-            ("192.168.1.0/ 8", "not a prefix length"),
-            ("192.168.1.0/+8", "not a prefix length"),
-            ("192.168.1.0/-1", "not a prefix length"),
+            ("192.0.2.0", "no prefix length"),
+            ("192.0.2.0/", "not a prefix length"),
+            ("192.0.2.0/ 8", "not a prefix length"),
+            ("192.0.2.0/+8", "not a prefix length"),
+            ("192.0.2.0/-1", "not a prefix length"),
             ("10.0.0.0/08", "not a prefix length"),
             ("10.0.0.0/00", "not a prefix length"),
-            ("192.168.1.0/33", "larger than 32"),
+            ("192.0.2.0/33", "larger than 32"),
             ("::/129", "larger than 128"),
-            ("192.168.1.5/24", "host bits"),
+            ("192.0.2.5/24", "host bits"),
             ("fd00::1/8", "host bits"),
             ("fe80::1%eth0/64", "zone ids"),
             ("::ffff:10.0.0.0/104", "IPv4-mapped"),
@@ -246,17 +246,17 @@ mod tests {
 
     #[test]
     fn host_bits_error_suggests_the_network() {
-        let e = Cidr::parse("192.168.1.5/24").unwrap_err().to_string();
-        assert!(e.contains("192.168.1.0/24"), "{e}");
+        let e = Cidr::parse("192.0.2.5/24").unwrap_err().to_string();
+        assert!(e.contains("192.0.2.0/24"), "{e}");
     }
 
     #[test]
     fn contains_respects_the_prefix_and_the_family() {
-        let lan = Cidr::parse("192.168.1.0/24").unwrap();
-        assert!(lan.contains(ip("192.168.1.0")));
-        assert!(lan.contains(ip("192.168.1.255")));
-        assert!(!lan.contains(ip("192.168.2.0")));
-        assert!(!lan.contains(ip("192.168.0.255")));
+        let lan = Cidr::parse("192.0.2.0/24").unwrap();
+        assert!(lan.contains(ip("192.0.2.0")));
+        assert!(lan.contains(ip("192.0.2.255")));
+        assert!(!lan.contains(ip("198.51.100.0")));
+        assert!(!lan.contains(ip("192.0.1.255")));
         assert!(!lan.contains(ip("::1")));
         let all4 = Cidr::parse("0.0.0.0/0").unwrap();
         assert!(all4.contains(ip("8.8.8.8")));
@@ -270,14 +270,14 @@ mod tests {
 
     #[test]
     fn mapped_peers_are_ipv4() {
-        let lan = Cidr::parse("192.168.1.0/24").unwrap();
-        assert!(lan.contains(ip("::ffff:192.168.1.9")));
-        assert!(!lan.contains(ip("::ffff:192.168.2.9")));
+        let lan = Cidr::parse("192.0.2.0/24").unwrap();
+        assert!(lan.contains(ip("::ffff:192.0.2.9")));
+        assert!(!lan.contains(ip("::ffff:198.51.100.9")));
         // A mapped peer is never matched by an IPv6 rule, not even ::/0.
         assert!(
             !Cidr::parse("::/0")
                 .unwrap()
-                .contains(ip("::ffff:192.168.1.9"))
+                .contains(ip("::ffff:192.0.2.9"))
         );
         assert_eq!(canonical(ip("::ffff:1.2.3.4")), ip("1.2.3.4"));
         assert_eq!(canonical(ip("::1")), ip("::1"));

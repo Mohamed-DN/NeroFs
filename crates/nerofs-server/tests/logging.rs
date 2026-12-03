@@ -42,11 +42,11 @@ fn run(level: LogLevel) -> Vec<(String, tracing::Level)> {
     let subscriber =
         Registry::default().with(Capture(Arc::clone(&seen)).with_filter(log_filter(level)));
     tracing::subscriber::with_default(subscriber, || {
-        let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.168.1.0/24").unwrap()]);
+        let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.0.2.0/24").unwrap()]);
         let gate = NetworkGate::new(Arc::new(StaticFabric::new(&[zone]).unwrap()));
         let binding = ListenerBinding::new("l", &["lan".to_owned()], true).unwrap();
-        let local = SocketAddr::from(([192, 168, 1, 10], 2049));
-        for peer in [[192, 168, 1, 20], [203, 0, 113, 9]] {
+        let local = SocketAddr::from(([192, 0, 2, 10], 2049));
+        for peer in [[192, 0, 2, 20], [203, 0, 113, 9]] {
             let info = PeerInfo::new(local, SocketAddr::from((peer, 40000)));
             let _ = gate.admit(&binding, &info);
         }
