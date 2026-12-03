@@ -185,6 +185,15 @@ pub fn checksum_bench() -> ChecksumResult {
     }
 }
 
+/// Why the CRC32C benchmark must not run, when it must not: an unoptimised build measures the
+/// build profile, not the CPU, and would make `cpu.no_simd` fire (R-PA1-23).
+#[must_use]
+pub fn checksum_skip_reason(debug_build: bool) -> Option<&'static str> {
+    debug_build.then_some(
+        "debug build: the CRC32C throughput of an unoptimised build says nothing about the CPU (build with --release)",
+    )
+}
+
 /// `bench.checksum`.
 #[derive(Debug)]
 pub struct ChecksumProbe;
@@ -197,6 +206,9 @@ impl Probe for ChecksumProbe {
         Stage::Bench
     }
     fn collect(&self, _ctx: &ProbeCtx) -> Result<FactSet> {
+        if let Some(reason) = checksum_skip_reason(cfg!(debug_assertions)) {
+            return skipped(reason);
+        }
         Ok(FactSet::Checksum(checksum_bench()))
     }
 }

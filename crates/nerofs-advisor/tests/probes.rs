@@ -392,6 +392,37 @@ fn lab_series_cpu_sample() {
     let sum = c.user_pct + c.system_pct + c.iowait_pct + c.steal_pct + c.idle_pct;
     assert!((sum - 100.0).abs() < 0.01, "{sum}");
     assert_eq!(c.per_cpu_busy_pct.len(), 8);
+    // The per-CPU user/system split is kept, in the same order as the busy list.
+    assert_eq!(c.per_cpu_ids, (0..8).collect::<Vec<u32>>());
+    assert_eq!(c.per_cpu_user_pct.len(), 8);
+    assert_eq!(c.per_cpu_system_pct.len(), 8);
+    for i in 0..8 {
+        let split = c.per_cpu_user_pct[i] + c.per_cpu_system_pct[i];
+        assert!((split - c.per_cpu_busy_pct[i]).abs() < 1e-9, "cpu {i}");
+    }
+}
+
+#[test]
+fn per_cpu_figures_are_paired_by_cpu_number_not_by_position() {
+    let full = cpu_sample(&common::lab_series()).expect("cpu sample");
+    // CPU 3 is missing from the first snapshot (it came online during the window).
+    let mut series = common::lab_series();
+    series.snapshots[0]
+        .stat
+        .as_mut()
+        .expect("stat")
+        .per_cpu
+        .retain(|(id, _)| *id != 3);
+    let c = cpu_sample(&series).expect("cpu sample");
+    assert_eq!(
+        c.per_cpu_ids,
+        [0, 1, 2, 4, 5, 6, 7],
+        "CPU 3 cannot be paired"
+    );
+    for (i, id) in c.per_cpu_ids.iter().enumerate() {
+        let j = full.per_cpu_ids.iter().position(|x| x == id).expect("id");
+        assert_eq!(c.per_cpu_busy_pct[i], full.per_cpu_busy_pct[j], "cpu {id}");
+    }
 }
 
 #[test]

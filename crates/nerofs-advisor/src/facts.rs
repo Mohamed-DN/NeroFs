@@ -234,8 +234,17 @@ pub struct CpuSample {
     pub busy_pct: f64,
     /// Highest steal percentage of any one sampling interval.
     pub max_interval_steal_pct: f64,
-    /// Running percentage of each CPU over the window.
+    /// Running percentage of each CPU over the window (CPUs present at both ends of the window).
     pub per_cpu_busy_pct: Vec<f64>,
+    /// The CPU numbers behind the three per-CPU lists, in the same order.
+    #[serde(default)]
+    pub per_cpu_ids: Vec<u32>,
+    /// `user + nice` share of each CPU, in percent.
+    #[serde(default)]
+    pub per_cpu_user_pct: Vec<f64>,
+    /// `system + irq + softirq` share of each CPU, in percent.
+    #[serde(default)]
+    pub per_cpu_system_pct: Vec<f64>,
 }
 
 /// Pressure over the window for one resource.

@@ -209,22 +209,149 @@ pub fn utc_timestamp(epoch_secs: u64) -> String {
     )
 }
 
-/// Replaces what must never be committed: the host name, the user name, home paths and IPv4
-/// addresses. Names shorter than 3 characters are not substituted (too ambiguous), as in
-/// `tools/bench/scrub.sh`.
+/// The only project word a user or host name may equal without being scrubbed: the lab user is
+/// called `nerofs`, which is public already and would otherwise mangle `nerofs-advisor`.
+const PROJECT_WORD: &str = "nerofs";
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// The names worth substituting: at least 3 characters (shorter ones are too ambiguous, as in
+/// `tools/bench/scrub.sh`) and not the project word.
+fn scrub_names<'a>(host: Option<&'a str>, user: Option<&'a str>) -> Vec<(&'a str, &'static str)> {
+    [(host, "<host>"), (user, "<user>")]
+        .into_iter()
+        .filter_map(|(n, label)| {
+            n.filter(|n| n.len() >= 3 && !n.eq_ignore_ascii_case(PROJECT_WORD))
+                .map(|n| (n, label))
+        })
+        .collect()
+}
+
+/// Byte offsets of every whole-word occurrence of `name` in `text` (a word is delimited by
+/// anything but letters, digits and `_`).
+fn word_matches(text: &str, name: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    text.match_indices(name)
+        .map(|(i, _)| i)
+        .filter(|&i| {
+            let before_ok = i == 0 || !bytes.get(i - 1).is_some_and(|b| is_word_byte(*b));
+            let after_ok = !bytes.get(i + name.len()).is_some_and(|b| is_word_byte(*b));
+            // `<user>` and `<host>` are the labels themselves, never a leftover.
+            let is_label = i > 0
+                && bytes.get(i - 1) == Some(&b'<')
+                && bytes.get(i + name.len()) == Some(&b'>');
+            before_ok && after_ok && !is_label
+        })
+        .collect()
+}
+
+fn replace_words(text: &str, name: &str, label: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for i in word_matches(text, name) {
+        out.push_str(text.get(last..i).unwrap_or(""));
+        out.push_str(label);
+        last = i + name.len();
+    }
+    out.push_str(text.get(last..).unwrap_or(""));
+    out
+}
+
+/// Replaces what must never be committed in a text value: the host name and the user name (whole
+/// words only), home paths and IPv4 addresses. Names shorter than 3 characters are not
+/// substituted (too ambiguous), and the project word `nerofs` is public, so it is kept.
+///
+/// For JSON use [`scrub_json`], which leaves the keys alone.
 #[must_use]
 pub fn scrub_text(text: &str, host: Option<&str>, user: Option<&str>) -> String {
     let mut out = text.to_owned();
-    for (name, label) in [(host, "<host>"), (user, "<user>")] {
-        // A name that is part of the project name (the lab VM user is `nerofs`) is public already
-        // and substituting it would mangle `nerofs-advisor`.
-        let is_project_word = |n: &str| "nerofs-advisor".contains(&n.to_ascii_lowercase());
-        if let Some(n) = name.filter(|n| n.len() >= 3 && !is_project_word(n)) {
-            out = out.replace(n, label);
-        }
+    for (name, label) in scrub_names(host, user) {
+        out = replace_words(&out, name, label);
     }
     out = scrub_home_paths(&out);
     scrub_ipv4(&out)
+}
+
+/// What is still in `text` that [`scrub_text`] should have removed: a whole-word host or user
+/// name, a `/home/<name>` path, or an IPv4 address. Empty when the text is clean.
+#[must_use]
+pub fn scrub_leftovers(text: &str, host: Option<&str>, user: Option<&str>) -> Vec<String> {
+    let mut left = Vec::new();
+    for (name, label) in scrub_names(host, user) {
+        if !word_matches(text, name).is_empty() {
+            left.push(format!("a {label} name"));
+        }
+    }
+    if scrub_home_paths(text) != text {
+        left.push("a home path".to_owned());
+    }
+    if scrub_ipv4(text) != text {
+        left.push("an IPv4 address".to_owned());
+    }
+    left
+}
+
+/// Applies `f` to every JSON string literal that is a value, never to an object key (a string
+/// followed by `:`), and returns the rewritten text. Layout, key order and everything outside
+/// string values are untouched, so the result parses exactly as the input did.
+fn map_json_values(json: &str, mut f: impl FnMut(&str) -> String) -> String {
+    let bytes = json.as_bytes();
+    let mut out = String::with_capacity(json.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i) != Some(&b'"') {
+            let ch_len = json
+                .get(i..)
+                .and_then(|s| s.chars().next())
+                .map_or(1, char::len_utf8);
+            out.push_str(json.get(i..i + ch_len).unwrap_or(""));
+            i += ch_len;
+            continue;
+        }
+        // A string literal: find its closing quote (a backslash escapes the next byte).
+        let start = i + 1;
+        let mut j = start;
+        while j < bytes.len() && bytes.get(j) != Some(&b'"') {
+            j += if bytes.get(j) == Some(&b'\\') { 2 } else { 1 };
+        }
+        let end = j.min(bytes.len());
+        let inner = json.get(start..end).unwrap_or("");
+        let after = json.get((end + 1).min(json.len())..).unwrap_or("");
+        let is_key = after.trim_start().starts_with(':');
+        out.push('"');
+        if is_key {
+            out.push_str(inner);
+        } else {
+            out.push_str(&f(inner));
+        }
+        if end < bytes.len() {
+            out.push('"');
+        }
+        i = end + 1;
+    }
+    out
+}
+
+/// [`scrub_text`] for a JSON document: only string values are scrubbed, never the keys, so a
+/// host called `storage` cannot rename a field and the report still reads back.
+#[must_use]
+pub fn scrub_json(json: &str, host: Option<&str>, user: Option<&str>) -> String {
+    map_json_values(json, |v| scrub_text(v, host, user))
+}
+
+/// [`scrub_leftovers`] over the string values of a JSON document.
+#[must_use]
+pub fn scrub_json_leftovers(json: &str, host: Option<&str>, user: Option<&str>) -> Vec<String> {
+    let mut left = Vec::new();
+    let _ = map_json_values(json, |v| {
+        left.extend(scrub_leftovers(v, host, user));
+        String::new()
+    });
+    left.sort();
+    left.dedup();
+    left
 }
 
 fn scrub_home_paths(text: &str) -> String {
@@ -377,9 +504,15 @@ pub fn render_markdown(r: &Report) -> String {
                 st.bytes_written,
                 st.cap_bytes,
                 if st.capped {
-                    " (cap reached, writers stopped)"
+                    match st.cap_reached_at_ms {
+                        Some(ms) => format!(
+                            " (cap reached {} s into the load, writers stopped; the rest of the window did not match the named workload)",
+                            f1(ms as f64 / 1000.0)
+                        ),
+                        None => " (cap reached, writers stopped)".to_owned(),
+                    }
                 } else {
-                    ""
+                    String::new()
                 },
                 st.note
                     .as_ref()
@@ -562,6 +695,19 @@ fn render_facts(s: &mut String, f: &Facts) {
             f1(c.steal_pct),
             f1(c.idle_pct)
         );
+        let n = c.per_cpu_ids.len();
+        if n > 0 && c.per_cpu_user_pct.len() == n && c.per_cpu_system_pct.len() == n {
+            let _ = writeln!(s, "| CPU | user | system |\n|---|---|---|");
+            for ((id, u), sy) in c
+                .per_cpu_ids
+                .iter()
+                .zip(&c.per_cpu_user_pct)
+                .zip(&c.per_cpu_system_pct)
+            {
+                let _ = writeln!(s, "| {id} | {}% | {}% |", f1(*u), f1(*sy));
+            }
+            let _ = writeln!(s);
+        }
     }
     if let Some(p) = f.pressure.get() {
         for (name, r) in [("cpu", &p.cpu), ("memory", &p.memory), ("io", &p.io)] {

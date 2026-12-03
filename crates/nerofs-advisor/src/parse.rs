@@ -190,8 +190,8 @@ impl CpuTimes {
 pub struct ProcStat {
     /// The `cpu` line.
     pub total: CpuTimes,
-    /// The `cpuN` lines, in order.
-    pub per_cpu: Vec<CpuTimes>,
+    /// The `cpuN` lines as `(N, times)`, in order.
+    pub per_cpu: Vec<(u32, CpuTimes)>,
 }
 
 fn parse_cpu_line(rest: &str) -> Option<CpuTimes> {
@@ -226,12 +226,13 @@ pub fn parse_stat(text: &str) -> Option<ProcStat> {
         };
         if name == "cpu" {
             total = parse_cpu_line(rest);
-        } else if name
+        } else if let Some(id) = name
             .strip_prefix("cpu")
-            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|d| d.parse::<u32>().ok())
             && let Some(t) = parse_cpu_line(rest)
         {
-            per_cpu.push(t);
+            per_cpu.push((id, t));
         }
     }
     total.map(|total| ProcStat { total, per_cpu })

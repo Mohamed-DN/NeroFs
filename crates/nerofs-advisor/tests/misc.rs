@@ -10,8 +10,15 @@ use std::path::PathBuf;
 
 use nerofs_advisor::cli::{Command, parse, parse_size};
 use nerofs_advisor::facts::Facts;
-use nerofs_advisor::probe::external::{parse_fio_json, parse_iperf_json, valid_peer};
-use nerofs_advisor::report::{Report, SCHEMA, render_markdown, scrub_text, utc_timestamp};
+use nerofs_advisor::probe::bench::{ChecksumProbe, checksum_skip_reason};
+use nerofs_advisor::probe::external::{
+    fio_file_size, fio_reservation, parse_fio_json, parse_iperf_json, valid_peer,
+};
+use nerofs_advisor::probe::{FioMode, Probe, ProbeCtx};
+use nerofs_advisor::report::{
+    Report, SCHEMA, render_markdown, scrub_json, scrub_json_leftovers, scrub_leftovers, scrub_text,
+    utc_timestamp,
+};
 use nerofs_advisor::roots::Roots;
 use nerofs_advisor::run::inventory;
 use nerofs_advisor::thresholds::Thresholds;
@@ -55,11 +62,11 @@ fn run_defaults_and_options() {
     );
     assert_eq!(r.workload, WorkloadKind::External);
     assert_eq!(r.scratch, [("scratch".to_owned(), PathBuf::from("/x"))]);
-    assert!(!r.quick && !r.no_fio && r.peer.is_none() && r.thresholds.is_none());
+    assert!(r.fio == FioMode::Off && r.peer.is_none() && r.thresholds.is_none());
 
     let line = "run --scratch journal=/j --scratch data=/d --duration 30 --interval 5 --workload journal-mixed \
-                --workload-threads 4 --max-bytes 512MiB --thresholds t.toml --fsync-iterations 100 --quick \
-                --no-fio --peer host:5201 --out o --json --label x";
+                --workload-threads 4 --max-bytes 512MiB --thresholds t.toml --fsync-iterations 100 --fio quick \
+                --peer host:5201 --out o --json --label x";
     let Ok(Command::Run(r)) = parse(args(line)) else {
         panic!("run")
     };
@@ -71,7 +78,8 @@ fn run_defaults_and_options() {
     );
     assert_eq!(r.workload, WorkloadKind::JournalMixed);
     assert_eq!(r.thresholds, Some(PathBuf::from("t.toml")));
-    assert_eq!((r.fsync_iterations, r.quick, r.no_fio), (100, true, true));
+    assert_eq!(r.fsync_iterations, 100);
+    assert!(r.fio == FioMode::Quick);
     assert_eq!(r.peer.as_deref(), Some("host:5201"));
     assert_eq!(
         (r.output.json, r.output.out, r.output.label),
@@ -91,6 +99,11 @@ fn run_rejects_bad_values() {
         "run --scratch /x --max-bytes 10",
         "run --scratch /x --max-bytes 5TB",
         "run --scratch /x --fsync-iterations 3",
+        "run --scratch /x --fio zzz",
+        "run --scratch /x --fio",
+        // The old flags are gone: fio is opt-in (R-PA1-20).
+        "run --scratch /x --quick",
+        "run --scratch /x --no-fio",
     ] {
         assert!(parse(args(bad)).is_err(), "{bad}");
     }
@@ -333,6 +346,79 @@ fn scrubber_removes_names_ips_and_home_paths_but_not_version_numbers() {
 }
 
 #[test]
+fn scrubber_replaces_whole_words_only() {
+    // `rofs`, `adv` and `visor` are inside the project name but are not it: a user with such a
+    // name is scrubbed as a whole word and `nerofs-advisor` stays intact.
+    assert_eq!(
+        scrub_text("nerofs-advisor by adv, not advisory", None, Some("adv")),
+        "nerofs-advisor by <user>, not advisory"
+    );
+    assert_eq!(
+        scrub_text("rofs visor", Some("rofs"), Some("visor")),
+        "<host> <user>"
+    );
+    // A name inside a longer word is left alone.
+    assert_eq!(
+        scrub_text("storage and storages", Some("storage"), None),
+        "<host> and storages"
+    );
+}
+
+#[test]
+fn scrubber_never_changes_json_keys() {
+    // A host called `storage` or a user called `root` must not rename report fields.
+    let report = inventory(
+        Roots::system(),
+        Vec::new(),
+        &Thresholds::default(),
+        Some("storage root".to_owned()),
+    );
+    let json = report.to_json().expect("json");
+    let scrubbed = scrub_json(&json, Some("storage"), Some("root"));
+    assert!(scrubbed.contains("\"storage\":"), "the key survives");
+    assert!(
+        scrubbed.contains("\"label\": \"<host> <user>\""),
+        "the value is scrubbed: {scrubbed}"
+    );
+    let back = Report::from_json(&scrubbed).expect("a scrubbed report still reads back");
+    assert_eq!(back.run.label.as_deref(), Some("<host> <user>"));
+    // The plain-text scrubber on the same JSON would have broken it.
+    let broken = scrub_text(&json, Some("storage"), Some("root"));
+    assert!(
+        !broken.contains("\"storage\":"),
+        "scrub_text renames keys: use scrub_json"
+    );
+}
+
+#[test]
+fn scrub_json_keeps_layout_and_handles_escapes() {
+    let json = "{\n  \"a\": \"say \\\"hi\\\" to bob\",\n  \"bob\": [\"bob\", 1, true]\n}";
+    let out = scrub_json(json, None, Some("bob"));
+    assert_eq!(
+        out,
+        "{\n  \"a\": \"say \\\"hi\\\" to <user>\",\n  \"bob\": [\"<user>\", 1, true]\n}"
+    );
+}
+
+#[test]
+fn leftovers_are_found_in_values_only_and_labels_are_not_leftovers() {
+    assert_eq!(
+        scrub_leftovers("a <user> and <host> at <ip>", Some("user"), Some("host")),
+        Vec::<String>::new()
+    );
+    assert!(!scrub_leftovers("pc-7 here", Some("pc-7"), None).is_empty());
+    assert!(!scrub_leftovers("see /home/zed/x", None, None).is_empty());
+    assert!(!scrub_leftovers("at 10.1.2.3", None, None).is_empty());
+    let json = "{\"storage\": \"clean\", \"v\": \"on pc-7\"}";
+    assert_eq!(
+        scrub_json_leftovers(json, Some("storage"), None),
+        Vec::<String>::new(),
+        "keys do not count"
+    );
+    assert!(!scrub_json_leftovers(json, Some("pc-7"), None).is_empty());
+}
+
+#[test]
 fn scrubber_does_not_substitute_short_names_or_the_project_name() {
     assert_eq!(
         scrub_text("ab and root", Some("ab"), Some("ro")),
@@ -347,6 +433,61 @@ fn scrubber_does_not_substitute_short_names_or_the_project_name() {
 }
 
 // ---- optional tools: parsers (UNVERIFIED shapes, see the module docs) -----------------------
+
+#[test]
+fn fio_budget_split_is_a_quarter_of_the_cap_and_leaves_the_rest() {
+    const MIB: u64 = 1 << 20;
+    let cap = 1024 * MIB;
+    // About 8 MiB went to the fsync benchmark first, as with the default cap.
+    let remaining = cap - 8 * MIB;
+    let size = fio_file_size(cap, remaining, FioMode::Full).expect("fits");
+    assert_eq!(size % MIB, 0, "whole MiB");
+    assert!(
+        fio_reservation(size) <= cap / 4,
+        "fio stays within a quarter of the cap"
+    );
+    assert!(
+        remaining - fio_reservation(size) >= cap / 2,
+        "the workload keeps the rest"
+    );
+    // 21 MiB files: 12 files of them, written twice.
+    assert_eq!(size, 21 * MIB);
+    // Quick jobs are capped at 32 MiB files, full jobs at 128 MiB, however big the cap is.
+    assert_eq!(
+        fio_file_size(1 << 40, 1 << 40, FioMode::Quick),
+        Some(32 * MIB)
+    );
+    assert_eq!(
+        fio_file_size(1 << 40, 1 << 40, FioMode::Full),
+        Some(128 * MIB)
+    );
+    // The remaining budget bounds it too.
+    let small = fio_file_size(cap, 100 * MIB, FioMode::Full).expect("fits");
+    assert!(fio_reservation(small) <= 100 * MIB);
+    // Too small a cap: fio does not run (it would need 4 MiB files, 48 MiB reserved).
+    assert_eq!(fio_file_size(128 * MIB, 128 * MIB, FioMode::Full), None);
+    assert_eq!(fio_file_size(cap, 0, FioMode::Full), None);
+    assert_eq!(fio_file_size(0, 0, FioMode::Quick), None);
+}
+
+#[test]
+fn a_debug_build_skips_the_checksum_benchmark() {
+    assert!(checksum_skip_reason(true).is_some());
+    assert!(checksum_skip_reason(false).is_none());
+    let ctx = ProbeCtx::new(Roots::system());
+    let outcome = ChecksumProbe.collect(&ctx).expect("collect");
+    if cfg!(debug_assertions) {
+        assert!(
+            matches!(outcome, nerofs_advisor::facts::FactSet::Skipped(ref r) if r.contains("debug build")),
+            "{outcome:?}"
+        );
+    } else {
+        assert!(matches!(
+            outcome,
+            nerofs_advisor::facts::FactSet::Checksum(_)
+        ));
+    }
+}
 
 #[test]
 fn fio_json() {
@@ -397,5 +538,51 @@ fn peer_is_never_an_option_or_a_command() {
     }
     for bad in ["", "-c", "--json", "a b", "a;b", "$(x)", "a/b", "a`b`"] {
         assert!(!valid_peer(bad), "{bad:?}");
+    }
+}
+
+// ---- optional tools: parsers on real output captured on the lab VM (R-PA1-23, M9) --------------
+//
+// fio 3.39 and iperf3 as installed from the Debian archive on the lab VM, run the way the advisor
+// runs them (see `tests/fixtures/tools/README.md`), scrubbed.
+
+const FIO_RANDREAD: &str = include_str!("fixtures/tools/fio-randread.json");
+const FIO_SEQWRITE: &str = include_str!("fixtures/tools/fio-seqwrite.json");
+const IPERF_REAL: &str = include_str!("fixtures/tools/iperf.json");
+
+#[test]
+fn fio_real_output_random_read() {
+    let r = parse_fio_json("data", "rand-read-4k", FIO_RANDREAD).expect("real fio output parses");
+    assert!((r.iops - 33_032.258_065).abs() < 1e-6, "{}", r.iops);
+    assert!((r.bw_mb_s - 135.300_129).abs() < 1e-6, "{}", r.bw_mb_s);
+    assert_eq!(r.clat_p99_us, Some(134.144));
+}
+
+#[test]
+fn fio_real_output_sequential_write_reads_the_write_side() {
+    let r = parse_fio_json("data", "seq-write-1m", FIO_SEQWRITE).expect("real fio output parses");
+    assert!((r.iops - 333.333_333).abs() < 1e-6, "{}", r.iops);
+    assert!((r.bw_mb_s - 349.525_333).abs() < 1e-6, "{}", r.bw_mb_s);
+    assert!(r.clat_p99_us.is_some_and(|us| us > 0.0));
+    // The same document read as a read job finds a read section with no I/O in it, not the writes.
+    let as_read = parse_fio_json("data", "rand-read-4k", FIO_SEQWRITE).expect("parses");
+    assert!(as_read.iops < 1.0, "{}", as_read.iops);
+}
+
+#[test]
+fn iperf_real_output() {
+    let r = parse_iperf_json(IPERF_REAL).expect("real iperf3 output parses");
+    // The receiver's rate is used when present.
+    assert!((r.mbit_s - 25_669.755_883).abs() < 1e-3, "{}", r.mbit_s);
+    assert_eq!(r.retransmits, 0);
+    assert!((r.secs - 2.001_443).abs() < 1e-9, "{}", r.secs);
+}
+
+#[test]
+fn the_tool_fixtures_are_scrubbed() {
+    for text in [FIO_RANDREAD, FIO_SEQWRITE, IPERF_REAL] {
+        // No address, no home path of a real user: only the placeholders remain.
+        assert!(scrub_leftovers(text, None, None).is_empty());
+        assert!(text.contains("<ip>") || text.contains("<user>"));
     }
 }

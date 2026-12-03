@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::facts::{DeviceKind, Facts, IoUringState, StorageDevice, WriteCache};
+use crate::facts::{DeviceKind, DiskSample, Facts, IoUringState, StorageDevice, WriteCache};
 use crate::thresholds::Thresholds;
 
 /// How cheap a change is; recommendations are ordered `T0` first.
@@ -200,19 +200,26 @@ pub fn evaluate(facts: &Facts, thresholds: &Thresholds) -> Vec<Finding> {
         f.recommendations.sort_by_key(|r| r.tier);
     }
     if findings.is_empty() && facts.cpu_sample.get().is_some() {
-        findings.push(none_finding());
+        findings.push(none_finding(facts, thresholds));
     }
     findings
 }
 
-fn none_finding() -> Finding {
+fn none_finding(facts: &Facts, t: &Thresholds) -> Finding {
+    let busy_but_fast = busy_but_fast_rows(facts, t);
+    let mut summary = "No resource is limiting at this load.".to_owned();
+    if !busy_but_fast.is_empty() {
+        summary.push_str(
+            " A device is busy but answers fast: its queue is the load generator's concurrency, not a backlog.",
+        );
+    }
     Finding {
         rule: "none".to_owned(),
         bottleneck: Bottleneck::None,
         subject: None,
-        summary: "No resource is limiting at this load.".to_owned(),
+        summary,
         confidence: Confidence::Medium,
-        evidence: Vec::new(),
+        evidence: busy_but_fast,
         recommendations: vec![Recommendation::new(
             Tier::T0,
             "Raise the load, or look at latency inside NeroFS (per-stage metrics, planned).",
@@ -285,7 +292,66 @@ fn io_uring_usable(facts: &Facts) -> bool {
     facts
         .platform
         .get()
-        .is_none_or(|p| p.io_uring != IoUringState::Disabled)
+        .is_some_and(|p| p.io_uring != IoUringState::Disabled)
+}
+
+/// The await limit that applies to a sampled device: the rotational limit when any store on it is
+/// on a rotational device (R-PA1-17).
+fn await_limit(facts: &Facts, d: &DiskSample, t: &Thresholds) -> (f64, &'static str) {
+    let rotational = d
+        .stores
+        .iter()
+        .any(|s| store_device(facts, s).is_some_and(|x| x.kind == DeviceKind::Rotational));
+    if rotational {
+        (t.disk_await_rotational_ms, "disk_await_rotational_ms")
+    } else {
+        (t.disk_await_ms, "disk_await_ms")
+    }
+}
+
+/// The larger of a device's mean read and write latency, when it had any I/O.
+fn worst_await(d: &DiskSample) -> Option<f64> {
+    match (d.r_await_ms, d.w_await_ms) {
+        (Some(r), Some(w)) => Some(r.max(w)),
+        (r, w) => r.or(w),
+    }
+}
+
+/// A store device as busy as `disk.saturated` needs by utilisation and queue size.
+fn is_busy(d: &DiskSample, t: &Thresholds) -> bool {
+    !d.stores.is_empty() && d.util_pct >= t.disk_util_pct && d.aqu_sz >= t.disk_queue
+}
+
+/// Evidence rows for devices that are busy by utilisation and queue but answer under the await
+/// limit: the queue is the generator's concurrency, not a backlog. Used by the `none` finding.
+fn busy_but_fast_rows(facts: &Facts, t: &Thresholds) -> Vec<Evidence> {
+    let Some(rows) = facts.disk_sample.get() else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|d| is_busy(d, t))
+        .filter_map(|d| {
+            let (limit, key) = await_limit(facts, d, t);
+            let a = worst_await(d)?;
+            (a < limit).then(|| {
+                Evidence::new(
+                    format!(
+                        "sample.disk {} busy but fast (utilisation {}%, queue {})",
+                        d.device,
+                        num(d.util_pct),
+                        num(d.aqu_sz)
+                    ),
+                    format!("await {} ms", num2(a)),
+                )
+                .vs(key, limit, " ms", false)
+            })
+        })
+        .collect()
+}
+
+/// Like [`num`] with two decimals for sub-millisecond latencies.
+fn num2(v: f64) -> String {
+    format!("{v:.2}")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -360,6 +426,56 @@ impl Rule for HypervisorSteal {
 
 // ---------------------------------------------------------------------------------------------
 
+/// Recommendations of `cpu.saturated`. More vCPUs are advised only when every vCPU is busy: when
+/// one CPU is hot and the others are idle the load is confined, and adding CPUs cannot help
+/// (R-PA1-18).
+fn cpu_recommendations(all_busy: bool) -> Vec<Recommendation> {
+    let mut recs = Vec::new();
+    if all_busy {
+        recs.push(Recommendation::new(
+            Tier::T0,
+            "Tune the blocking I/O pool size (backlog item B-P2-14) and check the affinity or cgroup limits of the workload.",
+            "unquantified",
+            "none",
+            "§3 (thread-count analogue), PERF-ADVISOR §4",
+        ));
+        recs.push(
+            Recommendation::new(
+                Tier::T2,
+                "Add vCPUs to the VM (operator action; printed, not run).",
+                "unquantified",
+                "none",
+                "§1.2",
+            )
+            .cmd("qm set <vmid> --cores <more>   # template; needs a VM restart"),
+        );
+    } else {
+        recs.push(Recommendation::new(
+            Tier::T0,
+            "Remove the confinement: check the CPU affinity (taskset, systemd CPUAffinity), the cpuset and the cgroup CPU quota of the workload. Most vCPUs are idle, so adding vCPUs would not help.",
+            "unquantified",
+            "none",
+            "PERF-ADVISOR §4, R-PA1-18",
+        ));
+        recs.push(Recommendation::new(
+            Tier::T1,
+            "If the load is a single-threaded stage, parallelise it (for example more worker threads or a larger blocking I/O pool, backlog item B-P2-14).",
+            "unquantified",
+            "none",
+            "§3 (thread-count analogue)",
+        ));
+    }
+    recs.push(Recommendation::new(
+        Tier::T1,
+        "Profile the hot paths (perf) before buying CPU; checksum or compression at the top points to a SIMD crate or a cheaper algorithm.",
+        "unquantified",
+        "none",
+        "§4.1, §4.2",
+    ));
+    recs.sort_by_key(|r| r.tier);
+    recs
+}
+
 /// `cpu.saturated`.
 #[derive(Debug)]
 pub struct CpuSaturated;
@@ -420,30 +536,7 @@ impl Rule for CpuSaturated {
                 Confidence::Medium
             },
             evidence,
-            recommendations: vec![
-                Recommendation::new(
-                    Tier::T0,
-                    "Tune the blocking I/O pool size (backlog item B-P2-14) and check the affinity or cgroup limits of the workload.",
-                    "unquantified",
-                    "none",
-                    "§3 (thread-count analogue), PERF-ADVISOR §4",
-                ),
-                Recommendation::new(
-                    Tier::T2,
-                    "Add vCPUs to the VM (operator action; printed, not run).",
-                    "unquantified",
-                    "none",
-                    "§1.2",
-                )
-                .cmd("qm set <vmid> --cores <more>   # template; needs a VM restart"),
-                Recommendation::new(
-                    Tier::T1,
-                    "Profile the hot paths (perf) before buying CPU; checksum or compression at the top points to a SIMD crate or a cheaper algorithm.",
-                    "unquantified",
-                    "none",
-                    "§4.1, §4.2",
-                ),
-            ],
+            recommendations: cpu_recommendations(all_busy),
         })
     }
 }
@@ -577,10 +670,23 @@ impl Rule for JournalFsync {
         if !slow && !no_plp {
             return None;
         }
-        let confidence = match (slow, volatile) {
-            (true, Some(true)) => Confidence::High,
-            (true, _) => Confidence::Medium,
-            _ => Confidence::Low,
+        // The second latency signal: the journal device's own write latency under load. A volatile
+        // cache is a precondition, not a second signal (R-PA1-19).
+        let under_load = facts.disk_sample.get().and_then(|rows| {
+            rows.iter()
+                .find(|d| d.stores.contains(&r.store))
+                .and_then(|d| {
+                    let w = d.w_await_ms?;
+                    Some((d, w))
+                })
+        });
+        let second_signal = under_load.is_some_and(|(d, w)| w >= await_limit(facts, d, t).0);
+        let confidence = if slow && second_signal {
+            Confidence::High
+        } else if slow {
+            Confidence::Medium
+        } else {
+            Confidence::Low
         };
         let mut evidence = vec![
             Evidence::new(
@@ -594,6 +700,16 @@ impl Rule for JournalFsync {
             )
             .vs("fsync_p99_ms", t.fsync_p99_ms, " ms", slow),
         ];
+        if let Some((d, w)) = under_load {
+            let (limit, key) = await_limit(facts, d, t);
+            evidence.push(
+                Evidence::new(
+                    format!("sample.disk {} write latency under load", d.device),
+                    format!("{} ms", num2(w)),
+                )
+                .vs(key, limit, " ms", w >= limit),
+            );
+        }
         if let Some(d) = dev {
             evidence.push(Evidence::new(
                 format!("inventory.storage write_cache of {}", d.device),
@@ -619,42 +735,59 @@ impl Rule for JournalFsync {
                     .any(|o| o.store.is_some() && o.store != me.store && o.disk == me.disk)
             })
         });
-        let mut recs = vec![Recommendation::new(
-            Tier::T3,
-            "Put the journal (and the metadata store) on an NVMe SSD with power-loss protection (PLP): it makes fsync fast without giving up durability.",
-            "unquantified (fsync of about 3.5 ms, 300 per second, reported on a consumer drive without PLP)",
-            "none: it lowers risk",
-            "§2.1, §2.3",
-        )];
-        recs.push(Recommendation::new(
-            Tier::T1,
-            if shared {
-                "Give the journal its own device: another store shares this disk, so its writes queue behind the journal's flushes."
-            } else {
-                "Keep the journal on a device of its own (separate stores); the layout already supports it."
-            },
-            "unquantified (design precedent: Ceph BlueStore WAL/DB, ZFS SLOG)",
-            "a separate journal device needs a mirror or an accepted journal-loss window",
-            "§2.3",
-        ));
-        if dev.and_then(|d| d.virtual_disk) == Some(true) {
-            recs.push(
-                Recommendation::new(
-                    Tier::T2,
-                    "On the hypervisor use cache=none with an iothread for the journal disk; never a write-back cache mode.",
-                    "unquantified (iothreads help most workloads in one forum benchmark, PVE 7.2)",
-                    "write-back cache modes fake fast fsync: do not use them",
-                    "§1.5, §8",
-                )
-                .cmd("qm set <vmid> --scsihw virtio-scsi-single")
-                .cmd("qm set <vmid> --scsi<N> <storage>:<volume>,cache=none,aio=io_uring,iothread=1   # template; check the syntax for your Proxmox version"),
-            );
+        let mut recs = Vec::new();
+        if slow {
+            // The purchase is advised only when the measured latency crossed the threshold.
+            recs.push(Recommendation::new(
+                Tier::T3,
+                "Put the journal (and the metadata store) on an NVMe SSD with power-loss protection (PLP): it makes fsync fast without giving up durability.",
+                "unquantified (fsync of about 3.5 ms, 300 per second, reported on a consumer drive without PLP)",
+                "none: it lowers risk",
+                "§2.1, §2.3",
+            ));
+            recs.push(Recommendation::new(
+                Tier::T1,
+                if shared {
+                    "Give the journal its own device: another store shares this disk, so its writes queue behind the journal's flushes."
+                } else {
+                    "Keep the journal on a device of its own (separate stores); the layout already supports it."
+                },
+                "unquantified (design precedent: Ceph BlueStore WAL/DB, ZFS SLOG)",
+                "a separate journal device needs a mirror or an accepted journal-loss window",
+                "§2.3",
+            ));
+            if dev.and_then(|d| d.virtual_disk) == Some(true) {
+                recs.push(
+                    Recommendation::new(
+                        Tier::T2,
+                        "On the hypervisor use cache=none with an iothread for the journal disk; never a write-back cache mode.",
+                        "unquantified (iothreads help most workloads in one forum benchmark, PVE 7.2)",
+                        "write-back cache modes fake fast fsync: do not use them",
+                        "§1.5, §8",
+                    )
+                    .cmd("qm set <vmid> --scsihw virtio-scsi-single")
+                    .cmd("qm set <vmid> --scsi<N> <storage>:<volume>,cache=none,aio=io_uring,iothread=1   # template; check the syntax for your Proxmox version"),
+                );
+            }
+        } else {
+            recs.push(Recommendation::new(
+                Tier::T0,
+                "Measure before buying: repeat bench.fsync with more operations (--fsync-iterations 20000) and prove the device's durability with a power-cut test. The flush is not slow, so this finding rests on the volatile write cache alone.",
+                "unquantified",
+                "none",
+                "§2.1, §8",
+            ));
         }
+        recs.sort_by_key(|r| r.tier);
         Some(Finding {
             rule: self.id().to_owned(),
             bottleneck: Bottleneck::JournalLatency,
             subject: Some(r.store.clone()),
-            summary: "Journal commits are limited by the device's fsync latency.".to_owned(),
+            summary: if slow {
+                "Journal commits are limited by the device's fsync latency.".to_owned()
+            } else {
+                "The journal device has a volatile write cache and no sign of power-loss protection: its flush is not slow, but it may not be durable.".to_owned()
+            },
             confidence,
             evidence,
             recommendations: recs,
@@ -679,11 +812,14 @@ impl Rule for DiskSaturated {
             .get()
             .and_then(|p| p.io.as_ref())
             .and_then(|p| p.full_avg10_mean);
-        let busy_rows: Vec<_> = rows
+        // A store device is saturated when it is busy by utilisation and queue size and also
+        // answers slowly: utilisation and queue alone measure the generator's concurrency
+        // (research §1.3, §7.4; R-PA1-17).
+        let busy_rows: Vec<&DiskSample> = rows
             .map(|r| {
                 r.iter()
-                    .filter(|d| !d.stores.is_empty())
-                    .filter(|d| d.util_pct >= t.disk_util_pct && d.aqu_sz >= t.disk_queue)
+                    .filter(|d| is_busy(d, t))
+                    .filter(|d| worst_await(d).is_some_and(|a| a >= await_limit(facts, d, t).0))
                     .collect()
             })
             .unwrap_or_default();
@@ -693,17 +829,30 @@ impl Rule for DiskSaturated {
         }
         let mut evidence = Vec::new();
         for d in &busy_rows {
+            let (limit, key) = await_limit(facts, d, t);
             evidence.push(
                 Evidence::new(
-                    format!(
-                        "sample.disk {} utilisation (queue {})",
-                        d.device,
-                        num(d.aqu_sz)
-                    ),
+                    format!("sample.disk {} utilisation", d.device),
                     format!("{}%", num(d.util_pct)),
                 )
                 .vs("disk_util_pct", t.disk_util_pct, "%", true),
             );
+            evidence.push(
+                Evidence::new(
+                    format!("sample.disk {} queue size", d.device),
+                    num(d.aqu_sz),
+                )
+                .vs("disk_queue", t.disk_queue, "", true),
+            );
+            if let Some(a) = worst_await(d) {
+                evidence.push(
+                    Evidence::new(
+                        format!("sample.disk {} await (larger of read and write)", d.device),
+                        format!("{} ms", num2(a)),
+                    )
+                    .vs(key, limit, " ms", true),
+                );
+            }
         }
         if let Some(p) = psi_full {
             evidence.push(
@@ -715,17 +864,29 @@ impl Rule for DiskSaturated {
                 ),
             );
         }
-        let mut subjects: Vec<String> = busy_rows.iter().flat_map(|d| d.stores.clone()).collect();
-        if subjects.is_empty() {
-            // PSI alone: blame the busiest mapped device if there is one.
-            if let Some(d) = rows.and_then(|r| {
+        // PSI alone is system-wide: it names no store. The busiest store device is shown as
+        // context so the reader sees that it does not explain the stall.
+        if busy_rows.is_empty()
+            && let Some(d) = rows.and_then(|r| {
                 r.iter()
                     .filter(|d| !d.stores.is_empty())
                     .max_by(|a, b| a.util_pct.total_cmp(&b.util_pct))
-            }) {
-                subjects = d.stores.clone();
-            }
+            })
+        {
+            evidence.push(Evidence::new(
+                format!(
+                    "sample.disk {} (busiest store device, for context)",
+                    d.device
+                ),
+                format!(
+                    "utilisation {}%, queue {}, await {} ms",
+                    num(d.util_pct),
+                    num(d.aqu_sz),
+                    worst_await(d).map_or("n/a".to_owned(), num2)
+                ),
+            ));
         }
+        let mut subjects: Vec<String> = busy_rows.iter().flat_map(|d| d.stores.clone()).collect();
         subjects.sort();
         subjects.dedup();
         let subject = if subjects.is_empty() {
@@ -765,17 +926,29 @@ impl Rule for DiskSaturated {
                 "§2.4",
             ));
         }
+        recs.sort_by_key(|r| r.tier);
+        let (summary, confidence) = if busy_rows.is_empty() {
+            (
+                "Tasks stall on I/O (PSI), but no store device is both busy and slow: the cause may be a device that is not one of the stores, or another process.".to_owned(),
+                Confidence::Low,
+            )
+        } else if psi_arm {
+            (
+                "A disk is saturated: high utilisation, a queue and slow answers, and tasks stalled on I/O.".to_owned(),
+                Confidence::High,
+            )
+        } else {
+            (
+                "A disk is saturated: high utilisation, a queue and slow answers.".to_owned(),
+                Confidence::Medium,
+            )
+        };
         Some(Finding {
             rule: self.id().to_owned(),
             bottleneck: Bottleneck::Disk,
             subject,
-            summary: "A disk is saturated: high utilisation with a queue, or tasks stalled on I/O."
-                .to_owned(),
-            confidence: if !busy_rows.is_empty() && psi_arm {
-                Confidence::High
-            } else {
-                Confidence::Medium
-            },
+            summary,
+            confidence,
             evidence,
             recommendations: recs,
         })
@@ -802,22 +975,35 @@ impl Rule for DiskVirtualSettings {
         if dev.virtual_disk != Some(true) || dev.write_cache != Some(WriteCache::WriteBack) {
             return None;
         }
-        // A flush this fast on a virtual disk means the host answers from memory.
-        if r.p50_us >= t.virtual_fast_flush_p50_us {
+        // A flush this fast on a virtual disk means the host answers from memory. Between that and
+        // the p99 at which `disk.journal_fsync` sees a volatile cache, a fast flush on a virtual
+        // disk with a volatile cache still asks for a look at the host cache mode (R-PA1-19).
+        let fast = r.p50_us < t.virtual_fast_flush_p50_us;
+        let confirm = !fast && r.p99_us / 1000.0 < t.plp_evidence_p99_ms;
+        if !fast && !confirm {
             return None;
         }
         Some(Finding {
             rule: self.id().to_owned(),
             bottleneck: Bottleneck::HypervisorIoPath,
             subject: Some(r.store.clone()),
-            summary: "fdatasync returns faster than a real device can make data durable: the host probably caches the virtual disk. Fast, but acknowledged writes may be lost on a host power cut.".to_owned(),
+            summary: if fast {
+                "fdatasync returns faster than a real device can make data durable: the host probably caches the virtual disk. Fast, but acknowledged writes may be lost on a host power cut.".to_owned()
+            } else {
+                "A virtual disk with a volatile write cache answers fdatasync quickly (not slow, not clearly host-cached): confirm the host cache mode before relying on it.".to_owned()
+            },
             confidence: Confidence::Low,
             evidence: vec![
                 Evidence::new(
                     format!("bench.fsync p50 on store {}", r.store),
                     format!("{} us", num(r.p50_us)),
                 )
-                .vs("virtual_fast_flush_p50_us", t.virtual_fast_flush_p50_us, " us", true),
+                .vs(
+                    "virtual_fast_flush_p50_us",
+                    t.virtual_fast_flush_p50_us,
+                    " us",
+                    fast,
+                ),
                 Evidence::new(
                     format!("inventory.storage {}", dev.device),
                     "virtual disk with a write-back cache".to_owned(),
@@ -875,7 +1061,7 @@ impl Rule for NetworkSaturated {
                     loss_hit = true;
                     evidence.push(
                         Evidence::new(
-                            format!("sample.network {} drops", nic.name),
+                            format!("sample.network {} drops (may include frames dropped for reasons other than congestion)", nic.name),
                             format!("{}/s", num(nic.drops_per_s)),
                         )
                         .vs(

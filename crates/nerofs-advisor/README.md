@@ -17,7 +17,7 @@ hypervisor, never runs `qm`, and prints Proxmox changes as templates for the ope
 ## Build
 
 ```sh
-cargo build --release -p nerofs-advisor     # use a release build: the CRC32C benchmark is meaningless in debug
+cargo build --release -p nerofs-advisor     # a debug build skips the CRC32C benchmark (it would measure the build, not the CPU)
 ```
 
 Linux only (it reads `/proc` and `/sys` with std and uses `fdatasync` and `statvfs` through
@@ -31,8 +31,9 @@ nerofs-advisor inventory [--store journal=/path/on/the/journal/disk] [--json] [-
 
 # Probe, benchmark, sample under load, decide, recommend.
 nerofs-advisor run \
-    --scratch journal=/mnt/journal/advisor --scratch metadata=/mnt/meta/advisor \
-    --scratch data=/mnt/data/advisor \
+    --scratch journal=/mnt/journal/advisor-scratch/run \
+    --scratch metadata=/mnt/meta/advisor-scratch/run \
+    --scratch data=/mnt/data/advisor-scratch/run \
     --duration 60 --workload journal-mixed --out ./advisor-report
 
 # Print a saved report again.
@@ -50,7 +51,7 @@ nerofs-advisor report ./advisor-report/report.json
 | `--max-bytes SIZE` | Bytes the advisor may write per store, benchmarks and workload together (default 1GiB). |
 | `--thresholds FILE` | `advisor.toml` overriding rule thresholds (below). |
 | `--fsync-iterations N` | fsync benchmark operations per store (default 2000). |
-| `--quick`, `--no-fio` | Short fio jobs; skip fio. |
+| `--fio MODE` | `off` (default), `quick` or `full`: run fio on every store. fio may reserve at most a quarter of `--max-bytes`, so the built-in workload keeps the rest. |
 | `--peer HOST[:PORT]` | iperf3 server for the network benchmark. The address is never written to the report. |
 | `--out DIR`, `--json`, `--label TEXT` | Write `report.json` and `report.md` (scrubbed) into `DIR`; print JSON instead of Markdown; store a label in the report. |
 
@@ -80,11 +81,11 @@ A probe that cannot run (missing tool, missing file, no permission, not asked fo
 | Rule | Fires when | Blames |
 |---|---|---|
 | `hypervisor.steal` | steal >= 10 % of CPU time | host contention |
-| `cpu.saturated` | PSI cpu some avg10 >= 20 % and (user+system >= 85 % of vCPUs, or a CPU at >= 95 %) | CPU |
+| `cpu.saturated` | PSI cpu some avg10 >= 20 % and (user+system >= 85 % of vCPUs, or a CPU at >= 95 %). With one hot CPU the advice is to remove the confinement, never more vCPUs | CPU |
 | `memory.pressure` | PSI memory some avg10 >= 10 %, or major faults rising with available memory < 10 % | memory |
-| `disk.journal_fsync` | fsync p99 on the journal store >= 2 ms, or a volatile write cache and p99 >= 0.5 ms | journal latency |
-| `disk.saturated` | utilisation >= 90 % with queue >= 4 on a store, or PSI io full >= 10 % | a disk, by store |
-| `disk.virtual_settings` | virtualised, virtual disk with a volatile cache, fsync p50 below 20 us | hypervisor I/O path |
+| `disk.journal_fsync` | fsync p99 on the journal store >= 2 ms (High with the device's write latency under load also >= 5 ms; the PLP purchase is advised only on this arm), or a volatile write cache and p99 >= 0.5 ms (Low; asks for a measurement) | journal latency |
+| `disk.saturated` | utilisation >= 90 %, queue >= 4 **and** read or write await >= 5 ms (20 ms rotational) on a store; or PSI io full >= 10 % alone (Low, names no store). A busy device that answers fast is not saturated | a disk, by store |
+| `disk.virtual_settings` | virtualised, virtual disk with a volatile cache, fsync p50 below 100 us; or p50 above that with p99 below 0.5 ms (Low: confirm the host cache mode) | hypervisor I/O path |
 | `network.saturated` | throughput >= 80 % of link speed, drops, or iperf3 retransmits | network |
 | `network.single_queue` | one RX queue and NET_RX softirq concentrated on one CPU | NIC/IRQ |
 | `cpu.no_simd` | no hardware CRC32C flag, or CRC32C below 1000 MB/s on one core | CPU features |
@@ -113,7 +114,7 @@ fsync_p99_ms = 1.5
 
 Keys: `steal_pct`, `cpu_psi_some_pct`, `cpu_busy_pct`, `cpu_hot_core_pct`, `memory_psi_some_pct`,
 `memory_available_pct`, `memory_majfault_per_s`, `fsync_p99_ms`, `plp_evidence_p99_ms`,
-`disk_util_pct`, `disk_queue`, `io_psi_full_pct`, `virtual_fast_flush_p50_us`, `net_util_pct`,
+`disk_util_pct`, `disk_queue`, `disk_await_ms`, `disk_await_rotational_ms`, `io_psi_full_pct`, `virtual_fast_flush_p50_us`, `net_util_pct`,
 `net_drops_per_s`, `net_retransmits_per_s`, `softirq_concentration_pct`, `softirq_min_events`,
 `crc32c_floor_mb_s`.
 
@@ -129,9 +130,11 @@ Keys: `steal_pct`, `cpu_psi_some_pct`, `cpu_busy_pct`, `cpu_hot_core_pct`, `memo
 - Everything written is removed at the end, and also when the run fails (`Drop`).
 - No root is needed; anything that needs more is skipped with the reason.
 - The advisor never runs `qm`, never edits system settings and never contacts the hypervisor.
-- Reports contain no host name, user name, IP address, mount point, scratch path or serial number
-  (`report::scrub_text`, same rules as `tools/bench/scrub.sh`), so they can be committed as
-  evidence. The `--peer` address is never recorded.
+- The advisor never reads serial numbers, MAC addresses or mount points and writes no scratch path.
+  The host name and user name (whole words), `/home/<name>` paths and IPv4 addresses are replaced in
+  string values only, never in JSON keys, and the output is checked again: a leftover refuses to
+  write it (`report::scrub_json`, `scrub_leftovers`; the name `nerofs` itself is public and kept).
+  Reports can then be committed as evidence. The `--peer` address is never recorded.
 
 ## JSON report, schema 1
 
@@ -158,10 +161,12 @@ optional fields may be added within schema 1; renaming or removing one needs sch
 - From inside a VM the advisor cannot see the host: whether a virtual disk has an iothread is not
   detectable, and a fast flush on a virtual disk is only a hint that the host caches it. Prove
   durability with a power-cut test, not a benchmark.
-- The fio and iperf3 JSON parsers follow the tools' documentation and are **UNVERIFIED** against
-  real output: neither tool is installed on the lab VM. They return an error rather than guess.
-- `disk.saturated` uses the device queue and utilisation together because `%util` alone is
-  misleading on parallel devices (research §1.3, UNVERIFIED there).
+- The fio and iperf3 JSON parsers are tested on real output captured on the lab VM (fio 3.39,
+  Debian iperf3; `tests/fixtures/tools`). Other versions are not checked; the parsers return an
+  error rather than guess.
+- `disk.saturated` needs utilisation, queue size and await together: `%util` alone is misleading
+  on parallel and virtual devices, and a busy queue of a fast device is the generator's own
+  concurrency (research §1.3, §7.4; R-PA1-17).
 - A run measures one workload on one machine. No gain in the report is a NeroFS measurement unless
   the report says so.
 

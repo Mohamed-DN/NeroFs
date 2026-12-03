@@ -53,6 +53,19 @@ pub enum FioMode {
     Full,
 }
 
+impl FioMode {
+    /// Parses the `--fio` value.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "off" => Some(Self::Off),
+            "quick" => Some(Self::Quick),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
 /// Everything a probe may use.
 #[derive(Debug)]
 pub struct ProbeCtx {

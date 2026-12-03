@@ -37,6 +37,9 @@ fn cpu(steal: f64, busy: f64, hot: usize) -> CpuSample {
         idle_pct: 100.0 - busy - steal,
         busy_pct: busy,
         max_interval_steal_pct: steal,
+        per_cpu_ids: (0..8).collect(),
+        per_cpu_user_pct: per_cpu.iter().map(|b| b * 0.7).collect(),
+        per_cpu_system_pct: per_cpu.iter().map(|b| b * 0.3).collect(),
         per_cpu_busy_pct: per_cpu,
     }
 }
@@ -112,8 +115,8 @@ fn disk(device: &str, store: &str, util: f64, queue: f64) -> DiskSample {
         device: device.to_owned(),
         stores: vec![store.to_owned()],
         util_pct: util,
-        r_await_ms: Some(1.0),
-        w_await_ms: Some(1.0),
+        r_await_ms: Some(12.0),
+        w_await_ms: Some(12.0),
         aqu_sz: queue,
         read_iops: 100.0,
         write_iops: 100.0,
@@ -416,6 +419,11 @@ fn journal_fsync_slow_with_volatile_cache_is_high_and_recommends_plp_first_in_ti
         device("journal", "sda1", "sda", WriteCache::WriteBack, true),
         device("data", "sda2", "sda", WriteCache::WriteBack, true),
     ]);
+    // A volatile cache alone is a precondition, not a second signal: one latency signal is Medium.
+    let found = run(rule("disk.journal_fsync").as_ref(), &f).expect("fires");
+    assert_eq!(found.confidence, Confidence::Medium);
+    // The journal device's own write latency under load is the second signal (R-PA1-19).
+    f.disk_sample = Probed::Ok(vec![disk("sda1", "journal", 50.0, 1.0)]);
     let found = run(rule("disk.journal_fsync").as_ref(), &f).expect("fires");
     assert_eq!(found.confidence, Confidence::High);
     assert!(has_tier_order(&found));
@@ -489,7 +497,16 @@ fn disk_saturated_psi_arm_names_the_busiest_store_and_both_arms_are_high() {
     ]);
     f.pressure = Probed::Ok(pressure(0.0, 0.0, 15.0));
     let found = run(rule("disk.saturated").as_ref(), &f).expect("PSI io full arm");
-    assert_eq!(found.subject.as_deref(), Some("data"));
+    // PSI is system-wide: it names no store (R-PA1-17), and the finding is Low.
+    assert_eq!(found.subject, None);
+    assert_eq!(found.confidence, Confidence::Low);
+    assert!(
+        found
+            .evidence
+            .iter()
+            .any(|e| e.fact.contains("busiest store device")),
+        "the busiest device is shown as context only"
+    );
     f.disk_sample = Probed::Ok(vec![disk("sdd", "data", 97.0, 7.0)]);
     assert_eq!(
         run(rule("disk.saturated").as_ref(), &f)
@@ -856,5 +873,225 @@ fn the_not_recommended_list_covers_writeback_and_accelerators() {
     assert!(
         list.iter()
             .all(|n| !n.why.is_empty() && n.research.contains('§'))
+    );
+}
+
+// ---- review fixes (G2 fix round 1) --------------------------------------------------------
+
+fn with_await(mut d: DiskSample, r: f64, w: f64) -> DiskSample {
+    d.r_await_ms = Some(r);
+    d.w_await_ms = Some(w);
+    d
+}
+
+#[test]
+fn a_busy_but_fast_device_is_not_saturated() {
+    // The lab normal run: utilisation 99.8 %, queue 7, await 0.1 ms reads and 0.3 ms writes.
+    let mut f = Facts::default();
+    f.cpu_sample = Probed::Ok(cpu(0.0, 20.0, 0));
+    f.disk_sample = Probed::Ok(vec![with_await(
+        disk("sda1", "journal", 99.8, 7.0),
+        0.1,
+        0.3,
+    )]);
+    assert!(run(rule("disk.saturated").as_ref(), &f).is_none());
+    // The verdict is `none`, and it says why: busy but fast.
+    let all = evaluate(&f, &Thresholds::default());
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].rule, "none");
+    assert!(
+        all[0].summary.contains("busy but answers fast"),
+        "{}",
+        all[0].summary
+    );
+    assert!(
+        all[0]
+            .evidence
+            .iter()
+            .any(|e| e.fact.contains("busy but fast"))
+    );
+    // The same numbers with a slow answer are a backlog.
+    f.disk_sample = Probed::Ok(vec![with_await(
+        disk("sda1", "journal", 99.8, 7.0),
+        0.1,
+        8.0,
+    )]);
+    let found = run(rule("disk.saturated").as_ref(), &f).expect("slow and busy");
+    assert_eq!(found.subject.as_deref(), Some("journal"));
+    assert!(
+        found
+            .evidence
+            .iter()
+            .any(|e| e.fact.contains("await") && e.crossed)
+    );
+    // No latency figure at all (no I/O completed): utilisation and queue alone never fire.
+    let mut quiet = disk("sda1", "journal", 99.8, 7.0);
+    quiet.r_await_ms = None;
+    quiet.w_await_ms = None;
+    f.disk_sample = Probed::Ok(vec![quiet]);
+    assert!(run(rule("disk.saturated").as_ref(), &f).is_none());
+}
+
+#[test]
+fn the_await_limit_is_higher_for_a_rotational_device() {
+    let mut f = Facts::default();
+    let mut hdd = device("data", "sdd1", "sdd", WriteCache::WriteBack, false);
+    hdd.kind = DeviceKind::Rotational;
+    f.storage = Probed::Ok(vec![hdd]);
+    f.disk_sample = Probed::Ok(vec![with_await(
+        disk("sdd1", "data", 97.0, 6.0),
+        10.0,
+        12.0,
+    )]);
+    assert!(
+        run(rule("disk.saturated").as_ref(), &f).is_none(),
+        "12 ms is normal for a disk that rotates"
+    );
+    f.disk_sample = Probed::Ok(vec![with_await(
+        disk("sdd1", "data", 97.0, 6.0),
+        10.0,
+        25.0,
+    )]);
+    assert!(run(rule("disk.saturated").as_ref(), &f).is_some());
+}
+
+#[test]
+fn a_hot_core_finding_never_recommends_more_vcpus() {
+    // The lab constrained run: one CPU at 99 %, the rest idle, PSI 33 %.
+    let mut f = Facts::default();
+    f.cpu_sample = Probed::Ok(cpu(0.0, 27.6, 1));
+    f.pressure = Probed::Ok(pressure(33.0, 0.0, 0.0));
+    let found = run(rule("cpu.saturated").as_ref(), &f).expect("fires");
+    assert_eq!(found.confidence, Confidence::Medium);
+    let text = format!("{found:?}");
+    assert!(!text.contains("--cores"), "{text}");
+    assert!(
+        found.recommendations.iter().all(|r| r.tier != Tier::T2),
+        "no VM resize for a confined load"
+    );
+    assert!(
+        found.recommendations[0].action.contains("confinement"),
+        "{}",
+        found.recommendations[0].action
+    );
+    assert!(has_tier_order(&found));
+    // When every vCPU is busy the resize advice stays.
+    f.cpu_sample = Probed::Ok(cpu(0.0, 92.0, 8));
+    let all_busy = run(rule("cpu.saturated").as_ref(), &f).expect("fires");
+    assert!(format!("{all_busy:?}").contains("--cores"));
+}
+
+#[test]
+fn a_flush_that_is_not_slow_recommends_a_measurement_not_a_purchase() {
+    let mut f = Facts::default();
+    f.fsync = Probed::Ok(vec![fsync("scratch", 400.0, 800.0)]);
+    f.storage = Probed::Ok(vec![device(
+        "scratch",
+        "sda1",
+        "sda",
+        WriteCache::WriteBack,
+        false,
+    )]);
+    let found = run(rule("disk.journal_fsync").as_ref(), &f).expect("volatile cache and 0.8 ms");
+    assert_eq!(found.confidence, Confidence::Low);
+    assert!(
+        found.recommendations.iter().all(|r| r.tier != Tier::T3),
+        "no purchase"
+    );
+    assert!(
+        found
+            .recommendations
+            .iter()
+            .all(|r| r.tier != Tier::T1 && r.tier != Tier::T2)
+    );
+    let advice = &found.recommendations[0];
+    assert_eq!(advice.tier, Tier::T0);
+    assert!(advice.action.contains("power-cut") && advice.action.contains("--fsync-iterations"));
+    // A slow flush still recommends the PLP device (the arm that crossed the threshold).
+    f.fsync = Probed::Ok(vec![fsync("scratch", 3000.0, 3500.0)]);
+    let slow = run(rule("disk.journal_fsync").as_ref(), &f).expect("slow");
+    assert!(slow.recommendations.iter().any(|r| r.tier == Tier::T3));
+}
+
+#[test]
+fn a_fast_flush_on_a_virtual_disk_between_the_floors_asks_to_confirm_the_cache_mode() {
+    let mut f = Facts::default();
+    f.platform = Probed::Ok(platform(Some(true)));
+    f.storage = Probed::Ok(vec![device(
+        "journal",
+        "sda1",
+        "sda",
+        WriteCache::WriteBack,
+        true,
+    )]);
+    // p50 60 us: under the 100 us floor, the host answers from memory.
+    f.fsync = Probed::Ok(vec![fsync("journal", 60.0, 90.0)]);
+    let fast = run(rule("disk.virtual_settings").as_ref(), &f).expect("fast flush");
+    assert!(fast.summary.contains("probably caches"));
+    // p50 300 us, p99 400 us: neither slow nor clearly host-cached.
+    f.fsync = Probed::Ok(vec![fsync("journal", 300.0, 400.0)]);
+    let confirm = run(rule("disk.virtual_settings").as_ref(), &f).expect("between the floors");
+    assert_eq!(confirm.confidence, Confidence::Low);
+    assert!(
+        confirm.summary.contains("confirm the host cache mode"),
+        "{}",
+        confirm.summary
+    );
+    assert!(
+        run(rule("disk.journal_fsync").as_ref(), &f).is_none(),
+        "not a journal-latency case"
+    );
+    // p99 above 0.5 ms is `disk.journal_fsync`'s arm, not this one.
+    f.fsync = Probed::Ok(vec![fsync("journal", 300.0, 900.0)]);
+    assert!(run(rule("disk.virtual_settings").as_ref(), &f).is_none());
+    assert!(run(rule("disk.journal_fsync").as_ref(), &f).is_some());
+}
+
+#[test]
+fn the_io_uring_advice_needs_the_platform_fact() {
+    let mut f = Facts::default();
+    f.disk_sample = Probed::Ok(vec![disk("sdd", "data", 95.0, 6.0)]);
+    let found = run(rule("disk.saturated").as_ref(), &f).expect("fires");
+    assert!(
+        found
+            .recommendations
+            .iter()
+            .all(|r| !r.action.contains("io_uring"))
+    );
+}
+
+#[test]
+fn a_rule_called_directly_returns_recommendations_in_tier_order() {
+    let t = Thresholds::default();
+    let mut f = Facts::default();
+    f.fsync = Probed::Ok(vec![fsync("journal", 3000.0, 3500.0)]);
+    f.storage = Probed::Ok(vec![device(
+        "journal",
+        "sda1",
+        "sda",
+        WriteCache::WriteBack,
+        true,
+    )]);
+    f.cpu_sample = Probed::Ok(cpu(0.0, 92.0, 8));
+    f.pressure = Probed::Ok(pressure(40.0, 0.0, 0.0));
+    f.disk_sample = Probed::Ok(vec![disk("sda1", "journal", 99.0, 8.0)]);
+    for id in ["disk.journal_fsync", "cpu.saturated", "disk.saturated"] {
+        let found = rule(id).evaluate(&f, &t).expect("fires");
+        assert!(has_tier_order(&found), "{id}: {:?}", found.recommendations);
+    }
+}
+
+#[test]
+fn drops_are_not_presented_as_proof_of_congestion() {
+    let mut f = Facts::default();
+    f.network_sample = Probed::Ok(net(vec![nic_sample("eth0", Some(10.0), 5.0)]));
+    let found = run(rule("network.saturated").as_ref(), &f).expect("drops");
+    assert!(
+        found
+            .evidence
+            .iter()
+            .any(|e| e.fact.contains("other than congestion")),
+        "{:?}",
+        found.evidence
     );
 }

@@ -134,15 +134,27 @@ pub fn cpu_sample(series: &SampleSeries) -> Option<CpuSample> {
             Some(pct(step.steal, step.total()))
         })
         .fold(0.0_f64, f64::max);
-    let per_cpu_busy_pct = b
-        .per_cpu
-        .iter()
-        .zip(&a.per_cpu)
-        .map(|(y, x)| {
-            let step = y.since(x);
-            pct(step.busy(), step.total())
-        })
-        .collect();
+    // Pair CPUs by number, so a CPU hot-plugged during the window cannot shift the others.
+    let mut per_cpu_ids = Vec::new();
+    let mut per_cpu_busy_pct = Vec::new();
+    let mut per_cpu_user_pct = Vec::new();
+    let mut per_cpu_system_pct = Vec::new();
+    for (id, y) in &b.per_cpu {
+        let Some((_, x)) = a.per_cpu.iter().find(|(n, _)| n == id) else {
+            continue;
+        };
+        let step = y.since(x);
+        let whole = step.total();
+        per_cpu_ids.push(*id);
+        per_cpu_busy_pct.push(pct(step.busy(), whole));
+        per_cpu_user_pct.push(pct(step.user.saturating_add(step.nice), whole));
+        per_cpu_system_pct.push(pct(
+            step.system
+                .saturating_add(step.irq)
+                .saturating_add(step.softirq),
+            whole,
+        ));
+    }
     Some(CpuSample {
         window_secs: dt,
         vcpus: u32::try_from(b.per_cpu.len()).unwrap_or(u32::MAX),
@@ -157,6 +169,9 @@ pub fn cpu_sample(series: &SampleSeries) -> Option<CpuSample> {
         busy_pct: pct(d.busy(), total),
         max_interval_steal_pct,
         per_cpu_busy_pct,
+        per_cpu_ids,
+        per_cpu_user_pct,
+        per_cpu_system_pct,
     })
 }
 

@@ -71,6 +71,26 @@ fn refuses_a_directory_inside_a_dataset_without_creating_it() {
 }
 
 #[test]
+fn a_relative_path_is_checked_against_its_real_parent() {
+    // `--scratch journal=advisor` run from inside a directory that holds a journal segment: the
+    // parent of a one-component relative path is empty, so it used to skip the dataset check.
+    let t = tempfile::tempdir().expect("tempdir");
+    std::fs::write(t.path().join("00000000000000000001.nerojrnl"), b"x").expect("write");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nerofs-advisor"))
+        .current_dir(t.path())
+        .args(["run", "--scratch", "journal=advisor", "--duration", "1"])
+        .output()
+        .expect("run the binary");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("parent directory holds a NeroFS dataset"),
+        "{stderr}"
+    );
+    assert!(!t.path().join("advisor").exists(), "nothing was created");
+}
+
+#[test]
 fn refuses_symlinks_files_and_bad_names() {
     let t = tempfile::tempdir().expect("tempdir");
     let real = t.path().join("real");
@@ -216,6 +236,10 @@ fn the_workload_stops_at_the_cap_and_reports_it() {
         "writes stop exactly at the cap"
     );
     assert!(st.capped);
+    let at = st
+        .cap_reached_at_ms
+        .expect("the report says when the cap was reached");
+    assert!(at < 1500, "the cap is hit within the window, at {at} ms");
     assert_eq!(st.journal_ops, 64);
     assert!(
         st.note.is_some(),

@@ -93,17 +93,21 @@ thresholds! {
     /// `memory.pressure`: major faults per second that count as paging.
     memory_majfault_per_s = 10.0, "advisor addition (heuristic)";
     /// `disk.journal_fsync`: fdatasync p99 on the journal store, milliseconds.
-    fsync_p99_ms = 2.0, "PERF-ADVISOR §4; fsync of 1 ms to 3.5 ms seen on drives without PLP, research §2.1";
+    fsync_p99_ms = 2.0, "PERF-ADVISOR §4; research §2.1: about 1 ms fsync was seen on a drive marketed as having PLP and 3.5 ms (300 per second) on a consumer drive (blog sources)";
     /// `disk.journal_fsync`: below this p99 a volatile write cache is not counted against the store, milliseconds.
     plp_evidence_p99_ms = 0.5, "advisor addition: a fast flush is the only evidence of power-loss protection visible from the guest (heuristic)";
     /// `disk.saturated`: device utilisation, percent.
-    disk_util_pct = 90.0, "PERF-ADVISOR §4; %util is only meaningful together with queue size on parallel devices, research §1.3";
+    disk_util_pct = 90.0, "PERF-ADVISOR §4; research §1.3: %util near 100 is only meaningful for single-queue devices, so it is used with queue size and await (R-PA1-17)";
     /// `disk.saturated`: average queue size.
     disk_queue = 4.0, "PERF-ADVISOR §4; research §1.3 (heuristic)";
+    /// `disk.saturated`: mean read or write latency that makes a busy queue a backlog, milliseconds.
+    disk_await_ms = 5.0, "R-PA1-17; research §1.3 and §7.4 (queue depth high, await rising) (heuristic)";
+    /// `disk.saturated`: the same for a rotational device, milliseconds.
+    disk_await_rotational_ms = 20.0, "R-PA1-17; a rotational device answers in milliseconds even unloaded (heuristic)";
     /// `disk.saturated`: PSI io `full avg10`, percent.
     io_psi_full_pct = 10.0, "PERF-ADVISOR §4; research §1.1 (heuristic)";
     /// `disk.virtual_settings`: a flush faster than this median on a virtual disk means the host does not make it durable, microseconds.
-    virtual_fast_flush_p50_us = 20.0, "advisor addition; confirm with a power-cut test, research §8 (heuristic)";
+    virtual_fast_flush_p50_us = 100.0, "advisor addition (R-PA1-19); UNVERIFIED heuristic for a flush the host answers from memory; confirm with a power-cut test, research §8";
     /// `network.saturated`: throughput over link speed, percent.
     net_util_pct = 80.0, "PERF-ADVISOR §4 (heuristic)";
     /// `network.saturated`: drops per second on an interface.

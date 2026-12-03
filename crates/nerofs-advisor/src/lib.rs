@@ -47,6 +47,7 @@
 //!     "workload": null | { "kind": "external" | "journal-mixed" | "cached-mixed",
 //!                          "threads_per_store": number,
 //!                          "stores": [ { "store", "bytes_written", "cap_bytes", "capped",
+//!                                        "cap_reached_at_ms": number | null,
 //!                                        "journal_ops", "random_reads", "random_writes", "note" } ] },
 //!     "thresholds_file": bool
 //!   },
@@ -78,8 +79,13 @@
 //!
 //! `findings` are sorted by confidence, then rule priority; `verdict` repeats the first one.
 //! Recommendations are sorted cheapest tier first. The field types of every fact are the structs
-//! of [`facts`]. Reports are scrubbed: no host name, user name, IP address, mount point, scratch
-//! path or serial number is ever written; the `--peer` address is never recorded.
+//! of [`facts`]. `cpu_sample` carries, besides the busy share of each CPU, its user and system split
+//! (`per_cpu_ids`, `per_cpu_busy_pct`, `per_cpu_user_pct`, `per_cpu_system_pct`, same order).
+//!
+//! Scrubbing: the host name and the user name (whole words), `/home/<name>` paths and IPv4
+//! addresses are replaced in string **values** (never in keys) and the output is checked again; a
+//! leftover refuses the output. The advisor never reads serial numbers, MAC addresses or mount
+//! points, writes no scratch path, and never records the `--peer` address.
 
 pub mod cli;
 pub mod facts;

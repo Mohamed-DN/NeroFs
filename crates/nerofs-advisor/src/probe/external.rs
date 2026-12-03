@@ -31,6 +31,28 @@ const FIO_JOBS: &[(&str, &str, &str)] = &[
 /// Parallel fio jobs per job definition.
 const FIO_NUMJOBS: u64 = 2;
 
+/// Bytes fio reserves in the budget for files of `size` bytes: twice the size of every file of
+/// every job (laying a file out writes it, and a job may write it again).
+#[must_use]
+pub fn fio_reservation(size: u64) -> u64 {
+    2 * FIO_JOBS.len() as u64 * FIO_NUMJOBS * size
+}
+
+/// The size of one fio file on a store with byte cap `cap` and `remaining` budget left, or `None`
+/// when fio would not fit. fio may reserve at most a quarter of the cap, so the built-in workload
+/// keeps the rest; the size is a whole number of MiB. Pure, so the split is tested directly.
+#[must_use]
+pub fn fio_file_size(cap: u64, remaining: u64, mode: FioMode) -> Option<u64> {
+    let allowance = (cap / 4).min(remaining);
+    let size = (allowance / fio_reservation(1)) & !((1 << 20) - 1);
+    let size = size.min(if mode == FioMode::Quick {
+        32 << 20
+    } else {
+        128 << 20
+    });
+    (size >= MIN_FIO_SIZE).then_some(size)
+}
+
 /// The first executable called `name` in `PATH`.
 #[must_use]
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -160,7 +182,7 @@ impl Probe for FioProbe {
     }
     fn collect(&self, ctx: &ProbeCtx) -> Result<FactSet> {
         let runtime = match ctx.fio {
-            FioMode::Off => return skipped("not requested (--no-fio)"),
+            FioMode::Off => return skipped("not requested (use --fio quick or --fio full)"),
             FioMode::Quick => 3,
             FioMode::Full => 10,
         };
@@ -171,21 +193,21 @@ impl Probe for FioProbe {
             return skipped("fio is not installed (not found in PATH)");
         };
         let mut out = Vec::new();
+        let mut refused = None;
         for dir in &ctx.scratch {
             // Each job lays out its files (a write) and may write them again: reserve twice the
-            // size of every file of every job so the store budget bounds fio too.
-            let jobs = FIO_JOBS.len() as u64;
-            let size = (dir.budget().remaining() / (2 * jobs * FIO_NUMJOBS)) & !((1 << 20) - 1);
-            let size = size.min(if ctx.fio == FioMode::Quick {
-                32 << 20
-            } else {
-                128 << 20
-            });
-            if size < MIN_FIO_SIZE {
-                return skipped("--max-bytes is too small for fio on a store (needs about 48 MiB)");
-            }
-            if !dir.budget().try_reserve(2 * jobs * FIO_NUMJOBS * size) {
-                return skipped("--max-bytes is too small for fio on a store");
+            // size of every file of every job, within a quarter of the store's cap, so the
+            // built-in workload keeps the rest of the budget (R-PA1-20).
+            let Some(size) = fio_file_size(dir.budget().cap(), dir.budget().remaining(), ctx.fio)
+            else {
+                refused.get_or_insert(
+                    "--max-bytes is too small for fio on a store (fio may use a quarter of it and needs about 48 MiB)",
+                );
+                continue;
+            };
+            if !dir.budget().try_reserve(fio_reservation(size)) {
+                refused.get_or_insert("--max-bytes is too small for fio on a store");
+                continue;
             }
             for (job, rw, bs) in FIO_JOBS {
                 let mut cmd = Command::new(&fio);
@@ -207,6 +229,10 @@ impl Probe for FioProbe {
                 let text = run_capture(cmd, Duration::from_secs(runtime + 120))?;
                 out.push(parse_fio_json(dir.name(), job, &text)?);
             }
+        }
+        // Results already gathered for other stores are kept when one store is refused.
+        if out.is_empty() {
+            return skipped(refused.unwrap_or("fio produced no result"));
         }
         Ok(FactSet::Fio(out))
     }

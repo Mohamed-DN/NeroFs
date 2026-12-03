@@ -19,6 +19,7 @@
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use nerofs_core::Result;
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,10 @@ pub struct StoreWorkload {
     pub cap_bytes: u64,
     /// Whether the cap stopped any writer.
     pub capped: bool,
+    /// Milliseconds after the load started when the cap first stopped a writer; the rest of the
+    /// window no longer matched the named workload. `None` when the cap was never reached.
+    #[serde(default)]
+    pub cap_reached_at_ms: Option<u64>,
     /// Journal appends with `fdatasync`.
     pub journal_ops: u64,
     /// Random 4 KiB reads.
@@ -87,12 +92,39 @@ const MAX_REGION: u64 = 16 << 20;
 /// Smallest random file worth running.
 const MIN_REGION: u64 = 1 << 20;
 
-#[derive(Default)]
 struct Counters {
+    started: Instant,
     journal_ops: AtomicU64,
     reads: AtomicU64,
     writes: AtomicU64,
     capped: AtomicBool,
+    /// Milliseconds after `started` of the first cap hit, plus one; 0 means never.
+    capped_at_ms: AtomicU64,
+}
+
+impl Counters {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            journal_ops: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            capped: AtomicBool::new(false),
+            capped_at_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Records that the cap stopped a writer; the first call also stamps the time.
+    fn cap_hit(&self) {
+        self.capped.store(true, Ordering::Release);
+        let ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let _ = self.capped_at_ms.compare_exchange(
+            0,
+            ms.saturating_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 /// Runs the generator on every store until `stop` is set; returns what it did. `ready` is set once
@@ -123,7 +155,7 @@ pub fn run(
     for dir in scratch {
         prepared.push(prepare(dir)?);
     }
-    let counters: Vec<Counters> = scratch.iter().map(|_| Counters::default()).collect();
+    let counters: Vec<Counters> = scratch.iter().map(|_| Counters::new()).collect();
     ready.store(true, Ordering::Release);
     std::thread::scope(|scope| {
         for ((dir, region), c) in scratch.iter().zip(&prepared).zip(&counters) {
@@ -146,6 +178,10 @@ pub fn run(
             bytes_written: dir.budget().used(),
             cap_bytes: dir.budget().cap(),
             capped: c.capped.load(Ordering::Acquire),
+            cap_reached_at_ms: match c.capped_at_ms.load(Ordering::Acquire) {
+                0 => None,
+                ms => Some(ms - 1),
+            },
             journal_ops: c.journal_ops.load(Ordering::Acquire),
             random_reads: c.reads.load(Ordering::Acquire),
             random_writes: c.writes.load(Ordering::Acquire),
@@ -189,7 +225,7 @@ fn journal_thread(dir: &ScratchDir, c: &Counters, stop: &AtomicBool) {
     let mut offset = 0u64;
     while !stop.load(Ordering::Acquire) {
         if !dir.budget().try_reserve(BLOCK_BYTES) {
-            c.capped.store(true, Ordering::Release);
+            c.cap_hit();
             return;
         }
         let done =
@@ -233,7 +269,7 @@ fn random_thread(
             c.writes.fetch_add(1, Ordering::AcqRel);
         } else {
             if want_write {
-                c.capped.store(true, Ordering::Release);
+                c.cap_hit();
             }
             if file.read_exact_at(&mut buf, offset).is_err() {
                 return;

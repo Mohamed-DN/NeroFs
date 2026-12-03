@@ -10,7 +10,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use crate::probe::{FioMode, StoreSpec};
-use crate::report::{Report, render_markdown, scrub_text};
+use crate::report::{
+    Report, render_markdown, scrub_json, scrub_json_leftovers, scrub_leftovers, scrub_text,
+};
 use crate::roots::Roots;
 use crate::run::{RunOptions, inventory, run};
 use crate::thresholds::Thresholds;
@@ -52,8 +54,8 @@ run options:
   --max-bytes SIZE          Bytes the advisor may write per store (default 1GiB; K, M, G, KiB, MiB, GiB)
   --thresholds FILE         advisor.toml overriding rule thresholds
   --fsync-iterations N      fsync benchmark operations per store (default 2000)
-  --quick                   Short fio jobs (full jobs otherwise)
-  --no-fio                  Do not run fio even when it is installed
+  --fio MODE                Run fio on each store: quick or full (default: off). fio may use at most
+                            a quarter of --max-bytes
   --peer HOST[:PORT]        iperf3 server for the network benchmark (optional)
 
 The advisor observes and recommends. It never changes system settings and never contacts the
@@ -113,10 +115,8 @@ pub struct RunArgs {
     pub thresholds: Option<PathBuf>,
     /// fsync benchmark operations.
     pub fsync_iterations: u32,
-    /// Short fio jobs.
-    pub quick: bool,
-    /// Skip fio.
-    pub no_fio: bool,
+    /// fio mode (off unless asked for).
+    pub fio: FioMode,
     /// iperf3 peer.
     pub peer: Option<String>,
     /// Output options.
@@ -206,8 +206,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         max_bytes: DEFAULT_MAX_BYTES,
         thresholds: None,
         fsync_iterations: 2000,
-        quick: false,
-        no_fio: false,
+        fio: FioMode::Off,
         peer: None,
         output: OutputArgs::default(),
     };
@@ -260,8 +259,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
                 )?)
                 .map_err(|_| "--fsync-iterations out of range".to_owned())?;
             }
-            ("run", "--quick") => run.quick = true,
-            ("run", "--no-fio") => run.no_fio = true,
+            ("run", "--fio") => {
+                let v = value("--fio")?;
+                run.fio = FioMode::parse(v)
+                    .ok_or_else(|| format!("unknown fio mode {v} (off, quick, full)"))?;
+            }
             ("run", "--peer") => run.peer = Some(value("--peer")?.to_owned()),
             ("report", f) if !f.starts_with('-') && file.is_none() => file = Some(PathBuf::from(f)),
             _ => return Err(format!("unknown or misplaced argument: {arg}")),
@@ -315,12 +317,23 @@ fn scrubber_names() -> (Option<String>, Option<String>) {
 /// Prints (and optionally saves) a report. Returns the exit status of the output step.
 fn emit(report: &Report, output: &OutputArgs) -> Result<(), String> {
     let (host, user) = scrubber_names();
-    let scrub = |t: &str| scrub_text(t, host.as_deref(), user.as_deref());
+    let (host, user) = (host.as_deref(), user.as_deref());
     let json = report
         .to_json()
         .map_err(|e| e.to_string())
-        .map(|t| scrub(&t))?;
-    let markdown = scrub(&render_markdown(report));
+        .map(|t| scrub_json(&t, host, user))?;
+    let markdown = scrub_text(&render_markdown(report), host, user);
+    // Look again at what is about to leave: a leftover refuses the output instead of writing it.
+    let mut left = scrub_json_leftovers(&json, host, user);
+    left.extend(scrub_leftovers(&markdown, host, user));
+    if !left.is_empty() {
+        left.sort();
+        left.dedup();
+        return Err(format!(
+            "the report still contains {} after scrubbing; nothing was written",
+            left.join(", ")
+        ));
+    }
     if let Some(dir) = &output.out {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create the output directory: {e}"))?;
@@ -402,13 +415,7 @@ pub fn main_with<I: IntoIterator<Item = String>>(args: I) -> ExitCode {
                     interval: Duration::from_secs(a.interval),
                     workload: a.workload,
                     threads: a.threads,
-                    fio: if a.no_fio {
-                        FioMode::Off
-                    } else if a.quick {
-                        FioMode::Quick
-                    } else {
-                        FioMode::Full
-                    },
+                    fio: a.fio,
                     peer: a.peer.clone(),
                     fsync_iterations: a.fsync_iterations,
                     thresholds,

@@ -108,6 +108,9 @@ impl ScratchDir {
                 "a store name may only contain letters, digits, '-' and '_'",
             ));
         }
+        // A relative path has no usable parent: make it absolute before the dataset checks.
+        let absolute = std::path::absolute(path)?;
+        let path = absolute.as_path();
         let refuse = |why: &str| {
             Error::new(
                 ErrorKind::InvalidArgument,
