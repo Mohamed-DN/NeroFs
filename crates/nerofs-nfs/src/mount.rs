@@ -225,7 +225,7 @@ impl MountProgram {
         let components = export.components.clone();
         let resolved = self
             .blocking
-            .run(move || dataset.resolve(&components))
+            .run_for(&ctx.conn, move || dataset.resolve(&components))
             .await;
         let node = match resolved {
             Ok(Ok(r)) if r.is_dir => r.node,

@@ -91,6 +91,42 @@ pub fn create_private_file(path: &Path, contents: &[u8]) -> Result<Created> {
     Ok(Created::AlreadyExisted)
 }
 
+/// Removes the temporary files `.{name}.tmp{pid}` that a writer of `path` left behind when it
+/// crashed between creating the file and linking or removing it (R-MB2-29 N-3). A file of a
+/// process that is still running, and of this process, is left alone. Returns how many were
+/// removed. Failures are ignored: a leftover is clutter, never a reason not to start.
+pub fn remove_stale_temp_files(path: &Path) -> usize {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return 0;
+    };
+    let prefix = format!(".{name}.tmp");
+    let Ok(entries) = std::fs::read_dir(parent_of(path)) else {
+        return 0;
+    };
+    let own = std::process::id().to_string();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = file_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if pid.is_empty()
+            || !pid.bytes().all(|b| b.is_ascii_digit())
+            || pid == own
+            || Path::new("/proc").join(pid).exists()
+        {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn open_new(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .write(true)
@@ -185,6 +221,26 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::{Created, create_private_file, read_private_file};
+
+    #[test]
+    fn stale_temp_files_of_dead_writers_are_removed() {
+        let dir = super::private_tempdir();
+        let path = dir.path().join("secret");
+        // A writer that crashed: a pid no process has. Others stay: a live pid, our own pid,
+        // another name, a name without digits.
+        let stale = dir.path().join(".secret.tmp4000000000");
+        let live = dir
+            .path()
+            .join(format!(".secret.tmp{}", std::process::id()));
+        let other = dir.path().join(".other.tmp4000000000");
+        let odd = dir.path().join(".secret.tmpabc");
+        for f in [&stale, &live, &other, &odd] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        assert_eq!(super::remove_stale_temp_files(&path), 1);
+        assert!(!stale.exists());
+        assert!(live.exists() && other.exists() && odd.exists());
+    }
 
     #[test]
     fn create_is_atomic_private_and_never_replaces() {

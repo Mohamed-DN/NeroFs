@@ -15,20 +15,26 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use nerofs_core::config::DatasetConfig;
+use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, InodeId};
-use nerofs_core::principal::Principal;
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::rand::OsRng;
 use nerofs_core::time::SystemClock;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::FsDir;
 use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::redb_engine::{self, RedbBackend};
+use nerofs_nfs::export::CREATE_VERIFIER_LEN;
 use nerofs_nfs::handle::{HandleKeys, KEY_FILE_NAME, load_or_create_keys};
-use nerofs_nfs::secure_file::{Created, create_private_file, read_private_file};
+use nerofs_nfs::secure_file::{
+    Created, create_private_file, read_private_file, remove_stale_temp_files,
+};
 use nerofs_nfs::{Dataset, NodeRef, Resolved};
 use nerofs_storage::IoBackend;
 use nerofs_vfs::data_native::NativeData;
-use nerofs_vfs::{FileType, Vfs, VfsOptions};
+use nerofs_vfs::{
+    Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions, WriteReply,
+};
 
 /// The metadata engine of the real stack.
 pub type RealEngine = BatchEngine<RedbBackend>;
@@ -77,6 +83,7 @@ fn private_dir(dir: &Path) -> Result<()> {
 /// absent. The same checks as for the handle key file apply to an existing file (owner, mode, not a
 /// symlink, directory not writable by others).
 fn load_or_create_dataset_id(path: &Path) -> Result<DatasetId> {
+    remove_stale_temp_files(path);
     for _ in 0..2 {
         match std::fs::symlink_metadata(path) {
             Ok(_) => {
@@ -228,5 +235,124 @@ impl Dataset for RealDataset {
             },
             is_dir: current.file_type == FileType::Directory,
         })
+    }
+
+    fn epoch(&self) -> u64 {
+        self.vfs.epoch()
+    }
+
+    fn getattr(&self, ino: InodeId) -> Result<Attr> {
+        self.vfs.getattr(ino)
+    }
+
+    fn lookup(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Attr> {
+        self.vfs.lookup(p, dir, name)
+    }
+
+    fn access(&self, p: &Principal, ino: InodeId, requested: AccessMask) -> Result<AccessMask> {
+        self.vfs.access(p, ino, requested)
+    }
+
+    fn create(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr> {
+        self.vfs.create(p, dir, name, mode)
+    }
+
+    fn create_exclusive(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        name: &[u8],
+        mode: u32,
+        verifier: [u8; CREATE_VERIFIER_LEN],
+    ) -> Result<(Attr, bool)> {
+        self.vfs.create_exclusive(p, dir, name, mode, verifier)
+    }
+
+    fn mkdir(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr> {
+        self.vfs.mkdir(p, dir, name, mode)
+    }
+
+    fn symlink(&self, p: &Principal, dir: InodeId, name: &[u8], target: &[u8]) -> Result<Attr> {
+        self.vfs.symlink(p, dir, name, target)
+    }
+
+    fn readlink(&self, ino: InodeId) -> Result<Vec<u8>> {
+        self.vfs.readlink(ino)
+    }
+
+    fn link(&self, p: &Principal, ino: InodeId, dir: InodeId, name: &[u8]) -> Result<Attr> {
+        self.vfs.link(p, ino, dir, name)
+    }
+
+    fn read(&self, p: &Principal, ino: InodeId, offset: u64, len: u32) -> Result<Vec<u8>> {
+        self.vfs.read(p, ino, offset, len)
+    }
+
+    fn write(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        offset: u64,
+        data: &[u8],
+        class: Durability,
+        flags: AccessFlags,
+    ) -> Result<WriteReply> {
+        self.vfs.write_with(p, ino, offset, data, class, flags)
+    }
+
+    fn setattr(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        set: SetAttr,
+        flags: AccessFlags,
+    ) -> Result<Attr> {
+        self.vfs.setattr_with(p, ino, set, flags)
+    }
+
+    fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
+        self.vfs.unlink(p, dir, name)
+    }
+
+    fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
+        self.vfs.rmdir(p, dir, name)
+    }
+
+    fn rename(
+        &self,
+        p: &Principal,
+        sdir: InodeId,
+        sname: &[u8],
+        ddir: InodeId,
+        dname: &[u8],
+    ) -> Result<()> {
+        self.vfs.rename(p, sdir, sname, ddir, dname)
+    }
+
+    fn readdir(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        cookie: u64,
+        verifier: u64,
+        limit: u32,
+    ) -> Result<DirPage> {
+        self.vfs.readdir(p, dir, cookie, verifier, limit)
+    }
+
+    fn statfs(&self) -> Result<StatFs> {
+        self.vfs.statfs()
+    }
+
+    fn pathconf(&self) -> PathConf {
+        self.vfs.pathconf()
+    }
+
+    fn limits(&self) -> Limits {
+        self.vfs.limits()
+    }
+
+    fn sync(&self) -> Result<()> {
+        self.vfs.sync().map(|_| ())
     }
 }

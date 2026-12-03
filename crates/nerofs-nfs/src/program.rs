@@ -25,6 +25,8 @@ pub enum ProcOutcome {
     ProcUnavail,
     /// The arguments do not decode (including trailing bytes).
     GarbageArgs,
+    /// A duplicate of a request that is still running (R-MB2-12): nothing is sent.
+    Drop,
     /// The server failed to execute the call (nothing about the cause goes on the wire).
     SystemErr,
 }
@@ -160,6 +162,7 @@ impl RpcService {
             ProcOutcome::GarbageArgs => {
                 Handling::Reply(reply_accept_error(call.xid, AcceptError::GarbageArgs))
             }
+            ProcOutcome::Drop => Handling::Drop,
             ProcOutcome::SystemErr => {
                 Handling::Reply(reply_accept_error(call.xid, AcceptError::SystemErr))
             }

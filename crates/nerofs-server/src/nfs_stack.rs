@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use nerofs_core::config::{Config, Protocol};
+use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, Result};
 use nerofs_nfs::conn::{CloseReason, ConnOptions, serve_connection};
 use nerofs_nfs::handle::HandleRegistry;
@@ -58,7 +59,7 @@ impl NfsHandler {
 impl ProtocolHandler for NfsHandler {
     fn serve(&self, conn: AcceptedConnection) -> HandlerFuture {
         let service = Arc::clone(&self.service);
-        let options = self.options;
+        let options = self.options.clone();
         Box::pin(async move {
             let shutdown = conn.shutdown_signal();
             let auth = conn.stream.auth_handle();
@@ -146,18 +147,26 @@ impl NfsStack {
             Err(e) => return Err((e, datasets)),
         };
         let ports = Arc::new(PortTable::new());
+        // One gate for the process: MOUNT and NFS share the 64 permits (R-MB2-10), and each
+        // connection takes its share of them (R-MB2-26 L-5).
+        let gate = BlockingGate::default();
+        // The write verifier changes on every start (PC-72): a random nonce per process.
+        let boot_nonce = match OsRng.next_u64() {
+            Ok(n) => n,
+            Err(e) => return Err((e, datasets)),
+        };
         let mount = MountProgram::new(
-            exports,
+            Arc::clone(&exports),
             Arc::new(MountTable::new()),
-            BlockingGate::default(),
+            gate.clone(),
         );
-        let nfs_service = Arc::new(RpcService::new(vec![
-            Arc::new(mount),
-            Arc::new(NfsProgram::new()),
-        ]));
+        let nfs = NfsProgram::new(exports, gate, boot_nonce);
+        let nfs_service = Arc::new(RpcService::new(vec![Arc::new(mount), Arc::new(nfs)]));
         let rpcbind_service = Arc::new(RpcService::new(vec![Arc::new(RpcbindProgram::new(
             Arc::clone(&ports),
         ))]));
+        // One pre-authentication budget for every connection of the process (R-MB2-27).
+        let options = ConnOptions::default();
         let listeners = config
             .listeners
             .iter()
@@ -166,8 +175,8 @@ impl NfsStack {
             .collect();
         Ok(Self {
             datasets,
-            nfs: Arc::new(NfsHandler::new(nfs_service)),
-            rpcbind: Arc::new(NfsHandler::new(rpcbind_service)),
+            nfs: Arc::new(NfsHandler::new(nfs_service).with_options(options.clone())),
+            rpcbind: Arc::new(NfsHandler::new(rpcbind_service).with_options(options)),
             ports,
             listeners,
         })

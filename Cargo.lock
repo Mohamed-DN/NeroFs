@@ -258,6 +258,7 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "nerofs-core",
+ "nerofs-vfs",
  "rustix",
  "tempfile",
  "tokio",

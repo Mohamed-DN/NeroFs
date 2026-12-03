@@ -14,12 +14,15 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, Generation, InodeId};
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
+use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
-use nerofs_nfs::conn::{CloseReason, ConnOptions, serve_connection};
+use nerofs_nfs::conn::{CloseReason, ConnOptions, PreAuthBudget, serve_connection};
 use nerofs_nfs::export::{
     BlockingGate, ConnContext, Dataset, Export, ExportTable, MountTable, NfsEndpoint, NodeRef,
     PortTable, Resolved,
@@ -30,6 +33,7 @@ use nerofs_nfs::record::{MAX_RECORD_BYTES, RecordError, frame};
 use nerofs_nfs::rpc::{SquashPolicy, encode_auth_sys, encode_call};
 use nerofs_nfs::xdr::XdrWriter;
 use nerofs_nfs::{MountProgram, NfsProgram, RpcbindProgram};
+use nerofs_vfs::{Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, WriteReply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -45,6 +49,20 @@ fn dataset_id() -> DatasetId {
 /// A fixed tree: `/` (1), `/sub` (7, generation 3), `/file` (9, a regular file).
 struct FakeDataset {
     nodes: HashMap<Vec<String>, (u64, u32, bool)>,
+    /// What `epoch()` answers; tests change it to model a restart or a new failure.
+    epoch: AtomicU64,
+    /// Makes `sync()` fail like a dataset that went read-only.
+    sync_fails: AtomicBool,
+}
+
+impl FakeDataset {
+    fn new(nodes: HashMap<Vec<String>, (u64, u32, bool)>) -> Self {
+        Self {
+            nodes,
+            epoch: AtomicU64::new(0x0100),
+            sync_fails: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Dataset for FakeDataset {
@@ -66,6 +84,155 @@ impl Dataset for FakeDataset {
             is_dir,
         })
     }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    fn getattr(&self, ino: InodeId) -> Result<Attr> {
+        let (_, (_, generation, is_dir)) = self
+            .nodes
+            .iter()
+            .map(|(k, v)| (k, *v))
+            .find(|(_, v)| v.0 == ino.get())
+            .ok_or_else(|| Error::new(ErrorKind::Stale, "no such inode"))?;
+        let t = Timestamp::new(1_000, 0).unwrap();
+        Ok(Attr {
+            ino,
+            file_type: if is_dir {
+                FileType::Directory
+            } else {
+                FileType::Regular
+            },
+            mode: 0o644,
+            uid: 1000,
+            gid: 1000,
+            size: 3,
+            nlink: 1,
+            generation: Generation::new(generation),
+            change: 1,
+            parent: None,
+            atime: t,
+            mtime: t,
+            ctime: t,
+            btime: t,
+        })
+    }
+
+    fn lookup(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<Attr> {
+        no()
+    }
+
+    fn access(&self, _: &Principal, _: InodeId, _: AccessMask) -> Result<AccessMask> {
+        no()
+    }
+
+    fn create(&self, _: &Principal, _: InodeId, _: &[u8], _: u32) -> Result<Attr> {
+        no()
+    }
+
+    fn create_exclusive(
+        &self,
+        _: &Principal,
+        _: InodeId,
+        _: &[u8],
+        _: u32,
+        _: [u8; 8],
+    ) -> Result<(Attr, bool)> {
+        no()
+    }
+
+    fn mkdir(&self, _: &Principal, _: InodeId, _: &[u8], _: u32) -> Result<Attr> {
+        no()
+    }
+
+    fn symlink(&self, _: &Principal, _: InodeId, _: &[u8], _: &[u8]) -> Result<Attr> {
+        no()
+    }
+
+    fn readlink(&self, _: InodeId) -> Result<Vec<u8>> {
+        no()
+    }
+
+    fn link(&self, _: &Principal, _: InodeId, _: InodeId, _: &[u8]) -> Result<Attr> {
+        no()
+    }
+
+    fn read(&self, _: &Principal, _: InodeId, _: u64, _: u32) -> Result<Vec<u8>> {
+        no()
+    }
+
+    fn write(
+        &self,
+        _: &Principal,
+        _: InodeId,
+        _: u64,
+        _: &[u8],
+        _: Durability,
+        _: AccessFlags,
+    ) -> Result<WriteReply> {
+        no()
+    }
+
+    fn setattr(&self, _: &Principal, _: InodeId, _: SetAttr, _: AccessFlags) -> Result<Attr> {
+        no()
+    }
+
+    fn unlink(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<()> {
+        no()
+    }
+
+    fn rmdir(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<()> {
+        no()
+    }
+
+    fn rename(&self, _: &Principal, _: InodeId, _: &[u8], _: InodeId, _: &[u8]) -> Result<()> {
+        no()
+    }
+
+    fn readdir(&self, _: &Principal, _: InodeId, _: u64, _: u64, _: u32) -> Result<DirPage> {
+        no()
+    }
+
+    fn statfs(&self) -> Result<StatFs> {
+        no()
+    }
+
+    fn pathconf(&self) -> PathConf {
+        PathConf {
+            link_max: 1,
+            name_max: 255,
+            no_trunc: true,
+            chown_restricted: true,
+            case_insensitive: false,
+            case_preserving: true,
+            symlink_max: 4096,
+        }
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            max_io: 8 * 1024 * 1024,
+            max_readdir: 1024,
+            max_file_size: 1 << 40,
+        }
+    }
+
+    fn sync(&self) -> Result<()> {
+        if self.sync_fails.load(Ordering::SeqCst) {
+            return Err(Error::new(ErrorKind::ReadOnly, "the dataset failed"));
+        }
+        Ok(())
+    }
+}
+
+/// The fake dataset serves only the export root walk; the procedures are tested against the real
+/// VFS in `nerofs-server/tests/nfs3.rs`.
+fn no<T>() -> Result<T> {
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        "not in the fake dataset",
+    ))
 }
 
 struct Fixture {
@@ -74,6 +241,7 @@ struct Fixture {
     mounts: Arc<MountTable>,
     nfs: Arc<RpcService>,
     rpcbind: Arc<RpcService>,
+    dataset: Arc<FakeDataset>,
 }
 
 fn export(dataset: &Arc<FakeDataset>, name: &str, path: &str, zones: &[&str]) -> Export {
@@ -98,7 +266,7 @@ fn fixture() -> Fixture {
     nodes.insert(vec![], (1, 0, true));
     nodes.insert(vec!["sub".to_owned()], (7, 3, true));
     nodes.insert(vec!["file".to_owned()], (9, 0, false));
-    let dataset = Arc::new(FakeDataset { nodes });
+    let dataset = Arc::new(FakeDataset::new(nodes));
     let mut handles = HandleRegistry::new();
     handles.insert(dataset_id(), Arc::new(HandleKeys::from_single(1, &KEY)));
     let handles = Arc::new(handles);
@@ -134,15 +302,18 @@ fn fixture() -> Fixture {
         Arc::clone(&mounts),
         BlockingGate::default(),
     );
+    let nfs = NfsProgram::new(
+        Arc::clone(&exports),
+        BlockingGate::default(),
+        0x0123_4567_89ab_cdef,
+    );
     Fixture {
         handles,
         exports,
         mounts,
-        nfs: Arc::new(RpcService::new(vec![
-            Arc::new(mount),
-            Arc::new(NfsProgram::new()),
-        ])),
+        nfs: Arc::new(RpcService::new(vec![Arc::new(mount), Arc::new(nfs)])),
         rpcbind: Arc::new(RpcService::new(vec![Arc::new(RpcbindProgram::new(ports))])),
+        dataset,
     }
 }
 
@@ -193,7 +364,7 @@ fn opts() -> ConnOptions {
         record_timeout: Duration::from_millis(300),
         write_timeout: Duration::from_millis(300),
         post_auth_idle: Duration::from_millis(300),
-        pre_auth_max_record: 8 * 1024,
+        pre_auth_budget: Arc::new(PreAuthBudget::default()),
     }
 }
 
@@ -313,15 +484,22 @@ async fn error_replies_are_exact() {
             accepted_error(xid, 2, &[3, 3])
         );
     }
-    // PROC_UNAVAIL: MOUNT 6 and NFS 1..=22 (MB-2a answers NULL only).
+    // PROC_UNAVAIL: MOUNT 6 and NFS 22 and up; NFS 1..=21 exist and need a handle (GARBAGE_ARGS
+    // without one).
     assert_eq!(
         ask(&mut c, &call(7, MOUNT, 3, 6, &[])).await,
         accepted_error(7, 3, &[])
     );
-    for procedure in [1, 3, 21, 22] {
+    for procedure in [22, 23, 100] {
         assert_eq!(
             ask(&mut c, &call(8, NFS, 3, procedure, &[])).await,
             accepted_error(8, 3, &[])
+        );
+    }
+    for procedure in [1, 3, 21] {
+        assert_eq!(
+            ask(&mut c, &call(9, NFS, 3, procedure, &[])).await,
+            accepted_error(9, 4, &[])
         );
     }
     // GARBAGE_ARGS: MNT with no argument, with a truncated string, with trailing bytes, with a
@@ -940,29 +1118,108 @@ async fn pipelined_records_cut_mid_record_never_trip_the_record_deadline() {
     assert_eq!(c.done.await.unwrap(), CloseReason::PeerClosed);
 }
 
-#[tokio::test]
-async fn before_authentication_only_small_records_are_accepted() {
-    let f = fixture();
-    // An unauthenticated connection: a record over the pre-auth cap is refused at its header.
-    let mut c = connect(&f.nfs, "lan", opts(), 64 * 1024);
-    c.client
-        .write_all(&0x8000_2001u32.to_be_bytes()) // 8 KiB + 1
-        .await
-        .unwrap();
-    let reason = tokio::time::timeout(Duration::from_secs(5), &mut c.done)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(reason, CloseReason::Record(RecordError::RecordTooLarge));
-    // After a MNT the full limit applies: a 9 KiB record is read and answered
-    // (GARBAGE_ARGS for a NULL call with arguments).
-    let mut c = connect(&f.nfs, "lan", opts(), 64 * 1024);
-    ask(&mut c, &call(1, MOUNT, 3, 1, &string_arg(b"/pub"))).await;
-    let big = call(2, MOUNT, 3, 0, &vec![0u8; 9 * 1024]);
-    let reply = ask(&mut c, &big).await;
-    assert_eq!(reply, accepted_error(2, 4, &[]));
+// ---------------------------------------------------------------------------------------------
+// R-MB2-27: the pre-authentication byte budget replaces the 8 KiB record cap
+// ---------------------------------------------------------------------------------------------
+
+/// A WRITE of 1 MiB to a handle this server did not issue (50 zero bytes).
+fn big_write(xid: u32) -> Vec<u8> {
+    let mut w = XdrWriter::new();
+    w.opaque(&[0u8; 50])
+        .u64(0)
+        .u32(1 << 20)
+        .u32(2)
+        .opaque(&vec![0u8; 1 << 20]);
+    call(xid, NFS, 3, 7, &w.finish().unwrap())
 }
 
+fn budget_opts(budget: &Arc<PreAuthBudget>) -> ConnOptions {
+    ConnOptions {
+        pre_auth_budget: Arc::clone(budget),
+        ..opts()
+    }
+}
+
+#[tokio::test]
+async fn a_one_mebibyte_write_is_read_before_any_mount() {
+    let f = fixture();
+    // A Linux client that reconnects sends its first record without a MNT (R-MB2-27).
+    let mut c = connect(&f.nfs, "lan", opts(), 64 * 1024);
+    let reply = ask(&mut c, &big_write(1)).await;
+    // BADHANDLE (10001) and an empty wcc_data: the whole record was read and parsed. A forged
+    // handle does not authenticate the connection.
+    assert_eq!(
+        success_results(&reply, 1),
+        [0, 0, 0x27, 0x11, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(c.auth_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn idle_peers_cannot_hold_more_than_the_budget() {
+    let f = fixture();
+    let budget = Arc::new(PreAuthBudget::new(256 * 1024));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let mut conns = Vec::new();
+    for _ in 0..10 {
+        let c = connect(&f.nfs, "lan", budget_opts(&budget), 16 * 1024);
+        let Conn {
+            mut client,
+            done,
+            shutdown,
+            ..
+        } = c;
+        let sent = Arc::clone(&sent);
+        // Each peer starts a 1 MiB record and sends 100 KiB of it. The pipe is small, so the
+        // write completes only as far as the server reads.
+        let writer = tokio::spawn(async move {
+            let mut bytes = (0x8000_0000u32 | (1 << 20)).to_be_bytes().to_vec();
+            bytes.extend(vec![0u8; 100 * 1024]);
+            if client.write_all(&bytes).await.is_ok() {
+                sent.fetch_add(1, Ordering::SeqCst);
+            }
+            client
+        });
+        conns.push((writer, done, shutdown));
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Ten peers want 1000 KiB; the budget is 256 KiB. The server read about the budget and no
+    // more: at most two peers got all of their 100 KiB through, and the budget is nearly full.
+    let done_sending = sent.load(Ordering::SeqCst);
+    assert!(
+        done_sending <= 2,
+        "{done_sending} peers got their bytes through"
+    );
+    let held = budget.total() - budget.available();
+    assert!(held >= 192 * 1024, "only {held} bytes held");
+    // A peer whose bytes do not fit, or whose record does not complete, is closed at the record
+    // deadline, and everything it held goes back.
+    for (writer, done, _shutdown) in conns {
+        let reason = tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reason, CloseReason::RecordTimeout);
+        writer.abort();
+    }
+    assert_eq!(budget.available(), budget.total());
+}
+
+#[tokio::test]
+async fn an_authenticated_connection_is_not_counted_and_small_calls_give_their_bytes_back() {
+    let f = fixture();
+    let budget = Arc::new(PreAuthBudget::new(64 * 1024));
+    let mut c = connect(&f.nfs, "lan", budget_opts(&budget), 64 * 1024);
+    // Unauthenticated small calls: counted while they run, back when they are done.
+    ask(&mut c, &call(1, NFS, 3, 0, &[])).await;
+    ask(&mut c, &call(2, NFS, 3, 0, &[])).await;
+    assert_eq!(budget.available(), budget.total());
+    // After a MNT a record far over the whole budget is read.
+    ask(&mut c, &call(3, MOUNT, 3, 1, &string_arg(b"/pub"))).await;
+    let big = call(4, MOUNT, 3, 0, &vec![0u8; 512 * 1024]);
+    assert_eq!(ask(&mut c, &big).await, accepted_error(4, 4, &[]));
+    assert_eq!(budget.available(), budget.total());
+}
 // ---------------------------------------------------------------------------------------------
 // R-MB2-20: handles are bound to their export; L-6: GETADDR names the listener's own address
 // ---------------------------------------------------------------------------------------------
@@ -1049,9 +1306,7 @@ fn two_exports_with_the_same_id_are_refused_and_an_export_of_another_dataset_is_
 
     let f = fixture();
     // The id depends on the name only: the same name twice collides.
-    let dataset = Arc::new(FakeDataset {
-        nodes: HashMap::new(),
-    });
+    let dataset = Arc::new(FakeDataset::new(HashMap::new()));
     let e = ExportTable::new(
         vec![
             export(&dataset, "same", "/", &["lan"]),
@@ -1211,4 +1466,66 @@ async fn mnt_decisions_are_audited_with_the_reason_and_the_squashed_identity() {
     assert_eq!(allowed.fields["decision"], "allow");
     assert_eq!(allowed.fields["uid"], "65534");
     assert_eq!(allowed.fields["gid"], "65534");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The write verifier (PC-72, B-P3-02) and the sticky failure of a dataset
+// ---------------------------------------------------------------------------------------------
+
+/// COMMIT of the fixed file; the reply's results after the header.
+async fn commit(f: &Fixture, c: &mut Conn, xid: u32) -> Vec<u8> {
+    let file = NodeRef {
+        ino: InodeId::new(9).unwrap(),
+        generation: Generation::new(0),
+    };
+    let export = f.exports.find_visible("lan", "pub").unwrap();
+    let fh = f.exports.encode_handle(export, file).unwrap();
+    let mut w = XdrWriter::new();
+    w.opaque(&fh).u64(0).u32(0);
+    let reply = ask(c, &call(xid, NFS, 3, 21, &w.finish().unwrap())).await;
+    success_results(&reply, xid)
+}
+
+/// The status of a COMMIT reply and its verifier (the last 8 bytes) when it succeeded.
+fn commit_verifier(results: &[u8]) -> (u32, Option<[u8; 8]>) {
+    let status = u32::from_be_bytes(results[..4].try_into().unwrap());
+    if status != 0 {
+        return (status, None);
+    }
+    let mut v = [0u8; 8];
+    v.copy_from_slice(&results[results.len() - 8..]);
+    (status, Some(v))
+}
+
+#[tokio::test]
+async fn the_commit_verifier_follows_the_boot_nonce_the_epoch_and_a_failed_sync() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 64 * 1024);
+    let (st, v1) = commit_verifier(&commit(&f, &mut c, 1).await);
+    assert_eq!(st, 0);
+    // Repeated calls agree: the verifier is stable while nothing is lost.
+    assert_eq!(commit_verifier(&commit(&f, &mut c, 2).await).1, v1);
+
+    // A new failure cause in the dataset (B-P3-02) changes the epoch and so the verifier.
+    f.dataset.epoch.store(0x0101, Ordering::SeqCst);
+    let (_, v2) = commit_verifier(&commit(&f, &mut c, 3).await);
+    assert_ne!(v2, v1);
+    // A restart changes the boot nonce (and the VFS boot counter): another program over the same
+    // exports has another verifier for the same epoch.
+    let restarted = RpcService::new(vec![Arc::new(NfsProgram::new(
+        Arc::clone(&f.exports),
+        BlockingGate::default(),
+        0xfeed_face_0bad_cafe,
+    ))]);
+    let mut c2 = connect(&Arc::new(restarted), "lan", opts(), 64 * 1024);
+    let (_, v3) = commit_verifier(&commit(&f, &mut c2, 4).await);
+    assert_ne!(v3, v2);
+
+    // After a sync failure the dataset is read-only: COMMIT answers ROFS (30) with no verifier
+    // and the wcc_data of the file.
+    f.dataset.sync_fails.store(true, Ordering::SeqCst);
+    let reply = commit(&f, &mut c, 5).await;
+    assert_eq!(commit_verifier(&reply), (30, None));
+    // 4 (status) + wcc_data with both attributes: 4 + 24 + 4 + 84.
+    assert_eq!(reply.len(), 4 + 4 + 24 + 4 + 84);
 }

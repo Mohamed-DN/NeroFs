@@ -11,6 +11,7 @@
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -30,14 +31,122 @@ pub const RECORD_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// An authenticated connection that sends nothing for this long is closed (R-MB2-9).
 pub const POST_AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
-/// Largest record accepted before the connection has authenticated (M-2, TM-MP-02): no MOUNT or
-/// rpcbind call is near this size, and a peer that has not mounted gets no big buffers.
-pub const PRE_AUTH_MAX_RECORD: usize = 8 * 1024;
+/// Bytes of records that all unauthenticated connections of a process may hold together
+/// (R-MB2-27). A fixed constant until a configuration key reads it.
+pub const PRE_AUTH_BUDGET: usize = 64 * 1024 * 1024;
 /// Bytes read from the socket at a time.
 const READ_CHUNK: usize = 64 * 1024;
+/// Bytes of record marking per fragment header, given back with a finished record.
+const FRAGMENT_HEADER: usize = 4;
+
+/// The process-wide pre-authentication byte budget (R-MB2-27, TM-MP-02). Before a connection has
+/// authenticated, every byte it reads is counted here until its record has been handled; a
+/// connection whose next bytes do not fit stops reading (TCP back-pressure) and is closed when
+/// that lasts longer than the record deadline. The cap is a filter, not a boundary: a peer that
+/// authenticates is no longer counted.
+#[derive(Debug)]
+pub struct PreAuthBudget {
+    permits: Semaphore,
+    total: usize,
+}
+
+impl PreAuthBudget {
+    /// A budget of `bytes`.
+    #[must_use]
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            permits: Semaphore::new(bytes),
+            total: bytes,
+        }
+    }
+
+    /// Bytes not held by any connection now.
+    #[must_use]
+    pub fn available(&self) -> usize {
+        self.permits.available_permits()
+    }
+
+    /// The size of the budget.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.total
+    }
+}
+
+impl Default for PreAuthBudget {
+    fn default() -> Self {
+        Self::new(PRE_AUTH_BUDGET)
+    }
+}
+
+/// What one connection holds of the budget; everything goes back when the connection (and its
+/// request tasks) are gone.
+#[derive(Debug)]
+struct Hold {
+    budget: Arc<PreAuthBudget>,
+    held: AtomicUsize,
+}
+
+impl Hold {
+    fn new(budget: Arc<PreAuthBudget>) -> Self {
+        Self {
+            budget,
+            held: AtomicUsize::new(0),
+        }
+    }
+
+    /// Waits up to `wait` for `n` bytes of budget.
+    async fn take(&self, n: usize, wait: Duration) -> bool {
+        let n32 = u32::try_from(n).unwrap_or(u32::MAX);
+        match tokio::time::timeout(wait, self.budget.permits.acquire_many(n32)).await {
+            Ok(Ok(permit)) => {
+                permit.forget();
+                self.held.fetch_add(n, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Gives back at most `n` bytes.
+    fn give(&self, n: usize) {
+        let mut cur = self.held.load(Ordering::SeqCst);
+        loop {
+            let g = n.min(cur);
+            if g == 0 {
+                return;
+            }
+            match self.held.compare_exchange(
+                cur,
+                cur.saturating_sub(g),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    self.budget.permits.add_permits(g);
+                    return;
+                }
+                Err(now) => cur = now,
+            }
+        }
+    }
+
+    fn give_all(&self) {
+        let g = self.held.swap(0, Ordering::SeqCst);
+        if g > 0 {
+            self.budget.permits.add_permits(g);
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.give_all();
+    }
+}
 
 /// Limits of one connection; the defaults are the constants above.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ConnOptions {
     /// Requests processed at once.
     pub max_inflight: usize,
@@ -47,8 +156,8 @@ pub struct ConnOptions {
     pub write_timeout: Duration,
     /// Silence tolerated on an authenticated connection.
     pub post_auth_idle: Duration,
-    /// Largest record accepted before authentication.
-    pub pre_auth_max_record: usize,
+    /// Bytes of unauthenticated records all connections sharing this budget may hold (R-MB2-27).
+    pub pre_auth_budget: Arc<PreAuthBudget>,
 }
 
 impl Default for ConnOptions {
@@ -58,7 +167,7 @@ impl Default for ConnOptions {
             record_timeout: RECORD_TIMEOUT,
             write_timeout: REPLY_WRITE_TIMEOUT,
             post_auth_idle: POST_AUTH_IDLE_TIMEOUT,
-            pre_auth_max_record: PRE_AUTH_MAX_RECORD,
+            pre_auth_budget: Arc::new(PreAuthBudget::default()),
         }
     }
 }
@@ -166,9 +275,14 @@ where
     let mut chunk = vec![0u8; READ_CHUNK];
     let mut partial_since: Option<Instant> = None;
     let mut seen_records = 0u64;
+    let hold = Arc::new(Hold::new(Arc::clone(&opts.pre_auth_budget)));
     tokio::pin!(shutdown);
 
     let reason = 'conn: loop {
+        // Authenticated connections are no longer counted against the budget (R-MB2-27).
+        if ctx.is_authenticated() {
+            hold.give_all();
+        }
         // A request task that failed ends the connection (TM-MP-01).
         while let Some(done) = tasks.try_join_next() {
             if done.is_err() {
@@ -193,18 +307,21 @@ where
                     break 'conn write_reason(end);
                 }
             };
-            let (tx, service, ctx, closing) = (
+            let (tx, service, ctx, closing, hold) = (
                 tx.clone(),
                 Arc::clone(&service),
                 Arc::clone(&ctx),
                 Arc::clone(&closing),
+                Arc::clone(&hold),
             );
             tasks.spawn(async move {
                 let _permit = permit;
                 let handling = service.handle_record(&ctx, &record).await;
                 // The request is done with its bytes: do not hold up to 1 MiB while the reply
                 // waits for a slow writer (M-2).
+                let used = record.len().saturating_add(FRAGMENT_HEADER);
                 drop(record);
+                hold.give(used);
                 match handling {
                     Handling::Reply(bytes) => {
                         // A closed queue means the writer is gone; the connection is ending.
@@ -214,6 +331,11 @@ where
                     Handling::Close => closing.notify_one(),
                 }
             });
+        }
+
+        // Nothing buffered and nothing running: whatever framing bytes are still counted go back.
+        if !decoder.has_partial_record() && tasks.is_empty() {
+            hold.give_all();
         }
 
         // How long may the next read stay pending? A started record has a deadline; an
@@ -255,12 +377,18 @@ where
                 let Some(bytes) = chunk.get(..n) else {
                     break CloseReason::Protocol;
                 };
-                // Before authentication only small records are accepted (M-2).
-                decoder.set_max_record(if ctx.is_authenticated() {
-                    crate::record::MAX_RECORD_BYTES
-                } else {
-                    opts.pre_auth_max_record
-                });
+                // Before authentication the bytes count against the process-wide budget; when
+                // they do not fit, nothing more is read from this peer (R-MB2-27).
+                if !ctx.is_authenticated() {
+                    let fits = tokio::select! {
+                        ok = hold.take(n, opts.record_timeout) => ok,
+                        () = &mut shutdown => break CloseReason::Shutdown,
+                    };
+                    if !fits {
+                        service.protocol_error(&ctx, "pre-authentication budget exhausted");
+                        break CloseReason::RecordTimeout;
+                    }
+                }
                 if let Err(e) = decoder.push(bytes) {
                     service.protocol_error(&ctx, "bad record marking");
                     break CloseReason::Record(e);

@@ -11,8 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use nerofs_core::config::ExportConfig;
+use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, Generation, InodeId};
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_vfs::{Attr, DirPage, Limits, PathConf, SetAttr, StatFs, WriteReply};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::audit::LogLimiter;
@@ -37,9 +40,15 @@ pub struct Resolved {
     pub is_dir: bool,
 }
 
+/// Length of an NFS `createverf3` (RFC 1813), also what the VFS stores durably (R-MB3-13).
+pub const CREATE_VERIFIER_LEN: usize = 8;
+
 /// The only part of the VFS `nerofs-nfs` sees (R-MB2-2). Implemented by `nerofs-server` over the
-/// real stack; MB-2b adds the operations the NFS procedures need. Methods block (the VFS is
-/// synchronous): callers go through [`BlockingGate`].
+/// real stack. Methods block (the VFS is synchronous): callers go through [`BlockingGate`].
+///
+/// The operations are those of the VFS (`WP-MB3`), one to one, so the protocol code never needs
+/// the metadata engine or the journal. Errors are [`nerofs_core::Error`]; the mapping to
+/// `nfsstat3` is the table in `nfs3::status_of`.
 pub trait Dataset: Send + Sync + 'static {
     /// The dataset id that goes into every handle.
     fn id(&self) -> DatasetId;
@@ -52,6 +61,177 @@ pub trait Dataset: Send + Sync + 'static {
     /// `NotFound`, `NotADirectory` (a component that is not a directory), `Stale`, or the
     /// dataset's I/O errors.
     fn resolve(&self, components: &[String]) -> Result<Resolved>;
+
+    /// The write epoch: it differs after every restart and after every new failure cause, so a
+    /// write verifier built from it changes whenever volatile data may have been lost (B-P3-02).
+    fn epoch(&self) -> u64;
+
+    /// `Vfs::getattr`.
+    ///
+    /// # Errors
+    ///
+    /// `Stale` when the inode does not exist; engine errors.
+    fn getattr(&self, ino: InodeId) -> Result<Attr>;
+
+    /// `Vfs::lookup`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::lookup`.
+    fn lookup(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Attr>;
+
+    /// `Vfs::access` (no owner override: R-MB2-30, R1-M1).
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::access`.
+    fn access(&self, p: &Principal, ino: InodeId, requested: AccessMask) -> Result<AccessMask>;
+
+    /// `Vfs::create`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::create`.
+    fn create(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr>;
+
+    /// `Vfs::create_exclusive`: the attributes and whether the file was created now.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::create_exclusive`.
+    fn create_exclusive(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        name: &[u8],
+        mode: u32,
+        verifier: [u8; CREATE_VERIFIER_LEN],
+    ) -> Result<(Attr, bool)>;
+
+    /// `Vfs::mkdir`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::mkdir`.
+    fn mkdir(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr>;
+
+    /// `Vfs::symlink`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::symlink`.
+    fn symlink(&self, p: &Principal, dir: InodeId, name: &[u8], target: &[u8]) -> Result<Attr>;
+
+    /// `Vfs::readlink`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::readlink`.
+    fn readlink(&self, ino: InodeId) -> Result<Vec<u8>>;
+
+    /// `Vfs::link`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::link`.
+    fn link(&self, p: &Principal, ino: InodeId, dir: InodeId, name: &[u8]) -> Result<Attr>;
+
+    /// `Vfs::read`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::read`.
+    fn read(&self, p: &Principal, ino: InodeId, offset: u64, len: u32) -> Result<Vec<u8>>;
+
+    /// `Vfs::write_with`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::write_with`.
+    fn write(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        offset: u64,
+        data: &[u8],
+        class: Durability,
+        flags: AccessFlags,
+    ) -> Result<WriteReply>;
+
+    /// `Vfs::setattr_with`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::setattr_with`.
+    fn setattr(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        set: SetAttr,
+        flags: AccessFlags,
+    ) -> Result<Attr>;
+
+    /// `Vfs::unlink`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::unlink`.
+    fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()>;
+
+    /// `Vfs::rmdir`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::rmdir`.
+    fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()>;
+
+    /// `Vfs::rename` inside this dataset.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::rename`.
+    fn rename(
+        &self,
+        p: &Principal,
+        sdir: InodeId,
+        sname: &[u8],
+        ddir: InodeId,
+        dname: &[u8],
+    ) -> Result<()>;
+
+    /// `Vfs::readdir`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::readdir`.
+    fn readdir(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        cookie: u64,
+        verifier: u64,
+        limit: u32,
+    ) -> Result<DirPage>;
+
+    /// `Vfs::statfs`: the space of the data store (R-MB2-32).
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the host cannot answer.
+    fn statfs(&self) -> Result<StatFs>;
+
+    /// `Vfs::pathconf`.
+    fn pathconf(&self) -> PathConf;
+
+    /// `Vfs::limits`.
+    fn limits(&self) -> Limits;
+
+    /// `Vfs::sync` (NFS COMMIT): every record appended before the call is durable on return.
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly` after a failure.
+    fn sync(&self) -> Result<()>;
 }
 
 /// One export as the protocol code sees it.
@@ -407,6 +587,8 @@ pub struct BlockingGate {
 
 /// Permits of the default [`BlockingGate`].
 pub const BLOCKING_PERMITS: usize = 64;
+/// Permits of the process-wide gate one connection may hold at once (R-MB2-26 L-5).
+pub const CONN_BLOCKING_SHARE: usize = 8;
 
 impl Default for BlockingGate {
     fn default() -> Self {
@@ -445,6 +627,28 @@ impl BlockingGate {
         .await
         .map_err(|_| Error::new(ErrorKind::Io, "blocking task failed"))
     }
+
+    /// Runs `f` like [`BlockingGate::run`], but first takes one of the connection's own permits
+    /// ([`CONN_BLOCKING_SHARE`] per connection, R-MB2-26 L-5). One connection can therefore hold
+    /// at most that many of the process-wide permits, and the others are not starved behind it.
+    ///
+    /// # Errors
+    ///
+    /// `Io` when the closure panicked or the runtime is shutting down.
+    pub async fn run_for<T, F>(&self, conn: &ConnContext, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let own = conn
+            .gate_share
+            .acquire()
+            .await
+            .map_err(|_| Error::new(ErrorKind::Io, "blocking gate closed"))?;
+        let out = self.run(f).await;
+        drop(own);
+        out
+    }
 }
 
 type AuthHook = Box<dyn Fn() + Send + Sync>;
@@ -462,6 +666,7 @@ pub struct ConnContext {
     pub listener: Arc<str>,
     authenticated: AtomicBool,
     auth_wake: Notify,
+    gate_share: Semaphore,
     on_authenticated: AuthHook,
 }
 
@@ -494,6 +699,7 @@ impl ConnContext {
             listener,
             authenticated: AtomicBool::new(false),
             auth_wake: Notify::new(),
+            gate_share: Semaphore::new(CONN_BLOCKING_SHARE),
             on_authenticated: Box::new(on_authenticated),
         }
     }
@@ -531,7 +737,10 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{BlockingGate, ConnContext, MAX_MOUNT_ENTRIES, MountTable, NfsEndpoint, PortTable};
+    use super::{
+        BlockingGate, CONN_BLOCKING_SHARE, ConnContext, MAX_MOUNT_ENTRIES, MountTable, NfsEndpoint,
+        PortTable,
+    };
 
     fn ip(n: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, n))
@@ -609,6 +818,43 @@ mod tests {
         assert!(peak.load(Ordering::SeqCst) <= 2);
     }
 
+    #[tokio::test]
+    async fn one_connection_holds_at_most_its_share_of_the_gate() {
+        let gate = BlockingGate::new(64);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let conn = Arc::new(ConnContext::new(
+            addr,
+            addr,
+            "lan".into(),
+            "l".into(),
+            || {},
+        ));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..40 {
+            let (g, c, r, p) = (
+                gate.clone(),
+                Arc::clone(&conn),
+                Arc::clone(&running),
+                Arc::clone(&peak),
+            );
+            tasks.push(tokio::spawn(async move {
+                g.run_for(&c, move || {
+                    let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    r.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= CONN_BLOCKING_SHARE);
+        assert!(peak.load(Ordering::SeqCst) >= 2, "the closures did overlap");
+    }
     #[test]
     fn authenticate_runs_the_hook_once() {
         let calls = Arc::new(AtomicUsize::new(0));

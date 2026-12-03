@@ -391,7 +391,9 @@ impl HandleRegistry {
 /// message names the path and the rule, never a key byte).
 #[cfg(unix)]
 pub fn load_or_create_keys(path: &Path, rng: &mut dyn Rng) -> Result<HandleKeys> {
-    use crate::secure_file::{Created, create_private_file};
+    use crate::secure_file::{Created, create_private_file, remove_stale_temp_files};
+
+    remove_stale_temp_files(path);
 
     for _ in 0..2 {
         match std::fs::symlink_metadata(path) {

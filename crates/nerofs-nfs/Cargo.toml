@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
 nerofs-core = { path = "../nerofs-core" }
+nerofs-vfs = { path = "../nerofs-vfs" }
 # HMAC-SHA-256 for file handles (MB-Q7; RUST_TECHNOLOGY_EVALUATION.md: the single crypto provider).
 aws-lc-rs = "1.18.1"
 # O_NOFOLLOW and the effective uid for the secret files (already a dependency of storage and journal).
