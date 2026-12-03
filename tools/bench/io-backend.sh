@@ -89,11 +89,11 @@ fi
 commit="" dirty="" commit_src=""
 if [[ -n "${NEROFS_COMMIT:-}" ]]; then # same precedence as run.sh: the environment first
     commit=$NEROFS_COMMIT
-    commit_src=env
+    commit_src="env"
     dirty=${NEROFS_TREE_DIRTY:-unknown}
 elif git -C "$repo_root" rev-parse --git-dir >/dev/null 2>&1; then
     commit="$(git -C "$repo_root" rev-parse HEAD)"
-    commit_src=git
+    commit_src="git"
     if [[ -n "$(git -C "$repo_root" status --porcelain --untracked-files=no)" ]]; then dirty=true; else dirty=false; fi
 fi
 
