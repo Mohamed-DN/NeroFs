@@ -337,6 +337,36 @@ policy beyond owner/mode checks (the VFS owns those, MB-3).
     Lane-wide (before the lane merges): example and test addresses use the documentation ranges
     (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32) instead of common LAN prefixes.
 
+### MB-2b (controller rulings, 2026-12-03, after MB-3 was approved)
+
+The branch now contains MB-3 (merge `2506dad`): the VFS gained `Principal`, `AccessFlags`,
+symlinks, hard links, `statfs`/`pathconf`/`limits`, readdir cookies with a verifier, durable
+exclusive create, `Vfs::epoch()` and the error kinds `NotPermitted`, `FileTooLarge`,
+`TooManyLinks`, `BadCookie` (`plan/mini-beta/WP-MB3.md`, its review
+`plan/mini-beta/reports/reviews/mb3-g2.md`).
+
+30. **R-MB2-30: owner override per procedure, as knfsd.** WRITE and SETATTR with a size call the VFS
+    with `AccessFlags::OWNER_OVERRIDE`. **ACCESS uses the plain `access` (no override)**, so an
+    owner is not told it may write a 0444 file (MB-3 review R1-M1); test: an owner's ACCESS on a
+    0444 file denies MODIFY while its WRITE through an already-granted handle succeeds. READ: check
+    knfsd's source (`fs/nfsd/vfs.c`, `nfsd_read`/`nfsd_permission`, cite the line) and apply the
+    override to READ only if knfsd does; record the finding either way (R1-N5).
+31. **R-MB2-31: cross-dataset LINK and RENAME answer `NFS3ERR_XDEV`** when the two handles belong
+    to different datasets or exports (MB-3 M-8), checked before any VFS call, with a test.
+32. **R-MB2-32: FSSTAT and FSINFO report the data store.** `tbytes`/`fbytes`/`abytes` and file
+    counts come from the VFS `statfs` (the data plane's file system). A full journal or metadata
+    file system is not reported; it fails the dataset read-only (sticky, `NFS3ERR_ROFS`), which
+    `PROTOCOL_COMPATIBILITY.md` states as a known gap (MB-3 M-3).
+33. **R-MB2-33: every handle from the wire goes through `ExportTable::decode_handle`**, then the
+    VFS; no procedure may build a VFS id from handle bytes another way. LOOKUP `..` at the export
+    root returns the root itself.
+34. **MB-2b carries the earlier obligations:** R-MB2-27 (pre-auth budget, reconnect-then-1-MiB-WRITE
+    test), R-MB2-26 L-5 (per-connection share of the blocking gate), R-MB2-29 N-1…N-6, the lane's
+    documentation address ranges, and the MB-2 acceptance criteria of `plan/phase-2/MINI-BETA.md`
+    §MB-2 (golden tests for every procedure, `nfs3_args` fuzz at T-L1, verifier change across
+    restart and after an injected sync failure, cached replies for retransmitted CREATE, REMOVE and
+    RENAME, every refused procedure listed in `PROTOCOL_COMPATIBILITY.md`).
+
 ## Acceptance criteria
 
 1. XDR: every decoder bounds each length before use; a property test (random values, 20 000
