@@ -688,7 +688,11 @@ impl NativePlane {
     pub fn statvfs(&self) -> Result<HostSpace> {
         let st = rustix::fs::fstatvfs(&self.root)
             .map_err(|e| errno_error("fstatvfs of the native root", e, Stage::Other))?;
-        let unit = if st.f_frsize == 0 { st.f_bsize } else { st.f_frsize };
+        let unit = if st.f_frsize == 0 {
+            st.f_bsize
+        } else {
+            st.f_frsize
+        };
         let bytes = |blocks: u64| blocks.saturating_mul(unit);
         Ok(HostSpace {
             total_bytes: bytes(st.f_blocks),

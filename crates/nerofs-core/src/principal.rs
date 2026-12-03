@@ -151,7 +151,9 @@ mod tests {
     fn principal_groups_are_bounded() {
         assert!(Principal::new(1, 2, &[3; MAX_GROUPS]).is_ok());
         assert_eq!(
-            Principal::new(1, 2, &[3; MAX_GROUPS + 1]).unwrap_err().kind(),
+            Principal::new(1, 2, &[3; MAX_GROUPS + 1])
+                .unwrap_err()
+                .kind(),
             ErrorKind::InvalidArgument
         );
     }

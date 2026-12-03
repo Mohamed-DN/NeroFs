@@ -11,8 +11,8 @@ use std::time::Duration;
 use nerofs_core::durability::Durability;
 use nerofs_core::error::ErrorKind as K;
 use nerofs_core::id::InodeId;
-use nerofs_core::rand::SeededRng;
 use nerofs_core::principal::Principal;
+use nerofs_core::rand::SeededRng;
 use nerofs_core::time::{Clock, ManualClock, Timestamp};
 
 use super::{
@@ -68,7 +68,14 @@ impl Fx {
     fn write(&mut self, ino: InodeId, offset: u64, data: &[u8]) -> u32 {
         self.tick();
         self.m
-            .write(&root(), ino, offset, data, Durability::LocalDurable, &self.c)
+            .write(
+                &root(),
+                ino,
+                offset,
+                data,
+                Durability::LocalDurable,
+                &self.c,
+            )
             .unwrap()
     }
 
@@ -97,7 +104,10 @@ fn name_rules_apply_in_order() {
     // 1 empty, 2 too long, 3 NUL or slash.
     assert_eq!(kind(fx.m.lookup(&root(), ROOT, b"")), K::InvalidArgument);
     assert_eq!(kind(fx.m.lookup(&root(), ROOT, &long)), K::NameTooLong);
-    assert_eq!(kind(fx.m.lookup(&root(), ROOT, b"a\0b")), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.lookup(&root(), ROOT, b"a\0b")),
+        K::InvalidArgument
+    );
     assert_eq!(kind(fx.m.lookup(&root(), ROOT, b"a/b")), K::InvalidArgument);
     // Rule 2 comes before rule 3.
     let mut long_nul = long.clone();
@@ -121,8 +131,14 @@ fn name_rules_apply_in_order() {
             kind(fx.m.mkdir(&root(), ROOT, op_name, 0o755, &fx.c)),
             K::InvalidArgument
         );
-        assert_eq!(kind(fx.m.unlink(&root(), ROOT, op_name, &fx.c)), K::InvalidArgument);
-        assert_eq!(kind(fx.m.rmdir(&root(), ROOT, op_name, &fx.c)), K::InvalidArgument);
+        assert_eq!(
+            kind(fx.m.unlink(&root(), ROOT, op_name, &fx.c)),
+            K::InvalidArgument
+        );
+        assert_eq!(
+            kind(fx.m.rmdir(&root(), ROOT, op_name, &fx.c)),
+            K::InvalidArgument
+        );
         assert_eq!(
             kind(fx.m.rename(&root(), ROOT, op_name, ROOT, b"z", &fx.c)),
             K::InvalidArgument
@@ -149,7 +165,10 @@ fn name_rules_apply_in_order() {
     assert_eq!(kind(fx.m.lookup(&root(), ROOT, bad)), K::NotFound);
     assert_eq!(kind(fx.m.unlink(&root(), ROOT, bad, &fx.c)), K::NotFound);
     assert_eq!(kind(fx.m.rmdir(&root(), ROOT, bad, &fx.c)), K::NotFound);
-    assert_eq!(kind(fx.m.rename(&root(), ROOT, bad, ROOT, b"z", &fx.c)), K::NotFound);
+    assert_eq!(
+        kind(fx.m.rename(&root(), ROOT, bad, ROOT, b"z", &fx.c)),
+        K::NotFound
+    );
     fx.ok();
 }
 
@@ -276,7 +295,10 @@ fn create_ids_exhausted_is_no_space_after_exists() {
         kind(fx.m.create(&root(), ROOT, b"x", 0o644, &fx.c)),
         K::NoSpace
     );
-    assert_eq!(kind(fx.m.mkdir(&root(), ROOT, b"x", 0o755, &fx.c)), K::NoSpace);
+    assert_eq!(
+        kind(fx.m.mkdir(&root(), ROOT, b"x", 0o755, &fx.c)),
+        K::NoSpace
+    );
     assert_eq!(kind(fx.m.lookup(&root(), ROOT, b"x")), K::NotFound);
     fx.m.check_invariants().unwrap();
 }
@@ -290,8 +312,14 @@ fn read_errors_and_precedence() {
     assert_eq!(kind(fx.m.read(&root(), id(99), 0, 10)), K::Stale);
     assert_eq!(kind(fx.m.read(&root(), id(99), 0, MAX_IO + 1)), K::Stale);
     assert_eq!(kind(fx.m.read(&root(), d.ino, 0, 10)), K::IsADirectory);
-    assert_eq!(kind(fx.m.read(&root(), d.ino, 0, MAX_IO + 1)), K::IsADirectory);
-    assert_eq!(kind(fx.m.read(&root(), f.ino, 0, MAX_IO + 1)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.read(&root(), d.ino, 0, MAX_IO + 1)),
+        K::IsADirectory
+    );
+    assert_eq!(
+        kind(fx.m.read(&root(), f.ino, 0, MAX_IO + 1)),
+        K::InvalidArgument
+    );
     assert_eq!(fx.m.read(&root(), f.ino, 0, MAX_IO).unwrap(), b"hello");
     assert_eq!(fx.m.read(&root(), f.ino, 1, 3).unwrap(), b"ell");
     assert_eq!(fx.m.read(&root(), f.ino, 3, 100).unwrap(), b"lo");
@@ -299,7 +327,10 @@ fn read_errors_and_precedence() {
         fx.m.read(&root(), f.ino, 5, 10).unwrap().is_empty(),
         "offset == size"
     );
-    assert!(fx.m.read(&root(), f.ino, 6, 10).unwrap().is_empty(), "offset > size");
+    assert!(
+        fx.m.read(&root(), f.ino, 6, 10).unwrap().is_empty(),
+        "offset > size"
+    );
     assert!(fx.m.read(&root(), f.ino, u64::MAX, 10).unwrap().is_empty());
     assert!(fx.m.read(&root(), f.ino, 0, 0).unwrap().is_empty());
 }
@@ -313,11 +344,20 @@ fn write_errors_and_precedence() {
     let c = &fx.c as &dyn Clock;
     // Unsupported class comes before Stale.
     for class in [Durability::ReplicatedDurable, Durability::RemoteDurable] {
-        assert_eq!(kind(fx.m.write(&root(), id(99), 0, b"x", class, c)), K::Unsupported);
-        assert_eq!(kind(fx.m.write(&root(), f.ino, 0, b"x", class, c)), K::Unsupported);
+        assert_eq!(
+            kind(fx.m.write(&root(), id(99), 0, b"x", class, c)),
+            K::Unsupported
+        );
+        assert_eq!(
+            kind(fx.m.write(&root(), f.ino, 0, b"x", class, c)),
+            K::Unsupported
+        );
     }
     for class in [Durability::Volatile, Durability::LocalDurable] {
-        assert_eq!(kind(fx.m.write(&root(), id(99), 0, b"x", class, c)), K::Stale);
+        assert_eq!(
+            kind(fx.m.write(&root(), id(99), 0, b"x", class, c)),
+            K::Stale
+        );
     }
     // IsADirectory before the length checks.
     let big = vec![0u8; usize::try_from(MAX_IO).unwrap() + 1];
@@ -340,7 +380,14 @@ fn write_errors_and_precedence() {
         K::FileTooLarge
     );
     assert_eq!(
-        kind(fx.m.write(&root(), f.ino, MAX_FILE_SIZE - 1, b"xy", Durability::Volatile, c)),
+        kind(fx.m.write(
+            &root(),
+            f.ino,
+            MAX_FILE_SIZE - 1,
+            b"xy",
+            Durability::Volatile,
+            c
+        )),
         K::FileTooLarge
     );
     assert_eq!(
@@ -349,7 +396,14 @@ fn write_errors_and_precedence() {
     );
     // Even an empty write past the maximum offset is out of range.
     assert_eq!(
-        kind(fx.m.write(&root(), f.ino, MAX_FILE_SIZE + 1, b"", Durability::Volatile, c)),
+        kind(fx.m.write(
+            &root(),
+            f.ino,
+            MAX_FILE_SIZE + 1,
+            b"",
+            Durability::Volatile,
+            c
+        )),
         K::FileTooLarge
     );
     // Failed writes changed nothing.
@@ -394,21 +448,33 @@ fn setattr_errors_and_precedence() {
         ..SetAttr::default()
     };
     // Stale first.
-    assert_eq!(kind(fx.m.setattr(&root(), id(99), md(0o10000), c)), K::Stale);
+    assert_eq!(
+        kind(fx.m.setattr(&root(), id(99), md(0o10000), c)),
+        K::Stale
+    );
     // mode > 0o7777 before size-on-directory.
     let both = SetAttr {
         size: Some(1),
         mode: Some(0o10000),
         ..SetAttr::default()
     };
-    assert_eq!(kind(fx.m.setattr(&root(), d.ino, both, c)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.setattr(&root(), d.ino, both, c)),
+        K::InvalidArgument
+    );
     assert_eq!(
         kind(fx.m.setattr(&root(), f.ino, md(0o10000), c)),
         K::InvalidArgument
     );
     // size on a directory -> IsADirectory, before the size limit.
-    assert_eq!(kind(fx.m.setattr(&root(), d.ino, sz(1), c)), K::IsADirectory);
-    assert_eq!(kind(fx.m.setattr(&root(), d.ino, sz(0), c)), K::IsADirectory);
+    assert_eq!(
+        kind(fx.m.setattr(&root(), d.ino, sz(1), c)),
+        K::IsADirectory
+    );
+    assert_eq!(
+        kind(fx.m.setattr(&root(), d.ino, sz(0), c)),
+        K::IsADirectory
+    );
     assert_eq!(
         kind(fx.m.setattr(&root(), d.ino, sz(MAX_FILE_SIZE + 1), c)),
         K::IsADirectory
@@ -437,7 +503,10 @@ fn unlink_errors_and_precedence() {
     assert_eq!(kind(fx.m.unlink(&root(), id(99), b"", c)), K::Stale);
     assert_eq!(kind(fx.m.unlink(&root(), f.ino, b"", c)), K::NotADirectory);
     assert_eq!(kind(fx.m.unlink(&root(), ROOT, b"", c)), K::InvalidArgument);
-    assert_eq!(kind(fx.m.unlink(&root(), ROOT, &[b'x'; 256], c)), K::NameTooLong);
+    assert_eq!(
+        kind(fx.m.unlink(&root(), ROOT, &[b'x'; 256], c)),
+        K::NameTooLong
+    );
     assert_eq!(kind(fx.m.unlink(&root(), ROOT, b"nope", c)), K::NotFound);
     assert_eq!(kind(fx.m.unlink(&root(), ROOT, b"d", c)), K::IsADirectory);
     assert!(fx.m.unlink(&root(), ROOT, b"f", c).is_ok());
@@ -456,10 +525,16 @@ fn rmdir_errors_and_precedence() {
     let c = &fx.c as &dyn Clock;
     assert_eq!(kind(fx.m.rmdir(&root(), id(99), b"", c)), K::Stale);
     assert_eq!(kind(fx.m.rmdir(&root(), f.ino, b"", c)), K::NotADirectory);
-    assert_eq!(kind(fx.m.rmdir(&root(), ROOT, b"..", c)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.rmdir(&root(), ROOT, b"..", c)),
+        K::InvalidArgument
+    );
     assert_eq!(kind(fx.m.rmdir(&root(), ROOT, b"nope", c)), K::NotFound);
     assert_eq!(kind(fx.m.rmdir(&root(), ROOT, b"f", c)), K::NotADirectory);
-    assert_eq!(kind(fx.m.rmdir(&root(), ROOT, b"d", c)), K::DirectoryNotEmpty);
+    assert_eq!(
+        kind(fx.m.rmdir(&root(), ROOT, b"d", c)),
+        K::DirectoryNotEmpty
+    );
     assert!(fx.m.rmdir(&root(), ROOT, b"e", c).is_ok());
     fx.m.unlink(&root(), d.ino, b"inner", c).unwrap();
     assert!(fx.m.rmdir(&root(), ROOT, b"d", c).is_ok());
@@ -474,9 +549,18 @@ fn rename_errors_and_precedence() {
     fx.tick();
     let c = &fx.c as &dyn Clock;
     // Source dir first, then destination dir; Stale / NotADirectory before any name check.
-    assert_eq!(kind(fx.m.rename(&root(), id(98), b"", id(99), b"", c)), K::Stale);
-    assert_eq!(kind(fx.m.rename(&root(), id(98), b"f", ROOT, b"g", c)), K::Stale);
-    assert_eq!(kind(fx.m.rename(&root(), ROOT, b"f", id(99), b"g", c)), K::Stale);
+    assert_eq!(
+        kind(fx.m.rename(&root(), id(98), b"", id(99), b"", c)),
+        K::Stale
+    );
+    assert_eq!(
+        kind(fx.m.rename(&root(), id(98), b"f", ROOT, b"g", c)),
+        K::Stale
+    );
+    assert_eq!(
+        kind(fx.m.rename(&root(), ROOT, b"f", id(99), b"g", c)),
+        K::Stale
+    );
     assert_eq!(
         kind(fx.m.rename(&root(), f.ino, b"", id(99), b"", c)),
         K::NotADirectory
@@ -495,7 +579,10 @@ fn rename_errors_and_precedence() {
         kind(fx.m.rename(&root(), ROOT, b"", ROOT, &long, c)),
         K::InvalidArgument
     );
-    assert_eq!(kind(fx.m.rename(&root(), ROOT, &long, ROOT, b"", c)), K::NameTooLong);
+    assert_eq!(
+        kind(fx.m.rename(&root(), ROOT, &long, ROOT, b"", c)),
+        K::NameTooLong
+    );
     // Names before source absence; absence before everything else.
     assert_eq!(
         kind(fx.m.rename(&root(), ROOT, b"nope", ROOT, b"", c)),
@@ -525,8 +612,14 @@ fn readdir_errors_and_paging() {
     let mut fx = Fx::new();
     let f = fx.create(ROOT, b"f");
     assert_eq!(kind(fx.m.readdir(&root(), id(99), 0, 0, 5)), K::Stale);
-    assert_eq!(kind(fx.m.readdir(&root(), f.ino, 0, 0, 5)), K::NotADirectory);
-    assert_eq!(kind(fx.m.readdir(&root(), ROOT, 0, 0, 0)), K::InvalidArgument);
+    assert_eq!(
+        kind(fx.m.readdir(&root(), f.ino, 0, 0, 5)),
+        K::NotADirectory
+    );
+    assert_eq!(
+        kind(fx.m.readdir(&root(), ROOT, 0, 0, 0)),
+        K::InvalidArgument
+    );
     assert_eq!(
         kind(fx.m.readdir(&root(), ROOT, 0, 0, MAX_READDIR + 1)),
         K::InvalidArgument
@@ -614,7 +707,9 @@ fn readdir_max_page_is_1024() {
     assert_eq!(p1.entries.len(), 1024);
     assert!(!p1.eof);
     let c = p1.entries[1023].cookie;
-    let p2 = fx.m.readdir(&root(), ROOT, c, p1.verifier, MAX_READDIR).unwrap();
+    let p2 =
+        fx.m.readdir(&root(), ROOT, c, p1.verifier, MAX_READDIR)
+            .unwrap();
     assert_eq!(p2.entries.len(), 6);
     assert!(p2.eof);
     assert_eq!(fx.attr(ROOT).size, 1030);
@@ -728,7 +823,8 @@ fn attr_effects_setattr() {
     // Truncate: size changes, mtime = ctime = now, change + 1.
     let t = fx.tick();
     let a =
-        fx.m.setattr(&root(), 
+        fx.m.setattr(
+            &root(),
             f.ino,
             SetAttr {
                 size: Some(2),
@@ -745,7 +841,8 @@ fn attr_effects_setattr() {
     // Extend with zeros.
     let t = fx.tick();
     let a2 =
-        fx.m.setattr(&root(), 
+        fx.m.setattr(
+            &root(),
             f.ino,
             SetAttr {
                 size: Some(4),
@@ -760,7 +857,8 @@ fn attr_effects_setattr() {
     // Size and an explicit mtime: the given mtime wins, ctime is still now.
     let t = fx.tick();
     let a3 =
-        fx.m.setattr(&root(), 
+        fx.m.setattr(
+            &root(),
             f.ino,
             SetAttr {
                 size: Some(1),
@@ -776,7 +874,8 @@ fn attr_effects_setattr() {
     // Mode only: ctime = now, mtime untouched.
     let t = fx.tick();
     let a4 =
-        fx.m.setattr(&root(), 
+        fx.m.setattr(
+            &root(),
             f.ino,
             SetAttr {
                 mode: Some(0o600),
@@ -792,7 +891,8 @@ fn attr_effects_setattr() {
     // atime only.
     let t = fx.tick();
     let a5 =
-        fx.m.setattr(&root(), 
+        fx.m.setattr(
+            &root(),
             f.ino,
             SetAttr {
                 atime: Some(SetTime::At(ts(9))),
@@ -807,7 +907,8 @@ fn attr_effects_setattr() {
     // A size equal to the current size is not a size change: mtime stays, ctime moves.
     let t = fx.tick();
     let a6 =
-        fx.m.setattr(&root(), 
+        fx.m.setattr(
+            &root(),
             f.ino,
             SetAttr {
                 size: Some(1),
@@ -821,7 +922,9 @@ fn attr_effects_setattr() {
 
     // No field at all: no change.
     fx.tick();
-    let a7 = fx.m.setattr(&root(), f.ino, SetAttr::default(), &fx.c).unwrap();
+    let a7 =
+        fx.m.setattr(&root(), f.ino, SetAttr::default(), &fx.c)
+            .unwrap();
     assert_eq!(a7, a6);
     assert_eq!(fx.attr(f.ino), a6);
 
@@ -829,7 +932,8 @@ fn attr_effects_setattr() {
     let d = fx.mkdir(ROOT, b"d");
     let t = fx.tick();
     let da =
-        fx.m.setattr(&root(), 
+        fx.m.setattr(
+            &root(),
             d.ino,
             SetAttr {
                 mode: Some(0o700),
@@ -940,7 +1044,8 @@ fn attr_effects_rename_across_directories() {
 
     // A file across: src size - 1, dst size + 1, both touched, nlink unchanged.
     let t = fx.tick();
-    fx.m.rename(&root(), s.ino, b"f", t_dir.ino, b"f2", &fx.c).unwrap();
+    fx.m.rename(&root(), s.ino, b"f", t_dir.ino, b"f2", &fx.c)
+        .unwrap();
     let s1 = fx.attr(s.ino);
     let t1 = fx.attr(t_dir.ino);
     assert_eq!(
@@ -1030,7 +1135,8 @@ fn rename_over_existing_file() {
     let r0 = fx.attr(ROOT);
     let d0 = fx.attr(d.ino);
     fx.tick();
-    fx.m.rename(&root(), ROOT, b"f", d.ino, b"g", &fx.c).unwrap();
+    fx.m.rename(&root(), ROOT, b"f", d.ino, b"g", &fx.c)
+        .unwrap();
     assert_eq!(
         kind(fx.m.getattr(g.ino)),
         K::Stale,
@@ -1057,7 +1163,8 @@ fn rename_directory_over_empty_directory() {
     let s0 = fx.attr(s.ino);
     let t0 = fx.attr(t.ino);
     fx.tick();
-    fx.m.rename(&root(), s.ino, b"x", t.ino, b"y", &fx.c).unwrap();
+    fx.m.rename(&root(), s.ino, b"x", t.ino, b"y", &fx.c)
+        .unwrap();
     assert_eq!(
         kind(fx.m.getattr(y.ino)),
         K::Stale,
@@ -1176,7 +1283,8 @@ fn rename_across_directories_moves_parent_links() {
     let m = fx.mkdir(p.ino, b"m");
     let leaf = fx.mkdir(m.ino, b"leaf");
     fx.tick();
-    fx.m.rename(&root(), p.ino, b"m", q.ino, b"m2", &fx.c).unwrap();
+    fx.m.rename(&root(), p.ino, b"m", q.ino, b"m2", &fx.c)
+        .unwrap();
     assert_eq!(fx.attr(m.ino).parent, Some(q.ino));
     assert_eq!(
         fx.attr(leaf.ino).parent,
@@ -1271,10 +1379,7 @@ fn random_sequences_stay_self_consistent() {
             let checked = model.check_invariants();
             assert!(checked.is_ok(), "{ctx}: {checked:?}");
             match (&call.op, &outcome) {
-                (
-                    Op::Create { .. } | Op::Mkdir { .. } | Op::Symlink { .. },
-                    Outcome::Attr(a),
-                )
+                (Op::Create { .. } | Op::Mkdir { .. } | Op::Symlink { .. }, Outcome::Attr(a))
                 | (Op::CreateExcl { .. }, Outcome::Created(a, true)) => {
                     assert!(a.ino > max_created, "{ctx}: ids must strictly increase");
                     assert_eq!(Some(a.ino), next_before, "{ctx}");
@@ -1410,13 +1515,29 @@ fn generator_mix_gives_every_new_operation_at_least_five_percent() {
         }
     }
     let pct = |n: usize| n * 100 * 100 / total;
-    for name in ["access", "create_excl", "symlink", "readlink", "link", "readdir"] {
+    for name in [
+        "access",
+        "create_excl",
+        "symlink",
+        "readlink",
+        "link",
+        "readdir",
+    ] {
         let n = counts.get(name).copied().unwrap_or(0);
-        assert!(pct(n) >= 500, "{name} is {}.{:02} %", pct(n) / 100, pct(n) % 100);
+        assert!(
+            pct(n) >= 500,
+            "{name} is {}.{:02} %",
+            pct(n) / 100,
+            pct(n) % 100
+        );
     }
     assert!(pct(chown) >= 500, "chown is {} (of 10000)", pct(chown));
     assert!(pct(chmod) >= 500, "chmod is {} (of 10000)", pct(chmod));
-    assert!(pct(roots) >= 1000 && pct(roots) <= 6000, "root share {}", pct(roots));
+    assert!(
+        pct(roots) >= 1000 && pct(roots) <= 6000,
+        "root share {}",
+        pct(roots)
+    );
 }
 
 #[test]

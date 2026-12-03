@@ -111,3 +111,11 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   flushes of an unauthenticated connection share the pre-authentication timeout, which is now
   sticky; deny events are rate limited; a connection closed at a limit is audited as such; per-connection accept errors no longer pause the listener;
   `Fabric::classify` takes both socket addresses (`PeerInfo`).
+- 2026-12-03 — WP-MB3 (VFS subset NFSv3 needs at once): symlinks, hard links (`LINK_MAX` 65 000),
+  chown, mode and owner checks for a `Principal` (uid, gid, supplementary gids) in the Linux order
+  with the sticky rule and an `access` query, `statfs`/`pathconf`/`limits`, stable 64-bit readdir
+  cookies with a verifier, durable exclusive create, `Vfs::epoch()`, new error kinds `NotPermitted`,
+  `FileTooLarge`, `TooManyLinks`, `BadCookie`. Breaking: datasets carry `incompat` bit 1 and journal
+  payload version 2; Phase 1 datasets are refused and must be recreated. Journal kinds `0x010A`
+  (symlink) and `0x010B` (link). Reference model, generator (five principals) and all test
+  harnesses extended; `vfs_record_decode` fuzzes the new decoders.

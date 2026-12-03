@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use nerofs_core::ErrorKind;
 use nerofs_core::durability::Durability;
-use nerofs_core::format::FormatStamp;
 use nerofs_core::id::{DatasetId, InodeId, Lsn};
 use nerofs_core::rand::SeededRng;
 use nerofs_core::time::{Clock, Timestamp};
@@ -18,12 +17,12 @@ use nerofs_journal::Journal;
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FORMAT_RECORD_LEN, FileType, FormatRecord, SCHEMA_FORMAT, checkpoint_key, decode_data_lsn,
-    encode_data_lsn, format_key,
+    FORMAT_RECORD_LEN, FileType, FormatRecord, checkpoint_key, decode_data_lsn, encode_data_lsn,
+    format_key,
 };
 
 use super::crash::{Stack, TVfs};
-use super::{DATASET, id, kind, manual_options, root, who};
+use super::{DATASET, id, kind, manual_options, root};
 use crate::data::{ApplyMode, DataStore};
 use crate::record::{self, MAX_FILE_SIZE, Record, Write};
 use crate::vfs::{ApplierMode, FailureCause, SetAttr, SetTime, VfsOptions};
@@ -83,7 +82,10 @@ fn error_precedence_per_operation() {
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
     let stale = id(999);
     // create / mkdir: dir Stale, NotADirectory, name, mode, AlreadyExists.
-    assert_eq!(kind(v.create(&root(), stale, b"", 0o10000)), ErrorKind::Stale);
+    assert_eq!(
+        kind(v.create(&root(), stale, b"", 0o10000)),
+        ErrorKind::Stale
+    );
     assert_eq!(
         kind(v.create(&root(), f, b"", 0o10000)),
         ErrorKind::NotADirectory
@@ -103,7 +105,10 @@ fn error_precedence_per_operation() {
     // lookup: Stale, NotADirectory, name, NotFound.
     assert_eq!(kind(v.lookup(&root(), stale, b"")), ErrorKind::Stale);
     assert_eq!(kind(v.lookup(&root(), f, b"")), ErrorKind::NotADirectory);
-    assert_eq!(kind(v.lookup(&root(), ROOT, b"")), ErrorKind::InvalidArgument);
+    assert_eq!(
+        kind(v.lookup(&root(), ROOT, b"")),
+        ErrorKind::InvalidArgument
+    );
     assert_eq!(kind(v.lookup(&root(), ROOT, b"nope")), ErrorKind::NotFound);
     assert_eq!(kind(v.getattr(stale)), ErrorKind::Stale);
     // read: Stale, IsADirectory, len, then offset beyond the end is empty.
@@ -145,26 +150,44 @@ fn error_precedence_per_operation() {
         ..SetAttr::default()
     };
     assert_eq!(kind(v.setattr(&root(), stale, bad)), ErrorKind::Stale);
-    assert_eq!(kind(v.setattr(&root(), ROOT, bad)), ErrorKind::InvalidArgument);
+    assert_eq!(
+        kind(v.setattr(&root(), ROOT, bad)),
+        ErrorKind::InvalidArgument
+    );
     let size_only = SetAttr {
         size: Some(MAX_FILE_SIZE + 1),
         ..SetAttr::default()
     };
-    assert_eq!(kind(v.setattr(&root(), ROOT, size_only)), ErrorKind::IsADirectory);
-    assert_eq!(kind(v.setattr(&root(), f, size_only)), ErrorKind::FileTooLarge);
+    assert_eq!(
+        kind(v.setattr(&root(), ROOT, size_only)),
+        ErrorKind::IsADirectory
+    );
+    assert_eq!(
+        kind(v.setattr(&root(), f, size_only)),
+        ErrorKind::FileTooLarge
+    );
     // unlink / rmdir: types and emptiness.
     let d = v.mkdir(&root(), ROOT, b"d", 0o755).unwrap().ino;
     v.create(&root(), d, b"x", 0o644).unwrap();
     assert_eq!(kind(v.unlink(&root(), ROOT, b"d")), ErrorKind::IsADirectory);
     assert_eq!(kind(v.rmdir(&root(), ROOT, b"f")), ErrorKind::NotADirectory);
-    assert_eq!(kind(v.rmdir(&root(), ROOT, b"d")), ErrorKind::DirectoryNotEmpty);
+    assert_eq!(
+        kind(v.rmdir(&root(), ROOT, b"d")),
+        ErrorKind::DirectoryNotEmpty
+    );
     assert_eq!(kind(v.unlink(&root(), f, b"x")), ErrorKind::NotADirectory);
     // readdir: Stale, NotADirectory, limit.
     let p = root();
     assert_eq!(kind(v.readdir(&p, stale, 0, 0, 1)), ErrorKind::Stale);
     assert_eq!(kind(v.readdir(&p, f, 0, 0, 1)), ErrorKind::NotADirectory);
-    assert_eq!(kind(v.readdir(&p, ROOT, 0, 0, 0)), ErrorKind::InvalidArgument);
-    assert_eq!(kind(v.readdir(&p, ROOT, 0, 0, 1025)), ErrorKind::InvalidArgument);
+    assert_eq!(
+        kind(v.readdir(&p, ROOT, 0, 0, 0)),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        kind(v.readdir(&p, ROOT, 0, 0, 1025)),
+        ErrorKind::InvalidArgument
+    );
     assert_eq!(v.readdir(&p, ROOT, 0, 0, 1024).unwrap().entries.len(), 2);
 }
 
@@ -215,13 +238,15 @@ fn attribute_effects_of_create_write_setattr_and_remove() {
         (a.size, a.change, a.mtime, a.ctime, a.atime),
         (13, 2, t3, t3, t1)
     );
-    v.write(&root(), f.ino, 0, b"z", Durability::Volatile).unwrap();
+    v.write(&root(), f.ino, 0, b"z", Durability::Volatile)
+        .unwrap();
     assert_eq!(v.getattr(f.ino).unwrap().size, 13);
     // setattr: size change without mtime sets mtime = now; given mtime wins.
     s.clock.advance(Duration::from_secs(1));
     let t4 = now(&s);
     let a = v
-        .setattr(&root(), 
+        .setattr(
+            &root(),
             f.ino,
             SetAttr {
                 size: Some(4),
@@ -232,7 +257,8 @@ fn attribute_effects_of_create_write_setattr_and_remove() {
     assert_eq!((a.size, a.mtime, a.ctime, a.change), (4, t4, t4, 4));
     let given = Timestamp::new(5, 6).unwrap();
     let a = v
-        .setattr(&root(), 
+        .setattr(
+            &root(),
             f.ino,
             SetAttr {
                 size: Some(4),
@@ -277,7 +303,8 @@ fn rename_edge_cases() {
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
     let g = v.create(&root(), c, b"g", 0o644).unwrap().ino;
     let e = v.mkdir(&root(), c, b"e", 0o755).unwrap().ino;
-    v.write(&root(), g, 0, b"gone", Durability::LocalDurable).unwrap();
+    v.write(&root(), g, 0, b"gone", Durability::LocalDurable)
+        .unwrap();
     v.apply_pending().unwrap();
     // Into itself or a descendant.
     assert_eq!(
@@ -294,7 +321,10 @@ fn rename_edge_cases() {
         ErrorKind::DirectoryNotEmpty
     );
     // Type mismatches and a non-empty target.
-    assert_eq!(kind(v.rename(&root(), ROOT, b"f", c, b"e")), ErrorKind::IsADirectory);
+    assert_eq!(
+        kind(v.rename(&root(), ROOT, b"f", c, b"e")),
+        ErrorKind::IsADirectory
+    );
     assert_eq!(
         kind(v.rename(&root(), ROOT, b"a", c, b"g")),
         ErrorKind::NotADirectory
@@ -303,7 +333,10 @@ fn rename_edge_cases() {
         kind(v.rename(&root(), ROOT, b"c", ROOT, b"a")),
         ErrorKind::DirectoryNotEmpty
     );
-    assert_eq!(kind(v.rename(&root(), ROOT, b"nope", c, b"x")), ErrorKind::NotFound);
+    assert_eq!(
+        kind(v.rename(&root(), ROOT, b"nope", c, b"x")),
+        ErrorKind::NotFound
+    );
     // Same directory and name: Ok without a record (but synced, §6).
     let before = v.last_lsn();
     v.rename(&root(), ROOT, b"f", ROOT, b"f").unwrap();
@@ -348,10 +381,16 @@ fn no_record_cases_sync_when_durable_is_requested() {
     let last = v.last_lsn();
     assert!(v.durable_lsn() < last);
     // A zero-byte volatile write: no record, no sync.
-    assert_eq!(v.write(&root(), f, 5, b"", Durability::Volatile).unwrap().written, 0);
+    assert_eq!(
+        v.write(&root(), f, 5, b"", Durability::Volatile)
+            .unwrap()
+            .written,
+        0
+    );
     assert_eq!((v.last_lsn(), v.durable_lsn() < last), (last, true));
     // A zero-byte durable write: no record, but every earlier record becomes durable.
-    v.write(&root(), f, 5, b"", Durability::LocalDurable).unwrap();
+    v.write(&root(), f, 5, b"", Durability::LocalDurable)
+        .unwrap();
     assert_eq!((v.last_lsn(), v.durable_lsn()), (last, last));
     v.write(&root(), f, 0, b"y", Durability::Volatile).unwrap();
     let last = v.last_lsn();
@@ -374,7 +413,10 @@ fn ids_come_in_durable_blocks_and_exhaustion_is_no_space() {
         a.next = u64::MAX - 1;
         a.limit = u64::MAX - 1;
     }
-    assert_eq!(kind(v.create(&root(), ROOT, b"h", 0o644)), ErrorKind::NoSpace);
+    assert_eq!(
+        kind(v.create(&root(), ROOT, b"h", 0o644)),
+        ErrorKind::NoSpace
+    );
     assert!(v.failures().is_empty());
 }
 
@@ -386,7 +428,8 @@ fn ids_come_in_durable_blocks_and_exhaustion_is_no_space() {
 fn volatile_write_is_readable_before_durable_and_applied() {
     let (s, v) = fresh();
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
-    v.write(&root(), f, 3, b"hello", Durability::Volatile).unwrap();
+    v.write(&root(), f, 3, b"hello", Durability::Volatile)
+        .unwrap();
     assert!(v.durable_lsn() < v.last_lsn());
     assert!(v.applied_lsn().unwrap() < v.last_lsn());
     assert_eq!(v.read(&root(), f, 0, 100).unwrap(), b"\0\0\0hello");
@@ -428,7 +471,10 @@ fn readdir_merges_pending_creates_and_removals() {
     );
     let page = v.readdir(&p, ROOT, last, ver, 3).unwrap();
     assert!(page.eof);
-    assert_eq!(names(page), vec![b"d".to_vec(), b"aa".to_vec(), b"z".to_vec()]);
+    assert_eq!(
+        names(page),
+        vec![b"d".to_vec(), b"aa".to_vec(), b"z".to_vec()]
+    );
     // A cookie whose entry is gone keeps working (exclusive bound, PC-4).
     let first = v.readdir(&p, ROOT, 0, 0, 10).unwrap();
     let gone = first.entries[0].cookie;
@@ -475,7 +521,8 @@ fn a_missing_host_range_is_corrupt_never_zeros() {
     assert_eq!(kind(v.read(&root(), f, 0, 8)), ErrorKind::Corrupt);
     assert_eq!(kind(v.read(&root(), f, 5, 1)), ErrorKind::Corrupt);
     // A pending write that covers the hole makes those bytes known again.
-    v.write(&root(), f, 3, b"DEFGH", Durability::Volatile).unwrap();
+    v.write(&root(), f, 3, b"DEFGH", Durability::Volatile)
+        .unwrap();
     assert_eq!(v.read(&root(), f, 0, 8).unwrap(), b"abcDEFGH");
     // A host file that is gone entirely is Corrupt as well.
     s.data.remove(f, ApplyMode::Steady).unwrap();
@@ -486,9 +533,11 @@ fn a_missing_host_range_is_corrupt_never_zeros() {
 fn a_reader_never_misses_a_change_between_commit_and_prune() {
     let (_s, v) = fresh();
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
-    v.write(&root(), f, 0, b"one", Durability::LocalDurable).unwrap();
+    v.write(&root(), f, 0, b"one", Durability::LocalDurable)
+        .unwrap();
     v.apply_pending().unwrap();
-    v.write(&root(), f, 0, b"two!", Durability::LocalDurable).unwrap();
+    v.write(&root(), f, 0, b"two!", Durability::LocalDurable)
+        .unwrap();
     let inner = &v.inner;
     let mut st = inner.lock_applier().unwrap();
     let batch =
@@ -604,7 +653,8 @@ fn checkpoint_syncs_data_first_then_commits_then_retires() {
     let v = s.open(manual_options()).unwrap();
     let c = v.last_lsn();
     assert_eq!(engine_k(&s), c, "recovery ends with a checkpoint");
-    v.write(&root(), f, 0, b"x", Durability::LocalDurable).unwrap();
+    v.write(&root(), f, 0, b"x", Durability::LocalDurable)
+        .unwrap();
     v.apply_pending().unwrap();
     let syncs = s.data.syncs().unwrap();
     v.checkpoint().unwrap();
@@ -657,7 +707,8 @@ fn flush_interval_makes_volatile_records_durable_without_client_syncs() {
     let v = s.open(options).unwrap();
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
     assert!(eventually(|| v.applied_lsn().unwrap() == v.last_lsn()));
-    v.write(&root(), f, 0, b"later", Durability::Volatile).unwrap();
+    v.write(&root(), f, 0, b"later", Durability::Volatile)
+        .unwrap();
     let lsn = v.last_lsn();
     std::thread::sleep(Duration::from_millis(50));
     assert!(v.durable_lsn() < lsn, "no sync before the flush interval");
@@ -683,7 +734,8 @@ fn close_checkpoints_and_reopen_replays_nothing() {
     };
     let v = s.open(options).unwrap();
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
-    v.write(&root(), f, 0, b"kept", Durability::Volatile).unwrap();
+    v.write(&root(), f, 0, b"kept", Durability::Volatile)
+        .unwrap();
     let last = v.last_lsn();
     v.close().unwrap();
     assert_eq!(engine_k(&s), last);
@@ -734,7 +786,10 @@ fn a_precondition_violation_fails_the_dataset_and_reopen_refuses() {
     v.sync().unwrap();
     assert_eq!(kind(v.apply_pending()), ErrorKind::Corrupt);
     assert_eq!(v.failures(), vec![FailureCause::Precondition]);
-    assert_eq!(kind(v.create(&root(), ROOT, b"g", 0o644)), ErrorKind::ReadOnly);
+    assert_eq!(
+        kind(v.create(&root(), ROOT, b"g", 0o644)),
+        ErrorKind::ReadOnly
+    );
     assert_eq!(v.getattr(f.ino).unwrap().size, 4);
     assert_eq!(kind(v.read(&root(), f.ino, 0, 4)), ErrorKind::Io);
     drop(v);
@@ -889,9 +944,11 @@ fn create_under(parent: InodeId) -> Record {
 fn unknown_ro_compat_bit_opens_read_only_with_the_logged_state() {
     let (s, v) = fresh();
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
-    v.write(&root(), f, 0, b"applied", Durability::LocalDurable).unwrap();
+    v.write(&root(), f, 0, b"applied", Durability::LocalDurable)
+        .unwrap();
     v.checkpoint().unwrap();
-    v.write(&root(), f, 0, b"APP", Durability::LocalDurable).unwrap();
+    v.write(&root(), f, 0, b"APP", Durability::LocalDurable)
+        .unwrap();
     v.create(&root(), ROOT, b"g", 0o644).unwrap();
     drop(v);
     let mut stamp = FormatRecord::current(DATASET).stamp;
@@ -913,7 +970,10 @@ fn unknown_ro_compat_bit_opens_read_only_with_the_logged_state() {
     // Reads show the whole logged state; data reads are served.
     assert_eq!(v.read(&root(), f, 0, 10).unwrap(), b"APPlied");
     assert!(v.lookup(&root(), ROOT, b"g").is_ok());
-    assert_eq!(kind(v.create(&root(), ROOT, b"h", 0o644)), ErrorKind::ReadOnly);
+    assert_eq!(
+        kind(v.create(&root(), ROOT, b"h", 0o644)),
+        ErrorKind::ReadOnly
+    );
     assert_eq!(
         kind(v.write(&root(), f, 0, b"x", Durability::Volatile)),
         ErrorKind::ReadOnly
@@ -927,9 +987,11 @@ fn a_synced_file_that_vanished_is_corrupt_at_recovery() {
     // data loss and must not be recreated and zero-filled (INV-3).
     let (mut s, v) = fresh();
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
-    v.write(&root(), f, 0, b"synced", Durability::LocalDurable).unwrap();
+    v.write(&root(), f, 0, b"synced", Durability::LocalDurable)
+        .unwrap();
     v.checkpoint().unwrap();
-    v.write(&root(), f, 6, b"+more", Durability::LocalDurable).unwrap();
+    v.write(&root(), f, 6, b"+more", Durability::LocalDurable)
+        .unwrap();
     v.apply_pending().unwrap();
     drop(v);
     s.crash(false, &mut SeededRng::new(2));
@@ -943,9 +1005,11 @@ fn a_synced_file_that_vanished_is_corrupt_at_recovery() {
     for seed in 0..16u64 {
         let (mut s, v) = fresh();
         let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
-        v.write(&root(), f, 0, b"synced", Durability::LocalDurable).unwrap();
+        v.write(&root(), f, 0, b"synced", Durability::LocalDurable)
+            .unwrap();
         v.checkpoint().unwrap();
-        v.write(&root(), f, 6, b"+more", Durability::LocalDurable).unwrap();
+        v.write(&root(), f, 6, b"+more", Durability::LocalDurable)
+            .unwrap();
         v.unlink(&root(), ROOT, b"f").unwrap();
         let unlink = v.last_lsn();
         v.apply_pending().unwrap();
@@ -979,7 +1043,10 @@ fn journal_failure_with_a_waiting_sync_reports_read_only() {
         ErrorKind::ReadOnly
     );
     assert_eq!(v.failures(), vec![FailureCause::Journal]);
-    assert_eq!(kind(v.mkdir(&root(), ROOT, b"d", 0o755)), ErrorKind::ReadOnly);
+    assert_eq!(
+        kind(v.mkdir(&root(), ROOT, b"d", 0o755)),
+        ErrorKind::ReadOnly
+    );
 }
 
 #[test]
@@ -1036,7 +1103,10 @@ fn a_replayed_init_is_checked_before_anything_is_written() {
     let v = s.open(manual_options()).unwrap();
     assert_eq!(v.failures(), vec![FailureCause::ReadOnlyFormat]);
     assert_eq!(v.getattr(ROOT).unwrap().mode, 0o755);
-    assert_eq!(kind(v.mkdir(&root(), ROOT, b"d", 0o755)), ErrorKind::ReadOnly);
+    assert_eq!(
+        kind(v.mkdir(&root(), ROOT, b"d", 0o755)),
+        ErrorKind::ReadOnly
+    );
     let r = s.engine.inner.read().unwrap();
     assert_eq!(r.applied_lsn().unwrap(), Lsn::ZERO);
     assert!(r.get(&format_key()).unwrap().is_none());
@@ -1077,7 +1147,8 @@ fn read_only_open_after_data_power_loss_serves_the_logged_bytes() {
             ..SetAttr::default()
         };
         v.setattr(&root(), f, size(4)).unwrap();
-        v.write(&root(), f, 6000, b"XY", Durability::LocalDurable).unwrap();
+        v.write(&root(), f, 6000, b"XY", Durability::LocalDurable)
+            .unwrap();
         v.setattr(&root(), f, size(7000)).unwrap();
         v.apply_pending().unwrap();
         let want = v.read(&root(), f, 0, 10_000).unwrap();
@@ -1094,7 +1165,11 @@ fn read_only_open_after_data_power_loss_serves_the_logged_bytes() {
         let v = s.open(manual_options()).unwrap();
         assert_eq!(v.failures(), vec![FailureCause::ReadOnlyFormat]);
         assert_eq!(v.read(&root(), f, 0, 10_000).unwrap(), want, "seed {seed}");
-        assert_eq!(v.read(&root(), g, 0, 100).unwrap(), b"untouched", "seed {seed}");
+        assert_eq!(
+            v.read(&root(), g, 0, 100).unwrap(),
+            b"untouched",
+            "seed {seed}"
+        );
     }
     assert!(
         seen_stale_host,
@@ -1109,7 +1184,8 @@ fn read_only_open_after_data_power_loss_serves_the_logged_bytes() {
 fn a_poisoned_overlay_fails_the_dataset_but_metadata_reads_are_served() {
     let (_s, v) = fresh();
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
-    v.write(&root(), f, 0, b"pending", Durability::Volatile).unwrap();
+    v.write(&root(), f, 0, b"pending", Durability::Volatile)
+        .unwrap();
     std::thread::scope(|scope| {
         let poisoner = scope.spawn(|| {
             let _guard = v.inner.overlay.write().unwrap();
@@ -1124,7 +1200,10 @@ fn a_poisoned_overlay_fails_the_dataset_but_metadata_reads_are_served() {
     assert!(v.failures().contains(&FailureCause::Engine));
     assert_eq!(kind(v.read(&root(), f, 0, 7)), ErrorKind::Io);
     let last = v.last_lsn();
-    assert_eq!(kind(v.create(&root(), ROOT, b"g", 0o644)), ErrorKind::ReadOnly);
+    assert_eq!(
+        kind(v.create(&root(), ROOT, b"g", 0o644)),
+        ErrorKind::ReadOnly
+    );
     assert_eq!(v.last_lsn(), last);
 }
 
@@ -1162,10 +1241,12 @@ fn size_above_the_data_store_limit_is_refused_before_logging() {
     assert_eq!(v.durable_lsn(), durable);
     assert!(v.failures().is_empty());
     // An empty write logs nothing, so the limit does not apply to it (as in the model).
-    v.write(&root(), f, limit + 10, b"", Durability::Volatile).unwrap();
+    v.write(&root(), f, limit + 10, b"", Durability::Volatile)
+        .unwrap();
     assert_eq!(v.last_lsn(), last);
     // The dataset is healthy: ordinary operations still work and apply.
-    v.write(&root(), f, 0, b"ok", Durability::LocalDurable).unwrap();
+    v.write(&root(), f, 0, b"ok", Durability::LocalDurable)
+        .unwrap();
     v.apply_pending().unwrap();
     assert_eq!(v.read(&root(), f, 0, 10).unwrap(), b"ok");
     assert!(v.failures().is_empty());
@@ -1237,7 +1318,8 @@ fn replay_refuses_a_record_above_the_data_stores_limit_before_the_host() {
     // with a clear error; the host is never called (a lowered RLIMIT_FSIZE would raise SIGXFSZ).
     let (s, v) = fresh();
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
-    v.write(&root(), f, 1000, b"x", Durability::LocalDurable).unwrap();
+    v.write(&root(), f, 1000, b"x", Durability::LocalDurable)
+        .unwrap();
     let grow = SetAttr {
         size: Some(4000),
         ..SetAttr::default()

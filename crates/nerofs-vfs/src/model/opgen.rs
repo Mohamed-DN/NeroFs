@@ -235,17 +235,12 @@ fn dispatch(model: &mut Model, p: &Principal, op: &Op, clock: &dyn Clock) -> Out
             model.create_exclusive(p, *dir, name, *mode, *verifier, clock),
             |(a, c)| Outcome::Created(a, c),
         ),
-        Op::Symlink { dir, name, target } => fold(
-            model.symlink(p, *dir, name, target, clock),
-            Outcome::Attr,
-        ),
+        Op::Symlink { dir, name, target } => {
+            fold(model.symlink(p, *dir, name, target, clock), Outcome::Attr)
+        }
         Op::Readlink { ino } => fold(model.readlink(*ino), Outcome::Target),
-        Op::Link { ino, dir, name } => {
-            fold(model.link(p, *ino, *dir, name, clock), Outcome::Attr)
-        }
-        Op::Read { ino, offset, len } => {
-            fold(model.read(p, *ino, *offset, *len), Outcome::Data)
-        }
+        Op::Link { ino, dir, name } => fold(model.link(p, *ino, *dir, name, clock), Outcome::Attr),
+        Op::Read { ino, offset, len } => fold(model.read(p, *ino, *offset, *len), Outcome::Data),
         Op::Write {
             ino,
             offset,
@@ -283,7 +278,9 @@ fn dispatch(model: &mut Model, p: &Principal, op: &Op, clock: &dyn Clock) -> Out
 /// unrelated user, and a user that reaches the owner's group through a supplementary group.
 #[must_use]
 pub fn principal_pool() -> Vec<Principal> {
-    let mk = |uid, gid, groups: &[u32]| Principal::new(uid, gid, groups).unwrap_or_else(|_| Principal::root());
+    let mk = |uid, gid, groups: &[u32]| {
+        Principal::new(uid, gid, groups).unwrap_or_else(|_| Principal::root())
+    };
     vec![
         Principal::root(),
         mk(1000, 100, &[]),
@@ -435,8 +432,8 @@ fn gen_mode(d: &mut Draw<'_>) -> u32 {
         return 0o1_0000;
     }
     const MODES: [u32; 14] = [
-        0o644, 0o755, 0o700, 0o7777, 0, 0o777, 0o777, 0o1777, 0o770, 0o2755, 0o4755, 0o070,
-        0o007, 0o640,
+        0o644, 0o755, 0o700, 0o7777, 0, 0o777, 0o777, 0o1777, 0o770, 0o2755, 0o4755, 0o070, 0o007,
+        0o640,
     ];
     d.pick(&MODES).copied().unwrap_or(0o644)
 }
@@ -542,10 +539,10 @@ fn gen_rename(m: &Model, d: &mut Draw<'_>) -> Op {
             } else {
                 &entries
             };
-            let (ddir, dname, _, _) = d
-                .pick(pool)
-                .cloned()
-                .unwrap_or((InodeId::ROOT, gen_name(d), InodeId::ROOT, 0));
+            let (ddir, dname, _, _) =
+                d.pick(pool)
+                    .cloned()
+                    .unwrap_or((InodeId::ROOT, gen_name(d), InodeId::ROOT, 0));
             Op::Rename {
                 sdir,
                 sname,
@@ -626,10 +623,7 @@ fn gen_readdir(m: &Model, d: &mut Draw<'_>) -> Op {
         // A cookie that may belong to a removed entry, or to none.
         _ => d.below(40),
     };
-    let right = m
-        .nodes
-        .get(&dir)
-        .map_or(0, |n| verifier_of(dir, n.btime));
+    let right = m.nodes.get(&dir).map_or(0, |n| verifier_of(dir, n.btime));
     let verifier = match d.below(10) {
         0..=7 => right,
         8 => right ^ 1,

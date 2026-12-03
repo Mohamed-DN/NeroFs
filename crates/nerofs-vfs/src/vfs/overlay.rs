@@ -87,10 +87,12 @@ pub(crate) fn engine_effects(r: &Record) -> Vec<EngineEffect> {
         _ => record::effects(r).engine,
     }
 }
+/// One engine key with its new value (`None` = delete).
+pub(crate) type Kv = (Vec<u8>, Option<Vec<u8>>);
 
 /// The keys and values (`None` = delete) of one engine effect: one, or two for a directory entry
 /// (the `D` key and its `R` cookie-index key).
-pub(crate) fn effect_kvs(e: &EngineEffect) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+pub(crate) fn effect_kvs(e: &EngineEffect) -> Result<Vec<Kv>> {
     Ok(match e {
         EngineEffect::PutFormat(v) => vec![(format_key(), Some(v.clone()))],
         EngineEffect::PutAllocLimit(l) => vec![(alloc_key(), Some(encode_limit(*l).to_vec()))],

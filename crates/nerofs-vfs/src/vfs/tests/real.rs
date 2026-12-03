@@ -684,8 +684,18 @@ fn a_size_above_the_host_limit_is_refused_and_the_dataset_stays_healthy() {
     let clock = Arc::new(ManualClock::new(START_NANOS));
     let dyn_clock: Arc<dyn Clock> = Arc::clone(&clock) as Arc<dyn Clock>;
     let v = open_real(&layout, Arc::clone(&dyn_clock), ApplierMode::Thread);
-    let f = v.create(&Principal::root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
-    v.write(&Principal::root(), f, 0, b"before", Durability::LocalDurable).unwrap();
+    let f = v
+        .create(&Principal::root(), InodeId::ROOT, b"f", 0o644)
+        .unwrap()
+        .ino;
+    v.write(
+        &Principal::root(),
+        f,
+        0,
+        b"before",
+        Durability::LocalDurable,
+    )
+    .unwrap();
     let last = v.last_lsn();
     let grow = crate::vfs::SetAttr {
         size: Some(host_max + 1),
@@ -697,7 +707,9 @@ fn a_size_above_the_host_limit_is_refused_and_the_dataset_stays_healthy() {
     );
     for class in [Durability::Volatile, Durability::LocalDurable] {
         assert_eq!(
-            v.write(&Principal::root(), f, host_max, b"x", class).unwrap_err().kind(),
+            v.write(&Principal::root(), f, host_max, b"x", class)
+                .unwrap_err()
+                .kind(),
             nerofs_core::ErrorKind::FileTooLarge
         );
     }
@@ -707,7 +719,10 @@ fn a_size_above_the_host_limit_is_refused_and_the_dataset_stays_healthy() {
         size: Some(host_max),
         ..crate::vfs::SetAttr::default()
     };
-    assert_eq!(v.setattr(&Principal::root(), f, top).unwrap().size, host_max);
+    assert_eq!(
+        v.setattr(&Principal::root(), f, top).unwrap().size,
+        host_max
+    );
     v.setattr(
         &Principal::root(),
         f,
@@ -717,7 +732,14 @@ fn a_size_above_the_host_limit_is_refused_and_the_dataset_stays_healthy() {
         },
     )
     .unwrap();
-    v.write(&Principal::root(), f, 6, b"-after", Durability::LocalDurable).unwrap();
+    v.write(
+        &Principal::root(),
+        f,
+        6,
+        b"-after",
+        Durability::LocalDurable,
+    )
+    .unwrap();
     v.sync().unwrap();
     for _ in 0..500 {
         if v.applied_lsn().unwrap() == v.last_lsn() {
@@ -729,7 +751,10 @@ fn a_size_above_the_host_limit_is_refused_and_the_dataset_stays_healthy() {
     v.close().unwrap();
     let v = open_real(&layout, dyn_clock, ApplierMode::Manual);
     assert!(v.failures().is_empty());
-    assert_eq!(v.read(&Principal::root(), f, 0, 100).unwrap(), b"before-after");
+    assert_eq!(
+        v.read(&Principal::root(), f, 0, 100).unwrap(),
+        b"before-after"
+    );
 }
 
 /// The child: runs the operations it reads on stdin, forever.
@@ -1204,7 +1229,10 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             "{ctx}: orphan or missing inode keys"
         );
         assert_eq!(dirents, entries, "{ctx}: orphan or missing dirent keys");
-    assert_eq!(cookies, entries, "{ctx}: cookie index differs from the dirents");
+        assert_eq!(
+            cookies, entries,
+            "{ctx}: cookie index differs from the dirents"
+        );
         assert!(
             host_files(&layout.data) == want.files,
             "{ctx}: host data files differ from the model"

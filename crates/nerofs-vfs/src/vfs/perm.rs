@@ -51,7 +51,12 @@ pub(super) fn may(p: &Principal, inode: &InodeRecord, want: u32) -> bool {
 }
 
 /// `PermissionDenied` unless [`may`].
-pub(super) fn require(p: &Principal, inode: &InodeRecord, want: u32, what: &'static str) -> Result<()> {
+pub(super) fn require(
+    p: &Principal,
+    inode: &InodeRecord,
+    want: u32,
+    what: &'static str,
+) -> Result<()> {
     if may(p, inode, want) {
         Ok(())
     } else {
@@ -180,7 +185,11 @@ mod tests {
         assert!(may(&root, &f, R | W));
         assert!(!may(&root, &f, X));
         assert!(may(&root, &inode(FileType::Regular, 0o010, 10, 20), X));
-        assert!(may(&root, &inode(FileType::Directory, 0o000, 10, 20), X | W));
+        assert!(may(
+            &root,
+            &inode(FileType::Directory, 0o000, 10, 20),
+            X | W
+        ));
     }
 
     #[test]
@@ -204,12 +213,12 @@ mod tests {
         );
         // A directory with w but without x grants none of the modifying rights.
         let wd = inode(FileType::Directory, 0o700 & 0o600, 10, 20);
+        assert_eq!(access_mask(&owner, &wd, AccessMask::ALL), AccessMask::READ);
+        let link = inode(FileType::Symlink, 0o777, 10, 20);
         assert_eq!(
-            access_mask(&owner, &wd, AccessMask::ALL),
+            access_mask(&who(1, 2, &[]), &link, AccessMask::ALL),
             AccessMask::READ
         );
-        let link = inode(FileType::Symlink, 0o777, 10, 20);
-        assert_eq!(access_mask(&who(1, 2, &[]), &link, AccessMask::ALL), AccessMask::READ);
         // The answer is a subset of the request.
         assert_eq!(
             access_mask(&owner, &f, AccessMask::EXECUTE),
@@ -225,7 +234,9 @@ mod tests {
         assert!(require_sticky(&who(10, 1, &[]), &dir, &mine).is_ok());
         assert!(require_sticky(&Principal::root(), &dir, &mine).is_ok());
         assert_eq!(
-            require_sticky(&who(31, 1, &[]), &dir, &mine).unwrap_err().kind(),
+            require_sticky(&who(31, 1, &[]), &dir, &mine)
+                .unwrap_err()
+                .kind(),
             ErrorKind::NotPermitted
         );
         let plain = inode(FileType::Directory, 0o777, 10, 20);

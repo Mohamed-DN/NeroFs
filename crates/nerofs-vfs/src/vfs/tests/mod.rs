@@ -16,6 +16,7 @@
 )]
 
 mod crash;
+mod mb3;
 mod prop;
 #[cfg(target_os = "linux")]
 mod real;
@@ -152,9 +153,10 @@ where
             name,
             mode,
             verifier,
-        } => fold(v.create_exclusive(p, *dir, name, *mode, *verifier), |(a, c)| {
-            Outcome::Created(to_model_attr(&a), c)
-        }),
+        } => fold(
+            v.create_exclusive(p, *dir, name, *mode, *verifier),
+            |(a, c)| Outcome::Created(to_model_attr(&a), c),
+        ),
         Op::Symlink { dir, name, target } => fold(v.symlink(p, *dir, name, target), attr),
         Op::Readlink { ino } => fold(v.readlink(*ino), Outcome::Target),
         Op::Link { ino, dir, name } => fold(v.link(p, *ino, *dir, name), attr),

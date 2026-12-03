@@ -31,8 +31,8 @@ use nerofs_metadata::mem::{MemEngine, MemRead, MemWrite};
 use nerofs_metadata::schema::{alloc_key, checkpoint_key, decode_data_lsn, decode_limit};
 
 use super::{
-    State, acks_durably, clock, dyn_clock, engine_counts, env_count, id, manual_options, root,
-    model_state, run_vfs, vfs_state,
+    State, acks_durably, clock, dyn_clock, engine_counts, env_count, id, manual_options,
+    model_state, root, run_vfs, vfs_state,
 };
 use crate::data::{ApplyMode, CrashMode as DataCrash, DataSpace, DataStore, SimData};
 use crate::model::{self, Call, Model, Op, Outcome};
@@ -499,6 +499,21 @@ fn namespace_heavy(call: &Call) -> bool {
     )
 }
 
+fn links_heavy(call: &Call) -> bool {
+    matches!(
+        call.op,
+        Op::Symlink { .. }
+            | Op::Link { .. }
+            | Op::Unlink { .. }
+            | Op::Rename { .. }
+            | Op::Create { .. }
+            | Op::CreateExcl { .. }
+            | Op::Mkdir { .. }
+            | Op::Rmdir { .. }
+            | Op::Setattr { .. }
+    )
+}
+
 fn below(rng: &mut SeededRng, n: u64) -> u64 {
     rng.next_u64().unwrap() % n.max(1)
 }
@@ -514,6 +529,33 @@ fn generate(rng: &mut SeededRng, m: &Model, keep: fn(&Call) -> bool) -> Call {
     op
 }
 
+/// Operations a crash fired in (counted per kind; the lab run asserts a floor, R-MB3 acceptance).
+static INFLIGHT: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn op_label(op: &Op) -> &'static str {
+    match op {
+        Op::Symlink { .. } => "symlink",
+        Op::Link { .. } => "link",
+        Op::CreateExcl { .. } => "create_excl",
+        Op::Create { .. } => "create",
+        Op::Mkdir { .. } => "mkdir",
+        Op::Unlink { .. } => "unlink",
+        Op::Rmdir { .. } => "rmdir",
+        Op::Rename { .. } => "rename",
+        Op::Setattr { set, .. } if set.uid.is_some() || set.gid.is_some() => "chown",
+        Op::Setattr { .. } => "setattr",
+        Op::Write { .. } => "write",
+        _ => "other",
+    }
+}
+
+fn tally_inflight(call: &Call) {
+    if let Ok(mut m) = INFLIGHT.lock() {
+        *m.entry(op_label(&call.op)).or_default() += 1;
+    }
+}
+
 /// Runs one operation on both sides and records it in the trace; `true` if the crash fired.
 pub(crate) fn step(s: &Stack, v: &TVfs, m: &mut Model, op: &Call, t: &mut Trace) -> bool {
     let before = v.last_lsn();
@@ -527,6 +569,7 @@ pub(crate) fn step(s: &Stack, v: &TVfs, m: &mut Model, op: &Call, t: &mut Trace)
     let after = v.last_lsn();
     t.probe(v, m);
     if s.cd.fired() {
+        tally_inflight(op);
         if got == want {
             // Completed although the crash fired meanwhile (I-4): a durable success is an
             // acknowledgement like any other.
@@ -633,7 +676,10 @@ pub(crate) fn check_recovered(s: &Stack, v: &TVfs, t: &Trace, ctx: &str) {
         "{ctx}: orphan or missing inode keys"
     );
     assert_eq!(dirents, entries, "{ctx}: orphan or missing dirent keys");
-    assert_eq!(cookies, entries, "{ctx}: cookie index differs from the dirents");
+    assert_eq!(
+        cookies, entries,
+        "{ctx}: cookie index differs from the dirents"
+    );
     let files: Vec<InodeId> = state.files.keys().copied().collect();
     assert_eq!(
         s.data.files().unwrap(),
@@ -788,7 +834,7 @@ fn sweep_point(seed: u64, mix: &Mix) {
     );
 }
 
-const MIXES: [Mix; 3] = [
+const MIXES: [Mix; 4] = [
     Mix {
         ops: 40,
         keep: any_op,
@@ -807,6 +853,12 @@ const MIXES: [Mix; 3] = [
         apply: 30,
         checkpoint: 8,
     },
+    Mix {
+        ops: 40,
+        keep: links_heavy,
+        apply: 30,
+        checkpoint: 6,
+    },
 ];
 
 /// §8.3 "CREATE, MKDIR, UNLINK, RMDIR, SETATTR, WRITE (volatile and durable)" and the G4 sweep:
@@ -819,9 +871,19 @@ fn crash_random_workload() {
         // The mix follows from the seed, so NEROFS_VFS_CRASH_SEED=<seed> with one point
         // reproduces any failure (M-3).
         let seed = base.wrapping_add(p);
-        sweep_point(seed, &MIXES[(seed % 3) as usize]);
+        sweep_point(seed, &MIXES[(seed % MIXES.len() as u64) as usize]);
     }
     println!("crash sweep: {points} crash points passed");
+    let tally = INFLIGHT.lock().unwrap().clone();
+    println!("crash sweep: operations in flight at the crash: {tally:?}");
+    let floor = env_count("NEROFS_VFS_CRASH_MIN_PER_KIND", 0);
+    for kind in ["symlink", "link"] {
+        let n = tally.get(kind).copied().unwrap_or(0);
+        assert!(
+            n >= floor,
+            "only {n} crash points hit a {kind} in flight (floor {floor})"
+        );
+    }
 }
 
 /// Runs `setup` (durable, applied), then crashes before every I/O call of `action` in turn
@@ -1226,7 +1288,13 @@ fn fail_then_reopen_journal_concurrent_waiters() {
             let ack = Arc::clone(ack);
             std::thread::spawn(move || {
                 for n in 0u64.. {
-                    match v.write(&root(), f, n * 8, &n.to_be_bytes(), Durability::LocalDurable) {
+                    match v.write(
+                        &root(),
+                        f,
+                        n * 8,
+                        &n.to_be_bytes(),
+                        Durability::LocalDurable,
+                    ) {
                         Ok(_) => *ack.lock().unwrap() = n + 1,
                         Err(e) => {
                             assert_eq!(e.kind(), ErrorKind::ReadOnly);
@@ -1389,8 +1457,14 @@ fn a_damaged_applied_record_is_corrupt_not_truncated() {
     let s = Stack::new();
     let v = s.open(manual_options()).unwrap();
     let f = v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
-    v.write(&root(), f, 0, b"durable and applied", Durability::LocalDurable)
-        .unwrap();
+    v.write(
+        &root(),
+        f,
+        0,
+        b"durable and applied",
+        Durability::LocalDurable,
+    )
+    .unwrap();
     v.apply_pending().unwrap();
     assert_eq!(v.applied_lsn().unwrap(), v.last_lsn());
     drop(v);
@@ -1414,7 +1488,8 @@ fn an_applier_panic_fails_the_dataset_and_wakes_waiters() {
     };
     let v = Arc::new(s.open(options).unwrap());
     let f = v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
-    v.write(&root(), f, 0, b"before", Durability::LocalDurable).unwrap();
+    v.write(&root(), f, 0, b"before", Durability::LocalDurable)
+        .unwrap();
     for _ in 0..500 {
         if v.applied_lsn().unwrap() == v.last_lsn() {
             break;
@@ -1427,9 +1502,13 @@ fn an_applier_panic_fails_the_dataset_and_wakes_waiters() {
             let v = Arc::clone(&v);
             std::thread::spawn(move || {
                 for n in 0u64.. {
-                    if let Err(e) =
-                        v.write(&root(), f, (w * 1000 + n + 1) * 100, &[7; 100], Durability::Volatile)
-                    {
+                    if let Err(e) = v.write(
+                        &root(),
+                        f,
+                        (w * 1000 + n + 1) * 100,
+                        &[7; 100],
+                        Durability::Volatile,
+                    ) {
                         return e.kind();
                     }
                 }
@@ -1467,10 +1546,12 @@ fn thread_mode_checkpoint_and_close_run_on_the_applier_thread() {
     let v = s.open(options).unwrap();
     s.cd.sync_threads.lock().unwrap().clear();
     let f = v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
-    v.write(&root(), f, 0, b"one", Durability::Volatile).unwrap();
+    v.write(&root(), f, 0, b"one", Durability::Volatile)
+        .unwrap();
     v.checkpoint().unwrap();
     assert_eq!(v.stats().checkpoints, 1);
-    v.write(&root(), f, 3, b"two", Durability::Volatile).unwrap();
+    v.write(&root(), f, 3, b"two", Durability::Volatile)
+        .unwrap();
     v.close().unwrap();
     let threads = s.cd.sync_threads.lock().unwrap().clone();
     assert_eq!(threads.len(), 2, "{threads:?}");
@@ -1484,4 +1565,155 @@ fn thread_mode_checkpoint_and_close_run_on_the_applier_thread() {
     drop(r);
     let v = s.open(manual_options()).unwrap();
     assert_eq!(v.read(&root(), f, 0, 10).unwrap(), b"onetwo");
+}
+
+// ---------------------------------------------------------------------------------------------
+// MB-3: symlinks, hard links, cookies, epoch
+// ---------------------------------------------------------------------------------------------
+
+/// A sequence of calls, each followed by apply and checkpoint: every I/O call of all of them.
+fn ops_then_apply(calls: Vec<Call>) -> impl Fn(&Stack, &TVfs, &mut Model, &mut Trace) -> bool {
+    move |s, v, m, t| {
+        for call in &calls {
+            if step(s, v, m, call, t) {
+                return true;
+            }
+            let _ = v.apply_pending();
+            let _ = v.checkpoint();
+        }
+        s.cd.fired()
+    }
+}
+
+fn link_call(ino: u64, dir: u64, name: &[u8]) -> Call {
+    rc(Op::Link {
+        ino: id(ino),
+        dir: id(dir),
+        name: name.to_vec(),
+    })
+}
+
+fn unlink_call(dir: u64, name: &[u8]) -> Call {
+    rc(Op::Unlink {
+        dir: id(dir),
+        name: name.to_vec(),
+    })
+}
+
+fn symlink_call(dir: u64, name: &[u8], target: &[u8]) -> Call {
+    rc(Op::Symlink {
+        dir: id(dir),
+        name: name.to_vec(),
+        target: target.to_vec(),
+    })
+}
+
+/// A SYMLINK record is one atomic step: the inode with its target, the dirent, the cookie key
+/// and the parent image all appear or none does (every I/O point, both crash modes).
+#[test]
+fn crash_symlink_is_atomic() {
+    every_point(
+        "symlink",
+        &tree(),
+        ops_then_apply(vec![
+            symlink_call(2, b"l", b"some/target"),
+            symlink_call(3, b"m", &vec![b'x'; 4096]),
+            unlink_call(2, b"l"),
+        ]),
+    );
+}
+
+/// LINK, UNLINK of a name with other names left (survivor image), and the last UNLINK.
+#[test]
+fn crash_link_and_unlink_survivor_is_atomic() {
+    every_point(
+        "link then unlink survivor",
+        &tree(),
+        ops_then_apply(vec![
+            link_call(4, 3, b"h"),
+            link_call(4, 2, b"k"),
+            unlink_call(2, b"f"),
+            unlink_call(3, b"h"),
+            unlink_call(2, b"k"),
+        ]),
+    );
+    // A rename over one of two names keeps the other (survivor of a replaced entry).
+    let mut setup = tree();
+    setup.push(link_call(4, 3, b"h"));
+    every_point(
+        "rename over link",
+        &setup,
+        ops_then_apply(vec![rename(3, b"g", 3, b"h"), rename(2, b"f", 2, b"f")]),
+    );
+}
+
+/// The cookie index `R` and the dirents `D` stay in step across every transition
+/// (`check_recovered` compares the key counts and the listing by cookie).
+#[test]
+fn crash_cookie_index_matches_dirents() {
+    every_point(
+        "cookies",
+        &tree(),
+        ops_then_apply(vec![
+            create(3, b"a"),
+            create(3, b"b"),
+            unlink_call(3, b"a"),
+            rename(3, b"b", 2, b"b"),
+            rename(2, b"b", 3, b"g"),
+            rc(Op::Rmdir {
+                dir: id(3),
+                name: b"e".to_vec(),
+            }),
+            symlink_call(3, b"s", b"t"),
+            rename(3, b"s", 3, b"g"),
+        ]),
+    );
+}
+
+/// The epoch bump at open is a checkpoint commit: a crash at any I/O call of an open leaves
+/// the dataset recoverable, and the next successful open reports a larger boot counter.
+#[test]
+fn crash_during_epoch_bump() {
+    let options = manual_options();
+    for power in [false, true] {
+        let build = || {
+            let mut s = Stack::new();
+            let v = s.open(options).unwrap();
+            let mut m = Model::new(&*s.clock);
+            let mut t = Trace::new(&v, &m);
+            for op in tree() {
+                assert!(!step(&s, &v, &mut m, &op, &mut t));
+            }
+            let first = v.epoch();
+            v.close().unwrap();
+            let mut rng = SeededRng::new(11);
+            s.crash(power, &mut rng);
+            (s, t, first)
+        };
+        let total = {
+            let (s, _t, _e) = build();
+            let start = s.cd.calls();
+            drop(s.open(options).unwrap());
+            s.cd.calls() - start
+        };
+        for point in 1..=total {
+            let (mut s, t, first) = build();
+            s.cd.arm(point, None);
+            let _ = s.open(options);
+            let mut rng = SeededRng::new(point);
+            s.crash(point % 2 == 0, &mut rng);
+            let v = s.open(options).unwrap();
+            assert!(
+                v.epoch() >> 8 > first >> 8,
+                "point {point}/{total}: boot {:#x} after {first:#x}",
+                v.epoch()
+            );
+            check_recovered(
+                &s,
+                &v,
+                &t,
+                &format!("epoch power {power} point {point}/{total}"),
+            );
+        }
+    }
 }

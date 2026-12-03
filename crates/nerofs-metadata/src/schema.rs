@@ -716,7 +716,11 @@ impl InodeRecord {
     pub fn encode(&self) -> Vec<u8> {
         let body = self.target.as_deref().unwrap_or_default();
         let mut head = [0u8; INODE_RECORD_LEN];
-        put(&mut head, 0, &[INODE_RECORD_VERSION, self.file_type.as_u8()]);
+        put(
+            &mut head,
+            0,
+            &[INODE_RECORD_VERSION, self.file_type.as_u8()],
+        );
         let flags = if self.create_verifier.is_some() {
             FLAG_VERIFIER
         } else {
@@ -1485,7 +1489,13 @@ mod tests {
         );
         // A stamp without the MB-3 bit is a Phase 1 dataset: refused, never upgraded.
         assert_eq!(
-            kind(FormatRecord::decode(&stamp_of(1, 0, 0).iter().chain(&[0u8; 16]).copied().collect::<Vec<u8>>())),
+            kind(FormatRecord::decode(
+                &stamp_of(1, 0, 0)
+                    .iter()
+                    .chain(&[0u8; 16])
+                    .copied()
+                    .collect::<Vec<u8>>()
+            )),
             ErrorKind::UnsupportedFormat
         );
         // Unknown incompat bit with extra bytes.
@@ -1569,7 +1579,10 @@ mod tests {
             cookie: 0x0A0B,
         };
         let enc = d.encode();
-        assert_eq!(enc, [0, 0, 0, 0, 0, 0, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0x0A, 0x0B]);
+        assert_eq!(
+            enc,
+            [0, 0, 0, 0, 0, 0, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0x0A, 0x0B]
+        );
         assert_eq!(enc.len(), DIRENT_VALUE_LEN);
         assert_eq!(Dirent::decode(&enc).unwrap(), d);
         let f = Dirent {
@@ -1733,10 +1746,7 @@ mod tests {
             create_verifier: Some([0; 8]),
             ..sample_inode()
         };
-        assert_eq!(
-            kind(InodeRecord::decode(&dir.encode())),
-            ErrorKind::Corrupt
-        );
+        assert_eq!(kind(InodeRecord::decode(&dir.encode())), ErrorKind::Corrupt);
     }
 
     #[test]
@@ -1770,7 +1780,6 @@ mod tests {
         bad_type[8] = 9;
         assert_eq!(kind(CookieEntry::decode(&bad_type)), ErrorKind::Corrupt);
     }
-
 
     struct Xorshift(u64);
 

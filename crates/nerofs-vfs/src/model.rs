@@ -307,8 +307,13 @@ fn check_name(name: &[u8], new_name: bool) -> MResult<()> {
 /// What `make` creates.
 #[derive(Debug, Clone, Copy)]
 enum Make<'a> {
-    File { mode: u32, verifier: Option<[u8; 8]> },
-    Dir { mode: u32 },
+    File {
+        mode: u32,
+        verifier: Option<[u8; 8]>,
+    },
+    Dir {
+        mode: u32,
+    },
     Symlink(&'a [u8]),
 }
 
@@ -550,7 +555,12 @@ impl Model {
     /// # Errors
     ///
     /// `Stale` when the id does not exist.
-    pub fn access(&self, p: &Principal, ino: InodeId, requested: AccessMask) -> MResult<AccessMask> {
+    pub fn access(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        requested: AccessMask,
+    ) -> MResult<AccessMask> {
         let n = self.node(ino)?;
         let mut granted = 0u32;
         let mut give = |cond: bool, mask: AccessMask| {
@@ -592,7 +602,16 @@ impl Model {
         clock: &dyn Clock,
     ) -> MResult<Attr> {
         Ok(self
-            .make(p, dir, name, Make::File { mode, verifier: None }, clock)?
+            .make(
+                p,
+                dir,
+                name,
+                Make::File {
+                    mode,
+                    verifier: None,
+                },
+                clock,
+            )?
             .0)
     }
 
@@ -742,10 +761,8 @@ impl Model {
         self.next = id.checked_next();
         self.touch_dir(dir, now, 1, i32::from(is_dir))?;
         let cookie = self.cookie_after_touch(dir)?;
-        self.children_mut(dir)?.insert(
-            name.to_vec(),
-            Ent { ino: id, cookie },
-        );
+        self.children_mut(dir)?
+            .insert(name.to_vec(), Ent { ino: id, cookie });
         Ok((attr, true))
     }
 
@@ -786,7 +803,8 @@ impl Model {
         }
         self.touch_dir(dir, now, 1, 0)?;
         let cookie = self.cookie_after_touch(dir)?;
-        self.children_mut(dir)?.insert(name.to_vec(), Ent { ino, cookie });
+        self.children_mut(dir)?
+            .insert(name.to_vec(), Ent { ino, cookie });
         Ok(self.inner(ino)?.attr(ino))
     }
 

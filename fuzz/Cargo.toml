@@ -13,6 +13,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "=0.4.13"
 nerofs-core = { path = "../crates/nerofs-core" }
+nerofs-metadata = { path = "../crates/nerofs-metadata" }
 nerofs-journal = { path = "../crates/nerofs-journal", features = ["test-util"] }
 nerofs-vfs = { path = "../crates/nerofs-vfs" }
 nerofs-storage = { path = "../crates/nerofs-storage" }

@@ -76,7 +76,10 @@ fn require_entry<R: ReadTxn>(
 
 /// The entry `name` of `parent` and the cookie key of `cookie` are both absent.
 fn require_free<R: ReadTxn>(r: &R, parent: InodeId, name: &[u8], cookie: u64) -> Result<()> {
-    require(get_dirent(r, parent, name)?.is_none(), "new entry already exists")?;
+    require(
+        get_dirent(r, parent, name)?.is_none(),
+        "new entry already exists",
+    )?;
     require(
         r.get(&cookie_key(parent, cookie))?.is_none(),
         "new entry cookie is already used",

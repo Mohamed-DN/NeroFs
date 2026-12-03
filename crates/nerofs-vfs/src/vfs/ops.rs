@@ -38,8 +38,8 @@ use super::{
 };
 use crate::data::{DataStore, MAX_IO};
 use crate::record::{
-    self, LINK_MAX, MAX_FILE_SIZE, MIN_COOKIE, NewEntry, Record, Removal, Rename, Replaced, Setattr,
-    Unlink, Write, Link,
+    self, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry, Record, Removal, Rename, Replaced,
+    Setattr, Unlink, Write,
 };
 
 fn stale(id: InodeId) -> Error {
@@ -570,7 +570,12 @@ where
     ///
     /// `Stale` when the id does not exist; engine errors.
     pub fn getattr(&self, ino: InodeId) -> Result<Attr> {
-        self.with_view(|v| Ok(Attr::new(ino, &get_inode(v, ino)?.ok_or_else(|| stale(ino))?)))
+        self.with_view(|v| {
+            Ok(Attr::new(
+                ino,
+                &get_inode(v, ino)?.ok_or_else(|| stale(ino))?,
+            ))
+        })
     }
 
     /// `access(p, ino, requested)`: the subset of `requested` the caller is granted (R-MB3-12).
@@ -593,7 +598,17 @@ where
     /// R-MB3-9 order: `ReadOnly`, `Stale`, `NotADirectory`, `PermissionDenied`, name errors,
     /// `InvalidArgument` (mode), `AlreadyExists`, `PermissionDenied` (w+x), `NoSpace`.
     pub fn create(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr> {
-        Ok(self.make(p, dir, name, Make::File { mode, verifier: None })?.0)
+        Ok(self
+            .make(
+                p,
+                dir,
+                name,
+                Make::File {
+                    mode,
+                    verifier: None,
+                },
+            )?
+            .0)
     }
 
     /// `mkdir(p, dir, name, mode)`, acknowledged `local-durable`.
@@ -638,13 +653,7 @@ where
     ///
     /// As [`Vfs::create`]; `InvalidArgument` for an empty target or one with NUL,
     /// `NameTooLong` above 4 096 bytes.
-    pub fn symlink(
-        &self,
-        p: &Principal,
-        dir: InodeId,
-        name: &[u8],
-        target: &[u8],
-    ) -> Result<Attr> {
+    pub fn symlink(&self, p: &Principal, dir: InodeId, name: &[u8], target: &[u8]) -> Result<Attr> {
         Ok(self.make(p, dir, name, Make::Symlink(target))?.0)
     }
 
@@ -679,7 +688,12 @@ where
             let mut lock = self.begin()?;
             let (parent, existing) = self.with_view(|v| {
                 let parent = dir_inode(v, dir)?;
-                perm::require(p, &parent, perm::X, "search permission denied on the directory")?;
+                perm::require(
+                    p,
+                    &parent,
+                    perm::X,
+                    "search permission denied on the directory",
+                )?;
                 validate_name(name, NameUse::NewName)?;
                 match &what {
                     Make::File { mode, .. } | Make::Dir { mode } => {
@@ -788,7 +802,12 @@ where
             let (parent, target) = self.with_view(|v| {
                 let parent = dir_inode(v, dir)?;
                 let target = get_inode(v, ino)?.ok_or_else(|| stale(ino))?;
-                perm::require(p, &parent, perm::X, "search permission denied on the directory")?;
+                perm::require(
+                    p,
+                    &parent,
+                    perm::X,
+                    "search permission denied on the directory",
+                )?;
                 validate_name(name, NameUse::NewName)?;
                 if get_dirent(v, dir, name)?.is_some() {
                     return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
@@ -806,7 +825,10 @@ where
                     ));
                 }
                 if target.nlink >= LINK_MAX {
-                    return Err(Error::new(ErrorKind::TooManyLinks, "link count at its maximum"));
+                    return Err(Error::new(
+                        ErrorKind::TooManyLinks,
+                        "link count at its maximum",
+                    ));
                 }
                 Ok((parent, target))
             })?;
@@ -1080,7 +1102,12 @@ where
             let lock = self.begin()?;
             let (parent, entry, victim) = self.with_view(|v| {
                 let parent = dir_inode(v, dir)?;
-                perm::require(p, &parent, perm::X, "search permission denied on the directory")?;
+                perm::require(
+                    p,
+                    &parent,
+                    perm::X,
+                    "search permission denied on the directory",
+                )?;
                 validate_name(name, NameUse::Other)?;
                 let e = get_dirent(v, dir, name)?
                     .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
@@ -1191,8 +1218,18 @@ where
             let plan = self.with_view(|v| {
                 let src_dir = dir_inode(v, sdir)?;
                 let dst_dir = dir_inode(v, ddir)?;
-                perm::require(p, &src_dir, perm::X, "search permission denied on the source")?;
-                perm::require(p, &dst_dir, perm::X, "search permission denied on the target")?;
+                perm::require(
+                    p,
+                    &src_dir,
+                    perm::X,
+                    "search permission denied on the source",
+                )?;
+                perm::require(
+                    p,
+                    &dst_dir,
+                    perm::X,
+                    "search permission denied on the target",
+                )?;
                 validate_name(sname, NameUse::Other)?;
                 validate_name(dname, NameUse::NewName)?;
                 let src = get_dirent(v, sdir, sname)?
@@ -1229,7 +1266,12 @@ where
                     None => None,
                 };
                 if moved_is_dir && sdir != ddir {
-                    perm::require(p, &moved, perm::W, "write permission denied on the moved directory")?;
+                    perm::require(
+                        p,
+                        &moved,
+                        perm::W,
+                        "write permission denied on the moved directory",
+                    )?;
                 }
                 if let Some((d, target)) = &replaced {
                     match (moved_is_dir, target.file_type) {
