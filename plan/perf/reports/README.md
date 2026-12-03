@@ -36,6 +36,32 @@ Not a NeroFS measurement: the workload is the advisor's built-in generator.
 
 Scratch directories two levels below each store mount, for example
 `/srv/nerofs/journal/advisor-scratch/run`, so the per-store attribution has real evidence and the
-`advisor-scratch` trees are removed afterwards. **Pending:** the lab was not quiet for 30 minutes:
-another lane's fuzz runs kept load1 at 1.0. The run needs load1 below 1.0, no other build, test or
-fuzz run, and no `~/BENCH-RUNNING`.
+`advisor-scratch` trees are removed afterwards.
+
+Run `20261203T161215Z-lab-store-disks`: release build of commit `d960216`, `--workload
+journal-mixed --fio quick --duration 60`, default byte cap (1 GiB per store), scratch on
+`/srv/nerofs/{journal,metadata,data}/advisor-scratch/run` (three separate virtual disks); the
+`advisor-scratch` trees were removed afterwards. Quiet check: the first attempt at 16:07 UTC was
+refused (load1 1.48, the residue of the build and test gate on the same VM); the second, five
+minutes later, passed (load1 0.01, no `~/BENCH-RUNNING`, outside 22:00-23:45 UTC) and the run
+started at 16:12 UTC.
+
+Verdict on the store disks: **the three disks look alike, and fsync latency is the one finding
+worth acting on.** `disk.journal_fsync` fires with Medium confidence on the journal disk: fsync p99
+2.5 ms against the 2 ms threshold (p50 1.5 ms, 647 ops/s), volatile write cache. The metadata disk
+(p99 3.0 ms, p50 1.5 ms) and the data disk (p99 2.5 ms, p50 1.5 ms) behave the same, so the journal
+disk is not slower than the others; the rule only looks at the journal. Confidence is Medium, not
+High, because the second signal is absent: the journal device's write await under load was 0.34 ms,
+below the 5 ms limit. Each store is a QEMU virtual SCSI disk with a write-back (volatile) cache, so
+a p50 of 1.5 ms is the host's flush cost; whether the host disk has power-loss protection cannot be
+seen from the guest. The report still lists "keep the journal on a device of its own" as its first
+recommendation although the lab already has one disk per store: that advice is generic and does not
+check the layout.
+
+`disk.saturated` fires at Low with no store named: PSI io full 47.9 %, but every store disk is busy
+and fast (utilisation 94 %, queue 2.8 to 2.9, read/write await 0.1/0.3 ms). That is the advisor's
+own generator keeping three disks busy, not a backlog, and the finding recommends only a
+measurement. All three stores reached the byte cap 23.5 to 24.2 s into the load, so the rest of the
+60 s window no longer matched the named workload (the report says so). Not a NeroFS measurement:
+the workload is the advisor's built-in generator, and the three stores were loaded at the same
+time, so the figures do not isolate one disk from the others.
