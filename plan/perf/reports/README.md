@@ -36,6 +36,6 @@ Not a NeroFS measurement: the workload is the advisor's built-in generator.
 
 Scratch directories two levels below each store mount, for example
 `/srv/nerofs/journal/advisor-scratch/run`, so the per-store attribution has real evidence and the
-`advisor-scratch` trees are removed afterwards. **Pending:** the lab was not quiet (see
-`plan/perf/WP-PA1.md` fix round report); the run needs load1 below 1.0, no other build, test or
+`advisor-scratch` trees are removed afterwards. **Pending:** the lab was not quiet for 30 minutes:
+another lane's fuzz runs kept load1 at 1.0. The run needs load1 below 1.0, no other build, test or
 fuzz run, and no `~/BENCH-RUNNING`.
