@@ -239,6 +239,7 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "nerofs-core",
+ "rustix",
  "tokio",
  "tracing",
 ]

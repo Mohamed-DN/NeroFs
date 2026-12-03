@@ -60,6 +60,8 @@ pub struct RecordDecoder {
     record: Vec<u8>,
     fragments: usize,
     ready: VecDeque<Vec<u8>>,
+    completed: u64,
+    max_record: usize,
     failed: Option<RecordError>,
 }
 
@@ -79,6 +81,8 @@ impl RecordDecoder {
             record: Vec::new(),
             fragments: 0,
             ready: VecDeque::new(),
+            completed: 0,
+            max_record: MAX_RECORD_BYTES,
             failed: None,
         }
     }
@@ -138,7 +142,7 @@ impl RecordDecoder {
         if self.fragments > MAX_FRAGMENTS {
             return Err(RecordError::TooManyFragments);
         }
-        if self.record.len().saturating_add(len) > MAX_RECORD_BYTES {
+        if self.record.len().saturating_add(len) > self.max_record {
             return Err(RecordError::RecordTooLarge);
         }
         if len == 0 {
@@ -157,7 +161,21 @@ impl RecordDecoder {
         if last {
             self.ready.push_back(std::mem::take(&mut self.record));
             self.fragments = 0;
+            self.completed = self.completed.saturating_add(1);
         }
+    }
+
+    /// Lowers (or restores) the largest record accepted, never above [`MAX_RECORD_BYTES`]. It
+    /// applies to fragment headers read from now on.
+    pub fn set_max_record(&mut self, max: usize) {
+        self.max_record = max.min(MAX_RECORD_BYTES);
+    }
+
+    /// How many records have been completed so far. The connection driver restarts the record
+    /// deadline whenever this grows: the deadline is per record, not per connection (R-MB2-6).
+    #[must_use]
+    pub fn completed_records(&self) -> u64 {
+        self.completed
     }
 
     /// The next complete record, if any.

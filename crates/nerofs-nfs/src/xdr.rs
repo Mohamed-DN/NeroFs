@@ -496,6 +496,45 @@ mod tests {
         assert_eq!(XdrWriter::new().finish_record(), Err(XdrError::Oversize));
     }
 
+    /// The kinds the first property test leaves out: i32, fixed-length opaque and arrays (L-9).
+    #[test]
+    fn signed_fixed_and_array_values_round_trip_and_every_truncation_fails() {
+        let mut rng = SeededRng::new(0x5eed_0002);
+        for _ in 0..5_000 {
+            let a = rng.next_u64().unwrap();
+            let fixed_len = usize::try_from(rng.next_u64().unwrap() % 20).unwrap();
+            let fixed: Vec<u8> = (0..fixed_len).map(|i| (a >> (i % 8)) as u8).collect();
+            let count = usize::try_from(rng.next_u64().unwrap() % 9).unwrap();
+            let items: Vec<u32> = (0..count).map(|i| (a >> i) as u32).collect();
+            let mut w = XdrWriter::new();
+            w.i32(a as i32).fixed_opaque(&fixed);
+            w.u32(u32::try_from(count).unwrap());
+            for it in &items {
+                w.u32(*it);
+            }
+            let bytes = w.finish().unwrap();
+            let read = |data: &[u8]| -> Result<(), super::XdrError> {
+                let mut r = XdrReader::new(data);
+                assert_eq!(r.i32()?, a as i32);
+                assert_eq!(r.fixed_opaque(fixed_len)?, &fixed[..]);
+                let n = r.array_len(8, 4)?;
+                assert_eq!(n, count);
+                for it in &items {
+                    assert_eq!(r.u32()?, *it);
+                }
+                r.finish()
+            };
+            read(&bytes).unwrap();
+            for cut in 0..bytes.len() {
+                assert!(
+                    read(&bytes[..cut]).is_err(),
+                    "prefix {cut} of {}",
+                    bytes.len()
+                );
+            }
+        }
+    }
+
     /// A random value of every XDR kind, written and read back.
     #[test]
     fn random_values_round_trip_and_every_truncation_fails() {

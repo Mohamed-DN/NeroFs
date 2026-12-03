@@ -25,6 +25,7 @@ pub mod program;
 pub mod record;
 pub mod rpc;
 pub mod rpcbind;
+pub mod secure_file;
 pub mod xdr;
 
 pub use conn::{CloseReason, ConnOptions, serve_connection};

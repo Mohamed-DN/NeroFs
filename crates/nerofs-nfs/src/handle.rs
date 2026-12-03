@@ -5,11 +5,11 @@
 //! NFS file handles with a MAC (PC-1, TM-AC-03, WP-MB2 R-MB2-11).
 //!
 //! ```text
-//! layout_version u8 (= 1) | key_id u8 | dataset_id [16] | inode u64 BE | generation u32 BE | mac [16]
+//! layout_version u8 (= 2) | key_id u8 | dataset_id [16] | export_id u32 BE | inode u64 BE | generation u32 BE | mac [16]
 //! ```
 //!
-//! `mac` is HMAC-SHA-256 (aws-lc-rs) over the label `NeroFS NFS handle v1` and the first 30
-//! bytes, truncated to 16 bytes. A handle that is not exactly 46 bytes, has another layout
+//! `mac` is HMAC-SHA-256 (aws-lc-rs) over the label `NeroFS NFS handle v2` and the first 34
+//! bytes, truncated to 16 bytes. A handle that is not exactly 50 bytes, has another layout
 //! version or an unknown key id, names an unknown dataset, or whose MAC does not verify is
 //! [`HandleError`] (answered `NFS3ERR_BADHANDLE`, never `STALE`). The keys of a dataset live in a
 //! 0600 file (`<metadata_dir>/nfs-handle-keys`); the first key signs, all of them verify
@@ -17,19 +17,19 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{Read, Write};
+
 use std::path::Path;
 use std::sync::Arc;
 
-use aws_lc_rs::{constant_time, hmac};
+use aws_lc_rs::{constant_time, digest, hmac};
 use nerofs_core::id::{DatasetId, Generation, InodeId};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 
 /// Size of an encoded handle in bytes (at most 64, RFC 1813 `NFS3_FHSIZE`).
-pub const HANDLE_LEN: usize = 46;
+pub const HANDLE_LEN: usize = 50;
 /// The layout version this code writes and accepts.
-pub const HANDLE_VERSION: u8 = 1;
+pub const HANDLE_VERSION: u8 = 2;
 /// Bytes of MAC kept.
 pub const MAC_LEN: usize = 16;
 /// Most keys in a key file.
@@ -39,14 +39,31 @@ pub const KEY_LEN: usize = 32;
 /// The file name of the key file inside a dataset's metadata directory.
 pub const KEY_FILE_NAME: &str = "nfs-handle-keys";
 
-const LABEL: &[u8] = b"NeroFS NFS handle v1";
+const LABEL: &[u8] = b"NeroFS NFS handle v2";
 const SIGNED_LEN: usize = HANDLE_LEN - MAC_LEN;
+
+/// The id an export carries in every handle it issues (R-MB2-20): the first four bytes, big-endian,
+/// of SHA-256(`"nerofs-export-id-v1"` followed by the export name).
+#[must_use]
+pub fn export_id(name: &str) -> u32 {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(b"nerofs-export-id-v1");
+    ctx.update(name.as_bytes());
+    let d = ctx.finish();
+    let mut first = [0u8; 4];
+    for (dst, src) in first.iter_mut().zip(d.as_ref().iter()) {
+        *dst = *src;
+    }
+    u32::from_be_bytes(first)
+}
 
 /// What a verified handle names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileHandle {
     /// The dataset.
     pub dataset: DatasetId,
+    /// The export the handle was issued under (R-MB2-20): its id, see [`export_id`].
+    pub export: u32,
     /// The inode.
     pub ino: InodeId,
     /// The inode's generation.
@@ -224,6 +241,7 @@ impl HandleKeys {
         signed.push(HANDLE_VERSION);
         signed.push(self.signing_id());
         signed.extend_from_slice(&handle.dataset.to_bytes());
+        signed.extend_from_slice(&handle.export.to_be_bytes());
         signed.extend_from_slice(&handle.ino.to_be_bytes());
         signed.extend_from_slice(&handle.generation.get().to_be_bytes());
         if let Some(key) = self.keys.first() {
@@ -256,6 +274,7 @@ impl HandleKeys {
         let ino = InodeId::new(parts.ino).ok_or(HandleError::ZeroInode)?;
         Ok(FileHandle {
             dataset: parts.dataset,
+            export: parts.export,
             ino,
             generation: Generation::new(parts.generation),
         })
@@ -267,6 +286,7 @@ struct Parts<'a> {
     mac: &'a [u8],
     key_id: u8,
     dataset: DatasetId,
+    export: u32,
     ino: u64,
     generation: u32,
 }
@@ -282,7 +302,10 @@ fn split_handle(bytes: &[u8]) -> std::result::Result<Parts<'_>, HandleError> {
     }
     let (&key_id, rest) = rest.split_first().ok_or(HandleError::BadLength)?;
     let (dataset, rest) = rest.split_at_checked(16).ok_or(HandleError::BadLength)?;
+    let (export, rest) = rest.split_at_checked(4).ok_or(HandleError::BadLength)?;
     let (ino, rest) = rest.split_at_checked(8).ok_or(HandleError::BadLength)?;
+    let mut x = [0u8; 4];
+    x.copy_from_slice(export);
     let mut d = [0u8; 16];
     d.copy_from_slice(dataset);
     let mut i = [0u8; 8];
@@ -294,6 +317,7 @@ fn split_handle(bytes: &[u8]) -> std::result::Result<Parts<'_>, HandleError> {
         mac,
         key_id,
         dataset: DatasetId::from_bytes(d),
+        export: u32::from_be_bytes(x),
         ino: u64::from_be_bytes(i),
         generation: u32::from_be_bytes(g),
     })
@@ -355,13 +379,11 @@ impl HandleRegistry {
     }
 }
 
-fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
-    Error::new(ErrorKind::Io, format!("{what} {}", path.display())).with_source(e)
-}
-
 /// Reads the key file at `path`, or creates it with one random key (id 1) when it does not exist
-/// (R-MB2-11). An existing file must be a regular file (not a symlink) with no group or other
-/// permission bits and must parse.
+/// (R-MB2-11). An existing file must pass [`crate::secure_file::read_private_file`] (regular
+/// file, not a symlink, owned by the server's user, mode 0600, in a directory that group and others
+/// cannot write) and must parse. A new file is created atomically (temporary file, sync, link,
+/// directory sync), so a crash never leaves a short key file.
 ///
 /// # Errors
 ///
@@ -369,17 +391,28 @@ fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
 /// message names the path and the rule, never a key byte).
 #[cfg(unix)]
 pub fn load_or_create_keys(path: &Path, rng: &mut dyn Rng) -> Result<HandleKeys> {
+    use crate::secure_file::{Created, create_private_file};
+
     for _ in 0..2 {
         match std::fs::symlink_metadata(path) {
             Ok(_) => return read_key_file(path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_error("cannot inspect", path, e)),
+            Err(e) => {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!("cannot inspect {}", path.display()),
+                )
+                .with_source(e));
+            }
         }
-        match create_key_file(path, rng) {
-            Ok(keys) => return Ok(keys),
+        let mut key = [0u8; KEY_LEN];
+        rng.fill_bytes(&mut key)?;
+        let text = format!("1 {}\n", encode_hex(&key));
+        match create_private_file(path, text.as_bytes())? {
+            // Read it back through the same checks as every later start.
+            Created::Yes => return read_key_file(path),
             // Someone created it between the check and the create: read what they wrote.
-            Err(CreateError::Exists) => {}
-            Err(CreateError::Other(e)) => return Err(e),
+            Created::AlreadyExisted => {}
         }
     }
     Err(Error::new(
@@ -393,76 +426,9 @@ pub fn load_or_create_keys(path: &Path, rng: &mut dyn Rng) -> Result<HandleKeys>
 
 #[cfg(unix)]
 fn read_key_file(path: &Path) -> Result<HandleKeys> {
-    use std::os::unix::fs::MetadataExt;
-
-    let md = std::fs::symlink_metadata(path).map_err(|e| io_error("cannot inspect", path, e))?;
-    if !md.file_type().is_file() {
-        return Err(bad_file(format!(
-            "{}: the handle key file must be a regular file, not a symlink or directory",
-            path.display()
-        )));
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .open(path)
-        .map_err(|e| io_error("cannot open", path, e))?;
-    let md = file
-        .metadata()
-        .map_err(|e| io_error("cannot inspect", path, e))?;
-    if md.mode() & 0o077 != 0 {
-        return Err(bad_file(format!(
-            "{}: the handle key file is accessible by group or others (mode {:o}); run chmod 600 on it",
-            path.display(),
-            md.mode() & 0o7777
-        )));
-    }
-    let mut text = String::new();
-    // Four lines of 67 bytes fit comfortably; one byte more than the limit shows a bad file.
-    Read::by_ref(&mut file)
-        .take(4096)
-        .read_to_string(&mut text)
-        .map_err(|e| io_error("cannot read", path, e))?;
+    // Four lines of 67 bytes fit comfortably in 4096.
+    let text = crate::secure_file::read_private_file(path, 4096)?;
     HandleKeys::parse(&text).map_err(|e| bad_file(format!("{}: {}", path.display(), e.message())))
-}
-
-#[cfg(unix)]
-enum CreateError {
-    Exists,
-    Other(Error),
-}
-
-#[cfg(unix)]
-fn create_key_file(path: &Path, rng: &mut dyn Rng) -> std::result::Result<HandleKeys, CreateError> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut key = [0u8; KEY_LEN];
-    rng.fill_bytes(&mut key).map_err(CreateError::Other)?;
-    let text = format!("1 {}\n", encode_hex(&key));
-    let mut file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(CreateError::Exists),
-        Err(e) => return Err(CreateError::Other(io_error("cannot create", path, e))),
-    };
-    let write = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| io_error("cannot write", path, e));
-    if let Err(e) = write {
-        // Do not leave a half-written key behind: the next start would refuse it.
-        let _ = std::fs::remove_file(path);
-        return Err(CreateError::Other(e));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| CreateError::Other(io_error("cannot sync directory of", path, e)))?;
-    }
-    HandleKeys::parse(&text).map_err(CreateError::Other)
 }
 
 /// Not available off Unix.
@@ -503,20 +469,23 @@ mod tests {
         FileHandle {
             dataset: dataset(),
             ino: InodeId::new(0x0102_0304_0506_0708).unwrap(),
+            export: 0x1122_3344,
             generation: Generation::new(0x0a0b_0c0d),
         }
     }
 
-    /// HMAC-SHA-256(key = 00 01 .. 1f, "NeroFS NFS handle v1" || first 30 bytes), first 16
-    /// bytes, computed independently with Python's `hmac` module (see the WP-MB2 report).
+    /// HMAC-SHA-256(key = 00 01 .. 1f, "NeroFS NFS handle v2" || first 34 bytes), first 16
+    /// bytes, computed independently with Python 3 `hmac.new(key, label + signed, sha256)` (not with
+    /// this code); the export id below is the id of no particular export.
     const GOLDEN: [u8; HANDLE_LEN] = [
-        0x01, 0x07, // layout version, key id 7
+        0x02, 0x07, // layout version 2, key id 7
         0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5, 0xd5,
         0xd5, // dataset
+        0x11, 0x22, 0x33, 0x44, // export id
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // inode
         0x0a, 0x0b, 0x0c, 0x0d, // generation
-        0x43, 0x7e, 0x43, 0xe9, 0xe4, 0xc2, 0x3f, 0xf5, 0xaa, 0xa7, 0xaa, 0x9d, 0x15, 0x8c, 0x73,
-        0xb1, // mac
+        0xac, 0x11, 0x0a, 0x33, 0x5b, 0x4c, 0xc3, 0xaf, 0x36, 0xc3, 0x24, 0x92, 0x69, 0x9b, 0x0d,
+        0x1d, // mac
     ];
 
     #[test]
@@ -560,13 +529,13 @@ mod tests {
     fn error_reasons() {
         let keys = HandleKeys::from_single(7, &KEY);
         let mut v = GOLDEN;
-        v[0] = 2;
+        v[0] = 1;
         assert_eq!(keys.decode(&v), Err(HandleError::BadVersion));
         let mut v = GOLDEN;
         v[1] = 8;
         assert_eq!(keys.decode(&v), Err(HandleError::UnknownKey));
         let mut v = GOLDEN;
-        v[45] ^= 1;
+        v[HANDLE_LEN - 1] ^= 1;
         assert_eq!(keys.decode(&v), Err(HandleError::BadMac));
     }
 
@@ -603,14 +572,37 @@ mod tests {
 
     #[test]
     fn inode_zero_is_refused_even_with_a_valid_mac() {
-        // Sign a handle whose inode is 0 by hand: the encoder cannot make one (InodeId is
-        // non-zero), so the check is exercised through the keys directly.
+        // Sign a handle whose inode is 0 by hand (the encoder cannot make one: InodeId is
+        // non-zero), then check that decode reaches the ZeroInode branch: the MAC verifies.
         let keys = HandleKeys::from_single(7, &KEY);
         let mut bytes = keys.encode(&handle());
-        bytes[18..26].fill(0);
-        // The MAC no longer matches, so this is BadMac; the zero-inode branch is for a valid MAC
-        // over zero, which only a holder of the key could produce.
-        assert!(keys.decode(&bytes).is_err());
+        bytes[22..30].fill(0);
+        let mac = HandleKeys::mac(&keys.keys[0].key, &bytes[..HANDLE_LEN - 16]);
+        bytes[HANDLE_LEN - 16..].copy_from_slice(&mac);
+        assert_eq!(keys.decode(&bytes), Err(HandleError::ZeroInode));
+    }
+
+    #[test]
+    fn the_export_id_is_covered_by_the_mac_and_derived_from_the_name() {
+        use super::export_id;
+        // SHA-256("nerofs-export-id-v1" || name), first 4 bytes: computed with Python 3 hashlib.
+        assert_eq!(export_id("proj"), 0x6ca5_c8b9);
+        assert_eq!(export_id("pub"), 0x04e3_c59f);
+        assert_eq!(export_id("tank"), 0x2888_72f9);
+        let keys = HandleKeys::from_single(7, &KEY);
+        for bit in 0..32 {
+            let mut forged = GOLDEN;
+            forged[18 + bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(keys.decode(&forged), Err(HandleError::BadMac), "bit {bit}");
+        }
+        let other = FileHandle {
+            export: export_id("proj"),
+            ..handle()
+        };
+        assert_eq!(
+            keys.decode(&keys.encode(&other)).unwrap().export,
+            0x6ca5_c8b9
+        );
     }
 
     #[test]
@@ -662,7 +654,7 @@ mod tests {
 
         #[test]
         fn a_missing_file_is_created_0600_and_read_back() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::secure_file::private_tempdir();
             let path = dir.path().join(KEY_FILE_NAME);
             let mut rng = SeededRng::new(1);
             let first = load_or_create_keys(&path, &mut rng).unwrap();
@@ -678,7 +670,7 @@ mod tests {
 
         #[test]
         fn a_group_readable_file_is_refused() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::secure_file::private_tempdir();
             let path = dir.path().join(KEY_FILE_NAME);
             std::fs::write(&path, format!("1 {}\n", "11".repeat(KEY_LEN))).unwrap();
             for mode in [0o640, 0o604, 0o660, 0o644] {
@@ -696,7 +688,7 @@ mod tests {
 
         #[test]
         fn a_symlink_or_directory_is_refused() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::secure_file::private_tempdir();
             let real = dir.path().join("real");
             std::fs::write(&real, format!("1 {}\n", "11".repeat(KEY_LEN))).unwrap();
             std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -711,7 +703,7 @@ mod tests {
 
         #[test]
         fn a_malformed_file_is_refused_and_not_overwritten() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::secure_file::private_tempdir();
             let path = dir.path().join(KEY_FILE_NAME);
             std::fs::write(&path, "garbage\n").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();

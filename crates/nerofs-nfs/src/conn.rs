@@ -30,6 +30,9 @@ pub const RECORD_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// An authenticated connection that sends nothing for this long is closed (R-MB2-9).
 pub const POST_AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Largest record accepted before the connection has authenticated (M-2, TM-MP-02): no MOUNT or
+/// rpcbind call is near this size, and a peer that has not mounted gets no big buffers.
+pub const PRE_AUTH_MAX_RECORD: usize = 8 * 1024;
 /// Bytes read from the socket at a time.
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -44,6 +47,8 @@ pub struct ConnOptions {
     pub write_timeout: Duration,
     /// Silence tolerated on an authenticated connection.
     pub post_auth_idle: Duration,
+    /// Largest record accepted before authentication.
+    pub pre_auth_max_record: usize,
 }
 
 impl Default for ConnOptions {
@@ -53,6 +58,7 @@ impl Default for ConnOptions {
             record_timeout: RECORD_TIMEOUT,
             write_timeout: REPLY_WRITE_TIMEOUT,
             post_auth_idle: POST_AUTH_IDLE_TIMEOUT,
+            pre_auth_max_record: PRE_AUTH_MAX_RECORD,
         }
     }
 }
@@ -159,6 +165,7 @@ where
     let mut decoder = RecordDecoder::new();
     let mut chunk = vec![0u8; READ_CHUNK];
     let mut partial_since: Option<Instant> = None;
+    let mut seen_records = 0u64;
     tokio::pin!(shutdown);
 
     let reason = 'conn: loop {
@@ -194,7 +201,11 @@ where
             );
             tasks.spawn(async move {
                 let _permit = permit;
-                match service.handle_record(&ctx, &record).await {
+                let handling = service.handle_record(&ctx, &record).await;
+                // The request is done with its bytes: do not hold up to 1 MiB while the reply
+                // waits for a slow writer (M-2).
+                drop(record);
+                match handling {
                     Handling::Reply(bytes) => {
                         // A closed queue means the writer is gone; the connection is ending.
                         let _ = tx.send(bytes).await;
@@ -244,9 +255,20 @@ where
                 let Some(bytes) = chunk.get(..n) else {
                     break CloseReason::Protocol;
                 };
+                // Before authentication only small records are accepted (M-2).
+                decoder.set_max_record(if ctx.is_authenticated() {
+                    crate::record::MAX_RECORD_BYTES
+                } else {
+                    opts.pre_auth_max_record
+                });
                 if let Err(e) = decoder.push(bytes) {
                     service.protocol_error(&ctx, "bad record marking");
                     break CloseReason::Record(e);
+                }
+                // A record completed: the next one gets its own deadline (M-1, R-MB2-6).
+                if decoder.completed_records() != seen_records {
+                    seen_records = decoder.completed_records();
+                    partial_since = None;
                 }
             }
         }

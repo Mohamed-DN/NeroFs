@@ -258,9 +258,11 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "nerofs-core",
+ "rustix",
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

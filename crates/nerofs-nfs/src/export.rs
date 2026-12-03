@@ -15,7 +15,8 @@ use nerofs_core::id::{DatasetId, Generation, InodeId};
 use nerofs_core::{Error, ErrorKind, Result};
 use tokio::sync::{Notify, Semaphore};
 
-use crate::handle::HandleRegistry;
+use crate::audit::LogLimiter;
+use crate::handle::{FileHandle, HandleError, HandleRegistry, export_id};
 use crate::rpc::SquashPolicy;
 
 /// An inode and its generation: what a handle names.
@@ -57,6 +58,8 @@ pub trait Dataset: Send + Sync + 'static {
 pub struct Export {
     /// The name the client mounts as `/<name>`.
     pub name: String,
+    /// The id every handle of this export carries (R-MB2-20); derived from the name.
+    pub id: u32,
     /// The dataset it lives in.
     pub dataset: Arc<dyn Dataset>,
     /// Path components from the dataset root.
@@ -67,10 +70,32 @@ pub struct Export {
     pub policy: SquashPolicy,
 }
 
+impl Export {
+    /// An export; its id is derived from `name` with [`export_id`].
+    #[must_use]
+    pub fn new(
+        name: String,
+        dataset: Arc<dyn Dataset>,
+        components: Vec<String>,
+        zones: Vec<String>,
+        policy: SquashPolicy,
+    ) -> Self {
+        Self {
+            id: export_id(&name),
+            name,
+            dataset,
+            components,
+            zones,
+            policy,
+        }
+    }
+}
+
 impl std::fmt::Debug for Export {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Export")
             .field("name", &self.name)
+            .field("id", &self.id)
             .field("components", &self.components)
             .field("zones", &self.zones)
             .field("policy", &self.policy)
@@ -78,19 +103,49 @@ impl std::fmt::Debug for Export {
     }
 }
 
+/// Why a handle presented by a client is not accepted (R-MB2-20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleRejection {
+    /// Not a handle this server issued: `NFS3ERR_BADHANDLE`.
+    Bad(HandleError),
+    /// A genuine handle whose export is gone, hidden from the caller's zone, or no longer in the
+    /// handle's dataset: `NFS3ERR_STALE`. The reason is for the audit log only.
+    Stale(&'static str),
+}
+
 /// Every export of the server and the handle keys of their datasets.
 #[derive(Debug)]
 pub struct ExportTable {
     exports: Vec<Export>,
     handles: Arc<HandleRegistry>,
+    stale_log: LogLimiter,
 }
 
 impl ExportTable {
     /// A table of `exports` sorted by name.
-    #[must_use]
-    pub fn new(mut exports: Vec<Export>, handles: Arc<HandleRegistry>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// `InvalidConfig` when two exports have the same id (4 bytes of a hash of the name; rename
+    /// one of them).
+    pub fn new(mut exports: Vec<Export>, handles: Arc<HandleRegistry>) -> Result<Self> {
         exports.sort_by(|a, b| a.name.cmp(&b.name));
-        Self { exports, handles }
+        for (i, a) in exports.iter().enumerate() {
+            if let Some(b) = exports.iter().skip(i + 1).find(|b| b.id == a.id) {
+                return Err(Error::new(
+                    ErrorKind::InvalidConfig,
+                    format!(
+                        "exports \"{}\" and \"{}\" have the same handle id ({:08x}); rename one of them",
+                        a.name, b.name, a.id
+                    ),
+                ));
+            }
+        }
+        Ok(Self {
+            exports,
+            handles,
+            stale_log: LogLimiter::new(),
+        })
     }
 
     /// Builds the table from the configuration; `datasets` maps dataset names to their
@@ -115,24 +170,23 @@ impl ExportTable {
                     ),
                 )
             })?;
-            exports.push(Export {
-                name: c.name.clone(),
-                dataset: Arc::clone(dataset),
-                components: c
-                    .path
+            exports.push(Export::new(
+                c.name.clone(),
+                Arc::clone(dataset),
+                c.path
                     .split('/')
                     .filter(|p| !p.is_empty())
                     .map(str::to_owned)
                     .collect(),
-                zones: c.zones.clone(),
-                policy: SquashPolicy {
+                c.zones.clone(),
+                SquashPolicy {
                     root_squash: c.root_squash,
                     anon_uid: c.anon_uid,
                     anon_gid: c.anon_gid,
                 },
-            });
+            ));
         }
-        Ok(Self::new(exports, handles))
+        Self::new(exports, handles)
     }
 
     /// The exports `zone` may see, sorted by name. This is the only way MOUNT lists or resolves
@@ -160,11 +214,75 @@ impl ExportTable {
     pub fn handles(&self) -> &HandleRegistry {
         &self.handles
     }
+
+    /// The handle of `node` as issued under `export`: it carries the export's id (R-MB2-20).
+    ///
+    /// # Errors
+    ///
+    /// [`HandleError::UnknownDataset`] when the export's dataset has no keys.
+    pub fn encode_handle(
+        &self,
+        export: &Export,
+        node: NodeRef,
+    ) -> std::result::Result<[u8; crate::handle::HANDLE_LEN], HandleError> {
+        self.handles.encode(&FileHandle {
+            dataset: export.dataset.id(),
+            export: export.id,
+            ino: node.ino,
+            generation: node.generation,
+        })
+    }
+
+    /// Verifies a handle a client presented on `ctx` and finds the export it was issued under
+    /// (R-MB2-20). The MAC must verify; then the export must exist, be visible to the
+    /// connection's zone and live in the handle's dataset, otherwise the handle is stale and an
+    /// audit event says why. The returned export carries the squash and anonymous-id policy that
+    /// applies to the call.
+    ///
+    /// # Errors
+    ///
+    /// [`HandleRejection::Bad`] (`BADHANDLE`) or [`HandleRejection::Stale`] (`STALE`).
+    pub fn decode_handle(
+        &self,
+        ctx: &ConnContext,
+        bytes: &[u8],
+    ) -> std::result::Result<(FileHandle, &Export), HandleRejection> {
+        let handle = self.handles.decode(bytes).map_err(HandleRejection::Bad)?;
+        let stale = |reason: &'static str| {
+            if let Some(suppressed_before) = self.stale_log.allow() {
+                tracing::warn!(
+                    target: "audit",
+                    event = "handle",
+                    listener = %ctx.listener,
+                    peer = %ctx.peer_ip(),
+                    zone = %ctx.zone,
+                    decision = "deny",
+                    reason,
+                    suppressed_before,
+                    "stale file handle"
+                );
+            }
+            HandleRejection::Stale(reason)
+        };
+        let Some(export) = self.exports.iter().find(|e| e.id == handle.export) else {
+            return Err(stale("export_unknown"));
+        };
+        if !export.zones.iter().any(|z| **z == *ctx.zone) {
+            return Err(stale("export_not_visible_to_zone"));
+        }
+        if export.dataset.id() != handle.dataset {
+            return Err(stale("export_dataset_mismatch"));
+        }
+        Ok((handle, export))
+    }
 }
 
 /// An NFS listener's port and the zones it serves, as rpcbind reports them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NfsEndpoint {
+    /// The address the listener is bound to (a wildcard address means "any": rpcbind then answers
+    /// with the address the caller reached it on).
+    pub ip: IpAddr,
     /// The bound TCP port.
     pub port: u16,
     /// Zones bound to the listener.
@@ -191,16 +309,21 @@ impl PortTable {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = endpoints;
     }
-
-    /// The port of the first NFS listener whose zones include `zone`.
+    /// The first NFS listener whose zones include `zone`.
     #[must_use]
-    pub fn port_for_zone(&self, zone: &str) -> Option<u16> {
+    pub fn endpoint_for_zone(&self, zone: &str) -> Option<NfsEndpoint> {
         self.endpoints
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|e| e.zones.iter().any(|z| z == zone))
-            .map(|e| e.port)
+            .cloned()
+    }
+
+    /// The port of the first NFS listener whose zones include `zone`.
+    #[must_use]
+    pub fn port_for_zone(&self, zone: &str) -> Option<u16> {
+        self.endpoint_for_zone(zone).map(|e| e.port)
     }
 }
 
@@ -446,10 +569,12 @@ mod tests {
         assert_eq!(t.port_for_zone("lan"), None);
         t.set(vec![
             NfsEndpoint {
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 port: 2049,
                 zones: vec!["lan".into()],
             },
             NfsEndpoint {
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 port: 2050,
                 zones: vec!["lan".into(), "dmz".into()],
             },

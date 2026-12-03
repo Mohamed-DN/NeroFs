@@ -24,7 +24,7 @@ use nerofs_nfs::export::{
     BlockingGate, ConnContext, Dataset, Export, ExportTable, MountTable, NfsEndpoint, NodeRef,
     PortTable, Resolved,
 };
-use nerofs_nfs::handle::{FileHandle, HandleKeys, HandleRegistry};
+use nerofs_nfs::handle::{FileHandle, HandleKeys, HandleRegistry, export_id};
 use nerofs_nfs::program::{CallCtx, ProcOutcome, Program, ProgramFuture, RpcService};
 use nerofs_nfs::record::{MAX_RECORD_BYTES, RecordError, frame};
 use nerofs_nfs::rpc::{SquashPolicy, encode_auth_sys, encode_call};
@@ -70,27 +70,27 @@ impl Dataset for FakeDataset {
 
 struct Fixture {
     handles: Arc<HandleRegistry>,
+    exports: Arc<ExportTable>,
     mounts: Arc<MountTable>,
     nfs: Arc<RpcService>,
     rpcbind: Arc<RpcService>,
 }
 
 fn export(dataset: &Arc<FakeDataset>, name: &str, path: &str, zones: &[&str]) -> Export {
-    Export {
-        name: name.to_owned(),
-        dataset: Arc::clone(dataset) as Arc<dyn Dataset>,
-        components: path
-            .split('/')
+    Export::new(
+        name.to_owned(),
+        Arc::clone(dataset) as Arc<dyn Dataset>,
+        path.split('/')
             .filter(|p| !p.is_empty())
             .map(str::to_owned)
             .collect(),
-        zones: zones.iter().map(|z| (*z).to_owned()).collect(),
-        policy: SquashPolicy {
+        zones.iter().map(|z| (*z).to_owned()).collect(),
+        SquashPolicy {
             root_squash: true,
             anon_uid: 65534,
             anon_gid: 65534,
         },
-    }
+    )
 }
 
 fn fixture() -> Fixture {
@@ -102,31 +102,41 @@ fn fixture() -> Fixture {
     let mut handles = HandleRegistry::new();
     handles.insert(dataset_id(), Arc::new(HandleKeys::from_single(1, &KEY)));
     let handles = Arc::new(handles);
-    let exports = Arc::new(ExportTable::new(
-        vec![
-            export(&dataset, "proj", "/sub", &["lan"]),
-            export(&dataset, "pub", "/", &["lan", "lab"]),
-            export(&dataset, "secret", "/", &["lab"]),
-            export(&dataset, "afile", "/file", &["lan"]),
-            export(&dataset, "gone", "/missing", &["lan"]),
-        ],
-        Arc::clone(&handles),
-    ));
+    let exports = Arc::new(
+        ExportTable::new(
+            vec![
+                export(&dataset, "proj", "/sub", &["lan"]),
+                export(&dataset, "pub", "/", &["lan", "lab"]),
+                export(&dataset, "secret", "/", &["lab"]),
+                export(&dataset, "afile", "/file", &["lan"]),
+                export(&dataset, "gone", "/missing", &["lan"]),
+            ],
+            Arc::clone(&handles),
+        )
+        .unwrap(),
+    );
     let mounts = Arc::new(MountTable::new());
     let ports = Arc::new(PortTable::new());
     ports.set(vec![
         NfsEndpoint {
+            ip: std::net::IpAddr::from([127, 0, 0, 1]),
             port: 2049,
             zones: vec!["lan".to_owned()],
         },
         NfsEndpoint {
+            ip: std::net::IpAddr::from([127, 0, 0, 1]),
             port: 2050,
             zones: vec!["lab".to_owned()],
         },
     ]);
-    let mount = MountProgram::new(exports, Arc::clone(&mounts), BlockingGate::default());
+    let mount = MountProgram::new(
+        Arc::clone(&exports),
+        Arc::clone(&mounts),
+        BlockingGate::default(),
+    );
     Fixture {
         handles,
+        exports,
         mounts,
         nfs: Arc::new(RpcService::new(vec![
             Arc::new(mount),
@@ -183,6 +193,7 @@ fn opts() -> ConnOptions {
         record_timeout: Duration::from_millis(300),
         write_timeout: Duration::from_millis(300),
         post_auth_idle: Duration::from_millis(300),
+        pre_auth_max_record: 8 * 1024,
     }
 }
 
@@ -414,16 +425,17 @@ async fn mnt_returns_the_verified_root_handle_and_authenticates() {
     let mut c = connect(&f.nfs, "lan", opts(), 4096);
     let reply = ask(&mut c, &call(1, MOUNT, 3, 1, &string_arg(b"/proj"))).await;
     let results = success_results(&reply, 1);
-    // MNT3_OK, fhandle3 (46 bytes + 2 padding), one flavour: AUTH_SYS.
-    assert_eq!(results.len(), 4 + 4 + 48 + 8);
-    assert_eq!(results[..8], [0, 0, 0, 0, 0, 0, 0, 46]);
-    assert_eq!(results[54..56], [0, 0]);
-    assert_eq!(results[56..], [0, 0, 0, 1, 0, 0, 0, 1]);
-    let fh = f.handles.decode(&results[8..54]).unwrap();
+    // MNT3_OK, fhandle3 (50 bytes, no padding needed... 2 added), one flavour: AUTH_SYS.
+    assert_eq!(results.len(), 4 + 4 + 52 + 8);
+    assert_eq!(results[..8], [0, 0, 0, 0, 0, 0, 0, 50]);
+    assert_eq!(results[58..60], [0, 0]);
+    assert_eq!(results[60..], [0, 0, 0, 1, 0, 0, 0, 1]);
+    let fh = f.handles.decode(&results[8..58]).unwrap();
     assert_eq!(
         fh,
         FileHandle {
             dataset: dataset_id(),
+            export: export_id("proj"),
             ino: InodeId::new(7).unwrap(),
             generation: Generation::new(3),
         }
@@ -433,7 +445,7 @@ async fn mnt_returns_the_verified_root_handle_and_authenticates() {
     let reply = ask(&mut c, &call(2, MOUNT, 3, 1, &string_arg(b"/pub/"))).await;
     let results = success_results(&reply, 2);
     assert_eq!(
-        f.handles.decode(&results[8..54]).unwrap().ino,
+        f.handles.decode(&results[8..58]).unwrap().ino,
         InodeId::ROOT
     );
     assert_eq!(c.auth_calls.load(Ordering::SeqCst), 1, "the hook runs once");
@@ -889,4 +901,300 @@ async fn the_peer_closing_after_its_requests_still_gets_the_replies() {
     c.client.read_to_end(&mut got).await.unwrap();
     assert_eq!(got.len(), 2 * 28);
     assert_eq!(c.done.await.unwrap(), CloseReason::PeerClosed);
+}
+
+// ---------------------------------------------------------------------------------------------
+// MB-2a fix round 1: M-1 (per-record deadline) and M-2 (pre-authentication record size)
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pipelined_records_cut_mid_record_never_trip_the_record_deadline() {
+    let f = fixture();
+    let mut c = connect(&f.nfs, "lan", opts(), 64 * 1024);
+    // 50 NULL calls in one stream, written in chunks whose size is not a multiple of the record
+    // size, so every write ends inside a record. The stream lasts about 1 s, more than three
+    // times the 300 ms record deadline: each record completes quickly, so nothing may close.
+    let one = call(1, MOUNT, 3, 0, &[]);
+    let stream: Vec<u8> = (0..50).flat_map(|_| one.clone()).collect();
+    assert_ne!(one.len() % 7, 0);
+    let started = std::time::Instant::now();
+    for piece in stream.chunks(one.len() * 2 / 3 + 1) {
+        c.client.write_all(piece).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        started.elapsed() > Duration::from_millis(900),
+        "the stream must outlast the deadline"
+    );
+    assert!(!c.done.is_finished(), "the connection was closed");
+    for _ in 0..50 {
+        let reply = read_record(&mut c.client).await;
+        assert_eq!(reply.len(), 28);
+    }
+    drop(c.client);
+    assert_eq!(c.done.await.unwrap(), CloseReason::PeerClosed);
+}
+
+#[tokio::test]
+async fn before_authentication_only_small_records_are_accepted() {
+    let f = fixture();
+    // An unauthenticated connection: a record over the pre-auth cap is refused at its header.
+    let mut c = connect(&f.nfs, "lan", opts(), 64 * 1024);
+    c.client
+        .write_all(&0x8000_2001u32.to_be_bytes()) // 8 KiB + 1
+        .await
+        .unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(5), &mut c.done)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reason, CloseReason::Record(RecordError::RecordTooLarge));
+    // After a MNT the full limit applies: a 9 KiB record is read and answered
+    // (GARBAGE_ARGS for a NULL call with arguments).
+    let mut c = connect(&f.nfs, "lan", opts(), 64 * 1024);
+    ask(&mut c, &call(1, MOUNT, 3, 1, &string_arg(b"/pub"))).await;
+    let big = call(2, MOUNT, 3, 0, &vec![0u8; 9 * 1024]);
+    let reply = ask(&mut c, &big).await;
+    assert_eq!(reply, accepted_error(2, 4, &[]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// R-MB2-20: handles are bound to their export; L-6: GETADDR names the listener's own address
+// ---------------------------------------------------------------------------------------------
+
+fn conn_ctx(zone: &str) -> ConnContext {
+    ConnContext::new(
+        SocketAddr::from(([10, 0, 0, 5], 40_000)),
+        SocketAddr::from(([127, 0, 0, 1], 2049)),
+        zone.into(),
+        "nfs-lan".into(),
+        || {},
+    )
+}
+
+#[test]
+fn a_handle_is_only_good_for_its_export_in_a_zone_that_sees_it() {
+    use nerofs_nfs::export::HandleRejection;
+    use nerofs_nfs::handle::HandleError;
+
+    let f = fixture();
+    let root = NodeRef {
+        ino: InodeId::new(7).unwrap(),
+        generation: Generation::new(3),
+    };
+    let proj = f.exports.find_visible("lan", "proj").unwrap();
+    let bytes = f.exports.encode_handle(proj, root).unwrap();
+    // The caller's zone sees the export: accepted, with the export's own policy.
+    let (fh, found) = f.exports.decode_handle(&conn_ctx("lan"), &bytes).unwrap();
+    assert_eq!(found.name, "proj");
+    assert_eq!(fh.export, export_id("proj"));
+    assert!(found.policy.root_squash);
+    // The same bytes from a zone that does not see `proj` are stale, not "bad": the MAC is fine.
+    assert_eq!(
+        f.exports
+            .decode_handle(&conn_ctx("lab"), &bytes)
+            .unwrap_err(),
+        HandleRejection::Stale("export_not_visible_to_zone")
+    );
+    assert_eq!(
+        f.exports
+            .decode_handle(&conn_ctx("nowhere"), &bytes)
+            .unwrap_err(),
+        HandleRejection::Stale("export_not_visible_to_zone")
+    );
+    // A genuine, correctly signed handle for an export id that does not exist (an export that
+    // was removed from the configuration) is stale.
+    let keys = HandleKeys::from_single(1, &KEY);
+    let gone = keys.encode(&FileHandle {
+        dataset: dataset_id(),
+        export: export_id("removed"),
+        ino: root.ino,
+        generation: root.generation,
+    });
+    assert_eq!(
+        f.exports
+            .decode_handle(&conn_ctx("lan"), &gone)
+            .unwrap_err(),
+        HandleRejection::Stale("export_unknown")
+    );
+    // Forged or foreign bytes are BADHANDLE.
+    let mut forged = bytes;
+    forged[20] ^= 1;
+    assert_eq!(
+        f.exports
+            .decode_handle(&conn_ctx("lan"), &forged)
+            .unwrap_err(),
+        HandleRejection::Bad(HandleError::BadMac)
+    );
+    // A handle of one export is not accepted as another's: only the id inside decides, and it is
+    // covered by the MAC, so editing it fails.
+    let mut edited = bytes;
+    edited[18..22].copy_from_slice(&export_id("pub").to_be_bytes());
+    assert_eq!(
+        f.exports
+            .decode_handle(&conn_ctx("lan"), &edited)
+            .unwrap_err(),
+        HandleRejection::Bad(HandleError::BadMac)
+    );
+}
+
+#[test]
+fn two_exports_with_the_same_id_are_refused_and_an_export_of_another_dataset_is_stale() {
+    use nerofs_nfs::export::HandleRejection;
+
+    let f = fixture();
+    // The id depends on the name only: the same name twice collides.
+    let dataset = Arc::new(FakeDataset {
+        nodes: HashMap::new(),
+    });
+    let e = ExportTable::new(
+        vec![
+            export(&dataset, "same", "/", &["lan"]),
+            export(&dataset, "same", "/", &["lan"]),
+        ],
+        Arc::clone(&f.handles),
+    )
+    .unwrap_err();
+    assert!(e.message().contains("same handle id"), "{}", e.message());
+    // A handle that names a dataset the export does not live in is stale.
+    let other = DatasetId::from_bytes([0x77; 16]);
+    let mut reg = HandleRegistry::new();
+    reg.insert(dataset_id(), Arc::new(HandleKeys::from_single(1, &KEY)));
+    reg.insert(other, Arc::new(HandleKeys::from_single(1, &[5u8; 32])));
+    let table =
+        ExportTable::new(vec![export(&dataset, "x", "/", &["lan"])], Arc::new(reg)).unwrap();
+    let keys = HandleKeys::from_single(1, &[5u8; 32]);
+    let bytes = keys.encode(&FileHandle {
+        dataset: other,
+        export: export_id("x"),
+        ino: InodeId::ROOT,
+        generation: Generation::new(0),
+    });
+    assert_eq!(
+        table.decode_handle(&conn_ctx("lan"), &bytes).unwrap_err(),
+        HandleRejection::Stale("export_dataset_mismatch")
+    );
+}
+
+#[tokio::test]
+async fn getaddr_names_the_listeners_bound_address_unless_it_is_a_wildcard() {
+    let call_getaddr = |xid| {
+        let mut w = XdrWriter::new();
+        w.u32(NFS).u32(3).string(b"tcp").string(b"").string(b"");
+        call(xid, RPCBIND, 3, 3, &w.finish().unwrap())
+    };
+    for (bound, want) in [
+        ([192, 0, 2, 7], "192.0.2.7.8.1"),
+        // A wildcard: the address the connection arrived on (the context says 127.0.0.1).
+        ([0, 0, 0, 0], "127.0.0.1.8.1"),
+    ] {
+        let ports = Arc::new(PortTable::new());
+        ports.set(vec![NfsEndpoint {
+            ip: std::net::IpAddr::from(bound),
+            port: 2049,
+            zones: vec!["lan".to_owned()],
+        }]);
+        let svc = Arc::new(RpcService::new(vec![Arc::new(RpcbindProgram::new(ports))]));
+        let mut c = connect(&svc, "lan", opts(), 4096);
+        let r = success_results(&ask(&mut c, &call_getaddr(9)).await, 9);
+        assert_eq!(&r[4..4 + want.len()], want.as_bytes(), "{bound:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audit events (acceptance criterion 5, L-3): captured through a tracing layer
+// ---------------------------------------------------------------------------------------------
+
+mod capture {
+    use std::collections::BTreeMap;
+    use std::fmt::Debug;
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Subscriber};
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::{Layer, Registry};
+
+    /// One captured event: its target, level and fields as text.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Captured {
+        pub(crate) target: String,
+        pub(crate) fields: BTreeMap<String, String>,
+    }
+
+    #[derive(Default)]
+    struct Fields(BTreeMap<String, String>);
+
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+    }
+
+    struct Sink(Arc<Mutex<Vec<Captured>>>);
+
+    impl<S: Subscriber> Layer<S> for Sink {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(Captured {
+                target: event.metadata().target().to_owned(),
+                fields: fields.0,
+            });
+        }
+    }
+
+    /// Captures every event on this thread until the guard is dropped.
+    pub(crate) fn start() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<Captured>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Registry::default().with(Sink(Arc::clone(&events)));
+        (tracing::subscriber::set_default(subscriber), events)
+    }
+}
+
+#[tokio::test]
+async fn mnt_decisions_are_audited_with_the_reason_and_the_squashed_identity() {
+    let (_guard, events) = capture::start();
+    let f = fixture();
+    let mut lab = connect(&f.nfs, "lab", opts(), 4096);
+    let mut lan = connect(&f.nfs, "lan", opts(), 4096);
+    // Hidden from `lab`: the reply is NOENT, the audit line says why.
+    ask(&mut lab, &call(1, MOUNT, 3, 1, &string_arg(b"/proj"))).await;
+    // Missing for everybody.
+    ask(&mut lan, &call(2, MOUNT, 3, 1, &string_arg(b"/nope"))).await;
+    // Allowed, with a root AUTH_SYS credential: the audit line shows the squashed ids.
+    let root = encode_auth_sys(5, b"client", 0, 0, &[0]);
+    ask(
+        &mut lan,
+        &call_with(3, MOUNT, 1, (1, &root), &string_arg(b"/pub")),
+    )
+    .await;
+    let mounts: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.target == "audit" && e.fields.get("event").is_some_and(|v| v == "mount"))
+        .cloned()
+        .collect();
+    assert_eq!(mounts.len(), 3, "{mounts:?}");
+    let by = |export: &str| {
+        mounts
+            .iter()
+            .find(|e| e.fields.get("export").is_some_and(|v| v == export))
+            .expect("an audit event for the export")
+    };
+    let hidden = by("/proj");
+    assert_eq!(hidden.fields["decision"], "deny");
+    assert_eq!(hidden.fields["reason"], "zone_not_allowed");
+    assert_eq!(hidden.fields["zone"], "lab");
+    let missing = by("/nope");
+    assert_eq!(missing.fields["decision"], "deny");
+    assert_eq!(missing.fields["reason"], "no_such_export");
+    let allowed = by("/pub");
+    assert_eq!(allowed.fields["decision"], "allow");
+    assert_eq!(allowed.fields["uid"], "65534");
+    assert_eq!(allowed.fields["gid"], "65534");
 }

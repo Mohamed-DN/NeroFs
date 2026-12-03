@@ -139,19 +139,29 @@ impl RpcbindProgram {
         let Ok(q) = decode_getaddr(args) else {
             return ProcOutcome::GarbageArgs;
         };
-        let local = nerofs_core::net::canonical(ctx.conn.local.ip());
+        let endpoint = self.ports.endpoint_for_zone(&ctx.conn.zone);
+        // The address the NFS listener is bound to, unless it is a wildcard: then the address
+        // this very connection arrived on (L-6).
+        let local = endpoint.as_ref().map_or_else(
+            || nerofs_core::net::canonical(ctx.conn.local.ip()),
+            |e| {
+                if e.ip.is_unspecified() {
+                    nerofs_core::net::canonical(ctx.conn.local.ip())
+                } else {
+                    nerofs_core::net::canonical(e.ip)
+                }
+            },
+        );
         let family_matches = match q.netid.as_slice() {
             b"tcp" => local.is_ipv4(),
             b"tcp6" => local.is_ipv6(),
             _ => false,
         };
-        let address = if family_matches && registered(q.program, q.version) {
-            self.ports
-                .port_for_zone(&ctx.conn.zone)
-                .map(|port| universal_address(local, port))
-                .unwrap_or_default()
-        } else {
-            String::new()
+        let address = match endpoint {
+            Some(e) if family_matches && registered(q.program, q.version) => {
+                universal_address(local, e.port)
+            }
+            _ => String::new(),
         };
         let mut w = XdrWriter::new();
         w.string(address.as_bytes());

@@ -14,6 +14,8 @@ publish.workspace = true
 nerofs-core = { path = "../nerofs-core" }
 # HMAC-SHA-256 for file handles (MB-Q7; RUST_TECHNOLOGY_EVALUATION.md: the single crypto provider).
 aws-lc-rs = "1.18.1"
+# O_NOFOLLOW and the effective uid for the secret files (already a dependency of storage and journal).
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 # Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
 tracing = "=0.1.44"
 # ADR-0003: Tokio runs the protocol servers. Only the features the connection driver uses.
@@ -22,6 +24,8 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"
 [dev-dependencies]
 nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
 tempfile = "3.27.0"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["std", "registry"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 
 [lints]

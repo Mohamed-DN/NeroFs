@@ -15,9 +15,8 @@ use nerofs_core::ErrorKind;
 
 use crate::audit::{LogLimiter, printable};
 use crate::export::{BlockingGate, ExportTable, MountTable};
-use crate::handle::FileHandle;
 use crate::program::{CallCtx, ProcOutcome, Program, ProgramFuture};
-use crate::rpc::AUTH_SYS;
+use crate::rpc::{AUTH_SYS, Principal};
 use crate::xdr::{XdrReader, XdrWriter};
 
 /// The MOUNT program number.
@@ -69,6 +68,7 @@ pub struct MountProgram {
     mounts: Arc<MountTable>,
     blocking: BlockingGate,
     deny_log: LogLimiter,
+    full_log: LogLimiter,
 }
 
 impl std::fmt::Debug for MountProgram {
@@ -156,10 +156,20 @@ impl MountProgram {
             mounts,
             blocking,
             deny_log: LogLimiter::new(),
+            full_log: LogLimiter::new(),
         }
     }
 
-    fn audit_mount(&self, ctx: &CallCtx, requested: &[u8], allow: bool, reason: &str) {
+    fn audit_mount(
+        &self,
+        ctx: &CallCtx,
+        requested: &[u8],
+        allow: bool,
+        reason: &str,
+        who: Option<&Principal>,
+    ) {
+        // The identity after the export's policy: what the call would act as (L-3).
+        let (uid, gid) = (who.map(|p| p.uid), who.map(|p| p.gid));
         if allow {
             tracing::info!(
                 target: "audit",
@@ -169,6 +179,8 @@ impl MountProgram {
                 zone = %ctx.conn.zone,
                 export = %printable(requested),
                 decision = "allow",
+                uid,
+                gid,
                 "mount"
             );
         } else if let Some(suppressed_before) = self.deny_log.allow() {
@@ -180,6 +192,8 @@ impl MountProgram {
                 zone = %ctx.conn.zone,
                 export = %printable(requested),
                 decision = "deny",
+                uid,
+                gid,
                 reason,
                 suppressed_before,
                 "mount refused"
@@ -193,7 +207,7 @@ impl MountProgram {
         };
         let zone: &str = &ctx.conn.zone;
         let Some(name) = export_name_of(path) else {
-            self.audit_mount(ctx, path, false, "not_an_export_path");
+            self.audit_mount(ctx, path, false, "not_an_export_path", None);
             return status_only(stat::NOENT);
         };
         let Some(export) = self.exports.find_visible(zone, name) else {
@@ -203,9 +217,10 @@ impl MountProgram {
             } else {
                 "no_such_export"
             };
-            self.audit_mount(ctx, path, false, reason);
+            self.audit_mount(ctx, path, false, reason, None);
             return status_only(stat::NOENT);
         };
+        let who = Principal::squash(&ctx.credential, &export.policy);
         let dataset = Arc::clone(&export.dataset);
         let components = export.components.clone();
         let resolved = self
@@ -215,7 +230,7 @@ impl MountProgram {
         let node = match resolved {
             Ok(Ok(r)) if r.is_dir => r.node,
             Ok(Ok(_)) => {
-                self.audit_mount(ctx, path, false, "export_root_not_a_directory");
+                self.audit_mount(ctx, path, false, "export_root_not_a_directory", Some(&who));
                 return status_only(stat::NOTDIR);
             }
             Ok(Err(e)) => {
@@ -224,27 +239,28 @@ impl MountProgram {
                     ErrorKind::NotADirectory => (stat::NOTDIR, "export_root_not_a_directory"),
                     _ => (stat::IO, "export_root_error"),
                 };
-                self.audit_mount(ctx, path, false, reason);
+                self.audit_mount(ctx, path, false, reason, Some(&who));
                 return status_only(code);
             }
             Err(_) => {
-                self.audit_mount(ctx, path, false, "blocking_pool_failed");
+                self.audit_mount(ctx, path, false, "blocking_pool_failed", Some(&who));
                 return status_only(stat::SERVERFAULT);
             }
         };
-        let handle = FileHandle {
-            dataset: export.dataset.id(),
-            ino: node.ino,
-            generation: node.generation,
-        };
-        let Ok(bytes) = self.exports.handles().encode(&handle) else {
-            self.audit_mount(ctx, path, false, "dataset_has_no_handle_keys");
+        let Ok(bytes) = self.exports.encode_handle(export, node) else {
+            self.audit_mount(ctx, path, false, "dataset_has_no_handle_keys", Some(&who));
             return status_only(stat::SERVERFAULT);
         };
-        if !self.mounts.add(ctx.conn.peer_ip(), name) {
-            tracing::warn!(listener = %ctx.conn.listener, "mount list is full; this mount is not recorded");
+        if !self.mounts.add(ctx.conn.peer_ip(), name)
+            && let Some(suppressed_before) = self.full_log.allow()
+        {
+            tracing::warn!(
+                listener = %ctx.conn.listener,
+                suppressed_before,
+                "mount list is full; this mount is not recorded"
+            );
         }
-        self.audit_mount(ctx, path, true, "");
+        self.audit_mount(ctx, path, true, "", Some(&who));
         // A mount that succeeded ends the pre-authentication idle timeout (R-MB2-9).
         ctx.conn.authenticate();
         ProcOutcome::Results(encode_mnt_ok(&bytes, &[AUTH_SYS]))
