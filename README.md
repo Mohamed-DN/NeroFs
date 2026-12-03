@@ -20,6 +20,7 @@ promise for every acknowledged write.
 > [`plan/DECISIONS.md`](plan/DECISIONS.md).
 > How the work is staged and checked: [`docs/EXECUTION_PLAN.md`](docs/EXECUTION_PLAN.md).
 > Live status: [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md).
+> Try the NFSv3 mini beta: [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md).
 
 ---
 
