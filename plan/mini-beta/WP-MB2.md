@@ -334,6 +334,8 @@ policy beyond owner/mode checks (the VFS owns those, MB-3).
     residual of R-MB2-20 adds that renaming an export makes its handles stale and reusing an old
     name revives them under the new export's policy; N-6 the export-id collision check may move to
     `nerofs-server check` (optional).
+    Lane-wide (before the lane merges): example and test addresses use the documentation ranges
+    (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32) instead of common LAN prefixes.
 
 ## Acceptance criteria
 
