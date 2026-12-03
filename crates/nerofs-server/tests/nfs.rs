@@ -18,6 +18,7 @@ use std::path::Path;
 
 use nerofs_core::config::Config;
 use nerofs_core::id::InodeId;
+use nerofs_core::principal::Principal;
 use nerofs_nfs::record::frame;
 use nerofs_nfs::rpc::encode_call;
 use nerofs_nfs::xdr::{XdrReader, XdrWriter};
@@ -159,7 +160,7 @@ async fn zones_see_their_own_ports_exports_and_handles() {
     let attr = {
         let tank = stack.dataset("tank").expect("tank");
         tank.vfs()
-            .mkdir(InodeId::ROOT, b"proj", 0o755, 0, 0)
+            .mkdir(&Principal::root(), InodeId::ROOT, b"proj", 0o755)
             .expect("mkdir")
     };
     stack.close().expect("close");
@@ -277,8 +278,13 @@ async fn a_shutdown_after_fresh_writes_leaves_nothing_to_replay() {
     let last = {
         let vfs = running.stack.dataset("tank").expect("tank").vfs().clone();
         for i in 0..20 {
-            vfs.mkdir(InodeId::ROOT, format!("d{i}").as_bytes(), 0o755, 0, 0)
-                .expect("mkdir");
+            vfs.mkdir(
+                &Principal::root(),
+                InodeId::ROOT,
+                format!("d{i}").as_bytes(),
+                0o755,
+            )
+            .expect("mkdir");
         }
         vfs.last_lsn()
     };

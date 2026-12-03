@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use nerofs_core::config::DatasetConfig;
 use nerofs_core::id::{DatasetId, InodeId};
+use nerofs_core::principal::Principal;
 use nerofs_core::rand::OsRng;
 use nerofs_core::time::SystemClock;
 use nerofs_core::{Error, ErrorKind, Result};
@@ -214,7 +215,11 @@ impl Dataset for RealDataset {
     fn resolve(&self, components: &[String]) -> Result<Resolved> {
         let mut current = self.vfs.getattr(InodeId::ROOT)?;
         for component in components {
-            current = self.vfs.lookup(current.ino, component.as_bytes())?;
+            // The export path is walked as root: it is the administrator's configuration, not a
+            // client request (the client's own lookups carry its identity).
+            current = self
+                .vfs
+                .lookup(&Principal::root(), current.ino, component.as_bytes())?;
         }
         Ok(Resolved {
             node: NodeRef {
