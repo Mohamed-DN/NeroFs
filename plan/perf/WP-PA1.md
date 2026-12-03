@@ -99,6 +99,16 @@
   the not-slow fsync finding gets its own kind; the scrubber works on unescaped values. A data-only
   store holds no dataset marker file, so a scratch directory inside a running data store is not
   detected (rest of M4): accepted as a residual risk, stated in the crate README.
+- **R-PA1-27 Store-disk evidence (R-PA1-21 done).** Run `20261203T161215Z-lab-store-disks` on
+  the three dedicated lab disks: flush p99 journal 2.46 ms, metadata 3.0 ms, data 2.5 ms, p50
+  about 1.5 ms each, volatile write cache; `disk.journal_fsync` Medium (w_await under load 0.34 ms),
+  `disk.saturated` Low with no store named (busy but fast; measurement only). Not a NeroFS
+  measurement.
+- **R-PA1-28 Layout-aware advice.** "Give the journal its own device" is recommended only when the
+  journal shares a device with another store; with one device per store it is left out.
+- **R-PA1-29 Metadata flush too.** The flush rule evaluates the journal and the metadata stores
+  (both are on the commit path, research §2.1, §2.3) and names every store that crosses; the data
+  store's flush figures stay in the evidence only.
 - **R-PA1-24 Architecture doc accepted (N6).** The R-PA1-13 row in `docs/ARCHITECTURE.md` §6 is
   accepted by the controller: it records an existing edge and changes no rule.
 
