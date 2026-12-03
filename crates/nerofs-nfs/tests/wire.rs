@@ -639,7 +639,12 @@ async fn rpcbind_answers_only_for_a_bound_zone() {
 async fn a_reply_that_is_not_read_closes_the_connection_at_the_write_deadline() {
     let f = fixture();
     // A 64-byte pipe: the client never reads, so a later reply cannot be written.
-    let mut c = connect(&f.nfs, "lan", opts(), 64);
+    // The idle limit is long here, so it cannot win the race against the 300 ms write deadline.
+    let slow_idle = ConnOptions {
+        post_auth_idle: Duration::from_secs(5),
+        ..opts()
+    };
+    let mut c = connect(&f.nfs, "lan", slow_idle, 64);
     // Authenticate first, so the test shows the deadline holds after authentication (R-MB1-22).
     let mut request = call(1, MOUNT, 3, 1, &string_arg(b"/pub"));
     for xid in 2..12 {
@@ -1148,7 +1153,16 @@ mod capture {
     }
 
     /// Captures every event on this thread until the guard is dropped.
+    ///
+    /// A callsite that another test thread hits first, before this thread has a subscriber,
+    /// would cache "nobody is interested" for the whole process and this thread would miss its
+    /// events. A process-wide default subscriber that accepts everything (and records nothing)
+    /// makes every callsite "always", so the scoped subscriber of each test decides.
     pub(crate) fn start() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<Captured>>>) {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(Registry::default());
+        });
         let events = Arc::new(Mutex::new(Vec::new()));
         let subscriber = Registry::default().with(Sink(Arc::clone(&events)));
         (tracing::subscriber::set_default(subscriber), events)
