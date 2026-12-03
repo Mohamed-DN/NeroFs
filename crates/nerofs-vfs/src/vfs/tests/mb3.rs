@@ -1080,8 +1080,11 @@ fn statfs_and_pathconf() {
 // Format and recovery
 // ---------------------------------------------------------------------------------------------
 
+/// Engine rows and journal files, as bytes.
+type Stored = (Vec<(Vec<u8>, Vec<u8>)>, Vec<(String, Vec<u8>)>);
+
 /// Every engine row and every journal file of a stack, as bytes.
-fn stored_bytes(s: &Stack) -> (Vec<(Vec<u8>, Vec<u8>)>, Vec<(String, Vec<u8>)>) {
+fn stored_bytes(s: &Stack) -> Stored {
     use nerofs_journal::dir::{JournalDir, JournalFile};
     use nerofs_metadata::engine::ReadTxn;
     use std::ops::Bound;

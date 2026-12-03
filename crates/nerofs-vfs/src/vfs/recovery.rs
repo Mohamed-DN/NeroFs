@@ -501,6 +501,9 @@ where
             ),
         );
         let pending = overlay.bytes();
+        // A read-only open does not bump the boot counter (the engine is not written), so it
+        // reports the stored value: the same as the previous boot (G2 N-5). No binary of this lane
+        // sets an unknown `ro_compat` bit, so the case cannot arise today.
         let boot = read_boot(&engine.read()?)?;
         let inner = Inner {
             engine,
