@@ -16,6 +16,7 @@
 )]
 
 mod crash;
+mod mb3;
 mod prop;
 #[cfg(target_os = "linux")]
 mod real;
@@ -26,15 +27,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nerofs_core::id::{DatasetId, InodeId};
+use nerofs_core::principal::Principal;
 use nerofs_core::time::{Clock, ManualClock};
 use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::JournalOptions;
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::MetadataEngine;
 
-use super::{ApplierMode, Attr, DirPage, SetAttr, Vfs, VfsOptions};
+use super::{ApplierMode, Attr, DirPage, SetAttr, SetTime, Vfs, VfsOptions};
 use crate::data::DataStore;
-use crate::model::{self, Model, Op, Outcome};
+use crate::model::{self, Call, Model, Op, Outcome};
 use crate::vfs::FileType;
 
 pub(super) const DATASET: DatasetId = DatasetId::from_bytes([0x5a; 16]);
@@ -76,6 +78,7 @@ fn file_type(t: FileType) -> model::FileType {
     match t {
         FileType::Regular => model::FileType::Regular,
         FileType::Directory => model::FileType::Directory,
+        FileType::Symlink => model::FileType::Symlink,
     }
 }
 
@@ -108,9 +111,11 @@ fn to_model_page(p: DirPage) -> model::DirPage {
                 name: e.name,
                 ino: e.ino,
                 file_type: file_type(e.file_type),
+                cookie: e.cookie,
             })
             .collect(),
-        next: p.next,
+        eof: p.eof,
+        verifier: p.verifier,
     }
 }
 
@@ -121,82 +126,107 @@ fn fold<T>(r: Result<T>, ok: impl FnOnce(T) -> Outcome) -> Outcome {
     }
 }
 
-/// Runs `op` on the production VFS and folds the result like `model::apply` does.
-pub(super) fn run_vfs<E, D, S>(v: &Vfs<E, D, S>, op: &Op) -> Outcome
+fn to_set_time(t: model::SetTime) -> SetTime {
+    match t {
+        model::SetTime::Now => SetTime::Now,
+        model::SetTime::At(t) => SetTime::At(t),
+    }
+}
+
+/// Runs `call` on the production VFS and folds the result like `model::apply` does.
+pub(super) fn run_vfs<E, D, S>(v: &Vfs<E, D, S>, call: &Call) -> Outcome
 where
     E: MetadataEngine + 'static,
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
+    let p = &call.who;
     let attr = |a: Attr| Outcome::Attr(to_model_attr(&a));
-    match op {
-        Op::Lookup { dir, name } => fold(v.lookup(*dir, name), attr),
+    match &call.op {
+        Op::Lookup { dir, name } => fold(v.lookup(p, *dir, name), attr),
         Op::Getattr { ino } => fold(v.getattr(*ino), attr),
-        Op::Create {
+        Op::Access { ino, mask } => fold(v.access(p, *ino, *mask), Outcome::Granted),
+        Op::Create { dir, name, mode } => fold(v.create(p, *dir, name, *mode), attr),
+        Op::Mkdir { dir, name, mode } => fold(v.mkdir(p, *dir, name, *mode), attr),
+        Op::CreateExcl {
             dir,
             name,
             mode,
-            uid,
-            gid,
-        } => fold(v.create(*dir, name, *mode, *uid, *gid), attr),
-        Op::Mkdir {
-            dir,
-            name,
-            mode,
-            uid,
-            gid,
-        } => fold(v.mkdir(*dir, name, *mode, *uid, *gid), attr),
-        Op::Read { ino, offset, len } => fold(v.read(*ino, *offset, *len), Outcome::Data),
+            verifier,
+        } => fold(
+            v.create_exclusive(p, *dir, name, *mode, *verifier),
+            |(a, c)| Outcome::Created(to_model_attr(&a), c),
+        ),
+        Op::Symlink { dir, name, target } => fold(v.symlink(p, *dir, name, target), attr),
+        Op::Readlink { ino } => fold(v.readlink(*ino), Outcome::Target),
+        Op::Link { ino, dir, name } => fold(v.link(p, *ino, *dir, name), attr),
+        Op::Read { ino, offset, len } => fold(v.read(p, *ino, *offset, *len), Outcome::Data),
         Op::Write {
             ino,
             offset,
             data,
             class,
-        } => fold(v.write(*ino, *offset, data, *class), |w| {
+        } => fold(v.write(p, *ino, *offset, data, *class), |w| {
             Outcome::Written(w.written)
         }),
         Op::Setattr { ino, set } => fold(
             v.setattr(
+                p,
                 *ino,
                 SetAttr {
                     size: set.size,
                     mode: set.mode,
-                    atime: set.atime,
-                    mtime: set.mtime,
+                    uid: set.uid,
+                    gid: set.gid,
+                    atime: set.atime.map(to_set_time),
+                    mtime: set.mtime.map(to_set_time),
                 },
             ),
             attr,
         ),
-        Op::Unlink { dir, name } => fold(v.unlink(*dir, name), |()| Outcome::Done),
-        Op::Rmdir { dir, name } => fold(v.rmdir(*dir, name), |()| Outcome::Done),
+        Op::Unlink { dir, name } => fold(v.unlink(p, *dir, name), |()| Outcome::Done),
+        Op::Rmdir { dir, name } => fold(v.rmdir(p, *dir, name), |()| Outcome::Done),
         Op::Rename {
             sdir,
             sname,
             ddir,
             dname,
-        } => fold(v.rename(*sdir, sname, *ddir, dname), |()| Outcome::Done),
-        Op::Readdir { dir, after, limit } => fold(v.readdir(*dir, after.as_deref(), *limit), |p| {
-            Outcome::Page(to_model_page(p))
+        } => fold(v.rename(p, *sdir, sname, *ddir, dname), |()| Outcome::Done),
+        Op::Readdir {
+            dir,
+            cookie,
+            verifier,
+            limit,
+        } => fold(v.readdir(p, *dir, *cookie, *verifier, *limit), |pg| {
+            Outcome::Page(to_model_page(pg))
         }),
         Op::Sync => fold(v.sync(), |_| Outcome::Done),
     }
 }
 
-/// Whether a successful `op` was acknowledged `local-durable` (it synced every earlier record).
-pub(super) fn acks_durably(op: &Op, outcome: &Outcome) -> bool {
+/// Whether a successful call was acknowledged `local-durable` (it synced every earlier record).
+pub(super) fn acks_durably(call: &Call, outcome: &Outcome) -> bool {
     if matches!(outcome, Outcome::Err(_) | Outcome::ModelLimit) {
         return false;
     }
-    match op {
+    match &call.op {
         Op::Create { .. }
         | Op::Mkdir { .. }
+        | Op::CreateExcl { .. }
+        | Op::Symlink { .. }
+        | Op::Link { .. }
         | Op::Setattr { .. }
         | Op::Unlink { .. }
         | Op::Rmdir { .. }
         | Op::Rename { .. }
         | Op::Sync => true,
         Op::Write { class, .. } => *class == nerofs_core::durability::Durability::LocalDurable,
-        Op::Lookup { .. } | Op::Getattr { .. } | Op::Read { .. } | Op::Readdir { .. } => false,
+        Op::Lookup { .. }
+        | Op::Getattr { .. }
+        | Op::Access { .. }
+        | Op::Readlink { .. }
+        | Op::Read { .. }
+        | Op::Readdir { .. } => false,
     }
 }
 
@@ -206,12 +236,18 @@ pub(super) struct State {
     pub(super) attrs: Vec<model::Attr>,
     pub(super) files: BTreeMap<InodeId, Vec<u8>>,
     pub(super) dirs: BTreeMap<InodeId, Vec<(Vec<u8>, InodeId)>>,
+    /// Cookie of every entry, by directory, in name order.
+    pub(super) cookies: BTreeMap<InodeId, Vec<(Vec<u8>, u64)>>,
+    /// Symlink targets.
+    pub(super) links: BTreeMap<InodeId, Vec<u8>>,
 }
 
 pub(super) fn model_state(m: &Model) -> State {
     let attrs = m.all_attrs();
     let mut files = BTreeMap::new();
     let mut dirs = BTreeMap::new();
+    let mut cookies = BTreeMap::new();
+    let mut links = BTreeMap::new();
     for a in &attrs {
         if let Some(b) = m.file_bytes(a.ino) {
             files.insert(a.ino, b.to_vec());
@@ -219,51 +255,81 @@ pub(super) fn model_state(m: &Model) -> State {
         if let Some(d) = m.dir_entries(a.ino) {
             dirs.insert(a.ino, d);
         }
+        if let Some(c) = m.dir_cookies(a.ino) {
+            cookies.insert(a.ino, c);
+        }
+        if let Some(t) = m.link_target(a.ino) {
+            links.insert(a.ino, t.to_vec());
+        }
     }
-    State { attrs, files, dirs }
+    State {
+        attrs,
+        files,
+        dirs,
+        cookies,
+        links,
+    }
 }
 
-/// Reads the whole state through the public API: every inode reachable from the root.
+/// Reads the whole state through the public API: every inode reachable from the root. Hard links
+/// make an inode reachable by several names; it is read once.
 pub(super) fn vfs_state<E, D, S>(v: &Vfs<E, D, S>) -> Result<State>
 where
     E: MetadataEngine + 'static,
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
+    let root = Principal::root();
     let mut attrs = BTreeMap::new();
     let mut files = BTreeMap::new();
     let mut dirs = BTreeMap::new();
+    let mut cookies = BTreeMap::new();
+    let mut links = BTreeMap::new();
     let mut stack = vec![InodeId::ROOT];
     while let Some(ino) = stack.pop() {
+        if attrs.contains_key(&ino) {
+            continue;
+        }
         let a = v.getattr(ino)?;
         match a.file_type {
             FileType::Directory => {
                 let mut entries = Vec::new();
-                let mut after: Option<Vec<u8>> = None;
+                let mut cks = Vec::new();
+                let mut cookie = 0u64;
+                let mut verifier = 0u64;
                 loop {
-                    let page = v.readdir(ino, after.as_deref(), super::MAX_READDIR)?;
+                    let page = v.readdir(&root, ino, cookie, verifier, super::MAX_READDIR)?;
+                    verifier = page.verifier;
                     for e in &page.entries {
+                        assert!(e.cookie > cookie, "cookies must increase");
+                        cookie = e.cookie;
                         entries.push((e.name.clone(), e.ino));
+                        cks.push((e.name.clone(), e.cookie));
                         stack.push(e.ino);
                     }
-                    match page.next {
-                        Some(n) => after = Some(n),
-                        None => break,
+                    if page.eof {
+                        break;
                     }
                 }
+                entries.sort();
+                cks.sort();
                 dirs.insert(ino, entries);
+                cookies.insert(ino, cks);
             }
             FileType::Regular => {
                 let mut bytes = Vec::new();
                 let max = u32::try_from(crate::data::MAX_IO).unwrap();
                 loop {
-                    let chunk = v.read(ino, bytes.len() as u64, max)?;
+                    let chunk = v.read(&root, ino, bytes.len() as u64, max)?;
                     if chunk.is_empty() {
                         break;
                     }
                     bytes.extend_from_slice(&chunk);
                 }
                 files.insert(ino, bytes);
+            }
+            FileType::Symlink => {
+                links.insert(ino, v.readlink(ino)?);
             }
         }
         attrs.insert(ino, to_model_attr(&a));
@@ -272,11 +338,13 @@ where
         attrs: attrs.into_values().collect(),
         files,
         dirs,
+        cookies,
+        links,
     })
 }
 
-/// Number of `I` and `D` keys in an engine (for orphan checks).
-pub(super) fn engine_counts<E: MetadataEngine>(e: &E) -> (usize, usize) {
+/// Number of `I`, `D` and `R` keys in an engine (for orphan and cookie-index checks).
+pub(super) fn engine_counts<E: MetadataEngine>(e: &E) -> (usize, usize, usize) {
     use nerofs_metadata::engine::ReadTxn;
     use std::ops::Bound;
     let r = e.read().unwrap();
@@ -285,7 +353,8 @@ pub(super) fn engine_counts<E: MetadataEngine>(e: &E) -> (usize, usize) {
         .unwrap();
     let inodes = all.iter().filter(|(k, _)| k.first() == Some(&b'I')).count();
     let dirents = all.iter().filter(|(k, _)| k.first() == Some(&b'D')).count();
-    (inodes, dirents)
+    let cookies = all.iter().filter(|(k, _)| k.first() == Some(&b'R')).count();
+    (inodes, dirents, cookies)
 }
 
 /// Reads an environment variable as a count, with a default.
@@ -304,4 +373,80 @@ fn max_io_has_one_value_everywhere() {
     assert_eq!(model::MAX_READDIR, super::MAX_READDIR);
     assert_eq!(model::MAX_PARENT_STEPS, super::MAX_PARENT_STEPS);
     assert_eq!(model::MAX_FILE_SIZE, crate::record::MAX_FILE_SIZE);
+}
+
+/// Uid 0, gid 0.
+pub(super) fn root() -> Principal {
+    Principal::root()
+}
+
+/// A caller with no supplementary groups.
+pub(super) fn who(uid: u32, gid: u32) -> Principal {
+    Principal::new(uid, gid, &[]).unwrap()
+}
+/// Every journal record variant an operation can produce, as named by [`variant_of`]. `Init`
+/// and `Alloc` are not here: no workload operation produces them at a chosen moment, and
+/// `crash_during_init`, `crash_ids_never_reused` and the refill test cover every I/O call of
+/// both.
+pub(super) const VARIANTS: [&str; 15] = [
+    "create",
+    "create_excl",
+    "mkdir",
+    "symlink",
+    "link",
+    "unlink_last",
+    "unlink_survivor",
+    "rmdir",
+    "rename_plain",
+    "rename_over_file",
+    "rename_over_link",
+    "rename_over_dir",
+    "chown",
+    "setattr",
+    "write",
+];
+
+/// The journal record variant that `call` appends if the model accepts it, judged on the model
+/// before the call. A call that logs nothing (a retransmitted exclusive create, a rename onto
+/// the same inode, an empty write or setattr) has none.
+pub(super) fn variant_of(m: &Model, call: &Call) -> Option<&'static str> {
+    let root = Principal::root();
+    let entry = |dir: InodeId, name: &[u8]| m.lookup(&root, dir, name).ok();
+    Some(match &call.op {
+        Op::Create { .. } => "create",
+        Op::CreateExcl { dir, name, .. } => {
+            if entry(*dir, name).is_some() {
+                return None;
+            }
+            "create_excl"
+        }
+        Op::Mkdir { .. } => "mkdir",
+        Op::Symlink { .. } => "symlink",
+        Op::Link { .. } => "link",
+        Op::Unlink { dir, name } => match entry(*dir, name) {
+            Some(a) if a.nlink > 1 => "unlink_survivor",
+            Some(_) => "unlink_last",
+            None => return None,
+        },
+        Op::Rmdir { .. } => "rmdir",
+        Op::Rename {
+            sdir,
+            sname,
+            ddir,
+            dname,
+        } => {
+            let src = entry(*sdir, sname)?;
+            match entry(*ddir, dname) {
+                None => "rename_plain",
+                Some(d) if d.ino == src.ino => return None,
+                Some(d) if d.file_type == model::FileType::Directory => "rename_over_dir",
+                Some(d) if d.nlink > 1 => "rename_over_link",
+                Some(_) => "rename_over_file",
+            }
+        }
+        Op::Setattr { set, .. } if set.uid.is_some() || set.gid.is_some() => "chown",
+        Op::Setattr { set, .. } if *set != model::SetAttr::default() => "setattr",
+        Op::Write { data, .. } if !data.is_empty() => "write",
+        _ => return None,
+    })
 }

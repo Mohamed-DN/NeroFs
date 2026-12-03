@@ -93,7 +93,7 @@ use nerofs_storage::{
     ResolvePolicy, SyncKind,
 };
 
-use crate::data::{ApplyMode, DataStore, MAX_IO};
+use crate::data::{ApplyMode, DataSpace, DataStore, MAX_IO};
 
 /// Most descriptors kept for unsynced files; reaching it triggers an internal sync.
 pub const MAX_DIRTY_FILES: usize = 512;
@@ -480,6 +480,18 @@ impl NativeData {
 impl DataStore for NativeData {
     fn max_file_size(&self) -> u64 {
         self.max_file_size
+    }
+
+    fn space(&self) -> Result<DataSpace> {
+        let s = self.plane.statvfs()?;
+        Ok(DataSpace {
+            total_bytes: s.total_bytes,
+            free_bytes: s.free_bytes,
+            avail_bytes: s.avail_bytes,
+            total_files: s.total_files,
+            free_files: s.free_files,
+            avail_files: s.avail_files,
+        })
     }
 
     fn create_empty(&self, id: InodeId) -> Result<()> {

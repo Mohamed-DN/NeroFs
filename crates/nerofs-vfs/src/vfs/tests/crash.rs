@@ -31,11 +31,11 @@ use nerofs_metadata::mem::{MemEngine, MemRead, MemWrite};
 use nerofs_metadata::schema::{alloc_key, checkpoint_key, decode_data_lsn, decode_limit};
 
 use super::{
-    State, acks_durably, clock, dyn_clock, engine_counts, env_count, id, manual_options,
-    model_state, run_vfs, vfs_state,
+    State, VARIANTS, acks_durably, clock, dyn_clock, engine_counts, env_count, id, manual_options,
+    model_state, root, run_vfs, variant_of, vfs_state,
 };
-use crate::data::{ApplyMode, CrashMode as DataCrash, DataStore, SimData};
-use crate::model::{self, Model, Op, Outcome};
+use crate::data::{ApplyMode, CrashMode as DataCrash, DataSpace, DataStore, SimData};
+use crate::model::{self, Call, Model, Op, Outcome};
 use crate::vfs::{Vfs, VfsOptions};
 
 /// Which component an I/O call belongs to.
@@ -317,6 +317,10 @@ impl DataStore for CrashData {
         self.inner.size(id)
     }
 
+    fn space(&self) -> Result<DataSpace> {
+        self.inner.space()
+    }
+
     fn sync_dirty(&self) -> Result<()> {
         self.cd.tick(Io::Data)?;
         let name = std::thread::current()
@@ -428,6 +432,9 @@ pub(crate) struct Trace {
     /// Every inode id below this was visible to readers at some point (I-2): none of them may be
     /// handed out again after a crash.
     pub(crate) visible_next: u64,
+    /// The journal record variant the crash fired in, when it fired inside an operation that the
+    /// model accepts (R-MB3-26, see [`variant_of`]).
+    pub(crate) fired: Option<&'static str>,
 }
 
 impl Trace {
@@ -437,6 +444,7 @@ impl Trace {
             inflight: None,
             acked: v.last_lsn(),
             visible_next: model_next(m),
+            fired: None,
         }
     }
 
@@ -461,20 +469,24 @@ pub(crate) fn model_next(m: &Model) -> u64 {
 #[derive(Clone, Copy)]
 pub(crate) struct Mix {
     pub(crate) ops: usize,
-    pub(crate) keep: fn(&Op) -> bool,
+    pub(crate) keep: fn(&Call) -> bool,
     /// Percent of steps followed by `apply_pending`.
     pub(crate) apply: u64,
     /// Percent of steps followed by an explicit checkpoint.
     pub(crate) checkpoint: u64,
+    /// A record variant to aim at: most steps come from [`targeted`] (R-MB3-26).
+    pub(crate) want: Option<&'static str>,
+    /// Percent of steps that come from [`targeted`] when `want` is set.
+    pub(crate) aim: u64,
 }
 
-fn any_op(_: &Op) -> bool {
+fn any_op(_: &Call) -> bool {
     true
 }
 
-fn data_heavy(op: &Op) -> bool {
+fn data_heavy(call: &Call) -> bool {
     matches!(
-        op,
+        call.op,
         Op::Create { .. }
             | Op::Write { .. }
             | Op::Setattr { .. }
@@ -483,9 +495,9 @@ fn data_heavy(op: &Op) -> bool {
     )
 }
 
-fn namespace_heavy(op: &Op) -> bool {
+fn namespace_heavy(call: &Call) -> bool {
     matches!(
-        op,
+        call.op,
         Op::Create { .. }
             | Op::Mkdir { .. }
             | Op::Rename { .. }
@@ -495,24 +507,243 @@ fn namespace_heavy(op: &Op) -> bool {
     )
 }
 
+/// Root only, namespace operations that make and break names: most of them succeed, so the
+/// crash lands inside a LINK or SYMLINK record often enough to count (R-MB3 acceptance).
+fn links_root(call: &Call) -> bool {
+    call.who.is_root()
+        && matches!(
+            call.op,
+            Op::Symlink { .. }
+                | Op::Link { .. }
+                | Op::Unlink { .. }
+                | Op::Rename { .. }
+                | Op::Create { .. }
+        )
+}
+
+fn links_heavy(call: &Call) -> bool {
+    matches!(
+        call.op,
+        Op::Symlink { .. }
+            | Op::Link { .. }
+            | Op::Unlink { .. }
+            | Op::Rename { .. }
+            | Op::Create { .. }
+            | Op::CreateExcl { .. }
+            | Op::Mkdir { .. }
+            | Op::Rmdir { .. }
+            | Op::Setattr { .. }
+    )
+}
+
 fn below(rng: &mut SeededRng, n: u64) -> u64 {
     rng.next_u64().unwrap() % n.max(1)
 }
 
-fn generate(rng: &mut SeededRng, m: &Model, keep: fn(&Op) -> bool) -> Op {
-    let mut op = model::generate_op(rng, m);
+/// A root call that produces the record variant `want` on the current model, or, when the model
+/// lacks what the variant needs (an empty directory, a file with two names, ...), the root call
+/// that makes it. This is how the sweep reaches the rare variants (R-MB3-26): random draws
+/// almost never rename over an empty directory or over a hard link.
+fn targeted(rng: &mut SeededRng, m: &Model, want: &str) -> Call {
+    let attrs = m.all_attrs();
+    let by_id: std::collections::BTreeMap<InodeId, &model::Attr> =
+        attrs.iter().map(|a| (a.ino, a)).collect();
+    // Every `(directory, name, child)`.
+    let mut entries = Vec::new();
+    for a in &attrs {
+        if let Some(list) = m.dir_entries(a.ino) {
+            for (name, child) in list {
+                entries.push((a.ino, name, child));
+            }
+        }
+    }
+    let is_dir = |i: InodeId| {
+        by_id
+            .get(&i)
+            .is_some_and(|a| a.file_type == model::FileType::Directory)
+    };
+    let nlink = |i: InodeId| by_id.get(&i).map_or(0, |a| a.nlink);
+    let under = |mut d: InodeId, anc: InodeId| {
+        for _ in 0..64 {
+            if d == anc {
+                return true;
+            }
+            if d == InodeId::ROOT {
+                return false;
+            }
+            match by_id.get(&d).and_then(|a| a.parent) {
+                Some(p) => d = p,
+                None => return false,
+            }
+        }
+        true
+    };
+    let nondirs: Vec<_> = entries.iter().filter(|(_, _, c)| !is_dir(*c)).collect();
+    let dirs: Vec<InodeId> = attrs
+        .iter()
+        .filter(|a| a.file_type == model::FileType::Directory)
+        .map(|a| a.ino)
+        .collect();
+    let pick = |rng: &mut SeededRng, n: usize| usize::try_from(below(rng, n as u64)).unwrap_or(0);
+    let fresh = |rng: &mut SeededRng| format!("t{}", below(rng, 100_000)).into_bytes();
+    let any_dir = |rng: &mut SeededRng| dirs[pick(rng, dirs.len())];
+    let make_file = |rng: &mut SeededRng| {
+        rc(Op::Create {
+            dir: any_dir(rng),
+            name: fresh(rng),
+            mode: 0o644,
+        })
+    };
+    let make_dir = |rng: &mut SeededRng| {
+        rc(Op::Mkdir {
+            dir: any_dir(rng),
+            name: fresh(rng),
+            mode: 0o755,
+        })
+    };
+    let rename = |sdir, sname: &[u8], ddir, dname: &[u8]| {
+        rc(Op::Rename {
+            sdir,
+            sname: sname.to_vec(),
+            ddir,
+            dname: dname.to_vec(),
+        })
+    };
+    match want {
+        "rmdir" => {
+            let empty: Vec<_> = entries
+                .iter()
+                .filter(|(_, _, c)| is_dir(*c) && m.dir_entries(*c).is_some_and(|e| e.is_empty()))
+                .collect();
+            if empty.is_empty() {
+                return make_dir(rng);
+            }
+            let (dir, name, _) = empty[pick(rng, empty.len())];
+            rc(Op::Rmdir {
+                dir: *dir,
+                name: name.clone(),
+            })
+        }
+        "rename_plain" => {
+            if entries.is_empty() {
+                return make_file(rng);
+            }
+            let (sdir, sname, moved) = &entries[pick(rng, entries.len())];
+            let ddirs: Vec<InodeId> = dirs
+                .iter()
+                .copied()
+                .filter(|d| !under(*d, *moved))
+                .collect();
+            if ddirs.is_empty() {
+                return make_file(rng);
+            }
+            rename(*sdir, sname, ddirs[pick(rng, ddirs.len())], &fresh(rng))
+        }
+        "rename_over_file" | "rename_over_link" => {
+            let over_link = want == "rename_over_link";
+            let targets: Vec<_> = nondirs
+                .iter()
+                .filter(|(_, _, c)| (nlink(*c) > 1) == over_link)
+                .collect();
+            let movers: Vec<_> = nondirs.iter().collect();
+            if !targets.is_empty() {
+                let (ddir, dname, victim) = targets[pick(rng, targets.len())];
+                let others: Vec<_> = movers.iter().filter(|(_, _, c)| c != victim).collect();
+                if others.is_empty() {
+                    // Only one inode has names: make a second one to move.
+                    return make_file(rng);
+                }
+                let (sdir, sname, _) = others[pick(rng, others.len())];
+                return rename(*sdir, sname, *ddir, dname);
+            }
+            if over_link && !nondirs.is_empty() {
+                // Give a file a second name.
+                let (_, _, c) = nondirs[pick(rng, nondirs.len())];
+                return rc(Op::Link {
+                    ino: *c,
+                    dir: any_dir(rng),
+                    name: fresh(rng),
+                });
+            }
+            make_file(rng)
+        }
+        "rename_over_dir" => {
+            let empties: Vec<_> = entries
+                .iter()
+                .filter(|(_, _, c)| is_dir(*c) && m.dir_entries(*c).is_some_and(|e| e.is_empty()))
+                .collect();
+            let subdirs: Vec<_> = entries.iter().filter(|(_, _, c)| is_dir(*c)).collect();
+            if empties.is_empty() || subdirs.len() < 2 {
+                return make_dir(rng);
+            }
+            let (ddir, dname, victim) = empties[pick(rng, empties.len())];
+            let movers: Vec<_> = subdirs
+                .iter()
+                .filter(|(_, _, c)| c != victim && !under(*ddir, *c))
+                .collect();
+            if movers.is_empty() {
+                return make_dir(rng);
+            }
+            let (sdir, sname, _) = movers[pick(rng, movers.len())];
+            rename(*sdir, sname, *ddir, dname)
+        }
+        "create_excl" => rc(Op::CreateExcl {
+            dir: any_dir(rng),
+            name: fresh(rng),
+            mode: 0o600,
+            verifier: [1 + u8::try_from(below(rng, 200)).unwrap_or(0); 8],
+        }),
+        _ => {
+            // "unlink_survivor": a name of a file that has another.
+            let multi: Vec<_> = nondirs.iter().filter(|(_, _, c)| nlink(*c) > 1).collect();
+            if !multi.is_empty() {
+                let (dir, name, _) = multi[pick(rng, multi.len())];
+                return rc(Op::Unlink {
+                    dir: *dir,
+                    name: name.clone(),
+                });
+            }
+            if nondirs.is_empty() {
+                return make_file(rng);
+            }
+            let (_, _, c) = nondirs[pick(rng, nondirs.len())];
+            rc(Op::Link {
+                ino: *c,
+                dir: any_dir(rng),
+                name: fresh(rng),
+            })
+        }
+    }
+}
+
+fn generate(rng: &mut SeededRng, m: &Model, keep: fn(&Call) -> bool) -> Call {
+    let mut op = model::generate_call(rng, m);
     for _ in 0..50 {
         if keep(&op) {
             break;
         }
-        op = model::generate_op(rng, m);
+        op = model::generate_call(rng, m);
     }
     op
 }
 
+/// Crash points of the sweep by the record variant they fired in (the lab and nightly runs assert
+/// a floor per variant, R-MB3-26).
+static INFLIGHT: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn tally_inflight(t: &Trace) {
+    if let Some(variant) = t.fired
+        && let Ok(mut m) = INFLIGHT.lock()
+    {
+        *m.entry(variant).or_default() += 1;
+    }
+}
+
 /// Runs one operation on both sides and records it in the trace; `true` if the crash fired.
-pub(crate) fn step(s: &Stack, v: &TVfs, m: &mut Model, op: &Op, t: &mut Trace) -> bool {
+pub(crate) fn step(s: &Stack, v: &TVfs, m: &mut Model, op: &Call, t: &mut Trace) -> bool {
     let before = v.last_lsn();
+    let variant = variant_of(m, op);
     let want = model::apply(m, op, &*s.clock);
     assert_ne!(
         want,
@@ -523,6 +754,9 @@ pub(crate) fn step(s: &Stack, v: &TVfs, m: &mut Model, op: &Op, t: &mut Trace) -
     let after = v.last_lsn();
     t.probe(v, m);
     if s.cd.fired() {
+        if !matches!(want, Outcome::Err(_)) {
+            t.fired = variant;
+        }
         if got == want {
             // Completed although the crash fired meanwhile (I-4): a durable success is an
             // acknowledgement like any other.
@@ -565,7 +799,10 @@ fn drive(
     t: &mut Trace,
 ) -> bool {
     for _ in 0..mix.ops {
-        let op = generate(rng, m, mix.keep);
+        let op = match mix.want {
+            Some(want) if below(rng, 100) < mix.aim => targeted(rng, m, want),
+            _ => generate(rng, m, mix.keep),
+        };
         if step(s, v, m, &op, t) {
             return true;
         }
@@ -621,7 +858,7 @@ pub(crate) fn check_recovered(s: &Stack, v: &TVfs, t: &Trace, ctx: &str) {
     }
     expected.check_invariants().unwrap();
     let state: State = model_state(expected);
-    let (inodes, dirents) = engine_counts(&s.engine.inner);
+    let (inodes, dirents, cookies) = engine_counts(&s.engine.inner);
     let entries: usize = state.dirs.values().map(Vec::len).sum();
     assert_eq!(
         inodes,
@@ -629,6 +866,10 @@ pub(crate) fn check_recovered(s: &Stack, v: &TVfs, t: &Trace, ctx: &str) {
         "{ctx}: orphan or missing inode keys"
     );
     assert_eq!(dirents, entries, "{ctx}: orphan or missing dirent keys");
+    assert_eq!(
+        cookies, entries,
+        "{ctx}: cookie index differs from the dirents"
+    );
     let files: Vec<InodeId> = state.files.keys().copied().collect();
     assert_eq!(
         s.data.files().unwrap(),
@@ -672,18 +913,18 @@ pub(crate) fn check_recovered(s: &Stack, v: &TVfs, t: &Trace, ctx: &str) {
     for (&ino, bytes) in &state.files {
         let grown = bytes.len() + 5000;
         let ops = [
-            Op::Setattr {
+            rc(Op::Setattr {
                 ino,
                 set: model::SetAttr {
                     size: Some(grown as u64),
                     ..model::SetAttr::default()
                 },
-            },
-            Op::Read {
+            }),
+            rc(Op::Read {
                 ino,
                 offset: 0,
                 len: u32::try_from(grown).unwrap(),
-            },
+            }),
         ];
         for op in ops {
             assert_eq!(
@@ -704,7 +945,7 @@ pub(crate) fn check_recovered(s: &Stack, v: &TVfs, t: &Trace, ctx: &str) {
     }
     // I-2: a create after recovery gets a fresh id.
     let fresh = v
-        .create(InodeId::ROOT, b"fresh-after-recovery", 0o644, 0, 0)
+        .create(&root(), InodeId::ROOT, b"fresh-after-recovery", 0o644)
         .unwrap_or_else(|e| panic!("{ctx}: create after recovery: {e}"))
         .ino;
     assert!(
@@ -770,6 +1011,7 @@ fn sweep_point(seed: u64, mix: &Mix) {
     s.cd.arm(point, None);
     let mut rng = SeededRng::new(seed);
     drive(&s, &v, &mut m, &mut rng, mix, &mut t);
+    tally_inflight(&t);
     drop(v);
     let power = below(&mut pick, 2) == 0;
     s.crash(power, &mut pick);
@@ -783,24 +1025,102 @@ fn sweep_point(seed: u64, mix: &Mix) {
     );
 }
 
-const MIXES: [Mix; 3] = [
+const MIXES: [Mix; 12] = [
     Mix {
         ops: 40,
         keep: any_op,
         apply: 30,
         checkpoint: 5,
+        want: None,
+        aim: 0,
     },
     Mix {
         ops: 40,
         keep: data_heavy,
         apply: 25,
         checkpoint: 5,
+        want: None,
+        aim: 0,
     },
     Mix {
         ops: 40,
         keep: namespace_heavy,
         apply: 30,
         checkpoint: 8,
+        want: None,
+        aim: 0,
+    },
+    Mix {
+        ops: 40,
+        keep: links_heavy,
+        apply: 30,
+        checkpoint: 6,
+        want: None,
+        aim: 0,
+    },
+    Mix {
+        ops: 40,
+        keep: links_root,
+        apply: 30,
+        checkpoint: 6,
+        want: None,
+        aim: 0,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("rmdir"),
+        aim: 67,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("rename_plain"),
+        aim: 67,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("rename_over_file"),
+        aim: 67,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("rename_over_link"),
+        aim: 90,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("create_excl"),
+        aim: 67,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("rename_over_dir"),
+        aim: 67,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("unlink_survivor"),
+        aim: 67,
     },
 ];
 
@@ -814,16 +1134,28 @@ fn crash_random_workload() {
         // The mix follows from the seed, so NEROFS_VFS_CRASH_SEED=<seed> with one point
         // reproduces any failure (M-3).
         let seed = base.wrapping_add(p);
-        sweep_point(seed, &MIXES[(seed % 3) as usize]);
+        sweep_point(seed, &MIXES[(seed % MIXES.len() as u64) as usize]);
     }
     println!("crash sweep: {points} crash points passed");
+    let tally = INFLIGHT.lock().unwrap().clone();
+    println!(
+        "crash sweep: seeds {base:#x}..+{points}, crash points fired inside a record variant: {tally:?}"
+    );
+    let floor = env_count("NEROFS_VFS_CRASH_MIN_PER_KIND", 0);
+    for variant in VARIANTS {
+        let n = tally.get(variant).copied().unwrap_or(0);
+        assert!(
+            n >= floor,
+            "only {n} crash points fired inside a {variant} record (floor {floor}, tally {tally:?})"
+        );
+    }
 }
 
 /// Runs `setup` (durable, applied), then crashes before every I/O call of `action` in turn
 /// (both crash modes) and checks the recovered state.
 fn every_point(
     name: &str,
-    setup: &[Op],
+    setup: &[Call],
     action: impl Fn(&Stack, &TVfs, &mut Model, &mut Trace) -> bool,
 ) {
     let options = manual_options();
@@ -864,47 +1196,47 @@ fn every_point(
     }
 }
 
-fn create(dir: u64, name: &[u8]) -> Op {
-    Op::Create {
+fn rc(op: Op) -> Call {
+    Call { who: root(), op }
+}
+
+fn create(dir: u64, name: &[u8]) -> Call {
+    rc(Op::Create {
         dir: id(dir),
         name: name.to_vec(),
         mode: 0o644,
-        uid: 1,
-        gid: 2,
-    }
+    })
 }
 
-fn mkdir(dir: u64, name: &[u8]) -> Op {
-    Op::Mkdir {
+fn mkdir(dir: u64, name: &[u8]) -> Call {
+    rc(Op::Mkdir {
         dir: id(dir),
         name: name.to_vec(),
         mode: 0o755,
-        uid: 1,
-        gid: 2,
-    }
+    })
 }
 
-fn write(ino: u64, offset: u64, data: &[u8], class: Durability) -> Op {
-    Op::Write {
+fn write(ino: u64, offset: u64, data: &[u8], class: Durability) -> Call {
+    rc(Op::Write {
         ino: id(ino),
         offset,
         data: data.to_vec(),
         class,
-    }
+    })
 }
 
-fn rename(sdir: u64, sname: &[u8], ddir: u64, dname: &[u8]) -> Op {
-    Op::Rename {
+fn rename(sdir: u64, sname: &[u8], ddir: u64, dname: &[u8]) -> Call {
+    rc(Op::Rename {
         sdir: id(sdir),
         sname: sname.to_vec(),
         ddir: id(ddir),
         dname: dname.to_vec(),
-    }
+    })
 }
 
 /// Root (1) holds d1 (2) and d2 (3); d1 holds f (4, 9000 bytes) and sub (6); d2 holds g (5) and
 /// the empty directory e (7).
-fn tree() -> Vec<Op> {
+fn tree() -> Vec<Call> {
     vec![
         mkdir(1, b"d1"),
         mkdir(1, b"d2"),
@@ -914,12 +1246,12 @@ fn tree() -> Vec<Op> {
         write(5, 100, b"gg", Durability::Volatile),
         mkdir(2, b"sub"),
         mkdir(3, b"e"),
-        Op::Sync,
+        rc(Op::Sync),
     ]
 }
 
 /// One operation, then apply and checkpoint: every I/O call of the whole transition.
-fn op_then_apply(op: Op) -> impl Fn(&Stack, &TVfs, &mut Model, &mut Trace) -> bool {
+fn op_then_apply(op: Call) -> impl Fn(&Stack, &TVfs, &mut Model, &mut Trace) -> bool {
     move |s, v, m, t| {
         if step(s, v, m, &op, t) {
             return true;
@@ -953,6 +1285,7 @@ fn crash_during_init() {
                 inflight: None,
                 acked: Lsn::ZERO,
                 visible_next: 2,
+                fired: None,
             };
             check_recovered(&s, &v, &t, &format!("init point {point} power {power}"));
         }
@@ -966,18 +1299,18 @@ fn crash_ids_never_reused() {
     let total = {
         let s = Stack::new();
         let v = s.open(options).unwrap();
-        v.create(InodeId::ROOT, b"a", 0o644, 0, 0).unwrap();
+        v.create(&root(), InodeId::ROOT, b"a", 0o644).unwrap();
         let start = s.cd.calls();
-        v.create(InodeId::ROOT, b"b", 0o644, 0, 0).unwrap();
+        v.create(&root(), InodeId::ROOT, b"b", 0o644).unwrap();
         s.cd.calls() - start
     };
     for point in 1..=total {
         for power in [false, true] {
             let mut s = Stack::new();
             let v = s.open(options).unwrap();
-            let a = v.create(InodeId::ROOT, b"a", 0o644, 0, 0).unwrap().ino;
+            let a = v.create(&root(), InodeId::ROOT, b"a", 0o644).unwrap().ino;
             s.cd.arm(point, None);
-            let b = v.create(InodeId::ROOT, b"b", 0o644, 0, 0);
+            let b = v.create(&root(), InodeId::ROOT, b"b", 0o644);
             assert!(b.is_err(), "point {point}");
             // The id the lost create took (readers could have seen it).
             let seen = v.next_inode_id().unwrap() - 1;
@@ -986,14 +1319,14 @@ fn crash_ids_never_reused() {
             s.crash(power, &mut rng);
             let v = s.open(options).unwrap();
             assert_eq!(v.getattr(a).unwrap().ino, a);
-            match v.lookup(InodeId::ROOT, b"b") {
+            match v.lookup(&root(), InodeId::ROOT, b"b") {
                 Ok(attr) => assert_eq!(attr.ino.get(), seen),
                 Err(e) => {
                     assert_eq!(e.kind(), ErrorKind::NotFound);
                     assert_eq!(kind_of(v.getattr(id(seen))), ErrorKind::Stale);
                 }
             }
-            let c = v.create(InodeId::ROOT, b"c", 0o644, 0, 0).unwrap().ino;
+            let c = v.create(&root(), InodeId::ROOT, b"c", 0o644).unwrap().ino;
             assert!(c.get() > seen, "id {c} reissued (seen {seen})");
             assert!(c.get() >= crate::vfs::INIT_LIMIT + crate::vfs::ID_BLOCK);
         }
@@ -1094,7 +1427,7 @@ fn crash_during_checkpoint() {
     for i in 0..6u64 {
         setup.push(write(4, i * 3000, &[i as u8; 3000], Durability::Volatile));
     }
-    setup.push(Op::Sync);
+    setup.push(rc(Op::Sync));
     every_point("checkpoint", &setup, |s, v, _m, _t| {
         let _ = v.checkpoint();
         s.cd.fired()
@@ -1118,6 +1451,8 @@ fn crash_during_recovery() {
                     keep: any_op,
                     apply: 20,
                     checkpoint: 3,
+                    want: None,
+                    aim: 0,
                 };
                 assert!(!drive(&s, &v, &mut m, &mut rng, &mix, &mut t));
                 drop(v);
@@ -1164,7 +1499,7 @@ fn fail_then_reopen_journal() {
     s.dir.fail_sync_in(0).unwrap();
     let before = v.last_lsn();
     let e = v
-        .write(id(4), 0, b"lost?", Durability::LocalDurable)
+        .write(&root(), id(4), 0, b"lost?", Durability::LocalDurable)
         .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::ReadOnly);
     model::apply(
@@ -1175,13 +1510,13 @@ fn fail_then_reopen_journal() {
     t.inflight = Some((before, m.clone()));
     assert_eq!(v.failures(), vec![crate::vfs::FailureCause::Journal]);
     assert_eq!(
-        kind_of(v.create(InodeId::ROOT, b"z", 0o644, 0, 0)),
+        kind_of(v.create(&root(), InodeId::ROOT, b"z", 0o644)),
         ErrorKind::ReadOnly
     );
     assert_eq!(kind_of(v.sync()), ErrorKind::ReadOnly);
     // Metadata and data reads are still served after a journal-only failure.
     assert_eq!(v.getattr(id(4)).unwrap().size, 9000);
-    assert_eq!(v.read(id(4), 0, 5).unwrap(), b"lost?");
+    assert_eq!(v.read(&root(), id(4), 0, 5).unwrap(), b"lost?");
     // The applier still applies what is durable, and no checkpoint runs.
     v.apply_pending().unwrap();
     assert_eq!(kind_of(v.checkpoint()), ErrorKind::ReadOnly);
@@ -1204,7 +1539,7 @@ fn fail_then_reopen_journal_concurrent_waiters() {
     let v = Arc::new(s.open(options).unwrap());
     let files: Vec<InodeId> = (0..6u8)
         .map(|i| {
-            v.create(InodeId::ROOT, &[b'f', b'0' + i], 0o644, 0, 0)
+            v.create(&root(), InodeId::ROOT, &[b'f', b'0' + i], 0o644)
                 .unwrap()
                 .ino
         })
@@ -1221,7 +1556,13 @@ fn fail_then_reopen_journal_concurrent_waiters() {
             let ack = Arc::clone(ack);
             std::thread::spawn(move || {
                 for n in 0u64.. {
-                    match v.write(f, n * 8, &n.to_be_bytes(), Durability::LocalDurable) {
+                    match v.write(
+                        &root(),
+                        f,
+                        n * 8,
+                        &n.to_be_bytes(),
+                        Durability::LocalDurable,
+                    ) {
                         Ok(_) => *ack.lock().unwrap() = n + 1,
                         Err(e) => {
                             assert_eq!(e.kind(), ErrorKind::ReadOnly);
@@ -1246,7 +1587,7 @@ fn fail_then_reopen_journal_concurrent_waiters() {
     for (f, ack) in files.iter().zip(&acked) {
         let n = *ack.lock().unwrap();
         assert!(n > 0, "a writer never got an acknowledgement");
-        let bytes = v.read(*f, 0, (n * 8) as u32).unwrap();
+        let bytes = v.read(&root(), *f, 0, (n * 8) as u32).unwrap();
         for i in 0..n {
             let at = (i * 8) as usize;
             assert_eq!(
@@ -1279,11 +1620,11 @@ fn fail_then_reopen_data() {
         }
         assert!(v.failures().contains(&crate::vfs::FailureCause::DataPlane));
         assert_eq!(
-            kind_of(v.create(InodeId::ROOT, b"z", 0o644, 0, 0)),
+            kind_of(v.create(&root(), InodeId::ROOT, b"z", 0o644)),
             ErrorKind::ReadOnly
         );
         assert_eq!(v.getattr(id(4)).unwrap().size, 9000);
-        assert_eq!(kind_of(v.read(id(4), 0, 5)), ErrorKind::Io);
+        assert_eq!(kind_of(v.read(&root(), id(4), 0, 5)), ErrorKind::Io);
         drop(v);
         let mut rng = SeededRng::new(3);
         s.crash(sync_failure, &mut rng);
@@ -1306,11 +1647,11 @@ fn fail_then_reopen_engine() {
     assert!(v.apply_pending().is_err());
     assert_eq!(v.failures(), vec![crate::vfs::FailureCause::Engine]);
     assert_eq!(
-        kind_of(v.mkdir(InodeId::ROOT, b"z", 0o755, 0, 0)),
+        kind_of(v.mkdir(&root(), InodeId::ROOT, b"z", 0o755)),
         ErrorKind::ReadOnly
     );
-    assert_eq!(v.lookup(InodeId::ROOT, b"d1").unwrap().ino, id(2));
-    assert_eq!(kind_of(v.read(id(4), 0, 5)), ErrorKind::Io);
+    assert_eq!(v.lookup(&root(), InodeId::ROOT, b"d1").unwrap().ino, id(2));
+    assert_eq!(kind_of(v.read(&root(), id(4), 0, 5)), ErrorKind::Io);
     drop(v);
     let mut rng = SeededRng::new(4);
     s.crash(false, &mut rng);
@@ -1352,7 +1693,7 @@ fn crash_ids_never_reused_across_a_block_refill() {
         let start = s.cd.calls();
         assert!(!action(&s, &v, &mut m, &mut t));
         assert_eq!(
-            v.lookup(InodeId::ROOT, b"c").unwrap().ino.get(),
+            v.lookup(&root(), InodeId::ROOT, b"c").unwrap().ino.get(),
             limit,
             "refill"
         );
@@ -1383,9 +1724,15 @@ fn crash_ids_never_reused_across_a_block_refill() {
 fn a_damaged_applied_record_is_corrupt_not_truncated() {
     let s = Stack::new();
     let v = s.open(manual_options()).unwrap();
-    let f = v.create(InodeId::ROOT, b"f", 0o644, 0, 0).unwrap().ino;
-    v.write(f, 0, b"durable and applied", Durability::LocalDurable)
-        .unwrap();
+    let f = v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
+    v.write(
+        &root(),
+        f,
+        0,
+        b"durable and applied",
+        Durability::LocalDurable,
+    )
+    .unwrap();
     v.apply_pending().unwrap();
     assert_eq!(v.applied_lsn().unwrap(), v.last_lsn());
     drop(v);
@@ -1408,8 +1755,9 @@ fn an_applier_panic_fails_the_dataset_and_wakes_waiters() {
         ..manual_options()
     };
     let v = Arc::new(s.open(options).unwrap());
-    let f = v.create(InodeId::ROOT, b"f", 0o644, 0, 0).unwrap().ino;
-    v.write(f, 0, b"before", Durability::LocalDurable).unwrap();
+    let f = v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
+    v.write(&root(), f, 0, b"before", Durability::LocalDurable)
+        .unwrap();
     for _ in 0..500 {
         if v.applied_lsn().unwrap() == v.last_lsn() {
             break;
@@ -1422,9 +1770,13 @@ fn an_applier_panic_fails_the_dataset_and_wakes_waiters() {
             let v = Arc::clone(&v);
             std::thread::spawn(move || {
                 for n in 0u64.. {
-                    if let Err(e) =
-                        v.write(f, (w * 1000 + n + 1) * 100, &[7; 100], Durability::Volatile)
-                    {
+                    if let Err(e) = v.write(
+                        &root(),
+                        f,
+                        (w * 1000 + n + 1) * 100,
+                        &[7; 100],
+                        Durability::Volatile,
+                    ) {
                         return e.kind();
                     }
                 }
@@ -1437,17 +1789,17 @@ fn an_applier_panic_fails_the_dataset_and_wakes_waiters() {
     }
     assert!(v.failures().contains(&crate::vfs::FailureCause::Engine));
     assert_eq!(
-        kind_of(v.create(InodeId::ROOT, b"g", 0o644, 0, 0)),
+        kind_of(v.create(&root(), InodeId::ROOT, b"g", 0o644)),
         ErrorKind::ReadOnly
     );
     assert_eq!(kind_of(v.checkpoint()), ErrorKind::ReadOnly);
     assert_eq!(v.getattr(f).unwrap().ino, f);
-    assert_eq!(kind_of(v.read(f, 0, 6)), ErrorKind::Io);
+    assert_eq!(kind_of(v.read(&root(), f, 0, 6)), ErrorKind::Io);
     drop(Arc::try_unwrap(v).unwrap());
     let mut rng = SeededRng::new(11);
     s.crash(false, &mut rng);
     let v = s.open(manual_options()).unwrap();
-    assert_eq!(v.read(f, 0, 6).unwrap(), b"before");
+    assert_eq!(v.read(&root(), f, 0, 6).unwrap(), b"before");
 }
 
 /// Minor-6: with the applier thread, `checkpoint` and `close` sync the data plane on that
@@ -1461,11 +1813,13 @@ fn thread_mode_checkpoint_and_close_run_on_the_applier_thread() {
     };
     let v = s.open(options).unwrap();
     s.cd.sync_threads.lock().unwrap().clear();
-    let f = v.create(InodeId::ROOT, b"f", 0o644, 0, 0).unwrap().ino;
-    v.write(f, 0, b"one", Durability::Volatile).unwrap();
+    let f = v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
+    v.write(&root(), f, 0, b"one", Durability::Volatile)
+        .unwrap();
     v.checkpoint().unwrap();
     assert_eq!(v.stats().checkpoints, 1);
-    v.write(f, 3, b"two", Durability::Volatile).unwrap();
+    v.write(&root(), f, 3, b"two", Durability::Volatile)
+        .unwrap();
     v.close().unwrap();
     let threads = s.cd.sync_threads.lock().unwrap().clone();
     assert_eq!(threads.len(), 2, "{threads:?}");
@@ -1478,5 +1832,156 @@ fn thread_mode_checkpoint_and_close_run_on_the_applier_thread() {
     assert_eq!(k, r.applied_lsn().unwrap());
     drop(r);
     let v = s.open(manual_options()).unwrap();
-    assert_eq!(v.read(f, 0, 10).unwrap(), b"onetwo");
+    assert_eq!(v.read(&root(), f, 0, 10).unwrap(), b"onetwo");
+}
+
+// ---------------------------------------------------------------------------------------------
+// MB-3: symlinks, hard links, cookies, epoch
+// ---------------------------------------------------------------------------------------------
+
+/// A sequence of calls, each followed by apply and checkpoint: every I/O call of all of them.
+fn ops_then_apply(calls: Vec<Call>) -> impl Fn(&Stack, &TVfs, &mut Model, &mut Trace) -> bool {
+    move |s, v, m, t| {
+        for call in &calls {
+            if step(s, v, m, call, t) {
+                return true;
+            }
+            let _ = v.apply_pending();
+            let _ = v.checkpoint();
+        }
+        s.cd.fired()
+    }
+}
+
+fn link_call(ino: u64, dir: u64, name: &[u8]) -> Call {
+    rc(Op::Link {
+        ino: id(ino),
+        dir: id(dir),
+        name: name.to_vec(),
+    })
+}
+
+fn unlink_call(dir: u64, name: &[u8]) -> Call {
+    rc(Op::Unlink {
+        dir: id(dir),
+        name: name.to_vec(),
+    })
+}
+
+fn symlink_call(dir: u64, name: &[u8], target: &[u8]) -> Call {
+    rc(Op::Symlink {
+        dir: id(dir),
+        name: name.to_vec(),
+        target: target.to_vec(),
+    })
+}
+
+/// A SYMLINK record is one atomic step: the inode with its target, the dirent, the cookie key
+/// and the parent image all appear or none does (every I/O point, both crash modes).
+#[test]
+fn crash_symlink_is_atomic() {
+    every_point(
+        "symlink",
+        &tree(),
+        ops_then_apply(vec![
+            symlink_call(2, b"l", b"some/target"),
+            symlink_call(3, b"m", &vec![b'x'; 4096]),
+            unlink_call(2, b"l"),
+        ]),
+    );
+}
+
+/// LINK, UNLINK of a name with other names left (survivor image), and the last UNLINK.
+#[test]
+fn crash_link_and_unlink_survivor_is_atomic() {
+    every_point(
+        "link then unlink survivor",
+        &tree(),
+        ops_then_apply(vec![
+            link_call(4, 3, b"h"),
+            link_call(4, 2, b"k"),
+            unlink_call(2, b"f"),
+            unlink_call(3, b"h"),
+            unlink_call(2, b"k"),
+        ]),
+    );
+    // A rename over one of two names keeps the other (survivor of a replaced entry).
+    let mut setup = tree();
+    setup.push(link_call(4, 3, b"h"));
+    every_point(
+        "rename over link",
+        &setup,
+        ops_then_apply(vec![rename(3, b"g", 3, b"h"), rename(2, b"f", 2, b"f")]),
+    );
+}
+
+/// The cookie index `R` and the dirents `D` stay in step across every transition
+/// (`check_recovered` compares the key counts and the listing by cookie).
+#[test]
+fn crash_cookie_index_matches_dirents() {
+    every_point(
+        "cookies",
+        &tree(),
+        ops_then_apply(vec![
+            create(3, b"a"),
+            create(3, b"b"),
+            unlink_call(3, b"a"),
+            rename(3, b"b", 2, b"b"),
+            rename(2, b"b", 3, b"g"),
+            rc(Op::Rmdir {
+                dir: id(3),
+                name: b"e".to_vec(),
+            }),
+            symlink_call(3, b"s", b"t"),
+            rename(3, b"s", 3, b"g"),
+        ]),
+    );
+}
+
+/// The epoch bump at open is a checkpoint commit: a crash at any I/O call of an open leaves
+/// the dataset recoverable, and the next successful open reports a larger boot counter.
+#[test]
+fn crash_during_epoch_bump() {
+    let options = manual_options();
+    for power in [false, true] {
+        let build = || {
+            let mut s = Stack::new();
+            let v = s.open(options).unwrap();
+            let mut m = Model::new(&*s.clock);
+            let mut t = Trace::new(&v, &m);
+            for op in tree() {
+                assert!(!step(&s, &v, &mut m, &op, &mut t));
+            }
+            let first = v.epoch();
+            v.close().unwrap();
+            let mut rng = SeededRng::new(11);
+            s.crash(power, &mut rng);
+            (s, t, first)
+        };
+        let total = {
+            let (s, _t, _e) = build();
+            let start = s.cd.calls();
+            drop(s.open(options).unwrap());
+            s.cd.calls() - start
+        };
+        for point in 1..=total {
+            let (mut s, t, first) = build();
+            s.cd.arm(point, None);
+            let _ = s.open(options);
+            let mut rng = SeededRng::new(point);
+            s.crash(point % 2 == 0, &mut rng);
+            let v = s.open(options).unwrap();
+            assert!(
+                v.epoch() >> 8 > first >> 8,
+                "point {point}/{total}: boot {:#x} after {first:#x}",
+                v.epoch()
+            );
+            check_recovered(
+                &s,
+                &v,
+                &t,
+                &format!("epoch power {power} point {point}/{total}"),
+            );
+        }
+    }
 }

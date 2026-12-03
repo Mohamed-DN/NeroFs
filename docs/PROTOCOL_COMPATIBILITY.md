@@ -494,14 +494,64 @@ matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases
   `MAX_IO` = 8 MiB), `Unsupported` for the durability classes `replicated-durable` and
   `remote-durable`, `ReadOnly` after a sticky journal, data-plane or engine failure (PC-71),
   `Corrupt` for a byte that cannot be verified (never zero-filled, PC-63).
-- **`readdir` (PC-4).** Entries come in byte order of the name. The cursor is the last name returned,
-  so a cursor whose entry was deleted keeps working. At most 1 024 entries per call. Mapping to
-  protocol `u64` cookies and verifiers is not done (Phase 3).
+- **`readdir` (PC-4, R-MB3-4).** Entries come in cookie order (the creation order of each entry; a
+  renamed entry gets a new cookie). Every entry carries a stable 64-bit cookie of at least 3 (0, 1
+  and 2 are the adapter's "start", `.` and `..`). The cookie of a new entry is the post-image `change`
+  counter of the directory plus one, written into the journal record, so replay reproduces it. A
+  cursor is a cookie: the call returns the entries with a greater cookie, so a cursor whose entry was
+  deleted keeps working. The page carries a verifier (FNV-1a over the directory's inode id and birth
+  time, constant while the directory lives, never 0); a non-zero cookie with a non-zero verifier of
+  another directory is `BadCookie` (`NFS3ERR_BAD_COOKIE`); verifier 0 means "none held" and is
+  accepted with any cookie (G2 M-4, the Linux client resets it on cache invalidation). `eof` is true when no entry follows. At most 1 024 entries per call. Tests:
+  `cookies_are_stable_under_delete_and_insert`, `cookie_verifier_and_bad_cookie`
+  (`crates/nerofs-vfs/src/vfs/tests/mb3.rs`).
 - **Directory size = entry count; directory `nlink` = 2 + subdirectories** (WP-1.5 §2.1, §7.3).
   Both are `UNVERIFIED` against Linux and DittoFS behaviour until the Phase 3 parity cases.
-- **No hard links in Phase 1.** A regular file has `nlink` 1 and unlink removes its inode; hard links
-  and symlinks are absent, not stubbed (Phase 2).
-- **Durability per operation (section 6).** create, mkdir, unlink, rmdir, rename and setattr
+- **Hard links and symlinks (MB-3, R-MB3-6, R-MB3-7).** `link` adds a name to a file or symlink
+  (`nlink` + 1, `ctime` = now, `change` + 1; at most `LINK_MAX` = 65 000, then `TooManyLinks`; a
+  directory is `IsADirectory`, PC-18). `unlink` of one of several names keeps the inode; the inode and
+  its host file go with the last name. `rename` onto a name of the same inode succeeds and changes
+  nothing; over a name of a file with other names it keeps that inode with `nlink` - 1; a non-directory
+  may replace a non-directory of another type. A symlink stores a target of 1..=4 096 bytes verbatim
+  (empty or NUL is `InvalidArgument`, longer is `NameTooLong`), has mode 0o777, `size` = target length,
+  and is never followed by the server: `lookup` returns the symlink, `readlink` its target, `read`,
+  `write` and a size change are `InvalidArgument` (PC-19). Tests: `symlink_roundtrip_and_limits`,
+  `lookup_does_not_follow`, `link_counts_and_last_unlink`, `rename_over_hard_link_keeps_the_other_name`,
+  `rename_same_inode_is_a_noop`, `link_to_directory_is_refused`.
+- **Permissions (MB-3, R-MB3-8..12).** Every operation takes the caller (`Principal`: uid, gid, up to 32
+  supplementary gids). The class is owner, else group (primary or supplementary), else other, with no
+  fall-through; uid 0 reads, writes and searches everything and executes a non-directory only when some
+  `x` bit is set (root squash is the protocol adapter's). The check order per operation is Linux's
+  (`may_create`, `may_delete`), the sticky bit gives `NotPermitted`, and `access` returns the subset of
+  the requested rights that the same predicates grant (`ACCESS3` bit values). `setattr`: chmod and the
+  explicit times need owner or root, chown follows `_POSIX_CHOWN_RESTRICTED`, `SetTime::Now` also
+  accepts a writer. A write or size change by a non-root clears set-uid and set-gid. A SETATTR that carries a
+  uid or a gid clears set-uid of a non-directory, and set-gid when group execute is set, for every caller
+  (root included) and after an explicit mode of the same call, as Linux `notify_change` does (R-MB3-25).
+  The owner override of knfsd is an explicit flag: `AccessFlags::OWNER_OVERRIDE` on `write_with`,
+  `setattr_with` (size) and `access_with` lets the owner of the inode write or truncate whatever the
+  mode says; read, execute and search checks are unchanged and a non-owner gains nothing (R-MB3-29; the
+  NFS adapter sets it for WRITE and SETATTR with a size, as knfsd does).
+  Errors: `NotPermitted` is EPERM (`NFS3ERR_PERM`), `PermissionDenied` is EACCES (`NFS3ERR_ACCES`).
+  Tests: `access_table`, `access_agrees_with_operations`, `chown_rules`, `chmod_rules`, `times_rules`,
+  `sticky_directory`, `permission_order_per_operation`, `setid_bits_cleared_for_non_root`,
+  `chown_to_root_drops_setid_for_every_caller`, `owner_override_lets_the_owner_write_a_read_only_file`.
+- **Other MB-3 behaviour.** `create_exclusive` stores the client verifier durably in the inode; a
+  retransmission with the same verifier returns the file and `created = false` without a record and
+  without a permission check. `FileTooLarge` (`NFS3ERR_FBIG`) replaces `InvalidArgument` for a size or
+  write end above the limit. `Vfs::epoch()` changes at every open and after every new failure, for the
+  NFS write verifier. `statfs`, `pathconf` and `limits` report the data plane's file system (not the journal or metadata
+  file systems: if one of those fills first the dataset fails read-only, fail-stop, G2 M-3), link_max
+  65 000 (it also bounds the subdirectories of a directory: `mkdir` in a directory with `LINK_MAX` links
+  is `TooManyLinks`), name_max 255, no_trunc, chown_restricted, case-preserving, and the I/O, readdir and file size
+  limits. Known gaps, left to MB-4 (R-MB3-19): no set-gid directory inheritance, no atime update on read, no
+  `XDEV` in the VFS (the adapter compares the datasets of both handles of LINK and RENAME, an MB-2
+  acceptance criterion).
+- **Format (MB-3, R-MB3-1).** MB-3 datasets carry `incompat` bit 1 in the `F` stamp and journal payload
+  version 2; a Phase 1 dataset or a binary without the bit is `UnsupportedFormat` and is not upgraded
+  (recreate it). Journal kinds `0x010A` (symlink) and `0x010B` (link) are new, `0x010C` and above stay
+  reserved. Tests: `phase1_stamp_and_payload_v1_are_refused`, golden bytes in `record.rs` and `schema.rs`.
+- **Durability per operation (section 6).** create, mkdir, symlink, link, unlink, rmdir, rename and setattr
   are acknowledged `local-durable`, always; `write` is acknowledged `volatile` or `local-durable` as
   the caller chooses; `sync()` makes every earlier record `local-durable` (NFS `COMMIT`, SMB `FLUSH`).
   A no-op (write of 0 bytes, setattr with no field, rename onto the same name) logs nothing. Readers

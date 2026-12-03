@@ -211,6 +211,7 @@ dependencies = [
  "libfuzzer-sys",
  "nerofs-core",
  "nerofs-journal",
+ "nerofs-metadata",
  "nerofs-nfs",
  "nerofs-storage",
  "nerofs-vfs",

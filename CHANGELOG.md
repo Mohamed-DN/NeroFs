@@ -132,3 +132,18 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   listener's bound address; signal handlers are installed before the datasets open. Known
   residual: a handle stays usable for an inode moved out of its export's subtree (subtree check
   deferred).
+- 2026-12-03 — WP-MB3 (VFS subset NFSv3 needs at once): symlinks, hard links (`LINK_MAX` 65 000),
+  chown, mode and owner checks for a `Principal` (uid, gid, supplementary gids) in the Linux order
+  with the sticky rule and an `access` query, `statfs`/`pathconf`/`limits`, stable 64-bit readdir
+  cookies with a verifier, durable exclusive create, `Vfs::epoch()`, new error kinds `NotPermitted`,
+  `FileTooLarge`, `TooManyLinks`, `BadCookie`. Breaking: datasets carry `incompat` bit 1 and journal
+  payload version 2; Phase 1 datasets are refused and must be recreated. Journal kinds `0x010A`
+  (symlink) and `0x010B` (link). Reference model, generator (five principals) and all test
+  harnesses extended; `vfs_record_decode` fuzzes the new decoders.
+- 2026-12-03 — WP-MB3 fix round 1 (G2 review): a SETATTR that carries a uid or a gid clears set-uid
+  (and set-gid with group execute) of a non-directory for every caller, root included, as Linux does;
+  `AccessFlags::OWNER_OVERRIDE` and `write_with`, `setattr_with`, `access_with` (knfsd's owner
+  override, set by the NFS adapter for WRITE and SETATTR with a size); verifier 0 is accepted by
+  `readdir`; `mkdir` honours `LINK_MAX` on the parent; the pending-bytes charge counts the encoded inode
+  images; the crash sweep counts crash points per journal record variant and the nightly run asserts a
+  floor of 1 000 for each of 15 variants.

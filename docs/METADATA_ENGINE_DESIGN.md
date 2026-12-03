@@ -65,7 +65,7 @@ A conformance suite runs against every engine. **Implemented:** `crates/nerofs-m
 | `Q` | quota subject | limits + usage |
 | `P` | protocol + key | persisted protocol state (durable handles, NFSv4 clients) |
 
-**Schema version 1 as implemented (WP-1.5 §2, `nerofs-metadata::schema`; status Implemented).** All
+**Schema version 1 as implemented (MB-3 extension below) (WP-1.5 §2, `nerofs-metadata::schema`; status Implemented).** All
 integers are big-endian. Version 1 writes only five prefixes; the others above stay reserved.
 
 | Prefix | Key | Value |
@@ -81,6 +81,16 @@ byte order; the readdir cursor is the last name returned (exclusive start). `K` 
 engine's applied LSN `L`: `L` moves with every `Lazy` commit, `K` only with a checkpoint, and recovery
 replays the data plane from `K + 1` and the engine from `L + 1`. Every decoder consumes its input
 exactly (trailing bytes are `Corrupt`). Golden-byte tests live in `nerofs-metadata::schema`.
+
+**MB-3 extension (`plan/mini-beta/WP-MB3.md` §3, Implemented).** The `F` stamp of a new dataset has `incompat` bit 1 and a binary refuses a dataset without it (`UnsupportedFormat`, no upgrade). Version 1 of the inode record gains the symlink type (3) with locator tag 2 (inline: the body is the target, 1..=4 096 bytes, the record is 99 + n bytes) and an optional 8-byte create-verifier tail (flag bit 0, regular files only). The layout is the one WP-2.1b's inode v2 carries, so the later move is a re-encoding. Two keys change or appear:
+
+| Prefix | Key | Value |
+|---|---|---|
+| `D` | parent id + name bytes | child id (`u64`) + type (`u8`) + cookie (`u64`), 17 bytes |
+| `R` | parent id + cookie (`u64`) | child id (`u64`) + type (`u8`) + name: the cookie index, so `readdir` scans `R‖p` in cookie order and a removal knows the key to delete |
+| `E` | (none) | `u64` boot counter, bumped with a checkpoint commit at every writable open (the `Vfs::epoch()` high bits) |
+
+The cookie of an entry is the post-image `change` of its directory plus one (at least 3) and is stored in the journal record, so replay is deterministic. Journal kinds `0x010A` (symlink) and `0x010B` (link) are new; the other record layouts carry the cookies and the survivor image of a name removal. The readdir cursor of the Phase 1 paragraph above is replaced by the cookie.
 
 Casefolding uses Unicode full case folding with a fixed Unicode version recorded in the dataset
 format (changing it is a format migration). Normalization (NFC vs NFD, macOS clients) policy is in

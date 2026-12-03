@@ -158,6 +158,23 @@ pub struct Attr {
     pub ctime: Timestamp,
 }
 
+/// Space of the host file system under a plane ([`NativePlane::statvfs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostSpace {
+    /// Total size in bytes.
+    pub total_bytes: u64,
+    /// Free bytes (including those reserved for the super-user).
+    pub free_bytes: u64,
+    /// Free bytes available to an unprivileged process.
+    pub avail_bytes: u64,
+    /// Total file slots.
+    pub total_files: u64,
+    /// Free file slots.
+    pub free_files: u64,
+    /// Free file slots available to an unprivileged process.
+    pub avail_files: u64,
+}
+
 /// Attribute changes for [`NativePlane::setattr`]; `None` leaves a field unchanged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SetAttr {
@@ -659,6 +676,32 @@ impl NativePlane {
     pub fn set_len(&self, ctx: IoContext, file: &NativeFile, len: u64) -> Result<Pending<()>> {
         file.check_writable("truncate")?;
         self.backend.truncate(ctx, &file.io, len)
+    }
+
+    /// Space of the host file system that holds the plane (`fstatvfs` on the root): sizes in
+    /// bytes (block counts times the fragment size), file counts as the host reports them.
+    /// Used for the protocol `FSSTAT` answer of MB-3; reads nothing but the root descriptor.
+    ///
+    /// # Errors
+    ///
+    /// The mapped host error.
+    pub fn statvfs(&self) -> Result<HostSpace> {
+        let st = rustix::fs::fstatvfs(&self.root)
+            .map_err(|e| errno_error("fstatvfs of the native root", e, Stage::Other))?;
+        let unit = if st.f_frsize == 0 {
+            st.f_bsize
+        } else {
+            st.f_frsize
+        };
+        let bytes = |blocks: u64| blocks.saturating_mul(unit);
+        Ok(HostSpace {
+            total_bytes: bytes(st.f_blocks),
+            free_bytes: bytes(st.f_bfree),
+            avail_bytes: bytes(st.f_bavail),
+            total_files: st.f_files,
+            free_files: st.f_ffree,
+            avail_files: st.f_favail,
+        })
     }
 
     /// The soft `RLIMIT_FSIZE` limit, or `i64::MAX` (`off_t` is signed) when there is none: the
