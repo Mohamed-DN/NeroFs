@@ -409,6 +409,22 @@ exclusive create, `Vfs::epoch()` and the error kinds `NotPermitted`, `FileTooLar
     runs); the write-deadline test sets a 5 s post-authentication idle limit so the idle and write
     timers no longer race.
 
+### Usability rulings from the user-guide check (controller, 2026-12-03)
+
+Checking `docs/USER_GUIDE.md` on the lab VM found that a fresh share cannot be used without root on
+the client. These go into the MB-2b fix round with the G2 findings.
+
+45. **R-MB2-45: owner and mode of a new dataset's root.** `[[dataset]]` gains `root_uid`, `root_gid`
+    (default 0) and `root_mode` (octal string, default `"0755"`), applied once when the dataset is
+    created and ignored afterwards (a later change is logged at `warn`, not applied). `0` stays
+    allowed for the owner; the mode is limited to permission bits. The guide's first-use step then
+    needs no `root_squash = false` and no client-side `chown`.
+46. **R-MB2-46: `--help` matches the build.** The help text says what `serve` serves today.
+47. **R-MB2-47: `check` reports what `serve` would refuse.** `check` also checks the dataset
+    directories (mode, owner, separation) and, when they exist, the `dataset-id` and
+    `nfs-handle-keys` files, with the same messages as `serve`; a missing directory is reported as
+    "will be created", not as an error.
+
 ## Acceptance criteria
 
 1. XDR: every decoder bounds each length before use; a property test (random values, 20 000
