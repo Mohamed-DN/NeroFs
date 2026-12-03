@@ -39,8 +39,8 @@ the final main (A1).
    (research)" label conflict, ADR-0013 (the I/O backend default).
 3. **The first nightly run (scheduled, 2026-12-03 01:05 UTC, at `65f4b98`) failed one harness**: the
    journal crash points, journal and metadata SIGKILL loops, the 100 000-point VFS crash sweep and the
-   100 000-sequence property test passed; the VFS SIGKILL loop (1 000 kills) failed after 5 s with exit
-   101. Its log needs a GitHub sign-in, so the cause is UNVERIFIED. The same seed (`0x4d72e3980`) passes
-   on the lab VM (40 kills on 8 vCPU, 150 kills each on 4 and 2 vCPU). One candidate: the harness
-   bounds the parent's resident memory at 1 024 MiB and the lab runs peak at 992 MiB. Investigation
-   open; the owner decides whether it blocks the sign-off (https://github.com/Mohamed-DN/NeroFs/actions/runs/47008639870).
+   100 000-sequence property test passed; the VFS SIGKILL loop (1 000 kills) failed after 5 s: the
+   harness's own bound on the parent's resident memory tripped at iteration 3 (1 051 MiB against
+   1 024 MiB); it is not a lost acknowledgement. The same seed (`0x4d72e3980`) passes
+   on the lab VM (40 kills on 8 vCPU, 150 kills each on 4 and 2 vCPU). The lab runs peak at 992 MiB, so the bound is nearly reached everywhere. Investigation of
+   what the parent holds is open; the owner decides whether it blocks the sign-off (https://github.com/Mohamed-DN/NeroFs/actions/runs/47008639870).
