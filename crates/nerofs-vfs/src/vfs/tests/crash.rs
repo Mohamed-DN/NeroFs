@@ -499,6 +499,20 @@ fn namespace_heavy(call: &Call) -> bool {
     )
 }
 
+/// Root only, namespace operations that make and break names: most of them succeed, so the
+/// crash lands inside a LINK or SYMLINK record often enough to count (R-MB3 acceptance).
+fn links_root(call: &Call) -> bool {
+    call.who.is_root()
+        && matches!(
+            call.op,
+            Op::Symlink { .. }
+                | Op::Link { .. }
+                | Op::Unlink { .. }
+                | Op::Rename { .. }
+                | Op::Create { .. }
+        )
+}
+
 fn links_heavy(call: &Call) -> bool {
     matches!(
         call.op,
@@ -834,7 +848,7 @@ fn sweep_point(seed: u64, mix: &Mix) {
     );
 }
 
-const MIXES: [Mix; 4] = [
+const MIXES: [Mix; 5] = [
     Mix {
         ops: 40,
         keep: any_op,
@@ -856,6 +870,12 @@ const MIXES: [Mix; 4] = [
     Mix {
         ops: 40,
         keep: links_heavy,
+        apply: 30,
+        checkpoint: 6,
+    },
+    Mix {
+        ops: 40,
+        keep: links_root,
         apply: 30,
         checkpoint: 6,
     },
