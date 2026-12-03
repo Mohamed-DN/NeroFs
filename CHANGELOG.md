@@ -147,3 +147,12 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   `readdir`; `mkdir` honours `LINK_MAX` on the parent; the pending-bytes charge counts the encoded inode
   images; the crash sweep counts crash points per journal record variant and the nightly run asserts a
   floor of 1 000 for each of 15 variants.
+- 2026-12-03 — WP-MB2b (NFSv3 procedures): procedures 0-21 over the VFS (`MKNOD` answers
+  `NFS3ERR_NOTSUPP`), one VFS-error-to-status table, WCC data, write verifier (boot nonce XOR VFS
+  epoch) with `COMMIT` syncing the dataset, durable `EXCLUSIVE` create, READDIR and READDIRPLUS over
+  64-bit cookies with a cookie verifier, FSINFO maxima of 1 MiB, a duplicate request cache for
+  non-idempotent procedures, a process-wide pre-authentication byte budget (64 MiB) replacing the
+  8 KiB record cap, a per-connection share (8 of 64) of the blocking gate, removal of stale
+  secret-file temporaries at start, documentation address ranges in all examples and tests. New
+  fuzz target `nfs3_args`. No new configuration keys. `docs/PROTOCOL_COMPATIBILITY.md` section 1.2.0
+  lists every refusal and known gap.

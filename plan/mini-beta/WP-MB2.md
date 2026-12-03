@@ -367,6 +367,48 @@ exclusive create, `Vfs::epoch()` and the error kinds `NotPermitted`, `FileTooLar
     restart and after an injected sync failure, cached replies for retransmitted CREATE, REMOVE and
     RENAME, every refused procedure listed in `PROTOCOL_COMPATIBILITY.md`).
 
+#### MB-2b implementation rulings (worker, 2026-12-03)
+
+35. **R-MB2-35: write verifier and stability.** The verifier is the 64-bit boot nonce (from the
+    operating system's random source at start) XOR `Vfs::epoch()`. `UNSTABLE` maps to the volatile
+    durability and is acknowledged `UNSTABLE`; `DATA_SYNC` and `FILE_SYNC` map to local-durable and
+    are answered `FILE_SYNC`. `COMMIT` syncs the whole dataset (the VFS has no per-file sync) and
+    answers an error, with the old verifier unchanged, when the sync fails.
+36. **R-MB2-36: CREATE modes.** `UNCHECKED` on an existing name is a success that truncates only when
+    the sattr carries a size; `GUARDED` on an existing name is `NFS3ERR_EXIST`; `EXCLUSIVE` calls
+    `create_exclusive` with the 8-byte verifier (`CREATE_VERIFIER_LEN`, defined in `nerofs-nfs`
+    because `nerofs-metadata` is not an allowed dependency edge).
+37. **R-MB2-37: READDIR cookies.** `.` is cookie 1 and `..` cookie 2, synthesised by the adapter (`..`
+    at the export root is the root); VFS cookies start at 3. The page limit is derived from the
+    client's `count`; `NFS3ERR_TOOSMALL` only when not even one entry fits and something was dropped;
+    `eof` is the VFS `eof` and nothing was dropped. READDIRPLUS reads attributes per entry.
+38. **R-MB2-38: the DRC stores the reply of any outcome** of a cached procedure (errors included), as
+    RFC 1813 section 2.5 convention; a running duplicate is dropped (`ProcOutcome::Drop`), and when
+    the cache holds only running calls a new call runs uncached rather than being refused.
+39. **R-MB2-39: READ has no owner override (R1-N5).** knfsd's `nfsd_read` acquires the file for read
+    only; the override is in `nfsd_permission` and `nfsd_open`. Exact source lines UNVERIFIED (the
+    page was fetched without line anchors). NeroFS READ uses the plain check, consistent with
+    R-MB2-30 for ACCESS.
+40. **R-MB2-40: pre-authentication budget accounting.** One `PreAuthBudget` (64 MiB) is created per
+    process and shared by all handlers. A connection's `Hold` counts the bytes it has read before
+    authentication (each fragment header counts 4 bytes more), gives them back as each record is
+    finished, and gives back everything on authentication, idle close or drop. A wait for budget is
+    bounded by the record timeout and ends in `RecordTimeout`. Any NFS call whose handle verifies
+    authenticates the connection. The 8 KiB record cap of MB-2a is removed.
+41. **R-MB2-41: the `Dataset` trait mirrors the VFS one to one**, with the principal and access flags
+    passed through; the implementation lives in the server (`RealDataset`), so `nerofs-nfs` depends on
+    `nerofs-vfs` and nothing else new.
+42. **R-MB2-42: documentation address ranges.** All examples and tests use 192.0.2.0/24,
+    198.51.100.0/24, 203.0.113.0/24 or 2001:db8::/32; the MB-1 line in `WP-MB1.md` that used a
+    192.168 address was changed with them. The MOUNT DUMP golden test keeps a 10.0.0.1 peer string
+    because it checks a 8-character name layout; it is not a configured address.
+43. **R-MB2-43: N-6 (export-id collision check in `nerofs-server check`) is not built.** The start
+    already refuses a collision (R-MB2-20); a second check in the `check` command is deferred.
+44. **R-MB2-44: two flaky tests fixed, not the code under test.** The audit-capture test installs a
+    process-wide tracing subscriber once (the callsite interest cache made it fail about half of the
+    runs); the write-deadline test sets a 5 s post-authentication idle limit so the idle and write
+    timers no longer race.
+
 ## Acceptance criteria
 
 1. XDR: every decoder bounds each length before use; a property test (random values, 20 000

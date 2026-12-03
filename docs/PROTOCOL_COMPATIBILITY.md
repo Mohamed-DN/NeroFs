@@ -84,7 +84,7 @@ multichannel, RDMA/SMB Direct, QUIC, DFS referrals (DittoFS: `smb.md:120-131`).
 |---|---|---|---|
 | ONC RPC v2, XDR | RFC 5531, RFC 4506 | Planned | `https://www.rfc-editor.org/rfc/rfc5531`, `.../rfc4506`. TCP only by default; UDP only to serve NLM/NSM for legacy clients (section 1.2.1). |
 | NFSv2 | RFC 1094 | Unsupported | `PROG_MISMATCH` with supported range 3–4. |
-| NFSv3 | RFC 1813 | Planned (Phase 3) | Procedures 0–21 including `READDIRPLUS`, `COMMIT`, `PATHCONF`, `FSINFO`. `MKNOD`: section 4.8. |
+| NFSv3 | RFC 1813 | Implemented (MB-2b), see 1.2.0 | Procedures 0–21 including `READDIRPLUS`, `COMMIT`, `PATHCONF`, `FSINFO`. `MKNOD`: section 4.8. |
 | MOUNT v3 | RFC 1813 App. I | Planned (Phase 3) | Needed only for NFSv3. Export list filtered by policy engine (deny by default). |
 | NLM v4 + NSM | X/Open XNFS (not an RFC) | Planned (Phase 3) | v4 (64-bit offsets) required; v1/v3 (32-bit) only if a measured client needs them: `UNVERIFIED` which clients still use them. Needs rpcbind (111) on UDP/TCP for macOS/BSD clients, as DittoFS documents (`faq.md`, "File Locking (NFSv3)"). Optional listener. |
 | NFSv4.0 | RFC 7530 | Planned (Phase 5) | Stateful, ACLs, RPCSEC_GSS, delegations, lease-based state. |
@@ -97,6 +97,32 @@ multichannel, RDMA/SMB Direct, QUIC, DFS referrals (DittoFS: `smb.md:120-131`).
 | NFS over TLS | RFC 9289 | Planned (Phase 5) | `https://www.rfc-editor.org/rfc/rfc9289`. DittoFS documents it (`security.md`). |
 | NFS over RDMA | RFC 8166 | Unsupported | |
 | Ports | | | 2049 (v4 and v3), rpcbind 111 (optional), MOUNT/NLM/NSM on fixed ports when v3 is enabled. DittoFS defaults to 12049/10111 for rootless operation (`nfs.md:64`); NeroFS: configurable with 2049 as the documented default. |
+
+#### 1.2.0 NFSv3 as implemented (MB-2b)
+
+Procedures 0-21 are served over TCP. Refusals and known gaps, one line each:
+
+| Item | Behaviour | Why |
+|---|---|---|
+| `MKNOD` (11) | `NFS3ERR_NOTSUPP` for block, character, socket and FIFO types; regular file, directory and symlink types get `NFS3ERR_BADTYPE`. No device, socket or FIFO node is ever created. | Out of scope for the first beta (R-MB2-28). |
+| Procedures 22 and above | `PROC_UNAVAIL`. | RFC 5531. |
+| Procedures 1, 3 and 21 with empty arguments | `GARBAGE_ARGS`. | Truncated XDR is never guessed at. |
+| NFSv2, NFSv4, NLM, NSM, ACL side-band | Not served on the NFS port (`PROG_MISMATCH` or `PROG_UNAVAIL`); mounts use `nolock`. | Later phases. |
+| `READ` and owner override | `READ` uses the plain permission check. knfsd's `nfsd_read` acquires the file with the read permission only, and the owner override lives in `nfsd_permission` and `nfsd_open` (source: Linux `fs/nfsd/vfs.c`); exact line numbers UNVERIFIED (fetched without line anchors). `WRITE` and `SETATTR` with a size use the override (R-MB2-30). | R1-N5. |
+| `FSSTAT` / `FSINFO` | Report the data store (`statfs`). A full journal or metadata file system is invisible there; it turns the dataset read-only (sticky, `NFS3ERR_ROFS`). Known gap (R-MB2-32). | MB-3 M-3. |
+| Sticky `NFS3ERR_ROFS` | After a failed durability step every mutating procedure answers `NFS3ERR_ROFS` until restart; reads keep working. | MB-3 sticky failure. |
+| Error mapping | One table, `nfs3::status_of`, exhaustive over the VFS error kinds: file too large is `NFS3ERR_FBIG`, cross-export or cross-dataset `LINK`/`RENAME` is `NFS3ERR_XDEV`, too many links is `NFS3ERR_MLINK`, a stale cookie is `NFS3ERR_BAD_COOKIE`. | R-MB2-31. |
+| WCC data | Best effort: the pre- and post-operation attributes are two separate `getattr` calls around the operation, not atomic with it, so a concurrent change by another client between them can be missed; clients revalidate by their own means. | RFC 1813 section 2.6 permits it. |
+| `WRITE` stability | `UNSTABLE` is acknowledged as `UNSTABLE` with the write verifier; `DATA_SYNC` and `FILE_SYNC` are made durable and answered `FILE_SYNC`. `COMMIT` syncs the dataset. The verifier is the boot nonce XOR the VFS epoch, so it changes on restart and after a failed sync. | R-MB2-35. |
+| `CREATE` | `UNCHECKED` truncates an existing file when a size is given and keeps it otherwise; `GUARDED` refuses an existing name; `EXCLUSIVE` is durable and survives a restart with the same verifier. | R-MB2-36. |
+| `READDIR`, `READDIRPLUS` | 64-bit cookies and a cookie verifier. `.` is cookie 1 and `..` cookie 2 (at the export root `..` is the root itself); VFS cookies start at 3. A cookie the dataset no longer knows gives `NFS3ERR_BAD_COOKIE`. | R-MB2-37. |
+| `FSINFO` maxima | `rtmax`, `wtmax` = 1 MiB or the VFS maximum if smaller; `dtpref` 32 KiB. | T-L6. |
+| Duplicate request cache | Retransmitted `SETATTR`, `CREATE`, `MKDIR`, `SYMLINK`, `MKNOD`, `REMOVE`, `RMDIR`, `RENAME`, `LINK` get the first reply; see `THREAT_MODEL.md` TM-RP-01. Other procedures are idempotent and re-executed. | R-MB2-12. |
+| Handles | 50 bytes (version 2). An export renamed in the configuration makes its old handles stale; reusing the old name revives them under the new export's policy (R-MB2-20 residual, N-5). | Export id derives from the name. |
+| Hard links in the metadata directory | The key files are created with a hard link; the metadata directory's file system must support hard links (N-4). | R-MB2-23. |
+
+Threat model entries: TM-MP-01, TM-MP-02, TM-MP-03, TM-AC-03, TM-RP-01, TM-RP-03
+(`THREAT_MODEL.md`).
 
 #### 1.2.1 pNFS stance
 

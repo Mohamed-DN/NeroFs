@@ -148,6 +148,13 @@ the first line signs new file handles and every line verifies; to rotate, add a 
 Both files are created atomically (temporary file, sync, link, directory sync). At every start the file must be a regular file (not a symlink) owned by the user running the server, with no group or other permission bits, in a directory that group and others cannot write, and the key file must parse; otherwise the start is refused with a message naming the rule. The `export` names also give the handles their export id: two export names whose ids collide (a 1 in 4 billion chance per pair) stop the start, rename one.
 Back both files up with the metadata directory: handles signed with a lost key are refused.
 
+The NFSv3 procedures read no configuration keys of their own: the exports, zones and listeners above
+decide what a client sees. The metadata directory's file system must support hard links, because the
+key files and the dataset id file are created with a temporary file and a link (a file system
+without them, such as some network mounts, makes the start fail with a message naming the file).
+Renaming an `export` makes its old handles stale; giving a later export the old name makes those
+handles valid again under the new export's policy (R-MB2-20, `PROTOCOL_COMPATIBILITY.md` 1.2.0).
+
 ### Not in schema 2 yet
 
 Nothing is reserved at the moment: every key of schema 2 is read by code.
