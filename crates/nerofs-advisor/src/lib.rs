@@ -57,7 +57,7 @@
 //!       "rule": "hypervisor.steal" | "cpu.saturated" | "memory.pressure" | "disk.journal_fsync"
 //!             | "disk.saturated" | "disk.virtual_settings" | "network.saturated"
 //!             | "network.single_queue" | "cpu.no_simd" | "none",
-//!       "bottleneck": "hypervisor" | "cpu" | "memory" | "journal_latency" | "disk" | "network"
+//!       "bottleneck": "hypervisor" | "cpu" | "memory" | "journal_latency" | "journal_durability" | "disk" | "network"
 //!                   | "nic_irq" | "cpu_features" | "hypervisor_io_path" | "none",
 //!       "subject": string | null,
 //!       "summary": string,

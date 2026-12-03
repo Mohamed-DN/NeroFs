@@ -293,6 +293,27 @@ pub fn scrub_leftovers(text: &str, host: Option<&str>, user: Option<&str>) -> Ve
     left
 }
 
+/// Applies `f` to the unescaped text of a JSON string and escapes the result again, so a
+/// replacement can never split an escape sequence (a newline escape followed by a name starting
+/// with `n`). A
+/// string that does not unescape is passed through untouched.
+fn map_escaped(inner: &str, f: &mut impl FnMut(&str) -> String) -> String {
+    let Ok(plain) = serde_json::from_str::<String>(&format!("\"{inner}\"")) else {
+        return inner.to_owned();
+    };
+    let changed = f(&plain);
+    if changed == plain {
+        // Nothing replaced: keep the original spelling of the escapes.
+        return inner.to_owned();
+    }
+    let quoted = serde_json::to_string(&changed).unwrap_or_default();
+    quoted
+        .strip_prefix('"')
+        .and_then(|q| q.strip_suffix('"'))
+        .unwrap_or(inner)
+        .to_owned()
+}
+
 /// Applies `f` to every JSON string literal that is a value, never to an object key (a string
 /// followed by `:`), and returns the rewritten text. Layout, key order and everything outside
 /// string values are untouched, so the result parses exactly as the input did.
@@ -324,7 +345,7 @@ fn map_json_values(json: &str, mut f: impl FnMut(&str) -> String) -> String {
         if is_key {
             out.push_str(inner);
         } else {
-            out.push_str(&f(inner));
+            out.push_str(&map_escaped(inner, &mut f));
         }
         if end < bytes.len() {
             out.push('"');

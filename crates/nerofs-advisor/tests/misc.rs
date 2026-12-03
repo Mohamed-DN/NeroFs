@@ -586,3 +586,18 @@ fn the_tool_fixtures_are_scrubbed() {
         assert!(text.contains("<ip>") || text.contains("<user>"));
     }
 }
+
+#[test]
+fn scrubbing_works_on_unescaped_text_and_cannot_split_an_escape() {
+    // A host called `nerd` after a `\n` escape: replacing inside the escaped text would leave a
+    // lone backslash and break the document.
+    let json = "{\"label\": \"line one\\nnerd and \\\"nerd\\\"\"}";
+    let out = scrub_json(json, Some("nerd"), None);
+    let v: serde_json::Value = serde_json::from_str(&out).expect("still valid JSON");
+    assert_eq!(v["label"], "line one\n<host> and \"<host>\"");
+    // A value that needs no replacement keeps its original spelling (including \u escapes).
+    let plain = "{\"k\": \"caf\\u00e9\"}";
+    assert_eq!(scrub_json(plain, Some("nerd"), None), plain);
+    assert!(scrub_json_leftovers(&out, Some("nerd"), None).is_empty());
+    assert!(!scrub_json_leftovers(json, Some("nerd"), None).is_empty());
+}

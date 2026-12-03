@@ -124,7 +124,10 @@ Keys: `steal_pct`, `cpu_psi_some_pct`, `cpu_busy_pct`, `cpu_hot_core_pct`, `memo
 - `run` writes only inside `--scratch` directories. A directory is **refused** (before any byte is
   written, for all stores) when it is not empty, is a symbolic link or a file, contains a NeroFS
   dataset (`metadata.redb`, `*.nerojrnl`), or sits in a directory that does. A missing directory is
-  created (its parent must exist) and removed again.
+  created (its parent must exist) and removed again. Residual risk: a data-only store directory
+  holds no marker file, so a scratch directory created inside a running data store is not detected.
+  Keep scratch directories outside the stores' own trees (for example `advisor-scratch/run` next to
+  the data directory, as in the example above).
 - Every write, by the benchmarks, fio and the workload, is first reserved against `--max-bytes` per
   store; when it is used up the writers stop and the report says so.
 - Everything written is removed at the end, and also when the run fails (`Drop`).

@@ -1095,3 +1095,101 @@ fn drops_are_not_presented_as_proof_of_congestion() {
         found.evidence
     );
 }
+
+// ---- re-review round 1 (R-PA1-26) ---------------------------------------------------------
+
+#[test]
+fn every_rule_called_directly_returns_its_recommendations_in_tier_order() {
+    // One set of facts that makes every rule fire.
+    let t = Thresholds::default();
+    let mut f = Facts::default();
+    f.cpu = Probed::Ok(cpu_inv(Some(false)));
+    f.platform = Probed::Ok(platform(Some(true)));
+    f.storage = Probed::Ok(vec![device(
+        "journal",
+        "sda1",
+        "sda",
+        WriteCache::WriteBack,
+        true,
+    )]);
+    f.network = Probed::Ok(vec![nic_inv("eth0", 1)]);
+    f.cpu_sample = Probed::Ok(cpu(15.0, 92.0, 8));
+    f.pressure = Probed::Ok(pressure(40.0, 20.0, 15.0));
+    f.memory_sample = Probed::Ok(mem_sample(1.0, 50.0, Some(5.0)));
+    f.fsync = Probed::Ok(vec![fsync("journal", 50.0, 3000.0)]);
+    f.disk_sample = Probed::Ok(vec![disk("sda1", "journal", 99.0, 8.0)]);
+    f.network_sample = Probed::Ok(NetworkSample {
+        nics: vec![nic_sample("eth0", Some(90.0), 5.0)],
+        softirq_net_rx: Some(SoftirqNetRx {
+            events: 100_000,
+            max_cpu_share_pct: 95.0,
+            max_cpu: 0,
+        }),
+    });
+    f.checksum = Probed::Ok(ChecksumResult {
+        algorithm: "crc32c".to_owned(),
+        mb_per_s: 100.0,
+        bytes: 1,
+    });
+    let rules = all_rules();
+    assert_eq!(rules.len(), 9);
+    for r in &rules {
+        let found = r
+            .evaluate(&f, &t)
+            .unwrap_or_else(|| panic!("{} must fire on these facts", r.id()));
+        assert!(
+            has_tier_order(&found),
+            "{}: {:?}",
+            r.id(),
+            found
+                .recommendations
+                .iter()
+                .map(|x| x.tier)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn the_psi_only_disk_finding_recommends_a_measurement_and_nothing_else() {
+    let mut f = Facts::default();
+    f.platform = Probed::Ok(platform(Some(true)));
+    f.disk_sample = Probed::Ok(vec![disk("sdd", "data", 40.0, 1.0)]);
+    f.pressure = Probed::Ok(pressure(0.0, 0.0, 15.0));
+    let found = run(rule("disk.saturated").as_ref(), &f).expect("PSI io full arm");
+    assert_eq!(found.confidence, Confidence::Low);
+    assert_eq!(
+        found.recommendations.len(),
+        1,
+        "{:?}",
+        found.recommendations
+    );
+    let advice = &found.recommendations[0];
+    assert_eq!(advice.tier, Tier::T0);
+    assert!(advice.action.contains("iostat") && advice.action.contains("pidstat"));
+    let text = format!("{found:?}");
+    assert!(!text.contains("io_uring") && !text.contains("separate devices"));
+    assert!(found.recommendations.iter().all(|r| r.tier != Tier::T3));
+    // With a busy and slow store device the full advice returns.
+    f.disk_sample = Probed::Ok(vec![disk("sdd", "data", 97.0, 7.0)]);
+    let busy = run(rule("disk.saturated").as_ref(), &f).expect("both arms");
+    assert!(busy.recommendations.iter().any(|r| r.tier == Tier::T3));
+}
+
+#[test]
+fn the_not_slow_fsync_finding_is_a_durability_question_not_a_latency_one() {
+    let mut f = Facts::default();
+    f.fsync = Probed::Ok(vec![fsync("scratch", 400.0, 800.0)]);
+    f.storage = Probed::Ok(vec![device(
+        "scratch",
+        "sda1",
+        "sda",
+        WriteCache::WriteBack,
+        false,
+    )]);
+    let found = run(rule("disk.journal_fsync").as_ref(), &f).expect("volatile cache and 0.8 ms");
+    assert_eq!(found.bottleneck, Bottleneck::JournalDurability);
+    f.fsync = Probed::Ok(vec![fsync("scratch", 3000.0, 3500.0)]);
+    let slow = run(rule("disk.journal_fsync").as_ref(), &f).expect("slow");
+    assert_eq!(slow.bottleneck, Bottleneck::JournalLatency);
+}

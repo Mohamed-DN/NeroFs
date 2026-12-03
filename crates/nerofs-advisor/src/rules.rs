@@ -54,6 +54,9 @@ pub enum Bottleneck {
     Memory,
     /// Journal commit latency (`fdatasync`).
     JournalLatency,
+    /// A volatile write cache with no sign of power-loss protection, while the flush is not slow:
+    /// a durability question, not a latency one.
+    JournalDurability,
     /// A disk (the finding names the store).
     Disk,
     /// Network throughput or loss.
@@ -405,13 +408,6 @@ impl Rule for HypervisorSteal {
             evidence,
             recommendations: vec![
                 Recommendation::new(
-                    Tier::T4,
-                    "Move the VM to a less loaded host, or reduce the other guests on this host.",
-                    "unquantified",
-                    "none",
-                    "§1.2",
-                ),
-                Recommendation::new(
                     Tier::T2,
                     "Give the VM more scheduling weight or dedicated cores (operator action on the hypervisor; the advisor does not run it).",
                     "unquantified",
@@ -419,6 +415,13 @@ impl Rule for HypervisorSteal {
                     "§1.2",
                 )
                 .cmd("qm set <vmid> --cpuunits <higher weight>   # template; check the syntax for your Proxmox version"),
+                Recommendation::new(
+                    Tier::T4,
+                    "Move the VM to a less loaded host, or reduce the other guests on this host.",
+                    "unquantified",
+                    "none",
+                    "§1.2",
+                ),
             ],
         })
     }
@@ -781,7 +784,11 @@ impl Rule for JournalFsync {
         recs.sort_by_key(|r| r.tier);
         Some(Finding {
             rule: self.id().to_owned(),
-            bottleneck: Bottleneck::JournalLatency,
+            bottleneck: if slow {
+                Bottleneck::JournalLatency
+            } else {
+                Bottleneck::JournalDurability
+            },
             subject: Some(r.store.clone()),
             summary: if slow {
                 "Journal commits are limited by the device's fsync latency.".to_owned()
@@ -925,6 +932,17 @@ impl Rule for DiskSaturated {
                 "keep the fsync path explicit; O_DIRECT alone does not make data durable",
                 "§2.4",
             ));
+        }
+        if busy_rows.is_empty() {
+            // PSI alone does not say which device stalls the tasks: measure before changing or
+            // buying anything (R-PA1-26).
+            recs = vec![Recommendation::new(
+                Tier::T0,
+                "Find what stalls on I/O before changing anything: look at the await of every device (iostat -x 1, /proc/diskstats) and at the processes doing I/O (pidstat -d 1, iotop). Re-run the advisor with the load that matters, and with a --scratch directory on the suspected device.",
+                "unquantified",
+                "none",
+                "§1.1, §1.3",
+            )];
         }
         recs.sort_by_key(|r| r.tier);
         let (summary, confidence) = if busy_rows.is_empty() {
