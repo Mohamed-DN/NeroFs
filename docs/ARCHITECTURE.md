@@ -359,6 +359,7 @@ stable (each split is an ADR).
 | `nerofs-security` | authn providers, policy engine, audit (→ `nerofs-auth`, `nerofs-policy`, `nerofs-audit`), network gate with `StaticFabric` (Phase 3) + NeroNet adapter trait (→ `nerofs-neronet`); the GSS boundary (`nerofs-gss`, §4.8) lives inside this crate until the GSS ADR (Phase 3) decides whether to split it | core |
 | `nerofs-nfs` | ONC RPC, XDR, NFSv3, MOUNT, NLM/NSM; later v4.x | core, vfs, security |
 | `nerofs-api` | REST/OpenAPI, control-plane services | core, vfs, security, metadata |
+| `nerofs-advisor` (tool) | bottleneck advisor: probes a Linux machine, samples it under load, names the limiting resource, recommends what to change (`plan/perf/PERF-ADVISOR.md`); observes only, never links the storage stack | core |
 | `nerofs-server` (app) | composition root, listeners, lifecycle | all |
 
 Later: `nerofs-smb` (Phase 3), `nerofs-s3`, `nerofs-webdav`, `nerofs-sftp` (Phase 5),
