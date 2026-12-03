@@ -40,7 +40,9 @@ config decoder in place before the journal (1.2) exists.
    (non-dev) dependency enables it.
 7. **Format stamps use three feature sets (G2 batch A finding 2).** `FormatStamp` carries
    `compat`, `ro_compat` and `incompat` bits (ext4 semantics: ignore, open read-only, refuse) plus
-   a `min_version`, with a fixed 26-byte big-endian encoding. A version-plus-incompat stamp would
+   a format version, with a fixed 26-byte big-endian encoding (version 2 bytes, then three u64 sets).
+   `min_version` is not in the stamp: it belongs to `FormatSupport`, the reader side, which says
+   which versions a binary reads. A version-plus-incompat stamp would
    need a second format change the first time a feature is safe to read but not to write. No
    persisted structure uses it before step 1.2, so the layout can still change until then.
    Cost if wrong: one layout change before the journal freezes it.

@@ -139,6 +139,29 @@ mod fs {
         Error::new(ErrorKind::Io, format!("{context} {}", path.display())).with_source(e)
     }
 
+    // R-1.8-5: a sync is issued once and its error is final. std's `File::sync_data` and
+    // `sync_all` retry on `EINTR`, and a retried fsync can return success for data whose
+    // writeback error the first call consumed.
+    #[cfg(target_os = "linux")]
+    fn sync_data_once(file: &File) -> std::io::Result<()> {
+        rustix::fs::fdatasync(file).map_err(std::io::Error::from)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn sync_data_once(file: &File) -> std::io::Result<()> {
+        file.sync_data()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_all_once(file: &File) -> std::io::Result<()> {
+        rustix::fs::fsync(file).map_err(std::io::Error::from)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn sync_all_once(file: &File) -> std::io::Result<()> {
+        file.sync_all()
+    }
+
     /// A journal directory on a POSIX filesystem.
     #[derive(Debug, Clone)]
     pub struct FsDir {
@@ -180,7 +203,7 @@ mod fs {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             File::open(parent)
-                .and_then(|d| d.sync_all())
+                .and_then(|d| sync_all_once(&d))
                 .map_err(|e| io("cannot sync directory", parent, e))?;
             Ok(Self { root })
         }
@@ -258,7 +281,7 @@ mod fs {
 
         fn sync_dir(&self) -> Result<()> {
             File::open(&self.root)
-                .and_then(|d| d.sync_all())
+                .and_then(|d| sync_all_once(&d))
                 .map_err(|e| io("cannot sync directory", &self.root, e))
         }
     }
@@ -306,9 +329,7 @@ mod fs {
         }
 
         fn sync_data(&mut self) -> Result<()> {
-            self.file
-                .sync_data()
-                .map_err(|e| io("cannot fsync", &self.path, e))
+            sync_data_once(&self.file).map_err(|e| io("cannot fsync", &self.path, e))
         }
 
         fn sync_handle(&self) -> Result<Box<dyn SyncHandle>> {
@@ -327,9 +348,7 @@ mod fs {
 
     impl SyncHandle for FsSync {
         fn sync_data(&self) -> Result<()> {
-            self.file
-                .sync_data()
-                .map_err(|e| io("cannot fsync", &self.path, e))
+            sync_data_once(&self.file).map_err(|e| io("cannot fsync", &self.path, e))
         }
     }
 

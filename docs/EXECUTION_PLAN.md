@@ -60,7 +60,7 @@ the owner.
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` plus workspace lints (`unwrap_used`, `expect_used`, `panic` denied in library code) | any warning |
 | Tests | `cargo test --workspace` (Linux x86_64; aarch64 from WP 1.0) | any failure |
 | Dependencies | `cargo deny check` (licenses, bans, advisories, sources) | denied license (GPL-2.0-only, CDDL, SSPL, BUSL, unknown), banned crate, known vulnerability, unknown registry |
-| Headers | `scripts/check-headers` | a source file without the SPDX + copyright (+ Plugin Exception for AGPL files) header |
+| Headers | `scripts/check-headers` | a Rust, shell or Python source file, or a workflow, without the SPDX + copyright (+ Plugin Exception for AGPL files) header |
 | Unsafe inventory | `scripts/check-unsafe` | an `unsafe` block outside the modules listed in `SECURITY_ARCHITECTURE.md` or without `// SAFETY:` |
 | Secrets | gitleaks | any finding not in the reviewed allow-list |
 | DCO | sign-off check on pull requests | a commit without `Signed-off-by` |
@@ -106,7 +106,8 @@ Required at every checkpoint that touches the journal, metadata, storage or VFS:
 ### 3.5 G5 — security gate (each phase exit, and each step that adds an attack surface)
 
 Fuzz targets for every new decoder (time budget per phase plan), threat-model entries for every
-new surface with a linked test, unsafe review, `cargo audit` clean, and for protocol phases a
+new surface with a linked test, unsafe review, advisories clean (`cargo deny check advisories`, the RustSec database; R-1.8-9 lets it
+stand in for `cargo audit`), and for protocol phases a
 default-deny check (no listener opens without a bound zone).
 
 ### 3.6 G6 — phase exit audit
@@ -199,7 +200,7 @@ decision.
   brief) → evidence (CI run, report file). The ledger keeps the chain.
 - **Files.** `plan/phase-N/WP-*.md` (briefs), `plan/phase-N/LEDGER.md` (one line per WP, checkpoint
   and gate), `plan/phase-N/reports/` (spike reports, gate reports with raw data or links).
-- **Commits.** Conventional Commits, DCO sign-off, authored by the owner's identity only; no
+- **Commits.** Conventional Commits, DCO sign-off (the owner's direct commits are exempt from the CI check, R-1.8-11), authored by the owner's identity only; no
   co-author trailers; no secrets (G1 gitleaks plus manual scan before each push).
 - **Recovery.** After an interruption, work resumes from the ledger and `git log`, never from
   memory.

@@ -103,7 +103,9 @@ if command -v lscpu >/dev/null 2>&1; then
 fi
 cp /proc/meminfo "$env_dir/meminfo.txt" 2>/dev/null || true
 if command -v findmnt >/dev/null 2>&1; then
-    findmnt -T "$target" -o SOURCE,FSTYPE,OPTIONS -P >"$env_dir/target-mount.txt" || true
+    # No SOURCE: a device or volume name can carry the host name (G6 HX-11). MAJ:MIN names the
+    # block device for the scheduler lookup and is not an identifier.
+    findmnt -T "$target" -o MAJ:MIN,FSTYPE,OPTIONS -P >"$env_dir/target-mount.txt" || true
 fi
 # Only the numbers are kept (total, used, available in KiB), never the mount point.
 {
@@ -150,9 +152,9 @@ governor="$(read_first /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
 
 # I/O scheduler of the block device behind the target (partition or whole disk).
 scheduler=""
-src="$(mount_field SOURCE)"
-if [[ "$src" == /dev/* ]]; then
-    sysdev="$(readlink -f "/sys/class/block/${src#/dev/}" 2>/dev/null || true)"
+majmin="$(mount_field MAJ:MIN)"
+if [[ "$majmin" =~ ^[0-9]+:[0-9]+$ ]]; then
+    sysdev="$(readlink -f "/sys/dev/block/$majmin" 2>/dev/null || true)"
     for cand in "$sysdev/queue/scheduler" "$(dirname "$sysdev")/queue/scheduler"; do
         if [[ -z "$scheduler" && -r "$cand" ]]; then scheduler="$(read_first "$cand")"; fi
     done
@@ -195,7 +197,7 @@ finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 {
     printf '{\n'
-    printf '  "schema": 2,\n'
+    printf '  "schema": 3,\n'
     printf '  "scenario": %s,\n' "$(json_str "$scenario")"
     printf '  "tool": %s,\n' "$(json_str "$tool")"
     printf '  "tool_exit_code": %s,\n' "$rc"
@@ -209,7 +211,6 @@ finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf '  "mem_total_kib": %s,\n' "$(json_num "$mem_kib")"
     printf '  "target_fstype": %s,\n' "$(json_opt "$(mount_field FSTYPE)")"
     printf '  "target_mount_options": %s,\n' "$(json_opt "$(mount_field OPTIONS)")"
-    printf '  "target_source_device": %s,\n' "$(json_opt "$src")"
     printf '  "target_free_kib": %s,\n' "$(json_num "$free_kib")"
     printf '  "io_scheduler": %s,\n' "$(json_opt "$scheduler")"
     printf '  "nerofs_commit": %s,\n' "$(json_opt "$commit")"

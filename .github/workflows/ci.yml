@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
 # G1 automated integrity gate (docs/EXECUTION_PLAN.md §3.1).
 # Actions are pinned by commit SHA (tag in the comment); Dependabot proposes updates.
 name: ci
@@ -40,6 +44,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The opt-in io_uring backend (feature io-uring, WP-1.7b) is linted too.
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
     name: test (${{ matrix.arch }})
@@ -58,6 +64,14 @@ jobs:
       - run: rustup toolchain install
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      # The storage suite and the VFS real-file tests again on the io_uring backend (R-1.7b-8):
+      # a runner that refuses io_uring fails here rather than skipping.
+      - run: cargo test -p nerofs-storage --features io-uring --locked
+        env:
+          NEROFS_TEST_BACKEND: uring
+      - run: cargo test -p nerofs-vfs --features io-uring --locked vfs::tests::real
+        env:
+          NEROFS_VFS_IO_BACKEND: uring
 
   deny:
     name: cargo-deny
@@ -86,6 +100,7 @@ jobs:
       - run: bash scripts/check-crate-graph.sh
       - run: shellcheck scripts/*.sh
       - run: shellcheck tools/bench/*.sh
+      - run: shellcheck tools/crash/*.sh
 
   fuzz:
     # G5 smoke run of every fuzz target; long runs happen on the lab VM (WP-1.6c).

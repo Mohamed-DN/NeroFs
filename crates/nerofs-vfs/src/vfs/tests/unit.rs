@@ -532,7 +532,11 @@ fn back_pressure_bounds_the_overlay() {
     for i in 0..50u64 {
         v.write(f, i * 100, &[i as u8; 100], Durability::Volatile)
             .unwrap();
-        assert!(v.inner.overlay.read().unwrap().bytes() <= 600 + 400);
+        // The bound plus the records of one mutation; each record is charged its payload plus the
+        // fixed per-record overhead (VF-2).
+        assert!(
+            v.inner.overlay.read().unwrap().bytes() <= 600 + 2 * crate::vfs::overlay::charged(400)
+        );
     }
     let bytes = v.read(f, 0, 5000).unwrap();
     for i in 0..50usize {
@@ -1109,4 +1113,133 @@ fn a_poisoned_overlay_fails_the_dataset_but_metadata_reads_are_served() {
     let last = v.last_lsn();
     assert_eq!(kind(v.create(ROOT, b"g", 0o644, 0, 0)), ErrorKind::ReadOnly);
     assert_eq!(v.last_lsn(), last);
+}
+
+// ---------------------------------------------------------------------------------------------
+// G6 fix wave: the data store's file size limit (R-1.8-6), the recovery report (R-1.8-4), the
+// overlay's per-record charge (VF-2)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn size_above_the_data_store_limit_is_refused_before_logging() {
+    let (_s, v) = fresh();
+    let f = v.create(ROOT, b"f", 0o644, 0, 0).unwrap().ino;
+    v.apply_pending().unwrap();
+    let limit = v.inner.data.max_file_size();
+    assert_eq!(limit, 1 << 30, "SimData reports its 1 GiB");
+    assert!(limit < MAX_FILE_SIZE);
+    let (last, durable) = (v.last_lsn(), v.durable_lsn());
+    let grow = SetAttr {
+        size: Some(limit + 1),
+        ..SetAttr::default()
+    };
+    assert_eq!(kind(v.setattr(f, grow)), ErrorKind::InvalidArgument);
+    for class in [Durability::Volatile, Durability::LocalDurable] {
+        assert_eq!(
+            kind(v.write(f, limit, b"x", class)),
+            ErrorKind::InvalidArgument,
+            "write ends at limit + 1"
+        );
+        assert_eq!(
+            kind(v.write(f, limit - 1, b"xy", class)),
+            ErrorKind::InvalidArgument
+        );
+    }
+    assert_eq!(v.last_lsn(), last, "nothing was logged");
+    assert_eq!(v.durable_lsn(), durable);
+    assert!(v.failures().is_empty());
+    // An empty write logs nothing, so the limit does not apply to it (as in the model).
+    v.write(f, limit + 10, b"", Durability::Volatile).unwrap();
+    assert_eq!(v.last_lsn(), last);
+    // The dataset is healthy: ordinary operations still work and apply.
+    v.write(f, 0, b"ok", Durability::LocalDurable).unwrap();
+    v.apply_pending().unwrap();
+    assert_eq!(v.read(f, 0, 10).unwrap(), b"ok");
+    assert!(v.failures().is_empty());
+}
+
+#[test]
+fn recovery_keeps_the_journal_report_and_shows_a_cut_tail() {
+    let (s, v) = fresh();
+    assert_eq!(
+        v.recovery_report().truncated_bytes,
+        0,
+        "a new dataset cut nothing"
+    );
+    v.create(ROOT, b"f", 0o644, 0, 0).unwrap();
+    v.apply_pending().unwrap();
+    let last = v.last_lsn();
+    drop(v);
+    // A torn record after the last synced one: the journal cuts it and says so.
+    let name = s.dir.list().unwrap().into_iter().max().unwrap();
+    let mut bytes = s.dir.durable_bytes(&name).unwrap().unwrap();
+    let mut rec = Vec::new();
+    nerofs_journal::format::encode_record(Lsn::new(last.get() + 1), 1, &[7u8; 100], &mut rec)
+        .unwrap();
+    bytes.extend_from_slice(&rec[..60]);
+    s.dir.put_durable(&name, bytes).unwrap();
+    let v = s.open(manual_options()).unwrap();
+    let report = v.recovery_report();
+    assert_eq!(report.truncated_bytes, 60);
+    assert_eq!(report.truncation_reason, Some("incomplete record"));
+    assert_eq!(v.last_lsn(), last, "the cut did not remove a synced record");
+    drop(v);
+    let v = s.open(manual_options()).unwrap();
+    assert_eq!(
+        v.recovery_report().truncated_bytes,
+        0,
+        "clean the second time"
+    );
+}
+
+#[test]
+fn every_pending_record_is_charged_its_payload_plus_the_overhead() {
+    use crate::vfs::overlay::{PER_RECORD_OVERHEAD, charged};
+    let (_s, v) = fresh();
+    let f = v.create(ROOT, b"f", 0o644, 0, 0).unwrap().ino;
+    v.apply_pending().unwrap();
+    assert_eq!(v.inner.overlay.read().unwrap().bytes(), 0);
+    v.write(f, 0, b"x", Durability::Volatile).unwrap();
+    let one = v.inner.overlay.read().unwrap().bytes();
+    assert!(
+        one >= PER_RECORD_OVERHEAD,
+        "a 1-byte write is charged {one}"
+    );
+    assert_eq!(charged(100), 100 + PER_RECORD_OVERHEAD);
+    v.write(f, 1, b"y", Durability::Volatile).unwrap();
+    assert_eq!(v.inner.overlay.read().unwrap().bytes(), 2 * one);
+    // The constant covers what one record holds in memory: the record, its queue entry and a
+    // few engine-key entries (an estimate with headroom, see `PER_RECORD_OVERHEAD`).
+    let structs =
+        std::mem::size_of::<Record>() + std::mem::size_of::<super::super::overlay::Pending>();
+    assert!(
+        u64::try_from(structs).unwrap() + 3 * 128 <= PER_RECORD_OVERHEAD,
+        "{structs} bytes of structs"
+    );
+}
+
+#[test]
+fn replay_refuses_a_record_above_the_data_stores_limit_before_the_host() {
+    // R-1.8-6, M-1: a durable record the data plane can no longer take keeps the dataset closed
+    // with a clear error; the host is never called (a lowered RLIMIT_FSIZE would raise SIGXFSZ).
+    let (s, v) = fresh();
+    let f = v.create(ROOT, b"f", 0o644, 0, 0).unwrap().ino;
+    v.write(f, 1000, b"x", Durability::LocalDurable).unwrap();
+    let grow = SetAttr {
+        size: Some(4000),
+        ..SetAttr::default()
+    };
+    v.setattr(f, grow).unwrap();
+    drop(v);
+    for limit in [500, 1000, 3999] {
+        let Err(e) = s.open_limited(manual_options(), Some(limit)) else {
+            panic!("open must fail with limit {limit}");
+        };
+        assert_eq!(e.kind(), ErrorKind::InvalidArgument, "limit {limit}: {e}");
+        assert!(e.message().contains("journal record"), "{e}");
+        assert!(e.message().contains("move the dataset"), "{e}");
+    }
+    // The records are intact: with a limit that takes them the dataset opens.
+    let v = s.open_limited(manual_options(), Some(4000)).unwrap();
+    assert_eq!(v.getattr(f).unwrap().size, 4000);
 }

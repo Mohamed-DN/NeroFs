@@ -397,12 +397,8 @@ impl FormatRecord {
         out
     }
 
-    /// Decodes [`Self::encode`] output.
-    ///
-    /// # Errors
-    ///
-    /// The 26-byte stamp is decoded and checked against [`SCHEMA_FORMAT`] first (INV-9), so a
-    /// newer writer's record is refused whatever its length.
+    /// Decodes [`Self::encode`] output. The 26-byte stamp is decoded and checked against
+    /// [`SCHEMA_FORMAT`] first (INV-9), so a newer writer's record is refused whatever its length.
     ///
     /// # Errors
     ///

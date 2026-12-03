@@ -1,0 +1,35 @@
+# M1 evidence — Phase 1 exit criteria A1–A11
+
+- Milestone: M1 Foundation (`docs/ROADMAP.md`), gate G6 (`docs/EXECUTION_PLAN.md` §3.6)
+- Status of this document: **Draft** until the whole-phase review is closed and the owner has signed off.
+- Every row links evidence that is committed in the repository or published by CI. A row marked
+  pending is not counted.
+- The whole-phase review record is `plan/phase-1/reports/reviews/phase-1-g6.md` (G6 item 2).
+
+| # | Criterion | Evidence | Status |
+|---|---|---|---|
+| A1 | Build and tests on Linux x86_64 and aarch64 in CI | `ci` workflow, `test (x86_64)` and `test (aarch64)` jobs. Main failed `fmt` once (`92b325b`, `plan/phase-1/LEDGER.md` row "G1 on main 92b325b"); every main merge since `0ec2a2e` is green (ledger rows for `0ec2a2e`, `ae4c84d`, `b133884`; latest run https://github.com/Mohamed-DN/NeroFs/actions/runs/46777312193). The io_uring steps added in WP-1.7b (`.github/workflows/ci.yml`) have not run on a GitHub runner yet | ✅ re-check on the final main, including both io_uring steps |
+| A2 | Zero clippy warnings with `-D warnings`; `cargo deny` passes | `ci` workflow `clippy` (default and, from WP-1.7b, `--all-features`) and `cargo-deny` (root and fuzz workspace) jobs; lab G1 rows in `plan/phase-1/LEDGER.md`. `cargo deny check advisories` stands in for `cargo audit` (R-1.8-9). G1 for the WP-1.7b tip is re-run at the exit commit | ✅ |
+| A3 | 10 000 random sequences match the reference model | `plan/phase-1/reports/a3-property.md` (10 000 × 60 and 10 000 × 400 operations, zero divergence, lab VM at `0ec2a2e`). The nightly workflow (`.github/workflows/nightly.yml`, 100 000 sequences) has not run yet and is not cited as evidence | ✅ |
+| A4 | ≥ 10 000 crash points; every `local-durable` acknowledgement present; nothing partial | `plan/phase-1/reports/a4-crash.md` (131 200 crash points, kills and cuts, including 1 000 dm-flakey power cuts). io_uring: 300 kills and 200 cuts ran at `db9afbd`, before the sync change of `53ad400`; they are repeated at the exit commit and the numbers are added to `a4-crash.md` | ✅ (exit-commit repeat at `72862fa`: pool 1 000 kills + 200 cuts, io_uring 300 kills + 200 cuts, sim sweep 10 000 points, all green) |
+| A5 | After an injected fsync error no later write succeeds; dataset read-only | Journal: `failed_fsync_is_sticky_and_acked_records_survive`, `concurrent_waiters_never_see_success_after_a_failed_fsync` (`crates/nerofs-journal/src/tests/failure.rs`); storage: `crates/nerofs-storage/src/tests/fsync.rs` (INV-2 suite, both backends), `crates/nerofs-storage/src/tests/hardening.rs` (shared latch); VFS: `journal_failure_with_a_waiting_sync_reports_read_only` (`crates/nerofs-vfs/src/vfs/tests/unit.rs`), `a_failed_write_truncate_or_unlink_fails_the_store` (`crates/nerofs-vfs/src/data_native.rs`) | ✅ |
+| A6 | 24 h fuzzing of the journal and config decoders without a crash | `plan/phase-1/reports/a6-fuzz.md` — five targets × 24 h at `0ec2a2e` (9 885 001 094 executions, zero crashes) plus `journal_recover` and `storage_path` re-fuzzed 4 h 50 min at the exit candidate `72862fa` (R-1.8-14, zero crashes) | ✅ |
+| A7 | Engine spike report; ADR-0004 accepted; engine passes conformance | `plan/phase-1/reports/metadata-engine-spike.md` (+ raw data); ADR-0004 Accepted, amended 2026-11-30 (redb 5, R-1.3-5; owner review pending); key-value conformance suite `crates/nerofs-metadata/src/conformance.rs`, run against the redb engine | ✅ amendment awaits the owner |
+| A8 | Blocking pool vs io_uring benchmark on the lab VM, raw data; ADR-0003 confirmed or amended | `plan/phase-1/reports/bench-1.7b/` and ADR-0013 (Accepted 2026-12-03: the blocking pool stays the default, ADR-0003 confirmed; io_uring opt-in; it also records the `unsafe` decision, B-M1-27); 162 runs, 6 per point | ✅ |
+| A9 | Fuzzed paths never escape the dataset root | `crates/nerofs-storage/src/tests/confinement.rs`, `race.rs`, `props.rs` (10 000 sequences, both resolvers); fuzz target `storage_path` (10 min in WP-1.4, 24 h in the A6 run) | ✅ |
+| A10 | Docs updated; unsafe inventory lists every `unsafe` block | `docs/PROJECT_STATUS.md`, `README.md`, `CHANGELOG.md`, `tools/bench/README.md` (updated in step 1.8); `docs/SECURITY_ARCHITECTURE.md` §9 lists `uring.rs` (three blocks), the only module in `scripts/unsafe-allowlist.txt`, enforced by `scripts/check-unsafe.sh` in CI | ✅ |
+| A11 | Time and randomness through `Clock`/`Rng`; versioned on-disk structures; checksum-algorithm id in journal records | `nerofs-core` seams with `disallowed-methods`/`disallowed-types` (`crates/nerofs-core/clippy.toml`, negative test in the lab gate); `FormatStamp` (`crates/nerofs-core/src/format.rs`); journal segment header with checksum algorithm id 1 = CRC32C (`crates/nerofs-journal/src/format.rs`; the id is per segment, not per record: R-1.2-2, owner review pending); schema `FormatRecord` (R-1.5); record codec v1 | ✅ interpretation awaits the owner |
+
+## Open before G6
+
+Done since the whole-phase review: the A6 report (`a6-fuzz.md`), the A8 benchmark and ADR-0013,
+and the exit-commit reruns (G1 at `72862fa`, the 10 000-point simulated sweep, pool and io_uring
+kill and power-cut samples; `a4-crash.md`).
+
+1. Scoped re-review of what landed after the whole-phase review (R-1.8-1).
+2. Owner sign-off in `docs/PROJECT_STATUS.md`, then the annotated tag `phase-1-exit` (owner decision).
+3. Items flagged for the owner during Phase 1 (listed in `docs/PROJECT_STATUS.md` §4): the ADR-0004
+   amendment (redb 5, R-1.3-5), R-1.5-17 (host tree in place), the A11 per-segment checksum
+   interpretation (R-1.2-2), the deferrals of R-1.8-4 and R-1.8-8, the "Researching" vs "Proposed
+   (research)" label conflict, ADR-0013 (the I/O backend default).
+4. The nightly workflow's first scheduled run did not start on 2026-12-02 (ledger); it has not run.

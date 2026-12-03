@@ -119,6 +119,10 @@ AGPL-3.0-only. Every AGPL source file carries the exception line as the third he
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 ```
 
+Shell and Python files and GitHub workflows carry the same three lines with `#` comments (after
+the shebang line when there is one); `scripts/check-headers.sh` checks them in G1. TOML, JSON and
+Markdown files carry no header.
+
 ## 6. Upstream projects (classification)
 
 | Project | License (verified from) | Use in NeroFS |

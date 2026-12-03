@@ -29,7 +29,7 @@ use nerofs_metadata::schema::{
 };
 
 use super::overlay::{
-    DataOp, Overlay, Pending, View, as_ref, data_ops, get_dirent, get_inode, has_entries,
+    DataOp, Overlay, Pending, View, as_ref, charged, data_ops, get_dirent, get_inode, has_entries,
 };
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, MAX_PARENT_STEPS,
@@ -305,6 +305,14 @@ where
         }
     }
 
+    /// The largest file size and write end this dataset accepts: the format maximum or what the
+    /// data plane takes, whichever is lower (R-1.8-6). Checked before anything is logged, because
+    /// a durable record that the host refuses for good would fail the dataset at apply time and
+    /// at every replay.
+    fn max_file_size(&self) -> u64 {
+        MAX_FILE_SIZE.min(self.inner.data.max_file_size())
+    }
+
     /// Appends `record` (`volatile`) and inserts it into the overlay. The caller holds the
     /// mutation lock (`_lock`), so LSN order and overlay order are the same.
     pub(super) fn log(&self, _lock: &MutexGuard<'_, Alloc>, record: Record) -> Result<Lsn> {
@@ -329,7 +337,7 @@ where
         let pending = Pending {
             lsn,
             record: Arc::new(record),
-            bytes: payload.len() as u64,
+            bytes: charged(payload.len()),
             logged: self.inner.clock.monotonic(),
         };
         let Ok(mut ov) = self.inner.overlay.write() else {
@@ -560,7 +568,8 @@ where
     /// # Errors
     ///
     /// §7.2: `ReadOnly`, `Unsupported` (class), `Stale`, `IsADirectory`, `InvalidArgument`
-    /// (`len > MAX_IO` or `offset + len > MAX_FILE_SIZE`).
+    /// (`len > MAX_IO` or `offset + len` above [`MAX_FILE_SIZE`] or the data store's maximum file
+    /// size, R-1.8-6).
     pub fn write(
         &self,
         ino: InodeId,
@@ -597,6 +606,14 @@ where
                 .filter(|&e| e <= MAX_FILE_SIZE)
                 .ok_or_else(invalid)?;
             let written = u32::try_from(data.len()).map_err(|_| invalid())?;
+            // R-1.8-6: an empty write logs nothing, so only a write that would be logged is
+            // checked against the data plane (before the record exists).
+            if written > 0 && end > self.max_file_size() {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "write beyond the maximum file size of the data store",
+                ));
+            }
             if written > 0 {
                 let now = self.inner.clock.now();
                 let mut image = inode;
@@ -653,7 +670,7 @@ where
                         "size of a directory cannot be set",
                     ));
                 }
-                if size > MAX_FILE_SIZE {
+                if size > self.max_file_size() {
                     return Err(Error::new(
                         ErrorKind::InvalidArgument,
                         "size above the maximum file size",

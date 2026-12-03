@@ -25,3 +25,7 @@ Thumbs.db
 # Benchmark raw downloads and scratch
 /benchmarks/results/tmp/
 /research/downloads/
+
+# Benchmark harness output (raw results are scrubbed before they are committed)
+/bench-results/
+**/bench-results/

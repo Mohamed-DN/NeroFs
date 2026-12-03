@@ -11,6 +11,7 @@
 //! - [`backend`]: the [`IoBackend`] trait, [`IoFile`] with the sticky sync failure (INV-2), the
 //!   [`Pending`] completion.
 //! - [`pool`]: [`BlockingPool`], the default backend (dedicated threads, bounded queue).
+//! - `uring` (Linux, feature `io-uring`): `UringBackend`, the opt-in io_uring backend (WP-1.7b).
 //! - [`path`]: [`RelPath`], client paths validated before any syscall.
 //! - `native` (Linux): `NativePlane`, Native File Mode confined to one root directory with
 //!   `openat2` or a verified `O_NOFOLLOW` walk.
@@ -24,6 +25,8 @@ pub mod path;
 pub mod pool;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing;
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+pub mod uring;
 // Linux only (the plane needs openat2); clippy recognises a plain #[cfg(test)] as test code.
 #[cfg(test)]
 mod tests;
@@ -38,3 +41,5 @@ pub use native::{
 };
 pub use path::RelPath;
 pub use pool::{BlockingPool, BlockingPoolConfig};
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+pub use uring::{UringBackend, UringConfig};
