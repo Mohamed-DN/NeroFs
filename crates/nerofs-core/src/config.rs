@@ -801,6 +801,12 @@ fn validate_exports(
                 e.name, e.dataset
             )));
         }
+        if e.anon_uid == 0 || e.anon_gid == 0 {
+            return Err(ConfigError::new(format!(
+                "export \"{}\": anon_uid and anon_gid must not be 0 (the anonymous principal is never root)",
+                e.name
+            )));
+        }
         if let Some(why) = export_path_error(&e.path) {
             return Err(ConfigError::new(format!(
                 "export \"{}\": path {:?} {why}",
@@ -1485,6 +1491,15 @@ cidrs = [\"{cidr}\"]
             let e = refused(&export_body(extra));
             assert!(e.contains(msg), "{extra}: {e}");
         }
+        for extra in ["anon_uid = 0\n", "anon_gid = 0\n"] {
+            assert!(
+                refused(&export_body(extra)).contains("must not be 0"),
+                "{extra}"
+            );
+        }
+        assert!(
+            Config::from_toml_str(&v2(&export_body("anon_uid = 1000\nanon_gid = 1000\n"))).is_ok()
+        );
         let long = format!("path = \"/{}\"\n", "x".repeat(256));
         assert!(refused(&export_body(&long)).contains("longer than 255"));
         let long = format!("path = \"/{}\"\n", "x/".repeat(600));
