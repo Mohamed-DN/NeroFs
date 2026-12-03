@@ -160,6 +160,14 @@ MB-3 implementation run in parallel (different crates), then MB-2 (needs both), 
   (MB-Q5), cases recorded into `tests/parity/` (created here) and replayed; deviations go to
   `tests/parity/known-diffs.jsonl` only with owner approval. 24 h fuzz of the lane's decoders
   (T-L2). Interop matrix with client kernel and `nfs-utils` versions.
+- **Secondary NFSv3 clients (R-1.8-20, best effort, not gate blockers).** In the owner's platform
+  order, after Linux: Windows "Client for NFS" (NFSv3 only; whether Windows 11 Pro offers it is
+  UNVERIFIED, `CROSS_PLATFORM_STRATEGY.md` §3), then macOS `mount_nfs` (NFSv3). Each runs the copy
+  workload with checksum manifests and records client version, mount options and every failure.
+  Where they need: a Windows client host (a dedicated NeroFS test VM, or the feature enabled on the
+  owner's own PC) and a Mac. Both are owner decisions; until then each row says "not run". Known
+  issues to check first: Windows maps AUTH_SYS identities through its own anonymous/UID settings,
+  and macOS may use non-reserved source ports (`resvport`/`noresvport`).
 - **Acceptance criteria.** The goal of §0 shown end to end with raw logs; evidence report
   `plan/phase-2/reports/mini-beta-evidence.md`; T-L2, T-L3, T-L5 met; pjdfstest and parity results
   recorded; the status label set per §0.
