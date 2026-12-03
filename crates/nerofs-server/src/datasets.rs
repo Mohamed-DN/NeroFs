@@ -10,7 +10,6 @@
 //! `nfs-handle-keys` (the file-handle MAC keys, R-MB2-11). Both are created on first start with
 //! mode 0600 and read on every later start.
 
-use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -24,6 +23,7 @@ use nerofs_journal::dir::FsDir;
 use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::redb_engine::{self, RedbBackend};
 use nerofs_nfs::handle::{HandleKeys, KEY_FILE_NAME, load_or_create_keys};
+use nerofs_nfs::secure_file::{Created, create_private_file, read_private_file};
 use nerofs_nfs::{Dataset, NodeRef, Resolved};
 use nerofs_storage::IoBackend;
 use nerofs_vfs::data_native::NativeData;
@@ -72,12 +72,14 @@ fn private_dir(dir: &Path) -> Result<()> {
         .map_err(|e| io_error("cannot create directory", dir, e))
 }
 
-/// Reads the dataset id at `path`, or creates it (random, 0600, synced) when the file is absent.
+/// Reads the dataset id at `path`, or creates it (random, 0600, atomically) when the file is
+/// absent. The same checks as for the handle key file apply to an existing file (owner, mode, not a
+/// symlink, directory not writable by others).
 fn load_or_create_dataset_id(path: &Path) -> Result<DatasetId> {
-    use std::os::unix::fs::OpenOptionsExt;
     for _ in 0..2 {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                let text = read_private_file(path, 128)?;
                 return DatasetId::from_str(text.trim()).map_err(|e| {
                     Error::new(
                         ErrorKind::InvalidConfig,
@@ -87,29 +89,13 @@ fn load_or_create_dataset_id(path: &Path) -> Result<DatasetId> {
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_error("cannot read", path, e)),
+            Err(e) => return Err(io_error("cannot inspect", path, e)),
         }
         let id = DatasetId::random(&mut OsRng)?;
-        let created = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path);
-        let mut file = match created {
-            Ok(f) => f,
-            // Created by someone else in between: read theirs.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(io_error("cannot create", path, e)),
-        };
-        file.write_all(format!("{id}\n").as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| io_error("cannot write", path, e))?;
-        if let Some(dir) = path.parent() {
-            std::fs::File::open(dir)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| io_error("cannot sync directory of", path, e))?;
+        if create_private_file(path, format!("{id}\n").as_bytes())? == Created::Yes {
+            return Ok(id);
         }
-        return Ok(id);
+        // Created by someone else in between: read theirs.
     }
     Err(Error::new(
         ErrorKind::Io,

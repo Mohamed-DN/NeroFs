@@ -196,6 +196,7 @@ impl NfsStack {
                     .iter()
                     .find(|(n, _)| n == name)
                     .map(|(_, addr)| NfsEndpoint {
+                        ip: addr.ip(),
                         port: addr.port(),
                         zones: zones.clone(),
                     })

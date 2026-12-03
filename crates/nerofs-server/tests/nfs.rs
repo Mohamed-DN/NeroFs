@@ -203,6 +203,7 @@ async fn zones_see_their_own_ports_exports_and_handles() {
     let keys = running.stack.dataset("tank").expect("tank").keys();
     let decoded = keys.decode(&handle).expect("the handle verifies");
     assert_eq!(decoded.ino, attr.ino);
+    assert_eq!(decoded.export, nerofs_nfs::handle::export_id("proj"));
     assert_eq!(
         decoded.dataset,
         running.stack.dataset("tank").expect("tank").id()
@@ -260,4 +261,45 @@ async fn an_export_naming_a_missing_directory_is_noent_not_an_error() {
     assert_eq!(XdrReader::new(&mnt).u32().expect("status"), 2);
     drop(lan);
     running.stop().await;
+}
+
+/// Concern 8: a shutdown while the dataset has fresh writes (journalled, not yet checkpointed)
+/// ends with everything applied and checkpointed, so the next start has nothing to replay. This
+/// drives the same path as SIGTERM (`ShutdownHandle`, drain, handlers dropped, `NfsStack::close`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_after_fresh_writes_leaves_nothing_to_replay() {
+    use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
+    use nerofs_metadata::redb_engine;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = load(dir.path());
+    let running = start(&config).await;
+    let last = {
+        let vfs = running.stack.dataset("tank").expect("tank").vfs().clone();
+        for i in 0..20 {
+            vfs.mkdir(InodeId::ROOT, format!("d{i}").as_bytes(), 0o755, 0, 0)
+                .expect("mkdir");
+        }
+        vfs.last_lsn()
+    };
+    running.stop().await;
+    // The engine alone (no journal): its applied LSN is already the journal's last LSN.
+    let engine = redb_engine::open(&dir.path().join("m")).expect("open the engine");
+    let applied = engine
+        .read()
+        .expect("snapshot")
+        .applied_lsn()
+        .expect("applied lsn");
+    assert_eq!(applied, last, "records were left for replay");
+    drop(engine);
+    // And the data is there.
+    let stack = NfsStack::open(&config).expect("reopen");
+    let resolved = stack
+        .dataset("tank")
+        .expect("tank")
+        .dataset()
+        .resolve(&["d19".to_owned()])
+        .expect("resolve");
+    assert!(resolved.is_dir);
+    stack.close().expect("close");
 }

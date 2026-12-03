@@ -137,22 +137,19 @@ fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
 }
 
 async fn serve_async(config: Config) -> Result<(), String> {
+    // Signal handlers first: a SIGTERM during a long journal replay is then kept and acted on
+    // once the datasets are open, instead of killing the process mid-recovery (I-1).
+    let signal = shutdown_signal().map_err(|e| format!("cannot install signal handlers: {e}"))?;
     // Datasets open (and recover) before any listener binds: a dataset that does not open is a
     // startup failure, not a half-running server.
     let stack = NfsStack::open(&config).map_err(|e| e.to_string())?;
     let mut handlers = HandlerRegistry::new();
     stack.register(&mut handlers);
-    let started = async {
-        let signal =
-            shutdown_signal().map_err(|e| format!("cannot install signal handlers: {e}"))?;
-        let server = Server::start(&config, &handlers, ServerOptions::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>((signal, server))
-    }
-    .await;
-    let (signal, server) = match started {
-        Ok(v) => v,
+    let started = Server::start(&config, &handlers, ServerOptions::default())
+        .await
+        .map_err(|e| e.to_string());
+    let server = match started {
+        Ok(server) => server,
         Err(message) => {
             drop(handlers);
             if let Err(e) = stack.close() {
