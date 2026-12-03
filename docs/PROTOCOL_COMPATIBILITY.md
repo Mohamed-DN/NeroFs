@@ -436,7 +436,7 @@ and must be listed in the status table of this document when built (`AGENTS.md`)
 | ID | NeroFS refuses… | …instead of silently… | SMB | NFS v3 / v4 | S3 | WebDAV | SFTP | Test |
 |---|---|---|---|---|---|---|---|---|
 | PC-80 | A request with bad credentials | Falling back to guest/anonymous | `STATUS_LOGON_FAILURE` | `AUTH_ERROR` / `NFS4ERR_WRONGSEC` | `403 SignatureDoesNotMatch` | `401` | auth failure | PCT-80 |
-| PC-81 | AUTH_SYS/UID assertions from a zone or client not on the export's allow-list; any NFSv3 in zone `public`; root without explicit mapping (root squash on by default) | Trusting client-asserted UID/GID | — | `AUTH_TOOWEAK` (v3), `NFS4ERR_WRONGSEC` (v4) | — | — | — | PCT-81 |
+| PC-81 | AUTH_SYS/UID assertions from a zone or client not on the export's allow-list; any NFSv3 in zone `public`; root without explicit mapping (root squash on by default) | Trusting client-asserted UID/GID | — | `AUTH_TOOWEAK` (v3; **MB-2a deviation:** MOUNT answers `MNT3ERR_NOENT` for an export the caller's zone may not see, the same as for a missing one, and audits `zone_not_allowed`, see 7.1), `NFS4ERR_WRONGSEC` (v4) | — | — | — | PCT-81 |
 | PC-82 | Unencrypted/unsigned SMB where the share requires it (`encrypt-data`) | Serving plaintext | `STATUS_ACCESS_DENIED` (MS-SMB2 §3.3.5.7 behaviour for `EncryptData`, `UNVERIFIED` section) | `krb5p`/TLS required by export → `NFS4ERR_WRONGSEC` | HTTPS only | HTTPS only | SSH always | PCT-82 |
 | PC-13 | A new name that collides by case/normalization (casefold profiles) | Creating a duplicate that SMB cannot address | `STATUS_OBJECT_NAME_COLLISION` | `NFS3ERR_EXIST` / `NFS4ERR_EXIST` | n/a | `405`/`412` as appropriate | `SSH_FX_FAILURE` | PCT-13 |
 | PC-10 | Invalid names (non-UTF-8 for new names, NUL, unpaired surrogates, `.`/`..`/`/`) | Storing a name another protocol cannot read | `STATUS_OBJECT_NAME_INVALID` | `NFS3ERR_INVAL` / `NFS4ERR_BADNAME` | `400 InvalidArgument` | `400` | `SSH_FX_FAILURE` | PCT-10 |
@@ -459,7 +459,7 @@ and must be listed in the status table of this document when built (`AGENTS.md`)
 | PC-85 | SMB persistent handles, compression, multichannel, DFS (until implemented) | Advertising capabilities not supported | capability bits not set; request → `STATUS_NOT_SUPPORTED` | — | — | — | — | PCT-85 |
 | PC-86 | Cross-dataset server-side copy (`COPY`, `CLONE`, `SRV_COPYCHUNK` across shares of different datasets) | Falling back to a hidden full copy | `STATUS_NOT_SAME_DEVICE` | `NFS4ERR_XDEV` | `CopyObject` across buckets is allowed (a real copy, advertised as such) | `COPY` across datasets: `502` | — | PCT-86 |
 | PC-87 | NFSv4 `change`-less (frozen) attributes | Hiding a change from other clients | — | change counter always advances | — | — | — | PCT-60 |
-| PC-1 | Handles with bad MAC | Treating as stale/guessing | — | `BADHANDLE` | — | — | — | PCT-1 |
+| PC-1 | Handles with bad MAC | Treating as stale/guessing | — | `BADHANDLE` (MB-2a: handle layout v2 carries a MAC-covered export id; a genuine handle whose export is gone, hidden from the caller's zone or in another dataset is `STALE`, audited; see 7.1 and WP-MB2 R-MB2-20) | — | — | — | PCT-1 |
 | PC-88 | Profile change with unresolved collisions or unrepresentable names | Changing semantics under existing data | admin API error | | | | | PCT-88 |
 | PC-89 | Unauthorized `CreateBucket`/`DeleteBucket` (bucket = share root) | Creating shares from the data plane | — | — | `403 AccessDenied` | — | — | PCT-89 |
 
@@ -526,7 +526,7 @@ and RFC 1833 and were not captured from a real client.
 | MOUNT v1, v2 | Refused: `PROG_MISMATCH` | `wire.rs` |
 | rpcbind v2 | NULL, GETPORT. v3 and v4: NULL, GETADDR. Only NFS v3 and MOUNT v3 over TCP are known; the answer is the port of the `nfs` listener bound to the caller's zone, else 0 | `wire.rs`, `nerofs-server/tests/nfs.rs` |
 | rpcbind SET, UNSET, DUMP, CALLIT, GETVERSADDR, GETSTAT | Refused: `PROC_UNAVAIL` (no registration by clients, no reflection or amplification) | `wire.rs` |
-| File handle | 46 bytes, versioned, HMAC-SHA-256 truncated to 16 bytes, per-dataset keys | `handle.rs` |
+| File handle | 50 bytes (layout v2): version, key id, dataset id, export id, inode, generation, 16-byte HMAC-SHA-256 tag; per-dataset keys. The export id is covered by the MAC; a handle is only accepted on a connection whose zone sees its export and for the export's dataset (R-MB2-20). **Residual:** an inode moved out of the export's subtree by a client of another export stays reachable through the first export's handle; a subtree check is deferred | `handle.rs`, `wire.rs` |
 
 ## 8. Non-guarantees (inherent to the protocols)
 

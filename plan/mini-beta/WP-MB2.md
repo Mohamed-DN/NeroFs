@@ -47,8 +47,9 @@ policy beyond owner/mode checks (the VFS owns those, MB-3).
    call them directly. *Why:* the crate graph forbids `nfs -> server`; sans-io parsers are
    testable and fuzzable without sockets. *Cost if wrong:* moving a module.
 2. **R-MB2-2: the `Dataset` trait is the only VFS surface `nerofs-nfs` sees.** `trait Dataset:
-   Send + Sync { fn id(&self) -> DatasetId; fn resolve_dir(&self, path: &[&str]) ->
-   Result<NodeRef>; }` with `NodeRef { ino, generation }`. `nerofs-server` implements it for the
+   Send + Sync { fn id(&self) -> DatasetId; fn resolve(&self, components: &[String]) ->
+   Result<Resolved>; }` with `Resolved { node: NodeRef { ino, generation }, is_dir }` (round 1 fixed
+   the name drift: the brief first said `resolve_dir`). `nerofs-server` implements it for the
    real stack (`Vfs<BatchEngine<RedbBackend>, FsDir, NativeData>`, a newtype, because the orphan
    rule forbids implementing a `nerofs-nfs` trait on a foreign type and `nerofs-nfs` may not name
    the metadata engine). MB-2b extends the trait. *Why:* MB-3 changes the `nerofs-vfs`
@@ -66,9 +67,13 @@ policy beyond owner/mode checks (the VFS owns those, MB-3).
    `sync`, `rt`, `macros` for tests), `tracing` (audit events), `aws-lc-rs` (HMAC; MB-Q7 and
    `RUST_TECHNOLOGY_EVALUATION.md` name it the single crypto provider). `nerofs-server` gains
    edges to `nerofs-nfs`, `nerofs-vfs`, `nerofs-metadata`, `nerofs-storage`, `nerofs-journal`
-   (all allowed by `scripts/check-crate-graph.sh`). `aws-lc-sys` carries the `OpenSSL` licence
-   expression, which `deny.toml` does not allow: the exception is added for `aws-lc-sys` only,
-   with the reason (`LICENSE_COMPLIANCE.md` §2 is updated in the same commit). No `unsafe`.
+   (all allowed by `scripts/check-crate-graph.sh`). The brief first expected an `OpenSSL` licence
+   expression on `aws-lc-sys` that `deny.toml` would refuse; `cargo deny` showed that every
+   component (ISC, Apache-2.0, MIT, BSD-3-Clause) is already allowed, so no exception exists
+   (round 1 corrected this text; `LICENSE_COMPLIANCE.md` §2 has an informational row). The
+   manifest says `aws-lc-rs = "1.18.1"`, the lock resolves 1.19.0. `rustix` (`fs`, `process`) is
+   added for `O_NOFOLLOW` and the effective uid of the secret files (already a dependency of the
+   storage and journal crates). No `unsafe`.
    *Cost if wrong:* a crate swap.
 
 ### XDR
@@ -146,11 +151,13 @@ policy beyond owner/mode checks (the VFS owns those, MB-3).
 
 ### Handles
 
-11. **R-MB2-11: file handle (PC-1, MB-Q7).** 46 bytes:
+11. **R-MB2-11: file handle (PC-1, MB-Q7).** *Amended by R-MB2-20 (round 1): the layout below
+    is version 2, 50 bytes, with a MAC-covered export id after the dataset id and the label
+    `"NeroFS NFS handle v2"` over the first 34 bytes.* 46 bytes (version 1, superseded):
     `layout_version u8 (=1) | key_id u8 | dataset_id [16] | inode u64 BE | generation u32 BE |
     mac [16]`. `mac` = HMAC-SHA-256 (`aws_lc_rs::hmac`) over the ASCII label `"NeroFS NFS
     handle v1"` followed by the first 30 bytes, truncated to 16 bytes. Decoding: a length other
-    than 46, a `layout_version` other than 1, a `key_id` the dataset has no key for, an unknown
+    than the layout's, a `layout_version` other than the current one, a `key_id` the dataset has no key for, an unknown
     `dataset_id`, a zero inode or a failing MAC (verified with `hmac::verify`, constant time) is
     `BadHandle` (NFS3ERR_BADHANDLE); the dataset id is read before the MAC only to pick the key
     (it is not a secret). A handle that verifies but names a removed inode or a different
@@ -245,6 +252,62 @@ policy beyond owner/mode checks (the VFS owns those, MB-3).
     `warn` with `peer`, `listener` and the reason only, rate limited (burst 20, 10 per second per
     process, with `suppressed_before`); no payload bytes and no paths in logs (TM-MP-04).
 
+### Fix round 1 (G2 review of MB-2a)
+
+20. **R-MB2-20: the handle is bound to its export (controller ruling for M-3).**
+    - The handle carries a MAC-covered 32-bit export id; the layout version byte is 2 and the
+      handle is 50 bytes: `version u8 (=2) | key_id u8 | dataset_id [16] | export_id u32 BE |
+      inode u64 BE | generation u32 BE | mac [16]`, MAC over the label `"NeroFS NFS handle v2"`
+      and the first 34 bytes. Nothing was released with version 1, so there is no migration.
+    - `export_id` = the first 4 bytes, big-endian, of SHA-256(`"nerofs-export-id-v1"` followed by
+      the export name). Two exports whose ids collide are refused when the export table is built
+      (`ExportTable::new`, at `serve` start before any listener binds). *Deviation:* the brief
+      asked for config validation; `nerofs-core` has no hash function (aws-lc-rs lives in
+      `nerofs-nfs`, MB-Q7), so the refusal is at start, not in `nerofs-server check`. The odds of
+      a collision are 2^-32 per pair; the message names both exports.
+    - On every decode of a handle from the wire (`ExportTable::decode_handle`, used by MB-2b for
+      every procedure): the MAC must verify (else `BADHANDLE`); then the export must exist, be
+      visible to the connection's zone and have the handle's dataset id; otherwise the handle is
+      stale (`NFS3ERR_STALE`) and an audit event (`target "audit"`, `event = "handle"`,
+      `reason` one of `export_unknown`, `export_not_visible_to_zone`, `export_dataset_mismatch`,
+      rate limited) says why. Squash and anonymous-id policy come from the handle's export.
+    - MB-2b obligation: LOOKUP of `..` stops at the export root (the root of the export's
+      subtree answers itself, as for a mounted file system root).
+    - Residual (TM-AC-03, PC-1): an inode moved out of the export's subtree by a client of another
+      export stays reachable through a handle bound to the first export, under that export's
+      policy. A subtree check (walk the ancestors of the inode on each use) is deferred and is
+      on the backlog list.
+21. **R-MB2-21: record limits per connection (M-1, M-2).** The record deadline is per record: it
+    restarts whenever a record completes (`RecordDecoder::completed_records`), so a long
+    pipelined stream that is cut mid-record at every read is not closed. A request task drops its
+    record bytes before it waits for the writer. Before the connection has authenticated (a MNT
+    succeeded) a record larger than `PRE_AUTH_MAX_RECORD` = 8 KiB is refused at its fragment
+    header and closes the connection; no MOUNT or rpcbind call is near that size. Bound per
+    unauthenticated connection: one partial record of at most 8 KiB plus 16 small replies in
+    the queue. A client that sends a large record in the same read as its first MNT is closed
+    (it must wait for the MNT reply, as every real client does).
+22. **R-MB2-22: anonymous ids are never 0 (M-4).** `validate_exports` refuses `anon_uid = 0` and
+    `anon_gid = 0`.
+23. **R-MB2-23: secret files (L-1, L-2).** The key file and `dataset-id` are created through a
+    temporary file in the same directory (mode 0600, synced), linked to their name without
+    replacing anything, and the directory is synced; they are read with `O_NOFOLLOW`, must be
+    regular files owned by the effective user with no group or other bits, and their directory must
+    not be writable by group or others.
+24. **R-MB2-24: audit and logs (L-3, L-4).** The MNT audit event carries the squashed `uid` and
+    `gid` of the call for the export it asked for. The "mount list is full" warning is rate
+    limited. Allowed MNT events are not limited: a trusted-zone peer can write one `info` line per
+    MNT at line rate; this is a documented residual (TM-MP-02), bounded by the 16-request window
+    per connection and the connection limits.
+25. **R-MB2-25: rpcbind GETADDR (L-6).** The universal address uses the address the chosen `nfs`
+    listener is bound to; for a wildcard bind it uses the address the rpcbind connection arrived
+    on.
+26. **MB-2b obligations recorded in round 1.** L-5: `BlockingGate` is one process-wide FIFO of 64
+    permits; MB-2b must give each connection a share (for example at most 8 permits per
+    connection) or queue fairly, before a VFS-bound procedure uses it. L-7: the verifier flavour is
+    not checked (an AUTH_SYS call with a non-AUTH_NONE verifier is accepted); the decision to
+    answer `AUTH_BADVERF` waits for the Linux-client evidence of MB-4. TM-RP-01: the DRC key has
+    the client IP, not the port (R-MB2-12 as written); the TM text is corrected.
+
 ## Acceptance criteria
 
 1. XDR: every decoder bounds each length before use; a property test (random values, 20 000
@@ -329,3 +392,15 @@ independently (the handle MAC with Python `hmac`); none was captured from a real
 - Fuzz (`fuzz/fuzz_targets`): `rpc_call`, `mount3_args`, `rpcbind_args`, 10 minutes each (results in
   the report). The first `mount3_args` run found that `export_name_of` accepted a NUL byte; fixed with
   a regression case in `export_paths`.
+
+Fix round 1 additions: `wire.rs::{pipelined_records_cut_mid_record_never_trip_the_record_deadline,
+before_authentication_only_small_records_are_accepted, a_handle_is_only_good_for_its_export_in_a_zone_that_sees_it,
+two_exports_with_the_same_id_are_refused_and_an_export_of_another_dataset_is_stale,
+getaddr_names_the_listeners_bound_address_unless_it_is_a_wildcard,
+mnt_decisions_are_audited_with_the_reason_and_the_squashed_identity}` (a tracing capture layer
+asserts the `audit` events); `handle.rs::{the_export_id_is_covered_by_the_mac_and_derived_from_the_name,
+inode_zero_is_refused_even_with_a_valid_mac}` (the zero-inode branch is now reached with a valid
+MAC); `secure_file.rs` tests; `xdr.rs::signed_fixed_and_array_values_round_trip_and_every_truncation_fails`;
+`config.rs::export_rules` (anonymous id 0); `nerofs-server/tests/nfs.rs::a_shutdown_after_fresh_writes_leaves_nothing_to_replay`.
+The golden handle vector was recomputed with Python 3 (`hmac.new(key, label + signed, sha256)`,
+key 00..1f), not with this code; the export-id vectors with `hashlib.sha256`.

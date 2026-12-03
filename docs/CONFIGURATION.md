@@ -133,8 +133,8 @@ only path it can use, and a sub-directory mount is refused.
 | `path` | string | `"/"` | Directory of the dataset that is exported: absolute, no `.` or `..`, at most 1024 bytes, each component at most 255 bytes |
 | `zones` | array of zone names | required | 1 to 64 zones that see and may mount the export; each must be a trusted `[[zone]]` (AUTH_SYS trusts the network). Peers of other zones get the same answer as for an export that does not exist |
 | `root_squash` | boolean | `true` | Map uid 0 and gid 0 of AUTH_SYS to the anonymous ids (and drop gid 0 from the supplementary groups) |
-| `anon_uid` | integer | `65534` | uid of the anonymous principal (AUTH_NULL, squashed root) |
-| `anon_gid` | integer | `65534` | gid of the anonymous principal |
+| `anon_uid` | integer 1 or more | `65534` | uid of the anonymous principal (AUTH_NULL, squashed root); 0 is refused: the anonymous principal is never root |
+| `anon_gid` | integer 1 or more | `65534` | gid of the anonymous principal; 0 is refused |
 
 `protocol = "rpcbind"` (a `[[listener]]` protocol, trusted zones only) serves a minimal rpcbind
 (v2 GETPORT, v3 and v4 GETADDR) that tells a client the port of the `nfs` listener bound to its zone;
@@ -145,7 +145,7 @@ Two small files per dataset are created on first start in `metadata_dir`, with m
 on every later start: `dataset-id` (the dataset's random identity; if it is lost, a new one is made that does not match
 the metadata stamp and the start is refused) and `nfs-handle-keys` (up to four lines `<key id 1-255> <64 hex digits>`;
 the first line signs new file handles and every line verifies; to rotate, add a line at the top).
-A key file that group or others can read, a symlink, or a malformed file stops the start.
+Both files are created atomically (temporary file, sync, link, directory sync). At every start the file must be a regular file (not a symlink) owned by the user running the server, with no group or other permission bits, in a directory that group and others cannot write, and the key file must parse; otherwise the start is refused with a message naming the rule. The `export` names also give the handles their export id: two export names whose ids collide (a 1 in 4 billion chance per pair) stop the start, rename one.
 Back both files up with the metadata directory: handles signed with a lost key are refused.
 
 ### Not in schema 2 yet

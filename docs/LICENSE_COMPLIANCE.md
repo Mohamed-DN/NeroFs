@@ -38,7 +38,7 @@ AGPL-3.0 can absorb code under compatible licenses. Compatible does not mean pre
 | MIT, MIT-0, BSD-2/3, ISC, Zlib, CC0, BSL-1.0, Unicode-3.0 / Unicode-DFS-2016, CDLA-Permissive-2.0 | Yes, keep notices | Yes | e.g. DittoFS (MIT), nfsserve (BSD-3); CDLA-Permissive-2.0 covers data such as root-certificate bundles |
 | Apache-2.0, Apache-2.0 WITH LLVM-exception | Yes, keep NOTICE | Yes | Compatible with GPLv3-family (one-way) |
 | NCSA (University of Illinois/LLVM) | Not planned | Only `libfuzzer-sys` in the fuzz workspace (`deny.toml` exception); never in a shipped binary | Permissive, GPL-compatible |
-| ISC AND (Apache-2.0 OR ISC) (`aws-lc-rs`, `aws-lc-sys`) | Not planned | Yes, `nerofs-nfs` (HMAC for file handles) | `aws-lc-sys` also lists MIT, BSD-3-Clause and Apache-2.0 for the bundled AWS-LC C code; every component is on the `deny.toml` allow list, so no exception was needed. It builds C code (needs cmake and a C compiler) |
+| ISC AND (Apache-2.0 OR ISC) (`aws-lc-rs` 1.18.1 or later, lock 1.19.0; `aws-lc-sys`) | Not planned | Yes, `nerofs-nfs` (HMAC for file handles) | `aws-lc-sys` also lists MIT, BSD-3-Clause and Apache-2.0 for the bundled AWS-LC C code; every component is on the `deny.toml` allow list, so no exception was needed. It builds C code (needs cmake and a C compiler) |
 | MPL-2.0 | Yes, MPL files stay MPL | Yes | File-level copyleft |
 | LGPL-2.1-or-later, LGPL-3.0 | Possible, see rule 4 | Yes (dynamic or static, AGPL is stronger) | e.g. Chimera NAS (LGPL-2.1, other texts in `LICENSES/` not audited) |
 | GPL-3.0(-or-later) | Possible, see rule 4 | Yes | AGPL-3.0 §13 explicitly allows combining with GPL-3.0 code, e.g. Samba (GPL-3.0-or-later) |

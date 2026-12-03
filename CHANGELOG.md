@@ -122,3 +122,13 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   Three fuzz targets (`rpc_call`, `mount3_args`, `rpcbind_args`); the fuzzer found that an export
   name could contain a NUL byte (harmless, now refused). Linux-client behaviour is UNVERIFIED
   until MB-4.
+- 2026-12-03 — WP-MB2a fix round 1 (G2 review): the record deadline is per record (pipelined
+  streams are no longer closed after 30 s), a request drops its record before it waits for the
+  writer, and before authentication records over 8 KiB are refused; `anon_uid` and `anon_gid` may
+  not be 0; file handles are version 2 (50 bytes) and carry a MAC-covered export id, so a handle
+  is only accepted for its own export in a zone that sees it (stale otherwise, audited); the key
+  file and `dataset-id` are written atomically and read with `O_NOFOLLOW`, owner and directory
+  checks; the MNT audit event shows the squashed uid and gid; rpcbind GETADDR names the NFS
+  listener's bound address; signal handlers are installed before the datasets open. Known
+  residual: a handle stays usable for an inode moved out of its export's subtree (subtree check
+  deferred).
