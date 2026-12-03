@@ -45,6 +45,8 @@ NEROFS_VFS_PROPTEST_CASES=10000 NEROFS_VFS_PROPTEST_OPS=400 NEROFS_VFS_PROPTEST_
 Output lines: `property test: 10000 sequences of 60 operations agree with the model` and
 `property test: 10000 sequences of 400 operations agree with the model`.
 
+Exit-candidate rerun (step 1.8): 10 000 sequences of 60 operations at `72862fa`, zero divergence
+(`plan/phase-1/LEDGER.md`, row "Exit-commit evidence"; `a4-crash.md`).
 ## Limits
 
 - Hard-link counts are out of scope until Phase 2 (A3 wording).

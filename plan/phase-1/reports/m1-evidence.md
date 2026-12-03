@@ -5,12 +5,17 @@
 - Every row links evidence that is committed in the repository or published by CI. A row marked
   pending is not counted.
 - The whole-phase review record is `plan/phase-1/reports/reviews/phase-1-g6.md` (G6 item 2).
+- "Exit candidate" means `72862fa`, where the lab G1 and the exit-commit reruns ran. The tree to be
+  tagged differs from it only in documentation, `Cargo.lock` (pin-project-lite 0.2.19), `fuzz/Cargo.lock`
+  and two shell scripts (`scripts/check-headers.sh`, `tools/bench/io-backend.sh`); the GitHub CI run on
+  the final main covers that difference (R-1.8-18). The scoped re-review of the work after the
+  whole-phase review is `plan/phase-1/reports/reviews/phase-1-g6-rereview.md`.
 
 | # | Criterion | Evidence | Status |
 |---|---|---|---|
-| A1 | Build and tests on Linux x86_64 and aarch64 in CI | `ci` workflow, `test (x86_64)` and `test (aarch64)` jobs. Main failed `fmt` once (`92b325b`, `plan/phase-1/LEDGER.md` row "G1 on main 92b325b"); every main merge since `0ec2a2e` is green (ledger rows for `0ec2a2e`, `ae4c84d`, `b133884`; latest run https://github.com/Mohamed-DN/NeroFs/actions/runs/46777312193). The io_uring steps added in WP-1.7b (`.github/workflows/ci.yml`) have not run on a GitHub runner yet | ✅ re-check on the final main, including both io_uring steps |
+| A1 | Build and tests on Linux x86_64 and aarch64 in CI | `ci` workflow, `test (x86_64)` and `test (aarch64)` jobs. Main failed `fmt` once (`92b325b`, `plan/phase-1/LEDGER.md` row "G1 on main 92b325b"); every main merge since `0ec2a2e` is green (ledger rows for `0ec2a2e`, `ae4c84d`, `b133884`; latest run https://github.com/Mohamed-DN/NeroFs/actions/runs/46777312193). The first GitHub run with WP-1.7b and the G6 waves (`4650d40`) failed on a stale `fuzz/Cargo.lock` (fixed in `65f4b98`); the final main must be green on both architectures, including both io_uring steps (ledger row "CI on the final main") | ⏳ until that run is green |
 | A2 | Zero clippy warnings with `-D warnings`; `cargo deny` passes | `ci` workflow `clippy` (default and, from WP-1.7b, `--all-features`) and `cargo-deny` (root and fuzz workspace) jobs; lab G1 rows in `plan/phase-1/LEDGER.md`. `cargo deny check advisories` stands in for `cargo audit` (R-1.8-9). G1 for the WP-1.7b tip is re-run at the exit commit | ✅ |
-| A3 | 10 000 random sequences match the reference model | `plan/phase-1/reports/a3-property.md` (10 000 × 60 and 10 000 × 400 operations, zero divergence, lab VM at `0ec2a2e`). The nightly workflow (`.github/workflows/nightly.yml`, 100 000 sequences) has not run yet and is not cited as evidence | ✅ |
+| A3 | 10 000 random sequences match the reference model | `plan/phase-1/reports/a3-property.md` (10 000 × 60 and 10 000 × 400 operations, zero divergence, lab VM at `0ec2a2e`; 10 000 × 60 rerun at the exit candidate `72862fa`). The nightly workflow (`.github/workflows/nightly.yml`, 100 000 sequences) has not run yet and is not cited as evidence | ✅ |
 | A4 | ≥ 10 000 crash points; every `local-durable` acknowledgement present; nothing partial | `plan/phase-1/reports/a4-crash.md` (131 200 crash points, kills and cuts, including 1 000 dm-flakey power cuts). io_uring: 300 kills and 200 cuts ran at `db9afbd`, before the sync change of `53ad400`; they are repeated at the exit commit and the numbers are added to `a4-crash.md` | ✅ (exit-commit repeat at `72862fa`: pool 1 000 kills + 200 cuts, io_uring 300 kills + 200 cuts, sim sweep 10 000 points, all green) |
 | A5 | After an injected fsync error no later write succeeds; dataset read-only | Journal: `failed_fsync_is_sticky_and_acked_records_survive`, `concurrent_waiters_never_see_success_after_a_failed_fsync` (`crates/nerofs-journal/src/tests/failure.rs`); storage: `crates/nerofs-storage/src/tests/fsync.rs` (INV-2 suite, both backends), `crates/nerofs-storage/src/tests/hardening.rs` (shared latch); VFS: `journal_failure_with_a_waiting_sync_reports_read_only` (`crates/nerofs-vfs/src/vfs/tests/unit.rs`), `a_failed_write_truncate_or_unlink_fails_the_store` (`crates/nerofs-vfs/src/data_native.rs`) | ✅ |
 | A6 | 24 h fuzzing of the journal and config decoders without a crash | `plan/phase-1/reports/a6-fuzz.md` — five targets × 24 h at `0ec2a2e` (9 885 001 094 executions, zero crashes) plus `journal_recover` and `storage_path` re-fuzzed 4 h 50 min at the exit candidate `72862fa` (R-1.8-14, zero crashes) | ✅ |
@@ -24,9 +29,9 @@
 
 Done since the whole-phase review: the A6 report (`a6-fuzz.md`), the A8 benchmark and ADR-0013,
 and the exit-commit reruns (G1 at `72862fa`, the 10 000-point simulated sweep, pool and io_uring
-kill and power-cut samples; `a4-crash.md`).
+kill and power-cut samples; `a4-crash.md`) and the scoped re-review (R-1.8-18).
 
-1. Scoped re-review of what landed after the whole-phase review (R-1.8-1).
+1. A green GitHub CI run on the final main (A1).
 2. Owner sign-off in `docs/PROJECT_STATUS.md`, then the annotated tag `phase-1-exit` (owner decision).
 3. Items flagged for the owner during Phase 1 (listed in `docs/PROJECT_STATUS.md` §4): the ADR-0004
    amendment (redb 5, R-1.3-5), R-1.5-17 (host tree in place), the A11 per-segment checksum

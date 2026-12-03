@@ -86,12 +86,14 @@ if ! sudo -n true 2>/dev/null; then
     exit 3
 fi
 
-commit="" dirty=""
+commit="" dirty="" commit_src=""
 if [[ -n "${NEROFS_COMMIT:-}" ]]; then # same precedence as run.sh: the environment first
     commit=$NEROFS_COMMIT
+    commit_src=env
     dirty=${NEROFS_TREE_DIRTY:-unknown}
 elif git -C "$repo_root" rev-parse --git-dir >/dev/null 2>&1; then
     commit="$(git -C "$repo_root" rev-parse HEAD)"
+    commit_src=git
     if [[ -n "$(git -C "$repo_root" status --porcelain --untracked-files=no)" ]]; then dirty=true; else dirty=false; fi
 fi
 
@@ -135,6 +137,7 @@ finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf '  "kernel": %s,\n' "$(json_str "$(cat "$env_dir/uname.txt")")"
     printf '  "cpu_count": %s,\n' "$(nproc)"
     printf '  "nerofs_commit": %s,\n' "$(json_str "$commit")"
+    printf '  "nerofs_commit_source": %s,\n' "$(json_str "$commit_src")"
     printf '  "nerofs_tree_dirty": %s\n' "$(json_str "$dirty")"
     printf '}\n'
 } >"$result/meta.json"

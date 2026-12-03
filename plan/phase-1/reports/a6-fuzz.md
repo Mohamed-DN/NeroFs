@@ -41,8 +41,9 @@ After `0ec2a2e` the G6 code wave and WP-1.7b changed code that `journal_recover`
 header check CJ-7, group-commit panic guards, single-shot sync) and code that `storage_path` reaches
 (native plane: size probe, sync path). The three pure decoders (`config_decode`, `journal_record`,
 `vfs_record_decode`) are byte-identical in their reached code since `0ec2a2e`. The two targets ran
-again for 17 400 s each, seeded with the corpus grown in run 1 (78 and 1 547 files), from
-2026-12-02 17:01:54 to 21:52:13 UTC.
+again for 17 400 s each, seeded with a snapshot of run 1's corpus taken at about 17:00 UTC, while run 1 was still running
+(78 and 1 547 files), from 2026-12-02 17:01:54 to 21:52:13 UTC; the two runs shared the 8-vCPU VM
+(five fuzzers and two, one core each).
 
 | Target | Executions | Exec/s | Final coverage (cov / ft) | Corpus | New units | Peak RSS |
 |---|---|---|---|---|---|---|

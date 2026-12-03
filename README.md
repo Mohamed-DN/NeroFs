@@ -15,7 +15,7 @@ promise for every acknowledged write.
 > (11 operations through the journal, tested against a reference model); and the harnesses: property
 > tests, simulated crashes, SIGKILL loops, dm-flakey power cuts, fuzz targets and a benchmark
 > harness. Every Phase 1 exit criterion has its evidence (the blocking pool stays the default I/O
-> backend, ADR-0013); still pending: a scoped re-review and the owner sign-off. No network
+> backend, ADR-0013) once CI is green on the final main; still pending: the owner sign-off. No network
 > protocol or user-facing file service is implemented, so every product feature is *Planned*.
 > Every controller decision is logged in
 > [`plan/DECISIONS.md`](plan/DECISIONS.md).
