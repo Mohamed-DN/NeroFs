@@ -425,6 +425,33 @@ the client. These go into the MB-2b fix round with the G2 findings.
     `nfs-handle-keys` files, with the same messages as `serve`; a missing directory is reported as
     "will be created", not as an error.
 
+### MB-2b G2 fix-round rulings (controller, 2026-12-03; review `reports/reviews/mb2b-g2.md`)
+
+48. **R-MB2-48: DRC correctness (I-1).** `InProgress` entries never expire; each `Ticket` carries a
+    unique id and finishes or removes only its own entry; `finish` on a `Done` entry removes the old
+    LRU tick and size first; `evict_one` pops the chosen tick and reports `true` only when an entry
+    was removed, so no eviction loop can spin. Unit test: begin, pass the expiry, retransmit, finish
+    both, fill the per-client cap.
+49. **R-MB2-49: READ follows knfsd (I-2), superseding R-MB2-39.** READ grants the owner override
+    for regular files and, when read is denied, falls back to execute permission (Linux v6.12
+    `nfsd_file_acquire_gc` → `NFSD_MAY_OWNER_OVERRIDE`; `nfsd_permission` "read access to binaries
+    even when mode 111"). ACCESS keeps no override (R-MB2-30). Tests: owner read after `chmod 0`,
+    mode-0111 read; the PROTOCOL_COMPATIBILITY row is corrected.
+50. **R-MB2-50: WCC pre-op attributes are atomic or absent (I-3, PC-60).** The VFS returns the
+    pre- and post-images of the target (and of the parent for namespace operations) taken under the
+    mutation lock it already holds. For any procedure where that is not done in this round, the
+    reply sends `pre_op_attr` = FALSE (RFC 1813 permits it); a pre-image read in a separate call is
+    never sent. The "best effort" wording is removed.
+51. **R-MB2-51: Minor and Nit findings.** M-1 to M-5 and N-1 to N-5 are fixed as the review
+    suggests: fragment-header accounting, an owned per-connection permit moved into the blocking
+    closure, the full documentation-address sweep (private prefixes only where a test is about
+    private-range parsing, with a comment; R-MB2-42 corrected), the budget test polls instead of
+    sleeping, byte-vector goldens for each reply shape, and one end-to-end test that a real journal
+    sync failure changes the WRITE/COMMIT verifier or answers ROFS.
+52. **R-MB2-52: the user guide follows the code.** `docs/USER_GUIDE.md` is updated to R-MB2-45..47
+    and its everyday-use section is run end to end on the lab VM as an ordinary user (root only for
+    `mount`, `umount` and the mount point), with `nolock` on every mount.
+
 ## Acceptance criteria
 
 1. XDR: every decoder bounds each length before use; a property test (random values, 20 000
