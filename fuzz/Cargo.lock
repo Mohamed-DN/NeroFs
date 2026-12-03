@@ -215,6 +215,7 @@ dependencies = [
  "nerofs-nfs",
  "nerofs-storage",
  "nerofs-vfs",
+ "tokio",
 ]
 
 [[package]]
@@ -240,6 +241,7 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "nerofs-core",
+ "nerofs-vfs",
  "rustix",
  "tokio",
  "tracing",

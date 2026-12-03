@@ -18,6 +18,8 @@ nerofs-journal = { path = "../crates/nerofs-journal", features = ["test-util"] }
 nerofs-vfs = { path = "../crates/nerofs-vfs" }
 nerofs-storage = { path = "../crates/nerofs-storage" }
 nerofs-nfs = { path = "../crates/nerofs-nfs" }
+# Drives the NFS program from a synchronous fuzz target (nfs3_args).
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "sync", "macros"] }
 
 [[bin]]
 name = "config_decode"
@@ -73,6 +75,13 @@ bench = false
 [[bin]]
 name = "rpcbind_args"
 path = "fuzz_targets/rpcbind_args.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nfs3_args"
+path = "fuzz_targets/nfs3_args.rs"
 test = false
 doc = false
 bench = false
