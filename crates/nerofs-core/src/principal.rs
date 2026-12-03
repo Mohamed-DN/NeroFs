@@ -143,6 +143,33 @@ impl AccessMask {
     }
 }
 
+/// Intent flags of the caller of an access-checked VFS call (R-MB3-29). The VFS still performs
+/// every check; a flag only says which weaker rule the caller asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AccessFlags(u8);
+
+impl AccessFlags {
+    /// No flag: the plain checks.
+    pub const NONE: Self = Self(0);
+    /// The write and truncate checks pass for the owner of the inode whatever its mode says
+    /// (knfsd `NFSD_MAY_OWNER_OVERRIDE`: a client that created a file with mode 0444 through an
+    /// open that succeeded locally still writes it). Read, execute and search checks are not
+    /// affected.
+    pub const OWNER_OVERRIDE: Self = Self(1);
+
+    /// Whether every flag of `other` is set.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The union.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

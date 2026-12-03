@@ -347,6 +347,34 @@ fn all_entries(m: &Model) -> Vec<(InodeId, Vec<u8>, InodeId, u64)> {
     out
 }
 
+/// Entries `(directory, name, child)` of non-directories that have more than one name.
+fn multi_link_entries(m: &Model) -> Vec<(InodeId, Vec<u8>, InodeId)> {
+    all_entries(m)
+        .into_iter()
+        .filter(|(_, _, child, _)| {
+            m.nodes
+                .get(child)
+                .is_some_and(|n| !n.is_dir() && n.nlink > 1)
+        })
+        .map(|(dir, name, child, _)| (dir, name, child))
+        .collect()
+}
+
+/// A valid name that does not exist in `dir` (a fresh one when the alphabet is used up).
+fn free_name_in(m: &Model, d: &mut Draw<'_>, dir: InodeId) -> Vec<u8> {
+    let taken = |n: &[u8]| match m.nodes.get(&dir).map(|x| &x.body) {
+        Some(Body::Dir(children)) => children.contains_key(n),
+        _ => false,
+    };
+    for _ in 0..4 {
+        let n = format!("n{}", d.below(30)).into_bytes();
+        if !taken(&n) {
+            return n;
+        }
+    }
+    gen_name(d)
+}
+
 fn dir_ids(m: &Model) -> Vec<InodeId> {
     m.nodes
         .iter()
@@ -491,6 +519,27 @@ fn is_under(m: &Model, d: InodeId, anc: InodeId) -> bool {
 
 fn gen_rename(m: &Model, d: &mut Draw<'_>) -> Op {
     let entries = all_entries(m);
+    // Over a name of a file with other links (G2 M-9): the replaced inode survives.
+    let multi = multi_link_entries(m);
+    if d.chance(45)
+        && let Some((ddir, dname, victim)) = d.pick(&multi).cloned()
+    {
+        let movable: Vec<_> = entries
+            .iter()
+            .filter(|(_, _, child, _)| {
+                *child != victim && m.nodes.get(child).is_some_and(|n| !n.is_dir())
+            })
+            .cloned()
+            .collect();
+        if let Some((sdir, sname, _, _)) = d.pick(&movable).cloned() {
+            return Op::Rename {
+                sdir,
+                sname,
+                ddir,
+                dname,
+            };
+        }
+    }
     let dirs = dir_ids(m);
     let src = d.pick(&entries).cloned();
     let (Some((sdir, sname, moved, _)), true) = (src, d.chance(85)) else {
@@ -709,13 +758,18 @@ fn generate_op(d: &mut Draw<'_>, model: &Model) -> Op {
         28..=34 => {
             let ino = gen_id(model, d, Want::NonDir);
             let dir = gen_id(model, d, Want::Dir);
-            let name = gen_name_in(model, d, dir);
+            // Mostly a name that is free, so the link has a chance to succeed (G2 M-9).
+            let name = if d.chance(60) {
+                free_name_in(model, d, dir)
+            } else {
+                gen_name_in(model, d, dir)
+            };
             Op::Link { ino, dir, name }
         }
-        35..=39 => Op::Readlink {
+        35..=40 => Op::Readlink {
             ino: gen_id(model, d, Want::Link),
         },
-        40..=47 => {
+        41..=47 => {
             let ino = gen_id(model, d, Want::File);
             let len = if d.chance(1) {
                 usize::try_from(MAX_IO).unwrap_or(0).saturating_add(1)
@@ -806,6 +860,14 @@ fn generate_op(d: &mut Draw<'_>, model: &Model) -> Op {
             }
         }
         62..=67 => {
+            // A third of the unlinks name a file with other links, so the survivor image is
+            // exercised (G2 M-9).
+            let multi = multi_link_entries(model);
+            if d.chance(35)
+                && let Some((dir, name, _)) = d.pick(&multi).cloned()
+            {
+                return Op::Unlink { dir, name };
+            }
             let dir = gen_id(model, d, Want::Dir);
             let name = gen_name_in(model, d, dir);
             Op::Unlink { dir, name }

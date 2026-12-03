@@ -9,7 +9,7 @@
 //! the other bits. Uid 0 (after the adapter's squash) reads and writes everything and searches
 //! every directory; it executes a non-directory only if some execute bit is set.
 
-use nerofs_core::principal::{AccessMask, Principal};
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{FileType, InodeRecord};
 
@@ -26,6 +26,10 @@ const STICKY: u32 = 0o1000;
 pub(super) const SETID: u32 = 0o6000;
 /// Set-group-id bit.
 pub(super) const SETGID: u32 = 0o2000;
+/// Set-user-id bit.
+pub(super) const SETUID: u32 = 0o4000;
+/// Group execute bit.
+pub(super) const GROUP_X: u32 = 0o010;
 
 /// The permission bits (`R | W | X`) of the class `p` belongs to for `inode`.
 fn class_bits(p: &Principal, inode: &InodeRecord) -> u32 {
@@ -64,6 +68,26 @@ pub(super) fn require(
     }
 }
 
+/// Whether `p` may write (or truncate) `inode`: the plain check, or, with
+/// [`AccessFlags::OWNER_OVERRIDE`], the inode's owner whatever the mode says (R-MB3-29).
+pub(super) fn may_write(p: &Principal, inode: &InodeRecord, flags: AccessFlags) -> bool {
+    (flags.contains(AccessFlags::OWNER_OVERRIDE) && p.uid() == inode.uid) || may(p, inode, W)
+}
+
+/// `PermissionDenied` unless [`may_write`].
+pub(super) fn require_write(
+    p: &Principal,
+    inode: &InodeRecord,
+    flags: AccessFlags,
+    what: &'static str,
+) -> Result<()> {
+    if may_write(p, inode, flags) {
+        Ok(())
+    } else {
+        Err(Error::new(ErrorKind::PermissionDenied, what))
+    }
+}
+
 /// Whether `p` owns `inode` or is uid 0.
 pub(super) fn owner_or_root(p: &Principal, inode: &InodeRecord) -> bool {
     p.is_root() || p.uid() == inode.uid
@@ -84,14 +108,19 @@ pub(super) fn require_sticky(p: &Principal, dir: &InodeRecord, entry: &InodeReco
 
 /// The subset of `requested` that `p` is granted on `inode` (R-MB3-12). It is computed from the
 /// same predicate the operations use, so the answer agrees with what they enforce.
-pub(super) fn access_mask(p: &Principal, inode: &InodeRecord, requested: AccessMask) -> AccessMask {
+pub(super) fn access_mask(
+    p: &Principal,
+    inode: &InodeRecord,
+    requested: AccessMask,
+    flags: AccessFlags,
+) -> AccessMask {
     let granted = match inode.file_type {
         FileType::Regular => {
             let mut g = AccessMask::NONE;
             if may(p, inode, R) {
                 g = g.union(AccessMask::READ);
             }
-            if may(p, inode, W) {
+            if may_write(p, inode, flags) {
                 g = g.union(AccessMask::MODIFY).union(AccessMask::EXTEND);
             }
             if may(p, inode, X) {
@@ -129,6 +158,7 @@ pub(super) fn access_mask(p: &Principal, inode: &InodeRecord, requested: AccessM
 #[cfg(test)]
 mod tests {
     use nerofs_core::id::Generation;
+    use nerofs_core::principal::AccessFlags;
     use nerofs_core::time::Timestamp;
     use nerofs_metadata::schema::Mode;
 
@@ -197,14 +227,14 @@ mod tests {
         let owner = who(10, 20, &[]);
         let f = inode(FileType::Regular, 0o640, 10, 20);
         assert_eq!(
-            access_mask(&owner, &f, AccessMask::ALL),
+            access_mask(&owner, &f, AccessMask::ALL, AccessFlags::NONE),
             AccessMask::READ
                 .union(AccessMask::MODIFY)
                 .union(AccessMask::EXTEND)
         );
         let d = inode(FileType::Directory, 0o750, 10, 20);
         assert_eq!(
-            access_mask(&owner, &d, AccessMask::ALL),
+            access_mask(&owner, &d, AccessMask::ALL, AccessFlags::NONE),
             AccessMask::READ
                 .union(AccessMask::LOOKUP)
                 .union(AccessMask::MODIFY)
@@ -213,15 +243,18 @@ mod tests {
         );
         // A directory with w but without x grants none of the modifying rights.
         let wd = inode(FileType::Directory, 0o700 & 0o600, 10, 20);
-        assert_eq!(access_mask(&owner, &wd, AccessMask::ALL), AccessMask::READ);
+        assert_eq!(
+            access_mask(&owner, &wd, AccessMask::ALL, AccessFlags::NONE),
+            AccessMask::READ
+        );
         let link = inode(FileType::Symlink, 0o777, 10, 20);
         assert_eq!(
-            access_mask(&who(1, 2, &[]), &link, AccessMask::ALL),
+            access_mask(&who(1, 2, &[]), &link, AccessMask::ALL, AccessFlags::NONE),
             AccessMask::READ
         );
         // The answer is a subset of the request.
         assert_eq!(
-            access_mask(&owner, &f, AccessMask::EXECUTE),
+            access_mask(&owner, &f, AccessMask::EXECUTE, AccessFlags::NONE),
             AccessMask::NONE
         );
     }

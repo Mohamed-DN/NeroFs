@@ -147,14 +147,26 @@ pub(crate) fn effect_kvs(e: &EngineEffect) -> Result<Vec<Kv>> {
 /// `keys` B-tree entry per engine effect (a key of 9 to 40 bytes and a value of about 100 bytes
 /// each, plus node and allocator overhead). Summed for a record with a few effects that is a few
 /// hundred bytes to about 1.5 KiB (the inode images now carry symlink targets and the cookie
-/// index doubles the keys of a directory entry). The constant is an estimate from those sizes, not a measurement,
-/// and errs on the high side (a test checks it covers the struct sizes); it makes the bound
-/// trigger early rather than let a stream of small records grow past the memory it names.
+/// index doubles the keys of a directory entry). The encoded inode images of a record exist twice in memory (inside the `Arc<Record>`, and
+/// as the values of the `keys` map), so [`charged`] adds the length of every encoded inode image
+/// to the payload (G2 M-2). The constant is an estimate from the sizes of the structures, not a
+/// measurement; a test checks it covers them. It makes the bound trigger early rather than let a
+/// stream of small records grow past the memory it names.
 pub(crate) const PER_RECORD_OVERHEAD: u64 = 2048;
 
-/// What a record with a payload of `payload_len` bytes counts against the pending bound.
-pub(crate) fn charged(payload_len: usize) -> u64 {
-    (payload_len as u64).saturating_add(PER_RECORD_OVERHEAD)
+/// What a record with a payload of `payload_len` bytes counts against the pending bound: the
+/// payload, the encoded inode images the overlay copies into its key map, and the overhead.
+pub(crate) fn charged(record: &Record, payload_len: usize) -> u64 {
+    let images: u64 = engine_effects(record)
+        .iter()
+        .map(|e| match e {
+            EngineEffect::PutInode(_, v) => v.len() as u64,
+            _ => 0,
+        })
+        .sum();
+    (payload_len as u64)
+        .saturating_add(images)
+        .saturating_add(PER_RECORD_OVERHEAD)
 }
 
 /// A logged record waiting for the applier.
@@ -162,7 +174,7 @@ pub(crate) fn charged(payload_len: usize) -> u64 {
 pub(crate) struct Pending {
     pub(crate) lsn: Lsn,
     pub(crate) record: Arc<Record>,
-    /// Payload length plus [`PER_RECORD_OVERHEAD`] (what counts against the pending bound).
+    /// What [`charged`] returned for the record (what counts against the pending bound).
     pub(crate) bytes: u64,
     /// When it was logged (monotonic), for the flush interval.
     pub(crate) logged: MonoInstant,

@@ -683,7 +683,7 @@ fn readdir_verifier_and_bad_cookie() {
     fx.create(d.ino, b"x");
     let p = fx.m.readdir(&root(), ROOT, 0, 0, 1).unwrap();
     let c = p.entries[0].cookie;
-    // Cookie 0 ignores the verifier; a non-zero cookie needs the directory's verifier.
+    // Cookie 0 and verifier 0 are accepted; a non-zero verifier must be the directory's.
     assert!(fx.m.readdir(&root(), ROOT, 0, 12345, 5).is_ok());
     assert_eq!(
         kind(fx.m.readdir(&root(), ROOT, c, p.verifier ^ 1, 5)),
@@ -1540,6 +1540,58 @@ fn generator_mix_gives_every_new_operation_at_least_five_percent() {
     );
 }
 
+/// G2 M-9: the mix counts *successful* outcomes too. Across 400 sequences of 60 operations (the
+/// shape of the property test), every new operation succeeds often enough, and the two cases
+/// that leave a surviving name (an unlink and a rename over a name of a file with more than one
+/// link) happen too.
+#[test]
+fn generator_mix_reaches_successful_new_outcomes() {
+    let root = Principal::root();
+    let mut ok: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    for seed in 0..400u64 {
+        let clock = ManualClock::new(T0_SECS * 1_000_000_000);
+        let mut model = Model::new(&clock);
+        let mut rng = SeededRng::new(seed);
+        for _ in 0..60 {
+            let call = generate_call(&mut rng, &model);
+            clock.advance(Duration::from_millis(1));
+            let survivors = |dir: &InodeId, name: &[u8]| {
+                model
+                    .lookup(&root, *dir, name)
+                    .is_ok_and(|a| a.nlink > 1 && a.file_type != FileType::Directory)
+            };
+            let (unlink_survivor, rename_over_link) = match &call.op {
+                Op::Unlink { dir, name } => (survivors(dir, name), false),
+                Op::Rename { ddir, dname, .. } => (false, survivors(ddir, dname)),
+                _ => (false, false),
+            };
+            let outcome = apply(&mut model, &call, &clock);
+            if matches!(outcome, Outcome::Err(_)) {
+                continue;
+            }
+            *ok.entry(label(&call.op)).or_default() += 1;
+            if unlink_survivor {
+                *ok.entry("unlink_with_survivor").or_default() += 1;
+            }
+            if rename_over_link {
+                *ok.entry("rename_over_link").or_default() += 1;
+            }
+        }
+    }
+    for (name, floor) in [
+        ("symlink", 100),
+        ("link", 30),
+        ("create_excl", 100),
+        ("unlink_with_survivor", 8),
+        ("rename_over_link", 25),
+    ] {
+        let n = ok.get(name).copied().unwrap_or(0);
+        assert!(
+            n >= floor,
+            "{name} succeeded {n} times (floor {floor}); all: {ok:?}"
+        );
+    }
+}
 #[test]
 fn generator_never_hits_the_model_limit() {
     for seed in 0..2_000u64 {

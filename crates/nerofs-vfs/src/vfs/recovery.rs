@@ -477,10 +477,11 @@ where
         for rec in journal.replay(next(start.checkpoint))? {
             let rec = rec?;
             let record = record::decode(rec.kind, &rec.payload)?;
+            let bytes = charged(&record, rec.payload.len());
             overlay.insert(Pending {
                 lsn: rec.lsn,
                 record: Arc::new(record),
-                bytes: charged(rec.payload.len()),
+                bytes,
                 logged: clock.monotonic(),
             })?;
             if overlay.bytes() > options.max_pending_bytes {

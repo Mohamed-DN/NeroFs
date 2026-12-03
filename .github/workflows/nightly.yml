@@ -91,8 +91,8 @@ jobs:
         env:
           SEED: ${{ steps.seed.outputs.seed }}
         run: |
-          echo "vfs crash sweep: seed $SEED, 100000 points"
-          NEROFS_VFS_CRASH_SEED="$SEED" NEROFS_VFS_CRASH_POINTS=100000 cargo test --release --locked -p nerofs-vfs crash_random_workload -- --nocapture
+          echo "vfs crash sweep: seed $SEED, 100000 points, floor 1000 crash points per record variant"
+          NEROFS_VFS_CRASH_SEED="$SEED" NEROFS_VFS_CRASH_POINTS=100000 NEROFS_VFS_CRASH_MIN_PER_KIND=1000 cargo test --release --locked -p nerofs-vfs crash_random_workload -- --nocapture
       - name: VFS property test
         if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         env:

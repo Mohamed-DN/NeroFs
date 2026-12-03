@@ -384,3 +384,69 @@ pub(super) fn root() -> Principal {
 pub(super) fn who(uid: u32, gid: u32) -> Principal {
     Principal::new(uid, gid, &[]).unwrap()
 }
+/// Every journal record variant an operation can produce, as named by [`variant_of`]. `Init`
+/// and `Alloc` are not here: no workload operation produces them at a chosen moment, and
+/// `crash_during_init`, `crash_ids_never_reused` and the refill test cover every I/O call of
+/// both.
+pub(super) const VARIANTS: [&str; 15] = [
+    "create",
+    "create_excl",
+    "mkdir",
+    "symlink",
+    "link",
+    "unlink_last",
+    "unlink_survivor",
+    "rmdir",
+    "rename_plain",
+    "rename_over_file",
+    "rename_over_link",
+    "rename_over_dir",
+    "chown",
+    "setattr",
+    "write",
+];
+
+/// The journal record variant that `call` appends if the model accepts it, judged on the model
+/// before the call. A call that logs nothing (a retransmitted exclusive create, a rename onto
+/// the same inode, an empty write or setattr) has none.
+pub(super) fn variant_of(m: &Model, call: &Call) -> Option<&'static str> {
+    let root = Principal::root();
+    let entry = |dir: InodeId, name: &[u8]| m.lookup(&root, dir, name).ok();
+    Some(match &call.op {
+        Op::Create { .. } => "create",
+        Op::CreateExcl { dir, name, .. } => {
+            if entry(*dir, name).is_some() {
+                return None;
+            }
+            "create_excl"
+        }
+        Op::Mkdir { .. } => "mkdir",
+        Op::Symlink { .. } => "symlink",
+        Op::Link { .. } => "link",
+        Op::Unlink { dir, name } => match entry(*dir, name) {
+            Some(a) if a.nlink > 1 => "unlink_survivor",
+            Some(_) => "unlink_last",
+            None => return None,
+        },
+        Op::Rmdir { .. } => "rmdir",
+        Op::Rename {
+            sdir,
+            sname,
+            ddir,
+            dname,
+        } => {
+            let src = entry(*sdir, sname)?;
+            match entry(*ddir, dname) {
+                None => "rename_plain",
+                Some(d) if d.ino == src.ino => return None,
+                Some(d) if d.file_type == model::FileType::Directory => "rename_over_dir",
+                Some(d) if d.nlink > 1 => "rename_over_link",
+                Some(_) => "rename_over_file",
+            }
+        }
+        Op::Setattr { set, .. } if set.uid.is_some() || set.gid.is_some() => "chown",
+        Op::Setattr { set, .. } if *set != model::SetAttr::default() => "setattr",
+        Op::Write { data, .. } if !data.is_empty() => "write",
+        _ => return None,
+    })
+}

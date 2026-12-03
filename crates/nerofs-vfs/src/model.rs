@@ -66,6 +66,7 @@ const X: u32 = 1;
 const STICKY: u32 = 0o1000;
 const SETID: u32 = 0o6000;
 const SETGID: u32 = 0o2000;
+const SETUID: u32 = 0o4000;
 
 /// Result of a model operation: the error is the protocol-neutral kind of the brief.
 pub type MResult<T> = Result<T, ErrorKind>;
@@ -275,7 +276,8 @@ fn verifier_of(ino: InodeId, btime: Timestamp) -> u64 {
     feed(&ino.get().to_be_bytes());
     feed(&btime.secs().to_be_bytes());
     feed(&btime.subsec_nanos().to_be_bytes());
-    h
+    // Never 0, which a client sends when it holds no verifier (M-4).
+    h.max(1)
 }
 
 /// Name shape: rules 1 to 3 of §7.1 (empty, too long, NUL or `/`).
@@ -728,6 +730,9 @@ impl Model {
             return Err(ErrorKind::AlreadyExists);
         }
         self.inner(dir)?.need(p, W | X)?;
+        if matches!(what, Make::Dir { .. }) && self.inner(dir)?.nlink >= LINK_MAX {
+            return Err(ErrorKind::TooManyLinks);
+        }
         let id = self.next.ok_or(ErrorKind::NoSpace)?;
         let now = clock.now();
         let is_dir = matches!(what, Make::Dir { .. });
@@ -981,6 +986,7 @@ impl Model {
             SetTime::At(t) => t,
         };
         let node = self.inner_mut(ino)?;
+        let owner_changed = set.uid.is_some() || set.gid.is_some();
         if let (Some(len), Body::File(bytes)) = (new_len, &mut node.body) {
             bytes.resize(len, 0);
             node.size = u64::try_from(len).map_err(|_| ErrorKind::Corrupt)?;
@@ -996,11 +1002,14 @@ impl Model {
             if !p.is_root() && !p.in_group(node.gid) {
                 node.mode &= !SETGID;
             }
-        } else if !p.is_root()
-            && matches!(node.body, Body::File(_))
-            && (size_changed || set.uid.is_some() || set.gid.is_some())
-        {
+        } else if !p.is_root() && matches!(node.body, Body::File(_)) && size_changed {
             node.mode &= !SETID;
+        }
+        if owner_changed && !matches!(node.body, Body::Dir(_)) {
+            node.mode &= !SETUID;
+            if node.mode & 0o010 != 0 {
+                node.mode &= !SETGID;
+            }
         }
         if let Some(t) = set.atime {
             node.atime = at(t);
@@ -1217,7 +1226,7 @@ impl Model {
             return Err(ErrorKind::InvalidArgument);
         }
         let expect = verifier_of(dir, d.btime);
-        if cookie != 0 && verifier != expect {
+        if cookie != 0 && verifier != 0 && verifier != expect {
             return Err(ErrorKind::BadCookie);
         }
         let mut after: Vec<(&Vec<u8>, &Ent)> =

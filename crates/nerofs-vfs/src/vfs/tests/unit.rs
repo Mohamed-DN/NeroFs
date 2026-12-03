@@ -576,7 +576,8 @@ fn back_pressure_bounds_the_overlay() {
         // The bound plus the records of one mutation; each record is charged its payload plus the
         // fixed per-record overhead (VF-2).
         assert!(
-            v.inner.overlay.read().unwrap().bytes() <= 600 + 2 * crate::vfs::overlay::charged(400)
+            v.inner.overlay.read().unwrap().bytes()
+                <= 600 + 2 * (400 + 128 + crate::vfs::overlay::PER_RECORD_OVERHEAD)
         );
     }
     let bytes = v.read(&root(), f, 0, 5000).unwrap();
@@ -1288,7 +1289,7 @@ fn recovery_keeps_the_journal_report_and_shows_a_cut_tail() {
 
 #[test]
 fn every_pending_record_is_charged_its_payload_plus_the_overhead() {
-    use crate::vfs::overlay::{PER_RECORD_OVERHEAD, charged};
+    use crate::vfs::overlay::PER_RECORD_OVERHEAD;
     let (_s, v) = fresh();
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
     v.apply_pending().unwrap();
@@ -1299,9 +1300,18 @@ fn every_pending_record_is_charged_its_payload_plus_the_overhead() {
         one >= PER_RECORD_OVERHEAD,
         "a 1-byte write is charged {one}"
     );
-    assert_eq!(charged(100), 100 + PER_RECORD_OVERHEAD);
     v.write(&root(), f, 1, b"y", Durability::Volatile).unwrap();
     assert_eq!(v.inner.overlay.read().unwrap().bytes(), 2 * one);
+    // G2 M-2: the encoded inode image that the key map copies is charged too, so a symlink with
+    // a long target counts its target twice (payload and image).
+    v.apply_pending().unwrap();
+    let target = vec![b'a'; 4096];
+    v.symlink(&root(), ROOT, b"l", &target).unwrap();
+    let sym = v.inner.overlay.read().unwrap().bytes();
+    assert!(
+        sym >= 2 * 4096 + PER_RECORD_OVERHEAD,
+        "a 4096-byte symlink is charged {sym}"
+    );
     // The constant covers what one record holds in memory: the record, its queue entry and a
     // few engine-key entries (an estimate with headroom, see `PER_RECORD_OVERHEAD`).
     let structs =

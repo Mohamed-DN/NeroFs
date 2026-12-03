@@ -10,7 +10,7 @@ use std::time::Duration;
 use nerofs_core::ErrorKind;
 use nerofs_core::durability::Durability;
 use nerofs_core::id::InodeId;
-use nerofs_core::principal::{AccessMask, Principal};
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::time::Clock;
 use nerofs_metadata::engine::{Commit, MetadataEngine, WriteTxn};
 use nerofs_metadata::schema::{FormatRecord, format_key};
@@ -696,7 +696,7 @@ fn setid_bits_cleared_for_non_root() {
     )
     .unwrap();
     assert_eq!(v.getattr(f).unwrap().mode, 0o755);
-    // A chown by a non-root clears them; by root it does not.
+    // A chown by anyone clears them (R-MB3-25).
     v.setattr(&root(), f, mode(0o6755)).unwrap();
     v.setattr(
         &owner,
@@ -718,7 +718,56 @@ fn setid_bits_cleared_for_non_root() {
         },
     )
     .unwrap();
-    assert_eq!(v.getattr(f).unwrap().mode, 0o6755);
+    assert_eq!(v.getattr(f).unwrap().mode, 0o755);
+}
+
+#[test]
+fn chown_to_root_drops_setid_for_every_caller() {
+    // R-MB3-25: Linux notify_change semantics, root included.
+    let (_s, v) = fresh();
+    let owner = who(10, 20);
+    v.setattr(&root(), ROOT, mode(0o777)).unwrap();
+    let chown_root = SetAttr {
+        uid: Some(0),
+        gid: Some(0),
+        ..SetAttr::default()
+    };
+    // `chown -R root` of a 04755 file the user wrote: the set-uid bit goes.
+    let f = v.create(&owner, ROOT, b"x", 0o644).unwrap().ino;
+    v.setattr(&owner, f, mode(0o4755)).unwrap();
+    v.setattr(&root(), f, chown_root).unwrap();
+    let a = v.getattr(f).unwrap();
+    assert_eq!((a.uid, a.gid, a.mode), (0, 0, 0o755));
+    // Set-gid goes only with group execute; without it the bit marks mandatory locking.
+    let g = v.create(&owner, ROOT, b"g", 0o644).unwrap().ino;
+    v.setattr(&root(), g, mode(0o2755)).unwrap();
+    v.setattr(&root(), g, chown_root).unwrap();
+    assert_eq!(v.getattr(g).unwrap().mode, 0o755);
+    let h = v.create(&owner, ROOT, b"h", 0o644).unwrap().ino;
+    v.setattr(&root(), h, mode(0o2705)).unwrap();
+    v.setattr(&root(), h, chown_root).unwrap();
+    assert_eq!(v.getattr(h).unwrap().mode, 0o2705);
+    // The clear applies after an explicit mode of the same SETATTR.
+    let k = v.create(&owner, ROOT, b"k", 0o644).unwrap().ino;
+    v.setattr(
+        &root(),
+        k,
+        SetAttr {
+            mode: Some(0o6755),
+            ..chown_root
+        },
+    )
+    .unwrap();
+    assert_eq!(v.getattr(k).unwrap().mode, 0o755);
+    // A directory keeps its set-gid.
+    let d = v.mkdir(&owner, ROOT, b"d", 0o755).unwrap().ino;
+    v.setattr(&owner, d, mode(0o2755)).unwrap();
+    v.setattr(&root(), d, chown_root).unwrap();
+    assert_eq!(v.getattr(d).unwrap().mode, 0o2755);
+    // As chown(2) does, an owner or group equal to the stored one clears them too.
+    v.setattr(&root(), f, mode(0o4755)).unwrap();
+    v.setattr(&root(), f, chown_root).unwrap();
+    assert_eq!(v.getattr(f).unwrap().mode, 0o755);
 }
 
 #[test]
@@ -830,10 +879,8 @@ fn cookie_verifier_and_bad_cookie() {
     let p = v.readdir(&root(), d.ino, 0, 0, 1).unwrap();
     let c = p.entries[0].cookie;
     assert_ne!(p.verifier, 0);
-    assert_eq!(
-        kind(v.readdir(&root(), d.ino, c, 0, 5)),
-        ErrorKind::BadCookie
-    );
+    // Verifier 0 means "none held" and is accepted with any cookie (M-4); a non-zero one must match.
+    assert!(v.readdir(&root(), d.ino, c, 0, 5).is_ok());
     assert_eq!(
         kind(v.readdir(&root(), d.ino, c, p.verifier + 1, 5)),
         ErrorKind::BadCookie
@@ -1033,6 +1080,26 @@ fn statfs_and_pathconf() {
 // Format and recovery
 // ---------------------------------------------------------------------------------------------
 
+/// Every engine row and every journal file of a stack, as bytes.
+fn stored_bytes(s: &Stack) -> (Vec<(Vec<u8>, Vec<u8>)>, Vec<(String, Vec<u8>)>) {
+    use nerofs_journal::dir::{JournalDir, JournalFile};
+    use nerofs_metadata::engine::ReadTxn;
+    use std::ops::Bound;
+    let rows = s
+        .engine
+        .inner
+        .read()
+        .unwrap()
+        .range(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+        .unwrap();
+    let mut files = Vec::new();
+    for n in s.dir.list().unwrap() {
+        let bytes = s.dir.open(&n).unwrap().read_all().unwrap();
+        files.push((n, bytes));
+    }
+    (rows, files)
+}
+
 #[test]
 fn phase1_stamp_and_payload_v1_are_refused() {
     // An engine stamped without the MB-3 bit (a Phase 1 dataset) is UnsupportedFormat.
@@ -1045,7 +1112,13 @@ fn phase1_stamp_and_payload_v1_are_refused() {
         w.put(&format_key(), &rec.encode()).unwrap();
         w.commit(Commit::Checkpoint).unwrap();
     }
+    let before = stored_bytes(&s);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::UnsupportedFormat);
+    // G2 M-7: the refusal touched nothing, neither the engine nor a journal segment.
+    assert!(
+        before == stored_bytes(&s),
+        "a refused open changed stored bytes"
+    );
     // The record codec refuses payload version 1 of every kind and the stamp in INIT.
     for kind_id in record::KIND_INIT..=record::KIND_LINK {
         let e = record::decode(kind_id, &[1, 0, 0, 0]).unwrap_err();
@@ -1224,10 +1297,11 @@ fn scenarios() -> Vec<(&'static str, Vec<Call>)> {
     ]
 }
 
-/// Replaying a record over an engine that already holds its effects changes nothing, for every
-/// new kind and for the changed layouts of the old ones.
+/// Recovery over every scenario, repeatedly, gives the model's state: the checkpoint makes later
+/// rounds replay nothing, so this checks recovery and reopen stability, not double application
+/// (see `applying_every_record_twice_changes_nothing` for that).
 #[test]
-fn replay_is_idempotent_for_every_new_kind() {
+fn recovery_is_stable_across_repeated_reopens() {
     for (name, calls) in scenarios() {
         for applied in [false, true] {
             let (s, v) = fresh();
@@ -1261,7 +1335,170 @@ fn replay_is_idempotent_for_every_new_kind() {
                 "{name} checkpointed"
             );
             assert!(v.failures().is_empty());
-            let _ = FailureCause::Journal;
         }
     }
+}
+
+#[test]
+fn owner_override_lets_the_owner_write_a_read_only_file() {
+    // R-MB3-29: the NFS server asks for it on WRITE and SETATTR(size); the VFS still decides.
+    let (_s, v) = fresh();
+    let owner = who(10, 20);
+    let other = who(11, 20);
+    v.setattr(&root(), ROOT, mode(0o777)).unwrap();
+    let f = v.create(&owner, ROOT, b"ro", 0o444).unwrap().ino;
+    let wr = |p: &Principal, flags| v.write_with(p, f, 0, b"x", Durability::Volatile, flags);
+    let trunc = SetAttr {
+        size: Some(0),
+        ..SetAttr::default()
+    };
+    let denied = ErrorKind::PermissionDenied;
+    // Without the flag the owner is refused, as before.
+    assert_eq!(kind(wr(&owner, AccessFlags::NONE)), denied);
+    assert_eq!(
+        kind(v.setattr_with(&owner, f, trunc, AccessFlags::NONE)),
+        denied
+    );
+    assert_eq!(
+        v.access(&owner, f, AccessMask::ALL).unwrap().bits() & AccessMask::MODIFY.bits(),
+        0
+    );
+    // With it the owner writes, truncates and is granted MODIFY and EXTEND by `access`.
+    assert_eq!(wr(&owner, AccessFlags::OWNER_OVERRIDE).unwrap().written, 1);
+    assert!(
+        v.setattr_with(&owner, f, trunc, AccessFlags::OWNER_OVERRIDE)
+            .is_ok()
+    );
+    let granted = v
+        .access_with(&owner, f, AccessMask::ALL, AccessFlags::OWNER_OVERRIDE)
+        .unwrap();
+    assert!(granted.contains(AccessMask::MODIFY.union(AccessMask::EXTEND)));
+    // A non-owner gains nothing from the flag, and read, execute are not affected.
+    assert_eq!(kind(wr(&other, AccessFlags::OWNER_OVERRIDE)), denied);
+    assert_eq!(
+        kind(v.setattr_with(&other, f, trunc, AccessFlags::OWNER_OVERRIDE)),
+        denied
+    );
+    let g = v.create(&owner, ROOT, b"wo", 0o200).unwrap().ino;
+    let rd = v.read(&owner, g, 0, 1);
+    assert_eq!(kind(rd), denied);
+    assert!(
+        !v.access_with(&owner, g, AccessMask::ALL, AccessFlags::OWNER_OVERRIDE)
+            .unwrap()
+            .contains(AccessMask::READ)
+    );
+    // The override does not bypass the file-type errors.
+    let d = v.mkdir(&owner, ROOT, b"d", 0o555).unwrap().ino;
+    assert_eq!(
+        kind(v.write_with(
+            &owner,
+            d,
+            0,
+            b"x",
+            Durability::Volatile,
+            AccessFlags::OWNER_OVERRIDE
+        )),
+        ErrorKind::IsADirectory
+    );
+}
+
+/// G2 M-5: the engine and data effects of every journal record, applied twice over the same
+/// stores (the second pass over the state the first one left), change nothing. The scenarios
+/// cover every new record kind and the changed layouts of the old ones.
+#[test]
+fn applying_every_record_twice_changes_nothing() {
+    use std::ops::Bound;
+
+    use nerofs_core::id::Lsn;
+    use nerofs_metadata::engine::ReadTxn;
+    use nerofs_metadata::mem::MemEngine;
+
+    use crate::data::{ApplyMode, SimData};
+    use crate::vfs::apply::{apply_data, apply_engine};
+
+    for (name, calls) in scenarios() {
+        let (s, v) = fresh();
+        let mut m = Model::new(&*s.clock);
+        drive(&s, &v, &mut m, &calls);
+        v.sync().unwrap();
+        drop(v);
+        let (j, _) = nerofs_journal::Journal::open(
+            s.dir.clone(),
+            DATASET,
+            manual_options().journal,
+            Lsn::new(0),
+        )
+        .unwrap();
+        let records: Vec<_> = j
+            .replay_all(Lsn::new(1))
+            .unwrap()
+            .into_iter()
+            .map(|r| record::decode(r.kind, &r.payload).unwrap())
+            .collect();
+        let engine = MemEngine::new();
+        let data = SimData::new();
+        let snapshot = |engine: &MemEngine, data: &SimData| {
+            data.sync_dirty().unwrap();
+            let rows = engine
+                .read()
+                .unwrap()
+                .range(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+                .unwrap();
+            let files: Vec<_> = data
+                .files()
+                .unwrap()
+                .into_iter()
+                .map(|f| (f, data.durable_bytes(f).unwrap()))
+                .collect();
+            (rows, files)
+        };
+        let mut states = Vec::new();
+        for _pass in 0..2 {
+            let mut w = engine.write().unwrap();
+            for r in &records {
+                apply_engine(&mut w, r).unwrap();
+                apply_data(&data, r, |_| ApplyMode::Recovery).unwrap();
+            }
+            w.commit(Commit::Checkpoint).unwrap();
+            states.push(snapshot(&engine, &data));
+        }
+        assert_eq!(states[0], states[1], "{name}: a second pass changed state");
+        assert!(!records.is_empty(), "{name}: no records");
+    }
+}
+
+/// `LINK_MAX` bounds the names of a file and the subdirectories of a directory (N-2). The
+/// inodes are rewritten in the engine with a count at the limit, because 65 000 real links
+/// would only slow the test down.
+#[test]
+fn link_max_bounds_links_and_subdirectories() {
+    use nerofs_metadata::engine::ReadTxn;
+    use nerofs_metadata::schema::{InodeRecord, inode_key};
+
+    let (s, v) = fresh();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+    let d = v.mkdir(&root(), ROOT, b"d", 0o755).unwrap().ino;
+    v.close().unwrap();
+    {
+        let mut w = s.engine.inner.write().unwrap();
+        for ino in [f, d] {
+            let mut rec = InodeRecord::decode(&w.get(&inode_key(ino)).unwrap().unwrap()).unwrap();
+            rec.nlink = 65_000;
+            w.put(&inode_key(ino), &rec.encode()).unwrap();
+        }
+        w.commit(Commit::Checkpoint).unwrap();
+    }
+    let v = s.open(manual_options()).unwrap();
+    assert_eq!(v.pathconf().link_max, 65_000);
+    assert_eq!(
+        kind(v.link(&root(), f, ROOT, b"f2")),
+        ErrorKind::TooManyLinks
+    );
+    assert_eq!(
+        kind(v.mkdir(&root(), d, b"sub", 0o755)),
+        ErrorKind::TooManyLinks
+    );
+    // Files in the full directory are still fine: only a new `..` is refused.
+    assert!(v.create(&root(), d, b"x", 0o644).is_ok());
+    assert!(v.symlink(&root(), d, b"l", b"t").is_ok());
 }

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{Generation, InodeId, Lsn};
-use nerofs_core::principal::{AccessMask, Principal};
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
@@ -178,17 +178,23 @@ fn dir_verifier(dir: InodeId, btime: Timestamp) -> u64 {
     feed(&dir.to_be_bytes());
     feed(&btime.secs().to_be_bytes());
     feed(&btime.subsec_nanos().to_be_bytes());
-    h
+    // Never 0, which a client sends when it holds no verifier (M-4).
+    h.max(1)
 }
 
 /// The rights `setattr` needs for the fields in `set`, in the order of R-MB3-11: size, mode,
 /// owner, group, times.
-fn check_setattr_rights(p: &Principal, inode: &InodeRecord, set: &SetAttr) -> Result<()> {
+fn check_setattr_rights(
+    p: &Principal,
+    inode: &InodeRecord,
+    set: &SetAttr,
+    flags: AccessFlags,
+) -> Result<()> {
     let not_permitted = |what: &'static str| Error::new(ErrorKind::NotPermitted, what);
     let owner = perm::owner_or_root(p, inode);
     let is_owner = p.uid() == inode.uid;
     if set.size.is_some() {
-        perm::require(p, inode, perm::W, "write permission denied")?;
+        perm::require_write(p, inode, flags, "write permission denied")?;
     }
     if set.mode.is_some() && !owner {
         return Err(not_permitted("only the owner may change the mode"));
@@ -466,10 +472,11 @@ where
             }
         };
         self.inner.last_lsn.store(lsn.get(), Ordering::SeqCst);
+        let bytes = charged(&record, payload.len());
         let pending = Pending {
             lsn,
             record: Arc::new(record),
-            bytes: charged(payload.len()),
+            bytes,
             logged: self.inner.clock.monotonic(),
         };
         let Ok(mut ov) = self.inner.overlay.write() else {
@@ -584,9 +591,25 @@ where
     ///
     /// `Stale` when the id does not exist; engine errors.
     pub fn access(&self, p: &Principal, ino: InodeId, requested: AccessMask) -> Result<AccessMask> {
+        self.access_with(p, ino, requested, AccessFlags::NONE)
+    }
+
+    /// [`Vfs::access`] with caller flags (R-MB3-29): with [`AccessFlags::OWNER_OVERRIDE`] the
+    /// owner of a regular file is granted `MODIFY` and `EXTEND` whatever the mode says.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::access`].
+    pub fn access_with(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        requested: AccessMask,
+        flags: AccessFlags,
+    ) -> Result<AccessMask> {
         self.with_view(|v| {
             let inode = get_inode(v, ino)?.ok_or_else(|| stale(ino))?;
-            Ok(perm::access_mask(p, &inode, requested))
+            Ok(perm::access_mask(p, &inode, requested, flags))
         })
     }
 
@@ -730,6 +753,13 @@ where
                 perm::W | perm::X,
                 "write permission denied on the directory",
             )?;
+            // N-2: a new subdirectory adds a name (its `..`) to the parent.
+            if matches!(what, Make::Dir { .. }) && parent.nlink >= LINK_MAX {
+                return Err(Error::new(
+                    ErrorKind::TooManyLinks,
+                    "the parent directory has the most links",
+                ));
+            }
             let id = self.alloc_id(&mut lock)?;
             let now = self.inner.clock.now();
             let (file_type, mode, size, target, create_verifier) = match &what {
@@ -915,6 +945,24 @@ where
         data: &[u8],
         class: Durability,
     ) -> Result<WriteReply> {
+        self.write_with(p, ino, offset, data, class, AccessFlags::NONE)
+    }
+
+    /// [`Vfs::write`] with caller flags (R-MB3-29): with [`AccessFlags::OWNER_OVERRIDE`] the
+    /// owner of the file passes the write check whatever the mode says.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::write`].
+    pub fn write_with(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        offset: u64,
+        data: &[u8],
+        class: Durability,
+        flags: AccessFlags,
+    ) -> Result<WriteReply> {
         self.inner.failures.check_mutable()?;
         if !matches!(class, Durability::Volatile | Durability::LocalDurable) {
             return Err(Error::new(
@@ -926,7 +974,7 @@ where
             let lock = self.begin()?;
             let inode = self.with_view(|v| get_inode(v, ino)?.ok_or_else(|| stale(ino)))?;
             check_data_file(&inode, "write")?;
-            perm::require(p, &inode, perm::W, "write permission denied")?;
+            perm::require_write(p, &inode, flags, "write permission denied")?;
             if data.len() > MAX_IO {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
@@ -992,6 +1040,23 @@ where
     /// `IsADirectory` (size of a directory), `FileTooLarge`, `PermissionDenied` (size without
     /// w, times `Now` without w), `NotPermitted` (mode, owner, group, explicit times).
     pub fn setattr(&self, p: &Principal, ino: InodeId, set: SetAttr) -> Result<Attr> {
+        self.setattr_with(p, ino, set, AccessFlags::NONE)
+    }
+
+    /// [`Vfs::setattr`] with caller flags (R-MB3-29): with [`AccessFlags::OWNER_OVERRIDE`] the
+    /// owner passes the write check that a size change needs, whatever the mode says. The mode,
+    /// owner, group and time rules are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::setattr`].
+    pub fn setattr_with(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        set: SetAttr,
+        flags: AccessFlags,
+    ) -> Result<Attr> {
         let attr = {
             let lock = self.begin()?;
             let inode = self.with_view(|v| get_inode(v, ino)?.ok_or_else(|| stale(ino)))?;
@@ -1022,9 +1087,10 @@ where
             if set == SetAttr::default() {
                 Attr::new(ino, &inode)
             } else {
-                check_setattr_rights(p, &inode, &set)?;
+                check_setattr_rights(p, &inode, &set, flags)?;
                 let now = self.inner.clock.now();
                 let size_changed = set.size.is_some_and(|s| s != inode.size);
+                let owner_changed = set.uid.is_some() || set.gid.is_some();
                 let mut image = inode;
                 if let Some(s) = set.size {
                     image.size = s;
@@ -1041,10 +1107,18 @@ where
                         if !p.in_group(image.gid) {
                             bits &= !perm::SETGID;
                         }
-                    } else if image.file_type == FileType::Regular
-                        && (size_changed || set.uid.is_some() || set.gid.is_some())
-                    {
+                    } else if image.file_type == FileType::Regular && size_changed {
                         bits &= !perm::SETID;
+                    }
+                }
+                // R-MB3-25: a SETATTR that carries an owner or a group (as chown(2) does, even
+                // when equal to the stored one) drops set-uid of a non-directory, and set-gid
+                // when group execute is set, for every caller (root included) and after an
+                // explicit mode of the same call, as Linux notify_change does.
+                if owner_changed && image.file_type != FileType::Directory {
+                    bits &= !perm::SETUID;
+                    if bits & perm::GROUP_X != 0 {
+                        bits &= !perm::SETGID;
                     }
                 }
                 image.mode = Mode::new(bits)?;
@@ -1374,7 +1448,7 @@ where
     /// # Errors
     ///
     /// `Stale`, `NotADirectory`, `PermissionDenied` (r), `InvalidArgument` (limit 0 or above
-    /// [`MAX_READDIR`]), `BadCookie` (a non-zero cookie with another directory's verifier).
+    /// [`MAX_READDIR`]), `BadCookie` (a non-zero cookie with a non-zero verifier of another directory).
     pub fn readdir(
         &self,
         p: &Principal,
@@ -1393,7 +1467,7 @@ where
                 ));
             }
             let expect = dir_verifier(dir, d.btime);
-            if cookie != 0 && verifier != expect {
+            if cookie != 0 && verifier != 0 && verifier != expect {
                 return Err(Error::new(
                     ErrorKind::BadCookie,
                     "cookie verifier does not belong to this directory",

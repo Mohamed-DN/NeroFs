@@ -31,8 +31,8 @@ use nerofs_metadata::mem::{MemEngine, MemRead, MemWrite};
 use nerofs_metadata::schema::{alloc_key, checkpoint_key, decode_data_lsn, decode_limit};
 
 use super::{
-    State, acks_durably, clock, dyn_clock, engine_counts, env_count, id, manual_options,
-    model_state, root, run_vfs, vfs_state,
+    State, VARIANTS, acks_durably, clock, dyn_clock, engine_counts, env_count, id, manual_options,
+    model_state, root, run_vfs, variant_of, vfs_state,
 };
 use crate::data::{ApplyMode, CrashMode as DataCrash, DataSpace, DataStore, SimData};
 use crate::model::{self, Call, Model, Op, Outcome};
@@ -432,6 +432,9 @@ pub(crate) struct Trace {
     /// Every inode id below this was visible to readers at some point (I-2): none of them may be
     /// handed out again after a crash.
     pub(crate) visible_next: u64,
+    /// The journal record variant the crash fired in, when it fired inside an operation that the
+    /// model accepts (R-MB3-26, see [`variant_of`]).
+    pub(crate) fired: Option<&'static str>,
 }
 
 impl Trace {
@@ -441,6 +444,7 @@ impl Trace {
             inflight: None,
             acked: v.last_lsn(),
             visible_next: model_next(m),
+            fired: None,
         }
     }
 
@@ -470,6 +474,10 @@ pub(crate) struct Mix {
     pub(crate) apply: u64,
     /// Percent of steps followed by an explicit checkpoint.
     pub(crate) checkpoint: u64,
+    /// A record variant to aim at: most steps come from [`targeted`] (R-MB3-26).
+    pub(crate) want: Option<&'static str>,
+    /// Percent of steps that come from [`targeted`] when `want` is set.
+    pub(crate) aim: u64,
 }
 
 fn any_op(_: &Call) -> bool {
@@ -532,6 +540,182 @@ fn below(rng: &mut SeededRng, n: u64) -> u64 {
     rng.next_u64().unwrap() % n.max(1)
 }
 
+/// A root call that produces the record variant `want` on the current model, or, when the model
+/// lacks what the variant needs (an empty directory, a file with two names, ...), the root call
+/// that makes it. This is how the sweep reaches the rare variants (R-MB3-26): random draws
+/// almost never rename over an empty directory or over a hard link.
+fn targeted(rng: &mut SeededRng, m: &Model, want: &str) -> Call {
+    let attrs = m.all_attrs();
+    let by_id: std::collections::BTreeMap<InodeId, &model::Attr> =
+        attrs.iter().map(|a| (a.ino, a)).collect();
+    // Every `(directory, name, child)`.
+    let mut entries = Vec::new();
+    for a in &attrs {
+        if let Some(list) = m.dir_entries(a.ino) {
+            for (name, child) in list {
+                entries.push((a.ino, name, child));
+            }
+        }
+    }
+    let is_dir = |i: InodeId| {
+        by_id
+            .get(&i)
+            .is_some_and(|a| a.file_type == model::FileType::Directory)
+    };
+    let nlink = |i: InodeId| by_id.get(&i).map_or(0, |a| a.nlink);
+    let under = |mut d: InodeId, anc: InodeId| {
+        for _ in 0..64 {
+            if d == anc {
+                return true;
+            }
+            if d == InodeId::ROOT {
+                return false;
+            }
+            match by_id.get(&d).and_then(|a| a.parent) {
+                Some(p) => d = p,
+                None => return false,
+            }
+        }
+        true
+    };
+    let nondirs: Vec<_> = entries.iter().filter(|(_, _, c)| !is_dir(*c)).collect();
+    let dirs: Vec<InodeId> = attrs
+        .iter()
+        .filter(|a| a.file_type == model::FileType::Directory)
+        .map(|a| a.ino)
+        .collect();
+    let pick = |rng: &mut SeededRng, n: usize| usize::try_from(below(rng, n as u64)).unwrap_or(0);
+    let fresh = |rng: &mut SeededRng| format!("t{}", below(rng, 100_000)).into_bytes();
+    let any_dir = |rng: &mut SeededRng| dirs[pick(rng, dirs.len())];
+    let make_file = |rng: &mut SeededRng| {
+        rc(Op::Create {
+            dir: any_dir(rng),
+            name: fresh(rng),
+            mode: 0o644,
+        })
+    };
+    let make_dir = |rng: &mut SeededRng| {
+        rc(Op::Mkdir {
+            dir: any_dir(rng),
+            name: fresh(rng),
+            mode: 0o755,
+        })
+    };
+    let rename = |sdir, sname: &[u8], ddir, dname: &[u8]| {
+        rc(Op::Rename {
+            sdir,
+            sname: sname.to_vec(),
+            ddir,
+            dname: dname.to_vec(),
+        })
+    };
+    match want {
+        "rmdir" => {
+            let empty: Vec<_> = entries
+                .iter()
+                .filter(|(_, _, c)| is_dir(*c) && m.dir_entries(*c).is_some_and(|e| e.is_empty()))
+                .collect();
+            if empty.is_empty() {
+                return make_dir(rng);
+            }
+            let (dir, name, _) = empty[pick(rng, empty.len())];
+            rc(Op::Rmdir {
+                dir: *dir,
+                name: name.clone(),
+            })
+        }
+        "rename_plain" => {
+            if entries.is_empty() {
+                return make_file(rng);
+            }
+            let (sdir, sname, moved) = &entries[pick(rng, entries.len())];
+            let ddirs: Vec<InodeId> = dirs
+                .iter()
+                .copied()
+                .filter(|d| !under(*d, *moved))
+                .collect();
+            if ddirs.is_empty() {
+                return make_file(rng);
+            }
+            rename(*sdir, sname, ddirs[pick(rng, ddirs.len())], &fresh(rng))
+        }
+        "rename_over_file" | "rename_over_link" => {
+            let over_link = want == "rename_over_link";
+            let targets: Vec<_> = nondirs
+                .iter()
+                .filter(|(_, _, c)| (nlink(*c) > 1) == over_link)
+                .collect();
+            let movers: Vec<_> = nondirs.iter().collect();
+            if !targets.is_empty() {
+                let (ddir, dname, victim) = targets[pick(rng, targets.len())];
+                let others: Vec<_> = movers.iter().filter(|(_, _, c)| c != victim).collect();
+                if others.is_empty() {
+                    // Only one inode has names: make a second one to move.
+                    return make_file(rng);
+                }
+                let (sdir, sname, _) = others[pick(rng, others.len())];
+                return rename(*sdir, sname, *ddir, dname);
+            }
+            if over_link && !nondirs.is_empty() {
+                // Give a file a second name.
+                let (_, _, c) = nondirs[pick(rng, nondirs.len())];
+                return rc(Op::Link {
+                    ino: *c,
+                    dir: any_dir(rng),
+                    name: fresh(rng),
+                });
+            }
+            make_file(rng)
+        }
+        "rename_over_dir" => {
+            let empties: Vec<_> = entries
+                .iter()
+                .filter(|(_, _, c)| is_dir(*c) && m.dir_entries(*c).is_some_and(|e| e.is_empty()))
+                .collect();
+            let subdirs: Vec<_> = entries.iter().filter(|(_, _, c)| is_dir(*c)).collect();
+            if empties.is_empty() || subdirs.len() < 2 {
+                return make_dir(rng);
+            }
+            let (ddir, dname, victim) = empties[pick(rng, empties.len())];
+            let movers: Vec<_> = subdirs
+                .iter()
+                .filter(|(_, _, c)| c != victim && !under(*ddir, *c))
+                .collect();
+            if movers.is_empty() {
+                return make_dir(rng);
+            }
+            let (sdir, sname, _) = movers[pick(rng, movers.len())];
+            rename(*sdir, sname, *ddir, dname)
+        }
+        "create_excl" => rc(Op::CreateExcl {
+            dir: any_dir(rng),
+            name: fresh(rng),
+            mode: 0o600,
+            verifier: [1 + u8::try_from(below(rng, 200)).unwrap_or(0); 8],
+        }),
+        _ => {
+            // "unlink_survivor": a name of a file that has another.
+            let multi: Vec<_> = nondirs.iter().filter(|(_, _, c)| nlink(*c) > 1).collect();
+            if !multi.is_empty() {
+                let (dir, name, _) = multi[pick(rng, multi.len())];
+                return rc(Op::Unlink {
+                    dir: *dir,
+                    name: name.clone(),
+                });
+            }
+            if nondirs.is_empty() {
+                return make_file(rng);
+            }
+            let (_, _, c) = nondirs[pick(rng, nondirs.len())];
+            rc(Op::Link {
+                ino: *c,
+                dir: any_dir(rng),
+                name: fresh(rng),
+            })
+        }
+    }
+}
+
 fn generate(rng: &mut SeededRng, m: &Model, keep: fn(&Call) -> bool) -> Call {
     let mut op = model::generate_call(rng, m);
     for _ in 0..50 {
@@ -543,36 +727,23 @@ fn generate(rng: &mut SeededRng, m: &Model, keep: fn(&Call) -> bool) -> Call {
     op
 }
 
-/// Operations a crash fired in (counted per kind; the lab run asserts a floor, R-MB3 acceptance).
+/// Crash points of the sweep by the record variant they fired in (the lab and nightly runs assert
+/// a floor per variant, R-MB3-26).
 static INFLIGHT: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-fn op_label(op: &Op) -> &'static str {
-    match op {
-        Op::Symlink { .. } => "symlink",
-        Op::Link { .. } => "link",
-        Op::CreateExcl { .. } => "create_excl",
-        Op::Create { .. } => "create",
-        Op::Mkdir { .. } => "mkdir",
-        Op::Unlink { .. } => "unlink",
-        Op::Rmdir { .. } => "rmdir",
-        Op::Rename { .. } => "rename",
-        Op::Setattr { set, .. } if set.uid.is_some() || set.gid.is_some() => "chown",
-        Op::Setattr { .. } => "setattr",
-        Op::Write { .. } => "write",
-        _ => "other",
-    }
-}
-
-fn tally_inflight(call: &Call) {
-    if let Ok(mut m) = INFLIGHT.lock() {
-        *m.entry(op_label(&call.op)).or_default() += 1;
+fn tally_inflight(t: &Trace) {
+    if let Some(variant) = t.fired
+        && let Ok(mut m) = INFLIGHT.lock()
+    {
+        *m.entry(variant).or_default() += 1;
     }
 }
 
 /// Runs one operation on both sides and records it in the trace; `true` if the crash fired.
 pub(crate) fn step(s: &Stack, v: &TVfs, m: &mut Model, op: &Call, t: &mut Trace) -> bool {
     let before = v.last_lsn();
+    let variant = variant_of(m, op);
     let want = model::apply(m, op, &*s.clock);
     assert_ne!(
         want,
@@ -583,7 +754,9 @@ pub(crate) fn step(s: &Stack, v: &TVfs, m: &mut Model, op: &Call, t: &mut Trace)
     let after = v.last_lsn();
     t.probe(v, m);
     if s.cd.fired() {
-        tally_inflight(op);
+        if !matches!(want, Outcome::Err(_)) {
+            t.fired = variant;
+        }
         if got == want {
             // Completed although the crash fired meanwhile (I-4): a durable success is an
             // acknowledgement like any other.
@@ -626,7 +799,10 @@ fn drive(
     t: &mut Trace,
 ) -> bool {
     for _ in 0..mix.ops {
-        let op = generate(rng, m, mix.keep);
+        let op = match mix.want {
+            Some(want) if below(rng, 100) < mix.aim => targeted(rng, m, want),
+            _ => generate(rng, m, mix.keep),
+        };
         if step(s, v, m, &op, t) {
             return true;
         }
@@ -835,6 +1011,7 @@ fn sweep_point(seed: u64, mix: &Mix) {
     s.cd.arm(point, None);
     let mut rng = SeededRng::new(seed);
     drive(&s, &v, &mut m, &mut rng, mix, &mut t);
+    tally_inflight(&t);
     drop(v);
     let power = below(&mut pick, 2) == 0;
     s.crash(power, &mut pick);
@@ -848,36 +1025,102 @@ fn sweep_point(seed: u64, mix: &Mix) {
     );
 }
 
-const MIXES: [Mix; 5] = [
+const MIXES: [Mix; 12] = [
     Mix {
         ops: 40,
         keep: any_op,
         apply: 30,
         checkpoint: 5,
+        want: None,
+        aim: 0,
     },
     Mix {
         ops: 40,
         keep: data_heavy,
         apply: 25,
         checkpoint: 5,
+        want: None,
+        aim: 0,
     },
     Mix {
         ops: 40,
         keep: namespace_heavy,
         apply: 30,
         checkpoint: 8,
+        want: None,
+        aim: 0,
     },
     Mix {
         ops: 40,
         keep: links_heavy,
         apply: 30,
         checkpoint: 6,
+        want: None,
+        aim: 0,
     },
     Mix {
         ops: 40,
         keep: links_root,
         apply: 30,
         checkpoint: 6,
+        want: None,
+        aim: 0,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("rmdir"),
+        aim: 67,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("rename_plain"),
+        aim: 67,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("rename_over_file"),
+        aim: 67,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("rename_over_link"),
+        aim: 90,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("create_excl"),
+        aim: 67,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("rename_over_dir"),
+        aim: 67,
+    },
+    Mix {
+        ops: 40,
+        keep: any_op,
+        apply: 30,
+        checkpoint: 6,
+        want: Some("unlink_survivor"),
+        aim: 67,
     },
 ];
 
@@ -895,13 +1138,15 @@ fn crash_random_workload() {
     }
     println!("crash sweep: {points} crash points passed");
     let tally = INFLIGHT.lock().unwrap().clone();
-    println!("crash sweep: operations in flight at the crash: {tally:?}");
+    println!(
+        "crash sweep: seeds {base:#x}..+{points}, crash points fired inside a record variant: {tally:?}"
+    );
     let floor = env_count("NEROFS_VFS_CRASH_MIN_PER_KIND", 0);
-    for kind in ["symlink", "link"] {
-        let n = tally.get(kind).copied().unwrap_or(0);
+    for variant in VARIANTS {
+        let n = tally.get(variant).copied().unwrap_or(0);
         assert!(
             n >= floor,
-            "only {n} crash points hit a {kind} in flight (floor {floor})"
+            "only {n} crash points fired inside a {variant} record (floor {floor}, tally {tally:?})"
         );
     }
 }
@@ -1040,6 +1285,7 @@ fn crash_during_init() {
                 inflight: None,
                 acked: Lsn::ZERO,
                 visible_next: 2,
+                fired: None,
             };
             check_recovered(&s, &v, &t, &format!("init point {point} power {power}"));
         }
@@ -1205,6 +1451,8 @@ fn crash_during_recovery() {
                     keep: any_op,
                     apply: 20,
                     checkpoint: 3,
+                    want: None,
+                    aim: 0,
                 };
                 assert!(!drive(&s, &v, &mut m, &mut rng, &mix, &mut t));
                 drop(v);
