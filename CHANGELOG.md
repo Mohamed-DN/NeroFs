@@ -105,6 +105,14 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   Markdown reports are scrubbed of host identifiers. It writes only inside scratch directories it
   checked and removes, never runs hypervisor commands, and depends on `nerofs-core` only.
   `plan/perf/WP-PA1.md` records the decisions.
+- 2026-12-03 — WP-PA1 G2 fix round 1 (`nerofs-advisor`, R-PA1-17..24): `disk.saturated` also needs
+  read or write latency (a busy device that answers fast is no longer a finding); a hot CPU with idle
+  vCPUs no longer recommends more vCPUs; the PLP purchase is advised only when the fsync p99 crossed
+  its threshold and High confidence needs two latency signals; fio is opt-in (`--fio quick|full`) and
+  limited to a quarter of `--max-bytes`; the scrubber replaces whole words in values only, never JSON
+  keys, and checks its output; relative scratch paths are made absolute before the dataset check;
+  debug builds skip the CRC32C benchmark; the report carries the per-CPU user/system split and the
+  time the byte cap was reached; real fio and iperf3 output is committed as parser fixtures.
 - 2026-12-03 — A6 and A8 closed: 24 h fuzz report (`plan/phase-1/reports/a6-fuzz.md`, five targets,
   zero crashes, two targets re-fuzzed at the exit candidate, R-1.8-14); pool-vs-io_uring benchmark on
   the lab VM (`plan/phase-1/reports/bench-1.7b/`, 162 runs) and ADR-0013: io_uring did not meet the
