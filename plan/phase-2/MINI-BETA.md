@@ -161,8 +161,9 @@ MB-3 implementation run in parallel (different crates), then MB-2 (needs both), 
   `tests/parity/known-diffs.jsonl` only with owner approval. 24 h fuzz of the lane's decoders
   (T-L2). Interop matrix with client kernel and `nfs-utils` versions.
 - **Secondary NFSv3 clients (R-1.8-20, best effort, not gate blockers).** In the owner's platform
-  order, after Linux: Windows "Client for NFS" (NFSv3 only; whether Windows 11 Pro offers it is
-  UNVERIFIED, `CROSS_PLATFORM_STRATEGY.md` §3), then macOS `mount_nfs` (NFSv3). Each runs the copy
+  order, after Linux: Windows "Client for NFS" (NFSv3 only; Windows 11 Pro offers it as the optional features
+  `ServicesForNFS-ClientOnly` and `ClientForNFS-Infrastructure`, checked 2026-12-03;
+  `CROSS_PLATFORM_STRATEGY.md` §3 said Server/Enterprise/Education only), then macOS `mount_nfs` (NFSv3). Each runs the copy
   workload with checksum manifests and records client version, mount options and every failure.
   Where they need: a Windows client host (a dedicated NeroFS test VM, or the feature enabled on the
   owner's own PC) and a Mac. Both are owner decisions; until then each row says "not run". Known
