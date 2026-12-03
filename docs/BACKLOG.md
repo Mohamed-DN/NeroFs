@@ -243,7 +243,8 @@ so results cannot be fitted afterwards. All results go to `research/` or `docs/`
 ## Phase 2/3 items from the Phase 1 exit review
 
 Source: the G6 whole-phase review (`plan/phase-1/reports/reviews/phase-1-g6.md`) and the rulings
-R-1.8-4, R-1.8-6, R-1.8-8 and R-1.8-10 (`plan/DECISIONS.md`). None of these affects an acknowledged
+R-1.8-4, R-1.8-6, R-1.8-8 and R-1.8-10; B-P2-12 and B-P2-13 come from R-1.8-13 and B-P2-14 from R-1.8-17
+(`plan/DECISIONS.md`). None of these affects an acknowledged
 write in Phase 1; each has the step that owns it. "Finding" is the G6 finding id.
 
 | ID | Item | Why it is deferred | Finding | Owner step |

@@ -20,10 +20,15 @@ on the journal pattern or on random reads without losing more than 5 % anywhere 
 Run (raw data: `plan/phase-1/reports/bench-1.7b/io-backend-20261202T222938Z/`): lab VM, 8 vCPU,
 Linux 6.12, ext4 (`noatime`) on the data disk, 8 GiB data file, 10 s per point, 6 runs per point with
 the backend order rotated, dirty pages written back and the page cache dropped before every run, VM
-otherwise idle, NeroFS `cd27140`, 2026-12-02 22:29–23:13 UTC. Backends: `pool4` (the default pool,
-4 threads), `pool16` (16 threads), `uring` (one ring, default depth).
+otherwise idle by the operator's schedule (no load capture: UNVERIFIED), NeroFS `cd27140`
+(declared by the operator through `NEROFS_COMMIT`, the tree was uploaded without `.git`; this
+`meta.json` predates the `nerofs_commit_source` field), 2026-12-02 22:29–23:13 UTC. R-1.7b-9 fixed
+5 runs per point; the run used 6 so that each of the three rotated backend orders occurs twice
+(R-1.8-17). Backends: `pool4` (the default pool, 4 threads), `pool16` (16 threads), `uring` (one
+ring, default depth).
 
-Medians of 6 runs (ops/s; range in brackets; p50/p99 latency in µs):
+Medians of 6 runs (ops/s; range in brackets; p50/p99 latency in µs; half values are rounded either
+way, which moves no conclusion):
 
 | Scenario | pool4 | pool16 | uring | uring vs pool4 |
 |---|---|---|---|---|
@@ -31,9 +36,9 @@ Medians of 6 runs (ops/s; range in brackets; p50/p99 latency in µs):
 | rand-read-4k QD1 | 3 945 [2 257–6 388] · 170/872 | 4 453 [1 641–5 873] · 183/788 | 5 395 [2 472–6 625] · 142/732 | +36.8 % |
 | rand-read-4k QD8 | 30 071 [12 903–46 618] · 184/848 | 30 615 [15 086–43 320] · 192/752 | 24 480 [18 103–41 050] · 211/801 | **−18.6 %** |
 | rand-read-4k QD32 | 33 230 [19 223–47 610] · 688/2 437 | 70 251 [61 929–96 277] · 428/884 | 77 335 [52 610–93 851] · 395/870 | +132.7 % (+10.1 % vs pool16) |
-| rand-write-4k QD1 | 28 056 [24 348–29 069] · 30/78 | 20 847 · 37/127 | 17 615 [15 079–19 430] · 50/108 | **−37.2 %** |
-| rand-write-4k QD8 | 67 073 · 40/157 | 64 625 · 56/238 | 60 688 · 72/219 | **−9.5 %** |
-| rand-write-4k QD32 | 71 273 · 148/14 788 | 65 122 · 206/698 | 64 822 · 195/16 017 | **−9.1 %** |
+| rand-write-4k QD1 | 28 056 [24 348–29 069] · 30/78 | 20 847 [19 936–21 997] · 37/127 | 17 615 [15 079–19 430] · 50/108 | **−37.2 %** |
+| rand-write-4k QD8 | 67 073 [62 838–87 196] · 40/157 | 64 625 [60 463–94 196] · 56/238 | 60 688 [54 999–75 441] · 72/219 | **−9.5 %** |
+| rand-write-4k QD32 | 71 273 [61 140–102 016] · 148/14 788 | 65 122 [59 193–102 540] · 206/698 | 64 822 [52 690–92 638] · 195/16 017 | **−9.1 %** |
 | seq-read-1m QD8 (MiB/s) | 855 [454–1 830] | 1 179 [519–2 581] | 795 [484–1 259] | **−7.0 %** |
 | seq-write-1m QD8 (MiB/s) | 1 035 [564–1 104] | 1 007 [515–1 081] | 1 012 [812–1 106] | −2.2 % |
 
@@ -42,11 +47,12 @@ How to read it:
   (+0.9 %, inside the run-to-run range): it is bound by the disk's `fdatasync`, not by the submission
   path.
 - Random reads are noisy (ranges overlap by a factor of 2–3 between runs). The VM's virtual disk
-  has a host-side cache that the guest's `drop_caches` cannot drop, so part of the read results is
-  host-cache speed (UNVERIFIED which part). io_uring wins at depth 1 and 32 and loses at depth 8; the
+  may have a host-side cache that the guest's `drop_caches` cannot drop (the disk cache mode was not
+  recorded: UNVERIFIED), which would make part of the read results host-cache speed. io_uring wins
+  at depth 1 and 32 and loses at depth 8; the
   depth-32 gap to `pool4` is mostly the pool's thread count (pool16 gets 2.1× of pool4 there).
-- Buffered random writes (`rand-write-4k`, never synced) measure the page-cache copy: the pool is
-  faster at every depth.
+- Buffered random writes (`rand-write-4k`, never synced) measure the page-cache copy: the pool's
+  median is higher at every depth (the ranges overlap at QD8 and QD32).
 - Latency percentiles at depth > 1 include head-of-line time (the benchmark waits in submission
   order; `examples/io_backend_bench.rs` module docs).
 
@@ -88,4 +94,4 @@ How to read it:
 
 - Raw data and environment committed under `plan/phase-1/reports/bench-1.7b/` (A8). ✅
 - The default backend in code is the blocking pool; io_uring only behind the feature. ✅ (unchanged)
-- ROADMAP A8 row in `plan/phase-1/LEDGER.md` links this ADR and the raw data.
+- ROADMAP A8 row in `plan/phase-1/LEDGER.md` links this ADR and the raw data. ✅

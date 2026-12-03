@@ -34,7 +34,8 @@ check_file() {
     rel="${file#"$root"/}"
     checked=$((checked + 1))
     # Capture first, then split: a failed read must not pass silently.
-    lines="$(sed -e '1{/^#!/d}' "$file" | sed -n '1,3p' | tr -d '\r')"
+    # Skip a shebang (`#!/...`) only; `#![...]` in a Rust file is not one and must not hide the header.
+    lines="$(sed -e '1{/^#!\//d}' "$file" | sed -n '1,3p' | tr -d '\r')"
     line1="$(printf '%s\n' "$lines" | sed -n '1p')"
     line2="$(printf '%s\n' "$lines" | sed -n '2p')"
     line3="$(printf '%s\n' "$lines" | sed -n '3p')"
