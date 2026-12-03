@@ -25,7 +25,7 @@
 //! truncates when the live file bytes exceed 64 MiB, a fresh dataset starts every
 //! `NEROFS_VFS_KILL_EPOCH` kills (default 250; the sequence stays deterministic), a progress line
 //! goes to stderr every 100 kills, and the parent's resident memory must stay below
-//! `NEROFS_VFS_KILL_MAX_RSS_MIB` (default 1024; the parent peaks at about 520 MiB for 67 MB of
+//! `NEROFS_VFS_KILL_MAX_RSS_MIB` (default 1024; the parent's VmHWM is about 565 MiB for 67 MB of
 //! live data, see the memory notes at the loop). One run uses one disk; the lab run of
 //! step 1.5's G4 is three runs, one per ext4 disk of R-P-2, for example:
 //!
@@ -77,7 +77,7 @@
 //! With the feature `io-uring` and `NEROFS_VFS_IO_BACKEND=uring`, the real stack (parent and child)
 //! uses the io_uring backend instead of the blocking pool (WP-1.7b).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
@@ -139,16 +139,26 @@ const DEFAULT_MAX_RSS_MIB: u64 = 1024;
 /// A progress line on stderr every this many kills.
 const PROGRESS_EVERY: u64 = 100;
 
-/// The parent's resident set size in MiB (`VmRSS` of `/proc/self/status`).
-fn rss_mib() -> u64 {
+/// A figure of `/proc/self/status` in MiB (`VmRSS`: now; `VmHWM`: the highest so far).
+fn status_mib(key: &str) -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let kib: u64 = status
         .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .find_map(|l| l.strip_prefix(key))
         .and_then(|v| v.trim().strip_suffix("kB"))
         .and_then(|v| v.trim().parse().ok())
-        .expect("VmRSS in /proc/self/status");
+        .unwrap_or_else(|| panic!("{key} in /proc/self/status"));
     kib / 1024
+}
+
+/// The parent's resident set size in MiB (`VmRSS`).
+fn rss_mib() -> u64 {
+    status_mib("VmRSS:")
+}
+
+/// The parent's peak resident set size in MiB so far (`VmHWM`, the true high-water mark).
+fn hwm_mib() -> u64 {
+    status_mib("VmHWM:")
 }
 
 /// Bytes held by the regular files of the model.
@@ -285,24 +295,55 @@ fn hex(b: &[u8]) -> String {
     s
 }
 
+/// Byte `i` of the deterministic bytes of a large planned write (`salt < 251`).
+fn pattern_byte(i: usize, salt: u8) -> u8 {
+    ((i * 31 + usize::from(salt)) % 251) as u8
+}
+
 /// The deterministic bytes of a large planned write (`salt < 251`).
 fn pattern(len: usize, salt: u8) -> Vec<u8> {
-    (0..len)
-        .map(|i| ((i * 31 + usize::from(salt)) % 251) as u8)
-        .collect()
+    (0..len).map(|i| pattern_byte(i, salt)).collect()
 }
 
 /// Bytes: `x<hex>`; `z<len>` for an all-zero buffer longer than 64 bytes (the generator's
 /// oversized writes, which only exercise the length check); `p<len>:<salt>` for a planned
 /// large write.
 fn enc_bytes(b: &[u8]) -> String {
-    if b.len() > 64 && b.iter().all(|&x| x == 0) {
-        format!("z{}", b.len())
-    } else if b.len() > 64 && b[0] < 251 && *b == pattern(b.len(), b[0]) {
-        format!("p{}:{}", b.len(), b[0])
-    } else {
-        hex(b)
+    match bytes_kind(b) {
+        BytesKind::Zeros => format!("z{}", b.len()),
+        BytesKind::Pattern(salt) => format!("p{}:{salt}", b.len()),
+        BytesKind::Plain => hex(b),
     }
+}
+
+/// How a write's bytes travel (to the child and in the parent's plan).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BytesKind {
+    /// More than 64 bytes, all zero.
+    Zeros,
+    /// More than 64 bytes, equal to `pattern(len, salt)`.
+    Pattern(u8),
+    Plain,
+}
+
+/// Classifies `b` without allocating (the encoder and the parent's plan share it, so the plan
+/// keeps exactly the form the child receives).
+fn bytes_kind(b: &[u8]) -> BytesKind {
+    if b.len() <= 64 {
+        return BytesKind::Plain;
+    }
+    if b.iter().all(|&x| x == 0) {
+        return BytesKind::Zeros;
+    }
+    let salt = b[0];
+    if salt < 251
+        && b.iter()
+            .enumerate()
+            .all(|(i, &x)| x == pattern_byte(i, salt))
+    {
+        return BytesKind::Pattern(salt);
+    }
+    BytesKind::Plain
 }
 
 fn dec_bytes(s: &str) -> Vec<u8> {
@@ -734,22 +775,25 @@ impl StoredOp {
         } = &op
         {
             let (ino, offset, class, len) = (*ino, *offset, *class, data.len());
-            if len > 64 && data.iter().all(|&x| x == 0) {
-                return Self::Zeros {
-                    ino,
-                    offset,
-                    len,
-                    class,
-                };
-            }
-            if len > 64 && data[0] < 251 && *data == pattern(len, data[0]) {
-                return Self::Pattern {
-                    ino,
-                    offset,
-                    len,
-                    salt: data[0],
-                    class,
-                };
+            match bytes_kind(data) {
+                BytesKind::Zeros => {
+                    return Self::Zeros {
+                        ino,
+                        offset,
+                        len,
+                        class,
+                    };
+                }
+                BytesKind::Pattern(salt) => {
+                    return Self::Pattern {
+                        ino,
+                        offset,
+                        len,
+                        salt,
+                        class,
+                    };
+                }
+                BytesKind::Plain => {}
             }
         }
         Self::Plain(op)
@@ -1015,9 +1059,9 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
     // state read back, the model's state and the host files as separate copies; the allocator
     // kept what was freed (thread arenas, fragmentation). Now it holds the previous model, then
     // the candidate model and the state read back, and the planner's clone while a child runs:
-    // never more than two copies of the file bytes at once. Over 1000 kills on a lab VM it peaks
-    // at 519 MiB (about 8 times the live bytes, most of it freed memory the allocator keeps);
-    // the limit is twice that.
+    // never more than two copies of the file bytes at once. The final line of a run prints the
+    // true peak (`VmHWM`, which includes the moments two copies are alive); the lab figures are
+    // in the commit history. Most of the resident size is freed memory the allocator keeps.
     let max_rss = env_count("NEROFS_VFS_KILL_MAX_RSS_MIB", DEFAULT_MAX_RSS_MIB);
     let (mut peak_rss, mut epochs, mut live) = (0u64, 1u64, 0u64);
     for iter in 0..iterations {
@@ -1203,7 +1247,9 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
                 "{ctx}: recovered state (journal end {end}) is not the model after {matched} of {} reported operations",
                 done.len()
             );
-            panic!("{ctx}: recovered state differs from the model");
+            panic!(
+                "{ctx}: harness bug: `state_matches` says the recovered state differs from the model, but the full comparison (`model_state` against `vfs_state`) finds them equal"
+            );
         }
         let (state_inodes, state_entries) = (
             state.attrs.len(),
@@ -1242,8 +1288,9 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         );
         assert!(candidate.set_next_inode(InodeId::new(next).unwrap()));
         v.close().unwrap();
-        // Measured with the candidate model alive (the state read back has gone): the allocator
-        // keeps freed memory, so this is the parent's high-water mark, not only its live data.
+        // The bound is checked on the current resident size, as before, here with the candidate
+        // model alive and the state read back gone; the allocator keeps freed memory. The true peak
+        // (`VmHWM`, which includes the moments with two copies alive) is printed with it.
         let rss = rss_mib();
         peak_rss = peak_rss.max(rss);
         assert!(
@@ -1261,14 +1308,16 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         let kills = iter + 1;
         if kills % PROGRESS_EVERY == 0 {
             eprintln!(
-                "vfs sigkill: {kills} kills, {total_done} operations checked, {checkpoints} checkpoints, {retired} retirements, {live} live bytes, {} MiB resident (peak {peak_rss}), dataset {epochs}",
-                rss_mib()
+                "vfs sigkill: {kills} kills, {total_done} operations checked, {checkpoints} checkpoints, {retired} retirements, {live} live bytes, {} MiB resident (peak sample {peak_rss}, VmHWM {}), dataset {epochs}",
+                rss_mib(),
+                hwm_mib()
             );
         }
     }
     let dir_entries = model.dir_entries(InodeId::ROOT).map_or(0, |e| e.len());
     println!(
-        "vfs sigkill: {iterations} kills, {total_done} operations reported, last journal end {last_acked}, {checkpoints} checkpoints and {retired} segment retirements in the children, {dir_entries} root entries, {live} live bytes, {epochs} datasets, peak {peak_rss} MiB resident"
+        "vfs sigkill: {iterations} kills, {total_done} operations reported, last journal end {last_acked}, {checkpoints} checkpoints and {retired} segment retirements in the children, {dir_entries} root entries, {live} live bytes, {epochs} datasets, peak sample {peak_rss} MiB resident, VmHWM {} MiB",
+        hwm_mib()
     );
     if cut.is_some() {
         println!(
@@ -1332,27 +1381,141 @@ fn state_matches(state: &State, m: &Model) -> bool {
     files == state.files.len() && dirs == state.dirs.len()
 }
 
-/// Whether the host data files below `data` (`<lo>/<mid>/<16 hex digits of the id>`, M-5) are exactly the model's regular files, with the model's
-/// bytes (the same equality as comparing a map of every file with `model_state(m).files`), reading one file at a
-/// time.
+/// Whether the host data files below `data` (`<lo>/<mid>/<16 hex digits of the id>`, M-5) are
+/// exactly the model's regular files, with the model's bytes: the same equality as comparing a
+/// map of every host file with `model_state(m).files`. One file is read at a time; the ids seen
+/// are kept (8 bytes per file), so an id found twice, an id the model does not have, a wrong
+/// byte and a model file missing on the host all fail.
 fn host_files_match(data: &Path, m: &Model) -> bool {
-    let mut seen = 0usize;
+    let mut seen = BTreeSet::new();
     for lo in std::fs::read_dir(data).unwrap() {
         for mid in std::fs::read_dir(lo.unwrap().path()).unwrap() {
             for file in std::fs::read_dir(mid.unwrap().path()).unwrap() {
                 let file = file.unwrap();
                 let name = file.file_name().into_string().unwrap();
                 let id = InodeId::new(u64::from_str_radix(&name, 16).unwrap()).unwrap();
-                seen += 1;
+                if !seen.insert(id) {
+                    return false;
+                }
                 if m.file_bytes(id) != Some(std::fs::read(file.path()).unwrap().as_slice()) {
                     return false;
                 }
             }
         }
     }
-    seen == m
+    let files: BTreeSet<InodeId> = m
         .all_attrs()
         .iter()
         .filter(|a| m.file_bytes(a.ino).is_some())
-        .count()
+        .map(|a| a.ino)
+        .collect();
+    seen == files
+}
+
+#[cfg(test)]
+mod harness_tests {
+    use super::*;
+
+    /// A model with two regular files, `a` (id 2) and `b` (id 3).
+    fn two_files() -> (Model, InodeId, InodeId) {
+        let clock = ManualClock::new(START_NANOS);
+        let mut m = Model::new(&clock);
+        let mut make = |name: &[u8], bytes: &[u8]| {
+            let Outcome::Attr(attr) = model::apply(
+                &mut m,
+                &Op::Create {
+                    dir: InodeId::ROOT,
+                    name: name.to_vec(),
+                    mode: 0o644,
+                    uid: 1,
+                    gid: 1,
+                },
+                &clock,
+            ) else {
+                panic!("create failed");
+            };
+            let ino = attr.ino;
+            model::apply(
+                &mut m,
+                &Op::Write {
+                    ino,
+                    offset: 0,
+                    data: bytes.to_vec(),
+                    class: Durability::Volatile,
+                },
+                &clock,
+            );
+            ino
+        };
+        let a = make(b"a", b"alpha");
+        let b = make(b"b", b"bravo");
+        (m, a, b)
+    }
+
+    fn put(data: &Path, shard: &str, id: InodeId, bytes: &[u8]) {
+        let dir = data.join(shard).join("00");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{:016x}", id.get())), bytes).unwrap();
+    }
+
+    #[test]
+    fn host_files_must_be_exactly_the_models_files() {
+        let (m, a, b) = two_files();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        std::fs::create_dir(d.join("keep")).unwrap();
+        // Both files present, right bytes.
+        put(d, "s1", a, b"alpha");
+        put(d, "s1", b, b"bravo");
+        assert!(host_files_match(d, &m));
+        // A file the model has is missing.
+        std::fs::remove_dir_all(d).unwrap();
+        std::fs::create_dir(d).unwrap();
+        put(d, "s1", a, b"alpha");
+        assert!(!host_files_match(d, &m));
+        // `a` twice (a stale copy in another shard, same bytes) and `b` missing: the count of
+        // files equals the model's, the set does not.
+        put(d, "s2", a, b"alpha");
+        assert!(!host_files_match(d, &m));
+        // A wrong byte.
+        std::fs::remove_dir_all(d).unwrap();
+        std::fs::create_dir(d).unwrap();
+        put(d, "s1", a, b"alpha");
+        put(d, "s1", b, b"bravX");
+        assert!(!host_files_match(d, &m));
+        // A file the model does not have.
+        std::fs::remove_dir_all(d).unwrap();
+        std::fs::create_dir(d).unwrap();
+        put(d, "s1", a, b"alpha");
+        put(d, "s1", b, b"bravo");
+        put(d, "s1", InodeId::new(99).unwrap(), b"x");
+        assert!(!host_files_match(d, &m));
+    }
+
+    #[test]
+    fn stored_ops_rebuild_the_same_op() {
+        let ino = InodeId::new(5).unwrap();
+        for data in [
+            vec![0u8; 1000],
+            pattern(4097, 7),
+            pattern(70_000, 250),
+            vec![1, 2, 3],
+            (0..200u8).collect(),
+        ] {
+            let op = Op::Write {
+                ino,
+                offset: 9,
+                data,
+                class: Durability::LocalDurable,
+            };
+            let line = encode_op(&op);
+            let stored = StoredOp::new(op.clone());
+            assert_eq!(stored.op(), op);
+            assert_eq!(decode_op(&line), op);
+        }
+        assert_eq!(bytes_kind(&pattern(100, 3)), BytesKind::Pattern(3));
+        assert_eq!(bytes_kind(&[0; 65]), BytesKind::Zeros);
+        assert_eq!(bytes_kind(&[0; 64]), BytesKind::Plain);
+        assert_eq!(bytes_kind(&[255; 100]), BytesKind::Plain);
+    }
 }
