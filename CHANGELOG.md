@@ -98,6 +98,13 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   issued once through rustix, with no retry on `EINTR` (R-1.8-5); the native data plane probes the
   file system's maximum file size and the VFS refuses writes past it (VF-1, R-1.8-6); exit-commit
   evidence reruns at `72862fa` (A3, A4).
+- 2026-12-03 — WP-PA1 (`nerofs-advisor`): a bottleneck advisor tool. It probes a Linux machine
+  (CPU, memory, disks, network, hypervisor signs), benchmarks fsync latency and CRC32C, samples
+  the machine under a workload, names the limiting resource and recommends changes cheapest first
+  (configuration, NeroFS feature, VM resize, hardware, host migration). JSON (schema 1) and
+  Markdown reports are scrubbed of host identifiers. It writes only inside scratch directories it
+  checked and removes, never runs hypervisor commands, and depends on `nerofs-core` only.
+  `plan/perf/WP-PA1.md` records the decisions.
 - 2026-12-03 — A6 and A8 closed: 24 h fuzz report (`plan/phase-1/reports/a6-fuzz.md`, five targets,
   zero crashes, two targets re-fuzzed at the exit candidate, R-1.8-14); pool-vs-io_uring benchmark on
   the lab VM (`plan/phase-1/reports/bench-1.7b/`, 162 runs) and ADR-0013: io_uring did not meet the
