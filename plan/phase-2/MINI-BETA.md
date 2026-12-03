@@ -128,7 +128,7 @@ MB-3 implementation run in parallel (different crates), then MB-2 (needs both), 
   (`setattr(mode)` on a file whose owner read bit is clear on a non-root server): NFS `SETATTR`
   reaches it on day one. The reference model gains link counts (the A3 note "hard-link counts join
   in Phase 2").
-- **Format.** Schema v1 and VFS record payload v1 are extended, not replaced: a new `incompat`
+- **Format.** Schema v1 is extended and the VFS record payload moves to v2, which replaces the namespace record layouts (R-MB3-30; free because MB-Q3 gives lane datasets no upgrade path): a new `incompat`
   feature bit in the `F` stamp (so a Phase 1 binary refuses such a dataset, INV-9), inode type 3
   (symlink) in use, new record kinds in 0x010A–0x010F (unknown kinds are already refused), a cookie
   index. Every new record and key is laid out in the shape WP-2.1b carries into schema v2, so the
