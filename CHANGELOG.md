@@ -119,3 +119,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   payload version 2; Phase 1 datasets are refused and must be recreated. Journal kinds `0x010A`
   (symlink) and `0x010B` (link). Reference model, generator (five principals) and all test
   harnesses extended; `vfs_record_decode` fuzzes the new decoders.
+- 2026-12-03 — WP-MB3 fix round 1 (G2 review): a SETATTR that carries a uid or a gid clears set-uid
+  (and set-gid with group execute) of a non-directory for every caller, root included, as Linux does;
+  `AccessFlags::OWNER_OVERRIDE` and `write_with`, `setattr_with`, `access_with` (knfsd's owner
+  override, set by the NFS adapter for WRITE and SETATTR with a size); verifier 0 is accepted by
+  `readdir`; `mkdir` honours `LINK_MAX` on the parent; the pending-bytes charge counts the encoded inode
+  images; the crash sweep counts crash points per journal record variant and the nightly run asserts a
+  floor of 1 000 for each of 15 variants.

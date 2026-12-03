@@ -44,6 +44,7 @@ dataset; the adapter answers `XDEV` for a handle of another dataset).
 // nerofs-core::principal
 pub struct Principal { /* uid, gid, groups (<= 32) */ }       // Principal::new(uid, gid, &[u32]) -> Result<_>; Principal::root()
 pub struct AccessMask(u32);   // READ 1, LOOKUP 2, MODIFY 4, EXTEND 8, DELETE 0x10, EXECUTE 0x20 (RFC 1813 ACCESS3 values)
+pub struct AccessFlags(u8);   // NONE, OWNER_OVERRIDE (R-MB3-29)
 
 // nerofs-vfs (all take &Principal first except getattr, readlink, sync, statfs, pathconf, limits, epoch)
 fn lookup(&self, p, dir, name) -> Result<Attr>;                 fn getattr(&self, ino) -> Result<Attr>;
@@ -57,6 +58,10 @@ fn unlink(&self, p, dir, name) -> Result<()>;                   fn rmdir(&self, 
 fn rename(&self, p, sdir, sname, ddir, dname) -> Result<()>;
 fn readdir(&self, p, dir, cookie: u64, verifier: u64, limit: u32) -> Result<DirPage { entries (name, ino, type, cookie), eof, verifier }>;
 fn access(&self, p, ino, requested: AccessMask) -> Result<AccessMask>;
+// Fix round 1 (R-MB3-29): flags for the calls that check w. The plain calls pass AccessFlags::NONE.
+fn write_with(&self, p, ino, offset, data, class, flags: AccessFlags) -> Result<WriteReply>;
+fn setattr_with(&self, p, ino, set, flags: AccessFlags) -> Result<Attr>;
+fn access_with(&self, p, ino, requested, flags: AccessFlags) -> Result<AccessMask>;
 fn statfs(&self) -> Result<StatFs>;  fn pathconf(&self) -> PathConf;  fn limits(&self) -> Limits;  fn epoch(&self) -> u64;
 enum SetTime { Now, At(Timestamp) }
 ```
@@ -135,7 +140,7 @@ target's nlink is the stored nlink + 1; the new entry and its cookie key are abs
 | R-MB3-8 | Principal: uid, gid, ≤ 32 supplementary gids. Class: uid = owner → owner bits only; else gid or a supplementary gid = group → group bits only; else other. uid 0 (after the adapter's squash) may read and write everything and search every directory; it may execute a non-directory only if some x bit is set | POSIX; root squash stays in NFS | none |
 | R-MB3-9 | Permission per operation, checks in this order after the structural ones (Linux `may_create`/`may_delete`): lookup: x on the directory; create, mkdir, symlink, link, create_exclusive: x (before the name), then name, mode, exists → `AlreadyExists`, then w+x on the directory (`PermissionDenied`); unlink, rmdir: x, name, `NotFound`, w+x on the directory, sticky rule, then type errors, `DirectoryNotEmpty`; rename: x on both directories, names, source `NotFound`, same inode → `Ok`, descendant check, w+x on the source directory, sticky on the source, w+x on the destination directory, sticky on a replaced entry, w on a moved directory whose parent changes, then type errors; read: r on the file; write: w; readdir: r on the directory; setattr per R-MB3-11; getattr, readlink, sync, statfs: none | the model and the VFS use one order; Linux order keeps pjdfstest happy (MB-4) | an order that differs from Linux shows as a pjdfstest failure |
 | R-MB3-10 | Sticky bit (0o1000) on a directory: removing or replacing an entry needs uid 0, or the directory's owner, or the entry's owner, else `NotPermitted` | POSIX; `/tmp` semantics | none |
-| R-MB3-11 | `setattr`: size → regular file only (directory `IsADirectory`, symlink `InvalidArgument`), needs w; mode → owner or uid 0, else `NotPermitted`; uid → uid 0, or the owner naming its own uid, else `NotPermitted`; gid → uid 0, or the owner naming its current gid or a group it is in, else `NotPermitted`; `SetTime::At` → owner or uid 0 (`NotPermitted`), `SetTime::Now` → owner, uid 0 or w (`PermissionDenied`). Non-root effects: a write, a size change, or a uid/gid change clears the set-uid and set-gid bits of the mode; a mode change by a non-owner-group member clears set-gid when the file's group is not one of the caller's. Order: `Stale`, mode > 0o7777 `InvalidArgument`, type rules, size limit (`FileTooLarge`), then permissions in the order size, mode, owner, group, times | `_POSIX_CHOWN_RESTRICTED`; clients honour set-id bits seen in attributes | none |
+| R-MB3-11 | `setattr`: size → regular file only (directory `IsADirectory`, symlink `InvalidArgument`), needs w; mode → owner or uid 0, else `NotPermitted`; uid → uid 0, or the owner naming its own uid, else `NotPermitted`; gid → uid 0, or the owner naming its current gid or a group it is in, else `NotPermitted`; `SetTime::At` → owner or uid 0 (`NotPermitted`), `SetTime::Now` → owner, uid 0 or w (`PermissionDenied`). Set-id effects: a write or a size change by a caller other than uid 0 clears the set-uid and set-gid bits of a regular file; a SETATTR that carries a uid or a gid clears them for every caller (R-MB3-25); a mode change by a caller outside the file's group clears set-gid. Order: `Stale`, mode > 0o7777 `InvalidArgument`, type rules, size limit (`FileTooLarge`), then permissions in the order size, mode, owner, group, times | `_POSIX_CHOWN_RESTRICTED`; clients honour set-id bits seen in attributes | none |
 | R-MB3-12 | `access`: file: READ ⇐ r, MODIFY and EXTEND ⇐ w, EXECUTE ⇐ x, LOOKUP and DELETE never; directory: READ ⇐ r, LOOKUP ⇐ x, MODIFY, EXTEND, DELETE ⇐ w and x, EXECUTE never; symlink: READ only; the answer is the subset of the request that the same predicates grant | the answer must agree with what the operations enforce (client cache) | a mismatch confuses client caches; covered by a property test |
 | R-MB3-13 | `create_exclusive`: name absent → create (w+x as `create`) and store the verifier, `created = true`; name present, a regular file whose stored verifier equals the argument → `Ok(attr, false)` with no record and no write permission needed; anything else → `AlreadyExists`. The verifier survives setattr and rename | RFC 1813 `EXCLUSIVE`; a retransmission after a lost reply must not fail | a client that retransmits after the file was replaced under the same name sees `AlreadyExists` (correct) |
 | R-MB3-14 | `Vfs::epoch()` = `(boot << 8) | min(events, 255)`. `boot` is the engine key `E` incremented at every writable open and committed with `Commit::Checkpoint` (never journaled, so no LSN is added to the journal); `events` counts failure causes set since open (journal, data plane, engine, precondition), so the value changes on every restart and after each sticky failure. A read-only (unknown `ro_compat`) open reports `E` unchanged | PC-72: a verifier built from it changes whenever volatile data may have been lost, even when the journal end is the same after two crashes | the counter lives in the engine: a restored old engine could repeat a value (not a supported flow) |
@@ -143,7 +148,7 @@ target's nlink is the stored nlink + 1; the new entry and its cookie key are abs
 | R-MB3-16 | `statfs` = the data plane's host file system (`DataStore::space`: total, free, available bytes; total, free, available files); `pathconf` = link_max 65 000, name_max 255, no_trunc, chown_restricted, not case-insensitive, case-preserving, symlink_max 4 096; `limits` = `MAX_IO`, `MAX_READDIR`, the data plane's maximum file size | MINI-BETA MB-3 | quotas come with Phase 2 |
 | R-MB3-17 | B-P2-08 is resolved by design: file modes live in metadata only, host files are named by inode id with fixed mode 0600 (R-1.5-6), so `setattr(mode)` with the owner read bit clear cannot lock the server out of its own data file; the VFS then enforces the mode on the principal. Test `chmod_without_owner_read_keeps_the_data_plane_readable` | the backlog item assumed host modes follow VFS modes | none |
 | R-MB3-18 | Reference model and generator: every operation above is in the model (independent code, shares `Principal`, `AccessMask` and core types only); the generator draws principals from a small pool (root, owner, group member, other, supplementary), emits every new operation with weight ≥ 5 % each (counted by a test), and readdir with valid, stale and wrong-verifier cookies; `Call { who, op }` replaces the bare `Op` | MINI-BETA T-L3 | none |
-| R-MB3-19 | Known gaps listed in `PROTOCOL_COMPATIBILITY.md` §7.2 and left to MB-4/pjdfstest: no set-gid directory inheritance, no NFS owner override, no atime on read, no `XDEV` in the VFS | scope | pjdfstest failures classified in MB-4 |
+| R-MB3-19 | Known gaps listed in `PROTOCOL_COMPATIBILITY.md` §7.2 and left to MB-4/pjdfstest: no set-gid directory inheritance, no atime on read, no `XDEV` in the VFS (the owner override is in the interface since fix round 1, R-MB3-29) | scope | pjdfstest failures classified in MB-4 |
 | R-MB3-20 | `SetAttr.atime/mtime` become `Option<SetTime>`; `Now` reads the VFS clock once like every other time | NFS `SET_TO_SERVER_TIME` is what `touch` sends | none |
 | R-MB3-21 | `create`/`mkdir`/`symlink` set owner = `p.uid`, group = `p.gid`; there is no uid/gid argument | a caller could otherwise create files owned by anyone | none |
 | R-MB3-22 | Interfaces first: §2 is the reviewed contract; MB-2 codes against it | MINI-BETA §2 order | a signature change costs the adapter a rebuild |
@@ -160,11 +165,14 @@ target's nlink is the stored nlink + 1; the new entry and its cookie key are abs
    PC-18/PC-19 refusal.
 4. The property test (≥ 10 000 sequences of 60 and of 400 operations on the lab, `NEROFS_VFS_PROPTEST_CASES=10000`)
    agrees with the model; every new operation is ≥ 5 % of the generated mix.
-5. The simulated crash sweep (`NEROFS_VFS_CRASH_POINTS=10000`) recovers to a model state at or after the last
-   `local-durable` acknowledgement; at least 1 000 points leave each new record kind (SYMLINK, LINK, UNLINK with survivor,
-   RENAME over a link) in flight; the recovered cookie index equals the model's.
-6. The real SIGKILL loop (`NEROFS_VFS_KILL_ITERS=300`, `redb` + `FsDir` + `NativeData`) exercises the new operations and
-   recovers every acknowledged one.
+5. The simulated crash sweep (`NEROFS_VFS_CRASH_POINTS=100000 NEROFS_VFS_CRASH_MIN_PER_KIND=1000`, the nightly
+   setting, at a recorded seed) recovers to a model state at or after the last `local-durable` acknowledgement; at
+   least 1 000 crash points fire inside each of the 15 record variants an operation can produce (create, create with
+   verifier, mkdir, symlink, link, unlink of the last name, unlink with a surviving name, rmdir, rename onto nothing,
+   onto a file, onto a hard link, onto an empty directory, chown, other setattr, write); the recovered cookie index
+   equals the model's. `Init` and `Alloc` are covered by the every-point tests. The 300-point CI run keeps the floor at 0.
+6. The real SIGKILL loop (`NEROFS_VFS_KILL_ITERS=1000`, `redb` + `FsDir` + `NativeData`) exercises the new operations and
+   recovers every acknowledged one, and 1 000 dm-flakey power cuts do the same (`tools/crash/power-cut.sh`), R-MB3-27.
 7. `vfs_record_decode` fuzz target decodes the new records (10-minute run); schema decoders have tests.
 8. `Vfs::epoch()` changes across reopen and after an injected sync failure and is stable otherwise.
 9. `PROTOCOL_COMPATIBILITY.md` §7.2 and `THREAT_MODEL.md` rows updated; G1 green.
@@ -177,9 +185,12 @@ Unit (`vfs/tests/unit.rs`): `symlink_roundtrip_and_limits`, `lookup_does_not_fol
 `permission_order_per_operation`, `cookies_are_stable_under_delete_and_insert`, `cookie_verifier_and_bad_cookie`,
 `create_exclusive_is_idempotent_and_durable_across_reopen`, `epoch_changes_on_reopen_and_after_failure`,
 `file_too_large_kind`, `statfs_and_pathconf`, `chmod_without_owner_read_keeps_the_data_plane_readable`,
-`phase1_stamp_and_payload_v1_are_refused`, `setid_bits_cleared_for_non_root`.
+`phase1_stamp_and_payload_v1_are_refused`, `setid_bits_cleared_for_non_root`. The tests live in
+`vfs/tests/mb3.rs`, not in `unit.rs` (review nit N-4).
 Codec (`record.rs`, `schema.rs`): golden bytes per key/record, structural refusals, `effects` per kind,
-`decode_encode_round_trip` over a generated corpus. Recovery: `replay_is_idempotent_for_every_new_kind`.
+`decode_encode_round_trip` over a generated corpus. Recovery: `recovery_is_stable_across_repeated_reopens` (replay is LSN-gated, so later rounds replay nothing) and
+`applying_every_record_twice_changes_nothing` (the engine and data effects of every record, applied twice to the same
+stores).
 Model (`model/tests.rs`): one test per new rule, `check_invariants` with link counts and cookies.
 Property (`prop.rs`): `vfs_agrees_with_the_model`, `generator_covers_every_operation`.
 Crash (`crash.rs`): `crash_random_workload` over the new generator, `crash_link_and_unlink_survivor_is_atomic`,
@@ -195,3 +206,36 @@ round trips every new operation.
 - Check order differs from Linux in an unlisted corner: found by pjdfstest in MB-4; the model and VFS are
   changed together.
 - `InodeRecord` losing `Copy` touches the applier and overlay code (mechanical).
+
+## 8. Fix round 1 (G2 review `mb3-g2.md`)
+
+The G2 review asked for changes. The controller ruled as below; the rulings are R-MB3-25..29. The interfaces-first
+review of R-MB3-22 was not held separately before implementation; the G2 review covers it.
+
+| Id | Decision | Why | Cost if wrong |
+|---|---|---|---|
+| R-MB3-25 | Set-id bits on chown follow Linux. A SETATTR that carries a uid or a gid (even one equal to the stored value, as `chown(2)` does) clears `S_ISUID` of a non-directory, and `S_ISGID` when `S_IXGRP` is set, for every caller, uid 0 included, and after an explicit mode of the same SETATTR (Linux `notify_change`). A directory keeps its bits. R-MB3-11 is amended. Test `chown_to_root_drops_setid_for_every_caller` (the `chown -R root` of a 04755 file) and the model | a root chown through a `no_root_squash` mount of a user-made 04755 file made a set-uid-root binary (G2 I-1) | a client that chowns and then expects the bit to stay sees it cleared, as on Linux |
+| R-MB3-26 | The crash floor is a committed gate, counted per journal record variant. The sweep counts the crash points that fire inside each of 15 variants (`variant_of`: create, create_excl, mkdir, symlink, link, unlink_last, unlink_survivor, rmdir, rename_plain, rename_over_file, rename_over_link, rename_over_dir, chown, setattr, write). `nightly.yml` sets `NEROFS_VFS_CRASH_MIN_PER_KIND=1000` for its 100 000-point sweep; the 300-point CI run keeps 0. Twelve mixes (the five of round 0, `links_root` included, and seven that aim at a variant through `targeted`) reach the floor; the tallies of the lab run are in the fix-round report. Criterion 5 is corrected above | the floor was in no committed gate, and two variants were never counted (G2 I-2) | a regression that breaks atomicity of one variant fails the nightly |
+| R-MB3-27 | T-L3 is run in full in this round: 1 000 SIGKILLs and 1 000 dm-flakey power cuts on the MB-3 head, with the MB-3 mixes. Criterion 6 is corrected above | the brief had lowered MINI-BETA T-L3 (G2 I-3) | none |
+| R-MB3-28 | The implementer does not edit `plan/DECISIONS.md`: the R-MB3-24 row is reverted and the controller logs the lane rulings. Five crash mixes existed in round 0 (`any_op`, `data_heavy`, `namespace_heavy`, `links_heavy`, `links_root`); twelve now | lane rule (G2 I-4) | none |
+| R-MB3-29 | The owner override is part of the interface. `AccessFlags` (`NONE`, `OWNER_OVERRIDE`) is passed to `write_with`, `setattr_with` and `access_with`; `write`, `setattr` and `access` pass `NONE`. With the flag and `p.uid == inode.uid` the write and truncate checks pass whatever the mode says (knfsd `NFSD_MAY_OWNER_OVERRIDE`); read, execute and search checks and every other rule are unchanged, and a non-owner gains nothing. MB-2b sets it for NFS WRITE and SETATTR(size). Tests `owner_override_lets_the_owner_write_a_read_only_file` and the `access_mask` unit | a client that opened a 0444 file it just created sends WRITEs the mode forbids (G2 I-5) | none |
+
+Dispositions of the minor findings and nits:
+
+| Finding | Disposition |
+|---|---|
+| M-1 `link` checks no right on the source | Not changed: knfsd's `nfsd_link` has none either (Linux applies `protected_hardlinks` in `linkat(2)`, not in `vfs_link`), and a check would diverge from the client's expectations and the model. TM-PE-07 now states the residual risk and its dependence on unforgeable handles (MB-2) |
+| M-2 overlay charge | Fixed: `charged` adds the encoded inode images the key map copies (test `every_pending_record_is_charged_its_payload_plus_the_overhead`) |
+| M-3 `statfs` reports the data plane only | Not changed: reporting the minimum over the journal and engine file systems needs a space query on `JournalDir` and `MetadataEngine`, which changes the ruled interfaces of two other crates. Known gap in §7.2: a full journal file system fails the dataset read-only (fail-stop, no loss). Left for the deployment layout (MB-2) |
+| M-4 `BadCookie` on verifier 0 | Fixed: verifier 0 means "none held" and is accepted with any cookie; a non-zero verifier must match; the verifier is never 0 |
+| M-5 idempotence test | Fixed: the test is renamed and a new test applies every record's effects twice; the leftover statement is removed |
+| M-6 payload v2 replaces the layouts | Open for the controller: the ruling R-MB3-1 stays as written because MB-Q3 gives no upgrade path |
+| M-7 refusal test | Fixed: engine rows and journal files are compared byte for byte after a refused open. The corner of a Phase 1 journal beside an empty engine is unchanged (`Journal::open` may cut a torn tail of that journal first) |
+| M-8 `XDEV` | Moved to the MB-2 acceptance: compare the datasets of both handles on LINK and RENAME and return `XDEV`, with a test |
+| M-9 successful outcomes | Fixed: the generator names free names for links, and aims unlinks and renames at files with several links; the model test and the property test assert floors of successful `symlink`, `link`, `create_excl`, `unlink_survivor` and `rename_over_link` operations |
+| N-1 order differences from Linux | Not changed; pjdfstest in MB-4 shows which matter |
+| N-2 `LINK_MAX` for subdirectories | Fixed: `mkdir` returns `TooManyLinks` when the parent has `LINK_MAX` links (test `link_max_bounds_links_and_subdirectories`) |
+| N-3 mix index shift | Accepted: earlier failing seeds map to other mixes; the seed still reproduces a failure on the current tree |
+| N-4 test file | The list in §6 now names `mb3.rs` |
+| N-5 read-only open reports the stored epoch | Comment only: no binary of this lane sets `ro_compat` |
+| N-6 fuzz line | In the fix-round report |
