@@ -192,3 +192,73 @@ Verdict: CHANGES REQUESTED
   R-1.8-13 and B-P2-14 from R-1.8-17.
 - N-6 `plan/phase-1/reports/a3-property.md` and `m1-evidence.md:13` do not mention the A3 rerun at
   `72862fa` (10 000 × 60, recorded only in `a4-crash.md` and the ledger).
+
+## Re-review round 1
+
+Verdict: CHANGES REQUESTED
+
+- Scope: fix wave `4ae4985` on branch `g6-final` (diff `main..g6-final`, main at `65f4b98`). Checked
+  only that each finding is resolved and that the changed lines add no new error. `check-headers.sh`
+  re-run on the `g6-final` tree: 92 files OK. The new regex keeps `#![no_main]` and still drops
+  `#!/bin/sh` (tested). The committed copy `phase-1-g6-rereview.md` is identical to this report and
+  contains no local paths.
+- Verified tree claim (`m1-evidence.md`, R-1.8-18): `git diff 72862fa..g6-final` outside Markdown and
+  the bench data touches only `Cargo.lock`, `fuzz/Cargo.lock`, `scripts/check-headers.sh` and
+  `tools/bench/io-backend.sh`. True.
+
+| Finding | Status | Note |
+|---|---|---|
+| I-1 | Resolved (disposition acceptable) | A1 is ⏳ in `m1-evidence.md`. "A green GitHub CI run on the final main" is open item 1. PROJECT_STATUS:3 names A1 as the exception, and README makes the claim conditional on green CI. This is acceptable **on condition** that the run's ledger row (link, both architectures, both io_uring steps green) exists before the owner signs off and before `phase-1-exit` is tagged, and that the run is on the exact commit to be tagged (main after merging `g6-final`). Until then the ledger's "Exit criteria" row points to a "row below" that does not exist yet (Nit R1-N2). |
+| I-2 | Resolved | One consolidated ledger row names every criterion's evidence and links the matrix, which meets G6 item 1. R-1.8-18 calls it "one ledger row per exit criterion", but it is one row covering all of them (Nit R1-N1). |
+| M-1 | Resolved | Host cache and "otherwise idle" are labelled UNVERIFIED. |
+| M-2 | Resolved | `io-backend.sh` writes `nerofs_commit_source` (initialised, so it is safe under `set -u`). ADR-0013 states that the commit was declared through `NEROFS_COMMIT`. |
+| M-3 | Resolved | The 6-run deviation is recorded in R-1.8-17 and ADR-0013. |
+| M-4 | Resolved | `m1-evidence.md` defines "exit candidate" and lists the difference, which is verified above. The final CI run covers it. |
+| M-5 | **Not resolved (new error)** | See R1-M1. |
+| M-6 | Resolved | The links column names branches `phase2-plan` and `mb-1-gate`. R-1.8-18 rules that the lane branches and `spike-s07` merge only after the tag. |
+| M-7 | Resolved | `sed -e '1{/^#!\//d}'`. |
+| M-8 | Resolved | Mode 100755. |
+| M-9 | Resolved | The seed is described as a snapshot, and the shared VM is stated. R-1.8-14 still says "seeded with the corpus grown in the 24 h run". That is acceptable as the ruling's intent, since the report carries the detail. |
+| N-1 | Resolved | Rounding is disclosed. |
+| N-2 | Resolved | Ranges were added and checked against `results.csv`: pool16 QD1 19 936–21 997; QD8 62 838–87 196 / 60 463–94 196 / 54 999–75 441; QD32 61 140–102 016 / 59 193–102 540 / 52 690–92 638. The text now says "median higher, ranges overlap". |
+| N-3 | Resolved | |
+| N-4 | Resolved | |
+| N-5 | Resolved | |
+| N-6 | Resolved | |
+
+### R1-M1 Minor — the corrected PROJECT_STATUS test counts contradict the ledger
+
+- Where: `docs/PROJECT_STATUS.md:14` ("68 tests per backend at `72862fa`, run on the pool and on
+  io_uring") and `:15` ("68 storage tests and 165 VFS tests on io_uring at `72862fa`").
+- What: the ledger row for the code wave (`LEDGER.md:92`) records "storage 53, vfs 165; io_uring
+  storage 68, vfs real 5". So the pool ran 53 storage tests, not 68 (68 = 53 + the 15
+  io_uring-specific tests). The VFS figure for io_uring at `72862fa` is 5 real-file tests; 165 is the
+  default-backend VFS count. No ledger row records 165 VFS tests on io_uring at `72862fa` (the last
+  full VFS run on io_uring is 158 at `db9afbd`, `LEDGER.md:87`).
+- Scenario: A10 cites PROJECT_STATUS as current, and the owner reads a test count on io_uring that no
+  run produced.
+- Fix: use the ledger's numbers. For example: storage "53 shared tests on the pool, 68 on io_uring (the
+  same 53 plus 15 io_uring-specific) at `72862fa`", and the io_uring row "68 storage tests and the 5 VFS
+  real-file tests on io_uring at `72862fa` (full VFS suite on io_uring: 158 at `db9afbd`)". Or record
+  a new run.
+
+### Nits
+
+- R1-N1 `plan/DECISIONS.md` R-1.8-18 says "I-2: one ledger row per exit criterion", but the ledger has one row
+  covering all criteria. Reword it as "one ledger row naming each criterion's evidence".
+- R1-N2 `plan/phase-1/LEDGER.md`, row "Exit criteria, one row each", says A1 is in the "row below", which
+  does not exist until the final CI row is added. Add that row as promised (see the I-1 condition).
+
+## Re-review round 2
+
+Verdict: APPROVED
+
+- Scope: commit `2c6991d` on `g6-final`, checked only for R1-M1, R1-N1 and R1-N2 against `plan/phase-1/LEDGER.md`.
+
+| Finding | Status | Note |
+|---|---|---|
+| R1-M1 | Resolved | `PROJECT_STATUS.md:14-15` now give, at `72862fa`, 53 storage tests on the pool, 68 on io_uring and the 5 VFS real-file tests on io_uring, matching `LEDGER.md:92`. They give 66 per backend, 158 VFS tests on io_uring and 15 io_uring-specific tests for WP-1.7b, matching `LEDGER.md:87`. That row does not name the commit of its test counts; tying them to `db9afbd` (the G2 fix commit of `LEDGER.md:86`, also the commit of its kill/cut runs) is a reasonable reading, and the ledger does not contradict it. |
+| R1-N1 | Resolved | R-1.8-18 now says "a ledger row that lists every exit criterion with its evidence (one row for all eleven)". The row's own title still reads "Exit criteria, one row each". That is harmless, and renaming it is optional. |
+| R1-N2 | Resolved | The A1 entry now says "its own row, added after the merge of `g6-final`". The I-1 condition from round 1 stands: that row must exist and be green, on the exact commit to be tagged, before the sign-off and the tag. |
+
+No open findings from this re-review.

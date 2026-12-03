@@ -13,7 +13,7 @@
 
 | # | Criterion | Evidence | Status |
 |---|---|---|---|
-| A1 | Build and tests on Linux x86_64 and aarch64 in CI | `ci` workflow, `test (x86_64)` and `test (aarch64)` jobs. Main failed `fmt` once (`92b325b`, `plan/phase-1/LEDGER.md` row "G1 on main 92b325b"); every main merge since `0ec2a2e` is green (ledger rows for `0ec2a2e`, `ae4c84d`, `b133884`; latest run https://github.com/Mohamed-DN/NeroFs/actions/runs/46777312193). The first GitHub run with WP-1.7b and the G6 waves (`4650d40`) failed on a stale `fuzz/Cargo.lock` (fixed in `65f4b98`); the final main must be green on both architectures, including both io_uring steps (ledger row "CI on the final main") | ⏳ until that run is green |
+| A1 | Build and tests on Linux x86_64 and aarch64 in CI | `ci` workflow on the final main `38c71ab`: `test (x86_64)` and `test (aarch64)` green, both io_uring steps (`nerofs-storage` and the VFS real-file tests with `--features io-uring`) green on both architectures, every other job green (DCO skipped on push, R-1.8-11): https://github.com/Mohamed-DN/NeroFs/actions/runs/47010586460. Failures on the way, each fixed: `92b325b` (fmt), `4650d40` (stale `fuzz/Cargo.lock`), `aa86b3d` (shellcheck SC2209); ledger rows | ✅ |
 | A2 | Zero clippy warnings with `-D warnings`; `cargo deny` passes | `ci` workflow `clippy` (default and, from WP-1.7b, `--all-features`) and `cargo-deny` (root and fuzz workspace) jobs; lab G1 rows in `plan/phase-1/LEDGER.md`. `cargo deny check advisories` stands in for `cargo audit` (R-1.8-9). G1 for the WP-1.7b tip is re-run at the exit commit | ✅ |
 | A3 | 10 000 random sequences match the reference model | `plan/phase-1/reports/a3-property.md` (10 000 × 60 and 10 000 × 400 operations, zero divergence, lab VM at `0ec2a2e`; 10 000 × 60 rerun at the exit candidate `72862fa`). The nightly workflow (`.github/workflows/nightly.yml`, 100 000 sequences) has not run yet and is not cited as evidence | ✅ |
 | A4 | ≥ 10 000 crash points; every `local-durable` acknowledgement present; nothing partial | `plan/phase-1/reports/a4-crash.md` (131 200 crash points, kills and cuts, including 1 000 dm-flakey power cuts). io_uring: 300 kills and 200 cuts ran at `db9afbd`, before the sync change of `53ad400`; they are repeated at the exit commit and the numbers are added to `a4-crash.md` | ✅ (exit-commit repeat at `72862fa`: pool 1 000 kills + 200 cuts, io_uring 300 kills + 200 cuts, sim sweep 10 000 points, all green) |
@@ -29,12 +29,12 @@
 
 Done since the whole-phase review: the A6 report (`a6-fuzz.md`), the A8 benchmark and ADR-0013,
 and the exit-commit reruns (G1 at `72862fa`, the 10 000-point simulated sweep, pool and io_uring
-kill and power-cut samples; `a4-crash.md`) and the scoped re-review (R-1.8-18).
+kill and power-cut samples; `a4-crash.md`), the scoped re-review (R-1.8-18) and a green CI run on
+the final main (A1).
 
-1. A green GitHub CI run on the final main (A1).
-2. Owner sign-off in `docs/PROJECT_STATUS.md`, then the annotated tag `phase-1-exit` (owner decision).
-3. Items flagged for the owner during Phase 1 (listed in `docs/PROJECT_STATUS.md` §4): the ADR-0004
+1. Owner sign-off in `docs/PROJECT_STATUS.md`, then the annotated tag `phase-1-exit` (owner decision).
+2. Items flagged for the owner during Phase 1 (listed in `docs/PROJECT_STATUS.md` §4): the ADR-0004
    amendment (redb 5, R-1.3-5), R-1.5-17 (host tree in place), the A11 per-segment checksum
    interpretation (R-1.2-2), the deferrals of R-1.8-4 and R-1.8-8, the "Researching" vs "Proposed
    (research)" label conflict, ADR-0013 (the I/O backend default).
-4. The nightly workflow's first scheduled run did not start on 2026-12-02 (ledger); it has not run.
+3. The nightly workflow's first scheduled run did not start on 2026-12-02 (ledger); it has not run.

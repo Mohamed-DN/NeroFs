@@ -1,6 +1,6 @@
 # NeroFS — Project Status
 
-> Updated: 2026-12-03 · Phase: **1 — Foundation** (steps 1.0–1.7 done; every exit criterion has evidence except A1, which waits for a green GitHub CI run on the final main; step 1.8, the G6 exit review, is reviewed and awaits the owner sign-off) · Code: core types, config, journal, metadata engine, storage plane with an opt-in io_uring backend, VFS core, benchmark and crash harnesses and CI; no network protocol yet
+> Updated: 2026-12-03 · Phase: **1 — Foundation** (steps 1.0–1.7 done; every exit criterion A1–A11 has evidence; step 1.8, the G6 exit review, is complete and awaits the owner sign-off and the tag `phase-1-exit`) · Code: core types, config, journal, metadata engine, storage plane with an opt-in io_uring backend, VFS core, benchmark and crash harnesses and CI; no network protocol yet
 
 ## 1. Component status
 
@@ -61,6 +61,14 @@
 > The owner reconsidered MIT/Apache-2.0 for the server on 2026-11-30 and **kept AGPL-3.0-only**
 > (ADR-0009). A later project-wide license change would need every external contributor's
 > consent (`LICENSE_COMPLIANCE.md` §4).
+
+**M1 (Phase 1 exit) sign-off — owner only.** Evidence: `plan/phase-1/reports/m1-evidence.md`
+(A1–A11 ✅); whole-phase review `plan/phase-1/reports/reviews/phase-1-g6.md` and scoped re-review
+`phase-1-g6-rereview.md` (approved); no ADR Proposed on main. To sign off, the owner replaces the
+line below with "Signed off by the owner on <date>", answering or deferring the open items 1–8,
+then tags the signed commit: `git tag -a phase-1-exit -m "M1 Foundation"` and pushes the tag.
+
+> M1 sign-off: **pending (owner)**
 
 **Open owner items at the Phase 1 exit (controller rulings that still need the owner; none blocks work):**
 
