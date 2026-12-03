@@ -1,6 +1,6 @@
 # ADR-0003: Tokio for networking; pluggable storage I/O backend
 
-- Status: Accepted (2026-11-29, owner review) — benchmark-dependent defaults are confirmed or amended by a follow-up ADR after the Phase 1 measurements
+- Status: Accepted (2026-11-29, owner review) — benchmark-dependent defaults are confirmed or amended by a follow-up ADR after the Phase 1 measurements; **confirmed by ADR-0013 (2026-12-03): the blocking pool stays the default**
 - Phase: 0 → confirmed in 1
 
 ## Context

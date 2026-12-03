@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "benchmark": "io-backend",
+  "started_utc": "2026-12-02T22:29:38Z",
+  "finished_utc": "2026-12-02T23:13:13Z",
+  "seconds_per_run": 10,
+  "runs": 6,
+  "file_mib": 8192,
+  "page_cache_dropped_before_every_run": true,
+  "backend_order": "rotated per run",
+  "kernel": "Linux 6.12.118+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.118-1 (2026-11-20) x86_64",
+  "cpu_count": 8,
+  "nerofs_commit": "cd27140",
+  "nerofs_tree_dirty": "false"
+}

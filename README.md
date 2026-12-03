@@ -14,9 +14,10 @@ promise for every acknowledged write.
 > `unsafe` code, confined to one module; confined access to one local directory); a minimal VFS core
 > (11 operations through the journal, tested against a reference model); and the harnesses: property
 > tests, simulated crashes, SIGKILL loops, dm-flakey power cuts, fuzz targets and a benchmark
-> harness. Still pending in Phase 1: the 24 h fuzz report, the io_uring benchmark and the owner
-> sign-off. No network protocol or user-facing file service is implemented, so every product
-> feature is *Planned*. Every controller decision is logged in
+> harness. Every Phase 1 exit criterion has its evidence (the blocking pool stays the default I/O
+> backend, ADR-0013); still pending: a scoped re-review and the owner sign-off. No network
+> protocol or user-facing file service is implemented, so every product feature is *Planned*.
+> Every controller decision is logged in
 > [`plan/DECISIONS.md`](plan/DECISIONS.md).
 > How the work is staged and checked: [`docs/EXECUTION_PLAN.md`](docs/EXECUTION_PLAN.md).
 > Live status: [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md).
