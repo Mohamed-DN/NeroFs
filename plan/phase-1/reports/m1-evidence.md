@@ -7,7 +7,8 @@
 - The whole-phase review record is `plan/phase-1/reports/reviews/phase-1-g6.md` (G6 item 2).
 - "Exit candidate" means `72862fa`, where the lab G1 and the exit-commit reruns ran. The tree to be
   tagged differs from it only in documentation, `Cargo.lock` (pin-project-lite 0.2.19), `fuzz/Cargo.lock`
-  and two shell scripts (`scripts/check-headers.sh`, `tools/bench/io-backend.sh`); the GitHub CI run on
+  two shell scripts (`scripts/check-headers.sh`, `tools/bench/io-backend.sh`) and one test-only file,
+  the VFS SIGKILL harness (`crates/nerofs-vfs/src/vfs/tests/real.rs`, R-1.8-21); the GitHub CI run on
   the final main covers that difference (R-1.8-18). The scoped re-review of the work after the
   whole-phase review is `plan/phase-1/reports/reviews/phase-1-g6-rereview.md`.
 
@@ -42,5 +43,8 @@ the final main (A1).
    100 000-sequence property test passed; the VFS SIGKILL loop (1 000 kills) failed after 5 s: the
    harness's own bound on the parent's resident memory tripped at iteration 3 (1 051 MiB against
    1 024 MiB); it is not a lost acknowledgement. The same seed (`0x4d72e3980`) passes
-   on the lab VM (40 kills on 8 vCPU, 150 kills each on 4 and 2 vCPU). The lab runs peak at 992 MiB, so the bound is nearly reached everywhere. Investigation of
-   what the parent holds is open; the owner decides whether it blocks the sign-off (https://github.com/Mohamed-DN/NeroFs/actions/runs/47008639870).
+   on the lab VM (40 kills on 8 vCPU, 150 kills each on 4 and 2 vCPU). The lab runs peaked at 992 MiB, so the bound was nearly reached everywhere (https://github.com/Mohamed-DN/NeroFs/actions/runs/47008639870).
+   **Fixed in the harness** (R-1.8-21, `9b546b2`, `d7667a3`, review `reviews/vfs-sigkill-rss.md`, approved
+   after one round): a planned write now keeps only its parameters, not its bytes, and the checks compare the same state as before without building second copies.
+   1 000 kills with the nightly seed on the lab VM: peak (`VmHWM`) 534 MiB against the unchanged 1 024 MiB
+   bound, pass in 1 797 s. Not yet confirmed on the 4-vCPU GitHub runner: the next nightly run is the check.
