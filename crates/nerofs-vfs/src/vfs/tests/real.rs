@@ -25,7 +25,8 @@
 //! truncates when the live file bytes exceed 64 MiB, a fresh dataset starts every
 //! `NEROFS_VFS_KILL_EPOCH` kills (default 250; the sequence stays deterministic), a progress line
 //! goes to stderr every 100 kills, and the parent's resident memory must stay below
-//! `NEROFS_VFS_KILL_MAX_RSS_MIB` (default 1024). One run uses one disk; the lab run of
+//! `NEROFS_VFS_KILL_MAX_RSS_MIB` (default 1024; the parent peaks at about 520 MiB for 67 MB of
+//! live data, see the memory notes at the loop). One run uses one disk; the lab run of
 //! step 1.5's G4 is three runs, one per ext4 disk of R-P-2, for example:
 //!
 //! ```text
@@ -99,7 +100,8 @@ use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
 use super::crash::model_next;
 use super::{
-    DATASET, START_NANOS, acks_durably, engine_counts, env_count, model_state, run_vfs, vfs_state,
+    DATASET, START_NANOS, State, acks_durably, engine_counts, env_count, model_state, run_vfs,
+    vfs_state,
 };
 use crate::data::DataStore as _;
 use crate::data_native::NativeData;
@@ -268,22 +270,6 @@ fn open_parts(
 
 fn open_real(layout: &Layout, clock: Arc<dyn Clock>, applier: ApplierMode) -> RealVfs {
     open_parts(layout, clock, applier).0
-}
-
-/// Every host data file below `data`: `<lo>/<mid>/<16 hex digits of the id>` (M-5).
-fn host_files(data: &Path) -> BTreeMap<InodeId, Vec<u8>> {
-    let mut out = BTreeMap::new();
-    for lo in std::fs::read_dir(data).unwrap() {
-        for mid in std::fs::read_dir(lo.unwrap().path()).unwrap() {
-            for file in std::fs::read_dir(mid.unwrap().path()).unwrap() {
-                let file = file.unwrap();
-                let name = file.file_name().into_string().unwrap();
-                let id = InodeId::new(u64::from_str_radix(&name, 16).unwrap()).unwrap();
-                out.insert(id, std::fs::read(file.path()).unwrap());
-            }
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -716,9 +702,93 @@ fn kill_child() {
     }
 }
 
+/// A planned operation as the parent keeps it until the iteration is verified. A large write
+/// would hold up to `MAX_IO` bytes per operation (hundreds of MiB for the thousands of
+/// operations planned ahead of one child), so a write whose bytes are the deterministic
+/// pattern, or all zeros, is kept as its parameters; [`StoredOp::op`] rebuilds exactly the same
+/// [`Op`] (the bytes are compared when the operation is stored).
+enum StoredOp {
+    Plain(Op),
+    Pattern {
+        ino: InodeId,
+        offset: u64,
+        len: usize,
+        salt: u8,
+        class: Durability,
+    },
+    Zeros {
+        ino: InodeId,
+        offset: u64,
+        len: usize,
+        class: Durability,
+    },
+}
+
+impl StoredOp {
+    fn new(op: Op) -> Self {
+        if let Op::Write {
+            ino,
+            offset,
+            data,
+            class,
+        } = &op
+        {
+            let (ino, offset, class, len) = (*ino, *offset, *class, data.len());
+            if len > 64 && data.iter().all(|&x| x == 0) {
+                return Self::Zeros {
+                    ino,
+                    offset,
+                    len,
+                    class,
+                };
+            }
+            if len > 64 && data[0] < 251 && *data == pattern(len, data[0]) {
+                return Self::Pattern {
+                    ino,
+                    offset,
+                    len,
+                    salt: data[0],
+                    class,
+                };
+            }
+        }
+        Self::Plain(op)
+    }
+
+    /// The operation, with its bytes rebuilt.
+    fn op(&self) -> Op {
+        match self {
+            Self::Plain(op) => op.clone(),
+            Self::Pattern {
+                ino,
+                offset,
+                len,
+                salt,
+                class,
+            } => Op::Write {
+                ino: *ino,
+                offset: *offset,
+                data: pattern(*len, *salt),
+                class: *class,
+            },
+            Self::Zeros {
+                ino,
+                offset,
+                len,
+                class,
+            } => Op::Write {
+                ino: *ino,
+                offset: *offset,
+                data: vec![0; *len],
+                class: *class,
+            },
+        }
+    }
+}
+
 /// One generated operation with what the model says about it.
 struct Planned {
-    op: Op,
+    op: StoredOp,
     wall: i64,
     hash: u64,
     /// A success that acknowledges `local-durable`.
@@ -939,6 +1009,15 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
     let (mut checkpoints, mut retired) = (0u64, 0u64);
     let mut last_acked = Lsn::ZERO;
     let epoch = env_count("NEROFS_VFS_KILL_EPOCH", DEFAULT_EPOCH).max(1);
+    // Memory notes. The nightly run of 2026-12-03 failed this bound at iteration 3 (1051 MiB for
+    // 67 MB of live data). The parent used to hold every planned write's bytes until the
+    // iteration was verified (up to 340 MiB, see `StoredOp`), and the model, its clone, the
+    // state read back, the model's state and the host files as separate copies; the allocator
+    // kept what was freed (thread arenas, fragmentation). Now it holds the previous model, then
+    // the candidate model and the state read back, and the planner's clone while a child runs:
+    // never more than two copies of the file bytes at once. Over 1000 kills on a lab VM it peaks
+    // at 519 MiB (about 8 times the live bytes, most of it freed memory the allocator keeps);
+    // the limit is twice that.
     let max_rss = env_count("NEROFS_VFS_KILL_MAX_RSS_MIB", DEFAULT_MAX_RSS_MIB);
     let (mut peak_rss, mut epochs, mut live) = (0u64, 1u64, 0u64);
     for iter in 0..iterations {
@@ -995,7 +1074,7 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
                     plan.lock().unwrap().push(Planned {
                         acks: acks_durably(&op, &outcome),
                         hash: outcome_hash(&outcome),
-                        op,
+                        op: StoredOp::new(op),
                         wall,
                     });
                     if stdin.write_all(line.as_bytes()).is_err() {
@@ -1073,9 +1152,10 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         for (i, &(n, lsn, hash, _, _)) in done.iter().enumerate() {
             assert_eq!(n, i, "{ctx}: operations reported out of order");
             assert_eq!(
-                hash, plan[n].hash,
+                hash,
+                plan[n].hash,
                 "{ctx}: outcome of {:?} differs from the model",
-                plan[n].op
+                plan[n].op.op()
             );
             if plan[n].acks {
                 acked = acked.max(Lsn::new(lsn));
@@ -1097,22 +1177,37 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             "{ctx}: acknowledged {acked}, journal ends at {end}"
         );
         let covered = done.iter().take_while(|d| Lsn::new(d.1) <= end).count();
+        // The candidate is a clone of the previous model (a clone holds each file in a buffer of
+        // exactly its length; a model that lived on would keep the capacity of every file's
+        // largest size, as `Vec` never gives capacity back). The previous model is dropped at
+        // once, so the clone and the state read back below are the only two copies alive.
+        let previous = std::mem::replace(&mut model, Model::new(&*clock));
+        let mut candidate = model_after(&previous, &plan, covered, &clock);
+        drop(previous);
         let state = vfs_state(&v).unwrap();
-        let mut candidate = model_after(&model, &plan, covered, &clock);
         let mut matched = covered;
-        let mut want = model_state(&candidate);
-        if want != state && covered == done.len() && covered < plan.len() {
+        let mut ok = state_matches(&state, &candidate);
+        if !ok && covered == done.len() && covered < plan.len() {
             // The operation that was running when the kill came may be in the journal.
             clock.set_wall(plan[covered].wall);
-            model::apply(&mut candidate, &plan[covered].op, &*clock);
+            model::apply(&mut candidate, &plan[covered].op.op(), &*clock);
             matched = covered + 1;
-            want = model_state(&candidate);
+            ok = state_matches(&state, &candidate);
         }
-        assert_eq!(
-            want,
-            state,
-            "{ctx}: recovered state (journal end {end}) is not the model after {matched} of {} reported operations",
-            done.len()
+        // The same equality as before, on the whole state; on a failure the model's state is
+        // built (a copy) only to show the difference.
+        if !ok {
+            assert_eq!(
+                model_state(&candidate),
+                state,
+                "{ctx}: recovered state (journal end {end}) is not the model after {matched} of {} reported operations",
+                done.len()
+            );
+            panic!("{ctx}: recovered state differs from the model");
+        }
+        let (state_inodes, state_entries) = (
+            state.attrs.len(),
+            state.dirs.values().map(Vec::len).sum::<usize>(),
         );
         drop(state);
         if cut.is_some() {
@@ -1136,20 +1231,19 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         );
         // M-5: no orphan keys in the engine, and the host files are exactly the live files.
         let (inodes, dirents) = engine_counts(&*engine);
-        let entries: usize = want.dirs.values().map(Vec::len).sum();
+        assert_eq!(inodes, state_inodes, "{ctx}: orphan or missing inode keys");
         assert_eq!(
-            inodes,
-            want.attrs.len(),
-            "{ctx}: orphan or missing inode keys"
+            dirents, state_entries,
+            "{ctx}: orphan or missing dirent keys"
         );
-        assert_eq!(dirents, entries, "{ctx}: orphan or missing dirent keys");
         assert!(
-            host_files(&layout.data) == want.files,
+            host_files_match(&layout.data, &candidate),
             "{ctx}: host data files differ from the model"
         );
         assert!(candidate.set_next_inode(InodeId::new(next).unwrap()));
         v.close().unwrap();
-        // The parent's memory is at its highest here: the model, its candidate, both states.
+        // Measured with the candidate model alive (the state read back has gone): the allocator
+        // keeps freed memory, so this is the parent's high-water mark, not only its live data.
         let rss = rss_mib();
         peak_rss = peak_rss.max(rss);
         assert!(
@@ -1157,7 +1251,6 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             "{ctx}: the parent holds {rss} MiB, above the {max_rss} MiB bound"
         );
         // History older than this verified point is not needed any more.
-        drop(want);
         drop(plan);
         let done_len = done.len();
         drop(done);
@@ -1208,7 +1301,58 @@ fn model_after(start: &Model, plan: &[Planned], count: usize, clock: &ManualCloc
     let mut m = start.clone();
     for p in plan.iter().take(count) {
         clock.set_wall(p.wall);
-        model::apply(&mut m, &p.op, clock);
+        model::apply(&mut m, &p.op.op(), clock);
     }
     m
+}
+
+/// Whether `state` (read back through the VFS) equals the model's state: the same equality as
+/// `model_state(m) == *state` (attributes, directory listings and file bytes), without building
+/// a second copy of every file's bytes.
+fn state_matches(state: &State, m: &Model) -> bool {
+    let attrs = m.all_attrs();
+    if attrs != state.attrs {
+        return false;
+    }
+    let (mut files, mut dirs) = (0usize, 0usize);
+    for a in &attrs {
+        if let Some(b) = m.file_bytes(a.ino) {
+            files += 1;
+            if state.files.get(&a.ino).map(Vec::as_slice) != Some(b) {
+                return false;
+            }
+        }
+        if let Some(d) = m.dir_entries(a.ino) {
+            dirs += 1;
+            if state.dirs.get(&a.ino) != Some(&d) {
+                return false;
+            }
+        }
+    }
+    files == state.files.len() && dirs == state.dirs.len()
+}
+
+/// Whether the host data files below `data` (`<lo>/<mid>/<16 hex digits of the id>`, M-5) are exactly the model's regular files, with the model's
+/// bytes (the same equality as comparing a map of every file with `model_state(m).files`), reading one file at a
+/// time.
+fn host_files_match(data: &Path, m: &Model) -> bool {
+    let mut seen = 0usize;
+    for lo in std::fs::read_dir(data).unwrap() {
+        for mid in std::fs::read_dir(lo.unwrap().path()).unwrap() {
+            for file in std::fs::read_dir(mid.unwrap().path()).unwrap() {
+                let file = file.unwrap();
+                let name = file.file_name().into_string().unwrap();
+                let id = InodeId::new(u64::from_str_radix(&name, 16).unwrap()).unwrap();
+                seen += 1;
+                if m.file_bytes(id) != Some(std::fs::read(file.path()).unwrap().as_slice()) {
+                    return false;
+                }
+            }
+        }
+    }
+    seen == m
+        .all_attrs()
+        .iter()
+        .filter(|a| m.file_bytes(a.ino).is_some())
+        .count()
 }
