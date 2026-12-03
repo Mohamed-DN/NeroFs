@@ -90,6 +90,15 @@
   `network.saturated` says that receive drops may not be congestion (M10); the io_uring advice needs
   the platform fact (N1); `Rule::evaluate` returns recommendations already in tier order (N2); the
   per-CPU pairing uses CPU ids (N3); the README scratch example sits two levels down (N5).
+- **R-PA1-25 Lab quiet check.** "Quiet" means load1 below 1.0 for the whole check, whatever the
+  process name (fuzz binaries are not named cargo or nerofs), outside the nightly bench window and
+  with no `~/BENCH-RUNNING`. The controller schedules the run after other lanes release the lab.
+- **R-PA1-26 Re-review round 1 (Approved).** The minor follow-ups are fixed before merge: every
+  rule returns its recommendations in tier order, with a test over all rules (R1-M1); the PSI-only
+  arm of `disk.saturated` recommends a measurement only, no purchase and no store change (R1-M2);
+  the not-slow fsync finding gets its own kind; the scrubber works on unescaped values. A data-only
+  store holds no dataset marker file, so a scratch directory inside a running data store is not
+  detected (rest of M4): accepted as a residual risk, stated in the crate README.
 - **R-PA1-24 Architecture doc accepted (N6).** The R-PA1-13 row in `docs/ARCHITECTURE.md` §6 is
   accepted by the controller: it records an existing edge and changes no rule.
 

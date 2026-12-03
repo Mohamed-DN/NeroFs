@@ -132,3 +132,59 @@ The field paths used (`jobs[0].read|write.iops`, `bw_bytes`, `clat_ns.percentile
 5. When the byte cap was reached in either run (M7).
 6. The Proxmox cache mode and iothread setting of the lab disk, which decide whether 1.3-1.5 ms fsync p50 is the host's flush path (the guest cannot see them; the report says so).
 7. That `inventory` and `report` were run on the lab VM (AC1); only `run` output is committed.
+
+---
+
+# Re-review round 1 (ae31cea..ea8f775; rulings R-PA1-17..24 at 6720d8a)
+
+Scope: the fix diff (`pa1-fix1-package.txt`), the implementer's findings table, the new tool fixtures (`tests/fixtures/tools/*`) and the current source in the worktree for context. No tests re-run; the implementer's gate on ea8f775 is clean (115 advisor tests, 487 in the workspace, all lints). The R-PA1-21 store-disk evidence run is pending on purpose, and N4 has no test; both are known and not counted as gaps.
+
+## Overall verdict: **Approved**
+
+All 5 Important findings are fixed, each in line with its ruling and each with a test that fails on the old behaviour. No regression in the changed lines reaches Important. Two Minor items remain open (one ruling only partly carried out, one new) plus two Nits. I recommend fixing both Minors before merge; each is a few lines.
+
+## Per-finding verdicts
+
+| Item | Verdict | Follows ruling | Test | Note |
+|---|---|---|---|---|
+| I1 `disk.saturated` ignores await | **Fixed** | R-PA1-17 yes: util ≥ 90, queue ≥ 4 **and** max(r,w) await ≥ `disk_await_ms` 5 (rotational 20); a busy but fast device gives no finding and the `none` verdict notes it; the `disk_util_pct` label now quotes §1.3 correctly | `a_busy_but_fast_device_is_not_saturated` (the lab numbers 99.8 / 7 / 0.1 / 0.3 give `none` with the note; await 8 ms fires; no await never fires), `the_await_limit_is_higher_for_a_rotational_device` | The `disk()` test helper now sets 12 ms await, so the older tests still exercise the firing path. |
+| I2 evidence on root disk, README silent | **Fixed (documentation)** | R-PA1-21 yes for the README part | n/a | `plan/perf/reports/README.md` explains the layout, calls the "separate device" advice and the generator-made `disk.saturated` artifacts, and flags the missing per-CPU split. The store-disk run is pending (known). |
+| I3 hot core recommends more vCPUs | **Fixed** | R-PA1-18 yes: T0 remove the confinement and T1 parallelise; T2 `--cores` only on the all-busy arm | `a_hot_core_finding_never_recommends_more_vcpus` (both arms) | |
+| I4 PLP purchase on the not-slow arm | **Fixed** | R-PA1-19 yes: T3 only when p99 crossed; the volatile arm has a single T0 measurement step (`--fsync-iterations 20000`, power-cut test) and its own summary | `a_flush_that_is_not_slow_recommends_a_measurement_not_a_purchase` | See Nit R1-N1 on the bottleneck label. |
+| I5 fio uses up the budget | **Fixed** | R-PA1-20 yes: `--fio off\|quick\|full`, default off; `fio_file_size` is pure and keeps fio within cap/4 | `fio_budget_split_is_a_quarter_of_the_cap_and_leaves_the_rest` (1 GiB cap: 21 MiB files, at most cap/4, workload keeps ≥ cap/2), CLI tests reject `--quick`/`--no-fio` | |
+| M1 High from one signal | **Fixed** | R-PA1-19 yes: High needs the journal device's `w_await` under load ≥ the await limit; the volatile cache is a precondition | `journal_fsync_slow_with_volatile_cache_is_high…` now asserts Medium without the second signal and High with it | |
+| M2 PSI-only blames a store | **Fixed** | R-PA1-17 yes: no subject, Low, the busiest store device shown as context | `disk_saturated_psi_arm_…` | See new Minor R1-M2 on its recommendations. |
+| M3 scrubber | **Fixed** | R-PA1-22 yes: whole words; values only (`map_json_values` skips any string followed by `:`); exemption is exactly `nerofs`; leftover re-check and refusal in `emit`; README claims only what the code does | `scrubber_never_changes_json_keys` (host `storage`, user `root`, read back OK), `scrubber_replaces_whole_words_only`, `scrub_json_keeps_layout_and_handles_escapes`, `leftovers_…` | No serialised map has dynamic keys (no `BTreeMap`/`HashMap` in `facts`/`report`), so leaving keys unscrubbed cannot leak. See Nit R1-N2. |
+| M4 relative path skips the dataset check | **Fixed per ruling** | R-PA1-23 yes: `std::path::absolute` before the checks (`scratch.rs:112`) | `a_relative_path_is_checked_against_its_real_parent` (runs the binary from inside a directory with a `.nerojrnl`; exit 1, nothing created) | The second half of M4 (a data-only store has no marker files) was not ruled on and is unchanged. I accept it as a residual risk; no new finding. |
+| M5 debug build `cpu.no_simd` | **Fixed** | R-PA1-23 yes: `checksum_skip_reason(cfg!(debug_assertions))`; the flag arm of `cpu.no_simd` still works | `a_debug_build_skips_the_checksum_benchmark` | |
+| M6 gap between the flush floors | **Fixed** | R-PA1-19 yes: floor 100 µs (labelled UNVERIFIED); Low "confirm the host cache mode" arm for p50 ≥ floor and p99 < 0.5 ms, which complements the volatile arm of `journal_fsync` (p99 ≥ 0.5 ms) | `a_fast_flush_on_a_virtual_disk_between_the_floors_asks_to_confirm_the_cache_mode` (checks both sides of the boundary) | |
+| M7 cap time and per-CPU split | **Fixed** | R-PA1-21 yes for the tool: `cap_reached_at_ms` (first cap hit, CAS) and `per_cpu_ids/user/system`, optional with `serde(default)`, so schema 1 still reads the old reports | `the_workload_stops_at_the_cap_and_reports_it` (asserts the time), `lab_series_cpu_sample` (user + system = busy) | |
+| M8 §2.1 label | **Fixed** | yes | label only | |
+| M9 parsers on fragments | **Fixed** | R-PA1-23 yes: real fio 3.39 and iperf3 3.18 output in `tests/fixtures/tools/` | `fio_real_output_random_read`, `…sequential_write…`, `iperf_real_output`, `the_tool_fixtures_are_scrubbed` | Fixture scrubbing checked by hand: no IPv4, IPv6, MAC or real home path; `directory` is `/home/<user>/scratch`, `system_info` carries `<host>`, `local_host`/`remote_host`/`host` are `<ip>`. The iperf3 `cookie` is a random per-test token, not an identifier. |
+| M10 drops are not proof | **Fixed** | yes | `drops_are_not_presented_as_proof_of_congestion` | |
+| N1 io_uring without the platform fact | **Fixed** | yes (`is_some_and`) | `the_io_uring_advice_needs_the_platform_fact` | |
+| N2 tier order outside the engine | **Partially fixed** | R-PA1-23 **not fully**: `JournalFsync`, `CpuSaturated` and `DiskSaturated` sort their recommendations, but `HypervisorSteal` still returns `[T4, T2]` when called directly (`rules.rs:406-421`) | `a_rule_called_directly_returns_recommendations_in_tier_order` covers only those three rules | Open item R1-M1. |
+| N3 CPUs paired by position | **Fixed** | yes (`per_cpu: Vec<(u32, CpuTimes)>`, pairing by id) | `per_cpu_figures_are_paired_by_cpu_number_not_by_position` | |
+| N4 results lost on a refused store | **Fixed** (no test, known) | R-PA1-20 yes (`continue` with `refused`; `skipped` only when nothing ran) | none (known) | A `run_capture` error (rather than a refusal) on a later store still drops the earlier results through `?`. That is outside N4 and not a finding. |
+| N5 README example | **Fixed** | yes (two levels down) | docs | |
+| N6 ARCHITECTURE row | **Closed** | R-PA1-24 accepted | n/a | |
+
+## Regressions and new findings (changed lines only)
+
+### Minor
+
+**R1-M1. `hypervisor.steal` still returns T4 before T2 when called directly** (`src/rules.rs:406-421`; R-PA1-23)
+R-PA1-23 says `Rule::evaluate` returns recommendations in tier order. Three rules now sort, but `HypervisorSteal` builds `[T4 move host, T2 scheduling weight]` and does not. A caller using the trait directly (the case N2 was about) gets the expensive tier first. The engine still sorts, so reports are unaffected. Fix: add `recs.sort_by_key(|r| r.tier)`, or write the list in order. Then extend `a_rule_called_directly_returns_recommendations_in_tier_order` to every rule (the other five already happen to be in order).
+
+**R1-M2. The PSI-only `disk.saturated` finding still recommends separating the stores and buying a faster disk** (`src/rules.rs:900-929`, summary at `:932`)
+The new Low summary says "no store device is both busy and slow: the cause may be a device that is not one of the stores, or another process". The recommendation list is the store-saturation one, unchanged: T1 separate the stores, T1 io_uring, and T3 "Use a faster device or add disks". Scenario: a backup job saturates the root disk (not a store) and PSI io full reaches 15 %. The advisor names no store, says the stores are not the cause, and still advises a hardware purchase for them. This is the same pattern R-PA1-19 corrected for the flush arm. Fix: when `busy_rows.is_empty()`, recommend only a measurement step (find the stalled device or process, for example per-device await of every `/proc/diskstats` row, or `iostat -x` and `pidstat -d`), and keep T1/T3 for the busy-and-slow arm. Add a test that the PSI-only finding has no T3.
+
+### Nit
+
+- **R1-N1** `src/rules.rs:784`: the not-slow arm of `disk.journal_fsync` keeps `bottleneck: JournalLatency`, so its Markdown verdict line reads "**JournalLatency** … Low" while the summary says the flush is not slow. A durability-oriented label (or reusing `HypervisorIoPath` when the disk is virtual) would read better. Cosmetic.
+- **R1-N2** `src/report.rs:299` (`map_json_values`): scrubbing runs on the still-escaped string contents. If a host or user name starts with a JSON escape letter (`n`, `t`, `r`, `b`, `f`, `u`) and a value contains that escape just before the name (for example a free-text `--label` with `\n` before it), the replacement splits the escape (`\<host>`), and the JSON no longer parses. The leftover check would not catch this, and `emit` would write an unreadable report. Report values come from the advisor, except the label, so this is unlikely. Fix: unescape, scrub and re-escape, or skip a match right after a backslash.
+
+## Observations for the controller (outside the fix diff, not counted)
+
+- The amended PERF-ADVISOR §4 table (6720d8a) updates `disk.journal_fsync` and `disk.saturated` but not `cpu.saturated`: it still reads "user+system ≥ 85 % of vCPUs" with "T2 more vCPUs", with no hot-core arm (R-PA1-5) and no R-PA1-18 advice split. It also does not update `disk.virtual_settings` for the R-PA1-19 confirm arm. The code and the crate README are correct; only the design table lags.
+- The tool fixtures README describes the scrubbing it did; the advisor never writes fio's raw JSON (which includes `directory`) into a report, so the scratch path cannot leak through fio.
