@@ -6,8 +6,8 @@
 //! work packages) the data planes and protocol handlers together.
 //!
 //! Status: **Implemented** for the command line, config validation, logging, the network gate
-//! and the server lifecycle (WP-1.0, WP-1.1, WP-MB1). No protocol handler exists yet, so a config
-//! with a listener is refused at start ("no handler for protocol"); the default configuration
+//! and the server lifecycle (WP-1.0, WP-1.1, WP-MB1). The NFSv3, MOUNT v3 and rpcbind handlers exist (WP-MB2); a
+//! listener for a protocol without a handler is refused at start; the default configuration
 //! opens nothing and waits for a signal. The server never pretends to serve anything.
 
 use std::fs::File;

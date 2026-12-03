@@ -39,9 +39,9 @@ listener.
 
 A bare `nerofs-server --config <path>` is a usage error: only `serve` starts a network service.
 With no `[[listener]]` the server opens nothing, logs "no listener configured; nothing is served"
-and waits for a signal. Until the NFS adapter exists (mini-beta lane MB-2) a config with an NFS
-listener is refused at start, exit status 1, so the server never accepts connections it cannot
-serve.
+and waits for a signal. An `nfs` listener serves MOUNT v3 and NFSv3, an `rpcbind` listener the minimal portmapper; a
+listener for a protocol without a handler is refused at start, exit status 1, so the server never
+accepts connections it cannot serve.
 
 ## The network gate (ADR-0008)
 
