@@ -1,6 +1,6 @@
 # NeroFS — Project Status
 
-> Updated: 2026-12-03 · Phase: **1 — Foundation** (steps 1.0–1.7 done; every exit criterion A1–A11 has evidence; step 1.8, the G6 exit review, is complete and awaits the owner sign-off and the tag `phase-1-exit`) · Code: core types, config, journal, metadata engine, storage plane with an opt-in io_uring backend, VFS core, benchmark and crash harnesses and CI; no network protocol yet
+> Updated: 2026-12-11 · Phase: **1 — Foundation** (steps 1.0–1.8 done; every exit criterion A1–A11 has evidence; G6 exit review complete; **M1 signed off by the owner on 2026-12-11**, tag `phase-1-exit`) · Code: core types, config, journal, metadata engine, storage plane with an opt-in io_uring backend, VFS core, benchmark and crash harnesses and CI; no network protocol yet
 
 ## 1. Component status
 
@@ -19,7 +19,7 @@
 | `nerofs-journal`: segments with CRC32C records, group commit, sticky fsync failure, crash recovery with torn-tail truncation, replay, checkpoint retirement | Implemented and Tested in WP-1.2 (unit tests; G4: simulated power-loss/kill crash points and a real SIGKILL loop on the lab VM's ext4 journal disk; fuzzed decoders; evidence in `plan/phase-1/LEDGER.md`). Used by the VFS (`GroupCommit`, recovery, replay) since WP-1.5; recovery logs every journal truncation (R-1.8-4) |
 | ADRs 0001–0013, ROADMAP, EXECUTION_PLAN | Accepted |
 | Other design docs | Document status: Proposed unless their banner says otherwise; not a feature label |
-| Research reports | Researching (static analysis only; nothing built or run); the label differs from "Proposed (research)" used by two research-derived documents: open owner item 5 below |
+| Research reports | Researching (static analysis only; nothing built or run) |
 
 ## 2. What was done in Phase 0 (and how it was verified)
 
@@ -68,19 +68,19 @@
 line below with "Signed off by the owner on <date>", answering or deferring the open items 1–9,
 then tags the signed commit: `git tag -a phase-1-exit -m "M1 Foundation"` and pushes the tag.
 
-> M1 sign-off: **pending (owner)**
+> M1 sign-off: **Signed off by the owner on 2026-12-11** (`R-1.8-22`).
 
-**Open owner items at the Phase 1 exit (controller rulings that still need the owner; none blocks work):**
+**Open owner items at the Phase 1 exit — dispositions (2026-12-11, `R-1.8-22`):**
 
-1. **ADR-0004 amendment (2026-11-30): redb 5 as the metadata engine** (R-1.3-5, controller decision under the delegation R-P-1). The G6 review found that the spike data supports "tied for fastest open, best readdir, pure Rust, one file, 14 s build" but not "fastest recovery" or "best point reads", and that redb loses every lazy commit on a process kill, so a real recovery adds journal replay of up to one checkpoint interval (`plan/phase-1/reports/metadata-engine-spike.md`). The decision stands; the owner confirms or amends it.
-2. **R-1.5-17: sharing an existing host directory tree in place** is a Phase 2 item, not Phase 1.
-3. **A11 checksum-algorithm id is per journal segment, not per record** (R-1.2-2): the owner confirms that this meets criterion A11.
-4. **Deferrals flagged by the G6 review:** protection of acknowledged journal records past the engine's applied LSN against a bit flip in the last segment (R-1.8-4, B-P2-01, step 2.2); the periodic metadata scrub and the recovery-time measurement at realistic sizes (R-1.8-8, B-P2-02 and B-P2-03, steps 2.5 and 2.6).
-5. **Status label conflict:** research reports are labelled "Researching" here and "Proposed (research)" in `COMPETITOR_FEATURE_MATRIX.md` and `DITTOFS_FEATURE_INVENTORY.md`; the owner picks one label.
-6. **ADR-0014 (S-07: encryption, dedup, erase domains)** stays Proposed on branch `spike-s07`; it is decided at step 2.0 and merges to main only after the `phase-1-exit` tag (R-1.8-2, R-1.8-11).
-7. **ADR-0013: the blocking pool stays the default I/O backend** (controller decision under R-P-1, 2026-12-03). io_uring missed the rule fixed before the run (journal +0.9 %, needs ≥ 15 %; it loses 7–37 % on buffered writes and sequential reads); io_uring stays opt-in, pool size tuning moves to step 2.6 (B-P2-14). The owner confirms or amends it.
-8. **Mini-beta lane (R-1.8-15, R-1.8-16):** network gate, then NFSv3 over the native file mode, before the rest of Phase 2 (`plan/phase-2/MINI-BETA.md` on branch `phase2-plan`); its branches merge only after the tag.
-9. **First nightly run: the VFS SIGKILL loop failed** on the GitHub runner after 5 s (2026-12-03, `65f4b98`); every other nightly harness passed and the same seed passes on the lab VM. Cause: the harness's bound on the parent's resident memory (1 051 MiB at iteration 3 against 1 024 MiB), not a lost acknowledgement. Fixed in the test harness (R-1.8-21, `d7667a3`, reviewed and approved): 1 000 kills with the nightly seed on the lab VM peak at 534 MiB against the unchanged 1 024 MiB bound; the next nightly run on the GitHub runner confirms it (`plan/phase-1/reports/m1-evidence.md`, open item 3). The owner decides whether to wait for that run before the sign-off.
+1. **ADR-0004 amendment (redb 5, `R-1.3-5`):** **Confirmed.**
+2. **R-1.5-17 (sharing an existing host directory tree in place):** **Confirmed** as Phase 5 parity (per `Q2-24`).
+3. **A11 per-segment checksum algorithm id (`R-1.2-2`):** **Confirmed** as meeting criterion A11.
+4. **G6 deferrals (`R-1.8-4`, `R-1.8-8`):** `B-P2-01` (journal durable-LSN protection), `B-P2-02` (metadata scrub), and `B-P2-03` (1M-file recovery-time baseline) **accepted into Phase 2**.
+5. **Status label conflict:** **Resolved** to `"Researching"` across research reports, `COMPETITOR_FEATURE_MATRIX.md`, and `DITTOFS_FEATURE_INVENTORY.md`.
+6. **ADR-0014 (`spike-s07`):** **Confirmed**; merges to `main` after `phase-1-exit` and is decided at step 2.0.
+7. **ADR-0013 (blocking pool default):** **Confirmed**; `io_uring` remains opt-in (`B-P2-14` moves pool-size tuning to step 2.6).
+8. **Mini-beta lane (`R-1.8-15`, `R-1.8-16`):** **Confirmed**; merges to `main` after `phase-1-exit`.
+9. **Nightly VFS SIGKILL harness fix (`R-1.8-21`):** **Confirmed** by seven consecutive green nightly CI runs on GitHub Actions (2026-12-04 through 2026-12-10, runs `47260362345`..`48602475952`).
 
 | # | Decision | Recommendation | Doc |
 |---|---|---|---|

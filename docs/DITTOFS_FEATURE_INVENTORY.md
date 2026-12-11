@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Proposed (research) |
+| Status | Researching (label harmonized 2026-12-11 per `R-1.8-22`) |
 | Date | 2026-11-29 |
 | Reference | DittoFS v0.37.0 |
 | Commit | `2ba702e30678d4fb3659780708c1c17ea8af78b9` (main HEAD, tag commit "chore(release): v0.37.0", 2026-11-27) |
