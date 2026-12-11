@@ -1,0 +1,681 @@
+{
+  "schema": 1,
+  "tool": {
+    "name": "nerofs-advisor",
+    "version": "0.0.0"
+  },
+  "generated_utc": "2026-12-03T10:53:14Z",
+  "run": {
+    "mode": "run",
+    "label": "lab-normal",
+    "duration_secs": 60,
+    "interval_secs": 1,
+    "stores": [
+      "journal",
+      "metadata",
+      "data"
+    ],
+    "max_bytes": 536870912,
+    "workload": {
+      "kind": "journal-mixed",
+      "threads_per_store": 2,
+      "stores": [
+        {
+          "store": "journal",
+          "bytes_written": 536870912,
+          "cap_bytes": 536870912,
+          "capped": true,
+          "journal_ops": 6209,
+          "random_reads": 1377606,
+          "random_writes": 118767,
+          "note": null
+        },
+        {
+          "store": "metadata",
+          "bytes_written": 536870912,
+          "cap_bytes": 536870912,
+          "capped": true,
+          "journal_ops": 6211,
+          "random_reads": 1376744,
+          "random_writes": 118765,
+          "note": null
+        },
+        {
+          "store": "data",
+          "bytes_written": 536870912,
+          "cap_bytes": 536870912,
+          "capped": true,
+          "journal_ops": 6197,
+          "random_reads": 1378302,
+          "random_writes": 118779,
+          "note": null
+        }
+      ]
+    },
+    "thresholds_file": false
+  },
+  "verdict": {
+    "rule": "disk.journal_fsync",
+    "bottleneck": "journal_latency",
+    "confidence": "high",
+    "summary": "Journal commits are limited by the device's fsync latency. (1 more finding(s) below.)"
+  },
+  "findings": [
+    {
+      "rule": "disk.journal_fsync",
+      "bottleneck": "journal_latency",
+      "subject": "journal",
+      "summary": "Journal commits are limited by the device's fsync latency.",
+      "confidence": "high",
+      "evidence": [
+        {
+          "fact": "bench.fsync p99 on store journal",
+          "value": "2.4 ms (p50 1.5 ms, 673.3 ops/s)",
+          "threshold": "fsync_p99_ms = 2 ms",
+          "crossed": true
+        },
+        {
+          "fact": "inventory.storage write_cache of sda1",
+          "value": "write back (volatile)",
+          "threshold": null,
+          "crossed": false
+        }
+      ],
+      "recommendations": [
+        {
+          "tier": "T1",
+          "action": "Give the journal its own device: another store shares this disk, so its writes queue behind the journal's flushes.",
+          "expected_gain": "unquantified (design precedent: Ceph BlueStore WAL/DB, ZFS SLOG)",
+          "durability_risk": "a separate journal device needs a mirror or an accepted journal-loss window",
+          "research": "§2.3",
+          "commands": []
+        },
+        {
+          "tier": "T2",
+          "action": "On the hypervisor use cache=none with an iothread for the journal disk; never a write-back cache mode.",
+          "expected_gain": "unquantified (iothreads help most workloads in one forum benchmark, PVE 7.2)",
+          "durability_risk": "write-back cache modes fake fast fsync: do not use them",
+          "research": "§1.5, §8",
+          "commands": [
+            "qm set <vmid> --scsihw virtio-scsi-single",
+            "qm set <vmid> --scsi<N> <storage>:<volume>,cache=none,aio=io_uring,iothread=1   # template; check the syntax for your Proxmox version"
+          ]
+        },
+        {
+          "tier": "T3",
+          "action": "Put the journal (and the metadata store) on an NVMe SSD with power-loss protection (PLP): it makes fsync fast without giving up durability.",
+          "expected_gain": "unquantified (fsync of about 3.5 ms, 300 per second, reported on a consumer drive without PLP)",
+          "durability_risk": "none: it lowers risk",
+          "research": "§2.1, §2.3",
+          "commands": []
+        }
+      ]
+    },
+    {
+      "rule": "disk.saturated",
+      "bottleneck": "disk",
+      "subject": "data, journal, metadata",
+      "summary": "A disk is saturated: high utilisation with a queue, or tasks stalled on I/O.",
+      "confidence": "high",
+      "evidence": [
+        {
+          "fact": "sample.disk sda1 utilisation (queue 7.0)",
+          "value": "99.8%",
+          "threshold": "disk_util_pct = 90%",
+          "crossed": true
+        },
+        {
+          "fact": "sample.pressure io full_avg10_mean",
+          "value": "50.1%",
+          "threshold": "io_psi_full_pct = 10%",
+          "crossed": true
+        }
+      ],
+      "recommendations": [
+        {
+          "tier": "T1",
+          "action": "Put the journal, metadata and data on separate devices so one store's load does not queue behind another's.",
+          "expected_gain": "unquantified",
+          "durability_risk": "a separate journal device needs a mirror or an accepted journal-loss window",
+          "research": "§2.3",
+          "commands": []
+        },
+        {
+          "tier": "T1",
+          "action": "Try the io_uring backend (opt-in) for many small concurrent I/Os; it does not shorten one fsync. No SQPOLL.",
+          "expected_gain": "10 to 25 percent with fixed buffers on NVMe passthrough in a 2022 kernel patch series on bare-metal Optane; not measured on virtio",
+          "durability_risk": "keep the fsync path explicit; O_DIRECT alone does not make data durable",
+          "research": "§2.4",
+          "commands": []
+        },
+        {
+          "tier": "T3",
+          "action": "Use a faster device or add disks: striping helps only once one device is saturated, not for a single fsync stream.",
+          "expected_gain": "unquantified",
+          "durability_risk": "RAID 0 loses everything on one failure; keep redundancy",
+          "research": "§2.2",
+          "commands": []
+        }
+      ]
+    }
+  ],
+  "facts": {
+    "cpu": {
+      "ok": {
+        "arch": "x86_64",
+        "model": "Intel(R) Xeon(R) CPU E5-2630 v4 @ 2.20GHz",
+        "logical_cpus": 8,
+        "notable_flags": [
+          "sse4_2",
+          "avx2",
+          "aes",
+          "pclmulqdq"
+        ],
+        "hardware_crc32c": true,
+        "numa_nodes": 1
+      }
+    },
+    "memory": {
+      "ok": {
+        "total_kib": 8137508,
+        "available_kib": 7600036,
+        "dirty_kib": 792,
+        "writeback_kib": 0,
+        "hugepages_total": 0,
+        "hugepages_free": 0,
+        "hugepage_size_kib": 2048
+      }
+    },
+    "storage": {
+      "ok": [
+        {
+          "store": "journal",
+          "device": "sda1",
+          "disk": "sda",
+          "kind": "virtual_scsi",
+          "rotational": false,
+          "scheduler": "none",
+          "write_cache": "write_back",
+          "queue_depth": 128,
+          "nr_requests": 256,
+          "logical_block_size": 512,
+          "physical_block_size": 512,
+          "vendor": "QEMU",
+          "model": "QEMU HARDDISK",
+          "virtual_disk": true,
+          "fs_type": "ext4",
+          "mount_options": "rw,relatime,discard,errors=remount-ro",
+          "total_bytes": 63195054080,
+          "free_bytes": 6995218432,
+          "note": null
+        },
+        {
+          "store": "metadata",
+          "device": "sda1",
+          "disk": "sda",
+          "kind": "virtual_scsi",
+          "rotational": false,
+          "scheduler": "none",
+          "write_cache": "write_back",
+          "queue_depth": 128,
+          "nr_requests": 256,
+          "logical_block_size": 512,
+          "physical_block_size": 512,
+          "vendor": "QEMU",
+          "model": "QEMU HARDDISK",
+          "virtual_disk": true,
+          "fs_type": "ext4",
+          "mount_options": "rw,relatime,discard,errors=remount-ro",
+          "total_bytes": 63195054080,
+          "free_bytes": 6995218432,
+          "note": null
+        },
+        {
+          "store": "data",
+          "device": "sda1",
+          "disk": "sda",
+          "kind": "virtual_scsi",
+          "rotational": false,
+          "scheduler": "none",
+          "write_cache": "write_back",
+          "queue_depth": 128,
+          "nr_requests": 256,
+          "logical_block_size": 512,
+          "physical_block_size": 512,
+          "vendor": "QEMU",
+          "model": "QEMU HARDDISK",
+          "virtual_disk": true,
+          "fs_type": "ext4",
+          "mount_options": "rw,relatime,discard,errors=remount-ro",
+          "total_bytes": 63195054080,
+          "free_bytes": 6995218432,
+          "note": null
+        }
+      ]
+    },
+    "network": {
+      "ok": [
+        {
+          "name": "eth0",
+          "speed_mbit": null,
+          "mtu": 1500,
+          "rx_queues": 1,
+          "tx_queues": 1,
+          "driver": "virtio_net",
+          "operstate": "up",
+          "loopback": false
+        },
+        {
+          "name": "lo",
+          "speed_mbit": null,
+          "mtu": 65536,
+          "rx_queues": 1,
+          "tx_queues": 1,
+          "driver": null,
+          "operstate": "unknown",
+          "loopback": true
+        }
+      ]
+    },
+    "platform": {
+      "ok": {
+        "kernel": "6.12.118+deb13-cloud-amd64",
+        "kernel_version": [
+          6,
+          12
+        ],
+        "io_uring": "enabled",
+        "virtualised": true,
+        "vendor": "QEMU",
+        "product": "Standard PC (Q35 + ICH9, 2009)"
+      }
+    },
+    "cpu_sample": {
+      "ok": {
+        "window_secs": 60.000089546,
+        "vcpus": 8,
+        "user_pct": 18.497745271801314,
+        "system_pct": 18.257689632737307,
+        "iowait_pct": 55.2711282615036,
+        "steal_pct": 0.06506180871828236,
+        "idle_pct": 7.908375025239494,
+        "busy_pct": 36.755434904538625,
+        "max_interval_steal_pct": 0.3937007874015748,
+        "per_cpu_busy_pct": [
+          31.994912790697676,
+          27.93184701830705,
+          33.55631892966914,
+          33.51254480286738,
+          23.222140762463344,
+          51.228070175438596,
+          37.698483496877785,
+          53.808267370272645
+        ]
+      }
+    },
+    "pressure": {
+      "ok": {
+        "cpu": {
+          "some_avg10_mean": 2.2706557377049177,
+          "some_avg10_max": 3.31,
+          "some_window_pct": 3.3367816867424516,
+          "full_avg10_mean": 0.0,
+          "full_avg10_max": 0.0,
+          "full_window_pct": 0.0
+        },
+        "memory": {
+          "some_avg10_mean": 0.0,
+          "some_avg10_max": 0.0,
+          "some_window_pct": 0.000043333268661318744,
+          "full_avg10_mean": 0.0,
+          "full_avg10_max": 0.0,
+          "full_window_pct": 0.000043333268661318744
+        },
+        "io": {
+          "some_avg10_mean": 51.873442622950805,
+          "some_avg10_max": 56.31,
+          "some_window_pct": 56.82197519699015,
+          "full_avg10_mean": 50.081803278688504,
+          "full_avg10_max": 53.41,
+          "full_window_pct": 54.87858809736584
+        }
+      }
+    },
+    "disk_sample": {
+      "ok": [
+        {
+          "device": "sda",
+          "stores": [],
+          "util_pct": 71.85322609718361,
+          "r_await_ms": 0.0729258549630437,
+          "w_await_ms": 0.3071112552642648,
+          "aqu_sz": 7.087972755006528,
+          "read_iops": 67832.26543153267,
+          "write_iops": 6577.356850400058,
+          "read_mb_s": 278.60779752976936,
+          "write_mb_s": 31.510207906448713
+        },
+        {
+          "device": "sda1",
+          "stores": [
+            "journal",
+            "metadata",
+            "data"
+          ],
+          "util_pct": 99.77985108522425,
+          "r_await_ms": 0.0729258549630437,
+          "w_await_ms": 0.3071112552642648,
+          "aqu_sz": 6.967156268650413,
+          "read_iops": 67832.26543153267,
+          "write_iops": 6577.356850400058,
+          "read_mb_s": 278.60779752976936,
+          "write_mb_s": 31.510207906448713
+        }
+      ]
+    },
+    "memory_sample": {
+      "ok": {
+        "window_secs": 60.000089546,
+        "majfault_per_s": 0.2666662686850384,
+        "majfault_per_s_first_half": 0.0,
+        "majfault_per_s_second_half": 0.5333329963379907,
+        "swap_pages_per_s": 0.0,
+        "available_pct_min": 86.12376172164747,
+        "page_cache_kib": 4691676,
+        "dirty_kib_max": 12584,
+        "writeback_kib_max": 220
+      }
+    },
+    "network_sample": {
+      "ok": {
+        "nics": [
+          {
+            "name": "eth0",
+            "speed_mbit": null,
+            "rx_mbit_s": 0.336424031242895,
+            "tx_mbit_s": 0.0056098582943271535,
+            "util_pct": null,
+            "drops_per_s": 0.0499999253784447,
+            "errors_per_s": 0.0
+          }
+        ],
+        "softirq_net_rx": {
+          "events": 484,
+          "max_cpu_share_pct": 53.51239669421488,
+          "max_cpu": 2
+        }
+      }
+    },
+    "fsync": {
+      "ok": [
+        {
+          "store": "journal",
+          "iterations": 2000,
+          "block_bytes": 4096,
+          "p50_us": 1454.331,
+          "p99_us": 2350.167,
+          "max_us": 4027.02,
+          "mean_us": 1484.927512999997,
+          "ops_per_s": 673.3052055235929
+        },
+        {
+          "store": "metadata",
+          "iterations": 2000,
+          "block_bytes": 4096,
+          "p50_us": 1292.224,
+          "p99_us": 2680.942,
+          "max_us": 9371.417,
+          "mean_us": 1333.317928999999,
+          "ops_per_s": 749.8616065729507
+        },
+        {
+          "store": "data",
+          "iterations": 2000,
+          "block_bytes": 4096,
+          "p50_us": 1185.116,
+          "p99_us": 1745.49,
+          "max_us": 2754.582,
+          "mean_us": 1206.786027499998,
+          "ops_per_s": 828.4601738735596
+        }
+      ]
+    },
+    "fio": {
+      "skipped": {
+        "reason": "fio is not installed (not found in PATH)"
+      }
+    },
+    "checksum": {
+      "ok": {
+        "algorithm": "crc32c",
+        "mb_per_s": 17956.6434026358,
+        "bytes": 3591372800
+      }
+    },
+    "iperf": {
+      "skipped": {
+        "reason": "no --peer given"
+      }
+    }
+  },
+  "probes": [
+    {
+      "probe": "inventory.cpu",
+      "status": "ok",
+      "reason": null
+    },
+    {
+      "probe": "inventory.memory",
+      "status": "ok",
+      "reason": null
+    },
+    {
+      "probe": "inventory.storage",
+      "status": "ok",
+      "reason": null
+    },
+    {
+      "probe": "inventory.network",
+      "status": "ok",
+      "reason": null
+    },
+    {
+      "probe": "inventory.platform",
+      "status": "ok",
+      "reason": null
+    },
+    {
+      "probe": "bench.fsync",
+      "status": "ok",
+      "reason": null
+    },
+    {
+      "probe": "bench.fio",
+      "status": "skipped",
+      "reason": "fio is not installed (not found in PATH)"
+    },
+    {
+      "probe": "bench.checksum",
+      "status": "ok",
+      "reason": null
+    },
+    {
+      "probe": "bench.network",
+      "status": "skipped",
+      "reason": "no --peer given"
+    },
+    {
+      "probe": "sample.cpu",
+      "status": "ok",
+      "reason": null
+    },
+    {
+      "probe": "sample.pressure",
+      "status": "ok",
+      "reason": null
+    },
+    {
+      "probe": "sample.disk",
+      "status": "ok",
+      "reason": null
+    },
+    {
+      "probe": "sample.memory",
+      "status": "ok",
+      "reason": null
+    },
+    {
+      "probe": "sample.network",
+      "status": "ok",
+      "reason": null
+    }
+  ],
+  "thresholds": [
+    {
+      "key": "steal_pct",
+      "value": 10.0,
+      "source": "PERF-ADVISOR §4; rule of thumb from a hosting vendor, research §1.2 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "cpu_psi_some_pct",
+      "value": 20.0,
+      "source": "PERF-ADVISOR §4; PSI doc gives no saturation value, research §1.1 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "cpu_busy_pct",
+      "value": 85.0,
+      "source": "PERF-ADVISOR §4 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "cpu_hot_core_pct",
+      "value": 95.0,
+      "source": "advisor addition for workloads confined to some CPUs (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "memory_psi_some_pct",
+      "value": 10.0,
+      "source": "PERF-ADVISOR §4; research §1.1 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "memory_available_pct",
+      "value": 10.0,
+      "source": "PERF-ADVISOR §4 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "memory_majfault_per_s",
+      "value": 10.0,
+      "source": "advisor addition (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "fsync_p99_ms",
+      "value": 2.0,
+      "source": "PERF-ADVISOR §4; fsync of 1 ms to 3.5 ms seen on drives without PLP, research §2.1",
+      "overridden": false
+    },
+    {
+      "key": "plp_evidence_p99_ms",
+      "value": 0.5,
+      "source": "advisor addition: a fast flush is the only evidence of power-loss protection visible from the guest (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "disk_util_pct",
+      "value": 90.0,
+      "source": "PERF-ADVISOR §4; %util is only meaningful together with queue size on parallel devices, research §1.3",
+      "overridden": false
+    },
+    {
+      "key": "disk_queue",
+      "value": 4.0,
+      "source": "PERF-ADVISOR §4; research §1.3 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "io_psi_full_pct",
+      "value": 10.0,
+      "source": "PERF-ADVISOR §4; research §1.1 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "virtual_fast_flush_p50_us",
+      "value": 20.0,
+      "source": "advisor addition; confirm with a power-cut test, research §8 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "net_util_pct",
+      "value": 80.0,
+      "source": "PERF-ADVISOR §4 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "net_drops_per_s",
+      "value": 1.0,
+      "source": "PERF-ADVISOR §4 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "net_retransmits_per_s",
+      "value": 10.0,
+      "source": "PERF-ADVISOR §4 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "softirq_concentration_pct",
+      "value": 80.0,
+      "source": "PERF-ADVISOR §4; research §1.4 (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "softirq_min_events",
+      "value": 1000.0,
+      "source": "advisor addition (heuristic)",
+      "overridden": false
+    },
+    {
+      "key": "crc32c_floor_mb_s",
+      "value": 1000.0,
+      "source": "PERF-ADVISOR §4; research §4.2 gives no figure (heuristic)",
+      "overridden": false
+    }
+  ],
+  "not_recommended": [
+    {
+      "what": "Write-back cache modes that acknowledge fsync before the data is durable (Proxmox cache=writeback or unsafe, a host or device cache without power-loss protection)",
+      "why": "fsync returns before the data is on stable media: a power cut loses acknowledged writes. Verify with a power-cut test, not a benchmark.",
+      "research": "§8, §1.5"
+    },
+    {
+      "what": "bcache or dm-cache in write-back mode under the journal",
+      "why": "Losing the cache device can corrupt the file system. Write-through only, and only for read caching of the data plane.",
+      "research": "§2.7, §8"
+    },
+    {
+      "what": "io_uring SQPOLL",
+      "why": "No raw-IOPS win in the one 2026 preprint on virtual NVMe (not peer reviewed), and it burns a vCPU.",
+      "research": "§2.4"
+    },
+    {
+      "what": "GPU, GPUDirect Storage, DPU",
+      "why": "No source shows a GPU speeding up NFS, SMB or S3 serving; data crosses PCIe twice for little work per byte.",
+      "research": "§4.6"
+    },
+    {
+      "what": "Intel QAT or DSA offload",
+      "why": "Vendor claims only, special CPU SKUs and passthrough; no independent storage benchmark found.",
+      "research": "§4.5"
+    },
+    {
+      "what": "SPDK, NFS over RDMA, io_uring zero-copy receive, ZNS, persistent memory or CXL",
+      "why": "Need dedicated devices or NICs that a virtio VM does not offer, or have no modern evidence for a file server.",
+      "research": "§2.5, §2.6, §2.8, §3"
+    }
+  ]
+}

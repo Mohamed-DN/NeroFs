@@ -110,3 +110,10 @@ requested runtime and commit): run count, median, min and max IOPS, median MiB/s
 - `tmpfs` rejects O_DIRECT; use a real disk.
 - Requires `fio` (3.x), bash, `python3`, and optionally `findmnt`/`lscpu`; CI runs
   `shellcheck tools/bench/*.sh`.
+
+## See also: the bottleneck advisor
+
+`nerofs-advisor` (`crates/nerofs-advisor/README.md`, WP-PA1) answers a different question: not how
+fast a directory is, but which resource limits a workload on this machine and what to change. It
+samples the machine while a workload runs and recommends changes cheapest first. Its reports follow
+the same rule as this harness: scrubbed of host identifiers, committed under `plan/perf/reports/`.

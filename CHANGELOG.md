@@ -98,8 +98,27 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   issued once through rustix, with no retry on `EINTR` (R-1.8-5); the native data plane probes the
   file system's maximum file size and the VFS refuses writes past it (VF-1, R-1.8-6); exit-commit
   evidence reruns at `72862fa` (A3, A4).
+- 2026-12-03 — WP-PA1 (`nerofs-advisor`): a bottleneck advisor tool. It probes a Linux machine
+  (CPU, memory, disks, network, hypervisor signs), benchmarks fsync latency and CRC32C, samples
+  the machine under a workload, names the limiting resource and recommends changes cheapest first
+  (configuration, NeroFS feature, VM resize, hardware, host migration). JSON (schema 1) and
+  Markdown reports are scrubbed of host identifiers. It writes only inside scratch directories it
+  checked and removes, never runs hypervisor commands, and depends on `nerofs-core` only.
+  `plan/perf/WP-PA1.md` records the decisions.
+- 2026-12-03 — WP-PA1 G2 fix round 1 (`nerofs-advisor`, R-PA1-17..24): `disk.saturated` also needs
+  read or write latency (a busy device that answers fast is no longer a finding); a hot CPU with idle
+  vCPUs no longer recommends more vCPUs; the PLP purchase is advised only when the fsync p99 crossed
+  its threshold and High confidence needs two latency signals; fio is opt-in (`--fio quick|full`) and
+  limited to a quarter of `--max-bytes`; the scrubber replaces whole words in values only, never JSON
+  keys, and checks its output; relative scratch paths are made absolute before the dataset check;
+  debug builds skip the CRC32C benchmark; the report carries the per-CPU user/system split and the
+  time the byte cap was reached; real fio and iperf3 output is committed as parser fixtures.
 - 2026-12-03 — A6 and A8 closed: 24 h fuzz report (`plan/phase-1/reports/a6-fuzz.md`, five targets,
   zero crashes, two targets re-fuzzed at the exit candidate, R-1.8-14); pool-vs-io_uring benchmark on
   the lab VM (`plan/phase-1/reports/bench-1.7b/`, 162 runs) and ADR-0013: io_uring did not meet the
   ≥ 15 % rule, the blocking pool stays the default and ADR-0003 is confirmed; pool size tuning moves
   to step 2.6 (B-P2-14).
+- 2026-12-11 — WP-PA1 (`nerofs-advisor`, R-PA1-28, R-PA1-29): `disk.journal_fsync` now evaluates
+  both commit-path stores (`journal` and `metadata`, keeping `data` in evidence as context only)
+  and emits the separate-device advice only when the journal actually shares a disk with another
+  store.
