@@ -12,7 +12,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::facts::{DeviceKind, DiskSample, Facts, IoUringState, StorageDevice, WriteCache};
+use crate::facts::{
+    DeviceKind, DiskSample, Facts, FsyncResult, IoUringState, StorageDevice, WriteCache,
+};
 use crate::thresholds::Thresholds;
 
 /// How cheap a change is; recommendations are ordered `T0` first.
@@ -651,6 +653,16 @@ fn is_journal_role(store: &str) -> bool {
     store == "journal" || store == "scratch"
 }
 
+/// One commit-path store whose flush crossed a limit (private to `disk.journal_fsync`).
+struct FsyncHit<'a> {
+    r: &'a FsyncResult,
+    p99_ms: f64,
+    slow: bool,
+    dev: Option<&'a StorageDevice>,
+    under_load: Option<(&'a DiskSample, f64)>,
+    confidence: Confidence,
+}
+
 /// `disk.journal_fsync`.
 #[derive(Debug)]
 pub struct JournalFsync;
@@ -661,85 +673,137 @@ impl Rule for JournalFsync {
     }
     fn evaluate(&self, facts: &Facts, t: &Thresholds) -> Option<Finding> {
         let results = facts.fsync.get()?;
-        let r = results.iter().find(|r| is_journal_role(&r.store))?;
-        let p99_ms = r.p99_us / 1000.0;
-        let slow = p99_ms >= t.fsync_p99_ms;
-        let dev = store_device(facts, &r.store);
-        let volatile = dev
-            .and_then(|d| d.write_cache)
-            .map(|w| w == WriteCache::WriteBack);
-        // No PLP evidence: a volatile cache and a flush that is not fast.
-        let no_plp = volatile == Some(true) && p99_ms >= t.plp_evidence_p99_ms;
-        if !slow && !no_plp {
+        // The commit path is the journal and the metadata store (R-PA1-29); the data store's
+        // figures are shown as context only.
+        let mut hits: Vec<FsyncHit<'_>> = Vec::new();
+        for r in results
+            .iter()
+            .filter(|r| is_journal_role(&r.store) || r.store == "metadata")
+        {
+            let p99_ms = r.p99_us / 1000.0;
+            let slow = p99_ms >= t.fsync_p99_ms;
+            let dev = store_device(facts, &r.store);
+            let volatile = dev
+                .and_then(|d| d.write_cache)
+                .map(|w| w == WriteCache::WriteBack);
+            // No PLP evidence: a volatile cache and a flush that is not fast.
+            let no_plp = volatile == Some(true) && p99_ms >= t.plp_evidence_p99_ms;
+            if !slow && !no_plp {
+                continue;
+            }
+            // The second latency signal: the device's own write latency under load. A volatile
+            // cache is a precondition, not a second signal (R-PA1-19).
+            let under_load = facts.disk_sample.get().and_then(|rows| {
+                rows.iter()
+                    .find(|d| d.stores.contains(&r.store))
+                    .and_then(|d| {
+                        let w = d.w_await_ms?;
+                        Some((d, w))
+                    })
+            });
+            let second_signal = under_load.is_some_and(|(d, w)| w >= await_limit(facts, d, t).0);
+            let confidence = if slow && second_signal {
+                Confidence::High
+            } else if slow {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            };
+            hits.push(FsyncHit {
+                r,
+                p99_ms,
+                slow,
+                dev,
+                under_load,
+                confidence,
+            });
+        }
+        // The journal first, then the metadata store.
+        hits.sort_by_key(|h| !is_journal_role(&h.r.store));
+        if hits.is_empty() {
             return None;
         }
-        // The second latency signal: the journal device's own write latency under load. A volatile
-        // cache is a precondition, not a second signal (R-PA1-19).
-        let under_load = facts.disk_sample.get().and_then(|rows| {
-            rows.iter()
-                .find(|d| d.stores.contains(&r.store))
-                .and_then(|d| {
-                    let w = d.w_await_ms?;
-                    Some((d, w))
-                })
-        });
-        let second_signal = under_load.is_some_and(|(d, w)| w >= await_limit(facts, d, t).0);
-        let confidence = if slow && second_signal {
-            Confidence::High
-        } else if slow {
-            Confidence::Medium
-        } else {
-            Confidence::Low
-        };
-        let mut evidence = vec![
-            Evidence::new(
-                format!("bench.fsync p99 on store {}", r.store),
-                format!(
-                    "{} ms (p50 {} ms, {} ops/s)",
-                    num(p99_ms),
-                    num(r.p50_us / 1000.0),
-                    num(r.ops_per_s)
-                ),
-            )
-            .vs("fsync_p99_ms", t.fsync_p99_ms, " ms", slow),
-        ];
-        if let Some((d, w)) = under_load {
-            let (limit, key) = await_limit(facts, d, t);
+        let slow_any = hits.iter().any(|h| h.slow);
+        let confidence = hits.iter().map(|h| h.confidence).max()?;
+        let names: Vec<&str> = hits.iter().map(|h| h.r.store.as_str()).collect();
+        let mut evidence = Vec::new();
+        for h in &hits {
+            let r = h.r;
             evidence.push(
                 Evidence::new(
-                    format!("sample.disk {} write latency under load", d.device),
-                    format!("{} ms", num2(w)),
+                    format!("bench.fsync p99 on store {}", r.store),
+                    format!(
+                        "{} ms (p50 {} ms, {} ops/s)",
+                        num(h.p99_ms),
+                        num(r.p50_us / 1000.0),
+                        num(r.ops_per_s)
+                    ),
                 )
-                .vs(key, limit, " ms", w >= limit),
+                .vs("fsync_p99_ms", t.fsync_p99_ms, " ms", h.slow),
             );
+            if let Some((d, w)) = h.under_load {
+                let (limit, key) = await_limit(facts, d, t);
+                evidence.push(
+                    Evidence::new(
+                        format!("sample.disk {} write latency under load", d.device),
+                        format!("{} ms", num2(w)),
+                    )
+                    .vs(key, limit, " ms", w >= limit),
+                );
+            }
+            if let Some(d) = h.dev {
+                evidence.push(Evidence::new(
+                    format!("inventory.storage write_cache of {}", d.device),
+                    match d.write_cache {
+                        Some(WriteCache::WriteBack) => "write back (volatile)".to_owned(),
+                        Some(WriteCache::WriteThrough) => "write through".to_owned(),
+                        None => "unknown".to_owned(),
+                    },
+                ));
+            }
+            if !h.slow {
+                evidence.push(
+                    Evidence::new(
+                        format!(
+                            "volatile write cache with no sign of power-loss protection on store {} (p99 above the fast-flush limit)",
+                            r.store
+                        ),
+                        format!("{} ms", num(h.p99_ms)),
+                    )
+                    .vs("plp_evidence_p99_ms", t.plp_evidence_p99_ms, " ms", true),
+                );
+            }
         }
-        if let Some(d) = dev {
+        // Context only: stores that are not on the commit path never fire this rule.
+        for r in results
+            .iter()
+            .filter(|r| !is_journal_role(&r.store) && r.store != "metadata")
+        {
             evidence.push(Evidence::new(
-                format!("inventory.storage write_cache of {}", d.device),
-                match d.write_cache {
-                    Some(WriteCache::WriteBack) => "write back (volatile)".to_owned(),
-                    Some(WriteCache::WriteThrough) => "write through".to_owned(),
-                    None => "unknown".to_owned(),
-                },
+                format!("bench.fsync p99 on store {} (context, not judged)", r.store),
+                format!(
+                    "{} ms (p50 {} ms)",
+                    num(r.p99_us / 1000.0),
+                    num(r.p50_us / 1000.0)
+                ),
             ));
         }
-        if !slow {
-            evidence.push(
-                Evidence::new(
-                    "volatile write cache with no sign of power-loss protection (p99 above the fast-flush limit)",
-                    format!("{} ms", num(p99_ms)),
-                )
-                .vs("plp_evidence_p99_ms", t.plp_evidence_p99_ms, " ms", true),
-            );
-        }
-        let shared = facts.storage.get().is_some_and(|devs| {
-            dev.is_some_and(|me| {
-                devs.iter()
-                    .any(|o| o.store.is_some() && o.store != me.store && o.disk == me.disk)
-            })
+        // "Give the journal its own device" only when the journal really shares a disk with
+        // another store (R-PA1-28). Ignore unresolved entries whose `disk` is empty.
+        let journal_shared = hits.iter().any(|h| {
+            h.slow
+                && is_journal_role(&h.r.store)
+                && facts.storage.get().is_some_and(|devs| {
+                    h.dev.is_some_and(|me| {
+                        !me.disk.is_empty()
+                            && devs.iter().any(|o| {
+                                o.store.is_some() && o.store != me.store && o.disk == me.disk
+                            })
+                    })
+                })
         });
         let mut recs = Vec::new();
-        if slow {
+        if slow_any {
             // The purchase is advised only when the measured latency crossed the threshold.
             recs.push(Recommendation::new(
                 Tier::T3,
@@ -748,22 +812,23 @@ impl Rule for JournalFsync {
                 "none: it lowers risk",
                 "§2.1, §2.3",
             ));
-            recs.push(Recommendation::new(
-                Tier::T1,
-                if shared {
-                    "Give the journal its own device: another store shares this disk, so its writes queue behind the journal's flushes."
-                } else {
-                    "Keep the journal on a device of its own (separate stores); the layout already supports it."
-                },
-                "unquantified (design precedent: Ceph BlueStore WAL/DB, ZFS SLOG)",
-                "a separate journal device needs a mirror or an accepted journal-loss window",
-                "§2.3",
-            ));
-            if dev.and_then(|d| d.virtual_disk) == Some(true) {
+            if journal_shared {
+                recs.push(Recommendation::new(
+                    Tier::T1,
+                    "Give the journal its own device: another store shares this disk, so its writes queue behind the journal's flushes.",
+                    "unquantified (design precedent: Ceph BlueStore WAL/DB, ZFS SLOG)",
+                    "a separate journal device needs a mirror or an accepted journal-loss window",
+                    "§2.3",
+                ));
+            }
+            if hits
+                .iter()
+                .any(|h| h.slow && h.dev.and_then(|d| d.virtual_disk) == Some(true))
+            {
                 recs.push(
                     Recommendation::new(
                         Tier::T2,
-                        "On the hypervisor use cache=none with an iothread for the journal disk; never a write-back cache mode.",
+                        "On the hypervisor use cache=none with an iothread for the disk of each store named above; never a write-back cache mode.",
                         "unquantified (iothreads help most workloads in one forum benchmark, PVE 7.2)",
                         "write-back cache modes fake fast fsync: do not use them",
                         "§1.5, §8",
@@ -782,18 +847,32 @@ impl Rule for JournalFsync {
             ));
         }
         recs.sort_by_key(|r| r.tier);
+        let slow_names: Vec<&str> = hits
+            .iter()
+            .filter(|h| h.slow)
+            .map(|h| h.r.store.as_str())
+            .collect();
+        let only_journal = names.len() == 1 && is_journal_role(names[0]);
+        let only_journal_slow = slow_names.len() == 1 && is_journal_role(slow_names[0]);
         Some(Finding {
             rule: self.id().to_owned(),
-            bottleneck: if slow {
+            bottleneck: if slow_any {
                 Bottleneck::JournalLatency
             } else {
                 Bottleneck::JournalDurability
             },
-            subject: Some(r.store.clone()),
-            summary: if slow {
-                "Journal commits are limited by the device's fsync latency.".to_owned()
-            } else {
-                "The journal device has a volatile write cache and no sign of power-loss protection: its flush is not slow, but it may not be durable.".to_owned()
+            subject: Some(names.join(", ")),
+            summary: match (slow_any, only_journal, only_journal_slow) {
+                (true, _, true) => "Journal commits are limited by the device's fsync latency.".to_owned(),
+                (true, _, false) => format!(
+                    "Commit-path flushes are limited by the device's fsync latency (store(s): {}).",
+                    slow_names.join(", ")
+                ),
+                (false, true, _) => "The journal device has a volatile write cache and no sign of power-loss protection: its flush is not slow, but it may not be durable.".to_owned(),
+                (false, false, _) => format!(
+                    "Commit-path devices have a volatile write cache and no sign of power-loss protection: the flush is not slow, but it may not be durable (store(s): {}).",
+                    names.join(", ")
+                ),
             },
             confidence,
             evidence,
@@ -904,26 +983,37 @@ impl Rule for DiskSaturated {
         let rotational = subjects
             .iter()
             .any(|s| store_device(facts, s).is_some_and(|d| d.kind == DeviceKind::Rotational));
-        let mut recs = vec![
-            Recommendation::new(
+        let busy_share_disk = busy_rows.iter().any(|b| {
+            facts.storage.get().is_some_and(|devs| {
+                devs.iter()
+                    .filter(|d| d.store.as_deref().is_some_and(|s| b.stores.contains(&s.to_owned())) && !d.disk.is_empty())
+                    .any(|me| {
+                        devs.iter()
+                            .any(|o| o.store.is_some() && o.store != me.store && o.disk == me.disk)
+                    })
+            })
+        });
+        let mut recs = Vec::new();
+        if busy_share_disk {
+            recs.push(Recommendation::new(
                 Tier::T1,
                 "Put the journal, metadata and data on separate devices so one store's load does not queue behind another's.",
                 "unquantified",
                 "a separate journal device needs a mirror or an accepted journal-loss window",
                 "§2.3",
-            ),
-            Recommendation::new(
-                Tier::T3,
-                if rotational {
-                    "Replace the rotational disk with an SSD, or add disks: striping helps only once one device is saturated, not for a single fsync stream."
-                } else {
-                    "Use a faster device or add disks: striping helps only once one device is saturated, not for a single fsync stream."
-                },
-                "unquantified",
-                "RAID 0 loses everything on one failure; keep redundancy",
-                "§2.2",
-            ),
-        ];
+            ));
+        }
+        recs.push(Recommendation::new(
+            Tier::T3,
+            if rotational {
+                "Replace the rotational disk with an SSD, or add disks: striping helps only once one device is saturated, not for a single fsync stream."
+            } else {
+                "Use a faster device or add disks: striping helps only once one device is saturated, not for a single fsync stream."
+            },
+            "unquantified",
+            "RAID 0 loses everything on one failure; keep redundancy",
+            "§2.2",
+        ));
         if io_uring_usable(facts) {
             recs.push(Recommendation::new(
                 Tier::T1,

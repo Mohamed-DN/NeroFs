@@ -118,3 +118,7 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   the lab VM (`plan/phase-1/reports/bench-1.7b/`, 162 runs) and ADR-0013: io_uring did not meet the
   ≥ 15 % rule, the blocking pool stays the default and ADR-0003 is confirmed; pool size tuning moves
   to step 2.6 (B-P2-14).
+- 2026-12-11 — WP-PA1 (`nerofs-advisor`, R-PA1-28, R-PA1-29): `disk.journal_fsync` now evaluates
+  both commit-path stores (`journal` and `metadata`, keeping `data` in evidence as context only)
+  and emits the separate-device advice only when the journal actually shares a disk with another
+  store.

@@ -83,7 +83,7 @@ A probe that cannot run (missing tool, missing file, no permission, not asked fo
 | `hypervisor.steal` | steal >= 10 % of CPU time | host contention |
 | `cpu.saturated` | PSI cpu some avg10 >= 20 % and (user+system >= 85 % of vCPUs, or a CPU at >= 95 %). With one hot CPU the advice is to remove the confinement, never more vCPUs | CPU |
 | `memory.pressure` | PSI memory some avg10 >= 10 %, or major faults rising with available memory < 10 % | memory |
-| `disk.journal_fsync` | fsync p99 on the journal store >= 2 ms (High with the device's write latency under load also >= 5 ms; the PLP purchase is advised only on this arm), or a volatile write cache and p99 >= 0.5 ms (Low; asks for a measurement) | journal latency |
+| `disk.journal_fsync` | fsync p99 on the journal or metadata store >= 2 ms (High with the device's write latency under load also >= 5 ms; the PLP purchase is advised only on this arm; data store figures are context only), or a volatile write cache and p99 >= 0.5 ms (Low; asks for a measurement). Separate-device advice appears only when the journal shares a disk with another store | commit-path latency |
 | `disk.saturated` | utilisation >= 90 %, queue >= 4 **and** read or write await >= 5 ms (20 ms rotational) on a store; or PSI io full >= 10 % alone (Low, names no store). A busy device that answers fast is not saturated | a disk, by store |
 | `disk.virtual_settings` | virtualised, virtual disk with a volatile cache, fsync p50 below 100 us; or p50 above that with p99 below 0.5 ms (Low: confirm the host cache mode) | hypervisor I/O path |
 | `network.saturated` | throughput >= 80 % of link speed, drops, or iperf3 retransmits | network |

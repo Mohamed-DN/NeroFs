@@ -1193,3 +1193,163 @@ fn the_not_slow_fsync_finding_is_a_durability_question_not_a_latency_one() {
     let slow = run(rule("disk.journal_fsync").as_ref(), &f).expect("slow");
     assert_eq!(slow.bottleneck, Bottleneck::JournalLatency);
 }
+
+// ---- round 3 (R-PA1-28, R-PA1-29) ----------------------------------------------------------
+
+fn separate_stores() -> Vec<StorageDevice> {
+    vec![
+        device("journal", "sdb1", "sdb", WriteCache::WriteBack, true),
+        device("metadata", "sdc1", "sdc", WriteCache::WriteBack, true),
+        device("data", "sdd1", "sdd", WriteCache::WriteBack, true),
+    ]
+}
+
+#[test]
+fn the_own_device_advice_appears_only_when_the_journal_shares_a_disk() {
+    let mut f = Facts::default();
+    f.fsync = Probed::Ok(vec![fsync("journal", 1500.0, 2500.0)]);
+    // Shared: the journal and the data store sit on one disk.
+    f.storage = Probed::Ok(vec![
+        device("journal", "sda1", "sda", WriteCache::WriteBack, true),
+        device("data", "sda2", "sda", WriteCache::WriteBack, true),
+    ]);
+    let shared = run(rule("disk.journal_fsync").as_ref(), &f).expect("fires");
+    assert!(
+        shared
+            .recommendations
+            .iter()
+            .any(|r| r.action.contains("Give the journal its own device"))
+    );
+    // One disk per store: the advice is left out, whatever its wording.
+    f.storage = Probed::Ok(separate_stores());
+    let alone = run(rule("disk.journal_fsync").as_ref(), &f).expect("fires");
+    assert!(
+        alone
+            .recommendations
+            .iter()
+            .all(|r| !r.action.to_lowercase().contains("own device")
+                && !r.action.contains("separate stores")),
+        "{:?}",
+        alone.recommendations
+    );
+    assert!(alone.recommendations.iter().any(|r| r.tier == Tier::T3));
+    assert!(has_tier_order(&alone));
+    // Unknown layout or unresolved empty-disk entries: nothing to claim either.
+    f.storage = Probed::skipped("no storage");
+    let unknown = run(rule("disk.journal_fsync").as_ref(), &f).expect("fires");
+    assert!(
+        unknown
+            .recommendations
+            .iter()
+            .all(|r| !r.action.to_lowercase().contains("own device"))
+    );
+    f.storage = Probed::Ok(vec![
+        device("journal", "unresolved", "", WriteCache::WriteBack, true),
+        device("data", "unresolved", "", WriteCache::WriteBack, true),
+    ]);
+    let unresolved = run(rule("disk.journal_fsync").as_ref(), &f).expect("fires");
+    assert!(
+        unresolved
+            .recommendations
+            .iter()
+            .all(|r| !r.action.to_lowercase().contains("own device"))
+    );
+}
+
+#[test]
+fn a_slow_metadata_flush_fires_when_the_journal_is_fine() {
+    let mut f = Facts::default();
+    f.storage = Probed::Ok(separate_stores());
+    f.fsync = Probed::Ok(vec![
+        fsync("journal", 300.0, 900.0),
+        fsync("metadata", 1500.0, 3000.0),
+        fsync("data", 300.0, 900.0),
+    ]);
+    // With write-back at 0.9 ms, the journal hits the Low no-PLP arm while metadata crosses the
+    // slow threshold: the summary names only metadata as slow.
+    let found = run(rule("disk.journal_fsync").as_ref(), &f).expect("metadata is slow");
+    assert_eq!(found.bottleneck, Bottleneck::JournalLatency);
+    assert!(found.subject.as_deref().unwrap().contains("metadata"));
+    assert!(found.summary.contains("metadata") && !found.summary.contains("journal"));
+    assert!(
+        found
+            .evidence
+            .iter()
+            .any(|e| e.fact.contains("p99 on store metadata") && e.crossed)
+    );
+    assert!(
+        found
+            .evidence
+            .iter()
+            .all(|e| !e.fact.contains("p99 on store journal") || !e.crossed)
+    );
+    assert!(has_tier_order(&found));
+
+    // With write-through on the journal (or flush < 0.5 ms), the journal does not fire at all:
+    // only metadata is named.
+    let mut wt = f;
+    wt.storage = Probed::Ok(vec![
+        device("journal", "sdb1", "sdb", WriteCache::WriteThrough, true),
+        device("metadata", "sdc1", "sdc", WriteCache::WriteBack, true),
+        device("data", "sdd1", "sdd", WriteCache::WriteBack, true),
+    ]);
+    let meta_only = run(rule("disk.journal_fsync").as_ref(), &wt).expect("metadata alone fires");
+    assert_eq!(meta_only.subject.as_deref(), Some("metadata"));
+    assert!(
+        meta_only
+            .evidence
+            .iter()
+            .all(|e| !e.fact.contains("store journal"))
+    );
+    assert!(has_tier_order(&meta_only));
+
+    // Metadata-only volatile cache without PLP evidence gives JournalDurability.
+    wt.fsync = Probed::Ok(vec![
+        fsync("journal", 100.0, 200.0),
+        fsync("metadata", 400.0, 900.0),
+    ]);
+    let meta_dur = run(rule("disk.journal_fsync").as_ref(), &wt).expect("metadata no_plp fires");
+    assert_eq!(meta_dur.bottleneck, Bottleneck::JournalDurability);
+    assert_eq!(meta_dur.subject.as_deref(), Some("metadata"));
+}
+
+#[test]
+fn both_commit_path_stores_are_named_when_both_cross() {
+    let mut f = Facts::default();
+    f.storage = Probed::Ok(separate_stores());
+    f.fsync = Probed::Ok(vec![
+        fsync("journal", 1500.0, 2500.0),
+        fsync("metadata", 1500.0, 3000.0),
+        fsync("data", 300.0, 900.0),
+    ]);
+    let found = run(rule("disk.journal_fsync").as_ref(), &f).expect("both slow");
+    assert_eq!(found.subject.as_deref(), Some("journal, metadata"));
+    for store in ["journal", "metadata"] {
+        assert!(
+            found
+                .evidence
+                .iter()
+                .any(|e| e.fact.contains(&format!("p99 on store {store}")) && e.crossed),
+            "{store}"
+        );
+    }
+    // The data store appears as context and is not judged.
+    assert!(
+        found
+            .evidence
+            .iter()
+            .any(|e| e.fact.contains("store data") && e.threshold.is_none() && !e.crossed)
+    );
+}
+
+#[test]
+fn a_slow_data_flush_alone_never_fires() {
+    let mut f = Facts::default();
+    f.storage = Probed::Ok(separate_stores());
+    f.fsync = Probed::Ok(vec![
+        fsync("journal", 100.0, 200.0),
+        fsync("metadata", 100.0, 200.0),
+        fsync("data", 5000.0, 9000.0),
+    ]);
+    assert!(run(rule("disk.journal_fsync").as_ref(), &f).is_none());
+}
