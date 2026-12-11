@@ -986,7 +986,12 @@ impl Rule for DiskSaturated {
         let busy_share_disk = busy_rows.iter().any(|b| {
             facts.storage.get().is_some_and(|devs| {
                 devs.iter()
-                    .filter(|d| d.store.as_deref().is_some_and(|s| b.stores.contains(&s.to_owned())) && !d.disk.is_empty())
+                    .filter(|d| {
+                        d.store
+                            .as_deref()
+                            .is_some_and(|s| b.stores.contains(&s.to_owned()))
+                            && !d.disk.is_empty()
+                    })
                     .any(|me| {
                         devs.iter()
                             .any(|o| o.store.is_some() && o.store != me.store && o.disk == me.disk)
