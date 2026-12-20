@@ -281,4 +281,23 @@ Source: `research/raw/T14-round2-ideas.md` (ideas), `research/raw/T16-round2-pri
 | I-17 cross-protocol lens | Differentiator (provisional; only vfs_catia and Mountpoint searched) | Adopt-later |
 | Other R2 ideas | See T16 table | Triage at Phase 1 planning |
 
-Loop status: round 1 (T7 projects → T8 ideas → T9 verification) and round 2 (T14 ideas → T16 verification) complete. Next round is scheduled at the start of each phase, scoped to that phase's open questions.
+Loop status: round 1 (T7 projects → T8 ideas → T9 verification), round 2 (T14 ideas → T16 verification), and round 3 (T20 ideas → T21 verification) complete.
+
+## Round 3 ideas (R3-01…R3-12) — verification results
+
+Source: `research/raw/T20-round3-ideas.md` (ideas), `research/raw/T21-round3-prior-art.md` (prior art, license checks via `crates.io` / `docs.rs` / primary repos).
+
+| Idea | Prior art / Crates (license) | Decision |
+|---|---|---|
+| R3-01 Atomic S3 conditional writes (`If-Match`/`If-None-Match`) | `s3s 0.17.0` (`Apache-2.0`), `opendal 0.59.5` (`Apache-2.0`) | Adopt-later (Phase 5 S3 backend enforces CAS) |
+| R3-02 Erase-domain-safe server-side `CLONE`/`COPY`/`READ_PLUS` | RFC 7862 (standard) | Adopt-later (Phase 3+ NFSv4.2) |
+| R3-03 Pure-Rust SMB3 over QUIC (`UDP/443`) | `quinn 0.11.12` (`MIT OR Apache-2.0`); avoid `lxin/quic` (`LGPL-2.1` libquic / out-of-tree kernel module) | Adopt-later (Phase 3+ SMB) |
+| R3-04 In-process RFC 9289 NFS-over-TLS (`AUTH_TLS`) | RFC 9289 (standard), `ktls 6.0.2` (`MIT OR Apache-2.0`) | Adopt-later (Phase 3+ NFS TLS) |
+| R3-05 Header-aware `safetensors`/`Parquet` prefetch | AI workload specs | Adopt-later (after Phase 2 object plane) |
+| R3-06 Content-addressed mutable branches & pinned refs | `huggingface/xet-core` (`Apache-2.0`); **FORBIDDEN**: `treeverse/lakeFS >= v1.87.0` (`BUSL-1.1`) | Adopt-later, clean-room only (never inspect `lakeFS >= v1.87.0`) |
+| R3-07 Scan-resistant hybrid cache (`S3-FIFO`) | `foyer 0.22.3` (`Apache-2.0`, `S3FifoConfig`) | Adopt-later (Phase 2/5 cache tier) |
+| R3-08 Per-protocol stage latency attribution (`nerofs-advisor`) | `hdrhistogram 7.6.0` (`MIT OR Apache-2.0`); `WP-PA1` now on `main` | **Adopt-now**: `HdrHistogram` tail-latency upgrade in `nerofs-advisor` |
+| R3-09 Automated client mount-option advisor (`nerofs-advisor`) | `WP-PA1` base on `main` | Adopt-later |
+| R3-10 Risk-weighted self-healing scrub | `WP-PA1` + VFS scrub | Adopt-later |
+| R3-11 `io_uring` registered buffers & `Fallocate` | `io-uring 0.7.17` (`MIT OR Apache-2.0`, already in `Cargo.lock`) | **Adopt-now**: registered buffers + `opcode::Fallocate` fast-path (check `check-unsafe.sh`) |
+| R3-12 `IORING_OP_SEND_ZC` / `zcrx` bulk ingest | Linux 6.15+ `io_uring` (`UNVERIFIED` kernel details) | Deferred / research spike |
