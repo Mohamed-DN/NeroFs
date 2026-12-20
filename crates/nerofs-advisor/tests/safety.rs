@@ -222,12 +222,10 @@ fn the_workload_stops_at_the_cap_and_reports_it() {
     let scratch = [dir];
     let stop = AtomicBool::new(false);
     let ready = AtomicBool::new(false);
-    let stats = std::thread::scope(|s| {
-        let h = s.spawn(|| workload::run(&scratch, WorkloadKind::JournalMixed, 2, &ready, &stop));
-        std::thread::sleep(Duration::from_millis(1500));
-        stop.store(true, Ordering::Release);
-        h.join().expect("join").expect("workload")
-    });
+    // `stop` stays false: the 256 KiB cap alone must terminate the workload (no random threads
+    // run at this size, and `journal_thread` records `cap_hit()` and returns once the cap is hit).
+    let stats =
+        workload::run(&scratch, WorkloadKind::JournalMixed, 2, &ready, &stop).expect("workload");
     let st = &stats[0];
     assert!(ready.load(Ordering::Acquire));
     assert_eq!(
@@ -239,7 +237,7 @@ fn the_workload_stops_at_the_cap_and_reports_it() {
     let at = st
         .cap_reached_at_ms
         .expect("the report says when the cap was reached");
-    assert!(at < 1500, "the cap is hit within the window, at {at} ms");
+    assert!(at < 30_000, "the cap is hit within the window, at {at} ms");
     assert_eq!(st.journal_ops, 64);
     assert!(
         st.note.is_some(),

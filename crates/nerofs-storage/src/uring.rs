@@ -9,9 +9,13 @@
 //! blocking pool does (R-1.4-18); a full inbox blocks the submitter. An `eventfd`, with a read
 //! always queued on the ring while it is open, wakes the thread for new requests.
 //!
-//! Reads, writes and syncs of files with a descriptor go through the ring (short transfers are
-//! resubmitted for the remainder, `EINTR` is retried); truncate, allocate and every request on a
-//! host file without a descriptor run inline on the ring thread with the pool's code (R-1.7b-3).
+//! Reads, writes, syncs and (when the kernel probes `IORING_OP_FALLOCATE`) allocates of files with
+//! a descriptor go through the ring (short transfers are resubmitted for the remainder, `EINTR` is
+//! retried; `EOPNOTSUPP` on allocate falls back inline). Small reads and writes (at most 64 KiB)
+//! use a pool of registered fixed buffers (`IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED`) when
+//! the kernel supports them and a slot is free, falling back seamlessly to regular heap buffers on
+//! exhaustion or `RLIMIT_MEMLOCK` refusal. Truncate and every request on a host file without a
+//! descriptor run inline on the ring thread with the pool's code (R-1.7b-3).
 //! A sync waits, without blocking the thread, until every mutation registered before it has
 //! finished and it holds its file's sync slot, which syncs on every backend share (R-1.7b-4). A
 //! sync error is final: the file is failed before the error reaches the waiter, and a sync is
@@ -41,6 +45,8 @@ use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::panic::AssertUnwindSafe;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -241,7 +247,12 @@ enum InFlight {
         file: IoFile,
         fd: RawFd,
         offset: u64,
+        /// Heap buffer used when `fixed_slot` is `None`.
         buf: Vec<u8>,
+        /// Requested total read length (matches `buf.len()` when non-fixed).
+        target_len: usize,
+        /// Registered fixed-buffer slot index when using `IORING_OP_READ_FIXED`.
+        fixed_slot: Option<u16>,
         filled: usize,
         done: Completer<Vec<u8>>,
     },
@@ -249,7 +260,12 @@ enum InFlight {
         file: IoFile,
         fd: RawFd,
         offset: u64,
+        /// Heap buffer used when `fixed_slot` is `None`.
         data: Vec<u8>,
+        /// Total write length (matches `data.len()` when non-fixed).
+        len: usize,
+        /// Registered fixed-buffer slot index when using `IORING_OP_WRITE_FIXED`.
+        fixed_slot: Option<u16>,
         written: usize,
         guard: MutationGuard,
         done: Completer<()>,
@@ -259,6 +275,14 @@ enum InFlight {
         fd: RawFd,
         kind: SyncKind,
         claim: SyncClaim,
+        done: Completer<()>,
+    },
+    Allocate {
+        file: IoFile,
+        fd: RawFd,
+        offset: u64,
+        len: u64,
+        guard: MutationGuard,
         done: Completer<()>,
     },
 }
@@ -308,9 +332,9 @@ impl Drop for Table {
     fn drop(&mut self) {
         for op in self.slots.drain(..).flatten() {
             // The kernel may still use the memory and file of an entry whose completion was not
-            // reaped: leak them. A write or sync has an unknown outcome, so its file is failed
-            // (INV-2) before its waiter, whose completer is dropped, gets an error. Guards and
-            // claims are released (the file is failed, so nothing after them can succeed).
+            // reaped: leak them. A write, allocate or sync has an unknown outcome, so its file is
+            // failed (INV-2) before its waiter, whose completer is dropped, gets an error. Guards
+            // and claims are released (the file is failed, so nothing after them can succeed).
             match op {
                 InFlight::Read {
                     file, buf, done, ..
@@ -340,9 +364,26 @@ impl Drop for Table {
                     drop(claim);
                     drop(done);
                 }
+                InFlight::Allocate {
+                    file, guard, done, ..
+                } => {
+                    file.mark_failed();
+                    std::mem::forget(file);
+                    drop(guard);
+                    drop(done);
+                }
             }
         }
     }
+}
+
+/// Test-only counters verifying which io_uring paths were dispatched.
+#[cfg(test)]
+#[derive(Default)]
+struct UringStats {
+    has_fixed_buffers: AtomicBool,
+    fixed_ops: AtomicU64,
+    fallocate_ops: AtomicU64,
 }
 
 /// The opt-in io_uring backend (ADR-0003, WP-1.7b).
@@ -350,6 +391,8 @@ pub struct UringBackend {
     inbox: Arc<Inbox>,
     thread: Option<JoinHandle<()>>,
     entries: u32,
+    #[cfg(test)]
+    stats: Arc<UringStats>,
 }
 
 impl fmt::Debug for UringBackend {
@@ -384,9 +427,16 @@ fn unsupported(what: &str) -> Error {
     )
 }
 
+/// Optional kernel features probed at startup (R3-11).
+struct KernelCaps {
+    fallocate: bool,
+    fixed_buffers: bool,
+}
+
 /// Checks that the kernel offers what the ring uses (R-1.7b-7): waits with a timeout
-/// (`IORING_FEAT_EXT_ARG`, 5.11) and the read, write and fsync operations.
-fn check_kernel(ring: &IoUring) -> Result<()> {
+/// (`IORING_FEAT_EXT_ARG`, 5.11) and the read, write and fsync operations, plus optional
+/// `IORING_OP_FALLOCATE` and fixed-buffer read/write support (R3-11).
+fn check_kernel(ring: &IoUring) -> Result<KernelCaps> {
     if !ring.params().is_feature_ext_arg() {
         return Err(unsupported("IORING_FEAT_EXT_ARG (Linux 5.11)"));
     }
@@ -403,7 +453,11 @@ fn check_kernel(ring: &IoUring) -> Result<()> {
             return Err(unsupported(name));
         }
     }
-    Ok(())
+    Ok(KernelCaps {
+        fallocate: probe.is_supported(opcode::Fallocate::CODE),
+        fixed_buffers: probe.is_supported(opcode::ReadFixed::CODE)
+            && probe.is_supported(opcode::WriteFixed::CODE),
+    })
 }
 
 impl UringBackend {
@@ -426,6 +480,24 @@ impl UringBackend {
         Self::start(config, Some(n))
     }
 
+    /// Whether registered fixed buffers succeeded on startup (valid after first completed op).
+    #[cfg(test)]
+    pub(crate) fn has_fixed_buffers(&self) -> bool {
+        self.stats.has_fixed_buffers.load(Ordering::Acquire)
+    }
+
+    /// Count of reads/writes dispatched through registered fixed buffers (test inspection).
+    #[cfg(test)]
+    pub(crate) fn fixed_ops(&self) -> u64 {
+        self.stats.fixed_ops.load(Ordering::Relaxed)
+    }
+
+    /// Count of allocations dispatched through `IORING_OP_FALLOCATE` (test inspection).
+    #[cfg(test)]
+    pub(crate) fn fallocate_ops(&self) -> u64 {
+        self.stats.fallocate_ops.load(Ordering::Relaxed)
+    }
+
     fn start(config: UringConfig, panic_after: Option<u64>) -> Result<Self> {
         if config.entries.get() < 2 {
             return Err(Error::new(
@@ -436,7 +508,7 @@ impl UringBackend {
         let ring = IoUring::new(config.entries.get()).map_err(|e| {
             Error::new(setup_error(&e), "io_uring backend: setup failed").with_source(e)
         })?;
-        check_kernel(&ring)?;
+        let caps = check_kernel(&ring)?;
         let entries = ring.params().sq_entries();
         // Blocking on purpose: io_uring answers a read of a non-blocking descriptor with EAGAIN at
         // once instead of waiting for it.
@@ -454,6 +526,10 @@ impl UringBackend {
             capacity: config.queue_depth.get(),
             wake,
         });
+        #[cfg(test)]
+        let stats = Arc::new(UringStats::default());
+        #[cfg(test)]
+        let thread_stats = Arc::clone(&stats);
         let thread_inbox = Arc::clone(&inbox);
         let thread = std::thread::Builder::new()
             .name("nerofs-uring-0".to_owned())
@@ -462,7 +538,16 @@ impl UringBackend {
                 // The thread never unwinds by design; if it does, the ring state is dropped
                 // (leaking what the kernel may still use) and no request is left waiting forever.
                 let _ = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                    Ring::new(ring, entries, thread_inbox, panic_after).run();
+                    Ring::new(
+                        ring,
+                        entries,
+                        thread_inbox,
+                        caps,
+                        panic_after,
+                        #[cfg(test)]
+                        thread_stats,
+                    )
+                    .run();
                 }));
                 inbox.fail_remaining();
             })
@@ -473,6 +558,8 @@ impl UringBackend {
             inbox,
             thread: Some(thread),
             entries,
+            #[cfg(test)]
+            stats,
         })
     }
 
@@ -621,6 +708,119 @@ impl WakeBuf {
     }
 }
 
+/// Number of pre-registered fixed buffers for small transfers (R3-11).
+const FIXED_SLOTS: usize = 32;
+/// Size of each pre-registered fixed buffer (64 KiB; larger transfers fall back to heap buffers).
+const FIXED_SLOT_BYTES: usize = 64 * 1024;
+
+fn free_raw_bufs(bufs: Vec<*mut [u8]>) {
+    for raw in bufs {
+        // SAFETY: each pointer came from `Box::into_raw` in `FixedPool::try_new` and is freed
+        // exactly once, here, when no registered io_uring buffer still refers to it.
+        drop(unsafe { Box::from_raw(raw) });
+    }
+}
+
+/// Pool of heap-allocated, kernel-registered fixed buffers for `IORING_OP_READ_FIXED` and
+/// `IORING_OP_WRITE_FIXED` (R3-11). Intentionally has no `Drop` impl (matching `WakeBuf`): on
+/// abnormal unwind the ring may still reference the registered memory, so it is leaked rather
+/// than freed.
+struct FixedPool {
+    bufs: Vec<*mut [u8]>,
+    free: Vec<u16>,
+    in_use: usize,
+}
+
+impl FixedPool {
+    /// Allocates and registers [`FIXED_SLOTS`] buffers of [`FIXED_SLOT_BYTES`] bytes. Returns
+    /// `None` if registration fails (for example `ENOMEM` or `RLIMIT_MEMLOCK`).
+    fn try_new(ring: &IoUring) -> Option<Self> {
+        let mut bufs = Vec::with_capacity(FIXED_SLOTS);
+        let mut iovecs = Vec::with_capacity(FIXED_SLOTS);
+        let mut free = Vec::with_capacity(FIXED_SLOTS);
+        for i in 0..FIXED_SLOTS {
+            let Some(idx) = u16::try_from(i).ok() else {
+                free_raw_bufs(bufs);
+                return None;
+            };
+            let raw = Box::into_raw(vec![0u8; FIXED_SLOT_BYTES].into_boxed_slice());
+            iovecs.push(libc::iovec {
+                iov_base: raw.cast::<u8>().cast::<libc::c_void>(),
+                iov_len: FIXED_SLOT_BYTES,
+            });
+            bufs.push(raw);
+            free.push(idx);
+        }
+        // SAFETY: every iovec points to a live, heap-allocated, unmoved buffer in `bufs` of
+        // length `FIXED_SLOT_BYTES`; buffers stay live until `unregister_buffers` succeeds and
+        // `free_all` runs (or are leaked if the ring exits abnormally).
+        let registered = unsafe { ring.submitter().register_buffers(&iovecs) };
+        if registered.is_err() {
+            free_raw_bufs(bufs);
+            return None;
+        }
+        Some(Self {
+            bufs,
+            free,
+            in_use: 0,
+        })
+    }
+
+    fn acquire(&mut self) -> Option<u16> {
+        let idx = self.free.pop()?;
+        self.in_use += 1;
+        Some(idx)
+    }
+
+    fn release(&mut self, idx: u16) {
+        debug_assert!(self.in_use > 0);
+        debug_assert!(usize::from(idx) < self.bufs.len());
+        debug_assert!(!self.free.contains(&idx));
+        self.in_use = self.in_use.saturating_sub(1);
+        self.free.push(idx);
+    }
+
+    fn ptr(&self, idx: u16, offset: usize) -> Option<(*mut u8, usize)> {
+        let raw = *self.bufs.get(usize::from(idx))?;
+        let avail = FIXED_SLOT_BYTES.checked_sub(offset)?;
+        // SAFETY: `offset <= FIXED_SLOT_BYTES` is checked above and the slot allocation is
+        // `FIXED_SLOT_BYTES` bytes long.
+        Some((unsafe { raw.cast::<u8>().add(offset) }, avail))
+    }
+
+    fn copy_from_slice(&self, idx: u16, src: &[u8]) -> bool {
+        if src.len() > FIXED_SLOT_BYTES {
+            return false;
+        }
+        let Some((dst, _)) = self.ptr(idx, 0) else {
+            return false;
+        };
+        // SAFETY: slot `idx` is exclusively owned by the caller (no kernel op queued on it yet),
+        // `src.len() <= FIXED_SLOT_BYTES`, and `src` cannot alias the pool's private heap buffer.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+        true
+    }
+
+    fn copy_to_vec(&self, idx: u16, len: usize) -> Vec<u8> {
+        let n = len.min(FIXED_SLOT_BYTES);
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0u8; n];
+        if let Some((src, _)) = self.ptr(idx, 0) {
+            // SAFETY: slot `idx` is exclusively owned by the caller (its completion was reaped),
+            // `n <= FIXED_SLOT_BYTES`, and `out` is a fresh non-aliasing heap allocation.
+            unsafe { std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n) };
+        }
+        out
+    }
+
+    /// Frees every buffer; caller must ensure `in_use == 0` and `unregister_buffers` succeeded.
+    fn free_all(self) {
+        free_raw_bufs(self.bufs);
+    }
+}
+
 /// The ring thread's state.
 struct Ring {
     ring: IoUring,
@@ -631,6 +831,11 @@ struct Ring {
     ready: VecDeque<Op>,
     /// Syncs waiting for their barrier or their file's sync slot.
     waiting: Vec<WaitingSync>,
+    /// Whether the kernel supports `IORING_OP_FALLOCATE`.
+    has_fallocate: bool,
+    /// Registered fixed buffers for transfers `<= FIXED_SLOT_BYTES`; `None` if unsupported or
+    /// already unregistered on clean shutdown (leaked if dropped abnormally).
+    fixed: Option<FixedPool>,
     /// `None` once freed (normal exit) or leaked (abnormal exit with the read queued).
     wake_buf: Option<WakeBuf>,
     wake_armed: bool,
@@ -638,6 +843,8 @@ struct Ring {
     /// Test hook: panic after this many completions (abnormal-exit tests).
     panic_after: Option<u64>,
     completions: u64,
+    #[cfg(test)]
+    stats: Arc<UringStats>,
     /// Declared last: dropped after the ring.
     table: Table,
 }
@@ -664,22 +871,42 @@ fn inline(f: impl FnOnce()) {
 }
 
 impl Ring {
-    fn new(ring: IoUring, entries: u32, inbox: Arc<Inbox>, panic_after: Option<u64>) -> Self {
+    fn new(
+        ring: IoUring,
+        entries: u32,
+        inbox: Arc<Inbox>,
+        caps: KernelCaps,
+        panic_after: Option<u64>,
+        #[cfg(test)] stats: Arc<UringStats>,
+    ) -> Self {
         let limit = usize::try_from(entries)
             .unwrap_or(usize::MAX)
             .saturating_sub(1)
             .max(1);
+        let fixed = if caps.fixed_buffers {
+            FixedPool::try_new(&ring)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        stats
+            .has_fixed_buffers
+            .store(fixed.is_some(), Ordering::Release);
         Self {
             ring,
             limit,
             inbox,
             ready: VecDeque::new(),
             waiting: Vec::new(),
+            has_fallocate: caps.fallocate,
+            fixed,
             wake_buf: Some(WakeBuf::new()),
             wake_armed: false,
             closed: false,
             panic_after,
             completions: 0,
+            #[cfg(test)]
+            stats,
             table: Table::default(),
         }
     }
@@ -716,6 +943,12 @@ impl Ring {
         self.disarm_wake();
         if let Some(buf) = self.wake_buf.take() {
             buf.free();
+        }
+        if let Some(fixed) = self.fixed.take()
+            && fixed.in_use == 0
+            && self.ring.submitter().unregister_buffers().is_ok()
+        {
+            fixed.free_all();
         }
     }
 
@@ -786,14 +1019,30 @@ impl Ring {
                 len,
                 done,
             } => match file.raw_fd() {
-                Some(fd) => self.push(InFlight::Read {
-                    file,
-                    fd,
-                    offset,
-                    buf: vec![0; len],
-                    filled: 0,
-                    done,
-                }),
+                Some(fd) => {
+                    let fixed_slot = if len <= FIXED_SLOT_BYTES {
+                        self.fixed.as_mut().and_then(FixedPool::acquire)
+                    } else {
+                        None
+                    };
+                    let buf = if fixed_slot.is_some() {
+                        #[cfg(test)]
+                        self.stats.fixed_ops.fetch_add(1, Ordering::Relaxed);
+                        Vec::new()
+                    } else {
+                        vec![0; len]
+                    };
+                    self.push(InFlight::Read {
+                        file,
+                        fd,
+                        offset,
+                        buf,
+                        target_len: len,
+                        fixed_slot,
+                        filled: 0,
+                        done,
+                    });
+                }
                 None => inline(move || done.complete(file.exec_read(offset, len))),
             },
             Op::Write {
@@ -811,11 +1060,33 @@ impl Ring {
                         drop(guard);
                         done.complete(Ok(()));
                     } else {
+                        let data_len = data.len();
+                        let fixed_slot = if data_len <= FIXED_SLOT_BYTES {
+                            self.fixed.as_mut().and_then(FixedPool::acquire)
+                        } else {
+                            None
+                        };
+                        let (fixed_slot, data) = match (fixed_slot, &self.fixed) {
+                            (Some(slot), Some(pool)) if pool.copy_from_slice(slot, &data) => {
+                                #[cfg(test)]
+                                self.stats.fixed_ops.fetch_add(1, Ordering::Relaxed);
+                                (Some(slot), Vec::new())
+                            }
+                            (Some(slot), _) => {
+                                if let Some(pool) = self.fixed.as_mut() {
+                                    pool.release(slot);
+                                }
+                                (None, data)
+                            }
+                            (None, _) => (None, data),
+                        };
                         self.push(InFlight::Write {
                             file,
                             fd,
                             offset,
                             data,
+                            len: data_len,
+                            fixed_slot,
                             written: 0,
                             guard,
                             done,
@@ -864,10 +1135,29 @@ impl Ring {
                 len,
                 guard,
                 done,
-            } => inline(move || {
-                let _guard = guard;
-                done.complete(file.exec_allocate(offset, len));
-            }),
+            } => match file.raw_fd() {
+                Some(fd) if self.has_fallocate => {
+                    if let Err(e) = file.check_usable("allocate") {
+                        drop(guard);
+                        done.complete(Err(e));
+                    } else {
+                        #[cfg(test)]
+                        self.stats.fallocate_ops.fetch_add(1, Ordering::Relaxed);
+                        self.push(InFlight::Allocate {
+                            file,
+                            fd,
+                            offset,
+                            len,
+                            guard,
+                            done,
+                        });
+                    }
+                }
+                _ => inline(move || {
+                    let _guard = guard;
+                    done.complete(file.exec_allocate(offset, len));
+                }),
+            },
         }
     }
 
@@ -904,21 +1194,23 @@ impl Ring {
             // Cannot happen (the request was just stored); fail it rather than leave it counted
             // in flight forever (M-1).
             if let Some(op) = self.table.take(user_data) {
-                Self::fail(op, "io_uring backend: could not build the request");
+                self.fail(op, "io_uring backend: could not build the request");
             }
             return;
         };
         // The entry points into the request just stored in `self.table` (its buffer's heap
-        // allocation and its file, whose descriptor stays open while the `IoFile` lives: only a
-        // `std::fs::File` owned by the registration supplies one). The table keeps both, unmoved
-        // and unfreed, until `reap` takes the request out after its completion; if the thread
-        // ends with the request still in flight, `Table::drop` leaks both (R-1.7b-5).
+        // allocation, or a registered slot in `self.fixed` which stays pinned until
+        // `table.live == 0` and is leaked on abnormal exit) and its file, whose descriptor stays
+        // open while the `IoFile` lives (only a `std::fs::File` owned by the registration supplies
+        // one). The table keeps both, unmoved and unfreed, until `reap` takes the request out
+        // after its completion; if the thread ends with the request still in flight, `Table::drop`
+        // leaks both (R-1.7b-5).
         // SAFETY: as above, everything the entry refers to outlives its completion.
         let pushed = unsafe { self.ring.submission().push(&entry) };
         if pushed.is_err() {
             // Cannot happen (see above); fail the request rather than lose it.
             if let Some(op) = self.table.take(user_data) {
-                Self::fail(op, "the io_uring submission queue is full");
+                self.fail(op, "the io_uring submission queue is full");
             }
         }
     }
@@ -930,29 +1222,51 @@ impl Ring {
                 fd,
                 offset,
                 buf,
+                target_len,
+                fixed_slot,
                 filled,
                 ..
             } => {
                 let at = offset.checked_add(u64::try_from(*filled).ok()?)?;
-                let rest = buf.get_mut(*filled..)?;
-                let len = u32::try_from(rest.len()).unwrap_or(u32::MAX);
-                opcode::Read::new(types::Fd(*fd), rest.as_mut_ptr(), len)
-                    .offset(at)
-                    .build()
+                if let Some(slot) = *fixed_slot {
+                    let rem = target_len.checked_sub(*filled)?;
+                    let (ptr, avail) = self.fixed.as_ref()?.ptr(slot, *filled)?;
+                    let len = u32::try_from(rem.min(avail)).unwrap_or(u32::MAX);
+                    opcode::ReadFixed::new(types::Fd(*fd), ptr, len, slot)
+                        .offset(at)
+                        .build()
+                } else {
+                    let rest = buf.get_mut(*filled..)?;
+                    let len = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+                    opcode::Read::new(types::Fd(*fd), rest.as_mut_ptr(), len)
+                        .offset(at)
+                        .build()
+                }
             }
             InFlight::Write {
                 fd,
                 offset,
                 data,
+                len: total_len,
+                fixed_slot,
                 written,
                 ..
             } => {
                 let at = offset.checked_add(u64::try_from(*written).ok()?)?;
-                let rest = data.get(*written..)?;
-                let len = u32::try_from(rest.len()).unwrap_or(u32::MAX);
-                opcode::Write::new(types::Fd(*fd), rest.as_ptr(), len)
-                    .offset(at)
-                    .build()
+                if let Some(slot) = *fixed_slot {
+                    let rem = total_len.checked_sub(*written)?;
+                    let (ptr, avail) = self.fixed.as_ref()?.ptr(slot, *written)?;
+                    let len = u32::try_from(rem.min(avail)).unwrap_or(u32::MAX);
+                    opcode::WriteFixed::new(types::Fd(*fd), ptr.cast_const(), len, slot)
+                        .offset(at)
+                        .build()
+                } else {
+                    let rest = data.get(*written..)?;
+                    let len = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+                    opcode::Write::new(types::Fd(*fd), rest.as_ptr(), len)
+                        .offset(at)
+                        .build()
+                }
             }
             InFlight::Sync { fd, kind, .. } => {
                 let sync = opcode::Fsync::new(types::Fd(*fd));
@@ -960,6 +1274,16 @@ impl Ring {
                     SyncKind::Data => sync.flags(types::FsyncFlags::DATASYNC).build(),
                     SyncKind::All => sync.build(),
                 }
+            }
+            InFlight::Allocate {
+                fd, offset, len, ..
+            } => {
+                // Match `std::fs::File` HostFile::allocate in backend.rs: KEEP_SIZE preserves size.
+                let mode = i32::try_from(rustix::fs::FallocateFlags::KEEP_SIZE.bits()).unwrap_or(1);
+                opcode::Fallocate::new(types::Fd(*fd), *len)
+                    .offset(*offset)
+                    .mode(mode)
+                    .build()
             }
         };
         Some(entry.user_data(user_data))
@@ -1033,18 +1357,38 @@ impl Ring {
                 fd,
                 offset,
                 mut buf,
+                target_len,
+                fixed_slot,
                 filled,
                 done,
             } => {
                 if res < 0 && !is_eintr(res) {
+                    if let (Some(slot), Some(pool)) = (fixed_slot, self.fixed.as_mut()) {
+                        pool.release(slot);
+                    }
                     // EAGAIN included: descriptors are blocking (I-4), so it is a real error.
                     done.complete(Err(io_error("read", errno_of(res), Stage::Other)));
                     return;
                 }
-                let filled = filled.saturating_add(usize::try_from(res).unwrap_or(0));
-                if res == 0 || filled >= buf.len() {
-                    buf.truncate(filled);
-                    done.complete(Ok(buf));
+                let filled = filled
+                    .saturating_add(usize::try_from(res).unwrap_or(0))
+                    .min(target_len);
+                if res == 0 || filled >= target_len {
+                    let out = if let Some(slot) = fixed_slot {
+                        let data = self
+                            .fixed
+                            .as_ref()
+                            .map(|pool| pool.copy_to_vec(slot, filled.min(target_len)))
+                            .unwrap_or_default();
+                        if let Some(pool) = self.fixed.as_mut() {
+                            pool.release(slot);
+                        }
+                        data
+                    } else {
+                        buf.truncate(filled);
+                        buf
+                    };
+                    done.complete(Ok(out));
                     return;
                 }
                 self.push(InFlight::Read {
@@ -1052,6 +1396,8 @@ impl Ring {
                     fd,
                     offset,
                     buf,
+                    target_len,
+                    fixed_slot,
                     filled,
                     done,
                 });
@@ -1061,16 +1407,24 @@ impl Ring {
                 fd,
                 offset,
                 data,
+                len,
+                fixed_slot,
                 written,
                 guard,
                 done,
             } => {
                 if res < 0 && !is_eintr(res) {
+                    if let (Some(slot), Some(pool)) = (fixed_slot, self.fixed.as_mut()) {
+                        pool.release(slot);
+                    }
                     drop(guard);
                     done.complete(Err(io_error("write", errno_of(res), Stage::Other)));
                     return;
                 }
                 if res == 0 {
+                    if let (Some(slot), Some(pool)) = (fixed_slot, self.fixed.as_mut()) {
+                        pool.release(slot);
+                    }
                     drop(guard);
                     done.complete(Err(io_error(
                         "write",
@@ -1080,7 +1434,10 @@ impl Ring {
                     return;
                 }
                 let written = written.saturating_add(usize::try_from(res).unwrap_or(0));
-                if written >= data.len() {
+                if written >= len {
+                    if let (Some(slot), Some(pool)) = (fixed_slot, self.fixed.as_mut()) {
+                        pool.release(slot);
+                    }
                     drop(guard);
                     done.complete(Ok(()));
                     return;
@@ -1090,6 +1447,8 @@ impl Ring {
                     fd,
                     offset,
                     data,
+                    len,
+                    fixed_slot,
                     written,
                     guard,
                     done,
@@ -1113,15 +1472,60 @@ impl Ring {
                     done.complete(Ok(()));
                 }
             }
+            InFlight::Allocate {
+                file,
+                fd,
+                offset,
+                len,
+                guard,
+                done,
+            } => {
+                if is_eintr(res) {
+                    self.push(InFlight::Allocate {
+                        file,
+                        fd,
+                        offset,
+                        len,
+                        guard,
+                        done,
+                    });
+                } else if res < 0 && res.saturating_neg() == Errno::OPNOTSUPP.raw_os_error() {
+                    inline(move || {
+                        let _guard = guard;
+                        done.complete(file.exec_allocate(offset, len));
+                    });
+                } else if res < 0 {
+                    drop(guard);
+                    done.complete(Err(io_error("allocate", errno_of(res), Stage::Other)));
+                } else {
+                    drop(guard);
+                    done.complete(Ok(()));
+                }
+            }
         }
     }
 
     /// Fails a request that could not be submitted.
-    fn fail(op: InFlight, why: &'static str) {
+    fn fail(&mut self, op: InFlight, why: &'static str) {
         let err = Error::new(ErrorKind::Io, why);
         match op {
-            InFlight::Read { done, .. } => done.complete(Err(err)),
-            InFlight::Write { guard, done, .. } => {
+            InFlight::Read {
+                fixed_slot, done, ..
+            } => {
+                if let (Some(slot), Some(pool)) = (fixed_slot, self.fixed.as_mut()) {
+                    pool.release(slot);
+                }
+                done.complete(Err(err));
+            }
+            InFlight::Write {
+                fixed_slot,
+                guard,
+                done,
+                ..
+            } => {
+                if let (Some(slot), Some(pool)) = (fixed_slot, self.fixed.as_mut()) {
+                    pool.release(slot);
+                }
                 drop(guard);
                 done.complete(Err(err));
             }
@@ -1130,6 +1534,10 @@ impl Ring {
             } => {
                 file.mark_failed();
                 drop(claim);
+                done.complete(Err(err));
+            }
+            InFlight::Allocate { guard, done, .. } => {
+                drop(guard);
                 done.complete(Err(err));
             }
         }

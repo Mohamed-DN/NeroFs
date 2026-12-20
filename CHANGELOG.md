@@ -196,3 +196,18 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   two-VM Proxmox LAN validation (500-file tree + 2 GiB SHA-256 across `nconnect=4`, `fio` LAN
   benchmarks, root `pjdfstest`, 205/205 `SIGKILL` crash/recovery cycles). Evidence:
   `plan/phase-2/reports/mini-beta-evidence.md`.
+- 2026-12-20 — Phase 4 modernization (`R3-11`, `R3-08`, and CI flake fix):
+  - `nerofs-storage` (`uring.rs`, feature `io-uring`): probed optional `IORING_OP_FALLOCATE`
+    (`FALLOC_FL_KEEP_SIZE`, `EINTR` retry, `EOPNOTSUPP` inline fallback, INV-2 leak/fail on
+    abnormal unwind) and `FixedPool` (32 × 64 KiB registered fixed buffers for `IORING_OP_READ_FIXED`
+    / `IORING_OP_WRITE_FIXED`, graceful fallback on `RLIMIT_MEMLOCK` refusal, pool exhaustion, or
+    transfers > 64 KiB). Release 4 KiB QD=32 buffered microbenchmark on the lab VM confirmed
+    multi-threaded `BlockingPool` remains faster on warm page cache (`79.6–101.0k` write /
+    `395–528k` read IOPS vs `77.4–81.0k` / `287–298k` IOPS), keeping `io-uring` opt-in (ADR-0003).
+  - `nerofs-advisor`: added `hdrhistogram = "7.6.0"` (`default-features = false`, MIT OR Apache-2.0)
+    to `bench.fsync` (`summarise`), adding backward-compatible optional `p95_us` and `p999_us`
+    fields to `FsyncResult` (schema 1, omitted when `None`), bucket-upper-bound clamping to
+    `max_ns`, fallback on record error, and 8-column Markdown reporting.
+  - Fixed `aarch64` CI timing flake in `crates/nerofs-advisor/tests/safety.rs`
+    (`the_workload_stops_at_the_cap_and_reports_it` now lets the 256 KiB cap stop the workload
+    deterministically instead of racing a 1.5 s sleep).

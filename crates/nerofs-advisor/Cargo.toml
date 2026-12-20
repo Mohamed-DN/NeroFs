@@ -23,6 +23,8 @@ path = "src/main.rs"
 nerofs-core = { path = "../nerofs-core" }
 # Same CRC32C implementation as the journal, so bench.checksum measures what the journal uses.
 crc32c = "=0.6.9"
+# High dynamic range tail-latency histograms for bench.fsync (R3-08; MIT OR Apache-2.0).
+hdrhistogram = { version = "7.6.0", default-features = false }
 # Single-shot fdatasync (no EINTR retry), as the journal does (R-1.8-5), plus stat/statvfs/fadvise.
 rustix = { version = "1.1.6", features = ["fs"] }
 serde = { version = "1.0.229", features = ["derive"] }

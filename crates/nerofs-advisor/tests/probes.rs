@@ -486,3 +486,90 @@ fn snapshot_of_an_empty_tree_has_no_counters() {
     assert!(s.stat.is_none() && s.psi_cpu.is_none() && s.disks.is_none() && s.vmstat.is_none());
     assert!(s.meminfo.is_none() && s.net.is_none() && s.softirqs.is_none());
 }
+
+#[test]
+fn summarise_uses_hdrhistogram_and_is_schema1_compatible() {
+    use nerofs_advisor::facts::{Facts, FsyncResult, Probed};
+    use nerofs_advisor::probe::bench::summarise;
+    use nerofs_advisor::report::{Report, RunInfo, render_markdown};
+
+    // Empty slice produces zeros and None for optional tail percentiles.
+    let empty = summarise("journal", &[], 1.0);
+    assert_eq!(empty.iterations, 0);
+    assert_eq!(empty.p95_us, None);
+    assert_eq!(empty.p999_us, None);
+
+    // Single-element and extreme u64::MAX samples never drop or invert quantiles.
+    let single = summarise("journal", &[42_000], 1.0);
+    assert_eq!(single.iterations, 1);
+    assert!(
+        single.p50_us <= single.p95_us.expect("p95")
+            && single.p95_us.expect("p95") <= single.p99_us
+            && single.p99_us <= single.p999_us.expect("p99.9")
+            && single.p999_us.expect("p99.9") <= single.max_us
+    );
+    let huge = summarise("journal", &[u64::MAX], 1.0);
+    let huge_us = u64::MAX as f64 / 1000.0;
+    assert!((huge.max_us - huge_us).abs() / huge_us < 1e-6);
+    assert!((huge.p99_us - huge_us).abs() / huge_us < 1e-3);
+    assert!(huge.p99_us <= huge.max_us);
+
+    // 1000 samples from 1 us to 1000 us.
+    let samples_ns: Vec<u64> = (1u64..=1000).map(|us| us * 1000).collect();
+    let r = summarise("journal", &samples_ns, 2.0);
+    assert_eq!(r.iterations, 1000);
+    let p95 = r.p95_us.expect("p95_us populated");
+    let p999 = r.p999_us.expect("p999_us populated");
+    assert!(
+        r.p50_us <= p95 && p95 <= r.p99_us && r.p99_us <= p999 && p999 <= r.max_us,
+        "non-monotonic percentiles: p50={} p95={} p99={} p99.9={} max={}",
+        r.p50_us,
+        p95,
+        r.p99_us,
+        p999,
+        r.max_us
+    );
+    assert!((r.p50_us - 500.0).abs() <= 5.0, "p50={}", r.p50_us);
+    assert!((p95 - 950.0).abs() <= 10.0, "p95={p95}");
+    assert!((r.p99_us - 990.0).abs() <= 10.0, "p99={}", r.p99_us);
+    assert!((p999 - 999.0).abs() <= 10.0, "p99.9={p999}");
+    assert!((r.ops_per_s - 500.0).abs() < 1e-6);
+
+    // Backward-compatible deserialization of legacy schema-1 JSON without p95_us/p999_us.
+    let legacy_json = r#"{"store":"journal","iterations":1000,"block_bytes":4096,"p50_us":1500.0,"p99_us":3000.0,"max_us":5000.0,"mean_us":1600.0,"ops_per_s":625.0}"#;
+    let legacy: FsyncResult = serde_json::from_str(legacy_json).expect("legacy parse");
+    assert_eq!(legacy.p95_us, None);
+    assert_eq!(legacy.p999_us, None);
+    // Optional None fields are omitted on re-serialization.
+    let reencoded = serde_json::to_string(&legacy).expect("serialize");
+    assert!(!reencoded.contains("p95_us"));
+    assert!(!reencoded.contains("p999_us"));
+
+    // Markdown table renders both populated values and "-" for legacy None values.
+    let facts = Facts {
+        fsync: Probed::Ok(vec![r, legacy]),
+        ..Facts::default()
+    };
+    let report = Report::new(
+        RunInfo {
+            mode: "run".to_owned(),
+            label: None,
+            duration_secs: Some(5),
+            interval_secs: Some(1),
+            stores: vec!["journal".to_owned()],
+            max_bytes: None,
+            workload: None,
+            thresholds_file: false,
+        },
+        facts,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        "2026-12-20T00:00:00Z".to_owned(),
+    );
+    let md = render_markdown(&report);
+    assert!(md.contains(
+        "| Store | fsync p50 us | p95 us | p99 us | p99.9 us | max us | ops/s | iterations |"
+    ));
+    assert!(md.contains("| journal | 1500.0 | - | 3000.0 | - | 5000.0 | 625.0 | 1000 |"));
+}
