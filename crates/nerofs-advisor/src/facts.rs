@@ -373,8 +373,14 @@ pub struct FsyncResult {
     pub block_bytes: u64,
     /// Median latency in microseconds.
     pub p50_us: f64,
+    /// 95th percentile latency in microseconds (`HdrHistogram`), when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_us: Option<f64>,
     /// 99th percentile latency in microseconds.
     pub p99_us: f64,
+    /// 99.9th percentile latency in microseconds (`HdrHistogram`), when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p999_us: Option<f64>,
     /// Slowest operation in microseconds.
     pub max_us: f64,
     /// Mean latency in microseconds.

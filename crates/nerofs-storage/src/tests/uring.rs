@@ -550,3 +550,115 @@ fn a_ring_thread_that_dies_leaves_no_waiter_hanging_and_fails_what_it_held() {
     assert!(file.is_failed());
     assert!(b.write_at(ctx(), &file, 0, vec![2]).is_err());
 }
+
+#[test]
+fn allocate_runs_through_the_ring_and_keeps_file_size() {
+    let b = ring(8, 16);
+    let host = tempfile::tempfile().unwrap();
+    let file = IoFile::new(host.try_clone().unwrap());
+    b.write_at(ctx(), &file, 0, b"keep-size".to_vec())
+        .unwrap()
+        .wait()
+        .unwrap();
+    b.allocate(ctx(), &file, 0, 1 << 20)
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(host_bytes(&host), b"keep-size");
+    assert!(
+        b.fallocate_ops() > 0,
+        "expected IORING_OP_FALLOCATE to be used on this Linux kernel"
+    );
+
+    // Failed file rejects allocate with ReadOnly.
+    let (_reader, bad) = pipe_file();
+    assert_eq!(
+        kind(b.sync(ctx(), &bad, SyncKind::Data).unwrap().wait()),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        kind(b.allocate(ctx(), &bad, 0, 4096).unwrap().wait()),
+        ErrorKind::ReadOnly
+    );
+}
+
+#[test]
+fn fixed_buffers_round_trip_small_and_fall_back_for_large_and_exhaustion() {
+    let b = ring(128, 128);
+    let host = tempfile::tempfile().unwrap();
+    let file = IoFile::new(host.try_clone().unwrap());
+
+    // Small transfer (<= 64 KiB): exercises registered fixed buffers.
+    let small = pattern(64 * 1024, 11);
+    b.write_at(ctx(), &file, 0, small.clone())
+        .unwrap()
+        .wait()
+        .unwrap();
+    let got_small = b
+        .read_at(ctx(), &file, 0, small.len())
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(got_small, small);
+    let after_small = b.fixed_ops();
+    let has_fixed = b.has_fixed_buffers();
+    if has_fixed {
+        assert!(
+            after_small > 0,
+            "expected fixed buffers to be used for <= 64 KiB transfers"
+        );
+    } else {
+        // Under tight RLIMIT_MEMLOCK with many parallel test rings, registration falls back cleanly.
+        assert_eq!(after_small, 0);
+    }
+
+    // Large transfer (> 64 KiB): falls back cleanly to heap buffers.
+    let large = pattern(128 * 1024 + 13, 29);
+    b.write_at(ctx(), &file, 64 * 1024, large.clone())
+        .unwrap()
+        .wait()
+        .unwrap();
+    let got_large = b
+        .read_at(ctx(), &file, 64 * 1024, large.len())
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(got_large, large);
+    assert_eq!(
+        b.fixed_ops(),
+        after_small,
+        "transfers > 64 KiB must fall back to regular buffers"
+    );
+
+    // Burst exceeding FIXED_SLOTS (32): mixes fixed slots and heap fallback concurrently.
+    let base = 512 * 1024u64;
+    let count = 64usize;
+    let writes: Vec<_> = (0..count)
+        .map(|i| {
+            b.write_at(
+                ctx(),
+                &file,
+                base + (i * 4096) as u64,
+                pattern(4096, i as u8),
+            )
+            .unwrap()
+        })
+        .collect();
+    for w in writes {
+        w.wait().unwrap();
+    }
+    let reads: Vec<_> = (0..count)
+        .map(|i| {
+            b.read_at(ctx(), &file, base + (i * 4096) as u64, 4096)
+                .unwrap()
+        })
+        .collect();
+    for (i, r) in reads.into_iter().enumerate() {
+        assert_eq!(r.wait().unwrap(), pattern(4096, i as u8), "slot {i}");
+    }
+    if has_fixed {
+        assert!(b.fixed_ops() > after_small);
+    } else {
+        assert_eq!(b.fixed_ops(), 0);
+    }
+}

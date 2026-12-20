@@ -14,7 +14,7 @@ publish.workspace = true
 # dev-dependencies may enable it (scripts/check-crate-graph.sh).
 test-util = []
 # The io_uring backend (ADR-0003: opt-in; WP-1.7b). Linux only; the only `unsafe` module.
-io-uring = ["dep:io-uring"]
+io-uring = ["dep:io-uring", "dep:libc"]
 
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
@@ -26,6 +26,8 @@ nerofs-core = { path = "../nerofs-core" }
 rustix = { version = "1.1.6", features = ["fs", "process", "event"] }
 # io_uring binding (tokio-rs, MIT OR Apache-2.0); pre-1.0, so pinned with `=` (R-1.7b-1).
 io-uring = { version = "=0.7.17", optional = true }
+# `iovec` for io_uring registered fixed buffers (R3-11); already in Cargo.lock, pre-1.0 pinned.
+libc = { version = "=0.2.191", optional = true }
 
 [dev-dependencies]
 nerofs-core = { path = "../nerofs-core", features = ["test-util"] }

@@ -66,24 +66,58 @@ pub fn percentile(sorted: &[f64], p: f64) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Summarises latencies given in nanoseconds.
+/// Summarises latencies given in nanoseconds using an `HdrHistogram` (3 significant figures).
 #[must_use]
 pub fn summarise(store: &str, latencies_ns: &[u64], elapsed_secs: f64) -> FsyncResult {
-    let mut us: Vec<f64> = latencies_ns.iter().map(|n| *n as f64 / 1000.0).collect();
-    us.sort_by(f64::total_cmp);
-    let n = us.len() as f64;
+    if latencies_ns.is_empty() {
+        return FsyncResult {
+            store: store.to_owned(),
+            iterations: 0,
+            block_bytes: BLOCK_BYTES,
+            p50_us: 0.0,
+            p95_us: None,
+            p99_us: 0.0,
+            p999_us: None,
+            max_us: 0.0,
+            mean_us: 0.0,
+            ops_per_s: 0.0,
+        };
+    }
+    let n = latencies_ns.len() as f64;
+    let sum_ns: u128 = latencies_ns.iter().map(|&v| u128::from(v)).sum();
+    let max_ns = latencies_ns.iter().copied().max().unwrap_or(0);
+    let sorted_fallback = || {
+        let mut us: Vec<f64> = latencies_ns.iter().map(|v| *v as f64 / 1000.0).collect();
+        us.sort_by(f64::total_cmp);
+        (
+            percentile(&us, 50.0),
+            Some(percentile(&us, 95.0)),
+            percentile(&us, 99.0),
+            Some(percentile(&us, 99.9)),
+        )
+    };
+    let (p50_us, p95_us, p99_us, p999_us) = match hdrhistogram::Histogram::<u64>::new(3) {
+        Ok(mut hist) => {
+            if latencies_ns.iter().all(|&ns| hist.record(ns).is_ok()) {
+                // Clamp bucket-upper-bound quantiles to `max_ns` so `p99 <= max` always holds.
+                let q_us = |q: f64| hist.value_at_quantile(q).min(max_ns) as f64 / 1000.0;
+                (q_us(0.50), Some(q_us(0.95)), q_us(0.99), Some(q_us(0.999)))
+            } else {
+                sorted_fallback()
+            }
+        }
+        Err(_) => sorted_fallback(),
+    };
     FsyncResult {
         store: store.to_owned(),
         iterations: latencies_ns.len() as u64,
         block_bytes: BLOCK_BYTES,
-        p50_us: percentile(&us, 50.0),
-        p99_us: percentile(&us, 99.0),
-        max_us: us.last().copied().unwrap_or(0.0),
-        mean_us: if n > 0.0 {
-            us.iter().sum::<f64>() / n
-        } else {
-            0.0
-        },
+        p50_us,
+        p95_us,
+        p99_us,
+        p999_us,
+        max_us: max_ns as f64 / 1000.0,
+        mean_us: (sum_ns as f64 / n) / 1000.0,
         ops_per_s: if elapsed_secs > 0.0 {
             n / elapsed_secs
         } else {

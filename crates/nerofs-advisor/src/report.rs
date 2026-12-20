@@ -772,15 +772,17 @@ fn render_facts(s: &mut String, f: &Facts) {
     if let Some(rows) = f.fsync.get() {
         let _ = writeln!(
             s,
-            "| Store | fsync p50 us | p99 us | max us | ops/s | iterations |\n|---|---|---|---|---|---|"
+            "| Store | fsync p50 us | p95 us | p99 us | p99.9 us | max us | ops/s | iterations |\n|---|---|---|---|---|---|---|---|"
         );
         for r in rows {
             let _ = writeln!(
                 s,
-                "| {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} |",
                 r.store,
                 f1(r.p50_us),
+                r.p95_us.map_or_else(|| "-".to_owned(), f1),
                 f1(r.p99_us),
+                r.p999_us.map_or_else(|| "-".to_owned(), f1),
                 f1(r.max_us),
                 f1(r.ops_per_s),
                 r.iterations
