@@ -19,15 +19,18 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use nerofs_core::id::{InodeId, Lsn};
+use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
 use nerofs_metadata::schema::{
-    CookieEntry, Dirent, FileType, InodeRecord, alloc_key, checkpoint_key, cookie_key, dirent_key,
-    encode_data_lsn, encode_limit, format_key, inode_key,
+    CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord, alloc_key,
+    checkpoint_key, cookie_key, dirent_key, domain_key, encode_data_lsn, encode_limit,
+    encrypted_dirent_key, format_key, inode_key, open_domain_name, open_domain_symlink,
+    open_meta_value, seal_domain_name, seal_domain_symlink, seal_meta_value,
 };
 
+use crate::crypto::DatasetCrypto;
 use crate::record::{self, EngineEffect, Record};
 
 /// One data effect of a record, borrowing the record's bytes (mirrors
@@ -92,51 +95,144 @@ pub(crate) type Kv = (Vec<u8>, Option<Vec<u8>>);
 
 /// The keys and values (`None` = delete) of one engine effect: one, or two for a directory entry
 /// (the `D` key and its `R` cookie-index key).
-pub(crate) fn effect_kvs(e: &EngineEffect) -> Result<Vec<Kv>> {
+pub(crate) fn effect_kvs(e: &EngineEffect, crypto: Option<&DatasetCrypto>) -> Result<Vec<Kv>> {
     Ok(match e {
         EngineEffect::PutFormat(v) => vec![(format_key(), Some(v.clone()))],
+        EngineEffect::PutDomain(dom, v) => {
+            let key = domain_key(*dom);
+            let val = if let Some(c) = crypto {
+                c.with_rng(|rng| {
+                    seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, v, rng)
+                })?
+            } else {
+                v.clone()
+            };
+            vec![(key, Some(val))]
+        }
         EngineEffect::PutAllocLimit(l) => vec![(alloc_key(), Some(encode_limit(*l).to_vec()))],
         EngineEffect::PutCheckpoint(k) => vec![(
             checkpoint_key(),
             Some(encode_data_lsn(Lsn::new(*k)).to_vec()),
         )],
-        EngineEffect::PutInode(id, v) => vec![(inode_key(*id), Some(v.clone()))],
+        EngineEffect::PutInode(id, v) => {
+            let key = inode_key(*id);
+            let val = if let Some(c) = crypto {
+                let mut plain = v.clone();
+                if plain.get(1).copied() == Some(FileType::Symlink.as_u8()) {
+                    let mut ino = InodeRecord::decode(&plain)?;
+                    if !ino.target_encrypted
+                        && let Some(target) = &ino.target
+                    {
+                        let sub = c.domain_subkeys(ino.domain_id, ino.key_epoch)?;
+                        let sealed_sym = c.with_rng(|rng| {
+                            seal_domain_symlink(
+                                &sub.data,
+                                c.dataset_id(),
+                                ino.domain_id,
+                                ino.key_epoch,
+                                *id,
+                                target,
+                                rng,
+                            )
+                        })?;
+                        ino.target = Some(sealed_sym);
+                        ino.target_encrypted = true;
+                        plain = ino.encode();
+                    }
+                }
+                c.with_rng(|rng| {
+                    seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &plain, rng)
+                })?
+            } else {
+                v.clone()
+            };
+            vec![(key, Some(val))]
+        }
         EngineEffect::DeleteInode(id) => vec![(inode_key(*id), None)],
         EngineEffect::PutDirent {
             parent,
+            parent_domain,
+            parent_key_epoch,
             name,
             child,
             file_type,
             cookie,
         } => {
             let file_type = FileType::from_u8(*file_type)?;
-            let dirent = Dirent {
-                child: *child,
-                file_type,
-                cookie: *cookie,
-            };
-            let entry = CookieEntry {
-                child: *child,
-                file_type,
-                name: name.clone(),
-            };
-            vec![
-                (dirent_key(*parent, name)?, Some(dirent.encode().to_vec())),
-                (cookie_key(*parent, *cookie), Some(entry.encode())),
-            ]
+            if let Some(c) = crypto {
+                let sub = c.domain_subkeys(*parent_domain, *parent_key_epoch)?;
+                let enc_name = c.with_rng(|rng| {
+                    seal_domain_name(
+                        &sub.name,
+                        c.dataset_id(),
+                        *parent_domain,
+                        *parent_key_epoch,
+                        *parent,
+                        name,
+                        rng,
+                    )
+                })?;
+                let dkey = encrypted_dirent_key(*parent, &sub.name, name);
+                let dirent = EncryptedDirent {
+                    child: *child,
+                    file_type,
+                    cookie: *cookie,
+                    enc_name: enc_name.clone(),
+                };
+                let entry = EncryptedCookieEntry {
+                    child: *child,
+                    file_type,
+                    enc_name,
+                };
+                vec![
+                    (dkey, Some(dirent.encode())),
+                    (cookie_key(*parent, *cookie), Some(entry.encode())),
+                ]
+            } else {
+                let dirent = Dirent {
+                    child: *child,
+                    file_type,
+                    cookie: *cookie,
+                };
+                let entry = CookieEntry {
+                    child: *child,
+                    file_type,
+                    name: name.clone(),
+                };
+                vec![
+                    (dirent_key(*parent, name)?, Some(dirent.encode().to_vec())),
+                    (cookie_key(*parent, *cookie), Some(entry.encode())),
+                ]
+            }
         }
         EngineEffect::DeleteDirent {
             parent,
+            parent_domain,
+            parent_key_epoch,
             name,
             cookie,
-        } => vec![
-            (dirent_key(*parent, name)?, None),
-            (cookie_key(*parent, *cookie), None),
-        ],
+        } => {
+            let dkey = if let Some(c) = crypto {
+                let sub = c.domain_subkeys(*parent_domain, *parent_key_epoch)?;
+                encrypted_dirent_key(*parent, &sub.name, name)
+            } else {
+                dirent_key(*parent, name)?
+            };
+            vec![(dkey, None), (cookie_key(*parent, *cookie), None)]
+        }
         EngineEffect::DeleteCookie { parent, cookie } => {
             vec![(cookie_key(*parent, *cookie), None)]
         }
     })
+}
+
+/// Computes all KV mutations for `record` once (avoiding re-encrypting on prune or apply).
+pub(crate) fn record_kvs(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<Vec<Kv>> {
+    let mut kvs = Vec::new();
+    for e in engine_effects(record) {
+        kvs.extend(effect_kvs(&e, crypto)?);
+    }
+    Ok(kvs)
 }
 
 /// Memory charged to the pending bound for every record on top of its payload (R-1.8-6/VF-2).
@@ -174,6 +270,8 @@ pub(crate) fn charged(record: &Record, payload_len: usize) -> u64 {
 pub(crate) struct Pending {
     pub(crate) lsn: Lsn,
     pub(crate) record: Arc<Record>,
+    /// Precomputed engine KV writes (same encrypted bytes seen by overlay readers and applier).
+    pub(crate) kvs: Arc<Vec<Kv>>,
     /// What [`charged`] returned for the record (what counts against the pending bound).
     pub(crate) bytes: u64,
     /// When it was logged (monotonic), for the flush interval.
@@ -201,12 +299,8 @@ impl Overlay {
                 "overlay: records must arrive in increasing LSN order",
             ));
         }
-        let mut kvs = Vec::new();
-        for e in engine_effects(&p.record) {
-            kvs.extend(effect_kvs(&e)?);
-        }
-        for (k, v) in kvs {
-            self.keys.insert(k, (p.lsn, v));
+        for (k, v) in p.kvs.iter() {
+            self.keys.insert(k.clone(), (p.lsn, v.clone()));
         }
         let mut ids: Vec<InodeId> = data_ops(&p.record).iter().map(DataOp::id).collect();
         ids.dedup();
@@ -230,14 +324,9 @@ impl Overlay {
             let Some(p) = self.queue.pop_front() else {
                 break;
             };
-            // PERF (1.7): the keys are recomputed (inode images re-encoded) for every pruned record;
-            // keeping them from `insert` would avoid the second encoding.
-            for e in engine_effects(&p.record) {
-                // A key that no longer maps (cannot happen: it was inserted) is skipped.
-                for (k, _) in effect_kvs(&e).unwrap_or_default() {
-                    if self.keys.get(&k).is_some_and(|(lsn, _)| *lsn <= applied) {
-                        self.keys.remove(&k);
-                    }
+            for (k, _) in p.kvs.iter() {
+                if self.keys.get(k).is_some_and(|(lsn, _)| *lsn <= applied) {
+                    self.keys.remove(k);
                 }
             }
             for op in data_ops(&p.record) {
@@ -360,22 +449,116 @@ impl<R: ReadTxn> ReadTxn for View<'_, R> {
     }
 }
 
-/// The inode record of `id`, if it exists.
-pub(crate) fn get_inode<R: ReadTxn>(r: &R, id: InodeId) -> Result<Option<InodeRecord>> {
-    r.get(&inode_key(id))?
-        .map(|v| InodeRecord::decode(&v))
-        .transpose()
+/// The inode record of `id`, if it exists (decrypted when `crypto` is `Some`).
+pub(crate) fn get_inode<R: ReadTxn>(
+    r: &R,
+    id: InodeId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<InodeRecord>> {
+    let key = inode_key(id);
+    let Some(raw) = r.get(&key)? else {
+        return Ok(None);
+    };
+    let plain = if let Some(c) = crypto {
+        open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &raw)?
+    } else {
+        raw
+    };
+    let mut inode = InodeRecord::decode(&plain)?;
+    if inode.target_encrypted {
+        let Some(c) = crypto else {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "encrypted symlink target requires dataset keys",
+            ));
+        };
+        let Some(sealed) = &inode.target else {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "encrypted symlink inode missing target",
+            ));
+        };
+        let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
+        let (_ep, pt) =
+            open_domain_symlink(&sub.data, c.dataset_id(), inode.domain_id, id, sealed)?;
+        if u64::try_from(pt.len()).ok() != Some(inode.size) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "decrypted symlink target length does not match inode size",
+            ));
+        }
+        inode.target = Some(pt);
+        inode.target_encrypted = false;
+    }
+    Ok(Some(inode))
 }
 
 /// The entry `name` of directory `parent`, if it exists.
 pub(crate) fn get_dirent<R: ReadTxn>(
     r: &R,
     parent: InodeId,
+    parent_domain: DomainId,
+    parent_key_epoch: KeyEpoch,
     name: &[u8],
+    crypto: Option<&DatasetCrypto>,
 ) -> Result<Option<Dirent>> {
-    r.get(&dirent_key(parent, name)?)?
-        .map(|v| Dirent::decode(&v))
-        .transpose()
+    if let Some(c) = crypto {
+        let sub = c.domain_subkeys(parent_domain, parent_key_epoch)?;
+        let key = encrypted_dirent_key(parent, &sub.name, name);
+        let Some(raw) = r.get(&key)? else {
+            return Ok(None);
+        };
+        let ed = EncryptedDirent::decode(&raw)?;
+        Ok(Some(Dirent {
+            child: ed.child,
+            file_type: ed.file_type,
+            cookie: ed.cookie,
+        }))
+    } else {
+        r.get(&dirent_key(parent, name)?)?
+            .map(|v| Dirent::decode(&v))
+            .transpose()
+    }
+}
+
+/// Decodes a cookie-index value (`R` prefix), decrypting the name when `crypto` is `Some`.
+pub(crate) fn decode_cookie_entry(
+    raw: &[u8],
+    parent: InodeId,
+    parent_domain: DomainId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<CookieEntry> {
+    if let Some(c) = crypto {
+        let ec = EncryptedCookieEntry::decode(raw)?;
+        let ep = if ec.enc_name.len() >= 12 {
+            KeyEpoch::from_be_bytes([
+                ec.enc_name[8],
+                ec.enc_name[9],
+                ec.enc_name[10],
+                ec.enc_name[11],
+            ])
+        } else {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "encrypted cookie entry name truncated",
+            ));
+        };
+        let sub = c.domain_subkeys(parent_domain, ep)?;
+        let (_ep, name) = open_domain_name(
+            &sub.name,
+            c.dataset_id(),
+            parent_domain,
+            parent,
+            &ec.enc_name,
+        )?;
+        Ok(CookieEntry {
+            child: ec.child,
+            file_type: ec.file_type,
+            name,
+        })
+    } else {
+        CookieEntry::decode(raw)
+    }
 }
 
 /// Whether directory `dir` has at least one entry.

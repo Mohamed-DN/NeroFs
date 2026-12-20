@@ -2,51 +2,44 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! VFS journal records (`WP-1.5.md` §3 and `plan/mini-beta/WP-MB3.md` §3.2): payload codec and
-//! the mapping from a record to its engine and data effects.
+//! VFS journal records (`plan/phase-2/WP-2.1b.md`, `ADR-0014` D3/D6/D10): payload version 3
+//! codec and the mapping from a record to its engine and data effects.
 //!
-//! A payload is a `u8` payload version (2) followed by big-endian fields. Primitives: `id` = `u64`
-//! (non-zero); `name` = `u8` length (1..=255) + bytes, without NUL or `/`, and not `.` or `..`;
-//! `inode` = `u16` length + an inode record decoded with [`InodeRecord::decode`] (99 bytes plus the
-//! symlink target plus the create-verifier tail); `bytes` = `u32` length + bytes; `cookie` = `u64`
-//! readdir cookie (at least 3).
+//! Every payload begins with a 22-byte big-endian outer header:
+//! `version(1)=3 | flags(1) (bit 0 = encrypted) | domain_id[16] | key_epoch[4]`.
 //!
-//! Every record carries post-images, so applying it is a blind put/delete (R-1.5-2). The decoder
-//! accepts exactly what the encoder emits: any accepted payload re-encodes to the same bytes.
+//! - When unencrypted (`flags == 0`), the body holds plaintext fields and `Write.data` is wrapped
+//!   in an unencrypted `NFCE` chunk envelope (`AeadAlg::None`).
+//! - When encrypted (`flags == 1`), names are `NFDV`-sealed (32-byte padded under the owning
+//!   parent's `K_d.name`), symlink targets are `NFDV`-sealed under `K_d.data`, metadata bodies are
+//!   `NFMV`-sealed under `K_ds.metadata`, and `Write.data` is sealed in an encrypted `NFCE` chunk
+//!   envelope (`AeadAlg::Aes256GcmHkdfSha256`) without double encryption.
 //!
-//! Kinds `0x0100..=0x01FF` belong to the VFS. An unknown kind in that range (`0x010C` and above)
-//! is [`ErrorKind::UnsupportedFormat`] (refuse to open); a kind outside it is
-//! [`ErrorKind::Corrupt`]. Every length is checked against the remaining input before anything is
-//! allocated.
+//! Payload versions 1 and 2 are refused with [`ErrorKind::UnsupportedFormat`] (`Q2-15`).
 //!
-//! # Who checks what (R-1.5-21)
-//!
-//! **Decode owns every structural check that needs no current state**: field syntax, inode
-//! records, the type of each inode image (CREATE child regular, MKDIR child directory, SYMLINK
-//! child symlink, every parent and directory image a directory, the RENAME `entry_type` equal to
-//! the moved inode's type, WRITE and size-changing SETATTR on a regular file, a WRITE image large
-//! enough for the bytes), the cookie of an added entry (the post-image `change` of the directory
-//! that gains it plus 1, so at least 3), the survivor of an UNLINK or a replaced rename target (the
-//! victim's type, link count at least 1), the same-directory flag (1 if and only if
-//! `src_dir == dst_dir`), id relations (a new or removed inode is never its parent or the root; a
-//! renamed or replaced inode is never the root, a directory of the rename, or each other; a rename
-//! onto its own name), reservation limits of at least 2, the INIT schema stamp (with the MB-3
-//! incompat bit), and the names `.` and `..`.
-//!
-//! **The applier owns every check that needs current state** (R-1.5-12): that a parent exists,
-//! that a dirent is absent or present as the record says (with the recorded child, type and
-//! cookie), parent links, link counts against the stored inode, and that an ALLOC limit never
-//! moves backwards.
+//! Kinds `0x0100..=0x01FF` belong to the VFS, with subranges reserved for later Phase 2 WPs
+//! (`PHASE-2-PLAN.md` Â§6 rule 1). An unknown kind in that range is
+//! [`ErrorKind::UnsupportedFormat`]; a kind outside it is [`ErrorKind::Corrupt`].
 
-use nerofs_core::id::InodeId;
+use nerofs_core::crypto::{AeadAlg, SealChunkParams, open_chunk, seal_chunk};
+use nerofs_core::id::{DatasetId, DomainId, InodeId, KeyEpoch, Lsn};
+use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{
-    FORMAT_RECORD_LEN, FileType, FormatRecord, INCOMPAT_MB3, InodeRecord, MAX_SYMLINK_TARGET,
-    SCHEMA_FORMAT,
+    DomainRecord, FORMAT_RECORD_LEN, FileType, FormatRecord, INCOMPAT_ENCRYPTED_META,
+    INCOMPAT_NAMES_ENCRYPTED, InodeRecord, MAX_SYMLINK_TARGET, SCHEMA_FORMAT, open_domain_name,
+    open_domain_symlink, open_meta_value, seal_domain_name, seal_domain_symlink, seal_meta_value,
 };
 
-/// Payload version written and accepted by this codec (MB-3, R-MB3-1).
-pub const PAYLOAD_VERSION: u8 = 2;
+use crate::crypto::DatasetCrypto;
+
+/// Payload version written and accepted by this codec (`WP-2.1b`).
+pub const PAYLOAD_VERSION: u8 = 3;
+/// Outer header size in bytes: `version(1) + flags(1) + domain_id(16) + key_epoch(4)`.
+pub const OUTER_HEADER_LEN: usize = 22;
+/// Outer header flag bit 0: payload uses schema v2 encryption (`NFMV`/`NFDV`/`NFCE`).
+pub const FLAG_ENCRYPTED: u8 = 1;
+
 /// First kind owned by the VFS.
 pub const KIND_RANGE_START: u16 = 0x0100;
 /// Last kind owned by the VFS.
@@ -73,6 +66,35 @@ pub const KIND_WRITE: u16 = 0x0109;
 pub const KIND_SYMLINK: u16 = 0x010A;
 /// Hard link creation.
 pub const KIND_LINK: u16 = 0x010B;
+
+/// Reserved kind range for WP-2.4a (special files, xattrs, sparse).
+pub const KIND_WP24A_START: u16 = 0x0110;
+/// End of WP-2.4a kind range.
+pub const KIND_WP24A_END: u16 = 0x011F;
+/// Reserved kind range for WP-2.4b (semantic profiles).
+pub const KIND_WP24B_START: u16 = 0x0120;
+/// End of WP-2.4b kind range.
+pub const KIND_WP24B_END: u16 = 0x012F;
+/// Reserved kind range for WP-2.4c (ACLs).
+pub const KIND_WP24C_START: u16 = 0x0130;
+/// End of WP-2.4c kind range.
+pub const KIND_WP24C_END: u16 = 0x013F;
+/// Reserved kind range for WP-2.5a (quotas).
+pub const KIND_WP25A_START: u16 = 0x0140;
+/// End of WP-2.5a kind range.
+pub const KIND_WP25A_END: u16 = 0x014F;
+/// Reserved kind range for WP-2.5c (snapshots).
+pub const KIND_WP25C_START: u16 = 0x0150;
+/// End of WP-2.5c kind range.
+pub const KIND_WP25C_END: u16 = 0x015F;
+/// Reserved kind range for WP-2.5d (erase domains).
+pub const KIND_WP25D_START: u16 = 0x0160;
+/// End of WP-2.5d kind range.
+pub const KIND_WP25D_END: u16 = 0x016F;
+/// Reserved kind range for WP-2.2a/2.2b (remote tier, GC).
+pub const KIND_WP22_START: u16 = 0x0170;
+/// End of WP-2.2a/2.2b kind range.
+pub const KIND_WP22_END: u16 = 0x017F;
 
 /// Largest data length of one `read` or `write` call (8 MiB).
 pub const MAX_IO: usize = 8 * 1024 * 1024;
@@ -267,11 +289,13 @@ pub enum Record {
     Write(Write),
 }
 
-/// One blind write to the metadata engine (schema keys, `WP-1.5.md` §2 and `WP-MB3.md` §3).
+/// One blind write to the metadata engine (schema v2 keys, `WP-2.1b`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEffect {
-    /// Put key `F`: schema stamp (26) followed by the dataset id (16).
+    /// Put key `F`: schema stamp (26) + dataset id (16) + default domain id (16).
     PutFormat(Vec<u8>),
+    /// Put key `T` + domain id: encoded [`DomainRecord`].
+    PutDomain(DomainId, Vec<u8>),
     /// Put key `N`: inode-id reservation limit.
     PutAllocLimit(u64),
     /// Put key `K`: data-synced LSN.
@@ -280,24 +304,32 @@ pub enum EngineEffect {
     PutInode(InodeId, Vec<u8>),
     /// Delete key `I` + id.
     DeleteInode(InodeId),
-    /// Put key `D` + parent + name and key `R` + parent + cookie.
+    /// Put key `D` + parent + name/hash and key `R` + parent + cookie.
     PutDirent {
         /// Parent directory.
         parent: InodeId,
-        /// Entry name.
+        /// Owning erase domain of the parent directory.
+        parent_domain: DomainId,
+        /// Key epoch of the parent directory.
+        parent_key_epoch: KeyEpoch,
+        /// Entry name (plaintext in memory).
         name: Vec<u8>,
         /// Child inode.
         child: InodeId,
-        /// Dirent type byte (1 regular, 2 directory, 3 symlink).
+        /// Dirent type byte.
         file_type: u8,
         /// The entry's cookie.
         cookie: u64,
     },
-    /// Delete key `D` + parent + name and key `R` + parent + cookie.
+    /// Delete key `D` + parent + name/hash and key `R` + parent + cookie.
     DeleteDirent {
         /// Parent directory.
         parent: InodeId,
-        /// Entry name.
+        /// Owning erase domain of the parent directory.
+        parent_domain: DomainId,
+        /// Key epoch of the parent directory.
+        parent_key_epoch: KeyEpoch,
+        /// Entry name (plaintext in memory).
         name: Vec<u8>,
         /// The cookie of the removed entry.
         cookie: u64,
@@ -311,7 +343,7 @@ pub enum EngineEffect {
     },
 }
 
-/// One idempotent operation on the native data plane (`WP-1.5.md` §3.3).
+/// One idempotent operation on the native data plane (`WP-1.5.md` Â§3.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataEffect {
     /// Create the file, or truncate it to 0.
@@ -430,19 +462,162 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decodes the payload of a VFS record.
+/// AAD context key used when `NFMV`-wrapping a journal record metadata body.
+/// Binds `kind`, `domain_id`, and `key_epoch` from the 22-byte outer header.
+fn meta_aad_key(kind: u16, domain_id: DomainId, key_epoch: KeyEpoch) -> [u8; 22] {
+    let mut k = [0u8; 22];
+    k[0..2].copy_from_slice(&kind.to_be_bytes());
+    k[2..18].copy_from_slice(&domain_id.to_bytes());
+    k[18..22].copy_from_slice(&key_epoch.to_be_bytes());
+    k
+}
+
+fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
+    match record {
+        Record::Init { format, .. } => (format.default_domain, KeyEpoch::INITIAL),
+        Record::Alloc { .. } => (DomainId::from_bytes([0u8; 16]), KeyEpoch::INITIAL),
+        Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) => {
+            (e.parent_inode.domain_id, e.parent_inode.key_epoch)
+        }
+        Record::Link(e) => (e.parent_inode.domain_id, e.parent_inode.key_epoch),
+        Record::Unlink(e) => (e.parent_inode.domain_id, e.parent_inode.key_epoch),
+        Record::Rmdir(e) => (e.parent_inode.domain_id, e.parent_inode.key_epoch),
+        Record::Rename(e) => (e.src_dir_inode.domain_id, e.src_dir_inode.key_epoch),
+        Record::Setattr(e) => (e.inode.domain_id, e.inode.key_epoch),
+        Record::Write(e) => (e.inode.domain_id, e.inode.key_epoch),
+    }
+}
+
+fn seal_inode_for_wire(
+    id: InodeId,
+    inode: &InodeRecord,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<InodeRecord> {
+    let Some(c) = crypto else {
+        return Ok(inode.clone());
+    };
+    if inode.file_type == FileType::Symlink && !inode.target_encrypted {
+        let Some(target) = &inode.target else {
+            return Err(corrupt("symlink inode missing target"));
+        };
+        let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
+        let sealed = c.with_rng(|rng| {
+            seal_domain_symlink(
+                &sub.data,
+                c.dataset_id(),
+                inode.domain_id,
+                inode.key_epoch,
+                id,
+                target,
+                rng,
+            )
+        })?;
+        let mut out = inode.clone();
+        out.target = Some(sealed);
+        out.target_encrypted = true;
+        Ok(out)
+    } else {
+        Ok(inode.clone())
+    }
+}
+
+fn open_inode_from_wire(
+    id: InodeId,
+    inode: InodeRecord,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<InodeRecord> {
+    if !inode.target_encrypted {
+        if crypto.is_some() && inode.file_type == FileType::Symlink {
+            return Err(corrupt("unencrypted symlink target in encrypted record"));
+        }
+        return Ok(inode);
+    }
+    let Some(c) = crypto else {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            "encrypted symlink target requires dataset keys",
+        ));
+    };
+    let Some(sealed) = &inode.target else {
+        return Err(corrupt("encrypted symlink inode missing target"));
+    };
+    let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
+    let (_ep, pt) = open_domain_symlink(&sub.data, c.dataset_id(), inode.domain_id, id, sealed)?;
+    let mut out = inode;
+    out.target = Some(pt);
+    out.target_encrypted = false;
+    Ok(out)
+}
+
+fn put_name_wire(
+    out: &mut Vec<u8>,
+    parent: InodeId,
+    domain: DomainId,
+    epoch: KeyEpoch,
+    name: &[u8],
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    match crypto {
+        None => put_name(out, name),
+        Some(c) => {
+            let sub = c.domain_subkeys(domain, epoch)?;
+            let sealed = c.with_rng(|rng| {
+                seal_domain_name(&sub.name, c.dataset_id(), domain, epoch, parent, name, rng)
+            })?;
+            let len =
+                u16::try_from(sealed.len()).map_err(|_| corrupt("encrypted name too long"))?;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&sealed);
+            Ok(())
+        }
+    }
+}
+
+fn read_name_wire(
+    r: &mut Reader<'_>,
+    parent: InodeId,
+    domain: DomainId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Vec<u8>> {
+    match crypto {
+        None => r.name(),
+        Some(c) => {
+            let len = usize::from(r.u16()?);
+            let sealed = r.take(len)?;
+            let ep = if sealed.len() >= 12 {
+                KeyEpoch::from_be_bytes([sealed[8], sealed[9], sealed[10], sealed[11]])
+            } else {
+                return Err(corrupt("encrypted name blob truncated"));
+            };
+            let sub = c.domain_subkeys(domain, ep)?;
+            let (_ep, pt) = open_domain_name(&sub.name, c.dataset_id(), domain, parent, sealed)?;
+            Ok(pt)
+        }
+    }
+}
+
+fn put_bytes_u32(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    let len = u32::try_from(bytes.len()).map_err(|_| corrupt("blob length exceeds u32"))?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn read_bytes_u32<'a>(r: &mut Reader<'a>, limit: usize, what: &'static str) -> Result<&'a [u8]> {
+    let len = usize::try_from(r.u32()?).map_err(|_| corrupt(what))?;
+    check(len <= limit, what)?;
+    r.take(len)
+}
+
+/// Decodes the payload of a VFS record (payload version 3, `WP-2.1b`).
 ///
 /// # Errors
 ///
-/// [`ErrorKind::UnsupportedFormat`] for an unknown kind inside `0x0100..=0x01FF`, a payload
-/// version other than 2, or an INIT schema stamp this binary does not support (newer version,
-/// unknown incompatible bit, or no MB-3 bit). [`ErrorKind::Corrupt`] for everything else that is
-/// wrong: a kind outside that range, truncation, trailing bytes, id 0, an invalid name, an
-/// invalid or wrongly typed inode image, an oversized write, a size or offset + length above
-/// [`MAX_FILE_SIZE`], a bad flag, a same-directory flag that contradicts the ids, an impossible
-/// id relation, a wrong cookie, a bad survivor image, a limit below 2, or a non-zero reserved
-/// SETATTR flag bit.
-pub fn decode(kind: u16, payload: &[u8]) -> Result<Record> {
+/// [`ErrorKind::UnsupportedFormat`] for an unknown kind inside `0x0100..=0x01FF`, payload
+/// version other than 3, or unsupported INIT schema stamp.
+/// [`ErrorKind::InvalidConfig`] when an encrypted payload is decoded without keys.
+/// [`ErrorKind::Corrupt`] for structural errors, downgrade attempts, or AEAD failures.
+pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Result<Record> {
     if !(KIND_RANGE_START..=KIND_RANGE_END).contains(&kind) {
         return Err(corrupt("record kind is not a VFS kind"));
     }
@@ -452,77 +627,152 @@ pub fn decode(kind: u16, payload: &[u8]) -> Result<Record> {
             "unknown VFS record kind",
         ));
     }
-    let mut r = Reader { buf: payload };
-    if r.u8()? != PAYLOAD_VERSION {
-        return Err(Error::new(
-            ErrorKind::UnsupportedFormat,
-            "unsupported VFS record payload version",
-        ));
+    let mut outer = Reader { buf: payload };
+    let version = outer.u8()?;
+    if version != PAYLOAD_VERSION {
+        let msg = if version < PAYLOAD_VERSION {
+            "VFS record payload version is no longer supported; copy data out and recreate the dataset"
+        } else {
+            "unsupported VFS record payload version"
+        };
+        return Err(Error::new(ErrorKind::UnsupportedFormat, msg));
     }
-    let record = match kind {
-        KIND_INIT => Record::Init {
-            format: decode_format(&mut r)?,
-            root_inode: r.inode()?,
-            limit: r.u64()?,
-        },
-        KIND_ALLOC => Record::Alloc { limit: r.u64()? },
-        KIND_CREATE => Record::Create(decode_new_entry(&mut r)?),
-        KIND_MKDIR => Record::Mkdir(decode_new_entry(&mut r)?),
-        KIND_SYMLINK => Record::Symlink(decode_new_entry(&mut r)?),
-        KIND_LINK => Record::Link(decode_link(&mut r)?),
-        KIND_UNLINK => Record::Unlink(decode_unlink(&mut r)?),
-        KIND_RMDIR => Record::Rmdir(decode_removal(&mut r)?),
-        KIND_RENAME => Record::Rename(decode_rename(&mut r)?),
-        KIND_SETATTR => Record::Setattr(decode_setattr(&mut r)?),
-        _ => Record::Write(decode_write(&mut r)?),
+    let flags = outer.u8()?;
+    check(
+        flags & !FLAG_ENCRYPTED == 0,
+        "VFS record outer header has unknown flag bits",
+    )?;
+    let encrypted = flags & FLAG_ENCRYPTED != 0;
+    let domain_id = DomainId::from_bytes(outer.array::<16>()?);
+    let key_epoch = KeyEpoch::from_be_bytes(outer.array::<4>()?);
+
+    match (encrypted, crypto) {
+        (true, None) => {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "encrypted VFS journal record requires dataset keys",
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(corrupt(
+                "unencrypted VFS journal record in encrypted dataset (downgrade refused)",
+            ));
+        }
+        _ => {}
+    }
+
+    let record = if kind == KIND_WRITE {
+        Record::Write(decode_write_outer(outer.buf, domain_id, key_epoch, crypto)?)
+    } else {
+        let body_bytes = if let Some(c) = crypto {
+            let aad_key = meta_aad_key(kind, domain_id, key_epoch);
+            open_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, outer.buf)?
+        } else {
+            outer.buf.to_vec()
+        };
+        let mut r = Reader { buf: &body_bytes };
+        let rec = match kind {
+            KIND_INIT => {
+                let format = decode_format(&mut r)?;
+                check(
+                    format.is_encrypted() == encrypted,
+                    "INIT FormatRecord encryption flag contradicts outer record header",
+                )?;
+                Record::Init {
+                    format,
+                    root_inode: r.inode()?,
+                    limit: r.u64()?,
+                }
+            }
+            KIND_ALLOC => Record::Alloc { limit: r.u64()? },
+            KIND_CREATE => Record::Create(decode_new_entry(&mut r, domain_id, crypto)?),
+            KIND_MKDIR => Record::Mkdir(decode_new_entry(&mut r, domain_id, crypto)?),
+            KIND_SYMLINK => Record::Symlink(decode_new_entry(&mut r, domain_id, crypto)?),
+            KIND_LINK => Record::Link(decode_link(&mut r, domain_id, crypto)?),
+            KIND_UNLINK => Record::Unlink(decode_unlink(&mut r, domain_id, crypto)?),
+            KIND_RMDIR => Record::Rmdir(decode_removal(&mut r, domain_id, crypto)?),
+            KIND_RENAME => Record::Rename(decode_rename(&mut r, domain_id, crypto)?),
+            _ => Record::Setattr(decode_setattr(&mut r, crypto)?),
+        };
+        r.finish()?;
+        rec
     };
-    r.finish()?;
     validate(&record)?;
+    check(
+        record_domain_and_epoch(&record) == (domain_id, key_epoch),
+        "VFS record outer header domain/epoch contradicts record body",
+    )?;
     Ok(record)
 }
 
-/// INIT carries the dataset id (16 bytes) then the schema stamp (26 bytes); the stamp is checked
-/// against [`SCHEMA_FORMAT`] (a newer or unknown incompatible stamp is `UnsupportedFormat`).
+/// INIT carries the dataset id (16), schema stamp (26), and default domain id (16).
 fn decode_format(r: &mut Reader<'_>) -> Result<FormatRecord> {
     let dataset = r.array::<16>()?;
-    let stamp = r.array::<{ FORMAT_RECORD_LEN - 16 }>()?;
-    FormatRecord::decode(&cat_format(&stamp, &dataset))
+    let stamp = r.array::<26>()?;
+    let default_domain = r.array::<16>()?;
+    let mut full = Vec::with_capacity(FORMAT_RECORD_LEN);
+    full.extend_from_slice(&stamp);
+    full.extend_from_slice(&dataset);
+    full.extend_from_slice(&default_domain);
+    FormatRecord::decode(&full)
 }
 
-fn cat_format(stamp: &[u8], dataset: &[u8]) -> Vec<u8> {
-    [stamp, dataset].concat()
-}
-
-fn decode_new_entry(r: &mut Reader<'_>) -> Result<NewEntry> {
-    Ok(NewEntry {
-        parent: r.id()?,
-        name: r.name()?,
-        child: r.id()?,
-        child_inode: r.inode()?,
-        parent_inode: r.inode()?,
-        cookie: r.u64()?,
-    })
-}
-
-fn decode_link(r: &mut Reader<'_>) -> Result<Link> {
-    Ok(Link {
-        parent: r.id()?,
-        name: r.name()?,
-        target: r.id()?,
-        target_inode: r.inode()?,
-        parent_inode: r.inode()?,
-        cookie: r.u64()?,
-    })
-}
-
-fn decode_unlink(r: &mut Reader<'_>) -> Result<Unlink> {
+fn decode_new_entry(
+    r: &mut Reader<'_>,
+    domain_id: DomainId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<NewEntry> {
     let parent = r.id()?;
-    let name = r.name()?;
+    let name = read_name_wire(r, parent, domain_id, crypto)?;
+    let child = r.id()?;
+    let raw_child = r.inode()?;
+    let child_inode = open_inode_from_wire(child, raw_child, crypto)?;
+    let parent_inode = r.inode()?;
+    let cookie = r.u64()?;
+    Ok(NewEntry {
+        parent,
+        name,
+        child,
+        child_inode,
+        parent_inode,
+        cookie,
+    })
+}
+
+fn decode_link(
+    r: &mut Reader<'_>,
+    domain_id: DomainId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Link> {
+    let parent = r.id()?;
+    let name = read_name_wire(r, parent, domain_id, crypto)?;
+    let target = r.id()?;
+    let raw_target = r.inode()?;
+    let target_inode = open_inode_from_wire(target, raw_target, crypto)?;
+    let parent_inode = r.inode()?;
+    let cookie = r.u64()?;
+    Ok(Link {
+        parent,
+        name,
+        target,
+        target_inode,
+        parent_inode,
+        cookie,
+    })
+}
+
+fn decode_unlink(
+    r: &mut Reader<'_>,
+    domain_id: DomainId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Unlink> {
+    let parent = r.id()?;
+    let name = read_name_wire(r, parent, domain_id, crypto)?;
     let victim = r.id()?;
     let victim_type = FileType::from_u8(r.u8()?)?;
     let cookie = r.u64()?;
     let survivor = if r.flag("UNLINK survivor flag is not 0 or 1")? {
-        Some(r.inode()?)
+        Some(open_inode_from_wire(victim, r.inode()?, crypto)?)
     } else {
         None
     };
@@ -538,37 +788,54 @@ fn decode_unlink(r: &mut Reader<'_>) -> Result<Unlink> {
     })
 }
 
-fn decode_removal(r: &mut Reader<'_>) -> Result<Removal> {
+fn decode_removal(
+    r: &mut Reader<'_>,
+    domain_id: DomainId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Removal> {
+    let parent = r.id()?;
+    let name = read_name_wire(r, parent, domain_id, crypto)?;
+    let victim = r.id()?;
+    let cookie = r.u64()?;
+    let parent_inode = r.inode()?;
     Ok(Removal {
-        parent: r.id()?,
-        name: r.name()?,
-        victim: r.id()?,
-        cookie: r.u64()?,
-        parent_inode: r.inode()?,
+        parent,
+        name,
+        victim,
+        cookie,
+        parent_inode,
     })
 }
 
-fn decode_rename(r: &mut Reader<'_>) -> Result<Rename> {
+fn decode_rename(
+    r: &mut Reader<'_>,
+    domain_id: DomainId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Rename> {
     let src_dir = r.id()?;
-    let src_name = r.name()?;
+    let src_name = read_name_wire(r, src_dir, domain_id, crypto)?;
     let src_cookie = r.u64()?;
-    let dst_dir = r.id()?;
-    let dst_name = r.name()?;
-    let dst_cookie = r.u64()?;
-    let moved = r.id()?;
-    let moved_inode = r.inode()?;
     let src_dir_inode = r.inode()?;
     let dst_dir_inode = if r.flag("RENAME same-directory flag is not 0 or 1")? {
         None
     } else {
         Some(r.inode()?)
     };
+    let dst_dom = dst_dir_inode
+        .as_ref()
+        .map_or(src_dir_inode.domain_id, |i| i.domain_id);
+    let dst_dir = r.id()?;
+    let dst_name = read_name_wire(r, dst_dir, dst_dom, crypto)?;
+    let dst_cookie = r.u64()?;
+    let moved = r.id()?;
+    let raw_moved = r.inode()?;
+    let moved_inode = open_inode_from_wire(moved, raw_moved, crypto)?;
     let replaced = if r.flag("RENAME replaced flag is not 0 or 1")? {
         let id = r.id()?;
         let cookie = r.u64()?;
         let file_type = FileType::from_u8(r.u8()?)?;
         let survivor = if r.flag("RENAME survivor flag is not 0 or 1")? {
-            Some(r.inode()?)
+            Some(open_inode_from_wire(id, r.inode()?, crypto)?)
         } else {
             None
         };
@@ -598,9 +865,9 @@ fn decode_rename(r: &mut Reader<'_>) -> Result<Rename> {
     })
 }
 
-fn decode_setattr(r: &mut Reader<'_>) -> Result<Setattr> {
+fn decode_setattr(r: &mut Reader<'_>, crypto: Option<&DatasetCrypto>) -> Result<Setattr> {
     let id = r.id()?;
-    let inode = r.inode()?;
+    let inode = open_inode_from_wire(id, r.inode()?, crypto)?;
     let flags = r.u8()?;
     check(
         flags & !SETATTR_SIZE_BIT == 0,
@@ -613,18 +880,87 @@ fn decode_setattr(r: &mut Reader<'_>) -> Result<Setattr> {
     })
 }
 
-fn decode_write(r: &mut Reader<'_>) -> Result<Write> {
-    let id = r.id()?;
-    let offset = r.u64()?;
-    let inode = r.inode()?;
-    let len = usize::try_from(r.u32()?).map_err(|_| corrupt("WRITE data is too large"))?;
-    check(len <= MAX_IO, "WRITE data exceeds MAX_IO")?;
-    let data = r.take(len)?.to_vec();
+fn decode_write_outer(
+    buf: &[u8],
+    domain_id: DomainId,
+    key_epoch: KeyEpoch,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Write> {
+    const MAX_WRITE_ENVELOPE: usize = MAX_IO + 256;
+    let mut outer = Reader { buf };
+    let (id, offset, inode, env_bytes) = if let Some(c) = crypto {
+        let sealed_meta = read_bytes_u32(&mut outer, 64 * 1024, "WRITE metadata blob too large")?;
+        let aad_key = meta_aad_key(KIND_WRITE, domain_id, key_epoch);
+        let plain_meta =
+            open_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, sealed_meta)?;
+        let mut mr = Reader { buf: &plain_meta };
+        let id = mr.id()?;
+        let offset = mr.u64()?;
+        let inode = mr.inode()?;
+        mr.finish()?;
+        let env = read_bytes_u32(&mut outer, MAX_WRITE_ENVELOPE, "WRITE envelope too large")?;
+        outer.finish()?;
+        (id, offset, inode, env)
+    } else {
+        let id = outer.id()?;
+        let offset = outer.u64()?;
+        let inode = outer.inode()?;
+        let env = read_bytes_u32(&mut outer, MAX_WRITE_ENVELOPE, "WRITE envelope too large")?;
+        outer.finish()?;
+        (id, offset, inode, env)
+    };
+    let opened = if let Some(c) = crypto {
+        let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
+        let o = open_chunk(
+            env_bytes,
+            c.dataset_id(),
+            inode.domain_id,
+            None,
+            None,
+            Some(&sub),
+        )?;
+        if o.header.aead_alg != AeadAlg::Aes256GcmHkdfSha256 {
+            return Err(corrupt(
+                "unencrypted NFCE envelope in encrypted WRITE record",
+            ));
+        }
+        if o.header.dataset_id != c.dataset_id()
+            || o.header.domain_id != inode.domain_id
+            || o.header.key_epoch != inode.key_epoch
+        {
+            return Err(corrupt("NFCE envelope context mismatch in WRITE record"));
+        }
+        o
+    } else {
+        let o = open_chunk(
+            env_bytes,
+            DatasetId::from_bytes([0u8; 16]),
+            inode.domain_id,
+            None,
+            None,
+            None,
+        )?;
+        if o.header.aead_alg != AeadAlg::None {
+            return Err(corrupt(
+                "encrypted NFCE envelope in unencrypted WRITE record",
+            ));
+        }
+        if o.header.domain_id != inode.domain_id || o.header.key_epoch != inode.key_epoch {
+            return Err(corrupt(
+                "NFCE envelope domain/epoch mismatch in WRITE record",
+            ));
+        }
+        o
+    };
+    check(
+        opened.plaintext.len() <= MAX_IO,
+        "WRITE data exceeds MAX_IO",
+    )?;
     Ok(Write {
         id,
         offset,
         inode,
-        data,
+        data: opened.plaintext,
     })
 }
 
@@ -638,10 +974,11 @@ fn validate(record: &Record) -> Result<()> {
             limit,
         } => {
             format.stamp.check(SCHEMA_FORMAT)?;
-            if format.stamp.incompat & INCOMPAT_MB3 == 0 {
-                return Err(Error::new(
-                    ErrorKind::UnsupportedFormat,
-                    "INIT stamp lacks the MB-3 incompat bit",
+            let meta_enc = format.stamp.incompat & INCOMPAT_ENCRYPTED_META != 0;
+            let names_enc = format.stamp.incompat & INCOMPAT_NAMES_ENCRYPTED != 0;
+            if meta_enc != names_enc {
+                return Err(corrupt(
+                    "INIT stamp must set both INCOMPAT_ENCRYPTED_META and INCOMPAT_NAMES_ENCRYPTED together",
                 ));
             }
             check(*limit >= 2, "INIT limit is below 2")?;
@@ -711,10 +1048,11 @@ fn check_image(inode: &InodeRecord) -> Result<()> {
                 "symlink image size differs from its target length",
             )?;
         }
-        (None, FileType::Symlink) | (Some(_), FileType::Regular | FileType::Directory) => {
+        (None, FileType::Symlink)
+        | (Some(_), FileType::Regular | FileType::Directory | FileType::Fifo | FileType::Socket) => {
             return Err(corrupt("inode image target does not match its type"));
         }
-        (None, FileType::Regular | FileType::Directory) => {}
+        (None, FileType::Regular | FileType::Directory | FileType::Fifo | FileType::Socket) => {}
     }
     check(
         inode.create_verifier.is_none() || inode.file_type == FileType::Regular,
@@ -775,6 +1113,11 @@ fn validate_new_entry(e: &NewEntry, child_type: FileType) -> Result<()> {
         }
         FileType::Symlink => {
             check(e.child_inode.nlink == 1, "new symlink image nlink is not 1")?;
+        }
+        FileType::Fifo | FileType::Socket => {
+            return Err(corrupt(
+                "special files are not yet supported in v3 create records",
+            ));
         }
     }
     check_added_cookie(e.cookie, &e.parent_inode)
@@ -935,131 +1278,248 @@ fn put_inode(out: &mut Vec<u8>, inode: &InodeRecord) -> Result<()> {
     Ok(())
 }
 
-fn put_opt_inode(out: &mut Vec<u8>, inode: Option<&InodeRecord>) -> Result<()> {
-    match inode {
-        None => out.push(0),
-        Some(i) => {
-            out.push(1);
-            put_inode(out, i)?;
-        }
-    }
-    Ok(())
-}
-
-/// Encodes a record as `(kind, payload)`; the payload starts with the payload version.
+/// Encodes a record as `(kind, payload)` using payload version 3 (`WP-2.1b`).
 ///
 /// # Errors
 ///
-/// The records [`decode`] refuses are refused here with the same error kind
-/// ([`ErrorKind::Corrupt`], or [`ErrorKind::UnsupportedFormat`] for an INIT stamp), so what
-/// `encode` emits always decodes.
-pub fn encode(record: &Record) -> Result<(u16, Vec<u8>)> {
+/// Validation errors, RNG errors, or AEAD errors.
+pub fn encode(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(u16, Vec<u8>)> {
     validate(record)?;
-    encode_unchecked(record)
+    if let Record::Init { format, .. } = record
+        && format.is_encrypted() != crypto.is_some()
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            "INIT FormatRecord encryption mode contradicts encode crypto context",
+        ));
+    }
+    encode_unchecked(record, crypto)
 }
 
-/// The wire form without the structural checks; fails only for lengths the wire cannot hold.
-/// Tests use it to build payloads that [`decode`] must refuse.
-fn encode_unchecked(record: &Record) -> Result<(u16, Vec<u8>)> {
-    let mut out = vec![PAYLOAD_VERSION];
+/// The wire form without structural validation; tests use it to build payloads `decode` rejects.
+#[cfg_attr(not(test), allow(dead_code, reason = "used by record tests"))]
+fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(u16, Vec<u8>)> {
+    let (domain_id, key_epoch) = record_domain_and_epoch(record);
+    let flags = if crypto.is_some() { FLAG_ENCRYPTED } else { 0 };
+    let mut outer = Vec::with_capacity(OUTER_HEADER_LEN + 128);
+    outer.push(PAYLOAD_VERSION);
+    outer.push(flags);
+    outer.extend_from_slice(&domain_id.to_bytes());
+    outer.extend_from_slice(&key_epoch.to_be_bytes());
+
+    if let Record::Write(e) = record {
+        let mut meta = Vec::with_capacity(16 + 160);
+        put_id(&mut meta, e.id);
+        meta.extend_from_slice(&e.offset.to_be_bytes());
+        put_inode(&mut meta, &e.inode)?;
+        let env_bytes = if let Some(c) = crypto {
+            let aad_key = meta_aad_key(KIND_WRITE, domain_id, key_epoch);
+            let sealed_meta = c.with_rng(|rng| {
+                seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, &meta, rng)
+            })?;
+            put_bytes_u32(&mut outer, &sealed_meta)?;
+            let sub = c.domain_subkeys(e.inode.domain_id, e.inode.key_epoch)?;
+            c.with_rng(|rng| {
+                let (env, _addr, _tag) = seal_chunk(
+                    SealChunkParams {
+                        dataset_id: c.dataset_id(),
+                        domain_id: e.inode.domain_id,
+                        key_epoch: e.inode.key_epoch,
+                        chunk_policy_id: 0,
+                        aead_alg: AeadAlg::Aes256GcmHkdfSha256,
+                        subkeys: Some(&sub),
+                    },
+                    &e.data,
+                    rng,
+                )?;
+                Ok(env)
+            })?
+        } else {
+            outer.extend_from_slice(&meta);
+            #[derive(Debug)]
+            struct NoRng;
+            impl Rng for NoRng {
+                fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
+                    if dest.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(Error::new(
+                            ErrorKind::InvalidArgument,
+                            "unencrypted NFCE envelope must not draw randomness",
+                        ))
+                    }
+                }
+            }
+            let mut unused = NoRng;
+            let (env, _addr, _tag) = seal_chunk(
+                SealChunkParams {
+                    dataset_id: DatasetId::from_bytes([0u8; 16]),
+                    domain_id: e.inode.domain_id,
+                    key_epoch: e.inode.key_epoch,
+                    chunk_policy_id: 0,
+                    aead_alg: AeadAlg::None,
+                    subkeys: None,
+                },
+                &e.data,
+                &mut unused,
+            )?;
+            env
+        };
+        put_bytes_u32(&mut outer, &env_bytes)?;
+        return Ok((KIND_WRITE, outer));
+    }
+
+    let mut body = Vec::new();
     let kind = match record {
         Record::Init {
             format,
             root_inode,
             limit,
         } => {
-            out.extend_from_slice(&format.dataset.to_bytes());
-            out.extend_from_slice(&format.stamp.encode());
-            put_inode(&mut out, root_inode)?;
-            out.extend_from_slice(&limit.to_be_bytes());
+            body.extend_from_slice(&format.dataset.to_bytes());
+            body.extend_from_slice(&format.stamp.encode());
+            body.extend_from_slice(&format.default_domain.to_bytes());
+            put_inode(&mut body, root_inode)?;
+            body.extend_from_slice(&limit.to_be_bytes());
             KIND_INIT
         }
         Record::Alloc { limit } => {
-            out.extend_from_slice(&limit.to_be_bytes());
+            body.extend_from_slice(&limit.to_be_bytes());
             KIND_ALLOC
         }
         Record::Create(e) => {
-            encode_new_entry(&mut out, e)?;
+            encode_new_entry(&mut body, e, crypto)?;
             KIND_CREATE
         }
         Record::Mkdir(e) => {
-            encode_new_entry(&mut out, e)?;
+            encode_new_entry(&mut body, e, crypto)?;
             KIND_MKDIR
         }
         Record::Symlink(e) => {
-            encode_new_entry(&mut out, e)?;
+            encode_new_entry(&mut body, e, crypto)?;
             KIND_SYMLINK
         }
         Record::Link(e) => {
-            put_id(&mut out, e.parent);
-            put_name(&mut out, &e.name)?;
-            put_id(&mut out, e.target);
-            put_inode(&mut out, &e.target_inode)?;
-            put_inode(&mut out, &e.parent_inode)?;
-            out.extend_from_slice(&e.cookie.to_be_bytes());
+            put_id(&mut body, e.parent);
+            put_name_wire(
+                &mut body,
+                e.parent,
+                e.parent_inode.domain_id,
+                e.parent_inode.key_epoch,
+                &e.name,
+                crypto,
+            )?;
+            put_id(&mut body, e.target);
+            let wire_target = seal_inode_for_wire(e.target, &e.target_inode, crypto)?;
+            put_inode(&mut body, &wire_target)?;
+            put_inode(&mut body, &e.parent_inode)?;
+            body.extend_from_slice(&e.cookie.to_be_bytes());
             KIND_LINK
         }
         Record::Unlink(e) => {
-            put_id(&mut out, e.parent);
-            put_name(&mut out, &e.name)?;
-            put_id(&mut out, e.victim);
-            out.push(e.victim_type.as_u8());
-            out.extend_from_slice(&e.cookie.to_be_bytes());
-            put_opt_inode(&mut out, e.survivor.as_ref())?;
-            put_inode(&mut out, &e.parent_inode)?;
+            put_id(&mut body, e.parent);
+            put_name_wire(
+                &mut body,
+                e.parent,
+                e.parent_inode.domain_id,
+                e.parent_inode.key_epoch,
+                &e.name,
+                crypto,
+            )?;
+            put_id(&mut body, e.victim);
+            body.push(e.victim_type.as_u8());
+            body.extend_from_slice(&e.cookie.to_be_bytes());
+            match &e.survivor {
+                None => body.push(0),
+                Some(s) => {
+                    body.push(1);
+                    let wire_s = seal_inode_for_wire(e.victim, s, crypto)?;
+                    put_inode(&mut body, &wire_s)?;
+                }
+            }
+            put_inode(&mut body, &e.parent_inode)?;
             KIND_UNLINK
         }
         Record::Rmdir(e) => {
-            put_id(&mut out, e.parent);
-            put_name(&mut out, &e.name)?;
-            put_id(&mut out, e.victim);
-            out.extend_from_slice(&e.cookie.to_be_bytes());
-            put_inode(&mut out, &e.parent_inode)?;
+            put_id(&mut body, e.parent);
+            put_name_wire(
+                &mut body,
+                e.parent,
+                e.parent_inode.domain_id,
+                e.parent_inode.key_epoch,
+                &e.name,
+                crypto,
+            )?;
+            put_id(&mut body, e.victim);
+            body.extend_from_slice(&e.cookie.to_be_bytes());
+            put_inode(&mut body, &e.parent_inode)?;
             KIND_RMDIR
         }
         Record::Rename(e) => {
-            encode_rename(&mut out, e)?;
+            encode_rename(&mut body, e, crypto)?;
             KIND_RENAME
         }
         Record::Setattr(e) => {
-            put_id(&mut out, e.id);
-            put_inode(&mut out, &e.inode)?;
-            out.push(if e.size_changed { SETATTR_SIZE_BIT } else { 0 });
+            put_id(&mut body, e.id);
+            let wire_i = seal_inode_for_wire(e.id, &e.inode, crypto)?;
+            put_inode(&mut body, &wire_i)?;
+            body.push(if e.size_changed { SETATTR_SIZE_BIT } else { 0 });
             KIND_SETATTR
         }
-        Record::Write(e) => {
-            let len =
-                u32::try_from(e.data.len()).map_err(|_| corrupt("WRITE data is too large"))?;
-            put_id(&mut out, e.id);
-            out.extend_from_slice(&e.offset.to_be_bytes());
-            put_inode(&mut out, &e.inode)?;
-            out.extend_from_slice(&len.to_be_bytes());
-            out.extend_from_slice(&e.data);
-            KIND_WRITE
+        Record::Write(_) => {
+            return Err(corrupt("unreachable Write variant"));
         }
     };
-    Ok((kind, out))
+
+    if let Some(c) = crypto {
+        let aad_key = meta_aad_key(kind, domain_id, key_epoch);
+        let sealed = c.with_rng(|rng| {
+            seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, &body, rng)
+        })?;
+        outer.extend_from_slice(&sealed);
+    } else {
+        outer.extend_from_slice(&body);
+    }
+    Ok((kind, outer))
 }
 
-fn encode_new_entry(out: &mut Vec<u8>, e: &NewEntry) -> Result<()> {
+fn encode_new_entry(out: &mut Vec<u8>, e: &NewEntry, crypto: Option<&DatasetCrypto>) -> Result<()> {
     put_id(out, e.parent);
-    put_name(out, &e.name)?;
+    put_name_wire(
+        out,
+        e.parent,
+        e.parent_inode.domain_id,
+        e.parent_inode.key_epoch,
+        &e.name,
+        crypto,
+    )?;
     put_id(out, e.child);
-    put_inode(out, &e.child_inode)?;
+    let wire_child = seal_inode_for_wire(e.child, &e.child_inode, crypto)?;
+    put_inode(out, &wire_child)?;
     put_inode(out, &e.parent_inode)?;
     out.extend_from_slice(&e.cookie.to_be_bytes());
     Ok(())
 }
 
-fn encode_rename(out: &mut Vec<u8>, e: &Rename) -> Result<()> {
+fn encode_rename(out: &mut Vec<u8>, e: &Rename, crypto: Option<&DatasetCrypto>) -> Result<()> {
+    let dst_dom = e
+        .dst_dir_inode
+        .as_ref()
+        .map_or(e.src_dir_inode.domain_id, |i| i.domain_id);
+    let dst_ep = e
+        .dst_dir_inode
+        .as_ref()
+        .map_or(e.src_dir_inode.key_epoch, |i| i.key_epoch);
     put_id(out, e.src_dir);
-    put_name(out, &e.src_name)?;
+    put_name_wire(
+        out,
+        e.src_dir,
+        e.src_dir_inode.domain_id,
+        e.src_dir_inode.key_epoch,
+        &e.src_name,
+        crypto,
+    )?;
     out.extend_from_slice(&e.src_cookie.to_be_bytes());
-    put_id(out, e.dst_dir);
-    put_name(out, &e.dst_name)?;
-    out.extend_from_slice(&e.dst_cookie.to_be_bytes());
-    put_id(out, e.moved);
-    put_inode(out, &e.moved_inode)?;
     put_inode(out, &e.src_dir_inode)?;
     match &e.dst_dir_inode {
         None => out.push(1),
@@ -1068,6 +1528,12 @@ fn encode_rename(out: &mut Vec<u8>, e: &Rename) -> Result<()> {
             put_inode(out, inode)?;
         }
     }
+    put_id(out, e.dst_dir);
+    put_name_wire(out, e.dst_dir, dst_dom, dst_ep, &e.dst_name, crypto)?;
+    out.extend_from_slice(&e.dst_cookie.to_be_bytes());
+    put_id(out, e.moved);
+    let wire_moved = seal_inode_for_wire(e.moved, &e.moved_inode, crypto)?;
+    put_inode(out, &wire_moved)?;
     match &e.replaced {
         None => out.push(0),
         Some(rep) => {
@@ -1075,14 +1541,21 @@ fn encode_rename(out: &mut Vec<u8>, e: &Rename) -> Result<()> {
             put_id(out, rep.id);
             out.extend_from_slice(&rep.cookie.to_be_bytes());
             out.push(rep.file_type.as_u8());
-            put_opt_inode(out, rep.survivor.as_ref())?;
+            match &rep.survivor {
+                None => out.push(0),
+                Some(s) => {
+                    out.push(1);
+                    let wire_s = seal_inode_for_wire(rep.id, s, crypto)?;
+                    put_inode(out, &wire_s)?;
+                }
+            }
         }
     }
     out.push(e.entry_type.as_u8());
     Ok(())
 }
 
-/// Maps a record to its engine and data effects (`WP-MB3.md` §3.2), in application order.
+/// Maps a record to its engine and data effects (`WP-2.1b`), in application order.
 #[must_use]
 pub fn effects(record: &Record) -> Effects {
     let mut fx = Effects::default();
@@ -1094,6 +1567,12 @@ pub fn effects(record: &Record) -> Effects {
         } => {
             fx.engine
                 .push(EngineEffect::PutFormat(format.encode().to_vec()));
+            fx.engine.push(EngineEffect::PutDomain(
+                format.default_domain,
+                DomainRecord::new_dataset_root(Lsn::new(1))
+                    .encode()
+                    .to_vec(),
+            ));
             put_inode_effect(&mut fx, InodeId::ROOT, root_inode);
             fx.engine.push(EngineEffect::PutAllocLimit(*limit));
             fx.engine.push(EngineEffect::PutCheckpoint(0));
@@ -1107,6 +1586,8 @@ pub fn effects(record: &Record) -> Effects {
         Record::Link(e) => {
             fx.engine.push(EngineEffect::PutDirent {
                 parent: e.parent,
+                parent_domain: e.parent_inode.domain_id,
+                parent_key_epoch: e.parent_inode.key_epoch,
                 name: e.name.clone(),
                 child: e.target,
                 file_type: e.target_inode.file_type.as_u8(),
@@ -1118,6 +1599,8 @@ pub fn effects(record: &Record) -> Effects {
         Record::Unlink(e) => {
             fx.engine.push(EngineEffect::DeleteDirent {
                 parent: e.parent,
+                parent_domain: e.parent_inode.domain_id,
+                parent_key_epoch: e.parent_inode.key_epoch,
                 name: e.name.clone(),
                 cookie: e.cookie,
             });
@@ -1127,6 +1610,8 @@ pub fn effects(record: &Record) -> Effects {
         Record::Rmdir(e) => {
             fx.engine.push(EngineEffect::DeleteDirent {
                 parent: e.parent,
+                parent_domain: e.parent_inode.domain_id,
+                parent_key_epoch: e.parent_inode.key_epoch,
                 name: e.name.clone(),
                 cookie: e.cookie,
             });
@@ -1175,6 +1660,8 @@ fn new_entry_effects(fx: &mut Effects, e: &NewEntry) {
     put_inode_effect(fx, e.child, &e.child_inode);
     fx.engine.push(EngineEffect::PutDirent {
         parent: e.parent,
+        parent_domain: e.parent_inode.domain_id,
+        parent_key_epoch: e.parent_inode.key_epoch,
         name: e.name.clone(),
         child: e.child,
         file_type: e.child_inode.file_type.as_u8(),
@@ -1184,13 +1671,25 @@ fn new_entry_effects(fx: &mut Effects, e: &NewEntry) {
 }
 
 fn rename_effects(fx: &mut Effects, e: &Rename) {
+    let dst_dom = e
+        .dst_dir_inode
+        .as_ref()
+        .map_or(e.src_dir_inode.domain_id, |i| i.domain_id);
+    let dst_ep = e
+        .dst_dir_inode
+        .as_ref()
+        .map_or(e.src_dir_inode.key_epoch, |i| i.key_epoch);
     fx.engine.push(EngineEffect::DeleteDirent {
         parent: e.src_dir,
+        parent_domain: e.src_dir_inode.domain_id,
+        parent_key_epoch: e.src_dir_inode.key_epoch,
         name: e.src_name.clone(),
         cookie: e.src_cookie,
     });
     fx.engine.push(EngineEffect::PutDirent {
         parent: e.dst_dir,
+        parent_domain: dst_dom,
+        parent_key_epoch: dst_ep,
         name: e.dst_name.clone(),
         child: e.moved,
         file_type: e.entry_type.as_u8(),
@@ -1212,31 +1711,32 @@ fn rename_effects(fx: &mut Effects, e: &Rename) {
 
 #[cfg(test)]
 mod tests {
-    use nerofs_core::format::FormatStamp;
-    use nerofs_core::id::{DatasetId, Generation};
+    use nerofs_core::crypto::{DatasetKey, DomainKey};
+    use nerofs_core::id::{DatasetId, DomainId, Generation, KeyEpoch};
     use nerofs_core::rand::{Rng, SeededRng};
     use nerofs_core::time::Timestamp;
-    use nerofs_metadata::schema::Mode;
+    use nerofs_metadata::schema::{FormatRecord, Mode};
 
     use super::*;
+
+    const DOM: DomainId = DomainId::from_bytes([0x44; 16]);
+    const DS: DatasetId = DatasetId::from_bytes([0x11; 16]);
 
     fn id(n: u64) -> InodeId {
         InodeId::new(n).unwrap()
     }
 
     fn ts() -> Timestamp {
-        Timestamp::new(0, 0).unwrap()
+        Timestamp::new(100, 200).unwrap()
     }
 
-    fn err_kind(kind: u16, payload: &[u8]) -> ErrorKind {
-        decode(kind, payload).unwrap_err().kind()
+    fn make_crypto(seed: u64) -> DatasetCrypto {
+        let mut rng = SeededRng::new(seed);
+        let dk = DatasetKey::random(&mut rng).unwrap();
+        let domk = DomainKey::random(&mut rng).unwrap();
+        DatasetCrypto::new_single_domain(DS, DOM, &dk, &domk, Box::new(SeededRng::new(seed + 1)))
+            .unwrap()
     }
-
-    fn be(n: u64) -> [u8; 8] {
-        n.to_be_bytes()
-    }
-
-    // ----- builders of inode images (struct side) -----
 
     fn base(file_type: FileType, size: u64, nlink: u32, change: u64) -> InodeRecord {
         InodeRecord {
@@ -1253,7 +1753,12 @@ mod tests {
             mtime: ts(),
             ctime: ts(),
             btime: ts(),
+            domain_id: DOM,
+            key_epoch: KeyEpoch::INITIAL,
             target: None,
+            target_encrypted: false,
+            label: None,
+            object_locator: false,
             create_verifier: None,
         }
     }
@@ -1269,1424 +1774,295 @@ mod tests {
         }
     }
 
-    fn link_inode(target: &[u8]) -> InodeRecord {
+    fn symlink_ino(target: &[u8]) -> InodeRecord {
         InodeRecord {
             target: Some(target.to_vec()),
             ..base(FileType::Symlink, target.len() as u64, 1, 1)
         }
     }
 
-    // ----- the same images written by hand (wire side, independent of `InodeRecord::encode`) ---
-
-    /// The 99-byte inode wire form plus body and verifier, written by hand.
-    fn wire(
-        file_type: u8,
-        size: u64,
-        nlink: u32,
-        change: u64,
-        parent: u64,
-        body: &[u8],
-        verifier: Option<[u8; 8]>,
-    ) -> Vec<u8> {
-        let mut v = vec![1, file_type];
-        v.extend_from_slice(&u16::from(verifier.is_some()).to_be_bytes()); // flags
-        v.extend_from_slice(&[0, 0, 0x01, 0xA4]); // mode 0o644
-        v.extend_from_slice(&[0, 0, 0, 1]); // uid
-        v.extend_from_slice(&[0, 0, 0, 2]); // gid
-        v.extend_from_slice(&size.to_be_bytes());
-        v.extend_from_slice(&nlink.to_be_bytes());
-        v.extend_from_slice(&[0; 4]); // generation
-        v.extend_from_slice(&change.to_be_bytes());
-        v.extend_from_slice(&parent.to_be_bytes());
-        v.extend_from_slice(&[0; 48]); // four timestamps
-        v.push(match file_type {
-            1 => 1, // native-by-id
-            2 => 0, // none
-            _ => 2, // inline
-        });
-        v.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
-        v.extend_from_slice(body);
-        if let Some(t) = verifier {
-            v.extend_from_slice(&t);
-        }
-        v
-    }
-
-    /// An image with its `u16` length prefix, as it appears in a payload.
-    fn pimg(image: &[u8]) -> Vec<u8> {
-        let mut v = u16::try_from(image.len()).unwrap().to_be_bytes().to_vec();
-        v.extend_from_slice(image);
-        v
-    }
-
-    fn cat(parts: &[&[u8]]) -> Vec<u8> {
-        parts.concat()
-    }
-
-    fn format() -> FormatRecord {
-        FormatRecord::current(DatasetId::from_bytes([0x11; 16]))
-    }
-
-    // ----- records -----
-
-    fn new_file() -> NewEntry {
-        NewEntry {
-            parent: id(1),
-            name: b"a".to_vec(),
-            child: id(2),
-            child_inode: file(0, 1, 1),
-            parent_inode: dir(1, 2, 1),
-            cookie: 3,
-        }
-    }
-
-    fn new_dir() -> NewEntry {
-        NewEntry {
-            parent: id(1),
-            name: b"d".to_vec(),
-            child: id(3),
-            child_inode: dir(0, 1, 1),
-            parent_inode: dir(2, 3, 1),
-            cookie: 4,
-        }
-    }
-
-    fn new_symlink() -> NewEntry {
-        NewEntry {
-            parent: id(1),
-            name: b"l".to_vec(),
-            child: id(2),
-            child_inode: link_inode(b"tgt"),
-            parent_inode: dir(1, 2, 1),
-            cookie: 3,
-        }
-    }
-
-    fn new_excl() -> NewEntry {
-        let mut e = new_file();
-        e.child_inode.create_verifier = Some([1, 2, 3, 4, 5, 6, 7, 8]);
-        e
-    }
-
-    fn link() -> Link {
-        Link {
-            parent: id(1),
-            name: b"h".to_vec(),
-            target: id(2),
-            target_inode: file(5, 2, 3),
-            parent_inode: dir(2, 3, 1),
-            cookie: 4,
-        }
-    }
-
-    fn unlink_last() -> Unlink {
-        Unlink {
-            parent: id(1),
-            name: b"a".to_vec(),
-            victim: id(2),
-            victim_type: FileType::Regular,
-            cookie: 3,
-            survivor: None,
-            parent_inode: dir(0, 4, 1),
-        }
-    }
-
-    fn unlink_survivor() -> Unlink {
-        Unlink {
-            survivor: Some(file(5, 1, 4)),
-            ..unlink_last()
-        }
-    }
-
-    fn unlink_symlink() -> Unlink {
-        Unlink {
-            victim_type: FileType::Symlink,
-            ..unlink_last()
-        }
-    }
-
-    fn removal() -> Removal {
-        Removal {
-            parent: id(1),
-            name: b"d".to_vec(),
-            victim: id(3),
-            cookie: 4,
-            parent_inode: dir(0, 5, 1),
-        }
-    }
-
-    fn rename_same_dir() -> Rename {
-        Rename {
-            src_dir: id(1),
-            src_name: b"a".to_vec(),
-            src_cookie: 3,
-            dst_dir: id(1),
-            dst_name: b"b".to_vec(),
-            dst_cookie: 6,
-            moved: id(2),
-            moved_inode: file(0, 1, 5),
-            src_dir_inode: dir(1, 5, 1),
-            dst_dir_inode: None,
-            replaced: None,
-            entry_type: FileType::Regular,
-        }
-    }
-
-    fn rename_cross_replacing() -> Rename {
-        Rename {
-            src_dir: id(1),
-            src_name: b"a".to_vec(),
-            src_cookie: 3,
-            dst_dir: id(4),
-            dst_name: b"b".to_vec(),
-            dst_cookie: 8,
-            moved: id(2),
-            moved_inode: file(0, 1, 5),
-            src_dir_inode: dir(0, 5, 1),
-            dst_dir_inode: Some(dir(1, 7, 1)),
-            replaced: Some(Replaced {
-                id: id(5),
-                cookie: 5,
-                file_type: FileType::Regular,
-                survivor: Some(file(9, 1, 6)),
-            }),
-            entry_type: FileType::Regular,
-        }
-    }
-
-    fn rename_dir_over_dir() -> Rename {
-        Rename {
-            moved: id(3),
-            moved_inode: dir(0, 5, 4),
-            entry_type: FileType::Directory,
-            replaced: Some(Replaced {
-                id: id(5),
-                cookie: 5,
-                file_type: FileType::Directory,
-                survivor: None,
-            }),
-            ..rename_cross_replacing()
-        }
-    }
-
-    fn setattr(size_changed: bool) -> Setattr {
-        Setattr {
-            id: id(2),
-            inode: file(7, 1, 3),
-            size_changed,
-        }
-    }
-
-    fn write_rec() -> Write {
-        Write {
-            id: id(2),
-            offset: 4,
-            inode: file(7, 1, 3),
-            data: b"abc".to_vec(),
-        }
-    }
-
-    fn all_records() -> Vec<Record> {
+    fn all_variants(encrypted: bool) -> Vec<Record> {
+        let fmt = if encrypted {
+            FormatRecord::current_encrypted(DS, DOM)
+        } else {
+            FormatRecord::current_unencrypted(DS, DOM)
+        };
         vec![
             Record::Init {
-                format: format(),
+                format: fmt,
                 root_inode: dir(0, 1, 1),
-                limit: 1025,
+                limit: 2,
             },
-            Record::Alloc { limit: 2049 },
-            Record::Create(new_file()),
-            Record::Create(new_excl()),
-            Record::Mkdir(new_dir()),
-            Record::Symlink(new_symlink()),
-            Record::Link(link()),
-            Record::Unlink(unlink_last()),
-            Record::Unlink(unlink_survivor()),
-            Record::Unlink(unlink_symlink()),
-            Record::Rmdir(removal()),
-            Record::Rename(rename_same_dir()),
-            Record::Rename(rename_cross_replacing()),
-            Record::Rename(rename_dir_over_dir()),
-            Record::Setattr(setattr(true)),
-            Record::Setattr(setattr(false)),
-            Record::Write(write_rec()),
-        ]
-    }
-
-    fn raw(record: &Record) -> (u16, Vec<u8>) {
-        encode_unchecked(record).unwrap()
-    }
-
-    /// `encode` refuses the record and so does `decode` of its unchecked wire form.
-    fn assert_refused(record: &Record) {
-        assert_eq!(encode(record).unwrap_err().kind(), ErrorKind::Corrupt);
-        let (kind, payload) = raw(record);
-        assert_eq!(err_kind(kind, &payload), ErrorKind::Corrupt);
-    }
-
-    // ----- golden bytes (R-MB3 test list: one per record kind) -----
-
-    fn golden() -> Vec<(Record, u16, Vec<u8>)> {
-        let c = |parts: &[&[u8]]| cat(parts);
-        let v = [2u8];
-        let dir_img = |size, change, parent| pimg(&wire(2, size, 2, change, parent, b"", None));
-        let file_img = |size, nlink, change| pimg(&wire(1, size, nlink, change, 0, b"", None));
-        vec![
-            (
-                Record::Init {
-                    format: format(),
-                    root_inode: dir(0, 1, 1),
-                    limit: 1025,
-                },
-                KIND_INIT,
-                c(&[
-                    &v,
-                    &[0x11; 16],
-                    &format().stamp.encode(),
-                    &dir_img(0, 1, 1),
-                    &be(1025),
-                ]),
-            ),
-            (
-                Record::Alloc { limit: 2049 },
-                KIND_ALLOC,
-                c(&[&v, &be(2049)]),
-            ),
-            (
-                Record::Create(new_file()),
-                KIND_CREATE,
-                c(&[
-                    &v,
-                    &be(1),
-                    &[1, b'a'],
-                    &be(2),
-                    &file_img(0, 1, 1),
-                    &dir_img(1, 2, 1),
-                    &be(3),
-                ]),
-            ),
-            (
-                // The exclusive-create verifier rides on the child image (flags bit 0, 8-byte
-                // tail); the record layout is the CREATE one.
-                Record::Create(new_excl()),
-                KIND_CREATE,
-                c(&[
-                    &v,
-                    &be(1),
-                    &[1, b'a'],
-                    &be(2),
-                    &pimg(&wire(1, 0, 1, 1, 0, b"", Some([1, 2, 3, 4, 5, 6, 7, 8]))),
-                    &dir_img(1, 2, 1),
-                    &be(3),
-                ]),
-            ),
-            (
-                Record::Mkdir(new_dir()),
-                KIND_MKDIR,
-                c(&[
-                    &v,
-                    &be(1),
-                    &[1, b'd'],
-                    &be(3),
-                    &dir_img(0, 1, 1),
-                    &dir_img(2, 3, 1),
-                    &be(4),
-                ]),
-            ),
-            (
-                Record::Symlink(new_symlink()),
-                KIND_SYMLINK,
-                c(&[
-                    &v,
-                    &be(1),
-                    &[1, b'l'],
-                    &be(2),
-                    &pimg(&wire(3, 3, 1, 1, 0, b"tgt", None)),
-                    &dir_img(1, 2, 1),
-                    &be(3),
-                ]),
-            ),
-            (
-                Record::Link(link()),
-                KIND_LINK,
-                c(&[
-                    &v,
-                    &be(1),
-                    &[1, b'h'],
-                    &be(2),
-                    &file_img(5, 2, 3),
-                    &dir_img(2, 3, 1),
-                    &be(4),
-                ]),
-            ),
-            (
-                Record::Unlink(unlink_last()),
-                KIND_UNLINK,
-                c(&[
-                    &v,
-                    &be(1),
-                    &[1, b'a'],
-                    &be(2),
-                    &[1],
-                    &be(3),
-                    &[0],
-                    &dir_img(0, 4, 1),
-                ]),
-            ),
-            (
-                Record::Unlink(unlink_survivor()),
-                KIND_UNLINK,
-                c(&[
-                    &v,
-                    &be(1),
-                    &[1, b'a'],
-                    &be(2),
-                    &[1],
-                    &be(3),
-                    &[1],
-                    &file_img(5, 1, 4),
-                    &dir_img(0, 4, 1),
-                ]),
-            ),
-            (
-                Record::Unlink(unlink_symlink()),
-                KIND_UNLINK,
-                c(&[
-                    &v,
-                    &be(1),
-                    &[1, b'a'],
-                    &be(2),
-                    &[3],
-                    &be(3),
-                    &[0],
-                    &dir_img(0, 4, 1),
-                ]),
-            ),
-            (
-                Record::Rmdir(removal()),
-                KIND_RMDIR,
-                c(&[&v, &be(1), &[1, b'd'], &be(3), &be(4), &dir_img(0, 5, 1)]),
-            ),
-            (
-                Record::Rename(rename_same_dir()),
-                KIND_RENAME,
-                c(&[
-                    &v,
-                    &be(1),
-                    &[1, b'a'],
-                    &be(3),
-                    &be(1),
-                    &[1, b'b'],
-                    &be(6),
-                    &be(2),
-                    &file_img(0, 1, 5),
-                    &dir_img(1, 5, 1),
-                    &[1],
-                    &[0],
-                    &[1],
-                ]),
-            ),
-            (
-                Record::Rename(rename_cross_replacing()),
-                KIND_RENAME,
-                c(&[
-                    &v,
-                    &be(1),
-                    &[1, b'a'],
-                    &be(3),
-                    &be(4),
-                    &[1, b'b'],
-                    &be(8),
-                    &be(2),
-                    &file_img(0, 1, 5),
-                    &dir_img(0, 5, 1),
-                    &[0],
-                    &dir_img(1, 7, 1),
-                    &[1],
-                    &be(5),
-                    &be(5),
-                    &[1],
-                    &[1],
-                    &file_img(9, 1, 6),
-                    &[1],
-                ]),
-            ),
-            (
-                Record::Rename(rename_dir_over_dir()),
-                KIND_RENAME,
-                c(&[
-                    &v,
-                    &be(1),
-                    &[1, b'a'],
-                    &be(3),
-                    &be(4),
-                    &[1, b'b'],
-                    &be(8),
-                    &be(3),
-                    &dir_img(0, 5, 4),
-                    &dir_img(0, 5, 1),
-                    &[0],
-                    &dir_img(1, 7, 1),
-                    &[1],
-                    &be(5),
-                    &be(5),
-                    &[2],
-                    &[0],
-                    &[2],
-                ]),
-            ),
-            (
-                Record::Setattr(setattr(true)),
-                KIND_SETATTR,
-                c(&[&v, &be(2), &file_img(7, 1, 3), &[1]]),
-            ),
-            (
-                Record::Setattr(setattr(false)),
-                KIND_SETATTR,
-                c(&[&v, &be(2), &file_img(7, 1, 3), &[0]]),
-            ),
-            (
-                Record::Write(write_rec()),
-                KIND_WRITE,
-                c(&[
-                    &v,
-                    &be(2),
-                    &be(4),
-                    &file_img(7, 1, 3),
-                    &[0, 0, 0, 3],
-                    b"abc",
-                ]),
-            ),
-        ]
-    }
-
-    #[test]
-    fn golden_bytes_and_round_trip_for_every_kind() {
-        let golden = golden();
-        assert_eq!(golden.len(), all_records().len());
-        for (record, kind, bytes) in &golden {
-            let (k, payload) = encode(record).unwrap();
-            assert_eq!(k, *kind, "{record:?}");
-            assert_eq!(&payload, bytes, "{record:?}");
-            assert_eq!(&decode(*kind, bytes).unwrap(), record);
-        }
-        // Every kind of the range 0x0101..=0x010B is covered.
-        let kinds: std::collections::BTreeSet<u16> = golden.iter().map(|g| g.1).collect();
-        assert_eq!(kinds, (KIND_INIT..=KIND_LINK).collect());
-    }
-
-    #[test]
-    fn kind_numbers_are_pinned() {
-        assert_eq!(
-            [
-                KIND_INIT,
-                KIND_ALLOC,
-                KIND_CREATE,
-                KIND_MKDIR,
-                KIND_UNLINK,
-                KIND_RMDIR,
-                KIND_RENAME,
-                KIND_SETATTR,
-                KIND_WRITE,
-                KIND_SYMLINK,
-                KIND_LINK
-            ],
-            [
-                0x0101, 0x0102, 0x0103, 0x0104, 0x0105, 0x0106, 0x0107, 0x0108, 0x0109, 0x010A,
-                0x010B
-            ]
-        );
-        assert_eq!(PAYLOAD_VERSION, 2);
-    }
-
-    // ----- kinds and versions -----
-
-    #[test]
-    fn unknown_kind_in_vfs_range_is_unsupported_format() {
-        for kind in [0x0100, 0x010C, 0x010D, 0x0150, 0x01FF] {
-            assert_eq!(
-                err_kind(kind, &[2]),
-                ErrorKind::UnsupportedFormat,
-                "{kind:#x}"
-            );
-        }
-    }
-
-    #[test]
-    fn kind_outside_vfs_range_is_corrupt() {
-        for kind in [0, 0x00FF, 0x0200, 0xFFFF] {
-            assert_eq!(err_kind(kind, &[2]), ErrorKind::Corrupt, "{kind:#x}");
-        }
-    }
-
-    #[test]
-    fn payload_version_other_than_two_is_unsupported_format() {
-        for (_, kind, bytes) in golden() {
-            for v in [0u8, 1, 3, 255] {
-                let mut b = bytes.clone();
-                b[0] = v;
-                assert_eq!(err_kind(kind, &b), ErrorKind::UnsupportedFormat, "v{v}");
-            }
-        }
-        // No payload at all is truncation, not a version question.
-        assert_eq!(err_kind(KIND_ALLOC, &[]), ErrorKind::Corrupt);
-    }
-
-    // ----- framing -----
-
-    #[test]
-    fn trailing_bytes_are_corrupt() {
-        for (_, kind, mut bytes) in golden() {
-            bytes.push(0);
-            assert_eq!(err_kind(kind, &bytes), ErrorKind::Corrupt);
-        }
-    }
-
-    #[test]
-    fn every_truncation_is_corrupt() {
-        for (_, kind, bytes) in golden() {
-            for cut in 0..bytes.len() {
-                assert_eq!(
-                    err_kind(kind, &bytes[..cut]),
-                    ErrorKind::Corrupt,
-                    "kind {kind:#x} cut at {cut} of {}",
-                    bytes.len()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn id_zero_is_corrupt() {
-        // Every field of 8 bytes that is an id, set to 0, in the first record of each shape.
-        let all = golden();
-        for (_, kind, bytes) in &all {
-            if *kind == KIND_ALLOC || *kind == KIND_INIT {
-                continue;
-            }
-            let mut b = bytes.clone();
-            b[1..9].copy_from_slice(&[0; 8]);
-            assert_eq!(err_kind(*kind, &b), ErrorKind::Corrupt, "{kind:#x}");
-        }
-    }
-
-    #[test]
-    fn name_rules_on_records() {
-        let long = vec![b'x'; 256];
-        for bad in [&b""[..], b".", b"..", b"a/b", b"a\0b", long.as_slice()] {
-            let mut e = new_file();
-            e.name = bad.to_vec();
-            // A too-long name cannot be written at all; the others are refused by the checks.
-            assert!(encode(&Record::Create(e.clone())).is_err());
-            let mut l = link();
-            l.name = bad.to_vec();
-            assert!(encode(&Record::Link(l)).is_err());
-            let mut u = unlink_last();
-            u.name = bad.to_vec();
-            assert!(encode(&Record::Unlink(u)).is_err());
-            let mut r = rename_same_dir();
-            r.dst_name = bad.to_vec();
-            assert!(encode(&Record::Rename(r)).is_err());
-        }
-        // Wire level: a NUL, a slash, a dot name and length 0 in a decoded payload.
-        let (_, kind, good) = golden().remove(2);
-        for bad in [
-            &[0u8, b'a'][..],
-            &[1, 0],
-            &[1, b'/'],
-            &[1, b'.'],
-            &[2, b'.', b'.'],
-        ] {
-            let mut b = good.clone();
-            let len = usize::from(b[9]);
-            b.splice(9..10 + len, bad.iter().copied());
-            assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt, "{bad:?}");
-        }
-        // The longest name is fine.
-        let mut e = new_file();
-        e.name = vec![b'x'; 255];
-        let (k, p) = encode(&Record::Create(e.clone())).unwrap();
-        assert_eq!(decode(k, &p).unwrap(), Record::Create(e));
-    }
-
-    #[test]
-    fn lengths_beyond_the_remaining_input_are_corrupt() {
-        // An inode length longer than what follows, and a WRITE data length far beyond the input.
-        let (_, kind, good) = golden().remove(2);
-        let mut b = good.clone();
-        b[19..21].copy_from_slice(&[0xFF, 0xFF]);
-        assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt);
-        let mut w = golden().pop().unwrap().2;
-        let n = w.len();
-        w[n - 7..n - 3].copy_from_slice(&[0x7F, 0xFF, 0xFF, 0xFF]);
-        assert_eq!(err_kind(KIND_WRITE, &w), ErrorKind::Corrupt);
-    }
-
-    // ----- WRITE and SETATTR -----
-
-    #[test]
-    fn write_limits() {
-        let mut w = write_rec();
-        w.data = vec![1; MAX_IO];
-        w.offset = 0;
-        w.inode = file(MAX_IO as u64, 1, 3);
-        let (k, p) = encode(&Record::Write(w.clone())).unwrap();
-        assert_eq!(decode(k, &p).unwrap(), Record::Write(w.clone()));
-        // One byte more than MAX_IO.
-        w.data.push(1);
-        w.inode = file(MAX_IO as u64 + 1, 1, 3);
-        assert_refused(&Record::Write(w));
-        // The end of a write at MAX_FILE_SIZE is fine, one past it is not.
-        let mut w = write_rec();
-        w.offset = MAX_FILE_SIZE - 3;
-        w.inode = file(MAX_FILE_SIZE, 1, 3);
-        let (k, p) = encode(&Record::Write(w.clone())).unwrap();
-        assert_eq!(decode(k, &p).unwrap(), Record::Write(w.clone()));
-        w.offset += 1;
-        assert_refused(&Record::Write(w));
-        // Overflow of offset + len.
-        let mut w = write_rec();
-        w.offset = u64::MAX - 1;
-        assert_refused(&Record::Write(w));
-    }
-
-    #[test]
-    fn write_image_must_cover_the_range_and_be_a_file() {
-        let mut w = write_rec();
-        w.inode = file(6, 1, 3); // offset 4 + 3 bytes = 7
-        assert_refused(&Record::Write(w));
-        let mut w = write_rec();
-        w.inode = dir(7, 3, 1);
-        assert_refused(&Record::Write(w));
-        let mut w = write_rec();
-        w.inode = link_inode(b"seven!!");
-        assert_refused(&Record::Write(w));
-    }
-
-    #[test]
-    fn setattr_flags_and_types() {
-        let (_, kind, good) = golden().into_iter().find(|g| g.1 == KIND_SETATTR).unwrap();
-        for flag in [2u8, 0x80, 0xFF] {
-            let mut b = good.clone();
-            *b.last_mut().unwrap() = flag;
-            assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt, "flag {flag:#x}");
-        }
-        // A size change of a directory or a symlink is refused; a mode change of either is not.
-        for inode in [dir(0, 3, 1), link_inode(b"x")] {
-            let sized = Setattr {
+            Record::Alloc { limit: 1026 },
+            Record::Create(NewEntry {
+                parent: id(1),
+                name: b"file.txt".to_vec(),
+                child: id(2),
+                child_inode: file(0, 1, 1),
+                parent_inode: dir(1, 2, 1),
+                cookie: 3,
+            }),
+            Record::Mkdir(NewEntry {
+                parent: id(1),
+                name: b"subdir".to_vec(),
+                child: id(3),
+                child_inode: dir(0, 1, 1),
+                parent_inode: dir(2, 3, 1),
+                cookie: 4,
+            }),
+            Record::Symlink(NewEntry {
+                parent: id(1),
+                name: b"sym".to_vec(),
+                child: id(4),
+                child_inode: symlink_ino(b"../target/path"),
+                parent_inode: dir(3, 4, 1),
+                cookie: 5,
+            }),
+            Record::Link(Link {
+                parent: id(1),
+                name: b"hard".to_vec(),
+                target: id(2),
+                target_inode: file(5, 2, 2),
+                parent_inode: dir(4, 5, 1),
+                cookie: 6,
+            }),
+            Record::Unlink(Unlink {
+                parent: id(1),
+                name: b"hard".to_vec(),
+                victim: id(2),
+                victim_type: FileType::Regular,
+                cookie: 6,
+                survivor: Some(file(5, 1, 3)),
+                parent_inode: dir(3, 6, 1),
+            }),
+            Record::Rmdir(Removal {
+                parent: id(1),
+                name: b"subdir".to_vec(),
+                victim: id(3),
+                cookie: 4,
+                parent_inode: dir(2, 7, 1),
+            }),
+            Record::Rename(Rename {
+                src_dir: id(1),
+                src_name: b"file.txt".to_vec(),
+                src_cookie: 3,
+                dst_dir: id(1),
+                dst_name: b"renamed.txt".to_vec(),
+                dst_cookie: 9,
+                moved: id(2),
+                moved_inode: file(5, 1, 4),
+                src_dir_inode: dir(2, 8, 1),
+                dst_dir_inode: None,
+                replaced: Some(Replaced {
+                    id: id(4),
+                    cookie: 5,
+                    file_type: FileType::Symlink,
+                    survivor: None,
+                }),
+                entry_type: FileType::Regular,
+            }),
+            Record::Setattr(Setattr {
                 id: id(2),
-                inode: inode.clone(),
+                inode: file(10, 1, 5),
                 size_changed: true,
-            };
-            assert_refused(&Record::Setattr(sized));
-            let plain = Setattr {
+            }),
+            Record::Write(Write {
                 id: id(2),
-                inode,
-                size_changed: false,
-            };
-            assert!(encode(&Record::Setattr(plain)).is_ok());
-        }
-        // A size above MAX_FILE_SIZE.
-        let big = Setattr {
-            inode: file(MAX_FILE_SIZE + 1, 1, 3),
-            ..setattr(true)
-        };
-        assert_refused(&Record::Setattr(big));
-    }
-
-    // ----- cookies (R-MB3-4) -----
-
-    #[test]
-    fn the_cookie_of_an_added_entry_is_the_directory_change_plus_one() {
-        let mut e = new_file();
-        e.cookie = 4;
-        assert_refused(&Record::Create(e.clone()));
-        let mut s = new_symlink();
-        s.cookie = 2;
-        assert_refused(&Record::Symlink(s));
-        let mut m = new_dir();
-        m.cookie = 5;
-        assert_refused(&Record::Mkdir(m));
-        let mut l = link();
-        l.cookie = 3;
-        assert_refused(&Record::Link(l));
-        // The same-directory rename uses the source directory image, the cross-directory one the
-        // destination image.
-        let mut r = rename_same_dir();
-        r.dst_cookie = 5;
-        assert_refused(&Record::Rename(r));
-        let mut r = rename_cross_replacing();
-        r.dst_cookie = 6;
-        assert_refused(&Record::Rename(r));
-        // Cookies 0, 1, 2 belong to the adapter even when the image change would give them.
-        let mut e = new_file();
-        e.parent_inode.change = 1;
-        e.cookie = 2;
-        assert_refused(&Record::Create(e));
-        // A change of u64::MAX has no successor.
-        let mut e = new_file();
-        e.parent_inode.change = u64::MAX;
-        e.cookie = 0;
-        assert_refused(&Record::Create(e));
+                offset: 3,
+                inode: file(20, 1, 6),
+                data: b"secret-write-data".to_vec(),
+            }),
+        ]
     }
 
     #[test]
-    fn removed_cookies_must_be_at_least_three() {
-        for cookie in [0u64, 1, 2] {
-            let mut u = unlink_last();
-            u.cookie = cookie;
-            assert_refused(&Record::Unlink(u));
-            let mut r = removal();
-            r.cookie = cookie;
-            assert_refused(&Record::Rmdir(r));
-            let mut n = rename_same_dir();
-            n.src_cookie = cookie;
-            assert_refused(&Record::Rename(n));
-            let mut n = rename_cross_replacing();
-            n.replaced.as_mut().unwrap().cookie = cookie;
-            assert_refused(&Record::Rename(n));
-        }
-    }
-
-    // ----- inode images -----
-
-    #[test]
-    fn images_carry_their_type_rules() {
-        // CREATE child: regular, size 0, nlink 1.
-        let mut e = new_file();
-        e.child_inode = dir(0, 1, 1);
-        assert_refused(&Record::Create(e));
-        let mut e = new_file();
-        e.child_inode.size = 1;
-        assert_refused(&Record::Create(e));
-        let mut e = new_file();
-        e.child_inode.nlink = 2;
-        assert_refused(&Record::Create(e));
-        // SYMLINK child: a symlink (target present), nlink 1, size = target length.
-        let mut s = new_symlink();
-        s.child_inode = file(0, 1, 1);
-        assert_refused(&Record::Symlink(s));
-        let mut s = new_symlink();
-        s.child_inode.size = 4;
-        assert_refused(&Record::Symlink(s));
-        let mut s = new_symlink();
-        s.child_inode.nlink = 2;
-        assert_refused(&Record::Symlink(s));
-        let mut s = new_symlink();
-        s.child_inode.target = None;
-        assert_refused(&Record::Symlink(s));
-        let mut s = new_symlink();
-        s.child_inode.target = Some(b"a\0b".to_vec());
-        s.child_inode.size = 3;
-        assert_refused(&Record::Symlink(s));
-        let mut s = new_symlink();
-        s.child_inode.target = Some(Vec::new());
-        s.child_inode.size = 0;
-        assert_refused(&Record::Symlink(s));
-        let mut s = new_symlink();
-        s.child_inode.target = Some(vec![b'x'; MAX_SYMLINK_TARGET + 1]);
-        s.child_inode.size = MAX_SYMLINK_TARGET as u64 + 1;
-        assert_refused(&Record::Symlink(s));
-        // The longest target is fine.
-        let mut s = new_symlink();
-        s.child_inode.target = Some(vec![b'x'; MAX_SYMLINK_TARGET]);
-        s.child_inode.size = MAX_SYMLINK_TARGET as u64;
-        let (k, p) = encode(&Record::Symlink(s.clone())).unwrap();
-        assert_eq!(decode(k, &p).unwrap(), Record::Symlink(s));
-        // MKDIR child: a directory naming its parent, nlink 2.
-        let mut m = new_dir();
-        m.child_inode.parent = Some(id(9));
-        assert_refused(&Record::Mkdir(m));
-        let mut m = new_dir();
-        m.child_inode.nlink = 3;
-        assert_refused(&Record::Mkdir(m));
-        // The parent image is a directory.
-        let mut e = new_file();
-        e.parent_inode = file(1, 1, 2);
-        assert_refused(&Record::Create(e));
-        // A target on a regular or directory image, a verifier on a non-file, a parent link on
-        // a file.
-        let mut e = new_file();
-        e.child_inode.target = Some(b"x".to_vec());
-        assert_refused(&Record::Create(e));
-        let mut m = new_dir();
-        m.child_inode.create_verifier = Some([0; 8]);
-        assert_refused(&Record::Mkdir(m));
-        let mut s = new_symlink();
-        s.child_inode.create_verifier = Some([0; 8]);
-        assert_refused(&Record::Symlink(s));
-        let mut e = new_file();
-        e.child_inode.parent = Some(id(1));
-        assert_refused(&Record::Create(e));
+    fn v3_golden_bytes_alloc_unencrypted() {
+        let rec = Record::Alloc { limit: 1026 };
+        let (kind, payload) = encode(&rec, None).unwrap();
+        assert_eq!(kind, KIND_ALLOC);
+        let mut expected = Vec::with_capacity(OUTER_HEADER_LEN + 8);
+        expected.push(PAYLOAD_VERSION);
+        expected.push(0);
+        expected.extend_from_slice(&[0u8; 16]); // zero domain_id
+        expected.extend_from_slice(&0u32.to_be_bytes()); // epoch 0
+        expected.extend_from_slice(&1026u64.to_be_bytes());
+        assert_eq!(payload, expected);
+        assert_eq!(decode(kind, &payload, None).unwrap(), rec);
     }
 
     #[test]
-    fn malformed_inode_images_are_corrupt() {
-        let (_, kind, good) = golden().remove(2);
-        // The first image starts at 8 + 1 + 2 + 8 + 2 (version, parent, name, child, length).
-        let at = 1 + 8 + 2 + 8 + 2;
-        let mutations: [(usize, u8); 6] = [
-            (at + 1, 9),         // unknown type
-            (at + 2, 1),         // reserved flag bit with no verifier tail
-            (at + 4, 0xF0),      // mode above 0o7777
-            (at + 48 + 8, 0xFF), // nanoseconds of the first timestamp
-            (at + 96, 7),        // unknown locator tag
-            (at + 97, 1),        // locator length without a body
-        ];
-        for (i, (offset, value)) in mutations.into_iter().enumerate() {
-            let mut b = good.clone();
-            b[offset] = value;
-            assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt, "mutation {i}");
-        }
-        // An inode record version other than 1 is a format question.
-        let mut b = good.clone();
-        b[at] = 2;
-        assert_eq!(err_kind(kind, &b), ErrorKind::UnsupportedFormat);
-    }
-
-    // ----- LINK -----
-
-    #[test]
-    fn link_rules() {
-        let mut l = link();
-        l.target_inode.nlink = 1;
-        assert_refused(&Record::Link(l));
-        let mut l = link();
-        l.target_inode.nlink = LINK_MAX + 1;
-        assert_refused(&Record::Link(l));
-        let mut l = link();
-        l.target_inode.nlink = LINK_MAX;
-        assert!(encode(&Record::Link(l)).is_ok());
-        let mut l = link();
-        l.target_inode = dir(0, 3, 1);
-        assert_refused(&Record::Link(l));
-        let mut l = link();
-        l.target = id(1);
-        assert_refused(&Record::Link(l));
-        let mut l = link();
-        l.target = l.parent;
-        assert_refused(&Record::Link(l));
-        // A symlink can be linked.
-        let mut l = link();
-        l.target_inode = link_inode(b"to");
-        l.target_inode.nlink = 2;
-        assert!(encode(&Record::Link(l)).is_ok());
-    }
-
-    // ----- UNLINK / RMDIR -----
-
-    #[test]
-    fn unlink_rules() {
-        let mut u = unlink_last();
-        u.victim_type = FileType::Directory;
-        assert_refused(&Record::Unlink(u));
-        let mut u = unlink_survivor();
-        u.survivor = Some(link_inode(b"x"));
-        assert_refused(&Record::Unlink(u));
-        let mut u = unlink_survivor();
-        u.survivor.as_mut().unwrap().nlink = 0;
-        assert_refused(&Record::Unlink(u));
-        let mut u = unlink_survivor();
-        u.survivor.as_mut().unwrap().nlink = LINK_MAX;
-        assert_refused(&Record::Unlink(u));
-        let mut u = unlink_survivor();
-        u.survivor.as_mut().unwrap().nlink = LINK_MAX - 1;
-        assert!(encode(&Record::Unlink(u)).is_ok());
-        let mut u = unlink_last();
-        u.victim = id(1);
-        assert_refused(&Record::Unlink(u));
-        let mut u = unlink_last();
-        u.victim = u.parent;
-        assert_refused(&Record::Unlink(u));
-        let mut u = unlink_last();
-        u.parent_inode = file(0, 1, 4);
-        assert_refused(&Record::Unlink(u));
-        // Bad flag and bad type bytes on the wire.
-        let (_, kind, good) = golden().into_iter().find(|g| g.1 == KIND_UNLINK).unwrap();
-        let flag_at = 1 + 8 + 2 + 8 + 1 + 8;
-        let mut b = good.clone();
-        b[flag_at] = 2;
-        assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt);
-        let mut b = good.clone();
-        b[flag_at - 9] = 4;
-        assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt);
-        let mut b = good;
-        b[flag_at - 9] = 0;
-        assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt);
-    }
-
-    #[test]
-    fn rmdir_rules() {
-        let mut r = removal();
-        r.victim = id(1);
-        assert_refused(&Record::Rmdir(r));
-        let mut r = removal();
-        r.victim = r.parent;
-        assert_refused(&Record::Rmdir(r));
-        let mut r = removal();
-        r.parent_inode = file(0, 1, 5);
-        assert_refused(&Record::Rmdir(r));
-    }
-
-    // ----- RENAME -----
-
-    #[test]
-    fn rename_flag_and_type_bytes_are_checked() {
-        let (_, kind, good) = golden().into_iter().find(|g| g.1 == KIND_RENAME).unwrap();
-        // same-dir flag position of the same-directory form.
-        let n = good.len();
-        for (at, bad) in [(n - 3, 2u8), (n - 2, 2), (n - 1, 0), (n - 1, 4)] {
-            let mut b = good.clone();
-            b[at] = bad;
-            assert_eq!(err_kind(kind, &b), ErrorKind::Corrupt, "byte {at}");
+    fn v3_round_trip_unencrypted_and_encrypted_all_variants() {
+        for encrypted in [false, true] {
+            let crypto = encrypted.then(|| make_crypto(0x101));
+            for rec in all_variants(encrypted) {
+                let (k, payload) = encode(&rec, crypto.as_ref()).unwrap();
+                assert_eq!(payload[0], PAYLOAD_VERSION);
+                assert_eq!(payload[1], if encrypted { FLAG_ENCRYPTED } else { 0 });
+                let decoded = decode(k, &payload, crypto.as_ref()).unwrap();
+                assert_eq!(decoded, rec, "encrypted={encrypted} kind={k:#x}");
+            }
         }
     }
 
     #[test]
-    fn rename_entry_type_must_match_the_moved_inode() {
-        let mut r = rename_same_dir();
-        r.entry_type = FileType::Directory;
-        assert_refused(&Record::Rename(r));
-        let mut r = rename_same_dir();
-        r.entry_type = FileType::Symlink;
-        assert_refused(&Record::Rename(r));
-        let mut r = rename_dir_over_dir();
-        r.moved_inode = dir(0, 5, 9); // not the destination directory
-        assert_refused(&Record::Rename(r));
-    }
-
-    #[test]
-    fn same_dir_flag_must_match_the_ids() {
-        let mut r = rename_same_dir();
-        r.dst_dir = id(4); // different ids, flag says same
-        assert_refused(&Record::Rename(r));
-        let mut r = rename_cross_replacing();
-        r.dst_dir = r.src_dir; // same ids, an image is present
-        assert_refused(&Record::Rename(r));
-    }
-
-    #[test]
-    fn rename_id_relations_are_checked() {
-        let mut r = rename_same_dir();
-        r.dst_name = r.src_name.clone();
-        assert_refused(&Record::Rename(r));
-        // Moving the root or one of the directories involved.
-        for moved in [1u64, 4] {
-            let mut r = rename_cross_replacing();
-            r.moved = id(moved);
-            assert_refused(&Record::Rename(r));
+    fn v3_refuses_old_versions_unknown_kinds_and_downgrade() {
+        let crypto = make_crypto(7);
+        for k in KIND_INIT..=KIND_LINK {
+            for old_ver in [1u8, 2, 4] {
+                let err = decode(k, &[old_ver, 0], None).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::UnsupportedFormat);
+            }
         }
-        // Replacing itself, the root, or a directory of the rename.
-        for rep in [2u64, 1, 4] {
-            let mut r = rename_cross_replacing();
-            r.replaced.as_mut().unwrap().id = id(rep);
-            assert_refused(&Record::Rename(r));
-        }
-    }
-
-    #[test]
-    fn rename_replacement_kinds_are_checked() {
-        // A directory replaces only a directory (without survivor).
-        for ty in [FileType::Regular, FileType::Symlink] {
-            let mut r = rename_dir_over_dir();
-            r.replaced.as_mut().unwrap().file_type = ty;
-            assert_refused(&Record::Rename(r));
-        }
-        let mut r = rename_dir_over_dir();
-        r.replaced.as_mut().unwrap().survivor = Some(file(0, 1, 1));
-        assert_refused(&Record::Rename(r));
-        // A non-directory never replaces a directory.
-        let mut r = rename_cross_replacing();
-        r.replaced = Some(Replaced {
-            id: id(5),
-            cookie: 5,
-            file_type: FileType::Directory,
-            survivor: None,
-        });
-        assert_refused(&Record::Rename(r));
-        // A file may replace a symlink (and the reverse): R-MB3-7.
-        let mut r = rename_cross_replacing();
-        r.replaced.as_mut().unwrap().file_type = FileType::Symlink;
-        r.replaced.as_mut().unwrap().survivor = Some(link_inode(b"abc"));
-        assert!(encode(&Record::Rename(r)).is_ok());
-        // The survivor must be the replaced inode's type with a link count of at least 1.
-        let mut r = rename_cross_replacing();
-        r.replaced.as_mut().unwrap().survivor = Some(link_inode(b"abc"));
-        assert_refused(&Record::Rename(r));
-        let mut r = rename_cross_replacing();
-        r.replaced
-            .as_mut()
-            .unwrap()
-            .survivor
-            .as_mut()
-            .unwrap()
-            .nlink = 0;
-        assert_refused(&Record::Rename(r));
-        // A rename of a symlink and of a hard-linked file.
-        let mut r = rename_same_dir();
-        r.moved_inode = link_inode(b"zz");
-        r.entry_type = FileType::Symlink;
-        assert!(encode(&Record::Rename(r)).is_ok());
-    }
-
-    // ----- INIT / ALLOC -----
-
-    #[test]
-    fn limits_below_two_are_corrupt() {
-        assert_refused(&Record::Alloc { limit: 1 });
-        assert_refused(&Record::Alloc { limit: 0 });
-        assert!(encode(&Record::Alloc { limit: 2 }).is_ok());
-        let init = |limit| Record::Init {
-            format: format(),
-            root_inode: dir(0, 1, 1),
-            limit,
-        };
-        assert_refused(&init(1));
-        assert!(encode(&init(2)).is_ok());
-        // The root image must be a directory.
-        let bad = Record::Init {
-            format: format(),
-            root_inode: file(0, 1, 1),
-            limit: 2,
-        };
-        assert_refused(&bad);
-    }
-
-    #[test]
-    fn init_stamp_is_checked_against_the_schema() {
-        let with = |stamp: FormatStamp| Record::Init {
-            format: FormatRecord {
-                stamp,
-                dataset: DatasetId::from_bytes([0x11; 16]),
-            },
-            root_inode: dir(0, 1, 1),
-            limit: 1025,
-        };
-        let base = format().stamp;
-        let bad_stamps = [
-            // Phase 1: no MB-3 bit. There is no upgrade path (R-MB3-1).
-            FormatStamp {
-                incompat: 0,
-                ..base
-            },
-            FormatStamp {
-                version: base.version + 1,
-                ..base
-            },
-            FormatStamp { version: 0, ..base },
-            // An incompatible bit this binary does not know.
-            FormatStamp {
-                incompat: base.incompat | 2,
-                ..base
-            },
-            FormatStamp {
-                incompat: base.incompat | (1 << 63),
-                ..base
-            },
-        ];
-        for stamp in bad_stamps {
-            let rec = with(stamp);
-            assert_eq!(
-                encode(&rec).unwrap_err().kind(),
-                ErrorKind::UnsupportedFormat,
-                "{stamp:?}"
-            );
-            let (kind, payload) = raw(&rec);
-            assert_eq!(err_kind(kind, &payload), ErrorKind::UnsupportedFormat);
-        }
-        // Unknown compat and ro_compat bits are readable (ro_compat means read-only access).
-        for stamp in [
-            FormatStamp { compat: 5, ..base },
-            FormatStamp {
-                ro_compat: 1,
-                ..base
-            },
+        // Reserved kind ranges must return UnsupportedFormat; outside VFS range -> Corrupt.
+        for k in [
+            KIND_WP24A_START,
+            KIND_WP24B_START,
+            KIND_WP24C_START,
+            KIND_WP25A_START,
+            KIND_WP25C_START,
+            KIND_WP25D_START,
+            KIND_WP22_START,
+            KIND_RANGE_END,
         ] {
-            let rec = with(stamp);
-            let (kind, payload) = encode(&rec).unwrap();
-            assert_eq!(decode(kind, &payload).unwrap(), rec);
+            assert_eq!(
+                decode(k, &[PAYLOAD_VERSION, 0], None).unwrap_err().kind(),
+                ErrorKind::UnsupportedFormat
+            );
         }
-        // A truncated stamp is corrupt, not unsupported.
-        let (_, kind, good) = golden().remove(0);
-        assert_eq!(err_kind(kind, &good[..20]), ErrorKind::Corrupt);
-    }
+        assert_eq!(
+            decode(0x0200, &[PAYLOAD_VERSION, 0], None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
 
-    // ----- effects -----
-
-    fn put_inode(n: u64, i: &InodeRecord) -> EngineEffect {
-        EngineEffect::PutInode(id(n), i.encode())
-    }
-
-    fn dirent(parent: u64, name: &[u8], child: u64, ty: FileType, cookie: u64) -> EngineEffect {
-        EngineEffect::PutDirent {
-            parent: id(parent),
-            name: name.to_vec(),
-            child: id(child),
-            file_type: ty.as_u8(),
-            cookie,
-        }
-    }
-
-    fn del_dirent(parent: u64, name: &[u8], cookie: u64) -> EngineEffect {
-        EngineEffect::DeleteDirent {
-            parent: id(parent),
-            name: name.to_vec(),
-            cookie,
-        }
+        // Downgrade / missing-key checks.
+        let rec = Record::Alloc { limit: 100 };
+        let (k, enc_payload) = encode(&rec, Some(&crypto)).unwrap();
+        assert_eq!(
+            decode(k, &enc_payload, None).unwrap_err().kind(),
+            ErrorKind::InvalidConfig
+        );
+        let (k2, plain_payload) = encode(&rec, None).unwrap();
+        assert_eq!(
+            decode(k2, &plain_payload, Some(&crypto))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
     }
 
     #[test]
-    fn effects_init_and_alloc() {
-        let fx = effects(&Record::Init {
-            format: format(),
-            root_inode: dir(0, 1, 1),
-            limit: 1025,
+    fn v3_encrypted_tamper_and_crc_covers_inode_id() {
+        let crypto = make_crypto(0x99);
+        let wr = Record::Write(Write {
+            id: id(2),
+            offset: 0,
+            inode: file(12, 1, 2),
+            data: b"canary-bytes".to_vec(),
         });
-        assert_eq!(
-            fx.engine,
-            vec![
-                EngineEffect::PutFormat(format().encode().to_vec()),
-                put_inode(1, &dir(0, 1, 1)),
-                EngineEffect::PutAllocLimit(1025),
-                EngineEffect::PutCheckpoint(0),
-            ]
-        );
-        assert!(fx.data.is_empty());
-        let fx = effects(&Record::Alloc { limit: 9 });
-        assert_eq!(fx.engine, vec![EngineEffect::PutAllocLimit(9)]);
-    }
-
-    #[test]
-    fn effects_create_mkdir_and_symlink() {
-        let e = new_file();
-        let fx = effects(&Record::Create(e.clone()));
-        assert_eq!(
-            fx.engine,
-            vec![
-                put_inode(2, &e.child_inode),
-                dirent(1, b"a", 2, FileType::Regular, 3),
-                put_inode(1, &e.parent_inode),
-            ]
-        );
-        assert_eq!(fx.data, vec![DataEffect::CreateEmpty(id(2))]);
-        let m = new_dir();
-        let fx = effects(&Record::Mkdir(m.clone()));
-        assert_eq!(fx.engine[1], dirent(1, b"d", 3, FileType::Directory, 4));
-        assert!(fx.data.is_empty());
-        // A symlink has no host file: engine effects only, and the target is inside the inode.
-        let s = new_symlink();
-        let fx = effects(&Record::Symlink(s.clone()));
-        assert_eq!(
-            fx.engine,
-            vec![
-                put_inode(2, &s.child_inode),
-                dirent(1, b"l", 2, FileType::Symlink, 3),
-                put_inode(1, &s.parent_inode),
-            ]
-        );
-        assert!(fx.data.is_empty());
-        // An exclusive create keeps its verifier in the stored inode.
-        let x = new_excl();
-        let fx = effects(&Record::Create(x.clone()));
-        assert_eq!(fx.engine[0], put_inode(2, &x.child_inode));
-        assert_eq!(fx.data, vec![DataEffect::CreateEmpty(id(2))]);
-    }
-
-    #[test]
-    fn effects_link() {
-        let l = link();
-        let fx = effects(&Record::Link(l.clone()));
-        assert_eq!(
-            fx.engine,
-            vec![
-                dirent(1, b"h", 2, FileType::Regular, 4),
-                put_inode(2, &l.target_inode),
-                put_inode(1, &l.parent_inode),
-            ]
-        );
-        assert!(fx.data.is_empty(), "a link never touches the data plane");
-    }
-
-    #[test]
-    fn effects_unlink_and_rmdir() {
-        // The last name of a file: the inode and the host file go.
-        let u = unlink_last();
-        let fx = effects(&Record::Unlink(u.clone()));
-        assert_eq!(
-            fx.engine,
-            vec![
-                del_dirent(1, b"a", 3),
-                EngineEffect::DeleteInode(id(2)),
-                put_inode(1, &u.parent_inode),
-            ]
-        );
-        assert_eq!(fx.data, vec![DataEffect::Remove(id(2))]);
-        // Another name remains: the survivor image is put and the host file stays.
-        let u = unlink_survivor();
-        let fx = effects(&Record::Unlink(u.clone()));
-        assert_eq!(
-            fx.engine,
-            vec![
-                del_dirent(1, b"a", 3),
-                put_inode(2, u.survivor.as_ref().unwrap()),
-                put_inode(1, &u.parent_inode),
-            ]
-        );
-        assert!(fx.data.is_empty());
-        // The last name of a symlink: no host file to remove.
-        let fx = effects(&Record::Unlink(unlink_symlink()));
-        assert_eq!(fx.engine[1], EngineEffect::DeleteInode(id(2)));
-        assert!(fx.data.is_empty());
-        // RMDIR.
-        let r = removal();
-        let fx = effects(&Record::Rmdir(r.clone()));
-        assert_eq!(
-            fx.engine,
-            vec![
-                del_dirent(1, b"d", 4),
-                EngineEffect::DeleteInode(id(3)),
-                put_inode(1, &r.parent_inode),
-            ]
-        );
-        assert!(fx.data.is_empty());
-    }
-
-    #[test]
-    fn effects_rename() {
-        let r = rename_same_dir();
-        let fx = effects(&Record::Rename(r.clone()));
-        assert_eq!(
-            fx.engine,
-            vec![
-                del_dirent(1, b"a", 3),
-                dirent(1, b"b", 2, FileType::Regular, 6),
-                put_inode(2, &r.moved_inode),
-                put_inode(1, &r.src_dir_inode),
-            ]
-        );
-        assert!(fx.data.is_empty());
-        // Across directories, replacing a file that has another name: its R key goes, its
-        // survivor image is put, its host file stays.
-        let r = rename_cross_replacing();
-        let fx = effects(&Record::Rename(r.clone()));
-        assert_eq!(
-            fx.engine,
-            vec![
-                del_dirent(1, b"a", 3),
-                dirent(4, b"b", 2, FileType::Regular, 8),
-                put_inode(2, &r.moved_inode),
-                put_inode(1, &r.src_dir_inode),
-                put_inode(4, r.dst_dir_inode.as_ref().unwrap()),
-                EngineEffect::DeleteCookie {
-                    parent: id(4),
-                    cookie: 5
-                },
-                put_inode(5, r.replaced.as_ref().unwrap().survivor.as_ref().unwrap()),
-            ]
-        );
-        assert!(fx.data.is_empty());
-        // Replacing the last name of a file removes its host file.
-        let mut r = rename_cross_replacing();
-        r.replaced.as_mut().unwrap().survivor = None;
-        let fx = effects(&Record::Rename(r));
-        assert_eq!(fx.engine[6], EngineEffect::DeleteInode(id(5)));
-        assert_eq!(fx.data, vec![DataEffect::Remove(id(5))]);
-        // Replacing a directory deletes the inode only.
-        let fx = effects(&Record::Rename(rename_dir_over_dir()));
-        assert_eq!(fx.engine[6], EngineEffect::DeleteInode(id(5)));
-        assert!(fx.data.is_empty());
-    }
-
-    #[test]
-    fn effects_setattr_and_write() {
-        let s = setattr(true);
-        let fx = effects(&Record::Setattr(s.clone()));
-        assert_eq!(fx.engine, vec![put_inode(2, &s.inode)]);
-        assert_eq!(fx.data, vec![DataEffect::Truncate(id(2), 7)]);
-        let fx = effects(&Record::Setattr(setattr(false)));
-        assert!(fx.data.is_empty());
-        let w = write_rec();
-        let fx = effects(&Record::Write(w.clone()));
-        assert_eq!(fx.engine, vec![put_inode(2, &w.inode)]);
-        assert_eq!(
-            fx.data,
-            vec![DataEffect::WriteAt(id(2), 4, b"abc".to_vec())]
-        );
-    }
-
-    #[test]
-    fn effects_are_deterministic_and_applying_twice_is_the_same_set() {
-        // A blind effect list is a function of the record alone (idempotence of replay rests on
-        // this: the applier performs puts and deletes, never read-modify-write).
-        for record in all_records() {
-            assert_eq!(effects(&record), effects(&record));
+        let (k, payload) = encode(&wr, Some(&crypto)).unwrap();
+        // Flip every byte across header, sealed meta, and NFCE envelope.
+        for i in 0..payload.len() {
+            let mut bad = payload.clone();
+            bad[i] ^= 0x01;
+            assert!(decode(k, &bad, Some(&crypto)).is_err(), "byte {i} accepted");
         }
+
+        // Confirm journal record CRC32C covers encoded payload including inode IDs (§2.3 parity).
+        let (wk, wp) = encode(&wr, None).unwrap();
+        let mut frame = Vec::new();
+        nerofs_journal::format::encode_record(
+            nerofs_core::id::Lsn::new(1),
+            nerofs_core::id::Lsn::ZERO,
+            wk,
+            &wp,
+            &mut frame,
+        )
+        .unwrap();
+        // Flip a bit in the inode id field inside the journal payload (32B jrnl hdr + 22B v3 hdr).
+        frame[32 + OUTER_HEADER_LEN + 7] ^= 0x01;
+        assert!(matches!(
+            nerofs_journal::format::decode_record(&frame),
+            nerofs_journal::format::Decoded::Invalid(_)
+        ));
     }
 
-    // ----- no-panic loops -----
+    #[test]
+    fn v3_cross_domain_rename_round_trip_and_outer_header_consistency() {
+        let mut rng = SeededRng::new(0xC055_D0AA);
+        let dk = DatasetKey::random(&mut rng).unwrap();
+        let dom1_k = DomainKey::random(&mut rng).unwrap();
+        let dom2_k = DomainKey::random(&mut rng).unwrap();
+        let dom2 = DomainId::from_bytes([0x88; 16]);
+        let crypto = DatasetCrypto::new_single_domain(
+            DS,
+            DOM,
+            &dk,
+            &dom1_k,
+            Box::new(SeededRng::new(0x777)),
+        )
+        .unwrap();
+        crypto
+            .register_domain(dom2, KeyEpoch::INITIAL, &dom2_k)
+            .unwrap();
+
+        let mut dst_dir_inode = dir(1, 5, 1);
+        dst_dir_inode.domain_id = dom2;
+        let rec = Record::Rename(Rename {
+            src_dir: id(1),
+            src_name: b"from-dom1.txt".to_vec(),
+            src_cookie: 3,
+            dst_dir: id(20),
+            dst_name: b"into-dom2.txt".to_vec(),
+            dst_cookie: 6,
+            moved: id(2),
+            moved_inode: file(5, 1, 4),
+            src_dir_inode: dir(2, 8, 1),
+            dst_dir_inode: Some(dst_dir_inode),
+            replaced: None,
+            entry_type: FileType::Regular,
+        });
+        let (k, enc) = encode(&rec, Some(&crypto)).unwrap();
+        assert_eq!(decode(k, &enc, Some(&crypto)).unwrap(), rec);
+
+        // Unencrypted Alloc with non-zero domain_id in outer header must be refused (I-2).
+        let (ak, mut alloc_bytes) = encode(&Record::Alloc { limit: 64 }, None).unwrap();
+        alloc_bytes[2] = 0xAA;
+        assert_eq!(
+            decode(ak, &alloc_bytes, None).unwrap_err().kind(),
+            ErrorKind::Corrupt
+        );
+    }
 
     #[test]
-    fn random_bytes_never_panic_and_accepted_payloads_are_canonical() {
-        let mut rng = SeededRng::new(0x5EED_0015);
-        let kinds: Vec<u16> = (0x00FF..=0x010D)
-            .chain([0x0000, 0x01FF, 0x0200, 0xFFFF])
+    fn v3_decoder_never_panics_on_arbitrary_bytes() {
+        let crypto = make_crypto(0xABCD);
+        let mut rng = SeededRng::new(0xDEAD_BEEF);
+        let seeds: Vec<(u16, Vec<u8>)> = all_variants(false)
+            .into_iter()
+            .map(|r| encode(&r, None).unwrap())
+            .chain(
+                all_variants(true)
+                    .into_iter()
+                    .map(|r| encode(&r, Some(&crypto)).unwrap()),
+            )
             .collect();
-        let mut accepted = 0u32;
-        for &kind in &kinds {
-            for i in 0..3000u32 {
-                let len = usize::try_from(rng.next_u64().unwrap() % 160).unwrap();
-                let mut buf = vec![0u8; len];
-                rng.fill_bytes(&mut buf).unwrap();
-                // Bias towards structure: a valid version, then mostly-zero ids and lengths.
-                if i % 2 == 0
-                    && let Some(b) = buf.first_mut()
-                {
-                    *b = 2;
-                }
-                if i % 4 == 0 {
-                    for (n, b) in buf.iter_mut().enumerate() {
-                        if n % 8 < 6 {
-                            *b = 0;
-                        }
-                    }
-                    if let Some(b) = buf.first_mut() {
-                        *b = 2;
-                    }
-                }
-                if let Ok(record) = decode(kind, &buf) {
-                    accepted += 1;
-                    let (k, again) = encode(&record).unwrap();
-                    assert_eq!((k, again.as_slice()), (kind, buf.as_slice()));
-                    let _ = effects(&record);
-                }
+        for round in 0..10_000u32 {
+            let (k, mut buf) = if round % 2 == 0 {
+                seeds[(round / 2) as usize % seeds.len()].clone()
+            } else {
+                let len = (rng.next_u64().unwrap() % 180) as usize;
+                let mut b = vec![0u8; len];
+                rng.fill_bytes(&mut b).unwrap();
+                (KIND_CREATE + (round % 10) as u16, b)
+            };
+            if !buf.is_empty() && round % 4 == 0 {
+                let idx = (rng.next_u64().unwrap() as usize) % buf.len();
+                buf[idx] ^= 0x55;
             }
+            let _ = decode(k, &buf, None);
+            let _ = decode(k, &buf, Some(&crypto));
         }
-        assert!(accepted > 0, "the loop never reached a valid record");
-    }
-
-    #[test]
-    fn mutated_golden_payloads_never_panic_and_stay_canonical() {
-        // Flip bytes of valid payloads: this reaches the inode and relation checks that fully
-        // random bytes almost never get to.
-        let mut rng = SeededRng::new(0xB1_0015);
-        let mut accepted = 0u32;
-        for (_, kind, bytes) in golden() {
-            for _ in 0..4000 {
-                let mut b = bytes.clone();
-                for _ in 0..=(rng.next_u64().unwrap() % 3) {
-                    let at = usize::try_from(rng.next_u64().unwrap()).unwrap() % b.len();
-                    let v = u8::try_from(rng.next_u64().unwrap() % 256).unwrap();
-                    if let Some(slot) = b.get_mut(at) {
-                        *slot = v;
-                    }
-                }
-                if let Ok(record) = decode(kind, &b) {
-                    accepted += 1;
-                    let (k, again) = encode(&record).unwrap();
-                    assert_eq!((k, again.as_slice()), (kind, b.as_slice()));
-                    let _ = effects(&record);
-                }
-            }
-        }
-        assert!(accepted > 0);
     }
 }

@@ -972,7 +972,7 @@ fn host_bytes(data: &SimData, ino: InodeId, len: usize) -> Vec<u8> {
 pub(crate) fn reopen(s: &mut Stack, rng: &mut SeededRng, options: VfsOptions, again: bool) -> TVfs {
     if again {
         s.cd.arm(1 + below(rng, 40), None);
-        let first = s.open(options);
+        let first = s.open(options.clone());
         let power = below(rng, 2) == 0;
         drop(first);
         s.crash(power, rng);
@@ -990,11 +990,10 @@ fn sweep_options() -> VfsOptions {
 
 /// One point of the sweep: a dry run counts the I/O calls of the workload, the real run crashes
 /// before a random one of them (or after the end).
-fn sweep_point(seed: u64, mix: &Mix) {
-    let options = sweep_options();
+pub(super) fn sweep_point_with_options(seed: u64, mix: &Mix, options: VfsOptions) {
     let total = {
         let s = Stack::new();
-        let v = s.open(options).unwrap();
+        let v = s.open(options.clone()).unwrap();
         let start = s.cd.calls();
         let mut m = Model::new(&*s.clock);
         let mut t = Trace::new(&v, &m);
@@ -1005,7 +1004,7 @@ fn sweep_point(seed: u64, mix: &Mix) {
     let mut pick = SeededRng::new(seed ^ 0x9e37_79b9_7f4a_7c15);
     let point = 1 + below(&mut pick, total + 1);
     let mut s = Stack::new();
-    let v = s.open(options).unwrap();
+    let v = s.open(options.clone()).unwrap();
     let mut m = Model::new(&*s.clock);
     let mut t = Trace::new(&v, &m);
     s.cd.arm(point, None);
@@ -1025,7 +1024,11 @@ fn sweep_point(seed: u64, mix: &Mix) {
     );
 }
 
-const MIXES: [Mix; 12] = [
+fn sweep_point(seed: u64, mix: &Mix) {
+    sweep_point_with_options(seed, mix, sweep_options());
+}
+
+pub(super) const MIXES: [Mix; 12] = [
     Mix {
         ops: 40,
         keep: any_op,
@@ -1161,7 +1164,7 @@ fn every_point(
     let options = manual_options();
     let prepare = || {
         let s = Stack::new();
-        let v = s.open(options).unwrap();
+        let v = s.open(options.clone()).unwrap();
         let mut m = Model::new(&*s.clock);
         let mut t = Trace::new(&v, &m);
         for op in setup {
@@ -1185,7 +1188,7 @@ fn every_point(
             drop(v);
             let mut rng = SeededRng::new(point * 2 + u64::from(power));
             s.crash(power, &mut rng);
-            let v = reopen(&mut s, &mut rng, options, false);
+            let v = reopen(&mut s, &mut rng, options.clone(), false);
             check_recovered(
                 &s,
                 &v,
@@ -1298,7 +1301,7 @@ fn crash_ids_never_reused() {
     let options = manual_options();
     let total = {
         let s = Stack::new();
-        let v = s.open(options).unwrap();
+        let v = s.open(options.clone()).unwrap();
         v.create(&root(), InodeId::ROOT, b"a", 0o644).unwrap();
         let start = s.cd.calls();
         v.create(&root(), InodeId::ROOT, b"b", 0o644).unwrap();
@@ -1307,7 +1310,7 @@ fn crash_ids_never_reused() {
     for point in 1..=total {
         for power in [false, true] {
             let mut s = Stack::new();
-            let v = s.open(options).unwrap();
+            let v = s.open(options.clone()).unwrap();
             let a = v.create(&root(), InodeId::ROOT, b"a", 0o644).unwrap().ino;
             s.cd.arm(point, None);
             let b = v.create(&root(), InodeId::ROOT, b"b", 0o644);
@@ -1317,7 +1320,7 @@ fn crash_ids_never_reused() {
             drop(v);
             let mut rng = SeededRng::new(point);
             s.crash(power, &mut rng);
-            let v = s.open(options).unwrap();
+            let v = s.open(options.clone()).unwrap();
             assert_eq!(v.getattr(a).unwrap().ino, a);
             match v.lookup(&root(), InodeId::ROOT, b"b") {
                 Ok(attr) => assert_eq!(attr.ino.get(), seen),
@@ -1442,7 +1445,7 @@ fn crash_during_recovery() {
         for power in [false, true] {
             let build = || {
                 let mut s = Stack::new();
-                let v = s.open(options).unwrap();
+                let v = s.open(options.clone()).unwrap();
                 let mut m = Model::new(&*s.clock);
                 let mut t = Trace::new(&v, &m);
                 let mut rng = SeededRng::new(seed);
@@ -1463,17 +1466,17 @@ fn crash_during_recovery() {
             let total = {
                 let (s, _t) = build();
                 let start = s.cd.calls();
-                drop(s.open(options).unwrap());
+                drop(s.open(options.clone()).unwrap());
                 s.cd.calls() - start
             };
             for point in 1..=total {
                 let (mut s, t) = build();
                 s.cd.arm(point, None);
-                assert!(s.open(options).is_err(), "recovery point {point}");
+                assert!(s.open(options.clone()).is_err(), "recovery point {point}");
                 let mut rng = SeededRng::new(point);
                 let second_power = point % 2 == 0;
                 s.crash(second_power, &mut rng);
-                let v = s.open(options).unwrap();
+                let v = s.open(options.clone()).unwrap();
                 check_recovered(
                     &s,
                     &v,
@@ -1536,7 +1539,7 @@ fn fail_then_reopen_journal_concurrent_waiters() {
         applier: crate::vfs::ApplierMode::Thread,
         ..manual_options()
     };
-    let v = Arc::new(s.open(options).unwrap());
+    let v = Arc::new(s.open(options.clone()).unwrap());
     let files: Vec<InodeId> = (0..6u8)
         .map(|i| {
             v.create(&root(), InodeId::ROOT, &[b'f', b'0' + i], 0o644)
@@ -1666,7 +1669,7 @@ fn crash_ids_never_reused_across_a_block_refill() {
     let options = manual_options();
     let prepare = || {
         let s = Stack::new();
-        let v = s.open(options).unwrap();
+        let v = s.open(options.clone()).unwrap();
         let mut m = Model::new(&*s.clock);
         let mut t = Trace::new(&v, &m);
         assert!(!step(&s, &v, &mut m, &create(1, b"a"), &mut t));
@@ -1707,7 +1710,7 @@ fn crash_ids_never_reused_across_a_block_refill() {
             drop(v);
             let mut rng = SeededRng::new(point * 3 + u64::from(power));
             s.crash(power, &mut rng);
-            let v = reopen(&mut s, &mut rng, options, false);
+            let v = reopen(&mut s, &mut rng, options.clone(), false);
             check_recovered(
                 &s,
                 &v,
@@ -1754,7 +1757,7 @@ fn an_applier_panic_fails_the_dataset_and_wakes_waiters() {
         max_pending_bytes: 3000,
         ..manual_options()
     };
-    let v = Arc::new(s.open(options).unwrap());
+    let v = Arc::new(s.open(options.clone()).unwrap());
     let f = v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
     v.write(&root(), f, 0, b"before", Durability::LocalDurable)
         .unwrap();
@@ -1811,7 +1814,7 @@ fn thread_mode_checkpoint_and_close_run_on_the_applier_thread() {
         applier: crate::vfs::ApplierMode::Thread,
         ..manual_options()
     };
-    let v = s.open(options).unwrap();
+    let v = s.open(options.clone()).unwrap();
     s.cd.sync_threads.lock().unwrap().clear();
     let f = v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap().ino;
     v.write(&root(), f, 0, b"one", Durability::Volatile)
@@ -1946,7 +1949,7 @@ fn crash_during_epoch_bump() {
     for power in [false, true] {
         let build = || {
             let mut s = Stack::new();
-            let v = s.open(options).unwrap();
+            let v = s.open(options.clone()).unwrap();
             let mut m = Model::new(&*s.clock);
             let mut t = Trace::new(&v, &m);
             for op in tree() {
@@ -1961,16 +1964,16 @@ fn crash_during_epoch_bump() {
         let total = {
             let (s, _t, _e) = build();
             let start = s.cd.calls();
-            drop(s.open(options).unwrap());
+            drop(s.open(options.clone()).unwrap());
             s.cd.calls() - start
         };
         for point in 1..=total {
             let (mut s, t, first) = build();
             s.cd.arm(point, None);
-            let _ = s.open(options);
+            let _ = s.open(options.clone());
             let mut rng = SeededRng::new(point);
             s.crash(point % 2 == 0, &mut rng);
-            let v = s.open(options).unwrap();
+            let v = s.open(options.clone()).unwrap();
             assert!(
                 v.epoch() >> 8 > first >> 8,
                 "point {point}/{total}: boot {:#x} after {first:#x}",

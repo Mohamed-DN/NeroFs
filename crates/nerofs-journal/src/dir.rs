@@ -125,6 +125,11 @@ pub trait SyncHandle: Send {
 pub use fs::FsDir;
 
 #[cfg(unix)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "FsDir is the real POSIX filesystem seam for the journal (B-P2-04)"
+)]
 mod fs {
     use std::fs::{File, OpenOptions};
     use std::os::unix::fs::FileExt;

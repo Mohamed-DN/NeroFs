@@ -25,9 +25,9 @@
 //!
 //! `Journal::open` returns a `RecoveryReport`. The VFS logs a cut tail or a removed half-created
 //! segment at `warn` (with the applied LSN and the journal end) and keeps the report, see
-//! `Vfs::recovery_report`. The journal cannot tell a torn unsynced tail from damage to records
-//! that were acknowledged past the engine's applied LSN; protecting those is backlog item B-P2-01
-//! (Phase 2), so until then a cut is visible but not refused.
+//! `Vfs::recovery_report`. With journal v2 (`B-P2-01`, WP-2.1b), when a later CRC-verified record
+//! carries `known_durable_lsn >= corrupt_lsn`, recovery refuses with `ErrorKind::Corrupt` without
+//! truncating the segment.
 //!
 //! # Replay and the host's file size limit (R-1.8-6)
 //!
@@ -46,7 +46,7 @@ use crate::state::{StateConfig, StateManager};
 
 use nerofs_core::durability::Durability;
 use nerofs_core::format::Access;
-use nerofs_core::id::{DatasetId, Generation, InodeId, Lsn};
+use nerofs_core::id::{DatasetId, DomainId, Generation, InodeId, KeyEpoch, Lsn};
 use nerofs_core::time::Clock;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
@@ -58,11 +58,12 @@ use nerofs_metadata::schema::{
 };
 
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint};
-use super::overlay::{DataOp, Overlay, Pending, charged, data_ops};
+use super::overlay::{DataOp, Overlay, Pending, charged, data_ops, record_kvs};
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
     VfsOptions, applier,
 };
+use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
 use crate::record::{self, Record};
 
@@ -96,6 +97,8 @@ fn corrupt(msg: impl Into<std::borrow::Cow<'static, str>>) -> Error {
 struct EngineStart {
     /// `None` for an empty engine (no `F`).
     access: Option<Access>,
+    /// The parsed format record when `F` is present.
+    format: Option<FormatRecord>,
     applied: Lsn,
     checkpoint: Lsn,
 }
@@ -103,16 +106,19 @@ struct EngineStart {
 fn read_start<E: MetadataEngine>(engine: &E, dataset: DatasetId) -> Result<EngineStart> {
     let snap = engine.read()?;
     let applied = snap.applied_lsn()?;
-    let access = match snap.get(&format_key())? {
+    let (access, format) = match snap.get(&format_key())? {
         None => {
             if applied != Lsn::ZERO {
                 return Err(corrupt(format!(
                     "metadata has no schema stamp but applied LSN {applied}"
                 )));
             }
-            None
+            (None, None)
         }
-        Some(bytes) => Some(FormatRecord::open(&bytes, dataset)?.1),
+        Some(bytes) => {
+            let (rec, access) = FormatRecord::open(&bytes, dataset)?;
+            (Some(access), Some(rec))
+        }
     };
     let checkpoint = snap
         .get(&checkpoint_key())?
@@ -126,6 +132,7 @@ fn read_start<E: MetadataEngine>(engine: &E, dataset: DatasetId) -> Result<Engin
     }
     Ok(EngineStart {
         access,
+        format,
         applied,
         checkpoint,
     })
@@ -140,6 +147,8 @@ struct Scan {
     /// On an empty engine: how the stamp of the INIT that replay will apply may be opened
     /// (Minor-2). Checked here, so a foreign or read-only INIT stops the open before any write.
     init_access: Option<Access>,
+    /// On an empty engine: the `default_domain` recorded in INIT.
+    init_domain: Option<DomainId>,
 }
 
 /// Pass 1 over `(K, last]`.
@@ -147,14 +156,14 @@ fn scan<D: JournalDir>(
     journal: &Journal<D>,
     start: &EngineStart,
     dataset: DatasetId,
+    crypto: Option<&DatasetCrypto>,
 ) -> Result<Scan> {
     let mut removed = BTreeMap::new();
     let mut init_access = None;
-    // PERF (1.7): every record is decoded twice (here and in pass 2); a pass-1 decoder that
-    // only reads removal fields would halve the recovery CPU cost.
+    let mut init_domain = None;
     for rec in journal.replay(next(start.checkpoint))? {
         let rec = rec?;
-        match record::decode(rec.kind, &rec.payload)? {
+        match record::decode(rec.kind, &rec.payload, crypto)? {
             // Only a removal of the last name of a regular file removes its host file (R-MB3-23).
             Record::Unlink(e) if e.survivor.is_none() && e.victim_type == FileType::Regular => {
                 removed.insert(e.victim, rec.lsn);
@@ -171,6 +180,7 @@ fn scan<D: JournalDir>(
                 if start.access.is_none() && rec.lsn > start.applied && init_access.is_none() =>
             {
                 init_access = Some(format.check(dataset)?);
+                init_domain = Some(format.default_domain);
             }
             _ => {}
         }
@@ -178,6 +188,7 @@ fn scan<D: JournalDir>(
     Ok(Scan {
         removed,
         init_access,
+        init_domain,
     })
 }
 
@@ -193,6 +204,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     start: &EngineStart,
     removed: &BTreeMap<InodeId, Lsn>,
     commit_every: usize,
+    crypto: Option<&DatasetCrypto>,
 ) -> Result<bool> {
     let mut initialised = start.access.is_some();
     let mut txn: Option<E::Write<'_>> = None;
@@ -200,7 +212,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     for rec in journal.replay(next(start.checkpoint))? {
         let rec = rec?;
         let lsn = rec.lsn;
-        let r = record::decode(rec.kind, &rec.payload)?;
+        let r = record::decode(rec.kind, &rec.payload, crypto)?;
         if lsn > start.applied {
             if !initialised && !matches!(r, Record::Init { .. }) {
                 return Err(corrupt(format!(
@@ -227,10 +239,10 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             };
             // As in the applier: a record that violates a precondition never reaches the host
             // (Minor-5).
-            check_preconditions(&w, &r)?;
+            check_preconditions(&w, &r, crypto)?;
             check_replay_limit(data, lsn, &r)?;
             apply_data(data, &r, mode)?;
-            apply_engine(&mut w, &r)?;
+            apply_engine(&mut w, &r, crypto)?;
             w.set_applied_lsn(lsn)?;
             in_txn += 1;
             if in_txn >= commit_every {
@@ -273,16 +285,27 @@ fn check_replay_limit<S: DataStore + ?Sized>(data: &S, lsn: Lsn, r: &Record) -> 
 }
 
 /// INIT on a new dataset (§5 step 7): appended `local-durable`, then applied.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "initialise takes dataset bootstrap config (owner/mode/crypto)"
+)]
 fn initialise<E: MetadataEngine, D: JournalDir>(
     engine: &E,
     journal: &mut Journal<D>,
     dataset: DatasetId,
+    default_domain: DomainId,
     clock: &dyn Clock,
     root_uid: u32,
     root_gid: u32,
     root_mode: u32,
+    crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
     let now = clock.now();
+    let format = if crypto.is_some() {
+        FormatRecord::current_encrypted(dataset, default_domain)
+    } else {
+        FormatRecord::current_unencrypted(dataset, default_domain)
+    };
     let root_inode = InodeRecord {
         file_type: FileType::Directory,
         mode: Mode::new(root_mode)?,
@@ -297,19 +320,24 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
         mtime: now,
         ctime: now,
         btime: now,
+        domain_id: default_domain,
+        key_epoch: KeyEpoch::INITIAL,
         target: None,
+        target_encrypted: false,
+        label: None,
+        object_locator: false,
         create_verifier: None,
     };
     let init = Record::Init {
-        format: FormatRecord::current(dataset),
+        format,
         root_inode,
         limit: INIT_LIMIT,
     };
-    let (kind, payload) = record::encode(&init)?;
+    let (kind, payload) = record::encode(&init, crypto)?;
     let lsn = journal.append(kind, &payload, Durability::LocalDurable)?;
     let mut w = engine.write()?;
-    check_preconditions(&w, &init)?;
-    apply_engine(&mut w, &init)?;
+    check_preconditions(&w, &init, crypto)?;
+    apply_engine(&mut w, &init, crypto)?;
     w.set_applied_lsn(lsn)?;
     w.commit(Commit::Lazy)
 }
@@ -377,6 +405,40 @@ where
     ) -> Result<Self> {
         check_options(&options)?;
         let start = read_start(&*engine, dataset)?;
+        let crypto = options.crypto.clone();
+        if let Some(fmt) = &start.format
+            && fmt.is_encrypted() != crypto.is_some()
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                if fmt.is_encrypted() {
+                    "encrypted dataset requires dataset keys (ADR-0014 D1)"
+                } else {
+                    "unencrypted dataset cannot be opened with encryption keys (ADR-0014 D1)"
+                },
+            ));
+        }
+        if let Some(c) = &crypto {
+            if c.dataset_id() != dataset {
+                return Err(Error::new(
+                    ErrorKind::InvalidConfig,
+                    "dataset crypto context belongs to a different dataset",
+                ));
+            }
+            if let Some(fmt) = &start.format
+                && fmt.default_domain != c.default_domain()
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidConfig,
+                    "dataset crypto context default domain does not match stored format record",
+                ));
+            }
+        }
+        let default_domain = start
+            .format
+            .map(|f| f.default_domain)
+            .or_else(|| crypto.as_ref().map(|c| c.default_domain()))
+            .unwrap_or_else(|| DomainId::from_bytes([0u8; 16]));
         let (mut journal, report) =
             Journal::open(journal_dir, dataset, options.journal, start.applied)?;
         log_recovery(&report, start.applied, journal.last_lsn());
@@ -390,7 +452,16 @@ where
         if start.access == Some(Access::ReadOnly) {
             return Self::open_read_only(engine, journal, report, data, clock, options, &start);
         }
-        let pass1 = scan(&journal, &start, dataset)?;
+        let pass1 = scan(&journal, &start, dataset, crypto.as_deref())?;
+        if let (Some(c), Some(init_dom)) = (&crypto, pass1.init_domain)
+            && init_dom != c.default_domain()
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "dataset crypto context default domain does not match journal INIT record",
+            ));
+        }
+        let default_domain = pass1.init_domain.unwrap_or(default_domain);
         if pass1.init_access == Some(Access::ReadOnly) {
             return Self::open_read_only(engine, journal, report, data, clock, options, &start);
         }
@@ -401,6 +472,7 @@ where
             &start,
             &pass1.removed,
             options.recovery_commit_records,
+            crypto.as_deref(),
         )?;
         drop(pass1);
         if !initialised {
@@ -408,15 +480,15 @@ where
                 &*engine,
                 &mut journal,
                 dataset,
+                default_domain,
                 &*clock,
                 options.root_uid,
                 options.root_gid,
                 options.root_mode,
+                crypto.as_deref(),
             )?;
-        } else if let Some(bytes) = engine
-            .read()?
-            .get(&nerofs_metadata::schema::inode_key(InodeId::ROOT))?
-            && let Ok(root) = InodeRecord::decode(&bytes)
+        } else if let Some(root) =
+            super::overlay::get_inode(&engine.read()?, InodeId::ROOT, crypto.as_deref())?
             && (root.uid != options.root_uid
                 || root.gid != options.root_gid
                 || root.mode.get() != options.root_mode)
@@ -457,6 +529,7 @@ where
             recovery: report,
             data,
             options,
+            crypto,
             mutation: Mutex::new(Alloc { next: limit, limit }),
             boot,
             overlay: RwLock::new(Overlay::default()),
@@ -502,6 +575,10 @@ where
 
     /// Unknown `ro_compat` bit: no replay, no writes; the records from `K + 1` go into the
     /// overlay, so reads show the whole logged state.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "read-only open forwards recovery state directly"
+    )]
     fn open_read_only(
         engine: Arc<E>,
         journal: Journal<D>,
@@ -511,14 +588,17 @@ where
         options: VfsOptions,
         start: &EngineStart,
     ) -> Result<Self> {
+        let crypto = options.crypto.clone();
         let mut overlay = Overlay::default();
         for rec in journal.replay(next(start.checkpoint))? {
             let rec = rec?;
-            let record = record::decode(rec.kind, &rec.payload)?;
+            let record = record::decode(rec.kind, &rec.payload, crypto.as_deref())?;
             let bytes = charged(&record, rec.payload.len());
+            let kvs = Arc::new(record_kvs(&record, crypto.as_deref())?);
             overlay.insert(Pending {
                 lsn: rec.lsn,
                 record: Arc::new(record),
+                kvs,
                 bytes,
                 logged: clock.monotonic(),
             })?;
@@ -550,6 +630,7 @@ where
             recovery: report,
             data,
             options,
+            crypto,
             mutation: Mutex::new(Alloc { next: 0, limit: 0 }),
             boot,
             overlay: RwLock::new(overlay),

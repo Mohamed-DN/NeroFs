@@ -378,6 +378,11 @@ impl Backend for RedbBackend {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "redb engine unit tests inspect the real metadata.redb file"
+)]
 mod tests {
     use super::{
         FORMAT_KEY, META, RedbOptions, open, open_backend, open_with_cache, open_with_options,

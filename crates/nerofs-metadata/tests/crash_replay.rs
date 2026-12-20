@@ -18,7 +18,9 @@
 #![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
-    reason = "test helpers outside #[test] functions; a failure must abort the test"
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "test helpers spawn real child processes and exercise SIGKILL crash replay"
 )]
 
 use std::io::{BufRead, BufReader, Write};

@@ -387,6 +387,7 @@ dependencies = [
  "nerofs-storage",
  "tempfile",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

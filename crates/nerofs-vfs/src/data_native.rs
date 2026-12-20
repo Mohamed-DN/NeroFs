@@ -580,6 +580,7 @@ impl DataStore for NativeData {
 #[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
+    clippy::disallowed_types,
     reason = "tests build and inspect host trees directly, outside the plane"
 )]
 mod tests {

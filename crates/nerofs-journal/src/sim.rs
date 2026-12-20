@@ -573,6 +573,10 @@ impl SyncHandle for SimSync {
         // Model device latency outside the lock, so concurrent appends can queue up.
         let delay = self.dir.lock()?.sync_delay;
         if !delay.is_zero() {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "test-util fault model simulates device fsync latency"
+            )]
             std::thread::sleep(delay);
         }
         self.dir.wait_at_gate()?;

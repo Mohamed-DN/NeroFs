@@ -177,6 +177,7 @@ pub(super) fn access_mask(
                 AccessMask::NONE
             }
         }
+        FileType::Fifo | FileType::Socket => AccessMask::NONE,
     };
     requested.intersection(granted)
 }
@@ -206,7 +207,12 @@ mod tests {
             mtime: t,
             ctime: t,
             btime: t,
+            domain_id: nerofs_core::id::DomainId::from_bytes([0u8; 16]),
+            key_epoch: nerofs_core::id::KeyEpoch::INITIAL,
             target: None,
+            target_encrypted: false,
+            label: None,
+            object_locator: false,
             create_verifier: None,
         }
     }

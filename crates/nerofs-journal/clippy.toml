@@ -1,0 +1,64 @@
+# Clippy settings for nerofs-journal only (clippy reads the nearest clippy.toml, so the workspace
+# settings are repeated here).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Determinism bans (B-P2-04, plan/phase-2/PHASE-2-PLAN.md §2.2 / WP-2.1b):
+# journal core (format.rs, journal.rs) never reads OS clocks, randomness, filesystem, or env
+# directly. OS I/O lives solely behind the `FsDir` seam in `dir.rs` (with targeted `#[allow]`).
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "use nerofs_core::time::Clock (B-P2-04)" },
+    { path = "std::time::Instant::now", reason = "use nerofs_core::time::Clock (B-P2-04)" },
+    { path = "std::thread::sleep", reason = "journal core never blocks on wall time (B-P2-04)" },
+    { path = "getrandom::fill", reason = "use nerofs_core::rand::Rng (B-P2-04)" },
+    { path = "getrandom::fill_uninit", reason = "use nerofs_core::rand::Rng (B-P2-04)" },
+    { path = "getrandom::u32", reason = "use nerofs_core::rand::Rng (B-P2-04)" },
+    { path = "getrandom::u64", reason = "use nerofs_core::rand::Rng (B-P2-04)" },
+    { path = "std::env::var", reason = "configuration is injected (B-P2-04)" },
+    { path = "std::env::var_os", reason = "configuration is injected (B-P2-04)" },
+    { path = "std::env::vars", reason = "configuration is injected (B-P2-04)" },
+    { path = "std::env::vars_os", reason = "configuration is injected (B-P2-04)" },
+    { path = "std::env::args", reason = "configuration is injected (B-P2-04)" },
+    { path = "std::env::args_os", reason = "configuration is injected (B-P2-04)" },
+    { path = "std::env::current_dir", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::env::set_current_dir", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::env::set_var", reason = "no global state in journal core (B-P2-04)" },
+    { path = "std::env::remove_var", reason = "no global state in journal core (B-P2-04)" },
+    { path = "std::env::temp_dir", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::read", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::read_to_string", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::read_dir", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::read_link", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::write", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::metadata", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::symlink_metadata", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::exists", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::canonicalize", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::copy", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::rename", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::hard_link", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::create_dir", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::create_dir_all", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::remove_file", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::remove_dir", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::remove_dir_all", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::set_permissions", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::File::open", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::File::create", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::File::options", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::OpenOptions::new", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::OpenOptions::open", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::process::Command::new", reason = "journal core does no process I/O (B-P2-04)" },
+    { path = "std::process::exit", reason = "only the application ends the process (B-P2-04)" },
+]
+disallowed-types = [
+    { path = "std::time::SystemTime", reason = "use nerofs_core::time::Timestamp (B-P2-04)" },
+    { path = "std::time::Instant", reason = "use nerofs_core::time::MonoInstant (B-P2-04)" },
+    { path = "std::fs::File", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::OpenOptions", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::fs::DirEntry", reason = "I/O lives in dir.rs FsDir seam (B-P2-04)" },
+    { path = "std::process::Command", reason = "journal core does no process I/O (B-P2-04)" },
+    { path = "std::net::TcpListener", reason = "journal core does no network I/O (B-P2-04)" },
+    { path = "std::net::TcpStream", reason = "journal core does no network I/O (B-P2-04)" },
+    { path = "std::net::UdpSocket", reason = "journal core does no network I/O (B-P2-04)" },
+]

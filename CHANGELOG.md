@@ -238,3 +238,24 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - Resolved all Critical and Important findings from independent G2 review
     (`plan/phase-2/reports/reviews/wp-2.3-g2.md`). Evidence: `plan/phase-2/reports/e4-state-manager.md`
     (`nerofs-vfs` 222/222 incl. 12 `state::tests::*`, `io-uring` 70/70 + 7/7).
+- 2026-12-20 — Phase 2 WP-2.1b (metadata schema v2, journal v2 with `B-P2-01`, VFS records v3):
+  - `nerofs-journal`: bumped on-disk format to v2 (32-byte record header with `known_durable_lsn < lsn`,
+    v1 refused with copy-out message per `Q2-15`), monotonicity enforced in both `scan` and `Replay::step`,
+    and `B-P2-01` forward witness scan refusing truncation with `ErrorKind::Corrupt` when a later
+    CRC-verified record proves durability (CRC32C fallback budget capped at `2 * segment_len`).
+  - `nerofs-metadata`: added schema v2 (`schema_crypto.rs`, `FormatRecord` 58 B, `InodeRecord` v2
+    121 B fixed header with `FileType::{Fifo, Socket}` and `Locator::ObjectManifest`, `DomainRecord`
+    40 B, `NFMV`/`NFDV` AES-256-GCM envelopes with 32-byte name zero-padding, keyed-hash `D` keys,
+    and reserved prefixes `T`/`C`/`X`/`A`/`M`/`S`/`Q`/`P`/`U`). Rewrote
+    `docs/METADATA_ENGINE_DESIGN.md` §3 for v2.
+  - `nerofs-vfs`: added zero-`unsafe` `DatasetCrypto` context and VFS record payload v3 (22-byte
+    outer header fully bound into `meta_aad_key` and cross-checked against body, `Rename` ordering
+    supporting cross-domain moves, `NFCE` write envelopes, downgrade & `default_domain` refusal,
+    symmetric `INCOMPAT_*` enforcement, `Q2-09` log redaction, `PC-4` readdir stability, and `v2`
+    encrypted crash/property suites).
+  - Enforced `B-P2-04` determinism `clippy.toml` bans across `nerofs-journal`, `nerofs-metadata`,
+    and `nerofs-vfs` (targeted allows strictly scoped to OS/test seams).
+  - Updated/added fuzz targets (`schema_v2_value`, `vfs_record_v2_decode`, `journal_segment_v2`,
+    `journal_record`, `journal_recover`, `vfs_record_decode`; 6 × 60 s, 0 crashes). Resolved all
+    G2 review findings (`plan/phase-2/reports/reviews/wp-2.1b-g2.md`). Verified on `nerofs-lab`:
+    workspace 769/769, `io-uring` 70/70 + 7/7, release `v2` 8/8 (24 encrypted crash points).

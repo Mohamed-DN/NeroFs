@@ -1,13 +1,14 @@
 # NeroFS — Metadata Engine Design
 
-> Status: **Proposed** (Phase 0, 2026-11-29); the parts below marked "Implemented" were built in Phase 1.
+> Status: **Proposed** (Phase 0, 2026-11-29); the parts below marked "Implemented" were built in Phase 1 and Phase 2.
 > Update 2026-11-30: the Phase 1 spike chose **redb 5** (ADR-0004, amendment 2026-11-30, owner review
-> pending, `plan/phase-1/reports/metadata-engine-spike.md`). **Implemented in Phase 1:** the engine
+> pending, `plan/phase-1/reports/metadata-engine-spike.md`). **Implemented in Phase 1 / Mini-Beta / Phase 2 WP-2.1b:** the engine
 > contract (ordered KV + applied LSN, `crates/nerofs-metadata/src/engine.rs`), `BatchEngine`, the
-> redb engine, the in-memory reference engine and the key-value conformance suite, and the schema v1
-> key layout of §3 for the VFS records (`crates/nerofs-metadata/src/schema.rs`). **Not implemented:**
-> the catalog, `backup_to`, snapshots, quotas, ACL and xattr records, chunk locators. The trait sketch
-> in §2 is superseded by the implemented contract.
+> redb engine, the in-memory reference engine and the key-value conformance suite, and **schema v2**
+> of §3 (`crates/nerofs-metadata/src/schema.rs` and `schema_crypto.rs`, with `NFMV`/`NFDV` AEAD
+> envelopes, keyed-hash `D` keys, domain table `T`, and reserved prefixes `C`/`X`/`A`/`M`/`S`/`Q`/`P`/`U`).
+> **Not implemented:** the catalog, `backup_to`, snapshots, quotas, ACL and xattr records, chunk locators.
+> The trait sketch in §2 is superseded by the implemented contract.
 
 ## 1. What metadata holds
 
@@ -51,46 +52,80 @@ at checkpoints. This widens the engine choice and makes engines swappable (rebui
 
 A conformance suite runs against every engine. **Implemented:** `crates/nerofs-metadata/src/conformance.rs`, a key-value level suite (14 checks plus `run_reopen` for clean-reopen persistence: visibility, rollback, ranges and paging, snapshot isolation, the applied LSN with compare-and-set, key and value limits, binary keys, the single-writer rule). Namespace operations, rename cycles, readdir with concurrent mutation and crash-then-replay are not engine-level checks: they live in the VFS tests (`crates/nerofs-vfs`) and in `crates/nerofs-metadata/tests/crash_replay.rs` (journal replay under SIGKILL), and format-version refusal in the engine's own tests. Hard links, xattr limits and a conformance suite at the namespace level come with Phase 2 (step 2.4).
 
-## 3. Key layout (KV engines)
+## 3. Key layout (KV engines — Schema v2, Implemented in WP-2.1b)
 
-| Prefix | Key | Value |
-|---|---|---|
-| `I` | inode id (u64 BE) | inode record (versioned, serde/bincode-style fixed schema) |
-| `D` | parent inode + name bytes | child inode + type |
-| `C` | parent inode + casefold(name) | name bytes (for case-insensitive lookup; uniqueness enforced in `mixed`/`windows` profiles) |
-| `X` | inode + xattr namespace + name | value (bounded, e.g. 256 KiB total per inode as DittoFS v0.34) |
-| `A` | inode | ACL (NFSv4-style ACE list) |
-| `M` | inode + offset | chunk locator list (segment-held, not one big value — DittoFS v0.34 lesson) |
-| `S` | snapshot id | epoch, holds |
-| `Q` | quota subject | limits + usage |
-| `P` | protocol + key | persisted protocol state (durable handles, NFSv4 clients) |
+All integers are big-endian. Every decoder consumes its input exactly (trailing bytes are
+`Corrupt`). Golden-byte tests live in `nerofs-metadata::schema` and `nerofs-metadata::schema_crypto`.
+Datasets formatted with schema v1 (Phase 1 or MB-3) are **refused** with
+`ErrorKind::UnsupportedFormat` and a message directing the operator to copy data out and recreate;
+there is no in-place upgrade (`Q2-15`).
 
-**Schema version 1 as implemented (MB-3 extension below) (WP-1.5 §2, `nerofs-metadata::schema`; status Implemented).** All
-integers are big-endian. Version 1 writes only five prefixes; the others above stay reserved.
+### 3.1 Prefix table
 
-| Prefix | Key | Value |
-|---|---|---|
-| `F` | (none) | format stamp (26 bytes) + dataset id (16 bytes); refused if newer, an unknown `incompat` bit refuses the open, an unknown `ro_compat` bit opens read-only |
-| `N` | (none) | `u64` inode-id reservation limit: ids below it may have been handed out and are never reissued (R-1.5-8) |
-| `K` | (none) | `u64` data-synced LSN: the native data plane is durable up to this LSN, which is the last checkpoint (R-1.5-5) |
-| `I` | inode id (`u64`) | inode record, 99 bytes, version 1: type (regular or directory), mode, uid, gid, size (file: bytes; directory: entry count), nlink (file 1; directory 2 + subdirectories), generation, change counter, parent (directories; 0 for files), four timestamps, locator tag (none for a directory, native-by-id for a file) |
-| `D` | parent id (`u64`) + name bytes | child id (`u64`) + type (`u8`), the same type byte as the inode, so `readdir` needs no inode fetch |
+| Prefix | Key | Value | Status |
+|---|---|---|---|
+| `F` | (none) | `FormatRecord` (58 bytes): `stamp[26]` + `dataset_id[16]` + `default_domain[16]` | Active (v2) |
+| `N` | (none) | `u64` inode-id reservation limit (ids below it are never reissued, R-1.5-8) | Active (v2) |
+| `K` | (none) | `u64` data-synced LSN (last checkpoint, separate from engine applied LSN `L`, R-1.5-5) | Active (v2) |
+| `E` | (none) | `u64` boot counter, bumped with a checkpoint commit at every writable open (R-MB3-14) | Active (v2) |
+| `T` | `domain_id[16]` | `DomainRecord` (40 bytes): version, kind (`Dataset`/`Directory`/`File`), state, reserved, `key_epoch`, `parent_domain`, `create_lsn`, `erase_lsn` | Active (v2) |
+| `I` | `ino[8]` | `InodeRecord` v2 (121-byte fixed header + optional target / create verifier / label) | Active (v2) |
+| `D` | `parent[8]` ‖ `name` (plain) or `BLAKE3-keyed(K_d.name, name)[32]` (encrypted) | `Dirent` (17 bytes: `child[8]`, `type[1]`, `cookie[8]`) or `EncryptedDirent` (`child[8]`, `type[1]`, `cookie[8]`, `NFDV` name envelope) | Active (v2) |
+| `R` | `parent[8]` ‖ `cookie[8]` | `CookieEntry` (`child[8]`, `type[1]`, plain `name`) or `EncryptedCookieEntry` (`child[8]`, `type[1]`, `NFDV` name envelope); drives `readdir` in cookie order (`PC-4`) | Active (v2) |
+| `C` | `parent[8]` ‖ `casefold(name)` or keyed hash `[32]` | canonical name bytes / envelope (for case-insensitive lookup) | Reserved (WP-2.4b) |
+| `X` | `ino[8]` ‖ `ns[1]` ‖ `name` or keyed hash `[32]` | xattr value (bounded per inode) | Reserved (WP-2.4a) |
+| `A` | `ino[8]` | ACL (NFSv4-style ACE list) | Reserved (WP-2.4c) |
+| `M` | `ino[8]` ‖ `offset[8]` | chunk locator list (Virtual Object Mode manifest segment) | Reserved (WP-2.1c) |
+| `S` | `snapshot_id[8]` | snapshot epoch and holds | Reserved (WP-2.5c) |
+| `Q` | `subject_kind[1]` ‖ `subject_id[8]` | quota limits and usage | Reserved (WP-2.5a) |
+| `P` | `protocol_kind[1]` ‖ `key` | persisted protocol state (durable handles, NFSv4 clients) | Reserved (Phase 3/5) |
+| `U` | `domain_id[16]` ‖ `tag[32]` | domain-scoped dedup index (`ADR-0014` D5, `Q2-07`) | Reserved (WP-2.1c/2.2) |
 
-The entries of directory `p` are the keys in `[D‖p, D‖(p+1))`, so a `range` scan returns them in name
-byte order; the readdir cursor is the last name returned (exclusive start). `K` is separate from the
-engine's applied LSN `L`: `L` moves with every `Lazy` commit, `K` only with a checkpoint, and recovery
-replays the data plane from `K + 1` and the engine from `L + 1`. Every decoder consumes its input
-exactly (trailing bytes are `Corrupt`). Golden-byte tests live in `nerofs-metadata::schema`.
+### 3.2 Format stamp and feature bits
 
-**MB-3 extension (`plan/mini-beta/WP-MB3.md` §3, Implemented).** The `F` stamp of a new dataset has `incompat` bit 1 and a binary refuses a dataset without it (`UnsupportedFormat`, no upgrade). Version 1 of the inode record gains the symlink type (3) with locator tag 2 (inline: the body is the target, 1..=4 096 bytes, the record is 99 + n bytes) and an optional 8-byte create-verifier tail (flag bit 0, regular files only). The layout is the one WP-2.1b's inode v2 carries, so the later move is a re-encoding. Two keys change or appear:
+- `SCHEMA_FORMAT`: `min_version = 2`, `max_version = 2`, `known_ro_compat = 0`,
+  `known_incompat = INCOMPAT_ENCRYPTED_META (1 << 0) | INCOMPAT_NAMES_ENCRYPTED (1 << 1)`.
+- `INCOMPAT_NAMES_ENCRYPTED` without `INCOMPAT_ENCRYPTED_META` is rejected as `Corrupt`.
+- Unknown `incompat` bits refuse open (`UnsupportedFormat`); unknown `ro_compat` bits force
+  `Access::ReadOnly` (and `Vfs::open` enters read-only replay mode).
+- `FormatRecord::is_encrypted()` MUST equal `crypto.is_some()` at open (`ADR-0014` D1).
 
-| Prefix | Key | Value |
-|---|---|---|
-| `D` | parent id + name bytes | child id (`u64`) + type (`u8`) + cookie (`u64`), 17 bytes |
-| `R` | parent id + cookie (`u64`) | child id (`u64`) + type (`u8`) + name: the cookie index, so `readdir` scans `R‖p` in cookie order and a removal knows the key to delete |
-| `E` | (none) | `u64` boot counter, bumped with a checkpoint commit at every writable open (the `Vfs::epoch()` high bits) |
+### 3.3 `InodeRecord` v2 (121-byte fixed header)
 
-The cookie of an entry is the post-image `change` of its directory plus one (at least 3) and is stored in the journal record, so replay is deterministic. Journal kinds `0x010A` (symlink) and `0x010B` (link) are new; the other record layouts carry the cookies and the survivor image of a name removal. The readdir cursor of the Phase 1 paragraph above is replaced by the cookie.
+```text
+version(1)=2 | file_type(1) | flags(2) | mode(4) | uid(4) | gid(4) | size(8) | nlink(4) |
+generation(4) | change(8) | parent(8) | atime(12) | mtime(12) | ctime(12) | btime(12) |
+domain_id(16) | key_epoch(4) | locator(1) | target_len(2) | label_len(2)
+```
+
+Optional tails follow in order: symlink target (plaintext or `NFDV` when `FLAG_ENCRYPTED_TARGET` is
+set), 8-byte create verifier (`FLAG_VERIFIER`), and optional I-29 label (`FLAG_LABEL`).
+
+- `FileType`: `Regular = 1`, `Directory = 2`, `Symlink = 3`, `Fifo = 4`, `Socket = 5`.
+- `Locator`: `None = 0`, `NativeById = 1`, `Inline = 2`, `ObjectManifest = 3`.
+- `flags`: `FLAG_VERIFIER (1 << 0)`, `FLAG_LABEL (1 << 1)`, `FLAG_OBJECT_LOCATOR (1 << 2)`,
+  `FLAG_ENCRYPTED_TARGET (1 << 3)`.
+
+### 3.4 Cryptographic value envelopes (`NFMV` and `NFDV`)
+
+- **`NFMV` (dataset metadata value AEAD envelope, `Q2-14`)**:
+  `magic "NFMV"(4) | ver=1(1) | alg=1(1) | reserved=0(2) | salt[32] | ciphertext || tag[16]`.
+  Key and nonce are derived via `derive_labeled_aead(&K_ds.metadata, &salt, b"nerofs-meta-val-v2")`
+  (AES-256-GCM / HKDF-SHA256). AAD = `header[40] || dataset_id[16] || kv_key`.
+- **`NFDV` (domain name and symlink AEAD envelope, `Q2-02`, `ADR-0014` D6)**:
+  `magic "NFDV"(4) | ver=1(1) | alg=1(1) | pad_bucket(1) | reserved=0(1) | key_epoch(4) | salt[32] | ciphertext || tag[16]`.
+  AAD = `header[44] || dataset_id[16] || domain_id[16] || context_bytes`.
+  - Directory names use `K_d.name`, `pad_bucket = 32` (`u16` length prefix + name + zero-padding to
+    a multiple of 32 bytes; non-zero or non-minimal padding is rejected as `Corrupt`), and
+    `context = parent_ino_be[8]`.
+  - Symlink targets use `K_d.data`, `pad_bucket = 0` (exact bytes), and `context = ino_be[8]`.
+- Encrypted `D` keys store `BLAKE3-keyed(K_d.name, name)[32]`. Readdir scans `R‖parent` in cookie
+  order (the post-image `change` of the parent plus one, minimum 3), so cursors remain stable under
+  concurrent mutation even when directory keys are keyed hashes (`PC-4`).
+
+*(Superseded history: Phase 1 schema v1 wrote `F`/`N`/`K`/`I` (99 B)/`D` (plain name); MB-3 added
+symlinks, create verifiers, `R` cookies, and `E` boot epoch. Both are refused by schema v2 binaries
+per `Q2-15`.)*
 
 Casefolding uses Unicode full case folding with a fixed Unicode version recorded in the dataset
 format (changing it is a format migration). Normalization (NFC vs NFD, macOS clients) policy is in

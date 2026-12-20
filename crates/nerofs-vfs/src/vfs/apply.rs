@@ -9,19 +9,20 @@
 
 use std::sync::atomic::Ordering;
 
-use nerofs_core::id::{InodeId, Lsn};
+use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    CookieEntry, FileType, InodeRecord, alloc_key, checkpoint_key, cookie_key, decode_limit,
-    encode_data_lsn, format_key,
+    FileType, InodeRecord, alloc_key, checkpoint_key, cookie_key, decode_limit, encode_data_lsn,
+    format_key,
 };
 
 use super::overlay::{
-    DataOp, Pending, data_ops, effect_kvs, engine_effects, get_dirent, get_inode,
+    DataOp, Pending, data_ops, decode_cookie_entry, get_dirent, get_inode, record_kvs,
 };
 use super::{ApplierState, FailureCause, Inner};
+use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
 use crate::record::Record;
 
@@ -36,48 +37,68 @@ fn require(ok: bool, what: &str) -> Result<()> {
     if ok { Ok(()) } else { Err(violated(what)) }
 }
 
-/// `id` exists and is a directory.
-fn require_dir<R: ReadTxn>(r: &R, id: InodeId, what: &str) -> Result<()> {
-    let inode = get_inode(r, id)?;
-    require(
-        inode.is_some_and(|i| i.file_type == FileType::Directory),
-        what,
-    )
+/// `id` exists and is a directory; returns its `(domain_id, key_epoch)`.
+fn require_dir<R: ReadTxn>(
+    r: &R,
+    id: InodeId,
+    crypto: Option<&DatasetCrypto>,
+    what: &str,
+) -> Result<(DomainId, KeyEpoch)> {
+    let inode = get_inode(r, id, crypto)?;
+    match inode {
+        Some(i) if i.file_type == FileType::Directory => Ok((i.domain_id, i.key_epoch)),
+        _ => Err(violated(what)),
+    }
 }
 
 /// The entry `name` of `parent` exists with the recorded child, type and cookie, its cookie
 /// index entry agrees, and the child inode exists with that type. Returns the child's inode.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "precondition check binds parent/domain/epoch/name/child/type/cookie"
+)]
 fn require_entry<R: ReadTxn>(
     r: &R,
     parent: InodeId,
+    parent_domain: DomainId,
+    parent_epoch: KeyEpoch,
     name: &[u8],
     child: InodeId,
     t: FileType,
     cookie: u64,
+    crypto: Option<&DatasetCrypto>,
     what: &str,
 ) -> Result<InodeRecord> {
-    let e = get_dirent(r, parent, name)?;
+    let e = get_dirent(r, parent, parent_domain, parent_epoch, name, crypto)?;
     require(
         e.is_some_and(|e| e.child == child && e.file_type == t && e.cookie == cookie),
         what,
     )?;
     let indexed = r
         .get(&cookie_key(parent, cookie))?
-        .map(|v| CookieEntry::decode(&v))
+        .map(|v| decode_cookie_entry(&v, parent, parent_domain, crypto))
         .transpose()?;
     require(
         indexed.is_some_and(|c| c.child == child && c.file_type == t && c.name == name),
         what,
     )?;
-    let inode = get_inode(r, child)?;
+    let inode = get_inode(r, child, crypto)?;
     require(inode.as_ref().is_some_and(|i| i.file_type == t), what)?;
     inode.ok_or_else(|| violated(what))
 }
 
 /// The entry `name` of `parent` and the cookie key of `cookie` are both absent.
-fn require_free<R: ReadTxn>(r: &R, parent: InodeId, name: &[u8], cookie: u64) -> Result<()> {
+fn require_free<R: ReadTxn>(
+    r: &R,
+    parent: InodeId,
+    parent_domain: DomainId,
+    parent_epoch: KeyEpoch,
+    name: &[u8],
+    cookie: u64,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
     require(
-        get_dirent(r, parent, name)?.is_none(),
+        get_dirent(r, parent, parent_domain, parent_epoch, name, crypto)?.is_none(),
         "new entry already exists",
     )?;
     require(
@@ -99,7 +120,11 @@ fn require_links(stored: &InodeRecord, survivor: Option<&InodeRecord>, what: &st
 /// # Errors
 ///
 /// [`ErrorKind::Corrupt`] for a violation; engine read errors.
-pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()> {
+pub(crate) fn check_preconditions<R: ReadTxn>(
+    r: &R,
+    rec: &Record,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
     match rec {
         Record::Init { .. } => {
             require(
@@ -107,7 +132,7 @@ pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()>
                 "INIT on an initialised dataset",
             )?;
             require(
-                get_inode(r, InodeId::ROOT)?.is_none(),
+                get_inode(r, InodeId::ROOT, crypto)?.is_none(),
                 "INIT over an existing root",
             )
         }
@@ -121,14 +146,27 @@ pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()>
             )
         }
         Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) => {
-            require_dir(r, e.parent, "parent of a new entry is not a directory")?;
-            require_free(r, e.parent, &e.name, e.cookie)?;
-            require(get_inode(r, e.child)?.is_none(), "new inode already exists")
+            let (dom, ep) = require_dir(
+                r,
+                e.parent,
+                crypto,
+                "parent of a new entry is not a directory",
+            )?;
+            require_free(r, e.parent, dom, ep, &e.name, e.cookie, crypto)?;
+            require(
+                get_inode(r, e.child, crypto)?.is_none(),
+                "new inode already exists",
+            )
         }
         Record::Link(e) => {
-            require_dir(r, e.parent, "parent of a new entry is not a directory")?;
-            require_free(r, e.parent, &e.name, e.cookie)?;
-            let stored = get_inode(r, e.target)?;
+            let (dom, ep) = require_dir(
+                r,
+                e.parent,
+                crypto,
+                "parent of a new entry is not a directory",
+            )?;
+            require_free(r, e.parent, dom, ep, &e.name, e.cookie, crypto)?;
+            let stored = get_inode(r, e.target, crypto)?;
             require(
                 stored.is_some_and(|s| {
                     s.file_type == e.target_inode.file_type
@@ -138,14 +176,22 @@ pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()>
             )
         }
         Record::Unlink(e) => {
-            require_dir(r, e.parent, "parent of a removed entry is not a directory")?;
+            let (dom, ep) = require_dir(
+                r,
+                e.parent,
+                crypto,
+                "parent of a removed entry is not a directory",
+            )?;
             let stored = require_entry(
                 r,
                 e.parent,
+                dom,
+                ep,
                 &e.name,
                 e.victim,
                 e.victim_type,
                 e.cookie,
+                crypto,
                 "removed entry",
             )?;
             require_links(
@@ -155,14 +201,22 @@ pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()>
             )
         }
         Record::Rmdir(e) => {
-            require_dir(r, e.parent, "parent of a removed entry is not a directory")?;
+            let (dom, ep) = require_dir(
+                r,
+                e.parent,
+                crypto,
+                "parent of a removed entry is not a directory",
+            )?;
             require_entry(
                 r,
                 e.parent,
+                dom,
+                ep,
                 &e.name,
                 e.victim,
                 FileType::Directory,
                 e.cookie,
+                crypto,
                 "removed entry",
             )?;
             require(
@@ -171,15 +225,18 @@ pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()>
             )
         }
         Record::Rename(e) => {
-            require_dir(r, e.src_dir, "rename source directory")?;
-            require_dir(r, e.dst_dir, "rename destination directory")?;
+            let (sdom, sep) = require_dir(r, e.src_dir, crypto, "rename source directory")?;
+            let (ddom, dep) = require_dir(r, e.dst_dir, crypto, "rename destination directory")?;
             require_entry(
                 r,
                 e.src_dir,
+                sdom,
+                sep,
                 &e.src_name,
                 e.moved,
                 e.entry_type,
                 e.src_cookie,
+                crypto,
                 "rename source entry",
             )?;
             require(
@@ -191,10 +248,13 @@ pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()>
                     let stored = require_entry(
                         r,
                         e.dst_dir,
+                        ddom,
+                        dep,
                         &e.dst_name,
                         rep.id,
                         rep.file_type,
                         rep.cookie,
+                        crypto,
                         "rename replaced entry",
                     )?;
                     if rep.file_type == FileType::Directory {
@@ -211,20 +271,20 @@ pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()>
                     }
                 }
                 None => require(
-                    get_dirent(r, e.dst_dir, &e.dst_name)?.is_none(),
+                    get_dirent(r, e.dst_dir, ddom, dep, &e.dst_name, crypto)?.is_none(),
                     "rename destination exists but the record replaces nothing",
                 ),
             }
         }
         Record::Setattr(e) => {
-            let inode = get_inode(r, e.id)?;
+            let inode = get_inode(r, e.id, crypto)?;
             require(
                 inode.is_some_and(|i| i.file_type == e.inode.file_type),
                 "SETATTR of a missing inode or with another type",
             )
         }
         Record::Write(e) => {
-            let inode = get_inode(r, e.id)?;
+            let inode = get_inode(r, e.id, crypto)?;
             require(
                 inode.is_some_and(|i| i.file_type == FileType::Regular),
                 "WRITE to a missing inode or a directory",
@@ -233,21 +293,29 @@ pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()>
     }
 }
 
+/// Applies precomputed KV mutations into `w`.
+pub(crate) fn apply_kvs<W: WriteTxn>(w: &mut W, kvs: &[super::overlay::Kv]) -> Result<()> {
+    for (k, v) in kvs {
+        match v {
+            Some(v) => w.put(k, v)?,
+            None => w.delete(k)?,
+        }
+    }
+    Ok(())
+}
+
 /// Puts and deletes the engine effects of `rec` in order.
 ///
 /// # Errors
 ///
 /// Engine errors.
-pub(crate) fn apply_engine<W: WriteTxn>(w: &mut W, rec: &Record) -> Result<()> {
-    for e in engine_effects(rec) {
-        for (k, v) in effect_kvs(&e)? {
-            match v {
-                Some(v) => w.put(&k, &v)?,
-                None => w.delete(&k)?,
-            }
-        }
-    }
-    Ok(())
+pub(crate) fn apply_engine<W: WriteTxn>(
+    w: &mut W,
+    rec: &Record,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let kvs = record_kvs(rec, crypto)?;
+    apply_kvs(w, &kvs)
 }
 
 /// Applies the data effects of `rec` in order; `mode` decides `Steady` or `Recovery` per id.
@@ -312,7 +380,7 @@ where
         .write()
         .map_err(|e| fail(FailureCause::Engine, e))?;
     for p in batch {
-        check_preconditions(&w, &p.record).map_err(|e| {
+        check_preconditions(&w, &p.record, inner.crypto.as_deref()).map_err(|e| {
             let cause = if e.kind() == ErrorKind::Corrupt {
                 FailureCause::Precondition
             } else {
@@ -320,7 +388,7 @@ where
             };
             fail(cause, e)
         })?;
-        apply_engine(&mut w, &p.record).map_err(|e| fail(FailureCause::Engine, e))?;
+        apply_kvs(&mut w, &p.kvs).map_err(|e| fail(FailureCause::Engine, e))?;
     }
     // PERF (1.7): data effects run one call at a time; writes to the same file could be
     // coalesced per batch.

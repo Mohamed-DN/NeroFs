@@ -114,6 +114,8 @@ pub const fn ftype(t: FileType) -> u32 {
         FileType::Regular => 1,
         FileType::Directory => 2,
         FileType::Symlink => 5,
+        FileType::Socket => 6,
+        FileType::Fifo => 7,
     }
 }
 

@@ -13,7 +13,7 @@
 //! Input layout: the first byte selects the mode. `0xF0..=0xF3` fuzz one schema decoder with the
 //! rest of the input. Otherwise the first two bytes pick the kind, with two hints so the
 //! generated inputs reach the VFS range: bit 7 of the first byte maps the kind into
-//! `0x0100..=0x010F` and bit 6 prefixes the payload version 2.
+//! `0x0100..=0x010F` and bit 6 prefixes the v3 payload version byte (`3`).
 
 #![no_main]
 
@@ -62,13 +62,13 @@ fuzz_target!(|data: &[u8]| {
         kind = 0x0100 | u16::from(head[1] & 0x0F);
     }
     let payload: Vec<u8> = if head[0] & 0x40 != 0 {
-        std::iter::once(2u8).chain(tail.iter().copied()).collect()
+        std::iter::once(3u8).chain(tail.iter().copied()).collect()
     } else {
         tail.to_vec()
     };
-    if let Ok(record) = decode(kind, &payload) {
+    if let Ok(record) = decode(kind, &payload, None) {
         let _ = effects(&record);
-        let encoded = encode(&record);
+        let encoded = encode(&record, None);
         assert!(encoded.is_ok());
         if let Ok((k, again)) = encoded {
             assert_eq!(k, kind);

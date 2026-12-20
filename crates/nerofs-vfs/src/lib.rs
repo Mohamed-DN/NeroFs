@@ -11,6 +11,7 @@
 //! independent reference model (`model`, feature `test-util`) that the property tests compare the
 //! production implementation against.
 
+pub mod crypto;
 pub mod data;
 #[cfg(target_os = "linux")]
 pub mod data_native;
@@ -21,6 +22,8 @@ pub mod model;
 pub mod record;
 pub mod state;
 pub mod vfs;
+
+pub use crypto::DatasetCrypto;
 
 pub use state::{
     ByteRange, IoMode, LeaseId, LeaseState, LockClass, LockMode, LockOwner, NfsLockEnforcement,

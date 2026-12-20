@@ -61,6 +61,7 @@ use nerofs_metadata::schema::InodeRecord;
 
 pub use nerofs_metadata::schema::FileType;
 
+use crate::crypto::DatasetCrypto;
 use crate::data::{DataSpace, DataStore};
 use crate::state::StateManager;
 use overlay::Overlay;
@@ -88,7 +89,7 @@ pub enum ApplierMode {
 }
 
 /// Tuning of one dataset (`WP-1.5.md` OQ-9: starting values, tuned with step 1.7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct VfsOptions {
     /// Journal segment size.
     pub journal: JournalOptions,
@@ -112,6 +113,8 @@ pub struct VfsOptions {
     pub root_gid: u32,
     /// Permission bits applied once when creating a new dataset root inode (default `0o755`, R-MB2-45).
     pub root_mode: u32,
+    /// Dataset encryption context (`Some` for encrypted schema v2 datasets, `None` for unencrypted).
+    pub crypto: Option<Arc<DatasetCrypto>>,
     /// Applier thread or hand-driven applier.
     pub applier: ApplierMode,
 }
@@ -130,6 +133,7 @@ impl Default for VfsOptions {
             root_uid: 0,
             root_gid: 0,
             root_mode: 0o755,
+            crypto: None,
             applier: ApplierMode::Thread,
         }
     }
@@ -447,6 +451,8 @@ struct Inner<E, D: JournalDir, S> {
     recovery: RecoveryReport,
     clock: Arc<dyn Clock>,
     options: VfsOptions,
+    /// Schema v2 cryptographic context (`None` for unencrypted datasets, `WP-2.1b`).
+    crypto: Option<Arc<DatasetCrypto>>,
     /// The mutation lock (§4.1); also guards id allocation.
     mutation: Mutex<Alloc>,
     overlay: RwLock<Overlay>,

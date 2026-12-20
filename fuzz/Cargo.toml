@@ -99,3 +99,24 @@ path = "fuzz_targets/key_store_record.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "schema_v2_value"
+path = "fuzz_targets/schema_v2_value.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vfs_record_v2_decode"
+path = "fuzz_targets/vfs_record_v2_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_segment_v2"
+path = "fuzz_targets/journal_segment_v2.rs"
+test = false
+doc = false
+bench = false
