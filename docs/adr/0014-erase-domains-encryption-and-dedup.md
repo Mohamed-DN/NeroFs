@@ -1,6 +1,6 @@
 # ADR-0014: Erase domains, chunk encryption and dedup scope
 
-- Status: Proposed (2026-12-02; owner decides at Phase 2 step 2.0)
+- Status: Accepted (2026-12-20, owner step 2.0 decision Q2-01..Q2-30; amended with Q2-07, Q2-12, Q2-30)
 - Deciders: owner (Mohamed-DN)
 - Phase: 2 (format frozen at step 2.1; some features later, see "Phasing")
 - Spike: BACKLOG S-07 (ideas I-12, I-21, I-31; R2-01). Report:
@@ -134,16 +134,18 @@ tag      = BLAKE3-keyed(K_d.tag, plaintext)               (HMAC-SHA-256 in a FIP
 - **Plaintext hash inside.** The keyed tag sits *inside* the ciphertext and in the manifest. It
   never appears in an envelope header, a pack footer, an object name or anything sent to the
   remote tier.
-- A fresh 32-byte salt gives every chunk its own subkey, so no (key, nonce) pair repeats however
-  many chunks a domain has. The AEAD candidate is AES-256-GCM through aws-lc-rs, the only crypto
-  provider (`RUST_TECHNOLOGY_EVALUATION.md`). The exact construction and `aead_alg` value 1 are
-  fixed at step 2.1 after a security review. That aws-lc-rs exposes HKDF and AES-GCM in the
-  pinned version is UNVERIFIED. `aead_alg` 0 means unencrypted, and an unknown value is refused
-  (INV-9).
+- A fresh 32-byte salt gives every chunk its own subkey and nonce, so no (key, nonce) pair repeats however
+  many chunks a domain has. The AEAD for `aead_alg = 1` is **AES-256-GCM** through `aws-lc-rs`
+  (the only crypto provider, `RUST_TECHNOLOGY_EVALUATION.md`), using HKDF-SHA256 with the 32-byte
+  chunk salt, IKM = `K_d.data`, and info = `"nerofs chunk v1"` expanding 44 bytes (32-byte key +
+  12-byte nonce), subject to the independent WP-2.1a security review. `aead_alg` 0 means
+  unencrypted, and an unknown value is refused (INV-9).
 - Compression happens before encryption, so sizes leak (row 2 below). The plaintext length is not
-  in the header.
-- Journal data payloads use the same envelope. A carve therefore copies the ciphertext into the
-  local tier and never decrypts it.
+  in the header. Per owner decision **Q2-12**, Phase 2 freezes the `compression` header byte and
+  writes value `0` (none) only; compression codecs are deferred to Phase 5.
+- Journal data payloads use the same envelope. Per owner decision **Q2-30**, a carve decrypts a
+  journal payload in process, re-chunks with the FastCDC gear table seeded from `K_d.cdc`, and
+  re-encrypts each chunk into a fresh envelope with a fresh 32-byte salt.
 
 ### D4. Manifest (metadata engine, `M` prefix, held in segments)
 
@@ -260,10 +262,13 @@ algorithm id or incompat bit (INV-9, B-M1-09).
 ### Phasing
 
 The format of D3, D4 and D6, with `domain_id` everywhere, is frozen at step 2.1. Phase 2
-implements the dataset domain, directory domains, domain-scoped dedup and the erase state machine
-up to `Destroyed` with at least one key holder that can destroy keys (owner question 5). File
-domains need only policy and API work on the same format; `STORAGE_ENGINE_DESIGN.md` §4 places
-per-file keys in Phase 6. I-31 stays Phase 4–5 under the D5 rule.
+implements the dataset domain, directory domains, and the erase state machine up to `Destroyed`
+with at least one key holder that can destroy keys (owner decision **Q2-06**: `LocalSealedKeyHolder`
+capped at `KeysDeleted`, plus `OpenBaoTransitKeyHolder`). Per owner decision **Q2-07**, the
+domain-scoped dedup tag and index layout are frozen in Phase 2 while dedup implementation is
+deferred to Phase 5. Per **Q2-12**, compression implementation is deferred to Phase 5 (header byte
+stays `0`). File domains need only policy and API work on the same format; `STORAGE_ENGINE_DESIGN.md`
+§4 places per-file keys in Phase 6. I-31 stays Phase 4–5 under the D5 rule.
 
 ## Consequences
 

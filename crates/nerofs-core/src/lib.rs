@@ -13,6 +13,7 @@
 //! (enforced by `crates/nerofs-core/clippy.toml`).
 
 pub mod config;
+pub mod crypto;
 pub mod durability;
 pub mod error;
 pub mod format;

@@ -85,3 +85,17 @@ path = "fuzz_targets/nfs3_args.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "chunk_envelope"
+path = "fuzz_targets/chunk_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_store_record"
+path = "fuzz_targets/key_store_record.rs"
+test = false
+doc = false
+bench = false
