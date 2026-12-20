@@ -226,3 +226,15 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - Added fuzz targets `chunk_envelope` (733,106 runs / 61 s, 0 crashes) and `key_store_record`
     (3,546,543 runs / 61 s, 0 crashes), updated `TM-CX-03`/`TM-CX-06`, and resolved all G2 crypto
     review findings (`plan/phase-2/reports/reviews/wp-2.1a-g2.md`).
+- 2026-12-20 — Phase 2 WP-2.3 (unified state manager, exit criterion E4):
+  - `nerofs-vfs`: added zero-`unsafe`, purely in-memory (`Q2-19`), leaf-lock `state` module
+    (`StateManager`, `OpenTable`, `LockTable`, `LeaseTable`) implementing `PC-30..PC-36` across
+    `SmbRange`, `PosixRange`, and `WebDavWholeFile` locks, bidirectional share-mode deny matrix,
+    and async lease breaks with `ManualClock`-driven 35 s deadlines (`T-O2`) and bounded table
+    limits (`T-O8`).
+  - Wired `StateManager::check_io` into `Vfs::read_with`, `write_with`, `setattr_with`,
+    `remove_entry`, and `rename` (source and non-directory replaced target), respecting
+    authorization-first ordering and skipping checks on zero-length I/O.
+  - Resolved all Critical and Important findings from independent G2 review
+    (`plan/phase-2/reports/reviews/wp-2.3-g2.md`). Evidence: `plan/phase-2/reports/e4-state-manager.md`
+    (`nerofs-vfs` 222/222 incl. 12 `state::tests::*`, `io-uring` 70/70 + 7/7).

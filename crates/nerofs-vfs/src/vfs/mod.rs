@@ -62,6 +62,7 @@ use nerofs_metadata::schema::InodeRecord;
 pub use nerofs_metadata::schema::FileType;
 
 use crate::data::{DataSpace, DataStore};
+use crate::state::StateManager;
 use overlay::Overlay;
 
 /// Largest number of entries one `readdir` call returns.
@@ -468,6 +469,8 @@ struct Inner<E, D: JournalDir, S> {
     checkpoints: AtomicU64,
     /// Journal segments retired since open.
     retired_segments: AtomicU64,
+    /// Unified per-dataset state manager (leaf lock below every VFS lock, WP-2.3).
+    state: StateManager,
 }
 
 /// Counters since the dataset was opened.
@@ -548,6 +551,12 @@ where
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
+    /// Borrows this dataset's unified [`StateManager`] (locks, share modes, leases, WP-2.3).
+    #[must_use]
+    pub fn state(&self) -> &StateManager {
+        &self.inner.state
+    }
+
     /// The write epoch (B-P3-02, R-MB3-14): `(boot << 8) | min(failure events, 255)`. It differs
     /// after every restart and after every new failure cause, so a client write verifier built
     /// from it changes whenever volatile data may have been lost.
