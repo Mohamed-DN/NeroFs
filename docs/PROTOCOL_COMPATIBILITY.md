@@ -1,7 +1,9 @@
 # NeroFS — Protocol Compatibility and Cross-Protocol Semantics
 
-> Status: **Proposed** (Phase 0, 2026-11-29). Nothing here is implemented; every protocol row is
-> **Planned**. This document implements `ARCHITECTURE.md` §4.4 (semantic profiles) and answers
+> Status: **Updated 2026-12-20** (originally Proposed, Phase 0, 2026-11-29). ONC RPC v2/XDR, MOUNT v3,
+> minimal rpcbind, and NFSv3 (21/22 procedures; `MKNOD` returns `NFS3ERR_NOTSUPP`) are
+> **Implemented** (mini-beta lane MB-1..MB-4, `plan/phase-2/reports/mini-beta-evidence.md`); every
+> other protocol row remains **Planned**. This document implements `ARCHITECTURE.md` §4.4 (semantic profiles) and answers
 > challenge C1 of `PRODUCT_VISION.md`. Inputs: `UPSTREAM_CODE_ANALYSIS.md` (DittoFS v0.37.0 at
 > `2ba702e3`), `DITTOFS_FEATURE_INVENTORY.md`, DittoFS guides under `docs/guide/` (read-only tree
 > of the v0.37.0 source). Phase 0 wrote no code and ran no client, so every statement about how a
@@ -82,10 +84,10 @@ multichannel, RDMA/SMB Direct, QUIC, DFS referrals (DittoFS: `smb.md:120-131`).
 
 | Item | Spec | NeroFS status | Notes |
 |---|---|---|---|
-| ONC RPC v2, XDR | RFC 5531, RFC 4506 | Planned | `https://www.rfc-editor.org/rfc/rfc5531`, `.../rfc4506`. TCP only by default; UDP only to serve NLM/NSM for legacy clients (section 1.2.1). |
+| ONC RPC v2, XDR | RFC 5531, RFC 4506 | Implemented (MB-2a) | `https://www.rfc-editor.org/rfc/rfc5531`, `.../rfc4506`. TCP only by default; UDP only to serve NLM/NSM for legacy clients (section 1.2.1). |
 | NFSv2 | RFC 1094 | Unsupported | `PROG_MISMATCH` with supported range 3–4. |
-| NFSv3 | RFC 1813 | Planned (Phase 3) | Procedures 0–21 including `READDIRPLUS`, `COMMIT`, `PATHCONF`, `FSINFO`. `MKNOD`: section 4.8. |
-| MOUNT v3 | RFC 1813 App. I | Planned (Phase 3) | Needed only for NFSv3. Export list filtered by policy engine (deny by default). |
+| NFSv3 | RFC 1813 | Implemented (MB-2b), see 1.2.0 | Procedures 0–21 including `READDIRPLUS`, `COMMIT`, `PATHCONF`, `FSINFO`. `MKNOD`: section 4.8. |
+| MOUNT v3 | RFC 1813 App. I | Implemented (MB-2a) | Needed only for NFSv3. Export list filtered by policy engine (deny by default). |
 | NLM v4 + NSM | X/Open XNFS (not an RFC) | Planned (Phase 3) | v4 (64-bit offsets) required; v1/v3 (32-bit) only if a measured client needs them: `UNVERIFIED` which clients still use them. Needs rpcbind (111) on UDP/TCP for macOS/BSD clients, as DittoFS documents (`faq.md`, "File Locking (NFSv3)"). Optional listener. |
 | NFSv4.0 | RFC 7530 | Planned (Phase 5) | Stateful, ACLs, RPCSEC_GSS, delegations, lease-based state. |
 | NFSv4.1 | RFC 8881 | Planned (Phase 3) | Sessions (exactly-once semantics), backchannel, `RECLAIM_COMPLETE`, directory delegations with `CB_NOTIFY`, session trunking. |
@@ -97,6 +99,32 @@ multichannel, RDMA/SMB Direct, QUIC, DFS referrals (DittoFS: `smb.md:120-131`).
 | NFS over TLS | RFC 9289 | Planned (Phase 5) | `https://www.rfc-editor.org/rfc/rfc9289`. DittoFS documents it (`security.md`). |
 | NFS over RDMA | RFC 8166 | Unsupported | |
 | Ports | | | 2049 (v4 and v3), rpcbind 111 (optional), MOUNT/NLM/NSM on fixed ports when v3 is enabled. DittoFS defaults to 12049/10111 for rootless operation (`nfs.md:64`); NeroFS: configurable with 2049 as the documented default. |
+
+#### 1.2.0 NFSv3 as implemented (MB-2b)
+
+Procedures 0-21 are served over TCP. Refusals and known gaps, one line each:
+
+| Item | Behaviour | Why |
+|---|---|---|
+| `MKNOD` (11) | `NFS3ERR_NOTSUPP` for block, character, socket and FIFO types; regular file, directory and symlink types get `NFS3ERR_BADTYPE`. No device, socket or FIFO node is ever created. | Out of scope for the first beta (R-MB2-17). |
+| Procedures 22 and above | `PROC_UNAVAIL`. | RFC 5531. |
+| Procedures 1, 3 and 21 with empty arguments | `GARBAGE_ARGS`. | Truncated XDR is never guessed at. |
+| NFSv2, NFSv4, NLM, NSM, ACL side-band | Not served on the NFS port (`PROG_MISMATCH` or `PROG_UNAVAIL`); mounts use `nolock`. | Later phases. |
+| `READ` and owner override | `READ` grants `OWNER_OVERRIDE` for regular files and, when read is denied, falls back to execute permission (`MAY_EXEC`) for mode-`0111` binaries (Linux v6.12 `fs/nfsd/vfs.c:1276`, `vfs.c:2561-2572`, `filecache.c:1032-1033`). `ACCESS` keeps no override (`R-MB2-30`). `WRITE` and `SETATTR` with a size use the override (`R-MB2-30`). | R-MB2-49 (I-2). |
+| `FSSTAT` / `FSINFO` | Report the data store (`statfs`). A full journal or metadata file system is invisible there; it turns the dataset read-only (sticky, `NFS3ERR_ROFS`). Known gap (R-MB2-32). | MB-3 M-3. |
+| Sticky `NFS3ERR_ROFS` | After a failed durability step every mutating procedure answers `NFS3ERR_ROFS` until restart; reads keep working. | MB-3 sticky failure. |
+| Error mapping | One table, `nfs3::status_of`, exhaustive over the VFS error kinds: file too large is `NFS3ERR_FBIG`, cross-export or cross-dataset `LINK`/`RENAME` is `NFS3ERR_XDEV`, too many links is `NFS3ERR_MLINK`, a stale cookie is `NFS3ERR_BAD_COOKIE`. | R-MB2-31. |
+| WCC data | `pre_op_attr` is sent as `FALSE` rather than a non-atomic pre-operation `getattr`, while `post_op_attr` is returned (PC-60, R-MB2-50). | RFC 1813 section 2.6 permits omitting `pre_op_attr`. |
+| `WRITE` stability | `UNSTABLE` is acknowledged as `UNSTABLE` with the write verifier; `DATA_SYNC` and `FILE_SYNC` are made durable and answered `FILE_SYNC`. `COMMIT` syncs the dataset. The verifier is the boot nonce XOR the VFS epoch, so it changes on restart and after a failed sync. | R-MB2-35. |
+| `CREATE` | `UNCHECKED` truncates an existing file when a size is given and keeps it otherwise; `GUARDED` refuses an existing name; `EXCLUSIVE` is durable and survives a restart with the same verifier. | R-MB2-36. |
+| `READDIR`, `READDIRPLUS` | 64-bit cookies and a cookie verifier. `.` is cookie 1 and `..` cookie 2 (at the export root `..` is the root itself); VFS cookies start at 3. Only a cookie verifier belonging to another directory gives `NFS3ERR_BAD_COOKIE`; removed entries are skipped and iteration continues. | R-MB2-37. |
+| `FSINFO` maxima | `rtmax`, `wtmax` = 1 MiB or the VFS maximum if smaller; `dtpref` 32 KiB. | T-L6. |
+| Duplicate request cache | Retransmitted `SETATTR`, `CREATE`, `MKDIR`, `SYMLINK`, `MKNOD`, `REMOVE`, `RMDIR`, `RENAME`, `LINK` get the first reply; see `THREAT_MODEL.md` TM-RP-01. Other procedures are idempotent and re-executed. | R-MB2-12. |
+| Handles | 50 bytes (version 2). An export renamed in the configuration makes its old handles stale; reusing the old name revives them under the new export's policy (R-MB2-20 residual, N-5). | Export id derives from the name. |
+| Hard links in the metadata directory | The key files are created with a hard link; the metadata directory's file system must support hard links (N-4). | R-MB2-23. |
+
+Threat model entries: TM-MP-01, TM-MP-02, TM-MP-03, TM-AC-03, TM-RP-01, TM-RP-03
+(`THREAT_MODEL.md`).
 
 #### 1.2.1 pNFS stance
 
@@ -436,7 +464,7 @@ and must be listed in the status table of this document when built (`AGENTS.md`)
 | ID | NeroFS refuses… | …instead of silently… | SMB | NFS v3 / v4 | S3 | WebDAV | SFTP | Test |
 |---|---|---|---|---|---|---|---|---|
 | PC-80 | A request with bad credentials | Falling back to guest/anonymous | `STATUS_LOGON_FAILURE` | `AUTH_ERROR` / `NFS4ERR_WRONGSEC` | `403 SignatureDoesNotMatch` | `401` | auth failure | PCT-80 |
-| PC-81 | AUTH_SYS/UID assertions from a zone or client not on the export's allow-list; any NFSv3 in zone `public`; root without explicit mapping (root squash on by default) | Trusting client-asserted UID/GID | — | `AUTH_TOOWEAK` (v3), `NFS4ERR_WRONGSEC` (v4) | — | — | — | PCT-81 |
+| PC-81 | AUTH_SYS/UID assertions from a zone or client not on the export's allow-list; any NFSv3 in zone `public`; root without explicit mapping (root squash on by default) | Trusting client-asserted UID/GID | — | `AUTH_TOOWEAK` (v3; **MB-2a deviation:** MOUNT answers `MNT3ERR_NOENT` for an export the caller's zone may not see, the same as for a missing one, and audits `zone_not_allowed`, see 7.1), `NFS4ERR_WRONGSEC` (v4) | — | — | — | PCT-81 |
 | PC-82 | Unencrypted/unsigned SMB where the share requires it (`encrypt-data`) | Serving plaintext | `STATUS_ACCESS_DENIED` (MS-SMB2 §3.3.5.7 behaviour for `EncryptData`, `UNVERIFIED` section) | `krb5p`/TLS required by export → `NFS4ERR_WRONGSEC` | HTTPS only | HTTPS only | SSH always | PCT-82 |
 | PC-13 | A new name that collides by case/normalization (casefold profiles) | Creating a duplicate that SMB cannot address | `STATUS_OBJECT_NAME_COLLISION` | `NFS3ERR_EXIST` / `NFS4ERR_EXIST` | n/a | `405`/`412` as appropriate | `SSH_FX_FAILURE` | PCT-13 |
 | PC-10 | Invalid names (non-UTF-8 for new names, NUL, unpaired surrogates, `.`/`..`/`/`) | Storing a name another protocol cannot read | `STATUS_OBJECT_NAME_INVALID` | `NFS3ERR_INVAL` / `NFS4ERR_BADNAME` | `400 InvalidArgument` | `400` | `SSH_FX_FAILURE` | PCT-10 |
@@ -459,7 +487,7 @@ and must be listed in the status table of this document when built (`AGENTS.md`)
 | PC-85 | SMB persistent handles, compression, multichannel, DFS (until implemented) | Advertising capabilities not supported | capability bits not set; request → `STATUS_NOT_SUPPORTED` | — | — | — | — | PCT-85 |
 | PC-86 | Cross-dataset server-side copy (`COPY`, `CLONE`, `SRV_COPYCHUNK` across shares of different datasets) | Falling back to a hidden full copy | `STATUS_NOT_SAME_DEVICE` | `NFS4ERR_XDEV` | `CopyObject` across buckets is allowed (a real copy, advertised as such) | `COPY` across datasets: `502` | — | PCT-86 |
 | PC-87 | NFSv4 `change`-less (frozen) attributes | Hiding a change from other clients | — | change counter always advances | — | — | — | PCT-60 |
-| PC-1 | Handles with bad MAC | Treating as stale/guessing | — | `BADHANDLE` | — | — | — | PCT-1 |
+| PC-1 | Handles with bad MAC | Treating as stale/guessing | — | `BADHANDLE` (MB-2a: handle layout v2 carries a MAC-covered export id; a genuine handle whose export is gone, hidden from the caller's zone or in another dataset is `STALE`, audited; see 7.1 and WP-MB2 R-MB2-20) | — | — | — | PCT-1 |
 | PC-88 | Profile change with unresolved collisions or unrepresentable names | Changing semantics under existing data | admin API error | | | | | PCT-88 |
 | PC-89 | Unauthorized `CreateBucket`/`DeleteBucket` (bucket = share root) | Creating shares from the data plane | — | — | `403 AccessDenied` | — | — | PCT-89 |
 
@@ -494,14 +522,64 @@ matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases
   `MAX_IO` = 8 MiB), `Unsupported` for the durability classes `replicated-durable` and
   `remote-durable`, `ReadOnly` after a sticky journal, data-plane or engine failure (PC-71),
   `Corrupt` for a byte that cannot be verified (never zero-filled, PC-63).
-- **`readdir` (PC-4).** Entries come in byte order of the name. The cursor is the last name returned,
-  so a cursor whose entry was deleted keeps working. At most 1 024 entries per call. Mapping to
-  protocol `u64` cookies and verifiers is not done (Phase 3).
+- **`readdir` (PC-4, R-MB3-4).** Entries come in cookie order (the creation order of each entry; a
+  renamed entry gets a new cookie). Every entry carries a stable 64-bit cookie of at least 3 (0, 1
+  and 2 are the adapter's "start", `.` and `..`). The cookie of a new entry is the post-image `change`
+  counter of the directory plus one, written into the journal record, so replay reproduces it. A
+  cursor is a cookie: the call returns the entries with a greater cookie, so a cursor whose entry was
+  deleted keeps working. The page carries a verifier (FNV-1a over the directory's inode id and birth
+  time, constant while the directory lives, never 0); a non-zero cookie with a non-zero verifier of
+  another directory is `BadCookie` (`NFS3ERR_BAD_COOKIE`); verifier 0 means "none held" and is
+  accepted with any cookie (G2 M-4, the Linux client resets it on cache invalidation). `eof` is true when no entry follows. At most 1 024 entries per call. Tests:
+  `cookies_are_stable_under_delete_and_insert`, `cookie_verifier_and_bad_cookie`
+  (`crates/nerofs-vfs/src/vfs/tests/mb3.rs`).
 - **Directory size = entry count; directory `nlink` = 2 + subdirectories** (WP-1.5 §2.1, §7.3).
   Both are `UNVERIFIED` against Linux and DittoFS behaviour until the Phase 3 parity cases.
-- **No hard links in Phase 1.** A regular file has `nlink` 1 and unlink removes its inode; hard links
-  and symlinks are absent, not stubbed (Phase 2).
-- **Durability per operation (section 6).** create, mkdir, unlink, rmdir, rename and setattr
+- **Hard links and symlinks (MB-3, R-MB3-6, R-MB3-7).** `link` adds a name to a file or symlink
+  (`nlink` + 1, `ctime` = now, `change` + 1; at most `LINK_MAX` = 65 000, then `TooManyLinks`; a
+  directory is `IsADirectory`, PC-18). `unlink` of one of several names keeps the inode; the inode and
+  its host file go with the last name. `rename` onto a name of the same inode succeeds and changes
+  nothing; over a name of a file with other names it keeps that inode with `nlink` - 1; a non-directory
+  may replace a non-directory of another type. A symlink stores a target of 1..=4 096 bytes verbatim
+  (empty or NUL is `InvalidArgument`, longer is `NameTooLong`), has mode 0o777, `size` = target length,
+  and is never followed by the server: `lookup` returns the symlink, `readlink` its target, `read`,
+  `write` and a size change are `InvalidArgument` (PC-19). Tests: `symlink_roundtrip_and_limits`,
+  `lookup_does_not_follow`, `link_counts_and_last_unlink`, `rename_over_hard_link_keeps_the_other_name`,
+  `rename_same_inode_is_a_noop`, `link_to_directory_is_refused`.
+- **Permissions (MB-3, R-MB3-8..12).** Every operation takes the caller (`Principal`: uid, gid, up to 32
+  supplementary gids). The class is owner, else group (primary or supplementary), else other, with no
+  fall-through; uid 0 reads, writes and searches everything and executes a non-directory only when some
+  `x` bit is set (root squash is the protocol adapter's). The check order per operation is Linux's
+  (`may_create`, `may_delete`), the sticky bit gives `NotPermitted`, and `access` returns the subset of
+  the requested rights that the same predicates grant (`ACCESS3` bit values). `setattr`: chmod and the
+  explicit times need owner or root, chown follows `_POSIX_CHOWN_RESTRICTED`, `SetTime::Now` also
+  accepts a writer. A write or size change by a non-root clears set-uid and set-gid. A SETATTR that carries a
+  uid or a gid clears set-uid of a non-directory, and set-gid when group execute is set, for every caller
+  (root included) and after an explicit mode of the same call, as Linux `notify_change` does (R-MB3-25).
+  The owner override of knfsd is an explicit flag: `AccessFlags::OWNER_OVERRIDE` on `write_with`,
+  `setattr_with` (size) and `access_with` lets the owner of the inode write or truncate whatever the
+  mode says; read, execute and search checks are unchanged and a non-owner gains nothing (R-MB3-29; the
+  NFS adapter sets it for WRITE and SETATTR with a size, as knfsd does).
+  Errors: `NotPermitted` is EPERM (`NFS3ERR_PERM`), `PermissionDenied` is EACCES (`NFS3ERR_ACCES`).
+  Tests: `access_table`, `access_agrees_with_operations`, `chown_rules`, `chmod_rules`, `times_rules`,
+  `sticky_directory`, `permission_order_per_operation`, `setid_bits_cleared_for_non_root`,
+  `chown_to_root_drops_setid_for_every_caller`, `owner_override_lets_the_owner_write_a_read_only_file`.
+- **Other MB-3 behaviour.** `create_exclusive` stores the client verifier durably in the inode; a
+  retransmission with the same verifier returns the file and `created = false` without a record and
+  without a permission check. `FileTooLarge` (`NFS3ERR_FBIG`) replaces `InvalidArgument` for a size or
+  write end above the limit. `Vfs::epoch()` changes at every open and after every new failure, for the
+  NFS write verifier. `statfs`, `pathconf` and `limits` report the data plane's file system (not the journal or metadata
+  file systems: if one of those fills first the dataset fails read-only, fail-stop, G2 M-3), link_max
+  65 000 (it also bounds the subdirectories of a directory: `mkdir` in a directory with `LINK_MAX` links
+  is `TooManyLinks`), name_max 255, no_trunc, chown_restricted, case-preserving, and the I/O, readdir and file size
+  limits. Known gaps, left to MB-4 (R-MB3-19): no set-gid directory inheritance, no atime update on read, no
+  `XDEV` in the VFS (the adapter compares the datasets of both handles of LINK and RENAME, an MB-2
+  acceptance criterion).
+- **Format (MB-3, R-MB3-1).** MB-3 datasets carry `incompat` bit 1 in the `F` stamp and journal payload
+  version 2; a Phase 1 dataset or a binary without the bit is `UnsupportedFormat` and is not upgraded
+  (recreate it). Journal kinds `0x010A` (symlink) and `0x010B` (link) are new, `0x010C` and above stay
+  reserved. Tests: `phase1_stamp_and_payload_v1_are_refused`, golden bytes in `record.rs` and `schema.rs`.
+- **Durability per operation (section 6).** create, mkdir, symlink, link, unlink, rmdir, rename and setattr
   are acknowledged `local-durable`, always; `write` is acknowledged `volatile` or `local-durable` as
   the caller chooses; `sync()` makes every earlier record `local-durable` (NFS `COMMIT`, SMB `FLUSH`).
   A no-op (write of 0 bytes, setattr with no field, rename onto the same name) logs nothing. Readers
@@ -509,6 +587,24 @@ matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases
   `crash_during_recovery` (`crates/nerofs-vfs/src/vfs/tests/crash.rs`).
 
 ---
+
+### 7.1 Status of the RPC, MOUNT and rpcbind layer (MB-2a)
+
+Implemented in `nerofs-nfs` and wired by `nerofs-server` (WP-MB2). NFSv3 procedures 0–21 were
+implemented in MB-2b (`MKNOD` returns `NFS3ERR_NOTSUPP`, `R-MB2-17`) and validated over LAN against
+a Linux Debian 13 client in MB-4 (`plan/phase-2/reports/mini-beta-evidence.md`). The golden bytes
+in `crates/nerofs-nfs/tests/wire.rs` follow RFC 5531, RFC 1813 appendix I and RFC 1833.
+
+| Item | Behaviour | Test |
+|---|---|---|
+| ONC RPC v2 over TCP only | Record marking (1 MiB + 64 KiB cap, 256 fragments); UDP is not offered | `record.rs`, `wire.rs` |
+| Replies | `PROG_UNAVAIL`, `PROG_MISMATCH` (with the supported range), `PROC_UNAVAIL`, `GARBAGE_ARGS`, `RPC_MISMATCH` (2..2), `AUTH_ERROR` | `wire.rs` golden replies |
+| Credentials (PC-80, PC-81) | AUTH_NULL gives the anonymous principal, AUTH_SYS is parsed strictly, root and gid 0 are squashed by default per export; every other flavour (RPCSEC_GSS included) gets `AUTH_BADCRED`, with no fallback | `wire.rs`, `rpc.rs` |
+| MOUNT v3 | NULL, MNT, UMNT, UMNTALL, EXPORT, DUMP. MNT of a missing or a zone-hidden export both answer `MNT3ERR_NOENT` (PC-1 family: no probing of hidden names); the real reason is audited. Only `/<name>` mounts (one trailing slash tolerated); a sub-directory mount is refused | `wire.rs`, `nerofs-server/tests/nfs.rs` |
+| MOUNT v1, v2 | Refused: `PROG_MISMATCH` | `wire.rs` |
+| rpcbind v2 | NULL, GETPORT. v3 and v4: NULL, GETADDR. Only NFS v3 and MOUNT v3 over TCP are known; the answer is the port of the `nfs` listener bound to the caller's zone, else 0 | `wire.rs`, `nerofs-server/tests/nfs.rs` |
+| rpcbind SET, UNSET, DUMP, CALLIT, GETVERSADDR, GETSTAT | Refused: `PROC_UNAVAIL` (no registration by clients, no reflection or amplification) | `wire.rs` |
+| File handle | 50 bytes (layout v2): version, key id, dataset id, export id, inode, generation, 16-byte HMAC-SHA-256 tag; per-dataset keys. The export id is covered by the MAC; a handle is only accepted on a connection whose zone sees its export and for the export's dataset (R-MB2-20). **Residual:** an inode moved out of the export's subtree by a client of another export stays reachable through the first export's handle; a subtree check is deferred | `handle.rs`, `wire.rs` |
 
 ## 8. Non-guarantees (inherent to the protocols)
 

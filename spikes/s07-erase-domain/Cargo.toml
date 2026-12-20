@@ -1,0 +1,13 @@
+# S-07 erase-domain model (ADR-0014): a std-only reachability model of erase domains, keys, the
+# dedup index, snapshots, backups and remote copies. Not shipped; own workspace and no
+# dependencies, so it builds offline and never enters the server's dependency graph.
+[package]
+name = "nerofs-s07-erase-domain"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+
+[workspace]

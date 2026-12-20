@@ -145,11 +145,12 @@ ends with G6. Steps inside a phase run in the listed order unless marked *parall
 
 | Step | Content | Gates |
 |---|---|---|
+| **Mini-beta lane (MB-1..MB-4)** | `StaticFabric` network gate (config schema 2), ONC RPC/XDR, MOUNT v3, minimal rpcbind, NFSv3 core (21/22 procs, `MKNOD` refused), MB-3 VFS links/symlinks/perms/cookies/epoch, `nerofs-server serve`, two-VM LAN validation (`plan/phase-2/reports/mini-beta-evidence.md`) | G3, **G4**, G5 |
 | 2.0 Phase plan | Numeric thresholds fixed (benchmarks, fuzz hours); BACKLOG S-07 (encryption/dedup/erase-domain format) decided before any chunk format is frozen | owner review |
 | 2.1 Object plane | chunking (FastCDC), BLAKE3, compression, encryption at rest, pack files, local tier | G3, **G4**, G5 |
 | 2.2 Remote tier | one S3 remote driver, drain pipeline, journal truncation after remote commit | G3, **G4** |
 | 2.3 State manager | byte-range locks, share modes, leases as data structures, `check_io` | G3 (+ loom tests) |
-| 2.4 Semantics | semantic profiles, ACL evaluation, hard links, symlinks, xattrs, sparse files | G3, **G4** |
+| 2.4 Semantics | semantic profiles, ACL evaluation, xattrs, sparse files, special files, open-unlinked hold (hard links and symlinks delivered earlier in MB-3) | G3, **G4** |
 | 2.5 Data protection | quotas, scrub, metadata-level snapshots | G3, **G4** (corruption injection) |
 | 2.6 Baseline | 1M small files, sequential and random I/O, raw data published | G3 |
 | 2.7 Exit | `ROADMAP.md` Phase 2 criteria | **G6** |
@@ -158,8 +159,8 @@ ends with G6. Steps inside a phase run in the listed order unless marked *parall
 
 | Step | Content | Gates |
 |---|---|---|
-| 3.0 Network gate | `StaticFabric`, listener-to-zone binding, deny by default (ADR-0008) — before any listener; then the Prometheus endpoint on the management zone (moved from 1.1e) | G3, G5 |
-| 3.1 NFSv3 | ONC RPC/XDR, NFSv3, MOUNT, NLM/NSM; parity cases recorded from DittoFS | G3, G5, parity diff |
+| 3.0 Network gate | Delivered in the mini-beta lane except the Prometheus HTTP endpoint on the management zone (moved from 1.1e) | G3, G5 |
+| 3.1 NFSv3 | NFSv3 and MOUNT delivered in the mini-beta lane; NLM/NSM, live DittoFS parity recording and conformance logs remain | G3, G5, parity diff |
 | 3.2 Auth | local + LDAP providers; GSS spike → ADR (Kerberos) | G3, G5 |
 | 3.3 SMB 3.1.1 | negotiate/session/tree, signing, encryption, oplocks, leases V1/V2 | G3, G5, interop |
 | 3.4 NFSv4.1 | sessions, state, delegations through the unified state manager | G3, G5 |

@@ -148,6 +148,30 @@ pub trait DataStore: Send + Sync {
     ///
     /// `ReadOnly` if the store has failed; `Io` (and the store fails) if the sync fails.
     fn sync_dirty(&self) -> Result<()>;
+
+    /// Space of the host file system under the store, for `statfs` (R-MB3-16).
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the host cannot answer.
+    fn space(&self) -> Result<DataSpace>;
+}
+
+/// Space of the file system under a data store, in bytes and file slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataSpace {
+    /// Total size in bytes.
+    pub total_bytes: u64,
+    /// Free bytes.
+    pub free_bytes: u64,
+    /// Free bytes available to an unprivileged caller.
+    pub avail_bytes: u64,
+    /// Total file slots.
+    pub total_files: u64,
+    /// Free file slots.
+    pub free_files: u64,
+    /// Free file slots available to an unprivileged caller.
+    pub avail_files: u64,
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -172,7 +196,7 @@ mod sim {
     use nerofs_core::rand::{Rng, SeededRng};
     use nerofs_core::{Error, ErrorKind, Result};
 
-    use super::{ApplyMode, DataStore};
+    use super::{ApplyMode, DataSpace, DataStore};
 
     const PAGE: usize = 4096;
     const SECTOR: usize = 512;
@@ -560,6 +584,28 @@ mod sim {
     impl DataStore for SimData {
         fn max_file_size(&self) -> u64 {
             MAX_FILE as u64
+        }
+
+        fn space(&self) -> Result<DataSpace> {
+            // A fixed 1 GiB device with 2^20 file slots; the files that exist take their bytes.
+            const TOTAL: u64 = 1 << 30;
+            const FILES: u64 = 1 << 20;
+            let s = self.lock()?;
+            let used: u64 = s
+                .files
+                .values()
+                .filter(|f| f.exists)
+                .map(|f| u64::try_from(f.current.len()).unwrap_or(u64::MAX))
+                .fold(0u64, u64::saturating_add);
+            let count = s.files.values().filter(|f| f.exists).count() as u64;
+            Ok(DataSpace {
+                total_bytes: TOTAL,
+                free_bytes: TOTAL.saturating_sub(used),
+                avail_bytes: TOTAL.saturating_sub(used),
+                total_files: FILES,
+                free_files: FILES.saturating_sub(count),
+                avail_files: FILES.saturating_sub(count),
+            })
         }
 
         fn create_empty(&self, id: InodeId) -> Result<()> {

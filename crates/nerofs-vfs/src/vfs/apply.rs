@@ -14,10 +14,13 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FileType, alloc_key, checkpoint_key, decode_limit, encode_data_lsn, format_key,
+    CookieEntry, FileType, InodeRecord, alloc_key, checkpoint_key, cookie_key, decode_limit,
+    encode_data_lsn, format_key,
 };
 
-use super::overlay::{DataOp, Pending, data_ops, effect_kv, engine_effects, get_dirent, get_inode};
+use super::overlay::{
+    DataOp, Pending, data_ops, effect_kvs, engine_effects, get_dirent, get_inode,
+};
 use super::{ApplierState, FailureCause, Inner};
 use crate::data::{ApplyMode, DataStore};
 use crate::record::Record;
@@ -42,22 +45,53 @@ fn require_dir<R: ReadTxn>(r: &R, id: InodeId, what: &str) -> Result<()> {
     )
 }
 
-/// The entry `name` of `parent` exists, names `child` and has type `t`.
+/// The entry `name` of `parent` exists with the recorded child, type and cookie, its cookie
+/// index entry agrees, and the child inode exists with that type. Returns the child's inode.
 fn require_entry<R: ReadTxn>(
     r: &R,
     parent: InodeId,
     name: &[u8],
     child: InodeId,
     t: FileType,
+    cookie: u64,
     what: &str,
-) -> Result<()> {
+) -> Result<InodeRecord> {
     let e = get_dirent(r, parent, name)?;
     require(
-        e.is_some_and(|e| e.child == child && e.file_type == t),
+        e.is_some_and(|e| e.child == child && e.file_type == t && e.cookie == cookie),
+        what,
+    )?;
+    let indexed = r
+        .get(&cookie_key(parent, cookie))?
+        .map(|v| CookieEntry::decode(&v))
+        .transpose()?;
+    require(
+        indexed.is_some_and(|c| c.child == child && c.file_type == t && c.name == name),
         what,
     )?;
     let inode = get_inode(r, child)?;
-    require(inode.is_some_and(|i| i.file_type == t), what)
+    require(inode.as_ref().is_some_and(|i| i.file_type == t), what)?;
+    inode.ok_or_else(|| violated(what))
+}
+
+/// The entry `name` of `parent` and the cookie key of `cookie` are both absent.
+fn require_free<R: ReadTxn>(r: &R, parent: InodeId, name: &[u8], cookie: u64) -> Result<()> {
+    require(
+        get_dirent(r, parent, name)?.is_none(),
+        "new entry already exists",
+    )?;
+    require(
+        r.get(&cookie_key(parent, cookie))?.is_none(),
+        "new entry cookie is already used",
+    )
+}
+
+/// A removal without survivor finds the last name, with survivor the stored count minus one.
+fn require_links(stored: &InodeRecord, survivor: Option<&InodeRecord>, what: &str) -> Result<()> {
+    match survivor {
+        None => require(stored.nlink == 1, what),
+        Some(s) => require(stored.nlink.checked_sub(1) == Some(s.nlink), what),
+    }
 }
 
 /// Checks the state-dependent preconditions of `rec` against the state before it (R-1.5-12).
@@ -86,29 +120,55 @@ pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()>
                 "ALLOC moves the reservation limit backwards",
             )
         }
-        Record::Create(e) | Record::Mkdir(e) => {
+        Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) => {
             require_dir(r, e.parent, "parent of a new entry is not a directory")?;
-            require(
-                get_dirent(r, e.parent, &e.name)?.is_none(),
-                "new entry already exists",
-            )?;
+            require_free(r, e.parent, &e.name, e.cookie)?;
             require(get_inode(r, e.child)?.is_none(), "new inode already exists")
         }
-        Record::Unlink(e) | Record::Rmdir(e) => {
-            let t = if matches!(rec, Record::Rmdir(_)) {
-                FileType::Directory
-            } else {
-                FileType::Regular
-            };
+        Record::Link(e) => {
+            require_dir(r, e.parent, "parent of a new entry is not a directory")?;
+            require_free(r, e.parent, &e.name, e.cookie)?;
+            let stored = get_inode(r, e.target)?;
+            require(
+                stored.is_some_and(|s| {
+                    s.file_type == e.target_inode.file_type
+                        && s.nlink.checked_add(1) == Some(e.target_inode.nlink)
+                }),
+                "LINK target is missing, of another type, or its link count differs",
+            )
+        }
+        Record::Unlink(e) => {
             require_dir(r, e.parent, "parent of a removed entry is not a directory")?;
-            require_entry(r, e.parent, &e.name, e.victim, t, "removed entry")?;
-            if t == FileType::Directory {
-                require(
-                    !super::overlay::has_entries(r, e.victim)?,
-                    "removed directory has entries",
-                )?;
-            }
-            Ok(())
+            let stored = require_entry(
+                r,
+                e.parent,
+                &e.name,
+                e.victim,
+                e.victim_type,
+                e.cookie,
+                "removed entry",
+            )?;
+            require_links(
+                &stored,
+                e.survivor.as_ref(),
+                "UNLINK link count differs from the stored one",
+            )
+        }
+        Record::Rmdir(e) => {
+            require_dir(r, e.parent, "parent of a removed entry is not a directory")?;
+            require_entry(
+                r,
+                e.parent,
+                &e.name,
+                e.victim,
+                FileType::Directory,
+                e.cookie,
+                "removed entry",
+            )?;
+            require(
+                !super::overlay::has_entries(r, e.victim)?,
+                "removed directory has entries",
+            )
         }
         Record::Rename(e) => {
             require_dir(r, e.src_dir, "rename source directory")?;
@@ -119,25 +179,36 @@ pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()>
                 &e.src_name,
                 e.moved,
                 e.entry_type,
+                e.src_cookie,
                 "rename source entry",
             )?;
-            match e.replaced {
-                Some(victim) => {
-                    require_entry(
+            require(
+                r.get(&cookie_key(e.dst_dir, e.dst_cookie))?.is_none(),
+                "rename destination cookie is already used",
+            )?;
+            match &e.replaced {
+                Some(rep) => {
+                    let stored = require_entry(
                         r,
                         e.dst_dir,
                         &e.dst_name,
-                        victim,
-                        e.entry_type,
+                        rep.id,
+                        rep.file_type,
+                        rep.cookie,
                         "rename replaced entry",
                     )?;
-                    if e.entry_type == FileType::Directory {
+                    if rep.file_type == FileType::Directory {
                         require(
-                            !super::overlay::has_entries(r, victim)?,
+                            !super::overlay::has_entries(r, rep.id)?,
                             "rename replaces a directory with entries",
-                        )?;
+                        )
+                    } else {
+                        require_links(
+                            &stored,
+                            rep.survivor.as_ref(),
+                            "RENAME link count of the replaced inode differs from the stored one",
+                        )
                     }
-                    Ok(())
                 }
                 None => require(
                     get_dirent(r, e.dst_dir, &e.dst_name)?.is_none(),
@@ -169,10 +240,11 @@ pub(crate) fn check_preconditions<R: ReadTxn>(r: &R, rec: &Record) -> Result<()>
 /// Engine errors.
 pub(crate) fn apply_engine<W: WriteTxn>(w: &mut W, rec: &Record) -> Result<()> {
     for e in engine_effects(rec) {
-        let (k, v) = effect_kv(&e)?;
-        match v {
-            Some(v) => w.put(&k, &v)?,
-            None => w.delete(&k)?,
+        for (k, v) in effect_kvs(&e)? {
+            match v {
+                Some(v) => w.put(&k, &v)?,
+                None => w.delete(&k)?,
+            }
         }
     }
     Ok(())

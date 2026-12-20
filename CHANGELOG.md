@@ -34,7 +34,7 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - Durability classes.
   - Strict `nerofs.toml` decoder: unknown keys rejected, newer schema refused, line and column in errors. It has a fuzz target, and CI runs a 60 s smoke test of it.
   - Metrics registry in OpenMetrics format.
-  - New commands: `nerofs-server check --config <path>` and `nerofs-server --config <path>`, which sets up logging and still refuses to start because no service exists yet.
+  - New commands: `nerofs-server check --config <path>` and `nerofs-server --config <path>`, which sets up logging and still refuses to start because no service exists yet (the second became `serve --config` in WP-MB1).
   - `docs/CONFIGURATION.md`.
   - The Prometheus HTTP endpoint moved to step 3.0, after the network gate (ADR-0008).
 - 2026-11-30 — WP-1.2 (`nerofs-journal`), the per-dataset write-ahead log:
@@ -122,3 +122,77 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   both commit-path stores (`journal` and `metadata`, keeping `data` in evidence as context only)
   and emits the separate-device advice only when the journal actually shares a disk with another
   store.
+- 2026-12-02 — WP-MB1 (mini-beta lane), network gate and server lifecycle:
+  - Config schema 2: `[[zone]]` (CIDR rules, `trusted`), `[[listener]]` (protocol, address, port,
+    bound zones, connection limits, pre-authentication idle timeout) and `[[dataset]]`; schema 1
+    files still load. `check` refuses a listener without zones, an NFS listener on a zone that is
+    not trusted, equal prefixes in different zones, unknown zone names and overlapping dataset
+    directories. The `config_decode` fuzz target asserts these rules on every accepted input.
+  - `nerofs-security`: `Fabric` trait, `StaticFabric` (longest prefix wins, IPv4-mapped IPv6 is
+    IPv4, unmatched peers are zone `unknown`) and `NetworkGate`, which writes an `audit` event for
+    every decision. Property test over 12 000 random CIDR tables against a naive reference.
+  - `nerofs-server serve --config <path>` (Tokio): peers are classified before any byte is read and
+    unbound or unknown peers are closed unread; per-listener and per-peer connection limits;
+    pre-authentication idle timeout; SIGTERM/SIGINT stop accepting, drain and exit 0. The protocol
+    handler seam is in place; no handler exists yet, so a listener is refused and the default
+    configuration opens nothing. A bare `--config` is now a usage error.
+- 2026-12-02 — WP-MB1 fix round 1 (G2 review): the `audit` log target is always written at `info`
+  whatever `log.level` is; a trusted zone may not contain a link-local prefix; reads, writes and
+  flushes of an unauthenticated connection share the pre-authentication timeout, which is now
+  sticky; deny events are rate limited; a connection closed at a limit is audited as such; per-connection accept errors no longer pause the listener;
+  `Fabric::classify` takes both socket addresses (`PeerInfo`).
+- 2026-12-02 — WP-MB2a (mini-beta MB-2, first half): `nerofs-nfs` gets the ONC RPC layer. Bounded
+  XDR, record marking (1 MiB + 64 KiB, 256 fragments, per-record and per-reply deadlines, at most 16
+  requests in flight per connection), AUTH_NULL/AUTH_SYS with root squash, a 46-byte HMAC-SHA-256
+  file handle (aws-lc-rs, per-dataset key file, rotation overlap), MOUNT v3 (NULL, MNT, UMNT,
+  UMNTALL, EXPORT, DUMP; exports filtered by zone, hidden and missing exports answer alike) and a
+  minimal rpcbind (GETPORT/GETADDR, answer bound to the caller's zone). `nerofs-server` opens the
+  configured datasets before binding, closes them on SIGTERM, and serves the `nfs` and `rpcbind`
+  protocols. New config: `[[export]]` and `protocol = "rpcbind"`. The NFSv3 procedures are MB-2b.
+  Three fuzz targets (`rpc_call`, `mount3_args`, `rpcbind_args`); the fuzzer found that an export
+  name could contain a NUL byte (harmless, now refused). Linux-client behaviour is UNVERIFIED
+  until MB-4.
+- 2026-12-03 — WP-MB2a fix round 1 (G2 review): the record deadline is per record (pipelined
+  streams are no longer closed after 30 s), a request drops its record before it waits for the
+  writer, and before authentication records over 8 KiB are refused; `anon_uid` and `anon_gid` may
+  not be 0; file handles are version 2 (50 bytes) and carry a MAC-covered export id, so a handle
+  is only accepted for its own export in a zone that sees it (stale otherwise, audited); the key
+  file and `dataset-id` are written atomically and read with `O_NOFOLLOW`, owner and directory
+  checks; the MNT audit event shows the squashed uid and gid; rpcbind GETADDR names the NFS
+  listener's bound address; signal handlers are installed before the datasets open. Known
+  residual: a handle stays usable for an inode moved out of its export's subtree (subtree check
+  deferred).
+- 2026-12-03 — WP-MB3 (VFS subset NFSv3 needs at once): symlinks, hard links (`LINK_MAX` 65 000),
+  chown, mode and owner checks for a `Principal` (uid, gid, supplementary gids) in the Linux order
+  with the sticky rule and an `access` query, `statfs`/`pathconf`/`limits`, stable 64-bit readdir
+  cookies with a verifier, durable exclusive create, `Vfs::epoch()`, new error kinds `NotPermitted`,
+  `FileTooLarge`, `TooManyLinks`, `BadCookie`. Breaking: datasets carry `incompat` bit 1 and journal
+  payload version 2; Phase 1 datasets are refused and must be recreated. Journal kinds `0x010A`
+  (symlink) and `0x010B` (link). Reference model, generator (five principals) and all test
+  harnesses extended; `vfs_record_decode` fuzzes the new decoders.
+- 2026-12-03 — WP-MB3 fix round 1 (G2 review): a SETATTR that carries a uid or a gid clears set-uid
+  (and set-gid with group execute) of a non-directory for every caller, root included, as Linux does;
+  `AccessFlags::OWNER_OVERRIDE` and `write_with`, `setattr_with`, `access_with` (knfsd's owner
+  override, set by the NFS adapter for WRITE and SETATTR with a size); verifier 0 is accepted by
+  `readdir`; `mkdir` honours `LINK_MAX` on the parent; the pending-bytes charge counts the encoded inode
+  images; the crash sweep counts crash points per journal record variant and the nightly run asserts a
+  floor of 1 000 for each of 15 variants.
+- 2026-12-03 — WP-MB2b (NFSv3 procedures): procedures 0-21 over the VFS (`MKNOD` answers
+  `NFS3ERR_NOTSUPP`), one VFS-error-to-status table, WCC data, write verifier (boot nonce XOR VFS
+  epoch) with `COMMIT` syncing the dataset, durable `EXCLUSIVE` create, READDIR and READDIRPLUS over
+  64-bit cookies with a cookie verifier, FSINFO maxima of 1 MiB, a duplicate request cache for
+  non-idempotent procedures, a process-wide pre-authentication byte budget (64 MiB) replacing the
+  8 KiB record cap, a per-connection share (8 of 64) of the blocking gate, removal of stale
+  secret-file temporaries at start, documentation address ranges in all examples and tests. New
+  fuzz target `nfs3_args`. No new configuration keys. `docs/PROTOCOL_COMPATIBILITY.md` section 1.2.0
+  lists every refusal and known gap.
+- 2026-12-20 — Mini-Beta MB-2b fix round & MB-4 Proxmox LAN suite (`615763b`): DRC `InProgress`
+  never expires and `finish_at` stamps completion (`R-MB2-48`); `READ` grants `OWNER_OVERRIDE`
+  and `MAY_EXEC` fallback (`R-MB2-49`); `WCC` omits non-atomic `pre_op_attr` (`R-MB2-50`);
+  `root_uid`/`root_gid`/`root_mode` on `[[dataset]]` (`R-MB2-45`); `--help` synced (`R-MB2-46`);
+  `nerofs-server check` validates dataset directories and existing secret files (`R-MB2-47`);
+  hand-computed golden reply vectors + real `SimDir` journal sync-failure server test (`M-5`);
+  `docs/USER_GUIDE.md` updated and verified end-to-end; 600s fuzz smoke (32.8M runs, 0 crashes);
+  two-VM Proxmox LAN validation (500-file tree + 2 GiB SHA-256 across `nconnect=4`, `fio` LAN
+  benchmarks, root `pjdfstest`, 205/205 `SIGKILL` crash/recovery cycles). Evidence:
+  `plan/phase-2/reports/mini-beta-evidence.md`.

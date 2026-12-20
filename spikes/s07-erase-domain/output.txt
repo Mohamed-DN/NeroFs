@@ -1,0 +1,180 @@
+# S-07 erase-domain model output
+
+## proposed
+
+ADR-0014: ciphertext-addressed chunks, keyed plaintext tag, dedup per erase domain, names under the domain key, wrapping-epoch roll on erase
+
+Copies owned by the erased domains, after erase and purge (attacker holds every
+persisted byte and every key that still exists):
+
+| Location | Item | Readable | Confirmable only | Opaque | ADR-0014 row |
+|---|---|---:|---:|---:|---|
+| DeviceRemnant | attributes | 3 | 0 | 0 | not removed (documented) |
+| DeviceRemnant | chunk ciphertext | 0 | 0 | 8 | removed by key destruction |
+| DeviceRemnant | domain root name | 1 | 0 | 1 | not removed (documented) |
+| DeviceRemnant | name | 0 | 0 | 2 | removed by key destruction |
+| RemoteOldVersion | chunk ciphertext | 0 | 0 | 4 | removed by key destruction |
+| MetadataFreedPages | attributes | 3 | 0 | 0 | not removed (documented) |
+| MetadataFreedPages | dedup tag / chunk ref | 0 | 0 | 22 | removed by key destruction |
+| MetadataFreedPages | domain root name | 2 | 0 | 2 | not removed (documented) |
+| MetadataFreedPages | name | 0 | 0 | 4 | removed by key destruction |
+| MetadataFreedPages | wrapped key | 0 | 0 | 2 | removed by key destruction |
+| MetadataBackup | attributes | 3 | 0 | 0 | not removed (documented) |
+| MetadataBackup | dedup tag / chunk ref | 0 | 0 | 22 | removed by key destruction |
+| MetadataBackup | domain root name | 2 | 0 | 2 | not removed (documented) |
+| MetadataBackup | name | 0 | 0 | 4 | removed by key destruction |
+| KeyStoreBackup | wrapped key | 0 | 0 | 2 | removed by key destruction |
+| AuditLog | domain root name | 1 | 0 | 1 | not removed (documented) |
+| AuditLog | name | 0 | 0 | 2 | removed by key destruction |
+| Swap | plaintext copy | 7 | 0 | 0 | not removed (documented) |
+| ClientCache | plaintext copy | 3 | 0 | 0 | not removed (documented) |
+
+- dedup: 10 chunk references, 7 stored chunks, 0 chunks shared across domains
+- surviving files the server can no longer read: []
+- live chunk copies verifiable without a key: 6; needing a key: 0
+- documented residual copies still exposed: 25
+- ADR-0014 erase claim: HOLDS
+
+## proposed-no-roll
+
+as proposed, without the wrapping-epoch roll: wrapped domain keys in backups and freed pages stay unwrappable
+
+Copies owned by the erased domains, after erase and purge (attacker holds every
+persisted byte and every key that still exists):
+
+| Location | Item | Readable | Confirmable only | Opaque | ADR-0014 row |
+|---|---|---:|---:|---:|---|
+| DeviceRemnant | attributes | 3 | 0 | 0 | not removed (documented) |
+| DeviceRemnant | chunk ciphertext | 8 | 0 | 0 | removed by key destruction |
+| DeviceRemnant | domain root name | 2 | 0 | 0 | not removed (documented) |
+| DeviceRemnant | name | 2 | 0 | 0 | removed by key destruction |
+| RemoteOldVersion | chunk ciphertext | 4 | 0 | 0 | removed by key destruction |
+| MetadataFreedPages | attributes | 3 | 0 | 0 | not removed (documented) |
+| MetadataFreedPages | dedup tag / chunk ref | 0 | 22 | 0 | removed by key destruction |
+| MetadataFreedPages | domain root name | 4 | 0 | 0 | not removed (documented) |
+| MetadataFreedPages | name | 4 | 0 | 0 | removed by key destruction |
+| MetadataFreedPages | wrapped key | 2 | 0 | 0 | removed by key destruction |
+| MetadataBackup | attributes | 3 | 0 | 0 | not removed (documented) |
+| MetadataBackup | dedup tag / chunk ref | 0 | 22 | 0 | removed by key destruction |
+| MetadataBackup | domain root name | 4 | 0 | 0 | not removed (documented) |
+| MetadataBackup | name | 4 | 0 | 0 | removed by key destruction |
+| KeyStoreBackup | wrapped key | 2 | 0 | 0 | removed by key destruction |
+| AuditLog | domain root name | 2 | 0 | 0 | not removed (documented) |
+| AuditLog | name | 2 | 0 | 0 | removed by key destruction |
+| Swap | plaintext copy | 7 | 0 | 0 | not removed (documented) |
+| ClientCache | plaintext copy | 3 | 0 | 0 | not removed (documented) |
+
+- dedup: 10 chunk references, 7 stored chunks, 0 chunks shared across domains
+- surviving files the server can no longer read: []
+- live chunk copies verifiable without a key: 6; needing a key: 0
+- documented residual copies still exposed: 31
+- ADR-0014 erase claim: FAILS
+  - DeviceRemnant / chunk ciphertext: 8 readable, 0 confirmable
+  - DeviceRemnant / name: 2 readable, 0 confirmable
+  - RemoteOldVersion / chunk ciphertext: 4 readable, 0 confirmable
+  - MetadataFreedPages / dedup tag / chunk ref: 0 readable, 22 confirmable
+  - MetadataFreedPages / name: 4 readable, 0 confirmable
+  - MetadataFreedPages / wrapped key: 2 readable, 0 confirmable
+  - MetadataBackup / dedup tag / chunk ref: 0 readable, 22 confirmable
+  - MetadataBackup / name: 4 readable, 0 confirmable
+  - KeyStoreBackup / wrapped key: 2 readable, 0 confirmable
+  - AuditLog / name: 2 readable, 0 confirmable
+
+## plain-hash-dataset
+
+STORAGE_ENGINE_DESIGN.md section 4 before ADR-0014: chunk id = unkeyed hash of plaintext, dedup per dataset, names under the dataset key (epoch roll kept)
+
+Copies owned by the erased domains, after erase and purge (attacker holds every
+persisted byte and every key that still exists):
+
+| Location | Item | Readable | Confirmable only | Opaque | ADR-0014 row |
+|---|---|---:|---:|---:|---|
+| LocalTier | chunk ciphertext | 0 | 1 | 0 | removed by key destruction |
+| RemoteTier | chunk ciphertext | 0 | 1 | 0 | removed by key destruction |
+| Journal | chunk ciphertext | 0 | 1 | 0 | removed by key destruction |
+| DeviceRemnant | attributes | 3 | 0 | 0 | not removed (documented) |
+| DeviceRemnant | chunk ciphertext | 0 | 4 | 0 | removed by key destruction |
+| DeviceRemnant | domain root name | 2 | 0 | 0 | not removed (documented) |
+| DeviceRemnant | name | 2 | 0 | 0 | removed by key destruction |
+| RemoteOldVersion | chunk ciphertext | 0 | 2 | 0 | removed by key destruction |
+| MetadataFreedPages | attributes | 3 | 0 | 0 | not removed (documented) |
+| MetadataFreedPages | dedup tag / chunk ref | 0 | 20 | 0 | removed by key destruction |
+| MetadataFreedPages | domain root name | 4 | 0 | 0 | not removed (documented) |
+| MetadataFreedPages | name | 4 | 0 | 0 | removed by key destruction |
+| MetadataFreedPages | wrapped key | 0 | 0 | 2 | removed by key destruction |
+| MetadataBackup | attributes | 3 | 0 | 0 | not removed (documented) |
+| MetadataBackup | dedup tag / chunk ref | 0 | 20 | 0 | removed by key destruction |
+| MetadataBackup | domain root name | 4 | 0 | 0 | not removed (documented) |
+| MetadataBackup | name | 4 | 0 | 0 | removed by key destruction |
+| KeyStoreBackup | wrapped key | 0 | 0 | 2 | removed by key destruction |
+| AuditLog | domain root name | 2 | 0 | 0 | not removed (documented) |
+| AuditLog | name | 2 | 0 | 0 | removed by key destruction |
+| Swap | plaintext copy | 7 | 0 | 0 | not removed (documented) |
+| ClientCache | plaintext copy | 3 | 0 | 0 | not removed (documented) |
+
+- dedup: 10 chunk references, 5 stored chunks, 2 chunks shared across domains
+- surviving files the server can no longer read: ["readme.txt"]
+- live chunk copies verifiable without a key: 0; needing a key: 6
+- documented residual copies still exposed: 31
+- ADR-0014 erase claim: FAILS
+  - LocalTier / chunk ciphertext: 0 readable, 1 confirmable
+  - RemoteTier / chunk ciphertext: 0 readable, 1 confirmable
+  - Journal / chunk ciphertext: 0 readable, 1 confirmable
+  - DeviceRemnant / chunk ciphertext: 0 readable, 4 confirmable
+  - DeviceRemnant / name: 2 readable, 0 confirmable
+  - RemoteOldVersion / chunk ciphertext: 0 readable, 2 confirmable
+  - MetadataFreedPages / dedup tag / chunk ref: 0 readable, 20 confirmable
+  - MetadataFreedPages / name: 4 readable, 0 confirmable
+  - MetadataBackup / dedup tag / chunk ref: 0 readable, 20 confirmable
+  - MetadataBackup / name: 4 readable, 0 confirmable
+  - AuditLog / name: 2 readable, 0 confirmable
+
+## convergent
+
+convergent encryption (key = hash of plaintext), global dedup, names under the dataset key (epoch roll kept)
+
+Copies owned by the erased domains, after erase and purge (attacker holds every
+persisted byte and every key that still exists):
+
+| Location | Item | Readable | Confirmable only | Opaque | ADR-0014 row |
+|---|---|---:|---:|---:|---|
+| LocalTier | chunk ciphertext | 0 | 1 | 0 | removed by key destruction |
+| RemoteTier | chunk ciphertext | 0 | 1 | 0 | removed by key destruction |
+| Journal | chunk ciphertext | 0 | 1 | 0 | removed by key destruction |
+| DeviceRemnant | attributes | 3 | 0 | 0 | not removed (documented) |
+| DeviceRemnant | chunk ciphertext | 0 | 4 | 0 | removed by key destruction |
+| DeviceRemnant | domain root name | 2 | 0 | 0 | not removed (documented) |
+| DeviceRemnant | name | 2 | 0 | 0 | removed by key destruction |
+| RemoteOldVersion | chunk ciphertext | 0 | 2 | 0 | removed by key destruction |
+| MetadataFreedPages | attributes | 3 | 0 | 0 | not removed (documented) |
+| MetadataFreedPages | dedup tag / chunk ref | 0 | 20 | 0 | removed by key destruction |
+| MetadataFreedPages | domain root name | 4 | 0 | 0 | not removed (documented) |
+| MetadataFreedPages | name | 4 | 0 | 0 | removed by key destruction |
+| MetadataFreedPages | wrapped key | 0 | 0 | 2 | removed by key destruction |
+| MetadataBackup | attributes | 3 | 0 | 0 | not removed (documented) |
+| MetadataBackup | dedup tag / chunk ref | 0 | 20 | 0 | removed by key destruction |
+| MetadataBackup | domain root name | 4 | 0 | 0 | not removed (documented) |
+| MetadataBackup | name | 4 | 0 | 0 | removed by key destruction |
+| KeyStoreBackup | wrapped key | 0 | 0 | 2 | removed by key destruction |
+| AuditLog | domain root name | 2 | 0 | 0 | not removed (documented) |
+| AuditLog | name | 2 | 0 | 0 | removed by key destruction |
+| Swap | plaintext copy | 7 | 0 | 0 | not removed (documented) |
+| ClientCache | plaintext copy | 3 | 0 | 0 | not removed (documented) |
+
+- dedup: 10 chunk references, 5 stored chunks, 2 chunks shared across domains
+- surviving files the server can no longer read: []
+- live chunk copies verifiable without a key: 0; needing a key: 6
+- documented residual copies still exposed: 31
+- ADR-0014 erase claim: FAILS
+  - LocalTier / chunk ciphertext: 0 readable, 1 confirmable
+  - RemoteTier / chunk ciphertext: 0 readable, 1 confirmable
+  - Journal / chunk ciphertext: 0 readable, 1 confirmable
+  - DeviceRemnant / chunk ciphertext: 0 readable, 4 confirmable
+  - DeviceRemnant / name: 2 readable, 0 confirmable
+  - RemoteOldVersion / chunk ciphertext: 0 readable, 2 confirmable
+  - MetadataFreedPages / dedup tag / chunk ref: 0 readable, 20 confirmable
+  - MetadataFreedPages / name: 4 readable, 0 confirmable
+  - MetadataBackup / dedup tag / chunk ref: 0 readable, 20 confirmable
+  - MetadataBackup / name: 4 readable, 0 confirmable
+  - AuditLog / name: 2 readable, 0 confirmable
+

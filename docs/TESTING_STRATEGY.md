@@ -53,8 +53,12 @@ A failure blocks the release; it is never waived for performance.
   and every later one of the journal, engine and data simulators, which then apply their power-loss
   models; the stack reopens (optionally crashing again during recovery) and must hold every operation
   acknowledged `local-durable` and equal the model after the last operation whose record survived.
-  `NEROFS_VFS_CRASH_POINTS` sets the number of crash points (default 300; the G4 run uses at least
-  10 000) and `NEROFS_VFS_CRASH_SEED` the seed. Targeted tests cover each transition:
+  `NEROFS_VFS_CRASH_POINTS` sets the number of crash points (default 300; the nightly run uses 100 000)
+  and `NEROFS_VFS_CRASH_SEED` the seed. The sweep counts the crash points that fire inside each of 15
+  journal record variants (`variant_of`) and `NEROFS_VFS_CRASH_MIN_PER_KIND` is the floor per variant (default 0
+  for the CI run; the nightly run sets 1 000). Twelve mixes reach it: five random ones and seven that aim
+  at one variant (rmdir, rename onto nothing, a file, a hard link and an empty directory; unlink with a
+  surviving name; exclusive create). Targeted tests cover each transition:
   `crash_during_init`, `crash_ids_never_reused`, `crash_rename_is_atomic`,
   `crash_between_data_and_engine_apply`, `crash_engine_ahead_of_data`, `crash_during_checkpoint`,
   `crash_during_recovery` and `fail_then_reopen_*` (journal, data plane, engine).

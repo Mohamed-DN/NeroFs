@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Opening and closing the configured datasets on the real stack (WP-MB2, R-MB2-18): the redb
+//! metadata engine, the file journal and the native data plane under one `Vfs`.
+//!
+//! Next to the metadata file two small files live in `metadata_dir`: `dataset-id` (the dataset's
+//! random identity, which `Vfs::open` takes as input and the metadata stamp then enforces) and
+//! `nfs-handle-keys` (the file-handle MAC keys, R-MB2-11). Both are created on first start with
+//! mode 0600 and read on every later start.
+
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use nerofs_core::config::{Config, DatasetConfig};
+use nerofs_core::durability::Durability;
+use nerofs_core::id::{DatasetId, InodeId};
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
+use nerofs_core::rand::OsRng;
+use nerofs_core::time::SystemClock;
+use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_journal::dir::FsDir;
+use nerofs_metadata::batch::BatchEngine;
+use nerofs_metadata::redb_engine::{self, RedbBackend};
+use nerofs_nfs::export::CREATE_VERIFIER_LEN;
+use nerofs_nfs::handle::{HandleKeys, KEY_FILE_NAME, load_keys, load_or_create_keys};
+use nerofs_nfs::secure_file::{
+    Created, check_private_dir, create_private_file, read_private_file, remove_stale_temp_files,
+};
+use nerofs_nfs::{Dataset, NodeRef, Resolved};
+use nerofs_storage::IoBackend;
+use nerofs_vfs::data_native::NativeData;
+use nerofs_vfs::{
+    Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions, WriteReply,
+};
+
+/// The metadata engine of the real stack.
+pub type RealEngine = BatchEngine<RedbBackend>;
+/// The VFS of the real stack.
+pub type RealVfs = Vfs<RealEngine, FsDir, NativeData>;
+
+/// File name of the dataset identity inside `metadata_dir`.
+pub const DATASET_ID_FILE: &str = "dataset-id";
+
+/// A dataset opened on the real stack.
+pub struct OpenDataset {
+    name: String,
+    id: DatasetId,
+    keys: Arc<HandleKeys>,
+    vfs: Arc<RealVfs>,
+}
+
+impl std::fmt::Debug for OpenDataset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenDataset")
+            .field("name", &self.name)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn with_dataset(name: &str, e: Error) -> Error {
+    Error::new(e.kind(), format!("dataset \"{name}\": {}", e.message())).with_source(e)
+}
+
+fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
+    Error::new(ErrorKind::Io, format!("{what} {}", path.display())).with_source(e)
+}
+
+/// Creates `dir` (and its parents) with mode 0700 when it does not exist.
+fn private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| io_error("cannot create directory", dir, e))
+}
+
+/// Reads the dataset id at `path`, or creates it (random, 0600, atomically) when the file is
+/// absent. The same checks as for the handle key file apply to an existing file (owner, mode, not a
+/// symlink, directory not writable by others).
+fn load_or_create_dataset_id(path: &Path) -> Result<DatasetId> {
+    remove_stale_temp_files(path);
+    for _ in 0..2 {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                let text = read_private_file(path, 128)?;
+                return DatasetId::from_str(text.trim()).map_err(|e| {
+                    Error::new(
+                        ErrorKind::InvalidConfig,
+                        format!("{}: not a dataset id (32 hex digits)", path.display()),
+                    )
+                    .with_source(e)
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error("cannot inspect", path, e)),
+        }
+        let id = DatasetId::random(&mut OsRng)?;
+        if create_private_file(path, format!("{id}\n").as_bytes())? == Created::Yes {
+            return Ok(id);
+        }
+        // Created by someone else in between: read theirs.
+    }
+    Err(Error::new(
+        ErrorKind::Io,
+        format!(
+            "{}: the file keeps appearing and disappearing",
+            path.display()
+        ),
+    ))
+}
+
+/// Checks every dataset's directories and (when present) its `dataset-id` and `nfs-handle-keys`
+/// files with the same rules `serve` enforces, without creating or modifying anything (R-MB2-47).
+/// Missing directories are reported as informational `"will be created"` notes, not errors.
+///
+/// # Errors
+///
+/// `InvalidConfig` or `Io` if an existing directory or file breaks a rule or cannot be read.
+pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
+    let mut canonical: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for d in &config.datasets {
+        for (key, dir) in [
+            ("journal_dir", &d.journal_dir),
+            ("metadata_dir", &d.metadata_dir),
+            ("data_dir", &d.data_dir),
+        ] {
+            match std::fs::symlink_metadata(dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    notes.push(format!(
+                        "dataset \"{}\": {}: will be created",
+                        d.name,
+                        dir.display()
+                    ));
+                    continue;
+                }
+                Err(e) => return Err(with_dataset(&d.name, io_error("cannot inspect", dir, e))),
+                Ok(_) => {
+                    check_private_dir(dir).map_err(|e| with_dataset(&d.name, e))?;
+                }
+            }
+            let real = std::fs::canonicalize(dir)
+                .map_err(|e| with_dataset(&d.name, io_error("cannot resolve", dir, e)))?;
+            let label = format!("dataset \"{}\" {key}", d.name);
+            if let Some((other, _)) = canonical
+                .iter()
+                .find(|(_, p)| p.starts_with(&real) || real.starts_with(p))
+            {
+                return Err(with_dataset(
+                    &d.name,
+                    Error::new(
+                        ErrorKind::InvalidConfig,
+                        format!(
+                            "{label} ({}) resolves to the same path as or inside {other}",
+                            dir.display()
+                        ),
+                    ),
+                ));
+            }
+            canonical.push((label, real));
+        }
+        if matches!(
+            std::fs::symlink_metadata(&d.metadata_dir),
+            Ok(md) if md.file_type().is_dir()
+        ) {
+            let id_path = d.metadata_dir.join(DATASET_ID_FILE);
+            match std::fs::symlink_metadata(&id_path) {
+                Ok(_) => {
+                    let text =
+                        read_private_file(&id_path, 128).map_err(|e| with_dataset(&d.name, e))?;
+                    DatasetId::from_str(text.trim()).map_err(|e| {
+                        with_dataset(
+                            &d.name,
+                            Error::new(
+                                ErrorKind::InvalidConfig,
+                                format!("{}: not a dataset id (32 hex digits)", id_path.display()),
+                            )
+                            .with_source(e),
+                        )
+                    })?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(with_dataset(
+                        &d.name,
+                        io_error("cannot inspect", &id_path, e),
+                    ));
+                }
+            }
+            let key_path = d.metadata_dir.join(KEY_FILE_NAME);
+            match std::fs::symlink_metadata(&key_path) {
+                Ok(_) => {
+                    load_keys(&key_path).map_err(|e| with_dataset(&d.name, e))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(with_dataset(
+                        &d.name,
+                        io_error("cannot inspect", &key_path, e),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(notes)
+}
+
+impl OpenDataset {
+    /// Opens (creating the directories, the identity and the handle keys on first use) and
+    /// recovers the dataset. The journal is replayed here when the last run did not close.
+    ///
+    /// # Errors
+    ///
+    /// Any error of the stack, prefixed with the dataset name.
+    pub fn open(cfg: &DatasetConfig, backend: &Arc<dyn IoBackend>) -> Result<Self> {
+        Self::open_inner(cfg, backend).map_err(|e| with_dataset(&cfg.name, e))
+    }
+
+    fn open_inner(cfg: &DatasetConfig, backend: &Arc<dyn IoBackend>) -> Result<Self> {
+        for dir in [&cfg.journal_dir, &cfg.metadata_dir, &cfg.data_dir] {
+            private_dir(dir)?;
+            check_private_dir(dir)?;
+        }
+        let id = load_or_create_dataset_id(&cfg.metadata_dir.join(DATASET_ID_FILE))?;
+        let keys = Arc::new(load_or_create_keys(
+            &cfg.metadata_dir.join(KEY_FILE_NAME),
+            &mut OsRng,
+        )?);
+        let engine = Arc::new(redb_engine::open(&cfg.metadata_dir)?);
+        let journal = FsDir::create(cfg.journal_dir.clone())?;
+        let data = Arc::new(NativeData::open(&cfg.data_dir, id, Arc::clone(backend))?);
+        let options = VfsOptions {
+            root_uid: cfg.root_uid,
+            root_gid: cfg.root_gid,
+            root_mode: cfg.root_mode_bits(),
+            ..VfsOptions::default()
+        };
+        let vfs = RealVfs::open(
+            engine,
+            journal,
+            data,
+            id,
+            Arc::new(SystemClock::new()),
+            options,
+        )?;
+        tracing::info!(dataset = %cfg.name, id = %id, "dataset opened");
+        Ok(Self {
+            name: cfg.name.clone(),
+            id,
+            keys,
+            vfs: Arc::new(vfs),
+        })
+    }
+
+    /// The configured name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The dataset identity.
+    #[must_use]
+    pub fn id(&self) -> DatasetId {
+        self.id
+    }
+
+    /// The file-handle keys.
+    #[must_use]
+    pub fn keys(&self) -> Arc<HandleKeys> {
+        Arc::clone(&self.keys)
+    }
+
+    /// The VFS (shared with the protocol code).
+    #[must_use]
+    pub fn vfs(&self) -> &Arc<RealVfs> {
+        &self.vfs
+    }
+
+    /// The protocol-facing view of the dataset.
+    #[must_use]
+    pub fn dataset(&self) -> Arc<dyn Dataset> {
+        Arc::new(RealDataset {
+            id: self.id,
+            vfs: Arc::clone(&self.vfs),
+        })
+    }
+
+    /// Clean shutdown: journal sync, apply, checkpoint (`Vfs::close`). Every other holder of
+    /// the VFS (handlers, connection tasks) must be gone.
+    ///
+    /// # Errors
+    ///
+    /// The close error, or an error naming the dataset when something still holds the VFS (the
+    /// journal replays at the next start: nothing is lost).
+    pub fn close(self) -> Result<()> {
+        let name = self.name;
+        match Arc::try_unwrap(self.vfs) {
+            Ok(vfs) => vfs.close().map_err(|e| with_dataset(&name, e)),
+            Err(_) => Err(Error::new(
+                ErrorKind::Io,
+                format!(
+                    "dataset \"{name}\" is still in use and was not closed (the journal replays at the next start)"
+                ),
+            )),
+        }
+    }
+}
+
+/// `Dataset` over the real VFS.
+struct RealDataset {
+    id: DatasetId,
+    vfs: Arc<RealVfs>,
+}
+
+impl Dataset for RealDataset {
+    fn id(&self) -> DatasetId {
+        self.id
+    }
+
+    fn resolve(&self, components: &[String]) -> Result<Resolved> {
+        let mut current = self.vfs.getattr(InodeId::ROOT)?;
+        for component in components {
+            // The export path is walked as root: it is the administrator's configuration, not a
+            // client request (the client's own lookups carry its identity).
+            current = self
+                .vfs
+                .lookup(&Principal::root(), current.ino, component.as_bytes())?;
+        }
+        Ok(Resolved {
+            node: NodeRef {
+                ino: current.ino,
+                generation: current.generation,
+            },
+            is_dir: current.file_type == FileType::Directory,
+        })
+    }
+
+    fn epoch(&self) -> u64 {
+        self.vfs.epoch()
+    }
+
+    fn getattr(&self, ino: InodeId) -> Result<Attr> {
+        self.vfs.getattr(ino)
+    }
+
+    fn lookup(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Attr> {
+        self.vfs.lookup(p, dir, name)
+    }
+
+    fn access(&self, p: &Principal, ino: InodeId, requested: AccessMask) -> Result<AccessMask> {
+        self.vfs.access(p, ino, requested)
+    }
+
+    fn create(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr> {
+        self.vfs.create(p, dir, name, mode)
+    }
+
+    fn create_exclusive(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        name: &[u8],
+        mode: u32,
+        verifier: [u8; CREATE_VERIFIER_LEN],
+    ) -> Result<(Attr, bool)> {
+        self.vfs.create_exclusive(p, dir, name, mode, verifier)
+    }
+
+    fn mkdir(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr> {
+        self.vfs.mkdir(p, dir, name, mode)
+    }
+
+    fn symlink(&self, p: &Principal, dir: InodeId, name: &[u8], target: &[u8]) -> Result<Attr> {
+        self.vfs.symlink(p, dir, name, target)
+    }
+
+    fn readlink(&self, ino: InodeId) -> Result<Vec<u8>> {
+        self.vfs.readlink(ino)
+    }
+
+    fn link(&self, p: &Principal, ino: InodeId, dir: InodeId, name: &[u8]) -> Result<Attr> {
+        self.vfs.link(p, ino, dir, name)
+    }
+
+    fn read(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        offset: u64,
+        len: u32,
+        flags: AccessFlags,
+    ) -> Result<Vec<u8>> {
+        self.vfs.read_with(p, ino, offset, len, flags)
+    }
+
+    fn write(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        offset: u64,
+        data: &[u8],
+        class: Durability,
+        flags: AccessFlags,
+    ) -> Result<WriteReply> {
+        self.vfs.write_with(p, ino, offset, data, class, flags)
+    }
+
+    fn setattr(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        set: SetAttr,
+        flags: AccessFlags,
+    ) -> Result<Attr> {
+        self.vfs.setattr_with(p, ino, set, flags)
+    }
+
+    fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
+        self.vfs.unlink(p, dir, name)
+    }
+
+    fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
+        self.vfs.rmdir(p, dir, name)
+    }
+
+    fn rename(
+        &self,
+        p: &Principal,
+        sdir: InodeId,
+        sname: &[u8],
+        ddir: InodeId,
+        dname: &[u8],
+    ) -> Result<()> {
+        self.vfs.rename(p, sdir, sname, ddir, dname)
+    }
+
+    fn readdir(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        cookie: u64,
+        verifier: u64,
+        limit: u32,
+    ) -> Result<DirPage> {
+        self.vfs.readdir(p, dir, cookie, verifier, limit)
+    }
+
+    fn statfs(&self) -> Result<StatFs> {
+        self.vfs.statfs()
+    }
+
+    fn pathconf(&self) -> PathConf {
+        self.vfs.pathconf()
+    }
+
+    fn limits(&self) -> Limits {
+        self.vfs.limits()
+    }
+
+    fn sync(&self) -> Result<()> {
+        self.vfs.sync().map(|_| ())
+    }
+}

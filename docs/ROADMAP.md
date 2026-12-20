@@ -7,8 +7,10 @@
 ```mermaid
 flowchart LR
   P0[Phase 0<br/>Research and architecture] --> P1[Phase 1<br/>Foundation]
-  P1 --> P2[Phase 2<br/>Filesystem core]
-  P2 --> P3[Phase 3<br/>Network gate, then NFSv3 → SMB 3.1.1 → NFSv4.1]
+  P1 --> MB[Mini-beta lane<br/>Network gate + NFSv3/MOUNT]
+  MB --> P2[Phase 2<br/>Filesystem core]
+  MB -.-> P3[Phase 3<br/>NFSv3 NLM/NSM → SMB 3.1.1 → NFSv4.1]
+  P2 --> P3
   P3 --> P4[Phase 4<br/>NeroNet + management]
   P3 --> P5[Phase 5<br/>DittoFS parity + S3/WebDAV/SFTP]
   P4 --> P6[Phase 6<br/>Enterprise: HA, snapshots+, multi-tenancy, mobile apps]
@@ -63,7 +65,7 @@ Scope:
 |---|---|---|
 | A1 | `cargo build --workspace` and `cargo test --workspace` pass on Linux x86_64 and aarch64 in CI | CI logs |
 | A2 | Zero clippy warnings with `-D warnings`; `cargo deny check` passes with the license allow-list | CI |
-| A3 | Property test: 10 000 random operation sequences on the VFS match the in-memory reference model (names, sizes, contents, directory structure; hard-link counts join in Phase 2) | proptest report |
+| A3 | Property test: 10 000 random operation sequences on the VFS match the in-memory reference model (names, sizes, contents, directory structure; hard-link counts join in the mini-beta lane (MB-3)) | proptest report |
 | A4 | Crash test: ≥ 10 000 randomized crash points (process kill during writes, renames, checkpoints); after recovery every operation acknowledged as `local-durable` is present, no partially applied operation is visible | crash harness report |
 | A5 | fsync-failure injection: after an injected fsync error, no later write on that dataset reports success; dataset goes read-only | test |
 | A6 | Journal and config decoders survive 24 h of fuzzing with no crash, or every crash is fixed with a regression test | fuzz report |
@@ -84,9 +86,10 @@ Virtual Object Mode plane (chunking, BLAKE3, local tier, one S3 remote driver), 
 (byte-range locks, share modes, leases as data structures), semantic profiles, ACL evaluation,
 hard links, symlinks, xattrs, sparse files, quotas, scrub, snapshots (metadata-level).
 
-Dependencies: M1 accepted (A1–A11); ADR-0004 (metadata engine) and ADR-0003 (I/O backend) accepted;
+Dependencies: M1 accepted (A1–A11); mini-beta lane exit (R-1.8-15, `plan/phase-2/reports/mini-beta-evidence.md`); ADR-0004 (metadata engine) and ADR-0003 (I/O backend) accepted;
 ADR-0006 (semantic profiles) accepted; BACKLOG S-07 (encryption/dedup/erase-domain format) decided
-before any chunk or manifest format is frozen.
+before any chunk or manifest format is frozen. Hard links, symlinks, and owner/mode access checks
+were delivered earlier by the mini-beta lane (MB-3) and are rerun on Phase 2 formats.
 
 Exit criteria:
 - Crash (≥ 10 000 points) and property (10 000 sequences) suites cover every VFS operation in the phase, including hard links, symlinks, xattrs and truncate; zero violations.
@@ -104,7 +107,7 @@ Order: network gate first, then NFSv3 + MOUNT (+ NLM) → SMB 3.1.1 → NFSv4.1 
 - Authentication providers: local and LDAP in Phase 3; Kerberos after the GSS spike and ADR.
 - Policy engine enforcement.
 
-Dependencies: Phase 2 exit; ADR-0007 and ADR-0008 accepted; GSS ADR (BACKLOG S-03) for krb5; `smb-msg` decision (S-04); lab VM and real clients for interop.
+Dependencies: Phase 2 exit, except the network gate and the NFSv3 core (MOUNT and NFSv3 without NLM/NSM), delivered earlier by the mini-beta lane (R-1.8-15); ADR-0007 and ADR-0008 accepted; GSS ADR (BACKLOG S-03) for krb5; `smb-msg` decision (S-04); lab VM and real clients for interop.
 
 Exit criteria:
 - Network gate: a connection from an unbound or unknown zone is closed before any protocol byte is parsed; default configuration opens no public listener (tests).

@@ -2,18 +2,22 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! Schema version 1 of the metadata engine: key layout and value codecs (WP-1.5 §2, §3.2, §7.1).
+//! Schema version 1 of the metadata engine: key layout and value codecs (WP-1.5 §2, §3.2, §7.1),
+//! with the mini-beta extension MB-3 behind incompat bit [`INCOMPAT_MB3`]
+//! (`plan/mini-beta/WP-MB3.md` §3).
 //!
 //! All integers are big-endian. Every decoder consumes its input exactly: short or trailing input
-//! is [`ErrorKind::Corrupt`]. v1 writes only the prefixes `F`, `N`, `K`, `I` and `D`.
+//! is [`ErrorKind::Corrupt`]. v1 writes only the prefixes `F`, `N`, `K`, `I`, `D`, `R` and `E`.
 //!
 //! | Key | Value |
 //! |---|---|
 //! | `F` | [`FormatRecord`] (42 bytes) |
 //! | `N` | `u64` inode-id reservation limit |
 //! | `K` | `u64` data-synced LSN |
-//! | `I` ‖ inode id | [`InodeRecord`] (99 bytes) |
-//! | `D` ‖ parent id ‖ name | [`Dirent`] (9 bytes) |
+//! | `E` | `u64` boot epoch (R-MB3-14) |
+//! | `I` ‖ inode id | [`InodeRecord`] (99 bytes + symlink target + verifier tail) |
+//! | `D` ‖ parent id ‖ name | [`Dirent`] (17 bytes: child, type, cookie) |
+//! | `R` ‖ parent id ‖ cookie | [`CookieEntry`] (child, type, name): the readdir cookie index |
 
 use std::ops::Bound;
 
@@ -32,30 +36,49 @@ pub const PREFIX_CHECKPOINT: u8 = b'K';
 pub const PREFIX_INODE: u8 = b'I';
 /// Key prefix of directory entries.
 pub const PREFIX_DIRENT: u8 = b'D';
+/// Key prefix of the readdir cookie index (MB-3, R-MB3-3).
+pub const PREFIX_COOKIE: u8 = b'R';
+/// Key prefix of the boot epoch (MB-3, R-MB3-14).
+pub const PREFIX_EPOCH: u8 = b'E';
+
+/// The `incompat` feature bit of MB-3 datasets: symlinks, link counts, cookies and payload
+/// version 2 (R-MB3-1). The binary requires it: a stamp without it is a Phase 1 dataset.
+pub const INCOMPAT_MB3: u64 = 1;
 
 /// What this binary understands of the schema stamp (`F`).
 pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
     min_version: 1,
     max_version: 1,
     known_ro_compat: 0,
-    known_incompat: 0,
+    known_incompat: INCOMPAT_MB3,
 };
 
 /// Longest entry name in bytes (PC-3).
 pub const MAX_NAME: usize = 255;
+/// Longest symlink target in bytes (R-MB3-7).
+pub const MAX_SYMLINK_TARGET: usize = 4096;
 
 /// Encoded size of a [`FormatRecord`].
 pub const FORMAT_RECORD_LEN: usize = FormatStamp::ENCODED_LEN + 16;
-/// Encoded size of an [`InodeRecord`] in v1.
+/// Encoded size of the fixed header of an [`InodeRecord`] (a directory or a regular file without
+/// verifier is exactly this long).
 pub const INODE_RECORD_LEN: usize = 99;
+/// Length of the exclusive-create verifier tail.
+pub const CREATE_VERIFIER_LEN: usize = 8;
+/// Longest encoded [`InodeRecord`]: header, longest symlink target, no verifier (symlinks carry
+/// none) or header plus verifier, whichever is larger.
+pub const INODE_RECORD_MAX_LEN: usize = INODE_RECORD_LEN + MAX_SYMLINK_TARGET;
 /// Encoded size of a [`Dirent`].
-pub const DIRENT_VALUE_LEN: usize = 9;
+pub const DIRENT_VALUE_LEN: usize = 17;
 /// Encoded size of a [`Timestamp`].
 pub const TIMESTAMP_LEN: usize = 12;
 
 const INODE_RECORD_VERSION: u8 = 1;
 const INODE_KEY_LEN: usize = 9;
 const DIRENT_KEY_PREFIX_LEN: usize = 9;
+const COOKIE_KEY_LEN: usize = 17;
+/// `flags` bit 0: the exclusive-create verifier tail is present.
+const FLAG_VERIFIER: u16 = 1;
 
 fn corrupt(msg: &'static str) -> Error {
     Error::new(ErrorKind::Corrupt, msg)
@@ -79,6 +102,15 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| corrupt(self.what))?;
         self.rest = rest;
         Ok(*head)
+    }
+
+    fn take_slice(&mut self, n: usize) -> Result<&'a [u8]> {
+        let (head, rest) = self
+            .rest
+            .split_at_checked(n)
+            .ok_or_else(|| corrupt(self.what))?;
+        self.rest = rest;
+        Ok(head)
     }
 
     fn u8(&mut self) -> Result<u8> {
@@ -132,6 +164,12 @@ pub fn alloc_key() -> Vec<u8> {
 #[must_use]
 pub fn checkpoint_key() -> Vec<u8> {
     vec![PREFIX_CHECKPOINT]
+}
+
+/// The key of the boot epoch.
+#[must_use]
+pub fn epoch_key() -> Vec<u8> {
+    vec![PREFIX_EPOCH]
 }
 
 /// The key of one inode record.
@@ -253,6 +291,53 @@ pub fn readdir_start(parent: InodeId, cursor: Option<&[u8]>) -> Result<Bound<Vec
             Ok(Bound::Excluded(dirent_key(parent, name)?))
         }
     }
+}
+
+/// The key of one entry of the readdir cookie index: `R` ‖ parent ‖ cookie (R-MB3-3).
+#[must_use]
+pub fn cookie_key(parent: InodeId, cookie: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(COOKIE_KEY_LEN);
+    key.push(PREFIX_COOKIE);
+    key.extend_from_slice(&parent.to_be_bytes());
+    key.extend_from_slice(&cookie.to_be_bytes());
+    key
+}
+
+/// Parses a cookie-index key into the parent id and the cookie.
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] for a wrong prefix or length, parent id 0 or cookie 0.
+pub fn parse_cookie_key(key: &[u8]) -> Result<(InodeId, u64)> {
+    let mut r = Reader::new(key, "cookie key has the wrong length");
+    if r.u8()? != PREFIX_COOKIE {
+        return Err(corrupt("cookie key has the wrong prefix"));
+    }
+    let parent = InodeId::new(r.u64()?).ok_or_else(|| corrupt("cookie key holds parent id 0"))?;
+    let cookie = r.u64()?;
+    r.finish()?;
+    if cookie == 0 {
+        return Err(corrupt("cookie key holds cookie 0"));
+    }
+    Ok((parent, cookie))
+}
+
+/// The key range of the cookies of directory `parent` strictly above `after`: start
+/// `Excluded(R‖p‖after)`, end `Excluded(R‖(p+1))` and, for `p = u64::MAX`, `Excluded([0x53])`.
+/// `after = 0` lists the whole directory (no key holds cookie 0).
+#[must_use]
+pub fn cookie_range(parent: InodeId, after: u64) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    let start = Bound::Excluded(cookie_key(parent, after));
+    let end = match parent.get().checked_add(1) {
+        Some(next) => {
+            let mut end = Vec::with_capacity(DIRENT_KEY_PREFIX_LEN);
+            end.push(PREFIX_COOKIE);
+            end.extend_from_slice(&next.to_be_bytes());
+            end
+        }
+        None => vec![PREFIX_COOKIE + 1],
+    };
+    (start, Bound::Excluded(end))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -377,14 +462,25 @@ pub struct FormatRecord {
     pub dataset: DatasetId,
 }
 
+/// Refuses a stamp without the MB-3 incompat bit: a Phase 1 dataset has no cookies, no symlinks and
+/// journal payload version 1, and is not upgraded (R-MB3-1).
+fn require_mb3(stamp: &FormatStamp) -> Result<()> {
+    if stamp.incompat & INCOMPAT_MB3 == 0 {
+        return Err(Error::new(
+            ErrorKind::UnsupportedFormat,
+            "dataset predates the MB-3 metadata format and is not upgraded",
+        ));
+    }
+    Ok(())
+}
+
 impl FormatRecord {
-    /// The record a new dataset starts with: current schema version, no feature bits.
+    /// The record a new dataset starts with: current schema version and the MB-3 incompat bit.
     #[must_use]
     pub const fn current(dataset: DatasetId) -> Self {
-        Self {
-            stamp: FormatStamp::current(SCHEMA_FORMAT),
-            dataset,
-        }
+        let mut stamp = FormatStamp::current(SCHEMA_FORMAT);
+        stamp.incompat = INCOMPAT_MB3;
+        Self { stamp, dataset }
     }
 
     /// Encodes as stamp (26 bytes) then dataset id (16 bytes).
@@ -411,6 +507,7 @@ impl FormatRecord {
         let stamp_bytes = r.take::<{ FormatStamp::ENCODED_LEN }>()?;
         let stamp = FormatStamp::decode(&stamp_bytes)?;
         let access = stamp.check(SCHEMA_FORMAT)?;
+        require_mb3(&stamp)?;
         if access == Access::ReadOnly && bytes.len() != FORMAT_RECORD_LEN {
             return Err(Error::new(
                 ErrorKind::UnsupportedFormat,
@@ -446,6 +543,7 @@ impl FormatRecord {
     /// `ro_compat` bit yields [`Access::ReadOnly`].
     pub fn check(&self, configured: DatasetId) -> Result<Access> {
         let access = self.stamp.check(SCHEMA_FORMAT)?;
+        require_mb3(&self.stamp)?;
         if self.dataset != configured {
             return Err(corrupt("schema stamp belongs to a different dataset"));
         }
@@ -460,15 +558,19 @@ pub enum FileType {
     Regular = 1,
     /// Directory.
     Directory = 2,
+    /// Symbolic link: the target is stored in the inode (MB-3, R-MB3-2).
+    Symlink = 3,
 }
 
 impl FileType {
-    /// The locator v1 stores for this type: native by id for files, none for directories.
+    /// The locator this type stores: native by id for files, none for directories, inline for
+    /// symbolic links.
     #[must_use]
     pub const fn locator(self) -> Locator {
         match self {
             Self::Regular => Locator::NativeById,
             Self::Directory => Locator::None,
+            Self::Symlink => Locator::Inline,
         }
     }
 
@@ -478,16 +580,17 @@ impl FileType {
         self as u8
     }
 
-    /// Decodes the stored byte; 3..=5 are reserved (symlink, fifo, socket) and unknown in v1.
+    /// Decodes the stored byte; 4 and 5 are reserved (fifo, socket) and unknown.
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Corrupt`] for every value except 1 and 2.
+    /// [`ErrorKind::Corrupt`] for every value except 1, 2 and 3.
     pub fn from_u8(raw: u8) -> Result<Self> {
         match raw {
             1 => Ok(Self::Regular),
             2 => Ok(Self::Directory),
-            3..=5 => Err(corrupt("inode type is reserved and unsupported in v1")),
+            3 => Ok(Self::Symlink),
+            4 | 5 => Err(corrupt("inode type is reserved and unsupported")),
             _ => Err(corrupt("unknown inode type")),
         }
     }
@@ -500,6 +603,8 @@ pub enum Locator {
     None = 0,
     /// Native data plane, file named by inode id (regular files).
     NativeById = 1,
+    /// The body follows the header in the inode value (symbolic links: the target).
+    Inline = 2,
 }
 
 impl Locator {
@@ -518,6 +623,7 @@ impl Locator {
         match raw {
             0 => Ok(Self::None),
             1 => Ok(Self::NativeById),
+            2 => Ok(Self::Inline),
             _ => Err(corrupt("unknown locator tag")),
         }
     }
@@ -562,29 +668,30 @@ fn put(out: &mut [u8; INODE_RECORD_LEN], off: usize, src: &[u8]) {
     }
 }
 
-// The last field (locator length, 2 bytes at 97) ends at the record length.
+// The last field (locator length, 2 bytes at 97) ends at the header length.
 const _: () = assert!(97 + 2 == INODE_RECORD_LEN);
 
-/// The value of `I`: one inode (WP-1.5 §2.1), 99 bytes in v1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The value of `I`: one inode (WP-1.5 §2.1 and WP-MB3 §3.1), 99 bytes plus the symlink target
+/// plus the create-verifier tail.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InodeRecord {
     /// Inode type.
     pub file_type: FileType,
     /// Permission bits only.
     pub mode: Mode,
-    /// Owner (stored, not enforced).
+    /// Owner.
     pub uid: u32,
-    /// Group (stored, not enforced).
+    /// Group.
     pub gid: u32,
-    /// File: bytes; directory: number of entries.
+    /// File: bytes; directory: number of entries; symlink: target length.
     pub size: u64,
-    /// File: 1; directory: 2 + subdirectories.
+    /// File and symlink: number of names; directory: 2 + subdirectories.
     pub nlink: u32,
     /// Generation.
     pub generation: Generation,
     /// Per-inode change counter.
     pub change: u64,
-    /// Directory: parent id (root: 1); file: `None` (stored as 0).
+    /// Directory: parent id (root: 1); file and symlink: `None` (stored as 0).
     pub parent: Option<InodeId>,
     /// Access time.
     pub atime: Timestamp,
@@ -594,34 +701,56 @@ pub struct InodeRecord {
     pub ctime: Timestamp,
     /// Birth time.
     pub btime: Timestamp,
+    /// Symlink target (1..=[`MAX_SYMLINK_TARGET`] bytes, no NUL): `Some` exactly for a symlink.
+    pub target: Option<Vec<u8>>,
+    /// Exclusive-create verifier (regular files only), kept for retransmissions (R-MB3-13).
+    pub create_verifier: Option<[u8; CREATE_VERIFIER_LEN]>,
 }
 
 impl InodeRecord {
-    /// Encodes the record at fixed offsets (WP-1.5 §2.1). Infallible: every field is already
-    /// valid by construction.
+    /// Encodes the record: the 99-byte header at fixed offsets (WP-1.5 §2.1), the locator body
+    /// (the symlink target) and the verifier tail. Infallible: constructors of valid records keep
+    /// every field in range, and [`Self::decode`] refuses what is not (a target longer than
+    /// [`MAX_SYMLINK_TARGET`] encodes with a saturated length that fails the decode).
     #[must_use]
-    pub fn encode(&self) -> [u8; INODE_RECORD_LEN] {
-        let mut out = [0u8; INODE_RECORD_LEN];
-        put(&mut out, 0, &[INODE_RECORD_VERSION, self.file_type.as_u8()]);
-        // 2..4 flags: 0.
-        put(&mut out, 4, &self.mode.get().to_be_bytes());
-        put(&mut out, 8, &self.uid.to_be_bytes());
-        put(&mut out, 12, &self.gid.to_be_bytes());
-        put(&mut out, 16, &self.size.to_be_bytes());
-        put(&mut out, 24, &self.nlink.to_be_bytes());
-        put(&mut out, 28, &self.generation.get().to_be_bytes());
-        put(&mut out, 32, &self.change.to_be_bytes());
+    pub fn encode(&self) -> Vec<u8> {
+        let body = self.target.as_deref().unwrap_or_default();
+        let mut head = [0u8; INODE_RECORD_LEN];
         put(
-            &mut out,
+            &mut head,
+            0,
+            &[INODE_RECORD_VERSION, self.file_type.as_u8()],
+        );
+        let flags = if self.create_verifier.is_some() {
+            FLAG_VERIFIER
+        } else {
+            0
+        };
+        put(&mut head, 2, &flags.to_be_bytes());
+        put(&mut head, 4, &self.mode.get().to_be_bytes());
+        put(&mut head, 8, &self.uid.to_be_bytes());
+        put(&mut head, 12, &self.gid.to_be_bytes());
+        put(&mut head, 16, &self.size.to_be_bytes());
+        put(&mut head, 24, &self.nlink.to_be_bytes());
+        put(&mut head, 28, &self.generation.get().to_be_bytes());
+        put(&mut head, 32, &self.change.to_be_bytes());
+        put(
+            &mut head,
             40,
             &self.parent.map_or(0, InodeId::get).to_be_bytes(),
         );
-        put(&mut out, 48, &encode_timestamp(self.atime));
-        put(&mut out, 60, &encode_timestamp(self.mtime));
-        put(&mut out, 72, &encode_timestamp(self.ctime));
-        put(&mut out, 84, &encode_timestamp(self.btime));
-        put(&mut out, 96, &[self.file_type.locator().as_u8()]);
-        // 97..99 locator length: 0.
+        put(&mut head, 48, &encode_timestamp(self.atime));
+        put(&mut head, 60, &encode_timestamp(self.mtime));
+        put(&mut head, 72, &encode_timestamp(self.ctime));
+        put(&mut head, 84, &encode_timestamp(self.btime));
+        put(&mut head, 96, &[self.file_type.locator().as_u8()]);
+        let body_len = u16::try_from(body.len()).unwrap_or(u16::MAX);
+        put(&mut head, 97, &body_len.to_be_bytes());
+        let mut out = head.to_vec();
+        out.extend_from_slice(body);
+        if let Some(v) = &self.create_verifier {
+            out.extend_from_slice(v);
+        }
         out
     }
 
@@ -631,11 +760,13 @@ impl InodeRecord {
     ///
     /// [`ErrorKind::UnsupportedFormat`] for a record version other than 1.
     /// [`ErrorKind::Corrupt`] for short or trailing input, an unknown type or locator tag, a type
-    /// and locator that do not pair (regular+native, directory+none),
-    /// non-zero flags, mode above `0o7777`, nanoseconds of 10^9 or more, or a non-zero locator
-    /// length.
+    /// and locator that do not pair (regular+native, directory+none, symlink+inline), flags other
+    /// than the verifier bit, a verifier on a non-regular inode, mode above `0o7777`,
+    /// nanoseconds of 10^9 or more, a locator length that is not 0 (regular, directory) or
+    /// 1..=[`MAX_SYMLINK_TARGET`] (symlink), a target with NUL, a symlink whose `size` differs
+    /// from its target length or that has a parent link.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(bytes, "inode record must be 99 bytes");
+        let mut r = Reader::new(bytes, "inode record has the wrong length");
         let version = r.u8()?;
         if version != INODE_RECORD_VERSION {
             return Err(Error::new(
@@ -644,8 +775,9 @@ impl InodeRecord {
             ));
         }
         let file_type = FileType::from_u8(r.u8()?)?;
-        if r.u16()? != 0 {
-            return Err(corrupt("inode record flags must be 0 in v1"));
+        let flags = r.u16()?;
+        if flags & !FLAG_VERIFIER != 0 {
+            return Err(corrupt("inode record has an unknown flag"));
         }
         let mode = Mode::new(r.u32()?).map_err(|_| corrupt("inode record mode exceeds 0o7777"))?;
         let uid = r.u32()?;
@@ -660,17 +792,40 @@ impl InodeRecord {
         let ctime = r.timestamp()?;
         let btime = r.timestamp()?;
         let locator = Locator::from_u8(r.u8()?)?;
-        if r.u16()? != 0 {
-            return Err(corrupt("inode record locator length must be 0 in v1"));
-        }
-        r.finish()?;
-        // Type and locator must pair as §2.1 says. Parent links are NOT checked here: decode
-        // does not know the inode's own id (the root is its own special case), so the applier
-        // checks them (R-1.5-12).
-        let paired = file_type.locator() == locator;
-        if !paired {
+        let body_len = usize::from(r.u16()?);
+        // Type and locator must pair as WP-1.5 §2.1 and WP-MB3 §3.1 say. Parent links of
+        // directories are NOT checked here: decode does not know the inode's own id (the root is
+        // its own special case), so the applier checks them (R-1.5-12).
+        if file_type.locator() != locator {
             return Err(corrupt("inode record type and locator do not pair"));
         }
+        let target = if locator == Locator::Inline {
+            if body_len == 0 || body_len > MAX_SYMLINK_TARGET {
+                return Err(corrupt("symlink target length is not 1..=4096"));
+            }
+            let body = r.take_slice(body_len)?;
+            if body.contains(&0) {
+                return Err(corrupt("symlink target contains NUL"));
+            }
+            if u64::try_from(body_len).ok() != Some(size) || parent.is_some() {
+                return Err(corrupt("symlink size or parent link is inconsistent"));
+            }
+            Some(body.to_vec())
+        } else {
+            if body_len != 0 {
+                return Err(corrupt("inode record has a locator body it cannot have"));
+            }
+            None
+        };
+        let create_verifier = if flags & FLAG_VERIFIER != 0 {
+            if file_type != FileType::Regular {
+                return Err(corrupt("create verifier on an inode that is not a file"));
+            }
+            Some(r.take::<CREATE_VERIFIER_LEN>()?)
+        } else {
+            None
+        };
+        r.finish()?;
         Ok(Self {
             file_type,
             mode,
@@ -685,28 +840,37 @@ impl InodeRecord {
             mtime,
             ctime,
             btime,
+            target,
+            create_verifier,
         })
     }
 }
 
-/// The value of `D`: child id and its type byte (9 bytes).
+/// The value of `D`: child id, its type byte and the entry's readdir cookie (17 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Dirent {
     /// The child inode.
     pub child: InodeId,
     /// Equals the child's inode type.
     pub file_type: FileType,
+    /// The cookie of this entry in its directory (at least 3, R-MB3-4); also the key suffix of
+    /// its `R` entry.
+    pub cookie: u64,
 }
 
 impl Dirent {
-    /// Encodes as child id (8 bytes) then type (1 byte).
+    /// Encodes as child id (8 bytes), type (1 byte) then cookie (8 bytes).
     #[must_use]
     pub fn encode(&self) -> [u8; DIRENT_VALUE_LEN] {
         let mut out = [0u8; DIRENT_VALUE_LEN];
-        let (c, t) = out.split_at_mut(8);
-        c.copy_from_slice(&self.child.to_be_bytes());
-        if let Some(b) = t.first_mut() {
-            *b = self.file_type.as_u8();
+        if let Some(c) = out.get_mut(..8) {
+            c.copy_from_slice(&self.child.to_be_bytes());
+        }
+        if let Some(t) = out.get_mut(8) {
+            *t = self.file_type.as_u8();
+        }
+        if let Some(k) = out.get_mut(9..) {
+            k.copy_from_slice(&self.cookie.to_be_bytes());
         }
         out
     }
@@ -715,13 +879,68 @@ impl Dirent {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Corrupt`] for a wrong length, child id 0 or an unknown type.
+    /// [`ErrorKind::Corrupt`] for a wrong length, child id 0, cookie 0 or an unknown type.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(bytes, "directory entry value must be 9 bytes");
+        let mut r = Reader::new(bytes, "directory entry value must be 17 bytes");
         let child = InodeId::new(r.u64()?).ok_or_else(|| corrupt("directory entry child is 0"))?;
         let file_type = FileType::from_u8(r.u8()?)?;
+        let cookie = r.u64()?;
         r.finish()?;
-        Ok(Self { child, file_type })
+        if cookie == 0 {
+            return Err(corrupt("directory entry cookie is 0"));
+        }
+        Ok(Self {
+            child,
+            file_type,
+            cookie,
+        })
+    }
+}
+
+/// The value of `R`: what readdir returns for one cookie, so a listing needs no `D` lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CookieEntry {
+    /// The child inode.
+    pub child: InodeId,
+    /// Equals the child's inode type.
+    pub file_type: FileType,
+    /// The entry name (valid as a directory-entry name).
+    pub name: Vec<u8>,
+}
+
+impl CookieEntry {
+    /// Encodes as child id (8 bytes), type (1 byte) then the name (the rest of the value).
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(9 + self.name.len());
+        out.extend_from_slice(&self.child.to_be_bytes());
+        out.push(self.file_type.as_u8());
+        out.extend_from_slice(&self.name);
+        out
+    }
+
+    /// Decodes [`Self::encode`] output.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Corrupt`] for a short value, child id 0, an unknown type, or a name that is
+    /// empty, longer than [`MAX_NAME`], holds NUL or `/`, or is `.` or `..`.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes, "cookie entry value is too short");
+        let child = InodeId::new(r.u64()?).ok_or_else(|| corrupt("cookie entry child is 0"))?;
+        let file_type = FileType::from_u8(r.u8()?)?;
+        let name = r.rest;
+        if name.is_empty() || name.len() > MAX_NAME {
+            return Err(corrupt("cookie entry name has an invalid length"));
+        }
+        if name.iter().any(|&b| b == 0 || b == b'/') || name == b"." || name == b".." {
+            return Err(corrupt("cookie entry holds an illegal name"));
+        }
+        Ok(Self {
+            child,
+            file_type,
+            name: name.to_vec(),
+        })
     }
 }
 
@@ -765,6 +984,8 @@ mod tests {
             mtime: ts(3, 4),
             ctime: ts(5, 6),
             btime: ts(-7, 8),
+            target: None,
+            create_verifier: None,
         }
     }
 
@@ -805,7 +1026,8 @@ mod tests {
         assert_eq!(SCHEMA_FORMAT.min_version, 1);
         assert_eq!(SCHEMA_FORMAT.max_version, 1);
         assert_eq!(SCHEMA_FORMAT.known_ro_compat, 0);
-        assert_eq!(SCHEMA_FORMAT.known_incompat, 0);
+        assert_eq!(SCHEMA_FORMAT.known_incompat, INCOMPAT_MB3);
+        assert_eq!(INCOMPAT_MB3, 1);
     }
 
     #[test]
@@ -1083,7 +1305,8 @@ mod tests {
         let enc = rec.encode();
         assert_eq!(enc.len(), 42);
         let mut expected = vec![0, 1];
-        expected.extend_from_slice(&[0; 24]);
+        expected.extend_from_slice(&[0; 23]);
+        expected.push(1); // incompat = INCOMPAT_MB3
         expected.extend_from_slice(&[0xAB; 16]);
         assert_eq!(enc.as_slice(), expected.as_slice());
         assert_eq!(FormatRecord::decode(&enc).unwrap(), rec);
@@ -1148,7 +1371,7 @@ mod tests {
             parent: Some(InodeId::ROOT),
             nlink: 2,
             generation: Generation::new(3),
-            ..rec
+            ..rec.clone()
         };
         let enc = dir.encode();
         assert_eq!(enc.get(1), Some(&2));
@@ -1172,7 +1395,7 @@ mod tests {
         let mut long = good.clone();
         long.push(0);
         assert_eq!(kind(InodeRecord::decode(&long)), ErrorKind::Corrupt);
-        for t in [0u8, 3, 4, 5, 6, 255] {
+        for t in [0u8, 4, 5, 6, 255] {
             assert_eq!(
                 kind(InodeRecord::decode(&mutate(|v| v[1] = t))),
                 ErrorKind::Corrupt
@@ -1264,15 +1487,26 @@ mod tests {
             kind(FormatRecord::decode(&v2_42)),
             ErrorKind::UnsupportedFormat
         );
+        // A stamp without the MB-3 bit is a Phase 1 dataset: refused, never upgraded.
+        assert_eq!(
+            kind(FormatRecord::decode(
+                &stamp_of(1, 0, 0)
+                    .iter()
+                    .chain(&[0u8; 16])
+                    .copied()
+                    .collect::<Vec<u8>>()
+            )),
+            ErrorKind::UnsupportedFormat
+        );
         // Unknown incompat bit with extra bytes.
-        let mut inc = stamp_of(1, 0, 1).to_vec();
+        let mut inc = stamp_of(1, 0, 3).to_vec();
         inc.extend_from_slice(&[0; 30]);
         assert_eq!(
             kind(FormatRecord::decode(&inc)),
             ErrorKind::UnsupportedFormat
         );
         // Unknown ro_compat: read-only at the v1 length, refused when the layout differs.
-        let mut ro = stamp_of(1, 2, 0).to_vec();
+        let mut ro = stamp_of(1, 2, 1).to_vec();
         ro.extend_from_slice(&[1; 16]);
         assert_eq!(FormatRecord::open(&ro, ds).unwrap().1, Access::ReadOnly);
         ro.push(0);
@@ -1342,41 +1576,209 @@ mod tests {
         let d = Dirent {
             child: id(0x0102),
             file_type: FileType::Directory,
+            cookie: 0x0A0B,
         };
         let enc = d.encode();
-        assert_eq!(enc, [0, 0, 0, 0, 0, 0, 1, 2, 2]);
+        assert_eq!(
+            enc,
+            [0, 0, 0, 0, 0, 0, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0x0A, 0x0B]
+        );
+        assert_eq!(enc.len(), DIRENT_VALUE_LEN);
         assert_eq!(Dirent::decode(&enc).unwrap(), d);
         let f = Dirent {
             child: id(9),
-            file_type: FileType::Regular,
+            file_type: FileType::Symlink,
+            cookie: 3,
         };
-        assert_eq!(f.encode(), [0, 0, 0, 0, 0, 0, 0, 9, 1]);
+        assert_eq!(
+            f.encode(),
+            [0, 0, 0, 0, 0, 0, 0, 9, 3, 0, 0, 0, 0, 0, 0, 0, 3]
+        );
         assert_eq!(Dirent::decode(&f.encode()).unwrap(), f);
-        assert_eq!(kind(Dirent::decode(&enc[..8])), ErrorKind::Corrupt);
+        assert_eq!(kind(Dirent::decode(&enc[..16])), ErrorKind::Corrupt);
+        assert_eq!(kind(Dirent::decode(&enc[..9])), ErrorKind::Corrupt);
         assert_eq!(kind(Dirent::decode(&[])), ErrorKind::Corrupt);
         let mut long = enc.to_vec();
         long.push(0);
         assert_eq!(kind(Dirent::decode(&long)), ErrorKind::Corrupt);
-        for t in [0u8, 3, 5, 9] {
-            assert_eq!(
-                kind(Dirent::decode(&[0, 0, 0, 0, 0, 0, 0, 1, t])),
-                ErrorKind::Corrupt
-            );
+        for t in [0u8, 4, 5, 9] {
+            let mut bad = enc;
+            bad[8] = t;
+            assert_eq!(kind(Dirent::decode(&bad)), ErrorKind::Corrupt);
         }
-        assert_eq!(
-            kind(Dirent::decode(&[0, 0, 0, 0, 0, 0, 0, 0, 1])),
-            ErrorKind::Corrupt
-        );
+        let mut zero_child = enc;
+        zero_child[..8].fill(0);
+        assert_eq!(kind(Dirent::decode(&zero_child)), ErrorKind::Corrupt);
+        let mut zero_cookie = enc;
+        zero_cookie[9..].fill(0);
+        assert_eq!(kind(Dirent::decode(&zero_cookie)), ErrorKind::Corrupt);
     }
 
     #[test]
     fn file_type_and_locator_codes() {
         assert_eq!(FileType::Regular.as_u8(), 1);
         assert_eq!(FileType::Directory.as_u8(), 2);
+        assert_eq!(FileType::Symlink.as_u8(), 3);
+        assert_eq!(FileType::Symlink.locator(), Locator::Inline);
         assert_eq!(Locator::None.as_u8(), 0);
         assert_eq!(Locator::NativeById.as_u8(), 1);
+        assert_eq!(Locator::Inline.as_u8(), 2);
+        assert_eq!(FileType::from_u8(3).unwrap(), FileType::Symlink);
         assert_eq!(kind(FileType::from_u8(4)), ErrorKind::Corrupt);
+        assert_eq!(kind(FileType::from_u8(5)), ErrorKind::Corrupt);
         assert_eq!(kind(Locator::from_u8(7)), ErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn mb3_golden_keys() {
+        assert_eq!(PREFIX_COOKIE, 0x52);
+        assert_eq!(PREFIX_EPOCH, 0x45);
+        assert_eq!(epoch_key(), [0x45]);
+        assert_eq!(
+            cookie_key(id(0x0102), 0x0A0B),
+            [0x52, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0x0A, 0x0B]
+        );
+        assert_eq!(COOKIE_KEY_LEN, 17);
+        assert_eq!(parse_cookie_key(&cookie_key(id(7), 9)).unwrap(), (id(7), 9));
+        assert_eq!(kind(parse_cookie_key(&[0x52, 0, 0])), ErrorKind::Corrupt);
+        assert_eq!(kind(parse_cookie_key(&[0x44; 17])), ErrorKind::Corrupt);
+        // Cookie order is key order within a directory.
+        assert!(cookie_key(id(7), 9) < cookie_key(id(7), 10));
+        assert!(cookie_key(id(7), u64::MAX) < cookie_key(id(8), 0));
+    }
+
+    #[test]
+    fn symlink_inode_golden_and_corrupt() {
+        let target = b"../x/y".to_vec();
+        let rec = InodeRecord {
+            file_type: FileType::Symlink,
+            mode: Mode::new(0o777).unwrap(),
+            size: 6,
+            nlink: 1,
+            target: Some(target.clone()),
+            ..sample_inode()
+        };
+        let enc = rec.encode();
+        assert_eq!(enc.len(), 99 + 6);
+        assert_eq!(enc.get(1), Some(&3));
+        assert_eq!(enc.get(96), Some(&2));
+        assert_eq!(enc.get(97..99), Some(&[0, 6][..]));
+        assert_eq!(enc.get(99..), Some(&target[..]));
+        assert_eq!(InodeRecord::decode(&enc).unwrap(), rec);
+        // Truncated and trailing bytes.
+        for n in 1..enc.len() {
+            assert_eq!(kind(InodeRecord::decode(&enc[..n])), ErrorKind::Corrupt);
+        }
+        let mut long = enc.clone();
+        long.push(0);
+        assert_eq!(kind(InodeRecord::decode(&long)), ErrorKind::Corrupt);
+        // NUL in the target, size mismatch, parent link, empty target, too long target.
+        let mut nul = enc.clone();
+        nul[100] = 0;
+        assert_eq!(kind(InodeRecord::decode(&nul)), ErrorKind::Corrupt);
+        let wrong_size = InodeRecord {
+            size: 5,
+            ..rec.clone()
+        };
+        assert_eq!(
+            kind(InodeRecord::decode(&wrong_size.encode())),
+            ErrorKind::Corrupt
+        );
+        let with_parent = InodeRecord {
+            parent: Some(InodeId::ROOT),
+            ..rec.clone()
+        };
+        assert_eq!(
+            kind(InodeRecord::decode(&with_parent.encode())),
+            ErrorKind::Corrupt
+        );
+        let empty = InodeRecord {
+            size: 0,
+            target: Some(Vec::new()),
+            ..rec.clone()
+        };
+        assert_eq!(
+            kind(InodeRecord::decode(&empty.encode())),
+            ErrorKind::Corrupt
+        );
+        let max = InodeRecord {
+            size: MAX_SYMLINK_TARGET as u64,
+            target: Some(vec![b'a'; MAX_SYMLINK_TARGET]),
+            ..rec.clone()
+        };
+        assert_eq!(InodeRecord::decode(&max.encode()).unwrap(), max);
+        let over = InodeRecord {
+            size: MAX_SYMLINK_TARGET as u64 + 1,
+            target: Some(vec![b'a'; MAX_SYMLINK_TARGET + 1]),
+            ..rec
+        };
+        assert_eq!(
+            kind(InodeRecord::decode(&over.encode())),
+            ErrorKind::Corrupt
+        );
+    }
+
+    #[test]
+    fn create_verifier_tail_golden_and_corrupt() {
+        let rec = InodeRecord {
+            create_verifier: Some([1, 2, 3, 4, 5, 6, 7, 8]),
+            ..sample_inode()
+        };
+        let enc = rec.encode();
+        assert_eq!(enc.len(), 99 + 8);
+        assert_eq!(enc.get(2..4), Some(&[0, 1][..]));
+        assert_eq!(enc.get(99..), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
+        assert_eq!(InodeRecord::decode(&enc).unwrap(), rec);
+        for n in 99..enc.len() {
+            assert_eq!(kind(InodeRecord::decode(&enc[..n])), ErrorKind::Corrupt);
+        }
+        // The flag set but no tail, and a tail without the flag.
+        let mut no_tail = sample_inode_bytes();
+        no_tail[3] = 1;
+        assert_eq!(kind(InodeRecord::decode(&no_tail)), ErrorKind::Corrupt);
+        let mut extra = sample_inode_bytes();
+        extra.extend_from_slice(&[0; 8]);
+        assert_eq!(kind(InodeRecord::decode(&extra)), ErrorKind::Corrupt);
+        // A verifier on a directory is refused.
+        let dir = InodeRecord {
+            file_type: FileType::Directory,
+            parent: Some(InodeId::ROOT),
+            create_verifier: Some([0; 8]),
+            ..sample_inode()
+        };
+        assert_eq!(kind(InodeRecord::decode(&dir.encode())), ErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn cookie_entry_golden_and_corrupt() {
+        let e = CookieEntry {
+            child: id(0x0102),
+            file_type: FileType::Regular,
+            name: b"abc".to_vec(),
+        };
+        let enc = e.encode();
+        assert_eq!(enc, [0, 0, 0, 0, 0, 0, 1, 2, 1, b'a', b'b', b'c']);
+        assert_eq!(CookieEntry::decode(&enc).unwrap(), e);
+        assert_eq!(kind(CookieEntry::decode(&enc[..9])), ErrorKind::Corrupt);
+        assert_eq!(kind(CookieEntry::decode(&enc[..5])), ErrorKind::Corrupt);
+        assert_eq!(kind(CookieEntry::decode(&[])), ErrorKind::Corrupt);
+        for name in [&b"a\0b"[..], b"a/b", b".", b".."] {
+            let mut bad = enc[..9].to_vec();
+            bad.extend_from_slice(name);
+            assert_eq!(kind(CookieEntry::decode(&bad)), ErrorKind::Corrupt);
+        }
+        let mut long = enc[..9].to_vec();
+        long.extend_from_slice(&[b'x'; MAX_NAME + 1]);
+        assert_eq!(kind(CookieEntry::decode(&long)), ErrorKind::Corrupt);
+        let mut max = enc[..9].to_vec();
+        max.extend_from_slice(&[b'x'; MAX_NAME]);
+        assert!(CookieEntry::decode(&max).is_ok());
+        let mut zero = enc.clone();
+        zero[..8].fill(0);
+        assert_eq!(kind(CookieEntry::decode(&zero)), ErrorKind::Corrupt);
+        let mut bad_type = enc.clone();
+        bad_type[8] = 9;
+        assert_eq!(kind(CookieEntry::decode(&bad_type)), ErrorKind::Corrupt);
     }
 
     struct Xorshift(u64);
@@ -1393,12 +1795,14 @@ mod tests {
     #[test]
     fn decoders_never_panic_on_arbitrary_bytes() {
         let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
-        let seeds: [Vec<u8>; 3] = [
+        let seeds: [Vec<u8>; 5] = [
             sample_inode_bytes(),
             FormatRecord::current(DatasetId::from_bytes([3; 16]))
                 .encode()
                 .to_vec(),
             vec![0x44, 0, 0, 0, 0, 0, 0, 0, 1, b'a'],
+            [sample_inode_bytes().as_slice(), &[1; 8]].concat(),
+            vec![0, 0, 0, 0, 0, 0, 0, 1, 1, b'a'],
         ];
         for round in 0..30_000u32 {
             let len = (rng.next() % 130) as usize;
@@ -1420,6 +1824,7 @@ mod tests {
             let _ = decode_data_lsn(&buf);
             let _ = parse_inode_key(&buf);
             let _ = parse_dirent_key(&buf);
+            let _ = parse_cookie_key(&buf);
             for u in [NameUse::Lookup, NameUse::NewName, NameUse::Other] {
                 let _ = validate_name(&buf, u);
             }
@@ -1428,6 +1833,9 @@ mod tests {
                 assert_eq!(r.encode().as_slice(), buf.as_slice());
             }
             if let Ok(r) = Dirent::decode(&buf) {
+                assert_eq!(r.encode().as_slice(), buf.as_slice());
+            }
+            if let Ok(r) = CookieEntry::decode(&buf) {
                 assert_eq!(r.encode().as_slice(), buf.as_slice());
             }
             if let Ok(r) = FormatRecord::decode(&buf) {

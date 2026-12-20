@@ -90,6 +90,7 @@ use std::time::{Duration, Instant};
 
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{InodeId, Lsn};
+use nerofs_core::principal::{AccessMask, Principal};
 use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::{Clock, ManualClock, MonoInstant, SystemClock, Timestamp};
 use nerofs_journal::JournalOptions;
@@ -105,7 +106,7 @@ use super::{
 };
 use crate::data::DataStore as _;
 use crate::data_native::NativeData;
-use crate::model::{self, Model, Op, Outcome, SetAttr};
+use crate::model::{self, Call, Model, Op, Outcome, SetAttr, SetTime};
 use crate::vfs::{ApplierMode, Vfs, VfsOptions};
 
 type RealEngine = BatchEngine<RedbBackend>;
@@ -373,10 +374,32 @@ fn dec_time(s: &str) -> Timestamp {
     Timestamp::new(a.parse().unwrap(), b.parse().unwrap()).unwrap()
 }
 
-/// The next planned operation: mostly the model's generator, plus large writes (> 4 KiB, a
-/// few near `MAX_IO`) and creates of fresh names in the root, so readdir needs several pages
-/// over a long run (M-5).
-fn plan_op(rng: &mut SeededRng, m: &Model, fresh: &mut u64) -> Op {
+fn enc_set_time(t: SetTime) -> String {
+    match t {
+        SetTime::Now => "now".to_owned(),
+        SetTime::At(t) => enc_time(t),
+    }
+}
+
+fn dec_set_time(s: &str) -> SetTime {
+    if s == "now" {
+        SetTime::Now
+    } else {
+        SetTime::At(dec_time(s))
+    }
+}
+
+fn root_call(op: Op) -> Call {
+    Call {
+        who: Principal::root(),
+        op,
+    }
+}
+
+/// The next planned call: mostly the model's generator, plus large writes (> 4 KiB, a few near
+/// `MAX_IO`) and creates of fresh names in the root, both as root, so readdir needs several
+/// pages over a long run (M-5).
+fn plan_op(rng: &mut SeededRng, m: &Model, fresh: &mut u64) -> Call {
     let roll = rng.next_u64().unwrap() % 1000;
     let regular: Vec<(InodeId, u64)> = m
         .all_attrs()
@@ -401,15 +424,13 @@ fn plan_op(rng: &mut SeededRng, m: &Model, fresh: &mut u64) -> Op {
                 biggest = (ino, size);
             }
         }
-        return Op::Setattr {
+        return root_call(Op::Setattr {
             ino: biggest.0,
             set: SetAttr {
                 size: Some(0),
-                mode: None,
-                atime: None,
-                mtime: None,
+                ..SetAttr::default()
             },
-        };
+        });
     }
     match roll {
         0..=31 if !files.is_empty() => {
@@ -419,45 +440,57 @@ fn plan_op(rng: &mut SeededRng, m: &Model, fresh: &mut u64) -> Op {
             } else {
                 4097 + (rng.next_u64().unwrap() % 61_440) as usize
             };
-            Op::Write {
+            root_call(Op::Write {
                 ino,
                 offset: rng.next_u64().unwrap() % 70_000,
                 data: pattern(len, salt),
                 class,
-            }
+            })
         }
         32..=81 => {
             *fresh += 1;
-            Op::Create {
+            root_call(Op::Create {
                 dir: InodeId::ROOT,
                 name: format!("n{fresh}").into_bytes(),
                 mode: 0o644,
-                uid: 1,
-                gid: 1,
-            }
+            })
         }
-        _ => model::generate_op(rng, m),
+        _ => model::generate_call(rng, m),
     }
 }
 
-fn encode_op(op: &Op) -> String {
-    match op {
+fn encode_who(p: &Principal) -> String {
+    let groups = if p.groups().is_empty() {
+        "-".to_owned()
+    } else {
+        p.groups()
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!("{} {} {groups}", p.uid(), p.gid())
+}
+
+fn encode_op(call: &Call) -> String {
+    let who = encode_who(&call.who);
+    let op = match &call.op {
         Op::Lookup { dir, name } => format!("L {dir} {}", hex(name)),
         Op::Getattr { ino } => format!("G {ino}"),
-        Op::Create {
+        Op::Access { ino, mask } => format!("A {ino} {}", mask.bits()),
+        Op::Create { dir, name, mode } => format!("C {dir} {} {mode}", hex(name)),
+        Op::Mkdir { dir, name, mode } => format!("M {dir} {} {mode}", hex(name)),
+        Op::CreateExcl {
             dir,
             name,
             mode,
-            uid,
-            gid,
-        } => format!("C {dir} {} {mode} {uid} {gid}", hex(name)),
-        Op::Mkdir {
-            dir,
-            name,
-            mode,
-            uid,
-            gid,
-        } => format!("M {dir} {} {mode} {uid} {gid}", hex(name)),
+            verifier,
+        } => format!("X {dir} {} {mode} {}", hex(name), hex(verifier)),
+        Op::Symlink { dir, name, target } => {
+            format!("K {dir} {} {}", hex(name), hex(target))
+        }
+        Op::Readlink { ino } => format!("P {ino}"),
+        Op::Link { ino, dir, name } => format!("H {ino} {dir} {}", hex(name)),
         Op::Read { ino, offset, len } => format!("R {ino} {offset} {len}"),
         Op::Write {
             ino,
@@ -466,11 +499,13 @@ fn encode_op(op: &Op) -> String {
             class,
         } => format!("W {ino} {offset} {} {class}", enc_bytes(data)),
         Op::Setattr { ino, set } => format!(
-            "S {ino} {} {} {} {}",
+            "S {ino} {} {} {} {} {} {}",
             enc_opt(set.size, |v| v.to_string()),
             enc_opt(set.mode, |v| v.to_string()),
-            enc_opt(set.atime, enc_time),
-            enc_opt(set.mtime, enc_time)
+            enc_opt(set.uid, |v| v.to_string()),
+            enc_opt(set.gid, |v| v.to_string()),
+            enc_opt(set.atime, enc_set_time),
+            enc_opt(set.mtime, enc_set_time)
         ),
         Op::Unlink { dir, name } => format!("U {dir} {}", hex(name)),
         Op::Rmdir { dir, name } => format!("D {dir} {}", hex(name)),
@@ -480,45 +515,66 @@ fn encode_op(op: &Op) -> String {
             ddir,
             dname,
         } => format!("N {sdir} {} {ddir} {}", hex(sname), hex(dname)),
-        Op::Readdir { dir, after, limit } => {
-            format!("E {dir} {} {limit}", enc_opt(after.as_deref(), hex))
-        }
+        Op::Readdir {
+            dir,
+            cookie,
+            verifier,
+            limit,
+        } => format!("E {dir} {cookie} {verifier} {limit}"),
         Op::Sync => "Y".to_owned(),
-    }
+    };
+    format!("{who} {op}")
 }
 
-fn decode_op(s: &str) -> Op {
-    let f: Vec<&str> = s.split(' ').collect();
+fn decode_op(s: &str) -> Call {
+    let all: Vec<&str> = s.split(' ').collect();
+    let groups: Vec<u32> = if all[2] == "-" {
+        Vec::new()
+    } else {
+        all[2].split(',').map(|g| g.parse().unwrap()).collect()
+    };
+    let who = Principal::new(all[0].parse().unwrap(), all[1].parse().unwrap(), &groups).unwrap();
+    let f = &all[3..];
     let ino = |i: usize| InodeId::new(f[i].parse().unwrap()).unwrap();
     let num = |i: usize| f[i].parse::<u64>().unwrap();
     let opt = |i: usize| (f[i] != "-").then_some(f[i]);
-    match f[0] {
+    let op = match f[0] {
         "L" => Op::Lookup {
             dir: ino(1),
             name: dec_bytes(f[2]),
         },
         "G" => Op::Getattr { ino: ino(1) },
-        "C" | "M" => {
-            let (dir, name) = (ino(1), dec_bytes(f[2]));
-            let (mode, uid, gid) = (num(3) as u32, num(4) as u32, num(5) as u32);
-            if f[0] == "C" {
-                Op::Create {
-                    dir,
-                    name,
-                    mode,
-                    uid,
-                    gid,
-                }
-            } else {
-                Op::Mkdir {
-                    dir,
-                    name,
-                    mode,
-                    uid,
-                    gid,
-                }
-            }
-        }
+        "A" => Op::Access {
+            ino: ino(1),
+            mask: AccessMask::from_bits(num(2) as u32),
+        },
+        "C" => Op::Create {
+            dir: ino(1),
+            name: dec_bytes(f[2]),
+            mode: num(3) as u32,
+        },
+        "M" => Op::Mkdir {
+            dir: ino(1),
+            name: dec_bytes(f[2]),
+            mode: num(3) as u32,
+        },
+        "X" => Op::CreateExcl {
+            dir: ino(1),
+            name: dec_bytes(f[2]),
+            mode: num(3) as u32,
+            verifier: dec_bytes(f[4]).try_into().unwrap(),
+        },
+        "K" => Op::Symlink {
+            dir: ino(1),
+            name: dec_bytes(f[2]),
+            target: dec_bytes(f[3]),
+        },
+        "P" => Op::Readlink { ino: ino(1) },
+        "H" => Op::Link {
+            ino: ino(1),
+            dir: ino(2),
+            name: dec_bytes(f[3]),
+        },
         "R" => Op::Read {
             ino: ino(1),
             offset: num(2),
@@ -535,8 +591,10 @@ fn decode_op(s: &str) -> Op {
             set: SetAttr {
                 size: opt(2).map(|v| v.parse().unwrap()),
                 mode: opt(3).map(|v| v.parse().unwrap()),
-                atime: opt(4).map(dec_time),
-                mtime: opt(5).map(dec_time),
+                uid: opt(4).map(|v| v.parse().unwrap()),
+                gid: opt(5).map(|v| v.parse().unwrap()),
+                atime: opt(6).map(dec_set_time),
+                mtime: opt(7).map(dec_set_time),
             },
         },
         "U" => Op::Unlink {
@@ -555,12 +613,14 @@ fn decode_op(s: &str) -> Op {
         },
         "E" => Op::Readdir {
             dir: ino(1),
-            after: opt(2).map(dec_bytes),
-            limit: num(3) as u32,
+            cookie: num(2),
+            verifier: num(3),
+            limit: num(4) as u32,
         },
         "Y" => Op::Sync,
         other => panic!("unknown op tag {other}"),
-    }
+    };
+    Call { who, op }
 }
 
 fn outcome_hash(o: &Outcome) -> u64 {
@@ -606,7 +666,7 @@ fn real_stack_agrees_with_the_model_and_recovers() {
     let v = open_real(&layout, Arc::clone(&dyn_clock), ApplierMode::Thread);
     let mut rng = SeededRng::new(7);
     for step in 0..400 {
-        let op = model::generate_op(&mut rng, &m);
+        let op = model::generate_call(&mut rng, &m);
         let want = model::apply(&mut m, &op, &*clock);
         assert_eq!(run_vfs(&v, &op), want, "step {step}: {op:?}");
         clock.advance(Duration::from_millis(3));
@@ -618,7 +678,7 @@ fn real_stack_agrees_with_the_model_and_recovers() {
     // Unclean: more operations, then drop without close; the journal replays them.
     assert!(m.set_next_inode(InodeId::new(v.next_inode_id().unwrap()).unwrap()));
     for step in 0..100 {
-        let op = model::generate_op(&mut rng, &m);
+        let op = model::generate_call(&mut rng, &m);
         let want = model::apply(&mut m, &op, &*clock);
         assert_eq!(run_vfs(&v, &op), want, "second run step {step}: {op:?}");
     }
@@ -651,21 +711,33 @@ fn a_size_above_the_host_limit_is_refused_and_the_dataset_stays_healthy() {
     let clock = Arc::new(ManualClock::new(START_NANOS));
     let dyn_clock: Arc<dyn Clock> = Arc::clone(&clock) as Arc<dyn Clock>;
     let v = open_real(&layout, Arc::clone(&dyn_clock), ApplierMode::Thread);
-    let f = v.create(InodeId::ROOT, b"f", 0o644, 0, 0).unwrap().ino;
-    v.write(f, 0, b"before", Durability::LocalDurable).unwrap();
+    let f = v
+        .create(&Principal::root(), InodeId::ROOT, b"f", 0o644)
+        .unwrap()
+        .ino;
+    v.write(
+        &Principal::root(),
+        f,
+        0,
+        b"before",
+        Durability::LocalDurable,
+    )
+    .unwrap();
     let last = v.last_lsn();
     let grow = crate::vfs::SetAttr {
         size: Some(host_max + 1),
         ..crate::vfs::SetAttr::default()
     };
     assert_eq!(
-        v.setattr(f, grow).unwrap_err().kind(),
-        nerofs_core::ErrorKind::InvalidArgument
+        v.setattr(&Principal::root(), f, grow).unwrap_err().kind(),
+        nerofs_core::ErrorKind::FileTooLarge
     );
     for class in [Durability::Volatile, Durability::LocalDurable] {
         assert_eq!(
-            v.write(f, host_max, b"x", class).unwrap_err().kind(),
-            nerofs_core::ErrorKind::InvalidArgument
+            v.write(&Principal::root(), f, host_max, b"x", class)
+                .unwrap_err()
+                .kind(),
+            nerofs_core::ErrorKind::FileTooLarge
         );
     }
     assert_eq!(v.last_lsn(), last, "nothing was logged");
@@ -674,8 +746,12 @@ fn a_size_above_the_host_limit_is_refused_and_the_dataset_stays_healthy() {
         size: Some(host_max),
         ..crate::vfs::SetAttr::default()
     };
-    assert_eq!(v.setattr(f, top).unwrap().size, host_max);
+    assert_eq!(
+        v.setattr(&Principal::root(), f, top).unwrap().size,
+        host_max
+    );
     v.setattr(
+        &Principal::root(),
         f,
         crate::vfs::SetAttr {
             size: Some(6),
@@ -683,7 +759,14 @@ fn a_size_above_the_host_limit_is_refused_and_the_dataset_stays_healthy() {
         },
     )
     .unwrap();
-    v.write(f, 6, b"-after", Durability::LocalDurable).unwrap();
+    v.write(
+        &Principal::root(),
+        f,
+        6,
+        b"-after",
+        Durability::LocalDurable,
+    )
+    .unwrap();
     v.sync().unwrap();
     for _ in 0..500 {
         if v.applied_lsn().unwrap() == v.last_lsn() {
@@ -695,7 +778,10 @@ fn a_size_above_the_host_limit_is_refused_and_the_dataset_stays_healthy() {
     v.close().unwrap();
     let v = open_real(&layout, dyn_clock, ApplierMode::Manual);
     assert!(v.failures().is_empty());
-    assert_eq!(v.read(f, 0, 100).unwrap(), b"before-after");
+    assert_eq!(
+        v.read(&Principal::root(), f, 0, 100).unwrap(),
+        b"before-after"
+    );
 }
 
 /// The child: runs the operations it reads on stdin, forever.
@@ -747,10 +833,11 @@ fn kill_child() {
 /// would hold up to `MAX_IO` bytes per operation (hundreds of MiB for the thousands of
 /// operations planned ahead of one child), so a write whose bytes are the deterministic
 /// pattern, or all zeros, is kept as its parameters; [`StoredOp::op`] rebuilds exactly the same
-/// [`Op`] (the bytes are compared when the operation is stored).
+/// [`Call`] (the bytes are compared when the operation is stored).
 enum StoredOp {
-    Plain(Op),
+    Plain(Call),
     Pattern {
+        who: nerofs_core::principal::Principal,
         ino: InodeId,
         offset: u64,
         len: usize,
@@ -758,6 +845,7 @@ enum StoredOp {
         class: Durability,
     },
     Zeros {
+        who: nerofs_core::principal::Principal,
         ino: InodeId,
         offset: u64,
         len: usize,
@@ -766,18 +854,19 @@ enum StoredOp {
 }
 
 impl StoredOp {
-    fn new(op: Op) -> Self {
+    fn new(call: Call) -> Self {
         if let Op::Write {
             ino,
             offset,
             data,
             class,
-        } = &op
+        } = &call.op
         {
             let (ino, offset, class, len) = (*ino, *offset, *class, data.len());
             match bytes_kind(data) {
                 BytesKind::Zeros => {
                     return Self::Zeros {
+                        who: call.who,
                         ino,
                         offset,
                         len,
@@ -786,6 +875,7 @@ impl StoredOp {
                 }
                 BytesKind::Pattern(salt) => {
                     return Self::Pattern {
+                        who: call.who,
                         ino,
                         offset,
                         len,
@@ -796,35 +886,43 @@ impl StoredOp {
                 BytesKind::Plain => {}
             }
         }
-        Self::Plain(op)
+        Self::Plain(call)
     }
 
-    /// The operation, with its bytes rebuilt.
-    fn op(&self) -> Op {
+    /// The call, with its bytes rebuilt.
+    fn op(&self) -> Call {
         match self {
-            Self::Plain(op) => op.clone(),
+            Self::Plain(call) => call.clone(),
             Self::Pattern {
+                who,
                 ino,
                 offset,
                 len,
                 salt,
                 class,
-            } => Op::Write {
-                ino: *ino,
-                offset: *offset,
-                data: pattern(*len, *salt),
-                class: *class,
+            } => Call {
+                who: who.clone(),
+                op: Op::Write {
+                    ino: *ino,
+                    offset: *offset,
+                    data: pattern(*len, *salt),
+                    class: *class,
+                },
             },
             Self::Zeros {
+                who,
                 ino,
                 offset,
                 len,
                 class,
-            } => Op::Write {
-                ino: *ino,
-                offset: *offset,
-                data: vec![0; *len],
-                class: *class,
+            } => Call {
+                who: who.clone(),
+                op: Op::Write {
+                    ino: *ino,
+                    offset: *offset,
+                    data: vec![0; *len],
+                    class: *class,
+                },
             },
         }
     }
@@ -1276,11 +1374,15 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             model_next(&candidate)
         );
         // M-5: no orphan keys in the engine, and the host files are exactly the live files.
-        let (inodes, dirents) = engine_counts(&*engine);
+        let (inodes, dirents, cookies) = engine_counts(&*engine);
         assert_eq!(inodes, state_inodes, "{ctx}: orphan or missing inode keys");
         assert_eq!(
             dirents, state_entries,
             "{ctx}: orphan or missing dirent keys"
+        );
+        assert_eq!(
+            cookies, state_entries,
+            "{ctx}: cookie index differs from the dirents"
         );
         assert!(
             host_files_match(&layout.data, &candidate),
@@ -1423,12 +1525,13 @@ mod harness_tests {
         let mut make = |name: &[u8], bytes: &[u8]| {
             let Outcome::Attr(attr) = model::apply(
                 &mut m,
-                &Op::Create {
-                    dir: InodeId::ROOT,
-                    name: name.to_vec(),
-                    mode: 0o644,
-                    uid: 1,
-                    gid: 1,
+                &Call {
+                    who: nerofs_core::principal::Principal::root(),
+                    op: Op::Create {
+                        dir: InodeId::ROOT,
+                        name: name.to_vec(),
+                        mode: 0o644,
+                    },
                 },
                 &clock,
             ) else {
@@ -1437,11 +1540,14 @@ mod harness_tests {
             let ino = attr.ino;
             model::apply(
                 &mut m,
-                &Op::Write {
-                    ino,
-                    offset: 0,
-                    data: bytes.to_vec(),
-                    class: Durability::Volatile,
+                &Call {
+                    who: nerofs_core::principal::Principal::root(),
+                    op: Op::Write {
+                        ino,
+                        offset: 0,
+                        data: bytes.to_vec(),
+                        class: Durability::Volatile,
+                    },
                 },
                 &clock,
             );
@@ -1502,16 +1608,19 @@ mod harness_tests {
             vec![1, 2, 3],
             (0..200u8).collect(),
         ] {
-            let op = Op::Write {
-                ino,
-                offset: 9,
-                data,
-                class: Durability::LocalDurable,
+            let call = Call {
+                who: nerofs_core::principal::Principal::root(),
+                op: Op::Write {
+                    ino,
+                    offset: 9,
+                    data,
+                    class: Durability::LocalDurable,
+                },
             };
-            let line = encode_op(&op);
-            let stored = StoredOp::new(op.clone());
-            assert_eq!(stored.op(), op);
-            assert_eq!(decode_op(&line), op);
+            let line = encode_op(&call);
+            let stored = StoredOp::new(call.clone());
+            assert_eq!(stored.op(), call);
+            assert_eq!(decode_op(&line), call);
         }
         assert_eq!(bytes_kind(&pattern(100, 3)), BytesKind::Pattern(3));
         assert_eq!(bytes_kind(&[0; 65]), BytesKind::Zeros);

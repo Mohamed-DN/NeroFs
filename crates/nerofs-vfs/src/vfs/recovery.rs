@@ -52,7 +52,7 @@ use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
     FileType, FormatRecord, InodeRecord, Mode, alloc_key, checkpoint_key, decode_data_lsn,
-    decode_limit, format_key,
+    decode_limit, encode_limit, epoch_key, format_key,
 };
 
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint};
@@ -153,12 +153,16 @@ fn scan<D: JournalDir>(
     for rec in journal.replay(next(start.checkpoint))? {
         let rec = rec?;
         match record::decode(rec.kind, &rec.payload)? {
-            Record::Unlink(e) => {
+            // Only a removal of the last name of a regular file removes its host file (R-MB3-23).
+            Record::Unlink(e) if e.survivor.is_none() && e.victim_type == FileType::Regular => {
                 removed.insert(e.victim, rec.lsn);
             }
             Record::Rename(e) => {
-                if let Some(id) = e.replaced {
-                    removed.insert(id, rec.lsn);
+                if let Some(rep) = &e.replaced
+                    && rep.survivor.is_none()
+                    && rep.file_type == FileType::Regular
+                {
+                    removed.insert(rep.id, rec.lsn);
                 }
             }
             Record::Init { format, .. }
@@ -272,13 +276,16 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
     journal: &mut Journal<D>,
     dataset: DatasetId,
     clock: &dyn Clock,
+    root_uid: u32,
+    root_gid: u32,
+    root_mode: u32,
 ) -> Result<()> {
     let now = clock.now();
     let root_inode = InodeRecord {
         file_type: FileType::Directory,
-        mode: Mode::new(0o755)?,
-        uid: 0,
-        gid: 0,
+        mode: Mode::new(root_mode)?,
+        uid: root_uid,
+        gid: root_gid,
         size: 0,
         nlink: 2,
         generation: Generation::INITIAL,
@@ -288,6 +295,8 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
         mtime: now,
         ctime: now,
         btime: now,
+        target: None,
+        create_verifier: None,
     };
     let init = Record::Init {
         format: FormatRecord::current(dataset),
@@ -303,11 +312,39 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
     w.commit(Commit::Lazy)
 }
 
+/// The boot counter of the engine key `E` (absent = 0).
+fn read_boot<R: ReadTxn>(r: &R) -> Result<u64> {
+    Ok(r.get(&epoch_key())?
+        .map(|b| decode_limit(&b))
+        .transpose()?
+        .unwrap_or(0))
+}
+
+/// Increments the boot counter and commits it durably (`Commit::Checkpoint`, R-MB3-14). The
+/// applied LSN stays `applied`; no journal record is written, so the journal's LSN space is not
+/// touched. Returns the new value.
+fn bump_boot<E: MetadataEngine>(engine: &E, applied: Lsn) -> Result<u64> {
+    let mut w = engine.write()?;
+    let next = read_boot(&w)?
+        .checked_add(1)
+        .ok_or_else(|| corrupt("boot counter overflow"))?;
+    w.put(&epoch_key(), &encode_limit(next))?;
+    w.set_applied_lsn(applied)?;
+    w.commit(Commit::Checkpoint)?;
+    Ok(next)
+}
+
 fn check_options(o: &VfsOptions) -> Result<()> {
     if o.batch_records == 0 || o.recovery_commit_records == 0 || o.batch_bytes == 0 {
         return Err(Error::new(
             ErrorKind::InvalidConfig,
             "applier batch and recovery commit sizes must be at least 1",
+        ));
+    }
+    if o.root_mode > 0o777 {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!("root_mode 0o{:o} may set permission bits only", o.root_mode),
         ));
     }
     Ok(())
@@ -365,7 +402,32 @@ where
         )?;
         drop(pass1);
         if !initialised {
-            initialise(&*engine, &mut journal, dataset, &*clock)?;
+            initialise(
+                &*engine,
+                &mut journal,
+                dataset,
+                &*clock,
+                options.root_uid,
+                options.root_gid,
+                options.root_mode,
+            )?;
+        } else if let Some(bytes) = engine
+            .read()?
+            .get(&nerofs_metadata::schema::inode_key(InodeId::ROOT))?
+            && let Ok(root) = InodeRecord::decode(&bytes)
+            && (root.uid != options.root_uid
+                || root.gid != options.root_gid
+                || root.mode.get() != options.root_mode)
+        {
+            tracing::warn!(
+                configured_uid = options.root_uid,
+                configured_gid = options.root_gid,
+                configured_mode = format_args!("{:04o}", options.root_mode),
+                existing_uid = root.uid,
+                existing_gid = root.gid,
+                existing_mode = format_args!("{:04o}", root.mode.get()),
+                "dataset root owner/mode already initialized; configured values ignored"
+            );
         }
         let last = journal.last_lsn();
         let applied = engine.read()?.applied_lsn()?;
@@ -379,6 +441,7 @@ where
             write_checkpoint(&*engine, last)?;
             journal.retire_before(next(last))?;
         }
+        let boot = bump_boot(&*engine, last)?;
         let limit = engine
             .read()?
             .get(&alloc_key())?
@@ -392,6 +455,7 @@ where
             data,
             options,
             mutation: Mutex::new(Alloc { next: limit, limit }),
+            boot,
             overlay: RwLock::new(Overlay::default()),
             pending_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
@@ -447,10 +511,11 @@ where
         for rec in journal.replay(next(start.checkpoint))? {
             let rec = rec?;
             let record = record::decode(rec.kind, &rec.payload)?;
+            let bytes = charged(&record, rec.payload.len());
             overlay.insert(Pending {
                 lsn: rec.lsn,
                 record: Arc::new(record),
-                bytes: charged(rec.payload.len()),
+                bytes,
                 logged: clock.monotonic(),
             })?;
             if overlay.bytes() > options.max_pending_bytes {
@@ -470,6 +535,10 @@ where
             ),
         );
         let pending = overlay.bytes();
+        // A read-only open does not bump the boot counter (the engine is not written), so it
+        // reports the stored value: the same as the previous boot (G2 N-5). No binary of this lane
+        // sets an unknown `ro_compat` bit, so the case cannot arise today.
+        let boot = read_boot(&engine.read()?)?;
         let inner = Inner {
             engine,
             journal: GroupCommit::new(journal),
@@ -477,6 +546,7 @@ where
             data,
             options,
             mutation: Mutex::new(Alloc { next: 0, limit: 0 }),
+            boot,
             overlay: RwLock::new(overlay),
             pending_bytes: AtomicU64::new(pending),
             last_lsn: AtomicU64::new(last.get()),

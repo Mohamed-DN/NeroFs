@@ -1,0 +1,890 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Exports, the dataset seam, the zone-aware port table and the mount list (WP-MB2: R-MB2-2,
+//! R-MB2-14, R-MB2-15, R-MB2-16).
+
+use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+use nerofs_core::config::ExportConfig;
+use nerofs_core::durability::Durability;
+use nerofs_core::id::{DatasetId, Generation, InodeId};
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
+use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_vfs::{Attr, DirPage, Limits, PathConf, SetAttr, StatFs, WriteReply};
+use tokio::sync::{Notify, Semaphore};
+
+use crate::audit::LogLimiter;
+use crate::handle::{FileHandle, HandleError, HandleRegistry, export_id};
+use crate::rpc::SquashPolicy;
+
+/// An inode and its generation: what a handle names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeRef {
+    /// Inode id.
+    pub ino: InodeId,
+    /// Generation of the inode.
+    pub generation: Generation,
+}
+
+/// What [`Dataset::resolve`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resolved {
+    /// The node.
+    pub node: NodeRef,
+    /// Whether it is a directory.
+    pub is_dir: bool,
+}
+
+/// Length of an NFS `createverf3` (RFC 1813), also what the VFS stores durably (R-MB3-13).
+pub const CREATE_VERIFIER_LEN: usize = 8;
+
+/// The only part of the VFS `nerofs-nfs` sees (R-MB2-2). Implemented by `nerofs-server` over the
+/// real stack. Methods block (the VFS is synchronous): callers go through [`BlockingGate`].
+///
+/// The operations are those of the VFS (`WP-MB3`), one to one, so the protocol code never needs
+/// the metadata engine or the journal. Errors are [`nerofs_core::Error`]; the mapping to
+/// `nfsstat3` is the table in `nfs3::status_of`.
+pub trait Dataset: Send + Sync + 'static {
+    /// The dataset id that goes into every handle.
+    fn id(&self) -> DatasetId;
+
+    /// Walks `components` from the dataset root, each by name (no `.` or `..`, no symlink
+    /// following).
+    ///
+    /// # Errors
+    ///
+    /// `NotFound`, `NotADirectory` (a component that is not a directory), `Stale`, or the
+    /// dataset's I/O errors.
+    fn resolve(&self, components: &[String]) -> Result<Resolved>;
+
+    /// The write epoch: it differs after every restart and after every new failure cause, so a
+    /// write verifier built from it changes whenever volatile data may have been lost (B-P3-02).
+    fn epoch(&self) -> u64;
+
+    /// `Vfs::getattr`.
+    ///
+    /// # Errors
+    ///
+    /// `Stale` when the inode does not exist; engine errors.
+    fn getattr(&self, ino: InodeId) -> Result<Attr>;
+
+    /// `Vfs::lookup`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::lookup`.
+    fn lookup(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Attr>;
+
+    /// `Vfs::access` (no owner override: R-MB2-30, R1-M1).
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::access`.
+    fn access(&self, p: &Principal, ino: InodeId, requested: AccessMask) -> Result<AccessMask>;
+
+    /// `Vfs::create`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::create`.
+    fn create(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr>;
+
+    /// `Vfs::create_exclusive`: the attributes and whether the file was created now.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::create_exclusive`.
+    fn create_exclusive(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        name: &[u8],
+        mode: u32,
+        verifier: [u8; CREATE_VERIFIER_LEN],
+    ) -> Result<(Attr, bool)>;
+
+    /// `Vfs::mkdir`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::mkdir`.
+    fn mkdir(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr>;
+
+    /// `Vfs::symlink`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::symlink`.
+    fn symlink(&self, p: &Principal, dir: InodeId, name: &[u8], target: &[u8]) -> Result<Attr>;
+
+    /// `Vfs::readlink`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::readlink`.
+    fn readlink(&self, ino: InodeId) -> Result<Vec<u8>>;
+
+    /// `Vfs::link`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::link`.
+    fn link(&self, p: &Principal, ino: InodeId, dir: InodeId, name: &[u8]) -> Result<Attr>;
+
+    /// `Vfs::read_with`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::read_with`.
+    fn read(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        offset: u64,
+        len: u32,
+        flags: AccessFlags,
+    ) -> Result<Vec<u8>>;
+
+    /// `Vfs::write_with`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::write_with`.
+    fn write(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        offset: u64,
+        data: &[u8],
+        class: Durability,
+        flags: AccessFlags,
+    ) -> Result<WriteReply>;
+
+    /// `Vfs::setattr_with`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::setattr_with`.
+    fn setattr(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        set: SetAttr,
+        flags: AccessFlags,
+    ) -> Result<Attr>;
+
+    /// `Vfs::unlink`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::unlink`.
+    fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()>;
+
+    /// `Vfs::rmdir`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::rmdir`.
+    fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()>;
+
+    /// `Vfs::rename` inside this dataset.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::rename`.
+    fn rename(
+        &self,
+        p: &Principal,
+        sdir: InodeId,
+        sname: &[u8],
+        ddir: InodeId,
+        dname: &[u8],
+    ) -> Result<()>;
+
+    /// `Vfs::readdir`.
+    ///
+    /// # Errors
+    ///
+    /// As `Vfs::readdir`.
+    fn readdir(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        cookie: u64,
+        verifier: u64,
+        limit: u32,
+    ) -> Result<DirPage>;
+
+    /// `Vfs::statfs`: the space of the data store (R-MB2-32).
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the host cannot answer.
+    fn statfs(&self) -> Result<StatFs>;
+
+    /// `Vfs::pathconf`.
+    fn pathconf(&self) -> PathConf;
+
+    /// `Vfs::limits`.
+    fn limits(&self) -> Limits;
+
+    /// `Vfs::sync` (NFS COMMIT): every record appended before the call is durable on return.
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly` after a failure.
+    fn sync(&self) -> Result<()>;
+}
+
+/// One export as the protocol code sees it.
+pub struct Export {
+    /// The name the client mounts as `/<name>`.
+    pub name: String,
+    /// The id every handle of this export carries (R-MB2-20); derived from the name.
+    pub id: u32,
+    /// The dataset it lives in.
+    pub dataset: Arc<dyn Dataset>,
+    /// Path components from the dataset root.
+    pub components: Vec<String>,
+    /// Zones allowed to see and mount it.
+    pub zones: Vec<String>,
+    /// Identity mapping.
+    pub policy: SquashPolicy,
+}
+
+impl Export {
+    /// An export; its id is derived from `name` with [`export_id`].
+    #[must_use]
+    pub fn new(
+        name: String,
+        dataset: Arc<dyn Dataset>,
+        components: Vec<String>,
+        zones: Vec<String>,
+        policy: SquashPolicy,
+    ) -> Self {
+        Self {
+            id: export_id(&name),
+            name,
+            dataset,
+            components,
+            zones,
+            policy,
+        }
+    }
+}
+
+impl std::fmt::Debug for Export {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Export")
+            .field("name", &self.name)
+            .field("id", &self.id)
+            .field("components", &self.components)
+            .field("zones", &self.zones)
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a handle presented by a client is not accepted (R-MB2-20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleRejection {
+    /// Not a handle this server issued: `NFS3ERR_BADHANDLE`.
+    Bad(HandleError),
+    /// A genuine handle whose export is gone, hidden from the caller's zone, or no longer in the
+    /// handle's dataset: `NFS3ERR_STALE`. The reason is for the audit log only.
+    Stale(&'static str),
+}
+
+/// Every export of the server and the handle keys of their datasets.
+#[derive(Debug)]
+pub struct ExportTable {
+    exports: Vec<Export>,
+    handles: Arc<HandleRegistry>,
+    stale_log: LogLimiter,
+}
+
+impl ExportTable {
+    /// A table of `exports` sorted by name.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidConfig` when two exports have the same id (4 bytes of a hash of the name; rename
+    /// one of them).
+    pub fn new(mut exports: Vec<Export>, handles: Arc<HandleRegistry>) -> Result<Self> {
+        exports.sort_by(|a, b| a.name.cmp(&b.name));
+        for (i, a) in exports.iter().enumerate() {
+            if let Some(b) = exports.iter().skip(i + 1).find(|b| b.id == a.id) {
+                return Err(Error::new(
+                    ErrorKind::InvalidConfig,
+                    format!(
+                        "exports \"{}\" and \"{}\" have the same handle id ({:08x}); rename one of them",
+                        a.name, b.name, a.id
+                    ),
+                ));
+            }
+        }
+        Ok(Self {
+            exports,
+            handles,
+            stale_log: LogLimiter::new(),
+        })
+    }
+
+    /// Builds the table from the configuration; `datasets` maps dataset names to their
+    /// [`Dataset`].
+    ///
+    /// # Errors
+    ///
+    /// `InvalidConfig` when an export names a dataset that was not opened.
+    pub fn from_config(
+        configs: &[ExportConfig],
+        datasets: &HashMap<String, Arc<dyn Dataset>>,
+        handles: Arc<HandleRegistry>,
+    ) -> Result<Self> {
+        let mut exports = Vec::with_capacity(configs.len());
+        for c in configs {
+            let dataset = datasets.get(&c.dataset).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidConfig,
+                    format!(
+                        "export \"{}\": dataset \"{}\" is not open",
+                        c.name, c.dataset
+                    ),
+                )
+            })?;
+            exports.push(Export::new(
+                c.name.clone(),
+                Arc::clone(dataset),
+                c.path
+                    .split('/')
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                c.zones.clone(),
+                SquashPolicy {
+                    root_squash: c.root_squash,
+                    anon_uid: c.anon_uid,
+                    anon_gid: c.anon_gid,
+                },
+            ));
+        }
+        Self::new(exports, handles)
+    }
+
+    /// The exports `zone` may see, sorted by name. This is the only way MOUNT lists or resolves
+    /// exports (R-MB2-14).
+    pub fn visible<'a>(&'a self, zone: &'a str) -> impl Iterator<Item = &'a Export> + 'a {
+        self.exports
+            .iter()
+            .filter(move |e| e.zones.iter().any(|z| z == zone))
+    }
+
+    /// The export called `name` if `zone` may see it.
+    #[must_use]
+    pub fn find_visible<'a>(&'a self, zone: &'a str, name: &str) -> Option<&'a Export> {
+        self.visible(zone).find(|e| e.name == name)
+    }
+
+    /// Whether an export of that name exists at all (for the audit reason only).
+    #[must_use]
+    pub fn exists(&self, name: &str) -> bool {
+        self.exports.iter().any(|e| e.name == name)
+    }
+
+    /// The handle keys of every dataset.
+    #[must_use]
+    pub fn handles(&self) -> &HandleRegistry {
+        &self.handles
+    }
+
+    /// The handle of `node` as issued under `export`: it carries the export's id (R-MB2-20).
+    ///
+    /// # Errors
+    ///
+    /// [`HandleError::UnknownDataset`] when the export's dataset has no keys.
+    pub fn encode_handle(
+        &self,
+        export: &Export,
+        node: NodeRef,
+    ) -> std::result::Result<[u8; crate::handle::HANDLE_LEN], HandleError> {
+        self.handles.encode(&FileHandle {
+            dataset: export.dataset.id(),
+            export: export.id,
+            ino: node.ino,
+            generation: node.generation,
+        })
+    }
+
+    /// Verifies a handle a client presented on `ctx` and finds the export it was issued under
+    /// (R-MB2-20). The MAC must verify; then the export must exist, be visible to the
+    /// connection's zone and live in the handle's dataset, otherwise the handle is stale and an
+    /// audit event says why. The returned export carries the squash and anonymous-id policy that
+    /// applies to the call.
+    ///
+    /// # Errors
+    ///
+    /// [`HandleRejection::Bad`] (`BADHANDLE`) or [`HandleRejection::Stale`] (`STALE`).
+    pub fn decode_handle(
+        &self,
+        ctx: &ConnContext,
+        bytes: &[u8],
+    ) -> std::result::Result<(FileHandle, &Export), HandleRejection> {
+        let handle = self.handles.decode(bytes).map_err(HandleRejection::Bad)?;
+        let stale = |reason: &'static str| {
+            if let Some(suppressed_before) = self.stale_log.allow() {
+                tracing::warn!(
+                    target: "audit",
+                    event = "handle",
+                    listener = %ctx.listener,
+                    peer = %ctx.peer_ip(),
+                    zone = %ctx.zone,
+                    decision = "deny",
+                    reason,
+                    suppressed_before,
+                    "stale file handle"
+                );
+            }
+            HandleRejection::Stale(reason)
+        };
+        let Some(export) = self.exports.iter().find(|e| e.id == handle.export) else {
+            return Err(stale("export_unknown"));
+        };
+        if !export.zones.iter().any(|z| **z == *ctx.zone) {
+            return Err(stale("export_not_visible_to_zone"));
+        }
+        if export.dataset.id() != handle.dataset {
+            return Err(stale("export_dataset_mismatch"));
+        }
+        Ok((handle, export))
+    }
+}
+
+/// An NFS listener's port and the zones it serves, as rpcbind reports them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NfsEndpoint {
+    /// The address the listener is bound to (a wildcard address means "any": rpcbind then answers
+    /// with the address the caller reached it on).
+    pub ip: IpAddr,
+    /// The bound TCP port.
+    pub port: u16,
+    /// Zones bound to the listener.
+    pub zones: Vec<String>,
+}
+
+/// What rpcbind answers: filled by the server after the listeners are bound (R-MB2-16).
+#[derive(Debug, Default)]
+pub struct PortTable {
+    endpoints: RwLock<Vec<NfsEndpoint>>,
+}
+
+impl PortTable {
+    /// An empty table: every answer is "not registered".
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the endpoints (in configuration order).
+    pub fn set(&self, endpoints: Vec<NfsEndpoint>) {
+        *self
+            .endpoints
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = endpoints;
+    }
+    /// The first NFS listener whose zones include `zone`.
+    #[must_use]
+    pub fn endpoint_for_zone(&self, zone: &str) -> Option<NfsEndpoint> {
+        self.endpoints
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|e| e.zones.iter().any(|z| z == zone))
+            .cloned()
+    }
+
+    /// The port of the first NFS listener whose zones include `zone`.
+    #[must_use]
+    pub fn port_for_zone(&self, zone: &str) -> Option<u16> {
+        self.endpoint_for_zone(zone).map(|e| e.port)
+    }
+}
+
+/// Most entries the mount list holds (R-MB2-15).
+pub const MAX_MOUNT_ENTRIES: usize = 4096;
+
+/// The informational mount list of MOUNT: `(client address, export name)`. Nothing is authorised
+/// by it.
+#[derive(Debug, Default)]
+pub struct MountTable {
+    entries: Mutex<BTreeSet<(IpAddr, String)>>,
+    full: AtomicU64,
+}
+
+impl MountTable {
+    /// An empty list.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<(IpAddr, String)>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records a mount; `false` when the list is full (counted, not an error).
+    pub fn add(&self, client: IpAddr, export: &str) -> bool {
+        let mut entries = self.lock();
+        if entries.len() >= MAX_MOUNT_ENTRIES && !entries.contains(&(client, export.to_owned())) {
+            self.full.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        entries.insert((client, export.to_owned()));
+        true
+    }
+
+    /// Forgets one mount.
+    pub fn remove(&self, client: IpAddr, export: &str) {
+        self.lock().remove(&(client, export.to_owned()));
+    }
+
+    /// Forgets every mount of `client`.
+    pub fn remove_all(&self, client: IpAddr) {
+        self.lock().retain(|(ip, _)| *ip != client);
+    }
+
+    /// The export names `client` has mounted, in order.
+    #[must_use]
+    pub fn list_for(&self, client: IpAddr) -> Vec<String> {
+        self.lock()
+            .iter()
+            .filter(|(ip, _)| *ip == client)
+            .map(|(_, name)| name.clone())
+            .collect()
+    }
+
+    /// Mounts not recorded because the list was full.
+    #[must_use]
+    pub fn dropped_when_full(&self) -> u64 {
+        self.full.load(Ordering::Relaxed)
+    }
+
+    /// Entries now.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Whether the list is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+}
+
+/// Process-wide bound on VFS calls running on the blocking pool (R-MB2-10).
+#[derive(Debug, Clone)]
+pub struct BlockingGate {
+    permits: Arc<Semaphore>,
+}
+
+/// Permits of the default [`BlockingGate`].
+pub const BLOCKING_PERMITS: usize = 64;
+/// Permits of the process-wide gate one connection may hold at once (R-MB2-26 L-5).
+pub const CONN_BLOCKING_SHARE: usize = 8;
+
+impl Default for BlockingGate {
+    fn default() -> Self {
+        Self::new(BLOCKING_PERMITS)
+    }
+}
+
+impl BlockingGate {
+    /// A gate that lets `permits` closures run at once.
+    #[must_use]
+    pub fn new(permits: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(permits.max(1))),
+        }
+    }
+
+    /// Runs `f` on the blocking pool once a permit is free.
+    ///
+    /// # Errors
+    ///
+    /// `Io` when the closure panicked or the runtime is shutting down.
+    pub async fn run<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::new(ErrorKind::Io, "blocking gate closed"))?;
+        Self::spawn_with(permit, f).await
+    }
+
+    async fn spawn_with<P, T, F>(permit: P, f: F) -> Result<T>
+    where
+        P: Send + 'static,
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            let out = f();
+            drop(permit);
+            out
+        })
+        .await
+        .map_err(|_| Error::new(ErrorKind::Io, "blocking task failed"))
+    }
+
+    /// Runs `f` like [`BlockingGate::run`], but first takes one of the connection's own permits
+    /// ([`CONN_BLOCKING_SHARE`] per connection, R-MB2-26 L-5). Both permits move into the blocking
+    /// closure so cancelling the request future does not release the share while `f` still runs
+    /// (M-2).
+    ///
+    /// # Errors
+    ///
+    /// `Io` when the closure panicked or the runtime is shutting down.
+    pub async fn run_for<T, F>(&self, conn: &ConnContext, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let own = Arc::clone(&conn.gate_share)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::new(ErrorKind::Io, "blocking gate closed"))?;
+        let global = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::new(ErrorKind::Io, "blocking gate closed"))?;
+        Self::spawn_with((own, global), f).await
+    }
+}
+
+type AuthHook = Box<dyn Fn() + Send + Sync>;
+
+/// What a program learns about the connection (R-MB2-14). The zone comes from the network gate,
+/// never from the wire.
+pub struct ConnContext {
+    /// The peer's address.
+    pub peer: SocketAddr,
+    /// The local address the peer connected to.
+    pub local: SocketAddr,
+    /// The zone the gate classified the peer into.
+    pub zone: Arc<str>,
+    /// The listener that accepted the connection.
+    pub listener: Arc<str>,
+    authenticated: AtomicBool,
+    auth_wake: Notify,
+    gate_share: Arc<Semaphore>,
+    on_authenticated: AuthHook,
+}
+
+impl std::fmt::Debug for ConnContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnContext")
+            .field("peer", &self.peer)
+            .field("local", &self.local)
+            .field("zone", &self.zone)
+            .field("listener", &self.listener)
+            .field("authenticated", &self.is_authenticated())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConnContext {
+    /// A context; `on_authenticated` runs once, when a program first calls
+    /// [`ConnContext::authenticate`] (the server uses it to end the pre-authentication timeout).
+    pub fn new(
+        peer: SocketAddr,
+        local: SocketAddr,
+        zone: Arc<str>,
+        listener: Arc<str>,
+        on_authenticated: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            peer,
+            local,
+            zone,
+            listener,
+            authenticated: AtomicBool::new(false),
+            auth_wake: Notify::new(),
+            gate_share: Arc::new(Semaphore::new(CONN_BLOCKING_SHARE)),
+            on_authenticated: Box::new(on_authenticated),
+        }
+    }
+
+    /// The peer address in canonical form (IPv4-mapped IPv6 reduced to IPv4).
+    #[must_use]
+    pub fn peer_ip(&self) -> IpAddr {
+        nerofs_core::net::canonical(self.peer.ip())
+    }
+
+    /// Marks the connection authenticated (R-MB2-9). Idempotent.
+    pub fn authenticate(&self) {
+        if !self.authenticated.swap(true, Ordering::AcqRel) {
+            (self.on_authenticated)();
+            self.auth_wake.notify_one();
+        }
+    }
+
+    /// Whether a program has authenticated the connection.
+    #[must_use]
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated.load(Ordering::Acquire)
+    }
+
+    /// Completes when [`ConnContext::authenticate`] ran after this was last awaited. One waiter
+    /// (the connection driver) is supported; a wake-up that came first is kept.
+    pub async fn authenticated(&self) {
+        self.auth_wake.notified().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{
+        BlockingGate, CONN_BLOCKING_SHARE, ConnContext, MAX_MOUNT_ENTRIES, MountTable, NfsEndpoint,
+        PortTable,
+    };
+
+    fn ip(n: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, n))
+    }
+
+    #[test]
+    fn mount_table_is_per_client_and_bounded() {
+        let t = MountTable::new();
+        assert!(t.add(ip(1), "a"));
+        assert!(t.add(ip(1), "b"));
+        assert!(t.add(ip(2), "a"));
+        assert_eq!(t.list_for(ip(1)), ["a", "b"]);
+        assert_eq!(t.list_for(ip(2)), ["a"]);
+        t.remove(ip(1), "a");
+        assert_eq!(t.list_for(ip(1)), ["b"]);
+        t.remove_all(ip(1));
+        assert!(t.list_for(ip(1)).is_empty());
+        assert_eq!(t.len(), 1);
+        for i in 0..MAX_MOUNT_ENTRIES {
+            t.add(
+                IpAddr::V4(Ipv4Addr::from(u32::try_from(i).unwrap() + 1000)),
+                "x",
+            );
+        }
+        assert!(t.len() <= MAX_MOUNT_ENTRIES);
+        assert!(!t.add(ip(9), "new"));
+        assert!(t.dropped_when_full() >= 1);
+        // An entry that is already there is not "new".
+        assert!(t.add(ip(2), "a"));
+    }
+
+    #[test]
+    fn port_table_answers_by_zone() {
+        let t = PortTable::new();
+        assert_eq!(t.port_for_zone("lan"), None);
+        t.set(vec![
+            NfsEndpoint {
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 2049,
+                zones: vec!["lan".into()],
+            },
+            NfsEndpoint {
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 2050,
+                zones: vec!["lan".into(), "dmz".into()],
+            },
+        ]);
+        assert_eq!(t.port_for_zone("lan"), Some(2049));
+        assert_eq!(t.port_for_zone("dmz"), Some(2050));
+        assert_eq!(t.port_for_zone("guest"), None);
+    }
+
+    #[tokio::test]
+    async fn blocking_gate_runs_closures_and_limits_concurrency() {
+        let gate = BlockingGate::new(2);
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let (g, r, p) = (gate.clone(), Arc::clone(&running), Arc::clone(&peak));
+            tasks.push(tokio::spawn(async move {
+                g.run(move || {
+                    let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    r.fetch_sub(1, Ordering::SeqCst);
+                    7
+                })
+                .await
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap().unwrap(), 7);
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+    }
+
+    #[tokio::test]
+    async fn one_connection_holds_at_most_its_share_of_the_gate() {
+        let gate = BlockingGate::new(64);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let conn = Arc::new(ConnContext::new(
+            addr,
+            addr,
+            "lan".into(),
+            "l".into(),
+            || {},
+        ));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..40 {
+            let (g, c, r, p) = (
+                gate.clone(),
+                Arc::clone(&conn),
+                Arc::clone(&running),
+                Arc::clone(&peak),
+            );
+            tasks.push(tokio::spawn(async move {
+                g.run_for(&c, move || {
+                    let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    r.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= CONN_BLOCKING_SHARE);
+        assert!(peak.load(Ordering::SeqCst) >= 2, "the closures did overlap");
+    }
+    #[test]
+    fn authenticate_runs_the_hook_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let ctx = ConnContext::new(addr, addr, "lan".into(), "l".into(), move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(!ctx.is_authenticated());
+        ctx.authenticate();
+        ctx.authenticate();
+        assert!(ctx.is_authenticated());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
