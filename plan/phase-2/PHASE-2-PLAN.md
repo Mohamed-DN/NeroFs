@@ -1,7 +1,7 @@
 # Phase 2 plan — Filesystem core
 
 - Phase / step: 2.0 (`docs/EXECUTION_PLAN.md` §4, "2.0 Phase plan")
-- Document status: **Draft (for owner review at step 2.0)**
+- Document status: **Accepted (2026-12-20, owner step 2.0 approval of Q2-01..Q2-30 and §3 thresholds)**
 - Scope source: `docs/ROADMAP.md` Phase 2 (scope, dependencies, exit criteria E1–E6 below)
 - Inputs: `docs/BACKLOG.md` (Phase 2 parity items, spikes, B-P2-01…13, B-P3-01/02), ADR-0014
   (Proposed) and `plan/phase-2/reports/s07-erase-domain.md`, the design docs listed in each WP,
@@ -32,15 +32,15 @@ Exit criteria of `ROADMAP.md` Phase 2, as numbered in this plan:
 
 | # | Condition | State (2026-12-02) | Evidence or gap | Blocks |
 |---|---|---|---|---|
-| C1 | M1 accepted (A1–A11), owner sign-off, tag `phase-1-exit` | Not met: A6 report, A8 benchmark, exit-commit reruns and owner sign-off pending | `plan/phase-1/reports/m1-evidence.md` "Open before G6" | the mini-beta lane, and through it all of Phase 2 |
-| C2 | Mini-beta lane exit (R-1.8-15) | Not started | `plan/phase-2/MINI-BETA.md` §6 | every WP of this plan |
-| C3 | ADR-0003 Accepted, and its follow-up ADR-0013 (I/O backend default after the benchmark) Accepted | ADR-0003 Accepted; ADR-0013 **does not exist yet** (A8 pending) | `docs/adr/` has no 0013 file | nothing in Phase 2 depends on io_uring; C3 is a `ROADMAP.md` dependency and a G6 item ("no ADR left Proposed") |
-| C4 | ADR-0004 Accepted, including the redb 5 amendment | ADR-0004 Accepted; the amendment (R-1.3-5) awaits the owner | `docs/PROJECT_STATUS.md` §4, owner item 1 | WP-2.1b (schema v2 is written against redb) |
-| C5 | ADR-0006 Accepted | Met (2026-11-29) | `docs/adr/0006-semantic-profiles.md` | — |
-| C6 | ADR-0014 decided (S-07) before any chunk or manifest format is frozen | Proposed, 10 open owner questions | `docs/adr/0014-erase-domains-encryption-and-dedup.md`, S-07 report §5 | WP-2.1a, 2.1b, 2.1c, 2.5d |
-| C7 | The thresholds of §3 accepted | This draft | §3 | G4/G5 evidence of every WP |
-| C8 | The list of "Phase 2" PC rules accepted (Q2-16): today **no PC rule is marked "Phase 2"**, so E3 has no defined content | Gap | §4, §7 item 1 | WP-2.4b, 2.4c, E3 |
-| C9 | Build capacity for parallel lanes (Q2-25): the temporary dev VM was destroyed on 2026-12-02; only the lab VM remains | Owner decision | `plan/phase-1/LEDGER.md` row "Parallel-agent window closed" | §6 parallelism; without it the lanes run one after the other |
+| C1 | M1 accepted (A1–A11), owner sign-off, tag `phase-1-exit` | **Met** (2026-12-11, `R-1.8-22`) | `docs/PROJECT_STATUS.md` §4 | — |
+| C2 | Mini-beta lane exit (R-1.8-15) | **Met** (2026-12-20, merged `31082fc`) | `plan/phase-2/reports/mini-beta-evidence.md` | — |
+| C3 | ADR-0003 Accepted, and its follow-up ADR-0013 Accepted | **Met** (2026-12-03) | `docs/adr/0013-io-backend-default-after-phase-1.md` | — |
+| C4 | ADR-0004 Accepted, including the redb 5 amendment | **Met** (2026-12-11, `R-1.8-22`) | `docs/PROJECT_STATUS.md` §4 item 1 | — |
+| C5 | ADR-0006 Accepted | **Met** (2026-11-29) | `docs/adr/0006-semantic-profiles.md` | — |
+| C6 | ADR-0014 decided (S-07) before any chunk or manifest format is frozen | **Met** (2026-12-20, `R-2.0-2`, amended with Q2-07/Q2-12/Q2-30) | `docs/adr/0014-erase-domains-encryption-and-dedup.md` | — |
+| C7 | The thresholds of §3 accepted | **Met** (2026-12-20, `R-2.0-2`) | §3 | — |
+| C8 | The list of "Phase 2" PC rules accepted (Q2-16) | **Met** (2026-12-20, `R-2.0-2`) | §4 Q2-16 | — |
+| C9 | Build capacity for parallel lanes (Q2-25) | Sequential on `nerofs-lab` (owner authorized temporary VM 250 use) | `plan/DECISIONS.md` `R-2.0-2` | Lanes run sequentially |
 
 ### 1.2 What waits for which owner answer
 

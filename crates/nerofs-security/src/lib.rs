@@ -4,11 +4,15 @@
 
 //! Network gate of NeroFS (ADR-0008): zone classification and listener binding.
 //!
-//! Status: the **network gate** is **Implemented** (WP-MB1): [`Fabric`] and [`StaticFabric`]
-//! classify a peer address, [`NetworkGate`] decides whether a listener may serve that peer and
-//! writes the `audit` event. Authentication providers, the policy engine and the hash-chained
-//! audit log are **Planned** (Phase 3-4, `docs/EXECUTION_PLAN.md`); this crate contains no
-//! placeholder logic for them.
+//! Status:
+//! - The **network gate** is **Implemented** (WP-MB1): [`Fabric`] and [`StaticFabric`] classify a
+//!   peer address, [`NetworkGate`] decides whether a listener may serve that peer and writes the
+//!   `audit` event.
+//! - **Key holders** and the **flat key store** are **Implemented** (WP-2.1a, ADR-0014):
+//!   [`KeyHolder`], [`MemoryKeyHolder`], [`LocalSealedKeyHolder`], [`OpenBaoTransitKeyHolder`],
+//!   and [`FlatKeyStore`].
+//! - Authentication providers, the policy engine and the hash-chained audit log are **Planned**
+//!   (Phase 3-4, `docs/EXECUTION_PLAN.md`); this crate contains no placeholder logic for them.
 //!
 //! The gate takes an [`std::net::IpAddr`] and nothing else, so it cannot read a connection: a
 //! caller classifies the peer address of an accepted socket before it reads any byte (TM-NW-01,
@@ -17,8 +21,15 @@
 
 mod fabric;
 mod gate;
+pub mod keyholder;
+pub mod keystore;
 
 pub use fabric::{Fabric, FabricError, PeerInfo, StaticFabric, ZoneInfo};
 pub use gate::{
     Admission, DENY_LOG_BURST, DENY_LOG_PER_SECOND, DenyReason, ListenerBinding, NetworkGate,
 };
+pub use keyholder::{
+    DestroyReceipt, KeyHolder, KeyHolderCaps, LocalSealedKeyHolder, MemoryKeyHolder, OpenBaoConfig,
+    OpenBaoTransitKeyHolder, OpenBaoTransport,
+};
+pub use keystore::{FlatKeyStore, RollOutcome};

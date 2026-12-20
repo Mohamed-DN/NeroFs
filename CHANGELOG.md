@@ -211,3 +211,18 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - Fixed `aarch64` CI timing flake in `crates/nerofs-advisor/tests/safety.rs`
     (`the_workload_stops_at_the_cap_and_reports_it` now lets the 256 KiB cap stop the workload
     deterministically instead of racing a 1.5 s sleep).
+- 2026-12-20 — Phase 2 Step 2.0 & WP-2.1a (keys, key holders, and chunk envelope):
+  - Accepted `plan/phase-2/PHASE-2-PLAN.md` (`Q2-01..Q2-30` & §3 thresholds, `R-2.0-2`) and
+    `ADR-0014` (amended with `Q2-07` dedup Phase 5, `Q2-12` compression Phase 5, `Q2-30` carve
+    decrypt/re-chunk/re-encrypt). Verified `spikes/s07-erase-domain` (9/9 tests, exits 0).
+  - `nerofs-core`: added `DomainId`, `KeyEpoch`, `WekEpoch`, `ChunkAddress`, `KeyedTag` and pure
+    zero-`unsafe` `crypto` module (`aws-lc-rs`, `blake3 1.8.9`, `zeroize`): HKDF-SHA256 hierarchy
+    (`tag`/`cdc` epoch-invariant per ADR-0014 D2), labeled AEAD derivation, `NFCE` 84-byte chunk
+    envelope codec (AES-256-GCM, downgrade refusal, constant-time tag checks), `NFKS` record codec.
+  - `nerofs-security`: added `KeyHolder` trait (`MemoryKeyHolder`, `LocalSealedKeyHolder` capped
+    at `KeysDeleted`, `OpenBaoTransitKeyHolder` with TLS enforcement and hardened
+    `LabHttpTransport`) and `FlatKeyStore` (`NFKB` versioned snapshots, crash-safe WEK rolling
+    with orphaned-epoch skip-ahead).
+  - Added fuzz targets `chunk_envelope` (733,106 runs / 61 s, 0 crashes) and `key_store_record`
+    (3,546,543 runs / 61 s, 0 crashes), updated `TM-CX-03`/`TM-CX-06`, and resolved all G2 crypto
+    review findings (`plan/phase-2/reports/reviews/wp-2.1a-g2.md`).

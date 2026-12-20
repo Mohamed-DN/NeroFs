@@ -12,11 +12,20 @@ publish.workspace = true
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
 nerofs-core = { path = "../nerofs-core" }
+# OpenBao Transit API JSON payloads (WP-2.1a, Q2-06).
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 # Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
 tracing = "=0.1.44"
+zeroize = "1.9.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# O_NOFOLLOW, directory fsync, and effective-uid checks for local key files (WP-2.1a).
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [dev-dependencies]
 nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
+tempfile = "3.27.0"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["std", "registry"] }
 
 [lints]
