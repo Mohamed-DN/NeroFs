@@ -42,6 +42,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
+use crate::state::{StateConfig, StateManager};
+
 use nerofs_core::durability::Durability;
 use nerofs_core::format::Access;
 use nerofs_core::id::{DatasetId, Generation, InodeId, Lsn};
@@ -448,6 +450,7 @@ where
             .map(|b| decode_limit(&b))
             .transpose()?
             .ok_or_else(|| corrupt("metadata has no inode reservation limit"))?;
+        let state = StateManager::new(Arc::clone(&clock), StateConfig::default());
         let inner = Inner {
             engine,
             journal: GroupCommit::new(journal),
@@ -473,6 +476,7 @@ where
             served: Condvar::new(),
             checkpoints: AtomicU64::new(0),
             retired_segments: AtomicU64::new(0),
+            state,
         };
         Self::start(inner)
     }
@@ -539,6 +543,7 @@ where
         // reports the stored value: the same as the previous boot (G2 N-5). No binary of this lane
         // sets an unknown `ro_compat` bit, so the case cannot arise today.
         let boot = read_boot(&engine.read()?)?;
+        let state = StateManager::new(Arc::clone(&clock), StateConfig::default());
         let inner = Inner {
             engine,
             journal: GroupCommit::new(journal),
@@ -564,6 +569,7 @@ where
             served: Condvar::new(),
             checkpoints: AtomicU64::new(0),
             retired_segments: AtomicU64::new(0),
+            state,
         };
         let vfs = Self::start(inner)?;
         vfs.inner.last_lsn.store(last.get(), Ordering::SeqCst);

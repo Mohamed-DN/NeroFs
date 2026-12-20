@@ -41,6 +41,11 @@ use crate::record::{
     self, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry, Record, Removal, Rename, Replaced,
     Setattr, Unlink, Write,
 };
+use crate::state::{ByteRange, IoMode, ProtocolKind};
+
+fn map_state_conflict(c: &crate::state::StateConflict) -> Error {
+    Error::new(ErrorKind::PermissionDenied, c.to_string())
+}
 
 fn stale(id: InodeId) -> Error {
     Error::new(ErrorKind::Stale, format!("inode {id} does not exist"))
@@ -931,10 +936,24 @@ where
                 "read length above MAX_IO",
             ));
         }
+        self.inner.failures.check_data()?;
+        if len > 0 {
+            // PC-31/PC-32/PC-33: StateManager is a strict leaf lock below overlay/mutation.
+            self.inner
+                .state
+                .check_io(
+                    ino,
+                    ByteRange::bounded(offset, len as u64),
+                    IoMode::Read,
+                    None,
+                    None,
+                    ProtocolKind::NfsV3,
+                )
+                .map_err(|c| map_state_conflict(&c))?;
+        }
         if offset >= inode.size {
             return Ok(Vec::new());
         }
-        self.inner.failures.check_data()?;
         let n = usize::try_from(inode.size - offset)
             .unwrap_or(usize::MAX)
             .min(len);
@@ -1013,6 +1032,18 @@ where
                 ));
             }
             if written > 0 {
+                // PC-31/PC-32/PC-33: StateManager is a strict leaf lock below mutation/overlay.
+                self.inner
+                    .state
+                    .check_io(
+                        ino,
+                        ByteRange::bounded(offset, data.len() as u64),
+                        IoMode::Write,
+                        None,
+                        None,
+                        ProtocolKind::NfsV3,
+                    )
+                    .map_err(|c| map_state_conflict(&c))?;
                 let now = self.inner.clock.now();
                 let mut image = inode;
                 image.size = image.size.max(end);
@@ -1105,6 +1136,21 @@ where
                 Attr::new(ino, &inode)
             } else {
                 check_setattr_rights(p, &inode, &set, flags)?;
+                if let Some(size) = set.size {
+                    // PC-31/PC-32/PC-33: check truncate range [min(old, new), ∞) against locks/shares.
+                    let from = inode.size.min(size);
+                    self.inner
+                        .state
+                        .check_io(
+                            ino,
+                            ByteRange::unbounded(from),
+                            IoMode::Truncate,
+                            None,
+                            None,
+                            ProtocolKind::NfsV3,
+                        )
+                        .map_err(|c| map_state_conflict(&c))?;
+                }
                 let now = self.inner.clock.now();
                 let size_changed = set.size.is_some_and(|s| s != inode.size);
                 let owner_changed = set.uid.is_some() || set.gid.is_some();
@@ -1224,6 +1270,19 @@ where
                         ));
                     }
                     _ => {}
+                }
+                if !want_dir {
+                    self.inner
+                        .state
+                        .check_io(
+                            e.child,
+                            ByteRange::WHOLE_FILE,
+                            IoMode::Delete,
+                            None,
+                            None,
+                            ProtocolKind::NfsV3,
+                        )
+                        .map_err(|c| map_state_conflict(&c))?;
                 }
                 Ok((parent, e, victim))
             })?;
@@ -1386,6 +1445,34 @@ where
                         }
                         _ => {}
                     }
+                }
+                if !moved_is_dir {
+                    self.inner
+                        .state
+                        .check_io(
+                            src.child,
+                            ByteRange::WHOLE_FILE,
+                            IoMode::Rename,
+                            None,
+                            None,
+                            ProtocolKind::NfsV3,
+                        )
+                        .map_err(|c| map_state_conflict(&c))?;
+                }
+                if let Some((d, target)) = &replaced
+                    && target.file_type != FileType::Directory
+                {
+                    self.inner
+                        .state
+                        .check_io(
+                            d.child,
+                            ByteRange::WHOLE_FILE,
+                            IoMode::Delete,
+                            None,
+                            None,
+                            ProtocolKind::NfsV3,
+                        )
+                        .map_err(|c| map_state_conflict(&c))?;
                 }
                 Ok(Some((src_dir, dst_dir, src, moved, replaced)))
             })?;

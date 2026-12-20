@@ -19,8 +19,14 @@ pub mod data_native;
 pub mod model;
 
 pub mod record;
+pub mod state;
 pub mod vfs;
 
+pub use state::{
+    ByteRange, IoMode, LeaseId, LeaseState, LockClass, LockMode, LockOwner, NfsLockEnforcement,
+    OpenId, PendingBreakInfo, ProtocolKind, ShareAccess, ShareMode, StateConfig, StateConflict,
+    StateManager, StateSnapshot,
+};
 pub use vfs::{
     ApplierMode, Attr, DirEntry, DirPage, FailureCause, FileType, Limits, PathConf, SetAttr,
     SetTime, StatFs, Vfs, VfsOptions, VfsStats, WriteReply,
