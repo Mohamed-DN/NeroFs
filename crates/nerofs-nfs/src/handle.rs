@@ -426,6 +426,16 @@ pub fn load_or_create_keys(path: &Path, rng: &mut dyn Rng) -> Result<HandleKeys>
     ))
 }
 
+/// Reads and validates an existing key file at `path` without creating one (R-MB2-47).
+///
+/// # Errors
+///
+/// `Io` for a failed read; `InvalidConfig` if the file breaks a rule or fails to parse.
+#[cfg(unix)]
+pub fn load_keys(path: &Path) -> Result<HandleKeys> {
+    read_key_file(path)
+}
+
 #[cfg(unix)]
 fn read_key_file(path: &Path) -> Result<HandleKeys> {
     // Four lines of 67 bytes fit comfortably in 4096.

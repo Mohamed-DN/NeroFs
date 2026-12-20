@@ -176,14 +176,14 @@ pub fn put_post_op(w: &mut XdrWriter, a: Option<&Attr>, fsid: u64) {
     }
 }
 
-/// Weak cache consistency data: the attributes before and after an operation (RFC 1813 §2.6).
+/// Weak cache consistency data (RFC 1813 §2.6).
 ///
-/// Both are read around the operation, inside the same blocking call. They are exact for a
-/// client's own sequential use and best effort against concurrent writers: the VFS does not
-/// return the parent's attributes from an operation (known gap, PROTOCOL_COMPATIBILITY).
+/// `pre` is omitted (`None`, `pre_op_attr = FALSE` on the wire) rather than read outside the VFS
+/// mutation lock, so concurrent mutations never produce mismatched pre-images (R-MB2-50, PC-60).
+/// `post` is read right after the operation inside the same blocking call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Wcc {
-    /// Before the operation.
+    /// Before the operation (`None` when omitted).
     pub pre: Option<Attr>,
     /// After the operation.
     pub post: Option<Attr>,
@@ -451,5 +451,94 @@ mod tests {
         assert_ne!(v, write_verifier(0x1235, 0x0100));
         assert_ne!(v, write_verifier(0x1234, 0x0101));
         assert_ne!(v, write_verifier(0x1234, 0x0200));
+    }
+
+    /// Hand-computed RFC 1813 `fattr3` (84 bytes) for `attr()` with `fsid = 0x0102030405060708`.
+    const GOLDEN_FATTR: [u8; 84] = [
+        0, 0, 0, 1, // type = NF3REG (1)
+        0, 0, 0x01, 0xa4, // mode = 0o644 (420)
+        0, 0, 0, 2, // nlink = 2
+        0, 0, 0x03, 0xe8, // uid = 1000
+        0, 0, 0, 100, // gid = 100
+        0, 0, 0, 0, 0, 0, 0x10, 0x00, // size = 4096
+        0, 0, 0, 0, 0, 0, 0x10, 0x00, // used = 4096
+        0, 0, 0, 0, 0, 0, 0, 0, // rdev = (0, 0)
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // fsid
+        0, 0, 0, 0, 0, 0, 0, 9, // fileid = 9
+        0, 0, 0, 10, 0, 0, 0, 5, // atime = (10, 5)
+        0, 0, 0, 20, 0, 0, 0, 5, // mtime = (20, 5)
+        0, 0, 0, 30, 0, 0, 0, 5, // ctime = (30, 5)
+    ];
+
+    #[test]
+    fn golden_byte_vectors_for_nfs3_wire_shapes() {
+        let fsid = 0x0102_0304_0506_0708;
+
+        // 1. fattr3 exact bytes.
+        let mut w = XdrWriter::new();
+        put_fattr(&mut w, &attr(), fsid);
+        assert_eq!(w.finish().unwrap(), GOLDEN_FATTR);
+
+        // 2. post_op_attr (present and absent).
+        let mut w = XdrWriter::new();
+        put_post_op(&mut w, Some(&attr()), fsid);
+        let mut expect_post = vec![0, 0, 0, 1];
+        expect_post.extend_from_slice(&GOLDEN_FATTR);
+        assert_eq!(w.finish().unwrap(), expect_post);
+
+        let mut w = XdrWriter::new();
+        put_post_op(&mut w, None, fsid);
+        assert_eq!(w.finish().unwrap(), [0, 0, 0, 0]);
+
+        // 3. wcc_data: absent/absent, absent/present (production shape, R-MB2-50), present/absent.
+        let mut w = XdrWriter::new();
+        put_wcc(&mut w, &Wcc::default(), fsid);
+        assert_eq!(w.finish().unwrap(), [0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let mut w = XdrWriter::new();
+        put_wcc(
+            &mut w,
+            &Wcc {
+                pre: None,
+                post: Some(attr()),
+            },
+            fsid,
+        );
+        let mut expect_wcc = vec![0, 0, 0, 0]; // pre_op_attr = FALSE
+        expect_wcc.extend_from_slice(&expect_post);
+        assert_eq!(w.finish().unwrap(), expect_wcc);
+
+        let mut w = XdrWriter::new();
+        put_wcc(
+            &mut w,
+            &Wcc {
+                pre: Some(attr()),
+                post: None,
+            },
+            fsid,
+        );
+        let expect_pre_only: [u8; 32] = [
+            0, 0, 0, 1, // pre_op_attr = TRUE
+            0, 0, 0, 0, 0, 0, 0x10, 0x00, // size = 4096
+            0, 0, 0, 20, 0, 0, 0, 5, // mtime = (20, 5)
+            0, 0, 0, 30, 0, 0, 0, 5, // ctime = (30, 5)
+            0, 0, 0, 0, // post_op_attr = FALSE
+        ];
+        assert_eq!(w.finish().unwrap(), expect_pre_only);
+
+        // 4. post_op_fh3 (present with padding, absent).
+        let mut w = XdrWriter::new();
+        super::put_post_op_fh(&mut w, Some(b"abcde"));
+        assert_eq!(
+            w.finish().unwrap(),
+            [
+                0, 0, 0, 1, // handle_follows = TRUE
+                0, 0, 0, 5, // len = 5
+                b'a', b'b', b'c', b'd', b'e', 0, 0, 0, // padded to 4-byte boundary
+            ]
+        );
+        let mut w = XdrWriter::new();
+        super::put_post_op_fh(&mut w, None);
+        assert_eq!(w.finish().unwrap(), [0, 0, 0, 0]);
     }
 }

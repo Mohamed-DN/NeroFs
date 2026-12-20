@@ -74,12 +74,14 @@ name = "main"
 journal_dir = "$NERO_DIR/journal"
 metadata_dir = "$NERO_DIR/metadata"
 data_dir = "$NERO_DIR/data"
+root_uid = $(id -u)
+root_gid = $(id -g)
+root_mode = "0755"
 
 [[export]]
 name = "proj"
 dataset = "main"
 zones = ["local"]
-root_squash = false   # first run only: see section 7.2, then remove this line
 TOML
 
 ./target/release/nerofs-server check --config "$NERO_DIR/nerofs.toml"
@@ -90,7 +92,8 @@ sudo mkdir -p /mnt/nerofs
 sudo mount -t nfs -o vers=3,proto=tcp,nolock,port=2049,mountport=2049 127.0.0.1:/proj /mnt/nerofs
 ```
 
-Then give the share to your user once (section 7.2) and use it (section 7.3). To finish:
+Then use the share directly (section 7.3); because `root_uid` and `root_gid` were set when the
+dataset was created, no `root_squash = false` or client-side `chown` is needed. To finish:
 
 ```sh
 sudo umount /mnt/nerofs
@@ -117,8 +120,7 @@ The command line has two commands and one option:
 | `nerofs-server serve --config <PATH>` | Opens the datasets, binds the listeners and serves until SIGTERM or SIGINT. |
 
 A bare `nerofs-server --config <PATH>` is refused with exit status 2: only `serve` starts a
-network service. (The `--help` text still says the NFSv3 file procedures are not implemented; that
-sentence is out of date.)
+network service.
 
 ## 4. Dataset directories and permissions
 
@@ -147,8 +149,9 @@ mkdir -p "$NERO_DIR"/{journal,metadata,data}
 chmod 700 "$NERO_DIR"/{journal,metadata,data}
 ```
 
-`nerofs-server check` does **not** look at the directories; a wrong mode shows up only when you
-run `serve` (section 11).
+`nerofs-server check` checks the dataset directories with the same rules as `serve` (mode, owner,
+separation) and validates `dataset-id` and `nfs-handle-keys` when they already exist. A directory
+that does not exist yet is reported as `will be created`, not as an error.
 
 On the first start the server adds two small files to `metadata_dir`, both mode 600:
 `dataset-id` (the dataset's identity) and `nfs-handle-keys` (the key that signs NFS file
@@ -182,6 +185,9 @@ name = "main"
 journal_dir = "/srv/nerofs/journal"
 metadata_dir = "/srv/nerofs/metadata"
 data_dir = "/srv/nerofs/data"
+root_uid = 1000                # applied once on creation; ignored afterwards
+root_gid = 1000
+root_mode = "0755"
 
 [[export]]                     # what a client can mount
 name = "proj"                  # clients mount /proj
@@ -311,25 +317,18 @@ refused.
   system rpcbind must not already hold it. This was **not tested**; the rpcbind listener is TCP
   only and answers only the lookups of this server's own NFS listener.
 
-### 7.2 First use: give the share to your user (once)
+### 7.2 First use: root owner and mode
 
-A new dataset's root directory is owned by uid 0 with mode 755, so an ordinary user can read it
-but not write. Only uid 0 may change the owner, and with root squash on (the default) a client's
-root is mapped to an unprivileged user and cannot. So the first time:
+A new dataset's root directory is initialized once from `root_uid`, `root_gid` (default `0`) and
+`root_mode` (default `"0755"`, octal permission bits only) on `[[dataset]]`. Changing those fields
+after the dataset already exists is ignored and logged at `warn`. Set `root_uid` and `root_gid` to
+your user's ids when creating the dataset (as the quick start does) so you can write immediately
+with `root_squash = true` (the default) and without a client-side `chown`.
 
-1. Start with `root_squash = false` on the export (the quick start does).
-2. After mounting, change the owner from the client's root:
-
-   ```sh
-   sudo chown "$(id -u):$(id -g)" /mnt/nerofs
-   ```
-
-3. Unmount, stop the server, **delete the `root_squash = false` line** (the default `true` is
-   what you want), start the server and mount again. The owner you set is stored in the dataset
-   and stays.
-
-This is derived from the rules in `CONFIGURATION.md` and the mini-beta work package; it is the
-one step of this guide not yet run end to end (section 12).
+If a dataset was already created with the default owner (`0:0`), you can hand it over once by
+temporarily setting `root_squash = false` on the export, mounting, running
+`sudo chown "$(id -u):$(id -g)" /mnt/nerofs`, unmounting, removing `root_squash = false`, and
+starting the server again.
 
 ### 7.3 Everyday use
 
@@ -455,8 +454,8 @@ Messages below were produced while checking this guide.
 
 | What you see | Cause and fix |
 |---|---|
-| `serve` exits 1: `dataset "main": <dir>: the directory is writable by group or others (mode 775); run chmod go-w on it` | A dataset directory has wrong permissions. `chmod 700` all three. `check` does not catch this. |
-| `serve` exits 1: `<dir>/nfs-handle-keys: the file is accessible by group or others (mode 644); run chmod 600 on it` | Key file permissions. `chmod 600` it. The same rule applies to `dataset-id`. |
+| `check` or `serve` exits 1: `dataset "main": <dir>: the directory is writable by group or others (mode 775); run chmod go-w on it` | A dataset directory has wrong permissions. `chmod 700` all three. |
+| `check` or `serve` exits 1: `<dir>/nfs-handle-keys: the file is accessible by group or others (mode 644); run chmod 600 on it` | Key file permissions. `chmod 600` it. The same rule applies to `dataset-id`. |
 | `serve` exits 1: `listener "nfs-local": cannot bind 127.0.0.1:2049: Address already in use` | Another process holds the port (another NeroFS, or `nfs-kernel-server`). Stop it or change `port` and the client's `port=` and `mountport=`. |
 | `check`: `listener "nfs-local" (nfs) is bound to zone "local", which is not marked trusted` | NFS needs `trusted = true` on every zone of the listener and of its exports. |
 | `check`: `line 27, column 1: unknown field ...` | A misspelt key; the message lists the valid ones. |
@@ -464,22 +463,26 @@ Messages below were produced while checking this guide.
 | `mount.nfs: Connection refused for 127.0.0.1:/proj` | The client looked for the MOUNT port through rpcbind on 111 and found nothing. Add `port=` and `mountport=` (section 7.1) or run the rpcbind listener. |
 | `mount.nfs: Connection reset by peer` | The server closed the connection: the client's address is in no zone bound to the listener. The log shows `zone=unknown ... reason="unknown_zone"` (or `zone_not_bound`). Fix the zone's `cidrs` or the listener's `zones`. |
 | `mount.nfs: mounting host:/nope failed, reason given by server: No such file or directory` | No such export, or one this client's zone may not see (the server answers the same). Log reasons: `no_such_export`, `not_an_export_path` (you asked for `/proj/sub`). |
-| `Permission denied` when you create a file in a fresh mount | The root directory is owned by root, mode 755. Do the one-time steps of section 7.2. |
+| `Permission denied` when you create a file in a fresh mount | The root directory defaults to owner uid 0, mode 755 when `root_uid`/`root_gid` were left at `0`. Set them on creation or see section 7.2. |
 | The mount works without `nolock` but `rpc-statd` and `rpcbind` start on the client | That is the mount helper reacting to a locking-enabled mount. Add `nolock`. |
 | Programs hang on `/mnt/nerofs` after the server stopped | `hard` mount waiting for the server. Start the server again, or `sudo umount -f /mnt/nerofs` (or `-l`). |
 | `showmount -e` says `Program not registered` | There is no rpcbind listener on 111, and `showmount` needs one (section 7.1). Mounting does not. |
 
 ## 12. What was checked
 
-Run on a Linux x86_64 VM (Rust 1.100.1), server and client on the same machine, loopback, against
-the commit this branch was at when the guide was written:
+Run on a Linux x86_64 lab VM (Rust 1.100.1), server and client on the same machine, loopback,
+against the MB-2b fix-round tree:
 
-- Checked as written: build, `--version`, `--help`, dataset directory permissions (775 refused,
-  700 accepted), config write, `check`, `serve`, the log lines in section 6, mount with the section
-  7.1 options on port 2049, `mount` output, listing and `stat` of the mounted root, unmount,
-  SIGTERM shutdown (`aborted=0`), and every error row in section 11 except the `hard` mount hang
-  and the `showmount` row.
-- **Not yet run end to end:** the one-time `chown` of the share root (section 7.2) and the
-  everyday commands of section 7.3, because they need a root-owned `chown` on the client that the
-  check VM did not allow. They follow the documented rules but are unverified.
-- Not tested: the `rpcbind` listener on port 111, the `/etc/fstab` line, Windows and macOS.
+- Checked as written: release build, `--version`, `--help`, `nerofs-server check` on missing dirs
+  (`will be created`, exit 0), bad mode `775` (refused, exit 1), and valid mode `700` (exit 0);
+  `serve` with `root_uid`/`root_gid`/`root_mode` and default `root_squash = true` (no
+  client-side `chown` needed); mount with section 7.1 options (`vers=3,proto=tcp,nolock`,
+  `rsize=1048576,wsize=1048576`); all everyday commands of section 7.3 as an ordinary user
+  (`echo`/`cat`, `mv`, `ln`, `ln -s`/`readlink`, `chmod 640`, `mkdir -p`/`ls`, `rm`/`rmdir`,
+  256 MiB copy + `cmp` identical); unmount and SIGTERM shutdown (`aborted=0`).
+- Observed client behavior for `chmod 0` / `chmod 0111` files: the Linux NFSv3 client denied
+  `cat` (`Permission denied`) via its `ACCESS` check before issuing `READ`, because `ACCESS`
+  deliberately omits `OWNER_OVERRIDE` (`R-MB2-30`). Direct NFSv3 `READ` grants `OWNER_OVERRIDE`
+  and `MAY_EXEC` fallback (`R-MB2-49`, covered by `nerofs-server` integration tests).
+- Not tested in this loopback run: the `rpcbind` listener on port 111, the `/etc/fstab` line,
+  Windows and macOS. Multi-VM LAN interop, `pjdfstest`, and crash-loop checks belong to MB-4.

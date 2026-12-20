@@ -136,12 +136,19 @@ pub trait Dataset: Send + Sync + 'static {
     /// As `Vfs::link`.
     fn link(&self, p: &Principal, ino: InodeId, dir: InodeId, name: &[u8]) -> Result<Attr>;
 
-    /// `Vfs::read`.
+    /// `Vfs::read_with`.
     ///
     /// # Errors
     ///
-    /// As `Vfs::read`.
-    fn read(&self, p: &Principal, ino: InodeId, offset: u64, len: u32) -> Result<Vec<u8>>;
+    /// As `Vfs::read_with`.
+    fn read(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        offset: u64,
+        len: u32,
+        flags: AccessFlags,
+    ) -> Result<Vec<u8>>;
 
     /// `Vfs::write_with`.
     ///
@@ -619,6 +626,15 @@ impl BlockingGate {
             .acquire_owned()
             .await
             .map_err(|_| Error::new(ErrorKind::Io, "blocking gate closed"))?;
+        Self::spawn_with(permit, f).await
+    }
+
+    async fn spawn_with<P, T, F>(permit: P, f: F) -> Result<T>
+    where
+        P: Send + 'static,
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
         tokio::task::spawn_blocking(move || {
             let out = f();
             drop(permit);
@@ -629,8 +645,9 @@ impl BlockingGate {
     }
 
     /// Runs `f` like [`BlockingGate::run`], but first takes one of the connection's own permits
-    /// ([`CONN_BLOCKING_SHARE`] per connection, R-MB2-26 L-5). One connection can therefore hold
-    /// at most that many of the process-wide permits, and the others are not starved behind it.
+    /// ([`CONN_BLOCKING_SHARE`] per connection, R-MB2-26 L-5). Both permits move into the blocking
+    /// closure so cancelling the request future does not release the share while `f` still runs
+    /// (M-2).
     ///
     /// # Errors
     ///
@@ -640,14 +657,15 @@ impl BlockingGate {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let own = conn
-            .gate_share
-            .acquire()
+        let own = Arc::clone(&conn.gate_share)
+            .acquire_owned()
             .await
             .map_err(|_| Error::new(ErrorKind::Io, "blocking gate closed"))?;
-        let out = self.run(f).await;
-        drop(own);
-        out
+        let global = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::new(ErrorKind::Io, "blocking gate closed"))?;
+        Self::spawn_with((own, global), f).await
     }
 }
 
@@ -666,7 +684,7 @@ pub struct ConnContext {
     pub listener: Arc<str>,
     authenticated: AtomicBool,
     auth_wake: Notify,
-    gate_share: Semaphore,
+    gate_share: Arc<Semaphore>,
     on_authenticated: AuthHook,
 }
 
@@ -699,7 +717,7 @@ impl ConnContext {
             listener,
             authenticated: AtomicBool::new(false),
             auth_wake: Notify::new(),
-            gate_share: Semaphore::new(CONN_BLOCKING_SHARE),
+            gate_share: Arc::new(Semaphore::new(CONN_BLOCKING_SHARE)),
             on_authenticated: Box::new(on_authenticated),
         }
     }

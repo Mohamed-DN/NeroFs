@@ -105,6 +105,12 @@ pub struct VfsOptions {
     pub checkpoint_interval: Duration,
     /// Records per lazy engine commit during recovery replay (bounds the write transaction).
     pub recovery_commit_records: usize,
+    /// Owner uid applied once when creating a new dataset root inode (default 0, R-MB2-45).
+    pub root_uid: u32,
+    /// Owner gid applied once when creating a new dataset root inode (default 0, R-MB2-45).
+    pub root_gid: u32,
+    /// Permission bits applied once when creating a new dataset root inode (default `0o755`, R-MB2-45).
+    pub root_mode: u32,
     /// Applier thread or hand-driven applier.
     pub applier: ApplierMode,
 }
@@ -120,6 +126,9 @@ impl Default for VfsOptions {
             checkpoint_bytes: 64 * 1024 * 1024,
             checkpoint_interval: Duration::from_secs(30),
             recovery_commit_records: 4096,
+            root_uid: 0,
+            root_gid: 0,
+            root_mode: 0o755,
             applier: ApplierMode::Thread,
         }
     }

@@ -92,9 +92,11 @@ pub fn create_private_file(path: &Path, contents: &[u8]) -> Result<Created> {
 }
 
 /// Removes the temporary files `.{name}.tmp{pid}` that a writer of `path` left behind when it
-/// crashed between creating the file and linking or removing it (R-MB2-29 N-3). A file of a
-/// process that is still running, and of this process, is left alone. Returns how many were
-/// removed. Failures are ignored: a leftover is clutter, never a reason not to start.
+/// crashed between creating the file and linking or removing it (R-MB2-29 N-3). A file of this
+/// process is left alone; on Linux, `/proc/<pid>` is checked so live writers' temporary files are
+/// kept (on non-Linux Unix without `/proc`, stale files are left in place rather than risk
+/// deleting a live writer's file). Returns how many were removed. Failures are ignored: a leftover
+/// is clutter, never a reason not to start.
 pub fn remove_stale_temp_files(path: &Path) -> usize {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return 0;
@@ -113,16 +115,20 @@ pub fn remove_stale_temp_files(path: &Path) -> usize {
         let Some(pid) = file_name.strip_prefix(&prefix) else {
             continue;
         };
-        if pid.is_empty()
-            || !pid.bytes().all(|b| b.is_ascii_digit())
-            || pid == own
-            || Path::new("/proc").join(pid).exists()
-        {
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) || pid == own {
             continue;
         }
-        if std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
+        #[cfg(target_os = "linux")]
+        {
+            if Path::new("/proc").join(pid).exists() {
+                continue;
+            }
+            if std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = pid;
     }
     removed
 }
@@ -133,6 +139,38 @@ fn open_new(path: &Path) -> std::io::Result<std::fs::File> {
         .create_new(true)
         .mode(0o600)
         .open(path)
+}
+
+/// Checks that `dir` exists, is a real directory (not a symlink or file), is owned by the
+/// effective user, and is not writable by group or others (`mode & 0o022 == 0`).
+///
+/// # Errors
+///
+/// `Io` if the directory cannot be inspected; `InvalidConfig` if it breaks a rule.
+pub fn check_private_dir(dir: &Path) -> Result<()> {
+    let euid = rustix::process::geteuid().as_raw();
+    let dmd = std::fs::symlink_metadata(dir).map_err(|e| io_error("cannot inspect", dir, e))?;
+    if !dmd.file_type().is_dir() {
+        return Err(refused(format!(
+            "{}: must be a directory, not a symlink or file",
+            dir.display()
+        )));
+    }
+    if dmd.uid() != euid {
+        return Err(refused(format!(
+            "{}: the directory is owned by uid {}, not by the user running the server (uid {euid})",
+            dir.display(),
+            dmd.uid()
+        )));
+    }
+    if dmd.mode() & 0o022 != 0 {
+        return Err(refused(format!(
+            "{}: the directory is writable by group or others (mode {:o}); run chmod go-w on it",
+            dir.display(),
+            dmd.mode() & 0o7777
+        )));
+    }
+    Ok(())
 }
 
 /// Reads at most `max_bytes` of the file at `path` as text, after the checks in the module

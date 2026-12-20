@@ -36,7 +36,9 @@ pub use export::{
     BlockingGate, ConnContext, Dataset, Export, ExportTable, MountTable, NfsEndpoint, NodeRef,
     PortTable, Resolved,
 };
-pub use handle::{FileHandle, HandleError, HandleKeys, HandleRegistry, load_or_create_keys};
+pub use handle::{
+    FileHandle, HandleError, HandleKeys, HandleRegistry, load_keys, load_or_create_keys,
+};
 pub use mount::MountProgram;
 pub use nfs::NfsProgram;
 pub use program::{CallCtx, Handling, ProcOutcome, Program, ProgramFuture, RpcService};

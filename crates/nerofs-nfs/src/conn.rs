@@ -36,8 +36,6 @@ pub const POST_AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 pub const PRE_AUTH_BUDGET: usize = 64 * 1024 * 1024;
 /// Bytes read from the socket at a time.
 const READ_CHUNK: usize = 64 * 1024;
-/// Bytes of record marking per fragment header, given back with a finished record.
-const FRAGMENT_HEADER: usize = 4;
 
 /// The process-wide pre-authentication byte budget (R-MB2-27, TM-MP-02). Before a connection has
 /// authenticated, every byte it reads is counted here until its record has been handled; a
@@ -293,7 +291,7 @@ where
 
         // Every complete record waits for a permit before it runs: while all permits are taken
         // nothing more is read, so the client feels TCP back-pressure and nothing is dropped.
-        while let Some(record) = decoder.next_record() {
+        while let Some((record, used)) = decoder.next_record_with_wire_len() {
             let permit = tokio::select! {
                 p = Arc::clone(&permits).acquire_owned() => match p {
                     Ok(p) => p,
@@ -317,9 +315,8 @@ where
             tasks.spawn(async move {
                 let _permit = permit;
                 let handling = service.handle_record(&ctx, &record).await;
-                // The request is done with its bytes: do not hold up to 1 MiB while the reply
-                // waits for a slow writer (M-2).
-                let used = record.len().saturating_add(FRAGMENT_HEADER);
+                // The request is done with its bytes: return the exact wire length (payload plus
+                // every fragment header) so multi-fragment records cannot leak budget (M-1).
                 drop(record);
                 hold.give(used);
                 match handling {

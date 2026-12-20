@@ -236,28 +236,28 @@ mod tests {
     #[test]
     fn most_specific_prefix_wins() {
         let f = StaticFabric::new(&[
-            zone("corp", false, &["10.0.0.0/8"]),
-            zone("lab", true, &["10.1.0.0/16"]),
-            zone("rack", false, &["10.1.2.0/24", "fd00::/8"]),
-            zone("host", true, &["10.1.2.3/32"]),
+            zone("corp", false, &["198.51.100.0/24"]),
+            zone("lab", true, &["198.51.100.0/25"]),
+            zone("rack", false, &["198.51.100.0/28", "2001:db8::/32"]),
+            zone("host", true, &["198.51.100.3/32"]),
         ])
         .unwrap();
-        assert_eq!(name(&f, "10.9.9.9"), "corp");
-        assert_eq!(name(&f, "10.1.9.9"), "lab");
-        assert_eq!(name(&f, "10.1.2.9"), "rack");
-        assert_eq!(name(&f, "10.1.2.3"), "host");
-        assert_eq!(name(&f, "fd12::1"), "rack");
-        assert!(f.classify(&info("10.1.2.3")).trusted);
-        assert!(!f.classify(&info("10.1.2.4")).trusted);
+        assert_eq!(name(&f, "198.51.100.200"), "corp");
+        assert_eq!(name(&f, "198.51.100.64"), "lab");
+        assert_eq!(name(&f, "198.51.100.9"), "rack");
+        assert_eq!(name(&f, "198.51.100.3"), "host");
+        assert_eq!(name(&f, "2001:db8::1"), "rack");
+        assert!(f.classify(&info("198.51.100.3")).trusted);
+        assert!(!f.classify(&info("198.51.100.4")).trusted);
     }
 
     #[test]
     fn order_of_the_tables_does_not_matter() {
-        let a = zone("big", false, &["10.0.0.0/8"]);
-        let b = zone("small", true, &["10.1.0.0/16"]);
+        let a = zone("big", false, &["198.51.100.0/24"]);
+        let b = zone("small", true, &["198.51.100.0/25"]);
         let f1 = StaticFabric::new(&[a.clone(), b.clone()]).unwrap();
         let f2 = StaticFabric::new(&[b, a]).unwrap();
-        for ip in ["10.1.1.1", "10.2.2.2", "11.0.0.1"] {
+        for ip in ["198.51.100.1", "198.51.100.200", "203.0.113.1"] {
             assert_eq!(name(&f1, ip), name(&f2, ip), "{ip}");
         }
     }
@@ -283,7 +283,7 @@ mod tests {
         .unwrap();
         assert_eq!(name(&f, "::ffff:192.0.2.7"), "lan");
         // A mapped peer matches no IPv6 rule, not even ::/0.
-        assert_eq!(name(&f, "::ffff:10.0.0.1"), "unknown");
+        assert_eq!(name(&f, "::ffff:198.51.100.1"), "unknown");
         assert_eq!(name(&f, "2001:db8::1"), "v6");
     }
 
@@ -298,20 +298,21 @@ mod tests {
     #[test]
     fn equal_networks_in_two_zones_are_refused() {
         let e = StaticFabric::new(&[
-            zone("a", false, &["10.0.0.0/8"]),
-            zone("b", false, &["10.0.0.0/8"]),
+            zone("a", false, &["198.51.100.0/24"]),
+            zone("b", false, &["198.51.100.0/24"]),
         ])
         .unwrap_err();
         assert!(matches!(e, FabricError::Ambiguous { .. }), "{e}");
         assert!(e.to_string().contains("ambiguous"), "{e}");
         // The same network twice in one zone is only redundant.
-        let f = StaticFabric::new(&[zone("a", false, &["10.0.0.0/8", "10.0.0.0/8"])]).unwrap();
+        let f = StaticFabric::new(&[zone("a", false, &["198.51.100.0/24", "198.51.100.0/24"])])
+            .unwrap();
         assert_eq!(f.rule_count(), 1);
     }
 
     #[test]
     fn the_name_unknown_is_reserved() {
-        let e = StaticFabric::new(&[zone("unknown", true, &["10.0.0.0/8"])]).unwrap_err();
+        let e = StaticFabric::new(&[zone("unknown", true, &["198.51.100.0/24"])]).unwrap_err();
         assert_eq!(e, FabricError::ReservedName);
     }
 }

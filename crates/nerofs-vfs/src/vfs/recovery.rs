@@ -276,13 +276,16 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
     journal: &mut Journal<D>,
     dataset: DatasetId,
     clock: &dyn Clock,
+    root_uid: u32,
+    root_gid: u32,
+    root_mode: u32,
 ) -> Result<()> {
     let now = clock.now();
     let root_inode = InodeRecord {
         file_type: FileType::Directory,
-        mode: Mode::new(0o755)?,
-        uid: 0,
-        gid: 0,
+        mode: Mode::new(root_mode)?,
+        uid: root_uid,
+        gid: root_gid,
         size: 0,
         nlink: 2,
         generation: Generation::INITIAL,
@@ -336,6 +339,12 @@ fn check_options(o: &VfsOptions) -> Result<()> {
         return Err(Error::new(
             ErrorKind::InvalidConfig,
             "applier batch and recovery commit sizes must be at least 1",
+        ));
+    }
+    if o.root_mode > 0o777 {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!("root_mode 0o{:o} may set permission bits only", o.root_mode),
         ));
     }
     Ok(())
@@ -393,7 +402,32 @@ where
         )?;
         drop(pass1);
         if !initialised {
-            initialise(&*engine, &mut journal, dataset, &*clock)?;
+            initialise(
+                &*engine,
+                &mut journal,
+                dataset,
+                &*clock,
+                options.root_uid,
+                options.root_gid,
+                options.root_mode,
+            )?;
+        } else if let Some(bytes) = engine
+            .read()?
+            .get(&nerofs_metadata::schema::inode_key(InodeId::ROOT))?
+            && let Ok(root) = InodeRecord::decode(&bytes)
+            && (root.uid != options.root_uid
+                || root.gid != options.root_gid
+                || root.mode.get() != options.root_mode)
+        {
+            tracing::warn!(
+                configured_uid = options.root_uid,
+                configured_gid = options.root_gid,
+                configured_mode = format_args!("{:04o}", options.root_mode),
+                existing_uid = root.uid,
+                existing_gid = root.gid,
+                existing_mode = format_args!("{:04o}", root.mode.get()),
+                "dataset root owner/mode already initialized; configured values ignored"
+            );
         }
         let last = journal.last_lsn();
         let applied = engine.read()?.applied_lsn()?;

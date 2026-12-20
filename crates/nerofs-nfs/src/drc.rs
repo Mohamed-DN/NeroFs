@@ -64,6 +64,7 @@ enum State {
 
 #[derive(Debug)]
 struct Entry {
+    ticket_id: u64,
     state: State,
     stored: Instant,
     tick: u64,
@@ -77,6 +78,7 @@ struct Inner {
     per_client: HashMap<IpAddr, usize>,
     reply_bytes: usize,
     tick: u64,
+    next_ticket_id: u64,
     last_sweep: Option<Instant>,
 }
 
@@ -86,19 +88,26 @@ impl Inner {
         self.tick
     }
 
-    fn remove(&mut self, key: &Key) {
-        if let Some(e) = self.entries.remove(key) {
-            self.lru.remove(&e.tick);
-            if let State::Done(reply) = &e.state {
-                self.reply_bytes = self.reply_bytes.saturating_sub(reply.len());
-            }
-            if let Some(n) = self.per_client.get_mut(&key.client) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    self.per_client.remove(&key.client);
-                }
+    fn next_ticket(&mut self) -> u64 {
+        self.next_ticket_id = self.next_ticket_id.wrapping_add(1);
+        self.next_ticket_id
+    }
+
+    fn remove(&mut self, key: &Key) -> bool {
+        let Some(e) = self.entries.remove(key) else {
+            return false;
+        };
+        self.lru.remove(&e.tick);
+        if let State::Done(reply) = &e.state {
+            self.reply_bytes = self.reply_bytes.saturating_sub(reply.len());
+        }
+        if let Some(n) = self.per_client.get_mut(&key.client) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.per_client.remove(&key.client);
             }
         }
+        true
     }
 
     fn sweep(&mut self, now: Instant) {
@@ -108,10 +117,15 @@ impl Inner {
             return;
         }
         self.last_sweep = Some(now);
+        // `InProgress` entries never expire (R-MB2-48): they stay until their ticket finishes or
+        // drops so a slow call cannot run twice.
         let expired: Vec<Key> = self
             .entries
             .iter()
-            .filter(|(_, e)| now.saturating_duration_since(e.stored) >= EXPIRY)
+            .filter(|(_, e)| {
+                matches!(e.state, State::Done(_))
+                    && now.saturating_duration_since(e.stored) >= EXPIRY
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for k in expired {
@@ -120,19 +134,21 @@ impl Inner {
     }
 
     /// Evicts the least recently used `Done` entry (of `client` when given). `false` when there
-    /// is none.
+    /// is none. Always pops the chosen LRU tick so a stale tick cannot spin the loop.
     fn evict_one(&mut self, client: Option<IpAddr>) -> bool {
-        let victim = self
-            .lru
-            .values()
-            .find(|k| client.is_none_or(|c| k.client == c))
-            .cloned();
-        match victim {
-            Some(k) => {
-                self.remove(&k);
-                true
+        loop {
+            let victim = self
+                .lru
+                .iter()
+                .find(|(_, k)| client.is_none_or(|c| k.client == c))
+                .map(|(&tick, k)| (tick, k.clone()));
+            let Some((tick, key)) = victim else {
+                return false;
+            };
+            self.lru.remove(&tick);
+            if self.remove(&key) {
+                return true;
             }
-            None => false,
         }
     }
 }
@@ -167,6 +183,7 @@ pub enum Begin {
 pub struct Ticket {
     drc: Option<Arc<Drc>>,
     key: Key,
+    id: u64,
 }
 
 impl Drc {
@@ -219,39 +236,49 @@ impl Drc {
         let mut g = self.lock();
         g.sweep(now);
         if let Some(e) = g.entries.get(&key) {
-            if now.saturating_duration_since(e.stored) < EXPIRY {
-                match &e.state {
-                    State::InProgress => return Begin::InProgress,
-                    State::Done(reply) => {
-                        let reply = Arc::clone(reply);
-                        let old = e.tick;
-                        let tick = g.next_tick();
-                        g.lru.remove(&old);
-                        g.lru.insert(tick, key.clone());
-                        if let Some(e) = g.entries.get_mut(&key) {
-                            e.tick = tick;
-                        }
-                        return Begin::Duplicate(reply);
+            match &e.state {
+                State::InProgress => return Begin::InProgress,
+                State::Done(reply) if now.saturating_duration_since(e.stored) < EXPIRY => {
+                    let reply = Arc::clone(reply);
+                    let old = e.tick;
+                    let tick = g.next_tick();
+                    g.lru.remove(&old);
+                    g.lru.insert(tick, key.clone());
+                    if let Some(e) = g.entries.get_mut(&key) {
+                        e.tick = tick;
                     }
+                    return Begin::Duplicate(reply);
+                }
+                State::Done(_) => {
+                    g.remove(&key);
                 }
             }
-            g.remove(&key);
         }
         // Make room: by count, then by this client's share.
         while g.entries.len() >= MAX_ENTRIES {
             if !g.evict_one(None) {
-                return Begin::Execute(Ticket { drc: None, key });
+                return Begin::Execute(Ticket {
+                    drc: None,
+                    key,
+                    id: 0,
+                });
             }
         }
         while g.per_client.get(&key.client).copied().unwrap_or(0) >= MAX_PER_CLIENT {
             if !g.evict_one(Some(key.client)) {
-                return Begin::Execute(Ticket { drc: None, key });
+                return Begin::Execute(Ticket {
+                    drc: None,
+                    key,
+                    id: 0,
+                });
             }
         }
         let tick = g.next_tick();
+        let ticket_id = g.next_ticket();
         g.entries.insert(
             key.clone(),
             Entry {
+                ticket_id,
                 state: State::InProgress,
                 stored: now,
                 tick,
@@ -262,6 +289,7 @@ impl Drc {
         Begin::Execute(Ticket {
             drc: Some(Arc::clone(self)),
             key,
+            id: ticket_id,
         })
     }
 }
@@ -275,18 +303,34 @@ impl Ticket {
 
     /// Stores `reply` for retransmissions (a reply over [`MAX_REPLY`] is not stored and the entry
     /// goes away).
-    pub fn finish(mut self, reply: &[u8]) {
+    pub fn finish(self, reply: &[u8]) {
+        self.finish_at(reply, Instant::now());
+    }
+
+    fn finish_at(mut self, reply: &[u8], now: Instant) {
         let Some(drc) = self.drc.take() else {
             return;
         };
         let mut g = drc.lock();
+        if !g
+            .entries
+            .get(&self.key)
+            .is_some_and(|e| e.ticket_id == self.id)
+        {
+            return;
+        }
         if reply.len() > MAX_REPLY {
             g.remove(&self.key);
             return;
         }
         while g.reply_bytes.saturating_add(reply.len()) > MAX_REPLY_BYTES {
             if !g.evict_one(None) {
-                g.remove(&self.key);
+                if g.entries
+                    .get(&self.key)
+                    .is_some_and(|e| e.ticket_id == self.id)
+                {
+                    g.remove(&self.key);
+                }
                 return;
             }
         }
@@ -297,17 +341,36 @@ impl Ticket {
         let Some(e) = g.entries.get_mut(&key) else {
             return;
         };
+        if e.ticket_id != self.id {
+            return;
+        }
+        let old_tick = e.tick;
+        let old_bytes = match &e.state {
+            State::Done(old) => old.len(),
+            State::InProgress => 0,
+        };
         e.state = State::Done(stored);
+        e.stored = now;
         e.tick = tick;
+        g.lru.remove(&old_tick);
         g.lru.insert(tick, key);
-        g.reply_bytes = g.reply_bytes.saturating_add(bytes);
+        g.reply_bytes = g
+            .reply_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(bytes);
     }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
         if let Some(drc) = self.drc.take() {
-            drc.lock().remove(&self.key);
+            let mut g = drc.lock();
+            if g.entries
+                .get(&self.key)
+                .is_some_and(|e| e.ticket_id == self.id)
+            {
+                g.remove(&self.key);
+            }
         }
     }
 }
@@ -471,5 +534,27 @@ mod tests {
         }
         assert!(drc.reply_bytes() <= MAX_REPLY_BYTES);
         assert!(drc.len() >= MAX_REPLY_BYTES / MAX_REPLY - 1);
+    }
+
+    #[test]
+    fn in_progress_entries_do_not_expire_and_per_client_eviction_terminates() {
+        let drc = Arc::new(Drc::new());
+        let t0 = Instant::now();
+        let t1 = execute(drc.begin_at(key(1, 1), t0));
+        // Advance past EXPIRY: the in-progress call must not be swept or replaced.
+        let later = t0 + EXPIRY + Duration::from_secs(60);
+        assert!(matches!(drc.begin_at(key(1, 1), later), Begin::InProgress));
+        // Finishing the original ticket caches the reply once and stamps `stored` at completion.
+        t1.finish_at(b"slow-reply", later);
+        match drc.begin_at(key(1, 1), later) {
+            Begin::Duplicate(r) => assert_eq!(&*r, b"slow-reply"),
+            other => unreachable!("expected Duplicate, got {other:?}"),
+        }
+        // Fill the per-client cap and evict well past MAX_PER_CLIENT: must terminate cleanly.
+        for xid in 2..=u32::try_from(MAX_PER_CLIENT * 2 + 10).unwrap_or(0) {
+            execute(drc.begin_at(key(1, xid), later)).finish_at(b"ok", later);
+        }
+        assert_eq!(drc.len(), MAX_PER_CLIENT);
+        assert_eq!(drc.reply_bytes(), MAX_PER_CLIENT * 2);
     }
 }

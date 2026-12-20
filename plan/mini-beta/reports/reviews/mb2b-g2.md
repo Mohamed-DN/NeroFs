@@ -248,3 +248,22 @@ Finding counts: Critical 0, Important 3, Minor 5, Nit 5.
   - Other kernel versions may number the lines differently. The `__nfsd_open` comment and the `nfsd_permission` logic are long-standing.
 - I did not trace whether a real MB-3 journal sync failure increments `failures.events()` for every failure kind. That belongs to MB-3, which was approved.
 - The timing of the I-1 trigger (an operation running longer than 120 s) is inferred from the code. No reproduction was run.
+
+---
+
+## Re-review after fix round (2026-12-20, independent read-only reviewer)
+
+- **Reviewer verdict:** Changes requested *(Minor only — 0 Critical, 0 Important)*; all Important findings (`I-1..I-3`), usability rulings (`R-MB2-45..47`, `R-MB2-52`), `M-1`, `M-2`, `M-4`, `M-5(b)`, and `N-1..N-5` **PASS**.
+- **Two remaining Minors and three Nits fixed immediately after re-review:**
+  - Minor 1 (`M-3`): swept remaining private prefixes in `crates/nerofs-core/src/net.rs` tests to RFC 5737/3849 ranges.
+  - Minor 2 (`M-5a`): added `golden_success_reply_vectors_for_all_nfs3_shapes` in `crates/nerofs-nfs/src/nfs.rs` verifying exact hand-computed RFC 1813 bytes for `CREATE`, `READ`, `WRITE`, `RENAME`, `LINK`, `FSSTAT`, `FSINFO`, `PATHCONF`, and `READDIR`.
+  - Nit 1 (`secure_file.rs`): gated the `remove_file` block under `#[cfg(target_os = "linux")]` to avoid unreachable code off Linux.
+  - Nit 2 (`nfs3.rs`): corrected comment `present/present` -> `present/absent`.
+  - Nit 3 (`docs/USER_GUIDE.md`): updated lines 458 and 466 for `check` and `root_uid`/`root_gid` defaults.
+- **Re-verification:** targeted G1 run on `nerofs-lab` passed (`fmt`, `clippy`, `clippy --all-features`, `cargo test --locked -p nerofs-core -p nerofs-nfs`, `check-headers` 131, `check-unsafe` 121/1, `check-crate-graph` 9, `shellcheck`).
+- **Fuzz smoke (`nerofs-lab`, `cargo +nightly fuzz run`, 120s each, 0 crashes):**
+  - `nfs3_args`: 940,502 runs (7,772 exec/s, 634 new units, 448 MB RSS) — fixed `Dataset::read` 6-arg `AccessFlags` signature caught by this run
+  - `rpc_call`: 2,017,892 runs (16,676 exec/s, 1,247 new units, 507 MB RSS)
+  - `mount3_args`: 14,034,347 runs (115,986 exec/s, 73 new units, 531 MB RSS)
+  - `rpcbind_args`: 9,030,489 runs (74,632 exec/s, 74 new units, 516 MB RSS)
+  - `vfs_record_decode`: 6,788,456 runs (56,102 exec/s, 497 new units, 520 MB RSS)

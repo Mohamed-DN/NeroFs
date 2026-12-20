@@ -1348,3 +1348,37 @@ fn replay_refuses_a_record_above_the_data_stores_limit_before_the_host() {
     let v = s.open_limited(manual_options(), Some(4000)).unwrap();
     assert_eq!(v.getattr(f).unwrap().size, 4000);
 }
+
+#[test]
+fn root_owner_and_mode_apply_only_on_initial_creation() {
+    let s = Stack::new();
+    let opts = VfsOptions {
+        root_uid: 1000,
+        root_gid: 1001,
+        root_mode: 0o750,
+        ..manual_options()
+    };
+    let v = s.open(opts).unwrap();
+    let r = v.getattr(ROOT).unwrap();
+    assert_eq!((r.uid, r.gid, r.mode), (1000, 1001, 0o750));
+    drop(v);
+
+    // Reopening with different configured values keeps the initialized root inode unchanged.
+    let later = VfsOptions {
+        root_uid: 2000,
+        root_gid: 2002,
+        root_mode: 0o700,
+        ..manual_options()
+    };
+    let v2 = s.open(later).unwrap();
+    let r2 = v2.getattr(ROOT).unwrap();
+    assert_eq!((r2.uid, r2.gid, r2.mode), (1000, 1001, 0o750));
+    drop(v2);
+
+    // Non-permission bits are refused.
+    let bad = VfsOptions {
+        root_mode: 0o4755,
+        ..manual_options()
+    };
+    assert_eq!(s.open(bad).unwrap_err().kind(), ErrorKind::InvalidConfig);
+}

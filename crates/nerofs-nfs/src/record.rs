@@ -59,7 +59,7 @@ pub struct RecordDecoder {
     state: State,
     record: Vec<u8>,
     fragments: usize,
-    ready: VecDeque<Vec<u8>>,
+    ready: VecDeque<(Vec<u8>, usize)>,
     completed: u64,
     max_record: usize,
     failed: Option<RecordError>,
@@ -159,7 +159,11 @@ impl RecordDecoder {
     fn end_fragment(&mut self, last: bool) {
         self.state = State::Header { have: 0 };
         if last {
-            self.ready.push_back(std::mem::take(&mut self.record));
+            let payload = std::mem::take(&mut self.record);
+            let wire_len = payload
+                .len()
+                .saturating_add(self.fragments.saturating_mul(4));
+            self.ready.push_back((payload, wire_len));
             self.fragments = 0;
             self.completed = self.completed.saturating_add(1);
         }
@@ -180,6 +184,12 @@ impl RecordDecoder {
 
     /// The next complete record, if any.
     pub fn next_record(&mut self) -> Option<Vec<u8>> {
+        self.next_record_with_wire_len().map(|(bytes, _)| bytes)
+    }
+
+    /// The next complete record together with the exact wire bytes it consumed (payload plus 4
+    /// bytes per fragment header, M-1).
+    pub fn next_record_with_wire_len(&mut self) -> Option<(Vec<u8>, usize)> {
         self.ready.pop_front()
     }
 
@@ -255,7 +265,10 @@ mod tests {
         bytes.extend(fragment(true, b""));
         let mut d = RecordDecoder::new();
         d.push(&bytes).unwrap();
-        assert_eq!(d.next_record().unwrap(), b"abcd");
+        assert_eq!(
+            d.next_record_with_wire_len().unwrap(),
+            (b"abcd".to_vec(), bytes.len())
+        );
         assert!(!d.has_partial_record());
     }
 

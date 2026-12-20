@@ -29,7 +29,7 @@ mod server;
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };
-pub use datasets::{DATASET_ID_FILE, OpenDataset, RealEngine, RealVfs};
+pub use datasets::{DATASET_ID_FILE, OpenDataset, RealEngine, RealVfs, check_datasets};
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
 pub use nfs_stack::{NfsHandler, NfsStack};
 pub use server::{

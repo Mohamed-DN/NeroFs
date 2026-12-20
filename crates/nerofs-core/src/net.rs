@@ -203,11 +203,10 @@ mod tests {
     fn valid_prefixes_round_trip() {
         for text in [
             "0.0.0.0/0",
-            "10.0.0.0/8",
             "192.0.2.0/24",
             "192.0.2.7/32",
             "::/0",
-            "fd00::/8",
+            "2001:db8::/32",
             "fe80::/10",
             "2001:db8::1/128",
         ] {
@@ -224,18 +223,18 @@ mod tests {
             ("192.0.2.0/ 8", "not a prefix length"),
             ("192.0.2.0/+8", "not a prefix length"),
             ("192.0.2.0/-1", "not a prefix length"),
-            ("10.0.0.0/08", "not a prefix length"),
-            ("10.0.0.0/00", "not a prefix length"),
+            ("192.0.2.0/08", "not a prefix length"),
+            ("192.0.2.0/00", "not a prefix length"),
             ("192.0.2.0/33", "larger than 32"),
             ("::/129", "larger than 128"),
             ("192.0.2.5/24", "host bits"),
-            ("fd00::1/8", "host bits"),
+            ("2001:db8::1/32", "host bits"),
             ("fe80::1%eth0/64", "zone ids"),
-            ("::ffff:10.0.0.0/104", "IPv4-mapped"),
+            ("::ffff:192.0.2.0/120", "IPv4-mapped"),
             ("::ffff:0:0/96", "IPv4-mapped"),
             ("example.com/24", "not an IP address"),
             ("/24", "not an IP address"),
-            ("10.0.0.0/8/8", "not a prefix length"),
+            ("192.0.2.0/24/8", "not a prefix length"),
             ("", "no prefix length"),
         ];
         for (text, reason) in cases {

@@ -158,7 +158,7 @@ impl Dataset for FakeDataset {
         no()
     }
 
-    fn read(&self, _: &Principal, _: InodeId, _: u64, _: u32) -> Result<Vec<u8>> {
+    fn read(&self, _: &Principal, _: InodeId, _: u64, _: u32, _: AccessFlags) -> Result<Vec<u8>> {
         no()
     }
 
@@ -1183,7 +1183,29 @@ async fn idle_peers_cannot_hold_more_than_the_budget() {
         });
         conns.push((writer, done, shutdown));
     }
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Poll until the budget stops dropping (and at least 192 KiB is held), instead of a fixed
+    // sleep that can flake on a loaded CI runner (M-4).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut last = budget.available();
+    let mut stable = 0u8;
+    loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let avail = budget.available();
+        let held = budget.total() - avail;
+        if avail == last && held >= 192 * 1024 {
+            stable += 1;
+            if stable >= 4 {
+                break;
+            }
+        } else {
+            stable = 0;
+        }
+        last = avail;
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pre-auth budget to fill; held={held}"
+        );
+    }
     // Ten peers want 1000 KiB; the budget is 256 KiB. The server read about the budget and no
     // more: at most two peers got all of their 100 KiB through, and the budget is nearly full.
     let done_sending = sent.load(Ordering::SeqCst);
@@ -1192,7 +1214,7 @@ async fn idle_peers_cannot_hold_more_than_the_budget() {
         "{done_sending} peers got their bytes through"
     );
     let held = budget.total() - budget.available();
-    assert!(held >= 192 * 1024, "only {held} bytes held");
+    assert!(held <= budget.total() && held >= 192 * 1024, "held {held}");
     // A peer whose bytes do not fit, or whose record does not complete, is closed at the record
     // deadline, and everything it held goes back.
     for (writer, done, _shutdown) in conns {
@@ -1220,6 +1242,34 @@ async fn an_authenticated_connection_is_not_counted_and_small_calls_give_their_b
     let big = call(4, MOUNT, 3, 0, &vec![0u8; 512 * 1024]);
     assert_eq!(ask(&mut c, &big).await, accepted_error(4, 4, &[]));
     assert_eq!(budget.available(), budget.total());
+}
+
+#[tokio::test]
+async fn multi_fragment_records_return_all_fragment_headers_while_pipelining() {
+    let f = fixture();
+    let budget = Arc::new(PreAuthBudget::new(64 * 1024));
+    let mut c = connect(&f.nfs, "lan", budget_opts(&budget), 64 * 1024);
+    // Send a 40-fragment NFS NULL call plus 1 byte of a partial next record in one write so the
+    // connection keeps a partial record buffered (M-1: `give_all` does not run).
+    let call_bytes = encode_call(7, NFS, 3, 0, (0, &[]), &[]);
+    let mut framed = Vec::new();
+    for (i, chunk) in call_bytes.chunks(1).enumerate() {
+        let last = i + 1 == call_bytes.len();
+        let mark = 1u32 | if last { 0x8000_0000 } else { 0 };
+        framed.extend_from_slice(&mark.to_be_bytes());
+        framed.extend_from_slice(chunk);
+    }
+    framed.push(0x80);
+    c.client.write_all(&framed).await.unwrap();
+    let reply = read_record(&mut c.client).await;
+    assert_eq!(success_results(&reply, 7), Vec::<u8>::new());
+    // Wait briefly until the handler task releases its hold, then only the 1 buffered byte stays.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while budget.total() - budget.available() > 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(budget.total() - budget.available(), 1);
 }
 // ---------------------------------------------------------------------------------------------
 // R-MB2-20: handles are bound to their export; L-6: GETADDR names the listener's own address
@@ -1523,10 +1573,10 @@ async fn the_commit_verifier_follows_the_boot_nonce_the_epoch_and_a_failed_sync(
     assert_ne!(v3, v2);
 
     // After a sync failure the dataset is read-only: COMMIT answers ROFS (30) with no verifier
-    // and the wcc_data of the file.
+    // and the wcc_data of the file (pre_op_attr FALSE + post_op_attr).
     f.dataset.sync_fails.store(true, Ordering::SeqCst);
     let reply = commit(&f, &mut c, 5).await;
     assert_eq!(commit_verifier(&reply), (30, None));
-    // 4 (status) + wcc_data with both attributes: 4 + 24 + 4 + 84.
-    assert_eq!(reply.len(), 4 + 4 + 24 + 4 + 84);
+    // 4 (status) + wcc_data (pre FALSE = 4 + post_op_attr = 4 + 84).
+    assert_eq!(reply.len(), 4 + 4 + 4 + 84);
 }

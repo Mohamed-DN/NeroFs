@@ -218,6 +218,9 @@ const fn default_pre_auth_idle_timeout_secs() -> u32 {
     DEFAULT_PRE_AUTH_IDLE_TIMEOUT_SECS
 }
 
+/// Default permission bits for a newly created dataset's root directory (R-MB2-45).
+pub const DEFAULT_ROOT_MODE: u32 = 0o755;
+
 /// A `[[dataset]]` table: the three directories of one dataset (`DEPLOYMENT_ARCHITECTURE.md` §2.1).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -231,6 +234,50 @@ pub struct DatasetConfig {
     pub metadata_dir: PathBuf,
     /// Data directory (absolute).
     pub data_dir: PathBuf,
+    /// Owner uid applied once when the dataset is created (default 0; ignored afterwards, R-MB2-45).
+    #[serde(default)]
+    pub root_uid: u32,
+    /// Owner gid applied once when the dataset is created (default 0; ignored afterwards, R-MB2-45).
+    #[serde(default)]
+    pub root_gid: u32,
+    /// Octal mode applied once when the dataset is created (default `"0755"`; permission bits only,
+    /// ignored afterwards, R-MB2-45).
+    #[serde(default = "default_root_mode")]
+    pub root_mode: String,
+}
+
+impl DatasetConfig {
+    /// Parsed permission bits for `root_mode` (falls back to [`DEFAULT_ROOT_MODE`] only if
+    /// unvalidated).
+    #[must_use]
+    pub fn root_mode_bits(&self) -> u32 {
+        parse_root_mode(&self.root_mode).unwrap_or(DEFAULT_ROOT_MODE)
+    }
+}
+
+fn default_root_mode() -> String {
+    "0755".to_owned()
+}
+
+/// Parses a dataset `root_mode` octal string: 3 or 4 ASCII octal digits representing permission
+/// bits only (`0..=0o777`).
+fn parse_root_mode(s: &str) -> Result<u32, ConfigError> {
+    if !(3..=4).contains(&s.len()) || !s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err(ConfigError::new(format!(
+            "root_mode \"{s}\" must be 3 or 4 octal digits (e.g. \"0755\")"
+        )));
+    }
+    let bits = u32::from_str_radix(s, 8).map_err(|_| {
+        ConfigError::new(format!(
+            "root_mode \"{s}\" must be 3 or 4 octal digits (e.g. \"0755\")"
+        ))
+    })?;
+    if bits > 0o777 {
+        return Err(ConfigError::new(format!(
+            "root_mode \"{s}\" may set permission bits only (0000 to 0777)"
+        )));
+    }
+    Ok(bits)
 }
 
 /// An `[[export]]` table: a directory of a dataset offered to NFS clients (R-MB2-13).
@@ -745,6 +792,8 @@ fn validate_datasets(datasets: &[DatasetConfig]) -> Result<(), ConfigError> {
             }
             dirs.push((label, dir));
         }
+        parse_root_mode(&d.root_mode)
+            .map_err(|e| ConfigError::new(format!("dataset \"{}\": {}", d.name, e.message())))?;
     }
     Ok(())
 }
@@ -1033,7 +1082,7 @@ config_version = 2
 [[zone]]
 name = \"lan\"
 trusted = true
-cidrs = [\"192.0.2.0/24\", \"fd00::/8\"]
+cidrs = [\"192.0.2.0/24\", \"2001:db8::/32\"]
 
 [[zone]]
 name = \"guest\"
@@ -1123,7 +1172,7 @@ data_dir = \"/srv/nerofs/data/main\"
     #[test]
     fn schema_one_with_new_tables_says_to_bump_the_version() {
         for table in [
-            "[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.0/8\"]\n",
+            "[[zone]]\nname = \"a\"\ncidrs = [\"192.0.2.0/24\"]\n",
             "[[listener]]\nname = \"a\"\n",
             "[[dataset]]\nname = \"a\"\n",
         ] {
@@ -1139,7 +1188,7 @@ data_dir = \"/srv/nerofs/data/main\"
     #[test]
     fn unknown_keys_in_the_new_tables_are_rejected_with_their_line() {
         let e = Config::from_toml_str(&v2(
-            "[[zone]]\nname = \"lan\"\ncidrs = [\"10.0.0.0/8\"]\ntrustd = true\n",
+            "[[zone]]\nname = \"lan\"\ncidrs = [\"192.0.2.0/24\"]\ntrustd = true\n",
         ))
         .unwrap_err();
         assert_eq!(e.line(), Some(5), "{e}");
@@ -1198,7 +1247,7 @@ data_dir = \"/srv/nerofs/data/main\"
     #[test]
     fn an_nfs_listener_on_a_zone_that_is_not_trusted_is_refused() {
         let e = refused(
-            "[[zone]]\nname = \"guest\"\ncidrs = [\"10.0.0.0/8\"]\n[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = [\"guest\"]\n",
+            "[[zone]]\nname = \"guest\"\ncidrs = [\"198.51.100.0/24\"]\n[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = [\"guest\"]\n",
         );
         assert!(
             e.contains("not marked trusted") && e.contains("ADR-0008"),
@@ -1206,7 +1255,7 @@ data_dir = \"/srv/nerofs/data/main\"
         );
         // One untrusted zone among trusted ones is enough to refuse.
         let e = refused(&format!(
-            "{TRUSTED_ZONE}[[zone]]\nname = \"guest\"\ncidrs = [\"10.0.0.0/8\"]\n[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = [\"lan\", \"guest\"]\n"
+            "{TRUSTED_ZONE}[[zone]]\nname = \"guest\"\ncidrs = [\"198.51.100.0/24\"]\n[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"::1\"\nport = 1\nzones = [\"lan\", \"guest\"]\n"
         ));
         assert!(e.contains("\"guest\""), "{e}");
     }
@@ -1214,13 +1263,16 @@ data_dir = \"/srv/nerofs/data/main\"
     #[test]
     fn equal_prefixes_in_different_zones_are_refused() {
         let e = refused(
-            "[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.0/8\"]\n[[zone]]\nname = \"b\"\ncidrs = [\"10.0.0.0/8\"]\n",
+            "[[zone]]\nname = \"a\"\ncidrs = [\"198.51.100.0/24\"]\n[[zone]]\nname = \"b\"\ncidrs = [\"198.51.100.0/24\"]\n",
         );
-        assert!(e.contains("ambiguous") && e.contains("10.0.0.0/8"), "{e}");
+        assert!(
+            e.contains("ambiguous") && e.contains("198.51.100.0/24"),
+            "{e}"
+        );
         // Different lengths nest legitimately (the longer prefix wins), and the same prefix twice
         // in one zone is only redundant.
         Config::from_toml_str(&v2(
-            "[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.0/8\", \"10.0.0.0/8\"]\n[[zone]]\nname = \"b\"\ncidrs = [\"10.1.0.0/16\"]\n",
+            "[[zone]]\nname = \"a\"\ncidrs = [\"198.51.100.0/24\", \"198.51.100.0/24\"]\n[[zone]]\nname = \"b\"\ncidrs = [\"198.51.100.128/25\"]\n",
         ))
         .unwrap();
         // The same bits in different families are different networks.
@@ -1249,22 +1301,22 @@ data_dir = \"/srv/nerofs/data/main\"
             "a".repeat(33).as_str(),
         ] {
             let e = refused(&format!(
-                "[[zone]]\nname = \"{bad}\"\ncidrs = [\"10.0.0.0/8\"]\n"
+                "[[zone]]\nname = \"{bad}\"\ncidrs = [\"192.0.2.0/24\"]\n"
             ));
             assert!(e.contains("name"), "{bad:?}: {e}");
         }
         Config::from_toml_str(&v2(&format!(
-            "[[zone]]\nname = \"{}\"\ncidrs = [\"10.0.0.0/8\"]\n",
+            "[[zone]]\nname = \"{}\"\ncidrs = [\"192.0.2.0/24\"]\n",
             "a".repeat(32)
         )))
         .unwrap();
         let e = refused(
-            "[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.0/8\"]\n[[zone]]\nname = \"a\"\ncidrs = [\"11.0.0.0/8\"]\n",
+            "[[zone]]\nname = \"a\"\ncidrs = [\"192.0.2.0/24\"]\n[[zone]]\nname = \"a\"\ncidrs = [\"198.51.100.0/24\"]\n",
         );
         assert!(e.contains("used twice"), "{e}");
         let e = refused("[[zone]]\nname = \"a\"\ncidrs = []\n");
         assert!(e.contains("cidrs must list"), "{e}");
-        let e = refused("[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.1/8\"]\n");
+        let e = refused("[[zone]]\nname = \"a\"\ncidrs = [\"192.0.2.1/24\"]\n");
         assert!(e.contains("host bits"), "{e}");
     }
 
@@ -1299,6 +1351,7 @@ cidrs = [\"{cidr}\"]
             .unwrap();
         }
         for cidr in [
+            // `fd00::/8` (ULA) is tested explicitly as a non-link-local IPv6 prefix.
             "fd00::/8",
             "fec0::/10",
             "169.253.0.0/16",
@@ -1319,11 +1372,11 @@ cidrs = [\"{cidr}\"]
     #[test]
     fn counts_are_bounded() {
         let zones: String = (0..65)
-            .map(|i| format!("[[zone]]\nname = \"z{i}\"\ncidrs = [\"10.{i}.0.0/16\"]\n"))
+            .map(|i| format!("[[zone]]\nname = \"z{i}\"\ncidrs = [\"2001:db8:{i:x}::/48\"]\n"))
             .collect();
         assert!(refused(&zones).contains("limit is 64"));
         let cidrs = (0..257)
-            .map(|i| format!("\"10.{}.{}.0/24\"", i / 256, i % 256))
+            .map(|i| format!("\"2001:db8:{i:x}::/48\""))
             .collect::<Vec<_>>();
         let e = refused(&format!(
             "[[zone]]\nname = \"a\"\ncidrs = [{}]\n",
@@ -1419,6 +1472,35 @@ cidrs = [\"{cidr}\"]
             ds("b", "/j/ab", "/m/ab", "/d/ab")
         )))
         .unwrap();
+
+        // root_uid, root_gid, root_mode defaults and validation (R-MB2-45).
+        let c = Config::from_toml_str(&v2(&ds("a", "/j/a", "/m/a", "/d/a"))).unwrap();
+        assert_eq!(c.datasets[0].root_uid, 0);
+        assert_eq!(c.datasets[0].root_gid, 0);
+        assert_eq!(c.datasets[0].root_mode, "0755");
+        assert_eq!(c.datasets[0].root_mode_bits(), 0o755);
+
+        let custom = Config::from_toml_str(&v2(&format!(
+            "{}root_uid = 1000\nroot_gid = 1000\nroot_mode = \"0750\"\n",
+            ds("a", "/j/a", "/m/a", "/d/a")
+        )))
+        .unwrap();
+        assert_eq!(custom.datasets[0].root_uid, 1000);
+        assert_eq!(custom.datasets[0].root_gid, 1000);
+        assert_eq!(custom.datasets[0].root_mode_bits(), 0o750);
+
+        let short = Config::from_toml_str(&v2(&format!(
+            "{}root_mode = \"700\"\n",
+            ds("a", "/j/a", "/m/a", "/d/a")
+        )))
+        .unwrap();
+        assert_eq!(short.datasets[0].root_mode_bits(), 0o700);
+
+        for bad in ["", "0855", "4755", "rwxr-xr-x", "75", "00755"] {
+            let body = format!("{}root_mode = \"{bad}\"\n", ds("a", "/j/a", "/m/a", "/d/a"));
+            let e = refused(&body);
+            assert!(e.contains("root_mode"), "{bad}: {e}");
+        }
     }
 
     #[test]

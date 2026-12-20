@@ -74,6 +74,32 @@ pub(super) fn may_write(p: &Principal, inode: &InodeRecord, flags: AccessFlags) 
     (flags.contains(AccessFlags::OWNER_OVERRIDE) && p.uid() == inode.uid) || may(p, inode, W)
 }
 
+/// Whether `p` may read `inode`: the plain check, or, for a regular file with
+/// [`AccessFlags::OWNER_OVERRIDE`] (NFSv3 `READ`, R-MB2-49), the inode's owner whatever the mode
+/// says, or execute permission when read is denied (Linux knfsd mode-0111 binary read).
+pub(super) fn may_read(p: &Principal, inode: &InodeRecord, flags: AccessFlags) -> bool {
+    if may(p, inode, R) {
+        return true;
+    }
+    flags.contains(AccessFlags::OWNER_OVERRIDE)
+        && inode.file_type == FileType::Regular
+        && (p.uid() == inode.uid || may(p, inode, X))
+}
+
+/// `PermissionDenied` unless [`may_read`].
+pub(super) fn require_read(
+    p: &Principal,
+    inode: &InodeRecord,
+    flags: AccessFlags,
+    what: &'static str,
+) -> Result<()> {
+    if may_read(p, inode, flags) {
+        Ok(())
+    } else {
+        Err(Error::new(ErrorKind::PermissionDenied, what))
+    }
+}
+
 /// `PermissionDenied` unless [`may_write`].
 pub(super) fn require_write(
     p: &Principal,
@@ -274,5 +300,24 @@ mod tests {
         );
         let plain = inode(FileType::Directory, 0o777, 10, 20);
         assert!(require_sticky(&who(31, 1, &[]), &plain, &mine).is_ok());
+    }
+
+    #[test]
+    fn read_override_and_exec_fallback() {
+        let owner = who(10, 20, &[]);
+        let other = who(99, 99, &[]);
+        let zero = inode(FileType::Regular, 0o000, 10, 20);
+        assert!(!may_read(&owner, &zero, AccessFlags::NONE));
+        assert!(may_read(&owner, &zero, AccessFlags::OWNER_OVERRIDE));
+        assert!(!may_read(&other, &zero, AccessFlags::OWNER_OVERRIDE));
+
+        // Execute-only binary (0o111): plain read denies, override allows read-for-exec.
+        let exec_only = inode(FileType::Regular, 0o111, 10, 20);
+        assert!(!may_read(&other, &exec_only, AccessFlags::NONE));
+        assert!(may_read(&other, &exec_only, AccessFlags::OWNER_OVERRIDE));
+        assert!(may_read(&owner, &exec_only, AccessFlags::OWNER_OVERRIDE));
+        // Execute fallback never applies to directories.
+        let dir_exec = inode(FileType::Directory, 0o111, 10, 20);
+        assert!(!may_read(&other, &dir_exec, AccessFlags::OWNER_OVERRIDE));
     }
 }

@@ -22,11 +22,11 @@ format = "text"
 # [[zone]]
 # name = "lan"                          # [a-z][a-z0-9_-]{0,31}; "unknown" is reserved
 # trusted = true                        # default false
-# cidrs = ["192.0.2.0/24", "fd00::/8"] # address/prefix; host bits must be zero
+# cidrs = ["192.0.2.0/24", "2001:db8::/32"] # address/prefix; host bits must be zero
 #
 # [[listener]]
 # name = "nfs-lan"                      # unique
-# protocol = "nfs"                      # "nfs" (MOUNT v3; NFSv3 from MB-2b) or "rpcbind"
+# protocol = "nfs"                      # "nfs" (NFSv3 and MOUNT v3) or "rpcbind"
 # address = "192.0.2.10"              # required: use 0.0.0.0 or :: only on purpose
 # port = 2049                           # 0 = let the OS choose
 # zones = ["lan"]                       # required, at least one zone
@@ -39,6 +39,9 @@ format = "text"
 # journal_dir = "/srv/nerofs/journal/main"    # absolute; the three directories must be separate
 # metadata_dir = "/srv/nerofs/metadata/main"
 # data_dir = "/srv/nerofs/data/main"
+# root_uid = 0                          # applied once when created; ignored afterwards
+# root_gid = 0                          # applied once when created; ignored afterwards
+# root_mode = "0755"                    # octal permission bits only; ignored afterwards
 #
 # [[export]]                            # a directory of a dataset offered to NFS clients
 # name = "projects"                     # clients mount /projects

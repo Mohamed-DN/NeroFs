@@ -84,7 +84,7 @@ fn gate() -> NetworkGate {
     let fabric = StaticFabric::new(&[
         zone("lan", true, &["192.0.2.0/24"]),
         zone("guest", false, &["198.51.100.0/24"]),
-        zone("lab", true, &["10.0.0.0/8"]),
+        zone("lab", true, &["203.0.113.0/25"]),
     ])
     .unwrap();
     NetworkGate::new(Arc::new(fabric))
@@ -119,7 +119,7 @@ fn a_bound_zone_is_allowed() {
 fn an_unbound_zone_is_denied() {
     let g = gate();
     let b = binding(&["lan"], true);
-    let Admission::Deny { reason, zone } = g.admit(&b, &ip("10.1.1.1")) else {
+    let Admission::Deny { reason, zone } = g.admit(&b, &ip("203.0.113.1")) else {
         unreachable!("an unbound zone is denied");
     };
     assert_eq!(reason, DenyReason::ZoneNotBound);
@@ -133,7 +133,7 @@ fn an_unknown_peer_is_denied_whatever_the_binding() {
         binding(&["lan"], true),
         binding(&["lan", "guest", "lab"], false),
     ] {
-        let Admission::Deny { reason, zone } = g.admit(&b, &ip("203.0.113.9")) else {
+        let Admission::Deny { reason, zone } = g.admit(&b, &ip("203.0.113.200")) else {
             unreachable!("an unknown peer is denied");
         };
         assert_eq!(reason, DenyReason::UnknownZone);
@@ -193,8 +193,8 @@ fn every_decision_writes_an_audit_event() {
     let b = binding(&["lan"], true);
     let (_, events) = capture(|| {
         let _ = g.admit(&b, &ip("192.0.2.20"));
-        let _ = g.admit(&b, &ip("10.1.1.1"));
-        let _ = g.admit(&b, &ip("203.0.113.9"));
+        let _ = g.admit(&b, &ip("203.0.113.1"));
+        let _ = g.admit(&b, &ip("203.0.113.200"));
         let _ = g.admit(&b, &ip("::ffff:192.0.2.21"));
     });
     assert_eq!(events.len(), 4, "{events:?}");

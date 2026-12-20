@@ -33,6 +33,10 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros", "io-util"] }
 
 [dev-dependencies]
+nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
+nerofs-journal = { path = "../nerofs-journal", features = ["test-util"] }
+nerofs-metadata = { path = "../nerofs-metadata", features = ["test-util"] }
+nerofs-vfs = { path = "../nerofs-vfs", features = ["test-util"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros", "io-util"] }
 

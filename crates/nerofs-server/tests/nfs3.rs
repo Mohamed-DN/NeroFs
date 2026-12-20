@@ -894,10 +894,24 @@ async fn the_owner_override_applies_to_write_and_truncate_but_not_to_access() {
     assert_eq!(other.setattr(&ro, None, Some(0), None).await.0, ACCES);
     // Changing the mode of someone else's file is PERM, not ACCES.
     assert_eq!(other.setattr(&ro, Some(0o666), None, None).await.0, PERM);
-    // READ has no override: the owner of a 0o200 file cannot read it (R1-N5, see
-    // PROTOCOL_COMPATIBILITY).
+    // READ grants owner override (like WRITE and SETATTR with size) and execute-only binary
+    // read fallback (mode 0111), matching Linux knfsd (R-MB2-49); ACCESS keeps no override.
     let wo = owner.create(&root, "wo", 0o200).await.1.unwrap();
-    assert_eq!(owner.read(&wo, 0, 10).await.0, ACCES);
+    assert_eq!(owner.write(&wo, 0, FILE_SYNC, b"hi").await.0, OK);
+    assert_eq!(owner.access(&wo, 0x01).await, (OK, 0));
+    assert_eq!(owner.read(&wo, 0, 10).await, (OK, b"hi".to_vec(), true));
+    assert_eq!(other.read(&wo, 0, 10).await.0, ACCES);
+    assert_eq!(owner.setattr(&wo, Some(0o000), None, None).await.0, OK);
+    assert_eq!(owner.read(&wo, 0, 10).await, (OK, b"hi".to_vec(), true));
+    assert_eq!(other.read(&wo, 0, 10).await.0, ACCES);
+
+    // Execute-only binary (0o111): another user can execute and therefore READ it, while ACCESS
+    // for READ still says 0.
+    let bin = owner.create(&root, "bin", 0o755).await.1.unwrap();
+    assert_eq!(owner.write(&bin, 0, FILE_SYNC, b"elf").await.0, OK);
+    assert_eq!(owner.setattr(&bin, Some(0o111), None, None).await.0, OK);
+    assert_eq!(other.access(&bin, 0x01).await, (OK, 0));
+    assert_eq!(other.read(&bin, 0, 10).await, (OK, b"elf".to_vec(), true));
     drop((owner, other));
     running.stop().await;
 }
@@ -1137,14 +1151,14 @@ async fn a_reconnecting_client_can_write_a_mebibyte_without_a_mount() {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
-async fn wcc_data_brackets_the_operation() {
+async fn wcc_data_omits_non_atomic_pre_and_returns_post() {
     let (_dir, config) = tempconfig();
     let running = start(&config).await;
     let mut c = lan(&running, 1000).await;
     let root = c.mount("proj").await;
     let f = c.create(&root, "f", 0o644).await.1.unwrap();
 
-    // WRITE: the file as it was (size 0) and as it is (size 10).
+    // WRITE: pre_op_attr is omitted (FALSE, R-MB2-50) and post_op_attr shows size 10.
     let mut w = XdrWriter::new();
     w.opaque(&f)
         .u64(0)
@@ -1154,9 +1168,9 @@ async fn wcc_data_brackets_the_operation() {
     let (st, rest) = c.nfs(WRITE, &finish(w)).await;
     assert_eq!(st, OK);
     let (pre, post) = wcc(&mut XdrReader::new(&rest));
-    assert_eq!((pre, post.unwrap().size), (Some(0), 10));
+    assert_eq!((pre, post.unwrap().size), (None, 10));
 
-    // MKDIR: the parent gains a link; the wcc_data is the parent's, not the new directory's.
+    // MKDIR: pre_op_attr is omitted and post_op_attr is the parent's updated attributes.
     let before = c.getattr(&root).await.1.unwrap();
     let mut w = dirop(&root, "sub");
     sattr_mode(&mut w, Some(0o755));
@@ -1167,14 +1181,366 @@ async fn wcc_data_brackets_the_operation() {
     post_op(&mut r).unwrap();
     let (pre, post) = wcc(&mut r);
     let post = post.unwrap();
-    assert_eq!(pre, Some(before.size));
+    assert_eq!(pre, None);
     assert_eq!(post.fileid, before.fileid);
     assert_eq!(post.nlink, before.nlink + 1);
 
-    // A failed operation still returns the directory's attributes (REMOVE of a missing name).
+    // A failed operation still returns the directory's post-attributes (REMOVE of a missing name).
     let (st, post) = c.wcc_only(REMOVE, &finish(dirop(&root, "missing"))).await;
     assert_eq!(st, NOENT);
     assert_eq!(post.unwrap().fileid, before.fileid);
     drop(c);
     running.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// M-5: real journal sync failure turns the dataset sticky read-only and answers NFS3ERR_ROFS
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn journal_sync_failure_returns_rofs_and_keeps_reads_serving() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nerofs_core::durability::Durability;
+    use nerofs_core::id::DatasetId;
+    use nerofs_core::principal::{AccessFlags, AccessMask};
+    use nerofs_core::time::SystemClock;
+    use nerofs_journal::sim::SimDir;
+    use nerofs_metadata::mem::MemEngine;
+    use nerofs_nfs::export::{
+        BlockingGate, CREATE_VERIFIER_LEN, ConnContext, Dataset, Export, ExportTable, NodeRef,
+        Resolved,
+    };
+    use nerofs_nfs::handle::{FileHandle, HandleKeys, HandleRegistry, export_id};
+    use nerofs_nfs::rpc::SquashPolicy;
+    use nerofs_nfs::{ConnOptions, NfsProgram, PreAuthBudget, RpcService, serve_connection};
+    use nerofs_vfs::data::SimData;
+    use nerofs_vfs::{
+        Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions, WriteReply,
+    };
+
+    const ROFS: u32 = 30;
+    const BOOT: u64 = 0x1234_5678_9abc_def0;
+
+    type SimVfs = Vfs<MemEngine, SimDir, SimData>;
+    struct SimDataset {
+        id: DatasetId,
+        vfs: Arc<SimVfs>,
+    }
+    impl Dataset for SimDataset {
+        fn id(&self) -> DatasetId {
+            self.id
+        }
+        fn resolve(&self, components: &[String]) -> nerofs_core::Result<Resolved> {
+            let mut cur = self.vfs.getattr(InodeId::ROOT)?;
+            for comp in components {
+                cur = self
+                    .vfs
+                    .lookup(&Principal::root(), cur.ino, comp.as_bytes())?;
+            }
+            Ok(Resolved {
+                node: NodeRef {
+                    ino: cur.ino,
+                    generation: cur.generation,
+                },
+                is_dir: cur.file_type == FileType::Directory,
+            })
+        }
+        fn epoch(&self) -> u64 {
+            self.vfs.epoch()
+        }
+        fn getattr(&self, ino: InodeId) -> nerofs_core::Result<Attr> {
+            self.vfs.getattr(ino)
+        }
+        fn lookup(&self, p: &Principal, dir: InodeId, name: &[u8]) -> nerofs_core::Result<Attr> {
+            self.vfs.lookup(p, dir, name)
+        }
+        fn access(
+            &self,
+            p: &Principal,
+            ino: InodeId,
+            requested: AccessMask,
+        ) -> nerofs_core::Result<AccessMask> {
+            self.vfs.access(p, ino, requested)
+        }
+        fn create(
+            &self,
+            p: &Principal,
+            dir: InodeId,
+            name: &[u8],
+            mode: u32,
+        ) -> nerofs_core::Result<Attr> {
+            self.vfs.create(p, dir, name, mode)
+        }
+        fn create_exclusive(
+            &self,
+            p: &Principal,
+            dir: InodeId,
+            name: &[u8],
+            mode: u32,
+            verf: [u8; CREATE_VERIFIER_LEN],
+        ) -> nerofs_core::Result<(Attr, bool)> {
+            self.vfs.create_exclusive(p, dir, name, mode, verf)
+        }
+        fn mkdir(
+            &self,
+            p: &Principal,
+            dir: InodeId,
+            name: &[u8],
+            mode: u32,
+        ) -> nerofs_core::Result<Attr> {
+            self.vfs.mkdir(p, dir, name, mode)
+        }
+        fn symlink(
+            &self,
+            p: &Principal,
+            dir: InodeId,
+            name: &[u8],
+            target: &[u8],
+        ) -> nerofs_core::Result<Attr> {
+            self.vfs.symlink(p, dir, name, target)
+        }
+        fn readlink(&self, ino: InodeId) -> nerofs_core::Result<Vec<u8>> {
+            self.vfs.readlink(ino)
+        }
+        fn link(
+            &self,
+            p: &Principal,
+            ino: InodeId,
+            dir: InodeId,
+            name: &[u8],
+        ) -> nerofs_core::Result<Attr> {
+            self.vfs.link(p, ino, dir, name)
+        }
+        fn read(
+            &self,
+            p: &Principal,
+            ino: InodeId,
+            offset: u64,
+            len: u32,
+            flags: AccessFlags,
+        ) -> nerofs_core::Result<Vec<u8>> {
+            self.vfs.read_with(p, ino, offset, len, flags)
+        }
+        fn write(
+            &self,
+            p: &Principal,
+            ino: InodeId,
+            offset: u64,
+            data: &[u8],
+            class: Durability,
+            flags: AccessFlags,
+        ) -> nerofs_core::Result<WriteReply> {
+            self.vfs.write_with(p, ino, offset, data, class, flags)
+        }
+        fn setattr(
+            &self,
+            p: &Principal,
+            ino: InodeId,
+            set: SetAttr,
+            flags: AccessFlags,
+        ) -> nerofs_core::Result<Attr> {
+            self.vfs.setattr_with(p, ino, set, flags)
+        }
+        fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> nerofs_core::Result<()> {
+            self.vfs.unlink(p, dir, name)
+        }
+        fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> nerofs_core::Result<()> {
+            self.vfs.rmdir(p, dir, name)
+        }
+        fn rename(
+            &self,
+            p: &Principal,
+            sdir: InodeId,
+            sname: &[u8],
+            ddir: InodeId,
+            dname: &[u8],
+        ) -> nerofs_core::Result<()> {
+            self.vfs.rename(p, sdir, sname, ddir, dname)
+        }
+        fn readdir(
+            &self,
+            p: &Principal,
+            dir: InodeId,
+            cookie: u64,
+            verifier: u64,
+            limit: u32,
+        ) -> nerofs_core::Result<DirPage> {
+            self.vfs.readdir(p, dir, cookie, verifier, limit)
+        }
+        fn statfs(&self) -> nerofs_core::Result<StatFs> {
+            self.vfs.statfs()
+        }
+        fn pathconf(&self) -> PathConf {
+            self.vfs.pathconf()
+        }
+        fn limits(&self) -> Limits {
+            self.vfs.limits()
+        }
+        fn sync(&self) -> nerofs_core::Result<()> {
+            self.vfs.sync().map(|_| ())
+        }
+    }
+
+    let id = DatasetId::from_bytes([0x42; 16]);
+    let sim_dir = SimDir::new();
+    let vfs = Arc::new(
+        Vfs::open(
+            Arc::new(MemEngine::new()),
+            sim_dir.clone(),
+            Arc::new(SimData::new()),
+            id,
+            Arc::new(SystemClock::new()),
+            VfsOptions {
+                root_uid: 1000,
+                root_gid: 1000,
+                root_mode: 0o755,
+                ..VfsOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    let ds: Arc<dyn Dataset> = Arc::new(SimDataset {
+        id,
+        vfs: Arc::clone(&vfs),
+    });
+    let keys = Arc::new(HandleKeys::from_single(1, &[0x11; 32]));
+    let mut handles = HandleRegistry::new();
+    handles.insert(id, Arc::clone(&keys));
+    let eid = export_id("sim");
+    let export = Export::new(
+        "sim".to_owned(),
+        ds,
+        Vec::new(),
+        vec!["lan".to_owned()],
+        SquashPolicy {
+            root_squash: true,
+            anon_uid: 65534,
+            anon_gid: 65534,
+        },
+    );
+    let exports = Arc::new(ExportTable::new(vec![export], Arc::new(handles)).unwrap());
+    let root_attr = vfs.getattr(InodeId::ROOT).unwrap();
+    let root_fh = keys
+        .encode(&FileHandle {
+            dataset: id,
+            export: eid,
+            ino: root_attr.ino,
+            generation: root_attr.generation,
+        })
+        .to_vec();
+
+    let nfs = Arc::new(NfsProgram::new(exports, BlockingGate::new(8), BOOT));
+    let svc = Arc::new(RpcService::new(vec![nfs]));
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let conn = Arc::new(ConnContext::new(
+        "127.0.0.2:12345".parse().unwrap(),
+        "127.0.0.1:2049".parse().unwrap(),
+        "lan".into(),
+        "nfs-sim".into(),
+        || {},
+    ));
+    let opts = ConnOptions {
+        post_auth_idle: Duration::from_secs(5),
+        record_timeout: Duration::from_secs(5),
+        write_timeout: Duration::from_secs(5),
+        pre_auth_budget: Arc::new(PreAuthBudget::new(1 << 20)),
+        ..ConnOptions::default()
+    };
+    let task = tokio::spawn(async move {
+        let _ = serve_connection(server_io, conn, svc, opts, std::future::pending::<()>()).await;
+    });
+
+    async fn call(
+        stream: &mut tokio::io::DuplexStream,
+        xid: u32,
+        proc_num: u32,
+        args: Vec<u8>,
+    ) -> (u32, Vec<u8>) {
+        let cred = encode_auth_sys(1, b"cli", 1000, 1000, &[]);
+        let framed = frame(&encode_call(xid, NFS, 3, proc_num, (1, &cred), &args)).unwrap();
+        stream.write_all(&framed).await.unwrap();
+        let mut hdr = [0u8; 4];
+        stream.read_exact(&mut hdr).await.unwrap();
+        let len = (u32::from_be_bytes(hdr) & 0x7fff_ffff) as usize;
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await.unwrap();
+        let mut r = XdrReader::new(&buf);
+        assert_eq!(r.u32().unwrap(), xid);
+        assert_eq!(r.u32().unwrap(), 1); // REPLY
+        assert_eq!(r.u32().unwrap(), 0); // MSG_ACCEPTED
+        assert_eq!(r.u32().unwrap(), 0); // AUTH_NULL
+        assert_eq!(r.opaque(400).unwrap().len(), 0);
+        assert_eq!(r.u32().unwrap(), 0); // SUCCESS
+        let st = r.u32().unwrap();
+        let rest = r.rest().to_vec();
+        (st, rest)
+    }
+    let mut stream = client_io;
+
+    // 1. CREATE + durable WRITE succeed and establish the baseline write verifier.
+    let mut w = dirop(&root_fh, "durable.txt");
+    w.u32(0); // UNCHECKED
+    sattr_mode(&mut w, Some(0o644));
+    let (st, rest) = call(&mut stream, 1, CREATE, finish(w)).await;
+    assert_eq!(st, OK);
+    let f = post_op_fh(&mut XdrReader::new(&rest)).unwrap();
+
+    let mut w = XdrWriter::new();
+    w.opaque(&f).u64(0).u32(5).u32(FILE_SYNC).opaque(b"hello");
+    let (st, rest) = call(&mut stream, 2, WRITE, finish(w)).await;
+    assert_eq!(st, OK);
+    let mut r = XdrReader::new(&rest);
+    let _ = wcc(&mut r);
+    assert_eq!(r.u32().unwrap(), 5);
+    assert_eq!(r.u32().unwrap(), FILE_SYNC);
+    let verf_before = r.fixed_opaque(8).unwrap().to_vec();
+    let epoch_before = vfs.epoch();
+
+    // 2. Inject a real journal fsync failure: the next FILE_SYNC WRITE fails with ROFS
+    //    and advances the dataset write epoch.
+    sim_dir.fail_sync_in(0).unwrap();
+    let mut w = XdrWriter::new();
+    w.opaque(&f).u64(5).u32(5).u32(FILE_SYNC).opaque(b"world");
+    let (st, _) = call(&mut stream, 3, WRITE, finish(w)).await;
+    assert_eq!(st, ROFS);
+    assert_ne!(
+        vfs.epoch(),
+        epoch_before,
+        "epoch must advance after journal sync failure"
+    );
+    assert_ne!(
+        nerofs_nfs::nfs3::write_verifier(BOOT, vfs.epoch())
+            .to_be_bytes()
+            .to_vec(),
+        verf_before
+    );
+
+    // 3. Failure is sticky: subsequent WRITE and COMMIT return ROFS, while READ still returns
+    //    the previously durable bytes.
+    let mut w = XdrWriter::new();
+    w.opaque(&f).u64(0).u32(1).u32(UNSTABLE).opaque(b"x");
+    assert_eq!(call(&mut stream, 4, WRITE, finish(w)).await.0, ROFS);
+    let mut w = XdrWriter::new();
+    w.opaque(&f).u64(0).u32(0);
+    assert_eq!(call(&mut stream, 5, COMMIT, finish(w)).await.0, ROFS);
+
+    let mut w = XdrWriter::new();
+    w.opaque(&f).u64(0).u32(16);
+    let (st, rest) = call(&mut stream, 6, READ, finish(w)).await;
+    assert_eq!(st, OK);
+    let mut r = XdrReader::new(&rest);
+    let _ = post_op(&mut r);
+    let _count = r.u32().unwrap();
+    let eof = r.bool().unwrap();
+    let data = r.opaque(64).unwrap();
+    // Metadata and data reads stay served after a journal-only failure (from the overlay until
+    // reopen; `b"world"` is not durable because the sync failed).
+    assert!(eof);
+    assert_eq!(data, b"helloworld");
+
+    drop(stream);
+    let _ = task.await;
+    drop(vfs);
 }

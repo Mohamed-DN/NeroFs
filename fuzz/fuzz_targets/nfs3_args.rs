@@ -110,7 +110,14 @@ impl Dataset for Failing {
     fn link(&self, _: &Principal, _: InodeId, _: InodeId, _: &[u8]) -> Result<Attr> {
         no()
     }
-    fn read(&self, _: &Principal, _: InodeId, _: u64, _: u32) -> Result<Vec<u8>> {
+    fn read(
+        &self,
+        _: &Principal,
+        _: InodeId,
+        _: u64,
+        _: u32,
+        _: AccessFlags,
+    ) -> Result<Vec<u8>> {
         Ok(vec![1, 2, 3])
     }
     fn write(

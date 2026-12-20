@@ -79,7 +79,7 @@ any user id; keep trusted zones to networks you control.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `name` | string | required | 1 to 32 characters of `[a-z0-9_-]`, starting with a letter; unique; `unknown` is reserved |
-| `cidrs` | array of strings | required | 1 to 256 prefixes written `address/prefix` (`192.0.2.0/24`, `fd00::/8`, `10.0.0.5/32`) |
+| `cidrs` | array of strings | required | 1 to 256 prefixes written `address/prefix` (`192.0.2.0/24`, `2001:db8::/32`, `198.51.100.5/32`) |
 | `trusted` | boolean | `false` | The admin marks the zone trusted; NFS listeners may be bound to trusted zones only |
 
 A prefix needs its length, must have no host bits set (`192.0.2.5/24` is an error and the message
@@ -114,6 +114,9 @@ byte per interval is bounded by the protocol parser's own request limits (MB-2).
 | `journal_dir` | absolute path | required | Journal directory (`DEPLOYMENT_ARCHITECTURE.md` §2.1) |
 | `metadata_dir` | absolute path | required | Metadata directory |
 | `data_dir` | absolute path | required | Data directory |
+| `root_uid` | integer ≥ 0 | `0` | Owner uid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
+| `root_gid` | integer ≥ 0 | `0` | Owner gid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
+| `root_mode` | octal string | `"0755"` | 3 or 4 octal digits (permission bits only, `0000`–`0777`) applied once when the dataset is created; ignored afterwards (R-MB2-45) |
 
 The directories must be absolute, contain no `..`, and be pairwise separate: none may equal or lie
 inside another directory of the same or another dataset. `serve` opens every dataset before it
@@ -139,7 +142,7 @@ only path it can use, and a sub-directory mount is refused.
 `protocol = "rpcbind"` (a `[[listener]]` protocol, trusted zones only) serves a minimal rpcbind
 (v2 GETPORT, v3 and v4 GETADDR) that tells a client the port of the `nfs` listener bound to its zone;
 use it on port 111 only when the clients need it (a mount with `port=` and `mountport=` does not).
-The `nfs` listener serves MOUNT v3 and, from MB-2b, NFSv3.
+The `nfs` listener serves MOUNT v3 and NFSv3 (all procedures except `MKNOD`).
 
 Two small files per dataset are created on first start in `metadata_dir`, with mode 0600, and read
 on every later start: `dataset-id` (the dataset's random identity; if it is lost, a new one is made that does not match

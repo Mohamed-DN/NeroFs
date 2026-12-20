@@ -179,7 +179,7 @@ fn check_refuses_a_listener_without_zones() -> io::Result<()> {
 
 #[test]
 fn check_refuses_an_nfs_listener_on_an_untrusted_zone() -> io::Result<()> {
-    let text = "config_version = 2\n[[zone]]\nname = \"guest\"\ncidrs = [\"10.0.0.0/8\"]\n[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"10.0.0.1\"\nport = 2049\nzones = [\"guest\"]\n";
+    let text = "config_version = 2\n[[zone]]\nname = \"guest\"\ncidrs = [\"198.51.100.0/24\"]\n[[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"198.51.100.1\"\nport = 2049\nzones = [\"guest\"]\n";
     let out = run_with_file(&["check", "--config"], text)?;
     assert_eq!(out.status.code(), Some(1));
     assert!(
@@ -192,7 +192,7 @@ fn check_refuses_an_nfs_listener_on_an_untrusted_zone() -> io::Result<()> {
 
 #[test]
 fn check_refuses_overlapping_prefixes_of_different_zones() -> io::Result<()> {
-    let text = "config_version = 2\n[[zone]]\nname = \"a\"\ncidrs = [\"10.0.0.0/8\"]\n[[zone]]\nname = \"b\"\ncidrs = [\"10.0.0.0/8\"]\n";
+    let text = "config_version = 2\n[[zone]]\nname = \"a\"\ncidrs = [\"198.51.100.0/24\"]\n[[zone]]\nname = \"b\"\ncidrs = [\"198.51.100.0/24\"]\n";
     let out = run_with_file(&["check", "--config"], text)?;
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("ambiguous"), "{}", stderr(&out));
@@ -211,5 +211,77 @@ fn check_refuses_an_unknown_zone_name_in_a_listener() -> io::Result<()> {
         "{}",
         stderr(&out)
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn check_validates_dataset_directories_and_existing_secret_files() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = tempfile::tempdir()?;
+    let j = base.path().join("journal");
+    let m = base.path().join("metadata");
+    let d = base.path().join("data");
+    let cfg = format!(
+        "config_version = 2\n{ZONE}\
+         [[dataset]]\nname = \"main\"\n\
+         journal_dir = \"{}\"\nmetadata_dir = \"{}\"\ndata_dir = \"{}\"\n",
+        j.display(),
+        m.display(),
+        d.display()
+    );
+
+    // Missing directories are reported as "will be created", not errors.
+    let out = run_with_file(&["check", "--config"], &cfg)?;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("will be created"), "{stdout}");
+    assert!(stdout.contains("configuration is valid"), "{stdout}");
+
+    // Group-writable directory is refused with the same message as serve.
+    for dir in [&j, &m, &d] {
+        std::fs::create_dir(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    std::fs::set_permissions(&j, std::fs::Permissions::from_mode(0o775))?;
+    let out = run_with_file(&["check", "--config"], &cfg)?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("writable by group or others"),
+        "{}",
+        stderr(&out)
+    );
+    std::fs::set_permissions(&j, std::fs::Permissions::from_mode(0o700))?;
+
+    // Existing bad-mode dataset-id is refused.
+    let id_path = m.join("dataset-id");
+    std::fs::write(&id_path, "0123456789abcdef0123456789abcdef\n")?;
+    std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o644))?;
+    let out = run_with_file(&["check", "--config"], &cfg)?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("accessible by group or others"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Valid mode-600 dataset-id and malformed nfs-handle-keys are checked.
+    std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o600))?;
+    let key_path = m.join("nfs-handle-keys");
+    std::fs::write(&key_path, "not a key\n")?;
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+    let out = run_with_file(&["check", "--config"], &cfg)?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("nfs-handle-keys"), "{}", stderr(&out));
+
+    // Valid populated directories pass.
+    std::fs::write(
+        &key_path,
+        "1 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n",
+    )?;
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+    let out = run_with_file(&["check", "--config"], &cfg)?;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     Ok(())
 }

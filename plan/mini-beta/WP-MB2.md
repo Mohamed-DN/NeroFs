@@ -398,10 +398,11 @@ exclusive create, `Vfs::epoch()` and the error kinds `NotPermitted`, `FileTooLar
 41. **R-MB2-41: the `Dataset` trait mirrors the VFS one to one**, with the principal and access flags
     passed through; the implementation lives in the server (`RealDataset`), so `nerofs-nfs` depends on
     `nerofs-vfs` and nothing else new.
-42. **R-MB2-42: documentation address ranges.** All examples and tests use 192.0.2.0/24,
-    198.51.100.0/24, 203.0.113.0/24 or 2001:db8::/32; the MB-1 line in `WP-MB1.md` that used a
-    192.168 address was changed with them. The MOUNT DUMP golden test keeps a 10.0.0.1 peer string
-    because it checks a 8-character name layout; it is not a configured address.
+42. **R-MB2-42: documentation address ranges.** All examples, docs and tests use RFC 5737/3849
+    documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`).
+    Private prefixes are kept only where a test explicitly exercises private-range parsing (the
+    `"fd00::/8"` ULA non-link-local test in `crates/nerofs-core/src/config.rs`, with an explanatory
+    comment), plus the 8-byte `"10.0.0.1"` peer string in the MOUNT DUMP golden layout test.
 43. **R-MB2-43: N-6 (export-id collision check in `nerofs-server check`) is not built.** The start
     already refuses a collision (R-MB2-20); a second check in the `check` command is deferred.
 44. **R-MB2-44: two flaky tests fixed, not the code under test.** The audit-capture test installs a

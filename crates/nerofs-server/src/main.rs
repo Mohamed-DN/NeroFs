@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES};
-use nerofs_server::{HandlerRegistry, NfsStack, Server, ServerOptions, log_filter};
+use nerofs_server::{HandlerRegistry, NfsStack, Server, ServerOptions, check_datasets, log_filter};
 
 /// Exit status for an invalid config or a server that could not start.
 const EXIT_FAILURE: u8 = 1;
@@ -38,8 +38,8 @@ Options:
   -h, --help       Print this help and exit
 
 A listener accepts only peers of the zones bound to it (ADR-0008). The default configuration
-opens no listener. The nfs protocol serves MOUNT v3 and rpcbind; the NFSv3 file procedures
-are not implemented yet (mini-beta lane MB-2b).";
+opens no listener. The nfs protocol serves NFSv3 (all procedures except MKNOD) and MOUNT v3;
+the rpcbind protocol serves minimal TCP rpcbind for this server's NFS listener.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -213,13 +213,23 @@ fn serve(path: &Path) -> ExitCode {
 }
 
 fn check(path: &Path) -> ExitCode {
-    match load_config(path) {
-        Ok(_) => {
+    let config = match load_config(path) {
+        Ok(c) => c,
+        Err(message) => {
+            eprintln!("nerofs-server: {message}");
+            return ExitCode::from(EXIT_FAILURE);
+        }
+    };
+    match check_datasets(&config) {
+        Ok(notes) => {
+            for note in notes {
+                println!("{note}");
+            }
             println!("{}: configuration is valid", path.display());
             ExitCode::SUCCESS
         }
-        Err(message) => {
-            eprintln!("nerofs-server: {message}");
+        Err(e) => {
+            eprintln!("nerofs-server: {e}");
             ExitCode::from(EXIT_FAILURE)
         }
     }

@@ -208,25 +208,21 @@ fn st(e: &Error) -> u32 {
     status_of(e.kind())
 }
 
-/// Runs `f` between two reads of the attributes of `node` (the WCC of RFC 1813 §2.6).
+/// Runs `f` on `node` after confirming the handle's generation (`STALE` otherwise) and reads
+/// `post` attributes afterwards. `pre` is omitted (`None`, RFC 1813 §2.6) rather than read outside
+/// the VFS mutation lock, so concurrent mutations cannot cause false cache hits (R-MB2-50, PC-60).
 fn with_wcc<T>(
     ds: &dyn Dataset,
     node: NodeRef,
     f: impl FnOnce(&Attr) -> std::result::Result<T, u32>,
 ) -> (Wcc, std::result::Result<T, u32>) {
-    let pre = match node_attr(ds, node) {
+    let guard_attr = match node_attr(ds, node) {
         Ok(a) => a,
         Err(e) => return (Wcc::default(), Err(st(&e))),
     };
-    let out = f(&pre);
+    let out = f(&guard_attr);
     let post = ds.getattr(node.ino).ok();
-    (
-        Wcc {
-            pre: Some(pre),
-            post,
-        },
-        out,
-    )
+    (Wcc { pre: None, post }, out)
 }
 
 /// The root of an export, found by walking its path from the dataset root.
@@ -254,6 +250,23 @@ impl NfsProgram {
         &self.drc
     }
 
+    /// Records a rate-limited `audit` event for a handle that failed MAC/decode verification.
+    fn audit_bad_handle(&self, ctx: &CallCtx, why: &crate::handle::HandleError) {
+        if let Some(suppressed_before) = self.bad_handle_log.allow() {
+            tracing::warn!(
+                target: "audit",
+                event = "handle",
+                listener = %ctx.conn.listener,
+                peer = %ctx.conn.peer_ip(),
+                zone = %ctx.conn.zone,
+                decision = "deny",
+                reason = ?why,
+                suppressed_before,
+                "bad file handle"
+            );
+        }
+    }
+
     async fn dispatch(&self, ctx: &CallCtx, procedure: u32, args: &[u8]) -> ProcOutcome {
         if procedure == procs::NULL {
             return match XdrReader::new(args).finish() {
@@ -269,19 +282,7 @@ impl NfsProgram {
         let (handle, export) = match self.exports.decode_handle(&ctx.conn, fh) {
             Ok(v) => v,
             Err(HandleRejection::Bad(why)) => {
-                if let Some(suppressed_before) = self.bad_handle_log.allow() {
-                    tracing::warn!(
-                        target: "audit",
-                        event = "handle",
-                        listener = %ctx.conn.listener,
-                        peer = %ctx.conn.peer_ip(),
-                        zone = %ctx.conn.zone,
-                        decision = "deny",
-                        reason = ?why,
-                        suppressed_before,
-                        "bad file handle"
-                    );
-                }
+                self.audit_bad_handle(ctx, &why);
                 return fail_body(procedure, stat::BADHANDLE);
             }
             Err(HandleRejection::Stale(_)) => return fail_body(procedure, stat::STALE),
@@ -528,9 +529,9 @@ impl NfsProgram {
                 Ok(a) => a,
                 Err(e) => return (None, Err(st(&e))),
             };
-            // READ does not use the owner override: knfsd's override on READ serves a descriptor
-            // opened before a chmod, which the stateless handle here cannot express (R1-N5).
-            match ds.read(&who, node.ino, offset, count) {
+            // READ grants owner override and read-for-exec fallback (mode 0111), matching knfsd's
+            // `nfsd_read` -> `NFSD_MAY_OWNER_OVERRIDE` and `nfsd_permission` (R-MB2-49).
+            match ds.read(&who, node.ino, offset, count, AccessFlags::OWNER_OVERRIDE) {
                 Ok(data) => {
                     let post = ds.getattr(node.ino).unwrap_or(pre);
                     (Some(post), Ok(data))
@@ -573,6 +574,9 @@ impl NfsProgram {
         let (ds, node, who, boot) = (Arc::clone(&req.ds), req.node, req.who.clone(), self.boot);
         let (wcc, out) = blocking!(self, req, move || {
             with_wcc(&*ds, node, |_| {
+                // Read the epoch before the write so a failure/epoch change during or after it
+                // produces a distinct verifier on any later write or COMMIT (N-5).
+                let epoch = ds.epoch();
                 // The owner of a file the client opened may write it whatever the mode says
                 // (R-MB2-30); the handle, not the mode, is the client's proof that it opened it.
                 let reply = ds
@@ -585,8 +589,7 @@ impl NfsProgram {
                         AccessFlags::OWNER_OVERRIDE,
                     )
                     .map_err(|e| st(&e))?;
-                // The epoch is read after the write: a failure during it changes the verifier.
-                Ok((reply, write_verifier(boot, ds.epoch())))
+                Ok((reply, write_verifier(boot, epoch)))
             })
         });
         let mut w = XdrWriter::new();
@@ -775,7 +778,10 @@ impl NfsProgram {
     fn second_handle(&self, req: &Req<'_>, fh: &[u8]) -> std::result::Result<NodeRef, u32> {
         let (handle, export) = match self.exports.decode_handle(&req.ctx.conn, fh) {
             Ok(v) => v,
-            Err(HandleRejection::Bad(_)) => return Err(stat::BADHANDLE),
+            Err(HandleRejection::Bad(why)) => {
+                self.audit_bad_handle(req.ctx, &why);
+                return Err(stat::BADHANDLE);
+            }
             Err(HandleRejection::Stale(_)) => return Err(stat::STALE),
         };
         // Another dataset or another export: the two names cannot be one atomic change, and an
@@ -800,24 +806,19 @@ impl NfsProgram {
         };
         let (ds, from, who) = (Arc::clone(&req.ds), req.node, req.who.clone());
         let (w1, w2, out) = blocking!(self, req, move || {
-            let pre1 = node_attr(&*ds, from);
-            let pre2 = node_attr(&*ds, to);
-            let (pre1, pre2) = match (pre1, pre2) {
-                (Ok(a), Ok(b)) => (a, b),
-                (Err(e), _) | (_, Err(e)) => {
-                    return (Wcc::default(), Wcc::default(), Err(st(&e)));
-                }
-            };
+            if let Err(e) = node_attr(&*ds, from).and_then(|_| node_attr(&*ds, to)) {
+                return (Wcc::default(), Wcc::default(), Err(st(&e)));
+            }
             let out = ds
                 .rename(&who, from.ino, &from_name, to.ino, &to_name)
                 .map_err(|e| st(&e));
             (
                 Wcc {
-                    pre: Some(pre1),
+                    pre: None,
                     post: ds.getattr(from.ino).ok(),
                 },
                 Wcc {
-                    pre: Some(pre2),
+                    pre: None,
                     post: ds.getattr(to.ino).ok(),
                 },
                 out,
@@ -1054,9 +1055,9 @@ impl Program for NfsProgram {
     }
 }
 
-/// Applies what a `sattr3` carries beyond the mode to a file or directory just created. The
-/// create has happened: a refused attribute (an owner change by a caller who may not) leaves the
-/// object as created and is not an error of the create (RFC 1813 §3.3.8).
+/// Applies what a `sattr3` carries beyond the mode to an object just created. Because the create
+/// is already committed in the VFS, a refused post-create attribute (for instance `chown` by an
+/// unprivileged caller) leaves the object as created and returns its real attributes (N-2).
 fn apply_rest(ds: &dyn Dataset, who: &Principal, created: Attr, sattr: Sattr) -> Attr {
     let rest = Sattr {
         mode: None,
@@ -1256,4 +1257,544 @@ fn read_dir(
         entries,
         eof: page.eof && !full,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nerofs_core::durability::Durability;
+    use nerofs_core::id::{DatasetId, Generation, InodeId};
+    use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
+    use nerofs_core::time::Timestamp;
+    use nerofs_vfs::{
+        Attr, DirEntry, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, WriteReply,
+    };
+
+    use super::{
+        BlockingGate, CallCtx, Export, ExportTable, NfsProgram, NodeRef, ProcOutcome, fail_body,
+        procs,
+    };
+    use crate::export::{CREATE_VERIFIER_LEN, ConnContext, Dataset, Resolved};
+    use crate::handle::{FileHandle, HandleKeys, HandleRegistry, export_id};
+    use crate::nfs3::stat;
+    use crate::rpc::SquashPolicy;
+    use crate::xdr::XdrWriter;
+
+    fn bytes(outcome: ProcOutcome) -> Vec<u8> {
+        if let ProcOutcome::Results(b) = outcome {
+            b
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn sample_attr(ino: u64, file_type: FileType, size: u64) -> Attr {
+        let t = |s| Timestamp::new(s, 5).unwrap_or(Timestamp::UNIX_EPOCH);
+        Attr {
+            ino: InodeId::new(ino).unwrap_or(InodeId::ROOT),
+            file_type,
+            mode: if file_type == FileType::Directory {
+                0o755
+            } else {
+                0o644
+            },
+            uid: 1000,
+            gid: 100,
+            size,
+            nlink: if file_type == FileType::Directory {
+                2
+            } else {
+                1
+            },
+            generation: Generation::new(3),
+            change: 1,
+            parent: (file_type == FileType::Directory).then_some(InodeId::ROOT),
+            atime: t(10),
+            mtime: t(20),
+            ctime: t(30),
+            btime: t(1),
+        }
+    }
+
+    fn golden_fattr(ino: u64, ftype: u32, mode: u32, nlink: u32, size: u64, fsid: u64) -> Vec<u8> {
+        let mut b = Vec::with_capacity(84);
+        b.extend_from_slice(&ftype.to_be_bytes());
+        b.extend_from_slice(&mode.to_be_bytes());
+        b.extend_from_slice(&nlink.to_be_bytes());
+        b.extend_from_slice(&1000u32.to_be_bytes());
+        b.extend_from_slice(&100u32.to_be_bytes());
+        b.extend_from_slice(&size.to_be_bytes());
+        b.extend_from_slice(&size.to_be_bytes());
+        b.extend_from_slice(&[0; 8]); // rdev
+        b.extend_from_slice(&fsid.to_be_bytes());
+        b.extend_from_slice(&ino.to_be_bytes());
+        for s in [10u32, 20, 30] {
+            b.extend_from_slice(&s.to_be_bytes());
+            b.extend_from_slice(&5u32.to_be_bytes());
+        }
+        b
+    }
+
+    struct StubDs(DatasetId);
+    impl Dataset for StubDs {
+        fn id(&self) -> DatasetId {
+            self.0
+        }
+        fn resolve(&self, _: &[String]) -> nerofs_core::Result<Resolved> {
+            Ok(Resolved {
+                node: NodeRef {
+                    ino: InodeId::ROOT,
+                    generation: Generation::new(3),
+                },
+                is_dir: true,
+            })
+        }
+        fn epoch(&self) -> u64 {
+            0x0f
+        }
+        fn getattr(&self, ino: InodeId) -> nerofs_core::Result<Attr> {
+            Ok(if ino == InodeId::ROOT {
+                sample_attr(1, FileType::Directory, 0)
+            } else {
+                sample_attr(ino.get(), FileType::Regular, 5)
+            })
+        }
+        fn lookup(&self, _: &Principal, _: InodeId, _: &[u8]) -> nerofs_core::Result<Attr> {
+            Ok(sample_attr(9, FileType::Regular, 5))
+        }
+        fn access(
+            &self,
+            _: &Principal,
+            _: InodeId,
+            m: AccessMask,
+        ) -> nerofs_core::Result<AccessMask> {
+            Ok(m)
+        }
+        fn create(&self, _: &Principal, _: InodeId, _: &[u8], _: u32) -> nerofs_core::Result<Attr> {
+            Ok(sample_attr(9, FileType::Regular, 0))
+        }
+        fn create_exclusive(
+            &self,
+            _: &Principal,
+            _: InodeId,
+            _: &[u8],
+            _: u32,
+            _: [u8; CREATE_VERIFIER_LEN],
+        ) -> nerofs_core::Result<(Attr, bool)> {
+            Ok((sample_attr(9, FileType::Regular, 0), true))
+        }
+        fn mkdir(&self, _: &Principal, _: InodeId, _: &[u8], _: u32) -> nerofs_core::Result<Attr> {
+            Ok(sample_attr(9, FileType::Directory, 0))
+        }
+        fn symlink(
+            &self,
+            _: &Principal,
+            _: InodeId,
+            _: &[u8],
+            _: &[u8],
+        ) -> nerofs_core::Result<Attr> {
+            Ok(sample_attr(9, FileType::Symlink, 3))
+        }
+        fn readlink(&self, _: InodeId) -> nerofs_core::Result<Vec<u8>> {
+            Ok(b"dst".to_vec())
+        }
+        fn link(
+            &self,
+            _: &Principal,
+            _: InodeId,
+            _: InodeId,
+            _: &[u8],
+        ) -> nerofs_core::Result<Attr> {
+            Ok(sample_attr(9, FileType::Regular, 5))
+        }
+        fn read(
+            &self,
+            _: &Principal,
+            _: InodeId,
+            _: u64,
+            _: u32,
+            _: AccessFlags,
+        ) -> nerofs_core::Result<Vec<u8>> {
+            Ok(b"hello".to_vec())
+        }
+        fn write(
+            &self,
+            _: &Principal,
+            _: InodeId,
+            _: u64,
+            data: &[u8],
+            d: Durability,
+            _: AccessFlags,
+        ) -> nerofs_core::Result<WriteReply> {
+            Ok(WriteReply {
+                written: u32::try_from(data.len()).unwrap_or(0),
+                durability: d,
+            })
+        }
+        fn setattr(
+            &self,
+            _: &Principal,
+            ino: InodeId,
+            _: SetAttr,
+            _: AccessFlags,
+        ) -> nerofs_core::Result<Attr> {
+            self.getattr(ino)
+        }
+        fn unlink(&self, _: &Principal, _: InodeId, _: &[u8]) -> nerofs_core::Result<()> {
+            Ok(())
+        }
+        fn rmdir(&self, _: &Principal, _: InodeId, _: &[u8]) -> nerofs_core::Result<()> {
+            Ok(())
+        }
+        fn rename(
+            &self,
+            _: &Principal,
+            _: InodeId,
+            _: &[u8],
+            _: InodeId,
+            _: &[u8],
+        ) -> nerofs_core::Result<()> {
+            Ok(())
+        }
+        fn readdir(
+            &self,
+            _: &Principal,
+            _: InodeId,
+            _: u64,
+            _: u64,
+            _: u32,
+        ) -> nerofs_core::Result<DirPage> {
+            Ok(DirPage {
+                entries: vec![DirEntry {
+                    ino: InodeId::new(9).unwrap_or(InodeId::ROOT),
+                    name: b"a".to_vec(),
+                    file_type: FileType::Regular,
+                    cookie: 3,
+                }],
+                verifier: 0x0102_0304_0506_0708,
+                eof: true,
+            })
+        }
+        fn statfs(&self) -> nerofs_core::Result<StatFs> {
+            Ok(StatFs {
+                total_bytes: 1000,
+                free_bytes: 600,
+                avail_bytes: 500,
+                total_files: 100,
+                free_files: 80,
+                avail_files: 70,
+            })
+        }
+        fn pathconf(&self) -> PathConf {
+            PathConf {
+                link_max: 64,
+                name_max: 255,
+                symlink_max: 4096,
+                no_trunc: true,
+                chown_restricted: true,
+                case_insensitive: false,
+                case_preserving: true,
+            }
+        }
+        fn limits(&self) -> Limits {
+            Limits {
+                max_io: 1 << 20,
+                max_file_size: 1 << 40,
+                max_readdir: 1024,
+            }
+        }
+        fn sync(&self) -> nerofs_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn golden_success_reply_vectors_for_all_nfs3_shapes() {
+        let did = DatasetId::from_bytes([0x01; 16]);
+        let fsid = 0x0101_0101_0101_0101u64;
+        let keys = Arc::new(HandleKeys::from_single(1, &[0x22; 32]));
+        let mut reg = HandleRegistry::new();
+        reg.insert(did, Arc::clone(&keys));
+        let eid = export_id("g");
+        let exp = Export::new(
+            "g".to_owned(),
+            Arc::new(StubDs(did)),
+            Vec::new(),
+            vec!["lan".to_owned()],
+            SquashPolicy {
+                root_squash: true,
+                anon_uid: 65534,
+                anon_gid: 65534,
+            },
+        );
+        let Ok(exports) = ExportTable::new(vec![exp], Arc::new(reg)) else {
+            return;
+        };
+        let boot = 0x0a0b_0c0d_0e0f_0000u64;
+        let prog = NfsProgram::new(Arc::new(exports), BlockingGate::new(4), boot);
+        let conn = Arc::new(ConnContext::new(
+            "192.0.2.10:1234"
+                .parse()
+                .unwrap_or_else(|_| ([127, 0, 0, 1], 1).into()),
+            "192.0.2.1:2049"
+                .parse()
+                .unwrap_or_else(|_| ([127, 0, 0, 1], 2).into()),
+            "lan".into(),
+            "nfs".into(),
+            || {},
+        ));
+        let ctx = |xid| CallCtx {
+            conn: Arc::clone(&conn),
+            xid,
+            version: 3,
+            credential: crate::rpc::Credential::Anonymous,
+        };
+        let root_fh = keys.encode(&FileHandle {
+            dataset: did,
+            export: eid,
+            ino: InodeId::ROOT,
+            generation: Generation::new(3),
+        });
+        let file_fh = keys.encode(&FileHandle {
+            dataset: did,
+            export: eid,
+            ino: InodeId::new(9).unwrap_or(InodeId::ROOT),
+            generation: Generation::new(3),
+        });
+        let dir_fa = golden_fattr(1, 2, 0o755, 2, 0, fsid);
+        let file_fa5 = golden_fattr(9, 1, 0o644, 1, 5, fsid);
+        let file_fa0 = golden_fattr(9, 1, 0o644, 1, 0, fsid);
+        let one = 1u32.to_be_bytes();
+        let zero = 0u32.to_be_bytes();
+
+        // 1. CREATE (OK + post_op_fh3 + post_op_attr + wcc(pre=FALSE, post=dir)).
+        let mut w = XdrWriter::new();
+        w.opaque(&root_fh)
+            .string(b"f")
+            .u32(0)
+            .bool(false)
+            .bool(false)
+            .bool(false)
+            .bool(false)
+            .u32(0)
+            .u32(0);
+        let got = bytes(
+            prog.dispatch(&ctx(1), procs::CREATE, &w.finish().unwrap_or_default())
+                .await,
+        );
+        let mut exp = Vec::new();
+        exp.extend_from_slice(&zero); // OK
+        exp.extend_from_slice(&one);
+        exp.extend_from_slice(&50u32.to_be_bytes());
+        exp.extend_from_slice(&file_fh);
+        exp.extend_from_slice(&[0, 0]); // pad 50 -> 52
+        exp.extend_from_slice(&one);
+        exp.extend_from_slice(&file_fa0);
+        exp.extend_from_slice(&zero); // pre = FALSE
+        exp.extend_from_slice(&one);
+        exp.extend_from_slice(&dir_fa);
+        assert_eq!(got, exp, "CREATE golden");
+
+        // 2. READ (OK + post_op_attr + count + eof + padded opaque).
+        let mut w = XdrWriter::new();
+        w.opaque(&file_fh).u64(0).u32(16);
+        let got = bytes(
+            prog.dispatch(&ctx(2), procs::READ, &w.finish().unwrap_or_default())
+                .await,
+        );
+        let mut exp = Vec::new();
+        exp.extend_from_slice(&zero);
+        exp.extend_from_slice(&one);
+        exp.extend_from_slice(&file_fa5);
+        exp.extend_from_slice(&5u32.to_be_bytes()); // count
+        exp.extend_from_slice(&one); // eof = true
+        exp.extend_from_slice(&5u32.to_be_bytes()); // data len
+        exp.extend_from_slice(b"hello\0\0\0");
+        assert_eq!(got, exp, "READ golden");
+
+        // 3. WRITE (OK + wcc + count + FILE_SYNC + writeverf).
+        let mut w = XdrWriter::new();
+        w.opaque(&file_fh).u64(0).u32(5).u32(2).opaque(b"hello");
+        let got = bytes(
+            prog.dispatch(&ctx(3), procs::WRITE, &w.finish().unwrap_or_default())
+                .await,
+        );
+        let mut exp = Vec::new();
+        exp.extend_from_slice(&zero);
+        exp.extend_from_slice(&zero); // pre = FALSE
+        exp.extend_from_slice(&one);
+        exp.extend_from_slice(&file_fa5);
+        exp.extend_from_slice(&5u32.to_be_bytes());
+        exp.extend_from_slice(&2u32.to_be_bytes()); // FILE_SYNC
+        exp.extend_from_slice(&(boot ^ 0x0f).to_be_bytes());
+        assert_eq!(got, exp, "WRITE golden");
+
+        // 4. RENAME (OK + fromdir wcc + todir wcc).
+        let mut w = XdrWriter::new();
+        w.opaque(&root_fh)
+            .string(b"a")
+            .opaque(&root_fh)
+            .string(b"b");
+        let got = bytes(
+            prog.dispatch(&ctx(4), procs::RENAME, &w.finish().unwrap_or_default())
+                .await,
+        );
+        let mut exp = Vec::new();
+        exp.extend_from_slice(&zero);
+        for _ in 0..2 {
+            exp.extend_from_slice(&zero); // pre = FALSE
+            exp.extend_from_slice(&one);
+            exp.extend_from_slice(&dir_fa);
+        }
+        assert_eq!(got, exp, "RENAME golden");
+
+        // 5. LINK (OK + post_op_attr + dir wcc).
+        let mut w = XdrWriter::new();
+        w.opaque(&file_fh).opaque(&root_fh).string(b"h");
+        let got = bytes(
+            prog.dispatch(&ctx(5), procs::LINK, &w.finish().unwrap_or_default())
+                .await,
+        );
+        let mut exp = Vec::new();
+        exp.extend_from_slice(&zero);
+        exp.extend_from_slice(&one);
+        exp.extend_from_slice(&file_fa5);
+        exp.extend_from_slice(&zero); // pre = FALSE
+        exp.extend_from_slice(&one);
+        exp.extend_from_slice(&dir_fa);
+        assert_eq!(got, exp, "LINK golden");
+
+        // 6. FSSTAT (OK + post_op_attr + 6 u64 + invarsec).
+        let mut w = XdrWriter::new();
+        w.opaque(&root_fh);
+        let got = bytes(
+            prog.dispatch(&ctx(6), procs::FSSTAT, &w.finish().unwrap_or_default())
+                .await,
+        );
+        let mut exp = Vec::new();
+        exp.extend_from_slice(&zero);
+        exp.extend_from_slice(&one);
+        exp.extend_from_slice(&dir_fa);
+        for v in [1000u64, 600, 500, 100, 80, 70] {
+            exp.extend_from_slice(&v.to_be_bytes());
+        }
+        exp.extend_from_slice(&zero); // invarsec
+        assert_eq!(got, exp, "FSSTAT golden");
+
+        // 7. FSINFO (OK + post_op_attr + rtmax/rtpref/rtmult/wtmax/wtpref/wtmult/dtpref/maxfilesize/delta/props).
+        let mut w = XdrWriter::new();
+        w.opaque(&root_fh);
+        let got = bytes(
+            prog.dispatch(&ctx(7), procs::FSINFO, &w.finish().unwrap_or_default())
+                .await,
+        );
+        let mut exp = Vec::new();
+        exp.extend_from_slice(&zero);
+        exp.extend_from_slice(&one);
+        exp.extend_from_slice(&dir_fa);
+        for v in [1u32 << 20, 1 << 20, 4096, 1 << 20, 1 << 20, 4096, 32 * 1024] {
+            exp.extend_from_slice(&v.to_be_bytes());
+        }
+        exp.extend_from_slice(&(1u64 << 40).to_be_bytes());
+        exp.extend_from_slice(&0u32.to_be_bytes());
+        exp.extend_from_slice(&1u32.to_be_bytes());
+        exp.extend_from_slice(&0x1bu32.to_be_bytes()); // LINK|SYMLINK|HOMOGENEOUS|CANSETTIME
+        assert_eq!(got, exp, "FSINFO golden");
+
+        // 8. PATHCONF (OK + post_op_attr + linkmax/namemax + 4 bools).
+        let mut w = XdrWriter::new();
+        w.opaque(&root_fh);
+        let got = bytes(
+            prog.dispatch(&ctx(8), procs::PATHCONF, &w.finish().unwrap_or_default())
+                .await,
+        );
+        let mut exp = Vec::new();
+        exp.extend_from_slice(&zero);
+        exp.extend_from_slice(&one);
+        exp.extend_from_slice(&dir_fa);
+        exp.extend_from_slice(&64u32.to_be_bytes());
+        exp.extend_from_slice(&255u32.to_be_bytes());
+        exp.extend_from_slice(&one); // no_trunc
+        exp.extend_from_slice(&one); // chown_restricted
+        exp.extend_from_slice(&zero); // case_insensitive
+        exp.extend_from_slice(&one); // case_preserving
+        assert_eq!(got, exp, "PATHCONF golden");
+
+        // 9. READDIR (OK + post_op_attr + verifier + "." + ".." + "a" + end + eof).
+        let mut w = XdrWriter::new();
+        w.opaque(&root_fh).u64(0).fixed_opaque(&[0; 8]).u32(4096);
+        let got = bytes(
+            prog.dispatch(&ctx(9), procs::READDIR, &w.finish().unwrap_or_default())
+                .await,
+        );
+        let mut exp = Vec::new();
+        exp.extend_from_slice(&zero);
+        exp.extend_from_slice(&one);
+        exp.extend_from_slice(&dir_fa);
+        exp.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+        for (ino, name, cookie) in [(1u64, b".".as_slice(), 1u64), (1, b"..", 2), (9, b"a", 3)] {
+            exp.extend_from_slice(&one);
+            exp.extend_from_slice(&ino.to_be_bytes());
+            exp.extend_from_slice(&u32::try_from(name.len()).unwrap_or(0).to_be_bytes());
+            exp.extend_from_slice(name);
+            let pad = (4 - (name.len() % 4)) % 4;
+            exp.extend(std::iter::repeat_n(0u8, pad));
+            exp.extend_from_slice(&cookie.to_be_bytes());
+        }
+        exp.extend_from_slice(&zero); // no more entries
+        exp.extend_from_slice(&one); // eof = true
+        assert_eq!(got, exp, "READDIR golden");
+    }
+
+    #[test]
+    fn fail_body_matches_hand_computed_rfc1813_reply_shapes() {
+        let code = stat::ROFS.to_be_bytes();
+        // GETATTR failure: nfsstat3 only (4 bytes).
+        assert_eq!(bytes(fail_body(procs::GETATTR, stat::ROFS)), code);
+
+        // post_op_attr-only failure (LOOKUP, READ, READDIR, READDIRPLUS, FSSTAT, FSINFO, PATHCONF):
+        // nfsstat3 + FALSE (8 bytes).
+        let mut post_op_fail = Vec::from(code);
+        post_op_fail.extend_from_slice(&[0, 0, 0, 0]);
+        for p in [
+            procs::LOOKUP,
+            procs::READ,
+            procs::READDIR,
+            procs::READDIRPLUS,
+            procs::FSSTAT,
+            procs::FSINFO,
+            procs::PATHCONF,
+        ] {
+            assert_eq!(bytes(fail_body(p, stat::ROFS)), post_op_fail, "proc {p}");
+        }
+
+        // wcc_data-only failure (SETATTR, WRITE, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, COMMIT):
+        // nfsstat3 + pre=FALSE + post=FALSE (12 bytes).
+        let mut wcc_fail = Vec::from(code);
+        wcc_fail.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        for p in [
+            procs::SETATTR,
+            procs::WRITE,
+            procs::CREATE,
+            procs::MKDIR,
+            procs::SYMLINK,
+            procs::MKNOD,
+            procs::REMOVE,
+            procs::RMDIR,
+            procs::COMMIT,
+        ] {
+            assert_eq!(bytes(fail_body(p, stat::ROFS)), wcc_fail, "proc {p}");
+        }
+
+        // LINK failure: nfsstat3 + post_op_attr(FALSE) + wcc_data(FALSE, FALSE) (16 bytes).
+        let mut link_fail = Vec::from(code);
+        link_fail.extend_from_slice(&[0; 12]);
+        assert_eq!(bytes(fail_body(procs::LINK, stat::ROFS)), link_fail);
+
+        // RENAME failure: nfsstat3 + fromdir wcc(FALSE, FALSE) + todir wcc(FALSE, FALSE) (20 bytes).
+        let mut rename_fail = Vec::from(code);
+        rename_fail.extend_from_slice(&[0; 16]);
+        assert_eq!(bytes(fail_body(procs::RENAME, stat::ROFS)), rename_fail);
+    }
 }

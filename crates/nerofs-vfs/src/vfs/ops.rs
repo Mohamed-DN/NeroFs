@@ -899,6 +899,23 @@ where
     /// `PermissionDenied` (r); `Io` after a data-plane or engine failure; `Corrupt` for a byte
     /// that no source determines.
     pub fn read(&self, p: &Principal, ino: InodeId, offset: u64, len: u32) -> Result<Vec<u8>> {
+        self.read_with(p, ino, offset, len, AccessFlags::NONE)
+    }
+
+    /// [`Vfs::read`] with explicit access flags (`AccessFlags::OWNER_OVERRIDE` for stateless
+    /// NFSv3 READ: grants owner read and execute-only binary read fallback, R-MB2-49).
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::read`].
+    pub fn read_with(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        offset: u64,
+        len: u32,
+        flags: AccessFlags,
+    ) -> Result<Vec<u8>> {
         let ov = self.overlay_read()?;
         let v = View {
             overlay: &ov,
@@ -906,7 +923,7 @@ where
         };
         let inode = get_inode(&v, ino)?.ok_or_else(|| stale(ino))?;
         check_data_file(&inode, "read")?;
-        perm::require(p, &inode, perm::R, "read permission denied")?;
+        perm::require_read(p, &inode, flags, "read permission denied")?;
         let len = usize::try_from(len).unwrap_or(usize::MAX);
         if len > MAX_IO {
             return Err(Error::new(
