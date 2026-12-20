@@ -21,6 +21,7 @@ pub mod backend;
 mod errno;
 #[cfg(target_os = "linux")]
 pub mod native;
+pub mod object;
 pub mod path;
 pub mod pool;
 #[cfg(any(test, feature = "test-util"))]

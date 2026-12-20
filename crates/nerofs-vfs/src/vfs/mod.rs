@@ -418,6 +418,8 @@ struct ApplierState {
     applied: Lsn,
     /// Last checkpoint (key `K`).
     checkpoint: Lsn,
+    /// Last carved LSN for object-plane stores (key `V`, `WP-2.1c`).
+    carved: Lsn,
     /// Payload bytes applied since the last checkpoint.
     bytes_since_checkpoint: u64,
     /// Monotonic time of the last checkpoint.
@@ -606,6 +608,15 @@ where
     /// A poisoned applier lock.
     pub fn applied_lsn(&self) -> Result<Lsn> {
         Ok(self.inner.lock_applier()?.applied)
+    }
+
+    /// Last carved LSN (`V`, third recovery cursor for object-plane stores, `WP-2.1c`).
+    ///
+    /// # Errors
+    ///
+    /// A poisoned applier lock.
+    pub fn carved_lsn(&self) -> Result<Lsn> {
+        Ok(self.inner.lock_applier()?.carved)
     }
 
     /// The id the next `create` or `mkdir` will use if its block is reserved (test hook).

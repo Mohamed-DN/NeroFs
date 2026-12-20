@@ -15,6 +15,7 @@ pub mod crypto;
 pub mod data;
 #[cfg(target_os = "linux")]
 pub mod data_native;
+pub mod data_object;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod model;

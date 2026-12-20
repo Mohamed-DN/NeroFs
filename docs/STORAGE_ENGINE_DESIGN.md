@@ -61,22 +61,27 @@ flowchart LR
 - Back-pressure: if the journal is full because draining is blocked (remote store down), writes
   wait up to a deadline and then fail with a no-space error (as DittoFS v0.35 does) — never drop.
 
-## 4. Virtual Object Mode data plane
+## 4. Virtual Object Mode data plane (`ADR-0014`, Implemented local tier in WP-2.1c)
 
 | Stage | Design | Default *(tune)* |
 |---|---|---|
-| Chunking | FastCDC content-defined chunking on carve, not on the write path | min 1 MiB / avg 4 MiB / max 16 MiB (DittoFS values, to re-measure; small-file shares may use 256 KiB avg) |
-| Chunk id | BLAKE3-256 of plaintext (dedup key) when dedup is enabled; random id otherwise to avoid confirmation-of-file attacks across tenants | dedup **off** by default, per-dataset opt-in |
-| Integrity | BLAKE3 over stored bytes, verified on every read from any tier | always on |
-| Compression | zstd (level *tune*) or lz4, skipped if it does not save ≥ 10 % | per dataset |
-| Encryption at rest | AEAD per chunk (AES-256-GCM via a vetted provider, or XChaCha20-Poly1305), per-dataset data keys wrapped by a key-encryption key from a KMS/secret store; **local tier encrypted too** (DittoFS encrypts remote only) | per dataset |
-| Packing | chunks packed into blocks for the remote tier to limit object count | 4–16 MiB blocks |
-| Local tier | block files on local disk; LRU by access with pinning for snapshots and "keep local" shares | size-bounded |
-| Remote tier | S3-compatible (AWS, RustFS, Ceph RGW, OCI, MinIO-compatible), via one driver trait; Ceph RADOS native later if measured useful | — |
-| Read path | cache → local tier → remote ranged GET → verify → (optionally) hydrate; sequential prefetch | — |
+| Chunking | Normalized FastCDC on carve (never on the write path), 256-entry gear table derived via BLAKE3 keyed XOF from epoch-invariant **`K_d.cdc`** (public seed when unencrypted); `chunk_policy_id` stored per manifest and chunk | Policy 0: min 1 MiB / avg 4 MiB / max 16 MiB; Policy 1 (small-file): 64 KiB / 256 KiB / 1 MiB; Policy 3: fixed 64 KiB; Policy 4: whole file |
+| Chunk id (address) | **Ciphertext-addressed**: `BLAKE3-256(NFCE_envelope)` (SHA-256 in FIPS builds). Reveals nothing about plaintext and is verifiable **without any key** (`ADR-0014` D3) | Always on |
+| Plaintext tag & dedup | `BLAKE3-keyed(K_d.tag, plaintext)` stored **inside** the `NFCE` ciphertext and in the `K_ds`-encrypted manifest (`M`). Dedup is **off** in Phase 2 (`Q2-07`); prefix `U` (`domain_id ‖ tag`) is reserved for domain-scoped dedup in Phase 5 | Dedup off (`Q2-07`) |
+| Compression | Header byte frozen in `NFCE` (`compression = 0` = none only in Phase 2 per `Q2-12`); codecs deferred to Phase 5 | `0` (none, `Q2-12`) |
+| Encryption at rest | `NFCE` (84-byte header) with AES-256-GCM via `aws-lc-rs`, fresh 32-byte salt per chunk deriving a unique `(key, nonce)` via HKDF-SHA256 from `K_d.data` (epoch-bound). **Local tier encrypted too.** Journal payloads are decrypted in process during carve, re-chunked under `K_d.cdc`, and re-encrypted with fresh salts (`Q2-30`) | Per dataset (immutable at creation, `ADR-0014` D1) |
+| Local pack files (`NFPK`) | Immutable versioned packs (`nerofs-storage::object::pack`): 86-byte header (`NFPK`, stamp, `dataset_id`, `pack_id`, BLAKE3 header hash) + raw `NFCE` envelopes + sorted 48-byte-entry index + 64-byte footer (`NKPF`, BLAKE3 over `index ‖ footer[0..32]`) | Target 16 MiB packs *(tune)* |
+| Manifests (`NFMF`) | Stored under `M ‖ ino ‖ 0` (wrapped in `NFMV` under `K_ds.metadata` when encrypted). 84-byte header + strictly contiguous `Hole` / `Chunk` extents covering `[0..file_size)` with **zero gaps** (`INV-3`). Keyless BLAKE3 `merkle_root` covers identity and `(offset, len, kind, address)` (`I-01`) | Always on |
+| Local tier (`LocalTier`) | Size-bounded pack store (`PackBackend` trait, `FsPackBackend`, `SimObject` with `B-P2-10` kill semantics). When full, returns `ErrorKind::NoSpace` (never drops). Sticky-failed (`INV-2`) on I/O errors | Size-bounded |
+| Remote tier | S3-compatible via `RemoteStore` (next: WP-2.2a) | Planned (WP-2.2a) |
+| Verification (`INV-6`) | Keyless (scrub/GC/pack read): `BLAKE3(envelope) == address` + pack hashes + manifest `merkle_root`. With key (`ObjectData::read_at`): AEAD open + `(dataset_id, domain_id, key_epoch)` AAD + `keyed_tag(pt) == inner.tag == manifest.tag` + `plain_len`. Always fails closed (`Corrupt`, never zero-fill) | Always on |
+| Recovery cursors | Three cursors: `applied`, `K` (checkpoint), and `V` (carved, `PREFIX_CARVED = b'V'`). Checkpoint carves and fsyncs packs **before** committing manifests + `V` (`INV-5`). Recovery replays from `min(K, V) + 1`; journal retires strictly below `min(K, V) + 1` | Always on |
 
-Crypto-erase: deleting a dataset (or a file with per-file keys, Phase 6) destroys its keys, so
-remote copies become unreadable even before GC (idea taken from OCI FSS per-file keys).
+**Crypto-erase (`ADR-0014`):** Destroying a domain's `K_d` (plus rolling the dataset wrapping-epoch
+key `WEK_n` inside the key holder) renders all chunks, names, and symlinks of that domain unreadable
+on every tier and in snapshots without relying on physical overwrite. Because chunk addresses are
+ciphertext hashes and manifests remain under `K_ds`, keyless GC, scrub, and post-erase purge still
+verify and reclaim storage cleanly. *(Residual limits are tracked in `ADR-0014`.)*
 
 ## 5. Native File Mode data plane
 

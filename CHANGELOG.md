@@ -259,3 +259,24 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     `journal_record`, `journal_recover`, `vfs_record_decode`; 6 × 60 s, 0 crashes). Resolved all
     G2 review findings (`plan/phase-2/reports/reviews/wp-2.1b-g2.md`). Verified on `nerofs-lab`:
     workspace 769/769, `io-uring` 70/70 + 7/7, release `v2` 8/8 (24 encrypted crash points).
+- 2026-12-20 — Phase 2 WP-2.1c (Virtual Object Mode data plane, local tier, FastCDC, 3 recovery cursors):
+  - `nerofs-core`: added `derive_gear_table(seed)` deriving 256 little-endian `u64` FastCDC gear
+    entries via BLAKE3 keyed XOF (`K_d.cdc`).
+  - `nerofs-metadata`: added `PREFIX_CARVED = b'V'`, `carved_key()`, `encode_carved_lsn()`, and
+    `decode_carved_lsn()` for the third recovery cursor `V`.
+  - `nerofs-storage`: added `object` module (`cdc`, `pack`, `manifest`, `tier`) implementing seeded
+    FastCDC (`ChunkPolicy` 0..=4), `NFPK` local pack files (86 B header / 48 B sorted index entries /
+    64 B `NKPF` footer), `NFMF` chunk manifests with explicit holes (`INV-3`) and keyless Merkle
+    roots (`I-01`), bounded `LocalTier` capacity accounting (`ErrorKind::NoSpace`), `FsPackBackend`,
+    and `SimObject` with strict `B-P2-10` crash semantics (including POSIX `sync_pack`/`sync_dir`
+    separation). Fixed `B-P2-13` non-sparse max-file-size probe guard in `native.rs`.
+  - `nerofs-vfs`: added zero-`unsafe` `ObjectData<B>` implementing `DataStore` with `Q2-07` (dedup
+    off), `Q2-12` (`compression = 0` only), `Q2-30` (carve re-chunking under `K_d.cdc` with fresh
+    32-byte salts), explicit `key_epoch` verification on chunk reads, fail-closed `INV-6` checks,
+    and 3-cursor recovery (`applied`, `K`, `V`; journal retirement strictly below `min(K, V) + 1`).
+    Fixed `B-P2-10` in `SimData` (`process_dirty` cleared on kill/power loss; recovery re-dirties
+    pending unlinks).
+  - Rewrote `docs/STORAGE_ENGINE_DESIGN.md` §4 from `ADR-0014`. Added fuzz targets `pack_index`
+    (3,170,821 runs / 61 s, 0 crashes) and `manifest_extents` (3,034,333 runs / 61 s, 0 crashes).
+    Resolved all G2 review findings (`plan/phase-2/reports/reviews/wp-2.1c-g2.md`). Verified on
+    `nerofs-lab`: workspace 788/788, `io-uring` 80/80 + 7/7, release `vfs::tests::object` 7/7.

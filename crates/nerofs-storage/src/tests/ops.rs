@@ -540,6 +540,16 @@ fn probe_measures_the_host_limit_and_leaves_no_scratch_file() {
     });
 }
 
+#[test]
+fn bp213_is_sparse_supported_distinguishes_sparse_and_dense() {
+    use crate::native::is_sparse_supported;
+    let one_mib = 1u64 << 20;
+    assert!(is_sparse_supported(one_mib, 0));
+    assert!(is_sparse_supported(one_mib, 4096));
+    assert!(!is_sparse_supported(one_mib, one_mib));
+    assert!(!is_sparse_supported(one_mib, one_mib / 2));
+}
+
 const RLIMIT_CHILD: &str = "NEROFS_PROBE_RLIMIT_CHILD";
 
 /// The probe stays at or below the soft `RLIMIT_FSIZE`: a call past it would raise `SIGXFSZ` and

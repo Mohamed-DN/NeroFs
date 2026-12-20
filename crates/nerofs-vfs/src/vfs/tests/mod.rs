@@ -19,6 +19,7 @@
 
 mod crash;
 mod mb3;
+mod object;
 mod prop;
 #[cfg(target_os = "linux")]
 mod real;

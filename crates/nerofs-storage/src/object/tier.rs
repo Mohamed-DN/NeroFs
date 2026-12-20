@@ -1,0 +1,884 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Size-bounded local pack tier (`LocalTier`, `PackBackend`, `FsPackBackend`, `SimObject`).
+//!
+//! `SimObject` implements the strict `B-P2-10` crash model (per-process `process_dirty` set cleared
+//! on both `ProcessKill` and `PowerLoss`) and `T-K1` raw corruption-injection hooks.
+
+use std::collections::BTreeMap;
+#[cfg(any(test, feature = "test-util"))]
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "test-util"))]
+use std::sync::Arc;
+use std::sync::{Mutex, MutexGuard};
+
+use nerofs_core::crypto::{chunk_address, ct_eq};
+use nerofs_core::id::{ChunkAddress, DatasetId};
+use nerofs_core::{Error, ErrorKind, Result};
+
+use super::pack::{
+    PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN, PackBuilder, PackIndex, read_verified_chunk,
+    verify_pack_bytes,
+};
+
+/// Default target size when auto-sealing a local pack file (16 MiB).
+pub const DEFAULT_TARGET_PACK_BYTES: usize = 16 << 20;
+
+/// Storage backend for immutable `NFPK` pack files.
+pub trait PackBackend: Send + Sync {
+    /// Lists all sealed pack ids currently stored in the backend (sorted ascending).
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    fn list_packs(&self) -> Result<Vec<u64>>;
+
+    /// Writes a sealed pack file atomically and durably (or stages it until `sync_pack`).
+    ///
+    /// # Errors
+    ///
+    /// I/O or `NoSpace` errors.
+    fn write_pack(&self, pack_id: u64, bytes: &[u8]) -> Result<()>;
+
+    /// Reads an entire pack file.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` or I/O errors.
+    fn read_pack(&self, pack_id: u64) -> Result<Vec<u8>>;
+
+    /// Reads a byte range `[offset, offset + len)` from a pack file.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound`, `Corrupt` (short read), or I/O errors.
+    fn read_pack_range(&self, pack_id: u64, offset: u64, len: usize) -> Result<Vec<u8>>;
+
+    /// Removes a pack file.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    fn remove_pack(&self, pack_id: u64) -> Result<()>;
+
+    /// Makes a previously written pack file durable.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    fn sync_pack(&self, pack_id: u64) -> Result<()>;
+
+    /// Makes pack creations and removals durable.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    fn sync_dir(&self) -> Result<()>;
+}
+
+/// Real directory-backed [`PackBackend`] writing `<pack_id:016x>.nfpk` files (zero `unsafe`).
+#[derive(Debug, Clone)]
+pub struct FsPackBackend {
+    root: PathBuf,
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "FsPackBackend is the local pack-file filesystem seam (WP-2.1c); filenames are fixed 16-hex-digit pack ids"
+)]
+impl FsPackBackend {
+    /// Opens (creating if needed) a pack directory.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors creating or inspecting the directory.
+    pub fn open(root: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&root).map_err(|e| map_io("create pack dir", e))?;
+        Ok(Self { root })
+    }
+
+    fn pack_path(&self, pack_id: u64) -> PathBuf {
+        self.root.join(format!("{pack_id:016x}.nfpk"))
+    }
+
+    fn tmp_path(&self, pack_id: u64) -> PathBuf {
+        self.root.join(format!("{pack_id:016x}.nfpk.tmp"))
+    }
+}
+
+fn map_io(what: &str, e: std::io::Error) -> Error {
+    let kind = match e.kind() {
+        std::io::ErrorKind::NotFound => ErrorKind::NotFound,
+        std::io::ErrorKind::StorageFull => ErrorKind::NoSpace,
+        _ => ErrorKind::Io,
+    };
+    Error::new(kind, format!("{what}: {e}"))
+}
+
+fn parse_pack_filename(name: &str) -> Option<u64> {
+    let hex = name.strip_suffix(".nfpk")?;
+    if hex.len() != 16
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "FsPackBackend directory fsync seam (WP-2.1c)"
+)]
+fn fsync_dir_path(path: &Path) -> Result<()> {
+    let dir = File::open(path).map_err(|e| map_io("open pack dir for sync", e))?;
+    dir.sync_all().map_err(|e| map_io("sync pack dir", e))
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "FsPackBackend is the local pack-file filesystem seam (WP-2.1c); filenames are fixed 16-hex-digit pack ids"
+)]
+impl PackBackend for FsPackBackend {
+    fn list_packs(&self) -> Result<Vec<u64>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(|e| map_io("list pack dir", e))? {
+            let entry = entry.map_err(|e| map_io("read pack dir entry", e))?;
+            if let Some(name) = entry.file_name().to_str()
+                && let Some(id) = parse_pack_filename(name)
+            {
+                out.push(id);
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    fn write_pack(&self, pack_id: u64, bytes: &[u8]) -> Result<()> {
+        let tmp = self.tmp_path(pack_id);
+        let dst = self.pack_path(pack_id);
+        let mut file = File::create(&tmp).map_err(|e| map_io("create temp pack", e))?;
+        file.write_all(bytes)
+            .map_err(|e| map_io("write temp pack", e))?;
+        file.sync_data().map_err(|e| map_io("sync temp pack", e))?;
+        drop(file);
+        fs::rename(&tmp, &dst).map_err(|e| map_io("rename pack", e))?;
+        Ok(())
+    }
+
+    fn read_pack(&self, pack_id: u64) -> Result<Vec<u8>> {
+        fs::read(self.pack_path(pack_id)).map_err(|e| map_io("read pack", e))
+    }
+
+    fn read_pack_range(&self, pack_id: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut f = File::open(self.pack_path(pack_id)).map_err(|e| map_io("open pack", e))?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| map_io("seek pack", e))?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                Error::new(ErrorKind::Corrupt, "truncated pack read")
+            } else {
+                map_io("read pack range", e)
+            }
+        })?;
+        Ok(buf)
+    }
+
+    fn remove_pack(&self, pack_id: u64) -> Result<()> {
+        fs::remove_file(self.pack_path(pack_id)).map_err(|e| map_io("remove pack", e))
+    }
+
+    fn sync_pack(&self, pack_id: u64) -> Result<()> {
+        let f = File::open(self.pack_path(pack_id)).map_err(|e| map_io("open pack for sync", e))?;
+        f.sync_data().map_err(|e| map_io("sync pack", e))
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        fsync_dir_path(&self.root)
+    }
+}
+
+/// Crash mode for [`SimObject`].
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimObjectCrashMode {
+    /// Process dies: page cache survives, per-process dirty set is cleared (`B-P2-10`).
+    ProcessKill,
+    /// Power loss: unsynced packs/modifications can be lost.
+    PowerLoss,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Default)]
+struct SimPackState {
+    current: BTreeMap<u64, Vec<u8>>,
+    durable: BTreeMap<u64, Vec<u8>>,
+    /// Packs with un-fsynced file contents (`B-P2-10`: cleared on both kill and power loss).
+    data_dirty: BTreeSet<u64>,
+    /// Packs whose latest contents were fsynced by `sync_pack` and await `sync_dir`.
+    data_synced: BTreeSet<u64>,
+    /// Pack ids whose directory entry changed since the last `sync_dir`.
+    dir_dirty_packs: BTreeSet<u64>,
+    dir_dirty: bool,
+    failed: bool,
+    fail_write_in: Option<u64>,
+    fail_sync_in: Option<u64>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+fn tick_fault(slot: &mut Option<u64>) -> bool {
+    match slot {
+        Some(0) => {
+            *slot = None;
+            true
+        }
+        Some(n) => {
+            *n -= 1;
+            false
+        }
+        None => false,
+    }
+}
+
+/// Deterministic in-memory [`PackBackend`] with strict `B-P2-10` crash semantics and `T-K1`
+/// corruption-injection hooks.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Clone, Default)]
+pub struct SimObject {
+    state: Arc<Mutex<SimPackState>>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl SimObject {
+    /// Creates an empty simulated pack directory.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, SimPackState>> {
+        self.state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "SimObject lock poisoned"))
+    }
+
+    /// Simulates a process kill or power loss (`B-P2-10`).
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn crash(&self, mode: SimObjectCrashMode) -> Result<()> {
+        let mut s = self.lock()?;
+        s.failed = false;
+        s.fail_write_in = None;
+        s.fail_sync_in = None;
+        s.data_dirty.clear();
+        s.data_synced.clear();
+        s.dir_dirty_packs.clear();
+        s.dir_dirty = false;
+        if mode == SimObjectCrashMode::PowerLoss {
+            s.current = s.durable.clone();
+        }
+        Ok(())
+    }
+
+    /// Fails the `n`-th subsequent write call (`0` = next).
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn fail_write_in(&self, n: u64) -> Result<()> {
+        self.lock()?.fail_write_in = Some(n);
+        Ok(())
+    }
+
+    /// Fails the `n`-th subsequent sync call (`0` = next).
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn fail_sync_in(&self, n: u64) -> Result<()> {
+        self.lock()?.fail_sync_in = Some(n);
+        Ok(())
+    }
+
+    /// `T-K1` corruption hook: XORs one byte in both current and durable images of `pack_id`.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` or `InvalidArgument` if offset is out of range.
+    pub fn corrupt_pack_byte(&self, pack_id: u64, offset: usize, xor_mask: u8) -> Result<()> {
+        let mut s = self.lock()?;
+        let cur = s
+            .current
+            .get_mut(&pack_id)
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "pack not found"))?;
+        let byte = cur
+            .get_mut(offset)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "offset out of range"))?;
+        *byte ^= xor_mask;
+        if let Some(dur) = s.durable.get_mut(&pack_id)
+            && let Some(db) = dur.get_mut(offset)
+        {
+            *db ^= xor_mask;
+        }
+        Ok(())
+    }
+
+    /// `T-K1` corruption hook: truncates `pack_id` in both current and durable images.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` if pack is absent.
+    pub fn truncate_pack(&self, pack_id: u64, new_len: usize) -> Result<()> {
+        let mut s = self.lock()?;
+        let cur = s
+            .current
+            .get_mut(&pack_id)
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "pack not found"))?;
+        cur.truncate(new_len);
+        if let Some(dur) = s.durable.get_mut(&pack_id) {
+            dur.truncate(new_len);
+        }
+        Ok(())
+    }
+
+    /// `T-K1` corruption hook: deletes `pack_id` outright.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn delete_pack_raw(&self, pack_id: u64) -> Result<()> {
+        let mut s = self.lock()?;
+        s.current.remove(&pack_id);
+        s.durable.remove(&pack_id);
+        s.data_dirty.remove(&pack_id);
+        s.data_synced.remove(&pack_id);
+        s.dir_dirty_packs.remove(&pack_id);
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl PackBackend for SimObject {
+    fn list_packs(&self) -> Result<Vec<u64>> {
+        let s = self.lock()?;
+        Ok(s.current.keys().copied().collect())
+    }
+
+    fn write_pack(&self, pack_id: u64, bytes: &[u8]) -> Result<()> {
+        let mut s = self.lock()?;
+        if s.failed {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "SimObject backend has failed",
+            ));
+        }
+        if tick_fault(&mut s.fail_write_in) {
+            s.failed = true;
+            return Err(Error::new(ErrorKind::Io, "injected pack write failure"));
+        }
+        s.current.insert(pack_id, bytes.to_vec());
+        s.data_dirty.insert(pack_id);
+        s.data_synced.remove(&pack_id);
+        s.dir_dirty_packs.insert(pack_id);
+        s.dir_dirty = true;
+        Ok(())
+    }
+
+    fn read_pack(&self, pack_id: u64) -> Result<Vec<u8>> {
+        let s = self.lock()?;
+        s.current
+            .get(&pack_id)
+            .cloned()
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "simulated pack missing"))
+    }
+
+    fn read_pack_range(&self, pack_id: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let s = self.lock()?;
+        let data = s
+            .current
+            .get(&pack_id)
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "simulated pack missing"))?;
+        let start = usize::try_from(offset)
+            .map_err(|_| Error::new(ErrorKind::Corrupt, "offset overflow"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| Error::new(ErrorKind::Corrupt, "range overflow"))?;
+        data.get(start..end)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| Error::new(ErrorKind::Corrupt, "truncated pack read"))
+    }
+
+    fn remove_pack(&self, pack_id: u64) -> Result<()> {
+        let mut s = self.lock()?;
+        if s.failed {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "SimObject backend has failed",
+            ));
+        }
+        s.current.remove(&pack_id);
+        s.data_dirty.remove(&pack_id);
+        s.data_synced.remove(&pack_id);
+        s.dir_dirty_packs.insert(pack_id);
+        s.dir_dirty = true;
+        Ok(())
+    }
+
+    fn sync_pack(&self, pack_id: u64) -> Result<()> {
+        let mut s = self.lock()?;
+        if s.failed {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "SimObject backend has failed",
+            ));
+        }
+        if tick_fault(&mut s.fail_sync_in) {
+            s.failed = true;
+            return Err(Error::new(ErrorKind::Io, "injected pack sync failure"));
+        }
+        // B-P2-10: only packs dirtied by this process have their contents flushed by sync_pack.
+        if s.data_dirty.remove(&pack_id)
+            && let Some(bytes) = s.current.get(&pack_id).cloned()
+        {
+            s.data_synced.insert(pack_id);
+            // If the directory entry is already durable, sync_pack makes the overwritten data durable.
+            if s.durable.contains_key(&pack_id) {
+                s.durable.insert(pack_id, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        let mut s = self.lock()?;
+        if s.failed {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "SimObject backend has failed",
+            ));
+        }
+        if tick_fault(&mut s.fail_sync_in) {
+            s.failed = true;
+            return Err(Error::new(ErrorKind::Io, "injected pack dir sync failure"));
+        }
+        if s.dir_dirty {
+            let dirty_entries = std::mem::take(&mut s.dir_dirty_packs);
+            for id in dirty_entries {
+                if let Some(bytes) = s.current.get(&id).cloned() {
+                    // POSIX parity: sync_dir only publishes pack contents already flushed by sync_pack.
+                    if s.data_synced.remove(&id) {
+                        s.durable.insert(id, bytes);
+                    }
+                } else {
+                    s.data_synced.remove(&id);
+                    s.durable.remove(&id);
+                }
+            }
+            s.dir_dirty = false;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LocatedChunk {
+    pack_id: u64,
+    offset: u64,
+    length: u32,
+}
+
+#[derive(Debug)]
+struct TierState {
+    next_pack_id: u64,
+    sealed_bytes: u64,
+    pack_ids: Vec<u64>,
+    chunks: BTreeMap<ChunkAddress, LocatedChunk>,
+    pending: BTreeMap<ChunkAddress, Vec<u8>>,
+    pending_bytes: u64,
+    failed: bool,
+}
+
+/// Size-bounded local pack tier storing `NFCE` chunks inside immutable `NFPK` pack files.
+#[derive(Debug)]
+pub struct LocalTier<B: PackBackend> {
+    backend: B,
+    dataset_id: DatasetId,
+    max_bytes: u64,
+    target_pack_bytes: usize,
+    state: Mutex<TierState>,
+}
+
+impl<B: PackBackend> LocalTier<B> {
+    /// Opens a local tier over `backend`, verifying every sealed pack header, footer, and index.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Corrupt`] or [`ErrorKind::UnsupportedFormat`] if any sealed pack fails
+    /// validation.
+    pub fn open(
+        backend: B,
+        dataset_id: DatasetId,
+        max_bytes: u64,
+        target_pack_bytes: usize,
+    ) -> Result<Self> {
+        let ids = backend.list_packs()?;
+        let mut chunks = BTreeMap::new();
+        let mut sealed_bytes = 0u64;
+        let mut next_pack_id = 1u64;
+        for &pid in &ids {
+            let bytes = backend.read_pack(pid)?;
+            let (_hdr, _ftr, idx): (_, _, PackIndex) = verify_pack_bytes(&bytes, Some(dataset_id))?;
+            sealed_bytes = sealed_bytes.saturating_add(bytes.len() as u64);
+            for (addr, span) in idx {
+                chunks.insert(
+                    addr,
+                    LocatedChunk {
+                        pack_id: pid,
+                        offset: span.offset,
+                        length: span.length,
+                    },
+                );
+            }
+            let next_after = pid
+                .checked_add(1)
+                .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
+            next_pack_id = next_pack_id.max(next_after);
+        }
+        Ok(Self {
+            backend,
+            dataset_id,
+            max_bytes,
+            target_pack_bytes: target_pack_bytes.max(1024),
+            state: Mutex::new(TierState {
+                next_pack_id,
+                sealed_bytes,
+                pack_ids: ids,
+                chunks,
+                pending: BTreeMap::new(),
+                pending_bytes: 0,
+                failed: false,
+            }),
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, TierState>> {
+        self.state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "LocalTier lock poisoned"))
+    }
+
+    /// Stages one `NFCE` envelope into the pending pack buffer, enforcing `max_bytes`.
+    ///
+    /// Returns [`ErrorKind::NoSpace`] when the bounded local tier is full (never drops).
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly` if failed (`INV-2`); `NoSpace` if over capacity; `InvalidArgument` if empty.
+    pub fn stage_chunk(&self, envelope: Vec<u8>) -> Result<ChunkAddress> {
+        if envelope.is_empty() {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "cannot stage empty chunk envelope",
+            ));
+        }
+        let addr = chunk_address(&envelope);
+        let mut st = self.lock()?;
+        if st.failed {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "local tier has failed (INV-2)",
+            ));
+        }
+        if st.pending.contains_key(&addr) || st.chunks.contains_key(&addr) {
+            return Ok(addr);
+        }
+        let framing = (PACK_HEADER_LEN + PACK_FOOTER_LEN + 4) as u64;
+        let next_entries = (st.pending.len() as u64)
+            .saturating_add(1)
+            .saturating_mul(PACK_ENTRY_LEN as u64);
+        let projected = st
+            .sealed_bytes
+            .saturating_add(framing)
+            .saturating_add(next_entries)
+            .saturating_add(st.pending_bytes)
+            .saturating_add(envelope.len() as u64);
+        if projected > self.max_bytes {
+            return Err(Error::new(
+                ErrorKind::NoSpace,
+                "local object tier is full; cannot accept chunk",
+            ));
+        }
+        st.pending_bytes = st.pending_bytes.saturating_add(envelope.len() as u64);
+        st.pending.insert(addr, envelope);
+        let should_flush = st.pending_bytes >= self.target_pack_bytes as u64;
+        if should_flush {
+            self.flush_locked(&mut st)?;
+        }
+        Ok(addr)
+    }
+
+    /// Flushes all pending chunks into an immutable sealed `NFPK` pack and makes it durable.
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly` if failed (`INV-2`); backend I/O errors (which trip the sticky latch).
+    pub fn sync(&self) -> Result<()> {
+        let mut st = self.lock()?;
+        if st.failed {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "local tier has failed (INV-2)",
+            ));
+        }
+        self.flush_locked(&mut st)
+    }
+
+    fn flush_locked(&self, st: &mut TierState) -> Result<()> {
+        if st.pending.is_empty() {
+            return Ok(());
+        }
+        let pack_id = st.next_pack_id;
+        let next_pack_id = match pack_id.checked_add(1) {
+            Some(n) => n,
+            None => {
+                st.failed = true;
+                return Err(Error::new(ErrorKind::NoSpace, "pack id space exhausted"));
+            }
+        };
+        let mut builder = PackBuilder::new(self.dataset_id, pack_id);
+        for env in st.pending.values() {
+            if let Err(e) = builder.push(env) {
+                st.failed = true;
+                return Err(e);
+            }
+        }
+        let (bytes, idx) = match builder.finish() {
+            Ok(pair) => pair,
+            Err(e) => {
+                st.failed = true;
+                return Err(e);
+            }
+        };
+        if let Err(e) = self
+            .backend
+            .write_pack(pack_id, &bytes)
+            .and_then(|()| self.backend.sync_pack(pack_id))
+            .and_then(|()| self.backend.sync_dir())
+        {
+            st.failed = true;
+            return Err(e);
+        }
+        st.sealed_bytes = st.sealed_bytes.saturating_add(bytes.len() as u64);
+        st.pack_ids.push(pack_id);
+        st.next_pack_id = next_pack_id;
+        for (addr, span) in idx {
+            st.chunks.insert(
+                addr,
+                LocatedChunk {
+                    pack_id,
+                    offset: span.offset,
+                    length: span.length,
+                },
+            );
+        }
+        st.pending.clear();
+        st.pending_bytes = 0;
+        Ok(())
+    }
+
+    /// Reads one chunk envelope and verifies `BLAKE3(envelope) == address` (`INV-6`).
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` if missing from tier after being referenced, truncated, or failing BLAKE3 check.
+    pub fn get_chunk(&self, address: ChunkAddress) -> Result<Vec<u8>> {
+        let loc = {
+            let st = self.lock()?;
+            if let Some(env) = st.pending.get(&address) {
+                let got = chunk_address(env);
+                if !ct_eq(got.as_bytes(), address.as_bytes()) {
+                    return Err(Error::new(
+                        ErrorKind::Corrupt,
+                        "pending chunk envelope digest mismatch (INV-6)",
+                    ));
+                }
+                return Ok(env.clone());
+            }
+            st.chunks.get(&address).copied().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    "referenced chunk missing from local tier (INV-3/INV-6)",
+                )
+            })?
+        };
+        let len = usize::try_from(loc.length)
+            .map_err(|_| Error::new(ErrorKind::Corrupt, "chunk length overflows usize"))?;
+        let env = self
+            .backend
+            .read_pack_range(loc.pack_id, loc.offset, len)
+            .map_err(|e| {
+                if e.kind() == ErrorKind::NotFound {
+                    Error::new(
+                        ErrorKind::Corrupt,
+                        "pack file backing referenced chunk disappeared",
+                    )
+                } else {
+                    e
+                }
+            })?;
+        let got = chunk_address(&env);
+        if !ct_eq(got.as_bytes(), address.as_bytes()) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "chunk envelope BLAKE3 digest mismatch on read (INV-6)",
+            ));
+        }
+        Ok(env)
+    }
+
+    /// Reads a chunk directly via full pack verification (used by scrub/smoke tests).
+    ///
+    /// # Errors
+    ///
+    /// As [`verify_pack_bytes`] and [`read_verified_chunk`].
+    pub fn get_chunk_full_verify(&self, pack_id: u64, address: ChunkAddress) -> Result<Vec<u8>> {
+        let bytes = self.backend.read_pack(pack_id)?;
+        let (_h, _f, idx) = verify_pack_bytes(&bytes, Some(self.dataset_id))?;
+        read_verified_chunk(&bytes, &idx, address)
+    }
+
+    /// Total sealed bytes plus projected bytes of the pending pack (including framing and index).
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn used_bytes(&self) -> Result<u64> {
+        let st = self.lock()?;
+        if st.pending.is_empty() {
+            return Ok(st.sealed_bytes);
+        }
+        let framing = (PACK_HEADER_LEN + PACK_FOOTER_LEN + 4) as u64;
+        let entries = (st.pending.len() as u64).saturating_mul(PACK_ENTRY_LEN as u64);
+        Ok(st
+            .sealed_bytes
+            .saturating_add(framing)
+            .saturating_add(entries)
+            .saturating_add(st.pending_bytes))
+    }
+
+    /// Configured capacity cap in bytes.
+    #[must_use]
+    pub const fn capacity_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// Current list of sealed pack ids.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn pack_ids(&self) -> Result<Vec<u64>> {
+        Ok(self.lock()?.pack_ids.clone())
+    }
+
+    /// Number of distinct sealed + pending chunks.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn chunk_count(&self) -> Result<usize> {
+        let st = self.lock()?;
+        Ok(st.chunks.len() + st.pending.len())
+    }
+
+    /// Borrows the underlying backend (for corruption-injection / lab tests).
+    #[must_use]
+    pub const fn backend(&self) -> &B {
+        &self.backend
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DS: DatasetId = DatasetId::from_bytes([0x5A; 16]);
+
+    #[test]
+    fn local_tier_capacity_and_sticky_failure() {
+        let backend = SimObject::new();
+        let tier = LocalTier::open(backend.clone(), DS, 260, 1024).unwrap();
+        let a = tier.stage_chunk(b"first-chunk-bytes".to_vec()).unwrap();
+        // Second chunk pushes past 260 bytes -> NoSpace, never drops first chunk.
+        let err = tier.stage_chunk(vec![0xAA; 120]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NoSpace);
+        assert_eq!(tier.get_chunk(a).unwrap(), b"first-chunk-bytes");
+
+        // Inject sync failure -> sticky ReadOnly.
+        backend.fail_sync_in(0).unwrap();
+        assert_eq!(tier.sync().unwrap_err().kind(), ErrorKind::Io);
+        assert_eq!(tier.sync().unwrap_err().kind(), ErrorKind::ReadOnly);
+    }
+
+    #[test]
+    fn local_tier_reopen_verifies_and_sim_object_bp210() {
+        let backend = SimObject::new();
+        let tier = LocalTier::open(backend.clone(), DS, 64 << 10, 1024).unwrap();
+        let a = tier.stage_chunk(b"durable-chunk".to_vec()).unwrap();
+        tier.sync().unwrap();
+        let pids = tier.pack_ids().unwrap();
+        assert_eq!(pids.len(), 1);
+        drop(tier);
+
+        // Write a raw unsynced pack, process-kill, sync_dir without touching it, then power loss.
+        backend.write_pack(99, b"unsynced").unwrap();
+        backend.crash(SimObjectCrashMode::ProcessKill).unwrap();
+        backend.sync_dir().unwrap();
+        backend.crash(SimObjectCrashMode::PowerLoss).unwrap();
+        assert_eq!(backend.list_packs().unwrap(), pids);
+
+        // Reopen reads durable pack cleanly.
+        let reopened = LocalTier::open(backend.clone(), DS, 64 << 10, 1024).unwrap();
+        assert_eq!(reopened.get_chunk(a).unwrap(), b"durable-chunk");
+
+        // Corrupt a pack byte -> reopen fails closed with Corrupt.
+        backend.corrupt_pack_byte(pids[0], 0, 0xFF).unwrap();
+        assert_eq!(
+            LocalTier::open(backend, DS, 64 << 10, 1024)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+    }
+
+    #[test]
+    fn sim_object_sync_dir_without_sync_pack_does_not_persist_pack_data() {
+        let backend = SimObject::new();
+        backend.write_pack(1, b"unsynced-data").unwrap();
+        backend.sync_dir().unwrap();
+        backend.crash(SimObjectCrashMode::PowerLoss).unwrap();
+        assert!(
+            backend.list_packs().unwrap().is_empty(),
+            "sync_dir without sync_pack must not persist un-fsynced pack bytes"
+        );
+
+        backend.write_pack(2, b"synced-data").unwrap();
+        backend.sync_pack(2).unwrap();
+        backend.sync_dir().unwrap();
+        backend.crash(SimObjectCrashMode::PowerLoss).unwrap();
+        assert_eq!(backend.list_packs().unwrap(), vec![2]);
+        assert_eq!(backend.read_pack(2).unwrap(), b"synced-data");
+    }
+}

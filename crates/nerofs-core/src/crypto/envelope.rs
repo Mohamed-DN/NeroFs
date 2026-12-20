@@ -499,6 +499,24 @@ pub fn open_chunk(
     })
 }
 
+/// Derives a deterministic 256-entry FastCDC gear table from a 32-byte seed using BLAKE3 keyed
+/// XOF (`ADR-0014` D2/D5, `WP-2.1c`).
+///
+/// Encrypted domains pass `K_d.cdc` (epoch-invariant); unencrypted datasets pass a fixed public
+/// domain-separated seed.
+#[must_use]
+pub fn derive_gear_table(seed: &[u8; 32]) -> [u64; 256] {
+    let mut hasher = blake3::Hasher::new_keyed(seed);
+    hasher.update(b"nerofs-fastcdc-gear-v1");
+    let mut raw = [0u8; 256 * 8];
+    hasher.finalize_xof().fill(&mut raw);
+    let mut table = [0u64; 256];
+    for (slot, chunk) in table.iter_mut().zip(raw.as_chunks::<8>().0) {
+        *slot = u64::from_le_bytes(*chunk);
+    }
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,5 +759,15 @@ mod tests {
         let pt = b"identical file content across two erase domains";
         assert_ne!(keyed_tag(&s1.tag, pt), keyed_tag(&s2.tag, pt));
         assert_ne!(keyed_tag(&s1.tag, pt), unkeyed_tag(pt));
+    }
+
+    #[test]
+    fn derive_gear_table_is_deterministic_and_seed_sensitive() {
+        let a = derive_gear_table(&[0x11; 32]);
+        let b = derive_gear_table(&[0x11; 32]);
+        let c = derive_gear_table(&[0x22; 32]);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.iter().any(|&v| v != 0));
     }
 }
