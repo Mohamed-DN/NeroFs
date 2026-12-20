@@ -120,3 +120,17 @@ path = "fuzz_targets/journal_segment_v2.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pack_index"
+path = "fuzz_targets/pack_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest_extents"
+path = "fuzz_targets/manifest_extents.rs"
+test = false
+doc = false
+bench = false

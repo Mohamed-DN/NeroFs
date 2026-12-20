@@ -49,6 +49,8 @@ pub const PREFIX_FORMAT: u8 = b'F';
 pub const PREFIX_ALLOC: u8 = b'N';
 /// Key prefix of the data-synced LSN.
 pub const PREFIX_CHECKPOINT: u8 = b'K';
+/// Key prefix of the object-plane carved LSN (`WP-2.1c`, third recovery cursor `V`).
+pub const PREFIX_CARVED: u8 = b'V';
 /// Key prefix of inode records.
 pub const PREFIX_INODE: u8 = b'I';
 /// Key prefix of directory entries.
@@ -195,6 +197,12 @@ pub fn alloc_key() -> Vec<u8> {
 #[must_use]
 pub fn checkpoint_key() -> Vec<u8> {
     vec![PREFIX_CHECKPOINT]
+}
+
+/// The key of the object-plane carved LSN (`V`, third recovery cursor, `WP-2.1c`).
+#[must_use]
+pub fn carved_key() -> Vec<u8> {
+    vec![PREFIX_CARVED]
 }
 
 /// The key of the boot epoch.
@@ -481,6 +489,21 @@ pub fn encode_data_lsn(lsn: Lsn) -> [u8; 8] {
 ///
 /// [`ErrorKind::Corrupt`] unless `bytes` is exactly 8 bytes.
 pub fn decode_data_lsn(bytes: &[u8]) -> Result<Lsn> {
+    decode_limit(bytes).map(Lsn::new)
+}
+
+/// Encodes the value of `V` (object-plane carved LSN, `WP-2.1c`).
+#[must_use]
+pub fn encode_carved_lsn(lsn: Lsn) -> [u8; 8] {
+    lsn.get().to_be_bytes()
+}
+
+/// Decodes the value of `V` (object-plane carved LSN, `WP-2.1c`).
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] unless `bytes` is exactly 8 bytes.
+pub fn decode_carved_lsn(bytes: &[u8]) -> Result<Lsn> {
     decode_limit(bytes).map(Lsn::new)
 }
 

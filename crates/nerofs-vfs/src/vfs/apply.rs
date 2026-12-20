@@ -14,8 +14,8 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FileType, InodeRecord, alloc_key, checkpoint_key, cookie_key, decode_limit, encode_data_lsn,
-    format_key,
+    FileType, InodeRecord, alloc_key, carved_key, checkpoint_key, cookie_key, decode_limit,
+    encode_carved_lsn, encode_data_lsn, format_key, manifest_key,
 };
 
 use super::overlay::{
@@ -426,7 +426,7 @@ where
 {
     inner.failures.check_mutable()?;
     let c = st.applied;
-    if c == st.checkpoint {
+    if c == st.checkpoint && c == st.carved {
         return Ok(());
     }
     let fail = |cause: FailureCause, e: Error| {
@@ -437,29 +437,48 @@ where
         .data
         .sync_dirty()
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
-    write_checkpoint(&*inner.engine, c).map_err(|e| fail(FailureCause::Engine, e))?;
+    write_checkpoint_with_carve(&*inner.engine, &*inner.data, c)
+        .map_err(|e| fail(FailureCause::Engine, e))?;
+    st.checkpoint = c;
+    st.carved = c;
+    let floor = st.checkpoint.min(st.carved);
     let retired = inner
         .journal
-        .with_journal(|j| j.retire_before(Lsn::new(c.get().saturating_add(1))))
+        .with_journal(|j| j.retire_before(Lsn::new(floor.get().saturating_add(1))))
         .map_err(|e| fail(FailureCause::Journal, e))?;
     inner.checkpoints.fetch_add(1, Ordering::SeqCst);
     inner
         .retired_segments
         .fetch_add(retired as u64, Ordering::SeqCst);
-    st.checkpoint = c;
     st.bytes_since_checkpoint = 0;
     st.last_checkpoint = inner.clock.monotonic();
     Ok(())
 }
 
-/// Step 2 of the checkpoint: `K = c`, applied LSN `c`, durable commit.
+/// Step 2 of the checkpoint: atomically commits `K = c`, any object-plane manifest updates (`M`),
+/// and (when `data.uses_carve_cursor()`) `V = c` with [`Commit::Checkpoint`] (`INV-5`).
 ///
 /// # Errors
 ///
-/// Engine errors.
-pub(crate) fn write_checkpoint<E: MetadataEngine>(engine: &E, c: Lsn) -> Result<()> {
+/// Engine or data-store manifest update errors.
+pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Sized>(
+    engine: &E,
+    data: &S,
+    c: Lsn,
+) -> Result<()> {
+    let manifest_updates = data.take_manifest_updates()?;
     let mut w = engine.write()?;
     w.put(&checkpoint_key(), &encode_data_lsn(c))?;
+    for (ino, val) in manifest_updates {
+        let key = manifest_key(ino, 0);
+        match val {
+            Some(bytes) => w.put(&key, &bytes)?,
+            None => w.delete(&key)?,
+        }
+    }
+    if data.uses_carve_cursor() {
+        w.put(&carved_key(), &encode_carved_lsn(c))?;
+    }
     w.set_applied_lsn(c)?;
     w.commit(Commit::Checkpoint)
 }

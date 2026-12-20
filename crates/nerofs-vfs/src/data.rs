@@ -155,6 +155,33 @@ pub trait DataStore: Send + Sync {
     ///
     /// `Io` if the host cannot answer.
     fn space(&self) -> Result<DataSpace>;
+
+    /// Whether this store persists chunk manifests via the third recovery cursor `V` (`WP-2.1c`).
+    fn uses_carve_cursor(&self) -> bool {
+        false
+    }
+
+    /// Loads persisted `(inode_id, manifest_bytes)` entries from the metadata engine at open
+    /// (`WP-2.1c`).
+    ///
+    /// # Errors
+    ///
+    /// [`nerofs_core::ErrorKind::Corrupt`] if a manifest is malformed or fails verification.
+    fn load_manifests(&self, _manifests: Vec<(InodeId, Vec<u8>)>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Returns manifest updates produced by the most recent `sync_dirty` carve pass, to be
+    /// committed atomically alongside cursor `V` during checkpoint (`WP-2.1c`, `INV-5`).
+    ///
+    /// `Some(bytes)` puts `M ‖ ino ‖ 0`; `None` deletes it.
+    ///
+    /// # Errors
+    ///
+    /// Lock or encoding errors.
+    fn take_manifest_updates(&self) -> Result<Vec<(InodeId, Option<Vec<u8>>)>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Space of the file system under a data store, in bytes and file slots.
@@ -232,6 +259,9 @@ mod sim {
     #[derive(Debug, Default)]
     struct State {
         files: BTreeMap<u64, SimFile>,
+        /// Inode ids mutated by the current process (`B-P2-10`). Cleared on both `ProcessKill` and
+        /// `PowerLoss`, matching `NativeData`'s empty per-process dirty descriptor table on reopen.
+        process_dirty: BTreeSet<u64>,
         failed: bool,
         syncs: u64,
         fail_sync_in: Option<u64>,
@@ -468,6 +498,8 @@ mod sim {
             s.fail_sync_in = None;
             s.fail_write_in = None;
             s.partial_len = None;
+            // B-P2-10: a restarted process has no open dirty descriptors from the dead predecessor.
+            s.process_dirty.clear();
             if mode == CrashMode::ProcessKill {
                 // The page cache survives as it is; what is durable does not change.
                 return Ok(());
@@ -615,6 +647,7 @@ mod sim {
                 return Err(io_err("injected create failure"));
             }
             s.create(id.get());
+            s.process_dirty.insert(id.get());
             Ok(())
         }
 
@@ -648,6 +681,7 @@ mod sim {
             }
             // The zero-filled gap old_len..start is part of the change.
             f.mark_dirty(old_len.min(start), end.max(start + 1));
+            s.process_dirty.insert(id.get());
             if fail {
                 return Err(io_err("injected write failure"));
             }
@@ -663,6 +697,7 @@ mod sim {
                 return Err(io_err("injected truncate failure"));
             }
             s.live_mut(id.get())?.resize(len);
+            s.process_dirty.insert(id.get());
             Ok(())
         }
 
@@ -675,7 +710,14 @@ mod sim {
                         ErrorKind::Corrupt,
                         "simulated: data file missing for a live inode",
                     )),
-                    ApplyMode::Recovery => Ok(()),
+                    ApplyMode::Recovery => {
+                        // If a durable entry still awaits unlink sync from a killed predecessor,
+                        // re-dirty it so the recovery sync persists the removal (B-P2-10).
+                        if s.files.contains_key(&id.get()) {
+                            s.process_dirty.insert(id.get());
+                        }
+                        Ok(())
+                    }
                 };
             }
             if s.write_fault() {
@@ -688,6 +730,7 @@ mod sim {
             if !keep {
                 s.files.remove(&id.get());
             }
+            s.process_dirty.insert(id.get());
             Ok(())
         }
 
@@ -725,18 +768,34 @@ mod sim {
         fn sync_dirty(&self) -> Result<()> {
             let mut s = self.lock()?;
             s.writable()?;
+            let dirty = std::mem::take(&mut s.process_dirty);
             if countdown(&mut s.fail_sync_in) {
-                for f in s.files.values_mut() {
-                    f.fail_sync();
+                for id in dirty {
+                    if let Some(f) = s.files.get_mut(&id) {
+                        f.fail_sync();
+                    }
                 }
                 s.failed = true;
                 return Err(io_err("injected fsync failure"));
             }
-            s.files.retain(|_, f| f.exists);
-            for f in s.files.values_mut() {
-                f.prev = None;
-                f.sync();
-                f.durable_exists = true;
+            // B-P2-10: only files dirtied by this process become durable; unsynced changes from
+            // a killed predecessor stay undurable until rewritten (replay from K + 1).
+            for id in dirty {
+                let remove_entry = if let Some(f) = s.files.get_mut(&id) {
+                    if f.exists {
+                        f.prev = None;
+                        f.sync();
+                        f.durable_exists = true;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if remove_entry {
+                    s.files.remove(&id);
+                }
             }
             s.syncs += 1;
             Ok(())
@@ -958,6 +1017,11 @@ mod tests {
             .unwrap();
         assert_eq!(d.read_at(id(1), 0, 9).unwrap(), b"abc");
         assert_eq!(d.durable_bytes(id(1)).unwrap(), None, "never synced");
+        // B-P2-10: a restarted process starts with an empty dirty set, so syncing alone does not
+        // persist the killed predecessor's unsynced write until the file is rewritten.
+        d.sync_dirty().unwrap();
+        assert_eq!(d.durable_bytes(id(1)).unwrap(), None);
+        d.write_at(id(1), 0, b"abc", Steady).unwrap();
         d.sync_dirty().unwrap();
         assert_eq!(d.durable_bytes(id(1)).unwrap().unwrap(), b"abc");
         d.write_at(id(1), 0, b"xyz", Steady).unwrap();
@@ -1287,5 +1351,50 @@ mod tests {
     fn the_trait_is_object_safe_and_thread_safe() {
         fn takes(_: &(dyn DataStore + Send + Sync)) {}
         takes(&SimData::new());
+    }
+
+    #[test]
+    fn bp210_sync_after_process_kill_does_not_persist_predecessor_dirty_files() {
+        let d = SimData::new();
+        let f1 = id(1);
+        let f2 = id(2);
+        d.create_empty(f1).unwrap();
+        d.create_empty(f2).unwrap();
+        d.sync_dirty().unwrap();
+
+        // Both files dirtied by process 1 without syncing.
+        d.write_at(f1, 0, b"unsynced-one", Steady).unwrap();
+        d.write_at(f2, 0, b"unsynced-two", Steady).unwrap();
+
+        let mut rng = SeededRng::new(0xB210);
+        d.crash(CrashMode::ProcessKill, &mut rng).unwrap();
+        // Process 2 only replays f2, then syncs; f1 must NOT become durable.
+        d.write_at(f2, 0, b"unsynced-two", Steady).unwrap();
+        d.sync_dirty().unwrap();
+
+        let mut saw_f1_loss = false;
+        for seed in 0..64u64 {
+            // Power loss across independent runs of the same post-kill state:
+            // f1 was never replayed in process 2, so it can lose its unsynced predecessor write.
+            let mut r = SeededRng::new(seed);
+            let test = SimData::new();
+            test.create_empty(f1).unwrap();
+            test.sync_dirty().unwrap();
+            test.write_at(f1, 0, b"unsynced-one", Steady).unwrap();
+            test.crash(CrashMode::ProcessKill, &mut r).unwrap();
+            test.sync_dirty().unwrap();
+            test.crash(CrashMode::PowerLoss, &mut r).unwrap();
+            if test.read_at(f1, 0, 32).unwrap().is_empty() {
+                saw_f1_loss = true;
+                break;
+            }
+        }
+        assert!(
+            saw_f1_loss,
+            "B-P2-10: unsynced write from a killed predecessor must remain vulnerable to power loss"
+        );
+        // f2 was replayed in process 2 and synced, so it survives power loss deterministically.
+        d.crash(CrashMode::PowerLoss, &mut rng).unwrap();
+        assert_eq!(d.read_at(f2, 0, 32).unwrap(), b"unsynced-two");
     }
 }

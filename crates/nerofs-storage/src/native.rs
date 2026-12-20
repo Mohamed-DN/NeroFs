@@ -737,7 +737,7 @@ impl NativePlane {
             }
             other => other?,
         };
-        let found = self.search_max_len(ctx, &file, cap);
+        let found = self.search_max_len(ctx, scratch, &file, cap);
         let removed = self.unlink(scratch);
         let max = found?;
         removed?;
@@ -752,7 +752,48 @@ impl NativePlane {
 
     /// The largest `len <= cap` that `ftruncate` accepts, by bisection (sizes only fail
     /// monotonically: if `len` is refused, so is every larger one).
-    fn search_max_len(&self, ctx: IoContext, file: &NativeFile, cap: u64) -> Result<u64> {
+    ///
+    /// `B-P2-13`: checks sparse-file support on a 1 MiB scratch resize first so file systems
+    /// without sparse files (`vfat`, `exfat`) never have real multi-TiB space allocated during
+    /// startup probing.
+    fn search_max_len(
+        &self,
+        ctx: IoContext,
+        scratch: &RelPath,
+        file: &NativeFile,
+        cap: u64,
+    ) -> Result<u64> {
+        let sparse_probe = cap.min(1 << 20);
+        if sparse_probe > 0 {
+            match self.set_len(ctx, file, sparse_probe)?.wait() {
+                Ok(()) => {
+                    let (dir, name) = self.locate(scratch)?;
+                    let fd = self.open_at(dir.as_fd(), name, OFlags::PATH, Mode::empty())?;
+                    let st = rustix::fs::fstat(&fd)
+                        .map_err(|e| errno_error("fstat", e, Stage::Other))?;
+                    let alloc_bytes = u64::try_from(st.st_blocks)
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(512);
+                    if !is_sparse_supported(sparse_probe, alloc_bytes) {
+                        let _ = self.set_len(ctx, file, 0)?.wait();
+                        let avail = self
+                            .statvfs()
+                            .map(|s| s.avail_bytes)
+                            .unwrap_or(sparse_probe);
+                        return Ok(avail.min(4 * 1024 * 1024 * 1024 - 1).min(cap));
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::InvalidArgument => {
+                    // Below 1 MiB: fall through to bisection over `[0, sparse_probe]`.
+                    return self.bisect_max_len(ctx, file, sparse_probe);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.bisect_max_len(ctx, file, cap)
+    }
+
+    fn bisect_max_len(&self, ctx: IoContext, file: &NativeFile, cap: u64) -> Result<u64> {
         let fits = |len: u64| -> Result<bool> {
             match self.set_len(ctx, file, len)?.wait() {
                 Ok(()) => Ok(true),
@@ -1025,6 +1066,12 @@ impl NativePlane {
             sync_errno_error("fsync directory", e)
         })
     }
+}
+
+/// `B-P2-13`: reports whether a resized scratch file behaved as sparse (allocated fewer than half
+/// of its logical bytes).
+pub(crate) const fn is_sparse_supported(probed_len: u64, allocated_bytes: u64) -> bool {
+    allocated_bytes < probed_len / 2
 }
 
 #[cfg(test)]

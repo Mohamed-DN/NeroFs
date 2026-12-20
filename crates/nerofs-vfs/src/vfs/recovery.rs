@@ -39,6 +39,7 @@
 //! for `ENOSPC` (OQ-5, R-1.5-10).
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
@@ -53,11 +54,12 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FileType, FormatRecord, InodeRecord, Mode, alloc_key, checkpoint_key, decode_data_lsn,
-    decode_limit, encode_limit, epoch_key, format_key,
+    FileType, FormatRecord, InodeRecord, Mode, PREFIX_MANIFEST, alloc_key, carved_key,
+    checkpoint_key, decode_carved_lsn, decode_data_lsn, decode_limit, encode_limit, epoch_key,
+    format_key,
 };
 
-use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint};
+use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
 use super::overlay::{DataOp, Overlay, Pending, charged, data_ops, record_kvs};
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
@@ -101,6 +103,7 @@ struct EngineStart {
     format: Option<FormatRecord>,
     applied: Lsn,
     checkpoint: Lsn,
+    carved: Lsn,
 }
 
 fn read_start<E: MetadataEngine>(engine: &E, dataset: DatasetId) -> Result<EngineStart> {
@@ -130,11 +133,22 @@ fn read_start<E: MetadataEngine>(engine: &E, dataset: DatasetId) -> Result<Engin
             "data-synced LSN {checkpoint} is above the applied LSN {applied}"
         )));
     }
+    let carved = snap
+        .get(&carved_key())?
+        .map(|b| decode_carved_lsn(&b))
+        .transpose()?
+        .unwrap_or(checkpoint);
+    if carved > applied {
+        return Err(corrupt(format!(
+            "carved LSN {carved} is above the applied LSN {applied}"
+        )));
+    }
     Ok(EngineStart {
         access,
         format,
         applied,
         checkpoint,
+        carved,
     })
 }
 
@@ -151,7 +165,7 @@ struct Scan {
     init_domain: Option<DomainId>,
 }
 
-/// Pass 1 over `(K, last]`.
+/// Pass 1 over `(min(K, V), last]`.
 fn scan<D: JournalDir>(
     journal: &Journal<D>,
     start: &EngineStart,
@@ -161,7 +175,8 @@ fn scan<D: JournalDir>(
     let mut removed = BTreeMap::new();
     let mut init_access = None;
     let mut init_domain = None;
-    for rec in journal.replay(next(start.checkpoint))? {
+    let replay_floor = start.checkpoint.min(start.carved);
+    for rec in journal.replay(next(replay_floor))? {
         let rec = rec?;
         match record::decode(rec.kind, &rec.payload, crypto)? {
             // Only a removal of the last name of a regular file removes its host file (R-MB3-23).
@@ -209,7 +224,8 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     let mut initialised = start.access.is_some();
     let mut txn: Option<E::Write<'_>> = None;
     let mut in_txn = 0usize;
-    for rec in journal.replay(next(start.checkpoint))? {
+    let replay_floor = start.checkpoint.min(start.carved);
+    for rec in journal.replay(next(replay_floor))? {
         let rec = rec?;
         let lsn = rec.lsn;
         let r = record::decode(rec.kind, &rec.payload, crypto)?;
@@ -442,12 +458,29 @@ where
         let (mut journal, report) =
             Journal::open(journal_dir, dataset, options.journal, start.applied)?;
         log_recovery(&report, start.applied, journal.last_lsn());
-        if next(start.checkpoint) < journal.first_lsn() {
+        let replay_floor = start.checkpoint.min(start.carved);
+        if next(replay_floor) < journal.first_lsn() {
             return Err(corrupt(format!(
                 "journal starts at {} but replay must start at {}",
                 journal.first_lsn(),
-                next(start.checkpoint)
+                next(replay_floor)
             )));
+        }
+        if data.uses_carve_cursor() {
+            let rows = engine.read()?.range(
+                Bound::Included(&[PREFIX_MANIFEST][..]),
+                Bound::Excluded(&[PREFIX_MANIFEST + 1][..]),
+                usize::MAX,
+            )?;
+            let mut manifests = Vec::with_capacity(rows.len());
+            for (k, v) in rows {
+                let (ino, offset) = crate::data_object::decode_manifest_kv_key(&k)?;
+                if offset != 0 {
+                    return Err(corrupt("multi-segment manifests are not yet supported"));
+                }
+                manifests.push((ino, v));
+            }
+            data.load_manifests(manifests)?;
         }
         if start.access == Some(Access::ReadOnly) {
             return Self::open_read_only(engine, journal, report, data, clock, options, &start);
@@ -510,9 +543,9 @@ where
                 "recovery ended at applied LSN {applied}, journal ends at {last}"
             )));
         }
-        if start.checkpoint != last {
+        if start.checkpoint != last || start.carved != last {
             data.sync_dirty()?;
-            write_checkpoint(&*engine, last)?;
+            write_checkpoint_with_carve(&*engine, &*data, last)?;
             journal.retire_before(next(last))?;
         }
         let boot = bump_boot(&*engine, last)?;
@@ -539,6 +572,7 @@ where
             applier: Mutex::new(ApplierState {
                 applied: last,
                 checkpoint: last,
+                carved: last,
                 bytes_since_checkpoint: 0,
                 last_checkpoint: clock.monotonic(),
             }),
@@ -590,7 +624,8 @@ where
     ) -> Result<Self> {
         let crypto = options.crypto.clone();
         let mut overlay = Overlay::default();
-        for rec in journal.replay(next(start.checkpoint))? {
+        let replay_floor = start.checkpoint.min(start.carved);
+        for rec in journal.replay(next(replay_floor))? {
             let rec = rec?;
             let record = record::decode(rec.kind, &rec.payload, crypto.as_deref())?;
             let bytes = charged(&record, rec.payload.len());
@@ -640,6 +675,7 @@ where
             applier: Mutex::new(ApplierState {
                 applied: start.applied,
                 checkpoint: start.checkpoint,
+                carved: start.carved,
                 bytes_since_checkpoint: 0,
                 last_checkpoint: clock.monotonic(),
             }),
