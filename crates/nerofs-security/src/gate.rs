@@ -245,7 +245,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use std::net::SocketAddr;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     use nerofs_core::config::ZoneConfig;
     use nerofs_core::net::Cidr;
@@ -292,8 +292,15 @@ mod tests {
         )
     }
 
+    /// Serializes tests that install a thread-default `tracing` subscriber so parallel threads
+    /// cannot race on `tracing-core`'s callsite interest cache.
+    static AUDIT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn denials_are_rate_limited_and_allows_are_not() {
+        let _guard = AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.0.2.0/24").unwrap()]);
         let fabric = StaticFabric::new(&[zone]).unwrap();
         let gate = NetworkGate::with_deny_log_rate(Arc::new(fabric), 3, 0);
@@ -301,6 +308,7 @@ mod tests {
         let counts = Arc::new(Mutex::new((0, 0)));
         let subscriber = Registry::default().with(Count(Arc::clone(&counts)));
         let allowed = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             let denied = (0..10)
                 .filter(|_| gate.admit(&binding, &peer([203, 0, 113, 9])).is_allowed())
                 .count();
@@ -317,6 +325,9 @@ mod tests {
 
     #[test]
     fn a_burst_of_zero_is_clamped_so_denials_are_still_logged() {
+        let _guard = AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.0.2.0/24").unwrap()]);
         let gate =
             NetworkGate::with_deny_log_rate(Arc::new(StaticFabric::new(&[zone]).unwrap()), 0, 0);
@@ -324,6 +335,7 @@ mod tests {
         let counts = Arc::new(Mutex::new((0, 0)));
         let subscriber = Registry::default().with(Count(Arc::clone(&counts)));
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             let _ = gate.admit(&binding, &peer([203, 0, 113, 9]));
         });
         assert_eq!(counts.lock().unwrap().1, 1);

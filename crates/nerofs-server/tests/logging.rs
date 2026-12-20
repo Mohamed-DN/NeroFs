@@ -12,7 +12,7 @@
 )]
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nerofs_core::config::{LogLevel, ZoneConfig};
 use nerofs_core::net::Cidr;
@@ -35,13 +35,21 @@ impl<S: Subscriber> Layer<S> for Capture {
     }
 }
 
+/// Serializes tests that install a thread-default `tracing` subscriber so parallel threads
+/// cannot race on `tracing-core`'s callsite interest cache.
+static LOGGING_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Runs a classification (one allow, one deny) and two ordinary events under the server's filter
 /// for `level`; returns what got through as (target, level).
 fn run(level: LogLevel) -> Vec<(String, tracing::Level)> {
+    let _guard = LOGGING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let subscriber =
         Registry::default().with(Capture(Arc::clone(&seen)).with_filter(log_filter(level)));
     tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
         let zone = ZoneConfig::new("lan", true, vec![Cidr::parse("192.0.2.0/24").unwrap()]);
         let gate = NetworkGate::new(Arc::new(StaticFabric::new(&[zone]).unwrap()));
         let binding = ListenerBinding::new("l", &["lan".to_owned()], true).unwrap();
@@ -81,10 +89,14 @@ fn level_warn_keeps_allow_events_too() {
 
 #[test]
 fn a_target_that_only_starts_with_audit_gets_no_privilege() {
+    let _guard = LOGGING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let subscriber = Registry::default()
         .with(Capture(Arc::clone(&seen)).with_filter(log_filter(LogLevel::Error)));
     tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
         tracing::info!(target: "audit_other", "not audit");
         tracing::info!(target: "audit::nested", "not audit either");
         tracing::info!(target: "audit", "audit");

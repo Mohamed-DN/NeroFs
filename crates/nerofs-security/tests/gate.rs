@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nerofs_core::config::ZoneConfig;
 use nerofs_core::net::Cidr;
@@ -64,10 +64,20 @@ impl<S: Subscriber> Layer<S> for Capture {
     }
 }
 
+/// Serializes tests that call `NetworkGate::admit` or `tracing::subscriber::with_default` so
+/// parallel `NoSubscriber` threads cannot race on `tracing-core`'s callsite interest cache.
+static AUDIT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<Captured>) {
+    let _guard = AUDIT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let events = Arc::new(Mutex::new(Vec::new()));
     let subscriber = Registry::default().with(Capture(Arc::clone(&events)));
-    let out = tracing::subscriber::with_default(subscriber, f);
+    let out = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        f()
+    });
     let list = events.lock().map(|v| v.clone()).unwrap_or_default();
     (out, list)
 }
@@ -105,6 +115,9 @@ fn ip(s: &str) -> PeerInfo {
 
 #[test]
 fn a_bound_zone_is_allowed() {
+    let _guard = AUDIT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let g = gate();
     let b = binding(&["lan"], true);
     let Admission::Allow(z) = g.admit(&b, &ip("192.0.2.20")) else {
@@ -117,6 +130,9 @@ fn a_bound_zone_is_allowed() {
 
 #[test]
 fn an_unbound_zone_is_denied() {
+    let _guard = AUDIT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let g = gate();
     let b = binding(&["lan"], true);
     let Admission::Deny { reason, zone } = g.admit(&b, &ip("203.0.113.1")) else {
@@ -128,6 +144,9 @@ fn an_unbound_zone_is_denied() {
 
 #[test]
 fn an_unknown_peer_is_denied_whatever_the_binding() {
+    let _guard = AUDIT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let g = gate();
     for b in [
         binding(&["lan"], true),
@@ -144,6 +163,9 @@ fn an_unknown_peer_is_denied_whatever_the_binding() {
 
 #[test]
 fn a_protocol_that_needs_trust_refuses_an_untrusted_zone_even_if_bound() {
+    let _guard = AUDIT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let g = gate();
     let strict = binding(&["lan", "guest"], true);
     assert!(g.admit(&strict, &ip("192.0.2.2")).is_allowed());
@@ -180,6 +202,9 @@ impl Fabric for Liar {
 
 #[test]
 fn zone_unknown_is_never_admitted_even_from_a_misbehaving_fabric() {
+    let _guard = AUDIT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let g = NetworkGate::new(Arc::new(Liar));
     assert!(
         !g.admit(&binding(&["lan"], false), &ip("192.0.2.1"))
