@@ -476,6 +476,10 @@ fn single_writer<E: MetadataEngine>(e: &E) -> Check {
             ok(w.put(b"second", b"1"), "put")?;
             ok(w.commit(Commit::Lazy), "commit")
         });
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "conformance test helper waits for a blocked writer thread"
+        )]
         std::thread::sleep(std::time::Duration::from_millis(50));
         let mut first = first;
         ok(first.put(b"first", b"1"), "put")?;

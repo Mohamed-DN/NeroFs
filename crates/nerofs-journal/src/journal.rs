@@ -21,7 +21,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use crate::dir::{JournalDir, JournalFile, SyncHandle};
 use crate::format::{
     Decoded, MAX_PAYLOAD, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, decode_record,
-    encode_record,
+    encode_record, witness_candidate,
 };
 
 /// File-name suffix of journal segments.
@@ -48,6 +48,8 @@ impl Default for JournalOptions {
 pub struct Record {
     /// Position in the log.
     pub lsn: Lsn,
+    /// Highest LSN known durable when this record was written (`B-P2-01`).
+    pub known_durable: Lsn,
     /// Record type (never 0).
     pub kind: u16,
     /// Opaque payload.
@@ -158,6 +160,8 @@ pub struct Replay<'a, D: JournalDir> {
     expected: Lsn,
     /// Last LSN this segment holds (inclusive).
     end: Lsn,
+    /// Highest `known_durable_lsn` observed during replay (monotonicity check, WP-2.1b M-1).
+    prev_known_durable: Lsn,
     loaded: bool,
     done: bool,
 }
@@ -228,8 +232,16 @@ impl<D: JournalDir> Replay<'_, D> {
                     r.lsn, self.expected
                 )));
             }
+            if r.known_durable < self.prev_known_durable {
+                return Err(corrupt(format!(
+                    "{name}: record {} regresses known_durable_lsn from {} to {}",
+                    r.lsn, self.prev_known_durable, r.known_durable
+                )));
+            }
+            self.prev_known_durable = r.known_durable;
             let record = (r.lsn >= self.from).then(|| Record {
                 lsn: r.lsn,
+                known_durable: r.known_durable,
                 kind: r.kind,
                 payload: r.payload.to_vec(),
             });
@@ -267,11 +279,17 @@ impl<D: JournalDir> Iterator for Replay<'_, D> {
 struct Scan {
     records: u64,
     last_lsn: Lsn,
+    last_known_durable: Lsn,
     valid_len: usize,
     stop: Option<&'static str>,
 }
 
-fn scan(bytes: &[u8], header: &SegmentHeader, name: &str) -> Result<Scan> {
+fn scan(
+    bytes: &[u8],
+    header: &SegmentHeader,
+    name: &str,
+    mut prev_known_durable: Lsn,
+) -> Result<Scan> {
     let mut pos = SEGMENT_HEADER_LEN;
     let mut expected = header.first_lsn;
     let mut records = 0u64;
@@ -286,6 +304,13 @@ fn scan(bytes: &[u8], header: &SegmentHeader, name: &str) -> Result<Scan> {
                         r.lsn
                     )));
                 }
+                if r.known_durable < prev_known_durable {
+                    return Err(corrupt(format!(
+                        "{name}: record {} has known_durable {} below previous {}",
+                        r.lsn, r.known_durable, prev_known_durable
+                    )));
+                }
+                prev_known_durable = r.known_durable;
                 pos += r.encoded_len();
                 records += 1;
                 expected = expected
@@ -305,9 +330,68 @@ fn scan(bytes: &[u8], header: &SegmentHeader, name: &str) -> Result<Scan> {
     Ok(Scan {
         records,
         last_lsn: Lsn::new(expected.get() - 1),
+        last_known_durable: prev_known_durable,
         valid_len: pos,
         stop,
     })
+}
+
+/// `B-P2-01`: scans past a damaged position in the last segment for any CRC-verified record whose
+/// `known_durable_lsn >= corrupt_lsn`. Finding one proves `corrupt_lsn` was already acknowledged
+/// durable when a later record was written, so the damage MUST be reported as `Corrupt` rather
+/// than silently truncated as a torn unsynced tail.
+///
+/// Threat-model note: CRC32C is non-cryptographic; encrypted datasets authenticate payloads with
+/// AES-256-GCM (so user data cannot craft a valid journal witness), and fallback CRC work is
+/// bounded to `2 * segment_len` bytes to avoid quadratic CPU amplification during recovery.
+fn has_proven_durable_witness(bytes: &[u8], corrupt_pos: usize, corrupt_lsn: Lsn) -> Option<Lsn> {
+    let crc_budget = bytes.len().saturating_mul(2);
+    let mut crc_spent = 0usize;
+    let mut check_at = |at: usize| -> Option<Option<Lsn>> {
+        let rest = bytes.get(at..)?;
+        let (len, _lsn, _kd) = match witness_candidate(rest, corrupt_lsn) {
+            Some(c) => c,
+            None => return Some(None),
+        };
+        let frame_len = RECORD_HEADER_LEN.checked_add(len)?;
+        let next_spent = crc_spent.checked_add(frame_len)?;
+        if next_spent > crc_budget {
+            return None;
+        }
+        crc_spent = next_spent;
+        if let Decoded::Record(r) = decode_record(rest)
+            && r.lsn > corrupt_lsn
+            && r.known_durable >= corrupt_lsn
+        {
+            return Some(Some(r.lsn));
+        }
+        Some(None)
+    };
+
+    // Fast path: the damaged record's own payload length may still be intact (e.g., payload bit
+    // flip or CRC mismatch), jumping straight to the next record boundary.
+    if let Some(len_bytes) = bytes.get(corrupt_pos + 4..corrupt_pos + 8)
+        && let Ok(arr) = <[u8; 4]>::try_from(len_bytes)
+        && let Ok(len) = usize::try_from(u32::from_be_bytes(arr))
+        && len <= MAX_PAYLOAD
+        && let Some(next_off) = corrupt_pos
+            .checked_add(RECORD_HEADER_LEN)
+            .and_then(|o| o.checked_add(len))
+        && let Some(Some(witness)) = check_at(next_off)
+    {
+        return Some(witness);
+    }
+
+    // Fallback scan across the remainder of the segment (covers corrupted length fields).
+    let limit = bytes.len().checked_sub(RECORD_HEADER_LEN)?;
+    for off in (corrupt_pos + 1)..=limit {
+        match check_at(off) {
+            Some(Some(witness)) => return Some(witness),
+            Some(None) => {}
+            None => break,
+        }
+    }
+    None
 }
 
 impl<D: JournalDir> Journal<D> {
@@ -391,6 +475,7 @@ impl<D: JournalDir> Journal<D> {
 
         let count = segments.len();
         let mut prev_last: Option<Lsn> = None;
+        let mut prev_known_durable = Lsn::ZERO;
         let mut tail = None;
         for (i, seg) in segments.iter().enumerate() {
             let is_last = i + 1 == count;
@@ -418,7 +503,7 @@ impl<D: JournalDir> Journal<D> {
                     seg.name, header.first_lsn
                 )));
             }
-            let s = scan(&bytes, &header, &seg.name)?;
+            let s = scan(&bytes, &header, &seg.name, prev_known_durable)?;
             if !is_last && let Some(why) = s.stop {
                 return Err(corrupt(format!(
                     "{}: {why} at offset {} in a sealed segment",
@@ -427,6 +512,7 @@ impl<D: JournalDir> Journal<D> {
             }
             report.records += s.records;
             prev_last = Some(s.last_lsn);
+            prev_known_durable = s.last_known_durable;
             if is_last {
                 tail = Some((file, bytes, s));
             }
@@ -442,6 +528,18 @@ impl<D: JournalDir> Journal<D> {
                 s.stop
                     .map(|why| format!(" ({why} at offset {})", s.valid_len))
                     .unwrap_or_default()
+            )));
+        }
+        // B-P2-01: if a later CRC-verified record proves the damaged LSN was already durable,
+        // refuse without truncating the segment.
+        if let Some(why) = s.stop
+            && let Some(corrupt_lsn) = s.last_lsn.checked_next()
+            && let Some(witness) = has_proven_durable_witness(&bytes, s.valid_len, corrupt_lsn)
+        {
+            return Err(corrupt(format!(
+                "acknowledged record {corrupt_lsn} is damaged ({why} at offset {}); \
+                 later record {witness} proves it was durable (B-P2-01); refusing to truncate",
+                s.valid_len
             )));
         }
         let len = bytes.len();
@@ -580,7 +678,7 @@ impl<D: JournalDir> Journal<D> {
         }
         if kind == 0 || payload.len() > MAX_PAYLOAD {
             let mut scratch = Vec::new();
-            encode_record(Lsn::ZERO, kind, payload, &mut scratch)?;
+            encode_record(Lsn::new(1), Lsn::ZERO, kind, payload, &mut scratch)?;
         }
         let lsn = self
             .last_lsn
@@ -592,7 +690,7 @@ impl<D: JournalDir> Journal<D> {
         }
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
-        encode_record(lsn, kind, payload, &mut buf)?;
+        encode_record(lsn, self.durable_lsn, kind, payload, &mut buf)?;
         let written = self.active.write_at(self.active_len, &buf);
         self.buf = buf;
         if let Err(e) = written {
@@ -704,6 +802,7 @@ impl<D: JournalDir> Journal<D> {
             pos: 0,
             expected: Lsn::ZERO,
             end: Lsn::ZERO,
+            prev_known_durable: Lsn::ZERO,
             loaded: false,
             done: false,
         })

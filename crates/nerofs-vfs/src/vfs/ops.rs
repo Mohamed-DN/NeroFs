@@ -25,17 +25,19 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
-    CREATE_VERIFIER_LEN, CookieEntry, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse,
-    cookie_range, parse_cookie_key, validate_name,
+    CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, cookie_range,
+    parse_cookie_key, validate_name,
 };
 
 use super::overlay::{
-    DataOp, Overlay, Pending, View, as_ref, charged, data_ops, get_dirent, get_inode, has_entries,
+    DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_dirent,
+    get_inode, has_entries, record_kvs,
 };
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
     MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply, perm, poisoned,
 };
+use crate::crypto::DatasetCrypto;
 use crate::data::{DataStore, MAX_IO};
 use crate::record::{
     self, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry, Record, Removal, Rename, Replaced,
@@ -56,8 +58,12 @@ fn corrupt(msg: impl Into<std::borrow::Cow<'static, str>>) -> Error {
 }
 
 /// A directory given by a client: `Stale` if missing, `NotADirectory` if a file.
-fn dir_inode<R: ReadTxn>(r: &R, dir: InodeId) -> Result<InodeRecord> {
-    let inode = get_inode(r, dir)?.ok_or_else(|| stale(dir))?;
+fn dir_inode<R: ReadTxn>(
+    r: &R,
+    dir: InodeId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<InodeRecord> {
+    let inode = get_inode(r, dir, crypto)?.ok_or_else(|| stale(dir))?;
     if inode.file_type != FileType::Directory {
         return Err(Error::new(
             ErrorKind::NotADirectory,
@@ -68,8 +74,12 @@ fn dir_inode<R: ReadTxn>(r: &R, dir: InodeId) -> Result<InodeRecord> {
 }
 
 /// An inode the structure itself names: absence is damage.
-fn named_inode<R: ReadTxn>(r: &R, id: InodeId) -> Result<InodeRecord> {
-    get_inode(r, id)?.ok_or_else(|| corrupt(format!("inode {id} is named but missing")))
+fn named_inode<R: ReadTxn>(
+    r: &R,
+    id: InodeId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<InodeRecord> {
+    get_inode(r, id, crypto)?.ok_or_else(|| corrupt(format!("inode {id} is named but missing")))
 }
 
 /// Directory effect of §7.3: mtime = ctime = now, change + 1, size and nlink deltas.
@@ -166,6 +176,10 @@ fn check_data_file(inode: &InodeRecord, what: &'static str) -> Result<()> {
         FileType::Symlink => Err(Error::new(
             ErrorKind::InvalidArgument,
             format!("{what} of a symlink"),
+        )),
+        FileType::Fifo | FileType::Socket => Err(Error::new(
+            ErrorKind::InvalidArgument,
+            format!("{what} of a special file"),
         )),
     }
 }
@@ -461,7 +475,8 @@ where
     pub(super) fn log(&self, _lock: &MutexGuard<'_, Alloc>, record: Record) -> Result<Lsn> {
         // The dataset may have failed during validation (a poisoned overlay, C1-20).
         self.inner.failures.check_mutable()?;
-        let (kind, payload) = record::encode(&record)?;
+        let crypto = self.inner.crypto.as_deref();
+        let (kind, payload) = record::encode(&record, crypto)?;
         let lsn = match self
             .inner
             .journal
@@ -478,9 +493,17 @@ where
         };
         self.inner.last_lsn.store(lsn.get(), Ordering::SeqCst);
         let bytes = charged(&record, payload.len());
+        let kvs = match record_kvs(&record, crypto) {
+            Ok(k) => Arc::new(k),
+            Err(e) => {
+                self.inner.fail(FailureCause::Precondition, &e);
+                return Err(e);
+            }
+        };
         let pending = Pending {
             lsn,
             record: Arc::new(record),
+            kvs,
             bytes,
             logged: self.inner.clock.monotonic(),
         };
@@ -557,8 +580,9 @@ where
     /// `InvalidArgument`, `NameTooLong`, `NotFound`; engine errors; `Corrupt` for a dangling
     /// entry.
     pub fn lookup(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Attr> {
+        let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let d = dir_inode(v, dir)?;
+            let d = dir_inode(v, dir, crypto)?;
             perm::require(p, &d, perm::X, "search permission denied on the directory")?;
             validate_name(name, NameUse::Lookup)?;
             if name == b"." {
@@ -568,11 +592,11 @@ where
                 let parent = d
                     .parent
                     .ok_or_else(|| corrupt("directory without a parent"))?;
-                return Ok(Attr::new(parent, &named_inode(v, parent)?));
+                return Ok(Attr::new(parent, &named_inode(v, parent, crypto)?));
             }
-            let e = get_dirent(v, dir, name)?
+            let e = get_dirent(v, dir, d.domain_id, d.key_epoch, name, crypto)?
                 .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
-            Ok(Attr::new(e.child, &named_inode(v, e.child)?))
+            Ok(Attr::new(e.child, &named_inode(v, e.child, crypto)?))
         })
     }
 
@@ -582,10 +606,11 @@ where
     ///
     /// `Stale` when the id does not exist; engine errors.
     pub fn getattr(&self, ino: InodeId) -> Result<Attr> {
+        let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
             Ok(Attr::new(
                 ino,
-                &get_inode(v, ino)?.ok_or_else(|| stale(ino))?,
+                &get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?,
             ))
         })
     }
@@ -612,8 +637,9 @@ where
         requested: AccessMask,
         flags: AccessFlags,
     ) -> Result<AccessMask> {
+        let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino)?.ok_or_else(|| stale(ino))?;
+            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             Ok(perm::access_mask(p, &inode, requested, flags))
         })
     }
@@ -691,8 +717,9 @@ where
     ///
     /// `Stale`, `InvalidArgument` for an inode that is not a symlink.
     pub fn readlink(&self, ino: InodeId) -> Result<Vec<u8>> {
+        let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino)?.ok_or_else(|| stale(ino))?;
+            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             if inode.file_type != FileType::Symlink {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
@@ -714,8 +741,9 @@ where
     ) -> Result<(Attr, bool)> {
         let result = {
             let mut lock = self.begin()?;
+            let crypto = self.inner.crypto.as_deref();
             let (parent, existing) = self.with_view(|v| {
-                let parent = dir_inode(v, dir)?;
+                let parent = dir_inode(v, dir, crypto)?;
                 perm::require(
                     p,
                     &parent,
@@ -729,10 +757,11 @@ where
                     }
                     Make::Symlink(target) => check_target(target)?,
                 }
-                let existing = match get_dirent(v, dir, name)? {
-                    None => None,
-                    Some(e) => Some((e.child, named_inode(v, e.child)?)),
-                };
+                let existing =
+                    match get_dirent(v, dir, parent.domain_id, parent.key_epoch, name, crypto)? {
+                        None => None,
+                        Some(e) => Some((e.child, named_inode(v, e.child, crypto)?)),
+                    };
                 Ok((parent, existing))
             })?;
             if let Some((child, inode)) = existing {
@@ -795,7 +824,12 @@ where
                 mtime: now,
                 ctime: now,
                 btime: now,
+                domain_id: parent.domain_id,
+                key_epoch: parent.key_epoch,
                 target,
+                target_encrypted: false,
+                label: None,
+                object_locator: false,
                 create_verifier,
             };
             let mut parent_inode = parent;
@@ -815,6 +849,12 @@ where
                     FileType::Regular => Record::Create(entry),
                     FileType::Directory => Record::Mkdir(entry),
                     FileType::Symlink => Record::Symlink(entry),
+                    FileType::Fifo | FileType::Socket => {
+                        return Err(Error::new(
+                            ErrorKind::Unsupported,
+                            "special files are not yet supported",
+                        ));
+                    }
                 },
             )?;
             (Attr::new(id, &child), true)
@@ -834,9 +874,10 @@ where
     pub fn link(&self, p: &Principal, ino: InodeId, dir: InodeId, name: &[u8]) -> Result<Attr> {
         let attr = {
             let lock = self.begin()?;
+            let crypto = self.inner.crypto.as_deref();
             let (parent, target) = self.with_view(|v| {
-                let parent = dir_inode(v, dir)?;
-                let target = get_inode(v, ino)?.ok_or_else(|| stale(ino))?;
+                let parent = dir_inode(v, dir, crypto)?;
+                let target = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
                 perm::require(
                     p,
                     &parent,
@@ -844,7 +885,7 @@ where
                     "search permission denied on the directory",
                 )?;
                 validate_name(name, NameUse::NewName)?;
-                if get_dirent(v, dir, name)?.is_some() {
+                if get_dirent(v, dir, parent.domain_id, parent.key_epoch, name, crypto)?.is_some() {
                     return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
                 }
                 perm::require(
@@ -926,7 +967,7 @@ where
             overlay: &ov,
             snap: self.inner.engine.read()?,
         };
-        let inode = get_inode(&v, ino)?.ok_or_else(|| stale(ino))?;
+        let inode = get_inode(&v, ino, self.inner.crypto.as_deref())?.ok_or_else(|| stale(ino))?;
         check_data_file(&inode, "read")?;
         perm::require_read(p, &inode, flags, "read permission denied")?;
         let len = usize::try_from(len).unwrap_or(usize::MAX);
@@ -1008,7 +1049,9 @@ where
         }
         let written = {
             let lock = self.begin()?;
-            let inode = self.with_view(|v| get_inode(v, ino)?.ok_or_else(|| stale(ino)))?;
+            let inode = self.with_view(|v| {
+                get_inode(v, ino, self.inner.crypto.as_deref())?.ok_or_else(|| stale(ino))
+            })?;
             check_data_file(&inode, "write")?;
             perm::require_write(p, &inode, flags, "write permission denied")?;
             if data.len() > MAX_IO {
@@ -1107,7 +1150,9 @@ where
     ) -> Result<Attr> {
         let attr = {
             let lock = self.begin()?;
-            let inode = self.with_view(|v| get_inode(v, ino)?.ok_or_else(|| stale(ino)))?;
+            let inode = self.with_view(|v| {
+                get_inode(v, ino, self.inner.crypto.as_deref())?.ok_or_else(|| stale(ino))
+            })?;
             let mode = set.mode.map(Mode::new).transpose()?;
             if let Some(size) = set.size {
                 match inode.file_type {
@@ -1117,10 +1162,10 @@ where
                             "size of a directory cannot be set",
                         ));
                     }
-                    FileType::Symlink => {
+                    FileType::Symlink | FileType::Fifo | FileType::Socket => {
                         return Err(Error::new(
                             ErrorKind::InvalidArgument,
-                            "size of a symlink cannot be set",
+                            "size of a symlink or special file cannot be set",
                         ));
                     }
                     FileType::Regular => {}
@@ -1237,8 +1282,9 @@ where
     fn remove_entry(&self, p: &Principal, dir: InodeId, name: &[u8], want_dir: bool) -> Result<()> {
         {
             let lock = self.begin()?;
+            let crypto = self.inner.crypto.as_deref();
             let (parent, entry, victim) = self.with_view(|v| {
-                let parent = dir_inode(v, dir)?;
+                let parent = dir_inode(v, dir, crypto)?;
                 perm::require(
                     p,
                     &parent,
@@ -1246,7 +1292,7 @@ where
                     "search permission denied on the directory",
                 )?;
                 validate_name(name, NameUse::Other)?;
-                let e = get_dirent(v, dir, name)?
+                let e = get_dirent(v, dir, parent.domain_id, parent.key_epoch, name, crypto)?
                     .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
                 perm::require(
                     p,
@@ -1254,13 +1300,16 @@ where
                     perm::W | perm::X,
                     "write permission denied on the directory",
                 )?;
-                let victim = named_inode(v, e.child)?;
+                let victim = named_inode(v, e.child, crypto)?;
                 perm::require_sticky(p, &parent, &victim)?;
                 match (victim.file_type, want_dir) {
                     (FileType::Directory, false) => {
                         return Err(Error::new(ErrorKind::IsADirectory, "unlink of a directory"));
                     }
-                    (FileType::Regular | FileType::Symlink, true) => {
+                    (
+                        FileType::Regular | FileType::Symlink | FileType::Fifo | FileType::Socket,
+                        true,
+                    ) => {
                         return Err(Error::new(ErrorKind::NotADirectory, "rmdir of a file"));
                     }
                     (FileType::Directory, true) if has_entries(v, e.child)? => {
@@ -1322,7 +1371,12 @@ where
     }
 
     /// Descendant check of §7.2: walks parent links from `ddir` to the root.
-    fn check_not_inside<R: ReadTxn>(r: &R, moved: InodeId, ddir: InodeId) -> Result<()> {
+    fn check_not_inside<R: ReadTxn>(
+        r: &R,
+        moved: InodeId,
+        ddir: InodeId,
+        crypto: Option<&DatasetCrypto>,
+    ) -> Result<()> {
         let mut cur = ddir;
         let mut steps = 0u32;
         loop {
@@ -1339,7 +1393,7 @@ where
             if steps > MAX_PARENT_STEPS {
                 return Err(corrupt("parent chain longer than the path bound"));
             }
-            cur = named_inode(r, cur)?
+            cur = named_inode(r, cur, crypto)?
                 .parent
                 .ok_or_else(|| corrupt("directory without a parent"))?;
         }
@@ -1365,9 +1419,10 @@ where
     ) -> Result<()> {
         {
             let lock = self.begin()?;
+            let crypto = self.inner.crypto.as_deref();
             let plan = self.with_view(|v| {
-                let src_dir = dir_inode(v, sdir)?;
-                let dst_dir = dir_inode(v, ddir)?;
+                let src_dir = dir_inode(v, sdir, crypto)?;
+                let dst_dir = dir_inode(v, ddir, crypto)?;
                 perm::require(
                     p,
                     &src_dir,
@@ -1382,17 +1437,17 @@ where
                 )?;
                 validate_name(sname, NameUse::Other)?;
                 validate_name(dname, NameUse::NewName)?;
-                let src = get_dirent(v, sdir, sname)?
+                let src = get_dirent(v, sdir, src_dir.domain_id, src_dir.key_epoch, sname, crypto)?
                     .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
-                let dst = get_dirent(v, ddir, dname)?;
+                let dst = get_dirent(v, ddir, dst_dir.domain_id, dst_dir.key_epoch, dname, crypto)?;
                 if dst.is_some_and(|d| d.child == src.child) {
                     // The same inode under both names (or the same name): nothing to do.
                     return Ok(None);
                 }
-                let moved = named_inode(v, src.child)?;
+                let moved = named_inode(v, src.child, crypto)?;
                 let moved_is_dir = moved.file_type == FileType::Directory;
                 if moved_is_dir {
-                    Self::check_not_inside(v, src.child, ddir)?;
+                    Self::check_not_inside(v, src.child, ddir, crypto)?;
                 }
                 perm::require(
                     p,
@@ -1409,7 +1464,7 @@ where
                 )?;
                 let replaced = match dst {
                     Some(d) => {
-                        let target = named_inode(v, d.child)?;
+                        let target = named_inode(v, d.child, crypto)?;
                         perm::require_sticky(p, &dst_dir, &target)?;
                         Some((d, target))
                     }
@@ -1431,7 +1486,13 @@ where
                                 "a file cannot replace a directory",
                             ));
                         }
-                        (true, FileType::Regular | FileType::Symlink) => {
+                        (
+                            true,
+                            FileType::Regular
+                            | FileType::Symlink
+                            | FileType::Fifo
+                            | FileType::Socket,
+                        ) => {
                             return Err(Error::new(
                                 ErrorKind::NotADirectory,
                                 "a directory cannot replace a file",
@@ -1561,8 +1622,9 @@ where
         verifier: u64,
         limit: u32,
     ) -> Result<DirPage> {
+        let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let d = dir_inode(v, dir)?;
+            let d = dir_inode(v, dir, crypto)?;
             perm::require(p, &d, perm::R, "read permission denied on the directory")?;
             if limit == 0 || limit > MAX_READDIR {
                 return Err(Error::new(
@@ -1584,7 +1646,7 @@ where
             let mut entries = Vec::new();
             for (k, val) in rows.into_iter().take(take) {
                 let (_, cookie) = parse_cookie_key(&k)?;
-                let e = CookieEntry::decode(&val)?;
+                let e = decode_cookie_entry(&val, dir, d.domain_id, crypto)?;
                 entries.push(DirEntry {
                     name: e.name,
                     ino: e.child,

@@ -36,6 +36,8 @@ nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
 nerofs-journal = { path = "../nerofs-journal", features = ["test-util"] }
 nerofs-metadata = { path = "../nerofs-metadata", features = ["test-util"] }
 tempfile = "3.27.0"
+# Captures tracing events for the Q2-09 erase_log_redaction test (matches nerofs-security's pin).
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["std", "registry"] }
 
 [lints]
 workspace = true

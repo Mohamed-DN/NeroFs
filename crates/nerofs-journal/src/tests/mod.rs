@@ -5,6 +5,12 @@
 //! Journal tests (WP-1.2 acceptance criteria). They live inside the crate so they can use the
 //! `sim` module without a self dev-dependency.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests drive real OS files, env knobs, and wall-clock timeouts"
+)]
+
 mod basic;
 mod crash;
 mod failure;

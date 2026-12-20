@@ -16,7 +16,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = SegmentHeader::decode(data);
     if let Decoded::Record(r) = decode_record(data) {
         let mut again = Vec::new();
-        assert!(encode_record(r.lsn, r.kind, r.payload, &mut again).is_ok());
+        assert!(encode_record(r.lsn, r.known_durable, r.kind, r.payload, &mut again).is_ok());
         assert_eq!(Some(&again[..]), data.get(..r.encoded_len()));
     }
 });

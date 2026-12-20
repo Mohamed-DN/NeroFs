@@ -2,29 +2,46 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! Schema version 1 of the metadata engine: key layout and value codecs (WP-1.5 §2, §3.2, §7.1),
-//! with the mini-beta extension MB-3 behind incompat bit [`INCOMPAT_MB3`]
-//! (`plan/mini-beta/WP-MB3.md` §3).
+//! Schema version 2 of the metadata engine: key layout, value codecs, and cryptographic
+//! value/name envelopes (`plan/phase-2/WP-2.1b.md`, `ADR-0014` D5/D6/D10).
 //!
 //! All integers are big-endian. Every decoder consumes its input exactly: short or trailing input
-//! is [`ErrorKind::Corrupt`]. v1 writes only the prefixes `F`, `N`, `K`, `I`, `D`, `R` and `E`.
+//! is [`ErrorKind::Corrupt`].
 //!
 //! | Key | Value |
 //! |---|---|
-//! | `F` | [`FormatRecord`] (42 bytes) |
+//! | `F` | [`FormatRecord`] (58 bytes: stamp, dataset id, default domain id) |
 //! | `N` | `u64` inode-id reservation limit |
 //! | `K` | `u64` data-synced LSN |
 //! | `E` | `u64` boot epoch (R-MB3-14) |
-//! | `I` ‖ inode id | [`InodeRecord`] (99 bytes + symlink target + verifier tail) |
-//! | `D` ‖ parent id ‖ name | [`Dirent`] (17 bytes: child, type, cookie) |
-//! | `R` ‖ parent id ‖ cookie | [`CookieEntry`] (child, type, name): the readdir cookie index |
+//! | `T` ‖ domain id | [`DomainRecord`] (40 bytes) |
+//! | `I` ‖ inode id | [`InodeRecord`] v2 (121-byte header + target + label + verifier) |
+//! | `D` ‖ parent id ‖ name/hash | [`Dirent`] (17 bytes) or [`EncryptedDirent`] |
+//! | `R` ‖ parent id ‖ cookie | [`CookieEntry`] or [`EncryptedCookieEntry`] |
+//! | `C`, `X`, `A`, `M`, `S`, `Q`, `P`, `U` | reserved v2 key prefixes (see [`crate::schema_crypto`]) |
 
 use std::ops::Bound;
 
+use nerofs_core::crypto::AEAD_TAG_LEN;
 use nerofs_core::error::{Error, ErrorKind, Result};
 use nerofs_core::format::{Access, FormatStamp, FormatSupport};
-use nerofs_core::id::{DatasetId, Generation, InodeId, Lsn};
+use nerofs_core::id::{DatasetId, DomainId, Generation, InodeId, KeyEpoch, Lsn};
 use nerofs_core::time::Timestamp;
+
+pub use crate::schema_crypto::{
+    DEDUP_KEY_LEN, DOMAIN_KEY_LEN, DOMAIN_RECORD_LEN, DomainKind, DomainRecord, DomainState,
+    ENCRYPTED_DIRENT_KEY_LEN, EncryptedCookieEntry, EncryptedDirent, META_AEAD_AES256_GCM,
+    NAME_PAD_BUCKET, NFDV_HEADER_LEN, NFDV_MAGIC, NFDV_VERSION, NFMV_HEADER_LEN, NFMV_MAGIC,
+    NFMV_VERSION, PREFIX_ACL, PREFIX_CASEFOLD, PREFIX_DEDUP, PREFIX_DOMAIN, PREFIX_MANIFEST,
+    PREFIX_PROTOCOL, PREFIX_QUOTA, PREFIX_SNAPSHOT, PREFIX_XATTR, acl_key, casefold_key,
+    dedup_domain_range, dedup_key, domain_key, domain_range, encrypted_casefold_key,
+    encrypted_dirent_key, encrypted_xattr_key, manifest_key, manifest_range, open_domain_name,
+    open_domain_symlink, open_meta_value, parse_acl_key, parse_casefold_key, parse_dedup_key,
+    parse_domain_key, parse_encrypted_dirent_key, parse_manifest_key, parse_protocol_key,
+    parse_quota_key, parse_snapshot_key, parse_xattr_key, protocol_key, quota_key,
+    seal_domain_name, seal_domain_symlink, seal_meta_value, snapshot_key, validate_nfdv_header,
+    xattr_key, xattr_range,
+};
 
 /// Key prefix of the schema stamp.
 pub const PREFIX_FORMAT: u8 = b'F';
@@ -41,61 +58,75 @@ pub const PREFIX_COOKIE: u8 = b'R';
 /// Key prefix of the boot epoch (MB-3, R-MB3-14).
 pub const PREFIX_EPOCH: u8 = b'E';
 
-/// The `incompat` feature bit of MB-3 datasets: symlinks, link counts, cookies and payload
-/// version 2 (R-MB3-1). The binary requires it: a stamp without it is a Phase 1 dataset.
-pub const INCOMPAT_MB3: u64 = 1;
+/// `incompat` bit 0: metadata values are AEAD-sealed under `K_ds` (`NFMV`, `Q2-14`).
+pub const INCOMPAT_ENCRYPTED_META: u64 = 1 << 0;
+/// `incompat` bit 1: directory entry names and symlink targets are encrypted under `K_d` (`Q2-02`).
+pub const INCOMPAT_NAMES_ENCRYPTED: u64 = 1 << 1;
 
 /// What this binary understands of the schema stamp (`F`).
 pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
-    min_version: 1,
-    max_version: 1,
+    min_version: 2,
+    max_version: 2,
     known_ro_compat: 0,
-    known_incompat: INCOMPAT_MB3,
+    known_incompat: INCOMPAT_ENCRYPTED_META | INCOMPAT_NAMES_ENCRYPTED,
 };
 
 /// Longest entry name in bytes (PC-3).
 pub const MAX_NAME: usize = 255;
 /// Longest symlink target in bytes (R-MB3-7).
 pub const MAX_SYMLINK_TARGET: usize = 4096;
+/// Longest reserved I-29 label in bytes.
+pub const MAX_LABEL_LEN: usize = 256;
 
-/// Encoded size of a [`FormatRecord`].
-pub const FORMAT_RECORD_LEN: usize = FormatStamp::ENCODED_LEN + 16;
-/// Encoded size of the fixed header of an [`InodeRecord`] (a directory or a regular file without
-/// verifier is exactly this long).
-pub const INODE_RECORD_LEN: usize = 99;
+/// Encoded size of a [`FormatRecord`] v2 (`stamp[26] + dataset[16] + default_domain[16]`).
+pub const FORMAT_RECORD_LEN: usize = FormatStamp::ENCODED_LEN + 32;
+/// Encoded size of the fixed header of an [`InodeRecord`] v2.
+pub const INODE_RECORD_LEN: usize = 121;
 /// Length of the exclusive-create verifier tail.
 pub const CREATE_VERIFIER_LEN: usize = 8;
-/// Longest encoded [`InodeRecord`]: header, longest symlink target, no verifier (symlinks carry
-/// none) or header plus verifier, whichever is larger.
-pub const INODE_RECORD_MAX_LEN: usize = INODE_RECORD_LEN + MAX_SYMLINK_TARGET;
+/// Longest encoded [`InodeRecord`] v2.
+pub const INODE_RECORD_MAX_LEN: usize = INODE_RECORD_LEN
+    + NFDV_HEADER_LEN
+    + MAX_SYMLINK_TARGET
+    + 16
+    + MAX_LABEL_LEN
+    + CREATE_VERIFIER_LEN;
 /// Encoded size of a [`Dirent`].
 pub const DIRENT_VALUE_LEN: usize = 17;
 /// Encoded size of a [`Timestamp`].
 pub const TIMESTAMP_LEN: usize = 12;
 
-const INODE_RECORD_VERSION: u8 = 1;
+const INODE_RECORD_VERSION: u8 = 2;
 const INODE_KEY_LEN: usize = 9;
 const DIRENT_KEY_PREFIX_LEN: usize = 9;
 const COOKIE_KEY_LEN: usize = 17;
 /// `flags` bit 0: the exclusive-create verifier tail is present.
-const FLAG_VERIFIER: u16 = 1;
+const FLAG_VERIFIER: u16 = 1 << 0;
+/// `flags` bit 1: the reserved I-29 label tail is present.
+const FLAG_LABEL: u16 = 1 << 1;
+/// `flags` bit 2: regular file uses `Locator::ObjectManifest` instead of `Locator::NativeById`.
+const FLAG_OBJECT_LOCATOR: u16 = 1 << 2;
+/// `flags` bit 3: symlink target is an `NFDV`-encrypted envelope.
+const FLAG_ENCRYPTED_TARGET: u16 = 1 << 3;
+const KNOWN_INODE_FLAGS: u16 =
+    FLAG_VERIFIER | FLAG_LABEL | FLAG_OBJECT_LOCATOR | FLAG_ENCRYPTED_TARGET;
 
-fn corrupt(msg: &'static str) -> Error {
+pub(crate) fn corrupt(msg: &'static str) -> Error {
     Error::new(ErrorKind::Corrupt, msg)
 }
 
 /// Cursor over an input that must be consumed exactly.
-struct Reader<'a> {
-    rest: &'a [u8],
+pub(crate) struct Reader<'a> {
+    pub(crate) rest: &'a [u8],
     what: &'static str,
 }
 
 impl<'a> Reader<'a> {
-    const fn new(bytes: &'a [u8], what: &'static str) -> Self {
+    pub(crate) const fn new(bytes: &'a [u8], what: &'static str) -> Self {
         Self { rest: bytes, what }
     }
 
-    fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
+    pub(crate) fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
         let (head, rest) = self
             .rest
             .split_first_chunk::<N>()
@@ -104,7 +135,7 @@ impl<'a> Reader<'a> {
         Ok(*head)
     }
 
-    fn take_slice(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(crate) fn take_slice(&mut self, n: usize) -> Result<&'a [u8]> {
         let (head, rest) = self
             .rest
             .split_at_checked(n)
@@ -113,29 +144,29 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    fn u8(&mut self) -> Result<u8> {
+    pub(crate) fn u8(&mut self) -> Result<u8> {
         Ok(u8::from_be_bytes(self.take::<1>()?))
     }
 
-    fn u16(&mut self) -> Result<u16> {
+    pub(crate) fn u16(&mut self) -> Result<u16> {
         Ok(u16::from_be_bytes(self.take::<2>()?))
     }
 
-    fn u32(&mut self) -> Result<u32> {
+    pub(crate) fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_be_bytes(self.take::<4>()?))
     }
 
-    fn u64(&mut self) -> Result<u64> {
+    pub(crate) fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_be_bytes(self.take::<8>()?))
     }
 
-    fn timestamp(&mut self) -> Result<Timestamp> {
+    pub(crate) fn timestamp(&mut self) -> Result<Timestamp> {
         let secs = i64::from_be_bytes(self.take::<8>()?);
         let nanos = self.u32()?;
         Timestamp::new(secs, nanos).ok_or_else(|| corrupt("timestamp nanoseconds out of range"))
     }
 
-    fn finish(self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
         if self.rest.is_empty() {
             Ok(())
         } else {
@@ -453,61 +484,92 @@ pub fn decode_data_lsn(bytes: &[u8]) -> Result<Lsn> {
     decode_limit(bytes).map(Lsn::new)
 }
 
-/// The value of `F`: schema stamp and dataset id.
+/// The value of `F`: schema stamp (26), dataset id (16), and root default domain id (16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FormatRecord {
     /// Schema stamp.
     pub stamp: FormatStamp,
     /// The dataset this metadata belongs to.
     pub dataset: DatasetId,
+    /// The root erase domain id of this dataset (ADR-0014 D1).
+    pub default_domain: DomainId,
 }
 
-/// Refuses a stamp without the MB-3 incompat bit: a Phase 1 dataset has no cookies, no symlinks and
-/// journal payload version 1, and is not upgraded (R-MB3-1).
-fn require_mb3(stamp: &FormatStamp) -> Result<()> {
-    if stamp.incompat & INCOMPAT_MB3 == 0 {
+fn check_schema_stamp(stamp: &FormatStamp) -> Result<Access> {
+    if stamp.version < SCHEMA_FORMAT.min_version {
         return Err(Error::new(
             ErrorKind::UnsupportedFormat,
-            "dataset predates the MB-3 metadata format and is not upgraded",
+            format!(
+                "metadata schema version {} is no longer supported (expected {}); copy data out and recreate the dataset",
+                stamp.version, SCHEMA_FORMAT.min_version
+            ),
         ));
     }
-    Ok(())
+    let access = stamp.check(SCHEMA_FORMAT)?;
+    let meta_enc = stamp.incompat & INCOMPAT_ENCRYPTED_META != 0;
+    let names_enc = stamp.incompat & INCOMPAT_NAMES_ENCRYPTED != 0;
+    if meta_enc != names_enc {
+        return Err(corrupt(
+            "INCOMPAT_ENCRYPTED_META and INCOMPAT_NAMES_ENCRYPTED must both be set in schema v2",
+        ));
+    }
+    Ok(access)
 }
 
 impl FormatRecord {
-    /// The record a new dataset starts with: current schema version and the MB-3 incompat bit.
+    /// Creates an unencrypted schema v2 format record.
     #[must_use]
-    pub const fn current(dataset: DatasetId) -> Self {
-        let mut stamp = FormatStamp::current(SCHEMA_FORMAT);
-        stamp.incompat = INCOMPAT_MB3;
-        Self { stamp, dataset }
+    pub const fn current_unencrypted(dataset: DatasetId, default_domain: DomainId) -> Self {
+        Self {
+            stamp: FormatStamp::current(SCHEMA_FORMAT),
+            dataset,
+            default_domain,
+        }
     }
 
-    /// Encodes as stamp (26 bytes) then dataset id (16 bytes).
+    /// Creates an encrypted schema v2 format record (metadata + names encrypted).
+    #[must_use]
+    pub const fn current_encrypted(dataset: DatasetId, default_domain: DomainId) -> Self {
+        let mut stamp = FormatStamp::current(SCHEMA_FORMAT);
+        stamp.incompat = INCOMPAT_ENCRYPTED_META | INCOMPAT_NAMES_ENCRYPTED;
+        Self {
+            stamp,
+            dataset,
+            default_domain,
+        }
+    }
+
+    /// Returns whether this dataset uses schema v2 metadata/name encryption.
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        self.stamp.incompat & INCOMPAT_ENCRYPTED_META != 0
+    }
+
+    /// Encodes as stamp (26 bytes), dataset id (16 bytes), then default domain id (16 bytes).
     #[must_use]
     pub fn encode(&self) -> [u8; FORMAT_RECORD_LEN] {
         let mut out = [0u8; FORMAT_RECORD_LEN];
-        let (s, d) = out.split_at_mut(FormatStamp::ENCODED_LEN);
+        let (s, rest) = out.split_at_mut(FormatStamp::ENCODED_LEN);
+        let (d, dom) = rest.split_at_mut(16);
         s.copy_from_slice(&self.stamp.encode());
         d.copy_from_slice(&self.dataset.to_bytes());
+        dom.copy_from_slice(&self.default_domain.to_bytes());
         out
     }
 
     /// Decodes [`Self::encode`] output. The 26-byte stamp is decoded and checked against
-    /// [`SCHEMA_FORMAT`] first (INV-9), so a newer writer's record is refused whatever its length.
+    /// [`SCHEMA_FORMAT`] first (INV-9, Q2-15).
     ///
     /// # Errors
     ///
     /// [`ErrorKind::UnsupportedFormat`] for a newer or older version or an unknown `incompat`
-    /// bit, and for an unknown `ro_compat` bit when the length is not the v1 length (the layout
-    /// cannot be trusted). [`ErrorKind::Corrupt`] when fewer than 26 bytes are present or a v1
-    /// record is not exactly 42 bytes.
+    /// bit, and for an unknown `ro_compat` bit when the length is not the v2 length.
+    /// [`ErrorKind::Corrupt`] for short input, invalid incompat combination, or wrong v2 length.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(bytes, "format record must be 42 bytes");
+        let mut r = Reader::new(bytes, "format record must be 58 bytes");
         let stamp_bytes = r.take::<{ FormatStamp::ENCODED_LEN }>()?;
         let stamp = FormatStamp::decode(&stamp_bytes)?;
-        let access = stamp.check(SCHEMA_FORMAT)?;
-        require_mb3(&stamp)?;
+        let access = check_schema_stamp(&stamp)?;
         if access == Access::ReadOnly && bytes.len() != FORMAT_RECORD_LEN {
             return Err(Error::new(
                 ErrorKind::UnsupportedFormat,
@@ -515,14 +577,16 @@ impl FormatRecord {
             ));
         }
         let dataset = r.take::<16>()?;
+        let default_domain = r.take::<16>()?;
         r.finish()?;
         Ok(Self {
             stamp,
             dataset: DatasetId::from_bytes(dataset),
+            default_domain: DomainId::from_bytes(default_domain),
         })
     }
 
-    /// Open-time sequence of WP-1.5 §2: decode, stamp check, dataset check, in that order.
+    /// Open-time sequence: decode, stamp check, dataset check, in that order.
     ///
     /// # Errors
     ///
@@ -534,16 +598,14 @@ impl FormatRecord {
         Ok((rec, access))
     }
 
-    /// The open-time check of WP-1.5 §2 against [`SCHEMA_FORMAT`] and the configured dataset.
+    /// Checks this record against [`SCHEMA_FORMAT`] and the configured dataset id.
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::UnsupportedFormat`] for a newer version or an unknown `incompat` bit (the
-    /// stamp is checked first); [`ErrorKind::Corrupt`] for a different dataset id. An unknown
-    /// `ro_compat` bit yields [`Access::ReadOnly`].
+    /// [`ErrorKind::UnsupportedFormat`] for version or incompat errors; [`ErrorKind::Corrupt`]
+    /// for invalid flag combination or dataset mismatch.
     pub fn check(&self, configured: DatasetId) -> Result<Access> {
-        let access = self.stamp.check(SCHEMA_FORMAT)?;
-        require_mb3(&self.stamp)?;
+        let access = check_schema_stamp(&self.stamp)?;
         if self.dataset != configured {
             return Err(corrupt("schema stamp belongs to a different dataset"));
         }
@@ -558,18 +620,22 @@ pub enum FileType {
     Regular = 1,
     /// Directory.
     Directory = 2,
-    /// Symbolic link: the target is stored in the inode (MB-3, R-MB3-2).
+    /// Symbolic link: the target is stored inline (or `NFDV`-encrypted when encrypted).
     Symlink = 3,
+    /// Named pipe (FIFO, WP-2.4a).
+    Fifo = 4,
+    /// Unix domain socket (WP-2.4a).
+    Socket = 5,
 }
 
 impl FileType {
-    /// The locator this type stores: native by id for files, none for directories, inline for
-    /// symbolic links.
+    /// The default locator this type stores (regular files may use `ObjectManifest` when
+    /// `object_locator` is set on the inode).
     #[must_use]
     pub const fn locator(self) -> Locator {
         match self {
             Self::Regular => Locator::NativeById,
-            Self::Directory => Locator::None,
+            Self::Directory | Self::Fifo | Self::Socket => Locator::None,
             Self::Symlink => Locator::Inline,
         }
     }
@@ -580,17 +646,18 @@ impl FileType {
         self as u8
     }
 
-    /// Decodes the stored byte; 4 and 5 are reserved (fifo, socket) and unknown.
+    /// Decodes the stored byte (1..=5).
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Corrupt`] for every value except 1, 2 and 3.
+    /// [`ErrorKind::Corrupt`] for every value except 1..=5.
     pub fn from_u8(raw: u8) -> Result<Self> {
         match raw {
             1 => Ok(Self::Regular),
             2 => Ok(Self::Directory),
             3 => Ok(Self::Symlink),
-            4 | 5 => Err(corrupt("inode type is reserved and unsupported")),
+            4 => Ok(Self::Fifo),
+            5 => Ok(Self::Socket),
             _ => Err(corrupt("unknown inode type")),
         }
     }
@@ -599,12 +666,14 @@ impl FileType {
 /// Where the bytes of a file live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Locator {
-    /// No locator (directories).
+    /// No locator (directories, FIFOs, sockets).
     None = 0,
     /// Native data plane, file named by inode id (regular files).
     NativeById = 1,
     /// The body follows the header in the inode value (symbolic links: the target).
     Inline = 2,
+    /// Virtual Object Mode manifest in prefix `M` (regular files, WP-2.1c).
+    ObjectManifest = 3,
 }
 
 impl Locator {
@@ -624,6 +693,7 @@ impl Locator {
             0 => Ok(Self::None),
             1 => Ok(Self::NativeById),
             2 => Ok(Self::Inline),
+            3 => Ok(Self::ObjectManifest),
             _ => Err(corrupt("unknown locator tag")),
         }
     }
@@ -668,11 +738,11 @@ fn put(out: &mut [u8; INODE_RECORD_LEN], off: usize, src: &[u8]) {
     }
 }
 
-// The last field (locator length, 2 bytes at 97) ends at the header length.
-const _: () = assert!(97 + 2 == INODE_RECORD_LEN);
+// The last field (label length, 2 bytes at 119) ends at the v2 header length.
+const _: () = assert!(119 + 2 == INODE_RECORD_LEN);
 
-/// The value of `I`: one inode (WP-1.5 §2.1 and WP-MB3 §3.1), 99 bytes plus the symlink target
-/// plus the create-verifier tail.
+/// The value of `I`: one inode (schema v2, 121-byte header + optional target + optional I-29
+/// label + optional create-verifier tail).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InodeRecord {
     /// Inode type.
@@ -683,7 +753,7 @@ pub struct InodeRecord {
     pub uid: u32,
     /// Group.
     pub gid: u32,
-    /// File: bytes; directory: number of entries; symlink: target length.
+    /// File: bytes; directory: number of entries; symlink: plaintext target length.
     pub size: u64,
     /// File and symlink: number of names; directory: 2 + subdirectories.
     pub nlink: u32,
@@ -691,7 +761,7 @@ pub struct InodeRecord {
     pub generation: Generation,
     /// Per-inode change counter.
     pub change: u64,
-    /// Directory: parent id (root: 1); file and symlink: `None` (stored as 0).
+    /// Directory: parent id (root: 1); non-directory: `None` (stored as 0).
     pub parent: Option<InodeId>,
     /// Access time.
     pub atime: Timestamp,
@@ -701,31 +771,47 @@ pub struct InodeRecord {
     pub ctime: Timestamp,
     /// Birth time.
     pub btime: Timestamp,
-    /// Symlink target (1..=[`MAX_SYMLINK_TARGET`] bytes, no NUL): `Some` exactly for a symlink.
+    /// Owning erase domain (ADR-0014 D1).
+    pub domain_id: DomainId,
+    /// Domain key epoch at which domain-encrypted inline payloads were sealed.
+    pub key_epoch: KeyEpoch,
+    /// Symlink target (`Some` exactly for a symlink; plaintext or `NFDV` blob per `target_encrypted`).
     pub target: Option<Vec<u8>>,
+    /// Whether `target` is an `NFDV`-encrypted symlink envelope (`FLAG_ENCRYPTED_TARGET`).
+    pub target_encrypted: bool,
+    /// Reserved I-29 label (1..=[`MAX_LABEL_LEN`] bytes when present).
+    pub label: Option<Vec<u8>>,
+    /// Regular files only: `true` selects `Locator::ObjectManifest` (`FLAG_OBJECT_LOCATOR`).
+    pub object_locator: bool,
     /// Exclusive-create verifier (regular files only), kept for retransmissions (R-MB3-13).
     pub create_verifier: Option<[u8; CREATE_VERIFIER_LEN]>,
 }
 
 impl InodeRecord {
-    /// Encodes the record: the 99-byte header at fixed offsets (WP-1.5 §2.1), the locator body
-    /// (the symlink target) and the verifier tail. Infallible: constructors of valid records keep
-    /// every field in range, and [`Self::decode`] refuses what is not (a target longer than
-    /// [`MAX_SYMLINK_TARGET`] encodes with a saturated length that fails the decode).
+    /// Encodes the record: 121-byte header, then optional `target`, `label`, and `create_verifier`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let body = self.target.as_deref().unwrap_or_default();
+        let label = self.label.as_deref().unwrap_or_default();
         let mut head = [0u8; INODE_RECORD_LEN];
         put(
             &mut head,
             0,
             &[INODE_RECORD_VERSION, self.file_type.as_u8()],
         );
-        let flags = if self.create_verifier.is_some() {
-            FLAG_VERIFIER
-        } else {
-            0
-        };
+        let mut flags = 0u16;
+        if self.create_verifier.is_some() {
+            flags |= FLAG_VERIFIER;
+        }
+        if self.label.is_some() {
+            flags |= FLAG_LABEL;
+        }
+        if self.object_locator {
+            flags |= FLAG_OBJECT_LOCATOR;
+        }
+        if self.target_encrypted {
+            flags |= FLAG_ENCRYPTED_TARGET;
+        }
         put(&mut head, 2, &flags.to_be_bytes());
         put(&mut head, 4, &self.mode.get().to_be_bytes());
         put(&mut head, 8, &self.uid.to_be_bytes());
@@ -743,11 +829,21 @@ impl InodeRecord {
         put(&mut head, 60, &encode_timestamp(self.mtime));
         put(&mut head, 72, &encode_timestamp(self.ctime));
         put(&mut head, 84, &encode_timestamp(self.btime));
-        put(&mut head, 96, &[self.file_type.locator().as_u8()]);
+        put(&mut head, 96, &self.domain_id.to_bytes());
+        put(&mut head, 112, &self.key_epoch.to_be_bytes());
+        let locator = if self.file_type == FileType::Regular && self.object_locator {
+            Locator::ObjectManifest
+        } else {
+            self.file_type.locator()
+        };
+        put(&mut head, 116, &[locator.as_u8()]);
         let body_len = u16::try_from(body.len()).unwrap_or(u16::MAX);
-        put(&mut head, 97, &body_len.to_be_bytes());
+        put(&mut head, 117, &body_len.to_be_bytes());
+        let label_len = u16::try_from(label.len()).unwrap_or(u16::MAX);
+        put(&mut head, 119, &label_len.to_be_bytes());
         let mut out = head.to_vec();
         out.extend_from_slice(body);
+        out.extend_from_slice(label);
         if let Some(v) = &self.create_verifier {
             out.extend_from_slice(v);
         }
@@ -758,27 +854,28 @@ impl InodeRecord {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::UnsupportedFormat`] for a record version other than 1.
-    /// [`ErrorKind::Corrupt`] for short or trailing input, an unknown type or locator tag, a type
-    /// and locator that do not pair (regular+native, directory+none, symlink+inline), flags other
-    /// than the verifier bit, a verifier on a non-regular inode, mode above `0o7777`,
-    /// nanoseconds of 10^9 or more, a locator length that is not 0 (regular, directory) or
-    /// 1..=[`MAX_SYMLINK_TARGET`] (symlink), a target with NUL, a symlink whose `size` differs
-    /// from its target length or that has a parent link.
+    /// [`ErrorKind::UnsupportedFormat`] for a record version other than 2.
+    /// [`ErrorKind::Corrupt`] for structural violations, trailing bytes, invalid flags, invalid
+    /// locator pairing, invalid label/target/verifier tails, mode above `0o7777`, or bad timestamps.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes, "inode record has the wrong length");
         let version = r.u8()?;
         if version != INODE_RECORD_VERSION {
             return Err(Error::new(
                 ErrorKind::UnsupportedFormat,
-                format!("inode record version {version} is not supported (expected 1)"),
+                format!("inode record version {version} is not supported (expected 2)"),
             ));
         }
         let file_type = FileType::from_u8(r.u8()?)?;
         let flags = r.u16()?;
-        if flags & !FLAG_VERIFIER != 0 {
+        if flags & !KNOWN_INODE_FLAGS != 0 {
             return Err(corrupt("inode record has an unknown flag"));
         }
+        let object_locator = flags & FLAG_OBJECT_LOCATOR != 0;
+        let target_encrypted = flags & FLAG_ENCRYPTED_TARGET != 0;
+        let has_label = flags & FLAG_LABEL != 0;
+        let has_verifier = flags & FLAG_VERIFIER != 0;
+
         let mode = Mode::new(r.u32()?).map_err(|_| corrupt("inode record mode exceeds 0o7777"))?;
         let uid = r.u32()?;
         let gid = r.u32()?;
@@ -791,24 +888,55 @@ impl InodeRecord {
         let mtime = r.timestamp()?;
         let ctime = r.timestamp()?;
         let btime = r.timestamp()?;
+        let domain_id = DomainId::from_bytes(r.take::<16>()?);
+        let key_epoch = KeyEpoch::from_be_bytes(r.take::<4>()?);
         let locator = Locator::from_u8(r.u8()?)?;
         let body_len = usize::from(r.u16()?);
-        // Type and locator must pair as WP-1.5 §2.1 and WP-MB3 §3.1 say. Parent links of
-        // directories are NOT checked here: decode does not know the inode's own id (the root is
-        // its own special case), so the applier checks them (R-1.5-12).
-        if file_type.locator() != locator {
+        let label_len = usize::from(r.u16()?);
+
+        if object_locator && file_type != FileType::Regular {
+            return Err(corrupt("object_locator flag on a non-regular inode"));
+        }
+        let expected_locator = if file_type == FileType::Regular && object_locator {
+            Locator::ObjectManifest
+        } else {
+            file_type.locator()
+        };
+        if expected_locator != locator {
             return Err(corrupt("inode record type and locator do not pair"));
         }
+        if target_encrypted && file_type != FileType::Symlink {
+            return Err(corrupt("target_encrypted flag on a non-symlink inode"));
+        }
         let target = if locator == Locator::Inline {
-            if body_len == 0 || body_len > MAX_SYMLINK_TARGET {
-                return Err(corrupt("symlink target length is not 1..=4096"));
-            }
             let body = r.take_slice(body_len)?;
-            if body.contains(&0) {
-                return Err(corrupt("symlink target contains NUL"));
+            if parent.is_some() {
+                return Err(corrupt("symlink parent link is inconsistent"));
             }
-            if u64::try_from(body_len).ok() != Some(size) || parent.is_some() {
-                return Err(corrupt("symlink size or parent link is inconsistent"));
+            if target_encrypted {
+                if size == 0 || size > MAX_SYMLINK_TARGET as u64 {
+                    return Err(corrupt("encrypted symlink plaintext size out of range"));
+                }
+                let expected_body = usize::try_from(size)
+                    .ok()
+                    .and_then(|s| s.checked_add(NFDV_HEADER_LEN))
+                    .and_then(|s| s.checked_add(AEAD_TAG_LEN));
+                if expected_body != Some(body_len) {
+                    return Err(corrupt(
+                        "encrypted symlink envelope length does not match size",
+                    ));
+                }
+                let _ = validate_nfdv_header(body, 0)?;
+            } else {
+                if body_len == 0 || body_len > MAX_SYMLINK_TARGET {
+                    return Err(corrupt("symlink target length is not 1..=4096"));
+                }
+                if body.contains(&0) {
+                    return Err(corrupt("symlink target contains NUL"));
+                }
+                if u64::try_from(body_len).ok() != Some(size) {
+                    return Err(corrupt("symlink size is inconsistent"));
+                }
             }
             Some(body.to_vec())
         } else {
@@ -817,7 +945,18 @@ impl InodeRecord {
             }
             None
         };
-        let create_verifier = if flags & FLAG_VERIFIER != 0 {
+        let label = if has_label {
+            if label_len == 0 || label_len > MAX_LABEL_LEN {
+                return Err(corrupt("inode label length is not 1..=256"));
+            }
+            Some(r.take_slice(label_len)?.to_vec())
+        } else {
+            if label_len != 0 {
+                return Err(corrupt("inode label bytes present without FLAG_LABEL"));
+            }
+            None
+        };
+        let create_verifier = if has_verifier {
             if file_type != FileType::Regular {
                 return Err(corrupt("create verifier on an inode that is not a file"));
             }
@@ -840,7 +979,12 @@ impl InodeRecord {
             mtime,
             ctime,
             btime,
+            domain_id,
+            key_epoch,
             target,
+            target_encrypted,
+            label,
+            object_locator,
             create_verifier,
         })
     }
@@ -969,6 +1113,8 @@ mod tests {
         }
     }
 
+    const SAMPLE_DOMAIN: DomainId = DomainId::from_bytes([0x11; 16]);
+
     fn sample_inode() -> InodeRecord {
         InodeRecord {
             file_type: FileType::Regular,
@@ -984,13 +1130,18 @@ mod tests {
             mtime: ts(3, 4),
             ctime: ts(5, 6),
             btime: ts(-7, 8),
+            domain_id: SAMPLE_DOMAIN,
+            key_epoch: KeyEpoch::INITIAL,
             target: None,
+            target_encrypted: false,
+            label: None,
+            object_locator: false,
             create_verifier: None,
         }
     }
 
     fn sample_inode_bytes() -> Vec<u8> {
-        let mut v = vec![1, 1, 0, 0];
+        let mut v = vec![2, 1, 0, 0];
         v.extend_from_slice(&[0, 0, 0x01, 0xA4]); // mode 0o644
         v.extend_from_slice(&1000u32.to_be_bytes());
         v.extend_from_slice(&100u32.to_be_bytes());
@@ -1003,8 +1154,11 @@ mod tests {
             v.extend_from_slice(&s.to_be_bytes());
             v.extend_from_slice(&n.to_be_bytes());
         }
-        v.push(1);
-        v.extend_from_slice(&[0, 0]);
+        v.extend_from_slice(&[0x11; 16]); // domain_id
+        v.extend_from_slice(&0u32.to_be_bytes()); // key_epoch
+        v.push(1); // Locator::NativeById
+        v.extend_from_slice(&[0, 0]); // target_len
+        v.extend_from_slice(&[0, 0]); // label_len
         v
     }
 
@@ -1023,11 +1177,15 @@ mod tests {
         assert_eq!(PREFIX_DIRENT, 0x44);
         assert_eq!(MAX_NAME, 255);
         assert_eq!(sample_inode_bytes().len(), INODE_RECORD_LEN);
-        assert_eq!(SCHEMA_FORMAT.min_version, 1);
-        assert_eq!(SCHEMA_FORMAT.max_version, 1);
+        assert_eq!(SCHEMA_FORMAT.min_version, 2);
+        assert_eq!(SCHEMA_FORMAT.max_version, 2);
         assert_eq!(SCHEMA_FORMAT.known_ro_compat, 0);
-        assert_eq!(SCHEMA_FORMAT.known_incompat, INCOMPAT_MB3);
-        assert_eq!(INCOMPAT_MB3, 1);
+        assert_eq!(
+            SCHEMA_FORMAT.known_incompat,
+            INCOMPAT_ENCRYPTED_META | INCOMPAT_NAMES_ENCRYPTED
+        );
+        assert_eq!(INCOMPAT_ENCRYPTED_META, 1);
+        assert_eq!(INCOMPAT_NAMES_ENCRYPTED, 2);
     }
 
     #[test]
@@ -1301,16 +1459,20 @@ mod tests {
     #[test]
     fn format_record_golden_and_corrupt() {
         let ds = DatasetId::from_bytes([0xAB; 16]);
-        let rec = FormatRecord::current(ds);
+        let dom = DomainId::from_bytes([0xCD; 16]);
+        let rec = FormatRecord::current_encrypted(ds, dom);
         let enc = rec.encode();
-        assert_eq!(enc.len(), 42);
-        let mut expected = vec![0, 1];
+        assert_eq!(enc.len(), 58);
+        let mut expected = vec![0, 2];
         expected.extend_from_slice(&[0; 23]);
-        expected.push(1); // incompat = INCOMPAT_MB3
+        expected.push(3); // INCOMPAT_ENCRYPTED_META | INCOMPAT_NAMES_ENCRYPTED
         expected.extend_from_slice(&[0xAB; 16]);
+        expected.extend_from_slice(&[0xCD; 16]);
         assert_eq!(enc.as_slice(), expected.as_slice());
         assert_eq!(FormatRecord::decode(&enc).unwrap(), rec);
-        assert_eq!(kind(FormatRecord::decode(&enc[..41])), ErrorKind::Corrupt);
+        assert!(rec.is_encrypted());
+        assert!(!FormatRecord::current_unencrypted(ds, dom).is_encrypted());
+        assert_eq!(kind(FormatRecord::decode(&enc[..57])), ErrorKind::Corrupt);
         let mut long = enc.to_vec();
         long.push(0);
         assert_eq!(kind(FormatRecord::decode(&long)), ErrorKind::Corrupt);
@@ -1321,20 +1483,28 @@ mod tests {
     fn format_check_outcomes() {
         let ds = DatasetId::from_bytes([1; 16]);
         let other = DatasetId::from_bytes([2; 16]);
-        let base = FormatRecord::current(ds);
+        let dom = DomainId::from_bytes([3; 16]);
+        let base = FormatRecord::current_encrypted(ds, dom);
         assert_eq!(base.check(ds).unwrap(), Access::ReadWrite);
 
         let with = |stamp: FormatStamp| FormatRecord { stamp, ..base };
         let newer = with(FormatStamp {
-            version: 2,
+            version: 3,
             ..base.stamp
         });
         assert_eq!(kind(newer.check(ds)), ErrorKind::UnsupportedFormat);
         let older = with(FormatStamp {
-            version: 0,
+            version: 1,
             ..base.stamp
         });
-        assert_eq!(kind(older.check(ds)), ErrorKind::UnsupportedFormat);
+        let err = older.check(ds).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFormat);
+        assert!(err.to_string().contains("copy data out and recreate"));
+        let bad_combo = with(FormatStamp {
+            incompat: INCOMPAT_NAMES_ENCRYPTED,
+            ..base.stamp
+        });
+        assert_eq!(kind(bad_combo.check(ds)), ErrorKind::Corrupt);
         let incompat = with(FormatStamp {
             incompat: 1 << 40,
             ..base.stamp
@@ -1361,7 +1531,7 @@ mod tests {
     fn inode_golden_and_round_trip() {
         let rec = sample_inode();
         let enc = rec.encode();
-        assert_eq!(enc.len(), 99);
+        assert_eq!(enc.len(), 121);
         assert_eq!(enc.as_slice(), sample_inode_bytes().as_slice());
         assert_eq!(InodeRecord::decode(&enc).unwrap(), rec);
 
@@ -1377,8 +1547,17 @@ mod tests {
         assert_eq!(enc.get(1), Some(&2));
         assert_eq!(enc.get(28..32), Some(&[0, 0, 0, 3][..]));
         assert_eq!(enc.get(40..48), Some(&[0, 0, 0, 0, 0, 0, 0, 1][..]));
-        assert_eq!(enc.get(96), Some(&0));
+        assert_eq!(enc.get(116), Some(&0));
         assert_eq!(InodeRecord::decode(&enc).unwrap(), dir);
+
+        let obj = InodeRecord {
+            object_locator: true,
+            label: Some(b"tenant-a".to_vec()),
+            ..rec
+        };
+        let enc = obj.encode();
+        assert_eq!(enc.get(116), Some(&(Locator::ObjectManifest as u8)));
+        assert_eq!(InodeRecord::decode(&enc).unwrap(), obj);
     }
 
     #[test]
@@ -1395,7 +1574,7 @@ mod tests {
         let mut long = good.clone();
         long.push(0);
         assert_eq!(kind(InodeRecord::decode(&long)), ErrorKind::Corrupt);
-        for t in [0u8, 4, 5, 6, 255] {
+        for t in [0u8, 6, 255] {
             assert_eq!(
                 kind(InodeRecord::decode(&mutate(|v| v[1] = t))),
                 ErrorKind::Corrupt
@@ -1426,13 +1605,13 @@ mod tests {
             assert_eq!(kind(InodeRecord::decode(&bad)), ErrorKind::Corrupt);
         }
         assert_eq!(
-            kind(InodeRecord::decode(&mutate(|v| v[96] = 2))),
+            kind(InodeRecord::decode(&mutate(|v| v[116] = 2))),
             ErrorKind::Corrupt
         );
-        let bad_len = mutate(|v| v[97..99].copy_from_slice(&1u16.to_be_bytes()));
+        let bad_len = mutate(|v| v[117..119].copy_from_slice(&1u16.to_be_bytes()));
         assert_eq!(kind(InodeRecord::decode(&bad_len)), ErrorKind::Corrupt);
         let with_body = mutate(|v| {
-            v[97..99].copy_from_slice(&2u16.to_be_bytes());
+            v[117..119].copy_from_slice(&2u16.to_be_bytes());
             v.extend_from_slice(&[9, 9]);
         });
         assert_eq!(kind(InodeRecord::decode(&with_body)), ErrorKind::Corrupt);
@@ -1440,18 +1619,18 @@ mod tests {
 
     #[test]
     fn inode_unknown_version_is_unsupported_format() {
-        for ver in [0u8, 2, 255] {
+        for ver in [0u8, 1, 3, 255] {
             assert_eq!(
                 kind(InodeRecord::decode(&mutate(|v| v[0] = ver))),
                 ErrorKind::UnsupportedFormat
             );
         }
         assert_eq!(
-            kind(InodeRecord::decode(&[2])),
+            kind(InodeRecord::decode(&[3])),
             ErrorKind::UnsupportedFormat
         );
         assert_eq!(
-            kind(InodeRecord::decode(&[2; 200])),
+            kind(InodeRecord::decode(&[3; 200])),
             ErrorKind::UnsupportedFormat
         );
     }
@@ -1459,7 +1638,8 @@ mod tests {
     #[test]
     fn format_open_refuses_newer_stamp_whatever_the_length() {
         let ds = DatasetId::from_bytes([1; 16]);
-        let v1 = FormatRecord::current(ds).encode();
+        let dom = DomainId::from_bytes([2; 16]);
+        let v2 = FormatRecord::current_unencrypted(ds, dom).encode();
         let stamp_of = |version: u16, ro: u64, inc: u64| {
             FormatStamp {
                 version,
@@ -1469,62 +1649,51 @@ mod tests {
             }
             .encode()
         };
-        // v2 stamp followed by 20 extra bytes: UnsupportedFormat, not Corrupt.
-        let mut v2 = stamp_of(2, 0, 0).to_vec();
-        v2.extend_from_slice(&[7; 20]);
+        // v3 stamp followed by extra bytes: UnsupportedFormat, not Corrupt.
+        let mut v3 = stamp_of(3, 0, 0).to_vec();
+        v3.extend_from_slice(&[7; 40]);
         assert_eq!(
-            kind(FormatRecord::open(&v2, ds)),
+            kind(FormatRecord::open(&v3, ds)),
             ErrorKind::UnsupportedFormat
         );
-        // Stamp only, and stamp plus 16: still the version refusal.
         assert_eq!(
-            kind(FormatRecord::decode(&stamp_of(2, 0, 0))),
+            kind(FormatRecord::decode(&stamp_of(3, 0, 0))),
             ErrorKind::UnsupportedFormat
         );
-        let mut v2_42 = stamp_of(2, 0, 0).to_vec();
-        v2_42.extend_from_slice(&[0; 16]);
-        assert_eq!(
-            kind(FormatRecord::decode(&v2_42)),
-            ErrorKind::UnsupportedFormat
-        );
-        // A stamp without the MB-3 bit is a Phase 1 dataset: refused, never upgraded.
-        assert_eq!(
-            kind(FormatRecord::decode(
-                &stamp_of(1, 0, 0)
-                    .iter()
-                    .chain(&[0u8; 16])
-                    .copied()
-                    .collect::<Vec<u8>>()
-            )),
-            ErrorKind::UnsupportedFormat
-        );
+        // v1 stamp refused with copy-out message (Q2-15).
+        let mut v1 = stamp_of(1, 0, 1).to_vec();
+        v1.extend_from_slice(&[0; 16]);
+        let err = FormatRecord::decode(&v1).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFormat);
+        assert!(err.to_string().contains("copy data out and recreate"));
         // Unknown incompat bit with extra bytes.
-        let mut inc = stamp_of(1, 0, 3).to_vec();
-        inc.extend_from_slice(&[0; 30]);
+        let mut inc = stamp_of(2, 0, 1 << 40).to_vec();
+        inc.extend_from_slice(&[0; 40]);
         assert_eq!(
             kind(FormatRecord::decode(&inc)),
             ErrorKind::UnsupportedFormat
         );
-        // Unknown ro_compat: read-only at the v1 length, refused when the layout differs.
-        let mut ro = stamp_of(1, 2, 1).to_vec();
-        ro.extend_from_slice(&[1; 16]);
+        // Unknown ro_compat: read-only at v2 length, refused when layout differs.
+        let mut ro = stamp_of(2, 2, 0).to_vec();
+        ro.extend_from_slice(&[1; 32]);
         assert_eq!(FormatRecord::open(&ro, ds).unwrap().1, Access::ReadOnly);
         ro.push(0);
         assert_eq!(
             kind(FormatRecord::decode(&ro)),
             ErrorKind::UnsupportedFormat
         );
-        // Fewer than 26 bytes, and v1 with a wrong length: Corrupt.
-        assert_eq!(kind(FormatRecord::decode(&v1[..25])), ErrorKind::Corrupt);
-        assert_eq!(kind(FormatRecord::decode(&v1[..30])), ErrorKind::Corrupt);
-        // Happy path and dataset mismatch through open.
-        let (rec, access) = FormatRecord::open(&v1, ds).unwrap();
+        assert_eq!(kind(FormatRecord::decode(&v2[..25])), ErrorKind::Corrupt);
+        assert_eq!(kind(FormatRecord::decode(&v2[..40])), ErrorKind::Corrupt);
+        let (rec, access) = FormatRecord::open(&v2, ds).unwrap();
         assert_eq!(
             (rec, access),
-            (FormatRecord::current(ds), Access::ReadWrite)
+            (
+                FormatRecord::current_unencrypted(ds, dom),
+                Access::ReadWrite
+            )
         );
         assert_eq!(
-            kind(FormatRecord::open(&v1, DatasetId::from_bytes([2; 16]))),
+            kind(FormatRecord::open(&v2, DatasetId::from_bytes([9; 16]))),
             ErrorKind::Corrupt
         );
     }
@@ -1540,21 +1709,28 @@ mod tests {
     #[test]
     fn inode_locator_follows_type() {
         // Every constructible record round-trips: the locator is derived from the type.
-        for ft in [FileType::Regular, FileType::Directory] {
+        for ft in [
+            FileType::Regular,
+            FileType::Directory,
+            FileType::Fifo,
+            FileType::Socket,
+        ] {
             let rec = InodeRecord {
                 file_type: ft,
                 ..sample_inode()
             };
             let enc = rec.encode();
-            assert_eq!(enc.get(96), Some(&ft.locator().as_u8()));
+            assert_eq!(enc.get(116), Some(&ft.locator().as_u8()));
             assert_eq!(InodeRecord::decode(&enc).unwrap(), rec);
         }
         assert_eq!(FileType::Regular.locator(), Locator::NativeById);
         assert_eq!(FileType::Directory.locator(), Locator::None);
+        assert_eq!(FileType::Fifo.locator(), Locator::None);
+        assert_eq!(FileType::Socket.locator(), Locator::None);
         // A mismatched tag on decode is Corrupt.
         let dir_native = mutate(|v| v[1] = 2);
         assert_eq!(kind(InodeRecord::decode(&dir_native)), ErrorKind::Corrupt);
-        let reg_none = mutate(|v| v[96] = 0);
+        let reg_none = mutate(|v| v[116] = 0);
         assert_eq!(kind(InodeRecord::decode(&reg_none)), ErrorKind::Corrupt);
     }
 
@@ -1601,7 +1777,7 @@ mod tests {
         let mut long = enc.to_vec();
         long.push(0);
         assert_eq!(kind(Dirent::decode(&long)), ErrorKind::Corrupt);
-        for t in [0u8, 4, 5, 9] {
+        for t in [0u8, 6, 9] {
             let mut bad = enc;
             bad[8] = t;
             assert_eq!(kind(Dirent::decode(&bad)), ErrorKind::Corrupt);
@@ -1619,13 +1795,17 @@ mod tests {
         assert_eq!(FileType::Regular.as_u8(), 1);
         assert_eq!(FileType::Directory.as_u8(), 2);
         assert_eq!(FileType::Symlink.as_u8(), 3);
+        assert_eq!(FileType::Fifo.as_u8(), 4);
+        assert_eq!(FileType::Socket.as_u8(), 5);
         assert_eq!(FileType::Symlink.locator(), Locator::Inline);
         assert_eq!(Locator::None.as_u8(), 0);
         assert_eq!(Locator::NativeById.as_u8(), 1);
         assert_eq!(Locator::Inline.as_u8(), 2);
+        assert_eq!(Locator::ObjectManifest.as_u8(), 3);
         assert_eq!(FileType::from_u8(3).unwrap(), FileType::Symlink);
-        assert_eq!(kind(FileType::from_u8(4)), ErrorKind::Corrupt);
-        assert_eq!(kind(FileType::from_u8(5)), ErrorKind::Corrupt);
+        assert_eq!(FileType::from_u8(4).unwrap(), FileType::Fifo);
+        assert_eq!(FileType::from_u8(5).unwrap(), FileType::Socket);
+        assert_eq!(kind(FileType::from_u8(6)), ErrorKind::Corrupt);
         assert_eq!(kind(Locator::from_u8(7)), ErrorKind::Corrupt);
     }
 
@@ -1659,11 +1839,12 @@ mod tests {
             ..sample_inode()
         };
         let enc = rec.encode();
-        assert_eq!(enc.len(), 99 + 6);
+        assert_eq!(enc.len(), 121 + 6);
         assert_eq!(enc.get(1), Some(&3));
-        assert_eq!(enc.get(96), Some(&2));
-        assert_eq!(enc.get(97..99), Some(&[0, 6][..]));
-        assert_eq!(enc.get(99..), Some(&target[..]));
+        assert_eq!(enc.get(116), Some(&2));
+        assert_eq!(enc.get(117..119), Some(&[0, 6][..]));
+        assert_eq!(enc.get(119..121), Some(&[0, 0][..]));
+        assert_eq!(enc.get(121..), Some(&target[..]));
         assert_eq!(InodeRecord::decode(&enc).unwrap(), rec);
         // Truncated and trailing bytes.
         for n in 1..enc.len() {
@@ -1674,7 +1855,7 @@ mod tests {
         assert_eq!(kind(InodeRecord::decode(&long)), ErrorKind::Corrupt);
         // NUL in the target, size mismatch, parent link, empty target, too long target.
         let mut nul = enc.clone();
-        nul[100] = 0;
+        nul[122] = 0;
         assert_eq!(kind(InodeRecord::decode(&nul)), ErrorKind::Corrupt);
         let wrong_size = InodeRecord {
             size: 5,
@@ -1725,11 +1906,11 @@ mod tests {
             ..sample_inode()
         };
         let enc = rec.encode();
-        assert_eq!(enc.len(), 99 + 8);
+        assert_eq!(enc.len(), 121 + 8);
         assert_eq!(enc.get(2..4), Some(&[0, 1][..]));
-        assert_eq!(enc.get(99..), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
+        assert_eq!(enc.get(121..), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
         assert_eq!(InodeRecord::decode(&enc).unwrap(), rec);
-        for n in 99..enc.len() {
+        for n in 121..enc.len() {
             assert_eq!(kind(InodeRecord::decode(&enc[..n])), ErrorKind::Corrupt);
         }
         // The flag set but no tail, and a tail without the flag.
@@ -1797,7 +1978,7 @@ mod tests {
         let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
         let seeds: [Vec<u8>; 5] = [
             sample_inode_bytes(),
-            FormatRecord::current(DatasetId::from_bytes([3; 16]))
+            FormatRecord::current_encrypted(DatasetId::from_bytes([3; 16]), SAMPLE_DOMAIN)
                 .encode()
                 .to_vec(),
             vec![0x44, 0, 0, 0, 0, 0, 0, 0, 1, b'a'],
@@ -1842,5 +2023,207 @@ mod tests {
                 assert_eq!(r.encode().as_slice(), buf.as_slice());
             }
         }
+    }
+
+    #[test]
+    fn v2_reserved_prefixes_and_domain_record_golden() {
+        let dom = DomainId::from_bytes([0x22; 16]);
+        let dk = domain_key(dom);
+        assert_eq!(dk.len(), DOMAIN_KEY_LEN);
+        assert_eq!(dk[0], PREFIX_DOMAIN);
+        assert_eq!(parse_domain_key(&dk).unwrap(), dom);
+        assert_eq!(
+            domain_range(),
+            (Bound::Included(vec![b'T']), Bound::Excluded(vec![b'U']))
+        );
+
+        let rec = DomainRecord::new_dataset_root(Lsn::new(42));
+        let enc = rec.encode();
+        assert_eq!(enc.len(), DOMAIN_RECORD_LEN);
+        assert_eq!(DomainRecord::decode(&enc).unwrap(), rec);
+        let mut bad_ver = enc;
+        bad_ver[0] = 2;
+        assert_eq!(
+            kind(DomainRecord::decode(&bad_ver)),
+            ErrorKind::UnsupportedFormat
+        );
+
+        let tag = nerofs_core::id::KeyedTag::from_bytes([0x33; 32]);
+        let uk = dedup_key(dom, tag);
+        assert_eq!(uk.len(), DEDUP_KEY_LEN);
+        assert_eq!(parse_dedup_key(&uk).unwrap(), (dom, tag));
+        let (start, end) = dedup_domain_range(dom);
+        assert!(in_bounds(&uk, as_ref_bound(&start), as_ref_bound(&end)));
+
+        let ck = casefold_key(id(5), b"abc").unwrap();
+        assert_eq!(parse_casefold_key(&ck).unwrap(), (id(5), &b"abc"[..]));
+        let xk = xattr_key(id(5), 1, b"user.a").unwrap();
+        assert_eq!(parse_xattr_key(&xk).unwrap(), (id(5), 1, &b"user.a"[..]));
+        let ak = acl_key(id(5));
+        assert_eq!(parse_acl_key(&ak).unwrap(), id(5));
+        let mk = manifest_key(id(5), 4096);
+        assert_eq!(parse_manifest_key(&mk).unwrap(), (id(5), 4096));
+        let sk = snapshot_key(9);
+        assert_eq!(parse_snapshot_key(&sk).unwrap(), 9);
+        let qk = quota_key(1, 1000);
+        assert_eq!(parse_quota_key(&qk).unwrap(), (1, 1000));
+        let pk = protocol_key(2, b"client").unwrap();
+        assert_eq!(parse_protocol_key(&pk).unwrap(), (2, &b"client"[..]));
+    }
+
+    #[test]
+    fn v2_nfmv_and_nfdv_round_trip_padding_and_aad_tamper() {
+        use nerofs_core::crypto::{
+            DatasetKey, DomainKey, derive_dataset_subkeys, derive_domain_subkeys,
+        };
+        use nerofs_core::rand::SeededRng;
+
+        let mut rng = SeededRng::new(0x21B);
+        let ds = DatasetId::from_bytes([0x01; 16]);
+        let other_ds = DatasetId::from_bytes([0x02; 16]);
+        let dom = DomainId::from_bytes([0x10; 16]);
+        let other_dom = DomainId::from_bytes([0x20; 16]);
+        let ds_key = DatasetKey::random(&mut rng).unwrap();
+        let d_key = DomainKey::random(&mut rng).unwrap();
+        let ds_sub = derive_dataset_subkeys(&ds_key, ds).unwrap();
+        let d_sub = derive_domain_subkeys(&d_key, dom, KeyEpoch::INITIAL).unwrap();
+
+        // NFMV round-trip and row/dataset swap detection.
+        let key_a = inode_key(id(1));
+        let key_b = inode_key(id(2));
+        let sealed = seal_meta_value(&ds_sub, ds, &key_a, b"secret-inode", &mut rng).unwrap();
+        assert_eq!(
+            open_meta_value(&ds_sub, ds, &key_a, &sealed).unwrap(),
+            b"secret-inode"
+        );
+        assert_eq!(
+            kind(open_meta_value(&ds_sub, ds, &key_b, &sealed)),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            kind(open_meta_value(&ds_sub, other_ds, &key_a, &sealed)),
+            ErrorKind::Corrupt
+        );
+        let mut flipped = sealed.clone();
+        let last_idx = flipped.len() - 1;
+        flipped[last_idx] ^= 1;
+        assert_eq!(
+            kind(open_meta_value(&ds_sub, ds, &key_a, &flipped)),
+            ErrorKind::Corrupt
+        );
+
+        // NFDV name sealing: 32-byte bucket padding + parent/domain/dataset binding.
+        let short_name = seal_domain_name(
+            &d_sub.name,
+            ds,
+            dom,
+            KeyEpoch::INITIAL,
+            id(1),
+            b"hi",
+            &mut rng,
+        )
+        .unwrap();
+        let name_30 = seal_domain_name(
+            &d_sub.name,
+            ds,
+            dom,
+            KeyEpoch::INITIAL,
+            id(1),
+            &[b'a'; 30],
+            &mut rng,
+        )
+        .unwrap();
+        let name_31 = seal_domain_name(
+            &d_sub.name,
+            ds,
+            dom,
+            KeyEpoch::INITIAL,
+            id(1),
+            &[b'a'; 31],
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            short_name.len(),
+            name_30.len(),
+            "2..30 bytes share 32B bucket"
+        );
+        assert_eq!(
+            name_31.len(),
+            name_30.len() + 32,
+            "31 bytes spills to 64B bucket"
+        );
+        assert_eq!(
+            open_domain_name(&d_sub.name, ds, dom, id(1), &short_name).unwrap(),
+            (KeyEpoch::INITIAL, b"hi".to_vec())
+        );
+        assert_eq!(
+            kind(open_domain_name(&d_sub.name, ds, dom, id(2), &short_name)),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            kind(open_domain_name(
+                &d_sub.name,
+                ds,
+                other_dom,
+                id(1),
+                &short_name
+            )),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            kind(open_domain_name(
+                &d_sub.name,
+                other_ds,
+                dom,
+                id(1),
+                &short_name
+            )),
+            ErrorKind::Corrupt
+        );
+
+        // Encrypted dirent & cookie entry framing.
+        let ed = EncryptedDirent {
+            child: id(9),
+            file_type: FileType::Regular,
+            cookie: 3,
+            enc_name: short_name.clone(),
+        };
+        assert_eq!(EncryptedDirent::decode(&ed.encode()).unwrap(), ed);
+        let ec = EncryptedCookieEntry {
+            child: id(9),
+            file_type: FileType::Regular,
+            enc_name: short_name,
+        };
+        assert_eq!(EncryptedCookieEntry::decode(&ec.encode()).unwrap(), ec);
+
+        // NFDV symlink target sealing + inode round-trip.
+        let sym_blob = seal_domain_symlink(
+            &d_sub.data,
+            ds,
+            dom,
+            KeyEpoch::INITIAL,
+            id(7),
+            b"../target",
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            open_domain_symlink(&d_sub.data, ds, dom, id(7), &sym_blob).unwrap(),
+            (KeyEpoch::INITIAL, b"../target".to_vec())
+        );
+        assert_eq!(
+            kind(open_domain_symlink(&d_sub.data, ds, dom, id(8), &sym_blob)),
+            ErrorKind::Corrupt
+        );
+        let sym_ino = InodeRecord {
+            file_type: FileType::Symlink,
+            size: 9,
+            target: Some(sym_blob),
+            target_encrypted: true,
+            domain_id: dom,
+            ..sample_inode()
+        };
+        assert_eq!(InodeRecord::decode(&sym_ino.encode()).unwrap(), sym_ino);
     }
 }

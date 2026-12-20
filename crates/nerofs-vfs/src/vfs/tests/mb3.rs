@@ -1108,7 +1108,11 @@ fn phase1_stamp_and_payload_v1_are_refused() {
     // An engine stamped without the MB-3 bit (a Phase 1 dataset) is UnsupportedFormat.
     let (s, v) = fresh();
     v.close().unwrap();
-    let mut rec = FormatRecord::current(DATASET);
+    let mut rec = FormatRecord::current_unencrypted(
+        DATASET,
+        nerofs_core::id::DomainId::from_bytes([0u8; 16]),
+    );
+    rec.stamp.version = 1;
     rec.stamp.incompat = 0;
     {
         let mut w = s.engine.inner.write().unwrap();
@@ -1124,7 +1128,7 @@ fn phase1_stamp_and_payload_v1_are_refused() {
     );
     // The record codec refuses payload version 1 of every kind and the stamp in INIT.
     for kind_id in record::KIND_INIT..=record::KIND_LINK {
-        let e = record::decode(kind_id, &[1, 0, 0, 0]).unwrap_err();
+        let e = record::decode(kind_id, &[1, 0, 0, 0], None).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{kind_id:#x}");
     }
 }
@@ -1436,7 +1440,7 @@ fn applying_every_record_twice_changes_nothing() {
             .replay_all(Lsn::new(1))
             .unwrap()
             .into_iter()
-            .map(|r| record::decode(r.kind, &r.payload).unwrap())
+            .map(|r| record::decode(r.kind, &r.payload, None).unwrap())
             .collect();
         let engine = MemEngine::new();
         let data = SimData::new();
@@ -1459,7 +1463,7 @@ fn applying_every_record_twice_changes_nothing() {
         for _pass in 0..2 {
             let mut w = engine.write().unwrap();
             for r in &records {
-                apply_engine(&mut w, r).unwrap();
+                apply_engine(&mut w, r, None).unwrap();
                 apply_data(&data, r, |_| ApplyMode::Recovery).unwrap();
             }
             w.commit(Commit::Checkpoint).unwrap();

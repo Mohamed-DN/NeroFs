@@ -733,7 +733,7 @@ fn close_checkpoints_and_reopen_replays_nothing() {
         applier: ApplierMode::Thread,
         ..manual_options()
     };
-    let v = s.open(options).unwrap();
+    let v = s.open(options.clone()).unwrap();
     let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
     v.write(&root(), f, 0, b"kept", Durability::Volatile)
         .unwrap();
@@ -768,7 +768,12 @@ fn a_precondition_violation_fails_the_dataset_and_reopen_refuses() {
         mtime: f.atime,
         ctime: f.atime,
         btime: f.atime,
+        domain_id: nerofs_core::id::DomainId::from_bytes([0u8; 16]),
+        key_epoch: nerofs_core::id::KeyEpoch::INITIAL,
         target: None,
+        target_encrypted: false,
+        label: None,
+        object_locator: false,
         create_verifier: None,
     };
     {
@@ -829,11 +834,16 @@ fn recovery_refuses_inconsistent_starts() {
     // A newer schema stamp.
     let (s, v) = fresh();
     v.close().unwrap();
-    let mut stamp = FormatRecord::current(DATASET).stamp;
+    let mut stamp = FormatRecord::current_unencrypted(
+        DATASET,
+        nerofs_core::id::DomainId::from_bytes([0u8; 16]),
+    )
+    .stamp;
     stamp.version += 1;
     let rec = FormatRecord {
         stamp,
         dataset: DATASET,
+        default_domain: nerofs_core::id::DomainId::from_bytes([0u8; 16]),
     };
     poke(&s.engine.inner, &format_key(), &rec.encode());
     assert_eq!(kind(s.open(manual_options())), ErrorKind::UnsupportedFormat);
@@ -875,34 +885,40 @@ fn recovery_refuses_unknown_payloads_and_bad_records() {
     // An unknown payload version of a VFS kind.
     let (s, v) = fresh();
     v.close().unwrap();
-    append_raw(&s, record::KIND_ALLOC, &[3, 0, 0, 0, 0, 0, 0, 9, 0]);
+    append_raw(&s, record::KIND_ALLOC, &[4, 0, 0, 0, 0, 0, 0, 9, 0]);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::UnsupportedFormat);
-    // Payload version 1 (Phase 1) is refused too: no upgrade path (R-MB3-1).
+    // Payload version 1 and 2 (pre-WP-2.1b) are refused too: no upgrade path (Q2-15).
     let (s, v) = fresh();
     v.close().unwrap();
     append_raw(&s, record::KIND_ALLOC, &[1, 0, 0, 0, 0, 0, 0, 9, 0]);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::UnsupportedFormat);
+    let (s, v) = fresh();
+    v.close().unwrap();
+    append_raw(&s, record::KIND_ALLOC, &[2, 0, 0, 0, 0, 0, 0, 9, 0]);
+    assert_eq!(kind(s.open(manual_options())), ErrorKind::UnsupportedFormat);
     // Kinds 0x010C and up are unknown.
     let (s, v) = fresh();
     v.close().unwrap();
-    append_raw(&s, 0x010C, &[2]);
+    append_raw(&s, 0x010C, &[3]);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::UnsupportedFormat);
     // An unknown kind in the VFS range.
     let (s, v) = fresh();
     v.close().unwrap();
-    append_raw(&s, 0x01F0, &[1]);
+    append_raw(&s, 0x01F0, &[3]);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::UnsupportedFormat);
     // A well-formed record that violates a precondition: refused with Corrupt.
     let (s, v) = fresh();
     v.close().unwrap();
-    let (k, payload) = record::encode(&create_under(id(77))).unwrap();
+    let (k, payload) = record::encode(&create_under(id(77)), None).unwrap();
     append_raw(&s, k, &payload);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::Corrupt);
     // Minor-5: the violating record's data effect (create the child file) never ran.
     assert!(!s.data.files().unwrap().contains(&id(5000)));
     // An empty engine whose first journal record is not INIT.
     let s = Stack::new();
-    let mut alloc = vec![record::PAYLOAD_VERSION];
+    let mut alloc = vec![record::PAYLOAD_VERSION, 0];
+    alloc.extend_from_slice(&[0u8; 16]); // domain_id
+    alloc.extend_from_slice(&0u32.to_be_bytes()); // key_epoch
     alloc.extend_from_slice(&2048u64.to_be_bytes());
     append_raw(&s, record::KIND_ALLOC, &alloc);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::Corrupt);
@@ -924,7 +940,12 @@ fn create_under(parent: InodeId) -> Record {
         mtime: t,
         ctime: t,
         btime: t,
+        domain_id: nerofs_core::id::DomainId::from_bytes([0u8; 16]),
+        key_epoch: nerofs_core::id::KeyEpoch::INITIAL,
         target: None,
+        target_encrypted: false,
+        label: None,
+        object_locator: false,
         create_verifier: None,
     };
     Record::Create(record::NewEntry {
@@ -952,11 +973,16 @@ fn unknown_ro_compat_bit_opens_read_only_with_the_logged_state() {
         .unwrap();
     v.create(&root(), ROOT, b"g", 0o644).unwrap();
     drop(v);
-    let mut stamp = FormatRecord::current(DATASET).stamp;
+    let mut stamp = FormatRecord::current_unencrypted(
+        DATASET,
+        nerofs_core::id::DomainId::from_bytes([0u8; 16]),
+    )
+    .stamp;
     stamp.ro_compat = 1 << 7;
     let rec = FormatRecord {
         stamp,
         dataset: DATASET,
+        default_domain: nerofs_core::id::DomainId::from_bytes([0u8; 16]),
     };
     assert_eq!(rec.encode().len(), FORMAT_RECORD_LEN);
     poke(&s.engine.inner, &format_key(), &rec.encode());
@@ -1078,7 +1104,12 @@ fn root_image() -> nerofs_metadata::schema::InodeRecord {
         mtime: t,
         ctime: t,
         btime: t,
+        domain_id: nerofs_core::id::DomainId::from_bytes([0u8; 16]),
+        key_epoch: nerofs_core::id::KeyEpoch::INITIAL,
         target: None,
+        target_encrypted: false,
+        label: None,
+        object_locator: false,
         create_verifier: None,
     }
 }
@@ -1089,17 +1120,19 @@ fn root_image() -> nerofs_metadata::schema::InodeRecord {
 fn a_replayed_init_is_checked_before_anything_is_written() {
     // Unknown ro_compat bit: opens read-only, the engine stays empty.
     let s = Stack::new();
-    let mut stamp = FormatRecord::current(DATASET).stamp;
+    let dom = nerofs_core::id::DomainId::from_bytes([0u8; 16]);
+    let mut stamp = FormatRecord::current_unencrypted(DATASET, dom).stamp;
     stamp.ro_compat = 1 << 9;
     let init = Record::Init {
         format: FormatRecord {
             stamp,
             dataset: DATASET,
+            default_domain: dom,
         },
         root_inode: root_image(),
         limit: 2,
     };
-    let (k, payload) = record::encode(&init).unwrap();
+    let (k, payload) = record::encode(&init, None).unwrap();
     append_raw(&s, k, &payload);
     let v = s.open(manual_options()).unwrap();
     assert_eq!(v.failures(), vec![FailureCause::ReadOnlyFormat]);
@@ -1115,11 +1148,11 @@ fn a_replayed_init_is_checked_before_anything_is_written() {
     // A foreign dataset id in INIT: refused, nothing written.
     let s = Stack::new();
     let init = Record::Init {
-        format: FormatRecord::current(DatasetId::from_bytes([9; 16])),
+        format: FormatRecord::current_unencrypted(DatasetId::from_bytes([9; 16]), dom),
         root_inode: root_image(),
         limit: 2,
     };
-    let (k, payload) = record::encode(&init).unwrap();
+    let (k, payload) = record::encode(&init, None).unwrap();
     append_raw(&s, k, &payload);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::Corrupt);
     assert_eq!(
@@ -1156,11 +1189,13 @@ fn read_only_open_after_data_power_loss_serves_the_logged_bytes() {
         drop(v);
         s.crash_keep_engine(false, true, &mut SeededRng::new(seed));
         seen_stale_host |= s.data.read_at(f, 0, 10_000).unwrap() != want;
-        let mut stamp = FormatRecord::current(DATASET).stamp;
+        let dom = nerofs_core::id::DomainId::from_bytes([0u8; 16]);
+        let mut stamp = FormatRecord::current_unencrypted(DATASET, dom).stamp;
         stamp.ro_compat = 1 << 3;
         let rec = FormatRecord {
             stamp,
             dataset: DATASET,
+            default_domain: dom,
         };
         poke(&s.engine.inner, &format_key(), &rec.encode());
         let v = s.open(manual_options()).unwrap();
@@ -1269,8 +1304,14 @@ fn recovery_keeps_the_journal_report_and_shows_a_cut_tail() {
     let name = s.dir.list().unwrap().into_iter().max().unwrap();
     let mut bytes = s.dir.durable_bytes(&name).unwrap().unwrap();
     let mut rec = Vec::new();
-    nerofs_journal::format::encode_record(Lsn::new(last.get() + 1), 1, &[7u8; 100], &mut rec)
-        .unwrap();
+    nerofs_journal::format::encode_record(
+        Lsn::new(last.get() + 1),
+        Lsn::ZERO,
+        1,
+        &[7u8; 100],
+        &mut rec,
+    )
+    .unwrap();
     bytes.extend_from_slice(&rec[..60]);
     s.dir.put_durable(&name, bytes).unwrap();
     let v = s.open(manual_options()).unwrap();
