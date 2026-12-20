@@ -79,7 +79,9 @@ impl LockEntry {
         }
         // Caller holding the lock is not blocked by its own lock (`SmbRange` matches `OpenId` only).
         let is_self = match self.class {
-            LockClass::SmbRange => matches!((self.open_id, caller_open), (Some(a), Some(b)) if a == b),
+            LockClass::SmbRange => {
+                matches!((self.open_id, caller_open), (Some(a), Some(b)) if a == b)
+            }
             LockClass::PosixRange | LockClass::WebDavWholeFile => caller_owner == Some(&self.owner),
         };
         if is_self {
@@ -206,7 +208,10 @@ impl LockTable {
             range
         };
         if let Some(conflict) = self.find_conflict(inode, class, &owner, open_id, eff_range, mode) {
-            return Err(Error::new(ErrorKind::PermissionDenied, conflict.to_string()));
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                conflict.to_string(),
+            ));
         }
         if class == LockClass::PosixRange {
             self.insert_posix_coalesced(inode, owner, eff_range, mode, expires_at, max_locks)

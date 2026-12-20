@@ -19,11 +19,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use nerofs_core::ErrorKind;
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, InodeId};
 use nerofs_core::principal::Principal;
 use nerofs_core::time::ManualClock;
-use nerofs_core::ErrorKind;
 use nerofs_journal::JournalOptions;
 use nerofs_journal::sim::SimDir;
 use nerofs_metadata::mem::MemEngine;
@@ -109,8 +109,13 @@ fn tp4_exhaustive_lock_conflict_matrix() {
                                 }
                             };
                             let oid1 = (c1 == LockClass::SmbRange).then(|| {
-                                sm.open_file(ino(1), owner1.clone(), ShareAccess::ALL, ShareMode::ALL)
-                                    .unwrap()
+                                sm.open_file(
+                                    ino(1),
+                                    owner1.clone(),
+                                    ShareAccess::ALL,
+                                    ShareMode::ALL,
+                                )
+                                .unwrap()
                             });
                             let oid2 = if c2 == LockClass::SmbRange {
                                 if same_owner && c1 == c2 {
@@ -187,10 +192,7 @@ fn tp4_exhaustive_lease_break_transitions() {
         for &op in &ops {
             let clk = clock();
             let sm = mgr(&clk, NfsLockEnforcement::Advisory);
-            let id = sm
-                .grant_lease(ino(2), smb(b"holder"), st)
-                .unwrap()
-                .unwrap();
+            let id = sm.grant_lease(ino(2), smb(b"holder"), st).unwrap().unwrap();
             let res = sm.check_io(
                 ino(2),
                 ByteRange::bounded(0, 4),
@@ -630,14 +632,8 @@ fn vfs_pc32_share_mode_blocks_conflicting_write_and_allows_read() {
     let _other = vfs
         .create(&root_p, InodeId::ROOT, b"other.txt", 0o644)
         .unwrap();
-    vfs.write(
-        &root_p,
-        created.ino,
-        0,
-        b"hello",
-        Durability::LocalDurable,
-    )
-    .unwrap();
+    vfs.write(&root_p, created.ino, 0, b"hello", Durability::LocalDurable)
+        .unwrap();
 
     // Open with SMB FILE_SHARE_READ only (denies WRITE and DELETE to NFSv3).
     let oid = vfs
@@ -903,8 +899,15 @@ fn concurrent_lock_unlock_stress_leaves_clean_state() {
                 )
                 .unwrap();
                 assert!(
-                    sm.check_io(ino(1), range, IoMode::Write, Some(&owner), Some(oid), ProtocolKind::Smb)
-                        .is_ok()
+                    sm.check_io(
+                        ino(1),
+                        range,
+                        IoMode::Write,
+                        Some(&owner),
+                        Some(oid),
+                        ProtocolKind::Smb
+                    )
+                    .is_ok()
                 );
                 sm.unlock_range(ino(1), LockClass::SmbRange, &owner, Some(oid), range)
                     .unwrap();

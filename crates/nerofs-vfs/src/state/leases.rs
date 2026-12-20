@@ -128,7 +128,8 @@ impl LeaseTable {
                     if need_break {
                         let target = if requested.has_write() {
                             LeaseState::from_bits_internal(
-                                e.state.bits() & !(LeaseState::READ.bits() | LeaseState::WRITE.bits()),
+                                e.state.bits()
+                                    & !(LeaseState::READ.bits() | LeaseState::WRITE.bits()),
                             )
                         } else {
                             LeaseState::from_bits_internal(
@@ -172,10 +173,9 @@ impl LeaseTable {
                 "dataset lease table is full (T-O8)",
             )));
         }
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| GrantError::Error(Error::new(ErrorKind::NoSpace, "lease id exhausted")))?;
+        self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
+            GrantError::Error(Error::new(ErrorKind::NoSpace, "lease id exhausted"))
+        })?;
         let id = LeaseId(self.next_id);
         self.by_id.insert(
             id,
