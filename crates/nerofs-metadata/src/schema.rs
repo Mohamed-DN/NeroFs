@@ -30,16 +30,18 @@ use nerofs_core::time::Timestamp;
 
 pub use crate::schema_crypto::{
     DEDUP_KEY_LEN, DOMAIN_KEY_LEN, DOMAIN_RECORD_LEN, DomainKind, DomainRecord, DomainState,
-    ENCRYPTED_DIRENT_KEY_LEN, EncryptedCookieEntry, EncryptedDirent, META_AEAD_AES256_GCM,
-    NAME_PAD_BUCKET, NFDV_HEADER_LEN, NFDV_MAGIC, NFDV_VERSION, NFMV_HEADER_LEN, NFMV_MAGIC,
-    NFMV_VERSION, PREFIX_ACL, PREFIX_CASEFOLD, PREFIX_DEDUP, PREFIX_DOMAIN, PREFIX_MANIFEST,
-    PREFIX_PROTOCOL, PREFIX_QUOTA, PREFIX_SNAPSHOT, PREFIX_XATTR, acl_key, casefold_key,
-    dedup_domain_range, dedup_key, domain_key, domain_range, encrypted_casefold_key,
-    encrypted_dirent_key, encrypted_xattr_key, manifest_key, manifest_range, open_domain_name,
-    open_domain_symlink, open_meta_value, parse_acl_key, parse_casefold_key, parse_dedup_key,
-    parse_domain_key, parse_encrypted_dirent_key, parse_manifest_key, parse_protocol_key,
-    parse_quota_key, parse_snapshot_key, parse_xattr_key, protocol_key, quota_key,
-    seal_domain_name, seal_domain_symlink, seal_meta_value, snapshot_key, validate_nfdv_header,
+    ENCRYPTED_DIRENT_KEY_LEN, EncryptedCookieEntry, EncryptedDirent, MAX_XATTR_NAME_LEN,
+    MAX_XATTR_TOTAL_PER_INODE, MAX_XATTR_VALUE_LEN, META_AEAD_AES256_GCM, NAME_PAD_BUCKET,
+    NFDV_HEADER_LEN, NFDV_MAGIC, NFDV_VERSION, NFMV_HEADER_LEN, NFMV_MAGIC, NFMV_VERSION,
+    PREFIX_ACL, PREFIX_CASEFOLD, PREFIX_DEDUP, PREFIX_DOMAIN, PREFIX_MANIFEST, PREFIX_PROTOCOL,
+    PREFIX_QUOTA, PREFIX_SNAPSHOT, PREFIX_XATTR, XattrNamespace, XattrValue, acl_key,
+    canonical_xattr_name, casefold_key, dedup_domain_range, dedup_key, domain_key, domain_range,
+    encrypted_casefold_key, encrypted_dirent_key, encrypted_xattr_key, manifest_key,
+    manifest_range, open_domain_name, open_domain_symlink, open_domain_xattr, open_meta_value,
+    parse_acl_key, parse_casefold_key, parse_dedup_key, parse_domain_key,
+    parse_encrypted_dirent_key, parse_manifest_key, parse_protocol_key, parse_quota_key,
+    parse_snapshot_key, parse_xattr_key, protocol_key, quota_key, seal_domain_name,
+    seal_domain_symlink, seal_domain_xattr, seal_meta_value, snapshot_key, validate_nfdv_header,
     xattr_key, xattr_range,
 };
 
@@ -55,6 +57,8 @@ pub const PREFIX_CARVED: u8 = b'V';
 pub const PREFIX_DRAINED: u8 = b'W';
 /// Key prefix of verified remote pack catalog entries (`WP-2.2a`, `O ‖ pack_id[8]`).
 pub const PREFIX_REMOTE_PACK: u8 = b'O';
+/// Key prefix of unlinked-but-open orphan inodes awaiting reclaim (`WP-2.4a`, `Z ‖ ino[8]`).
+pub const PREFIX_ORPHAN: u8 = b'Z';
 /// Key prefix of inode records.
 pub const PREFIX_INODE: u8 = b'I';
 /// Key prefix of directory entries.
@@ -90,13 +94,16 @@ pub const FORMAT_RECORD_LEN: usize = FormatStamp::ENCODED_LEN + 32;
 pub const INODE_RECORD_LEN: usize = 121;
 /// Length of the exclusive-create verifier tail.
 pub const CREATE_VERIFIER_LEN: usize = 8;
+/// Length of the device number (`rdev`) tail for character/block devices (`WP-2.4a`).
+pub const RDEV_LEN: usize = 8;
 /// Longest encoded [`InodeRecord`] v2.
 pub const INODE_RECORD_MAX_LEN: usize = INODE_RECORD_LEN
     + NFDV_HEADER_LEN
     + MAX_SYMLINK_TARGET
     + 16
     + MAX_LABEL_LEN
-    + CREATE_VERIFIER_LEN;
+    + CREATE_VERIFIER_LEN
+    + RDEV_LEN;
 /// Encoded size of a [`Dirent`].
 pub const DIRENT_VALUE_LEN: usize = 17;
 /// Encoded size of a [`Timestamp`].
@@ -120,8 +127,10 @@ const FLAG_LABEL: u16 = 1 << 1;
 const FLAG_OBJECT_LOCATOR: u16 = 1 << 2;
 /// `flags` bit 3: symlink target is an `NFDV`-encrypted envelope.
 const FLAG_ENCRYPTED_TARGET: u16 = 1 << 3;
+/// `flags` bit 4: character/block device number (`rdev`, 8-byte BE tail) is present (`WP-2.4a`).
+const FLAG_RDEV: u16 = 1 << 4;
 const KNOWN_INODE_FLAGS: u16 =
-    FLAG_VERIFIER | FLAG_LABEL | FLAG_OBJECT_LOCATOR | FLAG_ENCRYPTED_TARGET;
+    FLAG_VERIFIER | FLAG_LABEL | FLAG_OBJECT_LOCATOR | FLAG_ENCRYPTED_TARGET | FLAG_RDEV;
 
 pub(crate) fn corrupt(msg: &'static str) -> Error {
     Error::new(ErrorKind::Corrupt, msg)
@@ -219,6 +228,39 @@ pub fn carved_key() -> Vec<u8> {
 #[must_use]
 pub fn drained_key() -> Vec<u8> {
     vec![PREFIX_DRAINED]
+}
+
+/// Orphan inode marker key: `Z ‖ ino[8]` (`WP-2.4a`, open-unlinked files awaiting reclaim).
+#[must_use]
+pub fn orphan_key(ino: InodeId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(INODE_KEY_LEN);
+    key.push(PREFIX_ORPHAN);
+    key.extend_from_slice(&ino.to_be_bytes());
+    key
+}
+
+/// Parses an orphan inode marker key (`Z ‖ ino[8]`).
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] for wrong prefix, length, or inode id 0.
+pub fn parse_orphan_key(key: &[u8]) -> Result<InodeId> {
+    let mut r = Reader::new(key, "orphan key must be 9 bytes");
+    if r.u8()? != PREFIX_ORPHAN {
+        return Err(corrupt("orphan key has wrong prefix"));
+    }
+    let ino = InodeId::new(r.u64()?).ok_or_else(|| corrupt("orphan key holds inode id 0"))?;
+    r.finish()?;
+    Ok(ino)
+}
+
+/// Key range covering all orphan inode marker keys (`[Z, [)`).
+#[must_use]
+pub fn orphan_range() -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    (
+        Bound::Included(vec![PREFIX_ORPHAN]),
+        Bound::Excluded(vec![PREFIX_ORPHAN + 1]),
+    )
 }
 
 /// The key of one verified remote pack catalog record (`O ‖ pack_id[8]`, `WP-2.2a`).
@@ -852,6 +894,10 @@ pub enum FileType {
     Fifo = 4,
     /// Unix domain socket (WP-2.4a).
     Socket = 5,
+    /// Character device node (WP-2.4a, gated by `allow_device_nodes`).
+    CharDevice = 6,
+    /// Block device node (WP-2.4a, gated by `allow_device_nodes`).
+    BlockDevice = 7,
 }
 
 impl FileType {
@@ -861,7 +907,9 @@ impl FileType {
     pub const fn locator(self) -> Locator {
         match self {
             Self::Regular => Locator::NativeById,
-            Self::Directory | Self::Fifo | Self::Socket => Locator::None,
+            Self::Directory | Self::Fifo | Self::Socket | Self::CharDevice | Self::BlockDevice => {
+                Locator::None
+            }
             Self::Symlink => Locator::Inline,
         }
     }
@@ -872,11 +920,11 @@ impl FileType {
         self as u8
     }
 
-    /// Decodes the stored byte (1..=5).
+    /// Decodes the stored byte (1..=7).
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Corrupt`] for every value except 1..=5.
+    /// [`ErrorKind::Corrupt`] for every value except 1..=7.
     pub fn from_u8(raw: u8) -> Result<Self> {
         match raw {
             1 => Ok(Self::Regular),
@@ -884,6 +932,8 @@ impl FileType {
             3 => Ok(Self::Symlink),
             4 => Ok(Self::Fifo),
             5 => Ok(Self::Socket),
+            6 => Ok(Self::CharDevice),
+            7 => Ok(Self::BlockDevice),
             _ => Err(corrupt("unknown inode type")),
         }
     }
@@ -1011,10 +1061,13 @@ pub struct InodeRecord {
     pub object_locator: bool,
     /// Exclusive-create verifier (regular files only), kept for retransmissions (R-MB3-13).
     pub create_verifier: Option<[u8; CREATE_VERIFIER_LEN]>,
+    /// Encoded device number for character/block device nodes (`WP-2.4a`, `FLAG_RDEV`).
+    pub rdev: Option<u64>,
 }
 
 impl InodeRecord {
-    /// Encodes the record: 121-byte header, then optional `target`, `label`, and `create_verifier`.
+    /// Encodes the record: 121-byte header, then optional `target`, `label`, `create_verifier`,
+    /// and `rdev`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let body = self.target.as_deref().unwrap_or_default();
@@ -1037,6 +1090,9 @@ impl InodeRecord {
         }
         if self.target_encrypted {
             flags |= FLAG_ENCRYPTED_TARGET;
+        }
+        if self.rdev.is_some() {
+            flags |= FLAG_RDEV;
         }
         put(&mut head, 2, &flags.to_be_bytes());
         put(&mut head, 4, &self.mode.get().to_be_bytes());
@@ -1073,6 +1129,9 @@ impl InodeRecord {
         if let Some(v) = &self.create_verifier {
             out.extend_from_slice(v);
         }
+        if let Some(rdev) = self.rdev {
+            out.extend_from_slice(&rdev.to_be_bytes());
+        }
         out
     }
 
@@ -1101,6 +1160,7 @@ impl InodeRecord {
         let target_encrypted = flags & FLAG_ENCRYPTED_TARGET != 0;
         let has_label = flags & FLAG_LABEL != 0;
         let has_verifier = flags & FLAG_VERIFIER != 0;
+        let has_rdev = flags & FLAG_RDEV != 0;
 
         let mode = Mode::new(r.u32()?).map_err(|_| corrupt("inode record mode exceeds 0o7777"))?;
         let uid = r.u32()?;
@@ -1190,6 +1250,14 @@ impl InodeRecord {
         } else {
             None
         };
+        let rdev = if has_rdev {
+            if !matches!(file_type, FileType::CharDevice | FileType::BlockDevice) {
+                return Err(corrupt("rdev on an inode that is not a device node"));
+            }
+            Some(r.u64()?)
+        } else {
+            None
+        };
         r.finish()?;
         Ok(Self {
             file_type,
@@ -1212,6 +1280,7 @@ impl InodeRecord {
             label,
             object_locator,
             create_verifier,
+            rdev,
         })
     }
 }
@@ -1363,6 +1432,7 @@ mod tests {
             label: None,
             object_locator: false,
             create_verifier: None,
+            rdev: None,
         }
     }
 
@@ -2003,7 +2073,7 @@ mod tests {
         let mut long = enc.to_vec();
         long.push(0);
         assert_eq!(kind(Dirent::decode(&long)), ErrorKind::Corrupt);
-        for t in [0u8, 6, 9] {
+        for t in [0u8, 8, 9] {
             let mut bad = enc;
             bad[8] = t;
             assert_eq!(kind(Dirent::decode(&bad)), ErrorKind::Corrupt);
@@ -2031,7 +2101,7 @@ mod tests {
         assert_eq!(FileType::from_u8(3).unwrap(), FileType::Symlink);
         assert_eq!(FileType::from_u8(4).unwrap(), FileType::Fifo);
         assert_eq!(FileType::from_u8(5).unwrap(), FileType::Socket);
-        assert_eq!(kind(FileType::from_u8(6)), ErrorKind::Corrupt);
+        assert_eq!(kind(FileType::from_u8(8)), ErrorKind::Corrupt);
         assert_eq!(kind(Locator::from_u8(7)), ErrorKind::Corrupt);
     }
 

@@ -564,6 +564,21 @@ matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases
   Tests: `access_table`, `access_agrees_with_operations`, `chown_rules`, `chmod_rules`, `times_rules`,
   `sticky_directory`, `permission_order_per_operation`, `setid_bits_cleared_for_non_root`,
   `chown_to_root_drops_setid_for_every_caller`, `owner_override_lets_the_owner_write_a_read_only_file`.
+- **Extended VFS semantics (WP-2.4a, `PC-7`, `PC-50`, `PC-60`, `PC-63`, `PC-64`, `PC-65`, `T-O4`, `ADR-0014` D1).**
+  `Vfs::mknod` creates `Fifo`/`Socket` nodes and root-only `CharDevice`/`BlockDevice` nodes gated
+  by `VfsOptions::allow_device_nodes` (default `false`; `NotPermitted` otherwise), storing `rdev`
+  under `FLAG_RDEV`. `Vfs::{setxattr, getxattr, listxattr, removexattr}` isolate 5 namespaces
+  (`User`, `Ea` with ASCII upper-casing, `S3Meta`, `S3Tag`, `Dav`), enforce `T-O4` caps (64 KiB
+  value, 256 KiB total, `MAX_XATTR_COUNT_PER_INODE = 256`), support optional `XattrBridge::Ea`
+  (`user.nerofs.ea.<NAME>`), domain-encrypt values/names under `NFDV` (`K_d.data`), and delete all
+  `X` rows atomically on final unlink/rmdir/rename-replace/orphan-reclaim. `Vfs::{punch_hole,
+  allocate, allocated_ranges}` implement sparse holes (`ObjectData` `ExtentKind::Hole`) and
+  `PreallocPolicy::{BestEffort, Strict}`. `Vfs::{open_handle, set_delete_pending, close_handle}`
+  preserve open-unlinked files via `OrphanUnlink` (`Z ‖ ino`) and `GcHolds::add_open_unlinked`
+  until last close (`ReclaimOrphan`) or recovery, and block new opens on `delete_pending` inodes.
+  `Vfs::link` and `Vfs::rename` reject cross-domain operations with `ErrorKind::CrossDevice`
+  (`NFS3ERR_XDEV = 18`). `change` bumps on `mknod`, `setxattr`, `removexattr`, `punch_hole`, and
+  `allocate` (`PC-60`).
 - **Other MB-3 behaviour.** `create_exclusive` stores the client verifier durably in the inode; a
   retransmission with the same verifier returns the file and `created = false` without a record and
   without a permission check. `FileTooLarge` (`NFS3ERR_FBIG`) replaces `InvalidArgument` for a size or

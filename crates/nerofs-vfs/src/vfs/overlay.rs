@@ -24,11 +24,11 @@ use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
 use nerofs_metadata::schema::{
-    CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord, alloc_key,
-    checkpoint_key, cookie_key, dirent_key, domain_key, drained_key, encode_data_lsn,
-    encode_drained_lsn, encode_limit, encrypted_dirent_key, format_key, inode_key,
-    open_domain_name, open_domain_symlink, open_meta_value, remote_pack_key, seal_domain_name,
-    seal_domain_symlink, seal_meta_value,
+    CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord, XattrValue,
+    alloc_key, checkpoint_key, cookie_key, dirent_key, domain_key, drained_key, encode_data_lsn,
+    encode_drained_lsn, encode_limit, encrypted_dirent_key, encrypted_xattr_key, format_key,
+    inode_key, open_domain_name, open_domain_symlink, open_meta_value, orphan_key, remote_pack_key,
+    seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value, xattr_key,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -46,12 +46,18 @@ pub(crate) enum DataOp<'a> {
     Truncate(InodeId, u64),
     /// Remove the file.
     Remove(InodeId),
+    /// Punch a sparse hole `[offset, offset + len)`.
+    PunchHole(InodeId, u64, u64),
 }
 
 impl DataOp<'_> {
     pub(crate) const fn id(&self) -> InodeId {
         match *self {
-            Self::Create(id) | Self::Write(id, ..) | Self::Truncate(id, _) | Self::Remove(id) => id,
+            Self::Create(id)
+            | Self::Write(id, ..)
+            | Self::Truncate(id, _)
+            | Self::Remove(id)
+            | Self::PunchHole(id, ..) => id,
         }
     }
 }
@@ -64,6 +70,7 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
         Record::Unlink(e) if e.survivor.is_none() && e.victim_type == FileType::Regular => {
             vec![DataOp::Remove(e.victim)]
         }
+        Record::ReclaimOrphan { id } => vec![DataOp::Remove(*id)],
         Record::Rename(e) => match &e.replaced {
             Some(rep) if rep.survivor.is_none() && rep.file_type == FileType::Regular => {
                 vec![DataOp::Remove(rep.id)]
@@ -72,14 +79,19 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
         },
         Record::Setattr(e) if e.size_changed => vec![DataOp::Truncate(e.id, e.inode.size)],
         Record::Write(e) => vec![DataOp::Write(e.id, e.offset, &e.data)],
+        Record::PunchHole(e) => vec![DataOp::PunchHole(e.id, e.offset, e.len)],
         Record::Init { .. }
         | Record::Alloc { .. }
         | Record::Mkdir(_)
         | Record::Symlink(_)
+        | Record::Mknod(_)
         | Record::Link(_)
         | Record::Unlink(_)
+        | Record::OrphanUnlink(_)
         | Record::Rmdir(_)
         | Record::Setattr(_)
+        | Record::SetXattr(_)
+        | Record::RemoveXattr(_)
         | Record::RemoteCommit(_)
         | Record::RemoteGc(_) => Vec::new(),
     }
@@ -134,6 +146,58 @@ pub(crate) fn effect_kvs(e: &EngineEffect, crypto: Option<&DatasetCrypto>) -> Re
             vec![(key, Some(val))]
         }
         EngineEffect::DeleteRemotePack(pack_id) => vec![(remote_pack_key(*pack_id), None)],
+        EngineEffect::PutXattr {
+            ino,
+            domain_id,
+            key_epoch,
+            ns,
+            name,
+            value,
+        } => {
+            let encoded = XattrValue {
+                name: name.clone(),
+                value: value.clone(),
+            }
+            .encode()?;
+            if let Some(c) = crypto {
+                let sub = c.domain_subkeys(*domain_id, *key_epoch)?;
+                let key = encrypted_xattr_key(*ino, ns.as_u8(), &sub.name, name);
+                let val = c.with_rng(|rng| {
+                    seal_domain_xattr(
+                        &sub.data,
+                        c.dataset_id(),
+                        *domain_id,
+                        *key_epoch,
+                        *ino,
+                        ns.as_u8(),
+                        &encoded,
+                        rng,
+                    )
+                })?;
+                vec![(key, Some(val))]
+            } else {
+                vec![(xattr_key(*ino, ns.as_u8(), name)?, Some(encoded))]
+            }
+        }
+        EngineEffect::DeleteXattr {
+            ino,
+            domain_id,
+            key_epoch,
+            ns,
+            name,
+        } => {
+            let key = if let Some(c) = crypto {
+                let sub = c.domain_subkeys(*domain_id, *key_epoch)?;
+                encrypted_xattr_key(*ino, ns.as_u8(), &sub.name, name)
+            } else {
+                xattr_key(*ino, ns.as_u8(), name)?
+            };
+            vec![(key, None)]
+        }
+        // Range delete handled inside `apply::apply_kvs_with_effects` on the write txn.
+        EngineEffect::DeleteAllXattrs(_) => Vec::new(),
+        EngineEffect::PutOrphan(ino) => vec![(orphan_key(*ino), Some(Vec::new()))],
+        EngineEffect::DeleteOrphan(ino) => vec![(orphan_key(*ino), None)],
         EngineEffect::PutInode(id, v) => {
             let key = inode_key(*id);
             let val = if let Some(c) = crypto {
@@ -277,6 +341,9 @@ pub(crate) fn charged(record: &Record, payload_len: usize) -> u64 {
         .iter()
         .map(|e| match e {
             EngineEffect::PutInode(_, v) => v.len() as u64,
+            EngineEffect::PutXattr { name, value, .. } => {
+                (name.len() as u64).saturating_add(value.len() as u64)
+            }
             _ => 0,
         })
         .sum();

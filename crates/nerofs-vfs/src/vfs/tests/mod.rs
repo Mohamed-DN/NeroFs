@@ -27,6 +27,7 @@ mod real;
 mod remote;
 mod unit;
 mod v2;
+mod wp24a;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -85,7 +86,9 @@ fn file_type(t: FileType) -> model::FileType {
         FileType::Regular => model::FileType::Regular,
         FileType::Directory => model::FileType::Directory,
         FileType::Symlink => model::FileType::Symlink,
-        FileType::Fifo | FileType::Socket => unreachable!("special files not in phase-1 model"),
+        FileType::Fifo | FileType::Socket | FileType::CharDevice | FileType::BlockDevice => {
+            unreachable!("special files not in phase-1 model")
+        }
     }
 }
 
@@ -338,7 +341,9 @@ where
             FileType::Symlink => {
                 links.insert(ino, v.readlink(ino)?);
             }
-            FileType::Fifo | FileType::Socket => unreachable!("special files not in phase-1 model"),
+            FileType::Fifo | FileType::Socket | FileType::CharDevice | FileType::BlockDevice => {
+                unreachable!("special files not in phase-1 model")
+            }
         }
         attrs.insert(ino, to_model_attr(&a));
     }

@@ -148,3 +148,10 @@ path = "fuzz_targets/journal_recover_multi.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "xattr_record"
+path = "fuzz_targets/xattr_record.rs"
+test = false
+doc = false
+bench = false

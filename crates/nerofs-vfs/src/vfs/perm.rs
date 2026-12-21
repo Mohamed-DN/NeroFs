@@ -177,7 +177,9 @@ pub(super) fn access_mask(
                 AccessMask::NONE
             }
         }
-        FileType::Fifo | FileType::Socket => AccessMask::NONE,
+        FileType::Fifo | FileType::Socket | FileType::CharDevice | FileType::BlockDevice => {
+            AccessMask::NONE
+        }
     };
     requested.intersection(granted)
 }
@@ -214,6 +216,7 @@ mod tests {
             label: None,
             object_locator: false,
             create_verifier: None,
+            rdev: None,
         }
     }
 

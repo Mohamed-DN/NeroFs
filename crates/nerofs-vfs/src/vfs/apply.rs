@@ -7,6 +7,7 @@
 //!
 //! Shared by the steady-state applier and by recovery, so both apply a record the same way.
 
+use std::ops::Bound;
 use std::sync::atomic::Ordering;
 
 use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
@@ -16,16 +17,17 @@ use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
     FileType, InodeRecord, RemotePackMeta, alloc_key, carved_key, checkpoint_key, cookie_key,
     decode_drained_lsn, decode_limit, drained_key, encode_carved_lsn, encode_data_lsn, format_key,
-    manifest_key, open_meta_value, remote_pack_key,
+    manifest_key, open_meta_value, orphan_key, remote_pack_key, xattr_range,
 };
 
 use super::overlay::{
-    DataOp, Pending, data_ops, decode_cookie_entry, get_dirent, get_inode, record_kvs,
+    DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_dirent,
+    get_inode,
 };
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
-use crate::record::Record;
+use crate::record::{EngineEffect, Record};
 
 fn violated(what: &str) -> Error {
     Error::new(
@@ -360,7 +362,129 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 "WRITE to a missing inode or a directory",
             )
         }
+        Record::Mknod(e) => {
+            let (dom, ep) = require_dir(
+                r,
+                e.parent,
+                crypto,
+                "parent of a new special file is not a directory",
+            )?;
+            require_free(r, e.parent, dom, ep, &e.name, e.cookie, crypto)?;
+            require(
+                matches!(
+                    e.child_inode.file_type,
+                    FileType::Fifo
+                        | FileType::Socket
+                        | FileType::CharDevice
+                        | FileType::BlockDevice
+                ),
+                "MKNOD child is not a special file",
+            )?;
+            require(
+                e.child_inode.domain_id == dom && e.child_inode.key_epoch == ep,
+                "MKNOD child domain/epoch does not match parent",
+            )?;
+            require(
+                get_inode(r, e.child, crypto)?.is_none(),
+                "new special file inode already exists",
+            )
+        }
+        Record::SetXattr(e) => {
+            let inode = get_inode(r, e.id, crypto)?;
+            require(
+                inode.is_some_and(|i| {
+                    i.file_type == e.inode.file_type
+                        && i.domain_id == e.inode.domain_id
+                        && i.key_epoch == e.inode.key_epoch
+                }),
+                "SETXATTR of a missing inode or mismatched type/domain/epoch",
+            )
+        }
+        Record::RemoveXattr(e) => {
+            let inode = get_inode(r, e.id, crypto)?;
+            require(
+                inode.is_some_and(|i| {
+                    i.file_type == e.inode.file_type
+                        && i.domain_id == e.inode.domain_id
+                        && i.key_epoch == e.inode.key_epoch
+                }),
+                "REMOVEXATTR of a missing inode or mismatched type/domain/epoch",
+            )
+        }
+        Record::PunchHole(e) => {
+            let inode = get_inode(r, e.id, crypto)?;
+            require(
+                inode.is_some_and(|i| {
+                    i.file_type == FileType::Regular
+                        && i.domain_id == e.inode.domain_id
+                        && i.key_epoch == e.inode.key_epoch
+                }),
+                "PUNCH_HOLE of a missing inode or mismatched type/domain/epoch",
+            )
+        }
+        Record::OrphanUnlink(e) => {
+            let (dom, ep) = require_dir(
+                r,
+                e.parent,
+                crypto,
+                "parent of an orphan-unlinked entry is not a directory",
+            )?;
+            let stored = require_entry(
+                r,
+                e.parent,
+                dom,
+                ep,
+                &e.name,
+                e.victim,
+                FileType::Regular,
+                e.cookie,
+                crypto,
+                "orphan-unlinked entry",
+            )?;
+            require(
+                stored.nlink == 1 && e.victim_inode.nlink == 0,
+                "ORPHAN_UNLINK requires stored nlink == 1 and post-image nlink == 0",
+            )?;
+            require(
+                stored.domain_id == e.victim_inode.domain_id
+                    && stored.key_epoch == e.victim_inode.key_epoch,
+                "ORPHAN_UNLINK victim domain/epoch mismatch",
+            )?;
+            require(
+                r.get(&orphan_key(e.victim))?.is_none(),
+                "ORPHAN_UNLINK marker already exists",
+            )
+        }
+        Record::ReclaimOrphan { id } => require(
+            r.get(&orphan_key(*id))?.is_some(),
+            "RECLAIM_ORPHAN without orphan marker",
+        ),
     }
+}
+
+/// Deletes every extended attribute row (`X ‖ ino ‖ *`) inside the current write transaction.
+fn apply_delete_all_xattrs<W: WriteTxn>(w: &mut W, ino: InodeId) -> Result<()> {
+    let (start, end) = xattr_range(ino);
+    let s = match &start {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    let e = match &end {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    loop {
+        let rows = w.range(s, e, 1024)?;
+        if rows.is_empty() {
+            break;
+        }
+        for (k, _) in rows {
+            w.delete(&k)?;
+        }
+    }
+    Ok(())
 }
 
 /// Applies precomputed KV mutations into `w`.
@@ -384,8 +508,15 @@ pub(crate) fn apply_engine<W: WriteTxn>(
     rec: &Record,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
-    let kvs = record_kvs(rec, crypto)?;
-    apply_kvs(w, &kvs)
+    for eff in engine_effects(rec) {
+        if let EngineEffect::DeleteAllXattrs(ino) = eff {
+            apply_delete_all_xattrs(w, ino)?;
+        } else {
+            let kvs = effect_kvs(&eff, crypto)?;
+            apply_kvs(w, &kvs)?;
+        }
+    }
+    Ok(())
 }
 
 /// Applies the data effects of `rec` in order; `mode` decides `Steady` or `Recovery` per id.
@@ -404,6 +535,7 @@ pub(crate) fn apply_data<S: DataStore + ?Sized>(
             DataOp::Write(id, off, bytes) => data.write_at(id, off, bytes, mode(id))?,
             DataOp::Truncate(id, size) => data.truncate(id, size, mode(id))?,
             DataOp::Remove(id) => data.remove(id, mode(id))?,
+            DataOp::PunchHole(id, off, len) => data.punch_hole(id, off, len, mode(id))?,
         }
     }
     Ok(())
@@ -458,6 +590,11 @@ where
             };
             fail(cause, e)
         })?;
+        for eff in engine_effects(&p.record) {
+            if let EngineEffect::DeleteAllXattrs(ino) = eff {
+                apply_delete_all_xattrs(&mut w, ino).map_err(|e| fail(FailureCause::Engine, e))?;
+            }
+        }
         apply_kvs(&mut w, &p.kvs).map_err(|e| fail(FailureCause::Engine, e))?;
     }
     // PERF (1.7): data effects run one call at a time; writes to the same file could be

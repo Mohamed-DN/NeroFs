@@ -60,6 +60,17 @@ impl Default for StateConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpenId(pub u64);
 
+/// Outcome returned when closing an open handle (`PC-7`, `WP-2.4a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloseOutcome {
+    /// Inode associated with the closed open handle.
+    pub inode: InodeId,
+    /// Number of remaining active opens on `inode` after close.
+    pub remaining_opens: usize,
+    /// Whether `inode` was marked SMB delete-pending (`PC-7`).
+    pub delete_pending: bool,
+}
+
 /// Unique identifier for a lease/oplock/delegation entry inside a dataset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LeaseId(pub u64);

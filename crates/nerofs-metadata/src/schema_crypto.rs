@@ -1005,6 +1005,225 @@ pub fn open_domain_symlink(
     Ok((epoch, target))
 }
 
+/// Extended attribute namespace (`PC-50`, `WP-2.4a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum XattrNamespace {
+    /// POSIX/NFSv4.2 `user.*` extended attributes.
+    User = 1,
+    /// SMB extended attributes (ASCII case-insensitive, stored upper-cased).
+    Ea = 2,
+    /// S3 user metadata (`x-amz-meta-*`).
+    S3Meta = 3,
+    /// S3 object tags (`s3.tag.*`).
+    S3Tag = 4,
+    /// WebDAV dead properties (`dav.*`).
+    Dav = 5,
+}
+
+impl XattrNamespace {
+    /// Stored namespace byte.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a namespace byte (`1..=5`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Corrupt`] for unknown namespace tags.
+    pub fn from_u8(raw: u8) -> Result<Self> {
+        match raw {
+            1 => Ok(Self::User),
+            2 => Ok(Self::Ea),
+            3 => Ok(Self::S3Meta),
+            4 => Ok(Self::S3Tag),
+            5 => Ok(Self::Dav),
+            _ => Err(corrupt("unknown xattr namespace")),
+        }
+    }
+}
+
+/// Maximum extended attribute name length (`PC-50`, `T-O4`).
+pub const MAX_XATTR_NAME_LEN: usize = MAX_NAME;
+/// Maximum single extended attribute value length: 64 KiB (`T-O4`).
+pub const MAX_XATTR_VALUE_LEN: usize = 64 * 1024;
+/// Maximum total extended attribute bytes (names + values) per inode: 256 KiB (`T-O4`).
+pub const MAX_XATTR_TOTAL_PER_INODE: usize = 256 * 1024;
+const XATTR_VALUE_VERSION: u8 = 1;
+
+/// Validates and canonicalizes an xattr name (`PC-50`): rejects empty, > 255 bytes, or NUL;
+/// upper-cases ASCII letters for [`XattrNamespace::Ea`].
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidArgument`] if invalid.
+pub fn canonical_xattr_name(ns: XattrNamespace, name: &[u8]) -> Result<Vec<u8>> {
+    if name.is_empty() || name.len() > MAX_XATTR_NAME_LEN {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "xattr name length must be 1..=255",
+        ));
+    }
+    if name.contains(&0) {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "xattr name must not contain NUL",
+        ));
+    }
+    let mut out = name.to_vec();
+    if ns == XattrNamespace::Ea {
+        out.make_ascii_uppercase();
+    }
+    Ok(out)
+}
+
+/// Stored extended attribute value (`X` row payload, wrapped in `NFDV` on encrypted datasets).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct XattrValue {
+    /// Canonical attribute name (`1..=255` bytes, no NUL).
+    pub name: Vec<u8>,
+    /// Raw attribute value bytes (`0..=64 KiB`).
+    pub value: Vec<u8>,
+}
+
+impl XattrValue {
+    /// Encodes `version(1)=1 | name_len(u16) | name | val_len(u32) | val` (big-endian).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidArgument`] for invalid name length or value > 64 KiB.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.name.is_empty() || self.name.len() > MAX_XATTR_NAME_LEN || self.name.contains(&0) {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "xattr name length must be 1..=255 without NUL",
+            ));
+        }
+        if self.value.len() > MAX_XATTR_VALUE_LEN {
+            return Err(Error::new(
+                ErrorKind::FileTooLarge,
+                "xattr value exceeds 64 KiB (T-O4)",
+            ));
+        }
+        let nlen = u16::try_from(self.name.len())
+            .map_err(|_| Error::new(ErrorKind::InvalidArgument, "xattr name overflows u16"))?;
+        let vlen = u32::try_from(self.value.len())
+            .map_err(|_| Error::new(ErrorKind::FileTooLarge, "xattr value overflows u32"))?;
+        let mut out = Vec::with_capacity(7 + self.name.len() + self.value.len());
+        out.push(XATTR_VALUE_VERSION);
+        out.extend_from_slice(&nlen.to_be_bytes());
+        out.extend_from_slice(&self.name);
+        out.extend_from_slice(&vlen.to_be_bytes());
+        out.extend_from_slice(&self.value);
+        Ok(out)
+    }
+
+    /// Strictly decodes an [`XattrValue`] with zero trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::UnsupportedFormat`] for unknown version; [`ErrorKind::Corrupt`] for bounds,
+    /// NUL in name, truncation, or trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes, "xattr value is truncated");
+        let version = r.u8()?;
+        if version != XATTR_VALUE_VERSION {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFormat,
+                format!("unsupported xattr value version {version}"),
+            ));
+        }
+        let nlen = usize::from(r.u16()?);
+        if nlen == 0 || nlen > MAX_XATTR_NAME_LEN {
+            return Err(corrupt("xattr value name length out of range"));
+        }
+        let name = r.take_slice(nlen)?;
+        if name.contains(&0) {
+            return Err(corrupt("xattr value name contains NUL"));
+        }
+        let vlen = usize::try_from(r.u32()?).map_err(|_| corrupt("xattr value len overflow"))?;
+        if vlen > MAX_XATTR_VALUE_LEN {
+            return Err(corrupt("xattr value exceeds 64 KiB"));
+        }
+        let value = r.take_slice(vlen)?;
+        r.finish()?;
+        Ok(Self {
+            name: name.to_vec(),
+            value: value.to_vec(),
+        })
+    }
+}
+
+fn xattr_aad_context(ino: InodeId, ns: u8) -> [u8; 14] {
+    let mut ctx = [0u8; 14];
+    ctx[0..5].copy_from_slice(b"xattr");
+    ctx[5..13].copy_from_slice(&ino.to_be_bytes());
+    ctx[13] = ns;
+    ctx
+}
+
+/// Seals an encoded [`XattrValue`] under the owning erase domain's `data` subkey (`NFDV`).
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidArgument`] or AEAD sealing errors.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors seal_domain_name/seal_domain_symlink with explicit namespace binding"
+)]
+pub fn seal_domain_xattr(
+    data_key: &SecretKey,
+    dataset_id: DatasetId,
+    domain_id: DomainId,
+    key_epoch: KeyEpoch,
+    ino: InodeId,
+    ns: u8,
+    plain: &[u8],
+    rng: &mut dyn Rng,
+) -> Result<Vec<u8>> {
+    let ctx = xattr_aad_context(ino, ns);
+    seal_domain_value(
+        data_key,
+        &DomainSealCtx {
+            label: b"nerofs-domain-xattr-v2",
+            dataset_id,
+            domain_id,
+            key_epoch,
+            pad_bucket: 0,
+            context: &ctx,
+        },
+        plain,
+        rng,
+    )
+}
+
+/// Opens a domain-encrypted [`XattrValue`] envelope (`NFDV`).
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] for bad envelope or wrong AAD/epoch/domain.
+pub fn open_domain_xattr(
+    data_key: &SecretKey,
+    dataset_id: DatasetId,
+    domain_id: DomainId,
+    ino: InodeId,
+    ns: u8,
+    sealed: &[u8],
+) -> Result<(KeyEpoch, Vec<u8>)> {
+    let ctx = xattr_aad_context(ino, ns);
+    open_domain_value(
+        data_key,
+        b"nerofs-domain-xattr-v2",
+        dataset_id,
+        domain_id,
+        0,
+        &ctx,
+        sealed,
+    )
+}
+
 // ---------------------------------------------------------------------------------------------
 // Encrypted directory entries (`D` and `R` values for encrypted datasets)
 // ---------------------------------------------------------------------------------------------

@@ -4,7 +4,7 @@
 
 //! Open and share-mode (deny-mode) table (`PC-32`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nerofs_core::id::InodeId;
 use nerofs_core::{Error, ErrorKind, Result};
@@ -21,17 +21,40 @@ pub(crate) struct OpenEntry {
     pub share_mode: ShareMode,
 }
 
-/// Open/share-mode table for one dataset (`PC-32`).
+/// Open/share-mode table for one dataset (`PC-32`, `PC-7`).
 #[derive(Debug, Default)]
 pub(crate) struct OpenTable {
     by_id: BTreeMap<OpenId, OpenEntry>,
     by_inode: BTreeMap<InodeId, Vec<OpenId>>,
+    delete_pending: BTreeSet<InodeId>,
     next_id: u64,
 }
 
 impl OpenTable {
     pub(super) fn len(&self) -> usize {
         self.by_id.len()
+    }
+
+    pub(super) fn open_count(&self, inode: InodeId) -> usize {
+        self.by_inode.get(&inode).map_or(0, Vec::len)
+    }
+
+    pub(super) fn is_delete_pending(&self, inode: InodeId) -> bool {
+        self.delete_pending.contains(&inode)
+    }
+
+    pub(super) fn set_delete_pending(&mut self, id: OpenId, pending: bool) -> Result<InodeId> {
+        let entry = self
+            .by_id
+            .get(&id)
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "open handle not found"))?;
+        let inode = entry.inode;
+        if pending {
+            self.delete_pending.insert(inode);
+        } else {
+            self.delete_pending.remove(&inode);
+        }
+        Ok(inode)
     }
 
     /// Checks whether a new open `(access, share_mode)` is compatible with all active opens of
@@ -75,6 +98,12 @@ impl OpenTable {
                 "dataset open table is full (T-O8)",
             ));
         }
+        if self.delete_pending.contains(&inode) {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "file is delete-pending (PC-7)",
+            ));
+        }
         if let Some(conflict) = self.check_open_compat(inode, access, share_mode, None) {
             return Err(Error::new(
                 ErrorKind::PermissionDenied,
@@ -100,16 +129,23 @@ impl OpenTable {
         Ok(id)
     }
 
-    /// Closes an open handle, returning its entry if present.
-    pub(super) fn close(&mut self, id: OpenId) -> Option<OpenEntry> {
+    /// Closes an open handle, returning `(entry, remaining_opens_for_inode, was_delete_pending)`.
+    pub(super) fn close(&mut self, id: OpenId) -> Option<(OpenEntry, usize, bool)> {
         let entry = self.by_id.remove(&id)?;
+        let mut remaining = 0usize;
         if let Some(list) = self.by_inode.get_mut(&entry.inode) {
             list.retain(|x| *x != id);
+            remaining = list.len();
             if list.is_empty() {
                 self.by_inode.remove(&entry.inode);
             }
         }
-        Some(entry)
+        let was_delete_pending = if remaining == 0 {
+            self.delete_pending.remove(&entry.inode)
+        } else {
+            self.delete_pending.contains(&entry.inode)
+        };
+        Some((entry, remaining, was_delete_pending))
     }
 
     /// Looks up an active open by id.
