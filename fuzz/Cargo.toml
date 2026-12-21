@@ -134,3 +134,17 @@ path = "fuzz_targets/manifest_extents.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "remote_object_footer"
+path = "fuzz_targets/remote_object_footer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_recover_multi"
+path = "fuzz_targets/journal_recover_multi.rs"
+test = false
+doc = false
+bench = false

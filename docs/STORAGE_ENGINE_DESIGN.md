@@ -73,7 +73,7 @@ flowchart LR
 | Local pack files (`NFPK`) | Immutable versioned packs (`nerofs-storage::object::pack`): 86-byte header (`NFPK`, stamp, `dataset_id`, `pack_id`, BLAKE3 header hash) + raw `NFCE` envelopes + sorted 48-byte-entry index + 64-byte footer (`NKPF`, BLAKE3 over `index ‖ footer[0..32]`) | Target 16 MiB packs *(tune)* |
 | Manifests (`NFMF`) | Stored under `M ‖ ino ‖ 0` (wrapped in `NFMV` under `K_ds.metadata` when encrypted). 84-byte header + strictly contiguous `Hole` / `Chunk` extents covering `[0..file_size)` with **zero gaps** (`INV-3`). Keyless BLAKE3 `merkle_root` covers identity and `(offset, len, kind, address)` (`I-01`) | Always on |
 | Local tier (`LocalTier`) | Size-bounded pack store (`PackBackend` trait, `FsPackBackend`, `SimObject` with `B-P2-10` kill semantics). When full, returns `ErrorKind::NoSpace` (never drops). Sticky-failed (`INV-2`) on I/O errors | Size-bounded |
-| Remote tier | S3-compatible via `RemoteStore` (next: WP-2.2a) | Planned (WP-2.2a) |
+| Remote tier | S3-compatible via `RemoteStore` (`crates/nerofs-storage/src/object/remote.rs`), `S3RemoteStore` behind feature `s3` on `object_store =0.14.3` (`rustls` + `aws-lc-rs`, zero OpenSSL/`ring`), `NFRO` 104-byte self-describing footer (`I-04`/`TM-RP-02`), `RemoteBridge`, bounded LRU `ChunkReadCache` + `SeqTracker` prefetch, metadata cursor `W` (`PREFIX_DRAINED`) + `O ‖ pack_id` (`PREFIX_REMOTE_PACK`), `Record::RemoteCommit` (`0x0170`), `Durability::RemoteDurable`, offline mode with `ErrorKind::Unavailable` → `NFS3ERR_JUKEBOX` | Implemented and Tested (`WP-2.2a`) |
 | Verification (`INV-6`) | Keyless (scrub/GC/pack read): `BLAKE3(envelope) == address` + pack hashes + manifest `merkle_root`. With key (`ObjectData::read_at`): AEAD open + `(dataset_id, domain_id, key_epoch)` AAD + `keyed_tag(pt) == inner.tag == manifest.tag` + `plain_len`. Always fails closed (`Corrupt`, never zero-fill) | Always on |
 | Recovery cursors | Three cursors: `applied`, `K` (checkpoint), and `V` (carved, `PREFIX_CARVED = b'V'`). Checkpoint carves and fsyncs packs **before** committing manifests + `V` (`INV-5`). Recovery replays from `min(K, V) + 1`; journal retires strictly below `min(K, V) + 1` | Always on |
 
@@ -135,18 +135,28 @@ verify and reclaim storage cleanly. *(Residual limits are tracked in `ADR-0014`.
   another copy if one exists, else mark the file range damaged, alert, and fail reads of that range.
 - Repair report available via CLI/API (`nerofs storage scrub status`).
 
-## 8. Remote driver interface (sketch)
+## 8. Remote driver interface
+
+Implemented in `crates/nerofs-storage/src/object/remote.rs` (`WP-2.2a`). Async S3 I/O lives inside
+`S3RemoteStore` (feature `s3`, `object_store =0.14.3`, `rustls` + `aws-lc-rs`), which owns a single
+private single-threaded Tokio runtime thread (`nerofs-s3-rt`, bounded `sync_channel(64)`,
+`Q2-21`) and exposes this synchronous contract:
 
 ```rust
-// Illustrative interface sketch, not final API.
-#[async_trait::async_trait]
 pub trait RemoteStore: Send + Sync {
-    fn caps(&self) -> RemoteCaps; // ranged reads, conditional put, object lock, storage classes
-    async fn put_block(&self, id: &BlockId, body: Bytes, opts: PutOpts) -> Result<PutReceipt, RemoteError>;
-    async fn get_range(&self, id: &BlockId, range: Range<u64>) -> Result<Bytes, RemoteError>;
-    async fn delete_block(&self, id: &BlockId) -> Result<(), RemoteError>;
-    async fn list_blocks(&self, after: Option<BlockId>, limit: u32) -> Result<Vec<BlockMeta>, RemoteError>;
-    async fn health(&self) -> Health;
+    fn caps(&self) -> RemoteCaps;
+    fn put_object(&self, key: &str, body: &[u8], opts: PutOpts) -> Result<PutReceipt>;
+    fn get_range(&self, key: &str, start: u64, len: usize) -> Result<Vec<u8>>;
+    fn get_object(&self, key: &str) -> Result<Vec<u8>>;
+    fn head_object(&self, key: &str) -> Result<ObjectMeta>;
+    fn delete_object(&self, key: &str) -> Result<()>;
+    fn list_objects(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectMeta>>;
+    fn health(&self) -> RemoteHealth;
 }
 ```
 

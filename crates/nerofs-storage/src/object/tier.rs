@@ -704,6 +704,21 @@ impl<B: PackBackend> LocalTier<B> {
     ///
     /// `Corrupt` if missing from tier after being referenced, truncated, or failing BLAKE3 check.
     pub fn get_chunk(&self, address: ChunkAddress) -> Result<Vec<u8>> {
+        self.get_chunk_if_present(address)?.ok_or_else(|| {
+            Error::new(
+                ErrorKind::Corrupt,
+                "referenced chunk missing from local tier (INV-3/INV-6)",
+            )
+        })
+    }
+
+    /// Reads one chunk envelope if present in the local tier, verifying `BLAKE3(envelope) == address`
+    /// (`INV-6`). Returns `Ok(None)` when absent so a remote tier can serve it instead.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` if present locally but truncated, missing its pack, or failing BLAKE3 check.
+    pub fn get_chunk_if_present(&self, address: ChunkAddress) -> Result<Option<Vec<u8>>> {
         let loc = {
             let st = self.lock()?;
             if let Some(env) = st.pending.get(&address) {
@@ -714,14 +729,12 @@ impl<B: PackBackend> LocalTier<B> {
                         "pending chunk envelope digest mismatch (INV-6)",
                     ));
                 }
-                return Ok(env.clone());
+                return Ok(Some(env.clone()));
             }
-            st.chunks.get(&address).copied().ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Corrupt,
-                    "referenced chunk missing from local tier (INV-3/INV-6)",
-                )
-            })?
+            let Some(&loc) = st.chunks.get(&address) else {
+                return Ok(None);
+            };
+            loc
         };
         let len = usize::try_from(loc.length)
             .map_err(|_| Error::new(ErrorKind::Corrupt, "chunk length overflows usize"))?;
@@ -745,7 +758,24 @@ impl<B: PackBackend> LocalTier<B> {
                 "chunk envelope BLAKE3 digest mismatch on read (INV-6)",
             ));
         }
-        Ok(env)
+        Ok(Some(env))
+    }
+
+    /// Returns whether `address` is indexed in this local tier (pending or sealed).
+    #[must_use]
+    pub fn has_chunk(&self, address: ChunkAddress) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|st| st.pending.contains_key(&address) || st.chunks.contains_key(&address))
+    }
+
+    /// Reads the raw `NFPK` bytes of one sealed pack (for remote draining).
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` or backend I/O errors.
+    pub fn read_raw_pack(&self, pack_id: u64) -> Result<Vec<u8>> {
+        self.backend.read_pack(pack_id)
     }
 
     /// Reads a chunk directly via full pack verification (used by scrub/smoke tests).

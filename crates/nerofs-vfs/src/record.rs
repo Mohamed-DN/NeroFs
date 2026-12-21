@@ -27,8 +27,9 @@ use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{
     DomainRecord, FORMAT_RECORD_LEN, FileType, FormatRecord, INCOMPAT_ENCRYPTED_META,
-    INCOMPAT_NAMES_ENCRYPTED, InodeRecord, MAX_SYMLINK_TARGET, SCHEMA_FORMAT, open_domain_name,
-    open_domain_symlink, open_meta_value, seal_domain_name, seal_domain_symlink, seal_meta_value,
+    INCOMPAT_NAMES_ENCRYPTED, InodeRecord, MAX_SYMLINK_TARGET, RemotePackMeta, SCHEMA_FORMAT,
+    open_domain_name, open_domain_symlink, open_meta_value, seal_domain_name, seal_domain_symlink,
+    seal_meta_value,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -95,6 +96,10 @@ pub const KIND_WP25D_END: u16 = 0x016F;
 pub const KIND_WP22_START: u16 = 0x0170;
 /// End of WP-2.2a/2.2b kind range.
 pub const KIND_WP22_END: u16 = 0x017F;
+/// Verified remote pack commit and drained LSN cursor update (`WP-2.2a`, `INV-5`).
+pub const KIND_REMOTE_COMMIT: u16 = 0x0170;
+/// Maximum number of remote packs recorded in a single [`RemoteCommit`] record.
+pub const MAX_REMOTE_COMMIT_PACKS: usize = 4096;
 
 /// Largest data length of one `read` or `write` call (8 MiB).
 pub const MAX_IO: usize = 8 * 1024 * 1024;
@@ -248,6 +253,15 @@ pub struct Write {
     pub data: Vec<u8>,
 }
 
+/// REMOTE_COMMIT payload (`WP-2.2a`, `INV-5`): advances `W` and registers verified remote packs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCommit {
+    /// Carved LSN that is now durably stored and verified in the remote tier (`W`).
+    pub drained_lsn: Lsn,
+    /// Verified remote pack catalog entries committed by this record.
+    pub packs: Vec<RemotePackMeta>,
+}
+
 /// A decoded VFS journal record.
 #[allow(
     clippy::large_enum_variant,
@@ -287,6 +301,8 @@ pub enum Record {
     Setattr(Setattr),
     /// Write data.
     Write(Write),
+    /// Commit verified remote pack metadata and advance drained LSN cursor `W` (`WP-2.2a`).
+    RemoteCommit(RemoteCommit),
 }
 
 /// One blind write to the metadata engine (schema v2 keys, `WP-2.1b`).
@@ -300,6 +316,10 @@ pub enum EngineEffect {
     PutAllocLimit(u64),
     /// Put key `K`: data-synced LSN.
     PutCheckpoint(u64),
+    /// Put key `W`: remote-drained LSN (`WP-2.2a`).
+    PutDrained(u64),
+    /// Put key `O` + pack id: verified [`RemotePackMeta`] (`WP-2.2a`).
+    PutRemotePack(RemotePackMeta),
     /// Put key `I` + id: an encoded inode record.
     PutInode(InodeId, Vec<u8>),
     /// Delete key `I` + id.
@@ -475,7 +495,9 @@ fn meta_aad_key(kind: u16, domain_id: DomainId, key_epoch: KeyEpoch) -> [u8; 22]
 fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
     match record {
         Record::Init { format, .. } => (format.default_domain, KeyEpoch::INITIAL),
-        Record::Alloc { .. } => (DomainId::from_bytes([0u8; 16]), KeyEpoch::INITIAL),
+        Record::Alloc { .. } | Record::RemoteCommit(_) => {
+            (DomainId::from_bytes([0u8; 16]), KeyEpoch::INITIAL)
+        }
         Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) => {
             (e.parent_inode.domain_id, e.parent_inode.key_epoch)
         }
@@ -621,7 +643,7 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
     if !(KIND_RANGE_START..=KIND_RANGE_END).contains(&kind) {
         return Err(corrupt("record kind is not a VFS kind"));
     }
-    if !(KIND_INIT..=KIND_LINK).contains(&kind) {
+    if !(KIND_INIT..=KIND_LINK).contains(&kind) && kind != KIND_REMOTE_COMMIT {
         return Err(Error::new(
             ErrorKind::UnsupportedFormat,
             "unknown VFS record kind",
@@ -692,6 +714,22 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
             KIND_UNLINK => Record::Unlink(decode_unlink(&mut r, domain_id, crypto)?),
             KIND_RMDIR => Record::Rmdir(decode_removal(&mut r, domain_id, crypto)?),
             KIND_RENAME => Record::Rename(decode_rename(&mut r, domain_id, crypto)?),
+            KIND_REMOTE_COMMIT => {
+                let drained_lsn = Lsn::new(r.u64()?);
+                let count = usize::try_from(r.u32()?)
+                    .map_err(|_| corrupt("REMOTE_COMMIT pack count overflows usize"))?;
+                if count > MAX_REMOTE_COMMIT_PACKS {
+                    return Err(corrupt("REMOTE_COMMIT pack count exceeds maximum"));
+                }
+                let mut packs = Vec::with_capacity(count.min(r.buf.len() / 4));
+                for _ in 0..count {
+                    let len = usize::try_from(r.u32()?)
+                        .map_err(|_| corrupt("REMOTE_COMMIT pack entry len overflows usize"))?;
+                    let raw = r.take(len)?;
+                    packs.push(RemotePackMeta::decode(raw)?);
+                }
+                Record::RemoteCommit(RemoteCommit { drained_lsn, packs })
+            }
             _ => Record::Setattr(decode_setattr(&mut r, crypto)?),
         };
         r.finish()?;
@@ -989,6 +1027,16 @@ fn validate(record: &Record) -> Result<()> {
             )
         }
         Record::Alloc { limit } => check(*limit >= 2, "ALLOC limit is below 2"),
+        Record::RemoteCommit(rc) => {
+            check(
+                rc.packs.len() <= MAX_REMOTE_COMMIT_PACKS,
+                "REMOTE_COMMIT pack count exceeds maximum",
+            )?;
+            for p in &rc.packs {
+                let _ = p.encode()?;
+            }
+            Ok(())
+        }
         Record::Create(e) => validate_new_entry(e, FileType::Regular),
         Record::Mkdir(e) => validate_new_entry(e, FileType::Directory),
         Record::Symlink(e) => validate_new_entry(e, FileType::Symlink),
@@ -1387,6 +1435,17 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
             body.extend_from_slice(&limit.to_be_bytes());
             KIND_ALLOC
         }
+        Record::RemoteCommit(rc) => {
+            body.extend_from_slice(&rc.drained_lsn.get().to_be_bytes());
+            let count = u32::try_from(rc.packs.len())
+                .map_err(|_| corrupt("REMOTE_COMMIT pack count overflows u32"))?;
+            body.extend_from_slice(&count.to_be_bytes());
+            for p in &rc.packs {
+                let encoded = p.encode()?;
+                put_bytes_u32(&mut body, &encoded)?;
+            }
+            KIND_REMOTE_COMMIT
+        }
         Record::Create(e) => {
             encode_new_entry(&mut body, e, crypto)?;
             KIND_CREATE
@@ -1578,6 +1637,13 @@ pub fn effects(record: &Record) -> Effects {
             fx.engine.push(EngineEffect::PutCheckpoint(0));
         }
         Record::Alloc { limit } => fx.engine.push(EngineEffect::PutAllocLimit(*limit)),
+        Record::RemoteCommit(rc) => {
+            for p in &rc.packs {
+                fx.engine.push(EngineEffect::PutRemotePack(p.clone()));
+            }
+            fx.engine
+                .push(EngineEffect::PutDrained(rc.drained_lsn.get()));
+        }
         Record::Create(e) => {
             new_entry_effects(&mut fx, e);
             fx.data.push(DataEffect::CreateEmpty(e.child));
@@ -1921,7 +1987,7 @@ mod tests {
             KIND_WP25A_START,
             KIND_WP25C_START,
             KIND_WP25D_START,
-            KIND_WP22_START,
+            KIND_WP22_START + 1,
             KIND_RANGE_END,
         ] {
             assert_eq!(
@@ -1935,6 +2001,24 @@ mod tests {
                 .kind(),
             ErrorKind::Corrupt
         );
+
+        // RemoteCommit (0x0170) round-trips in both unencrypted and encrypted datasets.
+        let rc = Record::RemoteCommit(RemoteCommit {
+            drained_lsn: Lsn::new(12),
+            packs: vec![RemotePackMeta {
+                pack_id: 7,
+                pack_len: 512,
+                pack_hash: [0x55; 32],
+                etag: "\"etag-7\"".to_owned(),
+                chunks: Vec::new(),
+            }],
+        });
+        let (rk, rb) = encode(&rc, None).unwrap();
+        assert_eq!(rk, KIND_REMOTE_COMMIT);
+        assert_eq!(decode(rk, &rb, None).unwrap(), rc);
+        let (erk, erb) = encode(&rc, Some(&crypto)).unwrap();
+        assert_eq!(erk, KIND_REMOTE_COMMIT);
+        assert_eq!(decode(erk, &erb, Some(&crypto)).unwrap(), rc);
 
         // Downgrade / missing-key checks.
         let rec = Record::Alloc { limit: 100 };

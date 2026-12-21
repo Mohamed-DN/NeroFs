@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Feature-gated S3-compatible [`RemoteStore`] backed by `object_store` on one private tokio
+//! runtime thread (`Q2-21`, `WP-2.2a`, `TM-CX-02`, `TM-CR-05`, `TM-CR-08`).
+//!
+//! Uses `rustls` + `aws-lc-rs` (no OpenSSL) and exposes **no** TLS certificate-verification bypass
+//! flag (`TM-CR-08`).
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use nerofs_core::{Error, ErrorKind, Result};
+use object_store::aws::AmazonS3Builder;
+use object_store::path::Path as ObjectPath;
+use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+
+use super::remote::{
+    ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteHealth, RemoteStore, S3Config,
+};
+
+const MAX_IN_FLIGHT_REQUESTS: usize = 64;
+const MAX_LIST_PAGES: usize = 10_000;
+
+enum Cmd {
+    Put {
+        key: String,
+        body: Vec<u8>,
+        opts: PutOpts,
+        reply: mpsc::SyncSender<Result<PutReceipt>>,
+    },
+    GetRange {
+        key: String,
+        start: u64,
+        len: usize,
+        reply: mpsc::SyncSender<Result<Vec<u8>>>,
+    },
+    Get {
+        key: String,
+        reply: mpsc::SyncSender<Result<Vec<u8>>>,
+    },
+    Head {
+        key: String,
+        reply: mpsc::SyncSender<Result<ObjectMeta>>,
+    },
+    Delete {
+        key: String,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    List {
+        prefix: String,
+        after: Option<String>,
+        limit: usize,
+        reply: mpsc::SyncSender<Result<Vec<ObjectMeta>>>,
+    },
+}
+
+/// Completion handle returned by async-bridged operations on [`S3RemoteStore`].
+#[derive(Debug)]
+pub struct RemoteHandle<T> {
+    rx: mpsc::Receiver<Result<T>>,
+}
+
+impl<T> RemoteHandle<T> {
+    /// Waits for the private runtime thread to finish the request.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] if the worker thread terminated unexpectedly, else the request error.
+    pub fn wait(self) -> Result<T> {
+        self.rx
+            .recv()
+            .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 worker thread closed"))?
+    }
+}
+
+fn map_os_err(op: &str, err: &object_store::Error) -> Error {
+    match err {
+        object_store::Error::NotFound { .. } => {
+            Error::new(ErrorKind::NotFound, format!("S3 {op}: object not found"))
+        }
+        object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. } => {
+            Error::new(ErrorKind::AlreadyExists, format!("S3 {op}: already exists"))
+        }
+        object_store::Error::PermissionDenied { .. }
+        | object_store::Error::Unauthenticated { .. } => Error::new(
+            ErrorKind::PermissionDenied,
+            format!("S3 {op}: access denied"),
+        ),
+        object_store::Error::InvalidPath { .. } => {
+            Error::new(ErrorKind::InvalidArgument, format!("S3 {op}: invalid path"))
+        }
+        object_store::Error::NotSupported { .. } => Error::new(
+            ErrorKind::Unsupported,
+            format!("S3 {op}: operation unsupported"),
+        ),
+        object_store::Error::Generic { .. }
+        | object_store::Error::UnknownConfigurationKey { .. } => {
+            let msg = err.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("connection")
+                || lower.contains("429")
+                || lower.contains("too many requests")
+                || lower.contains("500")
+                || lower.contains("502")
+                || lower.contains("503")
+                || lower.contains("504")
+                || lower.contains("service unavailable")
+                || lower.contains("slow down")
+                || lower.contains("network")
+            {
+                Error::new(
+                    ErrorKind::Unavailable,
+                    format!("S3 {op}: transient backend error"),
+                )
+            } else {
+                Error::new(ErrorKind::Io, format!("S3 {op}: backend error"))
+            }
+        }
+        _ => Error::new(ErrorKind::Io, format!("S3 {op}: backend error")),
+    }
+}
+
+fn join_prefix(prefix: &str, key: &str) -> Result<ObjectPath> {
+    let clean_p = prefix.trim_matches('/');
+    let clean_k = key.trim_start_matches('/');
+    let full = if clean_p.is_empty() {
+        clean_k.to_owned()
+    } else if clean_k.is_empty() {
+        clean_p.to_owned()
+    } else {
+        format!("{clean_p}/{clean_k}")
+    };
+    ObjectPath::parse(&full)
+        .map_err(|_| Error::new(ErrorKind::InvalidArgument, "invalid S3 object key"))
+}
+
+fn strip_prefix(prefix: &str, full: &str) -> String {
+    let clean_p = prefix.trim_matches('/');
+    if clean_p.is_empty() {
+        full.to_owned()
+    } else {
+        full.strip_prefix(clean_p)
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(full)
+            .to_owned()
+    }
+}
+
+/// Production S3-compatible [`RemoteStore`] owning one private single-threaded tokio runtime.
+pub struct S3RemoteStore {
+    tx: Mutex<Option<SyncSender<Cmd>>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    healthy: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for S3RemoteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3RemoteStore")
+            .field("health", &self.health())
+            .finish_non_exhaustive()
+    }
+}
+
+impl S3RemoteStore {
+    /// Connects to an S3-compatible endpoint after validating TLS and secret invariants (`TM-CX-02`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidConfig`] on invalid config or TLS policy violation; [`ErrorKind::Io`]
+    /// if the client builder or private runtime thread fails to start.
+    pub fn open(config: &S3Config) -> Result<Self> {
+        config.validate()?;
+        let client_opts = ClientOptions::new()
+            .with_timeout(config.request_timeout)
+            .with_connect_timeout(config.request_timeout.min(Duration::from_secs(10)))
+            .with_allow_http(config.allow_insecure_http_lab);
+        let mut builder = AmazonS3Builder::new()
+            .with_bucket_name(&config.bucket)
+            .with_region(&config.region)
+            .with_endpoint(&config.endpoint)
+            .with_access_key_id(config.access_key_id.expose_secret())
+            .with_secret_access_key(config.secret_access_key.expose_secret())
+            .with_allow_http(config.allow_insecure_http_lab)
+            .with_virtual_hosted_style_request(!config.force_path_style)
+            .with_client_options(client_opts);
+        if let Some(tok) = &config.session_token {
+            builder = builder.with_token(tok.expose_secret());
+        }
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            builder
+                .build()
+                .map_err(|_| Error::new(ErrorKind::InvalidConfig, "failed to build S3 client"))?,
+        );
+        let prefix = config.prefix.trim_matches('/').to_owned();
+        let timeout = config.request_timeout;
+        let healthy = Arc::new(AtomicBool::new(true));
+        let worker_healthy = Arc::clone(&healthy);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (tx, rx) = mpsc::sync_channel::<Cmd>(MAX_IN_FLIGHT_REQUESTS);
+
+        let handle = std::thread::Builder::new()
+            .name("nerofs-s3-rt".to_owned())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    worker_healthy.store(false, Ordering::Release);
+                    return;
+                };
+                rt.block_on(async move {
+                    while let Ok(cmd) = rx.recv() {
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match cmd {
+                            Cmd::Put {
+                                key,
+                                body,
+                                opts,
+                                reply,
+                            } => {
+                                let res =
+                                    handle_put(&*store, &prefix, &key, body, opts, timeout).await;
+                                worker_healthy.store(
+                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                                let _ = reply.send(res);
+                            }
+                            Cmd::GetRange {
+                                key,
+                                start,
+                                len,
+                                reply,
+                            } => {
+                                let res =
+                                    handle_get_range(&*store, &prefix, &key, start, len, timeout)
+                                        .await;
+                                worker_healthy.store(
+                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                                let _ = reply.send(res);
+                            }
+                            Cmd::Get { key, reply } => {
+                                let res = handle_get(&*store, &prefix, &key, timeout).await;
+                                worker_healthy.store(
+                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                                let _ = reply.send(res);
+                            }
+                            Cmd::Head { key, reply } => {
+                                let res = handle_head(&*store, &prefix, &key, timeout).await;
+                                worker_healthy.store(
+                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                                let _ = reply.send(res);
+                            }
+                            Cmd::Delete { key, reply } => {
+                                let res = handle_delete(&*store, &prefix, &key, timeout).await;
+                                worker_healthy.store(
+                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                                let _ = reply.send(res);
+                            }
+                            Cmd::List {
+                                prefix: list_prefix,
+                                after,
+                                limit,
+                                reply,
+                            } => {
+                                let res = handle_list(
+                                    &*store,
+                                    &prefix,
+                                    &list_prefix,
+                                    after.as_deref(),
+                                    limit,
+                                    timeout,
+                                )
+                                .await;
+                                worker_healthy.store(
+                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
+                });
+            })
+            .map_err(|e| {
+                Error::new(ErrorKind::Io, "cannot spawn S3 runtime thread").with_source(e)
+            })?;
+
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+            thread: Mutex::new(Some(handle)),
+            healthy,
+            cancelled,
+        })
+    }
+
+    fn send(&self, cmd: Cmd) -> Result<()> {
+        let guard = self
+            .tx
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "S3 sender lock poisoned"))?;
+        let tx = guard
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorKind::Unavailable, "S3 store shut down"))?;
+        tx.send(cmd)
+            .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 runtime thread exited"))
+    }
+
+    /// Submits a non-blocking PUT returning a [`RemoteHandle`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] if the worker channel is closed.
+    pub fn put_object_async(
+        &self,
+        key: &str,
+        body: &[u8],
+        opts: PutOpts,
+    ) -> Result<RemoteHandle<PutReceipt>> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::Put {
+            key: key.to_owned(),
+            body: body.to_vec(),
+            opts,
+            reply,
+        })?;
+        Ok(RemoteHandle { rx })
+    }
+}
+
+impl Drop for S3RemoteStore {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut th) = self.thread.lock()
+            && let Some(h) = th.take()
+        {
+            let _ = h.join();
+        }
+    }
+}
+
+async fn handle_put(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    key: &str,
+    body: Vec<u8>,
+    opts: PutOpts,
+    timeout: Duration,
+) -> Result<PutReceipt> {
+    let path = join_prefix(prefix, key)?;
+    let size = body.len() as u64;
+    let put_opts = PutOptions {
+        mode: if opts.if_not_exists {
+            PutMode::Create
+        } else {
+            PutMode::Overwrite
+        },
+        ..PutOptions::default()
+    };
+    let res = tokio::time::timeout(
+        timeout,
+        store.put_opts(&path, PutPayload::from(body), put_opts),
+    )
+    .await
+    .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 put timed out"))?
+    .map_err(|e| map_os_err("put", &e))?;
+    Ok(PutReceipt {
+        etag: res.e_tag.unwrap_or_default(),
+        version_id: res.version,
+        size,
+    })
+}
+
+async fn handle_get_range(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    key: &str,
+    start: u64,
+    len: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let path = join_prefix(prefix, key)?;
+    let end = start
+        .checked_add(len as u64)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "S3 range overflows u64"))?;
+    let bytes = tokio::time::timeout(timeout, store.get_range(&path, start..end))
+        .await
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 get_range timed out"))?
+        .map_err(|e| map_os_err("get_range", &e))?;
+    if bytes.len() != len {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "S3 ranged GET returned fewer bytes than requested",
+        ));
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn handle_get(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    key: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let path = join_prefix(prefix, key)?;
+    let bytes = tokio::time::timeout(timeout, async {
+        let res = store.get(&path).await.map_err(|e| map_os_err("get", &e))?;
+        res.bytes().await.map_err(|e| map_os_err("get body", &e))
+    })
+    .await
+    .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 get timed out"))??;
+    Ok(bytes.to_vec())
+}
+
+async fn handle_head(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    key: &str,
+    timeout: Duration,
+) -> Result<ObjectMeta> {
+    let path = join_prefix(prefix, key)?;
+    let meta = tokio::time::timeout(timeout, store.head(&path))
+        .await
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 head timed out"))?
+        .map_err(|e| map_os_err("head", &e))?;
+    Ok(ObjectMeta {
+        key: strip_prefix(prefix, meta.location.as_ref()),
+        size: meta.size,
+        etag: meta.e_tag.unwrap_or_default(),
+        version_id: meta.version,
+    })
+}
+
+async fn handle_delete(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    key: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let path = join_prefix(prefix, key)?;
+    match tokio::time::timeout(timeout, store.delete(&path))
+        .await
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 delete timed out"))?
+    {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(e) => Err(map_os_err("delete", &e)),
+    }
+}
+
+async fn handle_list(
+    store: &dyn ObjectStore,
+    root_prefix: &str,
+    list_prefix: &str,
+    after: Option<&str>,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<ObjectMeta>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let start_path = join_prefix(root_prefix, list_prefix)?;
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![start_path];
+    let mut collected: Vec<ObjectMeta> = Vec::new();
+    let mut pages = 0usize;
+    while let Some(cur) = stack.pop() {
+        let cur_key = cur.as_ref().to_owned();
+        if !visited.insert(cur_key) {
+            continue;
+        }
+        pages += 1;
+        if pages > MAX_LIST_PAGES {
+            return Err(Error::new(
+                ErrorKind::Io,
+                "S3 list exceeded maximum page traversal limit",
+            ));
+        }
+        let res = tokio::time::timeout(timeout, store.list_with_delimiter(Some(&cur)))
+            .await
+            .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 list timed out"))?
+            .map_err(|e| map_os_err("list", &e))?;
+        for obj in res.objects {
+            let logical = strip_prefix(root_prefix, obj.location.as_ref());
+            if !logical.starts_with(list_prefix) {
+                continue;
+            }
+            if let Some(a) = after
+                && logical.as_str() <= a
+            {
+                continue;
+            }
+            collected.push(ObjectMeta {
+                key: logical,
+                size: obj.size,
+                etag: obj.e_tag.unwrap_or_default(),
+                version_id: obj.version,
+            });
+        }
+        collected.sort_by(|a, b| a.key.cmp(&b.key));
+        collected.truncate(limit);
+        for sub in res.common_prefixes {
+            if !visited.contains(sub.as_ref()) {
+                stack.push(sub);
+            }
+        }
+    }
+    Ok(collected)
+}
+
+impl RemoteStore for S3RemoteStore {
+    fn caps(&self) -> RemoteCaps {
+        RemoteCaps {
+            ranged_reads: true,
+            conditional_put: true,
+            versioning: true,
+        }
+    }
+
+    fn put_object(&self, key: &str, body: &[u8], opts: PutOpts) -> Result<PutReceipt> {
+        self.put_object_async(key, body, opts)?.wait()
+    }
+
+    fn get_range(&self, key: &str, start: u64, len: usize) -> Result<Vec<u8>> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::GetRange {
+            key: key.to_owned(),
+            start,
+            len,
+            reply,
+        })?;
+        RemoteHandle { rx }.wait()
+    }
+
+    fn get_object(&self, key: &str) -> Result<Vec<u8>> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::Get {
+            key: key.to_owned(),
+            reply,
+        })?;
+        RemoteHandle { rx }.wait()
+    }
+
+    fn head_object(&self, key: &str) -> Result<ObjectMeta> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::Head {
+            key: key.to_owned(),
+            reply,
+        })?;
+        RemoteHandle { rx }.wait()
+    }
+
+    fn delete_object(&self, key: &str) -> Result<()> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::Delete {
+            key: key.to_owned(),
+            reply,
+        })?;
+        RemoteHandle { rx }.wait()
+    }
+
+    fn list_objects(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectMeta>> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::List {
+            prefix: prefix.to_owned(),
+            after: after.map(str::to_owned),
+            limit,
+            reply,
+        })?;
+        RemoteHandle { rx }.wait()
+    }
+
+    fn health(&self) -> RemoteHealth {
+        if self.healthy.load(std::sync::atomic::Ordering::Acquire) {
+            RemoteHealth::Healthy
+        } else {
+            RemoteHealth::Unavailable
+        }
+    }
+}

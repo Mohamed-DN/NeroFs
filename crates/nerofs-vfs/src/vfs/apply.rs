@@ -14,8 +14,9 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FileType, InodeRecord, alloc_key, carved_key, checkpoint_key, cookie_key, decode_limit,
-    encode_carved_lsn, encode_data_lsn, format_key, manifest_key,
+    FileType, InodeRecord, RemotePackMeta, alloc_key, carved_key, checkpoint_key, cookie_key,
+    decode_drained_lsn, decode_limit, drained_key, encode_carved_lsn, encode_data_lsn, format_key,
+    manifest_key, open_meta_value, remote_pack_key,
 };
 
 use super::overlay::{
@@ -123,6 +124,7 @@ fn require_links(stored: &InodeRecord, survivor: Option<&InodeRecord>, what: &st
 pub(crate) fn check_preconditions<R: ReadTxn>(
     r: &R,
     rec: &Record,
+    lsn: Lsn,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
     match rec {
@@ -144,6 +146,43 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 *limit >= decode_limit(&current)?,
                 "ALLOC moves the reservation limit backwards",
             )
+        }
+        Record::RemoteCommit(rc) => {
+            require(
+                r.get(&format_key())?.is_some(),
+                "REMOTE_COMMIT on an uninitialised dataset",
+            )?;
+            require(
+                rc.drained_lsn <= lsn,
+                "REMOTE_COMMIT drained_lsn is above its own record LSN",
+            )?;
+            let current_w = r
+                .get(&drained_key())?
+                .map(|b| decode_drained_lsn(&b))
+                .transpose()?
+                .unwrap_or(Lsn::ZERO);
+            require(
+                rc.drained_lsn >= current_w,
+                "REMOTE_COMMIT moves drained cursor W backwards",
+            )?;
+            for p in &rc.packs {
+                let key = remote_pack_key(p.pack_id);
+                if let Some(existing_raw) = r.get(&key)? {
+                    let plain = if let Some(c) = crypto {
+                        open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &existing_raw)?
+                    } else {
+                        existing_raw
+                    };
+                    let existing = RemotePackMeta::decode(&plain)?;
+                    require(
+                        existing.pack_hash == p.pack_hash
+                            && existing.pack_len == p.pack_len
+                            && existing.etag == p.etag,
+                        "REMOTE_COMMIT conflicts with existing committed pack metadata",
+                    )?;
+                }
+            }
+            Ok(())
         }
         Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) => {
             let (dom, ep) = require_dir(
@@ -380,7 +419,7 @@ where
         .write()
         .map_err(|e| fail(FailureCause::Engine, e))?;
     for p in batch {
-        check_preconditions(&w, &p.record, inner.crypto.as_deref()).map_err(|e| {
+        check_preconditions(&w, &p.record, p.lsn, inner.crypto.as_deref()).map_err(|e| {
             let cause = if e.kind() == ErrorKind::Corrupt {
                 FailureCause::Precondition
             } else {
@@ -401,6 +440,19 @@ where
     w.commit(Commit::Lazy)
         .map_err(|e| fail(FailureCause::Engine, e))?;
     st.applied = last;
+    let mut committed_packs = Vec::new();
+    for p in batch {
+        if let Record::RemoteCommit(rc) = p.record.as_ref() {
+            st.drained = st.drained.max(rc.drained_lsn);
+            committed_packs.extend(rc.packs.iter().cloned());
+        }
+    }
+    if !committed_packs.is_empty() {
+        inner
+            .data
+            .commit_remote_packs(committed_packs)
+            .map_err(|e| fail(FailureCause::DataPlane, e))?;
+    }
     let bytes: u64 = batch.iter().map(|p| p.bytes).sum();
     st.bytes_since_checkpoint = st.bytes_since_checkpoint.saturating_add(bytes);
     Ok(())
@@ -441,7 +493,10 @@ where
         .map_err(|e| fail(FailureCause::Engine, e))?;
     st.checkpoint = c;
     st.carved = c;
-    let floor = st.checkpoint.min(st.carved);
+    let mut floor = st.checkpoint.min(st.carved);
+    if inner.options.retain_journal_until_drained {
+        floor = floor.min(st.drained);
+    }
     let retired = inner
         .journal
         .with_journal(|j| j.retire_before(Lsn::new(floor.get().saturating_add(1))))

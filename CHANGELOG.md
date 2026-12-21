@@ -280,3 +280,26 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     (3,170,821 runs / 61 s, 0 crashes) and `manifest_extents` (3,034,333 runs / 61 s, 0 crashes).
     Resolved all G2 review findings (`plan/phase-2/reports/reviews/wp-2.1c-g2.md`). Verified on
     `nerofs-lab`: workspace 788/788, `io-uring` 80/80 + 7/7, release `vfs::tests::object` 7/7.
+- 2026-12-21 — Phase 2 WP-2.2a (remote tier, S3 driver `Q2-21`, drain, `remote-durable`, offline
+  mode, read cache/prefetch, `I-04` `NFRO`, `TM-RP-02`, `B-P2-05`):
+  - `nerofs-core` & `nerofs-nfs`: added `ErrorKind::Unavailable` and mapped it to NFSv3
+    `NFS3ERR_JUKEBOX` (`10008`).
+  - `nerofs-metadata`: added `PREFIX_DRAINED = b'W'` and `PREFIX_REMOTE_PACK = b'O'` with strict
+    v1 encoders/decoders (`RemotePackMeta`, `RemoteChunkSpan`).
+  - `nerofs-storage`: added `object::{remote, remote_object, cache, remote_tier}` and feature-gated
+    `s3` driver (`S3RemoteStore` on `object_store =0.14.3`, `rustls` + `aws-lc-rs`, zero
+    OpenSSL/`ring`, private single-threaded Tokio runtime `nerofs-s3-rt` per `Q2-21`), `RemoteSecret`
+    (redacted `Debug`, zeroized on drop), `S3Config::validate()` (TLS required outside lab opt-in,
+    zero `InsecureSkipVerify`), `NFRO` 104-byte footer (`I-04`/`TM-RP-02`), `HealthGate` cooldown,
+    bounded LRU `ChunkReadCache` + `SeqTracker` prefetch, `SimRemote`, and `s3_lab` integration test.
+  - `nerofs-vfs`: added `Record::RemoteCommit` (`0x0170`), `EngineEffect::{PutDrained, PutRemotePack}`,
+    `VfsOptions::retain_journal_until_drained`, `Inner::drain_lock`, `Durability::RemoteDurable`,
+    post-commit `RemoteCatalog` updates in `apply_batch`, strict preconditions (`W <= lsn`,
+    monotonic `W`, conflicting `O` refusal), recovery `drained <= last` check, and 6 remote tests
+    incl. `T-C5` (10,000 release iterations) and `multi_pack_partial_drain_failure_never_drops_first_pack`.
+  - Added fuzz targets `remote_object_footer` (3,727,131 runs) and `journal_recover_multi`
+    (202,360 runs) plus `vfs_record_v2_decode` (523,435 runs, 0 crashes) and committed compact seed
+    corpora. Updated `docs/STORAGE_ENGINE_DESIGN.md` (§4, §8) and `docs/THREAT_MODEL.md`.
+  - Resolved all G2 findings (`plan/phase-2/reports/reviews/wp-2.2a-g2.md`). Verified on
+    `nerofs-lab`: workspace 799/799, `s3` 67/67, `io-uring` 84/84 + 7/7, release `remote` 6/6,
+    and live S3 lab test (`plan/phase-2/reports/wp-2.2a-s3-lab.md`).

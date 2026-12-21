@@ -31,10 +31,14 @@ use nerofs_core::crypto::{
 use nerofs_core::id::{DatasetId, DomainId, Generation, InodeId, KeyEpoch};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
-use nerofs_metadata::schema::{manifest_key, open_meta_value, parse_manifest_key, seal_meta_value};
+use nerofs_metadata::schema::{
+    RemoteChunkSpan, RemotePackMeta, manifest_key, open_meta_value, parse_manifest_key,
+    seal_meta_value,
+};
 use nerofs_storage::object::cdc::{ChunkPolicy, FastCdc};
 use nerofs_storage::object::manifest::{Extent, ExtentKind, Manifest, ReadSpan};
 use nerofs_storage::object::pack::PACK_ENTRY_LEN;
+use nerofs_storage::object::remote_tier::{DrainedPack, RemoteBridge};
 use nerofs_storage::object::tier::{LocalTier, PackBackend};
 
 use crate::crypto::DatasetCrypto;
@@ -93,6 +97,7 @@ pub struct ObjectData<B: PackBackend> {
     crypto: Option<Arc<DatasetCrypto>>,
     policy: ChunkPolicy,
     max_file_size: u64,
+    remote: Option<Arc<RemoteBridge>>,
     state: Mutex<State>,
 }
 
@@ -112,8 +117,62 @@ impl<B: PackBackend> ObjectData<B> {
             crypto,
             policy,
             max_file_size,
+            remote: None,
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// Attaches a [`RemoteBridge`] for `remote-durable` draining, remote ranged reads, offline
+    /// mode, sequential prefetch, and optional local hydration (`WP-2.2a`).
+    #[must_use]
+    pub fn with_remote(mut self, remote: Arc<RemoteBridge>) -> Self {
+        self.remote = Some(remote);
+        self
+    }
+
+    /// Borrows the attached [`RemoteBridge`], if any.
+    #[must_use]
+    pub const fn remote(&self) -> Option<&Arc<RemoteBridge>> {
+        self.remote.as_ref()
+    }
+
+    fn fetch_envelope(
+        &self,
+        address: nerofs_core::id::ChunkAddress,
+        prefetch_addrs: &[nerofs_core::id::ChunkAddress],
+    ) -> Result<Vec<u8>> {
+        if let Some(remote) = &self.remote {
+            remote.get_chunk(&self.tier, self.dataset_id, address, prefetch_addrs)
+        } else {
+            self.tier.get_chunk(address)
+        }
+    }
+
+    fn collect_prefetch_addrs(
+        manifest: &Manifest,
+        after_addr: nerofs_core::id::ChunkAddress,
+        count: usize,
+    ) -> Vec<nerofs_core::id::ChunkAddress> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(count);
+        let mut found = false;
+        for ext in &manifest.extents {
+            if let ExtentKind::Chunk { address, .. } = ext.kind {
+                if !found {
+                    if address == after_addr {
+                        found = true;
+                    }
+                    continue;
+                }
+                out.push(address);
+                if out.len() >= count {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// Borrows the underlying local pack tier (for capacity inspection and `T-K1` smoke tests).
@@ -216,6 +275,11 @@ impl<B: PackBackend> ObjectData<B> {
     /// (`INV-3`, `INV-6`).
     fn read_manifest_slice(&self, manifest: &Manifest, off: u64, len: usize) -> Result<Vec<u8>> {
         let spans = manifest.plan_read(off, len)?;
+        let read_end = off.saturating_add(len as u64).min(manifest.file_size);
+        let prefetch_count = self
+            .remote
+            .as_ref()
+            .map_or(0, |r| r.cache().record_read(manifest.inode, off, read_end));
         let mut out = Vec::with_capacity(
             len.min(usize::try_from(manifest.file_size.saturating_sub(off)).unwrap_or(len)),
         );
@@ -229,7 +293,8 @@ impl<B: PackBackend> ObjectData<B> {
                     chunk_offset,
                     slice_len,
                 } => {
-                    let env = self.tier.get_chunk(address)?;
+                    let prefetch = Self::collect_prefetch_addrs(manifest, address, prefetch_count);
+                    let env = self.fetch_envelope(address, &prefetch)?;
                     let opened = if let Some(c) = &self.crypto {
                         let sub = c.domain_subkeys(manifest.domain_id, key_epoch)?;
                         let o = open_chunk(
@@ -294,7 +359,7 @@ impl<B: PackBackend> ObjectData<B> {
         address: nerofs_core::id::ChunkAddress,
         tag: nerofs_core::id::KeyedTag,
     ) -> Result<Vec<u8>> {
-        let env = self.tier.get_chunk(address)?;
+        let env = self.fetch_envelope(address, &[])?;
         let opened = if let Some(c) = &self.crypto {
             let sub = c.domain_subkeys(domain_id, expected_epoch)?;
             let o = open_chunk(
@@ -611,6 +676,84 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut st = self.lock()?;
         Ok(std::mem::take(&mut st.manifest_updates)
             .into_iter()
+            .collect())
+    }
+
+    fn supports_remote_durable(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    fn is_remote_available(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| r.is_available())
+    }
+
+    fn load_remote_packs(&self, packs: Vec<RemotePackMeta>) -> Result<()> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        let converted = packs
+            .into_iter()
+            .map(|p| DrainedPack {
+                pack_id: p.pack_id,
+                pack_len: p.pack_len,
+                pack_hash: p.pack_hash,
+                etag: p.etag,
+                chunks: p
+                    .chunks
+                    .into_iter()
+                    .map(|c| (c.address, c.offset, c.length))
+                    .collect(),
+            })
+            .collect();
+        remote.load_catalog(converted)
+    }
+
+    fn commit_remote_packs(&self, packs: Vec<RemotePackMeta>) -> Result<()> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        let converted = packs
+            .into_iter()
+            .map(|p| DrainedPack {
+                pack_id: p.pack_id,
+                pack_len: p.pack_len,
+                pack_hash: p.pack_hash,
+                etag: p.etag,
+                chunks: p
+                    .chunks
+                    .into_iter()
+                    .map(|c| (c.address, c.offset, c.length))
+                    .collect(),
+            })
+            .collect();
+        remote.commit_catalog(converted)
+    }
+
+    fn drain_remote(&self) -> Result<Vec<RemotePackMeta>> {
+        let Some(remote) = &self.remote else {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "remote tier is not configured",
+            ));
+        };
+        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id)?;
+        Ok(drained
+            .into_iter()
+            .map(|p| RemotePackMeta {
+                pack_id: p.pack_id,
+                pack_len: p.pack_len,
+                pack_hash: p.pack_hash,
+                etag: p.etag,
+                chunks: p
+                    .chunks
+                    .into_iter()
+                    .map(|(address, offset, length)| RemoteChunkSpan {
+                        address,
+                        offset,
+                        length,
+                    })
+                    .collect(),
+            })
             .collect())
     }
 
