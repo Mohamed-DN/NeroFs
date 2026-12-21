@@ -151,6 +151,15 @@ impl ChunkReadCache {
         }
     }
 
+    /// Removes all cached entries and sequential stream trackers (used by dataset purge).
+    pub fn clear(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.entries.clear();
+            s.streams.clear();
+            s.used_bytes = 0;
+        }
+    }
+
     /// Inserts an envelope, evicting least-recently-used entries until within `max_bytes`.
     /// Envelopes larger than `max_bytes` (or when `max_bytes == 0`) are skipped silently.
     pub fn insert(&self, addr: ChunkAddress, bytes: Vec<u8>) {

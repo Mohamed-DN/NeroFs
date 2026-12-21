@@ -100,6 +100,10 @@ pub const KIND_WP22_END: u16 = 0x017F;
 pub const KIND_REMOTE_COMMIT: u16 = 0x0170;
 /// Maximum number of remote packs recorded in a single [`RemoteCommit`] record.
 pub const MAX_REMOTE_COMMIT_PACKS: usize = 4096;
+/// Remote GC / compaction metadata transition (`WP-2.2b`, `INV-7`).
+pub const KIND_REMOTE_GC: u16 = 0x0171;
+/// Maximum number of remote pack ids removed in a single [`RemoteGc`] record.
+pub const MAX_REMOTE_GC_REMOVED: usize = 4096;
 
 /// Largest data length of one `read` or `write` call (8 MiB).
 pub const MAX_IO: usize = 8 * 1024 * 1024;
@@ -262,6 +266,16 @@ pub struct RemoteCommit {
     pub packs: Vec<RemotePackMeta>,
 }
 
+/// REMOTE_GC payload (`WP-2.2b`, `INV-7`): atomically registers compacted remote packs and
+/// removes superseded/swept remote pack ids from metadata prefix `O`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteGc {
+    /// Verified replacement remote packs (e.g. from compaction) added to `O`.
+    pub added_packs: Vec<RemotePackMeta>,
+    /// Strictly sorted, deduplicated remote pack ids removed from `O`.
+    pub removed_pack_ids: Vec<u64>,
+}
+
 /// A decoded VFS journal record.
 #[allow(
     clippy::large_enum_variant,
@@ -303,6 +317,8 @@ pub enum Record {
     Write(Write),
     /// Commit verified remote pack metadata and advance drained LSN cursor `W` (`WP-2.2a`).
     RemoteCommit(RemoteCommit),
+    /// Atomically add compacted remote packs and remove swept/superseded pack ids (`WP-2.2b`).
+    RemoteGc(RemoteGc),
 }
 
 /// One blind write to the metadata engine (schema v2 keys, `WP-2.1b`).
@@ -320,6 +336,8 @@ pub enum EngineEffect {
     PutDrained(u64),
     /// Put key `O` + pack id: verified [`RemotePackMeta`] (`WP-2.2a`).
     PutRemotePack(RemotePackMeta),
+    /// Delete key `O` + pack id (`WP-2.2b`).
+    DeleteRemotePack(u64),
     /// Put key `I` + id: an encoded inode record.
     PutInode(InodeId, Vec<u8>),
     /// Delete key `I` + id.
@@ -495,7 +513,7 @@ fn meta_aad_key(kind: u16, domain_id: DomainId, key_epoch: KeyEpoch) -> [u8; 22]
 fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
     match record {
         Record::Init { format, .. } => (format.default_domain, KeyEpoch::INITIAL),
-        Record::Alloc { .. } | Record::RemoteCommit(_) => {
+        Record::Alloc { .. } | Record::RemoteCommit(_) | Record::RemoteGc(_) => {
             (DomainId::from_bytes([0u8; 16]), KeyEpoch::INITIAL)
         }
         Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) => {
@@ -643,7 +661,10 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
     if !(KIND_RANGE_START..=KIND_RANGE_END).contains(&kind) {
         return Err(corrupt("record kind is not a VFS kind"));
     }
-    if !(KIND_INIT..=KIND_LINK).contains(&kind) && kind != KIND_REMOTE_COMMIT {
+    if !(KIND_INIT..=KIND_LINK).contains(&kind)
+        && kind != KIND_REMOTE_COMMIT
+        && kind != KIND_REMOTE_GC
+    {
         return Err(Error::new(
             ErrorKind::UnsupportedFormat,
             "unknown VFS record kind",
@@ -729,6 +750,33 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
                     packs.push(RemotePackMeta::decode(raw)?);
                 }
                 Record::RemoteCommit(RemoteCommit { drained_lsn, packs })
+            }
+            KIND_REMOTE_GC => {
+                let added_count = usize::try_from(r.u32()?)
+                    .map_err(|_| corrupt("REMOTE_GC added count overflows usize"))?;
+                if added_count > MAX_REMOTE_COMMIT_PACKS {
+                    return Err(corrupt("REMOTE_GC added count exceeds maximum"));
+                }
+                let mut added_packs = Vec::with_capacity(added_count.min(r.buf.len() / 4));
+                for _ in 0..added_count {
+                    let len = usize::try_from(r.u32()?)
+                        .map_err(|_| corrupt("REMOTE_GC added entry len overflows usize"))?;
+                    let raw = r.take(len)?;
+                    added_packs.push(RemotePackMeta::decode(raw)?);
+                }
+                let removed_count = usize::try_from(r.u32()?)
+                    .map_err(|_| corrupt("REMOTE_GC removed count overflows usize"))?;
+                if removed_count > MAX_REMOTE_GC_REMOVED {
+                    return Err(corrupt("REMOTE_GC removed count exceeds maximum"));
+                }
+                let mut removed_pack_ids = Vec::with_capacity(removed_count.min(r.buf.len() / 8));
+                for _ in 0..removed_count {
+                    removed_pack_ids.push(r.u64()?);
+                }
+                Record::RemoteGc(RemoteGc {
+                    added_packs,
+                    removed_pack_ids,
+                })
             }
             _ => Record::Setattr(decode_setattr(&mut r, crypto)?),
         };
@@ -1034,6 +1082,43 @@ fn validate(record: &Record) -> Result<()> {
             )?;
             for p in &rc.packs {
                 let _ = p.encode()?;
+            }
+            Ok(())
+        }
+        Record::RemoteGc(gc) => {
+            check(
+                gc.added_packs.len() <= MAX_REMOTE_COMMIT_PACKS,
+                "REMOTE_GC added pack count exceeds maximum",
+            )?;
+            check(
+                gc.removed_pack_ids.len() <= MAX_REMOTE_GC_REMOVED,
+                "REMOTE_GC removed pack count exceeds maximum",
+            )?;
+            check(
+                !gc.added_packs.is_empty() || !gc.removed_pack_ids.is_empty(),
+                "REMOTE_GC record must add or remove at least one pack",
+            )?;
+            let mut prev: Option<u64> = None;
+            for &pid in &gc.removed_pack_ids {
+                if let Some(p) = prev {
+                    check(
+                        pid > p,
+                        "REMOTE_GC removed_pack_ids must be strictly sorted ascending",
+                    )?;
+                }
+                prev = Some(pid);
+            }
+            let mut added_ids = std::collections::BTreeSet::new();
+            for p in &gc.added_packs {
+                let _ = p.encode()?;
+                check(
+                    added_ids.insert(p.pack_id),
+                    "REMOTE_GC duplicate pack_id in added_packs",
+                )?;
+                check(
+                    gc.removed_pack_ids.binary_search(&p.pack_id).is_err(),
+                    "REMOTE_GC pack_id appears in both added_packs and removed_pack_ids",
+                )?;
             }
             Ok(())
         }
@@ -1446,6 +1531,22 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
             }
             KIND_REMOTE_COMMIT
         }
+        Record::RemoteGc(gc) => {
+            let added_count = u32::try_from(gc.added_packs.len())
+                .map_err(|_| corrupt("REMOTE_GC added count overflows u32"))?;
+            body.extend_from_slice(&added_count.to_be_bytes());
+            for p in &gc.added_packs {
+                let encoded = p.encode()?;
+                put_bytes_u32(&mut body, &encoded)?;
+            }
+            let removed_count = u32::try_from(gc.removed_pack_ids.len())
+                .map_err(|_| corrupt("REMOTE_GC removed count overflows u32"))?;
+            body.extend_from_slice(&removed_count.to_be_bytes());
+            for &pid in &gc.removed_pack_ids {
+                body.extend_from_slice(&pid.to_be_bytes());
+            }
+            KIND_REMOTE_GC
+        }
         Record::Create(e) => {
             encode_new_entry(&mut body, e, crypto)?;
             KIND_CREATE
@@ -1643,6 +1744,14 @@ pub fn effects(record: &Record) -> Effects {
             }
             fx.engine
                 .push(EngineEffect::PutDrained(rc.drained_lsn.get()));
+        }
+        Record::RemoteGc(gc) => {
+            for p in &gc.added_packs {
+                fx.engine.push(EngineEffect::PutRemotePack(p.clone()));
+            }
+            for &pid in &gc.removed_pack_ids {
+                fx.engine.push(EngineEffect::DeleteRemotePack(pid));
+            }
         }
         Record::Create(e) => {
             new_entry_effects(&mut fx, e);
@@ -1987,7 +2096,7 @@ mod tests {
             KIND_WP25A_START,
             KIND_WP25C_START,
             KIND_WP25D_START,
-            KIND_WP22_START + 1,
+            KIND_WP22_START + 2,
             KIND_RANGE_END,
         ] {
             assert_eq!(
@@ -2019,6 +2128,61 @@ mod tests {
         let (erk, erb) = encode(&rc, Some(&crypto)).unwrap();
         assert_eq!(erk, KIND_REMOTE_COMMIT);
         assert_eq!(decode(erk, &erb, Some(&crypto)).unwrap(), rc);
+
+        // RemoteGc (0x0171) round-trips in both unencrypted and encrypted datasets and rejects
+        // empty, unsorted, duplicate, and overlapping pack ids.
+        let rgc = Record::RemoteGc(RemoteGc {
+            added_packs: vec![RemotePackMeta {
+                pack_id: 9,
+                pack_len: 256,
+                pack_hash: [0x66; 32],
+                etag: "\"etag-9\"".to_owned(),
+                chunks: Vec::new(),
+            }],
+            removed_pack_ids: vec![2, 5],
+        });
+        let (gk, gb) = encode(&rgc, None).unwrap();
+        assert_eq!(gk, KIND_REMOTE_GC);
+        assert_eq!(decode(gk, &gb, None).unwrap(), rgc);
+        let (egk, egb) = encode(&rgc, Some(&crypto)).unwrap();
+        assert_eq!(egk, KIND_REMOTE_GC);
+        assert_eq!(decode(egk, &egb, Some(&crypto)).unwrap(), rgc);
+        for bad in [
+            Record::RemoteGc(RemoteGc {
+                added_packs: Vec::new(),
+                removed_pack_ids: Vec::new(),
+            }),
+            Record::RemoteGc(RemoteGc {
+                added_packs: Vec::new(),
+                removed_pack_ids: vec![5, 2],
+            }),
+            Record::RemoteGc(RemoteGc {
+                added_packs: Vec::new(),
+                removed_pack_ids: vec![3, 3],
+            }),
+            Record::RemoteGc(RemoteGc {
+                added_packs: vec![RemotePackMeta {
+                    pack_id: 4,
+                    pack_len: 64,
+                    pack_hash: [0x11; 32],
+                    etag: "e".to_owned(),
+                    chunks: Vec::new(),
+                }],
+                removed_pack_ids: vec![4],
+            }),
+        ] {
+            assert!(encode(&bad, None).is_err());
+        }
+        // Truncated and trailing bytes on RemoteGc must fail decode.
+        assert!(decode(gk, &gb[..gb.len() - 1], None).is_err());
+        let mut trailing = gb.clone();
+        trailing.push(0xAA);
+        assert!(decode(gk, &trailing, None).is_err());
+        // Missing key for encrypted RemoteGc payload is refused.
+        assert_eq!(
+            decode(egk, &egb, None).unwrap_err().kind(),
+            ErrorKind::InvalidConfig
+        );
 
         // Downgrade / missing-key checks.
         let rec = Record::Alloc { limit: 100 };

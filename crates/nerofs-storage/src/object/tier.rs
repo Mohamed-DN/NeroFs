@@ -7,9 +7,7 @@
 //! `SimObject` implements the strict `B-P2-10` crash model (per-process `process_dirty` set cleared
 //! on both `ProcessKill` and `PowerLoss`) and `T-K1` raw corruption-injection hooks.
 
-use std::collections::BTreeMap;
-#[cfg(any(test, feature = "test-util"))]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -499,11 +497,37 @@ struct LocatedChunk {
     length: u32,
 }
 
+/// Summary of one sealed local `NFPK` pack exposed to GC and compaction (`WP-2.2b`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPackSummary {
+    /// Pack id.
+    pub pack_id: u64,
+    /// Total on-disk byte length of the `NFPK` file.
+    pub byte_len: u64,
+    /// `(chunk_address, stored_envelope_len)` entries contained in this pack.
+    pub chunks: Vec<(ChunkAddress, u32)>,
+}
+
+/// Receipt returned by [`LocalTier::stage_compacted_pack`] after copy-before-delete compaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactedLocalPack {
+    /// Newly written and durably synced replacement pack id.
+    pub new_pack_id: u64,
+    /// Total on-disk byte length of the new pack.
+    pub byte_len: u64,
+    /// Source pack ids whose live chunks were copied into `new_pack_id`.
+    pub source_pack_ids: Vec<u64>,
+    /// Number of unique live chunks copied into `new_pack_id`.
+    pub live_chunks: usize,
+}
+
 #[derive(Debug)]
 struct TierState {
     next_pack_id: u64,
     sealed_bytes: u64,
     pack_ids: Vec<u64>,
+    pack_sizes: BTreeMap<u64, u64>,
+    pack_chunks: BTreeMap<u64, Vec<(ChunkAddress, u64, u32)>>,
     chunks: BTreeMap<ChunkAddress, LocatedChunk>,
     pending: BTreeMap<ChunkAddress, Vec<u8>>,
     pending_bytes: u64,
@@ -535,13 +559,19 @@ impl<B: PackBackend> LocalTier<B> {
     ) -> Result<Self> {
         let ids = backend.list_packs()?;
         let mut chunks = BTreeMap::new();
+        let mut pack_sizes = BTreeMap::new();
+        let mut pack_chunks = BTreeMap::new();
         let mut sealed_bytes = 0u64;
         let mut next_pack_id = 1u64;
         for &pid in &ids {
             let bytes = backend.read_pack(pid)?;
             let (_hdr, _ftr, idx): (_, _, PackIndex) = verify_pack_bytes(&bytes, Some(dataset_id))?;
-            sealed_bytes = sealed_bytes.saturating_add(bytes.len() as u64);
+            let blen = bytes.len() as u64;
+            sealed_bytes = sealed_bytes.saturating_add(blen);
+            pack_sizes.insert(pid, blen);
+            let mut summary = Vec::with_capacity(idx.len());
             for (addr, span) in idx {
+                summary.push((addr, span.offset, span.length));
                 chunks.insert(
                     addr,
                     LocatedChunk {
@@ -551,6 +581,7 @@ impl<B: PackBackend> LocalTier<B> {
                     },
                 );
             }
+            pack_chunks.insert(pid, summary);
             let next_after = pid
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
@@ -565,6 +596,8 @@ impl<B: PackBackend> LocalTier<B> {
                 next_pack_id,
                 sealed_bytes,
                 pack_ids: ids,
+                pack_sizes,
+                pack_chunks,
                 chunks,
                 pending: BTreeMap::new(),
                 pending_bytes: 0,
@@ -680,10 +713,14 @@ impl<B: PackBackend> LocalTier<B> {
             st.failed = true;
             return Err(e);
         }
-        st.sealed_bytes = st.sealed_bytes.saturating_add(bytes.len() as u64);
+        let blen = bytes.len() as u64;
+        st.sealed_bytes = st.sealed_bytes.saturating_add(blen);
         st.pack_ids.push(pack_id);
+        st.pack_sizes.insert(pack_id, blen);
+        let mut summary = Vec::with_capacity(idx.len());
         st.next_pack_id = next_pack_id;
         for (addr, span) in idx {
+            summary.push((addr, span.offset, span.length));
             st.chunks.insert(
                 addr,
                 LocatedChunk {
@@ -693,6 +730,7 @@ impl<B: PackBackend> LocalTier<B> {
                 },
             );
         }
+        st.pack_chunks.insert(pack_id, summary);
         st.pending.clear();
         st.pending_bytes = 0;
         Ok(())
@@ -823,6 +861,253 @@ impl<B: PackBackend> LocalTier<B> {
         Ok(self.lock()?.pack_ids.clone())
     }
 
+    /// Returns per-pack size and chunk membership summaries for GC and compaction (`WP-2.2b`).
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn pack_summaries(&self) -> Result<Vec<LocalPackSummary>> {
+        let st = self.lock()?;
+        Ok(st
+            .pack_ids
+            .iter()
+            .map(|&pid| LocalPackSummary {
+                pack_id: pid,
+                byte_len: st.pack_sizes.get(&pid).copied().unwrap_or(0),
+                chunks: st
+                    .pack_chunks
+                    .get(&pid)
+                    .map(|v| v.iter().map(|&(a, _off, l)| (a, l)).collect())
+                    .unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// Copy-before-delete compaction (`WP-2.2b`, `INV-5`, `INV-6`, `INV-7`): copies every unique
+    /// chunk from `source_pack_ids` that is in `live_chunks` into a brand-new durably fsynced pack,
+    /// temporarily allowing `used_bytes > max_bytes` until [`Self::remove_packs`] deletes the
+    /// superseded source packs.
+    ///
+    /// Returns `Ok(None)` if zero live chunks remain or if the compacted pack would not save space.
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly` if failed; `Corrupt` if a live chunk fails `BLAKE3` verification; backend I/O
+    /// errors (which trip the sticky latch).
+    pub fn stage_compacted_pack(
+        &self,
+        source_pack_ids: &[u64],
+        live_chunks: &BTreeSet<ChunkAddress>,
+    ) -> Result<Option<CompactedLocalPack>> {
+        if source_pack_ids.is_empty() {
+            return Ok(None);
+        }
+        let (source_bytes, to_copy, new_pack_id, next_pack_id) = {
+            let mut st = self.lock()?;
+            if st.failed {
+                return Err(Error::new(
+                    ErrorKind::ReadOnly,
+                    "local tier has failed (INV-2)",
+                ));
+            }
+            let mut source_bytes = 0u64;
+            let mut unique: BTreeMap<ChunkAddress, u64> = BTreeMap::new();
+            for &pid in source_pack_ids {
+                if let Some(&sz) = st.pack_sizes.get(&pid) {
+                    source_bytes = source_bytes.saturating_add(sz);
+                }
+                if let Some(entries) = st.pack_chunks.get(&pid) {
+                    for &(addr, _off, _len) in entries {
+                        if live_chunks.contains(&addr) {
+                            unique.entry(addr).or_insert(pid);
+                        }
+                    }
+                }
+            }
+            if unique.is_empty() {
+                return Ok(None);
+            }
+            let new_pid = st.next_pack_id;
+            let next_pid = new_pid
+                .checked_add(1)
+                .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
+            let mut copy_list = Vec::with_capacity(unique.len());
+            for (addr, _src_pid) in unique {
+                let loc = st.chunks.get(&addr).copied().ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Corrupt,
+                        "live chunk missing from local tier index during compaction (INV-6)",
+                    )
+                })?;
+                copy_list.push((addr, loc));
+            }
+            // Reserve new_pid strictly before releasing `st` so concurrent flushes never collide.
+            st.next_pack_id = next_pid;
+            (source_bytes, copy_list, new_pid, next_pid)
+        };
+
+        let mut builder = PackBuilder::new(self.dataset_id, new_pack_id);
+        for (addr, loc) in &to_copy {
+            let len = usize::try_from(loc.length)
+                .map_err(|_| Error::new(ErrorKind::Corrupt, "chunk length overflows usize"))?;
+            let env = self.backend.read_pack_range(loc.pack_id, loc.offset, len)?;
+            if !ct_eq(chunk_address(&env).as_bytes(), addr.as_bytes()) {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "live chunk failed BLAKE3 check during compaction (INV-6)",
+                ));
+            }
+            builder.push(&env)?;
+        }
+        let (bytes, idx) = builder.finish()?;
+        let new_len = bytes.len() as u64;
+        if new_len >= source_bytes {
+            return Ok(None);
+        }
+
+        if let Err(e) = self
+            .backend
+            .write_pack(new_pack_id, &bytes)
+            .and_then(|()| self.backend.sync_pack(new_pack_id))
+            .and_then(|()| self.backend.sync_dir())
+        {
+            let mut st = self.lock()?;
+            st.failed = true;
+            return Err(e);
+        }
+
+        let live_count = idx.len();
+        let mut st = self.lock()?;
+        st.sealed_bytes = st.sealed_bytes.saturating_add(new_len);
+        st.pack_ids.push(new_pack_id);
+        st.pack_sizes.insert(new_pack_id, new_len);
+        st.next_pack_id = st.next_pack_id.max(next_pack_id);
+        let mut summary = Vec::with_capacity(idx.len());
+        for (addr, span) in idx {
+            summary.push((addr, span.offset, span.length));
+            st.chunks.insert(
+                addr,
+                LocatedChunk {
+                    pack_id: new_pack_id,
+                    offset: span.offset,
+                    length: span.length,
+                },
+            );
+        }
+        st.pack_chunks.insert(new_pack_id, summary);
+        Ok(Some(CompactedLocalPack {
+            new_pack_id,
+            byte_len: new_len,
+            source_pack_ids: source_pack_ids.to_vec(),
+            live_chunks: live_count,
+        }))
+    }
+
+    /// Removes sealed local packs and rebuilds `chunks` from surviving packs so shared chunk
+    /// addresses remain reachable (`WP-2.2b`, `INV-7`). Returns reclaimed bytes.
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly` if failed; backend I/O errors (which trip the sticky latch).
+    pub fn remove_packs(&self, pack_ids: &[u64]) -> Result<u64> {
+        if pack_ids.is_empty() {
+            return Ok(0);
+        }
+        let remove_set: BTreeSet<u64> = pack_ids.iter().copied().collect();
+        let mut st = self.lock()?;
+        if st.failed {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "local tier has failed (INV-2)",
+            ));
+        }
+        let mut reclaimed = 0u64;
+        let mut removed_any = false;
+        for &pid in &remove_set {
+            match self.backend.remove_pack(pid) {
+                Ok(()) => {
+                    removed_any = true;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    st.failed = true;
+                    return Err(e);
+                }
+            }
+            if let Some(sz) = st.pack_sizes.remove(&pid) {
+                reclaimed = reclaimed.saturating_add(sz);
+            }
+            st.pack_chunks.remove(&pid);
+        }
+        if removed_any && let Err(e) = self.backend.sync_dir() {
+            st.failed = true;
+            return Err(e);
+        }
+        st.pack_ids.retain(|pid| !remove_set.contains(pid));
+        st.sealed_bytes = st.pack_sizes.values().copied().sum();
+        // Rebuild `chunks` strictly in memory while still holding `st` so concurrent reads never
+        // observe a deleted pack id (G2 Important #4).
+        let mut rebuilt = BTreeMap::new();
+        for &pid in &st.pack_ids {
+            if let Some(entries) = st.pack_chunks.get(&pid) {
+                for &(addr, offset, length) in entries {
+                    rebuilt.insert(
+                        addr,
+                        LocatedChunk {
+                            pack_id: pid,
+                            offset,
+                            length,
+                        },
+                    );
+                }
+            }
+        }
+        st.chunks = rebuilt;
+        Ok(reclaimed)
+    }
+
+    /// Removes every sealed pack file from this local tier and clears in-memory state (`WP-2.2b`
+    /// dataset purge). Returns `(packs_removed, bytes_reclaimed)`.
+    ///
+    /// # Errors
+    ///
+    /// Backend I/O errors removing packs or syncing the directory.
+    pub fn purge_all(&self) -> Result<(usize, u64)> {
+        let mut st = self.lock()?;
+        let ids = self.backend.list_packs()?;
+        let mut removed = 0usize;
+        let mut reclaimed = 0u64;
+        for pid in ids {
+            if let Some(sz) = st.pack_sizes.remove(&pid) {
+                reclaimed = reclaimed.saturating_add(sz);
+            } else if let Ok(bytes) = self.backend.read_pack(pid) {
+                reclaimed = reclaimed.saturating_add(bytes.len() as u64);
+            }
+            match self.backend.remove_pack(pid) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    st.failed = true;
+                    return Err(e);
+                }
+            }
+        }
+        if removed > 0
+            && let Err(e) = self.backend.sync_dir()
+        {
+            st.failed = true;
+            return Err(e);
+        }
+        st.pack_ids.clear();
+        st.pack_sizes.clear();
+        st.pack_chunks.clear();
+        st.chunks.clear();
+        st.pending.clear();
+        st.pending_bytes = 0;
+        st.sealed_bytes = 0;
+        Ok((removed, reclaimed))
+    }
+
     /// Number of distinct sealed + pending chunks.
     ///
     /// # Errors
@@ -910,5 +1195,41 @@ mod tests {
         backend.crash(SimObjectCrashMode::PowerLoss).unwrap();
         assert_eq!(backend.list_packs().unwrap(), vec![2]);
         assert_eq!(backend.read_pack(2).unwrap(), b"synced-data");
+    }
+
+    #[test]
+    fn local_tier_compaction_remove_overlap_and_purge() {
+        let backend = SimObject::new();
+        let tier = LocalTier::open(backend, DS, 64 << 10, 1024).unwrap();
+        let a = tier.stage_chunk(vec![0x11; 400]).unwrap();
+        let b = tier.stage_chunk(vec![0x22; 400]).unwrap();
+        tier.sync().unwrap();
+        let c = tier.stage_chunk(vec![0x33; 400]).unwrap();
+        let d = tier.stage_chunk(vec![0x44; 400]).unwrap();
+        tier.sync().unwrap();
+
+        let p_ids = tier.pack_ids().unwrap();
+        assert_eq!(p_ids.len(), 2);
+        let live = BTreeSet::from([a, c]);
+        let comp = tier
+            .stage_compacted_pack(&p_ids, &live)
+            .unwrap()
+            .expect("compaction should reclaim dead chunks");
+        assert_eq!(comp.live_chunks, 2);
+        assert_eq!(comp.source_pack_ids, p_ids);
+
+        // Old packs removed; live chunks still readable from new pack.
+        let reclaimed = tier.remove_packs(&p_ids).unwrap();
+        assert!(reclaimed > comp.byte_len);
+        assert_eq!(tier.get_chunk(a).unwrap(), vec![0x11; 400]);
+        assert_eq!(tier.get_chunk(c).unwrap(), vec![0x33; 400]);
+        assert!(!tier.has_chunk(b));
+        assert!(!tier.has_chunk(d));
+
+        let (purged, pbytes) = tier.purge_all().unwrap();
+        assert_eq!(purged, 1);
+        assert_eq!(pbytes, comp.byte_len);
+        assert_eq!(tier.used_bytes().unwrap(), 0);
+        assert_eq!(tier.chunk_count().unwrap(), 0);
     }
 }

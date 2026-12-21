@@ -38,6 +38,7 @@
 
 mod applier;
 mod apply;
+mod gc;
 mod ops;
 mod overlay;
 mod perm;
@@ -58,6 +59,7 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{GroupCommit, JournalOptions, RecoveryReport};
 use nerofs_metadata::engine::MetadataEngine;
 use nerofs_metadata::schema::InodeRecord;
+use nerofs_storage::object::gc::GcTracker;
 
 pub use nerofs_metadata::schema::FileType;
 
@@ -471,8 +473,12 @@ struct Inner<E, D: JournalDir, S> {
     last_lsn: AtomicU64,
     failures: Failures,
     applier: Mutex<ApplierState>,
-    /// Serializes concurrent `Vfs::drain_remote` calls so `W` advances monotonically.
+    /// Serializes concurrent `Vfs::drain_remote` and `Vfs::run_gc` calls so `W` advances
+    /// monotonically and GC never races drain.
     drain_lock: Mutex<()>,
+    /// In-memory monotonic grace-period tracker (`T-O6`, `WP-2.2b`). Resets conservatively on
+    /// dataset reopen.
+    gc_tracker: Mutex<GcTracker>,
     control: Mutex<Control>,
     /// Signals the applier thread (work, stop).
     wake: Condvar,

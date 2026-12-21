@@ -14,9 +14,11 @@
 //! - [`remote`]: `RemoteStore` trait, `S3Config`/`RemoteSecret`, and `SimRemote` (`T-C5`).
 //! - [`cache`]: bounded deterministic `ChunkReadCache` with sequential prefetch tracking.
 //! - [`remote_tier`]: `HealthGate` offline mode, `RemoteCatalog`, and `RemoteBridge` (`INV-5`).
+//! - [`gc`]: GC policy, monotonic grace-period tracker (`T-O6`), hold registry, and reports.
 
 pub mod cache;
 pub mod cdc;
+pub mod gc;
 pub mod manifest;
 pub mod pack;
 pub mod remote;
@@ -28,6 +30,11 @@ pub mod tier;
 
 pub use cache::{CacheStats, ChunkReadCache};
 pub use cdc::{ChunkPolicy, FastCdc};
+pub use gc::{
+    CarveHoldGuard, DEFAULT_COMPACTION_DEAD_RATIO_PCT, DEFAULT_GC_GRACE,
+    DEFAULT_MAX_ORPHAN_RECLAIM_PER_PASS, DrainHoldGuard, GcCandidate, GcHolds, GcPolicy, GcReport,
+    GcTracker, OrphanObject, PurgeReport, ReconcileReport,
+};
 pub use manifest::{
     Extent, ExtentKind, HASH_ALG_BLAKE3, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_VERSION,
     Manifest, ReadSpan, TAG_ALG_BLAKE3_KEYED,
@@ -45,7 +52,7 @@ pub use remote::{RemoteFault, SimRemote, StoredVersion};
 pub use remote_object::{
     MIN_INNER_PACK_LEN, REMOTE_FOOTER_LEN, REMOTE_OBJECT_MAGIC, REMOTE_OBJECT_VERSION,
     RemoteObjectFooter, encode_remote_object, encode_remote_object_with_index, parse_remote_footer,
-    remote_object_key, verify_remote_object_bytes,
+    parse_remote_object_key, remote_dataset_prefix, remote_object_key, verify_remote_object_bytes,
 };
 pub use remote_tier::{
     DEFAULT_OFFLINE_COOLDOWN, DrainedPack, HealthGate, RemoteBridge, RemoteCatalog,
@@ -53,6 +60,6 @@ pub use remote_tier::{
 };
 #[cfg(feature = "s3")]
 pub use s3::S3RemoteStore;
-pub use tier::{FsPackBackend, LocalTier, PackBackend};
+pub use tier::{CompactedLocalPack, FsPackBackend, LocalPackSummary, LocalTier, PackBackend};
 #[cfg(any(test, feature = "test-util"))]
 pub use tier::{SimObject, SimObjectCrashMode};

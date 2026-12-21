@@ -63,9 +63,15 @@
 //! rewrites every page that was dirtied after the last good sync, so no page of unknown
 //! durability survives into steady operation.
 
-use nerofs_core::Result;
-use nerofs_core::id::InodeId;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use nerofs_core::id::{ChunkAddress, DatasetId, InodeId};
+use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::RemotePackMeta;
+use nerofs_storage::object::gc::GcHolds;
+use nerofs_storage::object::remote_tier::RemoteBridge;
+use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary};
 
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
@@ -223,6 +229,106 @@ pub trait DataStore: Send + Sync {
     /// the local sticky failure latch); `Corrupt` if remote verification fails.
     fn drain_remote(&self) -> Result<Vec<RemotePackMeta>> {
         Ok(Vec::new())
+    }
+
+    /// Applies GC/compaction updates to the in-memory remote catalog strictly AFTER
+    /// `Record::RemoteGc` has been durably applied (`WP-2.2b`, `INV-7`).
+    ///
+    /// # Errors
+    ///
+    /// Lock or catalog errors.
+    fn apply_remote_gc(
+        &self,
+        _added: Vec<RemotePackMeta>,
+        _removed_pack_ids: Vec<u64>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Shared GC hold registry for open-unlinked, snapshot, carve, and drain pins (`WP-2.2b`).
+    fn gc_holds(&self) -> Option<Arc<GcHolds>> {
+        None
+    }
+
+    /// Returns the union of all chunk addresses referenced by committed manifests (`WP-2.2b`).
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    fn live_chunk_addresses(&self) -> Result<BTreeSet<ChunkAddress>> {
+        Ok(BTreeSet::new())
+    }
+
+    /// Returns sealed local pack summaries for GC mark-and-sweep and compaction (`WP-2.2b`).
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    fn local_pack_summaries(&self) -> Result<Vec<LocalPackSummary>> {
+        Ok(Vec::new())
+    }
+
+    /// Stages a copy-before-delete compacted local pack containing live chunks (`WP-2.2b`).
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly`, `Corrupt`, or backend I/O errors.
+    fn stage_compacted_local_pack(
+        &self,
+        _source_pack_ids: &[u64],
+        _live_chunks: &BTreeSet<ChunkAddress>,
+    ) -> Result<Option<CompactedLocalPack>> {
+        Ok(None)
+    }
+
+    /// Uploads and `INV-5`-verifies a single sealed local pack to the remote tier (`WP-2.2b`).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` when no remote tier is attached; `Unavailable` or `Corrupt` on failure.
+    fn upload_remote_pack(&self, _pack_id: u64) -> Result<RemotePackMeta> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "remote tier is not configured",
+        ))
+    }
+
+    /// Removes sealed local packs and returns reclaimed bytes (`WP-2.2b`).
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly` or backend I/O errors.
+    fn remove_local_packs(&self, _pack_ids: &[u64]) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// Borrows the attached [`RemoteBridge`], if any (`WP-2.2b`).
+    fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {
+        None
+    }
+
+    /// Returns the dataset id owned by this object store, if applicable (`WP-2.2b`).
+    fn dataset_id(&self) -> Option<DatasetId> {
+        None
+    }
+
+    /// Deletes all remote objects owned by this dataset (`WP-2.2b` purge).
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if the remote tier is offline; backend I/O errors.
+    fn purge_remote(&self) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// Deletes all local pack/data files owned by this dataset (`WP-2.2b` purge).
+    /// Returns `(entries_removed, bytes_reclaimed)`.
+    ///
+    /// # Errors
+    ///
+    /// Backend I/O errors.
+    fn purge_local(&self) -> Result<(usize, u64)> {
+        Ok((0, 0))
     }
 }
 
@@ -680,6 +786,20 @@ mod sim {
                 free_files: FILES.saturating_sub(count),
                 avail_files: FILES.saturating_sub(count),
             })
+        }
+
+        fn purge_local(&self) -> Result<(usize, u64)> {
+            let mut s = self.lock()?;
+            let mut removed = 0usize;
+            let mut reclaimed = 0u64;
+            for f in s.files.values() {
+                if f.exists {
+                    removed += 1;
+                    reclaimed = reclaimed.saturating_add(f.current.len() as u64);
+                }
+            }
+            s.files.clear();
+            Ok((removed, reclaimed))
         }
 
         fn create_empty(&self, id: InodeId) -> Result<()> {
