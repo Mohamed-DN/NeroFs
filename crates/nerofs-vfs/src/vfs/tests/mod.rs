@@ -28,6 +28,7 @@ mod remote;
 mod unit;
 mod v2;
 mod wp24a;
+mod wp24b;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

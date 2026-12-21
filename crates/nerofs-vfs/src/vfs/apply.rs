@@ -15,14 +15,17 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FileType, InodeRecord, RemotePackMeta, alloc_key, carved_key, checkpoint_key, cookie_key,
-    decode_drained_lsn, decode_limit, drained_key, encode_carved_lsn, encode_data_lsn, format_key,
-    manifest_key, open_meta_value, orphan_key, remote_pack_key, xattr_range,
+    FileType, FormatRecord, INCOMPAT_CASEFOLD_INDEX, InodeRecord, PREFIX_COOKIE, ProfileRecord,
+    RemotePackMeta, UNICODE_CASEFOLD_VERSION, all_casefold_range, alloc_key, carved_key,
+    casefold_key, checkpoint_key, cookie_key, decode_drained_lsn, decode_limit, drained_key,
+    encode_carved_lsn, encode_data_lsn, encrypted_casefold_key, fold_name_bytes, format_key,
+    manifest_key, open_meta_value, orphan_key, parse_cookie_key, profile_key, remote_pack_key,
+    seal_domain_name, xattr_range,
 };
 
 use super::overlay::{
-    DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_dirent,
-    get_inode,
+    DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_casefold_entry,
+    get_dirent, get_inode,
 };
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
@@ -118,6 +121,19 @@ fn require_links(stored: &InodeRecord, survivor: Option<&InodeRecord>, what: &st
     }
 }
 
+fn is_casefold_active<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<bool> {
+    let key = profile_key();
+    let Some(raw) = r.get(&key)? else {
+        return Ok(false);
+    };
+    let plain = if let Some(c) = crypto {
+        open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &raw)?
+    } else {
+        raw
+    };
+    Ok(ProfileRecord::decode(&plain)?.profile.uses_casefold())
+}
+
 /// Checks the state-dependent preconditions of `rec` against the state before it (R-1.5-12).
 ///
 /// # Errors
@@ -138,6 +154,30 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
             require(
                 get_inode(r, InodeId::ROOT, crypto)?.is_none(),
                 "INIT over an existing root",
+            )
+        }
+        Record::SetProfile {
+            profile,
+            unicode_version,
+            format,
+        } => {
+            let current_raw = r
+                .get(&format_key())?
+                .ok_or_else(|| violated("SET_PROFILE on an uninitialised dataset"))?;
+            let current = FormatRecord::decode(&current_raw)?;
+            require(
+                format.dataset == current.dataset
+                    && format.default_domain == current.default_domain
+                    && format.stamp.version == current.stamp.version
+                    && format.stamp.ro_compat == current.stamp.ro_compat
+                    && (format.stamp.incompat & !INCOMPAT_CASEFOLD_INDEX)
+                        == (current.stamp.incompat & !INCOMPAT_CASEFOLD_INDEX),
+                "SET_PROFILE alters immutable format record fields",
+            )?;
+            require(
+                format.has_casefold() == profile.uses_casefold()
+                    && *unicode_version == UNICODE_CASEFOLD_VERSION,
+                "SET_PROFILE format flag or Unicode version mismatch",
             )
         }
         Record::Alloc { limit } => {
@@ -225,6 +265,12 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 "parent of a new entry is not a directory",
             )?;
             require_free(r, e.parent, dom, ep, &e.name, e.cookie, crypto)?;
+            if is_casefold_active(r, crypto)? {
+                require(
+                    get_casefold_entry(r, e.parent, dom, ep, &e.name, crypto)?.is_none(),
+                    "new entry collides in casefold index",
+                )?;
+            }
             require(
                 get_inode(r, e.child, crypto)?.is_none(),
                 "new inode already exists",
@@ -238,6 +284,12 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 "parent of a new entry is not a directory",
             )?;
             require_free(r, e.parent, dom, ep, &e.name, e.cookie, crypto)?;
+            if is_casefold_active(r, crypto)? {
+                require(
+                    get_casefold_entry(r, e.parent, dom, ep, &e.name, crypto)?.is_none(),
+                    "LINK collides in casefold index",
+                )?;
+            }
             let stored = get_inode(r, e.target, crypto)?;
             require(
                 stored.is_some_and(|s| {
@@ -342,10 +394,88 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                         )
                     }
                 }
-                None => require(
-                    get_dirent(r, e.dst_dir, ddom, dep, &e.dst_name, crypto)?.is_none(),
-                    "rename destination exists but the record replaces nothing",
-                ),
+                None => {
+                    require(
+                        get_dirent(r, e.dst_dir, ddom, dep, &e.dst_name, crypto)?.is_none(),
+                        "rename destination exists but the record replaces nothing",
+                    )?;
+                    if is_casefold_active(r, crypto)?
+                        && let Some(existing_spelling) =
+                            get_casefold_entry(r, e.dst_dir, ddom, dep, &e.dst_name, crypto)?
+                    {
+                        let same_case_only =
+                            e.src_dir == e.dst_dir && existing_spelling == e.src_name;
+                        require(
+                            same_case_only,
+                            "rename destination collides in casefold index",
+                        )?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Record::CasefoldRename {
+            rename: e,
+            replaced_name,
+        } => {
+            let (sdom, sep) = require_dir(r, e.src_dir, crypto, "rename source directory")?;
+            let (ddom, dep) = require_dir(r, e.dst_dir, crypto, "rename destination directory")?;
+            require(
+                is_casefold_active(r, crypto)?,
+                "CASEFOLD_RENAME on a non-casefold dataset",
+            )?;
+            require_entry(
+                r,
+                e.src_dir,
+                sdom,
+                sep,
+                &e.src_name,
+                e.moved,
+                e.entry_type,
+                e.src_cookie,
+                crypto,
+                "casefold rename source entry",
+            )?;
+            require(
+                r.get(&cookie_key(e.dst_dir, e.dst_cookie))?.is_none(),
+                "casefold rename destination cookie is already used",
+            )?;
+            require(
+                get_dirent(r, e.dst_dir, ddom, dep, &e.dst_name, crypto)?.is_none(),
+                "casefold rename destination spelling already exists",
+            )?;
+            require(
+                get_casefold_entry(r, e.dst_dir, ddom, dep, &e.dst_name, crypto)?.as_deref()
+                    == Some(replaced_name.as_slice()),
+                "casefold rename index does not point to replaced_name",
+            )?;
+            let rep = e
+                .replaced
+                .as_ref()
+                .ok_or_else(|| violated("CASEFOLD_RENAME without replaced entry"))?;
+            let stored = require_entry(
+                r,
+                e.dst_dir,
+                ddom,
+                dep,
+                replaced_name,
+                rep.id,
+                rep.file_type,
+                rep.cookie,
+                crypto,
+                "casefold rename replaced entry",
+            )?;
+            if rep.file_type == FileType::Directory {
+                require(
+                    !super::overlay::has_entries(r, rep.id)?,
+                    "casefold rename replaces a directory with entries",
+                )
+            } else {
+                require_links(
+                    &stored,
+                    rep.survivor.as_ref(),
+                    "CASEFOLD_RENAME link count differs",
+                )
             }
         }
         Record::Setattr(e) => {
@@ -384,6 +514,12 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 e.child_inode.domain_id == dom && e.child_inode.key_epoch == ep,
                 "MKNOD child domain/epoch does not match parent",
             )?;
+            if is_casefold_active(r, crypto)? {
+                require(
+                    get_casefold_entry(r, e.parent, dom, ep, &e.name, crypto)?.is_none(),
+                    "MKNOD collides in casefold index",
+                )?;
+            }
             require(
                 get_inode(r, e.child, crypto)?.is_none(),
                 "new special file inode already exists",
@@ -487,6 +623,85 @@ fn apply_delete_all_xattrs<W: WriteTxn>(w: &mut W, ino: InodeId) -> Result<()> {
     Ok(())
 }
 
+/// Clears (and optionally rebuilds) the casefold index `C` inside the current write transaction
+/// using bounded 1024-row batches (`WP-2.4b`, `PC-14`).
+fn apply_rebuild_casefold_index<W: WriteTxn>(
+    w: &mut W,
+    enable: bool,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let (start, end) = all_casefold_range();
+    let s = match &start {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    let e = match &end {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    loop {
+        let rows = w.range(s, e, 1024)?;
+        if rows.is_empty() {
+            break;
+        }
+        for (k, _) in rows {
+            w.delete(&k)?;
+        }
+    }
+    if !enable {
+        return Ok(());
+    }
+    let end_r = [PREFIX_COOKIE + 1];
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let rs = match &cursor {
+            None => Bound::Included(&[PREFIX_COOKIE][..]),
+            Some(c) => Bound::Excluded(c.as_slice()),
+        };
+        let rows = w.range(rs, Bound::Excluded(&end_r[..]), 1024)?;
+        if rows.is_empty() {
+            break;
+        }
+        cursor = rows.last().map(|(k, _)| k.clone());
+        for (k, val) in rows {
+            let (parent, _cookie) = parse_cookie_key(&k)?;
+            let parent_inode = get_inode(w, parent, crypto)?
+                .ok_or_else(|| violated("cookie index references missing parent directory"))?;
+            let ce = decode_cookie_entry(&val, parent, parent_inode.domain_id, crypto)?;
+            let folded = fold_name_bytes(&ce.name)
+                .map_err(|_| violated("non-UTF-8 entry name during casefold rebuild"))?;
+            if let Some(c) = crypto {
+                let sub = c.domain_subkeys(parent_inode.domain_id, parent_inode.key_epoch)?;
+                let ckey = encrypted_casefold_key(parent, &sub.name, &folded);
+                if w.get(&ckey)?.is_some() {
+                    return Err(violated("duplicate casefold key during index rebuild"));
+                }
+                let cval = c.with_rng(|rng| {
+                    seal_domain_name(
+                        &sub.name,
+                        c.dataset_id(),
+                        parent_inode.domain_id,
+                        parent_inode.key_epoch,
+                        parent,
+                        &ce.name,
+                        rng,
+                    )
+                })?;
+                w.put(&ckey, &cval)?;
+            } else {
+                let ckey = casefold_key(parent, &folded)?;
+                if w.get(&ckey)?.is_some() {
+                    return Err(violated("duplicate casefold key during index rebuild"));
+                }
+                w.put(&ckey, &ce.name)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Applies precomputed KV mutations into `w`.
 pub(crate) fn apply_kvs<W: WriteTxn>(w: &mut W, kvs: &[super::overlay::Kv]) -> Result<()> {
     for (k, v) in kvs {
@@ -508,12 +723,18 @@ pub(crate) fn apply_engine<W: WriteTxn>(
     rec: &Record,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
+    let mut casefold = is_casefold_active(w, crypto)?;
     for eff in engine_effects(rec) {
-        if let EngineEffect::DeleteAllXattrs(ino) = eff {
-            apply_delete_all_xattrs(w, ino)?;
-        } else {
-            let kvs = effect_kvs(&eff, crypto)?;
-            apply_kvs(w, &kvs)?;
+        match eff {
+            EngineEffect::DeleteAllXattrs(ino) => apply_delete_all_xattrs(w, ino)?,
+            EngineEffect::RebuildCasefoldIndex(enable) => {
+                apply_rebuild_casefold_index(w, enable, crypto)?;
+                casefold = enable;
+            }
+            _ => {
+                let kvs = effect_kvs(&eff, crypto, casefold)?;
+                apply_kvs(w, &kvs)?;
+            }
         }
     }
     Ok(())
@@ -591,8 +812,16 @@ where
             fail(cause, e)
         })?;
         for eff in engine_effects(&p.record) {
-            if let EngineEffect::DeleteAllXattrs(ino) = eff {
-                apply_delete_all_xattrs(&mut w, ino).map_err(|e| fail(FailureCause::Engine, e))?;
+            match eff {
+                EngineEffect::DeleteAllXattrs(ino) => {
+                    apply_delete_all_xattrs(&mut w, ino)
+                        .map_err(|e| fail(FailureCause::Engine, e))?;
+                }
+                EngineEffect::RebuildCasefoldIndex(enable) => {
+                    apply_rebuild_casefold_index(&mut w, enable, inner.crypto.as_deref())
+                        .map_err(|e| fail(FailureCause::Engine, e))?;
+                }
+                _ => {}
             }
         }
         apply_kvs(&mut w, &p.kvs).map_err(|e| fail(FailureCause::Engine, e))?;

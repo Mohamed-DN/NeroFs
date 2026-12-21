@@ -18,6 +18,9 @@ test-util = ["nerofs-core/test-util"]
 nerofs-core = { path = "../nerofs-core" }
 # Production metadata engine chosen by the WP-1.3b spike (ADR-0004 amendment).
 redb = "5.0.0"
+# Pinned Unicode 18.0 NFD normalization and simple case folding (ADR-0015, Q2-18).
+icu_casemap = "=2.4.0"
+icu_normalizer = "=2.4.0"
 
 [dev-dependencies]
 nerofs-core = { path = "../nerofs-core", features = ["test-util"] }

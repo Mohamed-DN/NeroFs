@@ -15,14 +15,15 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::ReadTxn;
 use nerofs_metadata::schema::{
     FileType, InodeRecord, MAX_XATTR_TOTAL_PER_INODE, MAX_XATTR_VALUE_LEN, Mode, NameUse,
-    XattrNamespace, XattrValue, canonical_xattr_name, encrypted_xattr_key, open_domain_xattr,
-    orphan_key, parse_xattr_key, validate_name, xattr_key, xattr_range,
+    SmbNameCheck, XattrNamespace, XattrValue, canonical_xattr_name, encrypted_xattr_key,
+    is_smb_representable, open_domain_xattr, orphan_key, parse_xattr_key, validate_name, xattr_key,
+    xattr_range,
 };
 
 use super::ops::{
     bump, check_data_file, corrupt, dir_inode, map_state_conflict, next_cookie, stale, touch_dir,
 };
-use super::overlay::{get_dirent, get_inode};
+use super::overlay::{get_inode, resolve_dirent};
 use super::{Attr, Vfs, perm};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
@@ -242,8 +243,27 @@ where
                     "search permission denied on the directory",
                 )?;
                 validate_name(name, NameUse::NewName)?;
+                if self.profile().rejects_windows_illegal()
+                    && let SmbNameCheck::Unrepresentable(reason) = is_smb_representable(name)
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidArgument,
+                        format!("name is not allowed in windows profile (PC-16): {reason:?}"),
+                    ));
+                }
                 Mode::new(mode)?;
-                if get_dirent(v, dir, parent.domain_id, parent.key_epoch, name, crypto)?.is_some() {
+                let casefold = self.profile().uses_casefold();
+                if resolve_dirent(
+                    v,
+                    dir,
+                    parent.domain_id,
+                    parent.key_epoch,
+                    name,
+                    crypto,
+                    casefold,
+                )?
+                .is_some()
+                {
                     return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
                 }
                 perm::require(

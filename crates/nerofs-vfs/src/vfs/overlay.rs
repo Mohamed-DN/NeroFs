@@ -25,10 +25,12 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
 use nerofs_metadata::schema::{
     CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord, XattrValue,
-    alloc_key, checkpoint_key, cookie_key, dirent_key, domain_key, drained_key, encode_data_lsn,
-    encode_drained_lsn, encode_limit, encrypted_dirent_key, encrypted_xattr_key, format_key,
-    inode_key, open_domain_name, open_domain_symlink, open_meta_value, orphan_key, remote_pack_key,
-    seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value, xattr_key,
+    alloc_key, casefold_key, checkpoint_key, cookie_key, dirent_key, domain_key, drained_key,
+    encode_data_lsn, encode_drained_lsn, encode_limit, encrypted_casefold_key,
+    encrypted_dirent_key, encrypted_xattr_key, fold_name_bytes, format_key, inode_key,
+    open_domain_name, open_domain_symlink, open_meta_value, orphan_key, profile_key,
+    remote_pack_key, seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
+    xattr_key,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -77,10 +79,17 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
             }
             _ => Vec::new(),
         },
+        Record::CasefoldRename { rename: e, .. } => match &e.replaced {
+            Some(rep) if rep.survivor.is_none() && rep.file_type == FileType::Regular => {
+                vec![DataOp::Remove(rep.id)]
+            }
+            _ => Vec::new(),
+        },
         Record::Setattr(e) if e.size_changed => vec![DataOp::Truncate(e.id, e.inode.size)],
         Record::Write(e) => vec![DataOp::Write(e.id, e.offset, &e.data)],
         Record::PunchHole(e) => vec![DataOp::PunchHole(e.id, e.offset, e.len)],
         Record::Init { .. }
+        | Record::SetProfile { .. }
         | Record::Alloc { .. }
         | Record::Mkdir(_)
         | Record::Symlink(_)
@@ -108,11 +117,28 @@ pub(crate) fn engine_effects(r: &Record) -> Vec<EngineEffect> {
 /// One engine key with its new value (`None` = delete).
 pub(crate) type Kv = (Vec<u8>, Option<Vec<u8>>);
 
-/// The keys and values (`None` = delete) of one engine effect: one, or two for a directory entry
-/// (the `D` key and its `R` cookie-index key).
-pub(crate) fn effect_kvs(e: &EngineEffect, crypto: Option<&DatasetCrypto>) -> Result<Vec<Kv>> {
+/// The keys and values (`None` = delete) of one engine effect: one, two for a directory entry
+/// (the `D` key and its `R` cookie-index key), or three when `casefold` maintains `C`.
+pub(crate) fn effect_kvs(
+    e: &EngineEffect,
+    crypto: Option<&DatasetCrypto>,
+    casefold: bool,
+) -> Result<Vec<Kv>> {
     Ok(match e {
         EngineEffect::PutFormat(v) => vec![(format_key(), Some(v.clone()))],
+        EngineEffect::PutProfile(v) => {
+            let key = profile_key();
+            let val = if let Some(c) = crypto {
+                c.with_rng(|rng| {
+                    seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, v, rng)
+                })?
+            } else {
+                v.clone()
+            };
+            vec![(key, Some(val))]
+        }
+        // Range rebuild/clear handled inside `apply.rs` on the write txn.
+        EngineEffect::RebuildCasefoldIndex(_) => Vec::new(),
         EngineEffect::PutDomain(dom, v) => {
             let key = domain_key(*dom);
             let val = if let Some(c) = crypto {
@@ -268,10 +294,16 @@ pub(crate) fn effect_kvs(e: &EngineEffect, crypto: Option<&DatasetCrypto>) -> Re
                     file_type,
                     enc_name,
                 };
-                vec![
+                let mut out = vec![
                     (dkey, Some(dirent.encode())),
                     (cookie_key(*parent, *cookie), Some(entry.encode())),
-                ]
+                ];
+                if casefold {
+                    let folded = fold_name_bytes(name)?;
+                    let ckey = encrypted_casefold_key(*parent, &sub.name, &folded);
+                    out.push((ckey, Some(entry.enc_name)));
+                }
+                out
             } else {
                 let dirent = Dirent {
                     child: *child,
@@ -283,10 +315,15 @@ pub(crate) fn effect_kvs(e: &EngineEffect, crypto: Option<&DatasetCrypto>) -> Re
                     file_type,
                     name: name.clone(),
                 };
-                vec![
+                let mut out = vec![
                     (dirent_key(*parent, name)?, Some(dirent.encode().to_vec())),
                     (cookie_key(*parent, *cookie), Some(entry.encode())),
-                ]
+                ];
+                if casefold {
+                    let folded = fold_name_bytes(name)?;
+                    out.push((casefold_key(*parent, &folded)?, Some(name.clone())));
+                }
+                out
             }
         }
         EngineEffect::DeleteDirent {
@@ -296,13 +333,24 @@ pub(crate) fn effect_kvs(e: &EngineEffect, crypto: Option<&DatasetCrypto>) -> Re
             name,
             cookie,
         } => {
-            let dkey = if let Some(c) = crypto {
+            if let Some(c) = crypto {
                 let sub = c.domain_subkeys(*parent_domain, *parent_key_epoch)?;
-                encrypted_dirent_key(*parent, &sub.name, name)
+                let dkey = encrypted_dirent_key(*parent, &sub.name, name);
+                let mut out = vec![(dkey, None), (cookie_key(*parent, *cookie), None)];
+                if casefold && let Ok(folded) = fold_name_bytes(name) {
+                    out.push((encrypted_casefold_key(*parent, &sub.name, &folded), None));
+                }
+                out
             } else {
-                dirent_key(*parent, name)?
-            };
-            vec![(dkey, None), (cookie_key(*parent, *cookie), None)]
+                let mut out = vec![
+                    (dirent_key(*parent, name)?, None),
+                    (cookie_key(*parent, *cookie), None),
+                ];
+                if casefold && let Ok(folded) = fold_name_bytes(name) {
+                    out.push((casefold_key(*parent, &folded)?, None));
+                }
+                out
+            }
         }
         EngineEffect::DeleteCookie { parent, cookie } => {
             vec![(cookie_key(*parent, *cookie), None)]
@@ -311,10 +359,14 @@ pub(crate) fn effect_kvs(e: &EngineEffect, crypto: Option<&DatasetCrypto>) -> Re
 }
 
 /// Computes all KV mutations for `record` once (avoiding re-encrypting on prune or apply).
-pub(crate) fn record_kvs(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<Vec<Kv>> {
+pub(crate) fn record_kvs(
+    record: &Record,
+    crypto: Option<&DatasetCrypto>,
+    casefold: bool,
+) -> Result<Vec<Kv>> {
     let mut kvs = Vec::new();
     for e in engine_effects(record) {
-        kvs.extend(effect_kvs(&e, crypto)?);
+        kvs.extend(effect_kvs(&e, crypto, casefold)?);
     }
     Ok(kvs)
 }
@@ -606,6 +658,82 @@ pub(crate) fn get_dirent<R: ReadTxn>(
             .map(|v| Dirent::decode(&v))
             .transpose()
     }
+}
+
+/// Looks up the exact stored entry name registered in the casefold index `C` for `name`
+/// (`WP-2.4b`, `PC-11`, `PC-12`). Returns `Ok(None)` if `name` is not valid UTF-8 or absent.
+pub(crate) fn get_casefold_entry<R: ReadTxn>(
+    r: &R,
+    parent: InodeId,
+    parent_domain: DomainId,
+    parent_key_epoch: KeyEpoch,
+    name: &[u8],
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<Vec<u8>>> {
+    let Ok(folded) = fold_name_bytes(name) else {
+        return Ok(None);
+    };
+    if let Some(c) = crypto {
+        let sub = c.domain_subkeys(parent_domain, parent_key_epoch)?;
+        let key = encrypted_casefold_key(parent, &sub.name, &folded);
+        let Some(raw) = r.get(&key)? else {
+            return Ok(None);
+        };
+        let ep = if raw.len() >= 12 {
+            KeyEpoch::from_be_bytes([raw[8], raw[9], raw[10], raw[11]])
+        } else {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "encrypted casefold value truncated",
+            ));
+        };
+        let vsub = c.domain_subkeys(parent_domain, ep)?;
+        let (_ep, stored_name) =
+            open_domain_name(&vsub.name, c.dataset_id(), parent_domain, parent, &raw)?;
+        Ok(Some(stored_name))
+    } else {
+        r.get(&casefold_key(parent, &folded)?)
+    }
+}
+
+/// Resolves `name` in `parent`, returning `(stored_spelling, dirent)`.
+/// When `casefold` is `true`, resolves via index `C` (`PC-11`, `PC-12`); a dangling `C` row
+/// whose `D` entry is missing returns `ErrorKind::Corrupt`.
+pub(crate) fn resolve_dirent<R: ReadTxn>(
+    r: &R,
+    parent: InodeId,
+    parent_domain: DomainId,
+    parent_key_epoch: KeyEpoch,
+    name: &[u8],
+    crypto: Option<&DatasetCrypto>,
+    casefold: bool,
+) -> Result<Option<(Vec<u8>, Dirent)>> {
+    if !casefold {
+        return Ok(
+            get_dirent(r, parent, parent_domain, parent_key_epoch, name, crypto)?
+                .map(|d| (name.to_vec(), d)),
+        );
+    }
+    let Some(stored_name) =
+        get_casefold_entry(r, parent, parent_domain, parent_key_epoch, name, crypto)?
+    else {
+        return Ok(None);
+    };
+    let d = get_dirent(
+        r,
+        parent,
+        parent_domain,
+        parent_key_epoch,
+        &stored_name,
+        crypto,
+    )?
+    .ok_or_else(|| {
+        Error::new(
+            ErrorKind::Corrupt,
+            "casefold index points to a missing directory entry",
+        )
+    })?;
+    Ok(Some((stored_name, d)))
 }
 
 /// Decodes a cookie-index value (`R` prefix), decrypting the name when `crypto` is `Some`.

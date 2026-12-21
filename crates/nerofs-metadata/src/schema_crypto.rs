@@ -339,6 +339,21 @@ pub fn parse_casefold_key(key: &[u8]) -> Result<(InodeId, &[u8])> {
     Ok((parent, r.rest))
 }
 
+/// Key range covering all casefold index entries of directory `parent` (`WP-2.4b`).
+#[must_use]
+pub fn casefold_range(parent: InodeId) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    prefix_u64_range(PREFIX_CASEFOLD, parent.get())
+}
+
+/// Key range covering every casefold index entry (`[C, D)`) across the dataset (`WP-2.4b`).
+#[must_use]
+pub fn all_casefold_range() -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    (
+        Bound::Included(vec![PREFIX_CASEFOLD]),
+        Bound::Excluded(vec![PREFIX_CASEFOLD + 1]),
+    )
+}
+
 /// Extended attribute key (plain): `X ‖ ino ‖ ns ‖ name`.
 ///
 /// # Errors

@@ -349,3 +349,27 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     (584,821 runs / 61 s, 0 crashes). Resolved all G2 findings
     (`plan/phase-2/reports/reviews/wp-2.4a-g2.md`). Verified on `nerofs-lab`: workspace 820/820,
     `s3` 71/71, `io-uring` 88/88 + 7/7, release `wp24a` 7/7 (0.01 s).
+- 2026-12-21 — Phase 2 WP-2.4b (semantic profiles `posix`/`windows`/`mixed`, Unicode 18.0
+  casefold/NFD index `C`, `ADR-0015`, `PC-10..PC-16`, `PC-88`, `TM-PT-05`):
+  - `nerofs-metadata`: added `profile` module (`SemanticProfile::{Posix, Windows, Mixed}`,
+    `ProfileRecord` stored under key `G` with `UNICODE_CASEFOLD_VERSION = 1800`, pinned
+    `icu_casemap = "=2.4.0"` + `icu_normalizer = "=2.4.0"` matching existing `icu_* 2.4.0` in
+    `Cargo.lock`), idempotent `fold_name_key`/`fold_name_bytes` (`NFD(simple_fold(NFD(s)))`),
+    `validate_utf16_name`, `is_smb_representable` (incl. trailing space before extension,
+    `CONIN$`/`CONOUT$`, superscript `COM`/`LPT` digits), reversible `smb_map_private_use`/
+    `smb_unmap_private_use`, `INCOMPAT_CASEFOLD_INDEX = 1 << 2`, and `casefold_range`/
+    `all_casefold_range`.
+  - `nerofs-vfs`: added `KIND_SET_PROFILE = 0x0120` and `KIND_CASEFOLD_RENAME = 0x0121`,
+    `EngineEffect::{PutProfile, RebuildCasefoldIndex}`, encrypted/plain `C` index maintenance in
+    `overlay`/`apply`/`recovery`, `resolve_dirent`, case-only and cross-case replacing renames
+    (preserving hard-link same-inode rename POSIX no-op semantics), `Vfs::profile()`,
+    `Vfs::lookup_smb_compat` (`PC-15`), `Vfs::directory_casefold_collisions`,
+    `Vfs::preflight_profile_switch`, and `Vfs::switch_profile` (serialized under mutation lock,
+    updating `Inner.profile` only after checkpoint succeeds). Updated `open_read_only` to preserve
+    post-applied state and decode `G` after encryption-mode/dataset/domain checks.
+  - Added `fuzz/fuzz_targets/name_rules.rs` (344,097 runs / 61 s, 0 crashes), fixed missing `rdev`
+    initializer in `fuzz/fuzz_targets/nfs3_args.rs`, and ran `vfs_record_v2_decode` (593,595 runs /
+    61 s, 0 crashes). Resolved all G2 findings (`plan/phase-2/reports/reviews/wp-2.4b-g2.md`).
+    Verified on `nerofs-lab`: workspace 832/832 (`nerofs-metadata` 45, `nerofs-vfs` 238 + 1
+    `gc_sigkill`), `s3` 71/71, `io-uring` 88/88 + 7/7, release `wp24b` 9/9 (0.02 s), headers 204 /
+    unsafe 194 (1 allow-listed) / crate-graph 10 ok, `cargo deny` root + fuzz ok.

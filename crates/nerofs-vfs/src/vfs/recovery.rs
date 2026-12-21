@@ -38,9 +38,9 @@
 //! record is skipped. The operator moves the dataset to a file system that takes the size, as
 //! for `ENOSPC` (OQ-5, R-1.5-10).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use crate::state::{StateConfig, StateManager};
@@ -54,15 +54,20 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FileType, FormatRecord, InodeRecord, Mode, PREFIX_MANIFEST, PREFIX_REMOTE_PACK, RemotePackMeta,
-    alloc_key, carved_key, checkpoint_key, decode_carved_lsn, decode_data_lsn, decode_drained_lsn,
-    decode_limit, drained_key, encode_limit, epoch_key, format_key, open_meta_value, orphan_range,
-    parse_orphan_key, parse_remote_pack_key,
+    FileType, FormatRecord, InodeRecord, Mode, PREFIX_COOKIE, PREFIX_MANIFEST, PREFIX_REMOTE_PACK,
+    ProfileRecord, RemotePackMeta, SemanticProfile, UNICODE_CASEFOLD_VERSION, all_casefold_range,
+    alloc_key, carved_key, casefold_key, checkpoint_key, decode_carved_lsn, decode_data_lsn,
+    decode_drained_lsn, decode_limit, drained_key, encode_limit, encrypted_casefold_key, epoch_key,
+    fold_name_bytes, format_key, open_meta_value, orphan_range, parse_cookie_key, parse_orphan_key,
+    parse_remote_pack_key, profile_key, seal_domain_name,
 };
 use nerofs_storage::object::gc::GcTracker;
 
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
-use super::overlay::{DataOp, Overlay, Pending, charged, data_ops, record_kvs};
+use super::overlay::{
+    DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
+    record_kvs,
+};
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
     VfsOptions, applier,
@@ -103,6 +108,8 @@ struct EngineStart {
     access: Option<Access>,
     /// The parsed format record when `F` is present.
     format: Option<FormatRecord>,
+    /// Raw stored bytes of metadata key `G` (decoded/decrypted after encryption checks in `open`).
+    profile_bytes: Option<Vec<u8>>,
     applied: Lsn,
     checkpoint: Lsn,
     carved: Lsn,
@@ -126,6 +133,7 @@ fn read_start<E: MetadataEngine>(engine: &E, dataset: DatasetId) -> Result<Engin
             (Some(access), Some(rec))
         }
     };
+    let profile_bytes = snap.get(&profile_key())?;
     let checkpoint = snap
         .get(&checkpoint_key())?
         .map(|b| decode_data_lsn(&b))
@@ -159,11 +167,126 @@ fn read_start<E: MetadataEngine>(engine: &E, dataset: DatasetId) -> Result<Engin
     Ok(EngineStart {
         access,
         format,
+        profile_bytes,
         applied,
         checkpoint,
         carved,
         drained,
     })
+}
+
+fn decode_start_profile(
+    format: Option<&FormatRecord>,
+    profile_bytes: Option<&[u8]>,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<(SemanticProfile, u16)> {
+    match profile_bytes {
+        None => {
+            if format.is_some_and(FormatRecord::has_casefold) {
+                return Err(corrupt(
+                    "format record has INCOMPAT_CASEFOLD_INDEX but profile key G is missing",
+                ));
+            }
+            Ok((SemanticProfile::Posix, UNICODE_CASEFOLD_VERSION))
+        }
+        Some(raw) => {
+            let plain = if let Some(c) = crypto {
+                open_meta_value(c.dataset_subkeys(), c.dataset_id(), &profile_key(), raw)?
+            } else {
+                raw.to_vec()
+            };
+            let prec = ProfileRecord::decode(&plain)?;
+            if format.is_some_and(|f| f.has_casefold() != prec.profile.uses_casefold()) {
+                return Err(corrupt(
+                    "profile key G disagrees with INCOMPAT_CASEFOLD_INDEX",
+                ));
+            }
+            Ok((prec.profile, prec.unicode_version))
+        }
+    }
+}
+
+/// Computes overlay KV updates for `RebuildCasefoldIndex(enable)` against a read-only view.
+fn rebuild_casefold_kvs<R: ReadTxn>(
+    view: &R,
+    enable: bool,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Vec<Kv>> {
+    let mut out = Vec::new();
+    let (start, end) = all_casefold_range();
+    let s = match &start {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    let e = match &end {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let rs = match &cursor {
+            None => s,
+            Some(k) => Bound::Excluded(k.as_slice()),
+        };
+        let rows = view.range(rs, e, 1024)?;
+        if rows.is_empty() {
+            break;
+        }
+        cursor = rows.last().map(|(k, _)| k.clone());
+        for (k, _) in rows {
+            out.push((k, None));
+        }
+    }
+    if !enable {
+        return Ok(out);
+    }
+    let mut seen = BTreeSet::new();
+    let end_r = [PREFIX_COOKIE + 1];
+    let mut r_cursor: Option<Vec<u8>> = None;
+    loop {
+        let rs = match &r_cursor {
+            None => Bound::Included(&[PREFIX_COOKIE][..]),
+            Some(k) => Bound::Excluded(k.as_slice()),
+        };
+        let rows = view.range(rs, Bound::Excluded(&end_r[..]), 1024)?;
+        if rows.is_empty() {
+            break;
+        }
+        r_cursor = rows.last().map(|(k, _)| k.clone());
+        for (k, val) in rows {
+            let (parent, _cookie) = parse_cookie_key(&k)?;
+            let parent_inode = get_inode(view, parent, crypto)?
+                .ok_or_else(|| corrupt("cookie index references missing parent directory"))?;
+            let ce = decode_cookie_entry(&val, parent, parent_inode.domain_id, crypto)?;
+            let folded = fold_name_bytes(&ce.name)
+                .map_err(|_| corrupt("non-UTF-8 entry name during casefold rebuild"))?;
+            let (ckey, cval) = if let Some(c) = crypto {
+                let sub = c.domain_subkeys(parent_inode.domain_id, parent_inode.key_epoch)?;
+                let ckey = encrypted_casefold_key(parent, &sub.name, &folded);
+                let cval = c.with_rng(|rng| {
+                    seal_domain_name(
+                        &sub.name,
+                        c.dataset_id(),
+                        parent_inode.domain_id,
+                        parent_inode.key_epoch,
+                        parent,
+                        &ce.name,
+                        rng,
+                    )
+                })?;
+                (ckey, cval)
+            } else {
+                (casefold_key(parent, &folded)?, ce.name)
+            };
+            if !seen.insert(ckey.clone()) {
+                return Err(corrupt("duplicate casefold key during index rebuild"));
+            }
+            out.push((ckey, Some(cval)));
+        }
+    }
+    Ok(out)
 }
 
 fn load_remote_packs_from_engine<E: MetadataEngine, S: DataStore>(
@@ -230,6 +353,14 @@ fn scan<D: JournalDir>(
                 removed.insert(e.victim, rec.lsn);
             }
             Record::Rename(e) => {
+                if let Some(rep) = &e.replaced
+                    && rep.survivor.is_none()
+                    && rep.file_type == FileType::Regular
+                {
+                    removed.insert(rep.id, rec.lsn);
+                }
+            }
+            Record::CasefoldRename { rename: e, .. } => {
                 if let Some(rep) = &e.replaced
                     && rep.survivor.is_none()
                     && rep.file_type == FileType::Regular
@@ -398,6 +529,7 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
     journal: &mut Journal<D>,
     dataset: DatasetId,
     default_domain: DomainId,
+    profile: SemanticProfile,
     clock: &dyn Clock,
     root_uid: u32,
     root_gid: u32,
@@ -444,7 +576,23 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
     check_preconditions(&w, &init, Lsn::new(1), crypto)?;
     apply_engine(&mut w, &init, crypto)?;
     w.set_applied_lsn(lsn)?;
-    w.commit(Commit::Lazy)
+    w.commit(Commit::Lazy)?;
+
+    if profile != SemanticProfile::Posix {
+        let sp = Record::SetProfile {
+            profile,
+            unicode_version: UNICODE_CASEFOLD_VERSION,
+            format: format.with_casefold(profile.uses_casefold()),
+        };
+        let (sk, spayload) = record::encode(&sp, crypto)?;
+        let slsn = journal.append(sk, &spayload, Durability::LocalDurable)?;
+        let mut sw = engine.write()?;
+        check_preconditions(&sw, &sp, slsn, crypto)?;
+        apply_engine(&mut sw, &sp, crypto)?;
+        sw.set_applied_lsn(slsn)?;
+        sw.commit(Commit::Lazy)?;
+    }
+    Ok(())
 }
 
 /// The boot counter of the engine key `E` (absent = 0).
@@ -539,6 +687,28 @@ where
                 ));
             }
         }
+        let (start_profile, unicode_version) = decode_start_profile(
+            start.format.as_ref(),
+            start.profile_bytes.as_deref(),
+            crypto.as_deref(),
+        )?;
+        if unicode_version != UNICODE_CASEFOLD_VERSION {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFormat,
+                format!(
+                    "dataset uses Unicode casefold version {unicode_version} (binary pins {UNICODE_CASEFOLD_VERSION})"
+                ),
+            ));
+        }
+        if start.access.is_some() && start_profile != options.profile {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                format!(
+                    "dataset semantic profile {start_profile:?} does not match configured {:?}; use switch_profile to migrate",
+                    options.profile
+                ),
+            ));
+        }
         let default_domain = start
             .format
             .map(|f| f.default_domain)
@@ -573,7 +743,16 @@ where
             load_remote_packs_from_engine(&*engine, &*data, crypto.as_deref())?;
         }
         if start.access == Some(Access::ReadOnly) {
-            return Self::open_read_only(engine, journal, report, data, clock, options, &start);
+            return Self::open_read_only(
+                engine,
+                journal,
+                report,
+                data,
+                clock,
+                options,
+                &start,
+                start_profile,
+            );
         }
         let pass1 = scan(&journal, &start, dataset, crypto.as_deref())?;
         if let (Some(c), Some(init_dom)) = (&crypto, pass1.init_domain)
@@ -586,7 +765,16 @@ where
         }
         let default_domain = pass1.init_domain.unwrap_or(default_domain);
         if pass1.init_access == Some(Access::ReadOnly) {
-            return Self::open_read_only(engine, journal, report, data, clock, options, &start);
+            return Self::open_read_only(
+                engine,
+                journal,
+                report,
+                data,
+                clock,
+                options,
+                &start,
+                start_profile,
+            );
         }
         let initialised = replay(
             &*engine,
@@ -604,6 +792,7 @@ where
                 &mut journal,
                 dataset,
                 default_domain,
+                options.profile,
                 &*clock,
                 options.root_uid,
                 options.root_gid,
@@ -665,6 +854,17 @@ where
             .map(|b| decode_limit(&b))
             .transpose()?
             .ok_or_else(|| corrupt("metadata has no inode reservation limit"))?;
+        let active_profile = match engine.read()?.get(&profile_key())? {
+            None => SemanticProfile::Posix,
+            Some(raw) => {
+                let plain = if let Some(c) = crypto.as_deref() {
+                    open_meta_value(c.dataset_subkeys(), c.dataset_id(), &profile_key(), &raw)?
+                } else {
+                    raw
+                };
+                ProfileRecord::decode(&plain)?.profile
+            }
+        };
         let state = StateManager::new(Arc::clone(&clock), StateConfig::default());
         let inner = Inner {
             engine,
@@ -672,6 +872,7 @@ where
             recovery: report,
             data,
             options,
+            profile: AtomicU8::new(active_profile.as_u8()),
             crypto,
             mutation: Mutex::new(Alloc { next: limit, limit }),
             boot,
@@ -734,15 +935,36 @@ where
         clock: Arc<dyn Clock>,
         options: VfsOptions,
         start: &EngineStart,
+        start_profile: SemanticProfile,
     ) -> Result<Self> {
         let crypto = options.crypto.clone();
         let mut overlay = Overlay::default();
         let replay_floor = start.checkpoint.min(start.carved);
+        let mut active_profile = start_profile;
+        let mut casefold = start_profile.uses_casefold();
         for rec in journal.replay(next(replay_floor))? {
             let rec = rec?;
             let record = record::decode(rec.kind, &rec.payload, crypto.as_deref())?;
             let bytes = charged(&record, rec.payload.len());
-            let kvs = Arc::new(record_kvs(&record, crypto.as_deref())?);
+            // Engine already holds all KV state up to `start.applied`; only keep data ops for
+            // `(replay_floor, applied]` so earlier records (e.g. an older SetProfile) cannot
+            // overwrite newer engine state (I-4).
+            let kvs = if rec.lsn <= start.applied {
+                Arc::new(Vec::new())
+            } else {
+                let mut kvs = record_kvs(&record, crypto.as_deref(), casefold)?;
+                if let Record::SetProfile { profile, .. } = &record {
+                    active_profile = *profile;
+                    casefold = active_profile.uses_casefold();
+                    let snap = engine.read()?;
+                    let view = View {
+                        overlay: &overlay,
+                        snap,
+                    };
+                    kvs.extend(rebuild_casefold_kvs(&view, casefold, crypto.as_deref())?);
+                }
+                Arc::new(kvs)
+            };
             overlay.insert(Pending {
                 lsn: rec.lsn,
                 record: Arc::new(record),
@@ -778,6 +1000,7 @@ where
             recovery: report,
             data,
             options,
+            profile: AtomicU8::new(active_profile.as_u8()),
             crypto,
             mutation: Mutex::new(Alloc { next: 0, limit: 0 }),
             boot,
