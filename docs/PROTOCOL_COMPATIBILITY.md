@@ -579,6 +579,24 @@ matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases
   `Vfs::link` and `Vfs::rename` reject cross-domain operations with `ErrorKind::CrossDevice`
   (`NFS3ERR_XDEV = 18`). `change` bumps on `mknod`, `setxattr`, `removexattr`, `punch_hole`, and
   `allocate` (`PC-60`).
+- **Semantic profiles and casefold/NFD index (WP-2.4b, `PC-10..PC-16`, `PC-88`, `TM-PT-05`, `ADR-0015`).**
+  Datasets persist `SemanticProfile::{Posix, Windows, Mixed}` in key `G` (`ProfileRecord`) alongside
+  `UNICODE_CASEFOLD_VERSION = 1800` (pinned ICU4X `icu_casemap = "=2.4.0"` +
+  `icu_normalizer = "=2.4.0"`, Unicode 18.0) and format flag `INCOMPAT_CASEFOLD_INDEX = 1 << 2`.
+  In `windows` and `mixed`, the VFS maintains index `C` keyed by `NFD(simple_fold(NFD(name)))`
+  (or `BLAKE3-keyed(K_d.name, folded)` with `NFDV`-sealed stored spelling on encrypted datasets),
+  reports `pathconf().case_insensitive = true`, refuses collisions (`PC-13`), and handles
+  case-only and cross-case replacing renames (`KIND_CASEFOLD_RENAME = 0x0121`) while preserving
+  hard-link same-inode rename no-op semantics. `validate_utf16_name` rejects unpaired surrogates,
+  NUL, `/`, empty names, and > 255 UTF-8 bytes (`PC-10`). `is_smb_representable` flags non-UTF-8,
+  control chars, `\ : * ? " < > |`, trailing space/dot, and Windows reserved device names
+  (including `CONIN$`/`CONOUT$`, trailing space before extension, and superscript `COM`/`LPT`
+  digits), enforced on create/rename/link/mknod in `windows` (`PC-16`), with reversible PUA mapping
+  helpers (`smb_map_private_use`/`smb_unmap_private_use`). `Vfs::lookup_smb_compat` implements
+  `PC-15` in a single snapshot (exact match first, unique casefold match, else `NotFound`,
+  including non-UTF-8). `Vfs::preflight_profile_switch` and `Vfs::switch_profile` enforce `PC-14`
+  and `PC-88` atomically under the mutation lock (`KIND_SET_PROFILE = 0x0120`), checking immutable
+  `FormatRecord` fields and rebuilding/clearing index `C`.
 - **Other MB-3 behaviour.** `create_exclusive` stores the client verifier durably in the inode; a
   retransmission with the same verifier returns the file and `created = false` without a record and
   without a permission check. `FileTooLarge` (`NFS3ERR_FBIG`) replaces `InvalidArgument` for a size or
@@ -663,7 +681,7 @@ Test ID `PCT-n` corresponds to rule `PC-n`; details are written when the rule is
 ## 10. Open questions (owner or ADR)
 
 1. SMB default `min_dialect`: **3.1.1** (D8, accepted 2026-11-29); 3.0/3.0.2 and 2.1 opt-in per share with a warning; 2.0.2 and SMB1 never. Windows 7/Server 2008 R2 are out of support (`UNVERIFIED` dates); owner decision.
-2. Casefold algorithm and Unicode version pin (PC-11/12): ADR together with `METADATA_ENGINE_DESIGN.md` (index layout).
+2. ~~Casefold algorithm and Unicode version pin (PC-11/12)~~: **resolved 2026-12-21** in `docs/adr/0015-unicode-casefolding.md` (`ADR-0015`, ICU4X `=2.4.0`, Unicode 18.0, `NFD(simple_fold(NFD(name)))`).
 3. SMB symlink representation of absolute POSIX targets (section 4.8): ADR after a real-client experiment.
 4. `nfs_lock_enforcement` default (advisory) and whether to offer `mandatory` at all.
 5. `prealloc_policy` default (best_effort, DittoFS parity) versus strict.

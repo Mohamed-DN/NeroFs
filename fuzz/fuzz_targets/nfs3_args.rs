@@ -77,6 +77,7 @@ impl Dataset for Failing {
             mtime: t,
             ctime: t,
             btime: t,
+            rdev: None,
         })
     }
     fn lookup(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<Attr> {

@@ -25,13 +25,13 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
-    CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, cookie_range,
-    parse_cookie_key, validate_name,
+    CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, SmbNameCheck,
+    cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
 
 use super::overlay::{
-    DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_dirent,
-    get_inode, has_entries, record_kvs,
+    DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_inode,
+    has_entries, record_kvs, resolve_dirent,
 };
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
@@ -506,7 +506,8 @@ where
         };
         self.inner.last_lsn.store(lsn.get(), Ordering::SeqCst);
         let bytes = charged(&record, payload.len());
-        let kvs = match record_kvs(&record, crypto) {
+        let casefold = self.profile().uses_casefold();
+        let kvs = match record_kvs(&record, crypto, casefold) {
             Ok(k) => Arc::new(k),
             Err(e) => {
                 self.inner.fail(FailureCause::Precondition, &e);
@@ -610,8 +611,10 @@ where
                     .ok_or_else(|| corrupt("directory without a parent"))?;
                 return Ok(Attr::new(parent, &named_inode(v, parent, crypto)?));
             }
-            let e = get_dirent(v, dir, d.domain_id, d.key_epoch, name, crypto)?
-                .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
+            let casefold = self.profile().uses_casefold();
+            let (_stored, e) =
+                resolve_dirent(v, dir, d.domain_id, d.key_epoch, name, crypto, casefold)?
+                    .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
             Ok(Attr::new(e.child, &named_inode(v, e.child, crypto)?))
         })
     }
@@ -767,17 +770,33 @@ where
                     "search permission denied on the directory",
                 )?;
                 validate_name(name, NameUse::NewName)?;
+                if self.profile().rejects_windows_illegal()
+                    && let SmbNameCheck::Unrepresentable(reason) = is_smb_representable(name)
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidArgument,
+                        format!("name is not allowed in windows profile (PC-16): {reason:?}"),
+                    ));
+                }
                 match &what {
                     Make::File { mode, .. } | Make::Dir { mode } => {
                         Mode::new(*mode)?;
                     }
                     Make::Symlink(target) => check_target(target)?,
                 }
-                let existing =
-                    match get_dirent(v, dir, parent.domain_id, parent.key_epoch, name, crypto)? {
-                        None => None,
-                        Some(e) => Some((e.child, named_inode(v, e.child, crypto)?)),
-                    };
+                let casefold = self.profile().uses_casefold();
+                let existing = match resolve_dirent(
+                    v,
+                    dir,
+                    parent.domain_id,
+                    parent.key_epoch,
+                    name,
+                    crypto,
+                    casefold,
+                )? {
+                    None => None,
+                    Some((_stored, e)) => Some((e.child, named_inode(v, e.child, crypto)?)),
+                };
                 Ok((parent, existing))
             })?;
             if let Some((child, inode)) = existing {
@@ -905,7 +924,26 @@ where
                     "search permission denied on the directory",
                 )?;
                 validate_name(name, NameUse::NewName)?;
-                if get_dirent(v, dir, parent.domain_id, parent.key_epoch, name, crypto)?.is_some() {
+                if self.profile().rejects_windows_illegal()
+                    && let SmbNameCheck::Unrepresentable(reason) = is_smb_representable(name)
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidArgument,
+                        format!("name is not allowed in windows profile (PC-16): {reason:?}"),
+                    ));
+                }
+                let casefold = self.profile().uses_casefold();
+                if resolve_dirent(
+                    v,
+                    dir,
+                    parent.domain_id,
+                    parent.key_epoch,
+                    name,
+                    crypto,
+                    casefold,
+                )?
+                .is_some()
+                {
                     return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
                 }
                 perm::require(
@@ -1347,7 +1385,7 @@ where
         {
             let lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();
-            let (parent, entry, victim) = self.with_view(|v| {
+            let (parent, stored_name, entry, victim) = self.with_view(|v| {
                 let parent = dir_inode(v, dir, crypto)?;
                 perm::require(
                     p,
@@ -1356,8 +1394,17 @@ where
                     "search permission denied on the directory",
                 )?;
                 validate_name(name, NameUse::Other)?;
-                let e = get_dirent(v, dir, parent.domain_id, parent.key_epoch, name, crypto)?
-                    .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
+                let casefold = self.profile().uses_casefold();
+                let (stored_name, e) = resolve_dirent(
+                    v,
+                    dir,
+                    parent.domain_id,
+                    parent.key_epoch,
+                    name,
+                    crypto,
+                    casefold,
+                )?
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
                 perm::require(
                     p,
                     &parent,
@@ -1402,7 +1449,7 @@ where
                         )
                         .map_err(|c| map_state_conflict(&c))?;
                 }
-                Ok((parent, e, victim))
+                Ok((parent, stored_name, e, victim))
             })?;
             let now = self.inner.clock.now();
             let mut parent_inode = parent;
@@ -1412,7 +1459,7 @@ where
                     &lock,
                     Record::Rmdir(Removal {
                         parent: dir,
-                        name: name.to_vec(),
+                        name: stored_name,
                         victim: entry.child,
                         cookie: entry.cookie,
                         parent_inode,
@@ -1433,7 +1480,7 @@ where
                         &lock,
                         Record::OrphanUnlink(OrphanUnlink {
                             parent: dir,
-                            name: name.to_vec(),
+                            name: stored_name,
                             victim: entry.child,
                             cookie: entry.cookie,
                             parent_inode,
@@ -1449,7 +1496,7 @@ where
                         &lock,
                         Record::Unlink(Unlink {
                             parent: dir,
-                            name: name.to_vec(),
+                            name: stored_name,
                             victim: entry.child,
                             victim_type,
                             cookie: entry.cookie,
@@ -1531,19 +1578,53 @@ where
                 )?;
                 validate_name(sname, NameUse::Other)?;
                 validate_name(dname, NameUse::NewName)?;
+                if self.profile().rejects_windows_illegal()
+                    && let SmbNameCheck::Unrepresentable(reason) = is_smb_representable(dname)
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidArgument,
+                        format!("name is not allowed in windows profile (PC-16): {reason:?}"),
+                    ));
+                }
                 if src_dir.domain_id != dst_dir.domain_id {
                     return Err(Error::new(
                         ErrorKind::CrossDevice,
                         "cannot rename across erase domains (ADR-0014 D1)",
                     ));
                 }
-                let src = get_dirent(v, sdir, src_dir.domain_id, src_dir.key_epoch, sname, crypto)?
-                    .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
-                let dst = get_dirent(v, ddir, dst_dir.domain_id, dst_dir.key_epoch, dname, crypto)?;
-                if dst.is_some_and(|d| d.child == src.child) {
-                    // The same inode under both names (or the same name): nothing to do.
+                let casefold = self.profile().uses_casefold();
+                let (src_stored, src) = resolve_dirent(
+                    v,
+                    sdir,
+                    src_dir.domain_id,
+                    src_dir.key_epoch,
+                    sname,
+                    crypto,
+                    casefold,
+                )?
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
+                let dst = resolve_dirent(
+                    v,
+                    ddir,
+                    dst_dir.domain_id,
+                    dst_dir.key_epoch,
+                    dname,
+                    crypto,
+                    casefold,
+                )?;
+                // Same-directory case-only rename updates the stored spelling instead of no-oping;
+                // hard-link same-inode rename under a different spelling stays a POSIX no-op (I-1).
+                let case_only_rename = dst.as_ref().is_some_and(|(dst_stored, d)| {
+                    d.child == src.child
+                        && sdir == ddir
+                        && *dst_stored == src_stored
+                        && dst_stored != dname
+                });
+                if !case_only_rename && dst.as_ref().is_some_and(|(_, d)| d.child == src.child) {
+                    // The same inode under both names (or the exact same name): nothing to do.
                     return Ok(None);
                 }
+                let dst_replace = if case_only_rename { None } else { dst };
                 let moved = named_inode(v, src.child, crypto)?;
                 if moved.domain_id != dst_dir.domain_id {
                     return Err(Error::new(
@@ -1568,8 +1649,8 @@ where
                     perm::W | perm::X,
                     "write permission denied on the target directory",
                 )?;
-                let replaced = match dst {
-                    Some(d) => {
+                let replaced = match dst_replace {
+                    Some((dst_stored, d)) => {
                         let target = named_inode(v, d.child, crypto)?;
                         if target.domain_id != dst_dir.domain_id {
                             return Err(Error::new(
@@ -1587,7 +1668,7 @@ where
                             ));
                         }
                         perm::require_sticky(p, &dst_dir, &target)?;
-                        Some((d, target))
+                        Some((dst_stored, d, target))
                     }
                     None => None,
                 };
@@ -1599,7 +1680,7 @@ where
                         "write permission denied on the moved directory",
                     )?;
                 }
-                if let Some((d, target)) = &replaced {
+                if let Some((_dst_stored, d, target)) = &replaced {
                     match (moved_is_dir, target.file_type) {
                         (false, FileType::Directory) => {
                             return Err(Error::new(
@@ -1643,7 +1724,7 @@ where
                         )
                         .map_err(|c| map_state_conflict(&c))?;
                 }
-                if let Some((d, target)) = &replaced
+                if let Some((_dst_stored, d, target)) = &replaced
                     && target.file_type != FileType::Directory
                 {
                     self.inner
@@ -1658,9 +1739,9 @@ where
                         )
                         .map_err(|c| map_state_conflict(&c))?;
                 }
-                Ok(Some((src_dir, dst_dir, src, moved, replaced)))
+                Ok(Some((src_dir, dst_dir, src_stored, src, moved, replaced)))
             })?;
-            if let Some((src_dir, dst_dir, src, moved, replaced)) = plan {
+            if let Some((src_dir, dst_dir, src_stored, src, moved, replaced)) = plan {
                 let now = self.inner.clock.now();
                 let moved_is_dir = moved.file_type == FileType::Directory;
                 let entry_type = moved.file_type;
@@ -1673,7 +1754,7 @@ where
                 let cross = moved_is_dir && sdir != ddir;
                 let replaced_dir = replaced
                     .as_ref()
-                    .is_some_and(|(_, t)| t.file_type == FileType::Directory);
+                    .is_some_and(|(_, _, t)| t.file_type == FileType::Directory);
                 let src_nlink = -i32::from(cross);
                 let dst_nlink = i32::from(cross) - i32::from(replaced_dir);
                 let dst_size = i64::from(replaced.is_none());
@@ -1688,9 +1769,13 @@ where
                     Some(d)
                 };
                 let dst_cookie = next_cookie(dst_dir_inode.as_ref().unwrap_or(&src_dir_inode))?;
+                let mut replaced_diff_name: Option<Vec<u8>> = None;
                 let replaced = match replaced {
                     None => None,
-                    Some((d, target)) => {
+                    Some((dst_stored, d, target)) => {
+                        if dst_stored != dname {
+                            replaced_diff_name = Some(dst_stored);
+                        }
                         let file_type = target.file_type;
                         let survivor = if file_type == FileType::Directory {
                             None
@@ -1705,23 +1790,28 @@ where
                         })
                     }
                 };
-                self.log(
-                    &lock,
-                    Record::Rename(Rename {
-                        src_dir: sdir,
-                        src_name: sname.to_vec(),
-                        src_cookie: src.cookie,
-                        dst_dir: ddir,
-                        dst_name: dname.to_vec(),
-                        dst_cookie,
-                        moved: src.child,
-                        moved_inode,
-                        src_dir_inode,
-                        dst_dir_inode,
-                        replaced,
-                        entry_type,
-                    }),
-                )?;
+                let rename = Rename {
+                    src_dir: sdir,
+                    src_name: src_stored,
+                    src_cookie: src.cookie,
+                    dst_dir: ddir,
+                    dst_name: dname.to_vec(),
+                    dst_cookie,
+                    moved: src.child,
+                    moved_inode,
+                    src_dir_inode,
+                    dst_dir_inode,
+                    replaced,
+                    entry_type,
+                };
+                let rec = match replaced_diff_name {
+                    Some(replaced_name) => Record::CasefoldRename {
+                        rename,
+                        replaced_name,
+                    },
+                    None => Record::Rename(rename),
+                };
+                self.log(&lock, rec)?;
             }
         }
         self.make_durable()?;
@@ -1802,7 +1892,7 @@ where
             name_max: 255,
             no_trunc: true,
             chown_restricted: true,
-            case_insensitive: false,
+            case_insensitive: self.profile().uses_casefold(),
             case_preserving: true,
             symlink_max: 4096,
         }

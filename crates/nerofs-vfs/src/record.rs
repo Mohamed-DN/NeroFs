@@ -28,9 +28,10 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{
     DomainRecord, FORMAT_RECORD_LEN, FileType, FormatRecord, INCOMPAT_ENCRYPTED_META,
     INCOMPAT_NAMES_ENCRYPTED, InodeRecord, MAX_SYMLINK_TARGET, MAX_XATTR_NAME_LEN,
-    MAX_XATTR_VALUE_LEN, RemotePackMeta, SCHEMA_FORMAT, XattrNamespace, XattrValue,
-    canonical_xattr_name, open_domain_name, open_domain_symlink, open_domain_xattr,
-    open_meta_value, seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
+    MAX_XATTR_VALUE_LEN, ProfileRecord, RemotePackMeta, SCHEMA_FORMAT, SemanticProfile,
+    UNICODE_CASEFOLD_VERSION, XattrNamespace, XattrValue, canonical_xattr_name, fold_name_bytes,
+    open_domain_name, open_domain_symlink, open_domain_xattr, open_meta_value, seal_domain_name,
+    seal_domain_symlink, seal_domain_xattr, seal_meta_value,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -89,6 +90,11 @@ pub const KIND_RECLAIM_ORPHAN: u16 = 0x0115;
 pub const KIND_WP24B_START: u16 = 0x0120;
 /// End of WP-2.4b kind range.
 pub const KIND_WP24B_END: u16 = 0x012F;
+/// Switch dataset semantic profile and rebuild/clear casefold index `C` (`WP-2.4b`, `PC-14`).
+pub const KIND_SET_PROFILE: u16 = 0x0120;
+/// Casefold replacing rename where replaced entry's stored spelling differs from `dst_name`
+/// (`WP-2.4b`, `PC-11..PC-13`).
+pub const KIND_CASEFOLD_RENAME: u16 = 0x0121;
 /// Reserved kind range for WP-2.4c (ACLs).
 pub const KIND_WP24C_START: u16 = 0x0130;
 /// End of WP-2.4c kind range.
@@ -406,6 +412,23 @@ pub enum Record {
         /// Orphan inode id to delete along with its data and xattrs.
         id: InodeId,
     },
+    /// Switch dataset semantic profile (`WP-2.4b`, `PC-14`, `PC-88`).
+    SetProfile {
+        /// Target semantic profile (`Posix`, `Windows`, `Mixed`).
+        profile: SemanticProfile,
+        /// Pinned Unicode version (`UNICODE_CASEFOLD_VERSION`).
+        unicode_version: u16,
+        /// Post-image format record with updated `INCOMPAT_CASEFOLD_INDEX`.
+        format: FormatRecord,
+    },
+    /// Replacing rename in a casefold profile where the replaced entry's exact stored spelling
+    /// differs from `rename.dst_name` (`WP-2.4b`, `PC-11..PC-13`).
+    CasefoldRename {
+        /// Standard rename payload (`replaced` is always `Some`).
+        rename: Rename,
+        /// Exact stored spelling of the replaced entry in `rename.dst_dir`.
+        replaced_name: Vec<u8>,
+    },
 }
 
 /// One blind write to the metadata engine (schema v2 keys, `WP-2.1b`).
@@ -413,6 +436,10 @@ pub enum Record {
 pub enum EngineEffect {
     /// Put key `F`: schema stamp (26) + dataset id (16) + default domain id (16).
     PutFormat(Vec<u8>),
+    /// Put key `G`: encoded [`ProfileRecord`] (`WP-2.4b`).
+    PutProfile(Vec<u8>),
+    /// Rebuild (`true`) or clear (`false`) the dataset casefold index `C` (`WP-2.4b`).
+    RebuildCasefoldIndex(bool),
     /// Put key `T` + domain id: encoded [`DomainRecord`].
     PutDomain(DomainId, Vec<u8>),
     /// Put key `N`: inode-id reservation limit.
@@ -636,6 +663,7 @@ fn meta_aad_key(kind: u16, domain_id: DomainId, key_epoch: KeyEpoch) -> [u8; 22]
 fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
     match record {
         Record::Init { format, .. } => (format.default_domain, KeyEpoch::INITIAL),
+        Record::SetProfile { format, .. } => (format.default_domain, KeyEpoch::INITIAL),
         Record::Alloc { .. }
         | Record::RemoteCommit(_)
         | Record::RemoteGc(_)
@@ -648,6 +676,9 @@ fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
         Record::OrphanUnlink(e) => (e.parent_inode.domain_id, e.parent_inode.key_epoch),
         Record::Rmdir(e) => (e.parent_inode.domain_id, e.parent_inode.key_epoch),
         Record::Rename(e) => (e.src_dir_inode.domain_id, e.src_dir_inode.key_epoch),
+        Record::CasefoldRename { rename: e, .. } => {
+            (e.src_dir_inode.domain_id, e.src_dir_inode.key_epoch)
+        }
         Record::Setattr(e) => (e.inode.domain_id, e.inode.key_epoch),
         Record::SetXattr(e) => (e.inode.domain_id, e.inode.key_epoch),
         Record::RemoveXattr(e) => (e.inode.domain_id, e.inode.key_epoch),
@@ -791,6 +822,8 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
     }
     if !(KIND_INIT..=KIND_LINK).contains(&kind)
         && !(KIND_MKNOD..=KIND_RECLAIM_ORPHAN).contains(&kind)
+        && kind != KIND_SET_PROFILE
+        && kind != KIND_CASEFOLD_RENAME
         && kind != KIND_REMOTE_COMMIT
         && kind != KIND_REMOTE_GC
     {
@@ -949,6 +982,32 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
                 })
             }
             KIND_RECLAIM_ORPHAN => Record::ReclaimOrphan { id: r.id()? },
+            KIND_SET_PROFILE => {
+                let profile = SemanticProfile::from_u8(r.u8()?)?;
+                let unicode_version = r.u16()?;
+                let format = decode_format(&mut r)?;
+                check(
+                    format.is_encrypted() == encrypted,
+                    "SET_PROFILE FormatRecord encryption flag contradicts outer header",
+                )?;
+                Record::SetProfile {
+                    profile,
+                    unicode_version,
+                    format,
+                }
+            }
+            KIND_CASEFOLD_RENAME => {
+                let rename = decode_rename(&mut r, domain_id, crypto)?;
+                let dst_dom = rename
+                    .dst_dir_inode
+                    .as_ref()
+                    .map_or(rename.src_dir_inode.domain_id, |i| i.domain_id);
+                let replaced_name = read_name_wire(&mut r, rename.dst_dir, dst_dom, crypto)?;
+                Record::CasefoldRename {
+                    rename,
+                    replaced_name,
+                }
+            }
             KIND_LINK => Record::Link(decode_link(&mut r, domain_id, crypto)?),
             KIND_UNLINK => Record::Unlink(decode_unlink(&mut r, domain_id, crypto)?),
             KIND_RMDIR => Record::Rmdir(decode_removal(&mut r, domain_id, crypto)?),
@@ -1407,6 +1466,52 @@ fn validate(record: &Record) -> Result<()> {
         Record::ReclaimOrphan { id } => {
             check(*id != InodeId::ROOT, "RECLAIM_ORPHAN cannot remove root")
         }
+        Record::SetProfile {
+            profile,
+            unicode_version,
+            format,
+        } => {
+            format.stamp.check(SCHEMA_FORMAT)?;
+            let meta_enc = format.stamp.incompat & INCOMPAT_ENCRYPTED_META != 0;
+            let names_enc = format.stamp.incompat & INCOMPAT_NAMES_ENCRYPTED != 0;
+            check(
+                meta_enc == names_enc,
+                "SET_PROFILE stamp must set both encryption incompat bits together",
+            )?;
+            if *unicode_version != UNICODE_CASEFOLD_VERSION {
+                return Err(Error::new(
+                    ErrorKind::UnsupportedFormat,
+                    format!("unsupported Unicode casefold version {unicode_version}"),
+                ));
+            }
+            check(
+                format.has_casefold() == profile.uses_casefold(),
+                "SET_PROFILE format casefold flag contradicts profile",
+            )
+        }
+        Record::CasefoldRename {
+            rename,
+            replaced_name,
+        } => {
+            validate_rename(rename)?;
+            check_name(replaced_name)?;
+            check(
+                rename.replaced.is_some(),
+                "CASEFOLD_RENAME requires a replaced entry",
+            )?;
+            check(
+                replaced_name != &rename.dst_name,
+                "CASEFOLD_RENAME replaced_name equals dst_name",
+            )?;
+            let rf = fold_name_bytes(replaced_name)
+                .map_err(|_| corrupt("CASEFOLD_RENAME replaced_name is not valid UTF-8"))?;
+            let df = fold_name_bytes(&rename.dst_name)
+                .map_err(|_| corrupt("CASEFOLD_RENAME dst_name is not valid UTF-8"))?;
+            check(
+                rf == df,
+                "CASEFOLD_RENAME replaced_name and dst_name do not fold identically",
+            )
+        }
         Record::Link(e) => validate_link(e),
         Record::Unlink(e) => validate_unlink(e),
         Record::Rmdir(e) => validate_rmdir(e),
@@ -1728,13 +1833,20 @@ fn put_inode(out: &mut Vec<u8>, inode: &InodeRecord) -> Result<()> {
 /// Validation errors, RNG errors, or AEAD errors.
 pub fn encode(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(u16, Vec<u8>)> {
     validate(record)?;
-    if let Record::Init { format, .. } = record
-        && format.is_encrypted() != crypto.is_some()
-    {
-        return Err(Error::new(
-            ErrorKind::InvalidConfig,
-            "INIT FormatRecord encryption mode contradicts encode crypto context",
-        ));
+    match record {
+        Record::Init { format, .. } if format.is_encrypted() != crypto.is_some() => {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "INIT FormatRecord encryption mode contradicts encode crypto context",
+            ));
+        }
+        Record::SetProfile { format, .. } if format.is_encrypted() != crypto.is_some() => {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "SET_PROFILE FormatRecord encryption mode contradicts encode crypto context",
+            ));
+        }
+        _ => {}
     }
     encode_unchecked(record, crypto)
 }
@@ -1954,6 +2066,41 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
         Record::ReclaimOrphan { id } => {
             put_id(&mut body, *id);
             KIND_RECLAIM_ORPHAN
+        }
+        Record::SetProfile {
+            profile,
+            unicode_version,
+            format,
+        } => {
+            body.push(profile.as_u8());
+            body.extend_from_slice(&unicode_version.to_be_bytes());
+            body.extend_from_slice(&format.dataset.to_bytes());
+            body.extend_from_slice(&format.stamp.encode());
+            body.extend_from_slice(&format.default_domain.to_bytes());
+            KIND_SET_PROFILE
+        }
+        Record::CasefoldRename {
+            rename,
+            replaced_name,
+        } => {
+            encode_rename(&mut body, rename, crypto)?;
+            let dst_dom = rename
+                .dst_dir_inode
+                .as_ref()
+                .map_or(rename.src_dir_inode.domain_id, |i| i.domain_id);
+            let dst_ep = rename
+                .dst_dir_inode
+                .as_ref()
+                .map_or(rename.src_dir_inode.key_epoch, |i| i.key_epoch);
+            put_name_wire(
+                &mut body,
+                rename.dst_dir,
+                dst_dom,
+                dst_ep,
+                replaced_name,
+                crypto,
+            )?;
+            KIND_CASEFOLD_RENAME
         }
         Record::Link(e) => {
             put_id(&mut body, e.parent);
@@ -2197,6 +2344,26 @@ pub fn effects(record: &Record) -> Effects {
             fx.engine.push(EngineEffect::DeleteInode(*id));
             fx.data.push(DataEffect::Remove(*id));
         }
+        Record::SetProfile {
+            profile,
+            unicode_version,
+            format,
+        } => {
+            let prec = ProfileRecord {
+                profile: *profile,
+                unicode_version: *unicode_version,
+            };
+            fx.engine
+                .push(EngineEffect::PutFormat(format.encode().to_vec()));
+            fx.engine
+                .push(EngineEffect::PutProfile(prec.encode().to_vec()));
+            fx.engine
+                .push(EngineEffect::RebuildCasefoldIndex(profile.uses_casefold()));
+        }
+        Record::CasefoldRename {
+            rename,
+            replaced_name,
+        } => casefold_rename_effects(&mut fx, rename, replaced_name),
         Record::Link(e) => {
             fx.engine.push(EngineEffect::PutDirent {
                 parent: e.parent,
@@ -2321,6 +2488,50 @@ fn rename_effects(fx: &mut Effects, e: &Rename) {
             parent: e.dst_dir,
             cookie: rep.cookie,
         });
+        victim_effects(fx, rep.id, rep.file_type, rep.survivor.as_ref());
+    }
+}
+
+fn casefold_rename_effects(fx: &mut Effects, e: &Rename, replaced_name: &[u8]) {
+    let dst_dom = e
+        .dst_dir_inode
+        .as_ref()
+        .map_or(e.src_dir_inode.domain_id, |i| i.domain_id);
+    let dst_ep = e
+        .dst_dir_inode
+        .as_ref()
+        .map_or(e.src_dir_inode.key_epoch, |i| i.key_epoch);
+    fx.engine.push(EngineEffect::DeleteDirent {
+        parent: e.src_dir,
+        parent_domain: e.src_dir_inode.domain_id,
+        parent_key_epoch: e.src_dir_inode.key_epoch,
+        name: e.src_name.clone(),
+        cookie: e.src_cookie,
+    });
+    if let Some(rep) = &e.replaced {
+        fx.engine.push(EngineEffect::DeleteDirent {
+            parent: e.dst_dir,
+            parent_domain: dst_dom,
+            parent_key_epoch: dst_ep,
+            name: replaced_name.to_vec(),
+            cookie: rep.cookie,
+        });
+    }
+    fx.engine.push(EngineEffect::PutDirent {
+        parent: e.dst_dir,
+        parent_domain: dst_dom,
+        parent_key_epoch: dst_ep,
+        name: e.dst_name.clone(),
+        child: e.moved,
+        file_type: e.entry_type.as_u8(),
+        cookie: e.dst_cookie,
+    });
+    put_inode_effect(fx, e.moved, &e.moved_inode);
+    put_inode_effect(fx, e.src_dir, &e.src_dir_inode);
+    if let Some(inode) = &e.dst_dir_inode {
+        put_inode_effect(fx, e.dst_dir, inode);
+    }
+    if let Some(rep) = &e.replaced {
         victim_effects(fx, rep.id, rep.file_type, rep.survivor.as_ref());
     }
 }
@@ -2533,7 +2744,7 @@ mod tests {
         // Reserved kind ranges must return UnsupportedFormat; outside VFS range -> Corrupt.
         for k in [
             KIND_WP24A_START + 6,
-            KIND_WP24B_START,
+            KIND_WP24B_START + 2,
             KIND_WP24C_START,
             KIND_WP25A_START,
             KIND_WP25C_START,

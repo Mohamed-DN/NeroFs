@@ -43,6 +43,7 @@ mod gc;
 mod ops;
 mod overlay;
 mod perm;
+mod profile;
 mod recovery;
 #[cfg(test)]
 mod tests;
@@ -65,7 +66,12 @@ use nerofs_storage::object::gc::GcTracker;
 pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };
-pub use nerofs_metadata::schema::{FileType, XattrNamespace};
+pub use nerofs_metadata::schema::{
+    FileType, SemanticProfile, SmbNameCheck, SmbNameReason, UNICODE_CASEFOLD_VERSION,
+    XattrNamespace, fold_name_key, is_smb_representable, smb_map_private_use,
+    smb_unmap_private_use, validate_utf16_name,
+};
+pub use profile::{CasefoldCollision, ProfilePreflightReport};
 
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataSpace, DataStore};
@@ -129,6 +135,8 @@ pub struct VfsOptions {
     pub prealloc_policy: PreallocPolicy,
     /// Optional bridge exposing SMB `Ea` xattrs under `user.nerofs.ea.<NAME>` (`PC-50`).
     pub xattr_bridge: XattrBridge,
+    /// Dataset semantic profile (`WP-2.4b`, `ADR-0006`, `Q2-17`).
+    pub profile: SemanticProfile,
     /// Applier thread or hand-driven applier.
     pub applier: ApplierMode,
 }
@@ -152,6 +160,7 @@ impl Default for VfsOptions {
             allow_device_nodes: false,
             prealloc_policy: PreallocPolicy::BestEffort,
             xattr_bridge: XattrBridge::Off,
+            profile: SemanticProfile::Posix,
             applier: ApplierMode::Thread,
         }
     }
@@ -476,6 +485,8 @@ struct Inner<E, D: JournalDir, S> {
     recovery: RecoveryReport,
     clock: Arc<dyn Clock>,
     options: VfsOptions,
+    /// Active dataset semantic profile (`SemanticProfile::as_u8()`, `WP-2.4b`).
+    profile: AtomicU8,
     /// Schema v2 cryptographic context (`None` for unencrypted datasets, `WP-2.1b`).
     crypto: Option<Arc<DatasetCrypto>>,
     /// The mutation lock (§4.1); also guards id allocation.
@@ -588,6 +599,16 @@ where
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
+    /// Returns the active [`SemanticProfile`] of this dataset (`WP-2.4b`).
+    #[must_use]
+    pub fn profile(&self) -> SemanticProfile {
+        match self.inner.profile.load(Ordering::SeqCst) {
+            2 => SemanticProfile::Windows,
+            3 => SemanticProfile::Mixed,
+            _ => SemanticProfile::Posix,
+        }
+    }
+
     /// Borrows this dataset's unified [`StateManager`] (locks, share modes, leases, WP-2.3).
     #[must_use]
     pub fn state(&self) -> &StateManager {

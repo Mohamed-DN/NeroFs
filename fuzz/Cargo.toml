@@ -155,3 +155,10 @@ path = "fuzz_targets/xattr_record.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "name_rules"
+path = "fuzz_targets/name_rules.rs"
+test = false
+doc = false
+bench = false
