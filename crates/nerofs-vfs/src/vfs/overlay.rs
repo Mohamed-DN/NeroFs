@@ -80,7 +80,8 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
         | Record::Unlink(_)
         | Record::Rmdir(_)
         | Record::Setattr(_)
-        | Record::RemoteCommit(_) => Vec::new(),
+        | Record::RemoteCommit(_)
+        | Record::RemoteGc(_) => Vec::new(),
     }
 }
 
@@ -132,6 +133,7 @@ pub(crate) fn effect_kvs(e: &EngineEffect, crypto: Option<&DatasetCrypto>) -> Re
             };
             vec![(key, Some(val))]
         }
+        EngineEffect::DeleteRemotePack(pack_id) => vec![(remote_pack_key(*pack_id), None)],
         EngineEffect::PutInode(id, v) => {
             let key = inode_key(*id);
             let val = if let Some(c) = crypto {

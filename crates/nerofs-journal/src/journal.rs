@@ -865,4 +865,54 @@ impl<D: JournalDir> Journal<D> {
         }
         Ok(removed)
     }
+
+    /// Removes every file in this journal directory and fsyncs the directory (`WP-2.2b` dataset
+    /// purge). Fails the journal handle so no further appends can happen afterwards.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors removing entries or syncing the directory.
+    pub fn purge_all_segments(&mut self) -> Result<usize> {
+        let names = self.dir.list()?;
+        let mut removed = 0usize;
+        for name in names {
+            if let Err(e) = self.dir.remove(&name) {
+                return Err(self.fail(e));
+            }
+            removed += 1;
+        }
+        if let Err(e) = self.dir.sync_dir() {
+            return Err(self.fail(e));
+        }
+        self.segments.clear();
+        self.failed = Some("dataset purged".into());
+        Ok(removed)
+    }
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod purge_tests {
+    use super::*;
+    use crate::sim::SimDir;
+    use nerofs_core::durability::Durability;
+    use nerofs_core::id::DatasetId;
+
+    #[test]
+    fn purge_all_segments_clears_dir_and_prevents_further_appends() {
+        let dir = SimDir::new();
+        let ds = DatasetId::from_bytes([0x33; 16]);
+        let mut j = Journal::open(dir.clone(), ds, JournalOptions::default(), Lsn::ZERO)
+            .unwrap()
+            .0;
+        j.append(1, b"hello", Durability::LocalDurable).unwrap();
+        let removed = j.purge_all_segments().unwrap();
+        assert!(removed >= 1);
+        assert!(dir.list().unwrap().is_empty());
+        assert_eq!(
+            j.append(1, b"after", Durability::Volatile)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ReadOnly
+        );
+    }
 }

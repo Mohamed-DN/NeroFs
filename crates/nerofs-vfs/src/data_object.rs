@@ -36,10 +36,11 @@ use nerofs_metadata::schema::{
     seal_meta_value,
 };
 use nerofs_storage::object::cdc::{ChunkPolicy, FastCdc};
+use nerofs_storage::object::gc::{CarveHoldGuard, GcHolds};
 use nerofs_storage::object::manifest::{Extent, ExtentKind, Manifest, ReadSpan};
 use nerofs_storage::object::pack::PACK_ENTRY_LEN;
 use nerofs_storage::object::remote_tier::{DrainedPack, RemoteBridge};
-use nerofs_storage::object::tier::{LocalTier, PackBackend};
+use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary, LocalTier, PackBackend};
 
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataSpace, DataStore, MAX_IO};
@@ -98,6 +99,7 @@ pub struct ObjectData<B: PackBackend> {
     policy: ChunkPolicy,
     max_file_size: u64,
     remote: Option<Arc<RemoteBridge>>,
+    holds: Arc<GcHolds>,
     state: Mutex<State>,
 }
 
@@ -118,6 +120,7 @@ impl<B: PackBackend> ObjectData<B> {
             policy,
             max_file_size,
             remote: None,
+            holds: Arc::new(GcHolds::new()),
             state: Mutex::new(State::default()),
         }
     }
@@ -157,6 +160,7 @@ impl<B: PackBackend> ObjectData<B> {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(count);
+        let mut seen = BTreeSet::new();
         let mut found = false;
         for ext in &manifest.extents {
             if let ExtentKind::Chunk { address, .. } = ext.kind {
@@ -166,9 +170,11 @@ impl<B: PackBackend> ObjectData<B> {
                     }
                     continue;
                 }
-                out.push(address);
-                if out.len() >= count {
-                    break;
+                if seen.insert(address) {
+                    out.push(address);
+                    if out.len() >= count {
+                        break;
+                    }
                 }
             }
         }
@@ -411,6 +417,7 @@ impl<B: PackBackend> ObjectData<B> {
         key_epoch: KeyEpoch,
         base_offset: u64,
         data: &[u8],
+        pin_guards: &mut Vec<CarveHoldGuard>,
     ) -> Result<Vec<Extent>> {
         if data.is_empty() {
             return Ok(Vec::new());
@@ -458,6 +465,7 @@ impl<B: PackBackend> ObjectData<B> {
                     &mut unused,
                 )?
             };
+            pin_guards.push(self.holds.pin_carve_chunks(BTreeSet::from([addr])));
             let staged_addr = self.tier.stage_chunk(env)?;
             if staged_addr != addr {
                 return Err(Error::new(
@@ -482,7 +490,12 @@ impl<B: PackBackend> ObjectData<B> {
 
     /// Applies one `PendingEdit` onto a working `Manifest`, keeping untouched sparse holes intact
     /// and rewriting only chunks partially overlapped by the edit.
-    fn apply_edit_to_manifest(&self, m: &mut Manifest, edit: &PendingEdit) -> Result<()> {
+    fn apply_edit_to_manifest(
+        &self,
+        m: &mut Manifest,
+        edit: &PendingEdit,
+        pin_guards: &mut Vec<CarveHoldGuard>,
+    ) -> Result<()> {
         let domain = m.domain_id;
         let epoch = self.default_epoch();
         match edit {
@@ -527,7 +540,8 @@ impl<B: PackBackend> ObjectData<B> {
                     }
                 }
                 if let Some((start, _end, prefix)) = split_target {
-                    let new_chunks = self.carve_and_stage(domain, epoch, start, &prefix)?;
+                    let new_chunks =
+                        self.carve_and_stage(domain, epoch, start, &prefix, pin_guards)?;
                     // Drop the cut chunk first, then insert the carved prefix.
                     m.truncate(start)?;
                     if !new_chunks.is_empty() {
@@ -622,7 +636,8 @@ impl<B: PackBackend> ObjectData<B> {
                         "write slice out of bounds during merge",
                     ));
                 }
-                let new_chunks = self.carve_and_stage(domain, epoch, r_start, &merged)?;
+                let new_chunks =
+                    self.carve_and_stage(domain, epoch, r_start, &merged, pin_guards)?;
                 m.replace_range(r_start, r_end, new_chunks)
             }
         }
@@ -736,25 +751,94 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 "remote tier is not configured",
             ));
         };
+        let pinned: BTreeSet<u64> = self.tier.pack_ids()?.into_iter().collect();
+        let _guard = self.holds.pin_drain_packs(pinned);
         let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id)?;
-        Ok(drained
-            .into_iter()
-            .map(|p| RemotePackMeta {
-                pack_id: p.pack_id,
-                pack_len: p.pack_len,
-                pack_hash: p.pack_hash,
-                etag: p.etag,
-                chunks: p
-                    .chunks
-                    .into_iter()
-                    .map(|(address, offset, length)| RemoteChunkSpan {
-                        address,
-                        offset,
-                        length,
-                    })
-                    .collect(),
-            })
-            .collect())
+        Ok(drained.into_iter().map(drained_to_meta).collect())
+    }
+
+    fn apply_remote_gc(
+        &self,
+        added: Vec<RemotePackMeta>,
+        removed_pack_ids: Vec<u64>,
+    ) -> Result<()> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        let converted = added.into_iter().map(meta_to_drained).collect();
+        remote.catalog().apply_gc(converted, &removed_pack_ids)
+    }
+
+    fn gc_holds(&self) -> Option<Arc<GcHolds>> {
+        Some(Arc::clone(&self.holds))
+    }
+
+    fn live_chunk_addresses(&self) -> Result<BTreeSet<nerofs_core::id::ChunkAddress>> {
+        let st = self.lock()?;
+        let mut live = BTreeSet::new();
+        for m in st.committed.values() {
+            for ext in &m.extents {
+                if let ExtentKind::Chunk { address, .. } = ext.kind {
+                    live.insert(address);
+                }
+            }
+        }
+        Ok(live)
+    }
+
+    fn local_pack_summaries(&self) -> Result<Vec<LocalPackSummary>> {
+        self.tier.pack_summaries()
+    }
+
+    fn stage_compacted_local_pack(
+        &self,
+        source_pack_ids: &[u64],
+        live_chunks: &BTreeSet<nerofs_core::id::ChunkAddress>,
+    ) -> Result<Option<CompactedLocalPack>> {
+        self.tier.stage_compacted_pack(source_pack_ids, live_chunks)
+    }
+
+    fn upload_remote_pack(&self, pack_id: u64) -> Result<RemotePackMeta> {
+        let Some(remote) = &self.remote else {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "remote tier is not configured",
+            ));
+        };
+        let _guard = self.holds.pin_drain_packs(BTreeSet::from([pack_id]));
+        let bytes = self.tier.read_raw_pack(pack_id)?;
+        let drained = remote.upload_and_verify_pack(self.dataset_id, pack_id, &bytes)?;
+        Ok(drained_to_meta(drained))
+    }
+
+    fn remove_local_packs(&self, pack_ids: &[u64]) -> Result<u64> {
+        self.tier.remove_packs(pack_ids)
+    }
+
+    fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {
+        self.remote.clone()
+    }
+
+    fn dataset_id(&self) -> Option<DatasetId> {
+        Some(self.dataset_id)
+    }
+
+    fn purge_remote(&self) -> Result<usize> {
+        let Some(remote) = &self.remote else {
+            return Ok(0);
+        };
+        remote.purge_dataset(self.dataset_id)
+    }
+
+    fn purge_local(&self) -> Result<(usize, u64)> {
+        let res = self.tier.purge_all()?;
+        let mut st = self.lock()?;
+        st.committed.clear();
+        st.staged.clear();
+        st.removed.clear();
+        st.manifest_updates.clear();
+        st.staged_bytes = 0;
+        Ok(res)
     }
 
     fn create_empty(&self, id: InodeId) -> Result<()> {
@@ -983,8 +1067,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         };
 
         // Carve pass (Q2-30): re-chunk and seal fresh NFCE envelopes before updating manifests.
+        // Pin all newly produced chunk addresses until manifests are committed (`WP-2.2b`).
         let mut new_manifests: Vec<(InodeId, Manifest, Vec<u8>)> =
             Vec::with_capacity(dirty_inodes.len());
+        let mut carved_addrs = BTreeSet::new();
+        let mut pin_guards: Vec<CarveHoldGuard> = Vec::new();
         let mut staged_res: Result<()> = Ok(());
         for (ino, edits) in &dirty_inodes {
             let mut m = base_manifests.get(ino).cloned().unwrap_or_else(|| {
@@ -996,13 +1083,18 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 )
             });
             for edit in edits {
-                if let Err(e) = self.apply_edit_to_manifest(&mut m, edit) {
+                if let Err(e) = self.apply_edit_to_manifest(&mut m, edit, &mut pin_guards) {
                     staged_res = Err(e);
                     break;
                 }
             }
             if staged_res.is_err() {
                 break;
+            }
+            for ext in &m.extents {
+                if let ExtentKind::Chunk { address, .. } = ext.kind {
+                    carved_addrs.insert(address);
+                }
             }
             let encoded = match self.encode_manifest_for_kv(*ino, &m) {
                 Ok(b) => b,
@@ -1013,6 +1105,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             };
             new_manifests.push((*ino, m, encoded));
         }
+        // Keep per-chunk guards alive until `st.committed` is updated below (G2 Important #3).
+        let _carve_guard = self.holds.pin_carve_chunks(carved_addrs);
+        let _per_chunk_guards = pin_guards;
 
         if let Err(e) = staged_res {
             let mut st = self.lock()?;
@@ -1064,4 +1159,36 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 /// Helper used by `vfs::recovery` to decode an `M` prefix key (`M ‖ ino ‖ offset`).
 pub(crate) fn decode_manifest_kv_key(key: &[u8]) -> Result<(InodeId, u64)> {
     parse_manifest_key(key)
+}
+
+fn drained_to_meta(p: DrainedPack) -> RemotePackMeta {
+    RemotePackMeta {
+        pack_id: p.pack_id,
+        pack_len: p.pack_len,
+        pack_hash: p.pack_hash,
+        etag: p.etag,
+        chunks: p
+            .chunks
+            .into_iter()
+            .map(|(address, offset, length)| RemoteChunkSpan {
+                address,
+                offset,
+                length,
+            })
+            .collect(),
+    }
+}
+
+fn meta_to_drained(p: RemotePackMeta) -> DrainedPack {
+    DrainedPack {
+        pack_id: p.pack_id,
+        pack_len: p.pack_len,
+        pack_hash: p.pack_hash,
+        etag: p.etag,
+        chunks: p
+            .chunks
+            .into_iter()
+            .map(|c| (c.address, c.offset, c.length))
+            .collect(),
+    }
 }

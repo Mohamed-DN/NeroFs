@@ -127,10 +127,27 @@ verify and reclaim storage cleanly. *(Residual limits are tracked in `ADR-0014`.
   directory per share with retention policy).
 - Native File Mode: delegated to Btrfs/ZFS when present, otherwise unavailable.
 
-## 7. Garbage collection and scrub
+## 7. Garbage collection, compaction, reconcile, and scrub
 
-- Mark-and-sweep keyed by remote object identity, with holds (snapshots, open-unlinked, in-flight
-  carve), a grace period *(tune: ≥ 1 h)* and per-remote serialization (DittoFS design kept).
+- **GC, compaction, reconcile, and dataset purge (`WP-2.2b`, Implemented and Tested):**
+  - Mark-and-sweep keyed by object identity (`pack_id` + `ChunkAddress`) in `Vfs::run_gc`
+    (`crates/nerofs-vfs/src/vfs/gc.rs`), holding `drain_lock → remote_op_lock → mutation` across
+    flush, checkpoint, mark, compaction, sweep, and `Record::RemoteGc` (`0x0171`) commit (`INV-7`).
+  - Shared `GcHolds` registry (`crates/nerofs-storage/src/object/gc.rs`): open-unlinked hook
+    (`WP-2.4a`), snapshot hook (`WP-2.5c`), and RAII `CarveHoldGuard` / `DrainHoldGuard` (per-chunk
+    carve guards acquired before `LocalTier::stage_chunk`).
+  - Monotonic grace period (`T-O6`, `DEFAULT_GC_GRACE = 3600 s`) via `Clock::monotonic()`,
+    conservatively reset on dataset reopen; `GcTracker::retain_orphans` clears disappeared or
+    pinned orphan timestamps.
+  - Copy-before-delete compaction (`LocalTier::stage_compacted_pack`, `INV-5`/`INV-6` BLAKE3 check,
+    in-memory `chunks` rebuild in `remove_packs`), remote upload + `HEAD`/footer verification before
+    `Record::RemoteGc` and before deleting superseded remote packs.
+  - Remote reconcile lists `packs/<dataset_hex_32>/` (`page_len == 0` pagination termination):
+    reclaims `NFRO` orphans after grace, surfaces `reconcile_missing_remote_packs` without silent
+    deletion, leaves unrecognized keys untouched.
+  - Dataset purge (`Vfs::purge`): purges remote objects first (`Unavailable` offline leaves local
+    state intact), then local packs, journal segments (`GroupCommit::purge_all_segments`), and
+    metadata KV rows (`TM-XT-02`).
 - Scrub: continuous, rate-limited verification of every chunk on every tier; mismatch → heal from
   another copy if one exists, else mark the file range damaged, alert, and fail reads of that range.
 - Repair report available via CLI/API (`nerofs storage scrub status`).

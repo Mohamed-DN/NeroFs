@@ -270,6 +270,16 @@ impl<D: JournalDir> GroupCommit<D> {
         self.lock().map_or(0, |g| g.exclusive_waiting)
     }
 
+    /// Removes every segment file in the underlying journal directory and fsyncs the directory
+    /// (`WP-2.2b` dataset purge).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ReadOnly`] if the lock was poisoned; otherwise I/O errors from the journal.
+    pub fn purge_all_segments(&self) -> Result<usize> {
+        self.with_journal(Journal::purge_all_segments)
+    }
+
     /// Takes the journal back.
     ///
     /// # Errors

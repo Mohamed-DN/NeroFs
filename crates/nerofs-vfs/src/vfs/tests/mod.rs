@@ -18,6 +18,7 @@
 )]
 
 mod crash;
+mod gc;
 mod mb3;
 mod object;
 mod prop;

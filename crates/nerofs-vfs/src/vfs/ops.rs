@@ -414,7 +414,7 @@ where
     /// lock. The failure state and the overlay bound are checked again under the lock (Minor-1,
     /// Minor-4), so a mutation never logs after a failure and the bound is exceeded by at most
     /// the records of one mutation (an ALLOC and its CREATE).
-    fn begin(&self) -> Result<MutexGuard<'_, Alloc>> {
+    pub(super) fn begin(&self) -> Result<MutexGuard<'_, Alloc>> {
         let max = self.inner.options.max_pending_bytes;
         loop {
             self.inner.failures.check_mutable()?;
@@ -523,7 +523,7 @@ where
     }
 
     /// Makes every record logged so far durable (`local-durable` acknowledgement, PC-71).
-    fn make_durable(&self) -> Result<Lsn> {
+    pub(super) fn make_durable(&self) -> Result<Lsn> {
         match self.inner.journal.sync() {
             Ok(lsn) => {
                 self.inner.kick();
@@ -1778,6 +1778,11 @@ where
             .drain_lock
             .lock()
             .map_err(|_| poisoned("drain"))?;
+        let remote_bridge = self.inner.data.remote_bridge();
+        let _remote_guard = remote_bridge
+            .as_ref()
+            .map(|r| r.lock_remote_ops())
+            .transpose()?;
         self.inner.failures.check_mutable()?;
         if !self.inner.data.supports_remote_durable() {
             return Err(Error::new(

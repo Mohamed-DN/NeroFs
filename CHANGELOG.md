@@ -303,3 +303,26 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - Resolved all G2 findings (`plan/phase-2/reports/reviews/wp-2.2a-g2.md`). Verified on
     `nerofs-lab`: workspace 799/799, `s3` 67/67, `io-uring` 84/84 + 7/7, release `remote` 6/6,
     and live S3 lab test (`plan/phase-2/reports/wp-2.2a-s3-lab.md`).
+- 2026-12-21 — Phase 2 WP-2.2b (GC, reconcile, orphan reclaim, copy-before-delete compaction, and
+  dataset purge):
+  - `nerofs-journal`: added `purge_all_segments` on `Journal` and `GroupCommit` (removes all
+    segment files, fsyncs directory, latches journal handle failed).
+  - `nerofs-storage`: added `object::gc` (`GcPolicy`, `DEFAULT_GC_GRACE = 3600 s`, `GcHolds` with
+    `open-unlinked`, `snapshot`, `CarveHoldGuard`, and `DrainHoldGuard`, `GcTracker` with
+    `retain_orphans`, and report types), `remote_dataset_prefix`/`parse_remote_object_key`,
+    `ChunkReadCache::clear`, `LocalTier::{pack_summaries, stage_compacted_pack, remove_packs,
+    purge_all}` (with in-memory `chunks` rebuild and early `next_pack_id` reservation), and
+    `RemoteBridge::{with_remote_lock, lock_remote_ops, upload_and_verify_pack, reconcile,
+    delete_packs, delete_orphan_keys, purge_dataset}` (plus Minor #11 re-upload skip in
+    `drain_sealed_packs`).
+  - `nerofs-vfs`: added `Record::RemoteGc` (`0x0171`) and `EngineEffect::DeleteRemotePack`,
+    `Vfs::gc_holds()`, `Vfs::run_gc()` (serialized under `drain_lock → remote_op_lock → mutation`,
+    copy-before-delete compaction, grace-gated local/remote sweep, reconcile & orphan reclaim), and
+    `Vfs::purge()` (remote first, offline returns `Unavailable` without wiping local state).
+    Deduplicated `ObjectData::collect_prefetch_addrs` (WP-2.2a Minor #16) and pinned carved chunks
+    individually before `LocalTier::stage_chunk`.
+  - Resolved all G2 findings (`plan/phase-2/reports/reviews/wp-2.2b-g2.md`). Verified on
+    `nerofs-lab`: workspace 813/813, `s3` 71/71, `io-uring` 88/88 + 7/7, release `gc` 8/8
+    (10,000 `T-P5` + 10,000 `T-C1` / 4,322 `RemoteGc`), 1,000/1,000 real ext4 `SIGKILL` cycles
+    (`T-C2`), and 477,317 libFuzzer runs of `vfs_record_v2_decode` (0 crashes). Evidence:
+    `plan/phase-2/reports/wp-2.2b-gc-evidence.md`.

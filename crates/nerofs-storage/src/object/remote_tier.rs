@@ -6,8 +6,8 @@
 //! post-upload verification (`INV-5`), rollback checking (`TM-RP-02`), ranged reads with `INV-6`
 //! verification, optional local hydration, and sequential prefetch (`WP-2.2a`).
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nerofs_core::crypto::{chunk_address, ct_eq};
@@ -16,9 +16,11 @@ use nerofs_core::time::{Clock, MonoInstant};
 use nerofs_core::{Error, ErrorKind, Result};
 
 use super::cache::{CacheStats, ChunkReadCache};
+use super::gc::{OrphanObject, ReconcileReport};
 use super::remote::{PutOpts, RemoteHealth, RemoteStore};
 use super::remote_object::{
-    REMOTE_FOOTER_LEN, encode_remote_object_with_index, parse_remote_footer, remote_object_key,
+    REMOTE_FOOTER_LEN, encode_remote_object_with_index, parse_remote_footer,
+    parse_remote_object_key, remote_dataset_prefix, remote_object_key,
 };
 use super::tier::{LocalTier, PackBackend};
 
@@ -245,6 +247,74 @@ impl RemoteCatalog {
             .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
         Ok(s.packs.keys().copied().collect())
     }
+
+    /// Returns clones of all committed [`DrainedPack`] records.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn all_packs(&self) -> Result<Vec<DrainedPack>> {
+        let s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        Ok(s.packs.values().cloned().collect())
+    }
+
+    /// Returns whether `addr` is indexed inside at least one committed remote pack.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn contains_chunk(&self, addr: ChunkAddress) -> Result<bool> {
+        let s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        Ok(s.chunks.contains_key(&addr))
+    }
+
+    /// Atomically applies GC additions and removals and rebuilds the chunk index from surviving
+    /// packs so overlapping chunk addresses stay valid (`WP-2.2b`, `INV-7`).
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn apply_gc(&self, added: Vec<DrainedPack>, removed_pack_ids: &[u64]) -> Result<()> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        for pid in removed_pack_ids {
+            s.packs.remove(pid);
+        }
+        for p in added {
+            s.packs.insert(p.pack_id, p);
+        }
+        let mut rebuilt = BTreeMap::new();
+        for (&pid, pack) in &s.packs {
+            for &(addr, offset, length) in &pack.chunks {
+                rebuilt.insert(
+                    addr,
+                    RemoteChunkEntry {
+                        pack_id: pid,
+                        offset,
+                        length,
+                    },
+                );
+            }
+        }
+        s.chunks = rebuilt;
+        Ok(())
+    }
+
+    /// Clears all in-memory remote catalog entries (used by dataset purge).
+    pub fn clear(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.packs.clear();
+            s.chunks.clear();
+        }
+    }
 }
 
 /// Configuration for the remote tier attachment.
@@ -281,6 +351,7 @@ pub struct RemoteBridge {
     catalog: RemoteCatalog,
     cache: ChunkReadCache,
     hydrate_local: bool,
+    remote_op_lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for RemoteBridge {
@@ -303,7 +374,27 @@ impl RemoteBridge {
             catalog: RemoteCatalog::new(),
             cache: ChunkReadCache::new(cfg.cache_bytes, cfg.prefetch_chunks),
             hydrate_local: cfg.hydrate_local,
+            remote_op_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Attaches a shared per-remote serialization mutex across datasets sharing one backend
+    /// (`WP-2.2b`).
+    #[must_use]
+    pub fn with_remote_lock(mut self, lock: Arc<Mutex<()>>) -> Self {
+        self.remote_op_lock = lock;
+        self
+    }
+
+    /// Acquires the per-remote serialization lock for GC, drain, reconcile, or purge (`WP-2.2b`).
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn lock_remote_ops(&self) -> Result<MutexGuard<'_, ()>> {
+        self.remote_op_lock
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteBridge remote_op_lock poisoned"))
     }
 
     /// Loads persisted remote pack metadata from the metadata engine at open.
@@ -358,11 +449,103 @@ impl RemoteBridge {
         self.cache.stats()
     }
 
+    /// Uploads and `INV-5`-verifies one `NFPK` pack as an `NFRO` remote object without mutating
+    /// [`RemoteCatalog`]. The caller MUST durably commit `Record::RemoteCommit` or
+    /// `Record::RemoteGc` before calling [`Self::commit_catalog`] / `apply_gc`.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if offline or transient backend failure; `Corrupt` on verification mismatch.
+    pub fn upload_and_verify_pack(
+        &self,
+        dataset_id: DatasetId,
+        pack_id: u64,
+        pack_bytes: &[u8],
+    ) -> Result<DrainedPack> {
+        if !self.health.allow_request() {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                "remote tier offline; upload deferred",
+            ));
+        }
+        let pack_len = pack_bytes.len() as u64;
+        let (nfro, pack_hash, idx) =
+            encode_remote_object_with_index(dataset_id, pack_id, pack_bytes)?;
+        let key = remote_object_key(dataset_id, pack_id);
+
+        match self.store.put_object(
+            &key,
+            &nfro,
+            PutOpts {
+                if_not_exists: true,
+            },
+        ) {
+            Ok(_receipt) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                // Retry after a lost acknowledgement: proceed directly to full verification.
+            }
+            Err(e) if e.kind() == ErrorKind::Unavailable => {
+                self.health.record_failure();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+
+        // INV-5: post-upload verification (HEAD exact size + NFRO footer hash/pack_hash readback).
+        let head = match self.store.head_object(&key) {
+            Ok(h) => h,
+            Err(e) if e.kind() == ErrorKind::Unavailable => {
+                self.health.record_failure();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        if head.size != nfro.len() as u64 {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "remote object size after upload disagrees with expected NFRO length (INV-5)",
+            ));
+        }
+        let footer_bytes = match self.store.get_range(&key, pack_len, REMOTE_FOOTER_LEN) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::Unavailable => {
+                self.health.record_failure();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let rf = parse_remote_footer(&footer_bytes)?;
+        if rf.dataset_id != dataset_id
+            || rf.pack_id != pack_id
+            || rf.pack_len != pack_len
+            || !ct_eq(&rf.pack_hash, &pack_hash)
+        {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "remote object footer verification failed after upload (INV-5/TM-RP-02)",
+            ));
+        }
+
+        let chunks = idx
+            .into_iter()
+            .map(|(addr, span)| (addr, span.offset, span.length))
+            .collect();
+        self.health.record_success();
+        Ok(DrainedPack {
+            pack_id,
+            pack_len,
+            pack_hash,
+            etag: head.etag,
+            chunks,
+        })
+    }
+
     /// Drains all sealed local packs not yet committed in [`RemoteCatalog`].
     ///
     /// Enforces `INV-5`: uploads `NFRO`, handles `AlreadyExists` (from an earlier lost ack), and
     /// verifies both `HEAD` size and `NFRO` footer hash/pack_hash/identity strictly before adding
-    /// the pack to the returned list or catalog.
+    /// the pack to the returned list. Skips local packs whose chunks are already entirely present
+    /// in [`RemoteCatalog`] (preventing re-upload amplification after local hydration, Minor #11).
     ///
     /// # Errors
     ///
@@ -373,89 +556,28 @@ impl RemoteBridge {
         local: &LocalTier<B>,
         dataset_id: DatasetId,
     ) -> Result<Vec<DrainedPack>> {
-        let local_ids = local.pack_ids()?;
+        let summaries = local.pack_summaries()?;
         let mut drained = Vec::new();
-        for pid in local_ids {
+        for summary in summaries {
+            let pid = summary.pack_id;
             if self.catalog.contains_pack(pid)? {
                 continue;
             }
-            if !self.health.allow_request() {
-                return Err(Error::new(
-                    ErrorKind::Unavailable,
-                    "remote tier offline; drain deferred",
-                ));
+            // Skip hydrated packs whose chunks are all already durably indexed remotely.
+            if !summary.chunks.is_empty() {
+                let mut all_remote = true;
+                for &(addr, _len) in &summary.chunks {
+                    if !self.catalog.contains_chunk(addr)? {
+                        all_remote = false;
+                        break;
+                    }
+                }
+                if all_remote {
+                    continue;
+                }
             }
             let pack_bytes = local.read_raw_pack(pid)?;
-            let pack_len = pack_bytes.len() as u64;
-            let (nfro, pack_hash, idx) =
-                encode_remote_object_with_index(dataset_id, pid, &pack_bytes)?;
-            let key = remote_object_key(dataset_id, pid);
-
-            match self.store.put_object(
-                &key,
-                &nfro,
-                PutOpts {
-                    if_not_exists: true,
-                },
-            ) {
-                Ok(_receipt) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    // Retry after a lost acknowledgement: proceed directly to full verification.
-                }
-                Err(e) if e.kind() == ErrorKind::Unavailable => {
-                    self.health.record_failure();
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            }
-
-            // INV-5: post-upload verification (HEAD exact size + NFRO footer hash/pack_hash readback).
-            let head = match self.store.head_object(&key) {
-                Ok(h) => h,
-                Err(e) if e.kind() == ErrorKind::Unavailable => {
-                    self.health.record_failure();
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            };
-            if head.size != nfro.len() as u64 {
-                return Err(Error::new(
-                    ErrorKind::Corrupt,
-                    "remote object size after upload disagrees with expected NFRO length (INV-5)",
-                ));
-            }
-            let footer_bytes = match self.store.get_range(&key, pack_len, REMOTE_FOOTER_LEN) {
-                Ok(b) => b,
-                Err(e) if e.kind() == ErrorKind::Unavailable => {
-                    self.health.record_failure();
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            };
-            let rf = parse_remote_footer(&footer_bytes)?;
-            if rf.dataset_id != dataset_id
-                || rf.pack_id != pid
-                || rf.pack_len != pack_len
-                || !ct_eq(&rf.pack_hash, &pack_hash)
-            {
-                return Err(Error::new(
-                    ErrorKind::Corrupt,
-                    "remote object footer verification failed after upload (INV-5/TM-RP-02)",
-                ));
-            }
-
-            let chunks = idx
-                .into_iter()
-                .map(|(addr, span)| (addr, span.offset, span.length))
-                .collect();
-            let rec = DrainedPack {
-                pack_id: pid,
-                pack_len,
-                pack_hash,
-                etag: head.etag,
-                chunks,
-            };
-            self.health.record_success();
+            let rec = self.upload_and_verify_pack(dataset_id, pid, &pack_bytes)?;
             // INV-5: do NOT insert into `self.catalog` here — the caller MUST commit these packs
             // via `Record::RemoteCommit` and then call `commit_catalog` so a partial failure can
             // never skip an uncommitted pack on retry.
@@ -641,5 +763,183 @@ impl RemoteBridge {
         }
         self.health.record_success();
         Ok(())
+    }
+
+    /// Reconciles remote objects under `packs/<ds_hex>/` against the committed [`RemoteCatalog`]
+    /// (`WP-2.2b`). Unrecognized keys are reported and left untouched; missing committed packs are
+    /// surfaced explicitly and never silently deleted.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if offline or transient listing failure; `Io` on backend failure.
+    pub fn reconcile(
+        &self,
+        dataset_id: DatasetId,
+        pinned_packs: &BTreeSet<u64>,
+    ) -> Result<ReconcileReport> {
+        if !self.health.allow_request() {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                "remote tier offline; reconcile deferred",
+            ));
+        }
+        let prefix = remote_dataset_prefix(dataset_id);
+        let committed: BTreeSet<u64> = self.catalog.pack_ids()?.into_iter().collect();
+        let mut seen_committed = BTreeSet::new();
+        let mut orphans = Vec::new();
+        let mut unrecognized_keys = Vec::new();
+        let mut after: Option<String> = None;
+        const PAGE: usize = 1024;
+        loop {
+            let page = match self.store.list_objects(&prefix, after.as_deref(), PAGE) {
+                Ok(p) => p,
+                Err(e) if e.kind() == ErrorKind::Unavailable => {
+                    self.health.record_failure();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
+            let page_len = page.len();
+            let last_key = page.last().map(|m| m.key.clone());
+            for meta in page {
+                if let Some(pid) = parse_remote_object_key(dataset_id, &meta.key) {
+                    if committed.contains(&pid) {
+                        seen_committed.insert(pid);
+                    } else if !pinned_packs.contains(&pid) {
+                        orphans.push(OrphanObject {
+                            key: meta.key,
+                            size: meta.size,
+                        });
+                    }
+                } else {
+                    unrecognized_keys.push(meta.key);
+                }
+            }
+            if page_len == 0 || last_key.is_none() || last_key == after {
+                break;
+            }
+            after = last_key;
+        }
+        let missing_committed_packs: Vec<u64> =
+            committed.difference(&seen_committed).copied().collect();
+        self.health.record_success();
+        Ok(ReconcileReport {
+            orphans,
+            missing_committed_packs,
+            unrecognized_keys,
+        })
+    }
+
+    /// Deletes superseded or swept remote pack objects (`WP-2.2b`). Callers MUST durably commit
+    /// `Record::RemoteGc` removing these pack ids BEFORE calling this method (`INV-7`).
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if offline or transient delete failure; `Io` on backend failure.
+    pub fn delete_packs(&self, dataset_id: DatasetId, pack_ids: &[u64]) -> Result<usize> {
+        if pack_ids.is_empty() {
+            return Ok(0);
+        }
+        if !self.health.allow_request() {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                "remote tier offline; remote pack delete deferred",
+            ));
+        }
+        let mut deleted = 0usize;
+        for &pid in pack_ids {
+            let key = remote_object_key(dataset_id, pid);
+            match self.store.delete_object(&key) {
+                Ok(()) => deleted += 1,
+                Err(e) if e.kind() == ErrorKind::Unavailable => {
+                    self.health.record_failure();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.health.record_success();
+        Ok(deleted)
+    }
+
+    /// Deletes orphan remote object keys identified by [`Self::reconcile`] (`WP-2.2b`).
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if offline or transient delete failure; `Io` on backend failure.
+    pub fn delete_orphan_keys(&self, keys: &[String]) -> Result<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        if !self.health.allow_request() {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                "remote tier offline; orphan reclaim deferred",
+            ));
+        }
+        let mut deleted = 0usize;
+        for key in keys {
+            match self.store.delete_object(key) {
+                Ok(()) => deleted += 1,
+                Err(e) if e.kind() == ErrorKind::Unavailable => {
+                    self.health.record_failure();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.health.record_success();
+        Ok(deleted)
+    }
+
+    /// Removes all remote objects scoped under `packs/<ds_hex>/` and clears in-memory catalog and
+    /// cache state (`WP-2.2b` dataset purge, `TM-XT-02`).
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if offline or transient backend failure; `Io` on backend failure.
+    pub fn purge_dataset(&self, dataset_id: DatasetId) -> Result<usize> {
+        if !self.health.allow_request() {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                "remote tier offline; cannot purge dataset remote objects",
+            ));
+        }
+        let prefix = remote_dataset_prefix(dataset_id);
+        let mut keys = Vec::new();
+        let mut after: Option<String> = None;
+        const PAGE: usize = 1024;
+        loop {
+            let page = match self.store.list_objects(&prefix, after.as_deref(), PAGE) {
+                Ok(p) => p,
+                Err(e) if e.kind() == ErrorKind::Unavailable => {
+                    self.health.record_failure();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
+            let page_len = page.len();
+            let last_key = page.last().map(|m| m.key.clone());
+            keys.extend(page.into_iter().map(|m| m.key));
+            if page_len == 0 || last_key.is_none() || last_key == after {
+                break;
+            }
+            after = last_key;
+        }
+        let mut deleted = 0usize;
+        for key in &keys {
+            match self.store.delete_object(key) {
+                Ok(()) => deleted += 1,
+                Err(e) if e.kind() == ErrorKind::Unavailable => {
+                    self.health.record_failure();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.catalog.clear();
+        self.cache.clear();
+        self.health.record_success();
+        Ok(deleted)
     }
 }

@@ -101,15 +101,38 @@ fn read_arr<const N: usize>(slice: &[u8], off: usize) -> Result<[u8; N]> {
         .ok_or_else(|| corrupt("remote object footer truncated"))
 }
 
-/// Deterministic remote object key scoped per dataset (`TM-XT-02`).
+/// Deterministic remote object prefix scoped per dataset (`TM-XT-02`).
 #[must_use]
-pub fn remote_object_key(dataset_id: DatasetId, pack_id: u64) -> String {
+pub fn remote_dataset_prefix(dataset_id: DatasetId) -> String {
     let mut ds_hex = String::with_capacity(32);
     for b in dataset_id.to_bytes() {
         use std::fmt::Write;
         let _ = write!(&mut ds_hex, "{b:02x}");
     }
-    format!("packs/{ds_hex}/{pack_id:016x}.nfro")
+    format!("packs/{ds_hex}/")
+}
+
+/// Deterministic remote object key scoped per dataset (`TM-XT-02`).
+#[must_use]
+pub fn remote_object_key(dataset_id: DatasetId, pack_id: u64) -> String {
+    format!("{}{pack_id:016x}.nfro", remote_dataset_prefix(dataset_id))
+}
+
+/// Parses `packs/<dataset_hex_32>/<16 lowercase hex>.nfro`, returning `pack_id` strictly for keys
+/// owned by `dataset_id`.
+#[must_use]
+pub fn parse_remote_object_key(dataset_id: DatasetId, key: &str) -> Option<u64> {
+    let prefix = remote_dataset_prefix(dataset_id);
+    let rest = key.strip_prefix(&prefix)?;
+    let hex = rest.strip_suffix(".nfro")?;
+    if hex.len() != 16
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
 }
 
 /// Wraps a verified `NFPK` pack file in a self-describing `NFRO` remote object.
@@ -344,6 +367,30 @@ mod tests {
         assert_eq!(
             parse_remote_footer(&bad_ver).unwrap_err().kind(),
             ErrorKind::UnsupportedFormat
+        );
+    }
+
+    #[test]
+    fn remote_object_key_parsing_enforces_dataset_scope_and_hex() {
+        let other = DatasetId::from_bytes([0x55; 16]);
+        let key = remote_object_key(DS, 0x0123_4567_89ab_cdef);
+        assert_eq!(
+            parse_remote_object_key(DS, &key),
+            Some(0x0123_4567_89ab_cdef)
+        );
+        assert_eq!(parse_remote_object_key(other, &key), None);
+        let pfx = remote_dataset_prefix(DS);
+        assert_eq!(
+            parse_remote_object_key(DS, &format!("{pfx}0123456789ABCDEF.nfro")),
+            None
+        );
+        assert_eq!(
+            parse_remote_object_key(DS, &format!("{pfx}0000000000000007.tmp")),
+            None
+        );
+        assert_eq!(
+            parse_remote_object_key(DS, &format!("{pfx}000000000000007.nfro")),
+            None
         );
     }
 }

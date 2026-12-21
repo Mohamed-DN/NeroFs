@@ -184,6 +184,37 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
             }
             Ok(())
         }
+        Record::RemoteGc(gc) => {
+            require(
+                r.get(&format_key())?.is_some(),
+                "REMOTE_GC on an uninitialised dataset",
+            )?;
+            for p in &gc.added_packs {
+                let key = remote_pack_key(p.pack_id);
+                if let Some(existing_raw) = r.get(&key)? {
+                    let plain = if let Some(c) = crypto {
+                        open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &existing_raw)?
+                    } else {
+                        existing_raw
+                    };
+                    let existing = RemotePackMeta::decode(&plain)?;
+                    require(
+                        existing.pack_hash == p.pack_hash
+                            && existing.pack_len == p.pack_len
+                            && existing.etag == p.etag
+                            && existing.chunks == p.chunks,
+                        "REMOTE_GC conflicts with existing committed pack metadata",
+                    )?;
+                }
+            }
+            for &pid in &gc.removed_pack_ids {
+                require(
+                    r.get(&remote_pack_key(pid))?.is_some(),
+                    "REMOTE_GC removes a pack not present in remote catalog",
+                )?;
+            }
+            Ok(())
+        }
         Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) => {
             let (dom, ep) = require_dir(
                 r,
@@ -451,6 +482,20 @@ where
         inner
             .data
             .commit_remote_packs(committed_packs)
+            .map_err(|e| fail(FailureCause::DataPlane, e))?;
+    }
+    let mut gc_added = Vec::new();
+    let mut gc_removed = Vec::new();
+    for p in batch {
+        if let Record::RemoteGc(rgc) = p.record.as_ref() {
+            gc_added.extend(rgc.added_packs.iter().cloned());
+            gc_removed.extend_from_slice(&rgc.removed_pack_ids);
+        }
+    }
+    if !gc_added.is_empty() || !gc_removed.is_empty() {
+        inner
+            .data
+            .apply_remote_gc(gc_added, gc_removed)
             .map_err(|e| fail(FailureCause::DataPlane, e))?;
     }
     let bytes: u64 = batch.iter().map(|p| p.bytes).sum();

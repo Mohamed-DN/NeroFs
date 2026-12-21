@@ -59,6 +59,7 @@ use nerofs_metadata::schema::{
     decode_limit, drained_key, encode_limit, epoch_key, format_key, open_meta_value,
     parse_remote_pack_key,
 };
+use nerofs_storage::object::gc::GcTracker;
 
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
 use super::overlay::{DataOp, Overlay, Pending, charged, data_ops, record_kvs};
@@ -642,6 +643,7 @@ where
                 last_checkpoint: clock.monotonic(),
             }),
             drain_lock: Mutex::new(()),
+            gc_tracker: Mutex::new(GcTracker::new()),
             clock,
             control: Mutex::new(Control::default()),
             wake: Condvar::new(),
@@ -747,6 +749,7 @@ where
                 last_checkpoint: clock.monotonic(),
             }),
             drain_lock: Mutex::new(()),
+            gc_tracker: Mutex::new(GcTracker::new()),
             clock,
             control: Mutex::new(Control::default()),
             wake: Condvar::new(),
