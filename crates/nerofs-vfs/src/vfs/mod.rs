@@ -115,6 +115,8 @@ pub struct VfsOptions {
     pub root_mode: u32,
     /// Dataset encryption context (`Some` for encrypted schema v2 datasets, `None` for unencrypted).
     pub crypto: Option<Arc<DatasetCrypto>>,
+    /// Retain journal segments until they are drained to the remote tier (`WP-2.2a`).
+    pub retain_journal_until_drained: bool,
     /// Applier thread or hand-driven applier.
     pub applier: ApplierMode,
 }
@@ -134,6 +136,7 @@ impl Default for VfsOptions {
             root_gid: 0,
             root_mode: 0o755,
             crypto: None,
+            retain_journal_until_drained: false,
             applier: ApplierMode::Thread,
         }
     }
@@ -420,6 +423,8 @@ struct ApplierState {
     checkpoint: Lsn,
     /// Last carved LSN for object-plane stores (key `V`, `WP-2.1c`).
     carved: Lsn,
+    /// Last remote-drained LSN for tiered object-plane stores (key `W`, `WP-2.2a`).
+    drained: Lsn,
     /// Payload bytes applied since the last checkpoint.
     bytes_since_checkpoint: u64,
     /// Monotonic time of the last checkpoint.
@@ -466,6 +471,8 @@ struct Inner<E, D: JournalDir, S> {
     last_lsn: AtomicU64,
     failures: Failures,
     applier: Mutex<ApplierState>,
+    /// Serializes concurrent `Vfs::drain_remote` calls so `W` advances monotonically.
+    drain_lock: Mutex<()>,
     control: Mutex<Control>,
     /// Signals the applier thread (work, stop).
     wake: Condvar,
@@ -617,6 +624,15 @@ where
     /// A poisoned applier lock.
     pub fn carved_lsn(&self) -> Result<Lsn> {
         Ok(self.inner.lock_applier()?.carved)
+    }
+
+    /// Last remote-drained LSN (`W`, remote-durable cursor, `WP-2.2a`).
+    ///
+    /// # Errors
+    ///
+    /// A poisoned applier lock.
+    pub fn drained_lsn(&self) -> Result<Lsn> {
+        Ok(self.inner.lock_applier()?.drained)
     }
 
     /// The id the next `create` or `mkdir` will use if its block is reserved (test hook).

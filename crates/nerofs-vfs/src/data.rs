@@ -65,6 +65,7 @@
 
 use nerofs_core::Result;
 use nerofs_core::id::InodeId;
+use nerofs_metadata::schema::RemotePackMeta;
 
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
@@ -180,6 +181,47 @@ pub trait DataStore: Send + Sync {
     ///
     /// Lock or encoding errors.
     fn take_manifest_updates(&self) -> Result<Vec<(InodeId, Option<Vec<u8>>)>> {
+        Ok(Vec::new())
+    }
+
+    /// Whether this store has an attached remote object tier supporting `Durability::RemoteDurable`
+    /// (`WP-2.2a`).
+    fn supports_remote_durable(&self) -> bool {
+        false
+    }
+
+    /// Whether the remote tier is currently reachable (health gate allows requests).
+    fn is_remote_available(&self) -> bool {
+        false
+    }
+
+    /// Loads persisted verified remote pack metadata from prefix `O` at open (`WP-2.2a`).
+    ///
+    /// # Errors
+    ///
+    /// Lock or catalog errors.
+    fn load_remote_packs(&self, _packs: Vec<RemotePackMeta>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Commits newly persisted [`RemotePackMeta`] records into the in-memory remote catalog
+    /// strictly AFTER `Record::RemoteCommit` has been durably applied (`WP-2.2a`, `INV-5`).
+    ///
+    /// # Errors
+    ///
+    /// Lock or catalog errors.
+    fn commit_remote_packs(&self, _packs: Vec<RemotePackMeta>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Uploads and verifies all un-drained sealed local packs to the remote tier (`WP-2.2a`,
+    /// `INV-5`). Returns newly verified [`RemotePackMeta`] records ready for `Record::RemoteCommit`.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if the remote tier is offline or suffers a transient failure (does not trip
+    /// the local sticky failure latch); `Corrupt` if remote verification fails.
+    fn drain_remote(&self) -> Result<Vec<RemotePackMeta>> {
         Ok(Vec::new())
     }
 }

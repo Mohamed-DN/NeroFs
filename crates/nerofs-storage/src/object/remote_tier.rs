@@ -1,0 +1,645 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Remote tier orchestration: `HealthGate` offline mode, `RemoteCatalog`, drain pipeline with
+//! post-upload verification (`INV-5`), rollback checking (`TM-RP-02`), ranged reads with `INV-6`
+//! verification, optional local hydration, and sequential prefetch (`WP-2.2a`).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nerofs_core::crypto::{chunk_address, ct_eq};
+use nerofs_core::id::{ChunkAddress, DatasetId};
+use nerofs_core::time::{Clock, MonoInstant};
+use nerofs_core::{Error, ErrorKind, Result};
+
+use super::cache::{CacheStats, ChunkReadCache};
+use super::remote::{PutOpts, RemoteHealth, RemoteStore};
+use super::remote_object::{
+    REMOTE_FOOTER_LEN, encode_remote_object_with_index, parse_remote_footer, remote_object_key,
+};
+use super::tier::{LocalTier, PackBackend};
+
+/// Default cooldown before probing a remote store after transitioning offline.
+pub const DEFAULT_OFFLINE_COOLDOWN: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+struct HealthState {
+    failures: u32,
+    threshold: u32,
+    offline_since: Option<MonoInstant>,
+    cooldown: Duration,
+}
+
+/// Clock-driven health gate implementing offline mode (`TM-PA-03`, `WP-2.2a`).
+#[derive(Debug)]
+pub struct HealthGate {
+    clock: Arc<dyn Clock>,
+    state: Mutex<HealthState>,
+}
+
+impl HealthGate {
+    /// Creates a healthy gate that opens (goes offline) after `threshold` consecutive failures and
+    /// retries after `cooldown`.
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock>, threshold: u32, cooldown: Duration) -> Self {
+        Self {
+            clock,
+            state: Mutex::new(HealthState {
+                failures: 0,
+                threshold: threshold.max(1),
+                offline_since: None,
+                cooldown,
+            }),
+        }
+    }
+
+    /// Returns whether a remote operation may be attempted right now.
+    #[must_use]
+    pub fn allow_request(&self) -> bool {
+        let Ok(s) = self.state.lock() else {
+            return false;
+        };
+        match s.offline_since {
+            None => true,
+            Some(since) => self.clock.monotonic().saturating_duration_since(since) >= s.cooldown,
+        }
+    }
+
+    /// Records a successful remote round-trip, restoring `Healthy` state.
+    pub fn record_success(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.failures = 0;
+            s.offline_since = None;
+        }
+    }
+
+    /// Records a transient remote failure, tripping offline mode once `threshold` is reached.
+    pub fn record_failure(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.failures = s.failures.saturating_add(1);
+            if s.failures >= s.threshold {
+                s.offline_since = Some(self.clock.monotonic());
+            }
+        }
+    }
+
+    /// Current coarse health state.
+    #[must_use]
+    pub fn status(&self) -> RemoteHealth {
+        let Ok(s) = self.state.lock() else {
+            return RemoteHealth::Unavailable;
+        };
+        if s.offline_since.is_some() {
+            RemoteHealth::Unavailable
+        } else if s.failures > 0 {
+            RemoteHealth::Degraded
+        } else {
+            RemoteHealth::Healthy
+        }
+    }
+}
+
+/// Verified chunk location inside a committed remote `NFRO` pack object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteChunkEntry {
+    /// Owning pack id.
+    pub pack_id: u64,
+    /// Byte offset inside the remote `NFRO` object.
+    pub offset: u64,
+    /// Exact byte length of the `NFCE` envelope.
+    pub length: u32,
+}
+
+/// Verified remote pack summary committed to local metadata (`O ‖ pack_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainedPack {
+    /// Monotonic pack identifier.
+    pub pack_id: u64,
+    /// Byte length of the inner `NFPK` pack bytes (excluding the 104-byte `NFRO` footer).
+    pub pack_len: u64,
+    /// `BLAKE3-256(pack_bytes)` committed for rollback verification (`TM-RP-02`).
+    pub pack_hash: [u8; 32],
+    /// Remote store ETag / version marker.
+    pub etag: String,
+    /// Chunk spans indexed by this pack.
+    pub chunks: Vec<(ChunkAddress, u64, u32)>,
+}
+
+#[derive(Debug, Default)]
+struct CatalogState {
+    packs: BTreeMap<u64, DrainedPack>,
+    chunks: BTreeMap<ChunkAddress, RemoteChunkEntry>,
+}
+
+/// In-memory catalog of verified remote `NFRO` packs loaded from metadata prefix `O`.
+#[derive(Debug, Default)]
+pub struct RemoteCatalog {
+    state: Mutex<CatalogState>,
+}
+
+impl RemoteCatalog {
+    /// Creates an empty remote catalog.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the entire catalog from persisted metadata entries at open.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn load(&self, packs: Vec<DrainedPack>) -> Result<()> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        s.packs.clear();
+        s.chunks.clear();
+        for p in packs {
+            Self::insert_inner(&mut s, p);
+        }
+        Ok(())
+    }
+
+    /// Records one verified drained pack.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn insert(&self, pack: DrainedPack) -> Result<()> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        Self::insert_inner(&mut s, pack);
+        Ok(())
+    }
+
+    fn insert_inner(s: &mut CatalogState, pack: DrainedPack) {
+        let pid = pack.pack_id;
+        for &(addr, offset, length) in &pack.chunks {
+            s.chunks.insert(
+                addr,
+                RemoteChunkEntry {
+                    pack_id: pid,
+                    offset,
+                    length,
+                },
+            );
+        }
+        s.packs.insert(pid, pack);
+    }
+
+    /// Returns whether `pack_id` is already recorded as verified on the remote tier.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn contains_pack(&self, pack_id: u64) -> Result<bool> {
+        let s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        Ok(s.packs.contains_key(&pack_id))
+    }
+
+    /// Looks up a committed remote chunk location.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn locate_chunk(&self, addr: ChunkAddress) -> Result<Option<RemoteChunkEntry>> {
+        let s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        Ok(s.chunks.get(&addr).copied())
+    }
+
+    /// Looks up committed metadata for `pack_id`.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn get_pack(&self, pack_id: u64) -> Result<Option<DrainedPack>> {
+        let s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        Ok(s.packs.get(&pack_id).cloned())
+    }
+
+    /// Lists all committed pack ids.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn pack_ids(&self) -> Result<Vec<u64>> {
+        let s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        Ok(s.packs.keys().copied().collect())
+    }
+}
+
+/// Configuration for the remote tier attachment.
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteTierConfig {
+    /// Bounded read-cache size in bytes.
+    pub cache_bytes: u64,
+    /// Maximum sequential lookahead chunks to prefetch.
+    pub prefetch_chunks: usize,
+    /// Whether remote reads best-effort hydrate fetched chunks into `LocalTier`.
+    pub hydrate_local: bool,
+    /// Consecutive remote failures before entering offline mode.
+    pub offline_threshold: u32,
+    /// Cooldown before probing again while offline.
+    pub offline_cooldown: Duration,
+}
+
+impl Default for RemoteTierConfig {
+    fn default() -> Self {
+        Self {
+            cache_bytes: 32 << 20,
+            prefetch_chunks: 4,
+            hydrate_local: false,
+            offline_threshold: 1,
+            offline_cooldown: DEFAULT_OFFLINE_COOLDOWN,
+        }
+    }
+}
+
+/// Coordinates a [`RemoteStore`] with [`HealthGate`], [`RemoteCatalog`], and [`ChunkReadCache`].
+pub struct RemoteBridge {
+    store: Arc<dyn RemoteStore>,
+    health: HealthGate,
+    catalog: RemoteCatalog,
+    cache: ChunkReadCache,
+    hydrate_local: bool,
+}
+
+impl std::fmt::Debug for RemoteBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteBridge")
+            .field("health", &self.health.status())
+            .field("cache", &self.cache.stats())
+            .field("hydrate_local", &self.hydrate_local)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteBridge {
+    /// Creates a new remote bridge.
+    #[must_use]
+    pub fn new(store: Arc<dyn RemoteStore>, clock: Arc<dyn Clock>, cfg: RemoteTierConfig) -> Self {
+        Self {
+            store,
+            health: HealthGate::new(clock, cfg.offline_threshold, cfg.offline_cooldown),
+            catalog: RemoteCatalog::new(),
+            cache: ChunkReadCache::new(cfg.cache_bytes, cfg.prefetch_chunks),
+            hydrate_local: cfg.hydrate_local,
+        }
+    }
+
+    /// Loads persisted remote pack metadata from the metadata engine at open.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn load_catalog(&self, packs: Vec<DrainedPack>) -> Result<()> {
+        self.catalog.load(packs)
+    }
+
+    /// Records verified remote packs into the in-memory catalog strictly AFTER they have been
+    /// durably logged and committed in `Record::RemoteCommit` (`INV-5`).
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn commit_catalog(&self, packs: Vec<DrainedPack>) -> Result<()> {
+        let mut s = self
+            .catalog
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        for p in packs {
+            RemoteCatalog::insert_inner(&mut s, p);
+        }
+        Ok(())
+    }
+
+    /// Current health status gated by [`HealthGate`] (allows half-open cooldown probes per
+    /// `TM-PA-03`).
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        self.health.allow_request()
+    }
+
+    /// Access to the read cache (for tests and stats).
+    #[must_use]
+    pub const fn cache(&self) -> &ChunkReadCache {
+        &self.cache
+    }
+
+    /// Access to the remote catalog (for tests and verification).
+    #[must_use]
+    pub const fn catalog(&self) -> &RemoteCatalog {
+        &self.catalog
+    }
+
+    /// Snapshot of cache counters.
+    #[must_use]
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    /// Drains all sealed local packs not yet committed in [`RemoteCatalog`].
+    ///
+    /// Enforces `INV-5`: uploads `NFRO`, handles `AlreadyExists` (from an earlier lost ack), and
+    /// verifies both `HEAD` size and `NFRO` footer hash/pack_hash/identity strictly before adding
+    /// the pack to the returned list or catalog.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if the remote tier is offline or suffers a transient upload/verify failure;
+    /// `Corrupt` if remote verification detects a mismatch or rollback.
+    pub fn drain_sealed_packs<B: PackBackend>(
+        &self,
+        local: &LocalTier<B>,
+        dataset_id: DatasetId,
+    ) -> Result<Vec<DrainedPack>> {
+        let local_ids = local.pack_ids()?;
+        let mut drained = Vec::new();
+        for pid in local_ids {
+            if self.catalog.contains_pack(pid)? {
+                continue;
+            }
+            if !self.health.allow_request() {
+                return Err(Error::new(
+                    ErrorKind::Unavailable,
+                    "remote tier offline; drain deferred",
+                ));
+            }
+            let pack_bytes = local.read_raw_pack(pid)?;
+            let pack_len = pack_bytes.len() as u64;
+            let (nfro, pack_hash, idx) =
+                encode_remote_object_with_index(dataset_id, pid, &pack_bytes)?;
+            let key = remote_object_key(dataset_id, pid);
+
+            match self.store.put_object(
+                &key,
+                &nfro,
+                PutOpts {
+                    if_not_exists: true,
+                },
+            ) {
+                Ok(_receipt) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    // Retry after a lost acknowledgement: proceed directly to full verification.
+                }
+                Err(e) if e.kind() == ErrorKind::Unavailable => {
+                    self.health.record_failure();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+
+            // INV-5: post-upload verification (HEAD exact size + NFRO footer hash/pack_hash readback).
+            let head = match self.store.head_object(&key) {
+                Ok(h) => h,
+                Err(e) if e.kind() == ErrorKind::Unavailable => {
+                    self.health.record_failure();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
+            if head.size != nfro.len() as u64 {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "remote object size after upload disagrees with expected NFRO length (INV-5)",
+                ));
+            }
+            let footer_bytes = match self.store.get_range(&key, pack_len, REMOTE_FOOTER_LEN) {
+                Ok(b) => b,
+                Err(e) if e.kind() == ErrorKind::Unavailable => {
+                    self.health.record_failure();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
+            let rf = parse_remote_footer(&footer_bytes)?;
+            if rf.dataset_id != dataset_id
+                || rf.pack_id != pid
+                || rf.pack_len != pack_len
+                || !ct_eq(&rf.pack_hash, &pack_hash)
+            {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "remote object footer verification failed after upload (INV-5/TM-RP-02)",
+                ));
+            }
+
+            let chunks = idx
+                .into_iter()
+                .map(|(addr, span)| (addr, span.offset, span.length))
+                .collect();
+            let rec = DrainedPack {
+                pack_id: pid,
+                pack_len,
+                pack_hash,
+                etag: head.etag,
+                chunks,
+            };
+            self.health.record_success();
+            // INV-5: do NOT insert into `self.catalog` here — the caller MUST commit these packs
+            // via `Record::RemoteCommit` and then call `commit_catalog` so a partial failure can
+            // never skip an uncommitted pack on retry.
+            drained.push(rec);
+        }
+        Ok(drained)
+    }
+
+    /// Fetches one chunk envelope from `local`, `cache`, or `remote` (ranged read + `INV-6`
+    /// BLAKE3 verification + optional local hydration + sequential prefetch).
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if the chunk is non-local and the remote tier is offline; `Corrupt` if
+    /// missing everywhere or failing `BLAKE3(envelope) == address` (`INV-6`/`TM-RP-02`).
+    pub fn get_chunk<B: PackBackend>(
+        &self,
+        local: &LocalTier<B>,
+        dataset_id: DatasetId,
+        addr: ChunkAddress,
+        prefetch_addrs: &[ChunkAddress],
+    ) -> Result<Vec<u8>> {
+        if let Some(cached) = self.cache.get(addr) {
+            if !ct_eq(chunk_address(&cached).as_bytes(), addr.as_bytes()) {
+                self.cache.evict(addr);
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "cached chunk envelope BLAKE3 digest mismatch (INV-6)",
+                ));
+            }
+            self.prefetch_best_effort(local, dataset_id, prefetch_addrs);
+            return Ok(cached);
+        }
+        if let Some(env) = local.get_chunk_if_present(addr)? {
+            return Ok(env);
+        }
+        let env = self.fetch_remote_verified(dataset_id, addr)?;
+        self.cache.insert(addr, env.clone());
+        if self.hydrate_local {
+            // Best-effort hydration: never fail a read if LocalTier is full.
+            let _ = local.stage_chunk(env.clone());
+        }
+        self.prefetch_best_effort(local, dataset_id, prefetch_addrs);
+        Ok(env)
+    }
+
+    /// Fetches and verifies one chunk envelope by BLAKE3 content address (`INV-6`).
+    ///
+    /// Note: byte-range reads verify `env.len() == len` and `BLAKE3(envelope) == addr` (blocking
+    /// bit-flips, truncation, and wrong-chunk substitution) without incurring an extra `HEAD`
+    /// round-trip per chunk. Full pack-level `NFRO` rollback checks (`dataset_id`, `pack_id`,
+    /// `pack_len`, `pack_hash`, `etag`) are enforced by [`Self::verify_remote_pack`] (`TM-RP-02`).
+    fn fetch_remote_verified(&self, dataset_id: DatasetId, addr: ChunkAddress) -> Result<Vec<u8>> {
+        let loc = self.catalog.locate_chunk(addr)?.ok_or_else(|| {
+            Error::new(
+                ErrorKind::Corrupt,
+                "referenced chunk missing from both local tier and remote catalog (INV-3/INV-6)",
+            )
+        })?;
+        if !self.health.allow_request() {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                "remote tier offline; non-local chunk unavailable",
+            ));
+        }
+        let key = remote_object_key(dataset_id, loc.pack_id);
+        let len = usize::try_from(loc.length)
+            .map_err(|_| Error::new(ErrorKind::Corrupt, "remote chunk length overflows usize"))?;
+        let env = match self.store.get_range(&key, loc.offset, len) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::Unavailable => {
+                self.health.record_failure();
+                return Err(e);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "remote pack object backing referenced chunk disappeared",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        if env.len() != len {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "remote chunk ranged read returned wrong length",
+            ));
+        }
+        if !ct_eq(chunk_address(&env).as_bytes(), addr.as_bytes()) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "remote chunk envelope BLAKE3 digest mismatch (INV-6/TM-RP-02)",
+            ));
+        }
+        self.health.record_success();
+        Ok(env)
+    }
+
+    fn prefetch_best_effort<B: PackBackend>(
+        &self,
+        local: &LocalTier<B>,
+        dataset_id: DatasetId,
+        addrs: &[ChunkAddress],
+    ) {
+        for &paddr in addrs {
+            if self.cache.contains(paddr) || local.has_chunk(paddr) {
+                continue;
+            }
+            if let Ok(env) = self.fetch_remote_verified(dataset_id, paddr) {
+                self.cache.insert_prefetch(paddr, env);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Explicit rollback detector (`TM-RP-02`): verifies remote `HEAD` size/ETag and `NFRO`
+    /// footer `pack_hash` against the committed [`RemoteCatalog`] record.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` on any mismatch or rollback; `Unavailable` if offline; `NotFound` if pack not in catalog.
+    pub fn verify_remote_pack(&self, dataset_id: DatasetId, pack_id: u64) -> Result<()> {
+        let meta = self
+            .catalog
+            .get_pack(pack_id)?
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "pack not present in remote catalog"))?;
+        if !self.health.allow_request() {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                "remote tier offline; cannot verify pack",
+            ));
+        }
+        let key = remote_object_key(dataset_id, pack_id);
+        let head = match self.store.head_object(&key) {
+            Ok(h) => h,
+            Err(e) if e.kind() == ErrorKind::Unavailable => {
+                self.health.record_failure();
+                return Err(e);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "committed remote pack disappeared (TM-RP-02)",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let expected_size = meta
+            .pack_len
+            .checked_add(REMOTE_FOOTER_LEN as u64)
+            .ok_or_else(|| Error::new(ErrorKind::Corrupt, "expected NFRO size overflows u64"))?;
+        if head.size != expected_size {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "remote pack size changed (TM-RP-02 rollback/tamper)",
+            ));
+        }
+        if head.etag != meta.etag {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "remote pack ETag changed (TM-RP-02 rollback/tamper)",
+            ));
+        }
+        let footer_bytes = match self.store.get_range(&key, meta.pack_len, REMOTE_FOOTER_LEN) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::Unavailable => {
+                self.health.record_failure();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let rf = parse_remote_footer(&footer_bytes)?;
+        if rf.dataset_id != dataset_id
+            || rf.pack_id != pack_id
+            || rf.pack_len != meta.pack_len
+            || !ct_eq(&rf.pack_hash, &meta.pack_hash)
+        {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "remote pack NFRO footer rollback mismatch (TM-RP-02)",
+            ));
+        }
+        self.health.record_success();
+        Ok(())
+    }
+}

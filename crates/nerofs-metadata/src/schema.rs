@@ -25,7 +25,7 @@ use std::ops::Bound;
 use nerofs_core::crypto::AEAD_TAG_LEN;
 use nerofs_core::error::{Error, ErrorKind, Result};
 use nerofs_core::format::{Access, FormatStamp, FormatSupport};
-use nerofs_core::id::{DatasetId, DomainId, Generation, InodeId, KeyEpoch, Lsn};
+use nerofs_core::id::{ChunkAddress, DatasetId, DomainId, Generation, InodeId, KeyEpoch, Lsn};
 use nerofs_core::time::Timestamp;
 
 pub use crate::schema_crypto::{
@@ -51,6 +51,10 @@ pub const PREFIX_ALLOC: u8 = b'N';
 pub const PREFIX_CHECKPOINT: u8 = b'K';
 /// Key prefix of the object-plane carved LSN (`WP-2.1c`, third recovery cursor `V`).
 pub const PREFIX_CARVED: u8 = b'V';
+/// Key prefix of the object-plane drained LSN (`WP-2.2a`, remote-durable cursor `W`).
+pub const PREFIX_DRAINED: u8 = b'W';
+/// Key prefix of verified remote pack catalog entries (`WP-2.2a`, `O ‖ pack_id[8]`).
+pub const PREFIX_REMOTE_PACK: u8 = b'O';
 /// Key prefix of inode records.
 pub const PREFIX_INODE: u8 = b'I';
 /// Key prefix of directory entries.
@@ -99,6 +103,12 @@ pub const DIRENT_VALUE_LEN: usize = 17;
 pub const TIMESTAMP_LEN: usize = 12;
 
 const INODE_RECORD_VERSION: u8 = 2;
+/// Maximum allowed ETag length in a [`RemotePackMeta`] record.
+pub const MAX_ETAG_LEN: usize = 256;
+/// Maximum allowed chunk index entries inside a single [`RemotePackMeta`] record.
+pub const MAX_REMOTE_PACK_CHUNKS: usize = 1 << 20;
+const REMOTE_PACK_META_VERSION: u8 = 1;
+const REMOTE_CHUNK_SPAN_LEN: usize = 44;
 const INODE_KEY_LEN: usize = 9;
 const DIRENT_KEY_PREFIX_LEN: usize = 9;
 const COOKIE_KEY_LEN: usize = 17;
@@ -203,6 +213,44 @@ pub fn checkpoint_key() -> Vec<u8> {
 #[must_use]
 pub fn carved_key() -> Vec<u8> {
     vec![PREFIX_CARVED]
+}
+
+/// The key of the object-plane drained LSN (`W`, remote-durable cursor, `WP-2.2a`).
+#[must_use]
+pub fn drained_key() -> Vec<u8> {
+    vec![PREFIX_DRAINED]
+}
+
+/// The key of one verified remote pack catalog record (`O ‖ pack_id[8]`, `WP-2.2a`).
+#[must_use]
+pub fn remote_pack_key(pack_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9);
+    key.push(PREFIX_REMOTE_PACK);
+    key.extend_from_slice(&pack_id.to_be_bytes());
+    key
+}
+
+/// Parses a remote pack catalog key (`O ‖ pack_id[8]`).
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] unless `key` is exactly 9 bytes starting with [`PREFIX_REMOTE_PACK`].
+pub fn parse_remote_pack_key(key: &[u8]) -> Result<u64> {
+    if key.len() != 9 || key.first() != Some(&PREFIX_REMOTE_PACK) {
+        return Err(corrupt("invalid remote pack catalog key"));
+    }
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&key[1..9]);
+    Ok(u64::from_be_bytes(buf))
+}
+
+/// Inclusive-exclusive key range covering all [`PREFIX_REMOTE_PACK`] records.
+#[must_use]
+pub fn remote_pack_range() -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    (
+        Bound::Included(vec![PREFIX_REMOTE_PACK]),
+        Bound::Excluded(vec![PREFIX_REMOTE_PACK + 1]),
+    )
 }
 
 /// The key of the boot epoch.
@@ -505,6 +553,161 @@ pub fn encode_carved_lsn(lsn: Lsn) -> [u8; 8] {
 /// [`ErrorKind::Corrupt`] unless `bytes` is exactly 8 bytes.
 pub fn decode_carved_lsn(bytes: &[u8]) -> Result<Lsn> {
     decode_limit(bytes).map(Lsn::new)
+}
+
+/// Encodes the value of `W` (object-plane drained LSN, `WP-2.2a`).
+#[must_use]
+pub fn encode_drained_lsn(lsn: Lsn) -> [u8; 8] {
+    lsn.get().to_be_bytes()
+}
+
+/// Decodes the value of `W` (object-plane drained LSN, `WP-2.2a`).
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] unless `bytes` is exactly 8 bytes.
+pub fn decode_drained_lsn(bytes: &[u8]) -> Result<Lsn> {
+    decode_limit(bytes).map(Lsn::new)
+}
+
+/// Location of one chunk envelope inside a verified remote `NFRO` pack object (`WP-2.2a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RemoteChunkSpan {
+    /// Keyless ciphertext content address (`BLAKE3-256(NFCE)`).
+    pub address: ChunkAddress,
+    /// Byte offset inside the remote `NFRO` object (matches inner `NFPK` offset).
+    pub offset: u64,
+    /// Exact byte length of the `NFCE` envelope (`> 0`).
+    pub length: u32,
+}
+
+/// Verified remote pack catalog metadata stored under `O ‖ pack_id` and `Record::RemoteCommit`
+/// (`WP-2.2a`, `INV-5`, `TM-RP-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RemotePackMeta {
+    /// Monotonic pack identifier.
+    pub pack_id: u64,
+    /// Byte length of the inner `NFPK` pack bytes (excluding the 104-byte `NFRO` footer).
+    pub pack_len: u64,
+    /// `BLAKE3-256(pack_bytes)` committed for rollback detection (`TM-RP-02`).
+    pub pack_hash: [u8; 32],
+    /// Remote store ETag / version marker returned by the backend.
+    pub etag: String,
+    /// Chunk spans indexed in this pack.
+    pub chunks: Vec<RemoteChunkSpan>,
+}
+
+impl RemotePackMeta {
+    /// Encodes the catalog record using version 1 big-endian framing.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidArgument`] if `etag` exceeds [`MAX_ETAG_LEN`] or `chunks` exceeds
+    /// [`MAX_REMOTE_PACK_CHUNKS`].
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let etag_bytes = self.etag.as_bytes();
+        let etag_len = u16::try_from(etag_bytes.len())
+            .ok()
+            .filter(|&n| usize::from(n) <= MAX_ETAG_LEN)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidArgument,
+                    "remote pack etag exceeds maximum length",
+                )
+            })?;
+        let chunk_count = u32::try_from(self.chunks.len())
+            .ok()
+            .filter(|&n| n as usize <= MAX_REMOTE_PACK_CHUNKS)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidArgument,
+                    "remote pack chunk count exceeds maximum",
+                )
+            })?;
+        let mut out = Vec::with_capacity(
+            1 + 8 + 8 + 32 + 2 + etag_bytes.len() + 4 + self.chunks.len() * REMOTE_CHUNK_SPAN_LEN,
+        );
+        out.push(REMOTE_PACK_META_VERSION);
+        out.extend_from_slice(&self.pack_id.to_be_bytes());
+        out.extend_from_slice(&self.pack_len.to_be_bytes());
+        out.extend_from_slice(&self.pack_hash);
+        out.extend_from_slice(&etag_len.to_be_bytes());
+        out.extend_from_slice(etag_bytes);
+        out.extend_from_slice(&chunk_count.to_be_bytes());
+        for c in &self.chunks {
+            out.extend_from_slice(c.address.as_bytes());
+            out.extend_from_slice(&c.offset.to_be_bytes());
+            out.extend_from_slice(&c.length.to_be_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Decodes and validates a [`RemotePackMeta`] record strictly.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::UnsupportedFormat`] for unknown version; [`ErrorKind::Corrupt`] for truncated
+    /// input, trailing bytes, invalid UTF-8 ETag, oversized bounds, or out-of-bounds chunk spans.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes, "remote pack metadata truncated");
+        let version = r.u8()?;
+        if version != REMOTE_PACK_META_VERSION {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFormat,
+                format!("unsupported remote pack metadata version {version}"),
+            ));
+        }
+        let pack_id = r.u64()?;
+        let pack_len = r.u64()?;
+        let pack_hash = r.take::<32>()?;
+        let etag_len = usize::from(r.u16()?);
+        if etag_len > MAX_ETAG_LEN {
+            return Err(corrupt("remote pack etag exceeds maximum length"));
+        }
+        let etag_raw = r.take_slice(etag_len)?;
+        let etag = std::str::from_utf8(etag_raw)
+            .map_err(|_| corrupt("remote pack etag is not valid UTF-8"))?
+            .to_owned();
+        let chunk_count = usize::try_from(r.u32()?)
+            .map_err(|_| corrupt("remote pack chunk_count overflows usize"))?;
+        if chunk_count > MAX_REMOTE_PACK_CHUNKS {
+            return Err(corrupt("remote pack chunk_count exceeds maximum"));
+        }
+        let expected_bytes = chunk_count
+            .checked_mul(REMOTE_CHUNK_SPAN_LEN)
+            .ok_or_else(|| corrupt("remote pack chunk table overflows usize"))?;
+        if r.rest.len() != expected_bytes {
+            return Err(corrupt("remote pack metadata length mismatch"));
+        }
+        let mut chunks = Vec::with_capacity(chunk_count);
+        for _ in 0..chunk_count {
+            let address = ChunkAddress::from_bytes(r.take::<32>()?);
+            let offset = r.u64()?;
+            let length = r.u32()?;
+            if length == 0 {
+                return Err(corrupt("remote pack chunk span length cannot be 0"));
+            }
+            let end = offset
+                .checked_add(u64::from(length))
+                .ok_or_else(|| corrupt("remote pack chunk span overflows u64"))?;
+            if end > pack_len {
+                return Err(corrupt("remote pack chunk span exceeds pack_len"));
+            }
+            chunks.push(RemoteChunkSpan {
+                address,
+                offset,
+                length,
+            });
+        }
+        r.finish()?;
+        Ok(Self {
+            pack_id,
+            pack_len,
+            pack_hash,
+            etag,
+            chunks,
+        })
+    }
 }
 
 /// The value of `F`: schema stamp (26), dataset id (16), and root default domain id (16).
@@ -2248,5 +2451,56 @@ mod tests {
             ..sample_inode()
         };
         assert_eq!(InodeRecord::decode(&sym_ino.encode()).unwrap(), sym_ino);
+    }
+
+    #[test]
+    fn remote_pack_meta_and_drained_cursor_round_trip() {
+        assert_eq!(
+            decode_drained_lsn(&encode_drained_lsn(Lsn::new(77))).unwrap(),
+            Lsn::new(77)
+        );
+        let k = remote_pack_key(0x0102_0304_0506_0708);
+        assert_eq!(parse_remote_pack_key(&k).unwrap(), 0x0102_0304_0506_0708);
+        assert_eq!(
+            kind(parse_remote_pack_key(&[PREFIX_CARVED; 9])),
+            ErrorKind::Corrupt
+        );
+
+        let meta = RemotePackMeta {
+            pack_id: 42,
+            pack_len: 1024,
+            pack_hash: [0xAB; 32],
+            etag: "\"abc123\"".to_owned(),
+            chunks: vec![RemoteChunkSpan {
+                address: ChunkAddress::from_bytes([0xCD; 32]),
+                offset: 86,
+                length: 200,
+            }],
+        };
+        let encoded = meta.encode().unwrap();
+        assert_eq!(RemotePackMeta::decode(&encoded).unwrap(), meta);
+
+        // Unknown version refused with UnsupportedFormat.
+        let mut bad_ver = encoded.clone();
+        bad_ver[0] = 9;
+        assert_eq!(
+            kind(RemotePackMeta::decode(&bad_ver)),
+            ErrorKind::UnsupportedFormat
+        );
+
+        // Trailing byte refused.
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(kind(RemotePackMeta::decode(&trailing)), ErrorKind::Corrupt);
+
+        // Span past pack_len refused.
+        let bad_span = RemotePackMeta {
+            pack_len: 100,
+            ..meta
+        };
+        assert_eq!(
+            kind(RemotePackMeta::decode(&bad_span.encode().unwrap())),
+            ErrorKind::Corrupt
+        );
     }
 }

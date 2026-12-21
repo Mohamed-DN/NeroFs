@@ -10,12 +10,23 @@
 //!   (`I-01`).
 //! - [`tier`]: size-bounded local tier (`LocalTier`), `PackBackend`, `FsPackBackend`, and the
 //!   `SimObject` simulator (`B-P2-10` kill writeback fidelity, `T-K1` corruption hooks).
+//! - [`remote_object`]: self-describing `NFRO` remote pack objects (`I-04`, `TM-RP-02`).
+//! - [`remote`]: `RemoteStore` trait, `S3Config`/`RemoteSecret`, and `SimRemote` (`T-C5`).
+//! - [`cache`]: bounded deterministic `ChunkReadCache` with sequential prefetch tracking.
+//! - [`remote_tier`]: `HealthGate` offline mode, `RemoteCatalog`, and `RemoteBridge` (`INV-5`).
 
+pub mod cache;
 pub mod cdc;
 pub mod manifest;
 pub mod pack;
+pub mod remote;
+pub mod remote_object;
+pub mod remote_tier;
+#[cfg(feature = "s3")]
+pub mod s3;
 pub mod tier;
 
+pub use cache::{CacheStats, ChunkReadCache};
 pub use cdc::{ChunkPolicy, FastCdc};
 pub use manifest::{
     Extent, ExtentKind, HASH_ALG_BLAKE3, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_VERSION,
@@ -26,6 +37,22 @@ pub use pack::{
     PackBuilder, PackFooter, PackHeader, PackIndex, PackSpan, parse_pack_footer, parse_pack_header,
     parse_pack_index, read_verified_chunk, verify_pack_bytes,
 };
+pub use remote::{
+    ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteHealth, RemoteSecret, RemoteStore, S3Config,
+};
+#[cfg(any(test, feature = "test-util"))]
+pub use remote::{RemoteFault, SimRemote, StoredVersion};
+pub use remote_object::{
+    MIN_INNER_PACK_LEN, REMOTE_FOOTER_LEN, REMOTE_OBJECT_MAGIC, REMOTE_OBJECT_VERSION,
+    RemoteObjectFooter, encode_remote_object, encode_remote_object_with_index, parse_remote_footer,
+    remote_object_key, verify_remote_object_bytes,
+};
+pub use remote_tier::{
+    DEFAULT_OFFLINE_COOLDOWN, DrainedPack, HealthGate, RemoteBridge, RemoteCatalog,
+    RemoteChunkEntry, RemoteTierConfig,
+};
+#[cfg(feature = "s3")]
+pub use s3::S3RemoteStore;
 pub use tier::{FsPackBackend, LocalTier, PackBackend};
 #[cfg(any(test, feature = "test-util"))]
 pub use tier::{SimObject, SimObjectCrashMode};

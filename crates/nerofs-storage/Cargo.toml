@@ -15,10 +15,18 @@ publish.workspace = true
 test-util = []
 # The io_uring backend (ADR-0003: opt-in; WP-1.7b). Linux only; the only `unsafe` module.
 io-uring = ["dep:io-uring", "dep:libc"]
+# S3-compatible remote object store driver (Q2-21, WP-2.2a). Uses rustls + aws-lc-rs; no OpenSSL.
+s3 = ["dep:object_store", "dep:tokio"]
 
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
 nerofs-core = { path = "../nerofs-core" }
+# Zeroizes RemoteSecret S3 credentials on drop (WP-2.2a, TM-CR-05).
+zeroize = "1.9.2"
+# S3-compatible remote object store client (Apache-2.0/MIT, pre-1.0 pinned, Q2-21, WP-2.2a).
+object_store = { version = "=0.14.3", default-features = false, features = ["aws"], optional = true }
+# Private single-threaded runtime inside S3RemoteStore (Q2-21, WP-2.2a).
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "time", "sync"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Safe syscall wrappers: openat2, the *at calls, fallocate (WP-1.4 ruling 15: no `unsafe` here).

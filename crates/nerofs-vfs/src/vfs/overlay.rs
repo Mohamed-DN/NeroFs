@@ -25,9 +25,10 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
 use nerofs_metadata::schema::{
     CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord, alloc_key,
-    checkpoint_key, cookie_key, dirent_key, domain_key, encode_data_lsn, encode_limit,
-    encrypted_dirent_key, format_key, inode_key, open_domain_name, open_domain_symlink,
-    open_meta_value, seal_domain_name, seal_domain_symlink, seal_meta_value,
+    checkpoint_key, cookie_key, dirent_key, domain_key, drained_key, encode_data_lsn,
+    encode_drained_lsn, encode_limit, encrypted_dirent_key, format_key, inode_key,
+    open_domain_name, open_domain_symlink, open_meta_value, remote_pack_key, seal_domain_name,
+    seal_domain_symlink, seal_meta_value,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -78,7 +79,8 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
         | Record::Link(_)
         | Record::Unlink(_)
         | Record::Rmdir(_)
-        | Record::Setattr(_) => Vec::new(),
+        | Record::Setattr(_)
+        | Record::RemoteCommit(_) => Vec::new(),
     }
 }
 
@@ -114,6 +116,22 @@ pub(crate) fn effect_kvs(e: &EngineEffect, crypto: Option<&DatasetCrypto>) -> Re
             checkpoint_key(),
             Some(encode_data_lsn(Lsn::new(*k)).to_vec()),
         )],
+        EngineEffect::PutDrained(w) => vec![(
+            drained_key(),
+            Some(encode_drained_lsn(Lsn::new(*w)).to_vec()),
+        )],
+        EngineEffect::PutRemotePack(meta) => {
+            let key = remote_pack_key(meta.pack_id);
+            let encoded = meta.encode()?;
+            let val = if let Some(c) = crypto {
+                c.with_rng(|rng| {
+                    seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &encoded, rng)
+                })?
+            } else {
+                encoded
+            };
+            vec![(key, Some(val))]
+        }
         EngineEffect::PutInode(id, v) => {
             let key = inode_key(*id);
             let val = if let Some(c) = crypto {

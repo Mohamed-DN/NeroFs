@@ -1041,13 +1041,30 @@ where
         flags: AccessFlags,
     ) -> Result<WriteReply> {
         self.inner.failures.check_mutable()?;
-        if !matches!(class, Durability::Volatile | Durability::LocalDurable) {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                format!("durability class {class} is not available"),
-            ));
+        match class {
+            Durability::Volatile | Durability::LocalDurable => {}
+            Durability::RemoteDurable => {
+                if !self.inner.data.supports_remote_durable() {
+                    return Err(Error::new(
+                        ErrorKind::Unsupported,
+                        "durability class remote-durable requires a configured remote tier",
+                    ));
+                }
+                if !self.inner.data.is_remote_available() {
+                    return Err(Error::new(
+                        ErrorKind::Unavailable,
+                        "remote tier is offline; cannot satisfy remote-durable",
+                    ));
+                }
+            }
+            Durability::ReplicatedDurable => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!("durability class {class} is not available"),
+                ));
+            }
         }
-        let written = {
+        let (written, write_lsn) = {
             let lock = self.begin()?;
             let inode = self.with_view(|v| {
                 get_inode(v, ino, self.inner.crypto.as_deref())?.ok_or_else(|| stale(ino))
@@ -1074,6 +1091,7 @@ where
                     "write beyond the maximum file size of the data store",
                 ));
             }
+            let mut logged_lsn = self.last_lsn();
             if written > 0 {
                 // PC-31/PC-32/PC-33: StateManager is a strict leaf lock below mutation/overlay.
                 self.inner
@@ -1096,7 +1114,7 @@ where
                     image.mode = Mode::new(image.mode.get() & !perm::SETID)?;
                 }
                 bump(&mut image)?;
-                self.log(
+                logged_lsn = self.log(
                     &lock,
                     Record::Write(Write {
                         id: ino,
@@ -1108,10 +1126,26 @@ where
                     }),
                 )?;
             }
-            written
+            (written, logged_lsn)
         };
-        if class == Durability::LocalDurable {
-            self.make_durable()?;
+        match class {
+            Durability::Volatile => {}
+            Durability::LocalDurable => {
+                self.make_durable()?;
+            }
+            Durability::RemoteDurable => {
+                if written > 0 {
+                    self.make_durable()?;
+                    let drained = self.drain_remote()?;
+                    if drained < write_lsn {
+                        return Err(Error::new(
+                            ErrorKind::Unavailable,
+                            "remote drain did not reach the acknowledged write LSN",
+                        ));
+                    }
+                }
+            }
+            Durability::ReplicatedDurable => {}
         }
         Ok(WriteReply {
             written,
@@ -1725,5 +1759,52 @@ where
     /// `ReadOnly` if the dataset has failed; the error of the failing step (which fails it).
     pub fn checkpoint(&self) -> Result<()> {
         self.run_checkpoint(false)
+    }
+
+    /// Drains all un-drained sealed packs to the remote tier (`WP-2.2a`, `INV-5`), commits a
+    /// [`Record::RemoteCommit`] advancing cursor `W`, and retires journal segments below
+    /// `min(K, V, W) + 1` (when `retain_journal_until_drained` is set).
+    ///
+    /// Transient remote errors return [`ErrorKind::Unavailable`] without tripping the dataset's
+    /// sticky read-only failure latch so local writes can continue while offline (`TM-PA-03`).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if no remote tier is configured; `ReadOnly` if failed; `Unavailable` if the
+    /// remote tier is offline or transient upload/verify failed; `Corrupt` on verification mismatch.
+    pub fn drain_remote(&self) -> Result<Lsn> {
+        let _drain_guard = self
+            .inner
+            .drain_lock
+            .lock()
+            .map_err(|_| poisoned("drain"))?;
+        self.inner.failures.check_mutable()?;
+        if !self.inner.data.supports_remote_durable() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "remote tier is not configured for this dataset",
+            ));
+        }
+        self.sync()?;
+        self.run_checkpoint(true)?;
+        let target = self.carved_lsn()?;
+        let packs = self.inner.data.drain_remote()?;
+        let current_drained = self.drained_lsn()?;
+        if packs.is_empty() && target <= current_drained {
+            return Ok(current_drained);
+        }
+        {
+            let lock = self.begin()?;
+            self.log(
+                &lock,
+                Record::RemoteCommit(crate::record::RemoteCommit {
+                    drained_lsn: target,
+                    packs,
+                }),
+            )?;
+        }
+        self.make_durable()?;
+        self.run_checkpoint(true)?;
+        self.drained_lsn()
     }
 }

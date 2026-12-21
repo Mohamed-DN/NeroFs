@@ -54,9 +54,10 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FileType, FormatRecord, InodeRecord, Mode, PREFIX_MANIFEST, alloc_key, carved_key,
-    checkpoint_key, decode_carved_lsn, decode_data_lsn, decode_limit, encode_limit, epoch_key,
-    format_key,
+    FileType, FormatRecord, InodeRecord, Mode, PREFIX_MANIFEST, PREFIX_REMOTE_PACK, RemotePackMeta,
+    alloc_key, carved_key, checkpoint_key, decode_carved_lsn, decode_data_lsn, decode_drained_lsn,
+    decode_limit, drained_key, encode_limit, epoch_key, format_key, open_meta_value,
+    parse_remote_pack_key,
 };
 
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
@@ -104,6 +105,7 @@ struct EngineStart {
     applied: Lsn,
     checkpoint: Lsn,
     carved: Lsn,
+    drained: Lsn,
 }
 
 fn read_start<E: MetadataEngine>(engine: &E, dataset: DatasetId) -> Result<EngineStart> {
@@ -143,13 +145,56 @@ fn read_start<E: MetadataEngine>(engine: &E, dataset: DatasetId) -> Result<Engin
             "carved LSN {carved} is above the applied LSN {applied}"
         )));
     }
+    let drained = snap
+        .get(&drained_key())?
+        .map(|b| decode_drained_lsn(&b))
+        .transpose()?
+        .unwrap_or(Lsn::ZERO);
+    if drained > applied {
+        return Err(corrupt(format!(
+            "drained LSN {drained} is above the applied LSN {applied}"
+        )));
+    }
     Ok(EngineStart {
         access,
         format,
         applied,
         checkpoint,
         carved,
+        drained,
     })
+}
+
+fn load_remote_packs_from_engine<E: MetadataEngine, S: DataStore>(
+    engine: &E,
+    data: &S,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    if !data.uses_carve_cursor() {
+        return Ok(());
+    }
+    let rows = engine.read()?.range(
+        Bound::Included(&[PREFIX_REMOTE_PACK][..]),
+        Bound::Excluded(&[PREFIX_REMOTE_PACK + 1][..]),
+        usize::MAX,
+    )?;
+    let mut packs = Vec::with_capacity(rows.len());
+    for (k, v) in rows {
+        let pack_id = parse_remote_pack_key(&k)?;
+        let plain = if let Some(c) = crypto {
+            open_meta_value(c.dataset_subkeys(), c.dataset_id(), &k, &v)?
+        } else {
+            v
+        };
+        let meta = RemotePackMeta::decode(&plain)?;
+        if meta.pack_id != pack_id {
+            return Err(corrupt(
+                "remote pack metadata pack_id disagrees with catalog key",
+            ));
+        }
+        packs.push(meta);
+    }
+    data.load_remote_packs(packs)
 }
 
 /// What pass 1 learns before anything is written.
@@ -255,7 +300,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             };
             // As in the applier: a record that violates a precondition never reaches the host
             // (Minor-5).
-            check_preconditions(&w, &r, crypto)?;
+            check_preconditions(&w, &r, lsn, crypto)?;
             check_replay_limit(data, lsn, &r)?;
             apply_data(data, &r, mode)?;
             apply_engine(&mut w, &r, crypto)?;
@@ -352,7 +397,7 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
     let (kind, payload) = record::encode(&init, crypto)?;
     let lsn = journal.append(kind, &payload, Durability::LocalDurable)?;
     let mut w = engine.write()?;
-    check_preconditions(&w, &init, crypto)?;
+    check_preconditions(&w, &init, Lsn::new(1), crypto)?;
     apply_engine(&mut w, &init, crypto)?;
     w.set_applied_lsn(lsn)?;
     w.commit(Commit::Lazy)
@@ -481,6 +526,7 @@ where
                 manifests.push((ino, v));
             }
             data.load_manifests(manifests)?;
+            load_remote_packs_from_engine(&*engine, &*data, crypto.as_deref())?;
         }
         if start.access == Some(Access::ReadOnly) {
             return Self::open_read_only(engine, journal, report, data, clock, options, &start);
@@ -543,10 +589,28 @@ where
                 "recovery ended at applied LSN {applied}, journal ends at {last}"
             )));
         }
+        // Reload remote pack catalog after replay in case RemoteCommit records were applied.
+        load_remote_packs_from_engine(&*engine, &*data, crypto.as_deref())?;
+        let drained = engine
+            .read()?
+            .get(&drained_key())?
+            .map(|b| decode_drained_lsn(&b))
+            .transpose()?
+            .unwrap_or(Lsn::ZERO);
+        if drained > last {
+            return Err(corrupt(format!(
+                "drained LSN {drained} is above journal end {last}"
+            )));
+        }
         if start.checkpoint != last || start.carved != last {
             data.sync_dirty()?;
             write_checkpoint_with_carve(&*engine, &*data, last)?;
-            journal.retire_before(next(last))?;
+            let retire_floor = if options.retain_journal_until_drained {
+                last.min(drained)
+            } else {
+                last
+            };
+            journal.retire_before(next(retire_floor))?;
         }
         let boot = bump_boot(&*engine, last)?;
         let limit = engine
@@ -573,9 +637,11 @@ where
                 applied: last,
                 checkpoint: last,
                 carved: last,
+                drained,
                 bytes_since_checkpoint: 0,
                 last_checkpoint: clock.monotonic(),
             }),
+            drain_lock: Mutex::new(()),
             clock,
             control: Mutex::new(Control::default()),
             wake: Condvar::new(),
@@ -676,9 +742,11 @@ where
                 applied: start.applied,
                 checkpoint: start.checkpoint,
                 carved: start.carved,
+                drained: start.drained,
                 bytes_since_checkpoint: 0,
                 last_checkpoint: clock.monotonic(),
             }),
+            drain_lock: Mutex::new(()),
             clock,
             control: Mutex::new(Control::default()),
             wake: Condvar::new(),

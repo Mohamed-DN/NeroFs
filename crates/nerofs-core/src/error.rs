@@ -66,6 +66,8 @@ pub enum ErrorKind {
     UnsupportedFormat,
     /// The configuration is invalid.
     InvalidConfig,
+    /// A required backend or remote tier is temporarily unreachable; retryable (`NFS3ERR_JUKEBOX`).
+    Unavailable,
     /// An I/O error from the host or a backend.
     Io,
 }
@@ -94,6 +96,7 @@ impl ErrorKind {
             Self::Corrupt => "corrupt",
             Self::UnsupportedFormat => "unsupported format",
             Self::InvalidConfig => "invalid config",
+            Self::Unavailable => "temporarily unavailable",
             Self::Io => "i/o error",
         }
     }
@@ -225,6 +228,7 @@ mod tests {
             ErrorKind::Corrupt,
             ErrorKind::UnsupportedFormat,
             ErrorKind::InvalidConfig,
+            ErrorKind::Unavailable,
             ErrorKind::Io,
         ];
         let names: std::collections::HashSet<_> = kinds.iter().map(|k| k.as_str()).collect();

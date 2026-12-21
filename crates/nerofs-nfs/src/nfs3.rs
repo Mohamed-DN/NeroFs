@@ -62,6 +62,8 @@ pub mod stat {
     pub const SERVERFAULT: u32 = 10006;
     /// The object type is not supported by this procedure.
     pub const BADTYPE: u32 = 10007;
+    /// Request initiated but cannot complete now; retry later (`NFS3ERR_JUKEBOX`).
+    pub const JUKEBOX: u32 = 10008;
 }
 
 /// The one table from a VFS error to `nfsstat3` (R-MB2-17). Every `ErrorKind` is listed, so a
@@ -91,6 +93,8 @@ pub const fn status_of(kind: ErrorKind) -> u32 {
         ErrorKind::Unsupported => stat::NOTSUPP,
         ErrorKind::Corrupt | ErrorKind::UnsupportedFormat | ErrorKind::Io => stat::IO,
         ErrorKind::InvalidConfig => stat::SERVERFAULT,
+        // Remote tier temporarily offline; clients should retry (WP-2.2a).
+        ErrorKind::Unavailable => stat::JUKEBOX,
     }
 }
 
@@ -365,6 +369,7 @@ mod tests {
             (ErrorKind::Corrupt, stat::IO),
             (ErrorKind::UnsupportedFormat, stat::IO),
             (ErrorKind::InvalidConfig, stat::SERVERFAULT),
+            (ErrorKind::Unavailable, stat::JUKEBOX),
             (ErrorKind::Io, stat::IO),
         ];
         for (kind, code) in table {
