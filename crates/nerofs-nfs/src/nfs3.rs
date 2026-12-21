@@ -95,6 +95,8 @@ pub const fn status_of(kind: ErrorKind) -> u32 {
         ErrorKind::InvalidConfig => stat::SERVERFAULT,
         // Remote tier temporarily offline; clients should retry (WP-2.2a).
         ErrorKind::Unavailable => stat::JUKEBOX,
+        // Cross-device or cross-erase-domain link/rename refused (WP-2.4a, ADR-0014 D1).
+        ErrorKind::CrossDevice => stat::XDEV,
     }
 }
 
@@ -120,6 +122,8 @@ pub const fn ftype(t: FileType) -> u32 {
         FileType::Symlink => 5,
         FileType::Socket => 6,
         FileType::Fifo => 7,
+        FileType::BlockDevice => 3,
+        FileType::CharDevice => 4,
     }
 }
 
@@ -344,6 +348,7 @@ mod tests {
             mtime: t(20),
             ctime: t(30),
             btime: t(1),
+            rdev: None,
         }
     }
 
@@ -370,6 +375,7 @@ mod tests {
             (ErrorKind::UnsupportedFormat, stat::IO),
             (ErrorKind::InvalidConfig, stat::SERVERFAULT),
             (ErrorKind::Unavailable, stat::JUKEBOX),
+            (ErrorKind::CrossDevice, stat::XDEV),
             (ErrorKind::Io, stat::IO),
         ];
         for (kind, code) in table {

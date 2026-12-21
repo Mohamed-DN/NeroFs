@@ -116,6 +116,7 @@ impl Dataset for FakeDataset {
             mtime: t,
             ctime: t,
             btime: t,
+            rdev: None,
         })
     }
 

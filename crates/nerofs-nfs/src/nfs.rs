@@ -1314,6 +1314,7 @@ mod tests {
             mtime: t(20),
             ctime: t(30),
             btime: t(1),
+            rdev: None,
         }
     }
 

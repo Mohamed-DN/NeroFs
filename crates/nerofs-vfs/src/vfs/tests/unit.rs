@@ -775,6 +775,7 @@ fn a_precondition_violation_fails_the_dataset_and_reopen_refuses() {
         label: None,
         object_locator: false,
         create_verifier: None,
+        rdev: None,
     };
     {
         let lock = v.lock_mutation().unwrap();
@@ -947,6 +948,7 @@ fn create_under(parent: InodeId) -> Record {
         label: None,
         object_locator: false,
         create_verifier: None,
+        rdev: None,
     };
     Record::Create(record::NewEntry {
         parent,
@@ -1111,6 +1113,7 @@ fn root_image() -> nerofs_metadata::schema::InodeRecord {
         label: None,
         object_locator: false,
         create_verifier: None,
+        rdev: None,
     }
 }
 

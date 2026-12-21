@@ -330,6 +330,67 @@ pub trait DataStore: Send + Sync {
     fn purge_local(&self) -> Result<(usize, u64)> {
         Ok((0, 0))
     }
+
+    /// Punches a sparse hole `[offset, offset + len)` without changing logical file size
+    /// (`WP-2.4a`, `PC-63`).
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly`, `Corrupt`, `InvalidArgument`, or backend I/O errors.
+    fn punch_hole(&self, id: InodeId, off: u64, len: u64, mode: ApplyMode) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let Some(sz) = self.size(id)? else {
+            return match mode {
+                ApplyMode::Steady => Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "data missing for live inode on punch_hole",
+                )),
+                ApplyMode::Recovery => Ok(()),
+            };
+        };
+        if off >= sz {
+            return Ok(());
+        }
+        let mut rem = off.saturating_add(len).min(sz) - off;
+        let mut cur = off;
+        let zeros = vec![0u8; MAX_IO.min(64 * 1024)];
+        while rem > 0 {
+            let chunk = usize::try_from(rem).unwrap_or(zeros.len()).min(zeros.len());
+            self.write_at(id, cur, &zeros[..chunk], mode)?;
+            cur = cur.saturating_add(chunk as u64);
+            rem -= chunk as u64;
+        }
+        Ok(())
+    }
+
+    /// Returns coalesced non-hole allocated byte ranges `(start, len)` for `id` (`WP-2.4a`,
+    /// `PC-63`).
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` if the inode does not exist; `Corrupt` or I/O errors.
+    fn allocated_ranges(&self, id: InodeId) -> Result<Vec<(u64, u64)>> {
+        let Some(sz) = self.size(id)? else {
+            return Err(Error::new(ErrorKind::NotFound, "inode data not found"));
+        };
+        if sz == 0 {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![(0, sz)])
+        }
+    }
+
+    /// Returns the set of chunk addresses referenced by `id`'s committed manifest (`WP-2.4a`
+    /// open-unlinked GC hold).
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    fn inode_chunk_addresses(&self, _id: InodeId) -> Result<BTreeSet<ChunkAddress>> {
+        Ok(BTreeSet::new())
+    }
 }
 
 /// Space of the file system under a data store, in bytes and file slots.

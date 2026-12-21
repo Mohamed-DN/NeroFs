@@ -55,6 +55,7 @@ enum PendingEdit {
     CreateEmpty,
     Write { offset: u64, bytes: Vec<u8> },
     Truncate { size: u64 },
+    PunchHole { offset: u64, len: u64 },
 }
 
 #[derive(Debug, Default)]
@@ -271,6 +272,7 @@ impl<B: PackBackend> ObjectData<B> {
                         size = size.max(end);
                     }
                     PendingEdit::Truncate { size: s } => size = *s,
+                    PendingEdit::PunchHole { .. } => {}
                 }
             }
         }
@@ -551,6 +553,109 @@ impl<B: PackBackend> ObjectData<B> {
                 } else {
                     m.truncate(new_size)
                 }
+            }
+            PendingEdit::PunchHole { offset, len } => {
+                if *len == 0 || *offset >= m.file_size {
+                    return Ok(());
+                }
+                let p_start = *offset;
+                let p_end = p_start.saturating_add(*len).min(m.file_size);
+                if p_end <= p_start {
+                    return Ok(());
+                }
+                // Preserve untouched prefix/suffix of partially overlapped chunks as freshly
+                // carved chunks; replace [p_start, p_end) with an explicit Hole (INV-3, PC-63).
+                let mut left_prefix: Option<(u64, Vec<u8>)> = None;
+                let mut right_suffix: Option<(u64, Vec<u8>)> = None;
+                for ext in &m.extents {
+                    let ext_end = ext
+                        .end()
+                        .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
+                    if ext_end <= p_start || ext.file_offset >= p_end {
+                        continue;
+                    }
+                    if let ExtentKind::Chunk {
+                        address,
+                        tag,
+                        key_epoch,
+                    } = ext.kind
+                    {
+                        let need_left = ext.file_offset < p_start;
+                        let need_right = ext_end > p_end;
+                        if need_left || need_right {
+                            let pt =
+                                self.read_verified_full_chunk(domain, key_epoch, address, tag)?;
+                            let expected_len = usize::try_from(ext.plain_len).map_err(|_| {
+                                Error::new(ErrorKind::Corrupt, "extent plain_len overflows usize")
+                            })?;
+                            if pt.len() != expected_len {
+                                return Err(Error::new(
+                                    ErrorKind::Corrupt,
+                                    "chunk plaintext length differs from manifest extent on punch",
+                                ));
+                            }
+                            if need_left {
+                                let keep =
+                                    usize::try_from(p_start - ext.file_offset).map_err(|_| {
+                                        Error::new(ErrorKind::Corrupt, "punch keep overflow")
+                                    })?;
+                                let pre = pt
+                                    .get(..keep)
+                                    .ok_or_else(|| {
+                                        Error::new(
+                                            ErrorKind::Corrupt,
+                                            "chunk plaintext shorter than manifest extent on punch",
+                                        )
+                                    })?
+                                    .to_vec();
+                                left_prefix = Some((ext.file_offset, pre));
+                            }
+                            if need_right {
+                                let skip =
+                                    usize::try_from(p_end - ext.file_offset).map_err(|_| {
+                                        Error::new(ErrorKind::Corrupt, "punch skip overflow")
+                                    })?;
+                                let suf = pt
+                                    .get(skip..)
+                                    .ok_or_else(|| {
+                                        Error::new(
+                                            ErrorKind::Corrupt,
+                                            "chunk plaintext shorter than manifest extent on punch",
+                                        )
+                                    })?
+                                    .to_vec();
+                                right_suffix = Some((p_end, suf));
+                            }
+                        }
+                    }
+                }
+                let mut r_start = p_start;
+                let mut r_end = p_end;
+                let mut repl = Vec::new();
+                if let Some((ls, pre)) = left_prefix {
+                    r_start = ls;
+                    repl.extend(self.carve_and_stage(domain, epoch, ls, &pre, pin_guards)?);
+                }
+                let mut hole_pos = p_start;
+                let mut rem = p_end - p_start;
+                while rem > 0 {
+                    let seg = rem.min(u64::from(u32::MAX));
+                    let seg_u32 = u32::try_from(seg).map_err(|_| {
+                        Error::new(ErrorKind::Corrupt, "hole segment overflows u32")
+                    })?;
+                    repl.push(Extent {
+                        file_offset: hole_pos,
+                        plain_len: seg_u32,
+                        kind: ExtentKind::Hole,
+                    });
+                    hole_pos += seg;
+                    rem -= seg;
+                }
+                if let Some((rs, suf)) = right_suffix {
+                    r_end = rs.saturating_add(suf.len() as u64);
+                    repl.extend(self.carve_and_stage(domain, epoch, rs, &suf, pin_guards)?);
+                }
+                m.replace_range(r_start, r_end, repl)
             }
             PendingEdit::Write { offset, bytes } => {
                 if bytes.is_empty() {
@@ -841,6 +946,116 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         Ok(res)
     }
 
+    fn punch_hole(&self, id: InodeId, off: u64, len: u64, mode: ApplyMode) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        if off.checked_add(len).is_none_or(|e| e > self.max_file_size) {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "punch_hole range exceeds max_file_size",
+            ));
+        }
+        let mut st = self.lock()?;
+        Self::writable(&st)?;
+        Self::ensure_live(&mut st, id, mode)?;
+        st.staged
+            .entry(id)
+            .or_default()
+            .push(PendingEdit::PunchHole { offset: off, len });
+        Ok(())
+    }
+
+    fn allocated_ranges(&self, id: InodeId) -> Result<Vec<(u64, u64)>> {
+        let (base_opt, edits) = {
+            let st = self.lock()?;
+            if !Self::is_live(&st, id) {
+                return Err(Error::new(ErrorKind::NotFound, "object inode not found"));
+            }
+            (st.committed.get(&id).cloned(), st.staged.get(&id).cloned())
+        };
+        let mut segs: Vec<(u64, u64)> = Vec::new();
+        if let Some(m) = base_opt {
+            for ext in &m.extents {
+                if matches!(ext.kind, ExtentKind::Chunk { .. }) {
+                    let start = ext.file_offset;
+                    let end = start.saturating_add(u64::from(ext.plain_len));
+                    if end > start {
+                        segs.push((start, end));
+                    }
+                }
+            }
+        }
+        if let Some(edits) = edits {
+            for e in edits {
+                match e {
+                    PendingEdit::CreateEmpty => segs.clear(),
+                    PendingEdit::Truncate { size } => {
+                        segs.retain_mut(|(s, e)| {
+                            if *s >= size {
+                                false
+                            } else {
+                                *e = (*e).min(size);
+                                true
+                            }
+                        });
+                    }
+                    PendingEdit::Write { offset, bytes } => {
+                        if !bytes.is_empty() {
+                            segs.push((offset, offset.saturating_add(bytes.len() as u64)));
+                        }
+                    }
+                    PendingEdit::PunchHole { offset, len } => {
+                        let p_end = offset.saturating_add(len);
+                        let mut next = Vec::with_capacity(segs.len());
+                        for (s, e) in segs {
+                            if e <= offset || s >= p_end {
+                                next.push((s, e));
+                            } else {
+                                if s < offset {
+                                    next.push((s, offset));
+                                }
+                                if e > p_end {
+                                    next.push((p_end, e));
+                                }
+                            }
+                        }
+                        segs = next;
+                    }
+                }
+            }
+        }
+        segs.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (s, e) in segs {
+            if let Some(last) = out.last_mut()
+                && s <= last.0.saturating_add(last.1)
+            {
+                let new_end = last.0.saturating_add(last.1).max(e);
+                last.1 = new_end.saturating_sub(last.0);
+            } else {
+                out.push((s, e.saturating_sub(s)));
+            }
+        }
+        Ok(out)
+    }
+
+    fn inode_chunk_addresses(
+        &self,
+        id: InodeId,
+    ) -> Result<BTreeSet<nerofs_core::id::ChunkAddress>> {
+        let st = self.lock()?;
+        let mut out = BTreeSet::new();
+        if let Some(m) = st.committed.get(&id) {
+            for ext in &m.extents {
+                if let ExtentKind::Chunk { address, .. } = ext.kind {
+                    out.insert(address);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn create_empty(&self, id: InodeId) -> Result<()> {
         let mut st = self.lock()?;
         Self::writable(&st)?;
@@ -851,7 +1066,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 .iter()
                 .map(|e| match e {
                     PendingEdit::Write { bytes, .. } => bytes.len() as u64,
-                    PendingEdit::CreateEmpty | PendingEdit::Truncate { .. } => 0,
+                    PendingEdit::CreateEmpty
+                    | PendingEdit::Truncate { .. }
+                    | PendingEdit::PunchHole { .. } => 0,
                 })
                 .sum();
             st.staged_bytes = st.staged_bytes.saturating_sub(freed);
@@ -927,7 +1144,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 .iter()
                 .map(|e| match e {
                     PendingEdit::Write { bytes, .. } => bytes.len() as u64,
-                    PendingEdit::CreateEmpty | PendingEdit::Truncate { .. } => 0,
+                    PendingEdit::CreateEmpty
+                    | PendingEdit::Truncate { .. }
+                    | PendingEdit::PunchHole { .. } => 0,
                 })
                 .sum();
             st.staged_bytes = st.staged_bytes.saturating_sub(freed);
@@ -980,6 +1199,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 PendingEdit::Write { offset, bytes } => {
                     eff_size = eff_size.max(offset.saturating_add(bytes.len() as u64));
                 }
+                PendingEdit::PunchHole { .. } => {}
             }
         }
         if off >= eff_size {
@@ -1035,6 +1255,18 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                         }
                     }
                     cur_len = cur_len.max(w_end);
+                }
+                PendingEdit::PunchHole { offset, len } => {
+                    let p_end = offset.saturating_add(*len).min(cur_len);
+                    if p_end > off && *offset < read_end && p_end > *offset {
+                        let c_start = (*offset).max(off);
+                        let c_end = p_end.min(read_end);
+                        let dst_off = usize::try_from(c_start - off).unwrap_or(0);
+                        let count = usize::try_from(c_end - c_start).unwrap_or(0);
+                        if let Some(dst) = out.get_mut(dst_off..dst_off + count) {
+                            dst.fill(0);
+                        }
+                    }
                 }
             }
         }

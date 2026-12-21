@@ -56,8 +56,8 @@ use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
     FileType, FormatRecord, InodeRecord, Mode, PREFIX_MANIFEST, PREFIX_REMOTE_PACK, RemotePackMeta,
     alloc_key, carved_key, checkpoint_key, decode_carved_lsn, decode_data_lsn, decode_drained_lsn,
-    decode_limit, drained_key, encode_limit, epoch_key, format_key, open_meta_value,
-    parse_remote_pack_key,
+    decode_limit, drained_key, encode_limit, epoch_key, format_key, open_meta_value, orphan_range,
+    parse_orphan_key, parse_remote_pack_key,
 };
 use nerofs_storage::object::gc::GcTracker;
 
@@ -237,6 +237,9 @@ fn scan<D: JournalDir>(
                     removed.insert(rep.id, rec.lsn);
                 }
             }
+            Record::ReclaimOrphan { id } => {
+                removed.insert(id, rec.lsn);
+            }
             Record::Init { format, .. }
                 if start.access.is_none() && rec.lsn > start.applied && init_access.is_none() =>
             {
@@ -331,7 +334,7 @@ fn check_replay_limit<S: DataStore + ?Sized>(data: &S, lsn: Lsn, r: &Record) -> 
         let needed = match op {
             DataOp::Write(_, off, bytes) => off.saturating_add(bytes.len() as u64),
             DataOp::Truncate(_, size) => size,
-            DataOp::Create(_) | DataOp::Remove(_) => continue,
+            DataOp::Create(_) | DataOp::Remove(_) | DataOp::PunchHole(..) => continue,
         };
         if needed > limit {
             return Err(Error::new(
@@ -341,6 +344,45 @@ fn check_replay_limit<S: DataStore + ?Sized>(data: &S, lsn: Lsn, r: &Record) -> 
                      most {limit}; move the dataset to a file system that takes this size"
                 ),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Reclaims all surviving orphan markers (`Z ‖ ino`) on a writable open (`PC-7`, `WP-2.4a`).
+fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
+    engine: &E,
+    journal: &mut Journal<D>,
+    data: &S,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let (start, end) = orphan_range();
+    let s = match &start {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    let e = match &end {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    loop {
+        let rows = engine.read()?.range(s, e, 1024)?;
+        if rows.is_empty() {
+            break;
+        }
+        for (k, _) in rows {
+            let id = parse_orphan_key(&k)?;
+            let rec = Record::ReclaimOrphan { id };
+            let (kind, payload) = record::encode(&rec, crypto)?;
+            let lsn = journal.append(kind, &payload, Durability::LocalDurable)?;
+            let mut w = engine.write()?;
+            check_preconditions(&w, &rec, lsn, crypto)?;
+            apply_data(data, &rec, |_| ApplyMode::Recovery)?;
+            apply_engine(&mut w, &rec, crypto)?;
+            w.set_applied_lsn(lsn)?;
+            w.commit(Commit::Lazy)?;
         }
     }
     Ok(())
@@ -389,6 +431,7 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
         label: None,
         object_locator: false,
         create_verifier: None,
+        rdev: None,
     };
     let init = Record::Init {
         format,
@@ -583,6 +626,8 @@ where
                 "dataset root owner/mode already initialized; configured values ignored"
             );
         }
+        // Reclaim any surviving open-unlinked orphans (`Z ‖ ino`, `PC-7`, `WP-2.4a`).
+        reclaim_orphans(&*engine, &mut journal, &*data, crypto.as_deref())?;
         let last = journal.last_lsn();
         let applied = engine.read()?.applied_lsn()?;
         if applied != last {

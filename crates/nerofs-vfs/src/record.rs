@@ -27,9 +27,10 @@ use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{
     DomainRecord, FORMAT_RECORD_LEN, FileType, FormatRecord, INCOMPAT_ENCRYPTED_META,
-    INCOMPAT_NAMES_ENCRYPTED, InodeRecord, MAX_SYMLINK_TARGET, RemotePackMeta, SCHEMA_FORMAT,
-    open_domain_name, open_domain_symlink, open_meta_value, seal_domain_name, seal_domain_symlink,
-    seal_meta_value,
+    INCOMPAT_NAMES_ENCRYPTED, InodeRecord, MAX_SYMLINK_TARGET, MAX_XATTR_NAME_LEN,
+    MAX_XATTR_VALUE_LEN, RemotePackMeta, SCHEMA_FORMAT, XattrNamespace, XattrValue,
+    canonical_xattr_name, open_domain_name, open_domain_symlink, open_domain_xattr,
+    open_meta_value, seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -72,6 +73,18 @@ pub const KIND_LINK: u16 = 0x010B;
 pub const KIND_WP24A_START: u16 = 0x0110;
 /// End of WP-2.4a kind range.
 pub const KIND_WP24A_END: u16 = 0x011F;
+/// Special file creation (`FIFO`, `Socket`, gated `CharDevice`/`BlockDevice`, `PC-64`).
+pub const KIND_MKNOD: u16 = 0x0110;
+/// Set extended attribute (`PC-50`, `T-O4`, domain-encrypted).
+pub const KIND_SETXATTR: u16 = 0x0111;
+/// Remove extended attribute (`PC-50`, domain-encrypted).
+pub const KIND_REMOVEXATTR: u16 = 0x0112;
+/// Sparse hole punch (`PC-63`).
+pub const KIND_PUNCH_HOLE: u16 = 0x0113;
+/// Unlink final name of an open regular file, keeping an orphan marker `Z ‖ ino` (`PC-7`).
+pub const KIND_ORPHAN_UNLINK: u16 = 0x0114;
+/// Reclaim an orphan inode after its last open closes or during crash recovery (`PC-7`).
+pub const KIND_RECLAIM_ORPHAN: u16 = 0x0115;
 /// Reserved kind range for WP-2.4b (semantic profiles).
 pub const KIND_WP24B_START: u16 = 0x0120;
 /// End of WP-2.4b kind range.
@@ -276,6 +289,65 @@ pub struct RemoteGc {
     pub removed_pack_ids: Vec<u64>,
 }
 
+/// SETXATTR payload (`WP-2.4a`, `PC-50`, `T-O4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetXattr {
+    /// Target inode.
+    pub id: InodeId,
+    /// Separated attribute namespace.
+    pub ns: XattrNamespace,
+    /// Canonical attribute name (`1..=255` bytes, no NUL; upper-cased for `Ea`).
+    pub name: Vec<u8>,
+    /// Attribute value bytes (`0..=64 KiB`).
+    pub value: Vec<u8>,
+    /// Post-image of the target inode (`change` & `ctime` bumped, `PC-60`).
+    pub inode: InodeRecord,
+}
+
+/// REMOVEXATTR payload (`WP-2.4a`, `PC-50`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveXattr {
+    /// Target inode.
+    pub id: InodeId,
+    /// Separated attribute namespace.
+    pub ns: XattrNamespace,
+    /// Canonical attribute name.
+    pub name: Vec<u8>,
+    /// Post-image of the target inode (`change` & `ctime` bumped, `PC-60`).
+    pub inode: InodeRecord,
+}
+
+/// PUNCH_HOLE payload (`WP-2.4a`, `PC-63`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PunchHole {
+    /// Target regular file inode.
+    pub id: InodeId,
+    /// Starting byte offset.
+    pub offset: u64,
+    /// Number of bytes to punch (`> 0`).
+    pub len: u64,
+    /// Post-image of the target inode (`change`, `mtime`, `ctime` bumped, `PC-60`).
+    pub inode: InodeRecord,
+}
+
+/// ORPHAN_UNLINK payload (`WP-2.4a`, `PC-7`): removes the last name of an open regular file while
+/// retaining its inode and data under marker `Z ‖ victim` until last close or recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanUnlink {
+    /// Parent directory.
+    pub parent: InodeId,
+    /// Removed entry name.
+    pub name: Vec<u8>,
+    /// Unlinked regular file inode id.
+    pub victim: InodeId,
+    /// Cookie of the removed entry.
+    pub cookie: u64,
+    /// Post-image of the parent directory.
+    pub parent_inode: InodeRecord,
+    /// Post-image of the unlinked regular file (`nlink == 0`).
+    pub victim_inode: InodeRecord,
+}
+
 /// A decoded VFS journal record.
 #[allow(
     clippy::large_enum_variant,
@@ -319,6 +391,21 @@ pub enum Record {
     RemoteCommit(RemoteCommit),
     /// Atomically add compacted remote packs and remove swept/superseded pack ids (`WP-2.2b`).
     RemoteGc(RemoteGc),
+    /// Create a special file (`FIFO`, `Socket`, `CharDevice`, `BlockDevice`, `WP-2.4a`).
+    Mknod(NewEntry),
+    /// Set an extended attribute (`WP-2.4a`, `PC-50`).
+    SetXattr(SetXattr),
+    /// Remove an extended attribute (`WP-2.4a`, `PC-50`).
+    RemoveXattr(RemoveXattr),
+    /// Punch a sparse hole in a regular file (`WP-2.4a`, `PC-63`).
+    PunchHole(PunchHole),
+    /// Unlink the final name of an open regular file (`WP-2.4a`, `PC-7`).
+    OrphanUnlink(OrphanUnlink),
+    /// Reclaim an orphan inode after last close or crash recovery (`WP-2.4a`, `PC-7`).
+    ReclaimOrphan {
+        /// Orphan inode id to delete along with its data and xattrs.
+        id: InodeId,
+    },
 }
 
 /// One blind write to the metadata engine (schema v2 keys, `WP-2.1b`).
@@ -338,6 +425,40 @@ pub enum EngineEffect {
     PutRemotePack(RemotePackMeta),
     /// Delete key `O` + pack id (`WP-2.2b`).
     DeleteRemotePack(u64),
+    /// Put key `X` + ino + ns + name/hash (`WP-2.4a`, `PC-50`).
+    PutXattr {
+        /// Owning inode id.
+        ino: InodeId,
+        /// Owning erase domain id.
+        domain_id: DomainId,
+        /// Key epoch of the owning inode.
+        key_epoch: KeyEpoch,
+        /// Attribute namespace.
+        ns: XattrNamespace,
+        /// Canonical attribute name.
+        name: Vec<u8>,
+        /// Attribute value bytes.
+        value: Vec<u8>,
+    },
+    /// Delete key `X` + ino + ns + name/hash (`WP-2.4a`, `PC-50`).
+    DeleteXattr {
+        /// Owning inode id.
+        ino: InodeId,
+        /// Owning erase domain id.
+        domain_id: DomainId,
+        /// Key epoch of the owning inode.
+        key_epoch: KeyEpoch,
+        /// Attribute namespace.
+        ns: XattrNamespace,
+        /// Canonical attribute name.
+        name: Vec<u8>,
+    },
+    /// Delete all extended attributes belonging to `ino` (`WP-2.4a`).
+    DeleteAllXattrs(InodeId),
+    /// Put orphan marker `Z ‖ ino` (`WP-2.4a`, `PC-7`).
+    PutOrphan(InodeId),
+    /// Delete orphan marker `Z ‖ ino` (`WP-2.4a`, `PC-7`).
+    DeleteOrphan(InodeId),
     /// Put key `I` + id: an encoded inode record.
     PutInode(InodeId, Vec<u8>),
     /// Delete key `I` + id.
@@ -392,6 +513,8 @@ pub enum DataEffect {
     Truncate(InodeId, u64),
     /// Remove the file; succeeds when it is absent.
     Remove(InodeId),
+    /// Punch a sparse hole `[offset, offset + len)` (`WP-2.4a`, `PC-63`).
+    PunchHole(InodeId, u64, u64),
 }
 
 /// The effects of one record, in application order.
@@ -513,17 +636,22 @@ fn meta_aad_key(kind: u16, domain_id: DomainId, key_epoch: KeyEpoch) -> [u8; 22]
 fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
     match record {
         Record::Init { format, .. } => (format.default_domain, KeyEpoch::INITIAL),
-        Record::Alloc { .. } | Record::RemoteCommit(_) | Record::RemoteGc(_) => {
-            (DomainId::from_bytes([0u8; 16]), KeyEpoch::INITIAL)
-        }
-        Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) => {
+        Record::Alloc { .. }
+        | Record::RemoteCommit(_)
+        | Record::RemoteGc(_)
+        | Record::ReclaimOrphan { .. } => (DomainId::from_bytes([0u8; 16]), KeyEpoch::INITIAL),
+        Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) | Record::Mknod(e) => {
             (e.parent_inode.domain_id, e.parent_inode.key_epoch)
         }
         Record::Link(e) => (e.parent_inode.domain_id, e.parent_inode.key_epoch),
         Record::Unlink(e) => (e.parent_inode.domain_id, e.parent_inode.key_epoch),
+        Record::OrphanUnlink(e) => (e.parent_inode.domain_id, e.parent_inode.key_epoch),
         Record::Rmdir(e) => (e.parent_inode.domain_id, e.parent_inode.key_epoch),
         Record::Rename(e) => (e.src_dir_inode.domain_id, e.src_dir_inode.key_epoch),
         Record::Setattr(e) => (e.inode.domain_id, e.inode.key_epoch),
+        Record::SetXattr(e) => (e.inode.domain_id, e.inode.key_epoch),
+        Record::RemoveXattr(e) => (e.inode.domain_id, e.inode.key_epoch),
+        Record::PunchHole(e) => (e.inode.domain_id, e.inode.key_epoch),
         Record::Write(e) => (e.inode.domain_id, e.inode.key_epoch),
     }
 }
@@ -662,6 +790,7 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
         return Err(corrupt("record kind is not a VFS kind"));
     }
     if !(KIND_INIT..=KIND_LINK).contains(&kind)
+        && !(KIND_MKNOD..=KIND_RECLAIM_ORPHAN).contains(&kind)
         && kind != KIND_REMOTE_COMMIT
         && kind != KIND_REMOTE_GC
     {
@@ -731,6 +860,95 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
             KIND_CREATE => Record::Create(decode_new_entry(&mut r, domain_id, crypto)?),
             KIND_MKDIR => Record::Mkdir(decode_new_entry(&mut r, domain_id, crypto)?),
             KIND_SYMLINK => Record::Symlink(decode_new_entry(&mut r, domain_id, crypto)?),
+            KIND_MKNOD => Record::Mknod(decode_new_entry(&mut r, domain_id, crypto)?),
+            KIND_SETXATTR => {
+                let id = r.id()?;
+                let ns = XattrNamespace::from_u8(r.u8()?)?;
+                let wire_len =
+                    usize::try_from(r.u32()?).map_err(|_| corrupt("SETXATTR wire len overflow"))?;
+                let wire = r.take(wire_len)?;
+                let inode = open_inode_from_wire(id, r.inode()?, crypto)?;
+                let xv = if let Some(c) = crypto {
+                    let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
+                    let (ep, plain) = open_domain_xattr(
+                        &sub.data,
+                        c.dataset_id(),
+                        inode.domain_id,
+                        id,
+                        ns.as_u8(),
+                        wire,
+                    )?;
+                    check(
+                        ep == inode.key_epoch,
+                        "SETXATTR envelope key epoch mismatch",
+                    )?;
+                    XattrValue::decode(&plain)?
+                } else {
+                    XattrValue::decode(wire)?
+                };
+                Record::SetXattr(SetXattr {
+                    id,
+                    ns,
+                    name: xv.name,
+                    value: xv.value,
+                    inode,
+                })
+            }
+            KIND_REMOVEXATTR => {
+                let id = r.id()?;
+                let ns = XattrNamespace::from_u8(r.u8()?)?;
+                let wire_len = usize::try_from(r.u32()?)
+                    .map_err(|_| corrupt("REMOVEXATTR wire len overflow"))?;
+                let wire = r.take(wire_len)?;
+                let inode = open_inode_from_wire(id, r.inode()?, crypto)?;
+                let name = if let Some(c) = crypto {
+                    let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
+                    let (ep, plain) = open_domain_xattr(
+                        &sub.data,
+                        c.dataset_id(),
+                        inode.domain_id,
+                        id,
+                        ns.as_u8(),
+                        wire,
+                    )?;
+                    check(
+                        ep == inode.key_epoch,
+                        "REMOVEXATTR envelope key epoch mismatch",
+                    )?;
+                    plain
+                } else {
+                    wire.to_vec()
+                };
+                Record::RemoveXattr(RemoveXattr {
+                    id,
+                    ns,
+                    name,
+                    inode,
+                })
+            }
+            KIND_PUNCH_HOLE => Record::PunchHole(PunchHole {
+                id: r.id()?,
+                offset: r.u64()?,
+                len: r.u64()?,
+                inode: r.inode()?,
+            }),
+            KIND_ORPHAN_UNLINK => {
+                let parent = r.id()?;
+                let name = read_name_wire(&mut r, parent, domain_id, crypto)?;
+                let victim = r.id()?;
+                let cookie = r.u64()?;
+                let parent_inode = r.inode()?;
+                let victim_inode = r.inode()?;
+                Record::OrphanUnlink(OrphanUnlink {
+                    parent,
+                    name,
+                    victim,
+                    cookie,
+                    parent_inode,
+                    victim_inode,
+                })
+            }
+            KIND_RECLAIM_ORPHAN => Record::ReclaimOrphan { id: r.id()? },
             KIND_LINK => Record::Link(decode_link(&mut r, domain_id, crypto)?),
             KIND_UNLINK => Record::Unlink(decode_unlink(&mut r, domain_id, crypto)?),
             KIND_RMDIR => Record::Rmdir(decode_removal(&mut r, domain_id, crypto)?),
@@ -1125,6 +1343,70 @@ fn validate(record: &Record) -> Result<()> {
         Record::Create(e) => validate_new_entry(e, FileType::Regular),
         Record::Mkdir(e) => validate_new_entry(e, FileType::Directory),
         Record::Symlink(e) => validate_new_entry(e, FileType::Symlink),
+        Record::Mknod(e) => {
+            check(
+                matches!(
+                    e.child_inode.file_type,
+                    FileType::Fifo
+                        | FileType::Socket
+                        | FileType::CharDevice
+                        | FileType::BlockDevice
+                ),
+                "MKNOD child image is not a special file",
+            )?;
+            validate_new_entry(e, e.child_inode.file_type)
+        }
+        Record::SetXattr(e) => {
+            check_image(&e.inode)?;
+            let canon =
+                canonical_xattr_name(e.ns, &e.name).map_err(|_| corrupt("invalid xattr name"))?;
+            check(canon == e.name, "SETXATTR name is not canonical")?;
+            check(
+                e.name.len() <= MAX_XATTR_NAME_LEN && e.value.len() <= MAX_XATTR_VALUE_LEN,
+                "SETXATTR exceeds T-O4 bounds",
+            )
+        }
+        Record::RemoveXattr(e) => {
+            check_image(&e.inode)?;
+            let canon =
+                canonical_xattr_name(e.ns, &e.name).map_err(|_| corrupt("invalid xattr name"))?;
+            check(canon == e.name, "REMOVEXATTR name is not canonical")
+        }
+        Record::PunchHole(e) => {
+            check_image(&e.inode)?;
+            check(
+                e.inode.file_type == FileType::Regular,
+                "PUNCH_HOLE target is not a regular file",
+            )?;
+            check(e.len > 0, "PUNCH_HOLE len must be non-zero")?;
+            check(
+                e.offset
+                    .checked_add(e.len)
+                    .is_some_and(|end| end <= MAX_FILE_SIZE),
+                "PUNCH_HOLE range exceeds MAX_FILE_SIZE",
+            )
+        }
+        Record::OrphanUnlink(e) => {
+            check_name(&e.name)?;
+            check_dir_image(&e.parent_inode, "ORPHAN_UNLINK parent is not a directory")?;
+            check_image(&e.victim_inode)?;
+            check(
+                e.victim_inode.file_type == FileType::Regular,
+                "ORPHAN_UNLINK victim is not a regular file",
+            )?;
+            check(
+                e.victim_inode.nlink == 0,
+                "ORPHAN_UNLINK victim nlink must be 0",
+            )?;
+            check(
+                e.victim != InodeId::ROOT && e.victim != e.parent,
+                "ORPHAN_UNLINK victim is root or its own parent",
+            )?;
+            check(e.cookie >= MIN_COOKIE, "ORPHAN_UNLINK cookie below minimum")
+        }
+        Record::ReclaimOrphan { id } => {
+            check(*id != InodeId::ROOT, "RECLAIM_ORPHAN cannot remove root")
+        }
         Record::Link(e) => validate_link(e),
         Record::Unlink(e) => validate_unlink(e),
         Record::Rmdir(e) => validate_rmdir(e),
@@ -1182,11 +1464,34 @@ fn check_image(inode: &InodeRecord) -> Result<()> {
             )?;
         }
         (None, FileType::Symlink)
-        | (Some(_), FileType::Regular | FileType::Directory | FileType::Fifo | FileType::Socket) => {
+        | (
+            Some(_),
+            FileType::Regular
+            | FileType::Directory
+            | FileType::Fifo
+            | FileType::Socket
+            | FileType::CharDevice
+            | FileType::BlockDevice,
+        ) => {
             return Err(corrupt("inode image target does not match its type"));
         }
-        (None, FileType::Regular | FileType::Directory | FileType::Fifo | FileType::Socket) => {}
+        (
+            None,
+            FileType::Regular
+            | FileType::Directory
+            | FileType::Fifo
+            | FileType::Socket
+            | FileType::CharDevice
+            | FileType::BlockDevice,
+        ) => {}
     }
+    check(
+        matches!(
+            inode.file_type,
+            FileType::CharDevice | FileType::BlockDevice
+        ) == inode.rdev.is_some(),
+        "rdev presence does not match device-node file type",
+    )?;
     check(
         inode.create_verifier.is_none() || inode.file_type == FileType::Regular,
         "create verifier on an image that is not a file",
@@ -1247,10 +1552,15 @@ fn validate_new_entry(e: &NewEntry, child_type: FileType) -> Result<()> {
         FileType::Symlink => {
             check(e.child_inode.nlink == 1, "new symlink image nlink is not 1")?;
         }
-        FileType::Fifo | FileType::Socket => {
-            return Err(corrupt(
-                "special files are not yet supported in v3 create records",
-            ));
+        FileType::Fifo | FileType::Socket | FileType::CharDevice | FileType::BlockDevice => {
+            check(
+                e.child_inode.size == 0,
+                "new special file image has a non-zero size",
+            )?;
+            check(
+                e.child_inode.nlink == 1,
+                "new special file image nlink is not 1",
+            )?;
         }
     }
     check_added_cookie(e.cookie, &e.parent_inode)
@@ -1559,6 +1869,92 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
             encode_new_entry(&mut body, e, crypto)?;
             KIND_SYMLINK
         }
+        Record::Mknod(e) => {
+            encode_new_entry(&mut body, e, crypto)?;
+            KIND_MKNOD
+        }
+        Record::SetXattr(e) => {
+            put_id(&mut body, e.id);
+            body.push(e.ns.as_u8());
+            let xv = XattrValue {
+                name: e.name.clone(),
+                value: e.value.clone(),
+            }
+            .encode()?;
+            let wire = if let Some(c) = crypto {
+                let sub = c.domain_subkeys(e.inode.domain_id, e.inode.key_epoch)?;
+                c.with_rng(|rng| {
+                    seal_domain_xattr(
+                        &sub.data,
+                        c.dataset_id(),
+                        e.inode.domain_id,
+                        e.inode.key_epoch,
+                        e.id,
+                        e.ns.as_u8(),
+                        &xv,
+                        rng,
+                    )
+                })?
+            } else {
+                xv
+            };
+            put_bytes_u32(&mut body, &wire)?;
+            let wire_inode = seal_inode_for_wire(e.id, &e.inode, crypto)?;
+            put_inode(&mut body, &wire_inode)?;
+            KIND_SETXATTR
+        }
+        Record::RemoveXattr(e) => {
+            put_id(&mut body, e.id);
+            body.push(e.ns.as_u8());
+            let wire = if let Some(c) = crypto {
+                let sub = c.domain_subkeys(e.inode.domain_id, e.inode.key_epoch)?;
+                c.with_rng(|rng| {
+                    seal_domain_xattr(
+                        &sub.data,
+                        c.dataset_id(),
+                        e.inode.domain_id,
+                        e.inode.key_epoch,
+                        e.id,
+                        e.ns.as_u8(),
+                        &e.name,
+                        rng,
+                    )
+                })?
+            } else {
+                e.name.clone()
+            };
+            put_bytes_u32(&mut body, &wire)?;
+            let wire_inode = seal_inode_for_wire(e.id, &e.inode, crypto)?;
+            put_inode(&mut body, &wire_inode)?;
+            KIND_REMOVEXATTR
+        }
+        Record::PunchHole(e) => {
+            put_id(&mut body, e.id);
+            body.extend_from_slice(&e.offset.to_be_bytes());
+            body.extend_from_slice(&e.len.to_be_bytes());
+            put_inode(&mut body, &e.inode)?;
+            KIND_PUNCH_HOLE
+        }
+        Record::OrphanUnlink(e) => {
+            put_id(&mut body, e.parent);
+            put_name_wire(
+                &mut body,
+                e.parent,
+                e.parent_inode.domain_id,
+                e.parent_inode.key_epoch,
+                &e.name,
+                crypto,
+            )?;
+            put_id(&mut body, e.victim);
+            body.extend_from_slice(&e.cookie.to_be_bytes());
+            put_inode(&mut body, &e.parent_inode)?;
+            put_inode(&mut body, &e.victim_inode)?;
+            KIND_ORPHAN_UNLINK
+        }
+        Record::ReclaimOrphan { id } => {
+            put_id(&mut body, *id);
+            KIND_RECLAIM_ORPHAN
+        }
         Record::Link(e) => {
             put_id(&mut body, e.parent);
             put_name_wire(
@@ -1757,7 +2153,50 @@ pub fn effects(record: &Record) -> Effects {
             new_entry_effects(&mut fx, e);
             fx.data.push(DataEffect::CreateEmpty(e.child));
         }
-        Record::Mkdir(e) | Record::Symlink(e) => new_entry_effects(&mut fx, e),
+        Record::Mkdir(e) | Record::Symlink(e) | Record::Mknod(e) => new_entry_effects(&mut fx, e),
+        Record::SetXattr(e) => {
+            fx.engine.push(EngineEffect::PutXattr {
+                ino: e.id,
+                domain_id: e.inode.domain_id,
+                key_epoch: e.inode.key_epoch,
+                ns: e.ns,
+                name: e.name.clone(),
+                value: e.value.clone(),
+            });
+            put_inode_effect(&mut fx, e.id, &e.inode);
+        }
+        Record::RemoveXattr(e) => {
+            fx.engine.push(EngineEffect::DeleteXattr {
+                ino: e.id,
+                domain_id: e.inode.domain_id,
+                key_epoch: e.inode.key_epoch,
+                ns: e.ns,
+                name: e.name.clone(),
+            });
+            put_inode_effect(&mut fx, e.id, &e.inode);
+        }
+        Record::PunchHole(e) => {
+            put_inode_effect(&mut fx, e.id, &e.inode);
+            fx.data.push(DataEffect::PunchHole(e.id, e.offset, e.len));
+        }
+        Record::OrphanUnlink(e) => {
+            fx.engine.push(EngineEffect::DeleteDirent {
+                parent: e.parent,
+                parent_domain: e.parent_inode.domain_id,
+                parent_key_epoch: e.parent_inode.key_epoch,
+                name: e.name.clone(),
+                cookie: e.cookie,
+            });
+            put_inode_effect(&mut fx, e.victim, &e.victim_inode);
+            fx.engine.push(EngineEffect::PutOrphan(e.victim));
+            put_inode_effect(&mut fx, e.parent, &e.parent_inode);
+        }
+        Record::ReclaimOrphan { id } => {
+            fx.engine.push(EngineEffect::DeleteOrphan(*id));
+            fx.engine.push(EngineEffect::DeleteAllXattrs(*id));
+            fx.engine.push(EngineEffect::DeleteInode(*id));
+            fx.data.push(DataEffect::Remove(*id));
+        }
         Record::Link(e) => {
             fx.engine.push(EngineEffect::PutDirent {
                 parent: e.parent,
@@ -1790,6 +2229,7 @@ pub fn effects(record: &Record) -> Effects {
                 name: e.name.clone(),
                 cookie: e.cookie,
             });
+            fx.engine.push(EngineEffect::DeleteAllXattrs(e.victim));
             fx.engine.push(EngineEffect::DeleteInode(e.victim));
             put_inode_effect(&mut fx, e.parent, &e.parent_inode);
         }
@@ -1824,6 +2264,7 @@ fn victim_effects(
     if let Some(s) = survivor {
         put_inode_effect(fx, id, s);
     } else {
+        fx.engine.push(EngineEffect::DeleteAllXattrs(id));
         fx.engine.push(EngineEffect::DeleteInode(id));
         if file_type == FileType::Regular {
             fx.data.push(DataEffect::Remove(id));
@@ -1935,6 +2376,7 @@ mod tests {
             label: None,
             object_locator: false,
             create_verifier: None,
+            rdev: None,
         }
     }
 
@@ -2090,7 +2532,7 @@ mod tests {
         }
         // Reserved kind ranges must return UnsupportedFormat; outside VFS range -> Corrupt.
         for k in [
-            KIND_WP24A_START,
+            KIND_WP24A_START + 6,
             KIND_WP24B_START,
             KIND_WP24C_START,
             KIND_WP25A_START,

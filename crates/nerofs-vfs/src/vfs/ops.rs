@@ -40,25 +40,25 @@ use super::{
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataStore, MAX_IO};
 use crate::record::{
-    self, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry, Record, Removal, Rename, Replaced,
-    Setattr, Unlink, Write,
+    self, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry, OrphanUnlink, Record, Removal,
+    Rename, Replaced, Setattr, Unlink, Write,
 };
 use crate::state::{ByteRange, IoMode, ProtocolKind};
 
-fn map_state_conflict(c: &crate::state::StateConflict) -> Error {
+pub(super) fn map_state_conflict(c: &crate::state::StateConflict) -> Error {
     Error::new(ErrorKind::PermissionDenied, c.to_string())
 }
 
-fn stale(id: InodeId) -> Error {
+pub(super) fn stale(id: InodeId) -> Error {
     Error::new(ErrorKind::Stale, format!("inode {id} does not exist"))
 }
 
-fn corrupt(msg: impl Into<std::borrow::Cow<'static, str>>) -> Error {
+pub(super) fn corrupt(msg: impl Into<std::borrow::Cow<'static, str>>) -> Error {
     Error::new(ErrorKind::Corrupt, msg)
 }
 
 /// A directory given by a client: `Stale` if missing, `NotADirectory` if a file.
-fn dir_inode<R: ReadTxn>(
+pub(super) fn dir_inode<R: ReadTxn>(
     r: &R,
     dir: InodeId,
     crypto: Option<&DatasetCrypto>,
@@ -74,7 +74,7 @@ fn dir_inode<R: ReadTxn>(
 }
 
 /// An inode the structure itself names: absence is damage.
-fn named_inode<R: ReadTxn>(
+pub(super) fn named_inode<R: ReadTxn>(
     r: &R,
     id: InodeId,
     crypto: Option<&DatasetCrypto>,
@@ -83,7 +83,12 @@ fn named_inode<R: ReadTxn>(
 }
 
 /// Directory effect of §7.3: mtime = ctime = now, change + 1, size and nlink deltas.
-fn touch_dir(d: &mut InodeRecord, now: Timestamp, size_delta: i64, nlink_delta: i32) -> Result<()> {
+pub(super) fn touch_dir(
+    d: &mut InodeRecord,
+    now: Timestamp,
+    size_delta: i64,
+    nlink_delta: i32,
+) -> Result<()> {
     d.mtime = now;
     d.ctime = now;
     d.change = d
@@ -101,7 +106,7 @@ fn touch_dir(d: &mut InodeRecord, now: Timestamp, size_delta: i64, nlink_delta: 
     Ok(())
 }
 
-fn bump(i: &mut InodeRecord) -> Result<()> {
+pub(super) fn bump(i: &mut InodeRecord) -> Result<()> {
     i.change = i
         .change
         .checked_add(1)
@@ -147,7 +152,7 @@ fn check_target(target: &[u8]) -> Result<()> {
 }
 
 /// The cookie of an entry the directory with post-image `dir` just gained (R-MB3-4).
-fn next_cookie(dir: &InodeRecord) -> Result<u64> {
+pub(super) fn next_cookie(dir: &InodeRecord) -> Result<u64> {
     dir.change
         .checked_add(1)
         .filter(|&c| c >= MIN_COOKIE)
@@ -155,7 +160,7 @@ fn next_cookie(dir: &InodeRecord) -> Result<u64> {
 }
 
 /// The inode image that stays when one name of `victim` goes (`None` when it was the last).
-fn survivor_of(mut victim: InodeRecord, now: Timestamp) -> Result<Option<InodeRecord>> {
+pub(super) fn survivor_of(mut victim: InodeRecord, now: Timestamp) -> Result<Option<InodeRecord>> {
     if victim.nlink <= 1 {
         return Ok(None);
     }
@@ -166,7 +171,7 @@ fn survivor_of(mut victim: InodeRecord, now: Timestamp) -> Result<Option<InodeRe
 }
 
 /// `read` and `write` apply to regular files only.
-fn check_data_file(inode: &InodeRecord, what: &'static str) -> Result<()> {
+pub(super) fn check_data_file(inode: &InodeRecord, what: &'static str) -> Result<()> {
     match inode.file_type {
         FileType::Regular => Ok(()),
         FileType::Directory => Err(Error::new(
@@ -177,10 +182,12 @@ fn check_data_file(inode: &InodeRecord, what: &'static str) -> Result<()> {
             ErrorKind::InvalidArgument,
             format!("{what} of a symlink"),
         )),
-        FileType::Fifo | FileType::Socket => Err(Error::new(
-            ErrorKind::InvalidArgument,
-            format!("{what} of a special file"),
-        )),
+        FileType::Fifo | FileType::Socket | FileType::CharDevice | FileType::BlockDevice => {
+            Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!("{what} of a special file"),
+            ))
+        }
     }
 }
 
@@ -322,6 +329,12 @@ impl Window {
             }
             DataOp::Remove(id) => {
                 return Err(corrupt(format!("pending removal of live inode {id}")));
+            }
+            DataOp::PunchHole(_, at, len) => {
+                let end = at.saturating_add(len).min(self.len);
+                if at < end {
+                    self.zero(at, end);
+                }
             }
         }
         Ok(())
@@ -466,7 +479,7 @@ where
     /// data plane takes, whichever is lower (R-1.8-6). Checked before anything is logged, because
     /// a durable record that the host refuses for good would fail the dataset at apply time and
     /// at every replay.
-    fn max_file_size(&self) -> u64 {
+    pub(super) fn max_file_size(&self) -> u64 {
         MAX_FILE_SIZE.min(self.inner.data.max_file_size())
     }
 
@@ -540,7 +553,7 @@ where
     }
 
     /// The next inode id; appends and syncs an ALLOC first when the block is used up (§3.4).
-    fn alloc_id(&self, lock: &mut MutexGuard<'_, Alloc>) -> Result<InodeId> {
+    pub(super) fn alloc_id(&self, lock: &mut MutexGuard<'_, Alloc>) -> Result<InodeId> {
         if lock.next >= lock.limit {
             let limit = lock
                 .limit
@@ -562,7 +575,10 @@ where
 
     /// Runs `f` on the merged view (overlay over an engine snapshot) the reads and the
     /// validations of every operation use.
-    fn with_view<T>(&self, f: impl FnOnce(&View<'_, E::Read<'_>>) -> Result<T>) -> Result<T> {
+    pub(super) fn with_view<T>(
+        &self,
+        f: impl FnOnce(&View<'_, E::Read<'_>>) -> Result<T>,
+    ) -> Result<T> {
         let ov = self.overlay_read()?;
         let v = View {
             overlay: &ov,
@@ -831,6 +847,7 @@ where
                 label: None,
                 object_locator: false,
                 create_verifier,
+                rdev: None,
             };
             let mut parent_inode = parent;
             touch_dir(&mut parent_inode, now, 1, i32::from(is_dir))?;
@@ -849,10 +866,13 @@ where
                     FileType::Regular => Record::Create(entry),
                     FileType::Directory => Record::Mkdir(entry),
                     FileType::Symlink => Record::Symlink(entry),
-                    FileType::Fifo | FileType::Socket => {
+                    FileType::Fifo
+                    | FileType::Socket
+                    | FileType::CharDevice
+                    | FileType::BlockDevice => {
                         return Err(Error::new(
                             ErrorKind::Unsupported,
-                            "special files are not yet supported",
+                            "use mknod for special files",
                         ));
                     }
                 },
@@ -898,6 +918,12 @@ where
                     return Err(Error::new(
                         ErrorKind::IsADirectory,
                         "a directory cannot have a second name",
+                    ));
+                }
+                if target.domain_id != parent.domain_id {
+                    return Err(Error::new(
+                        ErrorKind::CrossDevice,
+                        "cannot hard-link across erase domains (ADR-0014 D1)",
                     ));
                 }
                 if target.nlink >= LINK_MAX {
@@ -1196,7 +1222,11 @@ where
                             "size of a directory cannot be set",
                         ));
                     }
-                    FileType::Symlink | FileType::Fifo | FileType::Socket => {
+                    FileType::Symlink
+                    | FileType::Fifo
+                    | FileType::Socket
+                    | FileType::CharDevice
+                    | FileType::BlockDevice => {
                         return Err(Error::new(
                             ErrorKind::InvalidArgument,
                             "size of a symlink or special file cannot be set",
@@ -1341,7 +1371,12 @@ where
                         return Err(Error::new(ErrorKind::IsADirectory, "unlink of a directory"));
                     }
                     (
-                        FileType::Regular | FileType::Symlink | FileType::Fifo | FileType::Socket,
+                        FileType::Regular
+                        | FileType::Symlink
+                        | FileType::Fifo
+                        | FileType::Socket
+                        | FileType::CharDevice
+                        | FileType::BlockDevice,
                         true,
                     ) => {
                         return Err(Error::new(ErrorKind::NotADirectory, "rmdir of a file"));
@@ -1385,19 +1420,44 @@ where
                 )?;
             } else {
                 let victim_type = victim.file_type;
-                let survivor = survivor_of(victim, now)?;
-                self.log(
-                    &lock,
-                    Record::Unlink(Unlink {
-                        parent: dir,
-                        name: name.to_vec(),
-                        victim: entry.child,
-                        victim_type,
-                        cookie: entry.cookie,
-                        survivor,
-                        parent_inode,
-                    }),
-                )?;
+                let survivor = survivor_of(victim.clone(), now)?;
+                if survivor.is_none()
+                    && victim_type == FileType::Regular
+                    && self.inner.state.open_count(entry.child) > 0
+                {
+                    let mut victim_inode = victim;
+                    victim_inode.nlink = 0;
+                    victim_inode.ctime = now;
+                    bump(&mut victim_inode)?;
+                    self.log(
+                        &lock,
+                        Record::OrphanUnlink(OrphanUnlink {
+                            parent: dir,
+                            name: name.to_vec(),
+                            victim: entry.child,
+                            cookie: entry.cookie,
+                            parent_inode,
+                            victim_inode,
+                        }),
+                    )?;
+                    if let Some(holds) = self.inner.data.gc_holds() {
+                        let addrs = self.inner.data.inode_chunk_addresses(entry.child)?;
+                        holds.add_open_unlinked(entry.child, addrs);
+                    }
+                } else {
+                    self.log(
+                        &lock,
+                        Record::Unlink(Unlink {
+                            parent: dir,
+                            name: name.to_vec(),
+                            victim: entry.child,
+                            victim_type,
+                            cookie: entry.cookie,
+                            survivor,
+                            parent_inode,
+                        }),
+                    )?;
+                }
             }
         }
         self.make_durable()?;
@@ -1471,6 +1531,12 @@ where
                 )?;
                 validate_name(sname, NameUse::Other)?;
                 validate_name(dname, NameUse::NewName)?;
+                if src_dir.domain_id != dst_dir.domain_id {
+                    return Err(Error::new(
+                        ErrorKind::CrossDevice,
+                        "cannot rename across erase domains (ADR-0014 D1)",
+                    ));
+                }
                 let src = get_dirent(v, sdir, src_dir.domain_id, src_dir.key_epoch, sname, crypto)?
                     .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
                 let dst = get_dirent(v, ddir, dst_dir.domain_id, dst_dir.key_epoch, dname, crypto)?;
@@ -1479,6 +1545,12 @@ where
                     return Ok(None);
                 }
                 let moved = named_inode(v, src.child, crypto)?;
+                if moved.domain_id != dst_dir.domain_id {
+                    return Err(Error::new(
+                        ErrorKind::CrossDevice,
+                        "cannot rename across erase domains (ADR-0014 D1)",
+                    ));
+                }
                 let moved_is_dir = moved.file_type == FileType::Directory;
                 if moved_is_dir {
                     Self::check_not_inside(v, src.child, ddir, crypto)?;
@@ -1499,6 +1571,21 @@ where
                 let replaced = match dst {
                     Some(d) => {
                         let target = named_inode(v, d.child, crypto)?;
+                        if target.domain_id != dst_dir.domain_id {
+                            return Err(Error::new(
+                                ErrorKind::CrossDevice,
+                                "cannot replace an entry in another erase domain (ADR-0014 D1)",
+                            ));
+                        }
+                        if target.file_type == FileType::Regular
+                            && target.nlink <= 1
+                            && self.inner.state.open_count(d.child) > 0
+                        {
+                            return Err(Error::new(
+                                ErrorKind::PermissionDenied,
+                                "cannot replace the last link of an open regular file (PC-7)",
+                            ));
+                        }
                         perm::require_sticky(p, &dst_dir, &target)?;
                         Some((d, target))
                     }
@@ -1525,7 +1612,9 @@ where
                             FileType::Regular
                             | FileType::Symlink
                             | FileType::Fifo
-                            | FileType::Socket,
+                            | FileType::Socket
+                            | FileType::CharDevice
+                            | FileType::BlockDevice,
                         ) => {
                             return Err(Error::new(
                                 ErrorKind::NotADirectory,

@@ -326,3 +326,26 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     (10,000 `T-P5` + 10,000 `T-C1` / 4,322 `RemoteGc`), 1,000/1,000 real ext4 `SIGKILL` cycles
     (`T-C2`), and 477,317 libFuzzer runs of `vfs_record_v2_decode` (0 crashes). Evidence:
     `plan/phase-2/reports/wp-2.2b-gc-evidence.md`.
+- 2026-12-21 — Phase 2 WP-2.4a (special files `mknod`/`PC-64`, xattrs `PC-50`/`T-O4`, sparse
+  `punch_hole`/`allocate`/`allocated_ranges`/`PC-63`/`PC-65`, open-unlinked & delete-pending `PC-7`,
+  and `EXDEV` across erase domains `ADR-0014` D1):
+  - `nerofs-core` & `nerofs-nfs`: added `ErrorKind::CrossDevice`, mapped to `NFS3ERR_XDEV` (`18`),
+    and added `CharDevice` (`4`) / `BlockDevice` (`3`) `ftype` mappings (`Attr::rdev`).
+  - `nerofs-metadata`: added `XattrNamespace` (`User`, `Ea`, `S3Meta`, `S3Tag`, `Dav`),
+    `canonical_xattr_name` (ASCII upper-casing for `Ea`), `XattrValue` v1 codec,
+    `seal_domain_xattr`/`open_domain_xattr` (`NFDV` under `K_d.data`), `PREFIX_ORPHAN = b'Z'`
+    (`orphan_key`/`parse_orphan_key`/`orphan_range`), `FileType::{CharDevice, BlockDevice}`, and
+    `InodeRecord::rdev` (`FLAG_RDEV`).
+  - `nerofs-vfs`: added `StateManager` `delete_pending`/`open_count`/`CloseOutcome`/`close_open_outcome`;
+    VFS record v3 kinds `0x0110..=0x0115` (`Mknod`, `SetXattr`, `RemoveXattr`, `PunchHole`,
+    `OrphanUnlink`, `ReclaimOrphan`) with domain encryption and `DeleteAllXattrs` cleanup on final
+    removal; `ObjectData` `PendingEdit::PunchHole` overlap slicing and `allocated_ranges`/
+    `inode_chunk_addresses`; `Vfs::{mknod, setxattr, getxattr, listxattr, removexattr, punch_hole,
+    allocate, allocated_ranges, open_handle, set_delete_pending, close_handle}` (`vfs/ext.rs`);
+    recovery `reclaim_orphans()` in bounded batches; `EXDEV` enforcement in `Vfs::link` and
+    `Vfs::rename`; `T-O4` value (64 KiB), total (256 KiB), and count (`MAX_XATTR_COUNT_PER_INODE = 256`)
+    limits; `XattrBridge::Ea` and `PreallocPolicy::{BestEffort, Strict}`.
+  - Added fuzz target `xattr_record` (523,753 runs / 61 s, 0 crashes) and `vfs_record_v2_decode`
+    (584,821 runs / 61 s, 0 crashes). Resolved all G2 findings
+    (`plan/phase-2/reports/reviews/wp-2.4a-g2.md`). Verified on `nerofs-lab`: workspace 820/820,
+    `s3` 71/71, `io-uring` 88/88 + 7/7, release `wp24a` 7/7 (0.01 s).

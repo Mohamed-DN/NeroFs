@@ -68,6 +68,8 @@ pub enum ErrorKind {
     InvalidConfig,
     /// A required backend or remote tier is temporarily unreachable; retryable (`NFS3ERR_JUKEBOX`).
     Unavailable,
+    /// Cross-device or cross-erase-domain link/rename refused (`EXDEV`, `NFS3ERR_XDEV`).
+    CrossDevice,
     /// An I/O error from the host or a backend.
     Io,
 }
@@ -97,6 +99,7 @@ impl ErrorKind {
             Self::UnsupportedFormat => "unsupported format",
             Self::InvalidConfig => "invalid config",
             Self::Unavailable => "temporarily unavailable",
+            Self::CrossDevice => "cross-device link",
             Self::Io => "i/o error",
         }
     }
@@ -229,6 +232,7 @@ mod tests {
             ErrorKind::UnsupportedFormat,
             ErrorKind::InvalidConfig,
             ErrorKind::Unavailable,
+            ErrorKind::CrossDevice,
             ErrorKind::Io,
         ];
         let names: std::collections::HashSet<_> = kinds.iter().map(|k| k.as_str()).collect();

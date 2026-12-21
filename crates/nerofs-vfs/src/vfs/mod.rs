@@ -38,6 +38,7 @@
 
 mod applier;
 mod apply;
+mod ext;
 mod gc;
 mod ops;
 mod overlay;
@@ -61,7 +62,10 @@ use nerofs_metadata::engine::MetadataEngine;
 use nerofs_metadata::schema::InodeRecord;
 use nerofs_storage::object::gc::GcTracker;
 
-pub use nerofs_metadata::schema::FileType;
+pub use ext::{
+    MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
+};
+pub use nerofs_metadata::schema::{FileType, XattrNamespace};
 
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataSpace, DataStore};
@@ -119,6 +123,12 @@ pub struct VfsOptions {
     pub crypto: Option<Arc<DatasetCrypto>>,
     /// Retain journal segments until they are drained to the remote tier (`WP-2.2a`).
     pub retain_journal_until_drained: bool,
+    /// Allow creating character and block device nodes via `mknod` (root only, `PC-64`).
+    pub allow_device_nodes: bool,
+    /// Policy for `allocate` / preallocation requests (`PC-65`).
+    pub prealloc_policy: PreallocPolicy,
+    /// Optional bridge exposing SMB `Ea` xattrs under `user.nerofs.ea.<NAME>` (`PC-50`).
+    pub xattr_bridge: XattrBridge,
     /// Applier thread or hand-driven applier.
     pub applier: ApplierMode,
 }
@@ -139,6 +149,9 @@ impl Default for VfsOptions {
             root_mode: 0o755,
             crypto: None,
             retain_journal_until_drained: false,
+            allow_device_nodes: false,
+            prealloc_policy: PreallocPolicy::BestEffort,
+            xattr_bridge: XattrBridge::Off,
             applier: ApplierMode::Thread,
         }
     }
@@ -292,6 +305,8 @@ pub struct Attr {
     pub ctime: Timestamp,
     /// Birth time.
     pub btime: Timestamp,
+    /// Device number (`rdev`) for character and block device nodes (`PC-64`, `WP-2.4a`).
+    pub rdev: Option<u64>,
 }
 
 impl Attr {
@@ -311,6 +326,7 @@ impl Attr {
             mtime: r.mtime,
             ctime: r.ctime,
             btime: r.btime,
+            rdev: r.rdev,
         }
     }
 }

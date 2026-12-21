@@ -28,7 +28,7 @@ use leases::{GrantError, LeaseTable};
 use locks::LockTable;
 use opens::OpenTable;
 pub use types::{
-    ByteRange, DEFAULT_LEASE_BREAK_DEADLINE, DEFAULT_MAX_LEASES, DEFAULT_MAX_LOCKS,
+    ByteRange, CloseOutcome, DEFAULT_LEASE_BREAK_DEADLINE, DEFAULT_MAX_LEASES, DEFAULT_MAX_LOCKS,
     DEFAULT_MAX_OPENS, IoMode, LeaseId, LeaseState, LockClass, LockMode, LockOwner,
     NfsLockEnforcement, OpenId, PendingBreakInfo, ProtocolKind, ShareAccess, ShareMode,
     StateConfig, StateConflict, StateSnapshot,
@@ -106,13 +106,51 @@ impl StateManager {
     ///
     /// Returns [`ErrorKind::NotFound`] if the open id does not exist.
     pub fn close_open(&self, id: OpenId) -> Result<()> {
+        let _ = self.close_open_outcome(id)?;
+        Ok(())
+    }
+
+    /// Closes an open handle and returns its [`CloseOutcome`] for open-unlinked / delete-pending
+    /// cleanup (`PC-7`, `WP-2.4a`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::NotFound`] if the open id does not exist.
+    pub fn close_open_outcome(&self, id: OpenId) -> Result<CloseOutcome> {
         let mut inner = self.lock()?;
-        inner
+        let (entry, remaining_opens, delete_pending) = inner
             .opens
             .close(id)
             .ok_or_else(|| Error::new(ErrorKind::NotFound, "open handle not found"))?;
         inner.locks.release_open(id);
-        Ok(())
+        Ok(CloseOutcome {
+            inode: entry.inode,
+            remaining_opens,
+            delete_pending,
+        })
+    }
+
+    /// Number of active open handles referencing `inode` (`PC-7`, `WP-2.4a`).
+    #[must_use]
+    pub fn open_count(&self, inode: InodeId) -> usize {
+        self.lock().map_or(0, |inner| inner.opens.open_count(inode))
+    }
+
+    /// Whether `inode` is currently marked SMB delete-pending (`PC-7`, `WP-2.4a`).
+    #[must_use]
+    pub fn is_delete_pending(&self, inode: InodeId) -> bool {
+        self.lock()
+            .is_ok_and(|inner| inner.opens.is_delete_pending(inode))
+    }
+
+    /// Sets or clears SMB delete-pending disposition via an active open handle (`PC-7`, `WP-2.4a`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::NotFound`] if the open id does not exist.
+    pub fn set_delete_pending(&self, id: OpenId, pending: bool) -> Result<InodeId> {
+        let mut inner = self.lock()?;
+        inner.opens.set_delete_pending(id, pending)
     }
 
     /// Acquires a byte-range or whole-file lock (`PC-30`, `PC-35`, `PC-36`).
