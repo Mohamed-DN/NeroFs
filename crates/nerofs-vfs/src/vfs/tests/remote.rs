@@ -23,6 +23,7 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
 use nerofs_metadata::mem::MemEngine;
 use nerofs_storage::object::cdc::ChunkPolicy;
+use nerofs_storage::object::gc::GcPolicy;
 use nerofs_storage::object::remote::{PutOpts, RemoteFault, RemoteStore, SimRemote};
 use nerofs_storage::object::remote_object::remote_object_key;
 use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
@@ -400,6 +401,9 @@ const TC5_ITERS: usize = 10_000;
 #[cfg(debug_assertions)]
 const TC5_ITERS: usize = 500;
 
+/// `T-C5`: remote faults, crashes and total loss of the local packs, with the drain working in
+/// between. An upload that stopped half way leaves an object under the pack's key; the next drain
+/// must store the data somewhere else before it acknowledges, and GC must reclaim the remains.
 #[test]
 fn remote_drain_faults_and_crashes_tc5() {
     let mut rng = SeededRng::new(0x7C5_22A0);
@@ -410,26 +414,34 @@ fn remote_drain_faults_and_crashes_tc5() {
         offline_threshold: 1,
         offline_cooldown: Duration::from_secs(0),
     };
+    let reclaim = GcPolicy {
+        grace_period: Duration::ZERO,
+        ..GcPolicy::default()
+    };
     let mut s = RemoteStack::new(64 << 20, cfg);
     let (mut v, mut _bridge, mut _d) = s.open_with_bridge(None).unwrap();
     let f = v.create(&root(), ROOT, b"tc5.bin", 0o644).unwrap().ino;
     let mut expected = Vec::new();
-    let mut remote_acked: Vec<u8> = Vec::new();
+    // Whether the remote acknowledged exactly `expected`.
+    let mut acked;
+    let (mut faults, mut acks, mut crashes, mut losses) = (0usize, 0usize, 0usize, 0usize);
 
     for iter in 0..TC5_ITERS {
         let mut r = [0u8; 1];
         rng.fill_bytes(&mut r).unwrap();
         let choice = r[0] % 10;
-        let payload = vec![(iter % 251) as u8; 128];
-        let off = (iter % 16) as u64 * 128;
-        if expected.len() < (off + 128) as usize {
-            expected.resize((off + 128) as usize, 0);
+        let mut payload = vec![0u8; 128];
+        rng.fill_bytes(&mut payload).unwrap();
+        let off = (iter % 16) * 128;
+        if expected.len() < off + 128 {
+            expected.resize(off + 128, 0);
         }
-        expected[off as usize..(off + 128) as usize].copy_from_slice(&payload);
+        expected[off..off + 128].copy_from_slice(&payload);
+        let off = off as u64;
 
         match choice {
             0..=3 => {
-                // Inject a remote fault before attempting drain (INV-5 must hold).
+                // A fault during the upload is reported, never acknowledged (INV-5).
                 let fault = match choice {
                     0 => RemoteFault::Timeout,
                     1 => RemoteFault::ServerError5xx,
@@ -439,51 +451,82 @@ fn remote_drain_faults_and_crashes_tc5() {
                 s.remote.queue_put_fault(fault).unwrap();
                 v.write(&root(), f, off, &payload, Durability::LocalDurable)
                     .unwrap();
-                let res = v.drain_remote();
-                match res {
-                    Ok(_) => remote_acked = expected.clone(),
-                    Err(e) => assert!(
-                        matches!(e.kind(), ErrorKind::Unavailable | ErrorKind::Corrupt),
-                        "unexpected fault result at iter {iter}: {e}"
-                    ),
+                let e = v.drain_remote().unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::Unavailable, "iter {iter}: {e}");
+                faults += 1;
+                acked = false;
+                if choice == 2 {
+                    // The retry may not trust the damaged object: it uploads under another id.
+                    v.drain_remote()
+                        .unwrap_or_else(|e| panic!("iter {iter}: drain past the partial: {e}"));
+                    acks += 1;
+                    acked = true;
+                    let report = v.run_gc(&reclaim).unwrap();
+                    assert!(
+                        report.remote_orphans_reclaimed >= 1,
+                        "iter {iter}: the partial object was not reclaimed: {report:?}"
+                    );
+                }
+                // Half of the time the retry follows, otherwise the crash or the next write.
+                if !acked && r[0] >= 128 {
+                    v.drain_remote()
+                        .unwrap_or_else(|e| panic!("iter {iter}: drain after {fault:?}: {e}"));
+                    acks += 1;
+                    acked = true;
                 }
             }
             4..=6 => {
-                // Healthy RemoteDurable write must survive crash + full recovery.
-                if v.write(&root(), f, off, &payload, Durability::RemoteDurable)
-                    .is_ok()
-                {
-                    remote_acked = expected.clone();
-                }
+                let done = v
+                    .write(&root(), f, off, &payload, Durability::RemoteDurable)
+                    .unwrap_or_else(|e| panic!("iter {iter}: healthy remote write: {e}"));
+                assert_eq!(done.durability, Durability::RemoteDurable);
+                acks += 1;
+                acked = true;
             }
             _ => {
-                // LocalDurable write followed by crash and reopen.
                 v.write(&root(), f, off, &payload, Durability::LocalDurable)
                     .unwrap();
-                if choice == 9 {
-                    drop(v);
-                    s.crash_power_loss();
-                    let (v2, b2, d2) = s.open_with_bridge(None).unwrap();
-                    v = v2;
-                    _bridge = b2;
-                    _d = d2;
-                    // Drain cleanly after recovery (clear any leftover partial remote orphan? SimRemote keeps it; if partial upload won a key, skip asserting overwrite).
-                    if v.drain_remote().is_ok() {
-                        let got = v.read(&root(), f, 0, expected.len() as u32).unwrap();
-                        assert_eq!(got, expected, "mismatch after recovery iter {iter}");
-                        remote_acked = expected.clone();
-                    }
-                }
+                acked = false;
             }
         }
 
-        // Periodically confirm the dataset stays readable and remote-acked bytes are intact.
-        if iter % 100 == 99 && !remote_acked.is_empty() {
-            let cur = v.read(&root(), f, 0, expected.len() as u32).unwrap();
-            assert_eq!(cur, expected, "state drift at iter {iter}");
+        // Crash after a third of the iterations. When the remote acknowledged the content, the
+        // local packs may be lost with it.
+        let mut dice = [0u8; 1];
+        rng.fill_bytes(&mut dice).unwrap();
+        if dice[0] % 3 == 0 {
+            drop(v);
+            s.crash_power_loss();
+            crashes += 1;
+            if acked {
+                s.wipe_local_packs();
+                losses += 1;
+            }
+            (v, _bridge, _d) = s
+                .open_with_bridge(None)
+                .unwrap_or_else(|e| panic!("iter {iter}: reopen, acked {acked}: {e}"));
+            let got = v
+                .read(&root(), f, 0, expected.len() as u32)
+                .unwrap_or_else(|e| panic!("iter {iter}: read, acked {acked}: {e}"));
+            assert!(
+                got == expected,
+                "iter {iter}: content after the crash, acked {acked}"
+            );
         }
     }
-    drop(v);
+    // The run must have done what its name says: a quarter of the iterations is well below the
+    // expected share of each.
+    assert!(
+        faults * 4 >= TC5_ITERS
+            && acks * 4 >= TC5_ITERS
+            && crashes * 4 >= TC5_ITERS
+            && losses * 8 >= TC5_ITERS,
+        "{faults} faults, {acks} acknowledged drains, {crashes} crashes, {losses} with local loss"
+    );
+    println!(
+        "T-C5: {TC5_ITERS} iterations, {faults} upload faults, {acks} acknowledged drains, \
+         {crashes} crashes, {losses} of them with every local pack lost"
+    );
 }
 
 #[test]

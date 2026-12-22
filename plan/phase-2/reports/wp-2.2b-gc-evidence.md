@@ -5,6 +5,10 @@
 - **Branch:** `wp-2.2b-gc-compaction`
 - **Platform:** `nerofs-lab` (Linux `x86_64`, ext4)
 
+> **Correction, 2026-12-22:** the `T-C1`, `T-C2` and `T-P5` rows below claim more than those tests
+> did: the kills seldom landed inside GC, and `T-P5` was one sequence of 10,000 operations. The tests
+> were replaced. See `test-evidence.md`.
+
 ## Summary Table
 
 | Criterion | Target | Observed Result | Status |

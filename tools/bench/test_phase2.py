@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -170,6 +171,13 @@ class Run(unittest.TestCase):
             self.run_groups("small-native")
         self.assertEqual(os.listdir(theirs), [])
 
+    def test_busy_cores_sees_only_what_runs_now(self):
+        with subprocess.Popen([sys.executable, "-c", "while True: pass"]) as other:
+            try:
+                self.assertGreater(phase2.busy_cores(0.5), 0.5)
+            finally:
+                other.kill()
+
     def test_a_hanging_job_is_stopped(self):
         out, err = os.path.join(self.dir, "o"), os.path.join(self.dir, "e")
         self.assertIsNone(phase2.run_process(["sleep", "60"], out, err, 0.2))
@@ -212,7 +220,8 @@ class Report(unittest.TestCase):
                         row(store, f"open-data-{kind}", 1, r, 1, 1.0),
                         row(store, f"open-vfs-{kind}", 1, r, 1, replay)]
         for holder in ("local", "openbao"):
-            jobs[f"key-roll.{holder}"] = [
+            group = "key-roll" if holder == "local" else "key-roll-openbao"
+            jobs[f"{group}.{holder}"] = [
                 "holder,domains,run,seconds,rewrapped_keys,destroy_confirmed"] + [
                 f"{holder},4096,{r},{roll},4096,true" for r in range(1, runs + 1)]
         return jobs

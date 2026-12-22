@@ -45,6 +45,10 @@ pub(crate) enum Io {
     Journal,
     Engine,
     Data,
+    /// Local pack files of the object data plane (`object_crash`).
+    Pack,
+    /// Mutating requests to the remote object store (`object_crash`).
+    Remote,
 }
 
 #[derive(Debug, Default)]
@@ -52,6 +56,8 @@ struct CdState {
     left: Option<u64>,
     only: Option<Io>,
     fired: bool,
+    /// Name of the call that fired.
+    fired_at: Option<&'static str>,
     calls: u64,
 }
 
@@ -69,6 +75,11 @@ fn crashed() -> Error {
 
 impl Countdown {
     fn tick(&self, io: Io) -> Result<()> {
+        self.tick_as(io, "")
+    }
+
+    /// As `tick`, naming the call so that a sweep can prove where its crashes landed.
+    pub(crate) fn tick_as(&self, io: Io, what: &'static str) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         if s.fired {
             return Err(crashed());
@@ -81,6 +92,7 @@ impl Countdown {
             *n -= 1;
             if *n == 0 {
                 s.fired = true;
+                s.fired_at = Some(what);
                 s.left = None;
                 return Err(crashed());
             }
@@ -94,6 +106,7 @@ impl Countdown {
         s.left = Some(n.max(1));
         s.only = only;
         s.fired = false;
+        s.fired_at = None;
     }
 
     pub(crate) fn disarm(&self) {
@@ -108,6 +121,11 @@ impl Countdown {
         self.state.lock().unwrap().fired
     }
 
+    /// The name given to the call that fired, if one did since `arm`.
+    pub(crate) fn fired_at(&self) -> Option<&'static str> {
+        self.state.lock().unwrap().fired_at
+    }
+
     pub(crate) fn calls(&self) -> u64 {
         self.state.lock().unwrap().calls
     }
@@ -116,9 +134,9 @@ impl Countdown {
 /// `SimDir` behind the countdown.
 #[derive(Debug, Clone)]
 pub(crate) struct CrashDir {
-    inner: SimDir,
-    cd: Arc<Countdown>,
-    disk: Option<(u64, SimData)>,
+    pub(crate) inner: SimDir,
+    pub(crate) cd: Arc<Countdown>,
+    pub(crate) disk: Option<(u64, SimData)>,
 }
 
 pub(crate) struct CrashFile {
@@ -133,7 +151,7 @@ struct CrashSync {
 
 impl SyncHandle for CrashSync {
     fn sync_data(&self) -> Result<()> {
-        self.cd.tick(Io::Journal)?;
+        self.cd.tick_as(Io::Journal, "journal_sync")?;
         self.inner.sync_data()
     }
 }
@@ -148,17 +166,17 @@ impl JournalFile for CrashFile {
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        self.cd.tick(Io::Journal)?;
+        self.cd.tick_as(Io::Journal, "journal_write")?;
         self.inner.write_at(offset, data)
     }
 
     fn truncate(&mut self, len: u64) -> Result<()> {
-        self.cd.tick(Io::Journal)?;
+        self.cd.tick_as(Io::Journal, "journal_truncate")?;
         self.inner.truncate(len)
     }
 
     fn sync_data(&mut self) -> Result<()> {
-        self.cd.tick(Io::Journal)?;
+        self.cd.tick_as(Io::Journal, "journal_sync")?;
         self.inner.sync_data()
     }
 
@@ -184,7 +202,7 @@ impl JournalDir for CrashDir {
     }
 
     fn create_new(&self, name: &str) -> Result<CrashFile> {
-        self.cd.tick(Io::Journal)?;
+        self.cd.tick_as(Io::Journal, "journal_create")?;
         Ok(CrashFile {
             inner: self.inner.create_new(name)?,
             cd: Arc::clone(&self.cd),
@@ -199,12 +217,12 @@ impl JournalDir for CrashDir {
     }
 
     fn remove(&self, name: &str) -> Result<()> {
-        self.cd.tick(Io::Journal)?;
+        self.cd.tick_as(Io::Journal, "journal_remove")?;
         self.inner.remove(name)
     }
 
     fn sync_dir(&self) -> Result<()> {
-        self.cd.tick(Io::Journal)?;
+        self.cd.tick_as(Io::Journal, "journal_dir_sync")?;
         self.inner.sync_dir()
     }
 }
@@ -213,7 +231,7 @@ impl JournalDir for CrashDir {
 #[derive(Debug)]
 pub(crate) struct CrashEngine {
     pub(crate) inner: MemEngine,
-    cd: Arc<Countdown>,
+    pub(crate) cd: Arc<Countdown>,
     pub(crate) fail_next_commit: AtomicBool,
     /// One-shot panic inside the next commit (R-1.5-23 injection).
     pub(crate) panic_next_commit: AtomicBool,
@@ -252,7 +270,7 @@ impl WriteTxn for CrashWrite<'_> {
     }
 
     fn commit(self, mode: Commit) -> Result<()> {
-        self.engine.cd.tick(Io::Engine)?;
+        self.engine.cd.tick_as(Io::Engine, "engine_commit")?;
         if self.engine.fail_next_commit.swap(false, Ordering::SeqCst) {
             return Err(Error::new(ErrorKind::Io, "injected engine commit failure"));
         }

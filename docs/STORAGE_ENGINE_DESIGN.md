@@ -211,5 +211,8 @@ and not yet applied.
   system of its own that ran full, the room inside the file is used for small rows only, because
   large ones need it in one piece; large extended attributes, access lists and symlink targets are
   refused until the dataset is opened again, which compacts the file. The search for that room, and
-  the compaction, read the whole file.
+  the compaction, read the whole file; the start and the end of a compaction are logged.
+- Small writes that wait for the applier are merged per chunk before they are stored, so each chunk
+  is made again once. Around a chunk that cannot be read the merged write is split; over it only the
+  written bytes are stored.
 

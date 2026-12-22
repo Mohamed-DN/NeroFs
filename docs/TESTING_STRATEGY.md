@@ -21,7 +21,7 @@ flowchart TB
 | Property-based | Invariants: rename atomicity, link counts, quota accounting, journal replay idempotence | `proptest`, model-based tests against an in-memory reference VFS | every commit |
 | Concurrency | No data races or lost updates in locking, leases, cache | `loom` for lock primitives, stress tests with many tasks | every commit (loom: nightly) |
 | Deterministic simulation | Crash at any point, network partition, slow disk, reordered messages | `turmoil`, custom fault-injecting storage driver | nightly |
-| Fuzzing | Protocol parsers and on-disk decoders never panic or misbehave on hostile input | `cargo-fuzz` (libFuzzer), structure-aware fuzzers per protocol | continuous (OSS-Fuzz later) |
+| Fuzzing | Protocol parsers and on-disk decoders never panic or misbehave on hostile input | `cargo-fuzz` (libFuzzer), structure-aware fuzzers per protocol | every push (60 s per target), nightly (12 min per target); OSS-Fuzz later |
 | POSIX semantics | Filesystem behavior through a real client mount | pjdfstest (as DittoFS uses), xfstests subset, fsx | nightly |
 | NFS conformance | NFSv3/v4.x protocol correctness | pynfs (v4.0/v4.1), Connectathon tests, Linux/macOS/BSD clients | nightly |
 | SMB conformance | SMB2/3 protocol correctness | Samba `smbtorture` (run as an external GPL tool, not linked), Microsoft WindowsProtocolTestSuites (MIT license, to verify) | nightly |
@@ -83,9 +83,15 @@ A failure blocks the release; it is never waived for performance.
   recovery the counters must equal a recount.
   `a_full_file_system_never_fails_the_dataset`, `each_store_may_be_the_full_one`,
   `removed_metadata_makes_room_again` and `large_rows_in_a_fragmented_engine_leave_room_to_reopen` do
-  nothing without a small file system of their own (about
-  24 MiB) in `NEROFS_VFS_SMALL_FS_DIR`; the second also takes one with about 2 000 inodes in
-  `NEROFS_VFS_FEW_FILES_DIR`. They leave the file system empty.
+  nothing without a small file system of their own (about 24 MiB) in
+  `NEROFS_VFS_SMALL_FS_DIR`; the second also takes one with about 2 000 inodes in `NEROFS_VFS_FEW_FILES_DIR`.
+  They leave the file system empty.
+
+**Object data plane (Implemented).** `object_crash.rs` fails the n-th I/O call of a GC pass, a drain
+or a scripted operation, for every n, and runs random sequences against the reference model with GC
+and drains among them; `crates/nerofs-vfs/tests/gc_sigkill.rs` kills a real process inside GC. The
+nightly workflow holds the counts, `plan/phase-2/reports/test-evidence.md` the results.
+`tools/posix/` runs pjdfstest every night and gives each failure a cause.
 
 The fuzz target `vfs_record_decode` covers the journal record decoder. The counts that G4 requires are
 evidence in the phase ledger, not in this document. Engine power-cut tests and the A3 report belong to
