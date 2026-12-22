@@ -86,23 +86,11 @@ struct Segment {
     durable: Mark,
 }
 
-impl Segment {
-    /// The segment that starts at `first_lsn` right after its creation (header only), and the
-    /// running digest to continue it with.
-    fn created(dataset: DatasetId, first_lsn: Lsn) -> (Self, blake3::Hasher) {
-        let mut running = blake3::Hasher::new();
-        running.update(&SegmentHeader::new(dataset, first_lsn).encode());
-        let segment = Self {
-            first_lsn,
-            name: segment_name(first_lsn),
-            durable: Mark {
-                last_lsn: Lsn::new(first_lsn.get().saturating_sub(1)),
-                len: to_u64(SEGMENT_HEADER_LEN),
-                digest: *running.finalize().as_bytes(),
-            },
-        };
-        (segment, running)
-    }
+/// A segment that was just created: its open file, its entry, and the running digest to continue.
+struct Created<F> {
+    file: F,
+    segment: Segment,
+    running: blake3::Hasher,
 }
 
 /// Segment file name for a first LSN: 20 digits, so names sort in LSN order.
@@ -498,19 +486,18 @@ impl<D: JournalDir> Journal<D> {
                 )));
             }
             let first = Lsn::new(1);
-            let active = Self::create_segment(&dir, dataset, first)?;
+            let created = Self::create_segment(&dir, dataset, first)?;
             report.initialized = true;
             report.segments = 1;
-            let (segment, running) = Segment::created(dataset, first);
             let journal = Self {
                 dir: Arc::new(dir),
                 dataset,
                 options,
-                segments: vec![segment],
-                active,
-                active_len: to_u64(SEGMENT_HEADER_LEN),
+                active_len: created.segment.durable.len,
+                segments: vec![created.segment],
+                active: created.file,
                 active_records: 0,
-                running,
+                running: created.running,
                 syncing: None,
                 last_lsn: Lsn::ZERO,
                 durable_lsn: Lsn::ZERO,
@@ -631,12 +618,30 @@ impl<D: JournalDir> Journal<D> {
         Ok((journal, report))
     }
 
-    fn create_segment(dir: &D, dataset: DatasetId, first_lsn: Lsn) -> Result<D::File> {
-        let mut file = dir.create_new(&segment_name(first_lsn))?;
-        file.write_at(0, &SegmentHeader::new(dataset, first_lsn).encode())?;
+    fn create_segment(dir: &D, dataset: DatasetId, first_lsn: Lsn) -> Result<Created<D::File>> {
+        let name = segment_name(first_lsn);
+        let header = SegmentHeader::new(dataset, first_lsn).encode();
+        let mut file = dir.create_new(&name)?;
+        file.write_at(0, &header)?;
         file.sync_data()?;
         dir.sync_dir()?;
-        Ok(file)
+        // The digest covers the very bytes that were written.
+        let mut running = blake3::Hasher::new();
+        running.update(&header);
+        let segment = Segment {
+            first_lsn,
+            name,
+            durable: Mark {
+                last_lsn: Lsn::new(first_lsn.get().saturating_sub(1)),
+                len: to_u64(header.len()),
+                digest: *running.finalize().as_bytes(),
+            },
+        };
+        Ok(Created {
+            file,
+            segment,
+            running,
+        })
     }
 
     /// The dataset this journal belongs to.
@@ -813,13 +818,12 @@ impl<D: JournalDir> Journal<D> {
             active.durable = sealed;
         }
         match Self::create_segment(&self.dir, self.dataset, first) {
-            Ok(file) => {
-                self.active = file;
-                self.active_len = to_u64(SEGMENT_HEADER_LEN);
+            Ok(created) => {
+                self.active = created.file;
+                self.active_len = created.segment.durable.len;
                 self.active_records = 0;
-                let (segment, running) = Segment::created(self.dataset, first);
-                self.running = running;
-                self.segments.push(segment);
+                self.running = created.running;
+                self.segments.push(created.segment);
                 Ok(())
             }
             Err(e) => Err(self.fail(e)),

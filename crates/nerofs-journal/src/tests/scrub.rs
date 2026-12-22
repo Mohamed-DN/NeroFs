@@ -287,7 +287,10 @@ fn the_digest_stays_correct_after_a_failed_append_or_sync() {
         assert_eq!(r.durable_lsn, Lsn::new(durable), "fault {fault}");
         assert_eq!(r.records, durable, "fault {fault}");
         // The latched journal still sees damage to what it promised.
-        let flip = Damage::BitFlip { offset: 70, bit: 2 };
+        let flip = Damage::BitFlip {
+            offset: SEGMENT_HEADER_LEN + 6,
+            bit: 2,
+        };
         assert!(dir.damage_media(&first_segment(), &flip).unwrap());
         assert_eq!(j.scrub().unwrap().outcome(), ScrubOutcome::Damaged);
     }
@@ -373,7 +376,7 @@ fn scrub_of_real_files() {
     }
     let path = tmp.path().join(first_segment());
     let mut bytes = std::fs::read(&path).unwrap();
-    bytes[70] ^= 1;
+    bytes[SEGMENT_HEADER_LEN + 6] ^= 1;
     std::fs::write(&path, bytes).unwrap();
     let r = j.scrub().unwrap();
     assert_eq!(r.outcome(), ScrubOutcome::Damaged);

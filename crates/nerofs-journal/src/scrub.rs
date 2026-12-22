@@ -230,17 +230,19 @@ impl Pass {
         self.carry.extend_from_slice(bytes);
         let mut used = 0;
         if !self.header_done {
-            if self.carry.len() < SEGMENT_HEADER_LEN {
+            if self.carry.len() < SEGMENT_HEADER_LEN && self.pos < target.mark.len {
                 return;
             }
-            let good = SegmentHeader::decode(&self.carry)
-                .is_ok_and(|h| h.dataset == dataset && h.first_lsn == target.first_lsn);
-            if !good {
+            let header = SegmentHeader::decode(&self.carry)
+                .ok()
+                .filter(|h| h.dataset == dataset && h.first_lsn == target.first_lsn);
+            let Some(header) = header else {
                 self.fail(DamageClass::Header);
                 return;
-            }
+            };
             self.header_done = true;
-            used = SEGMENT_HEADER_LEN;
+            // The first record follows the header as this segment has it, whatever the version.
+            used = header.encode().len();
         }
         loop {
             match decode_record(self.carry.get(used..).unwrap_or_default()) {
