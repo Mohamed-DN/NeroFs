@@ -674,10 +674,22 @@ fn open_unlinked_gc_hold_close_delete_pending_and_crash_reclaim() {
     let o1 = LockOwner::new(ProtocolKind::Smb, b"c1".to_vec());
     let o2 = LockOwner::new(ProtocolKind::Smb, b"c2".to_vec());
     let h1 = v
-        .open_handle(&r, f.ino, o1, ShareAccess::READ, ShareMode::ALL)
+        .open_handle(
+            &r,
+            f.ino,
+            o1,
+            ShareAccess::READ.union(ShareAccess::DELETE),
+            ShareMode::ALL,
+        )
         .unwrap();
     let h2 = v
-        .open_handle(&r, f.ino, o2, ShareAccess::READ, ShareMode::ALL)
+        .open_handle(
+            &r,
+            f.ino,
+            o2,
+            ShareAccess::READ.union(ShareAccess::DELETE),
+            ShareMode::ALL,
+        )
         .unwrap();
 
     // SMB delete-pending blocks new opens.

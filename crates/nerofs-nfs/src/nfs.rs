@@ -290,7 +290,7 @@ impl NfsProgram {
         // A handle only this server could have issued: the peer is a real client (R-MB2-27).
         ctx.conn.authenticate();
         let squashed = rpc::Principal::squash(&ctx.credential, &export.policy);
-        let Ok(who) = Principal::new(squashed.uid, squashed.gid, &squashed.gids) else {
+        let Ok(who) = squashed.for_vfs() else {
             return ProcOutcome::SystemErr;
         };
         let ticket = if is_cached(procedure) {

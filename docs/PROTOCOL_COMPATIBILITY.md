@@ -600,14 +600,17 @@ matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases
 - **ACLs (WP-2.4c, `PC-40`, `PC-41`, `PC-43`, `T-O3`).** The canonical NFSv4 ACL (`nerofs_metadata::acl`)
   is stored under key `A ‖ ino`, in the same journal record as the inode (`KIND_SET_ACL = 0x0130`,
   `KIND_DELETE_ACL = 0x0131`, `KIND_SETATTR_ACL = 0x0132`, `KIND_CREATE_WITH_ACL = 0x0133`), and sets
-  format flag `INCOMPAT_ACL = 1 << 3`. With an ACL every permission check of the VFS evaluates it in
+  format flag `INCOMPAT_ACL = 1 << 3`. With an ACL the permission checks of the VFS evaluate it (`readlink`
+  checks nothing, changing xattrs of a symlink needs ownership) in
   stored order (first match per right, undecided is denied) and the mode is only its summary. `chmod`
   rewrites the special ACEs, never revokes a named grant and never revives one that a special DENY
   overrides. New files, directories, symlinks and special files inherit, with the mode of the call on
   top. `Vfs::{getacl, setacl, deleteacl, check_acl_access}` are the API for the adapters; `getacl`
   marks a stored ACL `Exact` and the one derived from a mode `Approximated`. Refused, never dropped:
   more than 128 ACEs, inheritance flags on a non-directory, object, callback and label ACEs, and
-  `S-1-3-2..4`. Not yet: recursive propagation of a changed parent ACL and SID mapping (`PC-42`), both
+  `S-1-3-2..4`. An unknown SID is stored, not refused as `PC-42` will ask: no ALLOW for it matches, and
+  a DENY for it applies to every caller without SIDs. A DENY for a group applies to an AUTH_SYS caller
+  that lists all 16 groups. Not yet: recursive propagation of a changed parent ACL and SID mapping (`PC-42`), both
   Phase 3. Rulings: `plan/phase-2/WP-2.4c.md` §4.
 - **Other MB-3 behaviour.** `create_exclusive` stores the client verifier durably in the inode; a
   retransmission with the same verifier returns the file and `created = false` without a record and

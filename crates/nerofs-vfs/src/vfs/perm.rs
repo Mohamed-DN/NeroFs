@@ -183,6 +183,21 @@ fn may_delete(
         && on_dir.allowed.contains(AceMask::ADD_FILE)
 }
 
+/// `PermissionDenied` unless `p` may delete `inode` whatever the parent directory says: the
+/// `DELETE` right of its ACL, or without an ACL ownership or uid 0 (R-2.4c-15).
+pub(super) fn require_delete_self(
+    p: &Principal,
+    inode: &InodeRecord,
+    acl: Option<&Acl>,
+    what: &'static str,
+) -> Result<()> {
+    let ok = acl.map_or_else(
+        || owner_or_root(p, inode),
+        |a| decide(p, inode, a).allowed.contains(AceMask::DELETE),
+    );
+    denied_unless(ok, what)
+}
+
 /// `PermissionDenied` unless `p` may read (`want` = [`R`]) or change (`want` = [`W`]) the extended
 /// attributes of `inode`. With an ACL the named-attribute right decides, and where the ACL says
 /// nothing about it, the data right does (R-2.4c-11).
@@ -224,8 +239,8 @@ pub(super) fn may_write(
 
 /// Whether `p` may read `inode`: the plain check, or, for a regular file with
 /// [`AccessFlags::OWNER_OVERRIDE`] (NFSv3 `READ`, R-MB2-49), the inode's owner whatever the mode
-/// or the ACL says, or execute permission when read is denied (Linux knfsd mode-0111 binary read;
-/// RFC 7530 §6.3.1.1 says the same for ACLs).
+/// or the ACL says, or execute permission when read is denied (Linux knfsd mode-0111 binary read).
+/// RFC 7530 §6.3.1.1 says the same for ACLs, an explicit DENY of `READ_DATA` included (R-2.4c-16).
 pub(super) fn may_read(
     p: &Principal,
     inode: &InodeRecord,
