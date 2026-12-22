@@ -1,0 +1,3 @@
+# pjdfstest checks that fail over NFSv3 on nerofs-server for a known reason that classify.py cannot
+# see by itself. Format: <full|supported> <file> <check numbers> <reason>. An entry that is no
+# longer needed fails the run, so this list cannot grow stale.
