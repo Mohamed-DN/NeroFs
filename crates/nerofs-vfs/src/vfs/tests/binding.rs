@@ -273,8 +273,61 @@ fn changed_cookie_rows_fail_the_index_rebuild_of_recovery() {
     }
 }
 
+/// Rows moved to another directory: everything but the parent stays equal.
+#[test]
+fn rows_of_another_directory_fail() {
+    let s = Stack::new();
+    let v = s.open(options(SemanticProfile::Posix)).unwrap();
+    let dirs = [b"x", b"y"].map(|n| v.mkdir(&root(), ROOT, n, 0o755).unwrap().ino);
+    let f = v.create(&root(), dirs[0], b"a", 0o644).unwrap().ino;
+    v.link(&root(), f, dirs[1], b"a").unwrap();
+    v.checkpoint().unwrap();
+    for prefix in *b"DR" {
+        let all = rows(&s, prefix);
+        // The rows of `x` and `y` are those whose key does not hold the root as the parent.
+        let r: Vec<Row> = all
+            .into_iter()
+            .filter(|(k, _)| k[1..9] != ROOT.to_be_bytes())
+            .collect();
+        assert_eq!(r.len(), 2);
+        // The same child, type and (in a `D` row) cookie: only the parent tells them apart.
+        let fixed = if prefix == b'D' { 17 } else { 9 };
+        assert_eq!(r[0].1[..fixed], r[1].1[..fixed]);
+        put(
+            &s,
+            &[
+                (r[0].0.clone(), r[1].1.clone()),
+                (r[1].0.clone(), r[0].1.clone()),
+            ],
+        );
+        for d in dirs {
+            let got = if prefix == b'D' {
+                v.lookup(&root(), d, b"a").map(drop)
+            } else {
+                v.readdir(&root(), d, 0, 0, 10).map(drop)
+            };
+            assert_eq!(kind(got), ErrorKind::Corrupt);
+        }
+        put(&s, &r);
+        assert_eq!(v.lookup(&root(), dirs[1], b"a").unwrap().ino, f);
+    }
+}
+
+/// Defence in depth: replay also compares the fields with the record, so this holds even without
+/// the binding. The tests above are the ones that depend on it.
 #[test]
 fn changed_rows_fail_replay_of_a_removal() {
+    // Control: the rows of one dataset serve the other, whose keys are the same.
+    let (s, o, v) = two_files(SemanticProfile::Posix);
+    let (t, _, u) = two_files(SemanticProfile::Posix);
+    u.unlink(&root(), ROOT, b"a").unwrap();
+    drop((u, v));
+    for prefix in *b"DR" {
+        put(&t, &rows(&s, prefix));
+    }
+    let v = t.open(o).unwrap();
+    assert_eq!(kind(v.lookup(&root(), ROOT, b"a")), ErrorKind::NotFound);
+    drop(v);
     for prefix in *b"DR" {
         for_each_change(SemanticProfile::Posix, prefix, |what, s, o, v| {
             // The removal is logged over the original rows and replayed over the changed ones.
