@@ -74,6 +74,8 @@ use nerofs_storage::object::gc::GcHolds;
 use nerofs_storage::object::remote_tier::RemoteBridge;
 use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary};
 
+use crate::crypto::DatasetCrypto;
+
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
 
@@ -227,10 +229,20 @@ pub trait DataStore: Send + Sync {
         Ok(())
     }
 
+    /// Whether the store can take one more edit of `id`, whose size is `size`, asked before the edit
+    /// is logged.
+    ///
+    /// # Errors
+    ///
+    /// `FileTooLarge` if the file is in too many pieces already; lock errors.
+    fn check_edit(&self, _id: InodeId, _size: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns manifest updates produced by the most recent `sync_dirty` carve pass, to be
     /// committed atomically alongside cursor `V` during checkpoint (`WP-2.1c`, `INV-5`).
     ///
-    /// `Some(bytes)` puts `M ‖ ino ‖ 0`; `None` deletes it.
+    /// `Some(bytes)` replaces the manifest of the file, however long it is; `None` deletes it.
     ///
     /// # Errors
     ///
@@ -353,6 +365,13 @@ pub trait DataStore: Send + Sync {
 
     /// Borrows the attached [`RemoteBridge`], if any (`WP-2.2b`).
     fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {
+        None
+    }
+
+    /// The keys that seal its chunks, `None` if they are stored in plain. A store with a carve cursor
+    /// has to share them with its `Vfs`: a domain that is sealed or erased in one of two copies would
+    /// stay open in the other (`WP-2.5d`).
+    fn key_context(&self) -> Option<&Arc<DatasetCrypto>> {
         None
     }
 

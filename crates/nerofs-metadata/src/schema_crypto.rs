@@ -15,7 +15,9 @@ use nerofs_core::error::{Error, ErrorKind, Result};
 use nerofs_core::id::{DatasetId, DomainId, InodeId, KeyEpoch, KeyedTag, Lsn};
 use nerofs_core::rand::Rng;
 
-use super::schema::{FileType, MAX_NAME, MAX_SYMLINK_TARGET, Reader, corrupt};
+use super::schema::{
+    FileType, MAX_NAME, MAX_SYMLINK_TARGET, PREFIX_COOKIE, PREFIX_DIRENT, Reader, corrupt,
+};
 
 /// Key prefix of the domain table (`T ‖ domain_id[16]`).
 pub const PREFIX_DOMAIN: u8 = b'T';
@@ -134,6 +136,15 @@ impl DomainState {
             5 => Ok(Self::Destroyed),
             6 => Ok(Self::Purged),
             _ => Err(corrupt("unknown domain state")),
+        }
+    }
+
+    /// Whether the domain left the namespace for good.
+    #[must_use]
+    pub const fn is_sealed(self) -> bool {
+        match self {
+            Self::Active | Self::Requested => false,
+            Self::Sealed | Self::KeysDeleted | Self::Destroyed | Self::Purged => true,
         }
     }
 }
@@ -408,6 +419,17 @@ pub fn parse_xattr_key(key: &[u8]) -> Result<(InodeId, u8, &[u8])> {
 #[must_use]
 pub fn xattr_range(ino: InodeId) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
     prefix_u64_range(PREFIX_XATTR, ino.get())
+}
+
+/// A range of engine keys.
+pub type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+/// Key ranges of everything that is stored of the names in directory `dir`: its entries `D`, their
+/// cookie index `R` and their casefold index `C`.
+#[must_use]
+pub fn directory_ranges(dir: InodeId) -> [KeyRange; 3] {
+    [PREFIX_DIRENT, PREFIX_COOKIE, PREFIX_CASEFOLD]
+        .map(|prefix| prefix_u64_range(prefix, dir.get()))
 }
 
 /// ACL key: `A ‖ ino`.

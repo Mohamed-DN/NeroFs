@@ -700,6 +700,66 @@ fn real_stack_agrees_with_the_model_and_recovers() {
     assert_eq!(vfs_state(&v).unwrap(), model_state(&m));
 }
 
+/// A dataset that counts usage lost its metadata. A complete journal builds it again, counters
+/// included; one that lost its end is refused, because the check looks inside CHARGED records.
+#[test]
+fn lost_metadata_is_rebuilt_with_the_usage_or_refused() {
+    for cut in [0, 1, 300] {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::under(tmp.path());
+        prepare(&layout);
+        let clock = || clock_at(START_NANOS) as Arc<dyn Clock>;
+        let su = Principal::root();
+        let v = open_real(&layout, clock(), ApplierMode::Manual);
+        v.set_quota_accounting(true).unwrap();
+        for n in 0..8u8 {
+            let name = [b'f', b'0' + n];
+            let f = v.create(&su, InodeId::ROOT, &name, 0o644).unwrap().ino;
+            v.write(&su, f, 0, &[n; 100], Durability::LocalDurable)
+                .unwrap();
+        }
+        v.unlink(&su, InodeId::ROOT, b"f0").unwrap();
+        v.rename(&su, InodeId::ROOT, b"f1", InodeId::ROOT, b"f2")
+            .unwrap();
+        let last = v.lookup(&su, InodeId::ROOT, b"f7").unwrap().ino;
+        v.write(&su, last, 100, &[9; 100], Durability::LocalDurable)
+            .unwrap();
+        // The files are written, but the journal is not retired.
+        crate::vfs::applier::run_steps(&v.inner, true).unwrap();
+        let usage = v.list_quotas(None, 100).unwrap();
+        drop(v);
+
+        std::fs::remove_dir_all(&layout.meta).unwrap();
+        std::fs::create_dir(&layout.meta).unwrap();
+        let mut segments: Vec<_> = std::fs::read_dir(&layout.journal)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        segments.sort();
+        let end = segments.last().unwrap();
+        let bytes = std::fs::read(end).unwrap();
+        std::fs::write(end, &bytes[..bytes.len() - cut]).unwrap();
+
+        let options = VfsOptions {
+            allow_create: false,
+            ..real_options(ApplierMode::Manual)
+        };
+        let engine = Arc::new(redb_engine::open(&layout.meta).unwrap());
+        let journal = FsDir::create(layout.journal.clone()).unwrap();
+        let data = NativeData::open(&layout.data, DATASET, io_backend()).unwrap();
+        let opened = Vfs::open(engine, journal, Arc::new(data), DATASET, clock(), options);
+        if cut == 0 {
+            let v = opened.unwrap();
+            assert_eq!(v.list_quotas(None, 100).unwrap(), usage);
+            assert_eq!(v.verify_quotas().unwrap(), []);
+            v.close().unwrap();
+        } else {
+            let e = opened.map(drop).unwrap_err();
+            assert_eq!(e.kind(), nerofs_core::ErrorKind::Corrupt, "{cut}: {e}");
+        }
+    }
+}
+
 /// R-1.8-6: a size or write end above what the host file system takes is refused before it is
 /// logged, so the dataset stays healthy and reopens (ext4 with 4 KiB blocks caps a file at
 /// 16 TiB; on a file system with no limit below `MAX_FILE_SIZE` there is nothing to refuse and

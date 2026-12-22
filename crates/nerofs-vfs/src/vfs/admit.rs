@@ -330,6 +330,7 @@ fn edit_of(rec: &Record) -> Edit<'_> {
         | Record::CreateWithAcl(_)
         | Record::SetXattr(_)
         | Record::SetAcl(_)
+        | Record::SetDomain(_)
         // The change of the mode may add entries to the list.
         | Record::SetattrAcl(_) => Edit::Grow,
         Record::Rename(r) if r.dst_name.len() > r.src_name.len() => Edit::Grow,

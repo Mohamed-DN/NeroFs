@@ -66,7 +66,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use nerofs_core::crypto::{
     DatasetKey, DomainKey, DomainTombstone, KeyRecordHeader, KeyRecordKind, KeyStoreRecord,
@@ -153,12 +152,13 @@ pub struct FlatKeyStore {
     state: StoreState,
     /// `None` for a decoded copy, which can only be read.
     access: Option<StoreAccess>,
-    /// A commit failed, so the file may hold either version; no change is allowed until reopen.
-    commit_unknown: bool,
+    /// What a failed commit tried to write. The file may hold it or [`Self::state`]; no change is
+    /// allowed until [`Self::reopen`].
+    unknown_commit: Option<StoreState>,
 }
 
 /// The contents of the store file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StoreState {
     dataset_id: DatasetId,
     current_epoch: WekEpoch,
@@ -223,20 +223,35 @@ impl StoreState {
 }
 
 /// The directory of an open store, locked until this value is dropped.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct LockedDir {
     path: PathBuf,
-    _lock: Arc<File>,
+    lock: File,
 }
 
 impl LockedDir {
     fn acquire(path: PathBuf) -> Result<Self> {
         check_private_dir(&path)?;
         let lock = lock_private_dir(&path, LOCK_FILE)?;
-        Ok(Self {
-            path,
-            _lock: Arc::new(lock),
-        })
+        Ok(Self { path, lock })
+    }
+
+    /// Checks that the path still leads to the directory that this value has locked.
+    fn check_same(&self) -> Result<()> {
+        check_private_dir(&self.path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+            let there = std::fs::symlink_metadata(self.path.join(LOCK_FILE))?;
+            if id(there) != id(self.lock.metadata()?) {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "the key store directory was replaced while it was open",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -298,7 +313,7 @@ impl FlatKeyStore {
         let mut store = Self {
             state,
             access: Some(StoreAccess { dir, mac_key }),
-            commit_unknown: false,
+            unknown_commit: None,
         };
         if let Err(e) = store.commit(store.state.clone()) {
             // No data exists yet. Take the file away before its key, so that no unusable store stays.
@@ -328,26 +343,54 @@ impl FlatKeyStore {
         dir: impl Into<PathBuf>,
         holder: &dyn KeyHolder,
     ) -> Result<Self> {
-        Self::load(dataset_id, LockedDir::acquire(dir.into())?, holder)
+        let dir = LockedDir::acquire(dir.into())?;
+        let (state, mac_key) = Self::read(dataset_id, &dir, holder)?;
+        let mut store = Self {
+            state: state.clone(),
+            access: Some(StoreAccess { dir, mac_key }),
+            unknown_commit: None,
+        };
+        store.commit(state)?;
+        Ok(store)
     }
 
     /// Reads the file again after a failed commit, without giving up the lock. Afterwards the store
     /// accepts changes again.
     ///
+    /// The file must hold what this instance last wrote or tried to write. An older copy that somebody
+    /// put back would bring erased keys to life.
+    ///
     /// # Errors
     ///
-    /// As [`Self::open`]. The store then stays as it was and refuses changes; try again.
+    /// Returns [`ErrorKind::Corrupt`] if the directory or the contents were replaced; otherwise as
+    /// [`Self::open`]. The store then stays as it was; try again.
     pub fn reopen(&mut self, holder: &dyn KeyHolder) -> Result<()> {
-        let dir = self.access()?.dir.clone();
-        // Until the new contents are durable, this instance must not write the old ones.
-        self.commit_unknown = true;
-        *self = Self::load(self.state.dataset_id, dir, holder)?;
-        Ok(())
+        let dir = &self.access()?.dir;
+        dir.check_same()?;
+        let (found, _) = Self::read(self.state.dataset_id, dir, holder)?;
+        if found != self.state && self.unknown_commit.as_ref() != Some(&found) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "the key store file was replaced while it was open",
+            ));
+        }
+        self.commit(found)
     }
 
-    fn load(dataset_id: DatasetId, dir: LockedDir, holder: &dyn KeyHolder) -> Result<Self> {
+    /// Whether a failed commit makes this store refuse changes until [`Self::reopen`].
+    #[must_use]
+    pub const fn needs_reopen(&self) -> bool {
+        self.unknown_commit.is_some()
+    }
+
+    /// Reads and authenticates the store in `dir`; returns it with the key of its MAC.
+    fn read(
+        dataset_id: DatasetId,
+        dir: &LockedDir,
+        holder: &dyn KeyHolder,
+    ) -> Result<(StoreState, SecretKey)> {
         let bytes = read_regular_private(&dir.path.join(STORE_FILE))?;
-        let mut store = Self::decode_snapshot(&bytes)?;
+        let store = Self::decode_snapshot(&bytes)?;
         if store.state.dataset_id != dataset_id {
             return Err(Error::new(
                 ErrorKind::Corrupt,
@@ -363,9 +406,7 @@ impl FlatKeyStore {
                 "key store failed authentication",
             ));
         }
-        store.access = Some(StoreAccess { dir, mac_key });
-        store.commit(store.state.clone())?;
-        Ok(store)
+        Ok((store.state, mac_key))
     }
 
     /// Dataset id owning this store.
@@ -1101,7 +1142,7 @@ impl FlatKeyStore {
                 interrupted,
             },
             access: None,
-            commit_unknown: false,
+            unknown_commit: None,
         })
     }
 
@@ -1116,7 +1157,7 @@ impl FlatKeyStore {
 
     fn check_usable(&self) -> Result<()> {
         self.access()?;
-        if self.commit_unknown {
+        if self.unknown_commit.is_some() {
             return Err(Error::new(
                 ErrorKind::Io,
                 "an earlier key store commit failed; reopen the key store",
@@ -1148,10 +1189,11 @@ impl FlatKeyStore {
         match atomic_write_private(&access.dir.path, STORE_FILE, STORE_TMP, &bytes) {
             Ok(()) => {
                 self.state = next;
+                self.unknown_commit = None;
                 Ok(())
             }
             Err(e) => {
-                self.commit_unknown = true;
+                self.unknown_commit = Some(next);
                 Err(e)
             }
         }
@@ -1705,6 +1747,76 @@ mod tests {
         drop(store);
         let store = FlatKeyStore::open(DS, dir.path(), &holder).unwrap();
         assert!(store.is_tombstoned(DOM_A));
+    }
+
+    #[test]
+    fn reopen_takes_over_what_a_failed_commit_had_written() {
+        // The directory syncs of a roll: the intent, the new epoch, the second look before the old
+        // epoch is destroyed, and the confirmation. Each failure comes after the rename.
+        for (ok_syncs, current) in [(0, 1), (1, 2), (2, 2), (3, 2)] {
+            let dir = private_tempdir();
+            let holder = FaultyHolder::default();
+            let mut rng = SeededRng::new(431);
+            let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
+            store.delete_domain_keys(&[DOM_A], Lsn::new(5), 1).unwrap();
+            fault::fail_dir_sync_after(ok_syncs);
+            // With the last two, the roll itself stands.
+            assert_eq!(store.roll_wek(&holder, &mut rng).is_ok(), ok_syncs >= 2);
+            assert!(store.destroy_retired_weks(&holder).is_err());
+            store.reopen(&holder).unwrap();
+            assert_eq!(store.current_epoch(), WekEpoch::new(current), "{ok_syncs}");
+            assert!(store.is_tombstoned(DOM_A));
+            assert!(store.unwrap_domain_key(DOM_B, &holder).is_ok());
+            store.destroy_interrupted_weks(&holder).unwrap();
+            store.roll_wek(&holder, &mut rng).unwrap();
+            assert_eq!(store.domain_key_status(DOM_A), DomainKeyStatus::Destroyed);
+        }
+    }
+
+    #[test]
+    fn reopen_refuses_contents_it_did_not_write() {
+        let dir = private_tempdir();
+        let holder = FaultyHolder::default();
+        let mut rng = SeededRng::new(432);
+        let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
+        let file = dir.path().join(STORE_FILE);
+        let old = std::fs::read(&file).unwrap();
+        store.delete_domain_keys(&[DOM_A], Lsn::new(5), 1).unwrap();
+        let new = std::fs::read(&file).unwrap();
+        // With and without a failed commit in between.
+        for fail in [false, true] {
+            if fail {
+                fault::fail_dir_sync_after(0);
+                assert!(store.delete_domain_keys(&[DOM_B], Lsn::new(6), 1).is_err());
+            }
+            atomic_write_private(dir.path(), STORE_FILE, STORE_TMP, &old).unwrap();
+            assert_eq!(
+                store.reopen(&holder).unwrap_err().kind(),
+                ErrorKind::Corrupt
+            );
+            assert!(store.is_tombstoned(DOM_A));
+        }
+        assert!(store.roll_wek(&holder, &mut rng).is_err());
+        atomic_write_private(dir.path(), STORE_FILE, STORE_TMP, &new).unwrap();
+        store.reopen(&holder).unwrap();
+
+        // Another directory at the same path is not the locked one.
+        let moved = dir.path().with_extension("moved");
+        std::fs::rename(dir.path(), &moved).unwrap();
+        std::fs::create_dir(dir.path()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for name in [STORE_FILE, LOCK_FILE] {
+            std::fs::copy(moved.join(name), dir.path().join(name)).unwrap();
+        }
+        assert_eq!(
+            store.reopen(&holder).unwrap_err().kind(),
+            ErrorKind::Corrupt
+        );
+        std::fs::remove_dir_all(&moved).unwrap();
     }
 
     #[test]

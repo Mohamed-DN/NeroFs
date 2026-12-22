@@ -8,6 +8,7 @@
 //!   or on reopen, and must lose only the bytes that chunk held (`INV-1`, `PC-63`);
 //! - a damaged chunk must never be uploaded or acknowledged as remote-durable (`INV-5`, `INV-6`).
 
+use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -20,7 +21,9 @@ use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::ManualClock;
 use nerofs_core::{Error, ErrorKind};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
+use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::MemEngine;
+use nerofs_metadata::schema::PREFIX_COOKIE;
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::GcPolicy;
 use nerofs_storage::object::pack::{PackBuilder, read_verified_chunk, verify_pack_bytes};
@@ -1183,5 +1186,68 @@ fn a_full_tier_refuses_the_write_and_opens_again() {
         flush(&v).unwrap();
         v.close().unwrap();
         s.open().unwrap().close().unwrap();
+    }
+}
+
+/// An operation that relies on a damaged directory row is refused before it is logged. Once logged,
+/// it could never be applied, and the dataset would not open again.
+#[test]
+fn a_damaged_cookie_row_refuses_the_operation_and_not_the_dataset() {
+    type Op = fn(&DamageVfs) -> Result<(), Error>;
+    let ops: [(&str, Op); 5] = [
+        ("unlink", |v| v.unlink(&root(), ROOT, b"file")),
+        ("rmdir", |v| v.rmdir(&root(), ROOT, b"dir")),
+        ("rename", |v| {
+            v.rename(&root(), ROOT, b"file", ROOT, b"new").map(drop)
+        }),
+        ("rename a directory", |v| {
+            v.rename(&root(), ROOT, b"dir", ROOT, b"new").map(drop)
+        }),
+        ("rename over", |v| {
+            v.rename(&root(), ROOT, b"good", ROOT, b"file").map(drop)
+        }),
+    ];
+    for encrypted in [false, true] {
+        for (what, op) in ops {
+            for missing in [false, true] {
+                let ctx = format!("{what}, encrypted={encrypted}, missing={missing}");
+                let s = Stack::new(encrypted, false);
+                let v = s.open().unwrap();
+                add_file(&v, b"file", 1, 100);
+                v.mkdir(&root(), ROOT, b"dir", 0o755).unwrap();
+                flush(&v).unwrap();
+                let cookies = s
+                    .engine
+                    .read()
+                    .unwrap()
+                    .range(
+                        Bound::Included(&[PREFIX_COOKIE]),
+                        Bound::Excluded(&[PREFIX_COOKIE + 1]),
+                        usize::MAX,
+                    )
+                    .unwrap();
+                assert_eq!(cookies.len(), 2, "{ctx}");
+                let mut w = s.engine.write().unwrap();
+                for (key, mut value) in cookies {
+                    if missing {
+                        w.delete(&key).unwrap();
+                    } else {
+                        *value.last_mut().unwrap() ^= DAMAGE;
+                        w.put(&key, &value).unwrap();
+                    }
+                }
+                w.commit(Commit::Checkpoint).unwrap();
+                let good = add_file(&v, b"good", 2, 100);
+
+                assert_eq!(op(&v).unwrap_err().kind(), ErrorKind::Corrupt, "{ctx}");
+                assert!(v.failures().is_empty(), "{ctx}");
+                v.write(&root(), good, 100, &[3; 10], Durability::LocalDurable)
+                    .unwrap();
+                drop(v);
+                let v = s.open().unwrap();
+                assert_eq!(v.read(&root(), good, 100, 10).unwrap(), [3; 10], "{ctx}");
+                v.close().unwrap();
+            }
+        }
     }
 }

@@ -353,6 +353,17 @@ cannot grow but nothing else fails. In addition:
 - A restore is one record with its own effects, not a `Charged` record. `charge_delta` cannot
   describe it, so the precondition of §3.3 needs an explicit arm for it.
 
+### 9.1 Erase domains (WP-2.5d)
+
+WP-2.5d part B merged first. Until its purge exists:
+
+- What a sealed domain holds stays counted, because its inodes are still stored. `ERASE` changes no
+  counter and is logged unwrapped. The recount at the seal (WP-2.5d §5.4) comes with the purge.
+- The replay of an old backup takes the usage rows of an erased domain as logged: without the key it can
+  neither store its attributes nor compute their change. An open with `accept_restored_backup` then
+  counts everything again.
+- Every record except a data write is checked before it is logged, before its usage rows are added.
+
 ## 10. Risks and open points
 
 | Risk | Handling |

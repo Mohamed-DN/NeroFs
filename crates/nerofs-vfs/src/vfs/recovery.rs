@@ -54,19 +54,21 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FileType, FormatRecord, InodeRecord, Mode, PREFIX_COOKIE, PREFIX_MANIFEST, PREFIX_REMOTE_PACK,
-    ProfileRecord, RemotePackMeta, SemanticProfile, UNICODE_CASEFOLD_VERSION, all_casefold_range,
-    alloc_key, carved_key, casefold_key, checkpoint_key, decode_carved_lsn, decode_data_lsn,
-    decode_drained_lsn, decode_limit, drained_key, encode_limit, encrypted_casefold_key, epoch_key,
-    fold_name_bytes, format_key, open_meta_value, orphan_range, parse_cookie_key, parse_orphan_key,
-    parse_remote_pack_key, profile_key,
+    FileType, FormatRecord, InodeRecord, KeyRange, Mode, PREFIX_COOKIE, PREFIX_MANIFEST,
+    PREFIX_REMOTE_PACK, ProfileRecord, RemotePackMeta, SemanticProfile, UNICODE_CASEFOLD_VERSION,
+    all_casefold_range, alloc_key, carved_key, casefold_key, checkpoint_key, decode_carved_lsn,
+    decode_data_lsn, decode_drained_lsn, decode_limit, drained_key, encode_limit,
+    encrypted_casefold_key, epoch_key, fold_name_bytes, format_key, open_meta_value, orphan_range,
+    parse_cookie_key, parse_orphan_key, parse_remote_pack_key, profile_key,
 };
 use nerofs_storage::object::gc::GcTracker;
 
-use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
+use super::apply::{
+    apply_data, apply_engine, check_preconditions, join_manifests, write_checkpoint_with_carve,
+};
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
-    record_kvs, seal_casefold_name,
+    is_erased, live_inode, record_kvs, seal_casefold_name, sealed_domains, unreadable_leftovers,
 };
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, ID_BLOCK, INIT_LIMIT, Inner,
@@ -74,7 +76,7 @@ use super::{
 };
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
-use crate::record::{self, Record};
+use crate::record::{self, Record, record_domain};
 
 /// Reports what `Journal::open` repaired (R-1.8-4, CJ-1). A cut tail may hold records that were
 /// acknowledged `local-durable` but are past the engine's applied LSN (a bit flip inside one
@@ -206,6 +208,20 @@ fn decode_start_profile(
     }
 }
 
+/// The deletion of every row of `range`, for the overlay of a read-only open.
+fn range_deletes<R: ReadTxn>(view: &R, range: &KeyRange, out: &mut Vec<Kv>) -> Result<()> {
+    let end = range.1.as_ref().map(Vec::as_slice);
+    let mut from = range.0.clone();
+    loop {
+        let rows = view.range(from.as_ref().map(Vec::as_slice), end, 1024)?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(());
+        };
+        from = Bound::Excluded(last.clone());
+        out.extend(rows.into_iter().map(|(k, _)| (k, None)));
+    }
+}
+
 /// Computes overlay KV updates for `RebuildCasefoldIndex(enable)` against a read-only view.
 fn rebuild_casefold_kvs<R: ReadTxn>(
     view: &R,
@@ -213,35 +229,11 @@ fn rebuild_casefold_kvs<R: ReadTxn>(
     crypto: Option<&DatasetCrypto>,
 ) -> Result<Vec<Kv>> {
     let mut out = Vec::new();
-    let (start, end) = all_casefold_range();
-    let s = match &start {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    let e = match &end {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let rs = match &cursor {
-            None => s,
-            Some(k) => Bound::Excluded(k.as_slice()),
-        };
-        let rows = view.range(rs, e, 1024)?;
-        if rows.is_empty() {
-            break;
-        }
-        cursor = rows.last().map(|(k, _)| k.clone());
-        for (k, _) in rows {
-            out.push((k, None));
-        }
-    }
+    range_deletes(view, &all_casefold_range(), &mut out)?;
     if !enable {
         return Ok(out);
     }
+    let sealed = sealed_domains(view, crypto)?;
     let mut seen = BTreeSet::new();
     let end_r = [PREFIX_COOKIE + 1];
     let mut r_cursor: Option<Vec<u8>> = None;
@@ -259,6 +251,9 @@ fn rebuild_casefold_kvs<R: ReadTxn>(
             let (parent, cookie) = parse_cookie_key(&k)?;
             let parent_inode = get_inode(view, parent, crypto)?
                 .ok_or_else(|| corrupt("cookie index references missing parent directory"))?;
+            if sealed.binary_search(&parent_inode.domain_id).is_ok() {
+                continue;
+            }
             let ce = decode_cookie_entry(&val, parent, cookie, parent_inode.domain_id, crypto)?;
             let folded = fold_name_bytes(&ce.name)
                 .map_err(|_| corrupt("non-UTF-8 entry name during casefold rebuild"))?;
@@ -451,7 +446,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
         if lsn <= start.applied {
             // Already in the engine: only the data plane is redone (from K + 1, R-1.5-5).
             check_replay_limit(data, lsn, &r)?;
-            apply_data(data, &r, mode)?;
+            replay_data(data, &r, mode, crypto)?;
         } else {
             let mut w = match txn.take() {
                 Some(w) => w,
@@ -461,7 +456,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             // (Minor-5).
             check_preconditions(&w, &r, lsn, crypto)?;
             check_replay_limit(data, lsn, &r)?;
-            apply_data(data, &r, mode)?;
+            replay_data(data, &r, mode, crypto)?;
             apply_engine(&mut w, &r, crypto)?;
             w.set_applied_lsn(lsn)?;
             in_txn += 1;
@@ -477,6 +472,23 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
         w.commit(Commit::Lazy)?;
     }
     Ok(initialised)
+}
+
+/// [`apply_data`], but of a file in an erased domain only its creation and removal: every other
+/// change needs the key, and the content is out of reach anyway.
+fn replay_data<S: DataStore + ?Sized>(
+    data: &S,
+    r: &Record,
+    mode: impl Fn(InodeId) -> ApplyMode,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let changes_content = data_ops(r)
+        .iter()
+        .any(|op| !matches!(op, DataOp::Create(..) | DataOp::Remove(_)));
+    if changes_content && is_erased(crypto, record_domain(r))? {
+        return Ok(());
+    }
+    apply_data(data, r, mode)
 }
 
 /// Refuses a record whose write end or size is above the data store's maximum file size before
@@ -504,6 +516,33 @@ fn check_replay_limit<S: DataStore + ?Sized>(data: &S, lsn: Lsn, r: &Record) -> 
     Ok(())
 }
 
+/// Bars every domain that the domain table shows as sealed from client operations.
+fn bar_sealed_domains<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<()> {
+    match crypto {
+        Some(c) => c.seal_domains(&sealed_domains(r, crypto)?),
+        None => Ok(()),
+    }
+}
+
+/// Logs `rec` durably and applies it, while nothing else runs yet.
+pub(super) fn log_at_open<E: MetadataEngine, D: JournalDir, S: DataStore + ?Sized>(
+    engine: &E,
+    journal: &mut Journal<D>,
+    data: &S,
+    rec: &Record,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let lsn = journal.next_lsn()?;
+    let (kind, payload) = record::encode(rec, lsn, crypto)?;
+    journal.append_at(lsn, kind, &payload, Durability::LocalDurable)?;
+    let mut w = engine.write()?;
+    check_preconditions(&w, rec, lsn, crypto)?;
+    apply_data(data, rec, |_| ApplyMode::Recovery)?;
+    apply_engine(&mut w, rec, crypto)?;
+    w.set_applied_lsn(lsn)?;
+    w.commit(Commit::Lazy)
+}
+
 /// Reclaims all surviving orphan markers (`Z ‖ ino`) on a writable open (`PC-7`, `WP-2.4a`).
 fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
     engine: &E,
@@ -522,16 +561,27 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
         Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
         Bound::Unbounded => Bound::Unbounded,
     };
-    let mut after = None::<Vec<u8>>;
+    let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let from = after.as_deref().map_or(s, Bound::Excluded);
+        let from = cursor.as_deref().map_or(s, Bound::Excluded);
         let rows = engine.read()?.range(from, e, 1024)?;
         if rows.is_empty() {
             break;
         }
+        cursor = rows.last().map(|(k, _)| k.clone());
         for (k, _) in rows {
-            after = Some(k.clone());
             let id = parse_orphan_key(&k)?;
+            match live_inode(&engine.read()?, id, crypto) {
+                Ok(Some(_)) => {}
+                // An orphan of a sealed domain goes with the purge; no record may touch it any more.
+                Ok(None) => continue,
+                // It stays, still counted, and the dataset opens.
+                Err(e) if e.kind() == ErrorKind::Corrupt => {
+                    tracing::error!(inode = id.get(), error = %e, "orphan left in place");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
             let rec = Record::ReclaimOrphan { id };
             let counted = quota::count(&engine.read()?, rec.clone(), crypto);
             let rec = match counted {
@@ -539,43 +589,37 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
                 // they are rebuilt from the inodes. (A row version of a newer NeroFS cannot be
                 // here: the format flags refuse it.)
                 Err(e) if matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::UnsupportedFormat) => {
-                    if let Err(e) = quota::recount(&engine.read()?, crypto) {
-                        // An inode or attribute row itself is damaged, maybe of this orphan. It
-                        // stays, still counted, and the dataset opens.
-                        tracing::error!(inode = id.get(), error = %e, "orphan left in place");
+                    tracing::warn!(error = %e, "quota usage is damaged; recounting it");
+                    if !recount_usage(engine, journal, data, crypto)? {
                         continue;
                     }
-                    tracing::warn!(error = %e, "quota usage is damaged; recounting it");
-                    let format = quota::stored_format(&engine.read()?)?;
-                    let repair = Record::SetQuotaAccounting { on: true, format };
-                    log_and_apply(engine, journal, data, &repair, crypto)?;
                     quota::count(&engine.read()?, rec, crypto)?
                 }
                 counted => counted?,
             };
-            log_and_apply(engine, journal, data, &rec, crypto)?;
+            log_at_open(engine, journal, data, &rec, crypto)?;
         }
     }
     Ok(())
 }
 
-/// Appends one record of recovery itself (`local-durable`) and applies it.
-fn log_and_apply<E: MetadataEngine, D: JournalDir, S: DataStore>(
+/// Counts the usage of the dataset anew, at open. `false` if an inode or attribute row is damaged, so
+/// that it cannot be counted; the stored counters then stay as they are.
+fn recount_usage<E: MetadataEngine, D: JournalDir, S: DataStore>(
     engine: &E,
     journal: &mut Journal<D>,
     data: &S,
-    rec: &Record,
     crypto: Option<&DatasetCrypto>,
-) -> Result<()> {
-    let lsn = journal.next_lsn()?;
-    let (kind, payload) = record::encode(rec, lsn, crypto)?;
-    journal.append_at(lsn, kind, &payload, Durability::LocalDurable)?;
-    let mut w = engine.write()?;
-    check_preconditions(&w, rec, lsn, crypto)?;
-    apply_data(data, rec, |_| ApplyMode::Recovery)?;
-    apply_engine(&mut w, rec, crypto)?;
-    w.set_applied_lsn(lsn)?;
-    w.commit(Commit::Lazy)
+) -> Result<bool> {
+    // Before the record is logged: one that cannot be applied would fail this and every later open.
+    if let Err(e) = quota::recount(&engine.read()?, crypto) {
+        tracing::error!(error = %e, "quota usage cannot be recounted");
+        return Ok(false);
+    }
+    let format = quota::stored_format(&engine.read()?)?;
+    let repair = Record::SetQuotaAccounting { on: true, format };
+    log_at_open(engine, journal, data, &repair, crypto)?;
+    Ok(true)
 }
 
 /// The data directory holds more than the metadata and the journal account for.
@@ -817,6 +861,27 @@ where
                 ));
             }
         }
+        if data.uses_carve_cursor() {
+            let same = match (data.key_context(), &crypto) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return Err(Error::new(
+                    ErrorKind::InvalidConfig,
+                    "the data store and the dataset must share one key context",
+                ));
+            }
+        }
+        if let Some(store) = &options.key_store
+            && (crypto.is_none() || store.lock()?.dataset_id() != dataset)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "key store belongs to a different dataset, or the dataset is not encrypted",
+            ));
+        }
         let (start_profile, unicode_version) = decode_start_profile(
             start.format.as_ref(),
             start.profile_bytes.as_deref(),
@@ -861,21 +926,35 @@ where
                 next(replay_floor)
             )));
         }
+        let mut undead = Vec::new();
+        match (&options.key_store, &crypto) {
+            (Some(store), Some(c)) => {
+                let table = super::overlay::get_domains(&engine.read()?, Some(c))?;
+                let records = journal.replay(next(start.applied))?;
+                let restored = options.accept_restored_backup;
+                undead =
+                    super::erase::check_key_store(&*store.lock()?, c, table, records, restored)?;
+            }
+            (None, Some(_))
+                if super::erase::needs_key_store(
+                    start.format.as_ref(),
+                    journal.replay(next(start.applied))?,
+                )? =>
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidConfig,
+                    "a dataset with erase domains needs its key store",
+                ));
+            }
+            _ => {}
+        }
         if data.uses_carve_cursor() {
             let rows = engine.read()?.range(
                 Bound::Included(&[PREFIX_MANIFEST][..]),
                 Bound::Excluded(&[PREFIX_MANIFEST + 1][..]),
                 usize::MAX,
             )?;
-            let mut manifests = Vec::with_capacity(rows.len());
-            for (k, v) in rows {
-                let (ino, offset) = crate::data_object::decode_manifest_kv_key(&k)?;
-                if offset != 0 {
-                    return Err(corrupt("multi-segment manifests are not yet supported"));
-                }
-                manifests.push((ino, v));
-            }
-            data.load_manifests(manifests)?;
+            data.load_manifests(join_manifests(rows)?)?;
             load_remote_packs_from_engine(&*engine, &*data, crypto.as_deref())?;
         }
         if start.access == Some(Access::ReadOnly) {
@@ -962,6 +1041,18 @@ where
                 "dataset root owner/mode already initialized; configured values ignored"
             );
         }
+        if options.accept_restored_backup
+            && let (Some(store), Some(c)) = (&options.key_store, &crypto)
+        {
+            super::erase::erase_again(&*engine, &mut journal, &*data, c, store, undead, &*clock)?;
+            // The replay takes the usage rows of an erased domain as logged, although it cannot store
+            // the attributes they count.
+            if quota::is_counting(&engine.read()?)? {
+                recount_usage(&*engine, &mut journal, &*data, crypto.as_deref())?;
+            }
+        }
+        // Before anything is served or logged: what an `ERASE` record sealed stays out of reach.
+        bar_sealed_domains(&engine.read()?, crypto.as_deref())?;
         // Reclaim any surviving open-unlinked orphans (`Z ‖ ino`, `PC-7`, `WP-2.4a`).
         reclaim_orphans(&*engine, &mut journal, &*data, crypto.as_deref())?;
         let last = journal.last_lsn();
@@ -1039,6 +1130,7 @@ where
                 last_checkpoint: clock.monotonic(),
             }),
             drain_lock: Mutex::new(()),
+            erase_lock: Mutex::new(()),
             gc_tracker: Mutex::new(GcTracker::new()),
             clock,
             control: Mutex::new(Control::default()),
@@ -1104,6 +1196,13 @@ where
                 Arc::new(Vec::new())
             } else {
                 let mut kvs = record_kvs(&record, crypto.as_deref(), casefold)?;
+                for range in unreadable_leftovers(&record, crypto.as_deref())? {
+                    let view = View {
+                        overlay: &overlay,
+                        snap: engine.read()?,
+                    };
+                    range_deletes(&view, &range, &mut kvs)?;
+                }
                 if let Record::SetProfile { profile, .. } = &record {
                     active_profile = *profile;
                     casefold = active_profile.uses_casefold();
@@ -1140,6 +1239,17 @@ where
             }
         }
         let last = journal.last_lsn();
+        let view = View {
+            overlay: &overlay,
+            snap: engine.read()?,
+        };
+        bar_sealed_domains(&view, crypto.as_deref())?;
+        let hidden = match crypto.as_deref() {
+            Some(c) => super::erase::hide_erased(&view, clock.now(), casefold, c)?,
+            None => Vec::new(),
+        };
+        drop(view);
+        overlay.hide(last, hidden);
         let failures = Failures::default();
         failures.set(
             FailureCause::ReadOnlyFormat,
@@ -1179,6 +1289,7 @@ where
                 last_checkpoint: clock.monotonic(),
             }),
             drain_lock: Mutex::new(()),
+            erase_lock: Mutex::new(()),
             gc_tracker: Mutex::new(GcTracker::new()),
             clock,
             control: Mutex::new(Control::default()),

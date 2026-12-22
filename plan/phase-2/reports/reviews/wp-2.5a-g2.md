@@ -2,11 +2,11 @@
 
 - Branch: `claude/project-thread-hd1tj7`
 - Reviewer: independent subagent, read only on the branch, with no part in writing the code. It wrote
-  its own tests in a separate worktree. The same reviewer did all six rounds.
+  its own tests in a separate worktree. The same reviewer did all rounds.
 - Scope: the brief `plan/phase-2/WP-2.5a.md` and everything the branch changes in `crates/` and `fuzz/`.
-- Final verdict (round 6, `0daf469`): **mergeable**, 0 Critical, 0 Important, 2 Minor.
-- After round 6 the two Minor findings were fixed (`cc4afcc`) and `main` was merged. The reviewer has not
-  read `cc4afcc`; each change has a test or a check named below.
+- Final verdict (round 7, `9ac5d34`): **mergeable**, 0 Critical, 0 Important, 2 Minor.
+- The merge with erase domains part B and the damaged directory rows came after round 7; see
+  "After round 7".
 
 | Round | Commit | Critical | Important | Minor | Verdict |
 | --- | --- | --- | --- | --- | --- |
@@ -16,6 +16,7 @@
 | 4 | `5b33cc8` | 0 | 2 | 1 | changes required |
 | 5 | `d13a697` | 0 | 1 | 3 | changes required |
 | 6 | `0daf469` | 0 | 0 | 2 | mergeable |
+| 7 | `9ac5d34` (`cc4afcc` and two merges) | 0 | 0 | 2 | mergeable |
 
 `5b33cc8` and `e0ccaaf` carry the defect R-1 below and must not be used alone.
 
@@ -38,8 +39,10 @@
 | S-4 | Minor | No test exchanged parts of `CHARGED` records in the journal. | Test `exchanged_charged_content_fails_replay`. |
 | T-1 | Minor | Every open walked the whole metadata tree, also with plenty of room. | The size of the file is compared with the free room first (`cc4afcc`). |
 | T-2 | Minor | A large write over a damaged chunk in many slices was cut at each slice and stored 5 % more than admission had counted. | Chunks that the writes cover completely are neither read nor a border (`cc4afcc`); test `a_large_write_over_many_damaged_slices_stays_whole` (447,388 bytes for 65,536 without the change). |
+| U-1 | Minor | No test covered the start check for lost metadata with quotas on. | Test `lost_metadata_is_rebuilt_with_the_usage_or_refused`. |
+| U-2 | Minor | The nightly workflow did not run the GC kill campaign with quotas. | Added. |
 
-## What the reviewer ran in the last two rounds
+## What the reviewer ran in the last rounds
 
 - Round 5: kills, a full disk and power cuts during the compaction at open; no data lost.
 - Round 6: a random comparison of merged writes with a model, 600 seeds and 96,065 edits, with holes, up
@@ -47,6 +50,8 @@
   unreadable bytes, and every file equal to the model once the damage was undone.
 - Not repeated in round 6: real full disks, ext4, fuzzing, the long campaigns. One command, a timing of
   the open before and after the change, was refused by the tool's permission check; T-1 has no timing.
+- Round 7: 150 seeds and 5,592 writes on chunk and window borders, 272,564 reads right; a dataset with
+  lost metadata, quotas on and off, whole journal and 23 cuts.
 
 ## Accepted limits
 
