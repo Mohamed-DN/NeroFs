@@ -11,6 +11,10 @@
 //! part of it is in their figures by then. When that estimate falls short, the backlog is applied
 //! and checkpointed and the exact figures decide. So the estimate never refuses anything by itself,
 //! and only a nearly full store pays for the checkpoint.
+//!
+//! Journal, metadata and data may be on one file system or on several; each has a reserve for the
+//! changes that are never refused. Other datasets and programs on the same file systems are seen
+//! only through what they have already written: `min_free_bytes` keeps more room for them.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -31,21 +35,108 @@ use crate::record::Record;
 /// How long an answer of the stores about their free space is used: others may write to the same
 /// file systems.
 const ROOM_AGE: Duration = Duration::from_secs(1);
-/// Kept free on the file system of the journal for what is never refused (removing files, changing
-/// attributes, checkpoints, opening again): this part of its size, at most [`MAX_RESERVE`].
+/// With less room than this the stores are asked every time.
+const NEARLY_FULL: u64 = 1 << 30;
+/// Kept free on every file system for what is never refused (removing files, changing attributes,
+/// checkpoints, opening again): this part of its size, at most [`MAX_RESERVE`].
 const RESERVE_PART: u64 = 16;
-/// See [`RESERVE_PART`]; one journal segment of the default size.
+/// See [`RESERVE_PART`].
 const MAX_RESERVE: u64 = 64 << 20;
-/// An active journal segment smaller than this is not worth ending to free its space.
+/// The same for file slots.
+const MAX_FILE_RESERVE: u64 = 1024;
+/// What is never refused may take this part of the reserve before the backlog is checkpointed.
+const OVERDRAFT_PART: u64 = 4;
+/// With less than this part of the reserve left, a checkpoint might itself run out of space.
+const FLOOR_PART: u64 = 8;
+/// An active journal segment smaller than this (and than a [`FLOOR_PART`] of the reserve) is not
+/// worth ending to free its space.
 const MIN_ENDED_SEGMENT: u64 = 256 << 10;
+/// Pages the metadata engine may write anew for one record, beside its rows: it never changes a
+/// page in place, and keeps the old ones until the next checkpoint.
+const METADATA_PAGES: u64 = 8 * 4096;
+/// Looking for reusable space inside the metadata engine reads all of it, so it takes at most one
+/// part in this many of the time.
+const LOOK_INSIDE_PART: u32 = 20;
 
 /// What one record takes from the stores.
 #[derive(Debug, Clone, Copy, Default)]
 struct Need {
-    /// From the data plane.
+    /// From the data plane, by its own figures.
     data: u64,
-    /// From the file system of the journal (metadata rows are counted here too).
+    /// From the host file system under the data plane, in whole blocks.
+    host: u64,
+    /// File slots there.
+    files: u64,
+    /// From the file system of the journal.
     log: u64,
+    /// From the file system of the metadata engine.
+    meta: u64,
+}
+
+impl Need {
+    const fn and(self, other: Self) -> Self {
+        Self {
+            data: self.data.saturating_add(other.data),
+            host: self.host.saturating_add(other.host),
+            files: self.files.saturating_add(other.files),
+            log: self.log.saturating_add(other.log),
+            meta: self.meta.saturating_add(other.meta),
+        }
+    }
+}
+
+/// Room on the host file system under one store, without the reserve. Stores on one file system
+/// each hold the same figures.
+#[derive(Debug, Clone, Copy)]
+struct Side {
+    /// `None` if the store has no host: it never runs out.
+    device: Option<u64>,
+    bytes: u64,
+    files: u64,
+    block: u64,
+    reserve: u64,
+    /// So little is left, reserve included, that a checkpoint might fail.
+    exhausted: bool,
+}
+
+impl Default for Side {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl Side {
+    fn new(host: Option<HostRoom>) -> Self {
+        let Some(h) = host else {
+            return Self {
+                device: None,
+                bytes: u64::MAX,
+                files: u64::MAX,
+                block: 0,
+                reserve: MAX_RESERVE,
+                exhausted: false,
+            };
+        };
+        let reserve = (h.total_bytes / RESERVE_PART).min(MAX_RESERVE);
+        let slots = (h.total_files / RESERVE_PART).min(MAX_FILE_RESERVE);
+        Self {
+            device: Some(h.device),
+            bytes: h.avail_bytes.saturating_sub(reserve),
+            files: h.avail_files.saturating_sub(slots),
+            block: h.block_bytes,
+            reserve,
+            exhausted: h.avail_bytes < reserve / FLOOR_PART || h.avail_files < slots / FLOOR_PART,
+        }
+    }
+
+    /// `n` if `other` is on this file system.
+    fn part(&self, other: &Self, n: u64) -> u64 {
+        if self.device.is_some() && self.device == other.device {
+            n
+        } else {
+            0
+        }
+    }
 }
 
 /// Room left for admission.
@@ -53,47 +144,91 @@ struct Need {
 struct Room {
     /// In the data store, by its own figures.
     data: u64,
-    /// On the host file system under the data store.
-    host: u64,
-    /// On the host file system under the journal, without the reserve.
-    log: u64,
-    /// `host` and `log` are the same file system.
-    shared: bool,
+    host: Side,
+    log: Side,
+    meta: Side,
+    /// Found free inside the metadata engine, and not counted on since.
+    inside: u64,
 }
 
 impl Room {
+    /// What `need` takes from the file system of `side`, in bytes and file slots.
+    fn taken(&self, side: &Side, need: Need) -> (u64, u64) {
+        let meta = need.meta.saturating_sub(self.inside);
+        let bytes = side
+            .part(&self.host, need.host)
+            .saturating_add(side.part(&self.log, need.log))
+            .saturating_add(side.part(&self.meta, meta));
+        (bytes, side.part(&self.host, need.files))
+    }
+
+    fn minus(&self, need: Need) -> Option<Self> {
+        let left = |side: &Side| {
+            let (bytes, files) = self.taken(side, need);
+            Some(Side {
+                bytes: side.bytes.checked_sub(bytes)?,
+                files: side.files.checked_sub(files)?,
+                ..*side
+            })
+        };
+        Some(Self {
+            data: self.data.checked_sub(need.data)?,
+            host: left(&self.host)?,
+            log: left(&self.log)?,
+            meta: left(&self.meta)?,
+            inside: self.inside.saturating_sub(need.meta),
+        })
+    }
+
     /// Takes `need`, or nothing if it does not fit.
-    const fn take(&mut self, need: Need) -> bool {
+    fn take(&mut self, need: Need) -> bool {
         let after = self.minus(need);
-        match after {
-            Some(after) => {
-                *self = after;
-                true
+        if let Some(after) = after {
+            *self = after;
+        }
+        after.is_some()
+    }
+
+    /// The same without what `need` takes, down to nothing.
+    fn without(self, need: Need) -> Self {
+        let left = |side: &Side| {
+            let (bytes, files) = self.taken(side, need);
+            Side {
+                bytes: side.bytes.saturating_sub(bytes),
+                files: side.files.saturating_sub(files),
+                ..*side
             }
-            None => false,
+        };
+        Self {
+            data: self.data.saturating_sub(need.data),
+            host: left(&self.host),
+            log: left(&self.log),
+            meta: left(&self.meta),
+            inside: self.inside,
         }
     }
 
-    const fn minus(self, need: Need) -> Option<Self> {
-        let (host, log) = if self.shared {
-            let both = need.data.saturating_add(need.log);
-            (both, both)
-        } else {
-            (need.data, need.log)
-        };
-        match (
-            self.data.checked_sub(need.data),
-            self.host.checked_sub(host),
-            self.log.checked_sub(log),
-        ) {
-            (Some(data), Some(host), Some(log)) => Some(Self {
-                data,
-                host,
-                log,
-                shared: self.shared,
-            }),
-            _ => None,
-        }
+    fn sides(&self) -> [&Side; 3] {
+        [&self.host, &self.log, &self.meta]
+    }
+
+    fn nearly_full(&self) -> bool {
+        self.sides().iter().any(|s| s.bytes < NEARLY_FULL)
+    }
+
+    /// Whether a checkpoint might run out of space.
+    fn exhausted(&self) -> bool {
+        self.sides().iter().any(|s| s.exhausted)
+    }
+
+    /// The smallest reserve.
+    fn reserve(&self) -> u64 {
+        self.sides().iter().map(|s| s.reserve).min().unwrap_or(0)
+    }
+
+    /// Whether the file system of the metadata engine is what `need` does not fit in.
+    fn lacks_metadata(&self, need: Need) -> bool {
+        need.meta > 0 && self.taken(&self.meta, need).0 > self.meta.bytes
     }
 }
 
@@ -105,6 +240,10 @@ pub(crate) struct SpaceBudget {
     asked: Option<MonoInstant>,
     /// Admitted since the stores last held everything logged.
     unsettled: Need,
+    /// Bytes taken from the reserve since then.
+    overdraft: u64,
+    /// When the metadata engine was last searched for reusable space, and how long that took.
+    looked_inside: Option<(MonoInstant, Duration)>,
     /// Per file, how much was counted for what writes keep of the chunks they cut. The writes
     /// of one checkpoint are merged, so together they keep at most the whole file once; twice
     /// is counted, because records logged before a checkpoint may be applied after it.
@@ -168,7 +307,10 @@ fn edit_of(rec: &Record) -> Edit<'_> {
         | Record::Mknod(_)
         | Record::CreateWithAcl(_)
         | Record::SetXattr(_)
-        | Record::SetAcl(_) => Edit::Grow,
+        | Record::SetAcl(_)
+        // The change of the mode may add entries to the list.
+        | Record::SetattrAcl(_) => Edit::Grow,
+        Record::Rename(r) if r.dst_name.len() > r.src_name.len() => Edit::Grow,
         _ => Edit::Free,
     }
 }
@@ -202,22 +344,39 @@ where
             .space
             .lock()
             .map_err(|_| poisoned("space budget"))?;
-        let (need, refusable) = self.need(record.inner(), bytes, &mut budget)?;
         let now = self.inner.clock.monotonic();
-        let fresh = budget
-            .asked
-            .is_some_and(|at| now.saturating_duration_since(at) < ROOM_AGE);
-        let mut admitted = fresh && budget.room.take(need);
-        if !admitted && (refusable || !fresh) {
-            budget.room = self.room(budget.unsettled)?;
+        let fresh = !budget.room.nearly_full()
+            && budget
+                .asked
+                .is_some_and(|at| now.saturating_duration_since(at) < ROOM_AGE);
+        if !fresh {
+            budget.room = self.room(&budget, budget.unsettled)?;
+            budget.asked = Some(now);
+        }
+        let (need, refusable) = self.need(record.inner(), bytes, &mut budget)?;
+        let mut admitted = budget.room.take(need);
+        if !admitted && fresh {
+            budget.room = self.room(&budget, budget.unsettled)?;
             budget.asked = Some(now);
             admitted = budget.room.take(need);
         }
-        if !admitted && refusable {
-            self.settle()?;
+        if !admitted && !refusable {
+            let taken = need.host.saturating_add(need.log).saturating_add(need.meta);
+            budget.overdraft = budget.overdraft.saturating_add(taken);
+        }
+        let overdrawn = budget.overdraft > budget.room.reserve() / OVERDRAFT_PART;
+        // A checkpoint that fails for lack of space would stop the dataset, so on a file system
+        // that others have filled to the last bytes the refusal comes without one.
+        if !admitted && (refusable || overdrawn) && !budget.room.exhausted() {
+            self.settle(budget.room.reserve())?;
             budget.unsettled = Need::default();
+            budget.overdraft = 0;
             budget.kept.clear();
-            budget.room = self.room(Need::default())?;
+            budget.room = self.room(&budget, Need::default())?;
+            admitted = budget.room.take(need);
+        }
+        if !admitted && refusable && budget.room.lacks_metadata(need) {
+            self.look_inside(&mut budget, now)?;
             admitted = budget.room.take(need);
         }
         if !admitted && refusable {
@@ -226,12 +385,7 @@ where
                 "the stores have no room for this change",
             ));
         }
-        if !admitted {
-            // Into the reserve; nothing else is admitted before the next look.
-            budget.asked = None;
-        }
-        budget.unsettled.data = budget.unsettled.data.saturating_add(need.data);
-        budget.unsettled.log = budget.unsettled.log.saturating_add(need.log);
+        budget.unsettled = budget.unsettled.and(need);
         Ok(())
     }
 
@@ -246,9 +400,23 @@ where
             let old = self.with_view(|v| quota::load_inode(v, id, crypto))?;
             Ok(old.map_or(0, |i| i.size))
         };
-        let log = Need {
-            data: 0,
+        let block = budget.room.host.block;
+        // Without a host the rows are counted with the journal only.
+        let meta = |payload: u64| {
+            let rows = bytes.saturating_sub(payload).saturating_mul(2);
+            rows.saturating_add(METADATA_PAGES)
+        };
+        // Both ends of a range may lie inside a block.
+        let of = |data: u64, payload: u64| Need {
+            data,
+            host: if data == 0 {
+                0
+            } else {
+                data.saturating_add(block.saturating_mul(2))
+            },
+            files: u64::from(data > 0 && store.rewrites_chunks()),
             log: bytes,
+            meta: meta(payload),
         };
         let old = edited_inode(rec).map(old_size).transpose()?.unwrap_or(0);
         Ok(match edit_of(rec) {
@@ -272,7 +440,7 @@ where
                 let data = plain
                     .saturating_add(kept)
                     .saturating_add(bytes.saturating_sub(edit.payload));
-                (Need { data, log: bytes }, true)
+                (of(data, edit.payload), true)
             }
             Edit::Shrink(edit) => {
                 // It ends the run of writes that are merged.
@@ -283,7 +451,7 @@ where
                     old_size: old,
                     ..edit
                 });
-                (Need { data, log: bytes }, data > 0)
+                (of(data, 0), data > 0)
             }
             Edit::Resize(id, image) => {
                 budget.kept.remove(&id);
@@ -298,48 +466,61 @@ where
                 } else {
                     0
                 };
-                (Need { data, log: bytes }, data > 0)
+                (of(data, 0), data > 0)
             }
-            Edit::Grow => (log, true),
-            Edit::Free => (log, false),
+            Edit::Grow => {
+                let files = match rec {
+                    Record::Create(_) | Record::CreateWithAcl(_) => store.files_per_create(),
+                    _ => 0,
+                };
+                let new = Need {
+                    files,
+                    host: files.saturating_mul(block),
+                    ..of(0, 0)
+                };
+                (new, true)
+            }
+            Edit::Free => (of(0, 0), false),
         })
     }
 
     /// Asks the stores; `unsettled` may or may not be in their figures yet.
-    fn room(&self, unsettled: Need) -> Result<Room> {
-        const ANY: HostRoom = HostRoom {
-            total_bytes: u64::MAX,
-            avail_bytes: u64::MAX,
-            device: 0,
-        };
+    fn room(&self, budget: &SpaceBudget, unsettled: Need) -> Result<Room> {
         let data = self.inner.data.space()?.avail_bytes;
-        let host = self.inner.data.host_room()?;
-        let log = self.inner.journal.with_journal(|j| j.host_room())?;
-        let shared = host
-            .zip(log)
-            .is_some_and(|(host, log)| host.device == log.device);
-        let (host, log) = (host.unwrap_or(ANY), log.unwrap_or(ANY));
-        let reserve = (log.total_bytes / RESERVE_PART).min(MAX_RESERVE);
-        let keep = self.inner.options.min_free_bytes;
-        let (off_host, off_log) = if shared {
-            let both = unsettled.data.saturating_add(unsettled.log);
-            (both, both)
-        } else {
-            (unsettled.data, unsettled.log)
+        let meta = self.inner.engine.host_room()?;
+        // Large rows need pages in one piece, so what is free inside the engine is no help once
+        // it has made the file grow into the reserve.
+        let usable = meta
+            .is_some_and(|m| m.avail_bytes >= (m.total_bytes / RESERVE_PART).min(MAX_RESERVE) / 2);
+        let room = Room {
+            data: data.saturating_sub(self.inner.options.min_free_bytes),
+            host: Side::new(self.inner.data.host_room()?),
+            log: Side::new(self.inner.journal.with_journal(|j| j.host_room())?),
+            meta: Side::new(meta),
+            inside: if usable { budget.room.inside } else { 0 },
         };
-        Ok(Room {
-            data: data.saturating_sub(keep).saturating_sub(unsettled.data),
-            host: host.avail_bytes.saturating_sub(off_host),
-            log: log
-                .avail_bytes
-                .saturating_sub(reserve)
-                .saturating_sub(off_log),
-            shared,
-        })
+        Ok(room.without(unsettled))
+    }
+
+    /// Counts what the metadata engine can use again without taking more from its file system: its
+    /// file does not shrink when rows are removed. Half of it is counted on, because it is in
+    /// pieces.
+    fn look_inside(&self, budget: &mut SpaceBudget, now: MonoInstant) -> Result<()> {
+        if let Some((at, took)) = budget.looked_inside {
+            let pause = took.saturating_mul(LOOK_INSIDE_PART).max(ROOM_AGE);
+            if now.saturating_duration_since(at) < pause {
+                return Ok(());
+            }
+        }
+        budget.room.inside = self.inner.engine.reusable_bytes()? / 2;
+        let done = self.inner.clock.monotonic();
+        budget.looked_inside = Some((done, done.saturating_duration_since(now)));
+        budget.room = self.room(budget, budget.unsettled)?;
+        Ok(())
     }
 
     /// Applies and checkpoints everything logged, and frees the journal behind it.
-    fn settle(&self) -> Result<()> {
+    fn settle(&self, reserve: u64) -> Result<()> {
         self.make_durable()?;
         self.run_checkpoint(true)?;
         let floor = {
@@ -353,7 +534,8 @@ where
         };
         let next = Lsn::new(floor.get().saturating_add(1));
         self.inner.journal.with_journal(|j| {
-            if j.host_room()?.is_some() && j.active_bytes() >= MIN_ENDED_SEGMENT {
+            let worth = MIN_ENDED_SEGMENT.min(reserve / FLOOR_PART);
+            if j.host_room()?.is_some() && j.active_bytes() >= worth {
                 j.start_segment()?;
             }
             j.retire_before(next)

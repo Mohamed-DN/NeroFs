@@ -784,16 +784,7 @@ impl<B: PackBackend> ObjectData<B> {
             return Ok(());
         }
         let groups = group_writes(m, run)?;
-        if groups
-            .iter()
-            .any(|g| g.writes.len() > 1 && g.len() > MAX_MERGE)
-        {
-            // Too much for one buffer: the second half sees the chunks the first one made.
-            let (first, second) = run.split_at(run.len() / 2);
-            self.apply_run(m, first, pin_guards)?;
-            return self.apply_run(m, second, pin_guards);
-        }
-        for group in groups {
+        for group in groups.into_iter().flat_map(WriteGroup::windows) {
             match self.merge_writes(m, &group)? {
                 Some(merged) => self.apply_edit_to_manifest(m, &merged, pin_guards)?,
                 None => {
@@ -812,7 +803,7 @@ impl<B: PackBackend> ObjectData<B> {
 
     /// One write with the effect of the whole group; the bytes between its parts come from the
     /// chunks they share. `None` if there is nothing to merge or those bytes cannot be read now:
-    /// the writes then go one by one, as they need no more than the chunks they cut.
+    /// the writes then go one by one, and each fails only if a chunk it touches itself is unreadable.
     fn merge_writes(&self, m: &Manifest, group: &WriteGroup<'_>) -> Result<Option<PendingEdit>> {
         if group.writes.len() < 2 {
             return Ok(None);
@@ -861,8 +852,8 @@ impl<B: PackBackend> ObjectData<B> {
     }
 }
 
-/// Largest range of a file that merged writes load at once.
-const MAX_MERGE: u64 = 64 << 20;
+/// Largest range of a file that merged writes load at once (small in unit tests, to reach it).
+const MAX_MERGE: u64 = if cfg!(test) { 96 << 10 } else { 64 << 20 };
 
 /// Writes in log order whose ranges, widened to the chunks they cut, overlap.
 struct WriteGroup<'a> {
@@ -872,8 +863,34 @@ struct WriteGroup<'a> {
 }
 
 impl WriteGroup<'_> {
-    const fn len(&self) -> u64 {
-        self.end - self.start
+    /// Cuts a group that is too long for one buffer at every [`MAX_MERGE`] bytes of the file. The
+    /// parts write different bytes, so their order does not matter, and a chunk is made again at
+    /// most once per part that touches it, however many writes there are.
+    fn windows(self) -> Vec<Self> {
+        if self.writes.len() < 2 || self.end - self.start <= MAX_MERGE {
+            return vec![self];
+        }
+        let mut parts: BTreeMap<u64, Self> = BTreeMap::new();
+        for (mut offset, mut bytes) in self.writes {
+            while !bytes.is_empty() {
+                let index = (offset - self.start) / MAX_MERGE;
+                let start = self.start + index * MAX_MERGE;
+                let room = usize::try_from(start + MAX_MERGE - offset).unwrap_or(usize::MAX);
+                let (now, rest) = bytes.split_at(room.min(bytes.len()));
+                parts
+                    .entry(index)
+                    .or_insert_with(|| Self {
+                        start,
+                        end: start.saturating_add(MAX_MERGE).min(self.end),
+                        writes: Vec::new(),
+                    })
+                    .writes
+                    .push((offset, now));
+                offset += now.len() as u64;
+                bytes = rest;
+            }
+        }
+        parts.into_values().collect()
     }
 }
 

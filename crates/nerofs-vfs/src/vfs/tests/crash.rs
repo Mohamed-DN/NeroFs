@@ -376,6 +376,9 @@ fn one_disk(size: u64, dir: &SimDir, data: &SimData) -> Result<HostRoom> {
     Ok(HostRoom {
         total_bytes: size,
         avail_bytes,
+        block_bytes: 1,
+        total_files: u64::MAX,
+        avail_files: u64::MAX,
         device: 1,
     })
 }

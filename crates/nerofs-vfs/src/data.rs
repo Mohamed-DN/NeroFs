@@ -184,6 +184,11 @@ pub trait DataStore: Send + Sync {
         edit.payload
     }
 
+    /// The most file slots of the host a new file takes, with the directories it may need.
+    fn files_per_create(&self) -> u64 {
+        0
+    }
+
     /// Whether this store persists chunk manifests via the third recovery cursor `V` (`WP-2.1c`).
     fn uses_carve_cursor(&self) -> bool {
         false

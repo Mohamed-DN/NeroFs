@@ -499,6 +499,11 @@ impl DataStore for NativeData {
         self.plane.host_room().map(Some)
     }
 
+    /// The file and the two directories of [`shard2`].
+    fn files_per_create(&self) -> u64 {
+        3
+    }
+
     fn create_empty(&self, id: InodeId) -> Result<()> {
         let mut st = self.lock()?;
         Self::writable(&st)?;

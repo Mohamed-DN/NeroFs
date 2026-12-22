@@ -169,6 +169,17 @@ pub(crate) fn host_room(file: impl std::os::fd::AsFd) -> Result<HostRoom> {
     Ok(HostRoom {
         total_bytes: vfs.f_blocks.saturating_mul(vfs.f_frsize),
         avail_bytes: vfs.f_bavail.saturating_mul(vfs.f_frsize),
+        block_bytes: vfs.f_frsize,
+        total_files: if vfs.f_files == 0 {
+            u64::MAX
+        } else {
+            vfs.f_files
+        },
+        avail_files: if vfs.f_files == 0 {
+            u64::MAX
+        } else {
+            vfs.f_favail
+        },
         device: stat.st_dev,
     })
 }

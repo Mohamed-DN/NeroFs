@@ -312,6 +312,17 @@ mod fs {
             Ok(Some(HostRoom {
                 total_bytes: st.f_blocks.saturating_mul(st.f_frsize),
                 avail_bytes: st.f_bavail.saturating_mul(st.f_frsize),
+                block_bytes: st.f_frsize,
+                total_files: if st.f_files == 0 {
+                    u64::MAX
+                } else {
+                    st.f_files
+                },
+                avail_files: if st.f_files == 0 {
+                    u64::MAX
+                } else {
+                    st.f_favail
+                },
                 device: meta.dev(),
             }))
         }
