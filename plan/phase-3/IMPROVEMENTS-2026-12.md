@@ -1,7 +1,7 @@
 # What would make NeroFS better for real use, and what NeroNet changes
 
 > Status: **Proposed** (2026-12-22). It proposes changes to `PHASE-3-PROPOSAL.md`; it decides nothing by itself.
-> Code facts are from `main` at `36126ec`, compared with `3891ce7` for the server start path.
+> Code facts are from `main` at `36126ec`, and from `3891ce7` for items 1 to 3.
 > Marks: **[R]** reproduced by the author with a debug build and scratch data · **[V]** the author read the source or
 > code · **[A]** read by a research agent and not re-checked · **[J]** judgement.
 
@@ -21,9 +21,9 @@ Sizes are relative (S, M, L), not dates.
 
 | # | Improvement | Why | Size | Test that proves it |
 |---|---|---|---|---|
-| 1 | **Never start an empty dataset beside existing data.** Creating a dataset becomes an explicit command; `serve` only opens | With the metadata lost and the journal damaged, the first start is refused but leaves a new empty metadata file. After the operator moves the damaged journal away, the server starts "ready" and empty, with the old files still in the data directory [R]. New files could then overwrite old ones, since file ids start again [J] | S | Every combination of lost, empty and damaged journal, metadata and data: the server starts with the old content or refuses, and creates nothing when it refuses |
+| 1 | **Never start an empty dataset beside existing data.** Creating a dataset becomes an explicit command; `serve` only opens | With the metadata lost and the journal damaged, the first start is refused but leaves a new empty metadata file. After the operator moves the damaged journal away, the server starts "ready" and empty, beside the old files [R]. File ids start again, so the first new file overwrote an old one in the test [R] | S | Every combination of lost, empty and damaged journal, metadata and data: the server starts with the old content or refuses, and creates nothing when it refuses |
 | 2 | **One bad dataset must not stop the others** | With two datasets and one damaged, the server exits and serves neither [R] | S | One of two datasets damaged: the other serves, `/readyz` names the failed one, and the exit code and log say so |
-| 3 | **A restore must invalidate old file handles** | File ids given out after the backup are given out again after a restore, with the same generation (`vfs/ops.rs`), and the backup holds the handle keys too [V]. A client that stayed mounted could address a different file | S | Mount, back up, create files, restore, create others: every old handle gets `NFS3ERR_STALE` or `BADHANDLE`. The guide says to unmount **before** restoring |
+| 3 | **A restore must invalidate old file handles** | File ids given out after the backup are given out again after a restore, with the same generation and the same handle keys [R]. A client that stayed mounted could address a different file | S | Mount, back up, create files, restore, create others: every old handle gets `NFS3ERR_STALE` or `BADHANDLE`. The guide says to unmount **before** restoring |
 | 4 | **A full disk must still allow reads, deletes and a restart** | Today a full data disk stops the dataset, reads included (`docs/OPERATIONS.md` 5.3) [V]. ZFS and CephFS both keep deletes working when full [V][1][2] | In progress with quotas (WP-2.5a); read-only open: S | Fill journal, metadata and data disks one at a time and together: read, delete, restart while full, delete again. Add a read-only open when replay cannot finish |
 | 5 | **A lost native file must cost one file, not the dataset** | A write to a file whose data is missing fails when applied, and an applier failure of the data plane marks the whole dataset as failed [V]. The next start replays the same write and refuses [A] | M | Remove one data file, write to it, restart: only that file reports an error, and its path is shown |
 | 6 | **Offline `check`, plus a "server refuses to start" chapter** | redb's own message asks for an integrity check that no NeroFS command runs [A]. The check must run on a copy, because redb repairs in place (WP-2.5b, F11) | M | Each kind of damage gives a stable code, one next step, and a non-zero exit |
@@ -112,8 +112,8 @@ If accepted, ADR-0018 records the identity order and amends ADR-0017 points 2 an
 
 ## 6. Not confirmed
 
-- Whether a new file really overwrites an old one in item 1. The empty start was reproduced; the overwrite was not run.
-- Items 3 and 5 were read in the code, not run from a client. Item 4 was not run on a full disk by the author.
+- Item 3 from a client: the repeated ids and keys were observed on the server side only.
+- Item 5 was read in the code, not run. Item 4 was not run on a full disk by the author.
 - How redb behaves under real power loss. Its own tests were not assessed.
 - First-setup complaints about other products: no good evidence was found.
 - User reports about other products are single cases, not measures of how common a problem is.
