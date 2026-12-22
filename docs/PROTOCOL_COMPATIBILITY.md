@@ -491,6 +491,11 @@ and must be listed in the status table of this document when built (`AGENTS.md`)
 | PC-88 | Profile change with unresolved collisions or unrepresentable names | Changing semantics under existing data | admin API error | | | | | PCT-88 |
 | PC-89 | Unauthorized `CreateBucket`/`DeleteBucket` (bucket = share root) | Creating shares from the data plane | — | — | `403 AccessDenied` | — | — | PCT-89 |
 
+PC-66 status (WP-2.5a): NFSv3 answers `NFS3ERR_DQUOT` over a quota and `NFS3ERR_NOSPC` without room
+(Tested, `crates/nerofs-server/tests/nfs3.rs`). For SMB, `STATUS_DISK_FULL` is also the answer over a
+quota: Samba maps `EDQUOT` to it for Windows applications (`source3/lib/errmap_unix.c`); not tested with
+a Windows client. File system statistics keep reporting physical space, not quotas (RFC 1813 FSSTAT).
+
 ### 7.1 Guarantees NeroFS will provide (all Planned)
 
 1. Every acknowledged write has a stated durability class and survives what that class promises (PC-70, PC-73).

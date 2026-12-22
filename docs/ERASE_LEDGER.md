@@ -44,7 +44,7 @@ planned. This table is about what the keys protect.
 | `T` | Domain table | Residual (row 3) | Domain ids, nesting, state |
 | `L` | Erase ledger | Residual (row 3) | Kept for ever by design: domain ids, times, key holder answer, root inode |
 | `S` | Snapshot | Not defined yet | Reserved; WP-2.5c fills this row |
-| `Q` | Quota | Not defined yet | Reserved; WP-2.5a fills this row |
+| `Q` | Quota usage and limits | Residual (row 1) | Per dataset, uid and gid: totals of bytes and inodes, under `K_ds`; the uid or gid itself is in the key, in clear |
 | `P` | Protocol state | Not defined yet | Reserved (Phase 3/5); names must be under `K_d` (ADR-0014 D6) |
 | `U` | Dedup index | Not defined yet | Reserved (Phase 5); layout is `domain_id`, keyed tag |
 
@@ -78,6 +78,9 @@ inside it are sealed again under `K_d`. "Attributes" below means inode images (r
 | `0x0131` | Delete ACL | Residual (row 1) | |
 | `0x0132` | Setattr with ACL | Erased + Residual (row 1) | As Setattr |
 | `0x0133` | Create with ACL | Erased + Residual (rows 1, 3, 4) | As Create and Mkdir |
+| `0x0140` | Set quota accounting | None | On or off, and the format record |
+| `0x0141` | Set quota | Residual (row 1) | A uid or gid and its limits |
+| `0x0142` | Charged | As the wrapped record, plus Residual (row 1) | Usage totals of the uids and gids it changes |
 | `0x0160` | Set domain | Residual (rows 1, 3) | Attributes of the directory and the domain ids; no name |
 | `0x0161` | Erase request | Residual (row 3) | As `L` |
 | `0x0162` | Erase cancel | Residual (row 3) | As `L` |

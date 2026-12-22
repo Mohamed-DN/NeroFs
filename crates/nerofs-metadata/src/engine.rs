@@ -38,6 +38,7 @@ use std::ops::Bound;
 
 use nerofs_core::format::FormatStamp;
 use nerofs_core::id::Lsn;
+use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 
 /// Largest key an engine accepts.
@@ -270,6 +271,26 @@ pub trait MetadataEngine: Send + Sync {
     /// file keeps its bytes. Reads go on. The VFS calls it when it must not trust the medium any
     /// more; only a new open lifts it. The default does nothing, for engines without a file.
     fn stop_writes(&self) {}
+
+    /// Room on the host file system under the engine; `None` if there is no host.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        Ok(None)
+    }
+
+    /// Bytes the engine holds on the host and can use again without asking for more, for example
+    /// after many removals. This may read the whole engine and waits for the open write
+    /// transaction: ask only when [`MetadataEngine::host_room`] is not enough.
+    ///
+    /// # Errors
+    ///
+    /// Engine errors.
+    fn reusable_bytes(&self) -> Result<u64> {
+        Ok(0)
+    }
 }
 
 /// Checks key and value sizes; engines call it in `put`.

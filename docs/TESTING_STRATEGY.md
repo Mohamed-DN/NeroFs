@@ -75,6 +75,18 @@ A failure blocks the release; it is never waived for performance.
   before the cut must survive; the recovered state must be the model after a prefix of the issued
   operations. Usage in `tools/crash/README.md`.
 
+- **Quotas and full stores** (WP-2.5a; Implemented), in `wp25a.rs`, `wp25a_limits.rs` and `real.rs`:
+  `quota_recount_after_crash_t_c1` (`NEROFS_VFS_QUOTA_CRASH_POINTS`), `quota_admin_crash_points`
+  (`NEROFS_VFS_QUOTA_ADMIN_ROUNDS`), `random_operations_under_limits_agree_with_the_model`
+  (`NEROFS_VFS_QUOTA_MODEL_CASES`, `NEROFS_VFS_QUOTA_MODEL_OPS`), `quota_sigkill`
+  (`NEROFS_VFS_KILL_ITERS`) and the ignored `quota_gc_sigkill_1000_cycles_on_ext4`. After every
+  recovery the counters must equal a recount.
+  `a_full_file_system_never_fails_the_dataset`, `each_store_may_be_the_full_one`,
+  `removed_metadata_makes_room_again` and `large_rows_in_a_fragmented_engine_leave_room_to_reopen` do
+  nothing without a small file system of their own (about 24 MiB) in
+  `NEROFS_VFS_SMALL_FS_DIR`; the second also takes one with about 2 000 inodes in `NEROFS_VFS_FEW_FILES_DIR`.
+  They leave the file system empty.
+
 **Object data plane (Implemented).** `object_crash.rs` fails the n-th I/O call of a GC pass, a drain
 or a scripted operation, for every n, and runs random sequences against the reference model with GC
 and drains among them; `crates/nerofs-vfs/tests/gc_sigkill.rs` kills a real process inside GC. The

@@ -986,6 +986,7 @@ dependencies = [
  "redb",
  "rustix",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

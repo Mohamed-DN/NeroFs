@@ -15,6 +15,7 @@
 //! - a created or removed name is durable only after [`JournalDir::sync_dir`].
 
 use nerofs_core::Result;
+use nerofs_core::space::HostRoom;
 
 /// Where the bytes of a [`JournalDir::read_medium`] came from, weakest first. A report must state
 /// it: only the last two say something about the medium (WP-2.5b §6.2).
@@ -97,6 +98,15 @@ pub trait JournalDir: Send + Sync {
             file_len: u64::try_from(all.len()).unwrap_or(u64::MAX),
             source: ReadSource::PageCache,
         })
+    }
+
+    /// Room on the host file system under the directory; `None` if there is no host.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        Ok(None)
     }
 }
 
@@ -189,6 +199,8 @@ mod fs {
     /// kernel keeps pages that a range covers only partly.
     #[cfg(target_os = "linux")]
     const DROP_ALIGN: u64 = 64 * 1024;
+    #[cfg(target_os = "linux")]
+    use nerofs_core::space::HostRoom;
 
     fn io(context: &str, path: &Path, e: std::io::Error) -> Error {
         Error::new(ErrorKind::Io, format!("{context} {}", path.display())).with_source(e)
@@ -394,6 +406,31 @@ mod fs {
                 file_len,
                 source,
             })
+        }
+
+        #[cfg(target_os = "linux")]
+        fn host_room(&self) -> Result<Option<HostRoom>> {
+            use std::os::unix::fs::MetadataExt;
+            let meta =
+                std::fs::metadata(&self.root).map_err(|e| io("cannot stat", &self.root, e))?;
+            let st = rustix::fs::statvfs(&self.root)
+                .map_err(|e| io("cannot statvfs", &self.root, e.into()))?;
+            Ok(Some(HostRoom {
+                total_bytes: st.f_blocks.saturating_mul(st.f_frsize),
+                avail_bytes: st.f_bavail.saturating_mul(st.f_frsize),
+                block_bytes: st.f_frsize,
+                total_files: if st.f_files == 0 {
+                    u64::MAX
+                } else {
+                    st.f_files
+                },
+                avail_files: if st.f_files == 0 {
+                    u64::MAX
+                } else {
+                    st.f_favail
+                },
+                device: meta.dev(),
+            }))
         }
     }
 

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, Lsn};
 use nerofs_core::rand::OsRng;
+use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::dir::{JournalDir, JournalFile, SyncHandle};
@@ -1005,6 +1006,40 @@ impl<D: JournalDir> Journal<D> {
             }
             Err(e) => Err(self.fail(e)),
         }
+    }
+
+    /// Starts a new segment if the active one holds records, so that [`Journal::retire_before`]
+    /// can free all of them: on a small file system one segment may be most of the space.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ReadOnly`] if this or an earlier operation failed; [`ErrorKind::NoSpace`] if
+    /// the LSN space is exhausted.
+    pub fn start_segment(&mut self) -> Result<()> {
+        self.check_failed()?;
+        if self.active_records == 0 {
+            return Ok(());
+        }
+        let next = self
+            .last_lsn
+            .checked_next()
+            .ok_or_else(|| Error::new(ErrorKind::NoSpace, "LSN space exhausted"))?;
+        self.roll(next)
+    }
+
+    /// Bytes in the active segment.
+    #[must_use]
+    pub const fn active_bytes(&self) -> u64 {
+        self.active_len
+    }
+
+    /// Room on the host file system of the journal; see [`JournalDir::host_room`].
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    pub fn host_room(&self) -> Result<Option<HostRoom>> {
+        self.dir.host_room()
     }
 
     /// Makes every appended record durable and returns the durable LSN.

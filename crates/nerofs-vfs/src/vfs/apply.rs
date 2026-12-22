@@ -31,7 +31,7 @@ use super::overlay::{
     has_xattrs, is_erased, seal_casefold_name, sealed_domains, unreadable_leftovers,
 };
 use super::recovery::decode_remote_pack_row;
-use super::{ApplierState, FailureCause, Inner};
+use super::{ApplierState, FailureCause, Inner, quota};
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
 use crate::record::{
@@ -410,12 +410,93 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
     lsn: Lsn,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
+    check_operation(r, rec.inner(), lsn, crypto)?;
+    check_usage_rows(r, rec, crypto)
+}
+
+/// The usage rows of `rec` are exactly what it changes (`WP-2.5a` §3.3): the stored counters plus
+/// its delta when accounting is on, and none when it is off or nothing changes. Limits are not
+/// looked at: a logged record must apply.
+fn check_usage_rows<R: ReadTxn>(r: &R, rec: &Record, crypto: Option<&DatasetCrypto>) -> Result<()> {
+    if matches!(rec, Record::Init { .. } | Record::SetQuotaAccounting { .. }) {
+        return Ok(());
+    }
+    let rows = match rec {
+        Record::Charged { rows, .. } => Some(rows),
+        _ => None,
+    };
+    if !quota::is_counting(r)? {
+        return require(rows.is_none(), "CHARGED while quota accounting is off");
+    }
+    let expected = quota::usage_after(r, rec.inner(), crypto)?;
+    require(
+        rows == expected.as_ref(),
+        "quota usage rows do not match what the record changes",
+    )
+}
+
+/// As [`check_preconditions`], for the replay at open. The replay may meet records of a domain whose
+/// key was erased after them, when the metadata was lost or is older than the erase. It cannot store
+/// the attributes they set, so from the first one on (`usage_lost`) the stored counters and those of
+/// the journal differ: usage rows are then taken as logged, and the caller counts everything again.
+pub(crate) fn check_replayed<R: ReadTxn>(
+    r: &R,
+    rec: &Record,
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+    usage_lost: &mut bool,
+) -> Result<()> {
+    check_operation(r, rec.inner(), lsn, crypto)?;
+    *usage_lost = *usage_lost || changes_erased_domain(r, rec.inner(), crypto)?;
+    if *usage_lost {
+        return Ok(());
+    }
+    check_usage_rows(r, rec, crypto)
+}
+
+/// Whether `rec` changes an inode of an erased domain.
+fn changes_erased_domain<R: ReadTxn>(
+    r: &R,
+    rec: &Record,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<bool> {
+    if let Record::ReclaimOrphan { id } = rec {
+        // It does not name the domain.
+        let domain = quota::load_inode(r, *id, crypto)?.map(|i| i.domain_id);
+        return domain.map_or(Ok(false), |d| is_erased(crypto, d));
+    }
+    is_erased(crypto, record_domain(rec))
+}
+
+/// The preconditions of an operation, quota counters aside.
+pub(crate) fn check_operation<R: ReadTxn>(
+    r: &R,
+    rec: &Record,
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
     if is_erased(crypto, record_domain(rec))?
         && let Some(checked) = check_without_names(r, rec, crypto)
     {
         return checked;
     }
     match rec {
+        Record::Charged { .. } => Err(violated("CHARGED inside CHARGED")),
+        Record::SetQuotaAccounting { on, format } => {
+            let current = quota::stored_format(r)?;
+            require(
+                *format == current.with_quota(*on),
+                "SET_QUOTA_ACCOUNTING alters other format record fields",
+            )?;
+            require(
+                *on || !quota::has_limits(r)?,
+                "SET_QUOTA_ACCOUNTING turns accounting off while limits are set",
+            )
+        }
+        Record::SetQuota { .. } => require(
+            quota::is_counting(r)?,
+            "SET_QUOTA while quota accounting is off",
+        ),
         Record::Init { .. } => {
             require(
                 r.get(&format_key())?.is_none(),
@@ -999,6 +1080,16 @@ fn apply_rebuild_casefold_index<W: WriteTxn>(
     Ok(())
 }
 
+/// Deletes every quota usage row and, with `on`, recounts them (`WP-2.5a`).
+fn apply_rebuild_quota<W: WriteTxn>(
+    w: &mut W,
+    on: bool,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let kvs = quota::rebuild_kvs(w, on, crypto)?;
+    apply_kvs(w, &kvs)
+}
+
 /// Applies precomputed KV mutations into `w`.
 pub(crate) fn apply_kvs<W: WriteTxn>(w: &mut W, kvs: &[super::overlay::Kv]) -> Result<()> {
     for (k, v) in kvs {
@@ -1060,6 +1151,7 @@ pub(crate) fn apply_engine<W: WriteTxn>(
                 apply_rebuild_casefold_index(w, enable, crypto)?;
                 casefold = enable;
             }
+            EngineEffect::RebuildQuota(on) => apply_rebuild_quota(w, on, crypto)?,
             _ => {
                 let kvs = effect_kvs(&eff, crypto, casefold)?;
                 apply_kvs(w, &kvs)?;
@@ -1152,6 +1244,10 @@ where
                 }
                 EngineEffect::RebuildCasefoldIndex(enable) => {
                     apply_rebuild_casefold_index(&mut w, enable, inner.crypto.as_deref())
+                        .map_err(|e| fail(FailureCause::Engine, e))?;
+                }
+                EngineEffect::RebuildQuota(on) => {
+                    apply_rebuild_quota(&mut w, on, inner.crypto.as_deref())
                         .map_err(|e| fail(FailureCause::Engine, e))?;
                 }
                 _ => {}

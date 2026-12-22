@@ -14,6 +14,7 @@ mod checked_backend;
 pub mod engine;
 pub mod erase;
 pub mod profile;
+pub mod quota;
 pub mod redb_engine;
 pub mod schema;
 mod schema_crypto;

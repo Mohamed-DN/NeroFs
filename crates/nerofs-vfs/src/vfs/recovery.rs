@@ -54,7 +54,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use crate::state::{StateConfig, StateManager};
@@ -79,7 +79,7 @@ use nerofs_metadata::schema::{
 use nerofs_storage::object::gc::GcTracker;
 
 use super::apply::{
-    apply_data, apply_engine, check_preconditions, join_manifests, stored_manifest,
+    apply_data, apply_engine, check_preconditions, check_replayed, join_manifests, stored_manifest,
     write_checkpoint_with_carve,
 };
 use super::overlay::{
@@ -90,7 +90,7 @@ use super::overlay::{
 use super::scrub::ScrubRuntime;
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, ID_BLOCK, INIT_LIMIT, Inner,
-    Vfs, VfsOptions, applier,
+    Vfs, VfsOptions, applier, quota,
 };
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
@@ -414,7 +414,7 @@ fn scan<D: JournalDir>(
             let from = reserved.map_or(limit.saturating_sub(ID_BLOCK), |(from, _)| from);
             reserved = Some((from, *limit));
         }
-        match r {
+        match r.inner() {
             // Only a removal of the last name of a regular file removes its host file (R-MB3-23).
             Record::Unlink(e) if e.survivor.is_none() && e.victim_type == FileType::Regular => {
                 removed.insert(e.victim, rec.lsn);
@@ -436,7 +436,7 @@ fn scan<D: JournalDir>(
                 }
             }
             Record::ReclaimOrphan { id } => {
-                removed.insert(id, rec.lsn);
+                removed.insert(*id, rec.lsn);
             }
             Record::Init { format, .. }
                 if start.access.is_none() && rec.lsn > start.applied && init_access.is_none() =>
@@ -460,7 +460,15 @@ fn next(lsn: Lsn) -> Lsn {
     Lsn::new(lsn.get().saturating_add(1))
 }
 
-/// Pass 2 (§5 step 6); returns whether the engine now holds a schema stamp.
+/// What the replay leaves behind.
+struct Replayed {
+    /// The engine holds a schema stamp.
+    initialised: bool,
+    /// The usage counters may be wrong, see [`check_replayed`].
+    usage_lost: bool,
+}
+
+/// Pass 2 (§5 step 6).
 fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     engine: &E,
     journal: &Journal<D>,
@@ -469,10 +477,11 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     removed: &BTreeMap<InodeId, Lsn>,
     commit_every: usize,
     crypto: Option<&DatasetCrypto>,
-) -> Result<bool> {
+) -> Result<Replayed> {
     let mut initialised = start.access.is_some();
     let mut txn: Option<E::Write<'_>> = None;
     let mut in_txn = 0usize;
+    let mut usage_lost = false;
     let replay_floor = start.checkpoint.min(start.carved);
     for rec in journal.replay(next(replay_floor))? {
         let rec = rec?;
@@ -494,7 +503,10 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             }
         };
         if lsn <= start.applied {
-            // Already in the engine: only the data plane is redone (from K + 1, R-1.5-5).
+            // Already in the engine: only the data plane is redone (from K + 1, R-1.5-5). An open that
+            // failed after this record left no trace that the usage has to be counted again; the
+            // journal is replayed from here until a recovery is complete.
+            usage_lost = usage_lost || is_erased(crypto, record_domain(&r))?;
             check_replay_limit(data, lsn, &r)?;
             replay_data(engine, data, lsn, &r, mode, crypto)?;
         } else {
@@ -504,7 +516,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             };
             // As in the applier: a record that violates a precondition never reaches the host
             // (Minor-5).
-            check_preconditions(&w, &r, lsn, crypto)?;
+            check_replayed(&w, &r, lsn, crypto, &mut usage_lost)?;
             check_replay_limit(data, lsn, &r)?;
             replay_data(engine, data, lsn, &r, mode, crypto)?;
             apply_engine(&mut w, &r, crypto)?;
@@ -521,7 +533,10 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     if let Some(w) = txn {
         w.commit(Commit::Lazy)?;
     }
-    Ok(initialised)
+    Ok(Replayed {
+        initialised,
+        usage_lost,
+    })
 }
 
 /// [`apply_data`], but of a file in an erased domain only its creation and removal: every other
@@ -692,23 +707,63 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
     };
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let snap = engine.read()?;
         let from = cursor.as_deref().map_or(s, Bound::Excluded);
-        let rows = snap.range(from, e, 1024)?;
+        let rows = engine.read()?.range(from, e, 1024)?;
         if rows.is_empty() {
             break;
         }
         cursor = rows.last().map(|(k, _)| k.clone());
         for (k, _) in rows {
             let id = parse_orphan_key(&k)?;
-            // An orphan of a sealed domain goes with the purge; no record may touch it any more.
-            if live_inode(&snap, id, crypto)?.is_none() {
-                continue;
+            match live_inode(&engine.read()?, id, crypto) {
+                Ok(Some(_)) => {}
+                // An orphan of a sealed domain goes with the purge; no record may touch it any more.
+                Ok(None) => continue,
+                // It stays, still counted, and the dataset opens.
+                Err(e) if e.kind() == ErrorKind::Corrupt => {
+                    tracing::error!(inode = id.get(), error = %e, "orphan left in place");
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
-            log_at_open(engine, journal, data, &Record::ReclaimOrphan { id }, crypto)?;
+            let rec = Record::ReclaimOrphan { id };
+            let counted = quota::count(&engine.read()?, rec.clone(), crypto);
+            let rec = match counted {
+                // With nothing left to replay, damaged counters do not keep the dataset closed:
+                // they are rebuilt from the inodes. (A row version of a newer NeroFS cannot be
+                // here: the format flags refuse it.)
+                Err(e) if matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::UnsupportedFormat) => {
+                    tracing::warn!(error = %e, "quota usage is damaged; recounting it");
+                    if !recount_usage(engine, journal, data, crypto)? {
+                        continue;
+                    }
+                    quota::count(&engine.read()?, rec, crypto)?
+                }
+                counted => counted?,
+            };
+            log_at_open(engine, journal, data, &rec, crypto)?;
         }
     }
     Ok(())
+}
+
+/// Counts the usage of the dataset anew, at open. `false` if an inode or attribute row is damaged, so
+/// that it cannot be counted; the stored counters then stay as they are.
+fn recount_usage<E: MetadataEngine, D: JournalDir, S: DataStore>(
+    engine: &E,
+    journal: &mut Journal<D>,
+    data: &S,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<bool> {
+    // Before the record is logged: one that cannot be applied would fail this and every later open.
+    if let Err(e) = quota::recount(&engine.read()?, crypto) {
+        tracing::error!(error = %e, "quota usage cannot be recounted");
+        return Ok(false);
+    }
+    let format = quota::stored_format(&engine.read()?)?;
+    let repair = Record::SetQuotaAccounting { on: true, format };
+    log_at_open(engine, journal, data, &repair, crypto)?;
+    Ok(true)
 }
 
 /// The data directory holds more than the metadata and the journal account for.
@@ -1116,7 +1171,7 @@ where
             check_data_accounted_for(&*engine, &*data, &pass1, metadata_lost)?;
         }
         note_missing_manifests(&*engine, &*data, &pass1.created, crypto.as_deref())?;
-        let initialised = replay(
+        let replayed = replay(
             &*engine,
             &journal,
             &*data,
@@ -1126,7 +1181,7 @@ where
             crypto.as_deref(),
         )?;
         drop(pass1);
-        if !initialised {
+        if !replayed.initialised {
             if !options.allow_create {
                 return Err(foreign_data(
                     "the metadata and the journal hold no dataset, but the data directory is already \
@@ -1165,6 +1220,9 @@ where
             && let (Some(store), Some(c)) = (&options.key_store, &crypto)
         {
             super::erase::erase_again(&*engine, &mut journal, &*data, c, store, undead, &*clock)?;
+        }
+        if replayed.usage_lost && quota::is_counting(&engine.read()?)? {
+            recount_usage(&*engine, &mut journal, &*data, crypto.as_deref())?;
         }
         // Before anything is served or logged: what an `ERASE` record sealed stays out of reach.
         bar_sealed_domains(&engine.read()?, crypto.as_deref())?;
@@ -1220,6 +1278,7 @@ where
         };
         let state = StateManager::new(Arc::clone(&clock), StateConfig::default());
         let scrub = ScrubRuntime::load(&*engine, &*data, crypto.as_deref(), &report, &*clock)?;
+        let quota = quota::is_counting(&engine.read()?)?;
         let inner = Inner {
             engine,
             journal: GroupCommit::new(journal),
@@ -1227,6 +1286,8 @@ where
             data,
             options,
             profile: AtomicU8::new(active_profile.as_u8()),
+            quota: AtomicBool::new(quota),
+            space: Mutex::default(),
             crypto,
             mutation: Mutex::new(Alloc { next: limit, limit }),
             boot,
@@ -1298,6 +1359,7 @@ where
         let replay_floor = start.checkpoint.min(start.carved);
         let mut active_profile = start_profile;
         let mut casefold = start_profile.uses_casefold();
+        let mut quota = start.format.as_ref().is_some_and(FormatRecord::has_quota);
         for rec in journal.replay(next(replay_floor))? {
             let rec = rec?;
             let record = record::decode(rec.kind, &rec.payload, rec.lsn, crypto.as_deref())?;
@@ -1325,6 +1387,15 @@ where
                         snap,
                     };
                     kvs.extend(rebuild_casefold_kvs(&view, casefold, crypto.as_deref())?);
+                }
+                if let Record::SetQuotaAccounting { on, .. } = &record {
+                    quota = *on;
+                    let snap = engine.read()?;
+                    let view = View {
+                        overlay: &overlay,
+                        snap,
+                    };
+                    kvs.extend(quota::rebuild_kvs(&view, quota, crypto.as_deref())?);
                 }
                 Arc::new(kvs)
             };
@@ -1376,6 +1447,8 @@ where
             data,
             options,
             profile: AtomicU8::new(active_profile.as_u8()),
+            quota: AtomicBool::new(quota),
+            space: Mutex::default(),
             crypto,
             mutation: Mutex::new(Alloc { next: 0, limit: 0 }),
             boot,

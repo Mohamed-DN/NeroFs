@@ -239,7 +239,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           NEROFS_GC_SIGKILL_CYCLES: 2000
-        run: bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs --test gc_sigkill -- --ignored --nocapture --exact gc_sigkill_1000_cycles_on_ext4
+        run: bash scripts/run-tests.sh 2 --release --locked -p nerofs-vfs --test gc_sigkill -- --ignored --nocapture --exact gc_sigkill_1000_cycles_on_ext4 quota_gc_sigkill_1000_cycles_on_ext4
 
   fuzz:
     name: fuzz (all targets)

@@ -29,16 +29,17 @@
 
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nerofs_core::format::{FormatStamp, FormatSupport};
 use nerofs_core::id::Lsn;
+use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use redb::{
-    Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    TableDefinition,
+    CompactionMode, Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, TableDefinition,
 };
 
 use crate::batch::{Backend, Batch, BatchEngine, Snapshot, lsn_conflict};
@@ -168,6 +169,8 @@ fn decode_lsn(raw: Option<&[u8]>) -> Result<Lsn> {
 pub struct RedbBackend {
     /// `None` only while the backend is being dropped.
     db: Option<Database>,
+    /// The file `db` is in; `None` over another medium (tests).
+    path: Option<PathBuf>,
     stamp: FormatStamp,
     report: OpenReport,
     health: Arc<Health>,
@@ -251,10 +254,20 @@ pub fn check_closed(dir: &Path, options: &RedbOptions) -> Result<OpenReport> {
 }
 
 fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
-    open_on(
-        RawFile::open(&dir.join(FILE_NAME), true).map_err(io)?,
-        options,
-    )
+    let path = dir.join(FILE_NAME);
+    let open_file = || -> Result<RedbBackend> {
+        let mut backend = open_on(RawFile::open(&path, true).map_err(io)?, options)?;
+        backend.path = Some(path.clone());
+        Ok(backend)
+    };
+    let mut backend = open_file()?;
+    if !backend.give_back_unused_space()? {
+        // The compaction stopped half way. Each of its steps is a commit of its own, so the file is
+        // intact, but neither redb nor the checks go on with it until it is opened again.
+        drop(backend);
+        backend = open_file()?;
+    }
+    Ok(backend)
 }
 
 fn open_on<M: Medium>(medium: M, options: &RedbOptions) -> Result<RedbBackend> {
@@ -265,6 +278,7 @@ fn open_on<M: Medium>(medium: M, options: &RedbOptions) -> Result<RedbBackend> {
     match opened {
         Ok((db, stamp, report)) => Ok(RedbBackend {
             db: Some(db),
+            path: None,
             stamp,
             report,
             health,
@@ -625,6 +639,56 @@ impl RedbBackend {
         Ok(())
     }
 
+    /// Compacts the file if its file system is nearly full and much of the file is unused: removed
+    /// rows leave room inside the file that large rows cannot always use, and the file shrinks by
+    /// itself only when its end is free. Returns `false` if the compaction failed.
+    ///
+    /// It rewrites the used part of the file, however long that takes, so it runs only if it can
+    /// give back a reserve and the free room is either below two reserves or less than that.
+    fn give_back_unused_space(&mut self) -> Result<bool> {
+        let (Some(path), Some(room)) = (self.path.clone(), self.host_room()?) else {
+            return Ok(true);
+        };
+        let reserve = room.reserve_bytes();
+        let enough = |reusable: u64| room.avail_bytes >= reserve.saturating_mul(2).max(reusable);
+        // At most the whole file is unused. Finding out how much reads all of it, so not on a file
+        // system with room.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "this file is the I/O seam (B-P2-04)"
+        )]
+        let file_bytes = std::fs::metadata(&path).map_or(u64::MAX, |m| m.len());
+        if enough(file_bytes) {
+            return Ok(true);
+        }
+        let reusable = self.reusable_bytes()?;
+        if reusable < reserve || enough(reusable) {
+            return Ok(true);
+        }
+        let file = path.display();
+        tracing::info!(
+            %file,
+            available_bytes = room.avail_bytes,
+            reusable_bytes = reusable,
+            "compacting the metadata file, its file system is nearly full; this may take minutes"
+        );
+        let health = Arc::clone(&self.health);
+        let result = health.guarded(|| {
+            let db = self.db.as_mut();
+            let db = db.ok_or_else(|| io("the engine is being closed"))?;
+            db.compact(CompactionMode::Balanced).map_err(map)
+        });
+        let available_bytes = self.host_room()?.map_or(0, |r| r.avail_bytes);
+        match &result {
+            Ok(_) => tracing::info!(%file, available_bytes, "metadata file compacted"),
+            Err(error) => tracing::warn!(
+                %file, available_bytes, %error,
+                "metadata file not compacted; it is intact, the dataset opens with less room"
+            ),
+        }
+        Ok(result.is_ok())
+    }
+
     /// Fail-stop on a redb error inside `apply` (commit or any mid-batch operation).
     fn stop(&self, e: impl Into<redb::Error>) -> Error {
         self.latch(map(e))
@@ -728,6 +792,50 @@ impl Backend for RedbBackend {
         self.failed.store(true, Ordering::Release);
         self.file.stop_writes();
     }
+
+    #[cfg(target_os = "linux")]
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        let fs = rustix::fs::statvfs(path).map_err(io)?;
+        let file = rustix::fs::stat(path).map_err(io)?;
+        let unlimited = fs.f_files == 0;
+        Ok(Some(HostRoom {
+            total_bytes: fs.f_blocks.saturating_mul(fs.f_frsize),
+            avail_bytes: fs.f_bavail.saturating_mul(fs.f_frsize),
+            block_bytes: fs.f_frsize,
+            total_files: if unlimited { u64::MAX } else { fs.f_files },
+            avail_files: if unlimited { u64::MAX } else { fs.f_favail },
+            device: file.st_dev,
+        }))
+    }
+
+    /// The host blocks of the file that no page in use needs. Parts of the file that were never
+    /// written have no blocks and are not counted. Walks every page.
+    #[cfg(target_os = "linux")]
+    fn reusable_bytes(&self) -> Result<u64> {
+        /// `st_blocks` counts these whatever the block size is.
+        const STAT_BLOCK: u64 = 512;
+        let Some(path) = &self.path else {
+            return Ok(0);
+        };
+        let stats = self.health.guarded(|| {
+            self.check_running()?;
+            let tx = self.db()?.begin_write().map_err(map)?;
+            let stats = tx.stats().map_err(map)?;
+            tx.abort().map_err(map)?;
+            Ok(stats)
+        })?;
+        let file = rustix::fs::stat(path).map_err(io)?;
+        let held = u64::try_from(file.st_blocks)
+            .unwrap_or(0)
+            .saturating_mul(STAT_BLOCK);
+        let used = stats
+            .allocated_pages()
+            .saturating_mul(stats.page_size() as u64);
+        Ok(held.saturating_sub(used))
+    }
 }
 
 #[cfg(test)]
@@ -751,6 +859,37 @@ mod tests {
     use nerofs_core::id::Lsn;
     use std::ops::Bound;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// What removed rows leave in the file is reported as reusable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removed_rows_leave_reusable_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let e = open(d.path()).unwrap();
+        let room = e.host_room().unwrap().unwrap();
+        assert!(room.total_bytes >= room.avail_bytes && room.block_bytes > 0);
+        let rows = 2_000u32;
+        let mut w = e.write().unwrap();
+        for n in 0..rows {
+            w.put(&n.to_be_bytes(), &[7; 1_000]).unwrap();
+        }
+        w.commit(Commit::Checkpoint).unwrap();
+        let full = e.reusable_bytes().unwrap();
+        let mut w = e.write().unwrap();
+        for n in 0..rows {
+            w.delete(&n.to_be_bytes()).unwrap();
+        }
+        w.commit(Commit::Checkpoint).unwrap();
+        // The pages of a commit are free once the next one is durable.
+        for _ in 0..2 {
+            let mut w = e.write().unwrap();
+            w.put(b"x", b"y").unwrap();
+            w.commit(Commit::Checkpoint).unwrap();
+        }
+        let empty = e.reusable_bytes().unwrap();
+        println!("reusable: {full} full, {empty} empty");
+        assert!(empty > full && empty > 500_000, "{full} {empty}");
+    }
 
     #[test]
     fn redb_engine_passes_the_conformance_suite() {

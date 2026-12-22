@@ -1146,6 +1146,8 @@ pub const MAX_XATTR_VALUE_LEN: usize = 64 * 1024;
 /// Maximum total extended attribute bytes (names + values) per inode: 256 KiB (`T-O4`).
 pub const MAX_XATTR_TOTAL_PER_INODE: usize = 256 * 1024;
 const XATTR_VALUE_VERSION: u8 = 1;
+/// Bytes of an encoded [`XattrValue`] besides name and value: version, name and value lengths.
+const XATTR_VALUE_FRAMING_LEN: usize = 7;
 
 /// Validates and canonicalizes an xattr name (`PC-50`): rejects empty, > 255 bytes, or NUL;
 /// upper-cases ASCII letters for [`XattrNamespace::Ea`].
@@ -1205,7 +1207,8 @@ impl XattrValue {
             .map_err(|_| Error::new(ErrorKind::InvalidArgument, "xattr name overflows u16"))?;
         let vlen = u32::try_from(self.value.len())
             .map_err(|_| Error::new(ErrorKind::FileTooLarge, "xattr value overflows u32"))?;
-        let mut out = Vec::with_capacity(7 + self.name.len() + self.value.len());
+        let mut out =
+            Vec::with_capacity(XATTR_VALUE_FRAMING_LEN + self.name.len() + self.value.len());
         out.push(XATTR_VALUE_VERSION);
         out.extend_from_slice(&nlen.to_be_bytes());
         out.extend_from_slice(&self.name);
@@ -1248,6 +1251,27 @@ impl XattrValue {
             value: value.to_vec(),
         })
     }
+}
+
+/// Name plus value bytes of a stored `X` row, from the length of the row alone (`WP-2.5a`).
+///
+/// Needs no domain key: `NFDV` sealing of attributes adds no padding, so the plaintext length
+/// follows from the sealed length. `encrypted` says whether the row is an `NFDV` envelope.
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] for a length that no valid row has.
+pub fn xattr_row_charge(stored_len: usize, encrypted: bool) -> Result<u64> {
+    let overhead = if encrypted {
+        NFDV_HEADER_LEN + AEAD_TAG_LEN + XATTR_VALUE_FRAMING_LEN
+    } else {
+        XATTR_VALUE_FRAMING_LEN
+    };
+    stored_len
+        .checked_sub(overhead)
+        .filter(|charge| (1..=MAX_XATTR_NAME_LEN + MAX_XATTR_VALUE_LEN).contains(charge))
+        .and_then(|charge| u64::try_from(charge).ok())
+        .ok_or_else(|| corrupt("stored xattr row has an impossible length"))
 }
 
 fn xattr_aad_context(ino: InodeId, ns: u8) -> [u8; 14] {
