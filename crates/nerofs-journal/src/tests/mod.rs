@@ -19,6 +19,7 @@ mod kill;
 mod recovery;
 mod rotate;
 mod scrub;
+mod tk1;
 
 use nerofs_core::id::{DatasetId, Lsn};
 
