@@ -2,26 +2,23 @@
 
 **One filesystem. Every device. Your infrastructure.**
 
-NeroFS is a planned self-hosted, memory-safe storage server written in Rust. It will serve **the
-same data** over **SMB 3.1.1, NFSv3/v4.x, S3, WebDAV and SFTP**, with one identity and permission
+NeroFS is a self-hosted, memory-safe storage server written in Rust, in development. Today it serves
+files to Linux clients over **NFSv3**. The goal is to serve **the same data** over **SMB 3.1.1, NFSv3/v4.x, S3, WebDAV and SFTP**, with one identity and permission
 model, deny-by-default access over private LAN and the NeroNet fabric, and a documented durability
 promise for every acknowledged write.
 
-> **Status: Phase 1 — foundation, in its exit review.** What exists: the Cargo workspace and the CI
-> integrity gate; the core types (ids, errors, config decoder, durability classes, determinism
-> seams); the crash-tested write-ahead journal; the metadata engine (redb 5 behind a tested
-> contract); the storage plane (a blocking-pool backend and an opt-in io_uring backend, the first
-> `unsafe` code, confined to one module; confined access to one local directory); a minimal VFS core
-> (11 operations through the journal, tested against a reference model); and the harnesses: property
-> tests, simulated crashes, SIGKILL loops, dm-flakey power cuts, fuzz targets and a benchmark
-> harness. Every Phase 1 exit criterion has its evidence (the blocking pool stays the default I/O
-> backend, ADR-0013); still pending: the owner sign-off. No network
-> protocol or user-facing file service is implemented, so every product feature is *Planned*.
-> Every controller decision is logged in
-> [`plan/DECISIONS.md`](plan/DECISIONS.md).
-> How the work is staged and checked: [`docs/EXECUTION_PLAN.md`](docs/EXECUTION_PLAN.md).
-> Live status: [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md).
-> Try the NFSv3 mini beta: [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md).
+> **Status: beta, Phase 2 (filesystem core) in progress. Not for the only copy of your data.**
+>
+> | You can use it today | In the code and tested, but the server cannot turn it on yet | Not written yet |
+> |---|---|---|
+> | NFSv3 server for Linux clients, network zones that deny by default, crash-tested journal, offline backup and restore | Encryption, object mode with an S3 remote tier, garbage collection, extended attributes, case-insensitive names, file locks | SMB, NFSv4, an S3 server, WebDAV, SFTP, web interface, users and groups, high availability |
+>
+> There is no release yet, and the on-disk format may still change without a converter
+> ([upgrade policy](docs/OPERATIONS.md#8-upgrade)).
+>
+> **Start here:** [install and operate](docs/OPERATIONS.md) · [user guide](docs/USER_GUIDE.md) ·
+> [what is true right now](docs/PROJECT_STATUS.md). The rest of this page describes the design,
+> including parts that are still planned.
 
 ---
 
@@ -217,8 +214,8 @@ The same core path serves SMB, S3, WebDAV and SFTP. Only the edge adapter change
 ```mermaid
 flowchart LR
   VFS[VFS + Journal + Metadata<br/>shared by both modes] --> SEL{Dataset mode}
-  SEL -->|Native File Mode<br/>existing data, in place| HFS[(Host filesystem<br/>ext4 · XFS · Btrfs · ZFS)]
-  SEL -->|Virtual Object Mode<br/>default for new data| CH[Chunker<br/>FastCDC]
+  SEL -->|Native File Mode<br/>one host file per file| HFS[(Host filesystem<br/>ext4 · XFS · Btrfs · ZFS)]
+  SEL -->|Virtual Object Mode<br/>not selectable from the server yet| CH[Chunker<br/>FastCDC]
   CH --> SUM[BLAKE3 checksum]
   SUM --> CMP[compress<br/>zstd / lz4]
   CMP --> ENC[encrypt<br/>AEAD per chunk]
@@ -228,11 +225,17 @@ flowchart LR
 
 | | Native File Mode | Virtual Object Mode |
 |---|---|---|
-| Data layout | ordinary files, readable without NeroFS | content-defined chunks owned by NeroFS |
+| Data layout | one host file per file, named by an internal number (`ef/cd/000000000000cdef`) | content-defined chunks owned by NeroFS |
 | Checksums, scrub | from the host FS (ZFS/Btrfs) | always, every tier |
 | Snapshots, versioning | only if the host FS supports them | native, metadata-level |
 | Dedup, tiering, immutability | no | yes (per dataset) |
-| Out-of-band edits | detected (fanotify) and reported | not possible |
+| Out-of-band edits | must not be made; detection is planned | not possible |
+
+**Names, folders and permissions live only in the metadata directory, in both modes.** If it is lost,
+the host files of Native File Mode still hold the contents, but not what they were called or where
+they were. Always back up the journal, metadata and data together
+([how](docs/OPERATIONS.md#6-backup)). Serving a directory tree that already exists, in place, is
+planned for Phase 5.
 
 Details: [storage engine](docs/STORAGE_ENGINE_DESIGN.md) · [metadata engine](docs/METADATA_ENGINE_DESIGN.md).
 
@@ -292,7 +295,7 @@ it before I/O. Full guarantees and refusals: [protocol compatibility](docs/PROTO
 
 ## 10. Code layout (Rust workspace)
 
-The spec proposes 19 crates. NeroFS **starts with 9** and splits a crate only when its boundary is
+The spec proposes 19 crates. NeroFS started with 9 (10 today, with `nerofs-advisor`) and splits a crate only when its boundary is
 proven (each split needs an ADR).
 
 ```mermaid
@@ -332,6 +335,9 @@ engine **redb 5** (Phase 1 spike, ADR-0004 amendment, owner review pending). Rea
 
 ## 11. Deployment
 
+Today: a Debian package or a plain binary, run by systemd as an unprivileged user
+([install and operate](docs/OPERATIONS.md)). The picture below is the design target.
+
 ```mermaid
 flowchart TB
   subgraph PVE["Proxmox host (unchanged)"]
@@ -349,7 +355,7 @@ flowchart TB
   CL[LAN / NeroNet clients] --> SVC
 ```
 
-Targets: standalone binary · systemd · Docker/Podman (rootless) · Compose · Kubernetes ·
+Planned targets: standalone binary · systemd · Docker/Podman (rootless) · Compose · Kubernetes ·
 Proxmox VM · bare metal · future NeroOS service, on AMD64 and ARM64. Kubernetes is never required
 for small installs. Details: [deployment architecture](docs/DEPLOYMENT_ARCHITECTURE.md).
 
@@ -357,8 +363,8 @@ for small installs. Details: [deployment architecture](docs/DEPLOYMENT_ARCHITECT
 
 ```mermaid
 flowchart LR
-  P0[0 · Research and<br/>architecture] --> P1[1 · Foundation<br/>M1: durable local core]:::now
-  P1 --> P2[2 · Filesystem core]
+  P0[0 · Research and<br/>architecture] --> P1[1 · Foundation<br/>M1: durable local core]
+  P1 --> P2[2 · Filesystem core<br/>+ NFSv3 beta]:::now
   P2 --> P3[3 · Protocols<br/>network gate · NFSv3 → SMB 3.1.1 → NFSv4.1]
   P3 --> P4[4 · NeroNet +<br/>management]
   P3 --> P5[5 · DittoFS parity<br/>S3 · WebDAV · SFTP]
@@ -368,9 +374,8 @@ flowchart LR
   classDef now fill:#2da44e,color:#fff
 ```
 
-**Next milestone, M1 "Durable local core skeleton":** journal with group commit and crash recovery,
-metadata engine spike and decision, minimal VFS, property tests against a reference model, crash
-harness with ≥ 10 000 crash points, fuzzing, and a CI that runs everything on x86_64 and aarch64.
+Phases 0 and 1 are done (Phase 1 was signed off on 2026-12-11), and the NFSv3 beta is merged. Phase 2
+is in progress; its plan and evidence are in [`plan/phase-2/`](plan/phase-2/LEDGER.md).
 Measurable acceptance criteria: [roadmap](docs/ROADMAP.md) · work items: [backlog](docs/BACKLOG.md).
 
 ## 13. How this project is built
@@ -401,6 +406,7 @@ Measurable acceptance criteria: [roadmap](docs/ROADMAP.md) · work items: [backl
 | Plugins · remote access | [PLUGIN_ARCHITECTURE](docs/PLUGIN_ARCHITECTURE.md) · [REMOTE_ACCESS_PLUGIN](docs/REMOTE_ACCESS_PLUGIN.md) |
 | Research | [COMPETITOR_FEATURE_MATRIX](docs/COMPETITOR_FEATURE_MATRIX.md) · [DITTOFS_FEATURE_INVENTORY](docs/DITTOFS_FEATURE_INVENTORY.md) · [UPSTREAM_CODE_ANALYSIS](docs/UPSTREAM_CODE_ANALYSIS.md) · [RUST_TECHNOLOGY_EVALUATION](docs/RUST_TECHNOLOGY_EVALUATION.md) · [`research/`](research/) |
 | Testing · benchmarks | [TESTING_STRATEGY](docs/TESTING_STRATEGY.md) · [BENCHMARK_STRATEGY](docs/BENCHMARK_STRATEGY.md) |
+| Install, back up, upgrade · use · configure | [OPERATIONS](docs/OPERATIONS.md) · [USER_GUIDE](docs/USER_GUIDE.md) · [CONFIGURATION](docs/CONFIGURATION.md) |
 | Plan · status | [ROADMAP](docs/ROADMAP.md) · [EXECUTION_PLAN](docs/EXECUTION_PLAN.md) (phases, review and integrity gates) · [Phase 1 ledger](plan/phase-1/LEDGER.md) · [BACKLOG](docs/BACKLOG.md) · [PROJECT_STATUS](docs/PROJECT_STATUS.md) · [CHANGELOG](CHANGELOG.md) |
 | Licensing | [LICENSE_COMPLIANCE](docs/LICENSE_COMPLIANCE.md) · [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) |
 | Glossary · rules | [GLOSSARY](docs/GLOSSARY.md) · [RULES](docs/RULES.md) |
@@ -421,7 +427,7 @@ Copyright (C) 2026 Mohamed-DN and NeroFS contributors.
 <!-- BEGIN MOHAMED-DN PROJECT CONTEXT -->
 ## Project context
 
-NeroFS is the storage project in my NERO vision. Its implemented foundations do not yet provide a working file service; the project status ledger defines current scope.
+NeroFS is the storage project in my NERO vision. It has a working NFSv3 beta; the project status ledger defines current scope.
 
 Related work: [NeroNet](https://github.com/Mohamed-DN/neronet-proxy) (networking under development; adapter integration planned) · [NeroOS](https://github.com/Mohamed-DN/NeroOS) (long-term vision only).
 

@@ -1,0 +1,289 @@
+# NeroFS operations: install, back up, restore, upgrade
+
+> Status: **Draft**. How to run the current NeroFS as a service on a Linux server. Section 10 says
+> which of these steps have been run, and where.
+>
+> **NeroFS is beta software. Never keep the only copy of your data in it.**
+
+Read next: [`USER_GUIDE.md`](USER_GUIDE.md) for mounting and daily use,
+[`CONFIGURATION.md`](CONFIGURATION.md) for every configuration key.
+
+1. [What you need](#1-what-you-need)
+2. [Get a package](#2-get-a-package)
+3. [Install](#3-install)
+4. [First share](#4-first-share)
+5. [Run the service](#5-run-the-service)
+6. [Backup](#6-backup)
+7. [Restore](#7-restore)
+8. [Upgrade](#8-upgrade)
+9. [Remove](#9-remove)
+10. [What was checked](#10-what-was-checked)
+
+## 1. What you need
+
+- A Linux server, x86_64 (`amd64`) or aarch64 (`arm64`), with systemd and Python 3.11 or newer
+  (used by the backup tool). The package is built for Debian 12, Debian 13, Ubuntu 24.04 and newer.
+- A local disk for the datasets. For real use give the journal, the metadata and the data a disk
+  each (section 5.2).
+- A second disk or another machine for backups.
+- Clients on a network you control. NFSv3 has no passwords and no encryption: any machine in a
+  trusted zone can claim to be any user ([security notes](USER_GUIDE.md#9-security-notes)).
+
+## 2. Get a package
+
+**There is no published release yet.** Until there is one, take a package in one of two ways.
+
+*From CI.* The [`package` workflow](https://github.com/Mohamed-DN/NeroFs/actions/workflows/package.yml)
+builds both architectures and tests them on a clean machine. Open a green run, download the
+`nerofs-amd64` or `nerofs-arm64` artifact (GitHub asks you to sign in), and check it:
+
+```sh
+unzip nerofs-amd64.zip
+sha256sum --check SHA256SUMS-*
+```
+
+*From source.* On the oldest distribution you want to run it on, with `rustup`, a C compiler,
+`python3` and `binutils` installed:
+
+```sh
+git clone https://github.com/Mohamed-DN/NeroFs.git && cd NeroFs
+cargo build --release --locked -p nerofs-server
+python3 packaging/collect-licenses.py target/licenses.txt
+packaging/build-package.sh --binary target/release/nerofs-server \
+    --licenses target/licenses.txt --out dist
+```
+
+`dist/` then holds a `.deb` and a `.tar.gz` with the same files. The exact commit is in
+`/usr/share/doc/nerofs/BUILD-INFO`.
+
+## 3. Install
+
+### 3.1 Debian and Ubuntu
+
+```sh
+sudo apt install ./nerofs_*_amd64.deb
+```
+
+This installs the server, the backup tool, the service and a user called `nerofs`. The service is
+**stopped and disabled**, and the configuration opens no network port until you edit it.
+
+| Path | What it is |
+|---|---|
+| `/usr/bin/nerofs-server` | the server |
+| `/usr/sbin/nerofs-backup` | backup and restore |
+| `/etc/nerofs/nerofs.toml` | the configuration; an upgrade never overwrites your changes silently |
+| `/var/lib/nerofs/` | datasets, created on the first start, readable by `nerofs` only |
+| `/usr/share/doc/nerofs/` | guides, licenses, a sample configuration |
+
+### 3.2 Other distributions with systemd
+
+Not tested. The archive has the same files:
+
+```sh
+tar -xzf nerofs-*-linux-amd64.tar.gz && cd nerofs-*-linux-amd64
+sudo install -m 0755 usr/bin/nerofs-server /usr/bin/
+sudo install -m 0755 usr/sbin/nerofs-backup /usr/sbin/
+sudo install -m 0644 usr/lib/systemd/system/nerofs.service /etc/systemd/system/
+sudo install -D -m 0644 etc/nerofs/nerofs.toml /etc/nerofs/nerofs.toml
+sudo systemd-sysusers usr/lib/sysusers.d/nerofs.conf
+sudo systemctl daemon-reload
+```
+
+## 4. First share
+
+Add this to the end of `/etc/nerofs/nerofs.toml`. Replace the two addresses with your own network
+and your server's address on it, and `1000` with the user and group id (`id -u`, `id -g`) that will
+own the share:
+
+```toml
+[[zone]]
+name = "lan"
+trusted = true
+cidrs = ["192.0.2.0/24"]        # the clients' network
+
+[[listener]]
+name = "nfs-lan"
+protocol = "nfs"
+address = "192.0.2.10"          # this server
+port = 2049
+zones = ["lan"]
+
+[[dataset]]
+name = "main"
+journal_dir = "/var/lib/nerofs/journal/main"
+metadata_dir = "/var/lib/nerofs/metadata/main"
+data_dir = "/var/lib/nerofs/data/main"
+root_uid = 1000                 # used once, when the dataset is created
+root_gid = 1000
+
+[[export]]
+name = "share"
+dataset = "main"
+zones = ["lan"]
+```
+
+Check it and start:
+
+```sh
+sudo -u nerofs nerofs-server check --config /etc/nerofs/nerofs.toml
+sudo systemctl enable --now nerofs
+journalctl -u nerofs -n 20        # ends with "nerofs-server ready"
+```
+
+`check` runs as `nerofs` because the dataset directories must belong to the user that opens them.
+Then, on a client:
+
+```sh
+sudo mkdir -p /mnt/share
+sudo mount -t nfs -o vers=3,proto=tcp,nolock,port=2049,mountport=2049 192.0.2.10:/share /mnt/share
+```
+
+**Not selectable from the server yet:** encryption, object mode and the S3 remote tier. They exist in
+the code, but no configuration key turns them on. This guide and `CONFIGURATION.md` will describe
+them when one does.
+
+## 5. Run the service
+
+### 5.1 Daily commands
+
+| To | Run |
+|---|---|
+| see whether it runs | `systemctl status nerofs` |
+| read the log | `journalctl -u nerofs` |
+| see who connected or was refused | `journalctl -u nerofs --grep audit` |
+| apply a changed configuration | `sudo systemctl restart nerofs` |
+
+A restart is a clean stop: the server finishes open requests (up to 30 seconds), syncs the journal
+and exits. Clients with a normal (`hard`) mount wait and carry on. After a crash, systemd starts the
+server again after 5 seconds and the journal is replayed; after five failed starts in five minutes
+it stops trying, and `systemctl reset-failed nerofs` lets you start again.
+
+### 5.2 Datasets on their own disks
+
+Mount the disks at `/var/lib/nerofs/journal`, `/var/lib/nerofs/metadata` and `/var/lib/nerofs/data`
+(ext4 or XFS), and keep the datasets one level below, as in section 4. The service waits for these
+mounts. The mounted directories must let `nerofs` in:
+
+```sh
+sudo chown nerofs: /var/lib/nerofs/{journal,metadata,data}
+sudo chmod 700 /var/lib/nerofs/{journal,metadata,data}
+```
+
+For any other location, allow it in the service's sandbox with `sudo systemctl edit nerofs`:
+
+```ini
+[Service]
+ReadWritePaths=/srv/nerofs
+```
+
+Paths below `/home` do not work: the service cannot see them.
+
+### 5.3 Port 111
+
+Only the optional `rpcbind` listener needs a privileged port. Allow it the same way:
+
+```ini
+[Service]
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+```
+
+## 6. Backup
+
+A dataset is its journal, metadata and data **together**. File names, folders and permissions exist
+only in the metadata; the data directory alone is a pile of numbered files. Copying the directories
+while the server runs gives a copy that may not open. Use the tool:
+
+```sh
+sudo nerofs-backup create --to /mnt/backup --service nerofs
+```
+
+It stops the service, copies every configured dataset and the configuration file into a new
+directory such as `/mnt/backup/nerofs-20260101T020000Z`, and starts the service again, also when
+the copy fails. **The share is unavailable during the copy**, so its length is how long it takes to
+read all your data once. There is no backup without a stop yet.
+
+Without `--service` the tool never stops anything: it refuses a dataset that a server has open.
+
+Every backup is complete, not incremental, and the tool never deletes old ones. A backup contains
+all your files unencrypted and the keys that sign NFS handles; it is readable by root only. Keep it
+that way where you copy it.
+
+A backup counts only once it has been restored. This does it without touching the live dataset:
+
+```sh
+sudo nerofs-backup drill --from /mnt/backup/nerofs-20260101T020000Z --workdir /mnt/scratch
+```
+
+The drill checks all checksums, restores into a temporary directory below `--workdir` (which needs
+room for a full copy), starts a server there that listens on nothing, waits until every dataset has
+opened, and removes the copy. It does not compare the files with the originals. `nerofs-backup
+verify --from ...` checks only the checksums.
+
+The tool refuses a dataset with configuration keys it does not know, because part of such a dataset
+could be somewhere it does not look.
+
+## 7. Restore
+
+Restoring fills **missing or empty** directories. The tool never overwrites a dataset, so move the
+old one away first and delete it only when you are happy with the result:
+
+```sh
+sudo systemctl stop nerofs
+sudo mv /var/lib/nerofs /var/lib/nerofs.old          # if there is an old one
+sudo nerofs-backup restore --from /mnt/backup/nerofs-20260101T020000Z
+sudo systemctl start nerofs
+```
+
+With separate disks, move the dataset directories (`.../journal/main` and so on) instead, one by one.
+
+On a new machine, install the package first and copy `nerofs.toml` from the backup to
+`/etc/nerofs/`, changing addresses if they are different. The dataset names must match those in the
+backup; the directories may be elsewhere. `--dataset NAME` restores one dataset, and `--owner USER`
+is for a server that does not run as `nerofs`.
+
+Everything written after the backup is gone. Unmount and mount the share again on the clients, so
+they do not keep showing newer files from their cache.
+
+## 8. Upgrade
+
+**Policy until the first release:** the on-disk format may change in any version, and there may be no
+converter.
+
+- A server refuses a dataset in a format it does not know, with a message that names the format. It
+  does not guess and does not convert.
+- Datasets made by the mini-beta branches (`mb-1-gate`, `mb-2-nfs`, `mb-3-vfs`) or by Phase 1 code
+  are refused by current builds. Copy the files out over NFS with the old build and into a new
+  dataset with the new one.
+- Going back to an older version on a dataset that a newer one has opened is **not supported**,
+  even if it seems to start. Go back by restoring the backup taken before the upgrade.
+
+The policy after the first release is not decided yet; it will be written here before that release.
+
+To upgrade:
+
+```sh
+sudo nerofs-backup create --to /mnt/backup --service nerofs     # 1. back up
+sudo nerofs-backup drill --from /mnt/backup/nerofs-... --workdir /mnt/scratch
+sudo apt install ./nerofs_NEW_amd64.deb                          # 2. install; the old server keeps running
+sudo systemctl restart nerofs                                    # 3. switch over
+journalctl -u nerofs -n 20                                       # 4. look for "nerofs-server ready"
+```
+
+Anything written between steps 1 and 3 is not in the backup.
+
+To go back: stop the service, move `/var/lib/nerofs` away, install the old package
+(`sudo apt install --allow-downgrades ./nerofs_OLD_amd64.deb`), then restore (section 7).
+
+## 9. Remove
+
+```sh
+sudo apt remove nerofs      # stops the service; keeps configuration and data
+sudo apt purge nerofs       # also removes /etc/nerofs/nerofs.toml; still keeps the data
+```
+
+Neither deletes a dataset. When you are sure, delete `/var/lib/nerofs` yourself.
+
+## 10. What was checked
+
+Not run yet on a systemd host; the CI result will be recorded here.
