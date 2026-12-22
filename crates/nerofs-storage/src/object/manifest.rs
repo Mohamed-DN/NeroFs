@@ -5,12 +5,17 @@
 //! Chunk manifest format (`NFMF`, `WP-2.1c`, `ADR-0014` D4, `INV-3`, `I-01`).
 //!
 //! Every byte in `[0..file_size)` MUST be explicitly covered by either a [`ExtentKind::Hole`] or a
-//! [`ExtentKind::Chunk`] extent (no gaps, no overlaps, zero-ambiguity `INV-3`). A keyless BLAKE3
+//! chunk-backed extent (no gaps, no overlaps, zero-ambiguity `INV-3`). A keyless BLAKE3
 //! Merkle commitment binds `(inode, generation, domain_id, file_size)` and every extent's
 //! `(file_offset, plain_len, kind, address_or_zeros)` so scrub and snapshots verify structure
 //! without any decryption key.
+//!
+//! An [`ExtentKind::Slice`] refers to part of a chunk. It is written only when an edit touches part
+//! of a chunk that cannot be read at carve time: the untouched bytes keep pointing at the chunk
+//! instead of failing the dataset or being dropped (`PC-63`). A manifest holding one sets
+//! [`FLAG_HAS_SLICES`], so a binary that predates slices refuses it (`UnsupportedFormat`).
 
-use nerofs_core::crypto::{ct_eq, unkeyed_tag};
+use nerofs_core::crypto::{MAX_ENVELOPE_PAYLOAD, ct_eq, unkeyed_tag};
 use nerofs_core::id::{ChunkAddress, DomainId, Generation, InodeId, KeyEpoch, KeyedTag};
 use nerofs_core::{Error, ErrorKind, Result};
 
@@ -27,9 +32,12 @@ pub const HASH_ALG_BLAKE3: u8 = 1;
 pub const TAG_ALG_BLAKE3_KEYED: u8 = 1;
 /// Hard ceiling on extents per single-segment manifest (bounds decode allocations).
 pub const MAX_MANIFEST_EXTENTS: usize = 1 << 20;
+/// Header flag: at least one extent is an [`ExtentKind::Slice`]. Set if and only if that is true.
+pub const FLAG_HAS_SLICES: u16 = 1 << 0;
 
 const KIND_HOLE: u8 = 0;
 const KIND_CHUNK: u8 = 1;
+const KIND_SLICE: u8 = 2;
 
 fn corrupt(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::Corrupt, msg.into())
@@ -53,6 +61,31 @@ pub enum ExtentKind {
         /// Domain key epoch used to seal this chunk.
         key_epoch: KeyEpoch,
     },
+    /// Part of a chunk: plaintext bytes `[chunk_offset, chunk_offset + plain_len)` of `address`.
+    /// Reads verify the whole chunk first, exactly as for [`ExtentKind::Chunk`] (`INV-6`).
+    Slice {
+        /// `BLAKE3-256(envelope)` of the whole chunk.
+        address: ChunkAddress,
+        /// `BLAKE3-keyed(K_d.tag, plaintext)` of the whole chunk.
+        tag: KeyedTag,
+        /// Domain key epoch used to seal the chunk.
+        key_epoch: KeyEpoch,
+        /// Offset of this extent's first byte in the chunk's plaintext.
+        chunk_offset: u32,
+    },
+}
+
+/// The chunk behind a [`ExtentKind::Chunk`] or [`ExtentKind::Slice`] extent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkRef {
+    /// Chunk address.
+    pub address: ChunkAddress,
+    /// Expected keyed tag of the whole chunk's plaintext.
+    pub tag: KeyedTag,
+    /// Expected key epoch.
+    pub key_epoch: KeyEpoch,
+    /// Offset of the extent's first byte in the chunk's plaintext (0 for a whole chunk).
+    pub chunk_offset: u32,
 }
 
 /// One contiguous extent inside a [`Manifest`].
@@ -71,6 +104,61 @@ impl Extent {
     #[must_use]
     pub const fn end(&self) -> Option<u64> {
         self.file_offset.checked_add(self.plain_len as u64)
+    }
+
+    /// The chunk this extent reads from, or `None` for a hole. Use this, not a match on
+    /// [`ExtentKind::Chunk`], to enumerate live chunk addresses (`INV-7`).
+    #[must_use]
+    pub const fn chunk_ref(&self) -> Option<ChunkRef> {
+        match self.kind {
+            ExtentKind::Hole => None,
+            ExtentKind::Chunk {
+                address,
+                tag,
+                key_epoch,
+            } => Some(ChunkRef {
+                address,
+                tag,
+                key_epoch,
+                chunk_offset: 0,
+            }),
+            ExtentKind::Slice {
+                address,
+                tag,
+                key_epoch,
+                chunk_offset,
+            } => Some(ChunkRef {
+                address,
+                tag,
+                key_epoch,
+                chunk_offset,
+            }),
+        }
+    }
+
+    /// The part `[start, end)` (logical file offsets) of a chunk-backed extent, still referring to
+    /// the same chunk.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidArgument`] for a hole or a range that is empty or outside the extent.
+    pub fn slice(&self, start: u64, end: u64) -> Result<Self> {
+        let invalid = || Error::new(ErrorKind::InvalidArgument, "invalid manifest extent slice");
+        let c = self.chunk_ref().ok_or_else(invalid)?;
+        if start < self.file_offset || end <= start || self.end().is_none_or(|e| end > e) {
+            return Err(invalid());
+        }
+        let skip = u32::try_from(start - self.file_offset).map_err(|_| invalid())?;
+        Ok(Self {
+            file_offset: start,
+            plain_len: u32::try_from(end - start).map_err(|_| invalid())?,
+            kind: ExtentKind::Slice {
+                address: c.address,
+                tag: c.tag,
+                key_epoch: c.key_epoch,
+                chunk_offset: c.chunk_offset.checked_add(skip).ok_or_else(invalid)?,
+            },
+        })
     }
 }
 
@@ -161,6 +249,15 @@ impl Manifest {
                     buf.push(KIND_CHUNK);
                     buf.extend_from_slice(address.as_bytes());
                 }
+                ExtentKind::Slice {
+                    address,
+                    chunk_offset,
+                    ..
+                } => {
+                    buf.push(KIND_SLICE);
+                    buf.extend_from_slice(address.as_bytes());
+                    buf.extend_from_slice(&chunk_offset.to_be_bytes());
+                }
             }
         }
         unkeyed_tag(&buf).to_bytes()
@@ -187,6 +284,13 @@ impl Manifest {
                     "manifest extent gap or overlap at offset {} (expected {cursor})",
                     ext.file_offset
                 )));
+            }
+            if let ExtentKind::Slice { chunk_offset, .. } = ext.kind
+                && u64::from(chunk_offset) + u64::from(ext.plain_len) > MAX_ENVELOPE_PAYLOAD as u64
+            {
+                return Err(corrupt(
+                    "manifest slice extent exceeds the maximum chunk size",
+                ));
             }
             cursor = ext
                 .end()
@@ -238,8 +342,8 @@ impl Manifest {
 
     /// Replaces logical range `[start, end)` with `new_chunks`, inserting explicit holes if
     /// `start > self.file_size`. Any pre-existing extents overlapping `[start, end)` MUST either
-    /// be `Hole` extents (auto-split) or lie fully inside `[start, end)`; callers rewrite any
-    /// partially overlapped `Chunk` before calling this.
+    /// be `Hole` extents (auto-split) or lie fully inside `[start, end)`; callers rewrite or
+    /// [`Extent::slice`] any partially overlapped chunk before calling this.
     ///
     /// # Errors
     ///
@@ -297,7 +401,7 @@ impl Manifest {
             if ext.file_offset < start {
                 match ext.kind {
                     ExtentKind::Hole => Self::push_hole_span(&mut next, ext.file_offset, start),
-                    ExtentKind::Chunk { .. } => {
+                    ExtentKind::Chunk { .. } | ExtentKind::Slice { .. } => {
                         return Err(Error::new(
                             ErrorKind::InvalidArgument,
                             "replace_range partially overlaps an existing chunk (prefix)",
@@ -312,7 +416,7 @@ impl Manifest {
             if ext_end > end {
                 match ext.kind {
                     ExtentKind::Hole => Self::push_hole_span(&mut next, end, ext_end),
-                    ExtentKind::Chunk { .. } => {
+                    ExtentKind::Chunk { .. } | ExtentKind::Slice { .. } => {
                         return Err(Error::new(
                             ErrorKind::InvalidArgument,
                             "replace_range partially overlaps an existing chunk (suffix)",
@@ -365,7 +469,7 @@ impl Manifest {
             } else {
                 match ext.kind {
                     ExtentKind::Hole => Self::push_hole_span(&mut next, ext.file_offset, new_size),
-                    ExtentKind::Chunk { .. } => {
+                    ExtentKind::Chunk { .. } | ExtentKind::Slice { .. } => {
                         return Err(Error::new(
                             ErrorKind::InvalidArgument,
                             "truncate cuts inside a chunk extent; rewrite tail first",
@@ -408,19 +512,17 @@ impl Manifest {
             let take_end = end.min(ext_end);
             let slice_len = usize::try_from(take_end - cursor)
                 .map_err(|_| corrupt("read slice overflows usize"))?;
-            match ext.kind {
-                ExtentKind::Hole => out.push(ReadSpan::Hole { len: slice_len }),
-                ExtentKind::Chunk {
-                    address,
-                    tag,
-                    key_epoch,
-                } => {
-                    let chunk_offset = usize::try_from(cursor - ext.file_offset)
-                        .map_err(|_| corrupt("chunk offset overflows usize"))?;
+            match ext.chunk_ref() {
+                None => out.push(ReadSpan::Hole { len: slice_len }),
+                Some(c) => {
+                    let chunk_offset = u64::from(c.chunk_offset)
+                        .checked_add(cursor - ext.file_offset)
+                        .and_then(|o| usize::try_from(o).ok())
+                        .ok_or_else(|| corrupt("chunk offset overflows usize"))?;
                     out.push(ReadSpan::Chunk {
-                        address,
-                        tag,
-                        key_epoch,
+                        address: c.address,
+                        tag: c.tag,
+                        key_epoch: c.key_epoch,
                         chunk_offset,
                         slice_len,
                     });
@@ -439,6 +541,14 @@ impl Manifest {
         Ok(out)
     }
 
+    fn flags(&self) -> u16 {
+        let has_slices = self
+            .extents
+            .iter()
+            .any(|e| matches!(e.kind, ExtentKind::Slice { .. }));
+        if has_slices { FLAG_HAS_SLICES } else { 0 }
+    }
+
     /// Encodes this manifest in canonical `NFMF` big-endian format.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -446,7 +556,7 @@ impl Manifest {
         let mut out = Vec::with_capacity(MANIFEST_HEADER_LEN + self.extents.len() * 81);
         out.extend_from_slice(&MANIFEST_MAGIC);
         out.extend_from_slice(&MANIFEST_VERSION.to_be_bytes());
-        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&self.flags().to_be_bytes());
         out.push(HASH_ALG_BLAKE3);
         out.push(TAG_ALG_BLAKE3_KEYED);
         out.extend_from_slice(&self.chunk_policy_id.to_be_bytes());
@@ -470,6 +580,18 @@ impl Manifest {
                     out.extend_from_slice(address.as_bytes());
                     out.extend_from_slice(tag.as_bytes());
                     out.extend_from_slice(&key_epoch.to_be_bytes());
+                }
+                ExtentKind::Slice {
+                    address,
+                    tag,
+                    key_epoch,
+                    chunk_offset,
+                } => {
+                    out.push(KIND_SLICE);
+                    out.extend_from_slice(address.as_bytes());
+                    out.extend_from_slice(tag.as_bytes());
+                    out.extend_from_slice(&key_epoch.to_be_bytes());
+                    out.extend_from_slice(&chunk_offset.to_be_bytes());
                 }
             }
         }
@@ -497,7 +619,7 @@ impl Manifest {
             )));
         }
         let flags = u16::from_be_bytes(take_arr(hdr, 6)?);
-        if flags != 0 {
+        if flags & !FLAG_HAS_SLICES != 0 {
             return Err(unsupported(format!(
                 "unsupported manifest flags {flags:#x}"
             )));
@@ -559,6 +681,20 @@ impl Manifest {
                         tail,
                     )
                 }
+                KIND_SLICE => {
+                    let (extra, tail) = next
+                        .split_at_checked(72)
+                        .ok_or_else(|| corrupt("manifest slice extent truncated"))?;
+                    (
+                        ExtentKind::Slice {
+                            address: ChunkAddress::from_bytes(take_arr(extra, 0)?),
+                            tag: KeyedTag::from_bytes(take_arr(extra, 32)?),
+                            key_epoch: KeyEpoch::from_be_bytes(take_arr(extra, 64)?),
+                            chunk_offset: u32::from_be_bytes(take_arr(extra, 68)?),
+                        },
+                        tail,
+                    )
+                }
                 _ => return Err(corrupt("unknown manifest extent kind")),
             };
             extents.push(Extent {
@@ -580,6 +716,9 @@ impl Manifest {
             extents,
             merkle_root,
         };
+        if m.flags() != flags {
+            return Err(corrupt("manifest slice flag disagrees with its extents"));
+        }
         m.validate()?;
         Ok(m)
     }
@@ -664,6 +803,70 @@ mod tests {
         broken.extents.remove(0);
         assert_eq!(
             broken.plan_read(0, 50).unwrap_err().kind(),
+            ErrorKind::Corrupt
+        );
+    }
+
+    #[test]
+    fn slice_extents_round_trip_read_plan_and_refusals() {
+        let ino = InodeId::new(43).unwrap();
+        let mut m = Manifest::empty(ino, Generation::INITIAL, DomainId::from_bytes([1; 16]), 2);
+        let whole = chunk_ext(0, 100, 0x22);
+        m.replace_range(0, 100, vec![whole]).unwrap();
+        assert_eq!(m.encode()[6..8], [0, 0]);
+
+        // Overwrite [40, 60) without reading the chunk.
+        let left = whole.slice(0, 40).unwrap();
+        let right = whole.slice(60, 100).unwrap();
+        m.replace_range(0, 100, vec![left, chunk_ext(40, 20, 0x33), right])
+            .unwrap();
+        let enc = m.encode();
+        assert_eq!(enc.len(), MANIFEST_HEADER_LEN + 85 + 81 + 85);
+        assert_eq!(enc[6..8], FLAG_HAS_SLICES.to_be_bytes());
+        assert_eq!(Manifest::decode(&enc).unwrap(), m);
+
+        // A read inside the right slice maps to the chunk's own offsets; so does a slice of it.
+        assert!(matches!(
+            m.plan_read(70, 5).unwrap()[..],
+            [ReadSpan::Chunk {
+                chunk_offset: 70,
+                slice_len: 5,
+                ..
+            }]
+        ));
+        let again = right.slice(80, 90).unwrap().chunk_ref().unwrap();
+        assert_eq!(again.chunk_offset, 80);
+        assert_eq!(again.address, whole.chunk_ref().unwrap().address);
+        for (start, end) in [(59, 70), (70, 70), (90, 101)] {
+            assert_eq!(
+                right.slice(start, end).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+
+        // The flag must agree with the extents, and the Merkle root covers `chunk_offset`.
+        let mut no_flag = enc.clone();
+        no_flag[7] = 0;
+        let mut unknown_flag = enc.clone();
+        unknown_flag[7] |= 0x02;
+        let mut moved = enc;
+        *moved.last_mut().unwrap() ^= 0x01;
+        for (bytes, want) in [
+            (no_flag, ErrorKind::Corrupt),
+            (unknown_flag, ErrorKind::UnsupportedFormat),
+            (moved, ErrorKind::Corrupt),
+        ] {
+            assert_eq!(Manifest::decode(&bytes).unwrap_err().kind(), want);
+        }
+
+        // Out-of-range slices are refused even with a consistent root.
+        let mut far = m;
+        if let ExtentKind::Slice { chunk_offset, .. } = &mut far.extents[2].kind {
+            *chunk_offset = u32::MAX;
+        }
+        far.recompute_merkle();
+        assert_eq!(
+            Manifest::decode(&far.encode()).unwrap_err().kind(),
             ErrorKind::Corrupt
         );
     }

@@ -202,3 +202,67 @@ fn a_lost_manifest_is_reported_and_no_key_is_guessed() {
     data.remove(id, ApplyMode::Recovery).unwrap();
     data.sync_dirty().unwrap();
 }
+
+/// An edit that cuts a chunk carves the part it keeps again. That part gets the newest key of the
+/// file's own domain, although the older key, under which the chunk was stored, still works.
+#[test]
+fn what_an_edit_keeps_of_a_chunk_gets_the_newest_key_of_its_domain() {
+    type Edit = fn(&ObjectData<SimObject>, InodeId);
+    let edits: [(&str, Edit); 3] = [
+        ("truncate", |data, id| {
+            data.truncate(id, 100_003, ApplyMode::Steady).unwrap();
+        }),
+        ("punch", |data, id| {
+            data.punch_hole(id, 50_001, 1_001, ApplyMode::Steady)
+                .unwrap();
+        }),
+        ("write", |data, id| {
+            data.write_at(id, 50_001, b"changed", ApplyMode::Steady)
+                .unwrap();
+        }),
+    ];
+    for (what, edit) in edits {
+        let crypto = make_crypto(0x25D_0003);
+        let mut rng = SeededRng::new(0x25D_0004);
+        let (old, new) = (KeyEpoch::new(1), KeyEpoch::new(2));
+        let mut add_key = |epoch| {
+            let key = DomainKey::random(&mut rng).unwrap();
+            crypto.register_domain(SECRET, epoch, &key).unwrap();
+        };
+        // The number that every domain starts with is taken too, so no wrong choice fails by itself.
+        add_key(KeyEpoch::INITIAL);
+        add_key(old);
+        let tier = LocalTier::open(SimObject::new(), DATASET, 16 << 20, 64 << 10).unwrap();
+        let policy = ChunkPolicy::TestSmallFastCdc;
+        let data = ObjectData::new(tier, DATASET, Some(Arc::clone(&crypto)), policy, 1 << 30);
+        let id = InodeId::new(77).unwrap();
+        let mut body: Vec<u8> = (0..40_000u32).flat_map(u32::to_le_bytes).collect();
+        data.create_empty(id, SECRET).unwrap();
+        data.write_at(id, 0, &body, ApplyMode::Steady).unwrap();
+        data.sync_dirty().unwrap();
+        let chunks = || -> Vec<_> {
+            let manifest = data.committed_manifest(id).unwrap().unwrap();
+            let refs = manifest.extents.iter().filter_map(|e| e.chunk_ref());
+            refs.map(|c| (c.address, c.key_epoch)).collect()
+        };
+        let before = chunks();
+        assert!(before.iter().all(|(_, epoch)| *epoch == old));
+
+        add_key(new);
+        edit(&data, id);
+        data.sync_dirty().unwrap();
+        let after = chunks();
+        assert!(after.iter().any(|c| !before.contains(c)), "{what}");
+        for chunk in after {
+            // A chunk that no edit touched stays as it is, under its old key.
+            let expected = if before.contains(&chunk) { old } else { new };
+            assert_eq!(chunk.1, expected, "{what}");
+        }
+        match what {
+            "truncate" => body.truncate(100_003),
+            "punch" => body[50_001..51_002].fill(0),
+            _ => body[50_001..50_008].copy_from_slice(b"changed"),
+        }
+        assert_eq!(data.read_at(id, 0, body.len()).unwrap(), body, "{what}");
+    }
+}
