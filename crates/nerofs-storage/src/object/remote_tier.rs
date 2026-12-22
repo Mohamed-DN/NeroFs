@@ -18,7 +18,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use super::cache::{CacheStats, ChunkReadCache};
 use super::gc::{OrphanObject, ReconcileReport};
 use super::pack::read_verified_chunk;
-use super::remote::{PutOpts, RemoteHealth, RemoteStore};
+use super::remote::{ObjectMeta, PutOpts, RemoteHealth, RemoteStore};
 use super::remote_object::{
     REMOTE_FOOTER_LEN, encode_remote_object_with_index, parse_remote_footer,
     parse_remote_object_key, remote_dataset_prefix, remote_object_key,
@@ -223,6 +223,35 @@ impl RemoteCatalog {
         Ok(s.chunks.get(&addr).copied())
     }
 
+    /// Every committed copy of `addr`, the preferred one first.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn locate_all(&self, addr: ChunkAddress) -> Result<Vec<RemoteChunkEntry>> {
+        let s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        let Some(&preferred) = s.chunks.get(&addr) else {
+            return Ok(Vec::new());
+        };
+        let mut out = vec![preferred];
+        for (&pack_id, pack) in &s.packs {
+            if pack_id == preferred.pack_id {
+                continue;
+            }
+            if let Some(&(_, offset, length)) = pack.chunks.iter().find(|c| c.0 == addr) {
+                out.push(RemoteChunkEntry {
+                    pack_id,
+                    offset,
+                    length,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// Looks up committed metadata for `pack_id`.
     ///
     /// # Errors
@@ -347,10 +376,10 @@ impl Default for RemoteTierConfig {
 
 /// Coordinates a [`RemoteStore`] with [`HealthGate`], [`RemoteCatalog`], and [`ChunkReadCache`].
 pub struct RemoteBridge {
-    store: Arc<dyn RemoteStore>,
-    health: HealthGate,
-    catalog: RemoteCatalog,
-    cache: ChunkReadCache,
+    pub(super) store: Arc<dyn RemoteStore>,
+    pub(super) health: HealthGate,
+    pub(super) catalog: RemoteCatalog,
+    pub(super) cache: ChunkReadCache,
     hydrate_local: bool,
     remote_op_lock: Arc<Mutex<()>>,
 }
@@ -464,6 +493,40 @@ impl RemoteBridge {
         pack_id: u64,
         pack_bytes: &[u8],
     ) -> Result<DrainedPack> {
+        self.upload_pack(dataset_id, pack_id, pack_bytes, false)?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    "remote object with this pack id holds different content (INV-5)",
+                )
+            })
+    }
+
+    /// Records an outage in the health gate and passes `res` on.
+    pub(super) fn observe<T>(&self, res: Result<T>) -> Result<T> {
+        if matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable) {
+            self.health.record_failure();
+        }
+        res
+    }
+
+    /// Uploads and verifies one pack. `Ok(None)` means that an object with this id already exists
+    /// and holds something else: it is left alone, because it may be the only copy of that, and
+    /// the caller must take another id.
+    ///
+    /// The whole object is read back and compared if `full` is set, or if the object was there
+    /// already: its size and footer say nothing about its body.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::upload_and_verify_pack`].
+    pub(super) fn upload_pack(
+        &self,
+        dataset_id: DatasetId,
+        pack_id: u64,
+        pack_bytes: &[u8],
+        full: bool,
+    ) -> Result<Option<DrainedPack>> {
         if !self.health.allow_request() {
             return Err(Error::new(
                 ErrorKind::Unavailable,
@@ -480,57 +543,60 @@ impl RemoteBridge {
         }
         let key = remote_object_key(dataset_id, pack_id);
 
-        match self.store.put_object(
+        let put = self.observe(self.store.put_object(
             &key,
             &nfro,
             PutOpts {
                 if_not_exists: true,
             },
-        ) {
-            Ok(_receipt) => {}
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                // Retry after a lost acknowledgement: proceed directly to full verification.
-            }
-            Err(e) if e.kind() == ErrorKind::Unavailable => {
-                self.health.record_failure();
-                return Err(e);
-            }
-            Err(e) => return Err(e),
-        }
-
-        // INV-5: post-upload verification (HEAD exact size + NFRO footer hash/pack_hash readback).
-        let head = match self.store.head_object(&key) {
-            Ok(h) => h,
-            Err(e) if e.kind() == ErrorKind::Unavailable => {
-                self.health.record_failure();
-                return Err(e);
-            }
+        ));
+        let existed = match put {
+            Ok(_receipt) => false,
+            // Retry after a lost acknowledgement, or a foreign object: verification tells.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => true,
             Err(e) => return Err(e),
         };
+
+        // INV-5: post-upload verification (HEAD exact size + readback).
+        let head: ObjectMeta = self.observe(self.store.head_object(&key))?;
         if head.size != nfro.len() as u64 {
+            if existed {
+                return Ok(None);
+            }
             return Err(Error::new(
                 ErrorKind::Corrupt,
                 "remote object size after upload disagrees with expected NFRO length (INV-5)",
             ));
         }
-        let footer_bytes = match self.store.get_range(&key, pack_len, REMOTE_FOOTER_LEN) {
-            Ok(b) => b,
-            Err(e) if e.kind() == ErrorKind::Unavailable => {
-                self.health.record_failure();
-                return Err(e);
+        if full || existed {
+            let mut same = self.observe(self.store.get_object(&key))? == nfro;
+            if !same {
+                // Rule out a transient bad read.
+                same = self.observe(self.store.get_object(&key))? == nfro;
             }
-            Err(e) => return Err(e),
-        };
-        let rf = parse_remote_footer(&footer_bytes)?;
-        if rf.dataset_id != dataset_id
-            || rf.pack_id != pack_id
-            || rf.pack_len != pack_len
-            || !ct_eq(&rf.pack_hash, &pack_hash)
-        {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "remote object footer verification failed after upload (INV-5/TM-RP-02)",
-            ));
+            if !same {
+                if existed {
+                    return Ok(None);
+                }
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "remote object does not read back as uploaded (INV-5)",
+                ));
+            }
+        } else {
+            let footer_bytes =
+                self.observe(self.store.get_range(&key, pack_len, REMOTE_FOOTER_LEN))?;
+            let rf = parse_remote_footer(&footer_bytes)?;
+            if rf.dataset_id != dataset_id
+                || rf.pack_id != pack_id
+                || rf.pack_len != pack_len
+                || !ct_eq(&rf.pack_hash, &pack_hash)
+            {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "remote object footer verification failed after upload (INV-5/TM-RP-02)",
+                ));
+            }
         }
 
         let chunks = idx
@@ -538,13 +604,13 @@ impl RemoteBridge {
             .map(|(addr, span)| (addr, span.offset, span.length))
             .collect();
         self.health.record_success();
-        Ok(DrainedPack {
+        Ok(Some(DrainedPack {
             pack_id,
             pack_len,
             pack_hash,
             etag: head.etag,
             chunks,
-        })
+        }))
     }
 
     /// Drains all sealed local packs not yet committed in [`RemoteCatalog`].
@@ -557,32 +623,47 @@ impl RemoteBridge {
     /// # Errors
     ///
     /// `Unavailable` if the remote tier is offline or suffers a transient upload/verify failure;
-    /// `Corrupt` if a local chunk is damaged, or if remote verification detects a mismatch or
-    /// rollback.
+    /// `Corrupt` if a local chunk is damaged, a quarantined pack was never drained, or remote
+    /// verification detects a mismatch or rollback. [`Self::drain_live_packs`] gets past damage
+    /// that has another verified copy.
     pub fn drain_sealed_packs<B: PackBackend>(
         &self,
         local: &LocalTier<B>,
         dataset_id: DatasetId,
     ) -> Result<Vec<DrainedPack>> {
+        // INV-5: what a quarantined pack holds is unknown, so without a catalog entry it may be
+        // the only copy of data this drain would acknowledge.
+        for q in local.quarantined_packs()? {
+            if !self.catalog.contains_pack(q.pack_id)? {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "a quarantined local pack was never drained; salvage it first (INV-5)",
+                ));
+            }
+        }
         let summaries = local.pack_summaries()?;
         let mut drained = Vec::new();
         for summary in summaries {
             let pid = summary.pack_id;
-            if self.catalog.contains_pack(pid)? {
+            // Skip packs whose chunks are all already durably indexed remotely: drained or hydrated.
+            let mut all_remote = !summary.chunks.is_empty();
+            for &(addr, _len) in &summary.chunks {
+                if !self.catalog.contains_chunk(addr)? {
+                    all_remote = false;
+                    break;
+                }
+            }
+            if all_remote {
                 continue;
             }
-            // Skip hydrated packs whose chunks are all already durably indexed remotely.
-            if !summary.chunks.is_empty() {
-                let mut all_remote = true;
-                for &(addr, _len) in &summary.chunks {
-                    if !self.catalog.contains_chunk(addr)? {
-                        all_remote = false;
-                        break;
-                    }
-                }
-                if all_remote {
+            if self.catalog.contains_pack(pid)? {
+                if summary.chunks.is_empty() {
                     continue;
                 }
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "local pack has the id of a different remote pack (INV-5)",
+                ));
             }
             let pack_bytes = local.read_raw_pack(pid)?;
             let rec = self.upload_and_verify_pack(dataset_id, pid, &pack_bytes)?;
@@ -594,8 +675,9 @@ impl RemoteBridge {
         Ok(drained)
     }
 
-    /// Fetches one chunk envelope from `local`, `cache`, or `remote` (ranged read + `INV-6`
-    /// BLAKE3 verification + optional local hydration + sequential prefetch).
+    /// Fetches one chunk envelope from `cache`, `local`, or `remote` (ranged read + `INV-6`
+    /// BLAKE3 verification + optional local hydration + sequential prefetch). A damaged copy falls
+    /// through to the next one.
     ///
     /// # Errors
     ///
@@ -608,14 +690,7 @@ impl RemoteBridge {
         addr: ChunkAddress,
         prefetch_addrs: &[ChunkAddress],
     ) -> Result<Vec<u8>> {
-        if let Some(cached) = self.cache.get(addr) {
-            if !ct_eq(chunk_address(&cached).as_bytes(), addr.as_bytes()) {
-                self.cache.evict(addr);
-                return Err(Error::new(
-                    ErrorKind::Corrupt,
-                    "cached chunk envelope BLAKE3 digest mismatch (INV-6)",
-                ));
-            }
+        if let Some(cached) = self.cached_verified(addr) {
             self.prefetch_best_effort(local, dataset_id, prefetch_addrs);
             return Ok(cached);
         }
@@ -639,19 +714,57 @@ impl RemoteBridge {
         Ok(env)
     }
 
-    /// Fetches and verifies one chunk envelope by BLAKE3 content address (`INV-6`).
+    /// The cached envelope of `addr` if it still matches its address; a damaged one is evicted.
+    pub(super) fn cached_verified(&self, addr: ChunkAddress) -> Option<Vec<u8>> {
+        let cached = self.cache.get(addr)?;
+        if ct_eq(chunk_address(&cached).as_bytes(), addr.as_bytes()) {
+            return Some(cached);
+        }
+        self.cache.evict(addr);
+        None
+    }
+
+    /// Fetches and verifies one chunk envelope by BLAKE3 content address (`INV-6`). If the copy in
+    /// one pack is damaged or missing, the other packs that list the address are tried.
     ///
     /// Note: byte-range reads verify `env.len() == len` and `BLAKE3(envelope) == addr` (blocking
     /// bit-flips, truncation, and wrong-chunk substitution) without incurring an extra `HEAD`
     /// round-trip per chunk. Full pack-level `NFRO` rollback checks (`dataset_id`, `pack_id`,
     /// `pack_len`, `pack_hash`, `etag`) are enforced by [`Self::verify_remote_pack`] (`TM-RP-02`).
-    fn fetch_remote_verified(&self, dataset_id: DatasetId, addr: ChunkAddress) -> Result<Vec<u8>> {
+    pub(super) fn fetch_remote_verified(
+        &self,
+        dataset_id: DatasetId,
+        addr: ChunkAddress,
+    ) -> Result<Vec<u8>> {
         let loc = self.catalog.locate_chunk(addr)?.ok_or_else(|| {
             Error::new(
                 ErrorKind::Corrupt,
                 "referenced chunk missing from both local tier and remote catalog (INV-3/INV-6)",
             )
         })?;
+        let first = match self.fetch_remote_at(dataset_id, addr, loc) {
+            Err(e) if e.kind() == ErrorKind::Corrupt => e,
+            res => return res,
+        };
+        for other in self.catalog.locate_all(addr)? {
+            if other == loc {
+                continue;
+            }
+            match self.fetch_remote_at(dataset_id, addr, other) {
+                Err(e) if e.kind() == ErrorKind::Corrupt => {}
+                res => return res,
+            }
+        }
+        Err(first)
+    }
+
+    /// Fetches the copy of `addr` at `loc` and verifies it. `Corrupt` covers a missing object.
+    pub(super) fn fetch_remote_at(
+        &self,
+        dataset_id: DatasetId,
+        addr: ChunkAddress,
+        loc: RemoteChunkEntry,
+    ) -> Result<Vec<u8>> {
         if !self.health.allow_request() {
             return Err(Error::new(
                 ErrorKind::Unavailable,

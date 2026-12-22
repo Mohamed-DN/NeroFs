@@ -15,6 +15,8 @@
 //! - [`cache`]: bounded deterministic `ChunkReadCache` with sequential prefetch tracking.
 //! - [`remote_tier`]: `HealthGate` offline mode, `RemoteCatalog`, and `RemoteBridge` (`INV-5`).
 //! - `damage` (feature `test-util`): the `T-K1` damage kinds applied to simulated packs and objects.
+//! - [`repair`], [`salvage`], [`remote_repair`]: restaging verified chunks out of damaged packs, on
+//!   either tier, into new ones (WP-2.5b).
 //! - [`gc`]: GC policy, monotonic grace-period tracker (`T-O6`), hold registry, and reports.
 
 pub mod cache;
@@ -26,9 +28,12 @@ pub mod manifest;
 pub mod pack;
 pub mod remote;
 pub mod remote_object;
+pub mod remote_repair;
 pub mod remote_tier;
+pub mod repair;
 #[cfg(feature = "s3")]
 pub mod s3;
+pub mod salvage;
 pub mod tier;
 
 pub use cache::{CacheStats, ChunkReadCache};
@@ -59,12 +64,15 @@ pub use remote_object::{
     RemoteObjectFooter, encode_remote_object, encode_remote_object_with_index, parse_remote_footer,
     parse_remote_object_key, remote_dataset_prefix, remote_object_key, verify_remote_object_bytes,
 };
+pub use remote_repair::{DrainOutcome, RemoteRepair, RemoteRepairSource};
 pub use remote_tier::{
     DEFAULT_OFFLINE_COOLDOWN, DrainedPack, HealthGate, RemoteBridge, RemoteCatalog,
     RemoteChunkEntry, RemoteTierConfig,
 };
+pub use repair::{LiveNow, NoRepairSource, PackEvacuation, RepairSource, RepairedPack};
 #[cfg(feature = "s3")]
 pub use s3::S3RemoteStore;
+pub use salvage::{SalvageScan, salvage_scan};
 pub use tier::{
     CompactedLocalPack, CompactionOutcome, FsPackBackend, LocalPackSummary, LocalTier, PackBackend,
     QuarantinedPack, ReadPath, SkippedPack,
