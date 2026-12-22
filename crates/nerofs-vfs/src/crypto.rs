@@ -190,6 +190,29 @@ impl DatasetCrypto {
             })
     }
 
+    /// The key epoch under which new data of `domain_id` is sealed: the highest registered one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::PermissionDenied`] if the domain has no key here, or [`ErrorKind::Io`]
+    /// if the lock is poisoned.
+    pub fn write_epoch(&self, domain_id: DomainId) -> Result<KeyEpoch> {
+        let map = self
+            .domains
+            .read()
+            .map_err(|_| Error::new(ErrorKind::Io, "domain key map lock poisoned"))?;
+        map.live
+            .range((domain_id, KeyEpoch::new(0))..=(domain_id, KeyEpoch::new(u32::MAX)))
+            .next_back()
+            .map(|(&(_, epoch), _)| epoch)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::PermissionDenied,
+                    "domain key not available (missing or erased)",
+                )
+            })
+    }
+
     /// Runs `f` with exclusive access to the injected RNG.
     ///
     /// # Errors
@@ -230,6 +253,8 @@ mod tests {
         let next = KeyEpoch::new(1);
         c.register_domain(DIR, KeyEpoch::INITIAL, &k_dir).unwrap();
         c.register_domain(DIR, next, &k_dir).unwrap();
+        assert_eq!(c.write_epoch(DIR).unwrap(), next);
+        assert_eq!(c.write_epoch(ROOT).unwrap(), KeyEpoch::INITIAL);
         let held = Arc::downgrade(&c.domain_subkeys(DIR, next).unwrap());
         assert!(held.upgrade().is_some());
         assert!(!c.is_domain_erased(DIR).unwrap());

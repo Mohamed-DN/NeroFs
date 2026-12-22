@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use nerofs_core::ErrorKind;
 use nerofs_core::durability::Durability;
-use nerofs_core::id::InodeId;
+use nerofs_core::id::{InodeId, Lsn};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::time::Clock;
 use nerofs_metadata::engine::{Commit, MetadataEngine, WriteTxn};
@@ -1128,7 +1128,7 @@ fn phase1_stamp_and_payload_v1_are_refused() {
     );
     // The record codec refuses payload version 1 of every kind and the stamp in INIT.
     for kind_id in record::KIND_INIT..=record::KIND_LINK {
-        let e = record::decode(kind_id, &[1, 0, 0, 0], None).unwrap_err();
+        let e = record::decode(kind_id, &[1, 0, 0, 0], Lsn::new(1), None).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{kind_id:#x}");
     }
 }
@@ -1416,7 +1416,6 @@ fn owner_override_lets_the_owner_write_a_read_only_file() {
 fn applying_every_record_twice_changes_nothing() {
     use std::ops::Bound;
 
-    use nerofs_core::id::Lsn;
     use nerofs_metadata::engine::ReadTxn;
     use nerofs_metadata::mem::MemEngine;
 
@@ -1440,7 +1439,7 @@ fn applying_every_record_twice_changes_nothing() {
             .replay_all(Lsn::new(1))
             .unwrap()
             .into_iter()
-            .map(|r| record::decode(r.kind, &r.payload, None).unwrap())
+            .map(|r| record::decode(r.kind, &r.payload, r.lsn, None).unwrap())
             .collect();
         let engine = MemEngine::new();
         let data = SimData::new();

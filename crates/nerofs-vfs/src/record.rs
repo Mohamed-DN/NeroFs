@@ -3,10 +3,11 @@
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
 //! VFS journal records (`plan/phase-2/WP-2.1b.md`, `ADR-0014` D3/D6/D10): payload version 3
-//! codec and the mapping from a record to its engine and data effects.
+//! (unencrypted) and 4 (encrypted) codec and the mapping from a record to its engine and data
+//! effects.
 //!
 //! Every payload begins with a 22-byte big-endian outer header:
-//! `version(1)=3 | flags(1) (bit 0 = encrypted) | domain_id[16] | key_epoch[4]`.
+//! `version(1)=3 or 4 | flags(1) (bit 0 = encrypted) | domain_id[16] | key_epoch[4]`.
 //!
 //! - When unencrypted (`flags == 0`), the body holds plaintext fields and `Write.data` is wrapped
 //!   in an unencrypted `NFCE` chunk envelope (`AeadAlg::None`).
@@ -14,31 +15,38 @@
 //!   parent's `K_d.name`), symlink targets are `NFDV`-sealed under `K_d.data`, metadata bodies are
 //!   `NFMV`-sealed under `K_ds.metadata`, and `Write.data` is sealed in an encrypted `NFCE` chunk
 //!   envelope (`AeadAlg::Aes256GcmHkdfSha256`) without double encryption.
+//! - Every encrypted record is sealed for one LSN: the associated data of its `NFMV` body holds the
+//!   kind, domain, epoch and LSN. The sealed metadata of a WRITE also holds the address of its data
+//!   envelope, which ties the data to the inode, offset, length and LSN (`ADR-0014` addendum A1).
+//!   The caller appends the payload with `append_at`, so the record gets that LSN or none.
 //!
-//! Payload versions 1 and 2 are refused with [`ErrorKind::UnsupportedFormat`] (`Q2-15`).
+//! Payload versions 1 and 2, and version 3 with the encrypted flag, are refused with
+//! [`ErrorKind::UnsupportedFormat`] (`Q2-15`).
 //!
 //! Kinds `0x0100..=0x01FF` belong to the VFS, with subranges reserved for later Phase 2 WPs
 //! (`PHASE-2-PLAN.md` Â§6 rule 1). An unknown kind in that range is
 //! [`ErrorKind::UnsupportedFormat`]; a kind outside it is [`ErrorKind::Corrupt`].
 
 use nerofs_core::crypto::{AeadAlg, SealChunkParams, open_chunk, seal_chunk};
-use nerofs_core::id::{DatasetId, DomainId, InodeId, KeyEpoch, Lsn};
+use nerofs_core::id::{ChunkAddress, DatasetId, DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::{Acl, MAX_ACL_BYTES};
 use nerofs_metadata::schema::{
     DomainRecord, FORMAT_RECORD_LEN, FileType, FormatRecord, INCOMPAT_ENCRYPTED_META,
     INCOMPAT_NAMES_ENCRYPTED, InodeRecord, MAX_SYMLINK_TARGET, MAX_XATTR_NAME_LEN,
-    MAX_XATTR_VALUE_LEN, ProfileRecord, RemotePackMeta, SCHEMA_FORMAT, SemanticProfile,
-    UNICODE_CASEFOLD_VERSION, XattrNamespace, XattrValue, canonical_xattr_name, fold_name_bytes,
-    open_domain_name, open_domain_symlink, open_domain_xattr, open_meta_value, seal_domain_name,
-    seal_domain_symlink, seal_domain_xattr, seal_meta_value,
+    MAX_XATTR_VALUE_LEN, NameBinding, ProfileRecord, RemotePackMeta, SCHEMA_FORMAT,
+    SemanticProfile, UNICODE_CASEFOLD_VERSION, XattrNamespace, XattrValue, canonical_xattr_name,
+    fold_name_bytes, open_domain_name, open_domain_symlink, open_domain_xattr, open_meta_value,
+    seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
 };
 
 use crate::crypto::DatasetCrypto;
 
-/// Payload version written and accepted by this codec (`WP-2.1b`).
+/// Payload version of unencrypted records (`WP-2.1b`).
 pub const PAYLOAD_VERSION: u8 = 3;
+/// Payload version of encrypted records: bound to the LSN, WRITE data to its metadata.
+pub const PAYLOAD_VERSION_ENCRYPTED: u8 = 4;
 /// Outer header size in bytes: `version(1) + flags(1) + domain_id(16) + key_epoch(4)`.
 pub const OUTER_HEADER_LEN: usize = 22;
 /// Outer header flag bit 0: payload uses schema v2 encryption (`NFMV`/`NFDV`/`NFCE`).
@@ -754,12 +762,13 @@ impl<'a> Reader<'a> {
 }
 
 /// AAD context key used when `NFMV`-wrapping a journal record metadata body.
-/// Binds `kind`, `domain_id`, and `key_epoch` from the 22-byte outer header.
-fn meta_aad_key(kind: u16, domain_id: DomainId, key_epoch: KeyEpoch) -> [u8; 22] {
-    let mut k = [0u8; 22];
+/// Binds `kind`, `domain_id`, and `key_epoch` from the outer header, and the record's `lsn`.
+fn meta_aad_key(kind: u16, domain_id: DomainId, key_epoch: KeyEpoch, lsn: Lsn) -> [u8; 30] {
+    let mut k = [0u8; 30];
     k[0..2].copy_from_slice(&kind.to_be_bytes());
     k[2..18].copy_from_slice(&domain_id.to_bytes());
     k[18..22].copy_from_slice(&key_epoch.to_be_bytes());
+    k[22..30].copy_from_slice(&lsn.get().to_be_bytes());
     k
 }
 
@@ -870,8 +879,9 @@ fn put_name_wire(
         None => put_name(out, name),
         Some(c) => {
             let sub = c.domain_subkeys(domain, epoch)?;
+            let binding = NameBinding::Record { parent };
             let sealed = c.with_rng(|rng| {
-                seal_domain_name(&sub.name, c.dataset_id(), domain, epoch, parent, name, rng)
+                seal_domain_name(&sub.name, c.dataset_id(), domain, epoch, binding, name, rng)
             })?;
             let len =
                 u16::try_from(sealed.len()).map_err(|_| corrupt("encrypted name too long"))?;
@@ -899,7 +909,8 @@ fn read_name_wire(
                 return Err(corrupt("encrypted name blob truncated"));
             };
             let sub = c.domain_subkeys(domain, ep)?;
-            let (_ep, pt) = open_domain_name(&sub.name, c.dataset_id(), domain, parent, sealed)?;
+            let binding = NameBinding::Record { parent };
+            let (_ep, pt) = open_domain_name(&sub.name, c.dataset_id(), domain, binding, sealed)?;
             Ok(pt)
         }
     }
@@ -930,15 +941,21 @@ fn read_acl(r: &mut Reader<'_>) -> Result<Acl> {
     )?)
 }
 
-/// Decodes the payload of a VFS record (payload version 3, `WP-2.1b`).
+/// Decodes the payload of the VFS record at `lsn` (payload version 3, or 4 when encrypted).
 ///
 /// # Errors
 ///
 /// [`ErrorKind::UnsupportedFormat`] for an unknown kind inside `0x0100..=0x01FF`, payload
-/// version other than 3, or unsupported INIT schema stamp.
+/// version other than the one of the record's encryption mode, or unsupported INIT schema stamp.
 /// [`ErrorKind::InvalidConfig`] when an encrypted payload is decoded without keys.
-/// [`ErrorKind::Corrupt`] for structural errors, downgrade attempts, or AEAD failures.
-pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Result<Record> {
+/// [`ErrorKind::Corrupt`] for structural errors, downgrade attempts, or AEAD failures,
+/// which include an encrypted record that was sealed for another LSN.
+pub fn decode(
+    kind: u16,
+    payload: &[u8],
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Record> {
     if !(KIND_RANGE_START..=KIND_RANGE_END).contains(&kind) {
         return Err(corrupt("record kind is not a VFS kind"));
     }
@@ -957,8 +974,14 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
     }
     let mut outer = Reader { buf: payload };
     let version = outer.u8()?;
-    if version != PAYLOAD_VERSION {
-        let msg = if version < PAYLOAD_VERSION {
+    let encrypted_format = outer.buf.first().is_some_and(|f| f & FLAG_ENCRYPTED != 0);
+    let expected = if encrypted_format {
+        PAYLOAD_VERSION_ENCRYPTED
+    } else {
+        PAYLOAD_VERSION
+    };
+    if version != expected {
+        let msg = if version < expected {
             "VFS record payload version is no longer supported; copy data out and recreate the dataset"
         } else {
             "unsupported VFS record payload version"
@@ -990,10 +1013,12 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
     }
 
     let record = if kind == KIND_WRITE {
-        Record::Write(decode_write_outer(outer.buf, domain_id, key_epoch, crypto)?)
+        Record::Write(decode_write_outer(
+            outer.buf, domain_id, key_epoch, lsn, crypto,
+        )?)
     } else {
         let body_bytes = if let Some(c) = crypto {
-            let aad_key = meta_aad_key(kind, domain_id, key_epoch);
+            let aad_key = meta_aad_key(kind, domain_id, key_epoch, lsn);
             open_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, outer.buf)?
         } else {
             outer.buf.to_vec()
@@ -1394,30 +1419,32 @@ fn decode_write_outer(
     buf: &[u8],
     domain_id: DomainId,
     key_epoch: KeyEpoch,
+    lsn: Lsn,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<Write> {
     const MAX_WRITE_ENVELOPE: usize = MAX_IO + 256;
     let mut outer = Reader { buf };
-    let (id, offset, inode, env_bytes) = if let Some(c) = crypto {
+    let (id, offset, inode, address, env_bytes) = if let Some(c) = crypto {
         let sealed_meta = read_bytes_u32(&mut outer, 64 * 1024, "WRITE metadata blob too large")?;
-        let aad_key = meta_aad_key(KIND_WRITE, domain_id, key_epoch);
+        let aad_key = meta_aad_key(KIND_WRITE, domain_id, key_epoch, lsn);
         let plain_meta =
             open_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, sealed_meta)?;
         let mut mr = Reader { buf: &plain_meta };
         let id = mr.id()?;
         let offset = mr.u64()?;
         let inode = mr.inode()?;
+        let address = ChunkAddress::from_bytes(mr.array()?);
         mr.finish()?;
         let env = read_bytes_u32(&mut outer, MAX_WRITE_ENVELOPE, "WRITE envelope too large")?;
         outer.finish()?;
-        (id, offset, inode, env)
+        (id, offset, inode, Some(address), env)
     } else {
         let id = outer.id()?;
         let offset = outer.u64()?;
         let inode = outer.inode()?;
         let env = read_bytes_u32(&mut outer, MAX_WRITE_ENVELOPE, "WRITE envelope too large")?;
         outer.finish()?;
-        (id, offset, inode, env)
+        (id, offset, inode, None, env)
     };
     let opened = if let Some(c) = crypto {
         let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
@@ -1425,7 +1452,7 @@ fn decode_write_outer(
             env_bytes,
             c.dataset_id(),
             inode.domain_id,
-            None,
+            address,
             None,
             Some(&sub),
         )?;
@@ -1997,12 +2024,15 @@ fn put_inode(out: &mut Vec<u8>, inode: &InodeRecord) -> Result<()> {
     Ok(())
 }
 
-/// Encodes a record as `(kind, payload)` using payload version 3 (`WP-2.1b`).
+/// Encodes a record as `(kind, payload)` for the journal position `lsn`.
+///
+/// An encrypted payload decodes only at `lsn`, so it must be written with the journal's
+/// `append_at`. An unencrypted payload does not depend on `lsn`.
 ///
 /// # Errors
 ///
 /// Validation errors, RNG errors, or AEAD errors.
-pub fn encode(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(u16, Vec<u8>)> {
+pub fn encode(record: &Record, lsn: Lsn, crypto: Option<&DatasetCrypto>) -> Result<(u16, Vec<u8>)> {
     validate(record)?;
     match record {
         Record::Init { format, .. } if format.is_encrypted() != crypto.is_some() => {
@@ -2019,16 +2049,24 @@ pub fn encode(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(u16, V
         }
         _ => {}
     }
-    encode_unchecked(record, crypto)
+    encode_unchecked(record, lsn, crypto)
 }
 
 /// The wire form without structural validation; tests use it to build payloads `decode` rejects.
 #[cfg_attr(not(test), allow(dead_code, reason = "used by record tests"))]
-fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(u16, Vec<u8>)> {
+fn encode_unchecked(
+    record: &Record,
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<(u16, Vec<u8>)> {
     let (domain_id, key_epoch) = record_domain_and_epoch(record);
-    let flags = if crypto.is_some() { FLAG_ENCRYPTED } else { 0 };
+    let (version, flags) = if crypto.is_some() {
+        (PAYLOAD_VERSION_ENCRYPTED, FLAG_ENCRYPTED)
+    } else {
+        (PAYLOAD_VERSION, 0)
+    };
     let mut outer = Vec::with_capacity(OUTER_HEADER_LEN + 128);
-    outer.push(PAYLOAD_VERSION);
+    outer.push(version);
     outer.push(flags);
     outer.extend_from_slice(&domain_id.to_bytes());
     outer.extend_from_slice(&key_epoch.to_be_bytes());
@@ -2039,14 +2077,9 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
         meta.extend_from_slice(&e.offset.to_be_bytes());
         put_inode(&mut meta, &e.inode)?;
         let env_bytes = if let Some(c) = crypto {
-            let aad_key = meta_aad_key(KIND_WRITE, domain_id, key_epoch);
-            let sealed_meta = c.with_rng(|rng| {
-                seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, &meta, rng)
-            })?;
-            put_bytes_u32(&mut outer, &sealed_meta)?;
             let sub = c.domain_subkeys(e.inode.domain_id, e.inode.key_epoch)?;
-            c.with_rng(|rng| {
-                let (env, _addr, _tag) = seal_chunk(
+            let (env, address, _tag) = c.with_rng(|rng| {
+                seal_chunk(
                     SealChunkParams {
                         dataset_id: c.dataset_id(),
                         domain_id: e.inode.domain_id,
@@ -2057,9 +2090,15 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
                     },
                     &e.data,
                     rng,
-                )?;
-                Ok(env)
-            })?
+                )
+            })?;
+            meta.extend_from_slice(address.as_bytes());
+            let aad_key = meta_aad_key(KIND_WRITE, domain_id, key_epoch, lsn);
+            let sealed_meta = c.with_rng(|rng| {
+                seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, &meta, rng)
+            })?;
+            put_bytes_u32(&mut outer, &sealed_meta)?;
+            env
         } else {
             outer.extend_from_slice(&meta);
             #[derive(Debug)]
@@ -2365,7 +2404,7 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
     };
 
     if let Some(c) = crypto {
-        let aad_key = meta_aad_key(kind, domain_id, key_epoch);
+        let aad_key = meta_aad_key(kind, domain_id, key_epoch, lsn);
         let sealed = c.with_rng(|rng| {
             seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, &body, rng)
         })?;
@@ -2772,6 +2811,16 @@ mod tests {
     const DOM: DomainId = DomainId::from_bytes([0x44; 16]);
     const DS: DatasetId = DatasetId::from_bytes([0x11; 16]);
 
+    const LSN: Lsn = Lsn::new(7);
+
+    fn encode(r: &Record, c: Option<&DatasetCrypto>) -> Result<(u16, Vec<u8>)> {
+        super::encode(r, LSN, c)
+    }
+
+    fn decode(kind: u16, payload: &[u8], c: Option<&DatasetCrypto>) -> Result<Record> {
+        super::decode(kind, payload, LSN, c)
+    }
+
     fn id(n: u64) -> InodeId {
         InodeId::new(n).unwrap()
     }
@@ -2967,7 +3016,7 @@ mod tests {
     fn acl_records_refuse_contradictions() {
         let refused = |rec: &Record| {
             assert_eq!(encode(rec, None).unwrap_err().kind(), ErrorKind::Corrupt);
-            let (k, p) = encode_unchecked(rec, None).unwrap();
+            let (k, p) = encode_unchecked(rec, LSN, None).unwrap();
             assert_eq!(decode(k, &p, None).unwrap_err().kind(), ErrorKind::Corrupt);
         };
         // The image mode is not the ACL's summary (PC-40).
@@ -3049,8 +3098,12 @@ mod tests {
             let crypto = encrypted.then(|| make_crypto(0x101));
             for rec in all_variants(encrypted) {
                 let (k, payload) = encode(&rec, crypto.as_ref()).unwrap();
-                assert_eq!(payload[0], PAYLOAD_VERSION);
-                assert_eq!(payload[1], if encrypted { FLAG_ENCRYPTED } else { 0 });
+                let (version, flags) = if encrypted {
+                    (PAYLOAD_VERSION_ENCRYPTED, FLAG_ENCRYPTED)
+                } else {
+                    (PAYLOAD_VERSION, 0)
+                };
+                assert_eq!(payload[..2], [version, flags]);
                 let decoded = decode(k, &payload, crypto.as_ref()).unwrap();
                 assert_eq!(decoded, rec, "encrypted={encrypted} kind={k:#x}");
             }
@@ -3213,6 +3266,83 @@ mod tests {
             nerofs_journal::format::decode_record(nerofs_journal::format::SegmentTag::NONE, &frame),
             nerofs_journal::format::Decoded::Invalid(_)
         ));
+    }
+
+    #[test]
+    fn encrypted_records_open_only_at_their_lsn() {
+        let crypto = make_crypto(0x31);
+        let c = Some(&crypto);
+        for rec in all_variants(true) {
+            let (k, payload) = encode(&rec, c).unwrap();
+            for other in [LSN.get() - 1, LSN.get() + 1, 0] {
+                let err = super::decode(k, &payload, Lsn::new(other), c).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::Corrupt, "kind {k:#x} at {other}");
+            }
+        }
+        // Unencrypted payloads do not depend on the LSN.
+        for rec in all_variants(false) {
+            let (k, payload) = encode(&rec, None).unwrap();
+            let moved = super::encode(&rec, Lsn::new(99), None).unwrap();
+            assert_eq!(moved, (k, payload.clone()));
+            assert_eq!(super::decode(k, &payload, Lsn::new(99), None).unwrap(), rec);
+        }
+    }
+
+    #[test]
+    fn encrypted_write_layout_and_binding() {
+        let crypto = make_crypto(0x32);
+        let c = Some(&crypto);
+        let write = |ino, offset, data: &[u8]| {
+            let rec = Record::Write(Write {
+                id: id(ino),
+                offset,
+                inode: file(64, 1, 2),
+                data: data.to_vec(),
+            });
+            encode(&rec, c).unwrap().1
+        };
+        let split = |p: &[u8]| {
+            let len = u32::from_be_bytes(p[22..26].try_into().unwrap()) as usize;
+            (p[..26 + len].to_vec(), p[26 + len..].to_vec())
+        };
+        let (meta, data) = split(&write(2, 0, b"same length"));
+        // The documented layout: payload version 4, `NFMV` with kind, domain, epoch and LSN as the
+        // key, and `inode id | offset | image | BLAKE3(envelope)` inside.
+        assert_eq!(meta[..2], [4, 1]);
+        let mut aad_key = Vec::new();
+        aad_key.extend_from_slice(&KIND_WRITE.to_be_bytes());
+        aad_key.extend_from_slice(&DOM.to_bytes());
+        aad_key.extend_from_slice(&0u32.to_be_bytes());
+        aad_key.extend_from_slice(&LSN.get().to_be_bytes());
+        let plain = open_meta_value(crypto.dataset_subkeys(), DS, &aad_key, &meta[26..]).unwrap();
+        assert_eq!(plain[..8], 2u64.to_be_bytes());
+        assert_eq!(plain[8..16], 0u64.to_be_bytes());
+        let address = nerofs_core::crypto::chunk_address(&data[4..]);
+        assert_eq!(&plain[plain.len() - 32..], address.as_bytes());
+        assert_eq!(plain.len(), 16 + 2 + file(64, 1, 2).encode().len() + 32);
+        // At one LSN, only the data that was logged for this inode and offset is accepted.
+        assert!(decode(KIND_WRITE, &[meta.clone(), data].concat(), c).is_ok());
+        for other in [
+            write(2, 0, b"SAME LENGTH"),
+            write(3, 0, b"same length"),
+            write(2, 8, b"same length"),
+            write(2, 0, b"shorter"),
+        ] {
+            let mixed = [meta.clone(), split(&other).1].concat();
+            let err = decode(KIND_WRITE, &mixed, c).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corrupt);
+        }
+    }
+
+    #[test]
+    fn encrypted_payload_version_3_is_refused() {
+        let crypto = make_crypto(0x33);
+        for rec in all_variants(true) {
+            let (k, mut payload) = encode(&rec, Some(&crypto)).unwrap();
+            payload[0] = PAYLOAD_VERSION;
+            let err = decode(k, &payload, Some(&crypto)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::UnsupportedFormat);
+        }
     }
 
     #[test]
