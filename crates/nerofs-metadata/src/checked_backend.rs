@@ -1116,10 +1116,10 @@ pub(crate) mod testing {
                 "injected panic"
             );
             self.file.read(offset, out)?;
-            let flip =
-                self.faults
-                    .flip_reads
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            let flip = self
+                .faults
+                .flip_reads
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
             if flip.is_ok()
                 && let Some(b) = out.first_mut()
             {
