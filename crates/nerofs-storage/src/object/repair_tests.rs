@@ -805,3 +805,46 @@ fn remote_outage_pauses_scrub_without_findings() {
         assert_eq!(found[0].verdict, ScrubVerdict::Damaged);
     }
 }
+
+#[test]
+fn catalog_record_is_rebuilt_from_a_verified_object_only() {
+    let all = items(31, 4);
+    let packs = SimObject::new();
+    let remote = SimRemote::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+    let br = bridge(&remote);
+    drain_all(&br, &tier);
+    let committed = br.catalog().get_pack(id).unwrap().unwrap();
+    let mut rebuilt = br.rebuild_catalog_record(DS, id).unwrap();
+    rebuilt.chunks.sort_unstable();
+    let mut want = committed.clone();
+    want.chunks.sort_unstable();
+    assert_eq!(rebuilt, want);
+
+    let key = remote_object_key(DS, id);
+    let kind = || br.rebuild_catalog_record(DS, id).unwrap_err().kind();
+    remote.set_offline(true).unwrap();
+    assert_eq!(kind(), ErrorKind::Unavailable);
+    remote.set_offline(false).unwrap();
+    // One bad envelope: its address would be listed for bytes that are something else.
+    remote
+        .corrupt_current_byte(&key, PACK_HEADER_LEN + 90, 1)
+        .unwrap();
+    assert_eq!(kind(), ErrorKind::Corrupt);
+    remote.delete_raw(&key).unwrap();
+    assert_eq!(kind(), ErrorKind::Corrupt);
+}
+
+#[test]
+fn a_repair_hold_does_not_count_as_a_reference() {
+    let holds = Arc::new(super::gc::GcHolds::new());
+    let a = ChunkAddress::from_bytes([1; 32]);
+    let b = ChunkAddress::from_bytes([2; 32]);
+    let _repair = holds
+        .pin_repair(BTreeSet::from([a]), BTreeSet::from([1]))
+        .unwrap();
+    let _carve = holds.pin_carve_chunks(BTreeSet::from([b]));
+    assert_eq!(holds.snapshot_held_chunks(), BTreeSet::from([a, b]));
+    assert_eq!(holds.snapshot_referenced_chunks(), BTreeSet::from([b]));
+}

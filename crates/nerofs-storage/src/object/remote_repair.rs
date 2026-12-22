@@ -102,6 +102,24 @@ pub(super) fn check_object(dataset_id: DatasetId, meta: &DrainedPack, bytes: &[u
     Ok(())
 }
 
+/// The catalog record that a remote object describes, without its ETag.
+fn record_of(dataset_id: DatasetId, pack_id: u64, bytes: &[u8]) -> Result<DrainedPack> {
+    let (footer, _hdr, _ftr, idx) =
+        verify_remote_object_bytes(bytes, Some(dataset_id), Some(pack_id), None)?;
+    let meta = DrainedPack {
+        pack_id,
+        pack_len: footer.pack_len,
+        pack_hash: footer.pack_hash,
+        etag: String::new(),
+        chunks: idx
+            .into_iter()
+            .map(|(address, span)| (address, span.offset, span.length))
+            .collect(),
+    };
+    check_object(dataset_id, &meta, bytes)?;
+    Ok(meta)
+}
+
 impl RemoteBridge {
     /// The remote tier as a source for [`LocalTier::evacuate_pack`] and
     /// [`LocalTier::salvage_pack`].
@@ -231,6 +249,48 @@ impl RemoteBridge {
             out.removed.push(pack_id);
         }
         Ok(out)
+    }
+
+    /// Rebuilds the catalog record of a committed pack from its remote object, which is read in full
+    /// and verified down to every envelope.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` if the object is damaged or missing, confirmed by a second read, and `Io` if the two
+    /// reads differed; `Unavailable` if the remote tier is offline; other store errors.
+    pub fn rebuild_catalog_record(
+        &self,
+        dataset_id: DatasetId,
+        pack_id: u64,
+    ) -> Result<DrainedPack> {
+        let first = self.read_object(dataset_id, pack_id)?;
+        let head = self.observe(
+            self.store
+                .head_object(&remote_object_key(dataset_id, pack_id)),
+        );
+        let parsed = first
+            .as_ref()
+            .map_err(|e| Error::new(e.kind(), "remote object of the catalog record is missing"))
+            .and_then(|bytes| record_of(dataset_id, pack_id, bytes));
+        match (parsed, head) {
+            (_, Err(e)) if !is_remote_damage(e.kind()) => Err(e),
+            (Ok(mut meta), Ok(head)) => {
+                meta.etag = head.etag;
+                self.health.record_success();
+                Ok(meta)
+            }
+            _ => {
+                let second = self.read_object(dataset_id, pack_id)?;
+                Err(if same_reading(&first, &second) {
+                    Error::new(
+                        ErrorKind::Corrupt,
+                        "remote object cannot provide its catalog record",
+                    )
+                } else {
+                    Error::new(ErrorKind::Io, "two reads of the remote object differ")
+                })
+            }
+        }
     }
 
     /// Full GET. The outer error is a failure that says nothing about the object.

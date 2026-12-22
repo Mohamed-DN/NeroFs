@@ -180,6 +180,17 @@ impl GcHolds {
     /// Returns the union of all chunks currently pinned by any hold.
     #[must_use]
     pub fn snapshot_held_chunks(&self) -> BTreeSet<ChunkAddress> {
+        self.held_chunks(true)
+    }
+
+    /// As [`Self::snapshot_held_chunks`] without the holds of repairs. A repair asks this whether a
+    /// chunk is still needed: its own hold must not answer yes.
+    #[must_use]
+    pub fn snapshot_referenced_chunks(&self) -> BTreeSet<ChunkAddress> {
+        self.held_chunks(false)
+    }
+
+    fn held_chunks(&self, with_repairs: bool) -> BTreeSet<ChunkAddress> {
         let mut out = BTreeSet::new();
         if let Ok(s) = self.state.lock() {
             for set in s.open_unlinked.values() {
@@ -191,7 +202,7 @@ impl GcHolds {
             for set in s.carve_chunks.values() {
                 out.extend(set.iter().copied());
             }
-            for (set, _) in s.repairs.values() {
+            for (set, _) in s.repairs.values().filter(|_| with_repairs) {
                 out.extend(set.iter().copied());
             }
         }
