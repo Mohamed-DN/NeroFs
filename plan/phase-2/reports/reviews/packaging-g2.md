@@ -19,7 +19,7 @@
 
 ## Still open, outside this change
 
-- `serve` has the weakness of N-1 when the data disk is missing after a crash. The unit waits for
-  mounts in `/etc/fstab` and `docs/OPERATIONS.md` §5.2 warns about it; the fix (an owner marker in the
-  data directory) is tracked with the security work.
+- `serve` had the weakness of N-1 when the data disk is missing after a crash. Closed by the owner
+  marker of the security hardening (PR 8), which this branch now contains; a start with all three
+  directories on missing disks still cannot be noticed (`docs/OPERATIONS.md` §5.2).
 - `verify-copy` recognises a live dataset only by a configuration with a listener.

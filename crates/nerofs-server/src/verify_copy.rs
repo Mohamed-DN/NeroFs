@@ -27,6 +27,7 @@ use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use nerofs_vfs::FileType;
 
 use crate::datasets::{DATASET_ID_FILE, OpenDataset, RealVfs};
+use crate::hardening::dirty_files_per_dataset;
 
 /// Most damaged paths listed per dataset; the rest are only counted.
 const MAX_LISTED: usize = 20;
@@ -65,7 +66,7 @@ pub fn verify_copies(config: &Config) -> Result<Vec<VerifyReport>> {
     let mut reports = Vec::new();
     for cfg in &config.datasets {
         require_existing(cfg)?;
-        let dataset = OpenDataset::open(cfg, &backend)?;
+        let dataset = OpenDataset::open(cfg, &backend, dirty_files_per_dataset(config))?;
         let mut report = VerifyReport {
             dataset: cfg.name.clone(),
             files: 0,

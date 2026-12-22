@@ -39,7 +39,7 @@ const KV: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const LSN_KEY: &str = "applied_lsn";
 const FORMAT_KEY: &str = "format";
-/// Name of the engine's file inside the metadata directory.
+/// File name of the database inside the metadata directory.
 pub const FILE_NAME: &str = "metadata.redb";
 
 /// Format of the redb engine layout (two tables, keys above).

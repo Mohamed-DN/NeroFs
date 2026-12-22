@@ -7,7 +7,7 @@
 //! Pure and deterministic: zero I/O, zero `unsafe`, all randomness flows through the injected
 //! [`Rng`]. Unwrapped keys live only in memory inside `zeroize`-on-drop wrappers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -19,13 +19,19 @@ use nerofs_core::id::{DatasetId, DomainId, KeyEpoch};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 
+/// Live domain subkeys and the domains whose keys were erased.
+struct DomainKeys {
+    live: BTreeMap<(DomainId, KeyEpoch), Arc<DomainSubkeys>>,
+    erased: BTreeSet<DomainId>,
+}
+
 /// In-memory key context shared by a dataset's VFS, overlay, applier, and journal record codec.
 pub struct DatasetCrypto {
     dataset_id: DatasetId,
     default_domain: DomainId,
     default_epoch: KeyEpoch,
     dataset_subkeys: DatasetSubkeys,
-    domains: RwLock<BTreeMap<(DomainId, KeyEpoch), Arc<DomainSubkeys>>>,
+    domains: RwLock<DomainKeys>,
     rng: Mutex<Box<dyn Rng>>,
 }
 
@@ -65,7 +71,10 @@ impl DatasetCrypto {
             default_domain,
             default_epoch: KeyEpoch::INITIAL,
             dataset_subkeys,
-            domains: RwLock::new(map),
+            domains: RwLock::new(DomainKeys {
+                live: map,
+                erased: BTreeSet::new(),
+            }),
             rng: Mutex::new(rng),
         })
     }
@@ -98,7 +107,8 @@ impl DatasetCrypto {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Io`] on derivation failure or poisoned lock.
+    /// Returns [`ErrorKind::PermissionDenied`] if the domain was erased (see
+    /// [`Self::erase_domain_keys`]), or [`ErrorKind::Io`] on derivation failure or poisoned lock.
     pub fn register_domain(
         &self,
         domain_id: DomainId,
@@ -110,8 +120,48 @@ impl DatasetCrypto {
             .domains
             .write()
             .map_err(|_| Error::new(ErrorKind::Io, "domain key map lock poisoned"))?;
-        map.insert((domain_id, key_epoch), subkeys);
+        if map.erased.contains(&domain_id) {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "domain was erased; its key cannot be registered again",
+            ));
+        }
+        map.live.insert((domain_id, key_epoch), subkeys);
         Ok(())
+    }
+
+    /// Drops every subkey of `domains` and marks them erased, for the lifetime of this context
+    /// (ADR-0014 D7 `KeysDeleted`).
+    ///
+    /// Also used at open for every domain the key store has tombstoned. The key bytes are zeroized
+    /// when the last [`Arc`] goes: an operation already holding subkeys can still finish, so the
+    /// caller must stop new operations on these domains first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Io`] if the lock is poisoned.
+    pub fn erase_domain_keys(&self, domains: &[DomainId]) -> Result<()> {
+        let mut map = self
+            .domains
+            .write()
+            .map_err(|_| Error::new(ErrorKind::Io, "domain key map lock poisoned"))?;
+        map.erased.extend(domains.iter().copied());
+        let DomainKeys { live, erased } = &mut *map;
+        live.retain(|(domain, _), _| !erased.contains(domain));
+        Ok(())
+    }
+
+    /// Whether the key of `domain_id` was erased, as opposed to merely not registered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Io`] if the lock is poisoned.
+    pub fn is_domain_erased(&self, domain_id: DomainId) -> Result<bool> {
+        let map = self
+            .domains
+            .read()
+            .map_err(|_| Error::new(ErrorKind::Io, "domain key map lock poisoned"))?;
+        Ok(map.erased.contains(&domain_id))
     }
 
     /// Looks up derived subkeys for `(domain_id, key_epoch)`.
@@ -129,12 +179,15 @@ impl DatasetCrypto {
             .domains
             .read()
             .map_err(|_| Error::new(ErrorKind::Io, "domain key map lock poisoned"))?;
-        map.get(&(domain_id, key_epoch)).cloned().ok_or_else(|| {
-            Error::new(
-                ErrorKind::PermissionDenied,
-                "domain key not available (missing or erased)",
-            )
-        })
+        map.live
+            .get(&(domain_id, key_epoch))
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::PermissionDenied,
+                    "domain key not available (missing or erased)",
+                )
+            })
     }
 
     /// Runs `f` with exclusive access to the injected RNG.
@@ -148,5 +201,53 @@ impl DatasetCrypto {
             .lock()
             .map_err(|_| Error::new(ErrorKind::Io, "dataset crypto RNG lock poisoned"))?;
         f(&mut **guard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nerofs_core::rand::SeededRng;
+
+    use super::*;
+
+    const ROOT: DomainId = DomainId::from_bytes([1; 16]);
+    const DIR: DomainId = DomainId::from_bytes([2; 16]);
+
+    #[test]
+    fn erased_domain_keys_are_dropped_and_stay_out() {
+        let mut rng = SeededRng::new(1);
+        let k_ds = DatasetKey::random(&mut rng).unwrap();
+        let k_root = DomainKey::random(&mut rng).unwrap();
+        let k_dir = DomainKey::random(&mut rng).unwrap();
+        let c = DatasetCrypto::new_single_domain(
+            DatasetId::from_bytes([9; 16]),
+            ROOT,
+            &k_ds,
+            &k_root,
+            Box::new(SeededRng::new(2)),
+        )
+        .unwrap();
+        let next = KeyEpoch::new(1);
+        c.register_domain(DIR, KeyEpoch::INITIAL, &k_dir).unwrap();
+        c.register_domain(DIR, next, &k_dir).unwrap();
+        let held = Arc::downgrade(&c.domain_subkeys(DIR, next).unwrap());
+        assert!(held.upgrade().is_some());
+        assert!(!c.is_domain_erased(DIR).unwrap());
+
+        c.erase_domain_keys(&[DIR]).unwrap();
+        assert!(held.upgrade().is_none(), "the subkeys must be dropped");
+        for epoch in [KeyEpoch::INITIAL, next] {
+            assert_eq!(
+                c.domain_subkeys(DIR, epoch).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+        assert!(c.is_domain_erased(DIR).unwrap());
+        assert_eq!(
+            c.register_domain(DIR, next, &k_dir).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(!c.is_domain_erased(ROOT).unwrap());
+        assert!(c.domain_subkeys(ROOT, KeyEpoch::INITIAL).is_ok());
     }
 }

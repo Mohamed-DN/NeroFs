@@ -139,6 +139,10 @@ sudo mkdir -p /mnt/share
 sudo mount -t nfs -o vers=3,proto=tcp,nolock,port=2049,mountport=2049 192.0.2.10:/share /mnt/share
 ```
 
+An export accepts only clients that connect from a port below 1024 (`require_reserved_port`). Linux does
+that by default. For clients that cannot, and for `all_squash`, which gives every client user the same
+identity, see the [export options](CONFIGURATION.md).
+
 **Not selectable from the server yet:** encryption, object mode and the S3 remote tier. They exist in
 the code, but no configuration key turns them on. This guide and `CONFIGURATION.md` will describe
 them when one does.
@@ -164,9 +168,10 @@ it stops trying, and `systemctl reset-failed nerofs` lets you start again.
 List the disks in `/etc/fstab`, mounted at `/var/lib/nerofs/journal`, `/var/lib/nerofs/metadata` and `/var/lib/nerofs/data`
 (ext4 or XFS), and keep the datasets one level below, as in section 4. The service waits for mounts
 that are in `/etc/fstab` and does not start without them. **It cannot know about a disk you mount by
-hand:** it would start on the empty directory below, create new, empty datasets there, or lose the
-last writes before a crash by replaying them into the wrong place. If a disk is missing, mount it
-before you start anything. The mounted directories must let `nerofs` in:
+hand.** If only the data disk is missing, the server refuses to start, because the file `.nerofs-dataset`
+that marks a data directory as its own is not there. If all three directories are on missing disks it
+notices nothing and creates new, empty datasets on the directories below. If a disk is missing, mount
+it before you start anything. The mounted directories must let `nerofs` in:
 
 ```sh
 sudo chown nerofs: /var/lib/nerofs/{journal,metadata,data}

@@ -39,7 +39,7 @@ fn dataset(root: &Path) -> Config {
     let config = config(root);
     let backend: Arc<dyn IoBackend> =
         Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
-    let d = OpenDataset::open(&config.datasets[0], &backend).unwrap();
+    let d = OpenDataset::open(&config.datasets[0], &backend, 64).unwrap();
     let p = Principal::root();
     let dir = d.vfs().mkdir(&p, InodeId::ROOT, b"dir", 0o755).unwrap().ino;
     for i in 0..600 {
@@ -114,12 +114,19 @@ fn missing_and_short_data_files_are_named() {
 fn an_empty_data_directory_is_all_damage() {
     let t = tempfile::tempdir().unwrap();
     let config = dataset(t.path());
-    for shard in std::fs::read_dir(t.path().join("d")).unwrap() {
-        std::fs::remove_dir_all(shard.unwrap().path()).unwrap();
+    let owner = t.path().join("d/.nerofs-dataset");
+    for entry in std::fs::read_dir(t.path().join("d")).unwrap() {
+        let path = entry.unwrap().path();
+        if path != owner {
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
     let reports = verify_copies(&config).unwrap();
     assert_eq!(reports[0].damaged, 600);
     assert_eq!(reports[0].listed.len(), 20);
+    // Without its owner file it is not the data directory of this dataset at all.
+    std::fs::remove_file(owner).unwrap();
+    assert!(verify_copies(&config).is_err());
 }
 
 #[test]
