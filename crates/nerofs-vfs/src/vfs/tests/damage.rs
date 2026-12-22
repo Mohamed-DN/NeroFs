@@ -1070,8 +1070,11 @@ fn many_small_edits_beside_a_damaged_chunk_do_not_fill_the_tier() {
                 .unwrap();
             want[at..at + data.len()].copy_from_slice(data);
         };
-        put(&v, &mut want, 0, &noise(3, LEN));
-        flush(&v).unwrap();
+        // The first bytes are one chunk, alone in its pack.
+        for range in [0..VICTIM_LEN, VICTIM_LEN..LEN] {
+            put(&v, &mut want, range.start, &noise(3, LEN)[range]);
+            flush(&v).unwrap();
+        }
         let first = s.packs.list_packs().unwrap()[0];
         s.flip(first);
         let stored = || -> u64 {

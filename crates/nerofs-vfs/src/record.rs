@@ -1306,7 +1306,6 @@ pub fn decode(
     Ok(record)
 }
 
-/// INIT carries the dataset id (16), schema stamp (26), and default domain id (16).
 /// Whether a record of `kind` may be wrapped in [`Record::Charged`]: it touches inodes.
 const fn is_chargeable_kind(kind: u16) -> bool {
     matches!(
@@ -1356,6 +1355,7 @@ fn put_format(body: &mut Vec<u8>, format: &FormatRecord) {
     body.extend_from_slice(&format.default_domain.to_bytes());
 }
 
+/// Reads what [`put_format`] writes: dataset id (16), schema stamp (26), default domain id (16).
 fn decode_format(r: &mut Reader<'_>) -> Result<FormatRecord> {
     let dataset = r.array::<16>()?;
     let stamp = r.array::<26>()?;
