@@ -272,7 +272,8 @@ finish; nothing more is read or answered, and answers not yet delivered are thro
 refused.
 
 The node may start after NeroFS and restart at any time: the zone's listeners open within about 2 s of its interface
-being there (with `port = 0` it must be there first). Programs on the NeroFS host itself are refused in this zone.
+being there (with `port = 0` it must be there first). Programs on the NeroFS host itself
+that use its listening address are refused in this zone.
 A device is one person: whoever can use its network, any account on it, acts as them. A server or a shared device
 has no person and cannot connect in this zone.
 

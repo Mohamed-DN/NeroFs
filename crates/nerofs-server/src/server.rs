@@ -292,6 +292,7 @@ fn bind(
         max_connections = l.max_connections,
         max_connections_per_peer = l.max_connections_per_peer,
         pre_auth_idle_timeout_secs = l.pre_auth_idle_timeout_secs,
+        open = socket.is_open(),
         "listening"
     );
     if l.allow_remote && !nerofs_core::net::canonical(l.address).is_loopback() {

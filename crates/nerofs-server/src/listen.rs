@@ -36,6 +36,8 @@ struct Bound {
     index: u32,
     /// Kept here, not in the future of `accept`, which is dropped each time a connection ends.
     next_check: Instant,
+    /// The last failure to open that was logged: each one is told once, not every two seconds.
+    told: Option<io::ErrorKind>,
 }
 
 impl Bound {
@@ -71,6 +73,7 @@ impl ListenSocket {
             name,
             index,
             next_check: Instant::now(),
+            told: None,
         };
         bound.check_later();
         Ok(Self {
@@ -86,6 +89,11 @@ impl ListenSocket {
     /// The address asked for, with the port the system chose if that was left to it.
     pub(crate) fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Whether the socket is open; otherwise it waits for its interface.
+    pub(crate) fn is_open(&self) -> bool {
+        self.tcp.is_some()
     }
 
     /// The next connection. Cancel safe, like `TcpListener::accept`.
@@ -123,11 +131,14 @@ impl ListenSocket {
             match open(self.address, Some(&bound.name)) {
                 Ok(tcp) => {
                     bound.index = index;
+                    bound.told = None;
                     self.tcp = Some(tcp);
                     tracing::info!(listener, interface = %bound.name, address = %self.address, "listening on the interface");
                 }
+                Err(e) if not_there_yet(&e) || bound.told == Some(e.kind()) => {}
                 Err(e) => {
-                    tracing::debug!(listener, interface = %bound.name, error = %e, "not listening yet");
+                    bound.told = Some(e.kind());
+                    tracing::error!(listener, interface = %bound.name, address = %self.address, error = %e, "the listener cannot open; trying again every 2 s");
                 }
             }
         }
