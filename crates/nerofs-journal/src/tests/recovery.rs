@@ -555,3 +555,99 @@ fn an_empty_version_2_segment_is_replaced_before_it_takes_a_record() {
         assert_eq!(open_sim(&dir, lsn).last_lsn(), lsn);
     }
 }
+
+/// First LSN of a segment, from its name.
+fn first_of(name: &str) -> u64 {
+    name.trim_start_matches(|c: char| !c.is_ascii_digit())
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap()
+}
+
+/// Every way a sealed segment can be bad: a record, the header, a cut at any place, a lost file.
+fn ruin(dir: &SimDir, name: &str, how: usize) {
+    let bytes = dir.durable_bytes(name).unwrap().unwrap();
+    match how {
+        0 => {
+            let mut b = bytes;
+            let at = b.len() - 3;
+            b[at] ^= 1;
+            dir.put_durable(name, b).unwrap();
+        }
+        1 => {
+            let mut b = bytes;
+            b[1] ^= 1;
+            dir.put_durable(name, b).unwrap();
+        }
+        2 => dir
+            .put_durable(name, bytes[..bytes.len() / 2].to_vec())
+            .unwrap(),
+        3 => dir.put_durable(name, Vec::new()).unwrap(),
+        _ => {
+            dir.remove(name).unwrap();
+            dir.sync_dir().unwrap();
+        }
+    }
+}
+
+#[test]
+fn damage_in_covered_segments_is_retired_and_reported() {
+    for how in 0..5 {
+        let (dir, names) = filled(90);
+        assert!(names.len() >= 4, "{names:?}");
+        ruin(&dir, &names[1], how);
+        let end = first_of(&names[2]) - 1;
+
+        // One record short of the damaged segment's end is not enough.
+        let err =
+            Journal::open_covered(dir.clone(), DATASET, small(), Lsn::ZERO, Lsn::new(end - 1))
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "how={how}");
+        assert_eq!(
+            dir.list().unwrap().len(),
+            names.len() - usize::from(how == 4),
+            "how={how}: a refusal removes nothing"
+        );
+
+        let (j, report) =
+            Journal::open_covered(dir.clone(), DATASET, small(), Lsn::ZERO, Lsn::new(end)).unwrap();
+        let gone = if how == 4 { &names[..1] } else { &names[..2] };
+        assert_eq!(report.retired_damaged, gone, "how={how}");
+        assert_eq!(j.first_lsn(), Lsn::new(end + 1), "how={how}");
+        assert_eq!(
+            j.replay_all(Lsn::new(end + 1)).unwrap().len() as u64,
+            90 - end,
+            "how={how}"
+        );
+        drop(j);
+        // An ordinary open accepts what is left.
+        let (_, report) = Journal::open(dir, DATASET, small(), Lsn::ZERO).unwrap();
+        assert!(report.retired_damaged.is_empty());
+    }
+}
+
+#[test]
+fn covered_damage_is_kept_if_a_later_segment_is_damaged_too() {
+    let (dir, names) = filled(90);
+    ruin(&dir, &names[0], 0);
+    ruin(&dir, &names[2], 0);
+    let covered = Lsn::new(first_of(&names[1]) - 1);
+    let err = Journal::open_covered(dir.clone(), DATASET, small(), Lsn::ZERO, covered).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert_eq!(dir.list().unwrap().len(), names.len());
+}
+
+#[test]
+fn a_newer_format_is_never_retired_as_damage() {
+    let (dir, names) = filled(90);
+    let mut bytes = dir.durable_bytes(&names[0]).unwrap().unwrap();
+    bytes[9] = 4;
+    let crc = crc32c::crc32c(&bytes[..60]);
+    bytes[60..64].copy_from_slice(&crc.to_be_bytes());
+    dir.put_durable(&names[0], bytes).unwrap();
+    let covered = Lsn::new(first_of(&names[1]) - 1);
+    let err = Journal::open_covered(dir, DATASET, small(), Lsn::ZERO, covered).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::UnsupportedFormat);
+}

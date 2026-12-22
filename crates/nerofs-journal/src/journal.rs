@@ -77,6 +77,9 @@ pub struct RecoveryReport {
     pub removed_segment: Option<String>,
     /// Directory entries that are not segments (left untouched).
     pub ignored_entries: Vec<String>,
+    /// Damaged segments, and those before them, that were retired because the caller had every
+    /// record in them ([`Journal::open_covered`]).
+    pub retired_damaged: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +97,19 @@ struct Created<F> {
     tag: SegmentTag,
     segment: Segment,
     running: blake3::Hasher,
+}
+
+/// A segment read back by recovery.
+struct CheckedSegment<F> {
+    file: F,
+    bytes: Vec<u8>,
+    scan: Scan,
+    header: SegmentHeader,
+}
+
+/// Whether every record before `next_first` is at or below `covered`.
+fn covers(covered: Lsn, next_first: Lsn) -> bool {
+    next_first.get() <= covered.get().saturating_add(1)
 }
 
 /// Segment file name for a first LSN: 20 digits, so names sort in LSN order.
@@ -441,6 +457,25 @@ impl<D: JournalDir> Journal<D> {
         options: JournalOptions,
         known_durable: Lsn,
     ) -> Result<(Self, RecoveryReport)> {
+        Self::open_covered(dir, dataset, options, known_durable, Lsn::ZERO)
+    }
+
+    /// As [`Self::open`], but damage in segments that hold only records up to `covered` does not
+    /// stop it: the caller already has their effects in durable state (WP-2.5b §4.1). Those
+    /// segments are retired and reported in [`RecoveryReport::retired_damaged`], but only once
+    /// every later segment has verified. The last segment is never skipped, because damage in it
+    /// also hides whether newer records follow.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_covered(
+        dir: D,
+        dataset: DatasetId,
+        options: JournalOptions,
+        known_durable: Lsn,
+        covered: Lsn,
+    ) -> Result<(Self, RecoveryReport)> {
         let min_segment = to_u64(SEGMENT_HEADER_LEN + RECORD_HEADER_LEN);
         if !(min_segment..=MAX_SEGMENT_BYTES).contains(&options.segment_bytes) {
             return Err(Error::new(
@@ -526,34 +561,49 @@ impl<D: JournalDir> Journal<D> {
         let mut prev_known_durable = Lsn::ZERO;
         let mut tail = None;
         let mut running = blake3::Hasher::new();
+        // Segments before this index are damaged, or older than a damaged one, and not needed.
+        let mut skip = 0;
+        let starts: Vec<Lsn> = segments.iter().map(|s| s.first_lsn).collect();
         for (i, seg) in segments.iter_mut().enumerate() {
             let is_last = i + 1 == count;
-            let file = dir.open(&seg.name)?;
-            let bytes = read_segment(&file, &seg.name)?;
-            let header = SegmentHeader::decode(&bytes)
-                .map_err(|e| Error::new(e.kind(), format!("{}: {}", seg.name, e.message())))?;
-            if header.dataset != dataset {
-                return Err(corrupt(format!(
-                    "{} belongs to dataset {}, not {dataset}",
-                    seg.name, header.dataset
-                )));
-            }
-            if header.first_lsn != seg.first_lsn {
-                return Err(corrupt(format!(
-                    "{} header says first LSN {}",
-                    seg.name, header.first_lsn
-                )));
-            }
-            if let Some(p) = prev_last
-                && p.checked_next() != Some(header.first_lsn)
+            let checked = Self::check_segment(&dir, dataset, seg, prev_known_durable);
+            // A gap is a missing segment, so only what comes before this one can be skipped.
+            if let Ok(c) = &checked
+                && let Some(p) = prev_last
+                && p.checked_next() != Some(c.header.first_lsn)
             {
-                return Err(corrupt(format!(
-                    "LSN gap: previous segment ends at {p}, {} starts at {}",
-                    seg.name, header.first_lsn
-                )));
+                if starts.get(i).is_none_or(|&first| !covers(covered, first)) {
+                    return Err(corrupt(format!(
+                        "LSN gap: previous segment ends at {p}, {} starts at {}",
+                        seg.name, c.header.first_lsn
+                    )));
+                }
+                skip = i;
             }
-            let s = scan(&bytes, &header, &seg.name, prev_known_durable)?;
+            let CheckedSegment {
+                file,
+                bytes,
+                scan: s,
+                header,
+            } = match checked {
+                Ok(c) => c,
+                // Damage only: a newer format, for example, is none.
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::Io)
+                        && starts.get(i + 1).is_some_and(|&next| covers(covered, next)) =>
+                {
+                    skip = i + 1;
+                    prev_last = None;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if !is_last && let Some(why) = s.stop {
+                if starts.get(i + 1).is_some_and(|&next| covers(covered, next)) {
+                    skip = i + 1;
+                    prev_last = None;
+                    continue;
+                }
                 return Err(corrupt(format!(
                     "{}: {why} at offset {} in a sealed segment",
                     seg.name, s.valid_len
@@ -599,6 +649,13 @@ impl<D: JournalDir> Journal<D> {
                 s.valid_len
             )));
         }
+        // Oldest first, so that a crash in between leaves no gap (see `retire_before`).
+        for seg in segments.drain(..skip) {
+            dir.remove(&seg.name)?;
+            dir.sync_dir()?;
+            report.retired_damaged.push(seg.name);
+        }
+        let count = segments.len();
         let len = bytes.len();
         if s.valid_len < len {
             active.truncate(to_u64(s.valid_len))?;
@@ -652,6 +709,38 @@ impl<D: JournalDir> Journal<D> {
             buf: Vec::new(),
         };
         Ok((journal, report))
+    }
+
+    /// Reads a segment and checks its header and records on their own.
+    fn check_segment(
+        dir: &D,
+        dataset: DatasetId,
+        seg: &Segment,
+        prev_known_durable: Lsn,
+    ) -> Result<CheckedSegment<D::File>> {
+        let file = dir.open(&seg.name)?;
+        let bytes = read_segment(&file, &seg.name)?;
+        let header = SegmentHeader::decode(&bytes)
+            .map_err(|e| Error::new(e.kind(), format!("{}: {}", seg.name, e.message())))?;
+        if header.dataset != dataset {
+            return Err(corrupt(format!(
+                "{} belongs to dataset {}, not {dataset}",
+                seg.name, header.dataset
+            )));
+        }
+        if header.first_lsn != seg.first_lsn {
+            return Err(corrupt(format!(
+                "{} header says first LSN {}",
+                seg.name, header.first_lsn
+            )));
+        }
+        let scan = scan(&bytes, &header, &seg.name, prev_known_durable)?;
+        Ok(CheckedSegment {
+            file,
+            bytes,
+            scan,
+            header,
+        })
     }
 
     fn create_segment(dir: &D, dataset: DatasetId, first_lsn: Lsn) -> Result<Created<D::File>> {
