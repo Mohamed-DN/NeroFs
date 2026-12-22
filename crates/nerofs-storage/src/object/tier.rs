@@ -27,6 +27,16 @@ use super::pack::{
 /// Default target size when auto-sealing a local pack file (16 MiB).
 pub const DEFAULT_TARGET_PACK_BYTES: usize = 16 << 20;
 
+/// How [`PackBackend::read_pack_range_uncached`] obtained its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadPath {
+    /// The page cache was asked to drop the range first. The request is advisory, and the cache
+    /// inside the drive is out of reach.
+    CacheDropped,
+    /// The bytes may have come from the page cache, so they say nothing about the medium.
+    MayBeCached,
+}
+
 /// Storage backend for immutable `NFPK` pack files.
 pub trait PackBackend: Send + Sync {
     /// Lists all sealed pack ids currently stored in the backend (sorted ascending).
@@ -56,6 +66,33 @@ pub trait PackBackend: Send + Sync {
     ///
     /// `NotFound`, `Corrupt` (short read), or I/O errors.
     fn read_pack_range(&self, pack_id: u64, offset: u64, len: usize) -> Result<Vec<u8>>;
+
+    /// Reads a byte range from the medium instead of the page cache where possible, and says which
+    /// (scrub and repair readback, WP-2.5b).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_pack_range`].
+    fn read_pack_range_uncached(
+        &self,
+        pack_id: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<(Vec<u8>, ReadPath)> {
+        Ok((
+            self.read_pack_range(pack_id, offset, len)?,
+            ReadPath::MayBeCached,
+        ))
+    }
+
+    /// Byte length of a pack file.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` or I/O errors.
+    fn pack_len(&self, pack_id: u64) -> Result<u64> {
+        Ok(self.read_pack(pack_id)?.len() as u64)
+    }
 
     /// Removes a pack file.
     ///
@@ -108,6 +145,66 @@ impl FsPackBackend {
     fn tmp_path(&self, pack_id: u64) -> PathBuf {
         self.root.join(format!("{pack_id:016x}.nfpk.tmp"))
     }
+
+    fn open_pack(&self, pack_id: u64) -> Result<File> {
+        File::open(self.pack_path(pack_id)).map_err(|e| map_io("open pack", e))
+    }
+}
+
+/// `fdatasync` through one syscall. std's `sync_data`/`sync_all` retry `EINTR`, and a retried sync
+/// can report success for data whose writeback error the first call consumed (`R-1.8-5`).
+#[cfg(target_os = "linux")]
+fn sync_data_once(file: &File) -> std::io::Result<()> {
+    rustix::fs::fdatasync(file).map_err(std::io::Error::from)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_data_once(file: &File) -> std::io::Result<()> {
+    file.sync_data()
+}
+
+/// `fsync` through one syscall, for directories (see [`sync_data_once`]).
+#[cfg(target_os = "linux")]
+fn sync_all_once(file: &File) -> std::io::Result<()> {
+    rustix::fs::fsync(file).map_err(std::io::Error::from)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_all_once(file: &File) -> std::io::Result<()> {
+    file.sync_all()
+}
+
+/// Asks the page cache to drop `[offset, offset + len)`, widened because the kernel keeps partly
+/// covered pages. Clean pages only: callers read synced packs.
+#[cfg(target_os = "linux")]
+fn drop_cached_range(file: &File, offset: u64, len: u64) -> ReadPath {
+    const ALIGN: u64 = 64 << 10;
+    let start = offset - offset % ALIGN;
+    let end = offset.saturating_add(len).saturating_add(ALIGN);
+    let len = std::num::NonZeroU64::new((end - end % ALIGN).saturating_sub(start));
+    match rustix::fs::fadvise(file, start, len, rustix::fs::Advice::DontNeed) {
+        Ok(()) => ReadPath::CacheDropped,
+        Err(_) => ReadPath::MayBeCached,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drop_cached_range(_file: &File, _offset: u64, _len: u64) -> ReadPath {
+    ReadPath::MayBeCached
+}
+
+fn read_exact_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| map_io("seek pack", e))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::new(ErrorKind::Corrupt, "truncated pack read")
+        } else {
+            map_io("read pack range", e)
+        }
+    })?;
+    Ok(buf)
 }
 
 fn map_io(what: &str, e: std::io::Error) -> Error {
@@ -138,7 +235,7 @@ fn parse_pack_filename(name: &str) -> Option<u64> {
 )]
 fn fsync_dir_path(path: &Path) -> Result<()> {
     let dir = File::open(path).map_err(|e| map_io("open pack dir for sync", e))?;
-    dir.sync_all().map_err(|e| map_io("sync pack dir", e))
+    sync_all_once(&dir).map_err(|e| map_io("sync pack dir", e))
 }
 
 #[allow(
@@ -165,12 +262,18 @@ impl PackBackend for FsPackBackend {
         let tmp = self.tmp_path(pack_id);
         let dst = self.pack_path(pack_id);
         let mut file = File::create(&tmp).map_err(|e| map_io("create temp pack", e))?;
-        file.write_all(bytes)
-            .map_err(|e| map_io("write temp pack", e))?;
-        file.sync_data().map_err(|e| map_io("sync temp pack", e))?;
+        let written = file
+            .write_all(bytes)
+            .map_err(|e| map_io("write temp pack", e))
+            .and_then(|()| sync_data_once(&file).map_err(|e| map_io("sync temp pack", e)));
         drop(file);
-        fs::rename(&tmp, &dst).map_err(|e| map_io("rename pack", e))?;
-        Ok(())
+        let res =
+            written.and_then(|()| fs::rename(&tmp, &dst).map_err(|e| map_io("rename pack", e)));
+        if res.is_err() {
+            // The next attempt uses another id, so nothing would ever reuse this file's space.
+            let _ = fs::remove_file(&tmp);
+        }
+        res
     }
 
     fn read_pack(&self, pack_id: u64) -> Result<Vec<u8>> {
@@ -178,18 +281,23 @@ impl PackBackend for FsPackBackend {
     }
 
     fn read_pack_range(&self, pack_id: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let mut f = File::open(self.pack_path(pack_id)).map_err(|e| map_io("open pack", e))?;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(|e| map_io("seek pack", e))?;
-        let mut buf = vec![0u8; len];
-        f.read_exact(&mut buf).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                Error::new(ErrorKind::Corrupt, "truncated pack read")
-            } else {
-                map_io("read pack range", e)
-            }
-        })?;
-        Ok(buf)
+        read_exact_at(&mut self.open_pack(pack_id)?, offset, len)
+    }
+
+    fn read_pack_range_uncached(
+        &self,
+        pack_id: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<(Vec<u8>, ReadPath)> {
+        let mut file = self.open_pack(pack_id)?;
+        let path = drop_cached_range(&file, offset, len as u64);
+        Ok((read_exact_at(&mut file, offset, len)?, path))
+    }
+
+    fn pack_len(&self, pack_id: u64) -> Result<u64> {
+        let meta = self.open_pack(pack_id)?.metadata();
+        Ok(meta.map_err(|e| map_io("stat pack", e))?.len())
     }
 
     fn remove_pack(&self, pack_id: u64) -> Result<()> {
@@ -197,8 +305,8 @@ impl PackBackend for FsPackBackend {
     }
 
     fn sync_pack(&self, pack_id: u64) -> Result<()> {
-        let f = File::open(self.pack_path(pack_id)).map_err(|e| map_io("open pack for sync", e))?;
-        f.sync_data().map_err(|e| map_io("sync pack", e))
+        let file = self.open_pack(pack_id)?;
+        sync_data_once(&file).map_err(|e| map_io("sync pack", e))
     }
 
     fn sync_dir(&self) -> Result<()> {
@@ -1160,6 +1268,36 @@ mod tests {
     use super::*;
 
     const DS: DatasetId = DatasetId::from_bytes([0x5A; 16]);
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "inspects the backend's own directory"
+    )]
+    fn fs_backend_uncached_read_matches_and_leaves_no_temp_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = FsPackBackend::open(tmp.path().to_path_buf()).unwrap();
+        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        backend.write_pack(7, &bytes).unwrap();
+        backend.sync_pack(7).unwrap();
+        backend.sync_dir().unwrap();
+        assert_eq!(backend.list_packs().unwrap(), vec![7]);
+        assert_eq!(backend.pack_len(7).unwrap(), 200_000);
+        for (offset, len) in [(0, 200_000), (1, 1), (65_535, 70_000), (199_999, 1)] {
+            let (got, _path) = backend.read_pack_range_uncached(7, offset, len).unwrap();
+            let from = offset as usize;
+            assert_eq!(got, bytes[from..from + len]);
+        }
+        assert_eq!(
+            backend
+                .read_pack_range_uncached(7, 199_999, 2)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(backend.pack_len(8).unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(!backend.tmp_path(7).exists());
+    }
 
     #[test]
     fn local_tier_capacity_and_sticky_failure() {
