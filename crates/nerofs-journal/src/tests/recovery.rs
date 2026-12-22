@@ -10,7 +10,7 @@ use nerofs_core::id::{DatasetId, Lsn};
 
 use super::{DATASET, kind, open_sim, payload, small};
 use crate::dir::JournalDir;
-use crate::format::encode_record;
+use crate::format::{SegmentHeader, SegmentTag, encode_record};
 use crate::journal::{Journal, segment_name};
 use crate::sim::SimDir;
 
@@ -29,6 +29,11 @@ fn filled(n: u64) -> (SimDir, Vec<String>) {
     (dir, names)
 }
 
+/// Tag of the segment that starts with these bytes.
+pub(super) fn tag_of(segment: &[u8]) -> SegmentTag {
+    SegmentHeader::decode(segment).unwrap().tag
+}
+
 fn last(names: &[String]) -> &str {
     names.last().map(String::as_str).unwrap()
 }
@@ -39,7 +44,15 @@ fn torn_tail_is_truncated_and_made_durable() {
     let name = last(&names);
     let good = dir.durable_bytes(name).unwrap().unwrap();
     let mut rec = Vec::new();
-    encode_record(Lsn::new(6), Lsn::new(5), 1, &[7u8; 100], &mut rec).unwrap();
+    encode_record(
+        tag_of(&good),
+        Lsn::new(6),
+        Lsn::new(5),
+        1,
+        &[7u8; 100],
+        &mut rec,
+    )
+    .unwrap();
     let mut torn = good.clone();
     torn.extend_from_slice(&rec[..60]);
     dir.put_durable(name, torn).unwrap();
@@ -60,8 +73,9 @@ fn damaged_middle() -> (SimDir, String) {
     let name = last(&names).to_owned();
     let mut bytes = dir.durable_bytes(&name).unwrap().unwrap();
     let good_len = bytes.len();
+    let tag = tag_of(&bytes);
     for lsn in [4u64, 5] {
-        encode_record(Lsn::new(lsn), Lsn::new(3), 1, b"later", &mut bytes).unwrap();
+        encode_record(tag, Lsn::new(lsn), Lsn::new(3), 1, b"later", &mut bytes).unwrap();
     }
     bytes[good_len + 34] ^= 0xff;
     dir.put_durable(&name, bytes).unwrap();
@@ -86,11 +100,19 @@ fn half_created_last_segment_is_removed() {
     let (dir, names) = filled(4);
     let next = segment_name(Lsn::new(5));
     assert!(!names.contains(&next));
-    dir.put_durable(&next, vec![b'N'; 30]).unwrap();
-    let (j, report) = Journal::open(dir.clone(), DATASET, small(), Lsn::new(4)).unwrap();
-    assert_eq!(report.removed_segment.as_deref(), Some(next.as_str()));
-    assert_eq!(j.last_lsn(), Lsn::new(4));
-    assert!(!dir.list().unwrap().contains(&next));
+    let header = SegmentHeader::new(DATASET, Lsn::new(5), SegmentTag::from_bytes([7; 8])).encode();
+    // Any part of the header, or its full length with a part that never reached the disk.
+    let mut no_tag = header.clone();
+    no_tag[64..].fill(0);
+    let mut torn = vec![vec![b'N'; 30], no_tag];
+    torn.extend([0, 1, 63, 64, 65, 79].map(|n| header[..n].to_vec()));
+    for bytes in torn {
+        dir.put_durable(&next, bytes).unwrap();
+        let (j, report) = Journal::open(dir.clone(), DATASET, small(), Lsn::new(4)).unwrap();
+        assert_eq!(report.removed_segment.as_deref(), Some(next.as_str()));
+        assert_eq!(j.last_lsn(), Lsn::new(4));
+        assert!(!dir.list().unwrap().contains(&next));
+    }
 }
 
 #[test]
@@ -130,7 +152,7 @@ fn newer_segment_format_is_refused() {
     let (dir, names) = filled(2);
     let name = &names[0];
     let mut bytes = dir.durable_bytes(name).unwrap().unwrap();
-    bytes[9] = 3;
+    bytes[9] = 4;
     let crc = crc32c::crc32c(&bytes[..60]);
     bytes[60..64].copy_from_slice(&crc.to_be_bytes());
     dir.put_durable(name, bytes).unwrap();
@@ -157,11 +179,11 @@ fn empty_segment_of_a_newer_format_is_refused_not_removed() {
     // G2 finding F5: only a damaged header may be treated as a half-created segment.
     let (dir, _) = filled(2);
     let next = segment_name(Lsn::new(3));
-    let mut header = crate::format::SegmentHeader::new(DATASET, Lsn::new(3)).encode();
-    header[9] = 3;
+    let mut header = SegmentHeader::new(DATASET, Lsn::new(3), SegmentTag::NONE).encode();
+    header[9] = 4;
     let crc = crc32c::crc32c(&header[..60]);
     header[60..64].copy_from_slice(&crc.to_be_bytes());
-    dir.put_durable(&next, header.to_vec()).unwrap();
+    dir.put_durable(&next, header).unwrap();
     let e = Journal::open(dir.clone(), DATASET, small(), Lsn::ZERO).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{e}");
     assert!(
@@ -175,7 +197,15 @@ fn valid_record_with_wrong_lsn_is_corruption() {
     let (dir, names) = filled(3);
     let name = last(&names);
     let mut bytes = dir.durable_bytes(name).unwrap().unwrap();
-    encode_record(Lsn::new(9), Lsn::new(3), 1, b"stray", &mut bytes).unwrap();
+    encode_record(
+        tag_of(&bytes.clone()),
+        Lsn::new(9),
+        Lsn::new(3),
+        1,
+        b"stray",
+        &mut bytes,
+    )
+    .unwrap();
     dir.put_durable(name, bytes).unwrap();
     let e = Journal::open(dir, DATASET, small(), Lsn::ZERO).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
@@ -211,7 +241,7 @@ fn foreign_entries_are_ignored_and_reported() {
 /// Replaces the header of `name` (keeping its records) between `open` and replay.
 fn swap_header(dir: &SimDir, name: &str, dataset: DatasetId, first: Lsn) {
     let mut bytes = dir.durable_bytes(name).unwrap().unwrap();
-    let header = crate::format::SegmentHeader::new(dataset, first).encode();
+    let header = SegmentHeader::new(dataset, first, SegmentTag::NONE).encode();
     bytes[..header.len()].copy_from_slice(&header);
     dir.put_durable(name, bytes).unwrap();
 }
@@ -265,7 +295,10 @@ fn bp201_bit_flip_in_acknowledged_record_past_applied_lsn_is_corrupt_not_truncat
             j.sync().unwrap();
             let names = dir.list().unwrap();
             rec4_offset = dir.durable_bytes(last(&names)).unwrap().unwrap().len();
-            assert!(rec4_offset > 64, "record 4 must follow records 1..=3");
+            assert!(
+                rec4_offset > crate::format::SEGMENT_HEADER_LEN,
+                "record 4 must follow records 1..=3"
+            );
         }
         j.append(kind(lsn), &payload(lsn), Durability::Volatile)
             .unwrap();
@@ -315,8 +348,24 @@ fn bp201_unsynced_torn_tail_without_witness_still_truncates() {
     let good = dir.durable_bytes(&name).unwrap().unwrap();
     let mut bad = good.clone();
     // Append unsynced records 4 and 5 (known_durable = 3 < 4), corrupt record 4.
-    encode_record(Lsn::new(4), Lsn::new(3), 1, b"unsynced4", &mut bad).unwrap();
-    encode_record(Lsn::new(5), Lsn::new(3), 1, b"unsynced5", &mut bad).unwrap();
+    encode_record(
+        tag_of(&good),
+        Lsn::new(4),
+        Lsn::new(3),
+        1,
+        b"unsynced4",
+        &mut bad,
+    )
+    .unwrap();
+    encode_record(
+        tag_of(&good),
+        Lsn::new(5),
+        Lsn::new(3),
+        1,
+        b"unsynced5",
+        &mut bad,
+    )
+    .unwrap();
     bad[good.len() + crate::format::RECORD_HEADER_LEN] ^= 0x40;
     dir.put_durable(&name, bad).unwrap();
 
@@ -345,9 +394,9 @@ fn bp201_corrupt_lsn_and_known_durable_regression_are_refused() {
     let names = dir.list().unwrap();
     let name = last(&names);
     let orig = dir.durable_bytes(name).unwrap().unwrap();
-    // Flip a bit in record 1's `lsn` field (offset 64 + 12..20); record 4 is the witness (kd=3).
+    // Flip a bit in record 1's `lsn` field (header + 12..20); record 4 is the witness (kd=3).
     let mut bad_lsn = orig.clone();
-    bad_lsn[64 + 19] ^= 0x01;
+    bad_lsn[crate::format::SEGMENT_HEADER_LEN + 19] ^= 0x01;
     dir.put_durable(name, bad_lsn.clone()).unwrap();
     let e = Journal::open(dir.clone(), DATASET, small(), Lsn::ZERO).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
@@ -356,20 +405,153 @@ fn bp201_corrupt_lsn_and_known_durable_regression_are_refused() {
     // Non-monotonic known_durable regression across segments must be refused as Corrupt.
     let dir2 = SimDir::new();
     let seg1 = segment_name(Lsn::new(1));
-    let mut b1 = crate::format::SegmentHeader::new(DATASET, Lsn::new(1))
+    let mut b1 = SegmentHeader::new(DATASET, Lsn::new(1), SegmentTag::NONE)
         .encode()
         .to_vec();
-    encode_record(Lsn::new(1), Lsn::ZERO, 1, b"a", &mut b1).unwrap();
-    encode_record(Lsn::new(2), Lsn::new(1), 1, b"b", &mut b1).unwrap();
+    encode_record(SegmentTag::NONE, Lsn::new(1), Lsn::ZERO, 1, b"a", &mut b1).unwrap();
+    encode_record(SegmentTag::NONE, Lsn::new(2), Lsn::new(1), 1, b"b", &mut b1).unwrap();
     dir2.put_durable(&seg1, b1).unwrap();
     let seg2 = segment_name(Lsn::new(3));
-    let mut b2 = crate::format::SegmentHeader::new(DATASET, Lsn::new(3))
+    let mut b2 = SegmentHeader::new(DATASET, Lsn::new(3), SegmentTag::NONE)
         .encode()
         .to_vec();
     // Regresses known_durable from 1 back to 0.
-    encode_record(Lsn::new(3), Lsn::ZERO, 1, b"c", &mut b2).unwrap();
+    encode_record(SegmentTag::NONE, Lsn::new(3), Lsn::ZERO, 1, b"c", &mut b2).unwrap();
     dir2.put_durable(&seg2, b2).unwrap();
     let e = Journal::open(dir2, DATASET, small(), Lsn::ZERO).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
     assert!(e.message().contains("known_durable"), "{e}");
+}
+
+/// Payload bytes that look like records: complete, checksummed frames without this segment's tag.
+fn record_like_payload(tag: SegmentTag) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..8 {
+        encode_record(tag, Lsn::new(1 << 40), Lsn::new(1 << 39), 1, b"", &mut out).unwrap();
+    }
+    out
+}
+
+/// Synced record 1, then a record 2 with `body` whose last byte never reached the disk.
+fn torn_after(tag: SegmentTag, header: &SegmentHeader, body: &[u8]) -> SimDir {
+    let mut seg = header.encode();
+    encode_record(tag, Lsn::new(1), Lsn::ZERO, 1, b"synced", &mut seg).unwrap();
+    encode_record(tag, Lsn::new(2), Lsn::new(1), 1, body, &mut seg).unwrap();
+    seg.pop();
+    let dir = SimDir::new();
+    dir.put_durable(&segment_name(Lsn::new(1)), seg).unwrap();
+    dir
+}
+
+#[test]
+fn a_torn_record_is_cut_whatever_its_payload_holds() {
+    let tag = SegmentTag::from_bytes([9, 8, 7, 6, 5, 4, 3, 2]);
+    let header = SegmentHeader::new(DATASET, Lsn::new(1), tag);
+    for foreign in [
+        SegmentTag::NONE,
+        SegmentTag::from_bytes([9, 8, 7, 6, 0, 0, 0, 0]),
+        SegmentTag::from_bytes([0, 0, 0, 0, 5, 4, 3, 2]),
+    ] {
+        let dir = torn_after(tag, &header, &record_like_payload(foreign));
+        let (mut j, report) = Journal::open(dir, DATASET, small(), Lsn::new(1)).unwrap();
+        assert_eq!(j.last_lsn(), Lsn::new(1));
+        assert_eq!(report.truncation_reason, Some("incomplete record"));
+        j.append(1, b"works again", Durability::LocalDurable)
+            .unwrap();
+    }
+}
+
+#[test]
+fn every_new_segment_gets_its_own_random_tag() {
+    let (dir, names) = filled(60);
+    let tags: Vec<_> = names
+        .iter()
+        .map(|n| tag_of(&dir.durable_bytes(n).unwrap().unwrap()))
+        .collect();
+    assert!(tags.len() >= 3);
+    for (i, t) in tags.iter().enumerate() {
+        assert_ne!(*t, SegmentTag::NONE);
+        assert!(!tags[..i].contains(t), "tag {i} repeats");
+    }
+}
+
+#[test]
+fn a_version_2_journal_opens_and_moves_to_a_tagged_segment_at_the_next_append() {
+    let mut header = SegmentHeader::new(DATASET, Lsn::new(1), SegmentTag::NONE);
+    header.stamp.version = 2;
+    let mut seg = header.encode();
+    for i in 1..=3u64 {
+        encode_record(
+            SegmentTag::NONE,
+            Lsn::new(i),
+            Lsn::new(i - 1),
+            kind(Lsn::new(i)),
+            &payload(Lsn::new(i)),
+            &mut seg,
+        )
+        .unwrap();
+    }
+    let dir = SimDir::new();
+    dir.put_durable(&segment_name(Lsn::new(1)), seg.clone())
+        .unwrap();
+    let mut j = open_sim(&dir, Lsn::new(3));
+    let four = Lsn::new(4);
+    j.append(kind(four), &payload(four), Durability::LocalDurable)
+        .unwrap();
+    assert_eq!(j.segment_count(), 2);
+    drop(j);
+    assert_eq!(
+        dir.durable_bytes(&segment_name(Lsn::new(1)))
+            .unwrap()
+            .unwrap(),
+        seg
+    );
+    let new = dir.durable_bytes(&segment_name(four)).unwrap().unwrap();
+    assert!(!SegmentHeader::decode(&new).unwrap().is_untagged());
+    let j = open_sim(&dir, four);
+    let records = j.replay_all(Lsn::ZERO).unwrap();
+    assert_eq!(records.len(), 4);
+    for r in records {
+        assert_eq!((r.kind, r.payload), (kind(r.lsn), payload(r.lsn)));
+    }
+}
+
+#[test]
+fn an_empty_version_2_segment_is_replaced_before_it_takes_a_record() {
+    let v2_header = |first: u64| {
+        let mut h = SegmentHeader::new(DATASET, Lsn::new(first), SegmentTag::NONE);
+        h.stamp.version = 2;
+        h.encode()
+    };
+    // The only segment of a new journal, and one that follows a segment with records.
+    let mut one = v2_header(1);
+    let first = Lsn::new(1);
+    encode_record(
+        SegmentTag::NONE,
+        first,
+        Lsn::ZERO,
+        kind(first),
+        &payload(first),
+        &mut one,
+    )
+    .unwrap();
+    for (before, empty) in [(None, 1u64), (Some(one), 2)] {
+        let dir = SimDir::new();
+        if let Some(bytes) = before {
+            dir.put_durable(&segment_name(first), bytes).unwrap();
+        }
+        let name = segment_name(Lsn::new(empty));
+        dir.put_durable(&name, v2_header(empty)).unwrap();
+        let mut j = open_sim(&dir, Lsn::ZERO);
+        let lsn = Lsn::new(empty);
+        assert_eq!(
+            j.append(kind(lsn), &payload(lsn), Durability::LocalDurable)
+                .unwrap(),
+            lsn
+        );
+        drop(j);
+        let bytes = dir.durable_bytes(&name).unwrap().unwrap();
+        assert!(!SegmentHeader::decode(&bytes).unwrap().is_untagged());
+        assert_eq!(open_sim(&dir, lsn).last_lsn(), lsn);
+    }
 }

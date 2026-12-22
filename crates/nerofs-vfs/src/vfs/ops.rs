@@ -26,13 +26,13 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
-    CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, SmbNameCheck,
-    cookie_range, is_smb_representable, parse_cookie_key, validate_name,
+    CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, RemotePackMeta,
+    SmbNameCheck, cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
 
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
-    get_inode, has_entries, record_kvs, resolve_dirent,
+    get_acl_for_removal, get_inode, has_entries, record_kvs, resolve_dirent,
 };
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
@@ -41,8 +41,9 @@ use super::{
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataStore, MAX_IO, RemoteDrain};
 use crate::record::{
-    self, CreateAclKind, CreateWithAcl, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry,
-    OrphanUnlink, Record, Removal, Rename, Replaced, Setattr, SetattrAcl, Unlink, Write,
+    self, CreateAclKind, CreateWithAcl, LINK_MAX, Link, MAX_FILE_SIZE, MAX_REMOTE_COMMIT_BYTES,
+    MAX_REMOTE_COMMIT_PACKS, MIN_COOKIE, NewEntry, OrphanUnlink, Record, Removal, Rename, Replaced,
+    Setattr, SetattrAcl, Unlink, Write,
 };
 use crate::state::{ByteRange, IoMode, ProtocolKind};
 
@@ -449,8 +450,14 @@ where
         }
     }
 
+    /// The mutation lock. A poisoned one (a panic while a mutation held it) refuses every later
+    /// mutation, so it also fails the dataset: health must not report it as writable.
     pub(super) fn lock_mutation(&self) -> Result<MutexGuard<'_, Alloc>> {
-        self.inner.mutation.lock().map_err(|_| poisoned("mutation"))
+        self.inner.mutation.lock().map_err(|_| {
+            let e = poisoned("mutation");
+            self.inner.fail(FailureCause::Engine, &e);
+            e
+        })
     }
 
     /// First steps of every mutation: `ReadOnly` if failed, back-pressure, then the mutation
@@ -1432,7 +1439,7 @@ where
             let crypto = self.inner.crypto.as_deref();
             let (parent, stored_name, entry, victim) = self.with_view(|v| {
                 let parent = dir_inode(v, dir, crypto)?;
-                let parent_acl = get_acl(v, dir, crypto)?;
+                let parent_acl = get_acl_for_removal(v, p, dir, crypto)?;
                 perm::require(
                     p,
                     &parent,
@@ -1453,7 +1460,7 @@ where
                 )?
                 .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
                 let victim = named_inode(v, e.child, crypto)?;
-                let victim_acl = get_acl(v, e.child, crypto)?;
+                let victim_acl = get_acl_for_removal(v, p, e.child, crypto)?;
                 perm::require_delete(
                     p,
                     (&parent, parent_acl.as_ref()),
@@ -1612,8 +1619,8 @@ where
             let plan = self.with_view(|v| {
                 let src_dir = dir_inode(v, sdir, crypto)?;
                 let dst_dir = dir_inode(v, ddir, crypto)?;
-                let src_dir_acl = get_acl(v, sdir, crypto)?;
-                let dst_dir_acl = get_acl(v, ddir, crypto)?;
+                let src_dir_acl = get_acl_for_removal(v, p, sdir, crypto)?;
+                let dst_dir_acl = get_acl_for_removal(v, p, ddir, crypto)?;
                 perm::require(
                     p,
                     &src_dir,
@@ -1688,7 +1695,7 @@ where
                 if moved_is_dir {
                     Self::check_not_inside(v, src.child, ddir, crypto)?;
                 }
-                let moved_acl = get_acl(v, src.child, crypto)?;
+                let moved_acl = get_acl_for_removal(v, p, src.child, crypto)?;
                 perm::require_delete(
                     p,
                     (&src_dir, src_dir_acl.as_ref()),
@@ -1721,7 +1728,7 @@ where
                                 "cannot replace the last link of an open regular file (PC-7)",
                             ));
                         }
-                        let target_acl = get_acl(v, d.child, crypto)?;
+                        let target_acl = get_acl_for_removal(v, p, d.child, crypto)?;
                         perm::require_delete(
                             p,
                             (&dst_dir, dst_dir_acl.as_ref()),
@@ -2052,14 +2059,18 @@ where
         if packs.is_empty() && target <= current_drained {
             return incomplete.map_or(Ok(current_drained), Err);
         }
-        {
+        let mut batches = remote_commit_batches(packs)?.into_iter().peekable();
+        while let Some(packs) = batches.next() {
+            // Only the last record moves `W`: recovery may keep a prefix of them.
+            let drained_lsn = if batches.peek().is_none() {
+                target
+            } else {
+                current_drained
+            };
             let lock = self.begin()?;
             self.log(
                 &lock,
-                Record::RemoteCommit(crate::record::RemoteCommit {
-                    drained_lsn: target,
-                    packs,
-                }),
+                Record::RemoteCommit(crate::record::RemoteCommit { drained_lsn, packs }),
             )?;
         }
         self.make_durable()?;
@@ -2068,5 +2079,73 @@ where
             return Err(e);
         }
         self.drained_lsn()
+    }
+}
+
+/// Splits drained packs into groups that each fit one [`Record::RemoteCommit`]; always at least one
+/// group, so that `W` can move when there is nothing to upload.
+fn remote_commit_batches(packs: Vec<RemotePackMeta>) -> Result<Vec<Vec<RemotePackMeta>>> {
+    let mut batches = vec![Vec::new()];
+    let mut bytes = 0usize;
+    for pack in packs {
+        let len = pack.encode()?.len();
+        let last = batches.last().map_or(0, Vec::len);
+        if last == MAX_REMOTE_COMMIT_PACKS || (last > 0 && bytes + len > MAX_REMOTE_COMMIT_BYTES) {
+            batches.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += len;
+        if let Some(batch) = batches.last_mut() {
+            batch.push(pack);
+        }
+    }
+    Ok(batches)
+}
+
+#[cfg(test)]
+mod tests {
+    use nerofs_core::id::ChunkAddress;
+    use nerofs_metadata::schema::RemoteChunkSpan;
+
+    use super::*;
+
+    fn pack(pack_id: u64, chunks: usize) -> RemotePackMeta {
+        RemotePackMeta {
+            pack_id,
+            pack_len: 1 << 30,
+            pack_hash: [0; 32],
+            etag: "e".to_owned(),
+            chunks: vec![
+                RemoteChunkSpan {
+                    address: ChunkAddress::from_bytes([1; 32]),
+                    offset: 0,
+                    length: 1,
+                };
+                chunks
+            ],
+        }
+    }
+
+    #[test]
+    fn remote_commit_batches_fit_one_record_each() {
+        assert_eq!(remote_commit_batches(Vec::new()).unwrap().len(), 1);
+        for (packs, chunks) in [
+            (2 * MAX_REMOTE_COMMIT_PACKS + 1, 0),
+            (40, 10_000),
+            (3, 1 << 18),
+        ] {
+            let all: Vec<_> = (1..=packs as u64).map(|id| pack(id, chunks)).collect();
+            let batches = remote_commit_batches(all.clone()).unwrap();
+            assert!(batches.len() > 1);
+            for b in &batches {
+                let bytes: usize = b.iter().map(|p| p.encode().unwrap().len()).sum();
+                assert!(!b.is_empty() && b.len() <= MAX_REMOTE_COMMIT_PACKS);
+                assert!(b.len() == 1 || bytes <= MAX_REMOTE_COMMIT_BYTES);
+            }
+            assert!(
+                batches.into_iter().flatten().eq(all),
+                "nothing lost or reordered"
+            );
+        }
     }
 }

@@ -13,6 +13,7 @@ use nerofs_core::durability::Durability;
 use nerofs_core::id::Lsn;
 use nerofs_core::rand::SeededRng;
 
+use super::recovery::tag_of;
 use super::{DATASET, kind, open_sim, payload, small};
 #[cfg(unix)]
 use crate::dir::FsDir;
@@ -112,8 +113,6 @@ fn damage_is_classified_with_the_last_good_lsn() {
         + (1..=2)
             .map(|l| crate::format::record_len(payload(Lsn::new(l)).len()))
             .sum::<usize>();
-    let mut foreign = Vec::new();
-    crate::format::encode_record(Lsn::new(3), Lsn::ZERO, 5, b"foreign", &mut foreign).unwrap();
     let old = crate::format::record_len(payload(Lsn::new(3)).len());
     let cases = [
         (
@@ -156,8 +155,11 @@ fn damage_is_classified_with_the_last_good_lsn() {
     );
     assert_eq!(d.known_good, Lsn::new(2), "a cut at a record boundary");
 
-    // Same LSN, valid checksum, other content of another size.
+    // Same LSN, valid checksum and tag, other content of another size.
     let (dir, j) = filled(5);
+    let tag = tag_of(&dir.durable_bytes(&first_segment()).unwrap().unwrap());
+    let mut foreign = Vec::new();
+    crate::format::encode_record(tag, Lsn::new(3), Lsn::ZERO, 5, b"foreign", &mut foreign).unwrap();
     let swap = Damage::Swap {
         offset: third,
         len: old,
@@ -173,8 +175,10 @@ fn a_valid_record_that_was_never_written_is_found_by_the_digest() {
     let mut j = open_sim(&dir, Lsn::ZERO);
     j.append(1, b"mine", Durability::LocalDurable).unwrap();
     j.append(1, b"next", Durability::LocalDurable).unwrap();
+    // Even with the tag of the segment.
+    let tag = tag_of(&dir.durable_bytes(&first_segment()).unwrap().unwrap());
     let mut other = Vec::new();
-    crate::format::encode_record(Lsn::new(1), Lsn::ZERO, 1, b"ours", &mut other).unwrap();
+    crate::format::encode_record(tag, Lsn::new(1), Lsn::ZERO, 1, b"ours", &mut other).unwrap();
     let swap = Damage::Swap {
         offset: SEGMENT_HEADER_LEN,
         len: other.len(),

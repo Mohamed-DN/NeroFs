@@ -9,7 +9,7 @@ flowchart LR
   P0[Phase 0<br/>Research and architecture] --> P1[Phase 1<br/>Foundation]
   P1 --> MB[Mini-beta lane<br/>Network gate + NFSv3/MOUNT]
   MB --> P2[Phase 2<br/>Filesystem core]
-  MB -.-> P3[Phase 3<br/>NFSv3 NLM/NSM → SMB 3.1.1 → NFSv4.1]
+  MB -.-> P3[Phase 3<br/>NFSv4.1 → SMB 3.1.1 → NLM/NSM]
   P2 --> P3
   P3 --> P4[Phase 4<br/>NeroNet + management]
   P3 --> P5[Phase 5<br/>DittoFS parity + S3/WebDAV/SFTP]
@@ -100,14 +100,15 @@ Exit criteria:
 - Benchmark baseline (1M small files, sequential and random I/O) published with raw data.
 
 ## Phase 3 — Protocols
-Order: network gate first, then NFSv3 + MOUNT (+ NLM) → SMB 3.1.1 → NFSv4.1 (ADR-0007).
+Order: network gate and NFSv3 + MOUNT (both delivered) → a usable server (stage 3A) → NFSv4.1 → SMB 3.1.1 → NLM/NSM
+(ADR-0007, amended by ADR-0017). Stages and work packages: `plan/phase-3/PHASE-3-PROPOSAL.md`.
 - **Network gate (before the first listener):** `StaticFabric` (config-only CIDR rules) and deny-by-default listener-to-zone binding (ADR-0008). Until krb5 or NFS-over-TLS exists, NFS listeners are allowed only in zones the admin marks trusted.
 - **NFS:** NFSv3 + MOUNT + NLM/NSM and NFSv4.1 in Phase 3; NFSv4.0 and NFSv4.2 in Phase 5.
 - **SMB 3.1.1** with signing, encryption, oplocks and lease V1/V2. Durable handles, directory leases, CHANGE_NOTIFY and multichannel are Phase 5.
 - Authentication providers: local and LDAP in Phase 3; Kerberos after the GSS spike and ADR.
 - Policy engine enforcement.
 
-Dependencies: Phase 2 exit, except the network gate and the NFSv3 core (MOUNT and NFSv3 without NLM/NSM), delivered earlier by the mini-beta lane (R-1.8-15); ADR-0007 and ADR-0008 accepted; GSS ADR (BACKLOG S-03) for krb5; `smb-msg` decision (S-04); lab VM and real clients for interop.
+Dependencies: Phase 2 exit, except the network gate and the NFSv3 core (MOUNT and NFSv3 without NLM/NSM), delivered earlier by the mini-beta lane (R-1.8-15); ADR-0007, ADR-0008 and ADR-0017 accepted; GSS ADR (BACKLOG S-03) for krb5; `smb-msg` decision (S-04); lab VM and real clients for interop.
 
 Exit criteria:
 - Network gate: a connection from an unbound or unknown zone is closed before any protocol byte is parsed; default configuration opens no public listener (tests).

@@ -128,6 +128,9 @@ pub const KIND_WP22_END: u16 = 0x017F;
 pub const KIND_REMOTE_COMMIT: u16 = 0x0170;
 /// Maximum number of remote packs recorded in a single [`RemoteCommit`] record.
 pub const MAX_REMOTE_COMMIT_PACKS: usize = 4096;
+/// Most encoded pack metadata put into one [`RemoteCommit`] record, unless a single pack is larger.
+/// The journal refuses payloads above 16 MiB, and a refused record fails the dataset.
+pub const MAX_REMOTE_COMMIT_BYTES: usize = 8 * 1024 * 1024;
 /// Remote GC / compaction metadata transition (`WP-2.2b`, `INV-7`).
 pub const KIND_REMOTE_GC: u16 = 0x0171;
 /// Maximum number of remote pack ids removed in a single [`RemoteGc`] record.
@@ -3196,6 +3199,7 @@ mod tests {
         let (wk, wp) = encode(&wr, None).unwrap();
         let mut frame = Vec::new();
         nerofs_journal::format::encode_record(
+            nerofs_journal::format::SegmentTag::NONE,
             nerofs_core::id::Lsn::new(1),
             nerofs_core::id::Lsn::ZERO,
             wk,
@@ -3206,7 +3210,7 @@ mod tests {
         // Flip a bit in the inode id field inside the journal payload (32B jrnl hdr + 22B v3 hdr).
         frame[32 + OUTER_HEADER_LEN + 7] ^= 0x01;
         assert!(matches!(
-            nerofs_journal::format::decode_record(&frame),
+            nerofs_journal::format::decode_record(nerofs_journal::format::SegmentTag::NONE, &frame),
             nerofs_journal::format::Decoded::Invalid(_)
         ));
     }

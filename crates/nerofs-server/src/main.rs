@@ -14,9 +14,13 @@ use std::fs::File;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES};
-use nerofs_server::{HandlerRegistry, NfsStack, Server, ServerOptions, check_datasets, log_filter};
+use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, Protocol};
+use nerofs_server::{
+    HandlerRegistry, MetricsHandler, NfsStack, Server, ServerOptions, check_datasets,
+    harden_process, log_filter, verify_copies,
+};
 
 /// Exit status for an invalid config or a server that could not start.
 const EXIT_FAILURE: u8 = 1;
@@ -26,11 +30,13 @@ const EXIT_USAGE: u8 = 2;
 const USAGE: &str = "\
 Usage: nerofs-server serve --config <PATH>
        nerofs-server check --config <PATH>
+       nerofs-server verify-copy --config <PATH>
        nerofs-server --version | --help
 
 Commands:
   serve          Start the server: open the configured listeners and run until SIGTERM
   check          Validate the configuration file and exit
+  verify-copy    Check that every file in a restored copy has its data (not for live datasets)
 
 Options:
   --config <PATH>  Configuration file (docs/CONFIGURATION.md)
@@ -39,7 +45,8 @@ Options:
 
 A listener accepts only peers of the zones bound to it (ADR-0008). The default configuration
 opens no listener. The nfs protocol serves NFSv3 (all procedures except MKNOD) and MOUNT v3;
-the rpcbind protocol serves minimal TCP rpcbind for this server's NFS listener.";
+the rpcbind protocol serves minimal TCP rpcbind for this server's NFS listener; the metrics
+protocol serves /healthz, /readyz and /metrics over HTTP, on a loopback address by default.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -48,6 +55,7 @@ enum Command {
     Help,
     Serve(PathBuf),
     Check(PathBuf),
+    VerifyCopy(PathBuf),
     Invalid(String),
 }
 
@@ -60,17 +68,21 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Command {
         ["-h" | "--help"] => Command::Help,
         ["serve", "--config", path] => Command::Serve(PathBuf::from(path)),
         ["check", "--config", path] => Command::Check(PathBuf::from(path)),
+        ["verify-copy", "--config", path] => Command::VerifyCopy(PathBuf::from(path)),
         ["--config", ..] => {
             Command::Invalid("use `serve --config <PATH>` to start the server".to_owned())
         }
-        ["serve" | "check", "--config"] => Command::Invalid("--config requires a path".to_owned()),
+        ["serve" | "check" | "verify-copy", "--config"] => {
+            Command::Invalid("--config requires a path".to_owned())
+        }
         ["serve"] => Command::Invalid("serve requires --config <PATH>".to_owned()),
         ["check"] => Command::Invalid("check requires --config <PATH>".to_owned()),
+        ["verify-copy"] => Command::Invalid("verify-copy requires --config <PATH>".to_owned()),
         ["-V" | "--version" | "-h" | "--help", extra, ..]
-        | ["serve" | "check", "--config", _, extra, ..] => {
+        | ["serve" | "check" | "verify-copy", "--config", _, extra, ..] => {
             Command::Invalid(format!("unexpected argument: {extra}"))
         }
-        ["serve" | "check", other, ..] | [other, ..] => {
+        ["serve" | "check" | "verify-copy", other, ..] | [other, ..] => {
             Command::Invalid(format!("unknown argument: {other}"))
         }
     }
@@ -145,6 +157,8 @@ async fn serve_async(config: Config) -> Result<(), String> {
     let stack = NfsStack::open(&config).map_err(|e| e.to_string())?;
     let mut handlers = HandlerRegistry::new();
     stack.register(&mut handlers);
+    let metrics = MetricsHandler::new(stack.health_sources());
+    handlers.register(Protocol::Metrics, Arc::new(metrics.clone()));
     let started = Server::start(&config, &handlers, ServerOptions::default())
         .await
         .map_err(|e| e.to_string());
@@ -162,6 +176,7 @@ async fn serve_async(config: Config) -> Result<(), String> {
         tracing::warn!("no listener configured; nothing is served");
     }
     stack.publish_ports(&server.local_addrs());
+    metrics.publish_gate_stats(server.stats());
     let handle = server.shutdown_handle();
     tokio::spawn(async move {
         signal.await;
@@ -193,6 +208,7 @@ fn serve(path: &Path) -> ExitCode {
         config = %path.display(),
         "nerofs-server starting"
     );
+    harden_process();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -235,6 +251,38 @@ fn check(path: &Path) -> ExitCode {
     }
 }
 
+fn verify_copy(path: &Path) -> ExitCode {
+    let reports = load_config(path).and_then(|config| {
+        init_logging(&config.log)?;
+        harden_process();
+        verify_copies(&config).map_err(|e| e.to_string())
+    });
+    match reports {
+        Ok(reports) => {
+            let mut damaged = 0;
+            for r in &reports {
+                damaged += r.damaged;
+                for line in &r.listed {
+                    eprintln!("dataset \"{}\": damaged: {line}", r.dataset);
+                }
+                println!(
+                    "dataset \"{}\": {} files checked, {} damaged",
+                    r.dataset, r.files, r.damaged
+                );
+            }
+            if damaged == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EXIT_FAILURE)
+            }
+        }
+        Err(message) => {
+            eprintln!("nerofs-server: {message}");
+            ExitCode::from(EXIT_FAILURE)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let command = match std::env::args_os()
         .skip(1)
@@ -258,6 +306,7 @@ fn main() -> ExitCode {
         }
         Command::Serve(path) => serve(&path),
         Command::Check(path) => check(&path),
+        Command::VerifyCopy(path) => verify_copy(&path),
         Command::Invalid(message) => {
             eprintln!("nerofs-server: {message}\n\n{USAGE}");
             ExitCode::from(EXIT_USAGE)
@@ -305,6 +354,10 @@ mod tests {
             parse(args(&["check", "--config", "a.toml"])),
             Command::Check(PathBuf::from("a.toml"))
         );
+        assert_eq!(
+            parse(args(&["verify-copy", "--config", "a.toml"])),
+            Command::VerifyCopy(PathBuf::from("a.toml"))
+        );
     }
 
     #[test]
@@ -315,6 +368,10 @@ mod tests {
         assert_eq!(invalid(&["check", "--config"]), "--config requires a path");
         assert_eq!(invalid(&["serve"]), "serve requires --config <PATH>");
         assert_eq!(invalid(&["check"]), "check requires --config <PATH>");
+        assert_eq!(
+            invalid(&["verify-copy"]),
+            "verify-copy requires --config <PATH>"
+        );
         assert_eq!(invalid(&["check", "a.toml"]), "unknown argument: a.toml");
         assert_eq!(invalid(&["serve", "a.toml"]), "unknown argument: a.toml");
         assert_eq!(

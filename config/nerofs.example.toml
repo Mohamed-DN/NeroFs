@@ -36,9 +36,9 @@ format = "text"
 #
 # [[dataset]]
 # name = "main"
-# journal_dir = "/srv/nerofs/journal/main"    # absolute; the three directories must be separate
-# metadata_dir = "/srv/nerofs/metadata/main"
-# data_dir = "/srv/nerofs/data/main"
+# journal_dir = "/var/lib/nerofs/journal/main"  # absolute; the three directories must be separate
+# metadata_dir = "/var/lib/nerofs/metadata/main"
+# data_dir = "/var/lib/nerofs/data/main"
 # root_uid = 0                          # applied once when created; ignored afterwards
 # root_gid = 0                          # applied once when created; ignored afterwards
 # root_mode = "0755"                    # octal permission bits only; ignored afterwards
@@ -49,6 +49,8 @@ format = "text"
 # path = "/"                            # default; directory inside the dataset
 # zones = ["lan"]                       # trusted zones that see and may mount it
 # root_squash = true                    # default
+# all_squash = false                    # default; true maps every client user to anon_uid
+# require_reserved_port = true          # default; clients must connect from a port below 1024
 # anon_uid = 65534                      # default
 # anon_gid = 65534                      # default
 #
@@ -58,3 +60,16 @@ format = "text"
 # address = "192.0.2.10"
 # port = 111
 # zones = ["lan"]
+#
+# [[zone]]                              # optional: health and metrics for this machine only
+# name = "admin"
+# trusted = true
+# cidrs = ["127.0.0.1/32"]
+#
+# [[listener]]                          # http://127.0.0.1:9464/healthz, /readyz and /metrics
+# name = "health"
+# protocol = "metrics"                  # plain HTTP, read-only, no login
+# address = "127.0.0.1"                 # loopback unless allow_remote = true
+# port = 9464
+# zones = ["admin"]
+# allow_remote = false                  # default

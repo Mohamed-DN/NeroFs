@@ -10,13 +10,15 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nerofs_journal::format::{Decoded, SegmentHeader, decode_record, encode_record};
+use nerofs_journal::format::{Decoded, SegmentHeader, SegmentTag, decode_record, encode_record};
+
+const TAG: SegmentTag = SegmentTag::from_bytes([1, 2, 3, 4, 5, 6, 7, 8]);
 
 fuzz_target!(|data: &[u8]| {
     let _ = SegmentHeader::decode(data);
-    if let Decoded::Record(r) = decode_record(data) {
+    if let Decoded::Record(r) = decode_record(TAG, data) {
         let mut again = Vec::new();
-        assert!(encode_record(r.lsn, r.known_durable, r.kind, r.payload, &mut again).is_ok());
+        assert!(encode_record(TAG, r.lsn, r.known_durable, r.kind, r.payload, &mut again).is_ok());
         assert_eq!(Some(&again[..]), data.get(..r.encoded_len()));
     }
 });

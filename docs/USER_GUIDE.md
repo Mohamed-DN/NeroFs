@@ -1,14 +1,17 @@
-# NeroFS user guide: the NFSv3 mini beta
+# NeroFS user guide: the NFSv3 beta
 
 How to build NeroFS, export a dataset over NFSv3 and mount it from a Linux client, as it works
-today. Every command in sections 3 to 7 was run on a Linux x86_64 VM against the code in this
-tree; section 12 lists exactly what was and was not checked.
+today. Section 12 lists what was checked, and on which version of the code.
 
-> **Status: mini beta, not production.**
+**To run NeroFS as a service, with a package, backups and upgrades, follow
+[`OPERATIONS.md`](OPERATIONS.md) instead.** This guide runs it by hand from a source checkout, and
+explains mounting, everyday use, security and troubleshooting for both.
+
+> **Status: beta, not production.**
 >
-> - **No upgrade path.** Datasets made by this build will not be read by Phase 2 builds
->   (`plan/phase-2/MINI-BETA.md`, MB-Q3). Keep your real data somewhere else and treat anything
->   you store here as a copy.
+> - **The on-disk format may still change**, without a converter. Datasets made by the mini-beta
+>   branches are already refused by current builds ([upgrade policy](OPERATIONS.md#8-upgrade)). Keep
+>   your real data somewhere else and treat anything you store here as a copy.
 > - **Trusted networks only.** NFS here uses `AUTH_SYS`: the server believes the user id a client
 >   claims. A host in a trusted zone can claim to be any user. There is no Kerberos and no TLS.
 >   Binding beyond a lab network needs the owner's approval (MB-Q4); do not do it on your own.
@@ -16,8 +19,10 @@ tree; section 12 lists exactly what was and was not checked.
 >   rpcbind; network zones with a deny-by-default gate; root squash; writes that are durable
 >   once acknowledged (see section 10); a clean shutdown on SIGTERM.
 > - **What does not:** file locking (no NLM/NSM, so clients mount with `nolock`), NFSv4, SMB, S3,
->   WebDAV, SFTP, quotas, ACLs, extended attributes, snapshots, a management UI, packaged installs
->   and a service unit. Section 10 has the full list.
+>   WebDAV, SFTP, quotas, snapshots, a management UI. Section 10 has the full list.
+> - **In the code, but not reachable from the server yet:** encryption, object mode, the S3 remote
+>   tier, garbage collection, ACLs, extended attributes and case-insensitive names. No configuration
+>   key turns them on.
 
 ## Contents
 
@@ -40,7 +45,7 @@ tree; section 12 lists exactly what was and was not checked.
 |---|---|
 | Server | Linux, x86_64 or aarch64. The Rust toolchain named in [`rust-toolchain.toml`](../rust-toolchain.toml) (1.100.1); with `rustup` installed it is fetched automatically on the first `cargo` command inside the checkout. Free disk space for the build output (`target/`). |
 | Linux client | The NFS client tools (`nfs-common` on Debian and Ubuntu, `nfs-utils` on Fedora and RHEL) and root access for `mount`. It can be the same machine as the server. |
-| Windows, macOS | Planned for the interop step (MB-4). See section 8. |
+| Windows, macOS | Not tested. See section 8. |
 
 ## 2. Quick start
 
@@ -49,7 +54,6 @@ a mounted share. Each step is explained in the sections that follow.
 
 ```sh
 git clone https://github.com/Mohamed-DN/NeroFs.git && cd NeroFs
-git checkout mb-2-nfs          # until the mini beta is merged into main
 cargo build --release --locked -p nerofs-server
 
 export NERO_DIR="$HOME/nerofs-demo"
@@ -104,20 +108,19 @@ kill -TERM "$(cat "$NERO_DIR/server.pid")"
 
 ```sh
 git clone https://github.com/Mohamed-DN/NeroFs.git && cd NeroFs
-git checkout mb-2-nfs
 cargo build --release --locked -p nerofs-server
 ./target/release/nerofs-server --version
 ```
 
-The binary is `target/release/nerofs-server`. Building this one crate took about a minute on
-a small VM. `--locked` makes cargo use the exact versions in `Cargo.lock`.
+The binary is `target/release/nerofs-server`. `--locked` makes cargo use the exact versions in `Cargo.lock`.
 
-The command line has two commands and one option:
+The command line has three commands and one option:
 
 | Command | Effect |
 |---|---|
 | `nerofs-server check --config <PATH>` | Validates the configuration file and exits. `0` valid, `1` invalid. |
 | `nerofs-server serve --config <PATH>` | Opens the datasets, binds the listeners and serves until SIGTERM or SIGINT. |
+| `nerofs-server verify-copy --config <PATH>` | Checks that every file in a restored copy of a dataset has its data; used by `nerofs-backup drill`. Refuses a configuration with a listener, because it changes what it opens. |
 
 A bare `nerofs-server --config <PATH>` is refused with exit status 2: only `serve` starts a
 network service.
@@ -370,7 +373,7 @@ nas.example:/proj  /mnt/nerofs  nfs  vers=3,proto=tcp,nolock,port=2049,mountport
 
 ## 8. Windows and macOS clients (untested)
 
-Interop with Windows and macOS is the planned MB-4 step. **Nothing in this section has been run.**
+**Nothing in this section has been run.**
 The commands show what is expected to work; please report what you see.
 
 Both need the server's standard ports, since neither client takes a custom port the way Linux
@@ -394,8 +397,8 @@ sudo mkdir -p /Volumes/nerofs
 sudo mount -t nfs -o vers=3,resvport nas.example:/proj /Volumes/nerofs
 ```
 
-`resvport` makes the client use a reserved source port; NeroFS does not require one, so it should
-be harmless. If macOS complains about locking, add `nolocks`.
+`resvport` makes the client use a reserved source port. NeroFS requires one unless the export sets
+`require_reserved_port = false`; without it the mount is refused with "access denied". If macOS complains about locking, add `nolocks`.
 
 ## 9. Security notes
 
@@ -403,6 +406,9 @@ be harmless. If macOS complains about locking, add `nolocks`.
   zone, that zone is on a listener, and (for a mount) on an export. Everything else is closed
   before a byte is read. Membership never grants access to files: ordinary mode bits are checked
   on every operation.
+- **Nothing is encrypted.** Files, names and user ids cross the network as plain text, and data,
+  metadata and journal are plain text on disk. Use a network you trust and, against a stolen disk,
+  an encrypted file system under the data directories.
 - **`AUTH_SYS` trusts the client.** The server cannot tell a real uid 1000 from a forged one. Any
   host in a trusted zone can read and change any file its claimed uid is allowed to. Make trusted
   zones only networks you fully control, and do not add `0.0.0.0/0` or a network that guests or
@@ -421,7 +427,7 @@ be harmless. If macOS complains about locking, add `nolocks`.
   clients remount.
 - **Keep the server off untrusted networks.** Do not bind `0.0.0.0` on a machine with a public
   interface, do not port-forward 2049 or 111, and do not put it on the internet. Binding beyond
-  the lab network is outside what this mini beta supports and needs the project owner's approval.
+  the lab network is outside what this beta supports and needs the project owner's approval.
 - **Renaming an export** (changing its `name`) makes the old handles stale; reusing an old name
   makes them valid again under the new export's rules. Rename deliberately.
 
@@ -437,16 +443,16 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
 - **NFSv3 over TCP only.** No NFSv2, NFSv4, UDP, Kerberos, NFS over TLS or the ACL side-band.
 - **`MKNOD` is refused** (no device, socket or FIFO nodes).
 - **Exports are whole directories.** A client mounts `/<export name>` only, not a sub-path.
-- **After a failed durability step** (for example a full journal disk) the dataset turns
-  read-only until restart: writes answer `NFS3ERR_ROFS`, reads keep working. `df` shows the
-  data disk, not the journal disk, so it can look healthy.
+- **A full or failing disk stops the dataset until restart.** If the journal fails, writes answer
+  `NFS3ERR_ROFS` and reads keep working; if the data disk fails or fills up, reads fail too, and the
+  server may not start until there is space again. `df` shows the data disk, not the journal disk.
 - **Write durability.** `UNSTABLE` writes are acknowledged before they reach the disk; `COMMIT`,
   `fsync` and synchronous writes make them durable. After a server restart clients resend writes
   they had not committed.
-- **No quotas, ACLs, extended attributes or snapshots.**
+- **No quotas or snapshots.** ACLs and extended attributes are not reachable over NFSv3.
 - **Hard links** need a metadata file system with hard link support.
 - **One process per dataset directory set;** no clustering, no remote tier.
-- **No upgrade path** for datasets to Phase 2 formats (see the status box).
+- **No format stability before the first release** ([upgrade policy](OPERATIONS.md#8-upgrade)).
 
 ## 11. Troubleshooting
 
@@ -470,8 +476,9 @@ Messages below were produced while checking this guide.
 
 ## 12. What was checked
 
-Run on a Linux x86_64 lab VM (Rust 1.100.1), server and client on the same machine, loopback,
-against the MB-2b fix-round tree:
+This guide was checked once, by hand, on a Linux x86_64 lab VM (Rust 1.100.1), server and client on the
+same machine, loopback, **against the mini-beta code (MB-2b), not against the current `main`**. The
+packaged service has its own automated check ([`OPERATIONS.md`](OPERATIONS.md#10-what-was-checked)).
 
 - Checked as written: release build, `--version`, `--help`, `nerofs-server check` on missing dirs
   (`will be created`, exit 0), bad mode `775` (refused, exit 1), and valid mode `700` (exit 0);
@@ -485,4 +492,5 @@ against the MB-2b fix-round tree:
   deliberately omits `OWNER_OVERRIDE` (`R-MB2-30`). Direct NFSv3 `READ` grants `OWNER_OVERRIDE`
   and `MAY_EXEC` fallback (`R-MB2-49`, covered by `nerofs-server` integration tests).
 - Not tested in this loopback run: the `rpcbind` listener on port 111, the `/etc/fstab` line,
-  Windows and macOS. Multi-VM LAN interop, `pjdfstest`, and crash-loop checks belong to MB-4.
+  Windows and macOS. Two-VM LAN interop, `pjdfstest` and the crash loops were run separately
+  ([evidence](../plan/phase-2/reports/mini-beta-evidence.md)).

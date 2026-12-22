@@ -1010,18 +1010,17 @@ impl<B: PackBackend> LocalTier<B> {
         }))
     }
 
-    /// Copies verified envelopes into a new durable pack, whether or not they are stored already,
-    /// and makes that pack their indexed location. Returns the pack id and its bytes.
+    /// Builds a pack from verified envelopes under a freshly reserved id, without storing it.
     ///
-    /// Like compaction, this may exceed `max_bytes` until superseded packs are removed.
+    /// For copies that go to the remote tier only. Storing them here would take space that
+    /// acknowledged writes already count on, and those could then not be replayed (`INV-1`).
     ///
     /// # Errors
     ///
-    /// `ReadOnly` if failed; backend I/O errors (which trip the sticky latch).
-    pub fn stage_copies(&self, envelopes: &[Vec<u8>]) -> Result<(u64, Vec<u8>)> {
+    /// `ReadOnly` if failed; `NoSpace` if the id space is exhausted.
+    pub fn build_detached_pack(&self, envelopes: &[Vec<u8>]) -> Result<(u64, Vec<u8>)> {
         let pack_id = self.take_pack_id()?;
-        let (bytes, idx) = self.build_pack(pack_id, envelopes)?;
-        self.write_and_index_pack(pack_id, &bytes, idx)?;
+        let (bytes, _) = self.build_pack(pack_id, envelopes)?;
         Ok((pack_id, bytes))
     }
 

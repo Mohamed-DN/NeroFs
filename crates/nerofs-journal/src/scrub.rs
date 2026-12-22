@@ -25,7 +25,7 @@ use nerofs_core::id::{DatasetId, Lsn};
 use nerofs_core::{ErrorKind, Result};
 
 use crate::dir::{JournalDir, MediumRead, ReadSource};
-use crate::format::{Decoded, SEGMENT_HEADER_LEN, SegmentHeader, decode_record};
+use crate::format::{Decoded, SEGMENT_HEADER_LEN, SegmentHeader, SegmentTag, decode_record};
 
 /// Most bytes one scrub step reads.
 pub const MAX_STEP_BYTES: usize = 4 * 1024 * 1024;
@@ -187,6 +187,8 @@ struct Pass {
     /// Bytes read but not decoded yet: at most one record.
     carry: Vec<u8>,
     header_done: bool,
+    /// Tag of the segment, once its header is decoded.
+    tag: SegmentTag,
     expected: Lsn,
     known_durable: Lsn,
     records: u64,
@@ -200,6 +202,7 @@ impl Pass {
             hasher: blake3::Hasher::new(),
             carry: Vec::new(),
             header_done: false,
+            tag: SegmentTag::NONE,
             expected: first_lsn,
             known_durable: Lsn::ZERO,
             records: 0,
@@ -242,10 +245,11 @@ impl Pass {
             };
             self.header_done = true;
             // The first record follows the header as this segment has it, whatever the version.
-            used = header.encode().len();
+            used = header.encoded_len();
+            self.tag = header.tag;
         }
         loop {
-            match decode_record(self.carry.get(used..).unwrap_or_default()) {
+            match decode_record(self.tag, self.carry.get(used..).unwrap_or_default()) {
                 Decoded::Record(r)
                     if r.lsn == self.expected && r.known_durable >= self.known_durable =>
                 {

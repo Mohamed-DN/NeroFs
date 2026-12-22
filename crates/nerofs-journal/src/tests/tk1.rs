@@ -11,6 +11,9 @@
 //!   from normal events ([`Blind`]). By the provisional decision D1 those are counted apart and
 //!   listed by seed; they are never part of the detected count.
 //!
+//! One journal in four is as after an upgrade: every segment that holds records is of format 2,
+//! which has no segment tag. A record of another dataset can pass for a genuine one only there.
+//!
 //! `NEROFS_TK1_JOURNAL_CASES` sets the number of detected cases that each of the two tests must
 //! reach (default 300; 5000 each for the 10 000 of the threshold). `NEROFS_TK1_JOURNAL_SEED` sets
 //! the first seed (default 1); every case has its own seed, printed when it fails.
@@ -20,10 +23,11 @@ use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, Lsn};
 use nerofs_core::rand::{Rng, SeededRng};
 
-use super::{DATASET, kind, payload, small};
+use super::{DATASET, downgraded, kind, open_sim, payload, small, to_v2};
 use crate::dir::JournalDir;
 use crate::format::{
-    Decoded, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, decode_record, encode_record,
+    Decoded, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, SegmentTag, decode_record,
+    encode_record,
 };
 use crate::journal::{Journal, Record};
 use crate::scrub::{DamageClass, ScrubOutcome, ScrubProgress};
@@ -86,15 +90,18 @@ struct Item {
 struct Seg {
     name: String,
     first_lsn: Lsn,
+    tag: SegmentTag,
+    header_len: usize,
     bytes: Vec<u8>,
     items: Vec<Item>,
 }
 
 fn items(bytes: &[u8]) -> Vec<Item> {
     let mut out = Vec::new();
-    let mut pos = SEGMENT_HEADER_LEN;
+    let header = SegmentHeader::decode(bytes).unwrap();
+    let mut pos = header.encoded_len();
     while pos < bytes.len() {
-        let Decoded::Record(r) = decode_record(&bytes[pos..]) else {
+        let Decoded::Record(r) = decode_record(header.tag, &bytes[pos..]) else {
             unreachable!("the undamaged segment decodes");
         };
         let end = pos + r.encoded_len();
@@ -116,12 +123,13 @@ struct Case {
     segs: Vec<Seg>,
     /// `(segment index, bytes)`.
     older: Vec<(usize, Vec<u8>)>,
+    upgraded: bool,
 }
 
-/// Several segments, records synced in batches of random size, sometimes a retired prefix and
-/// sometimes a fresh, empty active segment.
+/// Several segments, records synced in batches of random size, sometimes a retired prefix,
+/// sometimes a fresh, empty active segment, and sometimes left by an older binary.
 fn build(d: &mut Draw) -> Case {
-    let dir = SimDir::new();
+    let mut dir = SimDir::new();
     let (mut j, _) = Journal::open(dir.clone(), DATASET, small(), Lsn::ZERO).unwrap();
     let mut versions: Vec<(String, Vec<u8>)> = Vec::new();
     for _ in 0..20 + d.below(60) {
@@ -145,14 +153,26 @@ fn build(d: &mut Draw) -> Case {
         let before = Lsn::new(1 + d.below(last) as u64);
         j.retire_before(before).unwrap();
     }
+    let upgraded = d.one_in(4);
+    if upgraded {
+        dir = downgraded(&dir);
+        for (_, bytes) in &mut versions {
+            *bytes = to_v2(bytes);
+        }
+        let last = j.last_lsn();
+        j = open_sim(&dir, last);
+    }
     let mut names = dir.list().unwrap();
     names.sort();
     let segs: Vec<Seg> = names
         .into_iter()
         .map(|name| {
             let bytes = dir.durable_bytes(&name).unwrap().unwrap();
+            let header = SegmentHeader::decode(&bytes).unwrap();
             Seg {
-                first_lsn: SegmentHeader::decode(&bytes).unwrap().first_lsn,
+                first_lsn: header.first_lsn,
+                tag: header.tag,
+                header_len: header.encoded_len(),
                 items: items(&bytes),
                 name,
                 bytes,
@@ -171,6 +191,7 @@ fn build(d: &mut Draw) -> Case {
         journal: j,
         segs,
         older,
+        upgraded,
     }
 }
 
@@ -178,13 +199,34 @@ fn build(d: &mut Draw) -> Case {
 struct Hit {
     seg: usize,
     damage: Damage,
-    /// The replaced record, when a record of another dataset with the same LSN and
-    /// `known_durable_lsn` took its place.
-    foreign_twin: Option<Lsn>,
+    /// Set when one record took the place of another.
+    record: Option<SwappedRecord>,
+}
+
+/// A valid record in the place of the one with LSN `replaced`.
+#[derive(Debug, Clone, Copy)]
+struct SwappedRecord {
+    replaced: Lsn,
+    lsn: Lsn,
+    /// It was written with the tag of the segment it is in now (or neither has one), so its
+    /// checksum holds there.
+    same_tag: bool,
+}
+
+impl Hit {
+    /// The LSN whose place a record of the same LSN took without breaking its checksum.
+    fn twin(&self) -> Option<Lsn> {
+        self.record
+            .filter(|r| r.same_tag && r.lsn == r.replaced)
+            .map(|r| r.replaced)
+    }
 }
 
 /// Draws a damage of kind `k`, or `None` when this journal has no target for it.
-fn draw_damage(d: &mut Draw, case: &Case, k: usize) -> Option<Hit> {
+///
+/// `forge` allows a record that carries the tag of the segment without having been written to it.
+/// Misplaced data cannot do that in format 3; it keeps the digest under test.
+fn draw_damage(d: &mut Draw, case: &Case, k: usize, forge: bool) -> Option<Hit> {
     // Half of the hits go to the active segment, where recovery has the most cases to tell apart.
     let seg = if d.one_in(2) {
         case.segs.len() - 1
@@ -203,7 +245,7 @@ fn draw_damage(d: &mut Draw, case: &Case, k: usize) -> Option<Hit> {
         Some(Hit {
             seg,
             damage,
-            foreign_twin: None,
+            record: None,
         })
     };
     match k {
@@ -231,7 +273,7 @@ fn draw_damage(d: &mut Draw, case: &Case, k: usize) -> Option<Hit> {
                 },
             })
         }
-        4 => draw_swap(d, case, seg),
+        4 => draw_swap(d, case, seg, forge),
         _ => {
             if case.older.is_empty() {
                 return None;
@@ -240,29 +282,29 @@ fn draw_damage(d: &mut Draw, case: &Case, k: usize) -> Option<Hit> {
             Some(Hit {
                 seg,
                 damage: Damage::OldVersion { bytes },
-                foreign_twin: None,
+                record: None,
             })
         }
     }
 }
 
-fn draw_swap(d: &mut Draw, case: &Case, seg: usize) -> Option<Hit> {
+fn draw_swap(d: &mut Draw, case: &Case, seg: usize, forge: bool) -> Option<Hit> {
     let s = &case.segs[seg];
     let whole = |with| Damage::Swap {
         offset: 0,
         len: s.bytes.len(),
         with,
     };
-    let mut foreign_twin = None;
+    let mut record = None;
     let damage = match d.below(4) {
         // The segment of another LSN.
         0 => whole(case.segs[d.below(case.segs.len())].bytes.clone()),
         // The segment of another dataset with the same LSNs.
         1 => {
-            let mut b = SegmentHeader::new(OTHER_DATASET, s.first_lsn)
-                .encode()
-                .to_vec();
-            b.extend_from_slice(&s.bytes[SEGMENT_HEADER_LEN..]);
+            let mut header = SegmentHeader::decode(&s.bytes).unwrap();
+            header.dataset = OTHER_DATASET;
+            let mut b = header.encode();
+            b.extend_from_slice(&s.bytes[s.header_len..]);
             whole(b)
         }
         // The record of another LSN.
@@ -275,20 +317,26 @@ fn draw_swap(d: &mut Draw, case: &Case, seg: usize) -> Option<Hit> {
                 &s.items[d.below(s.items.len())],
                 &from.items[d.below(from.items.len())],
             );
+            record = Some(SwappedRecord {
+                replaced: to.lsn,
+                lsn: item.lsn,
+                same_tag: from.tag == s.tag,
+            });
             Damage::Swap {
                 offset: to.start,
                 len: to.end - to.start,
                 with: from.bytes[item.start..item.end].to_vec(),
             }
         }
-        // The record of another dataset with the same LSN.
+        // The record of another dataset with the same LSN, from a segment of the same format.
         _ => {
             if s.items.is_empty() {
                 return None;
             }
             let to = &s.items[d.below(s.items.len())];
-            // Half of them have the size of the original: then only the digest can tell.
-            let size = if d.one_in(2) {
+            let own_tag = s.tag == SegmentTag::NONE || (forge && d.one_in(2));
+            // With the tag and the size of the original only the digest can tell.
+            let size = if (forge && own_tag) || d.one_in(2) {
                 to.end - to.start - RECORD_HEADER_LEN
             } else {
                 1 + d.below(200)
@@ -296,8 +344,19 @@ fn draw_swap(d: &mut Draw, case: &Case, seg: usize) -> Option<Hit> {
             let mut body = vec![0; size];
             d.0.fill_bytes(&mut body).unwrap();
             let mut with = Vec::new();
-            encode_record(to.lsn, to.known_durable, 3, &body, &mut with).unwrap();
-            foreign_twin = Some(to.lsn);
+            let tag = if own_tag {
+                s.tag
+            } else {
+                let mut b = [0; 8];
+                d.0.fill_bytes(&mut b).unwrap();
+                SegmentTag::from_bytes(b)
+            };
+            encode_record(tag, to.lsn, to.known_durable, 3, &body, &mut with).unwrap();
+            record = Some(SwappedRecord {
+                replaced: to.lsn,
+                lsn: to.lsn,
+                same_tag: tag == s.tag,
+            });
             Damage::Swap {
                 offset: to.start,
                 len: to.end - to.start,
@@ -308,7 +367,7 @@ fn draw_swap(d: &mut Draw, case: &Case, seg: usize) -> Option<Hit> {
     Some(Hit {
         seg,
         damage,
-        foreign_twin,
+        record,
     })
 }
 
@@ -330,7 +389,7 @@ fn tk1_running_journal_detects_every_corruption() {
         let k = usize::try_from(seed % 6).unwrap();
         let (mut case, hit) = loop {
             let case = build(&mut d);
-            let changed = draw_damage(&mut d, &case, k).filter(|h| {
+            let changed = draw_damage(&mut d, &case, k, true).filter(|h| {
                 case.dir
                     .damage_media(&case.segs[h.seg].name, &h.damage)
                     .unwrap()
@@ -355,10 +414,10 @@ fn tk1_running_journal_detects_every_corruption() {
         // The claimed good records really are the original ones.
         let media = case.dir.durable_bytes(&s.name).unwrap().unwrap();
         for item in &s.items {
-            if item.lsn <= r.damaged[0].known_good && hit.foreign_twin != Some(item.lsn) {
+            if item.lsn <= r.damaged[0].known_good && hit.twin() != Some(item.lsn) {
                 assert!(
                     media.get(item.start..item.end) == Some(&s.bytes[item.start..item.end])
-                        || hit.foreign_twin.is_some_and(|l| l < item.lsn),
+                        || hit.twin().is_some_and(|l| l < item.lsn),
                     "{ctx}: {} called good",
                     item.lsn
                 );
@@ -402,8 +461,9 @@ enum Blind {
     /// Records at the end of the log are gone or damaged, no intact later record proves that they
     /// were durable, and the caller did not know either: a torn tail looks the same.
     UnwitnessedTail { lost_from: Lsn },
-    /// A record of another dataset with the same LSN and a valid checksum. Encrypted datasets find
-    /// it one layer up, where the payload is authenticated.
+    /// A record of another dataset with the same LSN and a valid checksum, in a segment of
+    /// format 2. Encrypted datasets find it one layer up, where the payload is authenticated. In
+    /// format 3 its checksum fails, so it is a damaged record like any other.
     ForeignTwin,
 }
 
@@ -419,36 +479,50 @@ enum Expect {
 /// outcome.
 fn expect_at_rest(segs: &[Seg], hit: &Hit, new: &[u8], known_durable: Lsn) -> Expect {
     let s = &segs[hit.seg];
-    if hit.foreign_twin.is_some() {
+    if hit.twin().is_some() {
         return Expect::Blind(Blind::ForeignTwin);
     }
-    // A sealed segment is checked to its last byte, and its length by the LSN that follows. A
-    // swapped item carries the wrong LSN or dataset.
-    if hit.seg + 1 != segs.len() || matches!(hit.damage, Damage::Swap { .. }) {
+    // A sealed segment is checked to its last byte, and its length by the LSN that follows.
+    if hit.seg + 1 != segs.len() {
         return Expect::Detected;
     }
     let old = &s.bytes;
-    let from = old
-        .iter()
-        .zip(new)
-        .position(|(a, b)| a != b)
-        .unwrap_or(old.len().min(new.len()));
-    // A last segment cut inside its header, or of the header alone, is taken for one that was
-    // being created. That is impossible for a lone segment that starts above LSN 1.
-    let header_only = new.len() <= SEGMENT_HEADER_LEN && from < SEGMENT_HEADER_LEN;
-    if from < SEGMENT_HEADER_LEN && !header_only {
-        return Expect::Detected;
-    }
-    if header_only && segs.len() == 1 && (s.first_lsn > Lsn::new(1) || known_durable > Lsn::ZERO) {
-        return Expect::Detected;
-    }
-    let Some(lost) = s.items.iter().find(|i| i.end > from) else {
+    // First record that cannot be read any more, and by how much what follows has moved.
+    let (lost, moved) = match (&hit.damage, hit.record) {
+        // A valid record of this segment, or of no tag at all, with the wrong LSN.
+        (_, Some(r)) if r.same_tag => return Expect::Detected,
+        (Damage::Swap { len, with, .. }, Some(r)) => {
+            let lost = s.items.iter().find(|i| i.lsn == r.replaced);
+            (lost, (*len, with.len()))
+        }
+        // A whole segment with the header of another dataset or LSN.
+        (Damage::Swap { .. }, None) => return Expect::Detected,
+        _ => {
+            let from = old
+                .iter()
+                .zip(new)
+                .position(|(a, b)| a != b)
+                .unwrap_or(old.len().min(new.len()));
+            if from < s.header_len {
+                // A last segment cut inside its header, or of the header alone, is taken for one
+                // that was being created. That is impossible for a lone segment above LSN 1.
+                let lone =
+                    segs.len() == 1 && (s.first_lsn > Lsn::new(1) || known_durable > Lsn::ZERO);
+                if new.len() > SEGMENT_HEADER_LEN || lone {
+                    return Expect::Detected;
+                }
+            }
+            (s.items.iter().find(|i| i.end > from), (0, 0))
+        }
+    };
+    let Some(lost) = lost else {
         return Expect::NoLiveData;
     };
     let witnessed = s.items.iter().any(|i| {
+        let at = |pos: usize| pos - moved.0 + moved.1;
         i.lsn > lost.lsn
             && i.known_durable >= lost.lsn
-            && new.get(i.start..i.end) == Some(&old[i.start..i.end])
+            && new.get(at(i.start)..at(i.end)) == Some(&old[i.start..i.end])
     });
     if witnessed || lost.lsn <= known_durable {
         return Expect::Detected;
@@ -465,7 +539,10 @@ fn tk1_journal_at_rest_detects_or_lists_every_corruption() {
     let mut per_kind = [0u64; 6];
     let (mut detected, mut redrawn, mut unaffected) = (0u64, 0u64, 0u64);
     let mut tails: Vec<u64> = Vec::new();
+    // The part of `tails` in which the damage was a record from another segment or dataset.
+    let mut swapped_tails: Vec<u64> = Vec::new();
     let mut twins: Vec<u64> = Vec::new();
+    let mut upgraded = 0u64;
     let mut seed = first_seed;
     while detected < goal {
         assert!(
@@ -490,12 +567,16 @@ fn tk1_journal_at_rest_detects_or_lists_every_corruption() {
         } else {
             Lsn::new(retired + d.below(usize::try_from(last.get() - retired).unwrap()) as u64)
         };
-        let Some(hit) = draw_damage(&mut d, &case, k) else {
+        let Some(hit) = draw_damage(&mut d, &case, k, false) else {
             redrawn += 1;
             continue;
         };
         let Case {
-            dir, journal, segs, ..
+            dir,
+            journal,
+            segs,
+            upgraded: case_upgraded,
+            ..
         } = case;
         drop(journal);
         dir.crash(CrashMode::PowerLoss, &mut SeededRng::new(this))
@@ -516,6 +597,7 @@ fn tk1_journal_at_rest_detects_or_lists_every_corruption() {
             (Err(e), Expect::Detected) => {
                 assert_eq!(e.kind(), ErrorKind::Corrupt, "{ctx}: {e}");
                 detected += 1;
+                upgraded += u64::from(case_upgraded);
                 per_kind[k] += 1;
             }
             (Ok((j, _)), Expect::NoLiveData) => {
@@ -528,10 +610,15 @@ fn tk1_journal_at_rest_detects_or_lists_every_corruption() {
                 assert_eq!(j.last_lsn().get() + 1, lost_from.get(), "{ctx}");
                 let kept = usize::try_from(lost_from.get() - first.get()).unwrap();
                 assert_eq!(j.replay_all(first).unwrap(), records[..kept], "{ctx}");
-                tails.push(this);
+                if hit.record.is_some() {
+                    swapped_tails.push(this);
+                } else {
+                    tails.push(this);
+                }
             }
             (Ok((j, _)), Expect::Blind(Blind::ForeignTwin)) => {
                 assert_eq!(j.last_lsn(), last, "{ctx}");
+                assert!(case_upgraded, "{ctx}: format 3 tells them apart");
                 twins.push(this);
             }
             (opened, _) => {
@@ -544,14 +631,24 @@ fn tk1_journal_at_rest_detects_or_lists_every_corruption() {
         "T-K1 journal, at rest: {detected} detected, {unaffected} without live data affected and \
          {redrawn} without effect (both redrawn); per kind {KINDS:?}: {per_kind:?}"
     );
+    println!("T-K1 journal, at rest: {upgraded} of the detected cases had format 2 segments");
     println!(
         "T-K1 journal, at rest, not distinguishable and NOT counted as detected (D1): {} unwitnessed \
-         tails, seeds {tails:?}; {} same-LSN records of another dataset, seeds {twins:?}",
+         tails by damage or a cut, seeds {tails:?}; {} unwitnessed tails by a record from another \
+         segment or dataset, seeds {swapped_tails:?}; {} same-LSN records of another dataset in \
+         format 2 segments, seeds {twins:?}",
         tails.len(),
+        swapped_tails.len(),
         twins.len()
     );
     if goal >= 100 {
         assert_every_kind(&per_kind, "at rest");
-        assert!(!tails.is_empty() && !twins.is_empty(), "D1 cases not drawn");
+        assert!(!tails.is_empty(), "no unwitnessed tail drawn");
+    }
+    if goal >= 1000 {
+        assert!(
+            !swapped_tails.is_empty() && !twins.is_empty(),
+            "D1 cases not drawn"
+        );
     }
 }
