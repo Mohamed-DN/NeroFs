@@ -4,35 +4,42 @@
 
 //! Live S3-compatible server integration test (`Q2-22`, `WP-2.2a`, `T-C5`).
 //!
-//! Run manually on `nerofs-lab` with an isolated local S3 server bound to loopback:
+//! CI runs both tests against a RustFS container (`.github/workflows/ci.yml`, job `s3`). By hand,
+//! with an isolated S3 server bound to loopback and an existing bucket:
 //! ```text
 //! NEROFS_LAB_S3_ENDPOINT=http://127.0.0.1:9000 \
 //! NEROFS_LAB_S3_BUCKET=nerofs-lab-test \
 //! NEROFS_LAB_S3_ACCESS_KEY=... \
 //! NEROFS_LAB_S3_SECRET_KEY=... \
-//! cargo test -p nerofs-storage --features s3 --test s3_lab -- --ignored --nocapture
+//! cargo test -p nerofs-storage --features s3 --test s3_lab -- --ignored --nocapture \
+//!   --skip s3_lab_child_uploader
 //! ```
+//! `NEROFS_LAB_S3_KILLS` sets the number of uploads cut by `SIGKILL` (default 100).
 
-#![cfg(feature = "s3")]
+#![cfg(all(unix, feature = "s3"))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
     clippy::disallowed_methods,
     clippy::disallowed_types,
-    reason = "ignored live-S3 lab test reads env vars and spawns child processes for SIGKILL T-C5"
+    reason = "ignored live-S3 lab test reads env vars and kills child processes (T-C5)"
 )]
 
-use std::process::Command;
-use std::time::Duration;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
+use nerofs_core::ErrorKind;
 use nerofs_core::crypto::DatasetKey;
 use nerofs_core::crypto::DomainKey;
 use nerofs_core::crypto::derive_dataset_subkeys;
 use nerofs_core::crypto::derive_domain_subkeys;
 use nerofs_core::crypto::{AeadAlg, SealChunkParams, seal_chunk, unkeyed_tag};
 use nerofs_core::id::{DatasetId, DomainId, KeyEpoch};
-use nerofs_core::rand::SeededRng;
+use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_storage::object::pack::PackBuilder;
 use nerofs_storage::object::remote::{PutOpts, RemoteSecret, RemoteStore, S3Config};
 use nerofs_storage::object::remote_object::{
@@ -64,7 +71,7 @@ fn env_store(prefix: &str) -> S3RemoteStore {
 
 #[test]
 #[ignore = "requires live S3-compatible lab server (Q2-22)"]
-fn s3_lab_round_trip_ciphertext_scan_and_100_sigkill_drain_cycles() {
+fn s3_lab_round_trip_and_ciphertext_scan() {
     let run_prefix = format!("wp22a-lab-{}", std::process::id());
     let store = env_store(&run_prefix);
     let ds = DatasetId::from_bytes([0x22; 16]);
@@ -109,17 +116,20 @@ fn s3_lab_round_trip_ciphertext_scan_and_100_sigkill_drain_cycles() {
         .unwrap();
     assert_eq!(receipt.size, nfro.len() as u64);
 
-    // Duplicate conditional PUT must fail with AlreadyExists (or retry idempotently).
+    // A second conditional PUT must be refused, and must leave the first object alone (checked by
+    // the full read below).
     let dup = store.put_object(
         &key,
-        &nfro,
+        b"a different object under the same key",
         PutOpts {
             if_not_exists: true,
         },
     );
-    if let Err(e) = dup {
-        assert_eq!(e.kind(), nerofs_core::ErrorKind::AlreadyExists);
-    }
+    assert_eq!(
+        dup.expect_err("a duplicate conditional PUT must be refused")
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
 
     let head = store.head_object(&key).unwrap();
     assert_eq!(head.size, nfro.len() as u64);
@@ -142,73 +152,187 @@ fn s3_lab_round_trip_ciphertext_scan_and_100_sigkill_drain_cycles() {
         assert!(!raw.windows(canary_hash.len()).any(|w| w == canary_hash));
     }
 
-    // 3. T-C5: 100 real subprocess drain + abrupt SIGKILL cycles against live S3
-    // (odd cycles terminate via kill -9 right after post-upload verification, skipping Drop).
-    let exe = std::env::current_exe().unwrap();
-    let mut verified_kills = 0usize;
-    for cycle in 1..=100u64 {
-        let pid = cycle + 10;
-        let child = Command::new(&exe)
-            .args(["--exact", "s3_lab_child_worker", "--ignored"])
-            .env("NEROFS_S3_CHILD_PREFIX", &run_prefix)
-            .env("NEROFS_S3_CHILD_PACK_ID", pid.to_string())
-            .spawn()
-            .expect("spawn child drain worker");
-        let output = child.wait_with_output().unwrap();
-        if output.status.success() {
-            let ck = remote_object_key(ds, pid);
-            let bytes = store.get_object(&ck).unwrap();
-            verify_remote_object_bytes(&bytes, Some(ds), Some(pid), None).unwrap();
-            store.delete_object(&ck).unwrap();
-            verified_kills += 1;
-        } else {
-            // Even if killed mid-run, any object visible in S3 must either be absent or valid NFRO.
-            let ck = remote_object_key(ds, pid);
-            if let Ok(bytes) = store.get_object(&ck) {
-                verify_remote_object_bytes(&bytes, Some(ds), Some(pid), None).unwrap();
-                store.delete_object(&ck).unwrap();
-            }
-            verified_kills += 1;
-        }
-    }
-    assert_eq!(verified_kills, 100);
-
-    // Clean up test object.
     store.delete_object(&key).unwrap();
+    println!("s3_lab PASS: round trip, conditional PUT, ciphertext scan");
+}
+
+const KILL_DS: DatasetId = DatasetId::from_bytes([0x23; 16]);
+
+/// The remote object for `pack_id`: about 8 MiB, so that an upload takes long enough to be cut,
+/// and the same bytes on every call, so that the parent knows what the child was uploading.
+fn upload_body(pack_id: u64) -> Vec<u8> {
+    let mut rng = SeededRng::new(0x22A5_0000 + pack_id);
+    let mut pb = PackBuilder::new(KILL_DS, pack_id);
+    for _ in 0..8 {
+        let mut chunk = vec![0u8; 1 << 20];
+        rng.fill_bytes(&mut chunk).unwrap();
+        pb.push(&chunk).unwrap();
+    }
+    let (pack, _) = pb.finish().unwrap();
+    encode_remote_object(KILL_DS, pack_id, &pack).unwrap().0
+}
+
+/// `T-C5` against a live server: `SIGKILL` while an upload is on the wire. The child uploads one
+/// pack after another and reports `PUT <id>` before and `ACK <id>` after each. The parent kills it
+/// at a random moment of an upload; the kill counts only if that upload was never acknowledged.
+/// After every kill, each acknowledged object must be intact, and the interrupted one must be
+/// either absent or complete. The retry of the interrupted upload must then leave it complete.
+#[test]
+#[ignore = "requires live S3-compatible lab server (Q2-22)"]
+fn s3_lab_sigkill_during_upload() {
+    let kills: usize = std::env::var("NEROFS_LAB_S3_KILLS")
+        .map_or(100, |v| v.parse().expect("NEROFS_LAB_S3_KILLS"));
+    let prefix = format!("wp22a-kill-{}", std::process::id());
+    let store = env_store(&prefix);
+    let create = PutOpts {
+        if_not_exists: true,
+    };
+    let mut rng = SeededRng::new(0x22A5_C111);
+
+    // How long one upload takes here: the kill delay is drawn from this window.
+    let (key, body) = (remote_object_key(KILL_DS, 1), upload_body(1));
+    let started = Instant::now();
+    store.put_object(&key, &body, create).unwrap();
+    let window = u64::try_from(started.elapsed().as_micros())
+        .unwrap()
+        .max(1_000);
+    store.delete_object(&key).unwrap();
+
+    let (mut cut, mut outside, mut absent, mut complete, mut acked_total) = (0, 0, 0, 0, 0usize);
+    let mut next_id = 2u64;
+    while cut < kills {
+        assert!(
+            outside < 20 * kills + 100,
+            "only {cut} kills landed in an upload, {outside} outside"
+        );
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "s3_lab_child_uploader",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("NEROFS_S3_CHILD_PREFIX", &prefix)
+            .env("NEROFS_S3_CHILD_FIRST_ID", next_id.to_string())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn the uploading child");
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let (mut in_flight, mut acked) = (None, Vec::new());
+        let mut note = |line: &str| {
+            if let Some(id) = line.strip_prefix("PUT ") {
+                in_flight = Some(id.parse::<u64>().unwrap());
+            } else if let Some(id) = line.strip_prefix("ACK ") {
+                acked.push(id.parse::<u64>().unwrap());
+                in_flight = None;
+            }
+        };
+        // Let zero to two uploads finish, then cut the next one.
+        let mut let_pass = rng.next_u64().unwrap() % 3;
+        loop {
+            let line = rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the child stopped reporting");
+            note(&line);
+            if line.starts_with("PUT ") {
+                if let_pass == 0 {
+                    break;
+                }
+                let_pass -= 1;
+            }
+        }
+        std::thread::sleep(Duration::from_micros(rng.next_u64().unwrap() % window));
+        child.kill().unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(9), "the child ended by itself");
+        reader.join().unwrap();
+        for line in rx.try_iter() {
+            note(&line);
+        }
+
+        for id in &acked {
+            let key = remote_object_key(KILL_DS, *id);
+            assert!(
+                store.get_object(&key).unwrap() == upload_body(*id),
+                "acknowledged object {id} is not what was uploaded"
+            );
+            store.delete_object(&key).unwrap();
+        }
+        acked_total += acked.len();
+        next_id = in_flight.or(acked.last().copied()).unwrap() + 1;
+        let Some(id) = in_flight else {
+            outside += 1;
+            continue;
+        };
+        cut += 1;
+        let (key, body) = (remote_object_key(KILL_DS, id), upload_body(id));
+        match store.get_object(&key) {
+            Ok(found) => {
+                assert!(found == body, "a cut upload left a damaged object {id}");
+                complete += 1;
+            }
+            Err(e) => {
+                assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+                absent += 1;
+            }
+        }
+        // The server may still finish the cut upload by itself, so both answers are right.
+        if let Err(e) = store.put_object(&key, &body, create) {
+            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{e}");
+        }
+        assert!(
+            store.get_object(&key).unwrap() == body,
+            "object {id} is wrong after the retry"
+        );
+        store.delete_object(&key).unwrap();
+    }
+    assert!(
+        absent > 0,
+        "no kill stopped an upload before the server had all of it"
+    );
     println!(
-        "s3_lab PASS: round-trip, ciphertext scan, {verified_kills}/100 drain cycles verified"
+        "s3_lab PASS: {cut} uploads cut by SIGKILL ({absent} absent, {complete} complete), \
+         {outside} kills outside an upload, {acked_total} acknowledged objects verified"
     );
 }
 
 #[test]
-#[ignore = "helper spawned by s3_lab_round_trip_ciphertext_scan_and_100_sigkill_drain_cycles"]
-fn s3_lab_child_worker() {
+#[ignore = "helper spawned by s3_lab_sigkill_during_upload"]
+fn s3_lab_child_uploader() {
     let Ok(prefix) = std::env::var("NEROFS_S3_CHILD_PREFIX") else {
         return;
     };
-    let pid: u64 = std::env::var("NEROFS_S3_CHILD_PACK_ID")
+    let first: u64 = std::env::var("NEROFS_S3_CHILD_FIRST_ID")
         .unwrap()
         .parse()
         .unwrap();
     let store = env_store(&prefix);
-    let ds = DatasetId::from_bytes([0x22; 16]);
-    let mut pb = PackBuilder::new(ds, pid);
-    pb.push(format!("cycle-{pid}").as_bytes()).unwrap();
-    let (pack_bytes, _) = pb.finish().unwrap();
-    let (nfro, hash) = encode_remote_object(ds, pid, &pack_bytes).unwrap();
-    let key = remote_object_key(ds, pid);
-    store.put_object(&key, &nfro, PutOpts::default()).unwrap();
-    let head = store.head_object(&key).unwrap();
-    assert_eq!(head.size, nfro.len() as u64);
-    let footer = store
-        .get_range(&key, pack_bytes.len() as u64, REMOTE_FOOTER_LEN)
-        .unwrap();
-    assert_eq!(parse_remote_footer(&footer).unwrap().pack_hash, hash);
-    // Simulate abrupt kill (skip Drop/exit handlers on every odd cycle via _exit).
-    #[cfg(unix)]
-    if pid % 2 == 1 {
-        let _ = Command::new("kill")
-            .args(["-9", &std::process::id().to_string()])
-            .status();
+    let report = |line: String| {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}").unwrap();
+        out.flush().unwrap();
+    };
+    for id in first..=u64::MAX {
+        let body = upload_body(id);
+        // libtest leaves its own text on the current line; start a new one.
+        report(format!("\nPUT {id}"));
+        store
+            .put_object(
+                &remote_object_key(KILL_DS, id),
+                &body,
+                PutOpts {
+                    if_not_exists: true,
+                },
+            )
+            .unwrap();
+        report(format!("ACK {id}"));
     }
 }

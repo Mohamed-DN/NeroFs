@@ -4,8 +4,14 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown: # a hijacked release is usually found within days
+      default-days: 7
   - package-ecosystem: cargo
-    directory: /
+    directories:
+      - /
+      - /fuzz
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7

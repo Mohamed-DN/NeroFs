@@ -39,7 +39,8 @@
 //!   process (`applier_cpu_s`: the applier thread alone, which carves and seals chunks).
 //! - Dirty pages are written back and the page cache is dropped before every phase (`sudo -n`;
 //!   without it the program stops). The caches inside the process (redb's page cache) stay warm
-//!   from one phase to the next, as they do in a running server.
+//!   from one phase to the next, as they do in a running server. `small-run` first looks up every
+//!   file once, unmeasured, so that every thread count starts with the same warm cache.
 //! - A read checks a stamp in the data it gets; a mismatch fails the run.
 
 #![allow(
@@ -583,8 +584,17 @@ fn small_read_phases<S: DataStore + 'static>(
 ) -> Res<()> {
     let p = Principal::root();
     let seed = a.run * 1000 + threads as u64;
+    // One pass can end in milliseconds, too short to measure: a time-boxed phase goes round again,
+    // in the same order, until its time is over.
+    let rounds = |n: u64| {
+        if box_for.is_some() {
+            n.saturating_mul(1 << 20)
+        } else {
+            n
+        }
+    };
     let order = Shuffle::new(t.files, seed);
-    phase(a, vfs, "stat", threads, t.files, box_for, |_, n| {
+    phase(a, vfs, "stat", threads, rounds(t.files), box_for, |_, n| {
         let i = order.at(n);
         let attr = vfs.lookup(&p, t.home(i)?, &Tree::name(i))?;
         if attr.size == size_of_file(i) as u64 {
@@ -594,7 +604,7 @@ fn small_read_phases<S: DataStore + 'static>(
         }
     })?;
     let order = Shuffle::new(t.files, seed + 1);
-    phase(a, vfs, "read", threads, t.files, box_for, |_, n| {
+    phase(a, vfs, "read", threads, rounds(t.files), box_for, |_, n| {
         let i = order.at(n);
         let ino = vfs.lookup(&p, t.home(i)?, &Tree::name(i))?.ino;
         let size = size_of_file(i);
@@ -608,14 +618,7 @@ fn small_read_phases<S: DataStore + 'static>(
     // One operation is one directory listed to its end.
     let dirs = t.dirs.len() as u64;
     let order = Shuffle::new(dirs, seed + 2);
-    // One pass over the directories can end in milliseconds, too short for the CPU counters: a
-    // time-boxed phase lists them again, in the same order, until its time is over.
-    let lists = if box_for.is_some() {
-        dirs.saturating_mul(1 << 20)
-    } else {
-        dirs
-    };
-    phase(a, vfs, "readdir", threads, lists, box_for, |_, n| {
+    phase(a, vfs, "readdir", threads, rounds(dirs), box_for, |_, n| {
         let dir = t.dir(order.at(n))?;
         let (mut cookie, mut verifier) = (0, 0);
         loop {
@@ -645,6 +648,13 @@ fn small_run<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
     let box_for = Some(Duration::from_secs(a.secs));
     // Unique per process, so files left by a killed run never collide with new ones.
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    // Unmeasured: without it the first thread count alone would pay for filling the metadata cache.
+    let order = Shuffle::new(t.files, a.run);
+    load(32, t.files, None, |_, n| {
+        let i = order.at(n);
+        vfs.lookup(&p, t.home(i)?, &Tree::name(i))?;
+        Ok(0)
+    })?;
     for &threads in &a.threads {
         small_read_phases(a, vfs, &t, threads, box_for)?;
 
@@ -933,7 +943,9 @@ fn gc_pause<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
 fn crash<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
     let p = Principal::root();
     let t = Tree::open(a, vfs)?;
-    match a.kind.as_str() {
+    // The row says how much the next open has to replay; without it that time means little.
+    let before = Usage::now()?;
+    let done = match a.kind.as_str() {
         "data" => {
             let salt = mix(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64);
             let writes = CHECKPOINT_BYTES / (64 * KIB as u64);
@@ -945,7 +957,7 @@ fn crash<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
                 let data = t.payload.stamped(64 * KIB, i, salt);
                 vfs.write(&p, ino, 0, &data, Durability::Volatile)?;
                 Ok(data.len() as u64)
-            })?;
+            })?
         }
         "meta" => {
             let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -960,10 +972,12 @@ fn crash<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
                     0o644,
                 )?;
                 Ok(0)
-            })?;
+            })?
         }
         other => return Err(format!("unknown crash kind {other}").into()),
-    }
+    };
+    let threads = if a.kind == "data" { 8 } else { 32 };
+    let tail = Instant::now();
     let last = vfs.sync()?;
     let deadline = Instant::now() + Duration::from_secs(600);
     while vfs.applied_lsn()? < last {
@@ -975,6 +989,17 @@ fn crash<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
     if vfs.stats().checkpoints != 0 {
         return Err("a checkpoint ran before the crash; the measurement would be too short".into());
     }
+    let outcome = Outcome {
+        seconds: done.seconds,
+        tail_s: tail.elapsed().as_secs_f64(),
+        ops: done.ops,
+        bytes: done.bytes,
+        lat_us: done.lat_us,
+        before,
+        after: Usage::now()?,
+    };
+    print_row(a, &format!("crash-fill-{}", a.kind), threads, outcome);
+    std::io::Write::flush(&mut std::io::stdout())?;
     eprintln!("vfs_bench: aborting on purpose with the journal unretired");
     std::process::abort()
 }
