@@ -157,7 +157,7 @@ Exit criteria (per feature, each with its own ADR):
 - Ransomware detection runs in alert-only mode first with a measured false-positive rate published.
 
 ## Mobile apps (after Phase 4)
-iOS and Android apps use the HTTPS API (REST/WebDAV) only; plan, OS restrictions and risk R8 are in `CROSS_PLATFORM_STRATEGY.md`. The iPhone app comes earlier by owner decision (2026-12-22, R-3.0-2): after stage 3A, beside NFSv4.1, over its own sync interface (ADR-0018, `plan/phase-3/IPHONE-PLAN.md`). Android stays in Phase 6 above, not before the Phase 4 API exists.
+iOS and Android apps use the HTTPS API (REST/WebDAV) only; plan, OS restrictions and risk R8 are in `CROSS_PLATFORM_STRATEGY.md`. The iPhone app is postponed without a date by owner decision (2026-12-22, R-3.0-3); its design is kept (ADR-0018, `plan/phase-3/IPHONE-PLAN.md`), and an iPhone reaches NeroFS through the SMB bridge (`SMB_BRIDGE.md`). Android stays in Phase 6 above, not before the Phase 4 API exists.
 
 ## Phase 7 — Production readiness
 External security audit, full compatibility matrix, performance tuning (PGO), upgrade/rollback validation, documentation, commercial readiness review. Only now may anything be called Production-ready.

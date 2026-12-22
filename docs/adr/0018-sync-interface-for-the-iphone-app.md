@@ -1,8 +1,8 @@
 # ADR-0018: Sync interface for the iPhone app
 
-- Status: Proposed. The owner decided on 2026-12-22 to build the app after stage 3A, beside NFSv4.1; this record is the design
+- Status: Proposed, postponed. The owner postponed the app without a date on 2026-12-22 (R-3.0-3); this record keeps the design
 - Deciders: owner (Mohamed-DN)
-- Phase: 3 (after stage 3A, `plan/phase-3/IPHONE-PLAN.md` steps 3 to 6)
+- Phase: none yet (`plan/phase-3/IPHONE-PLAN.md` steps 3 to 6)
 
 ## Context
 The Files app shows a storage service like storage of the phone only through a File Provider extension. The system keeps

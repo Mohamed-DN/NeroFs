@@ -183,21 +183,27 @@ the dataset and in its backup.
 ## 9. What was checked
 
 On 2026-12-22, on Ubuntu 24.04 with Samba 4.19.5 and on Debian 13 with Samba 4.22.11: in GitHub's CI
-([run 51158402939](https://github.com/Mohamed-DN/NeroFs/actions/runs/51158402939)) and, where the table says VM,
+([run 51190051556](https://github.com/Mohamed-DN/NeroFs/actions/runs/51190051556)) and, where the table says VM,
 in an emulated virtual machine with Ubuntu. Everything in `packaging/smb-bridge/test/`.
 
 | Checked there | Result |
 |---|---|
 | `bridge_test.py`, two SMB clients: old dialects, unencrypted clients, guests, wrong passwords and remote administration refused; names, tags, locks, rename and delete of open files, replace, folders, 300 files in one folder, a file beyond 4 GiB | 20 of 20 tests passed on each system; in an earlier run a 1 GiB file was written at 77 and read at 298 MiB/s on the CI machine, with client and server on one machine |
-| `confinement-test.sh`: Samba without root, without a way out over the network and without access to the accounts; a removed user is out; a false NeroFS is not heard; links planted in the dataset lead nowhere; one address cannot take every connection; the firewall rules come back | 11 of 11 passed on each system |
+| `confinement-test.sh`: Samba without root, without a way out over the network and without access to the accounts; a removed user is out; a false NeroFS is not heard; links planted in the dataset lead nowhere; one address cannot take every connection; the firewall rules come back; the operator sees who is connected | 12 of 12 passed on each system |
 | `macos-client.sh`, the SMB client of macOS 26.7: mount, encryption, names, tags, a 200 MiB file, folders, a restart of the bridge during a copy | 13 of 13 passed, with the bridge on Ubuntu |
-| NeroFS killed three times during a copy | the client waited and carried on; 1171 acknowledged files on Ubuntu and 874 on Debian, none damaged |
-| Samba killed during a copy | the client had to connect again; 254 and 132 acknowledged files, none damaged |
+| NeroFS killed three times during a copy | the client waited and carried on; 1292 acknowledged files on Ubuntu and 1241 on Debian, none damaged |
+| Samba killed during a copy | the client had to connect again; 262 and 229 acknowledged files, none damaged |
 | The whole machine killed during a copy (VM, an earlier version of the bridge) | 27 acknowledged files, none damaged; one unfinished file left behind |
 | A client outside the `--allow` networks (VM, earlier version) | cannot connect; also refused by Samba alone with the firewall removed |
 | NeroFS's disk full (VM, earlier version) | the write fails, and the dataset refuses writes until `nerofs` is restarted |
 | An NFS client writes to a file that an SMB client holds open for itself (VM, earlier version) | **not stopped**, see section 1 |
 
-**Not checked: a real iPhone**, also whether it accepts a server that does not list its shares. Also not checked: loss
-of power of real hardware, other Samba versions, speed on real hardware, and a phone that changes network
-during a copy.
+On the same day the owner's lab ran the bridge on Debian 13 in a virtual machine on real hardware (commit `609e5fa`, before the last
+change to the status command). The tests that existed then passed: 20 of 20 and 11 of 11, with a 4 GiB file written at 59 and
+read at 88 MiB/s; no acknowledged file was damaged when NeroFS and Samba were killed (594 files) or when the machine was cut
+off while another one wrote (483 files).
+
+**A real iPhone** connected there over Wi-Fi, although the server does not list its shares, with SMB 3.1.1, AES-128-GCM and
+AES-128-CMAC, and created a folder. Not yet tried with it: photos and videos, tags, and the way through Tailscale.
+
+Not checked: other Samba versions, loss of power of the physical machine, and a phone that changes network during a copy.

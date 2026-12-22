@@ -1,8 +1,8 @@
 # NeroFS on the iPhone: from a network drive to storage that feels built in
 
-> Document status: direction **Accepted** (owner, 2026-12-22, R-3.0-2): the app is built after stage 3A, beside NFSv4.1. The
-> order of `PHASE-3-PROPOSAL.md` (ADR-0017) does not change. Step 1 is built (`docs/SMB_BRIDGE.md`), step 2 is done, step 3 is
-> drafted (`docs/adr/0018-sync-interface-for-the-iphone-app.md`, **Proposed**). Steps 4 to 7 are not started.
+> Document status: **the app is postponed without a date** (owner, 2026-12-22, R-3.0-3), because it needs a paid Apple
+> membership. The SMB bridge is the way to NeroFS from an iPhone (step 1, `docs/SMB_BRIDGE.md`). Step 2 is done and step 3 is
+> drafted (`docs/adr/0018-sync-interface-for-the-iphone-app.md`, **Proposed**); both are kept. Nothing of steps 4 to 7 is started.
 > Marks: **[V]** read at the source by the author, partly through a page extraction tool · **[T]** tested in this
 > repository · **[J]** judgement.
 
@@ -104,12 +104,11 @@ It does not show how a real phone behaves: background time, memory limits and lo
 
 ## 5. Where it fits
 
-Step 2 is done, and step 3 touches no server code and can start now. Step 4 waits for stage 3A, because it needs the shared
-seam of 3A.5 and the format promise of 3A.4. It then runs **beside** NFSv4.1 (3B): it has its own listener and shares
-no lock state machine. The owner chose this on 2026-12-22 instead of Phase 6; "Linux first, then Windows" stays.
-The cost is review and lab time taken from 3B.
+The app has no place in the order now. If it is taken up again, step 4 needs the shared seam of 3A.5 and the format promise
+of 3A.4. It has its own listener and shares no lock state machine with NFSv4.1, so it can run beside other protocol work,
+at the cost of review and lab time.
 
-**What 3A.4 must include for it:** a version counter for contents alone in the inode record, a random epoch
+**What 3A.4 should still include,** so that the app can come later without a new disk format: a version counter for contents alone in the inode record, a random epoch
 of the dataset that every restore renews, and reserved key prefixes (ADR-0018).
 
 **A permanent home for the bridge.** The bridge must run on the machine that runs NeroFS, and that machine must stay on.
