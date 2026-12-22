@@ -36,8 +36,8 @@ pub use gc::{
     GcTracker, OrphanObject, PurgeReport, ReconcileReport,
 };
 pub use manifest::{
-    Extent, ExtentKind, HASH_ALG_BLAKE3, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_VERSION,
-    Manifest, ReadSpan, TAG_ALG_BLAKE3_KEYED,
+    ChunkRef, Extent, ExtentKind, FLAG_HAS_SLICES, HASH_ALG_BLAKE3, MANIFEST_HEADER_LEN,
+    MANIFEST_MAGIC, MANIFEST_VERSION, Manifest, ReadSpan, TAG_ALG_BLAKE3_KEYED,
 };
 pub use pack::{
     PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_FOOTER_MAGIC, PACK_FORMAT, PACK_HEADER_LEN, PACK_MAGIC,

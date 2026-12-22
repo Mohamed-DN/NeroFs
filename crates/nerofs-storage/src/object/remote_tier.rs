@@ -17,6 +17,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 
 use super::cache::{CacheStats, ChunkReadCache};
 use super::gc::{OrphanObject, ReconcileReport};
+use super::pack::read_verified_chunk;
 use super::remote::{PutOpts, RemoteHealth, RemoteStore};
 use super::remote_object::{
     REMOTE_FOOTER_LEN, encode_remote_object_with_index, parse_remote_footer,
@@ -455,7 +456,8 @@ impl RemoteBridge {
     ///
     /// # Errors
     ///
-    /// `Unavailable` if offline or transient backend failure; `Corrupt` on verification mismatch.
+    /// `Unavailable` if offline or transient backend failure; `Corrupt` on verification mismatch,
+    /// including a damaged chunk in `pack_bytes` (nothing is uploaded then).
     pub fn upload_and_verify_pack(
         &self,
         dataset_id: DatasetId,
@@ -471,6 +473,11 @@ impl RemoteBridge {
         let pack_len = pack_bytes.len() as u64;
         let (nfro, pack_hash, idx) =
             encode_remote_object_with_index(dataset_id, pack_id, pack_bytes)?;
+        // INV-5/INV-6: framing checks say nothing about chunk bodies. Verify every chunk before the
+        // upload, or rot in the local pack would be hashed into `pack_hash` and acknowledged.
+        for &addr in idx.keys() {
+            read_verified_chunk(pack_bytes, &idx, addr)?;
+        }
         let key = remote_object_key(dataset_id, pack_id);
 
         match self.store.put_object(
@@ -550,7 +557,8 @@ impl RemoteBridge {
     /// # Errors
     ///
     /// `Unavailable` if the remote tier is offline or suffers a transient upload/verify failure;
-    /// `Corrupt` if remote verification detects a mismatch or rollback.
+    /// `Corrupt` if a local chunk is damaged, or if remote verification detects a mismatch or
+    /// rollback.
     pub fn drain_sealed_packs<B: PackBackend>(
         &self,
         local: &LocalTier<B>,
@@ -611,8 +619,15 @@ impl RemoteBridge {
             self.prefetch_best_effort(local, dataset_id, prefetch_addrs);
             return Ok(cached);
         }
-        if let Some(env) = local.get_chunk_if_present(addr)? {
-            return Ok(env);
+        match local.get_chunk_if_present(addr) {
+            Ok(Some(env)) => return Ok(env),
+            Ok(None) => {}
+            // A damaged local copy is not the end: a verified remote copy can still serve the read.
+            Err(e) => {
+                if !self.catalog.contains_chunk(addr)? {
+                    return Err(e);
+                }
+            }
         }
         let env = self.fetch_remote_verified(dataset_id, addr)?;
         self.cache.insert(addr, env.clone());
