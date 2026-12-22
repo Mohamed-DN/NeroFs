@@ -639,9 +639,9 @@ where
         let ov = self.overlay_read()?;
         let v = View {
             overlay: &ov,
-            snap: self.inner.engine.read()?,
+            snap: self.inner.snapshot()?,
         };
-        f(&v)
+        self.inner.checked(f(&v))
     }
 
     /// The inode `ino` and its ACL from one view; `Stale` when it does not exist.
@@ -1096,12 +1096,15 @@ where
         let ov = self.overlay_read()?;
         let v = View {
             overlay: &ov,
-            snap: self.inner.engine.read()?,
+            snap: self.inner.snapshot()?,
         };
         let crypto = self.inner.crypto.as_deref();
-        let inode = get_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+        let inode = self
+            .inner
+            .checked(get_inode(&v, ino, crypto))?
+            .ok_or_else(|| stale(ino))?;
         check_data_file(&inode, "read")?;
-        let acl = get_acl(&v, ino, crypto)?;
+        let acl = self.inner.checked(get_acl(&v, ino, crypto))?;
         perm::require_read(p, &inode, acl.as_ref(), flags, "read permission denied")?;
         let len = usize::try_from(len).unwrap_or(usize::MAX);
         if len > MAX_IO {

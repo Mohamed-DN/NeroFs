@@ -29,6 +29,20 @@
 //! carries `known_durable_lsn >= corrupt_lsn`, recovery refuses with `ErrorKind::Corrupt` without
 //! truncating the segment.
 //!
+//! # A metadata engine that lost its newest commit (WP-2.5b §7.3)
+//!
+//! redb falls back to its older commit when the newest one is damaged. What each commit holds
+//! must then come from somewhere else:
+//!
+//! - *Applied records* and everything derived from them (rows, format flags such as the ACL bit,
+//!   the remote catalog, `W`): from the journal, which is only retired up to `min(K, V)`.
+//! - *Checkpoints* (`K`, `V`, manifests) and the *boot counter* `E`: `K` and `E` are not in the
+//!   journal, and data may be deleted because of a checkpoint. So both are committed into both
+//!   slots (`protect_checkpoint`) before anything relies on them; a fallback finds them again.
+//! - *Purge* leaves an empty journal, which step 4 refuses for a non-zero applied LSN.
+//!
+//! Domain keys, the owner of the data directory and the dataset id are not in the engine.
+//!
 //! # Replay and the host's file size limit (R-1.8-6)
 //!
 //! `write` and `setattr` refuse a size above the data store's `max_file_size` before logging, so
@@ -638,14 +652,24 @@ fn read_boot<R: ReadTxn>(r: &R) -> Result<u64> {
 /// Increments the boot counter and commits it durably (`Commit::Checkpoint`, R-MB3-14). The
 /// applied LSN stays `applied`; no journal record is written, so the journal's LSN space is not
 /// touched. Returns the new value.
+///
+/// No replay could restore a lost value, and a boot counter must never repeat: the checkpoint is
+/// protected before the value is used, and a rolled back engine skips the value that a commit
+/// without that protection may have held.
 fn bump_boot<E: MetadataEngine>(engine: &E, applied: Lsn) -> Result<u64> {
     let mut w = engine.write()?;
+    let step = if engine.open_report().rolled_back {
+        2
+    } else {
+        1
+    };
     let next = read_boot(&w)?
-        .checked_add(1)
+        .checked_add(step)
         .ok_or_else(|| corrupt("boot counter overflow"))?;
     w.put(&epoch_key(), &encode_limit(next))?;
     w.set_applied_lsn(applied)?;
     w.commit(Commit::Checkpoint)?;
+    engine.protect_checkpoint()?;
     Ok(next)
 }
 
@@ -755,6 +779,21 @@ where
             replay_floor,
         )?;
         log_recovery(&report, start.applied, journal.last_lsn());
+        if engine.open_report().rolled_back {
+            tracing::error!(
+                applied_lsn = start.applied.get(),
+                checkpoint_lsn = start.checkpoint.get(),
+                journal_last_lsn = journal.last_lsn().get(),
+                "the metadata engine lost its newest commit and went back to an older one; \
+                 replaying the journal over it"
+            );
+            // Every commit after the format stamp follows a durable INIT record.
+            if journal.last_lsn() == Lsn::ZERO {
+                return Err(corrupt(
+                    "the metadata lost its newest commit and the journal that would restore it is empty",
+                ));
+            }
+        }
         if next(replay_floor) < journal.first_lsn() {
             return Err(corrupt(format!(
                 "journal starts at {} but replay must start at {}",

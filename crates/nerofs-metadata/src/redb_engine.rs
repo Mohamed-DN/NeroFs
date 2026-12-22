@@ -6,7 +6,8 @@
 //! metadata-engine-spike.md` and the ADR-0004 amendment).
 //!
 //! One file `metadata.redb` with two tables: `kv` (user keys) and `meta` (`applied_lsn` as 8
-//! big-endian bytes, `format` as an encoded [`FormatStamp`]). `Commit::Lazy` uses
+//! big-endian bytes, `format` as an encoded [`FormatStamp`], and an empty `rolled_back` while a
+//! rollback is not dealt with). `Commit::Lazy` uses
 //! `Durability::None` (a crash returns to the last durable commit, which is at or after the last
 //! checkpoint); `Commit::Checkpoint` uses `Durability::Immediate`.
 //!
@@ -50,6 +51,9 @@ const KV: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const LSN_KEY: &str = "applied_lsn";
 const FORMAT_KEY: &str = "format";
+/// Present from the open that found a rollback until the next protected checkpoint. redb itself
+/// forgets the lost commit as soon as it has repaired the file.
+const ROLLED_BACK_KEY: &str = "rolled_back";
 /// File name of the database inside the metadata directory.
 pub const FILE_NAME: &str = "metadata.redb";
 
@@ -170,6 +174,8 @@ pub struct RedbBackend {
     file: Arc<dyn Upkeep>,
     /// Latched by a failed commit: later applies are refused (R-1.3-8).
     failed: AtomicBool,
+    /// [`ROLLED_BACK_KEY`] is stored.
+    rollback_open: AtomicBool,
 }
 
 impl std::fmt::Debug for RedbBackend {
@@ -264,6 +270,7 @@ fn open_on<M: Medium>(medium: M, options: &RedbOptions) -> Result<RedbBackend> {
             health,
             file,
             failed: AtomicBool::new(false),
+            rollback_open: AtomicBool::new(report.rolled_back),
         }),
         Err(e) => {
             file.release();
@@ -277,7 +284,7 @@ fn open_locked<M: Medium>(
     health: &Health,
     options: &RedbOptions,
 ) -> Result<(Database, FormatStamp, OpenReport)> {
-    let report = if options.check_integrity_on_open {
+    let mut report = if options.check_integrity_on_open {
         check_on_view(file, health, options)?
     } else {
         OpenReport::default()
@@ -289,7 +296,11 @@ fn open_locked<M: Medium>(
             .set_cache_size(options.cache_bytes)
             .create_with_backend(CheckedBackend(Arc::clone(file)))
             .map_err(map)?;
-        let stamp = check_or_init_format(&db)?;
+        let (stamp, new) = check_or_init_format(&db)?;
+        // The stamp is the first commit of a file and every later one comes after it. If it was the
+        // commit that got lost, there was no state yet: the process stopped while creating the file.
+        report.rolled_back &= !new;
+        report.rolled_back = remember_rollback(&db, report.rolled_back)?;
         Ok((db, stamp))
     })?;
     Ok((db, stamp, report))
@@ -451,7 +462,8 @@ impl Header {
     }
 }
 
-fn check_or_init_format(db: &Database) -> Result<FormatStamp> {
+/// Returns the format stamp and whether it was written just now.
+fn check_or_init_format(db: &Database) -> Result<(FormatStamp, bool)> {
     let mut tx = db.begin_write().map_err(map)?;
     tx.set_durability(Durability::Immediate).map_err(map)?;
     let (stamp, init) = {
@@ -492,7 +504,27 @@ fn check_or_init_format(db: &Database) -> Result<FormatStamp> {
     if init {
         tx.commit().map_err(map)?;
     }
-    Ok(stamp)
+    Ok((stamp, init))
+}
+
+/// Stores that the file was rolled back; returns whether that is so, now or since an earlier open.
+fn remember_rollback(db: &Database, found: bool) -> Result<bool> {
+    let mut tx = db.begin_write().map_err(map)?;
+    tx.set_durability(Durability::Immediate).map_err(map)?;
+    let known = {
+        let mut meta = tx.open_table(META).map_err(map)?;
+        let known = meta.get(ROLLED_BACK_KEY).map_err(map)?.is_some();
+        if found && !known {
+            meta.insert(ROLLED_BACK_KEY, [0u8; 0].as_slice())
+                .map_err(map)?;
+        }
+        known
+    };
+    // Dropping the transaction aborts it: an ordinary open writes nothing.
+    if found && !known {
+        tx.commit().map_err(map)?;
+    }
+    Ok(found || known)
 }
 
 /// A redb read transaction.
@@ -583,6 +615,16 @@ impl RedbBackend {
         )
     }
 
+    fn check_running(&self) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "metadata engine stopped after a failed commit or damage; reopen it and replay the journal",
+            ));
+        }
+        Ok(())
+    }
+
     /// Fail-stop on a redb error inside `apply` (commit or any mid-batch operation).
     fn stop(&self, e: impl Into<redb::Error>) -> Error {
         self.latch(map(e))
@@ -608,12 +650,7 @@ impl Backend for RedbBackend {
 
     fn apply(&self, batch: &Batch, expected: Lsn, lsn: Lsn, mode: Commit) -> Result<()> {
         self.health.guarded(|| {
-            if self.failed.load(Ordering::Acquire) {
-                return Err(Error::new(
-                    ErrorKind::ReadOnly,
-                    "metadata engine stopped after a failed commit; reopen it and replay the journal",
-                ));
-            }
+            self.check_running()?;
             let mut tx = self.db()?.begin_write().map_err(|e| self.stop(e))?;
             tx.set_durability(match mode {
                 Commit::Lazy => Durability::None,
@@ -661,6 +698,35 @@ impl Backend for RedbBackend {
 
     fn scrub_step(&self, from: u64, max_bytes: usize) -> Result<MetaScrubStep> {
         self.file.scrub_step(from, max_bytes)
+    }
+
+    /// redb keeps two commit slots and writes them in turn. An empty commit puts the roots of the
+    /// last one into the other slot too.
+    fn protect_checkpoint(&self) -> Result<()> {
+        self.health.guarded(|| {
+            self.check_running()?;
+            let begin = || -> Result<redb::WriteTransaction> {
+                let mut tx = self.db()?.begin_write().map_err(|e| self.stop(e))?;
+                tx.set_durability(Durability::Immediate)
+                    .map_err(|e| self.stop(e))?;
+                Ok(tx)
+            };
+            if self.rollback_open.load(Ordering::Acquire) {
+                let tx = begin()?;
+                tx.open_table(META)
+                    .map_err(|e| self.stop(e))?
+                    .remove(ROLLED_BACK_KEY)
+                    .map_err(|e| self.stop(e))?;
+                tx.commit().map_err(|e| self.stop(e))?;
+                self.rollback_open.store(false, Ordering::Release);
+            }
+            begin()?.commit().map_err(|e| self.stop(e))
+        })
+    }
+
+    fn stop_writes(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.file.stop_writes();
     }
 }
 
@@ -995,6 +1061,115 @@ mod tests {
         let r = e.read().unwrap();
         assert_eq!(r.applied_lsn().unwrap(), Lsn::new(1));
         assert_eq!(r.get(b"k").unwrap(), Some(vec![1]));
+    }
+
+    /// A crash while the file is created loses no state, so it is not a rollback.
+    #[test]
+    fn losing_the_first_commit_of_a_new_file_is_not_a_rollback() {
+        let d = tempfile::tempdir().unwrap();
+        let crashed = tempfile::tempdir().unwrap();
+        let mut bytes = {
+            let _e = open(d.path()).unwrap();
+            std::fs::read(d.path().join(super::FILE_NAME)).unwrap()
+        };
+        let slot = usize::from(bytes[Header::FLAGS] & Header::PRIMARY);
+        bytes[Header::SLOTS + slot * Header::SLOT_LEN + 120] ^= 1;
+        std::fs::write(crashed.path().join(super::FILE_NAME), &bytes).unwrap();
+        let e = open(crashed.path()).unwrap();
+        assert_eq!(
+            e.open_report(),
+            OpenReport {
+                verified: true,
+                unclean: true,
+                rolled_back: false,
+            }
+        );
+        assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::ZERO);
+    }
+
+    /// redb forgets the lost commit when it repairs the file, so the engine must remember it until
+    /// the caller has rebuilt the state.
+    #[test]
+    fn a_rollback_is_reported_until_a_checkpoint_is_protected() {
+        let d = tempfile::tempdir().unwrap();
+        fill(d.path(), 10);
+        let path = d.path().join(super::FILE_NAME);
+        let mut bytes = {
+            let e = open(d.path()).unwrap();
+            let mut w = e.write().unwrap();
+            w.set_applied_lsn(Lsn::new(2)).unwrap();
+            w.commit(Commit::Checkpoint).unwrap();
+            std::fs::read(&path).unwrap()
+        };
+        let slot = usize::from(bytes[Header::FLAGS] & Header::PRIMARY);
+        bytes[Header::SLOTS + slot * Header::SLOT_LEN + 120] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        for _ in 0..3 {
+            let e = open(d.path()).unwrap();
+            assert!(e.open_report().rolled_back);
+            assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::new(1));
+        }
+        open(d.path()).unwrap().protect_checkpoint().unwrap();
+        assert!(!open(d.path()).unwrap().open_report().rolled_back);
+    }
+
+    /// A protected checkpoint is in both commit slots: losing either one loses nothing.
+    #[test]
+    fn a_protected_checkpoint_survives_the_loss_of_either_slot() {
+        let d = tempfile::tempdir().unwrap();
+        fill(d.path(), 100);
+        let bytes = {
+            let e = open(d.path()).unwrap();
+            let mut w = e.write().unwrap();
+            w.put(b"k", b"v").unwrap();
+            w.set_applied_lsn(Lsn::new(2)).unwrap();
+            w.commit(Commit::Checkpoint).unwrap();
+            e.protect_checkpoint().unwrap();
+            std::fs::read(d.path().join(super::FILE_NAME)).unwrap()
+        };
+        for slot in 0..2 {
+            let crashed = tempfile::tempdir().unwrap();
+            let mut bytes = bytes.clone();
+            bytes[Header::SLOTS + slot * Header::SLOT_LEN + 120] ^= 1;
+            std::fs::write(crashed.path().join(super::FILE_NAME), &bytes).unwrap();
+            let e = open(crashed.path()).unwrap();
+            assert!(!e.open_report().rolled_back, "slot {slot}");
+            let r = e.read().unwrap();
+            assert_eq!(r.applied_lsn().unwrap(), Lsn::new(2), "slot {slot}");
+            assert_eq!(r.get(b"k").unwrap(), Some(b"v".to_vec()), "slot {slot}");
+        }
+    }
+
+    /// After `stop_writes` the engine still reads, and not even closing it changes the file.
+    #[test]
+    fn stopped_writes_keep_the_file_and_the_reads() {
+        let d = tempfile::tempdir().unwrap();
+        fill(d.path(), 400);
+        let path = d.path().join(super::FILE_NAME);
+        let e = open_with_cache(d.path(), 64 * 1024).unwrap();
+        let commit = |lsn, mode| {
+            let mut w = e.write().unwrap();
+            w.put(b"k", b"v").unwrap();
+            w.set_applied_lsn(Lsn::new(lsn)).unwrap();
+            w.commit(mode)
+        };
+        commit(2, Commit::Checkpoint).unwrap();
+        commit(3, Commit::Lazy).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        e.stop_writes();
+        for mode in [Commit::Lazy, Commit::Checkpoint] {
+            assert_eq!(commit(4, mode).unwrap_err().kind(), ErrorKind::ReadOnly);
+        }
+        let all = e
+            .read()
+            .unwrap()
+            .range(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+            .unwrap();
+        assert_eq!(all.len(), 401);
+        drop(e);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let e = open(d.path()).unwrap();
+        assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::new(2));
     }
 
     #[test]
