@@ -32,7 +32,7 @@ use nerofs_metadata::schema::{
 
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
-    get_inode, has_entries, record_kvs, resolve_dirent,
+    get_acl_for_removal, get_inode, has_entries, record_kvs, resolve_dirent,
 };
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
@@ -1432,7 +1432,7 @@ where
             let crypto = self.inner.crypto.as_deref();
             let (parent, stored_name, entry, victim) = self.with_view(|v| {
                 let parent = dir_inode(v, dir, crypto)?;
-                let parent_acl = get_acl(v, dir, crypto)?;
+                let parent_acl = get_acl_for_removal(v, p, dir, crypto)?;
                 perm::require(
                     p,
                     &parent,
@@ -1453,7 +1453,7 @@ where
                 )?
                 .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
                 let victim = named_inode(v, e.child, crypto)?;
-                let victim_acl = get_acl(v, e.child, crypto)?;
+                let victim_acl = get_acl_for_removal(v, p, e.child, crypto)?;
                 perm::require_delete(
                     p,
                     (&parent, parent_acl.as_ref()),
@@ -1612,8 +1612,8 @@ where
             let plan = self.with_view(|v| {
                 let src_dir = dir_inode(v, sdir, crypto)?;
                 let dst_dir = dir_inode(v, ddir, crypto)?;
-                let src_dir_acl = get_acl(v, sdir, crypto)?;
-                let dst_dir_acl = get_acl(v, ddir, crypto)?;
+                let src_dir_acl = get_acl_for_removal(v, p, sdir, crypto)?;
+                let dst_dir_acl = get_acl_for_removal(v, p, ddir, crypto)?;
                 perm::require(
                     p,
                     &src_dir,
@@ -1688,7 +1688,7 @@ where
                 if moved_is_dir {
                     Self::check_not_inside(v, src.child, ddir, crypto)?;
                 }
-                let moved_acl = get_acl(v, src.child, crypto)?;
+                let moved_acl = get_acl_for_removal(v, p, src.child, crypto)?;
                 perm::require_delete(
                     p,
                     (&src_dir, src_dir_acl.as_ref()),
@@ -1721,7 +1721,7 @@ where
                                 "cannot replace the last link of an open regular file (PC-7)",
                             ));
                         }
-                        let target_acl = get_acl(v, d.child, crypto)?;
+                        let target_acl = get_acl_for_removal(v, p, d.child, crypto)?;
                         perm::require_delete(
                             p,
                             (&dst_dir, dst_dir_acl.as_ref()),

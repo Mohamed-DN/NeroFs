@@ -326,14 +326,18 @@ impl Ace {
             && !matches!(self.who, AceWho::CreatorOwner | AceWho::CreatorGroup)
     }
 
+    /// Whether this ACE speaks about `p`. A DENY also matches where the server cannot tell: a group
+    /// when the list of groups may be cut, a SID when the caller has none (R-2.4c-14).
     fn matches(&self, p: &Principal, owner: u32, group: u32) -> bool {
+        let is_deny = self.ace_type == AceType::Deny;
+        let member = |gid| p.in_group(gid) || (is_deny && !p.groups_complete());
         match &self.who {
             AceWho::Owner => p.uid() == owner,
-            AceWho::Group => p.in_group(group),
+            AceWho::Group => member(group),
             AceWho::Everyone => true,
             AceWho::Uid(uid) => p.uid() == *uid,
-            AceWho::Gid(gid) => p.in_group(*gid),
-            AceWho::Sid(sid) => p.has_sid(sid),
+            AceWho::Gid(gid) => member(*gid),
+            AceWho::Sid(sid) => p.has_sid(sid) || (is_deny && p.sids().is_empty()),
             AceWho::CreatorOwner | AceWho::CreatorGroup => false,
         }
     }
@@ -1505,6 +1509,33 @@ mod tests {
         let acl = Acl::new(vec![one, deny(AceWho::Everyone, both)]).unwrap();
         let decision = acl.decide(&p, OWNER, GROUP, false);
         assert_eq!((decision.allowed, decision.denied), (read, write));
+    }
+
+    /// R-2.4c-14: a DENY fails closed for a caller whose identity is only partly known; an ALLOW
+    /// never matches on a guess.
+    #[test]
+    fn deny_matches_an_unknown_identity() {
+        let read = AceMask::READ_DATA;
+        let alice = sid(&[5; 5]);
+        let no_sid = user(1, 2, &[]);
+        let other_sid = no_sid.clone().with_sids(vec![sid(&[6; 5])]).unwrap();
+        let cut = other_sid.clone().with_incomplete_groups();
+        let gid = |t| ace(t, 0x40, read, AceWho::Gid(9));
+        let can = |first: Ace, p: &Principal| {
+            Acl::new(vec![first, allow(AceWho::Everyone, read)])
+                .unwrap()
+                .evaluate(p, OWNER, GROUP, false, read)
+        };
+        assert!(!can(deny(AceWho::Sid(alice.clone()), read), &no_sid));
+        assert!(can(deny(AceWho::Sid(alice.clone()), read), &other_sid));
+        for first in [gid(AceType::Deny), deny(AceWho::Group, read)] {
+            assert!(can(first.clone(), &no_sid) && can(first.clone(), &other_sid));
+            assert!(!can(first, &cut));
+        }
+        let grants = Acl::new(vec![allow(AceWho::Sid(alice), read), gid(AceType::Allow)]).unwrap();
+        for p in [&no_sid, &cut] {
+            assert!(!grants.evaluate(p, OWNER, GROUP, false, read));
+        }
     }
 
     #[test]
