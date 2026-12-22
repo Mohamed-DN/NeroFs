@@ -498,6 +498,8 @@ struct ApplierState {
     snapshots: SnapshotSet,
     /// Cleanup of a deleted snapshot was committed lazily and may still be lost.
     cleanup_uncommitted: bool,
+    /// With these snapshots every row that is left to clean up is too large for the room there is.
+    cleanup_waits: Option<SnapshotSet>,
 }
 
 /// Wake-up and stop signals of the applier thread.

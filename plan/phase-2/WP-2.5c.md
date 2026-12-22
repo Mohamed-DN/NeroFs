@@ -164,10 +164,20 @@ exceed the configured limit, so a full dataset opens and its snapshots can be de
 **Full metadata device.** While a snapshot is live, the first change of an old row also copies it, so
 even `unlink` and `chmod` take room, and WP-2.5a never refuses those. Such a change can now return
 `NoSpace`: admission counts the bytes that `SnapshotSet::copy_bytes` finds for its rows. A change that
-copies nothing keeps the rule of WP-2.5a. The way out is to delete a snapshot. Cleanup and restore use
-small durable steps when less than 1 GiB is free, because redb reuses replaced pages only after a
-durable commit. A restore that may not fit is refused before it starts. An unlinked file whose rows
-cannot be copied stays as an orphan until a later open (`tests/wp25c_space.rs`).
+copies nothing keeps the rule of WP-2.5a. The way out is to delete a snapshot, the oldest first.
+
+- Cleanup and restore use small durable steps when less than 1 GiB is free, because redb reuses replaced
+  pages only after a durable commit.
+- Cleanup writes the copy for the older snapshot before the space of the original is free. A row that is
+  too large for that stays, and with it the deleted snapshot in state `Deleting`: the older snapshot
+  reads through it, it takes no more space than after the move, and GC keeps its chunks. The next GC pass,
+  open or change of the snapshots tries again; without an older snapshot the row is simply dropped.
+- A restore that may not fit is refused before it starts. Without a safety snapshot, rows that no snapshot
+  needs are not counted, so going back to a state with fewer files works on a full device.
+- An unlinked file whose rows cannot be copied stays as an orphan until a later open. Recovery takes a
+  checkpoint whenever the orphans it removed may have used up the room it measured.
+
+Tests: `tests/wp25c_space.rs`.
 
 ## 5. Frozen wire layouts (all integers big-endian)
 

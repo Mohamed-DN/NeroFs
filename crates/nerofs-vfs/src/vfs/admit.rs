@@ -14,7 +14,7 @@
 //!
 //! While a snapshot is live, the first change of a row also copies the old one, for good. A change that
 //! copies something can therefore be refused, whatever it is, so that the reserve lasts until snapshots
-//! are deleted; deleting one copies nothing.
+//! are deleted. Deleting one is never refused; what it has to hand to an older one waits for room.
 //!
 //! Journal, metadata and data may be on one file system or on several; each has a reserve for the
 //! changes that are never refused. Other datasets and programs on the same file systems are seen
@@ -60,7 +60,7 @@ const FLOOR_PART: u64 = 8;
 const MIN_ENDED_SEGMENT: u64 = 256 << 10;
 /// Pages the metadata engine may write anew for one record, beside its rows: it never changes a
 /// page in place, and keeps the old ones until the next checkpoint.
-const METADATA_PAGES: u64 = 8 * 4096;
+pub(super) const METADATA_PAGES: u64 = 8 * 4096;
 /// Looking for reusable space inside the metadata engine reads all of it, so it takes at most one
 /// part in this many of the time.
 const LOOK_INSIDE_PART: u32 = 20;
@@ -88,6 +88,14 @@ impl Need {
             files: self.files.saturating_add(other.files),
             log: self.log.saturating_add(other.log),
             meta: self.meta.saturating_add(other.meta),
+        }
+    }
+
+    const fn with_copies(self, copies: &Copies) -> Self {
+        let extra = if copies.bytes > 0 { copies.need() } else { 0 };
+        Self {
+            meta: self.meta.saturating_add(extra),
+            ..self
         }
     }
 }
@@ -338,30 +346,39 @@ impl Copies {
     }
 }
 
-/// Whether removing an open-unlinked file for good leaves the reserve alone. Recovery asks, which has
-/// no admission: what a snapshot keeps of the file is copied.
-pub(super) fn reclaim_fits<E: MetadataEngine>(
+/// What removing an open-unlinked file for good needs for the copies a snapshot keeps of it; `None`
+/// if it copies nothing. Recovery asks, which has no admission.
+pub(super) fn reclaim_need<E: MetadataEngine>(
     engine: &E,
     set: &SnapshotSet,
     rec: &Record,
     crypto: Option<&DatasetCrypto>,
-) -> Result<bool> {
+) -> Result<Option<u64>> {
     if set.newest_live().is_none() {
-        return Ok(true);
+        return Ok(None);
     }
     let kvs = record_kvs(rec, crypto, false)?;
     let copies = Copies::of(&engine.read()?, set, rec, &kvs, |_| false)?;
-    Ok(copies.bytes == 0 || Side::new(engine.host_room()?).bytes >= copies.need())
+    Ok((copies.bytes > 0).then(|| copies.need()))
+}
+
+/// Bytes on the file system of the metadata engine, without the reserve.
+pub(super) fn metadata_room<E: MetadataEngine>(engine: &E) -> Result<u64> {
+    Ok(Side::new(engine.host_room()?).bytes)
 }
 
 /// Refuses a restore that adds up to `growth` bytes of rows if they do not fit beside the reserve.
-/// Half of what is free inside the engine counts, as in [`Vfs::look_inside`].
+/// Half of what is free inside the engine counts, as in [`Vfs::look_inside`]. A restore that adds next
+/// to nothing may use the reserve, like removing files: it is a way to get room back.
 pub(super) fn check_restore_room<E: MetadataEngine>(engine: &E, growth: u64) -> Result<()> {
     let need = growth.saturating_mul(2).saturating_add(METADATA_PAGES);
-    let mut room = Side::new(engine.host_room()?).bytes;
-    if room < need {
-        room = room.saturating_add(engine.reusable_bytes()? / 2);
+    let host = engine.host_room()?;
+    let side = Side::new(host);
+    let left = host.map_or(u64::MAX, |h| h.avail_bytes);
+    if need <= side.bytes || need <= (side.reserve / OVERDRAFT_PART).min(left / 2) {
+        return Ok(());
     }
+    let room = side.bytes.saturating_add(engine.reusable_bytes()? / 2);
     if room < need {
         return Err(Error::new(
             ErrorKind::NoSpace,
@@ -460,12 +477,10 @@ where
             budget.room = self.room(&budget, budget.unsettled)?;
             budget.asked = Some(now);
         }
-        let (mut need, mut refusable) = self.need(record.inner(), bytes, &mut budget)?;
-        let copies = self.copies(record, kvs, &mut budget)?;
-        if copies.bytes > 0 {
-            need.meta = need.meta.saturating_add(copies.need());
-            refusable = true;
-        }
+        let (plain, plain_refusable) = self.need(record.inner(), bytes, &mut budget)?;
+        let mut copies = self.copies(record, kvs, &mut budget)?;
+        let mut need = plain.with_copies(&copies);
+        let mut refusable = plain_refusable || copies.bytes > 0;
         let mut admitted = budget.room.take(need);
         if !admitted && fresh {
             budget.room = self.room(&budget, budget.unsettled)?;
@@ -486,6 +501,10 @@ where
             budget.kept.clear();
             budget.copied.clear();
             budget.room = self.room(&budget, Need::default())?;
+            // A change that waited may have made the copy already.
+            copies = self.copies(record, kvs, &mut budget)?;
+            need = plain.with_copies(&copies);
+            refusable = plain_refusable || copies.bytes > 0;
             admitted = budget.room.take(need);
         }
         if !admitted && refusable && budget.room.lacks_metadata(need) {
@@ -504,7 +523,7 @@ where
     }
 
     /// What `record` makes the engine copy for the newest snapshot. Rows of changes that are not
-    /// applied yet are counted again, which the checkpoint in [`Self::admit_space`] puts right.
+    /// applied yet are counted again, so [`Self::admit_space`] asks once more after its checkpoint.
     fn copies(&self, record: &Record, kvs: &[Kv], budget: &mut SpaceBudget) -> Result<Copies> {
         let set = self.inner.snapshots.read();
         let set = set.map_err(|_| poisoned("snapshots"))?;

@@ -52,7 +52,7 @@ use nerofs_core::time::Clock;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
-use nerofs_metadata::cow::CowTxn;
+use nerofs_metadata::cow::{CowTxn, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
     FileType, FormatRecord, InodeRecord, Mode, PREFIX_COOKIE, PREFIX_MANIFEST, PREFIX_REMOTE_PACK,
@@ -64,7 +64,7 @@ use nerofs_metadata::schema::{
 };
 use nerofs_storage::object::gc::GcTracker;
 
-use super::admit::reclaim_fits;
+use super::admit::{metadata_room, reclaim_need};
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
@@ -554,6 +554,9 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
         Bound::Unbounded => Bound::Unbounded,
     };
     let snapshots = load_snapshot_set(&engine.read()?, crypto)?;
+    // Room for copies at the last checkpoint, less what was taken since.
+    let mut room = 0u64;
+    let mut settled = false;
     let mut after = None::<Vec<u8>>;
     loop {
         let from = after.as_deref().map_or(s, Bound::Excluded);
@@ -565,12 +568,24 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
             after = Some(k.clone());
             let id = parse_orphan_key(&k)?;
             let rec = Record::ReclaimOrphan { id };
-            if !reclaim_fits(engine, &snapshots, &rec, crypto)? {
-                tracing::warn!(
-                    inode = id.get(),
-                    "no room to remove an unlinked file; left in place"
-                );
-                continue;
+            if let Some(need) = reclaim_need(engine, &snapshots, &rec, crypto)? {
+                // Manifests are written with a checkpoint only, so the engine does not show yet what
+                // the replay and the files before this one take.
+                if room < need && !settled {
+                    checkpoint(engine, data, &snapshots)?;
+                    room = metadata_room(engine)?;
+                    settled = true;
+                }
+                match room.checked_sub(need) {
+                    Some(left) => room = left,
+                    None => {
+                        tracing::warn!(
+                            inode = id.get(),
+                            "no room to remove an unlinked file; left in place"
+                        );
+                        continue;
+                    }
+                }
             }
             let counted = quota::count(&engine.read()?, rec.clone(), crypto);
             let rec = match counted {
@@ -593,9 +608,22 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
                 counted => counted?,
             };
             log_and_apply(engine, journal, data, &rec, crypto)?;
+            settled = false;
         }
     }
     Ok(())
+}
+
+/// A checkpoint of everything recovery has applied so far. The journal keeps its records until the one
+/// at the end.
+fn checkpoint<E: MetadataEngine, S: DataStore>(
+    engine: &E,
+    data: &S,
+    snapshots: &SnapshotSet,
+) -> Result<()> {
+    let applied = engine.read()?.applied_lsn()?;
+    data.sync_dirty()?;
+    write_checkpoint_with_carve(engine, data, applied, snapshots.clone())
 }
 
 /// Appends one record of recovery itself (`local-durable`) and applies it.
@@ -1080,6 +1108,7 @@ where
                 last_checkpoint: clock.monotonic(),
                 snapshots,
                 cleanup_uncommitted: false,
+                cleanup_waits: None,
             }),
             drain_lock: Mutex::new(()),
             gc_tracker: Mutex::new(GcTracker::new()),
@@ -1244,6 +1273,7 @@ where
                 last_checkpoint: clock.monotonic(),
                 snapshots,
                 cleanup_uncommitted: false,
+                cleanup_waits: None,
             }),
             drain_lock: Mutex::new(()),
             gc_tracker: Mutex::new(GcTracker::new()),

@@ -1,6 +1,6 @@
 # G2 review: metadata snapshots (WP-2.5c)
 
-Two independent reviews by agents that did not write the code, 2026-12-22. All runs were in a cloud
+Three independent reviews by agents that did not write the code, 2026-12-22. All runs were in a cloud
 container with simulated or temporary stores; no lab run, real disk or real S3 store.
 
 ## Round 1, at 60f50d6
@@ -24,7 +24,7 @@ The reviewer found no way for the remote cursor `W` to pass data without a remot
 reviewer's random histories (40 seeds of 150 steps with crashes, remote faults, GC and restores) and the
 concurrent drain test passed again.
 
-The fixes have not been read by a second reviewer. Their tests are `tests/wp25c_space.rs` (needs a small
+Tests of the fixes are `tests/wp25c_space.rs` (needs a small
 file system, see its header) and three tests in `tests/damage.rs`. Six faults were inserted, one at a time:
 
 | Fault | Noticed by |
@@ -35,3 +35,29 @@ file system, see its header) and three tests in `tests/damage.rs`. Six faults we
 | Recovery removes an orphan without room | `a_removed_open_file_waits_for_room` |
 | The last close reports `NoSpace` | `a_removed_open_file_waits_for_room` |
 | Verification skips files without a manifest | `a_snapshot_reports_a_file_without_a_manifest` |
+
+## Round 3, the fixes of round 2 (d2ef78d)
+
+A third reviewer read only that commit. Verdict: **changes required**. The review was not completed: a
+permission check of the tool stopped its random test. The author wrote and ran such a test afterwards.
+
+| ID | Severity | Finding | Resolution |
+|---|---|---|---|
+| R1 | Critical | With a snapshot, several files removed while open could fill the metadata device at the next open; the dataset then never opened again. Each file was checked alone against the same free space | Recovery subtracts what it promised and takes a checkpoint before it measures again |
+| R2 | Important | Deleting the newer of two snapshots could fail the dataset while a large manifest moved to the older one | A row without room stays with its deleted snapshot and waits |
+| R3 | Important | A restore without a safety snapshot that only removes files was refused on a full device | Only copies that are really made are counted, and a restore that adds next to nothing may use the reserve |
+| R4 | Minor | A change could be refused for a copy that an earlier, waiting change had made | The copies are looked up again after the checkpoint |
+| R5 | Minor | An orphan left at a close is tried again only at the next open | Kept, documented in the brief |
+| R6 | Minor | The cost of small durable steps and of looking for copies is not measured | Listed for WP-2.6 |
+
+Tests: three more in `tests/wp25c_space.rs`, one in `cow_tests.rs`, and `random_histories_with_little_room`
+(random changes, snapshots, restores and restarts on a nearly full file system). Faults inserted, one at a
+time:
+
+| Fault | Noticed by |
+|---|---|
+| Recovery measures without a checkpoint | `many_removed_open_files_never_keep_the_dataset_closed` |
+| Cleanup moves rows of any size | `a_large_row_that_cannot_move_waits` |
+| The restore counts copies as if a safety snapshot were taken | `a_restore_that_only_removes_files_needs_no_room` |
+
+These fixes have not been read by another reviewer yet.

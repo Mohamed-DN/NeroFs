@@ -450,6 +450,9 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
   `fsync` and synchronous writes make them durable. After a server restart clients resend writes
   they had not committed.
 - **No quotas or snapshots.** ACLs and extended attributes are not reachable over NFSv3.
+- **For developers who take snapshots through the library:** while a snapshot exists and the metadata disk
+  is nearly full, any change can fail with "no space left on device", even deleting a file, because the
+  snapshot keeps what the change replaces. Delete a snapshot, the oldest first; that is never refused.
 - **Hard links** need a metadata file system with hard link support.
 - **One process per dataset directory set;** no clustering, no remote tier.
 - **No format stability before the first release** ([upgrade policy](OPERATIONS.md#8-upgrade)).

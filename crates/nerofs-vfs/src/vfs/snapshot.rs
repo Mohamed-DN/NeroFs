@@ -30,6 +30,7 @@ use nerofs_metadata::snapshot::{
 };
 use nerofs_metadata::snapshot_root::{ComputedRoot, SnapshotRootInput, compute_snapshot_root};
 
+use super::admit::METADATA_PAGES;
 use super::ext::resolve_xattr_target;
 use super::ops::{check_data_file, corrupt, stale};
 use super::overlay::{as_ref, get_acl, get_inode, open_value};
@@ -137,12 +138,14 @@ pub(super) fn require_active_domains<R: ReadTxn>(
 pub(super) fn step_limit<E: MetadataEngine>(engine: &E) -> Result<(StepLimit, Commit)> {
     const PLENTY: u64 = 1 << 30;
     let large = StepLimit::from(STEP_ROWS);
+    let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
     Ok(match engine.host_room()? {
         Some(h) if h.avail_bytes < PLENTY => {
-            let bytes = usize::try_from(h.avail_bytes / 16).unwrap_or(large.bytes);
             let limit = StepLimit {
                 rows: STEP_ROWS / 8,
-                bytes: bytes.clamp(1, large.bytes),
+                bytes: size(h.avail_bytes / 16).clamp(1, large.bytes),
+                // A row may take twice its size, beside the rest of the step and the tree pages.
+                largest_move: size((h.avail_bytes / 8 * 3).saturating_sub(METADATA_PAGES)),
             };
             (limit, Commit::Checkpoint)
         }
@@ -150,36 +153,58 @@ pub(super) fn step_limit<E: MetadataEngine>(engine: &E) -> Result<(StepLimit, Co
     })
 }
 
-/// One step of the cleanup of the oldest deleted snapshot (`WP-2.5c` §4). Returns whether another
-/// step is needed.
+/// One step of the cleanup of the deleted snapshots, oldest first (`WP-2.5c` §4). Returns whether
+/// another step is needed.
+///
+/// A row that must move to an older snapshot but finds no room stays, and with it the deleted
+/// snapshot. That is a valid state: the older snapshot reads through it, and the row takes no more
+/// space than after the move.
 pub(super) fn cleanup_once<E, D, S>(inner: &Inner<E, D, S>, st: &mut ApplierState) -> Result<bool>
 where
     E: MetadataEngine,
     D: JournalDir,
     S: DataStore,
 {
-    let deleted = |set: &SnapshotSet| {
-        set.epochs()
-            .iter()
-            .find(|e| e.state == SnapshotState::Deleting)
-            .map(|e| e.id)
-    };
-    let Some(id) = deleted(&st.snapshots) else {
+    if st.cleanup_waits.as_ref() == Some(&st.snapshots) {
         return Ok(false);
-    };
-    let step = || {
+    }
+    let deleted: Vec<u64> = st
+        .snapshots
+        .epochs()
+        .iter()
+        .filter(|e| e.state == SnapshotState::Deleting)
+        .map(|e| e.id)
+        .collect();
+    if deleted.is_empty() {
+        return Ok(false);
+    }
+    let step = |id| {
         let (limit, mode) = step_limit(&*inner.engine)?;
         let mut w = CowTxn::new(inner.engine.write()?, st.snapshots.clone());
-        w.cleanup(id, limit)?;
+        let done = w.cleanup(id, limit)?;
+        if !done.finished && done.moved + done.dropped == 0 {
+            return Ok(None);
+        }
         let left = w.snapshots().clone();
         w.set_applied_lsn(st.applied)?;
         w.commit(mode)?;
-        Ok((left, mode == Commit::Lazy))
+        Ok(Some((left, mode == Commit::Lazy)))
     };
-    let (left, lazy) = step().inspect_err(|e| inner.fail(FailureCause::Engine, e))?;
-    inner.set_snapshots(st, left)?;
-    st.cleanup_uncommitted = lazy;
-    Ok(deleted(&st.snapshots).is_some())
+    for id in deleted {
+        let done = step(id).inspect_err(|e| inner.fail(FailureCause::Engine, e))?;
+        if let Some((left, lazy)) = done {
+            let more = left
+                .epochs()
+                .iter()
+                .any(|e| e.state == SnapshotState::Deleting);
+            inner.set_snapshots(st, left)?;
+            st.cleanup_uncommitted = lazy;
+            return Ok(more);
+        }
+    }
+    tracing::warn!("no room to finish the cleanup of deleted snapshots; it waits");
+    st.cleanup_waits = Some(st.snapshots.clone());
+    Ok(false)
 }
 
 /// Physical size of every stored chunk, local or remote, by address.
@@ -651,7 +676,10 @@ where
 
     /// Cleans up every deleted snapshot and makes the result durable. GC needs both: a row that is
     /// still there, or that comes back after a power cut, names chunks that must exist.
+    ///
+    /// Rows that wait for room may be left; `for_each_preserved` finds them like any other.
     pub(super) fn finish_snapshot_cleanup(&self) -> Result<()> {
+        self.inner.lock_applier()?.cleanup_waits = None;
         loop {
             // The lock is released after each step, so the applier is never kept away for long.
             let mut st = self.inner.lock_applier()?;

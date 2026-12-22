@@ -178,16 +178,38 @@ impl<E: MetadataEngine> Harness<E> {
             return false;
         }
         let id = ids[self.below(ids.len())];
+        let mut limit = StepLimit::from(max_rows);
+        if self.below(3) == 0 {
+            limit.largest_move = self.below(12);
+        }
         let w = self.engine.write().unwrap();
         let set = load(&w);
         let mut w = CowTxn::new(w, set);
-        let step = w.cleanup(id, max_rows).unwrap();
+        let step = w.cleanup(id, limit).unwrap();
         assert_eq!(step.finished, w.snapshots().get(id).is_none());
+        assert!(!step.finished || step.too_large == 0);
         w.commit(Commit::Lazy).unwrap();
         true
     }
 
+    /// Bytes of all rows.
+    fn size(&self) -> u64 {
+        let r = self.engine.read().unwrap();
+        let rows = r
+            .range(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+            .unwrap();
+        rows.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum()
+    }
+
     fn restore(&mut self, id: u64) {
+        let growth = {
+            let r = self.engine.read().unwrap();
+            let set = load(&r);
+            let growth = restore_growth(&r, &set, id, false).unwrap();
+            assert!(restore_growth(&r, &set, id, true).unwrap() >= growth);
+            growth
+        };
+        let before = self.size();
         let mut cursor = RestoreCursor::default();
         loop {
             let max_rows = 1 + self.below(5);
@@ -197,6 +219,7 @@ impl<E: MetadataEngine> Harness<E> {
             cursor = restore_step(&mut w, id, &cursor, max_rows).unwrap();
             w.commit(Commit::Lazy).unwrap();
             self.check_views();
+            assert!(self.size() <= before + growth, "more than {growth} added");
             if cursor == RestoreCursor::Done {
                 break;
             }
@@ -627,4 +650,49 @@ fn views_and_restores_need_a_live_snapshot_and_cleanup_a_deleted_one() {
     );
     let err = restore_step(&mut w, 1, &RestoreCursor::default(), 1).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Stale);
+}
+
+/// A row that is too large to move stays with its deleted snapshot, the rows after it are handled, and
+/// the older snapshot sees it either way.
+#[test]
+fn a_row_too_large_to_move_waits_and_holds_up_no_other() {
+    let e = MemEngine::new();
+    let (big, small, gone) = (key(b'I', 1, b""), key(b'I', 2, b""), key(b'I', 9, b""));
+    let mut w = e.write().unwrap();
+    for (k, v) in [(&big, &[7u8; 100][..]), (&small, b"s"), (&gone, b"newer")] {
+        w.put(k, v).unwrap();
+    }
+    w.put(&snapshot_key(4), &record(4, 5, SnapshotState::Live))
+        .unwrap();
+    w.put(&snapshot_key(6), &record(6, 10, SnapshotState::Live))
+        .unwrap();
+    let set = load(&w);
+    let mut w = CowTxn::new(w, set);
+    for k in [&big, &small, &gone] {
+        w.put(k, b"new").unwrap();
+    }
+    w.put(&snapshot_key(6), &record(6, 10, SnapshotState::Deleting))
+        .unwrap();
+    w.set_snapshots(load(&w));
+    let tight = StepLimit {
+        largest_move: 50,
+        ..StepLimit::from(10)
+    };
+    let step = |moved, dropped, too_large, finished| CleanupStep {
+        moved,
+        dropped,
+        too_large,
+        finished,
+    };
+    assert_eq!(w.cleanup(6, tight).unwrap(), step(1, 1, 1, false));
+    assert_eq!(w.cleanup(6, tight).unwrap(), step(0, 0, 1, false));
+    let old = |w: &CowTxn<_>| {
+        let view = SnapRead::new(w, w.snapshots(), 4).unwrap();
+        (view.get(&big).unwrap(), view.get(&small).unwrap())
+    };
+    let want = (Some(vec![7u8; 100]), Some(b"s".to_vec()));
+    assert_eq!(old(&w), want);
+    assert_eq!(w.cleanup(6, 10).unwrap(), step(1, 0, 0, true));
+    assert_eq!(old(&w), want);
+    assert_eq!(w.snapshots().epochs().len(), 1);
 }

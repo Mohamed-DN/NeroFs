@@ -10,10 +10,13 @@
 //! `mount -t tmpfs -o size=16m`; without it the tests do nothing. They measure its free space, so run
 //! them with `--test-threads 1`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use nerofs_core::durability::Durability;
 use nerofs_core::id::InodeId;
+use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::SystemClock;
 use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::sim::SimDir;
@@ -23,10 +26,10 @@ use nerofs_metadata::redb_engine::{self, RedbBackend};
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::tier::{LocalTier, SimObject};
 
-use super::{DATASET, root};
+use super::{DATASET, env_count, root};
 use crate::data_object::ObjectData;
 use crate::state::{LockOwner, ProtocolKind, ShareAccess, ShareMode};
-use crate::vfs::{RestoreOptions, SetAttr, Vfs, VfsOptions};
+use crate::vfs::{RestoreOptions, SetAttr, SnapshotState, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 
@@ -50,7 +53,7 @@ impl Disk {
 
     fn open(&self) -> SmallVfs {
         let tier = LocalTier::open(self.packs.clone(), DATASET, 1 << 30, 1 << 20).unwrap();
-        let data = ObjectData::new(tier, DATASET, None, ChunkPolicy::TestSmallFastCdc, 1 << 30);
+        let data = ObjectData::new(tier, DATASET, None, ChunkPolicy::TestSmallFastCdc, 1 << 40);
         Vfs::open(
             Arc::new(redb_engine::open(self.tmp.path()).unwrap()),
             self.journal.clone(),
@@ -276,4 +279,298 @@ fn a_removed_open_file_waits_for_room() {
     drop(v);
     let v = disk.open();
     assert_eq!(v.getattr(big).unwrap_err().kind(), ErrorKind::Stale);
+}
+
+/// Sets `n` far apart bytes, so that the file has `n` data extents and its manifest is large.
+fn scatter(v: &SmallVfs, id: InodeId, n: u64) {
+    for i in 0..n {
+        let bytes = i.to_be_bytes();
+        v.write(&root(), id, i << 17, &bytes, Durability::Volatile)
+            .unwrap();
+    }
+    v.sync().unwrap();
+    v.checkpoint().unwrap();
+}
+
+/// Creates empty files until there is no room for more.
+fn fill_up(v: &SmallVfs) -> usize {
+    let mut files = 0;
+    let refused = loop {
+        match v.create(&root(), ROOT, &name(files), 0o600) {
+            Ok(_) => files += 1,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(refused.kind(), ErrorKind::NoSpace, "{refused}");
+    healthy(v, "filled");
+    files
+}
+
+/// Files that were removed while open are removed for good by the next open. Together their copies
+/// for the snapshot can need more room than there is, although each one alone would fit.
+#[test]
+fn many_removed_open_files_never_keep_the_dataset_closed() {
+    let Some(base) = small_dir() else { return };
+    let disk = Disk::new(&base);
+    let v = disk.open();
+    let files: Vec<_> = (0..52)
+        .map(|n| {
+            let id = v.create(&root(), ROOT, &name(n), 0o600).unwrap().ino;
+            scatter(&v, id, 2000);
+            id
+        })
+        .collect();
+    let snapshot = v.create_snapshot("s").unwrap().snapshot_id;
+    for (n, id) in files.iter().enumerate() {
+        let owner = LockOwner::new(ProtocolKind::Smb, vec![1]);
+        v.open_handle(&root(), *id, owner, ShareAccess::READ, ShareMode::ALL)
+            .unwrap();
+        v.unlink(&root(), ROOT, &name(n)).unwrap();
+    }
+    healthy(&v, "removed");
+    // The process ends with the files open.
+    drop(v);
+    let left = |v: &SmallVfs| files.iter().filter(|f| v.getattr(**f).is_ok()).count();
+    for _ in 0..3 {
+        let v = disk.open();
+        println!("{} of {} removed files left", left(&v), files.len());
+        assert!(left(&v) < files.len(), "one at a time they fit");
+        assert!(v.verify_snapshot(snapshot, true).unwrap().is_clean());
+        healthy(&v, "opened again");
+    }
+    let v = disk.open();
+    v.delete_snapshot(snapshot).unwrap();
+    v.finish_snapshot_cleanup().unwrap();
+    drop(v);
+    assert_eq!(left(&disk.open()), 0);
+}
+
+/// Without room a large row cannot move to the older snapshot. It waits, the dataset goes on, and
+/// both snapshots can still be deleted.
+#[test]
+fn a_large_row_that_cannot_move_waits() {
+    let Some(base) = small_dir() else { return };
+    let disk = Disk::new(&base);
+    let v = disk.open();
+    let big = v.create(&root(), ROOT, b"big", 0o600).unwrap().ino;
+    scatter(&v, big, 20_000);
+    let old = v.create_snapshot("old").unwrap().snapshot_id;
+    let new = v.create_snapshot("new").unwrap().snapshot_id;
+    v.write(&root(), big, 0, b"changed", Durability::Volatile)
+        .unwrap();
+    healthy(&v, "copied");
+    fill_up(&v);
+    v.delete_snapshot(new).unwrap();
+    v.finish_snapshot_cleanup().unwrap();
+    healthy(&v, "deleted the newer one");
+    let states = |v: &SmallVfs| -> Vec<_> {
+        let all = v.list_snapshots().unwrap();
+        all.iter().map(|s| (s.snapshot_id, s.state)).collect()
+    };
+    let waiting = [(old, SnapshotState::Live), (new, SnapshotState::Deleting)];
+    assert_eq!(states(&v), waiting);
+    drop(v);
+
+    let v = disk.open();
+    assert_eq!(states(&v), waiting);
+    assert!(v.verify_snapshot(old, true).unwrap().is_clean());
+    let view = v.snapshot_view(old).unwrap();
+    assert_eq!(view.read(&root(), big, 0, 8).unwrap(), [0; 8]);
+    v.unlink(&root(), ROOT, &name(0)).unwrap_or_else(|e| {
+        assert_eq!(e.kind(), ErrorKind::NoSpace, "{e}");
+    });
+    v.delete_snapshot(old).unwrap();
+    v.finish_snapshot_cleanup().unwrap();
+    healthy(&v, "deleted both");
+    assert_eq!(states(&v), []);
+    v.unlink(&root(), ROOT, &name(1)).unwrap();
+    drop(v);
+    healthy(&disk.open(), "opened again");
+}
+
+/// Going back to a snapshot with fewer files gives room, so a full file system does not refuse it.
+#[test]
+fn a_restore_that_only_removes_files_needs_no_room() {
+    let Some(base) = small_dir() else { return };
+    let disk = Disk::new(&base);
+    let v = disk.open();
+    v.create(&root(), ROOT, b"old", 0o600).unwrap();
+    let id = v.create_snapshot("s").unwrap().snapshot_id;
+    let files = fill_up(&v);
+    println!("{files} files");
+    // With a safety snapshot all of them would be copied.
+    let refused = v.restore_snapshot(id, RestoreOptions::default());
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.error.kind(), ErrorKind::NoSpace);
+    let v = *refused.dataset.unwrap();
+    let without = RestoreOptions {
+        safety_snapshot: false,
+        ..RestoreOptions::default()
+    };
+    v.restore_snapshot(id, without).unwrap();
+    let v = disk.open();
+    assert!(v.lookup(&root(), ROOT, b"old").is_ok());
+    let gone = v.lookup(&root(), ROOT, &name(0)).unwrap_err();
+    assert_eq!(gone.kind(), ErrorKind::NotFound);
+    assert!(v.verify_snapshot(id, true).unwrap().is_clean());
+    v.create(&root(), ROOT, b"new", 0o600).unwrap();
+    healthy(&v, "restored");
+}
+
+/// What the files show: name and mode.
+type Shown = BTreeMap<Vec<u8>, u32>;
+
+/// Random changes, snapshots, restores and restarts while the file system is nearly full. Whatever is
+/// refused is refused with `NoSpace`; the dataset always opens, and every snapshot shows what it did
+/// when it was taken.
+#[test]
+fn random_histories_with_little_room() {
+    let Some(base) = small_dir() else { return };
+    let seeds = env_count("NEROFS_SNAP_SPACE_SEEDS", 6);
+    let mut counts = BTreeMap::<&str, [u32; 2]>::new();
+    for seed in 0..seeds {
+        let mut rng = SeededRng::new(0x5AACE + seed);
+        let mut below = |n: u64| rng.next_u64().unwrap() % n;
+        let disk = Disk::new(&base);
+        let (mut v, files) = disk.filled(20 + 5 * (seed % 3));
+        let mut live: Shown = (0..files).map(|n| (name(n), 0o600)).collect();
+        let mut taken = BTreeMap::<u64, Shown>::new();
+        let mut next = files;
+        for op in 0..400 {
+            let any = |shown: &Shown, at: u64| shown.keys().nth(at as usize).cloned();
+            let ctx = format!("seed {seed}, operation {op}");
+            let kind = below(20);
+            let (what, done) = match kind {
+                0..=5 => {
+                    // Many at once, to get to the end of the room.
+                    let mode = 0o600 | u32::try_from(below(0o100)).unwrap();
+                    let from = below(live.len() as u64);
+                    let some: Vec<_> = live.keys().skip(from as usize).take(150).cloned().collect();
+                    let done = some.iter().try_for_each(|name| {
+                        let id = v.lookup(&root(), ROOT, name)?.ino;
+                        let attr = SetAttr {
+                            mode: Some(mode),
+                            ..SetAttr::default()
+                        };
+                        v.setattr(&root(), id, attr)?;
+                        live.insert(name.clone(), mode);
+                        Ok(())
+                    });
+                    ("chmod", done)
+                }
+                6..=8 => {
+                    let some: Vec<_> = live.keys().take(100).cloned().collect();
+                    let done = some.iter().try_for_each(|name| {
+                        v.unlink(&root(), ROOT, name)?;
+                        live.remove(name);
+                        Ok(())
+                    });
+                    ("unlink", done)
+                }
+                9..=11 => {
+                    let done = (0..100).try_for_each(|_| {
+                        v.create(&root(), ROOT, &name(next), 0o600)?;
+                        live.insert(name(next), 0o600);
+                        next += 1;
+                        Ok(())
+                    });
+                    ("create", done)
+                }
+                12 | 13 => {
+                    // A manifest of about 90 kB.
+                    let at = below(live.len() as u64);
+                    let id = v.lookup(&root(), ROOT, &any(&live, at).unwrap());
+                    let id = id.unwrap().ino;
+                    let done = (0..1000u64).try_for_each(|i| {
+                        let bytes = (i + op).to_be_bytes();
+                        v.write(&root(), id, i << 17, &bytes, Durability::Volatile)
+                            .map(drop)
+                    });
+                    ("write", done)
+                }
+                14 | 15 if taken.len() < 5 => {
+                    let done = v.create_snapshot(&format!("s{op}")).map(|s| {
+                        taken.insert(s.snapshot_id, live.clone());
+                    });
+                    ("snapshot", done)
+                }
+                14..=16 => {
+                    let ids: Vec<_> = taken.keys().copied().collect();
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    let id = ids[below(ids.len() as u64) as usize];
+                    // Never refused.
+                    v.delete_snapshot(id).unwrap();
+                    taken.remove(&id);
+                    if below(2) == 0 {
+                        v.finish_snapshot_cleanup().unwrap();
+                    }
+                    ("delete snapshot", Ok(()))
+                }
+                17 => {
+                    let ids: Vec<_> = taken.keys().copied().collect();
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    let id = ids[below(ids.len() as u64) as usize];
+                    let options = RestoreOptions {
+                        safety_snapshot: false,
+                        ..RestoreOptions::default()
+                    };
+                    let done = match v.restore_snapshot(id, options) {
+                        Ok(_) => {
+                            live = taken[&id].clone();
+                            v = disk.open();
+                            Ok(())
+                        }
+                        Err(e) => {
+                            v = *e.dataset.expect(&ctx);
+                            Err(e.error)
+                        }
+                    };
+                    ("restore", done)
+                }
+                _ => {
+                    // Without closing it: what was not checkpointed is replayed.
+                    v.sync().unwrap();
+                    drop(v);
+                    v = disk.open();
+                    ("restart", Ok(()))
+                }
+            };
+            counts.entry(what).or_default()[usize::from(done.is_err())] += 1;
+            if let Err(e) = done {
+                assert_eq!(e.kind(), ErrorKind::NoSpace, "{ctx}: {what}: {e}");
+            }
+            assert!(v.failures().is_empty(), "{ctx}: {:?}", v.failures());
+            if op % 40 == 39 {
+                healthy(&v, &ctx);
+                for (name, mode) in &live {
+                    let attr = v.lookup(&root(), ROOT, name).unwrap();
+                    assert_eq!(attr.mode & 0o777, *mode, "{ctx}");
+                }
+                for (id, shown) in &taken {
+                    assert!(v.verify_snapshot(*id, true).unwrap().is_clean(), "{ctx}");
+                    let view = v.snapshot_view(*id).unwrap();
+                    for (name, mode) in shown {
+                        let attr = view.lookup(&root(), ROOT, name).unwrap();
+                        assert_eq!(attr.mode & 0o777, *mode, "{ctx}: snapshot {id}");
+                    }
+                }
+            }
+        }
+        for id in taken.keys() {
+            v.delete_snapshot(*id).unwrap();
+        }
+        v.finish_snapshot_cleanup().unwrap();
+        for name in live.keys() {
+            v.unlink(&root(), ROOT, name).unwrap();
+        }
+        healthy(&v, "emptied");
+        drop(v);
+        healthy(&disk.open(), "opened after the last");
+    }
+    println!("done and refused: {counts:?}");
+    assert!(counts["chmod"][1] > 0, "the room never ran out");
 }

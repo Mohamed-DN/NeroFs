@@ -174,7 +174,7 @@ where
                 format!("the dataset was already restored {MAX_RESTORE_EPOCH} times"),
             ));
         }
-        let damaged_files = self.preflight_restore(id, options.deep_verify)?;
+        let damaged_files = self.preflight_restore(id, options)?;
         if let Some(first) = damaged_files.first()
             && !options.allow_damaged
         {
@@ -220,21 +220,22 @@ where
 
     /// Everything that could make the restore fail halfway, checked before it changes anything:
     /// every row decodes and the rows fit together. Returns the files with missing chunks, and with
-    /// `deep` also those with damaged ones.
-    fn preflight_restore(&self, id: u64, deep: bool) -> Result<Vec<InodeId>> {
+    /// `deep_verify` also those with damaged ones.
+    fn preflight_restore(&self, id: u64, options: RestoreOptions) -> Result<Vec<InodeId>> {
         let crypto = self.inner.crypto.as_deref();
         {
             let r = self.inner.engine.read()?;
             let set = load_snapshot_set(&r, crypto)?;
             check_preserved_since(&r, id)?;
-            check_restore_room(&*self.inner.engine, restore_growth(&r, &set, id)?)?;
+            let growth = restore_growth(&r, &set, id, options.safety_snapshot)?;
+            check_restore_room(&*self.inner.engine, growth)?;
             let view = SnapRead::new(&r, &set, id)?;
             check_rows(&view, crypto)?;
             if quota::is_counting(&r)? {
                 quota::recount(&view, crypto)?;
             }
         }
-        if deep {
+        if options.deep_verify {
             let report = self.verify_snapshot(id, true)?;
             if report.root_matches == Some(false) {
                 return Err(corrupt("the snapshot does not match its sealed root"));

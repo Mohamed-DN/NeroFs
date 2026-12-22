@@ -55,6 +55,9 @@ pub struct StepLimit {
     pub rows: usize,
     /// Bytes of values.
     pub bytes: usize,
+    /// Largest value a cleanup hands to the previous snapshot. It writes the copy before the space of
+    /// the original is free, so without room a larger row stays where it is.
+    pub largest_move: usize,
 }
 
 impl From<usize> for StepLimit {
@@ -63,6 +66,7 @@ impl From<usize> for StepLimit {
         Self {
             rows,
             bytes: STEP_BYTES,
+            largest_move: usize::MAX,
         }
     }
 }
@@ -413,18 +417,26 @@ pub fn check_preserved_since<R: ReadTxn>(r: &R, id: u64) -> Result<()> {
     }
 }
 
-/// Upper bound of what a restore to `id` adds to the metadata: every row it changes is copied for the
-/// newest snapshot and written back.
+/// Upper bound of what a restore to `id` adds to the metadata: the rows it writes back, and the copies
+/// for the snapshot that is the newest then. `safety`: a snapshot is taken first, so that every row
+/// that changes is copied; without one, rows newer than the newest snapshot just go.
 ///
 /// # Errors
 ///
 /// Engine errors; [`ErrorKind::NotFound`] or [`ErrorKind::Stale`] if the snapshot is not live;
 /// [`ErrorKind::Corrupt`] for a malformed row.
-pub fn restore_growth<R: ReadTxn>(r: &R, set: &SnapshotSet, id: u64) -> Result<u64> {
+pub fn restore_growth<R: ReadTxn>(r: &R, set: &SnapshotSet, id: u64, safety: bool) -> Result<u64> {
     let snapshot = set.live(id)?;
+    let mut then = set.clone();
+    if safety {
+        then.epochs.push(SnapshotEpoch {
+            id: u64::MAX,
+            alloc_next: u64::MAX,
+            state: SnapshotState::Live,
+        });
+    }
     let mut total = 0u64;
-    let mut add = |key: &[u8], value: usize| total = total.saturating_add(row_bytes(key, value));
-    // Rows of inodes that did not exist yet are copied and deleted.
+    // Rows of inodes that did not exist yet are deleted.
     for prefix in PROTECTED_PREFIXES {
         let mut start = vec![prefix];
         start.extend_from_slice(&snapshot.alloc_next.to_be_bytes());
@@ -432,8 +444,8 @@ pub fn restore_growth<R: ReadTxn>(r: &R, set: &SnapshotSet, id: u64) -> Result<u
         let mut from = Bound::Included(start);
         loop {
             let rows = r.range(as_slice(&from), Bound::Excluded(&end[..]), FETCH_ROWS)?;
-            for (key, value) in &rows {
-                add(key, value.len());
+            for (key, _) in &rows {
+                total = total.saturating_add(then.copy_bytes(r, key)?);
             }
             let Some((last, _)) = rows.into_iter().next_back() else {
                 break;
@@ -453,8 +465,10 @@ pub fn restore_growth<R: ReadTxn>(r: &R, set: &SnapshotSet, id: u64) -> Result<u
                 Ok::<_, Error>(seen || r.get(&preserved_key(e.id, original))?.is_some())
             })?;
             if !seen {
-                add(original, raw.len());
-                add(original, r.get(original)?.map_or(0, |v| v.len()));
+                if let Some(old) = decode_preserved(raw)? {
+                    total = total.saturating_add(row_bytes(original, old.len()));
+                }
+                total = total.saturating_add(then.copy_bytes(r, original)?);
             }
         }
         let Some((last, _)) = rows.into_iter().next_back() else {
@@ -650,6 +664,8 @@ pub struct CleanupStep {
     pub moved: usize,
     /// Rows no snapshot needs any more.
     pub dropped: usize,
+    /// Rows above [`StepLimit::largest_move`], left in place. The snapshot stays until they can move.
+    pub too_large: usize,
     /// The snapshot has no rows left, and its `S` rows are deleted in this transaction.
     pub finished: bool,
 }
@@ -686,6 +702,9 @@ pub fn cleanup_step<W: WriteTxn>(
     'step: loop {
         let rows = w.range(as_slice(&from), as_slice(&end), FETCH_ROWS)?;
         if rows.is_empty() {
+            if step.too_large > 0 {
+                break;
+            }
             delete_snapshot_rows(w, id)?;
             step.finished = true;
             break;
@@ -702,6 +721,11 @@ pub fn cleanup_step<W: WriteTxn>(
                 .map(|p| preserved_key(p.id, original));
             match target {
                 Some(target) if w.get(&target)?.is_none() => {
+                    if raw.len() > limit.largest_move {
+                        step.too_large += 1;
+                        from = Bound::Excluded(key);
+                        continue;
+                    }
                     w.put(&target, &raw)?;
                     step.moved += 1;
                 }
