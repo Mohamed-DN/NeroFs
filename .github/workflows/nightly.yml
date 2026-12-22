@@ -18,6 +18,18 @@
 #   VFS property test         100000  ~7 s per 10 000 sequences
 #   VFS SIGKILL loop            1000  ~1.76 s per kill (1000 = 29 min)
 #
+# Job object-harnesses, measured on four cores (about 6 minutes of test time):
+#
+#   GC crash sweep              1000 seeds   ~0.13 s per seed (164 crashes inside run_gc each)
+#   drain crash sweep           1000 seeds   ~0.07 s per seed (115 crashes inside drain_remote each)
+#   object model crash sweep  100000 x 40    ~3.3 s per 10 000 sequences
+#                              20000 x 300   ~27 s per 10 000 sequences
+#   object / encrypted model    50000        ~4 s and ~3 s per 10 000 sequences
+#   GC SIGKILL campaign          2000 kills  ~20 ms per kill inside GC
+#
+# Job fuzz: every target for 12 minutes, four at once, on a corpus kept from night to night.
+# Job posix: pjdfstest over NFSv3; every failure needs a cause (tools/posix/README.md).
+#
 # Reproducing a failure: every step prints its seed. Run the same test locally with the same
 # environment variables, for example
 #   NEROFS_VFS_PROPTEST_SEED=<seed> NEROFS_VFS_PROPTEST_CASES=1 cargo test --release -p nerofs-vfs vfs_agrees_with_the_model
@@ -32,6 +44,12 @@ on:
         description: "Base seed for the VFS harnesses (decimal); empty derives it from the date"
         required: false
         default: ""
+      only:
+        description: "Run one job only"
+        required: false
+        type: choice
+        default: all
+        options: [all, long-harnesses, object-harnesses, fuzz, posix]
 
 permissions:
   contents: read
@@ -47,10 +65,13 @@ env:
 jobs:
   long-harnesses:
     name: crash and property harnesses
+    if: github.event_name == 'schedule' || inputs.only == 'all' || inputs.only == 'long-harnesses'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - name: build the test binaries (release)
         run: cargo test --release --locked --no-run -p nerofs-journal -p nerofs-metadata -p nerofs-vfs
@@ -107,3 +128,144 @@ jobs:
         run: |
           echo "vfs sigkill loop: seed $SEED, 1000 kills"
           NEROFS_VFS_KILL_SEED="$SEED" NEROFS_VFS_KILL_ITERS=1000 cargo test --release --locked -p nerofs-vfs sigkill_then_recover -- --nocapture
+
+  object-harnesses:
+    name: object data plane harnesses
+    if: github.event_name == 'schedule' || inputs.only == 'all' || inputs.only == 'object-harnesses'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: build the test binaries (release)
+        run: cargo test --release --locked --no-run -p nerofs-vfs
+      - name: seed
+        id: seed
+        env:
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          # A decimal seed that changes every day; sequences use seed+0 .. seed+count-1, so two
+          # days never overlap (the count stays below the day stride of 1 000 000).
+          if [ -n "$INPUT_SEED" ]; then
+            case "$INPUT_SEED" in
+              *[!0-9]*) echo "seed must be a decimal number: $INPUT_SEED"; exit 1 ;;
+            esac
+            seed="$INPUT_SEED"
+          else
+            days=$(( $(date -u +%s) / 86400 ))
+            seed=$(( days * 1000000 ))
+          fi
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+          echo "base seed: $seed"
+      - name: GC crash sweep
+        if: ${{ !cancelled() }}
+        env:
+          NEROFS_GC_CRASH_SEED: ${{ steps.seed.outputs.seed }}
+          NEROFS_GC_CRASH_SEEDS: 1000
+        run: cargo test --release --locked -p nerofs-vfs --lib gc_crash_at_every_io_call -- --nocapture
+      - name: drain crash sweep
+        if: ${{ !cancelled() }}
+        env:
+          NEROFS_DRAIN_CRASH_SEED: ${{ steps.seed.outputs.seed }}
+          NEROFS_DRAIN_CRASH_SEEDS: 1000
+        run: cargo test --release --locked -p nerofs-vfs --lib drain_crash_at_every_io_call -- --nocapture
+      - name: object model crash sweep, short sequences
+        if: ${{ !cancelled() }}
+        env:
+          NEROFS_OBJ_MODEL_CRASH_SEED: ${{ steps.seed.outputs.seed }}
+          NEROFS_OBJ_MODEL_CRASH_POINTS: 100000
+        run: cargo test --release --locked -p nerofs-vfs --lib object_model_crash_sweep -- --nocapture
+      - name: object model crash sweep, long sequences
+        if: ${{ !cancelled() }}
+        env:
+          NEROFS_OBJ_MODEL_CRASH_SEED: ${{ steps.seed.outputs.seed }}
+          NEROFS_OBJ_MODEL_CRASH_POINTS: 20000
+          NEROFS_OBJ_MODEL_CRASH_OPS: 300
+        run: cargo test --release --locked -p nerofs-vfs --lib object_model_crash_sweep -- --nocapture
+      - name: object and encrypted model sequences (seeds fixed by the harness)
+        if: ${{ !cancelled() }}
+        env:
+          NEROFS_OBJ_PROPTEST_CASES: 50000
+          NEROFS_VFS_ENC_PROPTEST_CASES: 50000
+          NEROFS_VFS_ENC_CRASH_SEEDS: 20000
+        run: cargo test --release --locked -p nerofs-vfs --lib v2_ -- --nocapture
+      - name: remote faults and GC crash points (T-C5, T-C1, T-P5)
+        if: ${{ !cancelled() }}
+        run: cargo test --release --locked -p nerofs-vfs --lib -- vfs::tests::gc vfs::tests::remote --nocapture
+      - name: GC SIGKILL campaign
+        if: ${{ !cancelled() }}
+        env:
+          NEROFS_GC_SIGKILL_CYCLES: 2000
+        run: cargo test --release --locked -p nerofs-vfs --test gc_sigkill -- --ignored --nocapture --exact gc_sigkill_1000_cycles_on_ext4
+
+  fuzz:
+    name: fuzz (all targets)
+    if: github.event_name == 'schedule' || inputs.only == 'all' || inputs.only == 'fuzz'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      NIGHTLY: nightly-2026-11-28 # the same pin as ci.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - run: cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
+      - name: corpus of the earlier nights
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: every target, 12 minutes each
+        run: bash scripts/fuzz-all.sh 720
+      - name: keep the corpus
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+      - name: keep the crashing input
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
+  posix:
+    name: pjdfstest over NFSv3
+    if: github.event_name == 'schedule' || inputs.only == 'all' || inputs.only == 'posix'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PJDFSTEST: 85a8aea9e685999ef0540392fd80535f873d7ff7 # 238 files, 8,798 checks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo build --release --locked -p nerofs-server
+      - name: NFS client and the kernel NFS server (the control)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy nfs-common nfs-kernel-server autoconf automake
+      - name: pjdfstest at a pinned commit
+        run: |
+          git init -q "$RUNNER_TEMP/pjdfstest"
+          cd "$RUNNER_TEMP/pjdfstest"
+          git fetch -q --depth 1 https://github.com/pjd/pjdfstest "$PJDFSTEST"
+          git checkout -q FETCH_HEAD
+      - name: run it on nerofs-server and on the control
+        run: sudo bash tools/posix/pjdfstest.sh target/release/nerofs-server "$RUNNER_TEMP/pjdfstest" /mnt/pjdfstest
+      - name: every failure has a cause
+        run: python3 tools/posix/classify.py /mnt/pjdfstest/tap --known tools/posix/known-failures.txt
+      - name: keep the raw results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pjdfstest-tap
+          path: /mnt/pjdfstest/tap
+          if-no-files-found: ignore
