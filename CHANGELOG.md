@@ -427,3 +427,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   and `/metrics` (OpenMetrics) over HTTP/1 on hyper. Off by default, behind the network gate, trusted zones
   only, loopback unless the new listener key `allow_remote` is set; datasets appear by id only. New direct
   dependencies of the server: `hyper`, `hyper-util`, `http-body-util`, `prometheus-client`.
+- 2026-12-22 — NeroNet identity (`nerofs-server`, `nerofs-security`, `nerofs-nfs`, `nerofs-core`): with the new
+  `[neronet]` table, the NeroNet node on the host says which person a connecting device stands for, and that
+  person's configured uid, gid and groups replace whatever the client claims. Unknown, unassigned and
+  forwarding devices are refused, and so is everybody while the node does not answer. Open connections end when
+  their device is removed. The zone's listeners accept from the tunnel's interface only (Linux). Off by default.
