@@ -409,10 +409,6 @@ fn check_usage_rows<R: ReadTxn>(r: &R, rec: &Record, crypto: Option<&DatasetCryp
     if !quota::is_counting(r)? {
         return require(rows.is_none(), "CHARGED while quota accounting is off");
     }
-    if changes_erased_domain(r, rec.inner(), crypto)? {
-        // Taken as logged: the replay cannot store the attributes that the rows count.
-        return Ok(());
-    }
     let expected = quota::usage_after(r, rec.inner(), crypto)?;
     require(
         rows == expected.as_ref(),
@@ -420,7 +416,26 @@ fn check_usage_rows<R: ReadTxn>(r: &R, rec: &Record, crypto: Option<&DatasetCryp
     )
 }
 
-/// Whether `rec` changes an inode of an erased domain, which only the replay of an old backup meets.
+/// As [`check_preconditions`], for the replay at open. The replay may meet records of a domain whose
+/// key was erased after them, when the metadata was lost or is older than the erase. It cannot store
+/// the attributes they set, so from the first one on (`usage_lost`) the stored counters and those of
+/// the journal differ: usage rows are then taken as logged, and the caller counts everything again.
+pub(crate) fn check_replayed<R: ReadTxn>(
+    r: &R,
+    rec: &Record,
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+    usage_lost: &mut bool,
+) -> Result<()> {
+    check_operation(r, rec.inner(), lsn, crypto)?;
+    *usage_lost = *usage_lost || changes_erased_domain(r, rec.inner(), crypto)?;
+    if *usage_lost {
+        return Ok(());
+    }
+    check_usage_rows(r, rec, crypto)
+}
+
+/// Whether `rec` changes an inode of an erased domain.
 fn changes_erased_domain<R: ReadTxn>(
     r: &R,
     rec: &Record,

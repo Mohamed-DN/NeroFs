@@ -17,6 +17,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::{Ace, AceFlags, AceMask, AceType, AceWho, Acl};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::{EraseJob, EraseOrigin, EraseState};
+use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::schema::{
     DomainState, SemanticProfile, UNICODE_CASEFOLD_VERSION, XattrNamespace, checkpoint_key,
     cookie_key, decode_data_lsn, directory_ranges, format_key, orphan_key,
@@ -954,6 +955,47 @@ fn an_old_backup_does_not_bring_erased_data_back() {
             assert_eq!(v.list_erases().unwrap(), moved);
             assert_counted(&v, quotas);
             assert_out_of_reach(&v, &t);
+            v.close().unwrap();
+        }
+    }
+}
+
+/// The metadata is lost, or older than an erase, and the journal still has what happened in the erased
+/// domain. The replay cannot store the attributes it had, wherever the journal counts usage anew.
+#[test]
+fn metadata_older_than_an_erase_is_rebuilt_with_the_usage() {
+    for (early, late) in [(true, false), (false, true), (true, true), (false, false)] {
+        for older in [false, true] {
+            let mut s = Setup::new(0x25D_0480);
+            let v = s.open();
+            count_usage(&v, early);
+            let open = put_file(&v, ROOT, b"open", b"public");
+            let t = tree(&v);
+            v.checkpoint().unwrap();
+            let copy = s.s.engine.crash(&mut SeededRng::new(6)).unwrap();
+            count_usage(&v, late);
+            let flags = SetXattrFlags::default();
+            v.setxattr(&root(), t.file, USER, b"more", b"value", flags)
+                .unwrap();
+            v.setxattr(&root(), open, USER, b"tag", b"value", flags)
+                .unwrap();
+            count_usage(&v, late);
+            put_file(&v, ROOT, b"next", b"counted");
+            seal(&v, t.domain);
+            assert_eq!(v.advance_erases().unwrap().moved.len(), 1);
+            put_file(&v, ROOT, b"last", b"counted");
+            drop(v);
+
+            s.s.engine = Arc::new(if older { copy } else { MemEngine::new() });
+            let v = s.open();
+            assert_out_of_reach(&v, &t);
+            assert_eq!(v.read(&root(), open, 0, 100).unwrap(), b"public");
+            assert_counted(&v, early || late);
+            put_file(&v, ROOT, b"after", b"counted");
+            assert_counted(&v, early || late);
+            v.close().unwrap();
+            let v = s.open();
+            assert_counted(&v, early || late);
             v.close().unwrap();
         }
     }

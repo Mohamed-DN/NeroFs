@@ -64,7 +64,8 @@ use nerofs_metadata::schema::{
 use nerofs_storage::object::gc::GcTracker;
 
 use super::apply::{
-    apply_data, apply_engine, check_preconditions, join_manifests, write_checkpoint_with_carve,
+    apply_data, apply_engine, check_preconditions, check_replayed, join_manifests,
+    write_checkpoint_with_carve,
 };
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
@@ -410,7 +411,15 @@ fn next(lsn: Lsn) -> Lsn {
     Lsn::new(lsn.get().saturating_add(1))
 }
 
-/// Pass 2 (§5 step 6); returns whether the engine now holds a schema stamp.
+/// What the replay leaves behind.
+struct Replayed {
+    /// The engine holds a schema stamp.
+    initialised: bool,
+    /// The usage counters may be wrong, see [`check_replayed`].
+    usage_lost: bool,
+}
+
+/// Pass 2 (§5 step 6).
 fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     engine: &E,
     journal: &Journal<D>,
@@ -419,10 +428,11 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     removed: &BTreeMap<InodeId, Lsn>,
     commit_every: usize,
     crypto: Option<&DatasetCrypto>,
-) -> Result<bool> {
+) -> Result<Replayed> {
     let mut initialised = start.access.is_some();
     let mut txn: Option<E::Write<'_>> = None;
     let mut in_txn = 0usize;
+    let mut usage_lost = false;
     let replay_floor = start.checkpoint.min(start.carved);
     for rec in journal.replay(next(replay_floor))? {
         let rec = rec?;
@@ -454,7 +464,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             };
             // As in the applier: a record that violates a precondition never reaches the host
             // (Minor-5).
-            check_preconditions(&w, &r, lsn, crypto)?;
+            check_replayed(&w, &r, lsn, crypto, &mut usage_lost)?;
             check_replay_limit(data, lsn, &r)?;
             replay_data(data, &r, mode, crypto)?;
             apply_engine(&mut w, &r, crypto)?;
@@ -471,7 +481,10 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     if let Some(w) = txn {
         w.commit(Commit::Lazy)?;
     }
-    Ok(initialised)
+    Ok(Replayed {
+        initialised,
+        usage_lost,
+    })
 }
 
 /// [`apply_data`], but of a file in an erased domain only its creation and removal: every other
@@ -996,7 +1009,7 @@ where
         if !(metadata_lost && journal.last_lsn() == Lsn::ZERO) {
             check_data_accounted_for(&*engine, &*data, &pass1, metadata_lost)?;
         }
-        let initialised = replay(
+        let replayed = replay(
             &*engine,
             &journal,
             &*data,
@@ -1006,7 +1019,7 @@ where
             crypto.as_deref(),
         )?;
         drop(pass1);
-        if !initialised {
+        if !replayed.initialised {
             if !options.allow_create {
                 return Err(foreign_data(
                     "the metadata and the journal hold no dataset, but the data directory is already \
@@ -1045,11 +1058,9 @@ where
             && let (Some(store), Some(c)) = (&options.key_store, &crypto)
         {
             super::erase::erase_again(&*engine, &mut journal, &*data, c, store, undead, &*clock)?;
-            // The replay takes the usage rows of an erased domain as logged, although it cannot store
-            // the attributes they count.
-            if quota::is_counting(&engine.read()?)? {
-                recount_usage(&*engine, &mut journal, &*data, crypto.as_deref())?;
-            }
+        }
+        if replayed.usage_lost && quota::is_counting(&engine.read()?)? {
+            recount_usage(&*engine, &mut journal, &*data, crypto.as_deref())?;
         }
         // Before anything is served or logged: what an `ERASE` record sealed stays out of reach.
         bar_sealed_domains(&engine.read()?, crypto.as_deref())?;

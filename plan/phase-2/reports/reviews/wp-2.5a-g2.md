@@ -4,9 +4,8 @@
 - Reviewer: independent subagent, read only on the branch, with no part in writing the code. It wrote
   its own tests in a separate worktree. The same reviewer did all rounds.
 - Scope: the brief `plan/phase-2/WP-2.5a.md` and everything the branch changes in `crates/` and `fuzz/`.
-- Final verdict (round 7, `9ac5d34`): **mergeable**, 0 Critical, 0 Important, 2 Minor.
-- The merge with erase domains part B and the damaged directory rows came after round 7; see
-  "After round 7".
+- Verdict of round 8 (`39491ca`, the merge with erase domains part B): **mergeable**, 0 Critical,
+  1 Important outside normal operation, 1 Minor. Both are fixed after it.
 
 | Round | Commit | Critical | Important | Minor | Verdict |
 | --- | --- | --- | --- | --- | --- |
@@ -17,6 +16,7 @@
 | 5 | `d13a697` | 0 | 1 | 3 | changes required |
 | 6 | `0daf469` | 0 | 0 | 2 | mergeable |
 | 7 | `9ac5d34` (`cc4afcc` and two merges) | 0 | 0 | 2 | mergeable |
+| 8 | `39491ca` | 0 | 1 | 1 | mergeable |
 
 `5b33cc8` and `e0ccaaf` carry the defect R-1 below and must not be used alone.
 
@@ -41,6 +41,8 @@
 | T-2 | Minor | A large write over a damaged chunk in many slices was cut at each slice and stored 5 % more than admission had counted. | Chunks that the writes cover completely are neither read nor a border (`cc4afcc`); test `a_large_write_over_many_damaged_slices_stays_whole` (447,388 bytes for 65,536 without the change). |
 | U-1 | Minor | No test covered the start check for lost metadata with quotas on. | Test `lost_metadata_is_rebuilt_with_the_usage_or_refused`. |
 | U-2 | Minor | The nightly workflow did not run the GC kill campaign with quotas. | Added. |
+| V-1 | Important | Metadata lost, or older than an erase, with attributes in the erased domain and a recount in the journal: the replay refused the next `CHARGED` record, so the dataset stayed closed. | From the first record of an erased domain on, the replay takes usage rows as logged and counts everything again at its end; live operations are always checked strictly. Test `metadata_older_than_an_erase_is_rebuilt_with_the_usage`. |
+| V-2 | Minor | The same rebuild without a recount in the journal opened with counters that were too high. | Same fix, same test. |
 
 ## What the reviewer ran in the last rounds
 
@@ -52,6 +54,8 @@
   the open before and after the change, was refused by the tool's permission check; T-1 has no timing.
 - Round 7: 150 seeds and 5,592 writes on chunk and window borders, 272,564 reads right; a dataset with
   lost metadata, quotas on and off, whole journal and 23 cuts.
+- Round 8: random histories with 2 to 3 erase domains, 200 seeds, quotas on and off, 272 restored opens and
+  128 normal erases: no failed open, counters equal a recount every time.
 
 ## Accepted limits
 

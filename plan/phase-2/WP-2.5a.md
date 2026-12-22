@@ -359,9 +359,10 @@ WP-2.5d part B merged first. Until its purge exists:
 
 - What a sealed domain holds stays counted, because its inodes are still stored. `ERASE` changes no
   counter and is logged unwrapped. The recount at the seal (WP-2.5d §5.4) comes with the purge.
-- The replay of an old backup takes the usage rows of an erased domain as logged: without the key it can
-  neither store its attributes nor compute their change. An open with `accept_restored_backup` then
-  counts everything again.
+- The replay at open can meet records of a domain that was erased after them, when the metadata was lost or
+  comes from an old backup. Without the key it can neither store their attributes nor compute their
+  change. From the first such record on it takes usage rows as logged, and at its end it counts
+  everything again. A live operation is always checked strictly.
 - Every record except a data write is checked before it is logged, before its usage rows are added.
 
 ## 10. Risks and open points
