@@ -110,6 +110,13 @@ address = "127.0.0.1"
 port = $port
 zones = ["local"]
 
+[[listener]]
+name = "health"
+protocol = "metrics"
+address = "127.0.0.1"
+port = 9464
+zones = ["local"]
+
 [[dataset]]
 name = "main"
 journal_dir = "/var/lib/nerofs/journal/main"
@@ -129,6 +136,7 @@ wait_ready
 [[ "$(ps -o user= -p "$(systemctl show --property=MainPID --value nerofs)")" == nerofs ]] || die "wrong user"
 [[ "$(stat -c %U:%a /var/lib/nerofs)" == nerofs:700 ]] || die "state directory owner or mode"
 systemd-analyze security --no-pager nerofs | tail -n 1
+curl -fsS http://127.0.0.1:9464/readyz || die "not ready over HTTP"
 ok "runs as user nerofs inside the sandbox"
 
 step "write through NFS"

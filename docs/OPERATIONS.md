@@ -209,6 +209,29 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ```
 
+### 5.5 Health checks
+
+The server can answer health checks and Prometheus metrics on this machine. Add to
+`/etc/nerofs/nerofs.toml` and restart:
+
+```toml
+[[zone]]
+name = "admin"
+trusted = true
+cidrs = ["127.0.0.1/32"]
+
+[[listener]]
+name = "health"
+protocol = "metrics"
+address = "127.0.0.1"
+port = 9464
+zones = ["admin"]
+```
+
+`curl http://127.0.0.1:9464/readyz` answers `200` while every dataset accepts writes, and `503` with the
+reason when one has become read-only. Watch that, and that it answers at all. It has no login:
+[what it shows and what it cannot see](CONFIGURATION.md).
+
 ## 6. Backup
 
 A dataset is its journal, metadata and data **together**. File names, folders and permissions exist

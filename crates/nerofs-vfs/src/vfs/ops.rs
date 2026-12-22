@@ -449,8 +449,14 @@ where
         }
     }
 
+    /// The mutation lock. A poisoned one (a panic while a mutation held it) refuses every later
+    /// mutation, so it also fails the dataset: health must not report it as writable.
     pub(super) fn lock_mutation(&self) -> Result<MutexGuard<'_, Alloc>> {
-        self.inner.mutation.lock().map_err(|_| poisoned("mutation"))
+        self.inner.mutation.lock().map_err(|_| {
+            let e = poisoned("mutation");
+            self.inner.fail(FailureCause::Engine, &e);
+            e
+        })
     }
 
     /// First steps of every mutation: `ReadOnly` if failed, back-pressure, then the mutation

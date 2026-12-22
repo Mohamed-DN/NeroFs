@@ -11,7 +11,7 @@ promise for every acknowledged write.
 >
 > | You can use it today | In the code and tested, but the server cannot turn it on yet | Not written yet |
 > |---|---|---|
-> | NFSv3 server for Linux clients, network zones that deny by default, crash-tested journal, offline backup and restore | Encryption, object mode with an S3 remote tier, garbage collection, access control lists (ACLs), extended attributes, case-insensitive names, file locks | NFSv4, SMB, an S3 server, WebDAV, SFTP, web interface, users and groups, high availability |
+> | NFSv3 server for Linux clients, network zones that deny by default, crash-tested journal, offline backup and restore, health checks and metrics | Encryption, object mode with an S3 remote tier, garbage collection, access control lists (ACLs), extended attributes, case-insensitive names, file locks | NFSv4, SMB, an S3 server, WebDAV, SFTP, web interface, users and groups, high availability |
 >
 > There is no release yet, and the on-disk format may still change without a converter
 > ([upgrade policy](docs/OPERATIONS.md#8-upgrade)).
