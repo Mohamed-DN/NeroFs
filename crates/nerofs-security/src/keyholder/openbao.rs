@@ -4,26 +4,46 @@
 
 //! OpenBao Transit API v1 [`KeyHolder`] (ADR-0014 D7, Q2-06, TM-CX-02).
 //!
-//! Uses a clean [`OpenBaoTransport`] trait so TLS production transports plug in without changing
-//! the Transit protocol logic. The built-in [`LabHttpTransport`] speaks HTTP/1.1 strictly when
-//! [`OpenBaoConfig::allow_insecure_http_lab`] is `true`; non-TLS URLs are refused otherwise.
+//! The Transit protocol logic talks to an [`OpenBaoTransport`]. [`TlsHttpTransport`] is the
+//! production transport: HTTP/1.1 over TLS with the server certificate always verified; there is
+//! no switch to skip that check (TM-CR-08). [`LabHttpTransport`] speaks plain HTTP/1.1 and is
+//! refused unless [`OpenBaoConfig::allow_insecure_http_lab`] is `true`.
+//!
+//! Both transports are synchronous and use `std` sockets only, because key holder calls also run
+//! on threads that are already inside an async runtime.
 
 use std::fmt;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nerofs_core::id::{DatasetId, WekEpoch};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
+use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{DestroyReceipt, KeyHolder, KeyHolderCaps};
 
 /// Maximum HTTP response size accepted from OpenBao (1 MiB defensive cap).
-const MAX_RESP_BYTES: u64 = 1024 * 1024;
+const MAX_RESP_BYTES: usize = 1024 * 1024;
+
+/// Longest chunk-size or trailer line accepted in a chunked response.
+const MAX_CHUNK_LINE: usize = 1024;
+
+/// Port of an `https://` URL that names none.
+const HTTPS_PORT: u16 = 443;
+
+/// Limit for connecting to one address, and for one read or write that makes no progress.
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Limit for one whole TLS exchange after the connect, so that a peer sending one byte at a time
+/// cannot hold a caller for longer.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn reject_ctl_or_ws(s: &str, what: &str) -> Result<()> {
     if s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
@@ -101,7 +121,7 @@ impl OpenBaoConfig {
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidConfig`] for plain `http://` without
-    /// `allow_insecure_http_lab`, or unsupported URL schemes.
+    /// `allow_insecure_http_lab`, unsupported URL schemes, or user information in the URL.
     pub fn validate(&self) -> Result<()> {
         validate_mount(&self.mount)?;
         reject_ctl_or_ws(self.token.expose(), "OpenBao token")?;
@@ -130,6 +150,13 @@ impl OpenBaoConfig {
             ));
         }
         reject_ctl_or_ws(authority, "OpenBao host")?;
+        if authority.contains('@') {
+            // The message does not repeat the URL: the part before `@` can be a password.
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "OpenBao base_url must not contain user information (`@`)",
+            ));
+        }
         Ok(())
     }
 }
@@ -143,7 +170,7 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Transport seam for OpenBao HTTP requests (allows mock tests and future TLS clients).
+/// Transport seam for OpenBao HTTP requests.
 pub trait OpenBaoTransport: Send + Sync {
     /// Sends an HTTP request to `path` (starting with `/v1/...`).
     ///
@@ -232,89 +259,549 @@ impl OpenBaoTransport for LabHttpTransport {
             .map_err(|e| Error::new(ErrorKind::Io, format!("OpenBao connect failed: {e}")))?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
-        let body = json_body.unwrap_or("");
-        let mut req = Zeroizing::new(format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nX-Vault-Token: {token}\r\nConnection: close\r\n",
-            self.host_header
-        ));
-        if json_body.is_some() {
-            req.push_str("Content-Type: application/json\r\n");
-            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-        }
-        req.push_str("\r\n");
-        req.push_str(body);
-        stream.write_all(req.as_bytes())?;
-        stream.flush()?;
+        let req = build_request(method, path, &self.host_header, token, json_body);
+        let raw = exchange(&mut stream, &req)?;
+        parse_response(&raw.bytes, Link::LabPlain)
+    }
+}
 
-        let mut raw = Zeroizing::new(Vec::new());
-        stream.take(MAX_RESP_BYTES + 1).read_to_end(&mut raw)?;
-        if raw.len() as u64 > MAX_RESP_BYTES {
-            return Err(Error::new(
-                ErrorKind::Io,
-                "OpenBao HTTP response exceeded 1 MiB limit",
+/// An `https://` endpoint, split into what the connect, the certificate check and HTTP need.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpsEndpoint {
+    /// Host to resolve: a DNS name or an IP literal without brackets.
+    host: String,
+    port: u16,
+    /// `Host` header value: the authority as written in the URL.
+    host_header: String,
+    /// Name that the server certificate must cover.
+    server_name: ServerName<'static>,
+}
+
+impl HttpsEndpoint {
+    fn parse(base_url: &str) -> Result<Self> {
+        // No message here repeats the URL: a malformed one can hold credentials.
+        let invalid = |msg: &'static str| Error::new(ErrorKind::InvalidConfig, msg);
+        let authority = base_url
+            .trim_end_matches('/')
+            .strip_prefix("https://")
+            .ok_or_else(|| invalid("TlsHttpTransport only supports https:// URLs"))?;
+        if authority.is_empty() {
+            return Err(invalid("OpenBao URL missing host"));
+        }
+        reject_ctl_or_ws(authority, "OpenBao host")?;
+        if authority.contains('@') {
+            return Err(invalid(
+                "OpenBao URL must not contain user information (`@`)",
             ));
         }
-        let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return Err(Error::new(
-                ErrorKind::Io,
-                "malformed HTTP response from OpenBao (missing header separator)",
-            ));
-        };
-        let header_str = std::str::from_utf8(&raw[..sep])
-            .map_err(|_| Error::new(ErrorKind::Io, "non-UTF8 HTTP header from OpenBao"))?;
-        let mut lines = header_str.lines();
-        let status_line = lines
-            .next()
-            .ok_or_else(|| Error::new(ErrorKind::Io, "empty HTTP response from OpenBao"))?;
-        if !status_line.starts_with("HTTP/1.") {
-            return Err(Error::new(
-                ErrorKind::Io,
-                "OpenBao response is not HTTP/1.x",
+        if authority.contains(['/', '\\', '?', '#']) {
+            return Err(invalid(
+                "OpenBao URL must be https://host[:port] without a path, query or fragment",
             ));
         }
-        let status: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| Error::new(ErrorKind::Io, "invalid HTTP status code from OpenBao"))?;
-        let mut body_bytes = &raw[sep + 4..];
-        let mut chunked = false;
-        let mut content_len: Option<usize> = None;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let name = k.trim();
-                let val = v.trim();
-                if name.eq_ignore_ascii_case("transfer-encoding")
-                    && val.to_ascii_lowercase().contains("chunked")
-                {
-                    chunked = true;
-                } else if name.eq_ignore_ascii_case("content-length") {
-                    content_len = val.parse::<usize>().ok();
-                }
-            }
-        }
-        let decoded_body = if chunked {
-            return Err(Error::new(
-                ErrorKind::Io,
-                "LabHttpTransport does not accept chunked transfer encoding",
-            ));
-        } else if let Some(cl) = content_len {
-            if body_bytes.len() < cl {
-                return Err(Error::new(
-                    ErrorKind::Io,
-                    "truncated HTTP response body from OpenBao",
-                ));
-            }
-            body_bytes = &body_bytes[..cl];
-            body_bytes.to_vec()
+
+        let (host, port, server_name) = if let Some(bracketed) = authority.strip_prefix('[') {
+            let (literal, tail) = bracketed
+                .split_once(']')
+                .ok_or_else(|| invalid("OpenBao URL has an unclosed IPv6 bracket"))?;
+            let ip: Ipv6Addr = literal
+                .parse()
+                .map_err(|_| invalid("OpenBao URL has an invalid IPv6 literal"))?;
+            let port = if tail.is_empty() {
+                HTTPS_PORT
+            } else {
+                tail.strip_prefix(':')
+                    .and_then(parse_port)
+                    .ok_or_else(|| invalid("OpenBao URL has an invalid port"))?
+            };
+            (literal, port, ServerName::from(IpAddr::V6(ip)))
         } else {
-            body_bytes.to_vec()
+            let (host, port) = match authority.split_once(':') {
+                None => (authority, HTTPS_PORT),
+                Some((_, tail)) if tail.contains(':') => {
+                    return Err(invalid(
+                        "OpenBao URL must put an IPv6 literal in brackets ([::1]:8200)",
+                    ));
+                }
+                Some((host, port)) => (
+                    host,
+                    parse_port(port).ok_or_else(|| invalid("OpenBao URL has an invalid port"))?,
+                ),
+            };
+            let name = if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                ServerName::from(IpAddr::V4(ip))
+            } else {
+                ServerName::try_from(host.to_owned()).map_err(|_| {
+                    invalid("OpenBao URL host is not a valid DNS name or IP address")
+                })?
+            };
+            (host, port, name)
         };
-        Ok(HttpResponse {
-            status,
-            body: decoded_body,
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+            host_header: authority.to_owned(),
+            server_name,
         })
     }
+}
+
+/// Parses a decimal port from 1 to 65535 (no sign, unlike `u16::from_str`).
+fn parse_port(s: &str) -> Option<u16> {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok().filter(|port| *port != 0)
+}
+
+/// Builds the trust anchors: exactly `ca_pem` when given, otherwise the OS trust store.
+fn load_roots(ca_pem: Option<&[u8]>) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    if let Some(pem) = ca_pem {
+        for cert in CertificateDer::pem_slice_iter(pem) {
+            let cert = cert.map_err(|_| {
+                Error::new(
+                    ErrorKind::InvalidConfig,
+                    "OpenBao CA bundle is not valid PEM",
+                )
+            })?;
+            roots.add(cert).map_err(|e| {
+                Error::new(
+                    ErrorKind::InvalidConfig,
+                    format!("OpenBao CA bundle holds an unusable certificate: {e}"),
+                )
+            })?;
+        }
+        if roots.is_empty() {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "OpenBao CA bundle holds no certificate",
+            ));
+        }
+        return Ok(roots);
+    }
+
+    let native = rustls_native_certs::load_native_certs();
+    let (usable, unusable) = roots.add_parsable_certificates(native.certs);
+    if usable == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!(
+                "the OS trust store has no usable root certificate for OpenBao ({unusable} \
+                 unusable, {} load errors); configure a CA bundle",
+                native.errors.len()
+            ),
+        ));
+    }
+    if unusable > 0 || !native.errors.is_empty() {
+        tracing::warn!(
+            usable,
+            unusable,
+            load_errors = native.errors.len(),
+            "part of the OS trust store could not be used for OpenBao"
+        );
+    }
+    Ok(roots)
+}
+
+/// Production HTTP/1.1 transport over TLS 1.2 or 1.3 (`TM-CX-02`).
+///
+/// The server certificate is always verified against the trust anchors and the host of the URL.
+/// There is no option to skip or weaken this check (`TM-CR-08`).
+#[derive(Clone)]
+pub struct TlsHttpTransport {
+    endpoint: HttpsEndpoint,
+    tls: Arc<ClientConfig>,
+    timeout: Duration,
+}
+
+impl fmt::Debug for TlsHttpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsHttpTransport")
+            .field("host", &self.endpoint.host)
+            .field("port", &self.endpoint.port)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TlsHttpTransport {
+    /// Builds a transport for `https://host[:port]` (default port 443; an IPv6 literal goes in
+    /// brackets).
+    ///
+    /// With `ca_pem`, only the CA certificates in that PEM bundle are trusted. Without it, the OS
+    /// trust store is used. No connection is made here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] if the URL is not a plain `https://` origin, the CA
+    /// bundle is malformed or empty, or the OS trust store has no usable certificate.
+    pub fn new(base_url: &str, ca_pem: Option<&[u8]>) -> Result<Self> {
+        let endpoint = HttpsEndpoint::parse(base_url)?;
+        let roots = load_roots(ca_pem)?;
+        // The provider is named here, so the result does not depend on a process-wide default.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| {
+                Error::new(
+                    ErrorKind::InvalidConfig,
+                    format!("TLS client setup failed: {e}"),
+                )
+            })?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Self {
+            endpoint,
+            tls: Arc::new(tls),
+            timeout: IO_TIMEOUT,
+        })
+    }
+
+    /// Connects to the first resolved address that answers.
+    fn connect(&self) -> Result<TimedStream> {
+        let addrs = (self.endpoint.host.as_str(), self.endpoint.port)
+            .to_socket_addrs()
+            .map_err(|e| Error::new(ErrorKind::Io, format!("OpenBao host lookup failed: {e}")))?;
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, self.timeout) {
+                Ok(stream) => {
+                    stream.set_read_timeout(Some(self.timeout))?;
+                    stream.set_write_timeout(Some(self.timeout))?;
+                    return Ok(TimedStream {
+                        stream,
+                        deadline: Instant::now() + EXCHANGE_TIMEOUT,
+                    });
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(match last_err {
+            Some(e) => Error::new(ErrorKind::Io, format!("OpenBao connect failed: {e}")),
+            None => Error::new(ErrorKind::Io, "OpenBao host has no address"),
+        })
+    }
+}
+
+impl OpenBaoTransport for TlsHttpTransport {
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        json_body: Option<&str>,
+    ) -> Result<HttpResponse> {
+        reject_ctl_or_ws(method, "HTTP method")?;
+        reject_ctl_or_ws(path, "HTTP path")?;
+        reject_ctl_or_ws(token, "OpenBao token")?;
+        let mut sock = self.connect()?;
+        let mut conn =
+            ClientConnection::new(Arc::clone(&self.tls), self.endpoint.server_name.clone())
+                .map_err(|e| Error::new(ErrorKind::Io, format!("OpenBao TLS setup failed: {e}")))?;
+        // Finish the handshake first: the token is not even formatted for an unverified server.
+        conn.complete_io(&mut sock)
+            .map_err(|e| tls_error("handshake", &e))?;
+        if conn.is_handshaking() {
+            return Err(protocol_error("OpenBao TLS handshake did not complete"));
+        }
+        let req = build_request(method, path, &self.endpoint.host_header, token, json_body);
+        let mut stream = rustls::Stream::new(&mut conn, &mut sock);
+        let raw = exchange(&mut stream, &req).map_err(|e| tls_error("exchange", &e))?;
+        parse_response(
+            &raw.bytes,
+            Link::Tls {
+                clean_close: raw.clean_close,
+            },
+        )
+    }
+}
+
+/// Maps an I/O error of a TLS connection, naming a refused certificate as such.
+fn tls_error(stage: &str, err: &io::Error) -> Error {
+    let cause = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+    let message = match cause {
+        Some(
+            cause @ (rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented),
+        ) => format!("OpenBao TLS certificate was not accepted: {cause}"),
+        _ => format!("OpenBao TLS {stage} failed: {err}"),
+    };
+    Error::new(ErrorKind::Io, message)
+}
+
+/// Socket whose timeouts surface as [`io::ErrorKind::TimedOut`].
+///
+/// A socket timeout is `WouldBlock` on Unix. rustls takes that as "try again" and repeats the
+/// handshake read, so a silent peer would block the caller forever.
+struct TimedStream {
+    stream: TcpStream,
+    /// The socket timeouts bound one call; this bounds all calls together.
+    deadline: Instant,
+}
+
+impl TimedStream {
+    fn timed<T>(&mut self, op: impl FnOnce(&mut TcpStream) -> io::Result<T>) -> io::Result<T> {
+        if Instant::now() >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the exchange took too long",
+            ));
+        }
+        op(&mut self.stream).map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for the peer")
+            } else {
+                e
+            }
+        })
+    }
+}
+
+impl Read for TimedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.timed(|s| s.read(buf))
+    }
+}
+
+impl Write for TimedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.timed(|s| s.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.timed(Write::flush)
+    }
+}
+
+fn protocol_error(message: &'static str) -> Error {
+    Error::new(ErrorKind::Io, message)
+}
+
+/// Formats an HTTP/1.1 request. It holds the token, and the body can hold a key.
+fn build_request(
+    method: &str,
+    path: &str,
+    host_header: &str,
+    token: &str,
+    json_body: Option<&str>,
+) -> Zeroizing<String> {
+    let body = json_body.unwrap_or("");
+    // Reserve everything up front: a string that grows leaves an unwiped copy behind. The fixed
+    // header text is below 256 bytes.
+    let mut req = Zeroizing::new(String::with_capacity(
+        method.len() + path.len() + host_header.len() + token.len() + body.len() + 256,
+    ));
+    for part in [
+        method,
+        " ",
+        path,
+        " HTTP/1.1\r\nHost: ",
+        host_header,
+        "\r\nX-Vault-Token: ",
+        token,
+        "\r\nConnection: close\r\n",
+    ] {
+        req.push_str(part);
+    }
+    if json_body.is_some() {
+        req.push_str("Content-Type: application/json\r\nContent-Length: ");
+        req.push_str(&body.len().to_string());
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    req
+}
+
+/// Bytes of a response up to the end of the connection.
+struct RawResponse {
+    /// At most [`MAX_RESP_BYTES`] + 1 bytes; the extra byte marks an oversized response.
+    bytes: Zeroizing<Vec<u8>>,
+    /// False when a TLS peer closed without `close_notify`, so the end is not authenticated.
+    clean_close: bool,
+}
+
+/// Sends `request` and reads until the peer closes the connection or the size cap is passed.
+fn exchange(stream: &mut (impl Read + Write), request: &str) -> io::Result<RawResponse> {
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+
+    let mut bytes = Zeroizing::new(Vec::<u8>::with_capacity(8 * 1024));
+    let mut chunk = Zeroizing::new([0u8; 8 * 1024]);
+    let mut clean_close = true;
+    while bytes.len() <= MAX_RESP_BYTES {
+        let want = chunk.len().min(MAX_RESP_BYTES + 1 - bytes.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => append_wiping(&mut bytes, &chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                clean_close = false;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(RawResponse { bytes, clean_close })
+}
+
+/// Appends to `buf`; when it must grow, the old allocation is wiped before it is freed.
+fn append_wiping(buf: &mut Zeroizing<Vec<u8>>, data: &[u8]) {
+    let needed = buf.len() + data.len();
+    if needed > buf.capacity() {
+        let mut grown = Zeroizing::new(Vec::<u8>::with_capacity(needed.max(buf.capacity() * 2)));
+        grown.extend_from_slice(buf.as_slice());
+        std::mem::swap(buf, &mut grown);
+    }
+    buf.extend_from_slice(data);
+}
+
+/// How a response arrived; decides how strictly its framing is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    /// Plain HTTP lab connection: no chunked encoding, lenient `Content-Length`.
+    LabPlain,
+    /// TLS connection: strict framing, and a cut connection is told apart from a finished one.
+    Tls { clean_close: bool },
+}
+
+/// Parses a complete HTTP/1.x response.
+fn parse_response(raw: &[u8], link: Link) -> Result<HttpResponse> {
+    if raw.len() > MAX_RESP_BYTES {
+        return Err(protocol_error("OpenBao HTTP response exceeded 1 MiB limit"));
+    }
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(protocol_error(
+            "malformed HTTP response from OpenBao (missing header separator)",
+        ));
+    };
+    let header_str = std::str::from_utf8(&raw[..sep])
+        .map_err(|_| protocol_error("non-UTF8 HTTP header from OpenBao"))?;
+    let mut lines = header_str.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| protocol_error("empty HTTP response from OpenBao"))?;
+    if !status_line.starts_with("HTTP/1.") {
+        return Err(protocol_error("OpenBao response is not HTTP/1.x"));
+    }
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| protocol_error("invalid HTTP status code from OpenBao"))?;
+    let body = &raw[sep + 4..];
+
+    let strict = matches!(link, Link::Tls { .. });
+    let mut chunked = false;
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let (name, val) = (name.trim(), val.trim());
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if strict && (chunked || !val.eq_ignore_ascii_case("chunked")) {
+                return Err(protocol_error(
+                    "unsupported transfer encoding in OpenBao response",
+                ));
+            }
+            chunked = chunked || val.to_ascii_lowercase().contains("chunked");
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let parsed = val.parse::<usize>().ok();
+            if strict
+                && (parsed.is_none()
+                    || !val.bytes().all(|b| b.is_ascii_digit())
+                    || (content_len.is_some() && content_len != parsed))
+            {
+                return Err(protocol_error("invalid Content-Length in OpenBao response"));
+            }
+            content_len = parsed;
+        }
+    }
+
+    let cut = link == Link::Tls { clean_close: false };
+    let body = if chunked {
+        if !strict {
+            return Err(protocol_error(
+                "LabHttpTransport does not accept chunked transfer encoding",
+            ));
+        }
+        if content_len.is_some() {
+            return Err(protocol_error(
+                "OpenBao response has both Content-Length and chunked encoding",
+            ));
+        }
+        if cut {
+            return Err(protocol_error(
+                "OpenBao closed the TLS connection without close_notify (response may be truncated)",
+            ));
+        }
+        decode_chunked(body)?
+    } else if let Some(len) = content_len {
+        body.get(..len)
+            .ok_or_else(|| protocol_error("truncated HTTP response body from OpenBao"))?
+            .to_vec()
+    } else if cut {
+        return Err(protocol_error(
+            "OpenBao closed the TLS connection without close_notify (response may be truncated)",
+        ));
+    } else {
+        body.to_vec()
+    };
+    Ok(HttpResponse { status, body })
+}
+
+/// Decodes a complete chunked body. The last chunk, the trailer section and the end of the input
+/// must match exactly; trailer fields are skipped.
+fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>> {
+    // The decoded body is shorter than the input, so this never grows.
+    let mut out = Zeroizing::new(Vec::<u8>::with_capacity(rest.len()));
+    loop {
+        let (line, tail) = split_line(rest)?;
+        rest = tail;
+        // A chunk extension after `;` carries no meaning here and is ignored (RFC 9112 §7.1.1).
+        let digits = line.split(|b| *b == b';').next().unwrap_or(line);
+        let size = std::str::from_utf8(digits)
+            .ok()
+            .filter(|s| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|s| usize::from_str_radix(s, 16).ok())
+            .ok_or_else(|| protocol_error("invalid chunk size in OpenBao response"))?;
+        if size == 0 {
+            break;
+        }
+        let Some((data, tail)) = rest.split_at_checked(size) else {
+            return Err(protocol_error("truncated chunk in OpenBao response"));
+        };
+        rest = tail
+            .strip_prefix(b"\r\n")
+            .ok_or_else(|| protocol_error("chunk without terminator in OpenBao response"))?;
+        out.extend_from_slice(data);
+    }
+    loop {
+        let (line, tail) = split_line(rest)?;
+        rest = tail;
+        if line.is_empty() {
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        return Err(protocol_error(
+            "data after the last chunk of an OpenBao response",
+        ));
+    }
+    Ok(std::mem::take(&mut *out))
+}
+
+/// Splits off one CRLF-terminated line of at most [`MAX_CHUNK_LINE`] bytes.
+fn split_line(input: &[u8]) -> Result<(&[u8], &[u8])> {
+    let window = &input[..input.len().min(MAX_CHUNK_LINE + 2)];
+    let end = window
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .ok_or_else(|| protocol_error("truncated or malformed chunk line in OpenBao response"))?;
+    Ok((&input[..end], &input[end + 2..]))
 }
 
 /// Destroy-capable [`KeyHolder`] backed by OpenBao's Transit secrets engine (API v1).
@@ -400,6 +887,19 @@ struct EncryptData {
 #[derive(Deserialize)]
 struct DecryptData {
     plaintext: String,
+}
+
+/// Describes a JSON error by position only: the text of a `serde_json` error can quote a value
+/// from the body.
+fn bad_json(err: &serde_json::Error) -> Error {
+    Error::new(
+        ErrorKind::Corrupt,
+        format!(
+            "bad OpenBao JSON at line {} column {}",
+            err.line(),
+            err.column()
+        ),
+    )
 }
 
 impl KeyHolder for OpenBaoTransitKeyHolder {
@@ -494,8 +994,8 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
                 format!("OpenBao encrypt {name} failed with HTTP {}", resp.status),
             ));
         }
-        let env: VaultEnvelope<EncryptData> = serde_json::from_slice(&resp.body)
-            .map_err(|e| Error::new(ErrorKind::Corrupt, format!("bad OpenBao JSON: {e}")))?;
+        let env: VaultEnvelope<EncryptData> =
+            serde_json::from_slice(&resp.body).map_err(|e| bad_json(&e))?;
         Ok(env.data.ciphertext.into_bytes())
     }
 
@@ -534,11 +1034,10 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
                 format!("OpenBao decrypt {name} failed with HTTP {}", resp.status),
             ));
         }
-        let env: VaultEnvelope<DecryptData> = serde_json::from_slice(&resp.body)
-            .map_err(|e| Error::new(ErrorKind::Corrupt, format!("bad OpenBao JSON: {e}")))?;
+        let resp_body = Zeroizing::new(resp.body);
+        let env: VaultEnvelope<DecryptData> =
+            serde_json::from_slice(&resp_body).map_err(|e| bad_json(&e))?;
         let plain_b64 = Zeroizing::new(env.data.plaintext);
-        let mut resp_body = resp.body;
-        resp_body.zeroize();
         base64_decode(&plain_b64)
     }
 
@@ -732,6 +1231,427 @@ mod tests {
         // Non-zero base64 padding bits rejected.
         assert!(base64_decode("AB==").is_err());
         assert!(base64_decode("AAB=").is_err());
+    }
+
+    const CLEAN: Link = Link::Tls { clean_close: true };
+    const CUT: Link = Link::Tls { clean_close: false };
+
+    #[test]
+    fn refuses_user_information_in_url() {
+        for url in [
+            "https://root:hunter2@bao.example:8200",
+            "https://bao.example@evil.example",
+        ] {
+            let cfg = OpenBaoConfig {
+                base_url: url.to_owned(),
+                mount: "transit".to_owned(),
+                token: OpenBaoToken::new("ok"),
+                allow_insecure_http_lab: false,
+            };
+            for err in [
+                cfg.validate().unwrap_err(),
+                HttpsEndpoint::parse(url).unwrap_err(),
+            ] {
+                assert_eq!(err.kind(), ErrorKind::InvalidConfig);
+                assert!(!err.to_string().contains("hunter2"));
+            }
+        }
+    }
+
+    #[test]
+    fn https_url_parsing() {
+        let parse = |url: &str| HttpsEndpoint::parse(url).unwrap();
+
+        let ep = parse("https://bao.example/");
+        assert_eq!((ep.host.as_str(), ep.port), ("bao.example", 443));
+        assert_eq!(ep.host_header, "bao.example");
+        assert_eq!(ep.server_name, ServerName::try_from("bao.example").unwrap());
+
+        let ep = parse("https://bao.example:8200");
+        assert_eq!((ep.host.as_str(), ep.port), ("bao.example", 8200));
+        assert_eq!(ep.host_header, "bao.example:8200");
+
+        let ep = parse("https://192.0.2.7:8200");
+        assert_eq!(
+            ep.server_name,
+            ServerName::from(Ipv4Addr::new(192, 0, 2, 7))
+        );
+
+        let ep = parse("https://[::1]:8200");
+        assert_eq!((ep.host.as_str(), ep.port), ("::1", 8200));
+        assert_eq!(ep.host_header, "[::1]:8200");
+        assert_eq!(ep.server_name, ServerName::from(Ipv6Addr::LOCALHOST));
+        assert_eq!(parse("https://[2001:db8::1]").port, 443);
+
+        for url in [
+            "http://bao.example",
+            "bao.example",
+            "https://",
+            "https://:8200",
+            "https://bao.example:",
+            "https://bao.example:0",
+            "https://bao.example:+443",
+            "https://bao.example:65536",
+            "https://bao.example:80:90",
+            "https://::1",
+            "https://[::1",
+            "https://[::1]8200",
+            "https://[::1]:",
+            "https://[bao.example]",
+            "https://bao.example/prefix",
+            "https://bao.example?x=1",
+            "https://bao.example#x",
+            "https://bao example",
+            "https://bao_\u{e9}.example",
+        ] {
+            let err = HttpsEndpoint::parse(url).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidConfig, "{url}");
+        }
+    }
+
+    #[test]
+    fn refuses_garbage_or_empty_ca_bundle() {
+        let bundles: [&[u8]; 5] = [
+            b"",
+            b"not a pem file",
+            b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+            // Valid base64, but not a certificate.
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n",
+        ];
+        for bundle in bundles {
+            let err = TlsHttpTransport::new("https://bao.example", Some(bundle)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidConfig);
+        }
+    }
+
+    #[test]
+    fn parser_content_length_and_close() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
+        for link in [Link::LabPlain, CLEAN, CUT] {
+            let resp = parse_response(ok, link).unwrap();
+            assert_eq!((resp.status, resp.body.as_slice()), (200, &b"body"[..]));
+        }
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nbody";
+        for link in [Link::LabPlain, CLEAN, CUT] {
+            assert_eq!(
+                parse_response(short, link).unwrap_err().kind(),
+                ErrorKind::Io
+            );
+        }
+        // Without a length only an authenticated end of the stream proves that the body is whole.
+        let unframed = b"HTTP/1.1 200 OK\r\n\r\nbody";
+        assert_eq!(parse_response(unframed, CLEAN).unwrap().body, b"body");
+        assert!(parse_response(unframed, CUT).is_err());
+
+        for bad in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nbody"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: +4\r\n\r\nbody",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 3\r\n\r\nbody",
+            b"HTTP/1.1 200 OK\r\nContent-Le",
+            b"HTTP/2 200\r\n\r\n",
+            b"HTTP/1.1 abc\r\n\r\n",
+            b"",
+        ] {
+            assert!(parse_response(bad, CLEAN).is_err());
+        }
+    }
+
+    #[test]
+    fn parser_chunked() {
+        let resp = |body: &str| {
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}").into_bytes()
+        };
+        for (body, want) in [
+            ("0\r\n\r\n", ""),
+            ("4\r\nbody\r\n0\r\n\r\n", "body"),
+            (
+                "2\r\nbo\r\n002;ext=1\r\ndy\r\n0\r\nTrailer: x\r\n\r\n",
+                "body",
+            ),
+            ("A\r\n0123456789\r\n0\r\n\r\n", "0123456789"),
+        ] {
+            let got = parse_response(&resp(body), CLEAN).unwrap();
+            assert_eq!(got.body, want.as_bytes());
+            assert!(parse_response(&resp(body), CUT).is_err());
+            assert!(parse_response(&resp(body), Link::LabPlain).is_err());
+        }
+        let long_line = format!("1;{}\r\nx\r\n0\r\n\r\n", "e".repeat(MAX_CHUNK_LINE));
+        for body in [
+            "",
+            "4\r\nbo",
+            "4\r\nbody",
+            "4\r\nbody\r\n",
+            "4\r\nbody\r\n0\r\n",
+            "3\r\nbody\r\n0\r\n\r\n",
+            "4\r\nbody\r\n0\r\n\r\nextra",
+            "\r\n\r\n",
+            "-1\r\n\r\n",
+            "+4\r\nbody\r\n0\r\n\r\n",
+            "0x4\r\nbody\r\n0\r\n\r\n",
+            "fffffffff\r\nbody\r\n0\r\n\r\n",
+            "ffffffff\r\nbody\r\n0\r\n\r\n",
+            "4\nbody\n0\n\n",
+            long_line.as_str(),
+        ] {
+            assert!(parse_response(&resp(body), CLEAN).is_err(), "{body:?}");
+        }
+        for head in [
+            "Transfer-Encoding: gzip, chunked",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: chunked\r\nContent-Length: 4",
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n4\r\nbody\r\n0\r\n\r\n");
+            assert!(parse_response(raw.as_bytes(), CLEAN).is_err(), "{head}");
+        }
+    }
+
+    /// In-memory peer: swallows the request, serves `input`, then ends with `cut` or cleanly.
+    struct FakePeer<'a> {
+        input: &'a [u8],
+        cut: bool,
+        sent: Vec<u8>,
+    }
+
+    impl Read for FakePeer<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.input.is_empty() && self.cut {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for FakePeer<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.sent.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn exchange_caps_size_and_reports_cut() {
+        let head = b"HTTP/1.1 200 OK\r\n\r\n";
+        for (extra, fits) in [(0, true), (1, false), (100_000, false)] {
+            let mut input = head.to_vec();
+            input.resize(MAX_RESP_BYTES + extra, b'x');
+            let mut peer = FakePeer {
+                input: &input,
+                cut: false,
+                sent: Vec::new(),
+            };
+            let raw = exchange(&mut peer, "request").unwrap();
+            assert!(raw.clean_close);
+            assert_eq!(raw.bytes.len(), MAX_RESP_BYTES + extra.min(1));
+            assert_eq!(peer.sent, b"request");
+            assert_eq!(parse_response(&raw.bytes, CLEAN).is_ok(), fits);
+        }
+        let mut peer = FakePeer {
+            input: head,
+            cut: true,
+            sent: Vec::new(),
+        };
+        let raw = exchange(&mut peer, "request").unwrap();
+        assert!(!raw.clean_close);
+        assert_eq!(raw.bytes.as_slice(), head);
+    }
+
+    #[test]
+    fn request_layout() {
+        let get = build_request("GET", "/v1/x", "bao:1", "tok", None);
+        assert_eq!(
+            get.as_str(),
+            "GET /v1/x HTTP/1.1\r\nHost: bao:1\r\nX-Vault-Token: tok\r\nConnection: close\r\n\r\n"
+        );
+        let post = build_request("POST", "/v1/x", "bao:1", "tok", Some("{}"));
+        assert_eq!(
+            post.as_str(),
+            "POST /v1/x HTTP/1.1\r\nHost: bao:1\r\nX-Vault-Token: tok\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        );
+    }
+
+    /// Test CA and a server certificate signed by it, made by the `openssl` CLI at run time so
+    /// that no key material is in the repository.
+    struct TestPki {
+        ca_pem: Vec<u8>,
+        server: Arc<rustls::ServerConfig>,
+    }
+
+    impl TestPki {
+        /// Returns `None`, after a note on stderr, when there is no `openssl` command.
+        fn generate(subject_alt_name: &str) -> Option<Self> {
+            let dir = tempfile::tempdir().unwrap();
+            let config = format!(
+                "[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = NeroFS test\n\
+                 [ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign\n\
+                 [leaf]\nbasicConstraints = critical,CA:FALSE\nextendedKeyUsage = serverAuth\n\
+                 subjectAltName = {subject_alt_name}\n"
+            );
+            std::fs::write(dir.path().join("test.cnf"), config).unwrap();
+            for args in [
+                "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -sha256 \
+                 -config test.cnf -extensions ca -days 36500 -keyout ca.key -out ca.pem",
+                "req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -sha256 \
+                 -config test.cnf -subj /CN=nerofs-leaf -keyout leaf.key -out leaf.csr",
+                "x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -set_serial 2 -sha256 \
+                 -extfile test.cnf -extensions leaf -days 36500 -out leaf.pem",
+            ] {
+                let output = std::process::Command::new("openssl")
+                    .args(args.split_whitespace())
+                    .current_dir(dir.path())
+                    .output();
+                if matches!(&output, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                    eprintln!("SKIPPED: this test needs the openssl command");
+                    return None;
+                }
+                let output = output.unwrap();
+                assert!(
+                    output.status.success(),
+                    "openssl failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+            let chain = vec![CertificateDer::from_pem_slice(&read("leaf.pem")).unwrap()];
+            let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(&read("leaf.key")).unwrap();
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let server = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .unwrap();
+            Some(Self {
+                ca_pem: read("ca.pem"),
+                server: Arc::new(server),
+            })
+        }
+    }
+
+    /// Serves one TLS connection on 127.0.0.1 and returns the request head it could read, or
+    /// `None` if the client gave up before sending one.
+    fn serve_once(
+        config: Arc<rustls::ServerConfig>,
+        response: &'static [u8],
+        close_notify: bool,
+    ) -> (u16, std::thread::JoinHandle<Option<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+            let mut conn = rustls::ServerConnection::new(config).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                match tls.read(&mut buf) {
+                    Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                    _ => return None,
+                }
+            }
+            tls.write_all(response).unwrap();
+            if close_notify {
+                tls.conn.send_close_notify();
+            }
+            tls.flush().unwrap();
+            Some(String::from_utf8(request).unwrap())
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn tls_round_trip_with_custom_ca() {
+        let Some(pki) = TestPki::generate("DNS:localhost,IP:127.0.0.1") else {
+            return;
+        };
+        let framed = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        let cases: [(&str, &'static [u8], bool, bool); 5] = [
+            ("127.0.0.1", framed, true, true),
+            ("localhost", framed, true, true),
+            // Cut without close_notify: only a satisfied Content-Length proves a whole body.
+            ("127.0.0.1", framed, false, true),
+            ("127.0.0.1", chunked, true, true),
+            ("127.0.0.1", chunked, false, false),
+        ];
+        for (host, response, close_notify, accepted) in cases {
+            let (port, server) = serve_once(Arc::clone(&pki.server), response, close_notify);
+            let url = format!("https://{host}:{port}");
+            let transport = TlsHttpTransport::new(&url, Some(&pki.ca_pem)).unwrap();
+            let result = transport.request("GET", "/v1/transit/keys/k", "tls-tok", None);
+            if accepted {
+                let resp = result.unwrap();
+                assert_eq!((resp.status, resp.body.as_slice()), (200, &b"{}"[..]));
+            } else {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::Io);
+            }
+            let request = server.join().unwrap().unwrap();
+            assert!(request.starts_with("GET /v1/transit/keys/k HTTP/1.1\r\n"));
+            assert!(request.contains(&format!("\r\nHost: {host}:{port}\r\n")));
+            assert!(request.contains("\r\nX-Vault-Token: tls-tok\r\n"));
+        }
+    }
+
+    /// Asserts that the certificate is refused and that the server never saw the request.
+    fn assert_certificate_refused(server: &TestPki, trusted_ca_pem: &[u8]) {
+        let (port, handle) = serve_once(
+            Arc::clone(&server.server),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            true,
+        );
+        let url = format!("https://127.0.0.1:{port}");
+        let transport = TlsHttpTransport::new(&url, Some(trusted_ca_pem)).unwrap();
+        let err = transport
+            .request("GET", "/v1/transit/keys/k", "tls-tok", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert!(
+            err.message().contains("certificate was not accepted"),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("tls-tok"));
+        assert_eq!(handle.join().unwrap(), None);
+    }
+
+    #[test]
+    fn tls_refuses_unknown_ca() {
+        let (Some(server), Some(other)) = (
+            TestPki::generate("IP:127.0.0.1"),
+            TestPki::generate("IP:127.0.0.1"),
+        ) else {
+            return;
+        };
+        assert_certificate_refused(&server, &other.ca_pem);
+    }
+
+    #[test]
+    fn tls_refuses_wrong_host_name() {
+        let Some(pki) = TestPki::generate("DNS:other.example") else {
+            return;
+        };
+        assert_certificate_refused(&pki, &pki.ca_pem);
+    }
+
+    #[test]
+    fn tls_silent_peer_times_out() {
+        let Some(pki) = TestPki::generate("IP:127.0.0.1") else {
+            return;
+        };
+        // The kernel completes the connect; nothing ever answers the handshake.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let mut transport = TlsHttpTransport::new(&url, Some(&pki.ca_pem)).unwrap();
+        transport.timeout = Duration::from_millis(200);
+        let err = transport
+            .request("GET", "/v1/transit/keys/k", "tls-tok", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert!(err.message().contains("timed out"), "{err}");
     }
 
     #[test]

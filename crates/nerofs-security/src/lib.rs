@@ -30,6 +30,6 @@ pub use gate::{
 };
 pub use keyholder::{
     DestroyReceipt, KeyHolder, KeyHolderCaps, LocalSealedKeyHolder, MemoryKeyHolder, OpenBaoConfig,
-    OpenBaoTransitKeyHolder, OpenBaoTransport,
+    OpenBaoTransitKeyHolder, OpenBaoTransport, TlsHttpTransport,
 };
 pub use keystore::{FlatKeyStore, RollOutcome};

@@ -20,7 +20,9 @@ use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 
 pub use local_file::LocalSealedKeyHolder;
-pub use openbao::{LabHttpTransport, OpenBaoConfig, OpenBaoTransitKeyHolder, OpenBaoTransport};
+pub use openbao::{
+    LabHttpTransport, OpenBaoConfig, OpenBaoTransitKeyHolder, OpenBaoTransport, TlsHttpTransport,
+};
 
 /// Static capability statement of a [`KeyHolder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
