@@ -93,10 +93,10 @@ a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `name` | string | required | Same syntax as zone names; unique |
-| `protocol` | `nfs`, `rpcbind` | required | Protocol served: `nfs` (MOUNT v3, NFSv3 from MB-2b) or the minimal `rpcbind` |
+| `protocol` | `nfs`, `rpcbind`, `metrics` | required | Protocol served: `nfs` (MOUNT v3, NFSv3 from MB-2b), the minimal `rpcbind`, or `metrics` (health and metrics over HTTP, below) |
 | `address` | IP address | required | Address to bind. There is no default: `0.0.0.0` and `::` are explicit choices (every peer is classified on every address) |
 | `port` | integer 0-65535 | required | TCP port; `0` lets the OS choose (logged) |
-| `zones` | array of zone names | required | 1 to 64 zones whose peers may connect; every name must be a `[[zone]]`; an `nfs` or `rpcbind` listener needs every named zone to be `trusted` |
+| `zones` | array of zone names | required | 1 to 64 zones whose peers may connect; every name must be a `[[zone]]`; every protocol so far needs every named zone to be `trusted` |
 | `max_connections` | integer ≥ 1 | `256` | Most simultaneous connections on this listener |
 | `max_connections_per_peer` | integer ≥ 1, ≤ `max_connections` | `16` | Most simultaneous connections from one peer address on this listener |
 | `pre_auth_idle_timeout_secs` | integer 1-3600 | `30` | A connection that stays silent this long, or that a peer stops reading from, before its protocol has authenticated it is closed; once it fires, the connection stays failed |
@@ -105,6 +105,58 @@ Two listeners may not use the same address and non-zero port. Only connections t
 count against the limits, so a denied peer never uses a slot. The three limits are starting values
 (`(tune)`, `MINI-BETA.md` T-L6). The idle timeout stops silent connections and peers that stop reading (reads and writes are both timed until the protocol marks the connection authenticated; the protocol must keep its own write deadline afterwards); a client that sends one
 byte per interval is bounded by the protocol parser's own request limits (MB-2).
+
+### Health and metrics: `protocol = "metrics"`
+
+Off unless a listener names it. One more `[[listener]]` key applies to it:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `allow_remote` | boolean | `false` | Lets a `metrics` listener use an address that is not loopback; an error on any other protocol. A wildcard address (`0.0.0.0`, `::`) is refused either way |
+
+The endpoint is plain HTTP, read-only and has **no login and no encryption**: anyone who can connect
+can read it, which on a loopback address includes every local user. That is why it answers only what
+the table lists: datasets appear by id (the log line `dataset opened` maps a name to its id), and it
+never shows a dataset, export or file name, a path, a peer address or an error text. To read it from another
+machine prefer a tunnel or a local agent to `allow_remote = true`.
+
+| Request | Answer |
+|---|---|
+| `GET /healthz` | `200` while the process answers. It says nothing about the datasets |
+| `GET /readyz` | `200` when every dataset accepts writes. Otherwise `503`, one line per reason, for example `dataset <id>: read-only (journal)` |
+| `GET /metrics` | The metrics below in OpenMetrics text format |
+
+A dataset turns read-only when its journal, data directory or metadata engine fails or an internal check does,
+and stays so until the server restarts (`read_only_format` is different: the dataset needs a newer
+server). The failure shows here as soon as the server itself has noticed it. The endpoint does no disk I/O of its
+own, so it cannot report a disk that broke while nothing uses it, nor one that hangs without returning an
+error; a sign of the latter is `last_lsn` staying above a `durable_lsn` that no longer moves. While
+the server stops, new connections are refused. A dataset that
+cannot be opened at start stops the server, so then nothing answers: alert on that too.
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `nerofs_dataset_writable` | `dataset` | 1 while the dataset accepts writes, else 0. **Alert on 0** |
+| `nerofs_dataset_failure` | `dataset`, `cause` | 1 for each cause: `journal`, `data_plane`, `engine`, `precondition`, `read_only_format` |
+| `nerofs_dataset_journal_last_lsn`, `nerofs_dataset_journal_durable_lsn` | `dataset` | Last journal record, and the last one known to be on stable storage |
+| `nerofs_dataset_journal_recovery_truncated_bytes` | `dataset` | Bytes cut from the end of the journal at the last start |
+| `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
+| `nerofs_connections_accepted_total`, `nerofs_connections_served_total` | | Connections of all listeners before and after the network gate and limits |
+| `nerofs_connections_refused_total` | `reason` | `unknown_zone`, `zone_not_allowed`, `connection_limit` |
+| `nerofs_build_info` | `version` | Always 1 |
+
+Each connection carries one request and has 10 seconds in all. The `Host` header must be an IP
+address or `localhost` (a DNS name gets `421`), so that a web page cannot read the endpoint through a browser on
+the same machine; configure the scraper with the address, not a host name. Each scrape is a connection
+and writes the usual `zone classification` audit line. Metric names may still change before the first
+release. A Prometheus rule for the two cases that matter (use your own job name):
+
+```yaml
+- alert: NeroFSDatasetReadOnly
+  expr: nerofs_dataset_writable == 0
+- alert: NeroFSDown
+  expr: up{job="nerofs"} == 0
+```
 
 ### `[[dataset]]` (repeatable, at most 64)
 

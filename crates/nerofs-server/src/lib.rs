@@ -24,6 +24,7 @@ mod conn;
 mod datasets;
 mod hardening;
 mod logging;
+mod metrics;
 mod nfs_stack;
 mod server;
 
@@ -33,6 +34,7 @@ pub use conn::{
 pub use datasets::{DATASET_ID_FILE, OpenDataset, RealEngine, RealVfs, check_datasets};
 pub use hardening::harden_process;
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
+pub use metrics::{DatasetSample, HealthSource, MetricsHandler};
 pub use nfs_stack::{NfsHandler, NfsStack};
 pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,
