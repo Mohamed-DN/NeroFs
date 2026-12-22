@@ -842,6 +842,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let Some(remote) = &self.remote else {
             return Ok(());
         };
+        if let Some(max) = packs.iter().map(|p| p.pack_id).max() {
+            self.tier.reserve_pack_ids_through(max)?;
+        }
         let converted = packs
             .into_iter()
             .map(|p| DrainedPack {
