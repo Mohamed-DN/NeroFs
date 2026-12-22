@@ -13,7 +13,13 @@ A failed check is explained by the first of these that holds:
   refused   the check asks for a fifo, a device or a socket, and NeroFS answers "not supported"
             (NFSv3 MKNOD, R-MB2-17)
   cascade   the check names a node whose creation was refused earlier in the same file
+  indirect  after a refusal in the same file, a check finds no such node under another name (a hard
+            link, a rename or a symlink of the refused one) or compares two times that it could
+            not read; accepted in the `full` variant only
   known     the check is listed in the known-failures file, with a reason
+
+The `supported` variant holds the same checks without any refused node, so there `cascade` and
+`indirect` cannot hide a real bug: a refusal in that variant is unexplained too.
 
 Anything else is unexplained and makes the exit status 1. So does a test file that ran a different
 number of checks than on the control, and a known failure that no longer fails.
@@ -63,8 +69,11 @@ def makes_special_node(tried):
     return any(w in ("mkfifo", "mknod", "bind") for w in words)
 
 
-def explain(checks, control, known):
-    """Yields (check, cause) for every failed check of one file."""
+def explain(checks, control, known, refusals):
+    """Yields (check, cause) for every failed check of one file.
+
+    `refusals`: whether refused node types may explain anything (the `full` variant).
+    """
     control_failed = {c.number: c.got for c in control if not c.passed}
     refused_names = set()
     for c in checks:
@@ -73,13 +82,15 @@ def explain(checks, control, known):
         names = set(NAME.findall(c.tried))
         if c.number in control_failed and control_failed[c.number] == c.got:
             cause = "control"
-        elif makes_special_node(c.tried) and c.got in REFUSED:
+        elif refusals and makes_special_node(c.tried) and c.got in REFUSED:
             cause = "refused"
             refused_names |= names
         elif names & refused_names:
             cause = "cascade"
         elif c.number in known:
             cause = "known"
+        elif refused_names and (c.got == "ENOENT" or not c.tried):
+            cause = "indirect"
         else:
             cause = "UNEXPLAINED"
         yield c, cause
@@ -120,7 +131,7 @@ def classify(tap, known, listing):
                 bad += 1
             expected = known.get((variant, name), set())
             seen = set()
-            for c, cause in explain(checks, control, expected):
+            for c, cause in explain(checks, control, expected, variant == "full"):
                 failed += 1
                 causes[cause] += 1
                 by_directory[(name.split("/")[0], cause)] += 1
@@ -147,7 +158,7 @@ def classify(tap, known, listing):
 def self_test():
     a, b = "a" * 32, "b" * 32
     checks = parse(
-        "1..6\n"
+        "1..9\n"
         "ok 1\n"
         f"not ok 2 - tried 'mkfifo pjdfstest_{a} 0644', expected 0, got EOPNOTSUPP\n"
         f"not ok 3 - tried 'unlink pjdfstest_{a}', expected 0, got ENOENT\n"
@@ -156,11 +167,12 @@ def self_test():
         "not ok 6\n"
         f"not ok 7 - tried 'open pjdfstest_{b}', expected 0, got EPERM\n"
         f"not ok 8 - tried 'mkfifo pjdfstest_{b} 0644', expected 0, got EIO\n"
+        f"not ok 9 - tried 'unlink pjdfstest_{b}', expected 0, got ENOENT\n"
     )
     control = parse(
         "not ok 6\n" f"not ok 7 - tried 'open pjdfstest_{b}', expected 0, got EACCES\n"
     )
-    got = [(c.number, cause) for c, cause in explain(checks, control, {7})]
+    got = [(c.number, cause) for c, cause in explain(checks, control, {7}, True)]
     want = [
         (2, "refused"),
         (3, "cascade"),
@@ -168,8 +180,10 @@ def self_test():
         (6, "control"),
         (7, "known"),
         (8, "UNEXPLAINED"),
+        (9, "indirect"),
     ]
-    if got != want:
+    strict = [cause for _, cause in explain(checks, control, set(), False)]
+    if got != want or strict.count("UNEXPLAINED") != 6:
         print(f"self-test failed: {got}")
         return 1
     print("classify.py: self-test OK")

@@ -31,17 +31,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The suite as it is, and a copy without the node types that NeroFS refuses over NFSv3 (MKNOD,
-# R-MB2-17). In the first one, one refused mkfifo makes the next twenty checks on that name fail and
-# could hide a real bug among them; in the second one no check depends on a refused node.
+# The suite as it is, and a copy that never needs the node types that NeroFS refuses over NFSv3
+# (MKNOD, R-MB2-17). In the first one, one refused mkfifo makes the next twenty checks on that name
+# fail and could hide a real bug among them; in the second one nothing depends on a refused node:
+# the loops skip those types, single uses become regular files, and the tests about the types
+# themselves are left out.
 (cd "$suite" && autoreconf -ifs >/dev/null 2>&1 && ./configure >/dev/null && make pjdfstest >/dev/null)
 for variant in full supported; do
     mkdir -p "$work/suite/$variant"
     cp -R "$suite/tests" "$suite/pjdfstest" "$work/suite/$variant/"
 done
-rm -r "$work/suite/supported/tests/mkfifo" "$work/suite/supported/tests/mknod"
-find "$work/suite/supported/tests" -name '*.t' -exec \
-    sed -i -E '/^[[:space:]]*for type in /s/ (fifo|block|char|socket)\b//g' {} +
+tests="$work/suite/supported/tests"
+rm -r "$tests/mkfifo" "$tests/mknod" "$tests/open/17.t" "$tests/open/24.t"
+find "$tests" -name '*.t' -exec sed -i -E \
+    -e '/^[[:space:]]*for type[0-9]* in /s/ (fifo|block|char|socket)\b//g' \
+    -e '/^expect /s/ mkfifo / create /' \
+    -e '/^expect /s/ mknod ([^ ]+) [bc] ([0-7]+) [0-9]+ [0-9]+/ create \1 \2/' \
+    -e '/^expect /s/ bind ([^ ]+)/ create \1 0644/' \
+    -e 's/^expect (fifo|block|char|socket) lstat /expect regular lstat /' {} +
 
 mkdir -p "$work"/{store,export,mnt/nerofs,mnt/control,tap}
 chmod 755 "$work" "$work/export"
