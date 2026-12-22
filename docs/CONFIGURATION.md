@@ -93,10 +93,10 @@ a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `name` | string | required | Same syntax as zone names; unique |
-| `protocol` | `nfs`, `rpcbind` | required | Protocol served: `nfs` (MOUNT v3, NFSv3 from MB-2b) or the minimal `rpcbind` |
+| `protocol` | `nfs`, `rpcbind`, `metrics` | required | Protocol served: `nfs` (MOUNT v3, NFSv3 from MB-2b), the minimal `rpcbind`, or `metrics` (health and metrics over HTTP, below) |
 | `address` | IP address | required | Address to bind. There is no default: `0.0.0.0` and `::` are explicit choices (every peer is classified on every address) |
 | `port` | integer 0-65535 | required | TCP port; `0` lets the OS choose (logged) |
-| `zones` | array of zone names | required | 1 to 64 zones whose peers may connect; every name must be a `[[zone]]`; an `nfs` or `rpcbind` listener needs every named zone to be `trusted` |
+| `zones` | array of zone names | required | 1 to 64 zones whose peers may connect; every name must be a `[[zone]]`; every protocol so far needs every named zone to be `trusted` |
 | `max_connections` | integer ≥ 1 | `256` | Most simultaneous connections on this listener |
 | `max_connections_per_peer` | integer ≥ 1, ≤ `max_connections` | `16` | Most simultaneous connections from one peer address on this listener |
 | `pre_auth_idle_timeout_secs` | integer 1-3600 | `30` | A connection that stays silent this long, or that a peer stops reading from, before its protocol has authenticated it is closed; once it fires, the connection stays failed |
@@ -105,6 +105,58 @@ Two listeners may not use the same address and non-zero port. Only connections t
 count against the limits, so a denied peer never uses a slot. The three limits are starting values
 (`(tune)`, `MINI-BETA.md` T-L6). The idle timeout stops silent connections and peers that stop reading (reads and writes are both timed until the protocol marks the connection authenticated; the protocol must keep its own write deadline afterwards); a client that sends one
 byte per interval is bounded by the protocol parser's own request limits (MB-2).
+
+### Health and metrics: `protocol = "metrics"`
+
+Off unless a listener names it. One more `[[listener]]` key applies to it:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `allow_remote` | boolean | `false` | Lets a `metrics` listener use an address that is not loopback; an error on any other protocol. A wildcard address (`0.0.0.0`, `::`) is refused either way |
+
+The endpoint is plain HTTP, read-only and has **no login and no encryption**: anyone who can connect
+can read it, which on a loopback address includes every local user. That is why it answers only what
+the table lists: datasets appear by id (the log line `dataset opened` maps a name to its id), and it
+never shows a dataset, export or file name, a path, a peer address or an error text. To read it from another
+machine prefer a tunnel or a local agent to `allow_remote = true`.
+
+| Request | Answer |
+|---|---|
+| `GET /healthz` | `200` while the process answers. It says nothing about the datasets |
+| `GET /readyz` | `200` when every dataset accepts writes. Otherwise `503`, one line per reason, for example `dataset <id>: read-only (journal)` |
+| `GET /metrics` | The metrics below in OpenMetrics text format |
+
+A dataset turns read-only when its journal, data directory or metadata engine fails or an internal check does,
+and stays so until the server restarts (`read_only_format` is different: the dataset needs a newer
+server). The failure shows here as soon as the server itself has noticed it. The endpoint does no disk I/O of its
+own, so it cannot report a disk that broke while nothing uses it, nor one that hangs without returning an
+error; a sign of the latter is `last_lsn` staying above a `durable_lsn` that no longer moves. While
+the server stops, new connections are refused. A dataset that
+cannot be opened at start stops the server, so then nothing answers: alert on that too.
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `nerofs_dataset_writable` | `dataset` | 1 while the dataset accepts writes, else 0. **Alert on 0** |
+| `nerofs_dataset_failure` | `dataset`, `cause` | 1 for each cause: `journal`, `data_plane`, `engine`, `precondition`, `read_only_format` |
+| `nerofs_dataset_journal_last_lsn`, `nerofs_dataset_journal_durable_lsn` | `dataset` | Last journal record, and the last one known to be on stable storage |
+| `nerofs_dataset_journal_recovery_truncated_bytes` | `dataset` | Bytes cut from the end of the journal at the last start |
+| `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
+| `nerofs_connections_accepted_total`, `nerofs_connections_served_total` | | Connections of all listeners before and after the network gate and limits |
+| `nerofs_connections_refused_total` | `reason` | `unknown_zone`, `zone_not_allowed`, `connection_limit` |
+| `nerofs_build_info` | `version` | Always 1 |
+
+Each connection carries one request and has 10 seconds in all. The `Host` header must be an IP
+address or `localhost` (a DNS name gets `421`), so that a web page cannot read the endpoint through a browser on
+the same machine; configure the scraper with the address, not a host name. Each scrape is a connection
+and writes the usual `zone classification` audit line. Metric names may still change before the first
+release. A Prometheus rule for the two cases that matter (use your own job name):
+
+```yaml
+- alert: NeroFSDatasetReadOnly
+  expr: nerofs_dataset_writable == 0
+- alert: NeroFSDown
+  expr: up{job="nerofs"} == 0
+```
 
 ### `[[dataset]]` (repeatable, at most 64)
 
@@ -136,6 +188,8 @@ only path it can use, and a sub-directory mount is refused.
 | `path` | string | `"/"` | Directory of the dataset that is exported: absolute, no `.` or `..`, at most 1024 bytes, each component at most 255 bytes |
 | `zones` | array of zone names | required | 1 to 64 zones that see and may mount the export; each must be a trusted `[[zone]]` (AUTH_SYS trusts the network). Peers of other zones get the same answer as for an export that does not exist |
 | `root_squash` | boolean | `true` | Map uid 0 and gid 0 of AUTH_SYS to the anonymous ids (and drop gid 0 from the supplementary groups) |
+| `all_squash` | boolean | `false` | Map every caller to the anonymous ids, for an export where all files belong to one user |
+| `require_reserved_port` | boolean | `true` | Refuse mounts and requests from source ports of 1024 and above. On a client only root can use a lower port, so an ordinary user there cannot open a connection of their own and claim another uid. Linux mounts use a reserved port by default, macOS with `resvport`. Set it to `false` only for clients that cannot, such as user-space clients or clients behind a NAT that changes ports |
 | `anon_uid` | integer 1 or more | `65534` | uid of the anonymous principal (AUTH_NULL, squashed root); 0 is refused: the anonymous principal is never root |
 | `anon_gid` | integer 1 or more | `65534` | gid of the anonymous principal; 0 is refused |
 
@@ -150,6 +204,20 @@ the metadata stamp and the start is refused) and `nfs-handle-keys` (up to four l
 the first line signs new file handles and every line verifies; to rotate, add a line at the top).
 Both files are created atomically (temporary file, sync, link, directory sync). At every start the file must be a regular file (not a symlink) owned by the user running the server, with no group or other permission bits, in a directory that group and others cannot write, and the key file must parse; otherwise the start is refused with a message naming the rule. The `export` names also give the handles their export id: two export names whose ids collide (a 1 in 4 billion chance per pair) stop the start, rename one.
 Back both files up with the metadata directory: handles signed with a lost key are refused.
+
+`data_dir` holds a file `.nerofs-dataset` with the id of the dataset that owns it. A start is refused when
+it names another dataset, when another server process uses the directory, or when a new dataset would be
+created over existing data. It is also refused when the file is missing although it was written before
+(`data-dir-marked` in `metadata_dir` records that): the usual cause is a data disk that is not mounted. A
+directory from an older version gets the file at its first successful start. A backup must include it. If only this file was lost (for example a
+copy that skipped hidden files), first make sure that the directory is the right one, then create it again with the content of
+`dataset-id` and mode 600; do not delete `data-dir-marked`. The file systems of both directories must support
+hard links and, for `data_dir`, file locks; use a local file system. If all three directories are on one disk that is not
+mounted, the server cannot notice: let the service wait for the mount (`RequiresMountsFor=` in systemd).
+
+At start the server sets its umask to 077, disables memory dumps of its process, and raises its limit of
+open files to the hard limit. If the log warns that the limit is too low, raise it (`LimitNOFILE` in a
+systemd unit).
 
 The NFSv3 procedures read no configuration keys of their own: the exports, zones and listeners above
 decide what a client sees. The metadata directory's file system must support hard links, because the

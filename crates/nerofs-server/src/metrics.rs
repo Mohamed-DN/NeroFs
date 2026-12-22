@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The health and metrics endpoint (step 3.0, `DEPLOYMENT_ARCHITECTURE.md` §10): a read-only HTTP
+//! handler for listeners with `protocol = "metrics"`.
+//!
+//! | Path | Answer |
+//! |---|---|
+//! | `/healthz` | 200 while the process answers (liveness) |
+//! | `/readyz` | 200 when every dataset accepts writes and the server is not stopping, else 503 with one line per reason |
+//! | `/metrics` | The registry in OpenMetrics text format |
+//!
+//! Exposure rules:
+//! - No listener exists unless the configuration names one, and it passes the network gate like
+//!   every other (ADR-0008). `Config::validate` keeps it on a loopback address unless the listener
+//!   says `allow_remote`.
+//! - The endpoint has no login, so it says only what an anonymous local user may know: dataset ids,
+//!   failure causes from a fixed list and counters. No dataset, export or file name, no path, no
+//!   peer address and no error text (THREAT_MODEL TM-XT-04); those are in the log.
+//! - A `Host` that is a DNS name is refused, so a web page cannot reach the endpoint through an
+//!   administrator's browser by rebinding its own name to 127.0.0.1.
+//! - One request per connection, a bounded header buffer and one deadline for the whole exchange.
+//! - A scrape reads atomics only: it takes no lock of the data path and does no disk I/O.
+
+use std::convert::Infallible;
+use std::fmt;
+use std::net::IpAddr;
+use std::pin::pin;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use http_body_util::Full;
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{self, HeaderValue};
+use hyper::http::uri::Authority;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use nerofs_core::id::DatasetId;
+use nerofs_core::metrics::Metrics;
+use nerofs_vfs::FailureCause;
+use prometheus_client::collector::Collector;
+use prometheus_client::encoding::{DescriptorEncoder, EncodeLabelSet, EncodeMetric, MetricEncoder};
+use prometheus_client::metrics::MetricType;
+use prometheus_client::metrics::counter::ConstCounter;
+use prometheus_client::metrics::gauge::ConstGauge;
+
+use crate::conn::{AcceptedConnection, HandlerFuture, ProtocolHandler};
+use crate::server::GateStats;
+
+/// Time one connection gets from accept to the end of the reply.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time a connection still open at shutdown gets to finish: the datasets close only after it.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+/// Largest request head (hyper's minimum buffer size).
+const MAX_HEAD_BYTES: usize = 8192;
+
+const TEXT: &str = "text/plain; charset=utf-8";
+const OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+
+/// What a dataset reports about itself at one moment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DatasetSample {
+    /// Why the dataset is read-only; empty while it is healthy.
+    pub failures: Vec<FailureCause>,
+    /// LSN of the last record appended to the journal.
+    pub last_lsn: u64,
+    /// Highest LSN known to be durable.
+    pub durable_lsn: u64,
+    /// Checkpoints completed since the dataset was opened.
+    pub checkpoints: u64,
+    /// Journal segments retired since the dataset was opened.
+    pub retired_segments: u64,
+    /// Bytes recovery cut from the end of the journal when the dataset was opened.
+    pub recovery_truncated_bytes: u64,
+}
+
+/// Something with a dataset's health. `sample` runs on the network runtime: it must not block.
+pub trait HealthSource: Send + Sync + 'static {
+    /// The dataset identity (the only label that names a dataset).
+    fn id(&self) -> DatasetId;
+    /// The state now, or `None` once the dataset is closed.
+    fn sample(&self) -> Option<DatasetSample>;
+}
+
+const ALL_CAUSES: [FailureCause; 5] = [
+    FailureCause::Journal,
+    FailureCause::DataPlane,
+    FailureCause::Engine,
+    FailureCause::Precondition,
+    FailureCause::ReadOnlyFormat,
+];
+
+/// The label of a cause. A new cause also goes into [`ALL_CAUSES`].
+const fn cause_label(cause: FailureCause) -> &'static str {
+    match cause {
+        FailureCause::Journal => "journal",
+        FailureCause::DataPlane => "data_plane",
+        FailureCause::Engine => "engine",
+        FailureCause::Precondition => "precondition",
+        FailureCause::ReadOnlyFormat => "read_only_format",
+    }
+}
+
+struct State {
+    sources: Vec<Arc<dyn HealthSource>>,
+    gate: OnceLock<Arc<GateStats>>,
+}
+
+/// Serves `/healthz`, `/readyz` and `/metrics` (clones share their state).
+#[derive(Clone)]
+pub struct MetricsHandler {
+    state: Arc<State>,
+    metrics: Arc<Metrics>,
+    timeout: Duration,
+}
+
+impl fmt::Debug for MetricsHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetricsHandler")
+            .field("datasets", &self.state.sources.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MetricsHandler {
+    /// A handler reporting on `sources`.
+    #[must_use]
+    pub fn new(sources: Vec<Arc<dyn HealthSource>>) -> Self {
+        let state = Arc::new(State {
+            sources,
+            gate: OnceLock::new(),
+        });
+        let mut metrics = Metrics::new();
+        metrics
+            .registry_mut()
+            .register_collector(Box::new(ServerCollector(Arc::clone(&state))));
+        Self {
+            state,
+            metrics: Arc::new(metrics),
+            timeout: EXCHANGE_TIMEOUT,
+        }
+    }
+
+    /// The same handler with another deadline per connection (tests use a short one).
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Gives the handler the gate counters, which exist only once the server has started. The first
+    /// call wins; until then the connection metrics are absent.
+    pub fn publish_gate_stats(&self, stats: Arc<GateStats>) {
+        let _ = self.state.gate.set(stats);
+    }
+
+    fn respond<B>(&self, request: &Request<B>, stopping: bool) -> Response<Full<Bytes>> {
+        if !host_is_literal(request) {
+            return reply(
+                StatusCode::MISDIRECTED_REQUEST,
+                TEXT,
+                "use the IP address or localhost\n".to_owned(),
+            );
+        }
+        if request.method() != Method::GET && request.method() != Method::HEAD {
+            let mut response = reply(
+                StatusCode::METHOD_NOT_ALLOWED,
+                TEXT,
+                "read-only endpoint\n".to_owned(),
+            );
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+            return response;
+        }
+        match request.uri().path() {
+            "/healthz" => reply(StatusCode::OK, TEXT, "ok\n".to_owned()),
+            "/readyz" => self.ready(stopping),
+            "/metrics" => match self.metrics.encode() {
+                Ok(text) => reply(StatusCode::OK, OPENMETRICS, text),
+                Err(e) => {
+                    tracing::error!(error = %e, "metrics encoding failed");
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        TEXT,
+                        "metrics encoding failed\n".to_owned(),
+                    )
+                }
+            },
+            _ => reply(StatusCode::NOT_FOUND, TEXT, "not found\n".to_owned()),
+        }
+    }
+
+    fn ready(&self, stopping: bool) -> Response<Full<Bytes>> {
+        let mut problems = String::new();
+        if stopping {
+            problems.push_str("stopping\n");
+        }
+        for source in &self.state.sources {
+            let id = source.id();
+            match source.sample() {
+                None => problems.push_str(&format!("dataset {id}: closed\n")),
+                Some(s) if !s.failures.is_empty() => {
+                    let causes: Vec<_> = s.failures.into_iter().map(cause_label).collect();
+                    problems.push_str(&format!(
+                        "dataset {id}: read-only ({})\n",
+                        causes.join(", ")
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        if problems.is_empty() {
+            reply(StatusCode::OK, TEXT, "ready\n".to_owned())
+        } else {
+            reply(StatusCode::SERVICE_UNAVAILABLE, TEXT, problems)
+        }
+    }
+}
+
+impl ProtocolHandler for MetricsHandler {
+    fn serve(&self, conn: AcceptedConnection) -> HandlerFuture {
+        let handler = self.clone();
+        Box::pin(async move {
+            let peer = conn.peer_ip();
+            let stopping = conn.shutdown_signal();
+            let shutdown = conn.shutdown.clone();
+            let timeout = handler.timeout;
+            let service = service_fn(move |request: Request<Incoming>| {
+                let response = handler.respond(&request, *shutdown.borrow());
+                async move { Ok::<_, Infallible>(response) }
+            });
+            let exchange = hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .max_buf_size(MAX_HEAD_BYTES)
+                .serve_connection(TokioIo::new(conn.stream), service);
+            let mut exchange = pin!(exchange);
+            let bounded = async {
+                tokio::select! {
+                    done = tokio::time::timeout(timeout, exchange.as_mut()) => return done,
+                    () = stopping => {}
+                }
+                exchange.as_mut().graceful_shutdown();
+                tokio::time::timeout(SHUTDOWN_GRACE, exchange).await
+            };
+            match bounded.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::debug!(%peer, error = %e, "metrics connection failed"),
+                Err(_) => tracing::debug!(%peer, "metrics connection timed out"),
+            }
+        })
+    }
+}
+
+fn reply(status: StatusCode, content_type: &'static str, body: String) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(body)));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// Whether every host the request names is an IP address or `localhost`. A request that names none
+/// is accepted: browsers always send `Host`, plain probes may not.
+fn host_is_literal<B>(request: &Request<B>) -> bool {
+    request.headers().get_all(header::HOST).iter().all(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<Authority>().ok())
+            .is_some_and(|a| authority_is_literal(&a))
+    }) && request.uri().authority().is_none_or(authority_is_literal)
+}
+
+fn authority_is_literal(authority: &Authority) -> bool {
+    let host = authority.host();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost") || bare.parse::<IpAddr>().is_ok()
+}
+
+/// Reads the sources and the gate counters at each scrape.
+struct ServerCollector(Arc<State>);
+
+impl fmt::Debug for ServerCollector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ServerCollector")
+    }
+}
+
+/// Writes one sample of a family.
+fn sample(
+    family: &mut MetricEncoder<'_>,
+    labels: &impl EncodeLabelSet,
+    value: &impl EncodeMetric,
+) -> fmt::Result {
+    value.encode(family.encode_family(labels)?)
+}
+
+type Field = fn(&DatasetSample) -> u64;
+
+const DATASET_GAUGES: [(&str, &str, Field); 3] = [
+    (
+        "dataset_journal_last_lsn",
+        "Sequence number of the last journal record",
+        |s| s.last_lsn,
+    ),
+    (
+        "dataset_journal_durable_lsn",
+        "Highest journal sequence number known to be on stable storage",
+        |s| s.durable_lsn,
+    ),
+    (
+        "dataset_journal_recovery_truncated_bytes",
+        "Bytes cut from the end of the journal when the dataset was opened",
+        |s| s.recovery_truncated_bytes,
+    ),
+];
+
+const DATASET_COUNTERS: [(&str, &str, Field); 2] = [
+    (
+        "dataset_checkpoints",
+        "Checkpoints completed since the dataset was opened",
+        |s| s.checkpoints,
+    ),
+    (
+        "dataset_journal_segments_retired",
+        "Journal segments retired since the dataset was opened",
+        |s| s.retired_segments,
+    ),
+];
+
+impl Collector for ServerCollector {
+    fn encode(&self, mut encoder: DescriptorEncoder<'_>) -> fmt::Result {
+        let samples: Vec<(String, Option<DatasetSample>)> = self
+            .0
+            .sources
+            .iter()
+            .map(|s| (s.id().to_string(), s.sample()))
+            .collect();
+        encode_datasets(&mut encoder, &samples)?;
+        match self.0.gate.get() {
+            Some(gate) => encode_gate(&mut encoder, gate),
+            None => Ok(()),
+        }
+    }
+}
+
+fn encode_datasets(
+    encoder: &mut DescriptorEncoder<'_>,
+    samples: &[(String, Option<DatasetSample>)],
+) -> fmt::Result {
+    let mut family = encoder.encode_descriptor(
+        "dataset_writable",
+        "1 while the dataset accepts writes, 0 once it is read-only or closed",
+        None,
+        MetricType::Gauge,
+    )?;
+    for (id, s) in samples {
+        let writable = s.as_ref().is_some_and(|s| s.failures.is_empty());
+        let value = ConstGauge::new(i64::from(writable));
+        sample(&mut family, &[("dataset", id.as_str())], &value)?;
+    }
+    let mut family = encoder.encode_descriptor(
+        "dataset_failure",
+        "1 for each cause that made the dataset read-only; stays set until a restart",
+        None,
+        MetricType::Gauge,
+    )?;
+    let open = || samples.iter().filter_map(|(id, s)| Some((id, s.as_ref()?)));
+    for (id, s) in open() {
+        for cause in ALL_CAUSES {
+            let labels = [("dataset", id.as_str()), ("cause", cause_label(cause))];
+            let value = ConstGauge::new(i64::from(s.failures.contains(&cause)));
+            sample(&mut family, &labels, &value)?;
+        }
+    }
+    for (name, help, field) in DATASET_GAUGES {
+        let mut family = encoder.encode_descriptor(name, help, None, MetricType::Gauge)?;
+        for (id, s) in open() {
+            let value = ConstGauge::new(field(s));
+            sample(&mut family, &[("dataset", id.as_str())], &value)?;
+        }
+    }
+    for (name, help, field) in DATASET_COUNTERS {
+        let mut family = encoder.encode_descriptor(name, help, None, MetricType::Counter)?;
+        for (id, s) in open() {
+            let value = ConstCounter::new(field(s));
+            sample(&mut family, &[("dataset", id.as_str())], &value)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_gate(encoder: &mut DescriptorEncoder<'_>, gate: &GateStats) -> fmt::Result {
+    let stats = gate.snapshot();
+    for (name, help, value) in [
+        (
+            "connections_accepted",
+            "TCP connections accepted, before the network gate",
+            stats.accepted,
+        ),
+        (
+            "connections_served",
+            "Connections handed to a protocol",
+            stats.handled,
+        ),
+    ] {
+        let family = encoder.encode_descriptor(name, help, None, MetricType::Counter)?;
+        ConstCounter::new(value).encode(family)?;
+    }
+    let mut family = encoder.encode_descriptor(
+        "connections_refused",
+        "Connections closed unread by the network gate or a connection limit",
+        None,
+        MetricType::Counter,
+    )?;
+    for (reason, value) in [
+        ("unknown_zone", stats.denied_unknown),
+        ("zone_not_allowed", stats.denied_unbound),
+        ("connection_limit", stats.limited),
+    ] {
+        sample(
+            &mut family,
+            &[("reason", reason)],
+            &ConstCounter::new(value),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use hyper::{Method, Request, StatusCode};
+
+    use super::{
+        ALL_CAUSES, Arc, DatasetId, DatasetSample, FailureCause, HealthSource, MetricsHandler,
+        cause_label,
+    };
+
+    struct Fixed(u8, Option<DatasetSample>);
+
+    impl HealthSource for Fixed {
+        fn id(&self) -> DatasetId {
+            DatasetId::from_bytes([self.0; 16])
+        }
+
+        fn sample(&self) -> Option<DatasetSample> {
+            self.1.clone()
+        }
+    }
+
+    fn handler(samples: Vec<Option<DatasetSample>>) -> MetricsHandler {
+        let sources = (1u8..)
+            .zip(samples)
+            .map(|(n, s)| Arc::new(Fixed(n, s)) as Arc<dyn HealthSource>)
+            .collect();
+        MetricsHandler::new(sources)
+    }
+
+    fn failed(causes: &[FailureCause]) -> Option<DatasetSample> {
+        Some(DatasetSample {
+            failures: causes.to_vec(),
+            ..DatasetSample::default()
+        })
+    }
+
+    fn status(h: &MetricsHandler, method: Method, path: &str, hosts: &[&str]) -> StatusCode {
+        let mut r = Request::builder().method(method).uri(path);
+        for host in hosts {
+            r = r.header("host", *host);
+        }
+        h.respond(&r.body(()).unwrap(), false).status()
+    }
+
+    #[test]
+    fn readiness_follows_every_cause_and_the_shutdown() {
+        let ready = |h: &MetricsHandler, stopping| h.ready(stopping).status();
+        let healthy = handler(vec![Some(DatasetSample::default())]);
+        assert_eq!(ready(&healthy, false), StatusCode::OK);
+        assert_eq!(ready(&healthy, true), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ready(&handler(vec![]), false), StatusCode::OK);
+        assert_eq!(
+            ready(&handler(vec![None]), false),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for cause in ALL_CAUSES {
+            let one_of_two = handler(vec![Some(DatasetSample::default()), failed(&[cause])]);
+            assert_eq!(
+                ready(&one_of_two, false),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{cause:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn metrics_mark_exactly_the_failed_dataset_and_cause() {
+        for cause in ALL_CAUSES {
+            let h = handler(vec![Some(DatasetSample::default()), failed(&[cause]), None]);
+            let text = h.metrics.encode().unwrap();
+            let ids: Vec<_> = h.state.sources.iter().map(|s| s.id()).collect();
+            for (id, writable) in ids.iter().zip([1, 0, 0]) {
+                let line = format!("nerofs_dataset_writable{{dataset=\"{id}\"}} {writable}");
+                assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+            }
+            let raised: Vec<_> = text
+                .lines()
+                .filter(|l| l.starts_with("nerofs_dataset_failure{") && l.ends_with(" 1"))
+                .collect();
+            let expected = format!(
+                "nerofs_dataset_failure{{dataset=\"{}\",cause=\"{}\"}} 1",
+                ids[1],
+                cause_label(cause)
+            );
+            assert_eq!(raised, [expected.as_str()]);
+        }
+    }
+
+    #[test]
+    fn only_reads_of_known_paths_are_served() {
+        let h = handler(vec![]);
+        for path in ["/healthz", "/readyz", "/metrics", "/metrics?x=1"] {
+            assert_eq!(status(&h, Method::GET, path, &[]), StatusCode::OK);
+            assert_eq!(status(&h, Method::HEAD, path, &[]), StatusCode::OK);
+        }
+        for path in ["/", "/metrics/", "/../metrics", "/debug"] {
+            assert_eq!(status(&h, Method::GET, path, &[]), StatusCode::NOT_FOUND);
+        }
+        for method in [Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS] {
+            assert_eq!(
+                status(&h, method, "/metrics", &[]),
+                StatusCode::METHOD_NOT_ALLOWED
+            );
+        }
+    }
+
+    #[test]
+    fn a_dns_name_in_the_host_is_refused() {
+        let h = handler(vec![]);
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:9464",
+            "[::1]:9464",
+            "localhost",
+            "LocalHost:1",
+        ] {
+            assert_eq!(
+                status(&h, Method::GET, "/metrics", &[host]),
+                StatusCode::OK,
+                "{host}"
+            );
+        }
+        for hosts in [
+            &["attacker.example"][..],
+            &["attacker.example:9464"],
+            &["localhost.attacker.example"],
+            &["127.0.0.1.attacker.example"],
+            &["127.0.0.1", "attacker.example"],
+            &[""],
+        ] {
+            assert_eq!(
+                status(&h, Method::GET, "/metrics", hosts),
+                StatusCode::MISDIRECTED_REQUEST,
+                "{hosts:?}"
+            );
+        }
+        assert_eq!(
+            status(
+                &h,
+                Method::GET,
+                "http://attacker.example/metrics",
+                &["127.0.0.1"]
+            ),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+    }
+}

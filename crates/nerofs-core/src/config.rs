@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::error::{Error, ErrorKind};
-use crate::net::Cidr;
+use crate::net::{Cidr, canonical};
 
 /// Largest accepted config file.
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
@@ -153,6 +153,10 @@ pub enum Protocol {
     /// The minimal rpcbind of WP-MB2 (R-MB2-16): tells a client in a bound zone the port of the
     /// `nfs` listener it may use. Trusted zones only, like NFS.
     Rpcbind,
+    /// Health and metrics over plain HTTP, read-only (`/healthz`, `/readyz`, `/metrics`). It has no
+    /// authentication, so trusted zones only, and a loopback address unless the listener says
+    /// `allow_remote`.
+    Metrics,
 }
 
 impl Protocol {
@@ -162,6 +166,7 @@ impl Protocol {
         match self {
             Self::Nfs => "nfs",
             Self::Rpcbind => "rpcbind",
+            Self::Metrics => "metrics",
         }
     }
 
@@ -169,7 +174,7 @@ impl Protocol {
     #[must_use]
     pub const fn requires_trusted_zone(self) -> bool {
         match self {
-            Self::Nfs | Self::Rpcbind => true,
+            Self::Nfs | Self::Rpcbind | Self::Metrics => true,
         }
     }
 }
@@ -204,6 +209,10 @@ pub struct ListenerConfig {
     /// Seconds a connection may stay silent before its owner has authenticated it (default 30).
     #[serde(default = "default_pre_auth_idle_timeout_secs")]
     pub pre_auth_idle_timeout_secs: u32,
+    /// Lets a `metrics` listener use an address that is not loopback (default `false`; an error on
+    /// any other protocol). The endpoint is unencrypted and unauthenticated.
+    #[serde(default)]
+    pub allow_remote: bool,
 }
 
 const fn default_max_connections() -> u32 {
@@ -297,6 +306,13 @@ pub struct ExportConfig {
     /// Map uid 0 and gid 0 of AUTH_SYS callers to `anon_uid` and `anon_gid` (default `true`).
     #[serde(default = "default_root_squash")]
     pub root_squash: bool,
+    /// Map every caller to `anon_uid` and `anon_gid` (default `false`).
+    #[serde(default)]
+    pub all_squash: bool,
+    /// Serve only clients that use a source port below 1024 (default `true`), which an ordinary
+    /// user of a client machine cannot do.
+    #[serde(default = "default_require_reserved_port")]
+    pub require_reserved_port: bool,
     /// Identity of squashed and AUTH_NULL callers (default 65534).
     #[serde(default = "default_anon_id")]
     pub anon_uid: u32,
@@ -310,6 +326,10 @@ fn default_export_path() -> String {
 }
 
 const fn default_root_squash() -> bool {
+    true
+}
+
+const fn default_require_reserved_port() -> bool {
     true
 }
 
@@ -567,7 +587,8 @@ impl Config {
     /// A [`ConfigError`] (without a position) naming the table, the item and the rule: a bad or
     /// duplicate name; a listener without zones or naming an unknown zone; an NFS listener bound to
     /// a zone that is not trusted; the same network in two zones; two listeners on one address and
-    /// port; a trusted zone containing a `/0` prefix; a limit of zero; dataset directories that
+    /// port; a metrics listener on a non-loopback address without `allow_remote` or on a wildcard
+    /// address; a trusted zone containing a `/0` prefix; a limit of zero; dataset directories that
     /// are relative, shared or nested; an export with a bad name, path or unknown dataset or zone,
     /// or in a zone that is not trusted.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -717,6 +738,7 @@ fn validate_listeners(
                 )));
             }
         }
+        check_metrics_address(l)?;
         if l.max_connections == 0 || l.max_connections_per_peer == 0 {
             return Err(ConfigError::new(format!(
                 "listener \"{}\": max_connections and max_connections_per_peer must be at least 1",
@@ -743,6 +765,34 @@ fn validate_listeners(
                 l.name, l.address, l.port
             )));
         }
+    }
+    Ok(())
+}
+
+/// The `metrics` protocol is plain HTTP without authentication: loopback by default, a named
+/// address (never a wildcard) when the listener opts in with `allow_remote`.
+fn check_metrics_address(l: &ListenerConfig) -> Result<(), ConfigError> {
+    if l.protocol != Protocol::Metrics {
+        if l.allow_remote {
+            return Err(ConfigError::new(format!(
+                "listener \"{}\": allow_remote is only for the metrics protocol",
+                l.name
+            )));
+        }
+        return Ok(());
+    }
+    let address = canonical(l.address);
+    if address.is_unspecified() {
+        return Err(ConfigError::new(format!(
+            "listener \"{}\": a metrics listener may not bind every address ({}); name one address",
+            l.name, l.address
+        )));
+    }
+    if !address.is_loopback() && !l.allow_remote {
+        return Err(ConfigError::new(format!(
+            "listener \"{}\": a metrics listener binds a loopback address (127.0.0.1 or ::1) unless allow_remote = true, because it is unencrypted and has no login; it has {}",
+            l.name, l.address
+        )));
     }
     Ok(())
 }
@@ -853,6 +903,12 @@ fn validate_exports(
         if e.anon_uid == 0 || e.anon_gid == 0 {
             return Err(ConfigError::new(format!(
                 "export \"{}\": anon_uid and anon_gid must not be 0 (the anonymous principal is never root)",
+                e.name
+            )));
+        }
+        if e.anon_uid == u32::MAX || e.anon_gid == u32::MAX {
+            return Err(ConfigError::new(format!(
+                "export \"{}\": anon_uid and anon_gid must not be 4294967295 (it means \"no id\")",
                 e.name
             )));
         }
@@ -1386,6 +1442,37 @@ cidrs = [\"{cidr}\"]
     }
 
     #[test]
+    fn metrics_listeners_are_loopback_unless_opted_in() {
+        let listener = |protocol: &str, address: &str, extra: &str| {
+            format!(
+                "{TRUSTED_ZONE}[[listener]]\nname = \"m\"\nprotocol = \"{protocol}\"\naddress = \"{address}\"\nport = 9464\nzones = [\"lan\"]\n{extra}"
+            )
+        };
+        for address in ["127.0.0.1", "127.0.0.9", "::1", "::ffff:127.0.0.1"] {
+            let c = Config::from_toml_str(&v2(&listener("metrics", address, ""))).unwrap();
+            assert_eq!(c.listeners[0].protocol, Protocol::Metrics);
+            assert!(!c.listeners[0].allow_remote);
+        }
+        for address in ["192.0.2.10", "2001:db8::1", "::ffff:192.0.2.10"] {
+            let e = refused(&listener("metrics", address, ""));
+            assert!(e.contains("allow_remote"), "{address}: {e}");
+            Config::from_toml_str(&v2(&listener("metrics", address, "allow_remote = true\n")))
+                .unwrap();
+        }
+        for address in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            for extra in ["", "allow_remote = true\n"] {
+                let e = refused(&listener("metrics", address, extra));
+                assert!(e.contains("every address"), "{address}: {e}");
+            }
+        }
+        let e = refused(&listener("nfs", "192.0.2.10", "allow_remote = true\n"));
+        assert!(e.contains("only for the metrics protocol"), "{e}");
+        let untrusted =
+            listener("metrics", "127.0.0.1", "").replace("trusted = true", "trusted = false");
+        assert!(refused(&untrusted).contains("not marked trusted"));
+    }
+
+    #[test]
     fn listener_rules() {
         let listener = |extra: &str| {
             format!(
@@ -1535,15 +1622,15 @@ cidrs = [\"{cidr}\"]
             (e.name.as_str(), e.dataset.as_str(), e.path.as_str()),
             ("proj", "tank", "/")
         );
-        assert!(e.root_squash);
+        assert!(e.root_squash && e.require_reserved_port && !e.all_squash);
         assert_eq!((e.anon_uid, e.anon_gid), (65534, 65534));
         let c = Config::from_toml_str(&v2(&export_body(
-            "path = \"/a/b\"\nroot_squash = false\nanon_uid = 1000\nanon_gid = 1001\n",
+            "path = \"/a/b\"\nroot_squash = false\nall_squash = true\nrequire_reserved_port = false\nanon_uid = 1000\nanon_gid = 1001\n",
         )))
         .unwrap();
         let e = &c.exports[0];
         assert_eq!(e.path, "/a/b");
-        assert!(!e.root_squash);
+        assert!(!e.root_squash && !e.require_reserved_port && e.all_squash);
         assert_eq!((e.anon_uid, e.anon_gid), (1000, 1001));
     }
 
@@ -1578,6 +1665,9 @@ cidrs = [\"{cidr}\"]
                 refused(&export_body(extra)).contains("must not be 0"),
                 "{extra}"
             );
+        }
+        for extra in ["anon_uid = 4294967295\n", "anon_gid = 4294967295\n"] {
+            assert!(refused(&export_body(extra)).contains("no id"), "{extra}");
         }
         assert!(
             Config::from_toml_str(&v2(&export_body("anon_uid = 1000\nanon_gid = 1000\n"))).is_ok()

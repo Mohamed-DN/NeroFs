@@ -98,6 +98,7 @@ jobs:
       - run: bash scripts/check-headers.sh
       - run: bash scripts/check-unsafe.sh
       - run: bash scripts/check-crate-graph.sh
+      - run: bash scripts/check-erase-ledger.sh
       - run: shellcheck scripts/*.sh
       - run: shellcheck tools/bench/*.sh
       - run: shellcheck tools/crash/*.sh
@@ -128,6 +129,8 @@ jobs:
         run: cargo +"$NIGHTLY" fuzz run vfs_record_decode -- -max_total_time=60
       - name: storage path confinement, 60 s
         run: cargo +"$NIGHTLY" fuzz run storage_path -- -max_total_time=60
+      - name: erase ledger decoder, 60 s
+        run: cargo +"$NIGHTLY" fuzz run erase_record -- -max_total_time=60
       - name: keep the crashing input
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

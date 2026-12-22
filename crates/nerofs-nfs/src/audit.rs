@@ -4,8 +4,8 @@
 
 //! Audit and protocol-error events with a rate limit (R-MB2-15, R-MB2-19).
 //!
-//! Allowed mounts are logged as they happen. Denials and protocol errors can be produced at line
-//! rate by any peer in a trusted zone, so they pass a token bucket (burst 20, 10 per second); each
+//! Mounts, denials and protocol errors can be produced at line rate by any peer in a trusted zone,
+//! so each kind passes a token bucket (burst 20, 10 per second); each
 //! logged event carries the number of events suppressed since the previous one (R-MB1-24).
 
 use std::sync::Mutex;
@@ -72,12 +72,23 @@ impl LogLimiter {
 }
 
 /// Text of client-supplied bytes that is safe to log: lossy UTF-8, escaped, at most 64 chars.
+/// White space and `=` are escaped too, so a name cannot add fields to a text log line.
 #[must_use]
 pub fn printable(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .chars()
         .take(64)
-        .flat_map(char::escape_debug)
+        .flat_map(|c| {
+            let (debug, unicode) = if c == '=' || c.is_whitespace() {
+                (None, Some(c.escape_unicode()))
+            } else {
+                (Some(c.escape_debug()), None)
+            };
+            debug
+                .into_iter()
+                .flatten()
+                .chain(unicode.into_iter().flatten())
+        })
         .collect()
 }
 
@@ -103,7 +114,11 @@ mod tests {
 
     #[test]
     fn printable_escapes_and_truncates() {
-        assert_eq!(printable(b"a\nb\x00\xff"), "a\\nb\\0\u{fffd}");
+        assert_eq!(printable(b"a\nb\x00\xff"), "a\\u{a}b\\0\u{fffd}");
+        assert_eq!(
+            printable(b"x decision=allow"),
+            "x\\u{20}decision\\u{3d}allow"
+        );
         assert_eq!(printable(&[b'x'; 200]).len(), 64);
     }
 }
