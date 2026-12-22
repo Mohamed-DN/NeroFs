@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# The SMB bridge (docs/SMB_BRIDGE.md) against real clients: a protocol test client on Linux, and the
+# SMB client of macOS talking to a virtual machine. No secrets are used.
+name: smb-bridge
+
+on:
+  pull_request:
+    paths:
+      - "packaging/smb-bridge/**"
+      - "packaging/systemd/**"
+      - ".github/workflows/smb-bridge.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smb-bridge-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  linux:
+    name: bridge on Ubuntu 24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: shellcheck packaging/smb-bridge/nerofs-smb-bridge packaging/smb-bridge/test/*.sh
+      - run: rustup toolchain install
+      - run: cargo build --release --locked -p nerofs-server
+      - name: install Samba and the test client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends samba samba-vfs-modules nfs-common debootstrap
+          sudo systemctl disable --now smbd nmbd
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet smbprotocol==1.17.0
+      - name: image for the macOS job
+        run: |
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/key"
+          sudo packaging/smb-bridge/test/make-image.sh target/release/nerofs-server \
+            packaging/systemd/nerofs.service "$RUNNER_TEMP/key.pub" "$RUNNER_TEMP/image"
+          # The key opens only this throwaway machine, on the loopback address of the next job.
+          cp "$RUNNER_TEMP/key" "$RUNNER_TEMP/image/key"
+          tar -C "$RUNNER_TEMP/image" -czf image.tar.gz .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bridge-vm
+          path: image.tar.gz
+          retention-days: 1
+      - name: install the bridge
+        run: |
+          sudo packaging/smb-bridge/test/server.sh target/release/nerofs-server \
+            packaging/systemd/nerofs.service /root/users 10.0.0.0/8
+      - name: behaviour tests
+        run: |
+          sudo "$RUNNER_TEMP/venv/bin/python" packaging/smb-bridge/test/bridge_test.py --server 127.0.0.1 \
+            --user "$(sudo sed -n 1p /root/users)" --user "$(sudo sed -n 2p /root/users)" --large-mib 1024 suite
+      - name: kill tests
+        run: sudo packaging/smb-bridge/test/crash-test.sh "$RUNNER_TEMP/venv/bin/python" /root/users
+      - name: logs
+        if: always()
+        run: sudo journalctl -u nerosmb -u nerofs -u var-lib-nerosmb-share.mount --no-pager -n 200
+
+  macos:
+    name: macOS client
+    needs: linux
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bridge-vm
+      - run: brew install --quiet qemu
+      - name: start the virtual machine
+        run: |
+          mkdir vm && tar -C vm -xzf image.tar.gz && chmod 600 vm/key
+          accel=tcg,thread=multi; cpu=max
+          if [[ "$(sysctl -n kern.hv_support)" == 1 ]]; then accel=hvf; cpu=host; fi
+          echo "accelerator: $accel"
+          nohup qemu-system-x86_64 -accel "$accel" -cpu "$cpu" -smp 3 -m 3072 -display none \
+            -kernel vm/vmlinuz -append "root=/dev/vda rw console=ttyS0 net.ifnames=0" \
+            -drive file=vm/disk.img,if=virtio,format=raw -serial file:vm/serial.log \
+            -netdev user,id=n,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:4450-:445 \
+            -device virtio-net-pci,netdev=n > vm/qemu.log 2>&1 &
+          cat > vm/ssh <<'SSH'
+          #!/bin/bash
+          exec ssh -q -i vm/key -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 root@127.0.0.1 "$@"
+          SSH
+          chmod +x vm/ssh
+          for _ in $(seq 60); do vm/ssh true && break; sleep 3; done
+          vm/ssh /root/smb-bridge/test/server.sh /root/nerofs-server /root/nerofs.service /root/users 10.0.2.0/24
+          vm/ssh cat /root/users > vm/users
+      - name: client checks
+        run: packaging/smb-bridge/test/macos-client.sh 127.0.0.1:4450 vm/users "vm/ssh systemctl restart nerosmb"
+      - name: logs
+        if: always()
+        run: |
+          tail -n 20 vm/qemu.log vm/serial.log || true
+          vm/ssh journalctl -u nerosmb -u nerofs --no-pager -n 150 || true
