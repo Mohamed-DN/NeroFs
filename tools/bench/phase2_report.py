@@ -40,7 +40,7 @@ def load(path):
     rows, rolls = [], []
     for job, name in sorted(state["done"].items()):
         with open(os.path.join(path, "jobs", name), encoding="utf-8", newline="") as fh:
-            if job.startswith("key-roll."):
+            if job.split(".")[0].startswith("key-roll"):
                 raw = list(csv.DictReader(fh))
                 target = rolls
             else:
@@ -204,8 +204,8 @@ def check_regressions(meta, rows, baseline, v):
         raise ValueError("--baseline was measured with another profile or other settings")
     old = grouped(old_rows)
     for key, g in sorted(grouped(rows).items()):
-        # Paced writes have a fixed rate; their latency is the result.
-        if key[2].startswith(("open-", "paced-")) or key not in old:
+        # Paced writes have a fixed rate, their latency is the result; a crash fill is only set-up.
+        if key[2].startswith(("open-", "paced-", "crash-fill-")) or key not in old:
             continue
         before = median(old[key], lambda r: r["ops_per_s"])
         now = median(g, lambda r: r["ops_per_s"])
