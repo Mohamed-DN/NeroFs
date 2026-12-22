@@ -159,7 +159,7 @@ ends with G6. Steps inside a phase run in the listed order unless marked *parall
 
 | Step | Content | Gates |
 |---|---|---|
-| 3.0 Network gate | Delivered in the mini-beta lane except the Prometheus HTTP endpoint on the management zone (moved from 1.1e) | G3, G5 |
+| 3.0 Network gate | Delivered in the mini-beta lane; the Prometheus HTTP endpoint (moved from 1.1e) is the `metrics` listener protocol | G3, G5 |
 | 3A Usable server | Server options, operator commands, health, format promise, multi-protocol seam, first beta (`plan/phase-3/PHASE-3-PROPOSAL.md` §4) | G3, G5; **G4** for the format promise |
 | 3.1 NFSv3 | NFSv3 and MOUNT delivered in the mini-beta lane; NLM/NSM (after 3.3, ADR-0017), live DittoFS parity recording and conformance logs remain | G3, G5, parity diff |
 | 3.2 Auth | local + LDAP providers; GSS spike → ADR (Kerberos) | G3, G5 |

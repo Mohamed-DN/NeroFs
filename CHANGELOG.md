@@ -428,3 +428,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   handle without access blocks no read, write or delete of others, and `set_delete_pending` needs a `DELETE` handle; an
   unreadable ACL can be replaced by the owner or uid 0 and cleared away by uid 0; the NFS squash maps
   the invalid id `0xffff_ffff` to the anonymous user.
+- 2026-12-22 — Step 3.0 / plan 3A.3 (`nerofs-server`, `nerofs-core`): health and metrics endpoint. A
+  `[[listener]]` with `protocol = "metrics"` serves `/healthz`, `/readyz` (503 once a dataset is read-only)
+  and `/metrics` (OpenMetrics) over HTTP/1 on hyper. Off by default, behind the network gate, trusted zones
+  only, loopback unless the new listener key `allow_remote` is set; datasets appear by id only. New direct
+  dependencies of the server: `hyper`, `hyper-util`, `http-body-util`, `prometheus-client`.

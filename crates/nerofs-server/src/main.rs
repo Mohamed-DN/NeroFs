@@ -16,10 +16,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, ProfileConfig};
+use nerofs_core::config::{
+    Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, ProfileConfig, Protocol,
+};
 use nerofs_server::{
-    HandlerRegistry, NfsStack, OpenDataset, Server, ServerOptions, StorageServices, check_datasets,
-    generate_kek_file, harden_process, log_filter, semantic_profile,
+    HandlerRegistry, MetricsHandler, NfsStack, OpenDataset, Server, ServerOptions, StorageServices,
+    check_datasets, generate_kek_file, harden_process, log_filter, semantic_profile,
 };
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
@@ -49,7 +51,8 @@ Options:
 
 A listener accepts only peers of the zones bound to it (ADR-0008). The default configuration
 opens no listener. The nfs protocol serves NFSv3 (all procedures except MKNOD) and MOUNT v3;
-the rpcbind protocol serves minimal TCP rpcbind for this server's NFS listener.";
+the rpcbind protocol serves minimal TCP rpcbind for this server's NFS listener; the metrics
+protocol serves /healthz, /readyz and /metrics over HTTP, on a loopback address by default.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -187,6 +190,8 @@ async fn serve_async(config: Config) -> Result<(), String> {
     let stack = NfsStack::open(&config).map_err(|e| e.to_string())?;
     let mut handlers = HandlerRegistry::new();
     stack.register(&mut handlers);
+    let metrics = MetricsHandler::new(stack.health_sources());
+    handlers.register(Protocol::Metrics, Arc::new(metrics.clone()));
     let started = Server::start(&config, &handlers, ServerOptions::default())
         .await
         .map_err(|e| e.to_string());
@@ -204,6 +209,7 @@ async fn serve_async(config: Config) -> Result<(), String> {
         tracing::warn!("no listener configured; nothing is served");
     }
     stack.publish_ports(&server.local_addrs());
+    metrics.publish_gate_stats(server.stats());
     let handle = server.shutdown_handle();
     tokio::spawn(async move {
         signal.await;

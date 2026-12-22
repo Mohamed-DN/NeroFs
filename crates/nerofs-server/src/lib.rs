@@ -25,6 +25,7 @@ mod datasets;
 mod hardening;
 mod logging;
 mod maintenance;
+mod metrics;
 mod nfs_stack;
 mod server;
 mod storage;
@@ -37,6 +38,7 @@ pub use datasets::{
 };
 pub use hardening::harden_process;
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
+pub use metrics::{DatasetSample, HealthSource, MetricsHandler};
 pub use nfs_stack::{NfsHandler, NfsStack};
 pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,

@@ -18,8 +18,8 @@ use std::fs::File;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use nerofs_core::config::{ChunkingConfig, Config, DataMode, DatasetConfig, ProfileConfig};
@@ -57,6 +57,7 @@ use nerofs_vfs::{
 };
 
 use crate::maintenance::{Maintenance, Schedule};
+use crate::metrics::{DatasetSample, HealthSource};
 use crate::storage::{self, StoppableRemote, StorageServices, check_services};
 
 /// The metadata engine of the real stack.
@@ -779,6 +780,21 @@ impl OpenDataset {
         }
     }
 
+    /// The health view of the dataset (the metrics endpoint).
+    #[must_use]
+    pub fn health(&self) -> Arc<dyn HealthSource> {
+        match &self.plane {
+            Plane::Native(vfs) => Arc::new(RealHealth {
+                id: self.id,
+                vfs: Arc::downgrade(vfs),
+            }),
+            Plane::Object(vfs) => Arc::new(RealHealth {
+                id: self.id,
+                vfs: Arc::downgrade(vfs),
+            }),
+        }
+    }
+
     /// Clean shutdown: journal sync, apply, checkpoint (`Vfs::close`). Every other holder of
     /// the VFS (handlers, connection tasks) must be gone.
     ///
@@ -833,6 +849,33 @@ fn switch<S: DataStore + 'static>(vfs: &AnyVfs<S>, target: SemanticProfile) -> R
             format!("{}; rename first: {}", e.message(), names.join(", ")),
         )
     })
+}
+
+/// Reads the health of a dataset without keeping it open: `OpenDataset::close` needs to be the last
+/// holder of the VFS.
+struct RealHealth<S: DataStore + 'static> {
+    id: DatasetId,
+    vfs: Weak<AnyVfs<S>>,
+}
+
+impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
+    fn id(&self) -> DatasetId {
+        self.id
+    }
+
+    fn sample(&self) -> Option<DatasetSample> {
+        // Atomics only: a scrape never waits for a lock the data path holds, nor for the disk.
+        let vfs = self.vfs.upgrade()?;
+        let stats = vfs.stats();
+        Some(DatasetSample {
+            failures: vfs.failures(),
+            last_lsn: vfs.last_lsn().get(),
+            durable_lsn: vfs.durable_lsn().get(),
+            checkpoints: stats.checkpoints,
+            retired_segments: stats.retired_segments,
+            recovery_truncated_bytes: vfs.recovery_report().truncated_bytes,
+        })
+    }
 }
 
 /// `Dataset` over a VFS with either data plane.

@@ -279,6 +279,13 @@ async fn bind(
         pre_auth_idle_timeout_secs = l.pre_auth_idle_timeout_secs,
         "listening"
     );
+    if l.allow_remote && !nerofs_core::net::canonical(l.address).is_loopback() {
+        tracing::warn!(
+            listener = %l.name,
+            address = %local,
+            "this metrics listener accepts other hosts: it is unencrypted and has no login"
+        );
+    }
     Ok(ReadyListener {
         tcp,
         name: Arc::from(l.name.as_str()),
