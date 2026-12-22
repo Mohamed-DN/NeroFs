@@ -98,6 +98,18 @@ impl FsPackBackend {
     /// I/O errors creating or inspecting the directory.
     pub fn open(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root).map_err(|e| map_io("create pack dir", e))?;
+        // A crash while a pack was written leaves its temporary file; nothing refers to it.
+        for entry in fs::read_dir(&root).map_err(|e| map_io("list pack dir", e))? {
+            let entry = entry.map_err(|e| map_io("read pack dir entry", e))?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".tmp"))
+                .is_some_and(|n| parse_pack_filename(n).is_some())
+            {
+                fs::remove_file(entry.path()).map_err(|e| map_io("remove temp pack", e))?;
+            }
+        }
         Ok(Self { root })
     }
 
@@ -168,12 +180,16 @@ impl PackBackend for FsPackBackend {
         let tmp = self.tmp_path(pack_id);
         let dst = self.pack_path(pack_id);
         let mut file = File::create(&tmp).map_err(|e| map_io("create temp pack", e))?;
-        file.write_all(bytes)
-            .map_err(|e| map_io("write temp pack", e))?;
-        file.sync_data().map_err(|e| map_io("sync temp pack", e))?;
-        drop(file);
-        fs::rename(&tmp, &dst).map_err(|e| map_io("rename pack", e))?;
-        Ok(())
+        let written = file
+            .write_all(bytes)
+            .map_err(|e| map_io("write temp pack", e))
+            .and_then(|()| file.sync_data().map_err(|e| map_io("sync temp pack", e)))
+            .and_then(|()| fs::rename(&tmp, &dst).map_err(|e| map_io("rename pack", e)));
+        if written.is_err() {
+            // On a full disk the space matters most now.
+            let _ = fs::remove_file(&tmp);
+        }
+        written
     }
 
     fn read_pack(&self, pack_id: u64) -> Result<Vec<u8>> {
@@ -500,6 +516,13 @@ struct LocatedChunk {
     length: u32,
 }
 
+/// Where a chunk is.
+enum Found {
+    Pending(Vec<u8>),
+    Sealed(LocatedChunk),
+    Nowhere,
+}
+
 /// Summary of one sealed local `NFPK` pack exposed to GC and compaction (`WP-2.2b`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalPackSummary {
@@ -785,43 +808,55 @@ impl<B: PackBackend> LocalTier<B> {
     ///
     /// `Corrupt` if present locally but truncated, missing its pack, or failing BLAKE3 check.
     pub fn get_chunk_if_present(&self, address: ChunkAddress) -> Result<Option<Vec<u8>>> {
-        let loc = {
-            let st = self.lock()?;
-            if let Some(env) = st.pending.get(&address) {
-                let got = chunk_address(env);
-                if !ct_eq(got.as_bytes(), address.as_bytes()) {
-                    return Err(Error::new(
-                        ErrorKind::Corrupt,
-                        "pending chunk envelope digest mismatch (INV-6)",
-                    ));
-                }
-                return Ok(Some(env.clone()));
-            }
-            let Some(&loc) = st.chunks.get(&address) else {
-                return Ok(None);
+        let mut missing: Option<u64> = None;
+        loop {
+            let loc = match self.find_chunk(address)? {
+                Found::Pending(env) => return Ok(Some(env)),
+                Found::Sealed(loc) => loc,
+                Found::Nowhere => return Ok(None),
             };
-            loc
-        };
-        self.read_located(loc, address).map(Some)
+            let gone = || {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    "pack file backing referenced chunk disappeared",
+                )
+            };
+            // The pack is read without the lock. Compaction may have moved the chunk to another
+            // pack and removed this one meanwhile; a pack that is still listed is really lost.
+            if missing == Some(loc.pack_id) {
+                return Err(gone());
+            }
+            match self.read_located(loc, address) {
+                Err(e) if e.kind() == ErrorKind::NotFound => missing = Some(loc.pack_id),
+                other => return other.map(Some),
+            }
+        }
     }
 
-    /// Reads one sealed envelope and verifies `BLAKE3(envelope) == address` (`INV-6`).
+    fn find_chunk(&self, address: ChunkAddress) -> Result<Found> {
+        let st = self.lock()?;
+        if let Some(env) = st.pending.get(&address) {
+            let got = chunk_address(env);
+            if !ct_eq(got.as_bytes(), address.as_bytes()) {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "pending chunk envelope digest mismatch (INV-6)",
+                ));
+            }
+            return Ok(Found::Pending(env.clone()));
+        }
+        Ok(st
+            .chunks
+            .get(&address)
+            .map_or(Found::Nowhere, |&loc| Found::Sealed(loc)))
+    }
+
+    /// Reads one sealed envelope and verifies `BLAKE3(envelope) == address` (`INV-6`). `NotFound`
+    /// if the pack file is not there.
     fn read_located(&self, loc: LocatedChunk, address: ChunkAddress) -> Result<Vec<u8>> {
         let len = usize::try_from(loc.length)
             .map_err(|_| Error::new(ErrorKind::Corrupt, "chunk length overflows usize"))?;
-        let env = self
-            .backend
-            .read_pack_range(loc.pack_id, loc.offset, len)
-            .map_err(|e| {
-                if e.kind() == ErrorKind::NotFound {
-                    Error::new(
-                        ErrorKind::Corrupt,
-                        "pack file backing referenced chunk disappeared",
-                    )
-                } else {
-                    e
-                }
-            })?;
+        let env = self.backend.read_pack_range(loc.pack_id, loc.offset, len)?;
         let got = chunk_address(&env);
         if !ct_eq(got.as_bytes(), address.as_bytes()) {
             return Err(Error::new(
@@ -926,7 +961,7 @@ impl<B: PackBackend> LocalTier<B> {
     /// # Errors
     ///
     /// `ReadOnly` if failed; `Corrupt` if a live chunk fails `BLAKE3` verification; backend I/O
-    /// errors (which trip the sticky latch).
+    /// errors. None of them fails the tier: nothing refers to the new pack yet.
     pub fn stage_compacted_pack(
         &self,
         source_pack_ids: &[u64],
@@ -1004,8 +1039,9 @@ impl<B: PackBackend> LocalTier<B> {
             .and_then(|()| self.backend.sync_pack(new_pack_id))
             .and_then(|()| self.backend.sync_dir())
         {
-            let mut st = self.lock()?;
-            st.failed = true;
+            // The id is not used again. If the file stays, it is a spare copy of chunks that the
+            // sources still hold.
+            let _ = self.backend.remove_pack(new_pack_id);
             return Err(e);
         }
 
@@ -1078,8 +1114,8 @@ impl<B: PackBackend> LocalTier<B> {
         }
         st.pack_ids.retain(|pid| !remove_set.contains(pid));
         st.sealed_bytes = st.pack_sizes.values().copied().sum();
-        // Rebuild `chunks` strictly in memory while still holding `st` so concurrent reads never
-        // observe a deleted pack id (G2 Important #4).
+        // Rebuild `chunks` strictly in memory while still holding `st` (G2 Important #4). A read
+        // that had looked a chunk up before looks again when its pack is gone.
         let mut rebuilt = BTreeMap::new();
         for &pid in &st.pack_ids {
             if let Some(entries) = st.pack_chunks.get(&pid) {
@@ -1163,6 +1199,28 @@ mod tests {
     use super::*;
 
     const DS: DatasetId = DatasetId::from_bytes([0x5A; 16]);
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "looks at the test's own directory"
+    )]
+    fn opening_a_pack_directory_removes_only_temporary_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FsPackBackend::open(dir.path().to_owned()).unwrap();
+        backend.write_pack(1, b"kept").unwrap();
+        for name in ["0000000000000002.nfpk.tmp", "notes.tmp", "x.nfpk.tmp"] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let backend = FsPackBackend::open(dir.path().to_owned()).unwrap();
+        assert_eq!(backend.read_pack(1).unwrap(), b"kept");
+        let mut left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["0000000000000001.nfpk", "notes.tmp", "x.nfpk.tmp"]);
+    }
 
     #[test]
     fn local_tier_capacity_and_sticky_failure() {

@@ -39,7 +39,7 @@ use nerofs_storage::object::cdc::{ChunkPolicy, FastCdc};
 use nerofs_storage::object::gc::{CarveHoldGuard, GcHolds};
 use nerofs_storage::object::manifest::{ChunkRef, Extent, ExtentKind, Manifest, ReadSpan};
 use nerofs_storage::object::pack::PACK_ENTRY_LEN;
-use nerofs_storage::object::remote_tier::{DrainedPack, RemoteBridge};
+use nerofs_storage::object::remote_tier::{DrainBatch, DrainedPack, RemoteBridge};
 use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary, LocalTier, PackBackend};
 
 use crate::crypto::DatasetCrypto;
@@ -891,7 +891,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         remote.commit_catalog(converted)
     }
 
-    fn drain_remote(&self) -> Result<Vec<RemotePackMeta>> {
+    fn reserve_pack_ids_through(&self, pack_id: u64) -> Result<()> {
+        self.tier.reserve_pack_ids_through(pack_id)
+    }
+
+    fn drain_remote(&self) -> Result<DrainBatch<RemotePackMeta>> {
         let Some(remote) = &self.remote else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -900,8 +904,12 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         };
         let pinned: BTreeSet<u64> = self.tier.pack_ids()?.into_iter().collect();
         let _guard = self.holds.pin_drain_packs(pinned);
-        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id)?;
-        Ok(drained.into_iter().map(drained_to_meta).collect())
+        let batch = remote.drain_sealed_packs(&self.tier, self.dataset_id)?;
+        Ok(DrainBatch {
+            packs: batch.packs.into_iter().map(drained_to_meta).collect(),
+            more: batch.more,
+            error: batch.error,
+        })
     }
 
     fn apply_remote_gc(

@@ -1245,7 +1245,7 @@ fn an_s3_copy_is_uploaded_catches_up_after_an_outage_and_is_garbage_collected() 
     verify(&mut c, &tree);
     work(&mut c, &mut tree, 2);
     verify(&mut c, &tree);
-    s.wait_for("failed; local data is not affected, will retry");
+    s.wait_for("failed; will retry");
     assert!(s3.bucket.refused.load(Ordering::Acquire) > 0);
     assert_eq!(s3.bucket.count(), objects);
 
@@ -1748,5 +1748,86 @@ fn a_full_dataset_refuses_writes_and_recovers_after_deletes() {
         check(&mut c, i);
     }
     assert!(!s.output().contains("read-only"), "the dataset failed");
+    s.term();
+}
+
+/// Starts the server and returns its output; it must refuse to start.
+fn refused(lab: &Lab, config: &Path) -> String {
+    let mut s = lab.spawn(config);
+    let deadline = Instant::now() + SOON;
+    while s.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the server did not stop");
+        assert!(!s.output().contains("nerofs-server ready"), "it started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    s.output()
+}
+
+/// The server starts while a restore is only partly done. It must not take the dataset for a new
+/// one: that would replace the key that opens the rest of the backup.
+#[test]
+fn a_partly_restored_encrypted_dataset_is_refused_and_keeps_its_key() {
+    let parts: [&[&str]; 3] = [
+        &["m/dataset-id"],
+        &["m/dataset-id", "m/data-dir-marked", "m/data-plane"],
+        &["m/dataset-id", "d/.nerofs-dataset"],
+    ];
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let config = lab.config("", &[OBJECT, SEALED, NO_GC].concat(), DISK);
+    let mut tree = Tree::new();
+    let s = lab.start(&config);
+    small_work(&mut s.client(), &mut tree);
+    s.term();
+    for d in ["j", "m", "d"] {
+        std::fs::rename(lab.path(d), lab.path(&format!("backup-{d}"))).unwrap();
+    }
+    for part in parts {
+        for d in ["j", "m", "d"] {
+            std::fs::create_dir(lab.path(d)).unwrap();
+            std::fs::set_permissions(lab.path(d), PermissionsExt::from_mode(0o700)).unwrap();
+        }
+        for file in part {
+            std::fs::copy(lab.path(&format!("backup-{file}")), lab.path(file)).unwrap();
+        }
+        // Twice: the first attempt must not leave anything that the second one trusts.
+        for _ in 0..2 {
+            let out = refused(&lab, &config);
+            assert!(
+                out.contains("restore") || out.contains("is its disk mounted?"),
+                "{part:?}: {out}"
+            );
+        }
+        for d in ["j", "m", "d"] {
+            std::fs::remove_dir_all(lab.path(d)).unwrap();
+        }
+    }
+    for d in ["j", "m", "d"] {
+        std::fs::rename(lab.path(&format!("backup-{d}")), lab.path(d)).unwrap();
+    }
+    let s = lab.start(&config);
+    verify(&mut s.client(), &tree);
+    s.term();
+}
+
+#[test]
+fn an_object_dataset_never_opens_as_native_without_its_mark() {
+    let lab = Lab::new();
+    let config = lab.config("", &[OBJECT, PLAIN, NO_GC].concat(), "");
+    // The journal directory may be the root of a file system of its own.
+    std::fs::create_dir_all(lab.path("j/lost+found")).unwrap();
+    std::fs::set_permissions(lab.path("j"), PermissionsExt::from_mode(0o700)).unwrap();
+    let mut tree = Tree::new();
+    let s = lab.start(&config);
+    small_work(&mut s.client(), &mut tree);
+    s.term();
+    let mark = lab.path("m/data-plane");
+    let saved = lab.path("saved-mark");
+    std::fs::rename(&mark, &saved).unwrap();
+    let out = refused(&lab, &lab.config("", "", ""));
+    assert!(out.contains("mode = "), "{out}");
+    std::fs::rename(&saved, &mark).unwrap();
+    let s = lab.start(&lab.config("", &[OBJECT, PLAIN, NO_GC].concat(), ""));
+    verify(&mut s.client(), &tree);
     s.term();
 }

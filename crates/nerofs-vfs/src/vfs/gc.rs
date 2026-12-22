@@ -29,6 +29,9 @@ use crate::record::{Record, RemoteGc};
 
 /// Live bytes that one compacted pack may hold. The pack is built in memory.
 const MAX_COMPACTED_BYTES: u64 = 64 << 20;
+/// Live chunks that one compacted pack may hold: an uploaded pack is described chunk by chunk in
+/// one journal record (44 bytes each, at most 16 MiB).
+const MAX_COMPACTED_CHUNKS: usize = 64 * 1024;
 /// Packs that are checked and deleted while writers wait.
 const SWEEP_BATCH_PACKS: usize = 64;
 
@@ -36,6 +39,7 @@ const SWEEP_BATCH_PACKS: usize = 64;
 #[derive(Debug, Default)]
 struct Group {
     live_bytes: u64,
+    live_chunks: usize,
     sources: Vec<u64>,
     /// Chunks of the sources that are not copied.
     dead: BTreeSet<ChunkAddress>,
@@ -63,9 +67,9 @@ where
     /// that nothing it is about to delete is in use, because a new write can refer to a chunk
     /// that was dead a moment ago.
     ///
-    /// Transient remote errors return [`ErrorKind::Unavailable`] without tripping the dataset's
-    /// sticky read-only latch so local operations continue while offline (`TM-PA-03`); local space
-    /// is reclaimed first.
+    /// The phases do not depend on each other: a damaged chunk or a store that fails keeps only the
+    /// packs it concerns, everything else is still reclaimed, and the first error is returned at
+    /// the end. None of these errors trips the dataset's sticky read-only latch (`TM-PA-03`).
     ///
     /// # Errors
     ///
@@ -79,7 +83,7 @@ where
             .lock()
             .map_err(|_| poisoned("drain"))?;
         let remote = self.inner.data.remote_bridge();
-        let _remote_guard = remote.as_ref().map(|r| r.lock_remote_ops()).transpose()?;
+        let _remote_guard = remote.as_ref().map(|r| r.lock_remote_ops());
         self.inner.failures.check_mutable()?;
         if !self.inner.data.uses_carve_cursor() {
             return Ok(GcReport::default());
@@ -102,11 +106,26 @@ where
             }
             live
         };
-        self.compact_local(policy, &mark_set, remote_down, &mut report)?;
-        self.sweep_local(policy, &mark_set, &mut report)?;
-        if let Some((rb, ds, listed)) = listed {
-            self.sweep_remote(policy, &mark_set, rb, ds, listed?, &mut report)?;
+        if let Some((_, _, Ok(listed))) = &listed {
+            // An abandoned upload must not share its id with a pack made later: the store never
+            // replaces an object, so that pack could not be uploaded.
+            self.inner
+                .data
+                .reserve_pack_ids_through(listed.highest_pack_id)?;
         }
+        // Whole dead packs first: that needs neither the store nor more space.
+        let swept = self.sweep_local(policy, &mark_set, &mut report);
+        self.inner.failures.check_mutable()?;
+        let compacted = self.compact_local(policy, &mark_set, remote_down, &mut report);
+        self.inner.failures.check_mutable()?;
+        let remote_swept = match listed {
+            Some((rb, ds, Ok(listed))) => {
+                self.sweep_remote(policy, &mark_set, rb, ds, listed, &mut report)
+            }
+            Some((_, _, Err(e))) => Err(e),
+            None => Ok(()),
+        };
+        swept.and(compacted).and(remote_swept)?;
         Ok(report)
     }
 
@@ -147,7 +166,8 @@ where
             .map_err(|_| poisoned("gc_tracker"))
     }
 
-    /// Phase 1: copy-before-delete compaction of fragmented non-pinned local packs.
+    /// Phase 2: copy-before-delete compaction of fragmented non-pinned local packs. A group that
+    /// fails is left as it is; the first error is returned after all of them.
     fn compact_local(
         &self,
         policy: &GcPolicy,
@@ -162,12 +182,9 @@ where
             if pinned.contains(&s.pack_id) || s.byte_len == 0 {
                 continue;
             }
-            let live_bytes: u64 = s
-                .chunks
-                .iter()
-                .filter(|(addr, _)| mark_set.contains(addr))
-                .map(|&(_, len)| u64::from(len))
-                .sum();
+            let live = || s.chunks.iter().filter(|(addr, _)| mark_set.contains(addr));
+            let live_bytes: u64 = live().map(|&(_, len)| u64::from(len)).sum();
+            let live_chunks = live().count();
             if live_bytes == 0 {
                 continue;
             }
@@ -183,23 +200,38 @@ where
                 continue;
             }
             // Each group becomes one new pack, built in memory.
-            if groups
-                .last()
-                .is_none_or(|g| g.live_bytes + live_bytes > MAX_COMPACTED_BYTES)
-            {
+            if groups.last().is_none_or(|g| {
+                g.live_bytes + live_bytes > MAX_COMPACTED_BYTES
+                    || g.live_chunks + live_chunks > MAX_COMPACTED_CHUNKS
+            }) {
                 groups.push(Group::default());
             }
             if let Some(group) = groups.last_mut() {
                 group.live_bytes += live_bytes;
+                group.live_chunks += live_chunks;
                 group.sources.push(s.pack_id);
                 let dead = s.chunks.iter().map(|&(addr, _)| addr);
                 group.dead.extend(dead.filter(|a| !mark_set.contains(a)));
             }
         }
-        for group in groups {
-            self.compact_group(&group, mark_set, report)?;
+        let mut first: Result<()> = Ok(());
+        while let Some(group) = groups.pop() {
+            let Err(e) = self.compact_group(&group, mark_set, report) else {
+                continue;
+            };
+            self.inner.failures.check_mutable()?;
+            // One damaged pack must not keep the others of its group.
+            if e.kind() == ErrorKind::Corrupt && group.sources.len() > 1 {
+                groups.extend(group.sources.iter().map(|&pid| Group {
+                    sources: vec![pid],
+                    dead: group.dead.clone(),
+                    ..Group::default()
+                }));
+            } else {
+                first = first.and(Err(e));
+            }
         }
-        Ok(())
+        first
     }
 
     fn compact_group(
@@ -245,9 +277,13 @@ where
             if !self.in_use(&group.dead)?.is_empty()
                 || group.sources.iter().any(|pid| pinned.contains(pid))
             {
-                // A chunk that was not copied came back into use. The sources stay; an uploaded
-                // replacement is an orphan, which a later pass deletes.
+                // A chunk that was not copied came back into use. The sources stay.
                 data.remove_local_packs(&[new_pack])?;
+                drop(mutation);
+                if let (Some(_), Some(rb), Some(ds)) = (uploaded, &remote, data.dataset_id()) {
+                    // Never committed. If this fails it is an orphan for a later pass.
+                    let _ = rb.delete_packs(ds, &[new_pack]);
+                }
                 return Ok(());
             }
             if let Some(meta) = uploaded {
@@ -278,7 +314,7 @@ where
         Ok(())
     }
 
-    /// Phase 2: local pack mark-and-sweep (grace-gated, pinned packs never swept).
+    /// Phase 1: local pack mark-and-sweep (grace-gated, pinned packs never swept).
     fn sweep_local(
         &self,
         policy: &GcPolicy,
@@ -359,6 +395,14 @@ where
         report.reconcile_missing_remote_packs = listed.missing_committed_packs;
         report.unrecognized_remote_keys = listed.unrecognized_keys;
 
+        // Packs committed since the listing (by the compaction of this pass) are not orphans, even
+        // if an upload of theirs whose answer was lost is in it.
+        let committed: BTreeSet<String> = rb
+            .catalog()
+            .pack_ids()?
+            .into_iter()
+            .map(|pid| remote_object_key(ds, pid))
+            .collect();
         let mut orphans = Vec::new();
         {
             // Pins taken since the listing count too.
@@ -369,7 +413,7 @@ where
             let mut seen = BTreeSet::new();
             let mut tracker = self.tracker()?;
             for orphan in listed.orphans {
-                if pinned_keys.contains(&orphan.key) {
+                if pinned_keys.contains(&orphan.key) || committed.contains(&orphan.key) {
                     continue;
                 }
                 seen.insert(orphan.key.clone());
@@ -464,7 +508,7 @@ where
         self.stop_thread();
         let remote_objects_deleted = {
             let remote = self.inner.data.remote_bridge();
-            let _remote_guard = remote.as_ref().map(|r| r.lock_remote_ops()).transpose()?;
+            let _remote_guard = remote.as_ref().map(|r| r.lock_remote_ops());
             self.inner.data.purge_remote()?
         };
         let (local_packs_deleted, local_bytes_reclaimed) = self.inner.data.purge_local()?;

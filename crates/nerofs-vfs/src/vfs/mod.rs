@@ -180,6 +180,8 @@ pub struct DrainReport {
     pub commits: u64,
     /// Packs uploaded and verified.
     pub packs: usize,
+    /// Everything that was stored when the drain began is uploaded.
+    pub complete: bool,
 }
 
 /// Why a dataset has failed (§4.6). Several causes can hold at once.

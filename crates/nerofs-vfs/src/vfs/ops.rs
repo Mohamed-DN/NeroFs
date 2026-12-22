@@ -30,8 +30,6 @@ use nerofs_metadata::schema::{
     cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
 
-use nerofs_storage::object::remote_tier::{DRAIN_BATCH_CHUNKS, DRAIN_BATCH_PACKS};
-
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
     get_acl_for_removal, get_inode, has_entries, record_kvs, resolve_dirent,
@@ -2035,16 +2033,24 @@ where
     ///
     /// As [`Vfs::drain_remote`].
     pub fn drain_remote_counted(&self) -> Result<super::DrainReport> {
+        self.drain_remote_until(&|| false)
+    }
+
+    /// As [`Vfs::drain_remote_counted`], but `stop` is asked between batches (about a minute each)
+    /// and ends the drain early: other work, such as garbage collection, waits for it. What was
+    /// uploaded is kept; the report then has `complete == false`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::drain_remote`]. Packs that were uploaded before a failure, or in spite of one
+    /// (a damaged pack does not keep the others back), are committed.
+    pub fn drain_remote_until(&self, stop: &dyn Fn() -> bool) -> Result<super::DrainReport> {
         let _drain_guard = self
             .inner
             .drain_lock
             .lock()
             .map_err(|_| poisoned("drain"))?;
         let remote_bridge = self.inner.data.remote_bridge();
-        let _remote_guard = remote_bridge
-            .as_ref()
-            .map(|r| r.lock_remote_ops())
-            .transpose()?;
         self.inner.failures.check_mutable()?;
         if !self.inner.data.supports_remote_durable() {
             return Err(Error::new(
@@ -2066,40 +2072,51 @@ where
             .max()
             .unwrap_or(0);
         let mut report = super::DrainReport::default();
+        let mut error: Option<Error> = None;
         loop {
-            let packs = self.inner.data.drain_remote()?;
-            report.packs += packs.len();
+            // Taken for each batch: datasets that share the store take turns.
+            let _remote_guard = remote_bridge.as_ref().map(|r| r.lock_remote_ops());
+            let batch = self.inner.data.drain_remote()?;
+            report.packs += batch.packs.len();
             let current_drained = self.drained_lsn()?;
-            let chunks: usize = packs.iter().map(|p| p.chunks.len()).sum();
             // Packs are uploaded in the order of their ids.
-            let last = (packs.len() < DRAIN_BATCH_PACKS && chunks < DRAIN_BATCH_CHUNKS)
-                || packs.iter().any(|p| p.pack_id >= newest);
-            if packs.is_empty() && target <= current_drained {
-                report.drained = current_drained;
-                return Ok(report);
+            let last = !batch.more || batch.packs.iter().any(|p| p.pack_id >= newest);
+            if let Some(e) = batch.error {
+                error.get_or_insert(e);
             }
-            {
-                let lock = self.begin()?;
-                self.log(
-                    &lock,
-                    Record::RemoteCommit(crate::record::RemoteCommit {
-                        // Only the end of the backlog moves W: before it, data below `target` may
-                        // still be local only.
-                        drained_lsn: if last {
-                            target.max(current_drained)
-                        } else {
-                            current_drained
-                        },
-                        packs,
-                    }),
-                )?;
+            // Only the end of the backlog moves W: before it, or if a pack was left out, data below
+            // `target` may still be local only.
+            let drained_lsn = if last && error.is_none() {
+                target.max(current_drained)
+            } else {
+                current_drained
+            };
+            if !batch.packs.is_empty() || drained_lsn > current_drained {
+                {
+                    let lock = self.begin()?;
+                    self.log(
+                        &lock,
+                        Record::RemoteCommit(crate::record::RemoteCommit {
+                            drained_lsn,
+                            packs: batch.packs,
+                        }),
+                    )?;
+                }
+                report.commits += 1;
+                self.make_durable()?;
+                self.run_checkpoint(true)?;
             }
-            report.commits += 1;
-            self.make_durable()?;
-            self.run_checkpoint(true)?;
             if last {
+                if let Some(e) = error {
+                    return Err(e);
+                }
                 report.drained = self.drained_lsn()?;
+                report.complete = true;
                 return Ok(report);
+            }
+            if stop() {
+                report.drained = self.drained_lsn()?;
+                return error.map_or(Ok(report), Err);
             }
         }
     }

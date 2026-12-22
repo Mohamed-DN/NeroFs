@@ -70,7 +70,7 @@ use nerofs_core::id::{ChunkAddress, DatasetId, InodeId};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::RemotePackMeta;
 use nerofs_storage::object::gc::GcHolds;
-use nerofs_storage::object::remote_tier::RemoteBridge;
+use nerofs_storage::object::remote_tier::{DrainBatch, RemoteBridge};
 use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary};
 
 #[cfg(any(test, feature = "test-util"))]
@@ -227,15 +227,24 @@ pub trait DataStore: Send + Sync {
         Ok(())
     }
 
-    /// Uploads and verifies all un-drained sealed local packs to the remote tier (`WP-2.2a`,
-    /// `INV-5`). Returns newly verified [`RemotePackMeta`] records ready for `Record::RemoteCommit`.
+    /// Uploads and verifies the next un-drained sealed local packs to the remote tier (`WP-2.2a`,
+    /// `INV-5`). Returns newly verified [`RemotePackMeta`] records ready for `Record::RemoteCommit`,
+    /// with the failure that kept others back.
     ///
     /// # Errors
     ///
-    /// `Unavailable` if the remote tier is offline or suffers a transient failure (does not trip
-    /// the local sticky failure latch); `Corrupt` if remote verification fails.
-    fn drain_remote(&self) -> Result<Vec<RemotePackMeta>> {
-        Ok(Vec::new())
+    /// Lock errors. A failed upload does not trip the local sticky failure latch.
+    fn drain_remote(&self) -> Result<DrainBatch<RemotePackMeta>> {
+        Ok(DrainBatch::default())
+    }
+
+    /// Makes every later local pack id greater than `pack_id`.
+    ///
+    /// # Errors
+    ///
+    /// `NoSpace` if the id space is exhausted; lock errors.
+    fn reserve_pack_ids_through(&self, _pack_id: u64) -> Result<()> {
+        Ok(())
     }
 
     /// Applies GC/compaction updates to the in-memory remote catalog strictly AFTER

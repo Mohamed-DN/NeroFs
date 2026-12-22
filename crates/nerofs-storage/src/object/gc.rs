@@ -294,6 +294,8 @@ pub struct ReconcileReport {
     pub missing_committed_packs: Vec<u64>,
     /// Unexpected keys under the dataset prefix (left untouched).
     pub unrecognized_keys: Vec<String>,
+    /// Highest pack id in the listing, committed or not (0 if there is none).
+    pub highest_pack_id: u64,
 }
 
 /// Summary returned by one `Vfs::run_gc` pass.

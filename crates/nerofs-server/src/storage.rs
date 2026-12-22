@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +50,9 @@ pub(crate) const REMOTE_TARGET_FILE: &str = "remote-target";
 /// Directory of the wrapped keys inside `metadata_dir`.
 pub(crate) const KEYSTORE_DIR: &str = "keystore";
 const KEYSTORE_FILE: &str = "keystore.nfks";
+/// In `metadata_dir` while the first keys of the dataset it names are being created. Only then may a
+/// wrapping key be destroyed: it was made by that attempt and protects nothing.
+const CREATING_KEYS_FILE: &str = "creating-keys";
 const ROOT_DOMAIN_FILE: &str = "root-domain-id";
 const OBJECT_MARK: &str = "object\n";
 
@@ -247,6 +250,76 @@ impl std::fmt::Debug for StorageServices {
     }
 }
 
+/// `path` with the symlinks of the part that exists resolved.
+fn real_path(path: &Path) -> Result<PathBuf> {
+    for known in path.ancestors() {
+        match known.canonicalize() {
+            Ok(real) => {
+                return Ok(match path.strip_prefix(known) {
+                    Ok(rest) if rest.as_os_str().is_empty() => real,
+                    Ok(rest) => real.join(rest),
+                    Err(_) => path.to_owned(),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io("cannot resolve", known, e)),
+        }
+    }
+    Ok(path.to_owned())
+}
+
+/// Refuses a secret inside a directory whose copies would then carry it: the directories of any
+/// dataset, and the sealed keys of any holder. The configuration check compares the paths as they
+/// are written; this one follows symlinks.
+fn check_secret_places(config: &Config) -> Result<()> {
+    let mut dirs = Vec::new();
+    for d in &config.datasets {
+        for dir in [&d.journal_dir, &d.metadata_dir, &d.data_dir] {
+            dirs.push((format!("dataset \"{}\"", d.name), real_path(dir)?));
+        }
+    }
+    let mut secrets: Vec<(String, &Path)> = Vec::new();
+    let mut holders = Vec::new();
+    for h in &config.key_holders {
+        let owner = format!("key_holder \"{}\"", h.name);
+        match h.backend()? {
+            KeyHolderBackend::LocalFile { dir, kek_file } => {
+                let dir = real_path(dir)?;
+                if let Some((other, _)) = dirs
+                    .iter()
+                    .find(|(_, d)| dir.starts_with(d) || d.starts_with(&dir))
+                {
+                    return Err(invalid(format!(
+                        "{owner}: dir overlaps a directory of {other} (after following symlinks)"
+                    )));
+                }
+                holders.push((owner.clone(), dir));
+                secrets.push((format!("{owner}: kek_file"), kek_file));
+            }
+            KeyHolderBackend::OpenBao { token_file, .. } => {
+                secrets.push((format!("{owner}: token_file"), token_file));
+            }
+            _ => {}
+        }
+    }
+    for r in &config.s3 {
+        secrets.push((
+            format!("s3 \"{}\": credentials_file", r.name),
+            &r.credentials_file,
+        ));
+    }
+    dirs.append(&mut holders);
+    for (what, path) in secrets {
+        let path = real_path(path)?;
+        if let Some((owner, _)) = dirs.iter().find(|(_, d)| path.starts_with(d)) {
+            return Err(invalid(format!(
+                "{what} is inside a directory of {owner} (after following symlinks): a copy of it would carry the secret"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl StorageServices {
     /// Opens every holder and store that a dataset names. No S3 request is made: a store that is
     /// down must not keep local data from being served.
@@ -255,6 +328,7 @@ impl StorageServices {
     ///
     /// A secret file, holder or store that is refused, with its table named.
     pub fn open(config: &Config) -> Result<Self> {
+        check_secret_places(config)?;
         let mut out = Self::default();
         for d in &config.datasets {
             if let Some(name) = d.key_holder.as_ref().filter(|_| d.encrypted())
@@ -336,6 +410,7 @@ impl StorageServices {
 /// Checks the secret files and trust settings the datasets name, without creating anything or
 /// using the network (`nerofs-server check`).
 pub(crate) fn check_services(config: &Config) -> Result<()> {
+    check_secret_places(config)?;
     let mut seen: BTreeMap<&str, ()> = BTreeMap::new();
     for d in &config.datasets {
         if let Some(name) = d.key_holder.as_deref()
@@ -452,10 +527,46 @@ fn lost_keys(path: &Path) -> Error {
     ))
 }
 
+/// Prepares the holder for the first keys of dataset `id`, and notes that they are being created.
+fn begin_keys(creating: &Path, id: DatasetId, holder: &dyn KeyHolder) -> Result<()> {
+    let mark = format!("{id}\n");
+    let ours = exists(creating)? && read_private_file(creating, 128)? == mark;
+    let there = holder.wek_exists(id, WekEpoch::INITIAL)?;
+    if ours {
+        if there {
+            holder.destroy_wek(id, WekEpoch::INITIAL)?;
+        }
+        return Ok(());
+    }
+    if there {
+        return Err(invalid(format!(
+            "the key holder already has a key for dataset {id}, but the dataset has no metadata and no keystore. If it is being restored, restore all of its directories first; the key was not touched. For a new, empty dataset delete the file dataset-id in metadata_dir"
+        )));
+    }
+    remove_mark(creating)?;
+    create_private_file(creating, mark.as_bytes())?;
+    Ok(())
+}
+
+/// Removes a marker file durably.
+fn remove_mark(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io("cannot remove", path, e)),
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io("cannot sync", dir, e))
+}
+
 /// Loads the keys of an encrypted dataset; for a `fresh` one, creates them first.
 ///
 /// Every step can be repeated after a crash, because nothing is encrypted before all of them are
-/// done. For a dataset that has data, a missing key is an error and nothing is created.
+/// done. For a dataset that has data, a missing key is an error and nothing is created. A dataset
+/// can also look new because only part of it was restored; a wrapping key that this function did
+/// not make itself is therefore never replaced.
 pub(crate) fn open_crypto(
     metadata_dir: &Path,
     id: DatasetId,
@@ -467,25 +578,19 @@ pub(crate) fn open_crypto(
     if !exists(&file)? && !fresh {
         return Err(lost_keys(&file));
     }
+    let creating = metadata_dir.join(CREATING_KEYS_FILE);
     private_dir(&dir)?;
     let domain = root_domain(&dir, fresh)?;
     let mut store = if exists(&file)? {
         FlatKeyStore::open(id, &dir, holder)?
     } else {
-        let init = || FlatKeyStore::init(id, holder, &dir, &mut OsRng);
-        match init() {
-            // A crash after the holder made the wrapping key and before the store was written.
-            // The dataset is fresh, so that key protects nothing.
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                holder.destroy_wek(id, WekEpoch::INITIAL)?;
-                init()?
-            }
-            other => other?,
-        }
+        begin_keys(&creating, id, holder)?;
+        FlatKeyStore::init(id, holder, &dir, &mut OsRng)?
     };
     if fresh && !store.has_live_domain(domain) {
         store.create_domain(domain, holder, &mut OsRng)?;
     }
+    remove_mark(&creating)?;
     let dataset_key = store.unwrap_dataset_key(holder)?;
     let domain_key = store.unwrap_domain_key(domain, holder)?;
     Ok(Arc::new(DatasetCrypto::new_single_domain(
@@ -652,5 +757,107 @@ mod s3 {
     pub(super) fn open(cfg: &S3RemoteConfig) -> Result<SharedRemote> {
         check(cfg)?;
         Err(Error::new(ErrorKind::Unsupported, "no S3 support"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: DatasetId = DatasetId::from_bytes([7; 16]);
+
+    struct Dirs {
+        root: tempfile::TempDir,
+        holder: LocalSealedKeyHolder,
+    }
+
+    impl Dirs {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let keys = root.path().join("keys");
+            for dir in [&keys, &root.path().join("m")] {
+                private_dir(dir).unwrap();
+            }
+            let holder =
+                LocalSealedKeyHolder::open(&keys, SecretKey::from_bytes([1; KEY_LEN])).unwrap();
+            Self { root, holder }
+        }
+
+        fn metadata(&self) -> PathBuf {
+            self.root.path().join("m")
+        }
+
+        fn open(&self, fresh: bool) -> Result<Arc<DatasetCrypto>> {
+            open_crypto(&self.metadata(), ID, &self.holder, fresh)
+        }
+    }
+
+    #[test]
+    fn a_first_start_that_was_interrupted_is_repeated() {
+        let mark = format!("{ID}\n");
+        // Interrupted before and after the holder made the wrapping key.
+        for made in [false, true] {
+            let d = Dirs::new();
+            create_private_file(&d.metadata().join(CREATING_KEYS_FILE), mark.as_bytes()).unwrap();
+            if made {
+                d.holder
+                    .create_wek(ID, WekEpoch::INITIAL, &mut OsRng)
+                    .unwrap();
+            }
+            d.open(true).unwrap();
+            assert!(!exists(&d.metadata().join(CREATING_KEYS_FILE)).unwrap());
+            // Interrupted after the store was complete, and a normal start.
+            create_private_file(&d.metadata().join(CREATING_KEYS_FILE), mark.as_bytes()).unwrap();
+            d.open(true).unwrap();
+            d.open(false).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_wrapping_key_of_another_attempt_is_never_replaced() {
+        let d = Dirs::new();
+        d.open(true).unwrap();
+        let keystore = d.metadata().join(KEYSTORE_DIR);
+        let saved = d.root.path().join("saved");
+        std::fs::rename(&keystore, &saved).unwrap();
+        // The marker of another dataset does not count either.
+        for foreign_mark in [false, true] {
+            if foreign_mark {
+                let other = format!("{}\n", DatasetId::from_bytes([8; 16]));
+                create_private_file(&d.metadata().join(CREATING_KEYS_FILE), other.as_bytes())
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                assert_eq!(d.open(true).unwrap_err().kind(), ErrorKind::InvalidConfig);
+            }
+        }
+        std::fs::remove_dir_all(&keystore).unwrap();
+        std::fs::rename(&saved, &keystore).unwrap();
+        d.open(false).unwrap();
+    }
+
+    #[test]
+    fn a_secret_behind_a_symlink_into_a_dataset_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let p = |n: &str| root.path().join(n);
+        std::fs::create_dir(p("m")).unwrap();
+        std::fs::create_dir(p("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(p("m"), p("link")).unwrap();
+        let check = |kek: PathBuf, dir: PathBuf| {
+            let text = format!(
+                "config_version = 2\n[[dataset]]\nname = \"tank\"\nmode = \"object\"\nencryption = true\nkey_holder = \"k\"\n\
+                 local_capacity_gib = 1\njournal_dir = {:?}\nmetadata_dir = {:?}\ndata_dir = {:?}\n\
+                 [[key_holder]]\nname = \"k\"\nkind = \"local-file\"\ndir = {dir:?}\nkek_file = {kek:?}\n",
+                p("j"),
+                p("m"),
+                p("d"),
+            );
+            check_secret_places(&Config::from_toml_str(&text).unwrap())
+        };
+        check(p("elsewhere/kek"), p("keys")).unwrap();
+        check(p("link/kek"), p("keys")).unwrap_err();
+        check(p("elsewhere/kek"), p("link/keys")).unwrap_err();
+        std::os::unix::fs::symlink(p("elsewhere"), p("keys2")).unwrap();
+        check(p("elsewhere/kek"), p("keys2")).unwrap_err();
     }
 }

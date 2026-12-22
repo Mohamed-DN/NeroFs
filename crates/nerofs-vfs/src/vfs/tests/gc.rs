@@ -36,6 +36,7 @@ use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectC
 
 use super::{DATASET, dyn_clock, manual_options};
 use crate::crypto::DatasetCrypto;
+use crate::data::DataStore;
 use crate::data_object::ObjectData;
 use crate::record::{self, Record};
 use crate::vfs::{Vfs, VfsOptions};
@@ -1063,4 +1064,282 @@ fn gc_beside_writers_never_deletes_a_chunk_that_came_back() {
         assert_eq!(read_all(&v, ino, want.len()), want);
     }
     v.close().unwrap();
+}
+
+// Findings of the WP-2.2c review: one failure must not stop, or undo, unrelated work.
+
+fn no_grace() -> GcPolicy {
+    GcPolicy {
+        grace_period: Duration::ZERO,
+        ..GcPolicy::default()
+    }
+}
+
+fn file<S: DataStore>(
+    vfs: &Vfs<MemEngine, SimDir, S>,
+    name: &str,
+    byte: u8,
+    len: usize,
+) -> InodeId {
+    let f = vfs.create(&root(), ROOT, name.as_bytes(), 0o644).unwrap();
+    let data = vec![byte; len];
+    vfs.write(&root(), f.ino, 0, &data, Durability::LocalDurable)
+        .unwrap();
+    f.ino
+}
+
+/// One uploaded pack that is worth compacting, with the file `keep`, and eight uploaded dead ones.
+fn mostly_dead(vfs: &GcVfs) -> InodeId {
+    let keep = file(vfs, "keep", 1, 1024);
+    file(vfs, "drop", 2, 32 << 10);
+    vfs.drain_remote().unwrap();
+    for i in 0..8 {
+        file(vfs, &format!("other{i}"), 3, 60 << 10);
+        vfs.drain_remote().unwrap();
+    }
+    vfs.unlink(&root(), ROOT, b"drop").unwrap();
+    for i in 0..8 {
+        vfs.unlink(&root(), ROOT, format!("other{i}").as_bytes())
+            .unwrap();
+    }
+    keep
+}
+
+/// Flips a byte in the body of the only chunk of `ino`.
+fn damage(stack: &GcStack, data: &ObjectData<SimObject>, pack: u64, ino: InodeId) {
+    let addrs = data.inode_chunk_addresses(ino).unwrap();
+    let env = data
+        .tier()
+        .get_chunk(*addrs.iter().next().unwrap())
+        .unwrap();
+    let bytes = stack.pack_backend.read_pack(pack).unwrap();
+    let at = bytes.windows(env.len()).position(|w| w == env).unwrap();
+    stack
+        .pack_backend
+        .corrupt_pack_byte(pack, at + env.len() / 2, 1)
+        .unwrap();
+}
+
+#[test]
+fn a_replacement_uploaded_twice_is_not_deleted_as_an_orphan() {
+    let stack = GcStack::new(DATASET);
+    let crypto = make_crypto(DATASET, 1);
+    let (vfs, _, _) = stack.open(Some(Arc::clone(&crypto))).unwrap();
+    let keep = file(&vfs, "keep", 1, 1024);
+    file(&vfs, "drop", 2, 32 << 10);
+    vfs.drain_remote().unwrap();
+    vfs.unlink(&root(), ROOT, b"drop").unwrap();
+    // The store keeps the replacement, but the answer is lost, and then the server restarts.
+    stack.remote.queue_put_fault(RemoteFault::LostAck).unwrap();
+    assert_eq!(
+        vfs.run_gc(&no_grace()).unwrap_err().kind(),
+        ErrorKind::Unavailable
+    );
+    vfs.close().unwrap();
+    stack.clock.advance(Duration::from_secs(120));
+
+    let (vfs, bridge, _) = stack.open(Some(Arc::clone(&crypto))).unwrap();
+    for _ in 0..3 {
+        let r = vfs.run_gc(&no_grace()).unwrap();
+        assert_eq!(r.reconcile_missing_remote_packs, Vec::<u64>::new());
+        vfs.drain_remote().unwrap();
+    }
+    assert_eq!(bridge.catalog().pack_ids().unwrap().len(), 1);
+    let stored = stack
+        .remote
+        .list_objects(&remote_dataset_prefix(DATASET), None, 64)
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    vfs.close().unwrap();
+    // The copy alone serves the file.
+    for pid in stack.pack_backend.list_packs().unwrap() {
+        stack.pack_backend.delete_pack_raw(pid).unwrap();
+    }
+    let (vfs, _, _) = stack.open(Some(crypto)).unwrap();
+    assert_eq!(vfs.read(&root(), keep, 0, 1024).unwrap(), vec![1; 1024]);
+}
+
+#[test]
+fn a_damaged_chunk_keeps_only_its_own_pack_from_collection() {
+    let stack = GcStack::new(DATASET);
+    let (vfs, _, data) = stack.open(Some(make_crypto(DATASET, 2))).unwrap();
+    let keep = mostly_dead(&vfs);
+    // A second pack worth compacting falls in the same group as the damaged one.
+    let healthy = file(&vfs, "healthy", 4, 1024);
+    file(&vfs, "drop2", 5, 32 << 10);
+    vfs.drain_remote().unwrap();
+    vfs.unlink(&root(), ROOT, b"drop2").unwrap();
+    let first = stack.pack_backend.list_packs().unwrap()[0];
+    damage(&stack, &data, first, keep);
+
+    assert_eq!(
+        vfs.run_gc(&no_grace()).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+    let left = stack.pack_backend.list_packs().unwrap();
+    assert!(
+        left.contains(&first),
+        "the damaged pack is evidence: {left:?}"
+    );
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(data.tier().used_bytes().unwrap() < 40 << 10);
+    assert_eq!(vfs.read(&root(), healthy, 0, 1024).unwrap(), vec![4; 1024]);
+    // The remote copy still serves the damaged one.
+    assert_eq!(vfs.read(&root(), keep, 0, 1024).unwrap(), vec![1; 1024]);
+    assert!(vfs.failures().is_empty());
+}
+
+#[test]
+fn local_space_is_freed_while_uploads_fail() {
+    let stack = GcStack::new(DATASET);
+    let (vfs, _, data) = stack.open(Some(make_crypto(DATASET, 3))).unwrap();
+    let keep = mostly_dead(&vfs);
+    assert!(data.tier().used_bytes().unwrap() > 400 << 10);
+    // The listing works, the upload of the compacted pack does not.
+    stack.remote.queue_put_fault(RemoteFault::Timeout).unwrap();
+    assert_eq!(
+        vfs.run_gc(&no_grace()).unwrap_err().kind(),
+        ErrorKind::Unavailable
+    );
+    assert_eq!(stack.pack_backend.list_packs().unwrap().len(), 1);
+    assert_eq!(vfs.read(&root(), keep, 0, 1024).unwrap(), vec![1; 1024]);
+}
+
+#[test]
+fn a_damaged_pack_does_not_keep_later_packs_from_the_store() {
+    let stack = GcStack::new(DATASET);
+    let (vfs, bridge, data) = stack.open(Some(make_crypto(DATASET, 4))).unwrap();
+    let mut inos = Vec::new();
+    for i in 0..6 {
+        inos.push(file(&vfs, &format!("f{i}"), i, 4 << 10));
+        vfs.checkpoint().unwrap();
+    }
+    let ids = stack.pack_backend.list_packs().unwrap();
+    assert_eq!(ids.len(), 6);
+    damage(&stack, &data, ids[2], inos[2]);
+    let before = vfs.drained_lsn().unwrap();
+    for _ in 0..2 {
+        assert_eq!(vfs.drain_remote().unwrap_err().kind(), ErrorKind::Corrupt);
+        let mut want = ids.clone();
+        want.remove(2);
+        assert_eq!(bridge.catalog().pack_ids().unwrap(), want);
+        // Not everything is in the store, so nothing may count as `remote-durable`.
+        assert_eq!(vfs.drained_lsn().unwrap(), before);
+    }
+}
+
+/// Packs whose range reads by the thread `reader` wait between the lookup and the read, and whose
+/// disk can be full.
+#[derive(Debug, Clone)]
+struct HeldPacks {
+    inner: SimObject,
+    /// The reader arrives here, and again to go on.
+    gate: Arc<std::sync::Barrier>,
+    held: Arc<std::sync::atomic::AtomicBool>,
+    full: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HeldPacks {
+    fn new(stack: &GcStack) -> Self {
+        Self {
+            inner: stack.pack_backend.clone(),
+            gate: Arc::new(std::sync::Barrier::new(2)),
+            held: Arc::default(),
+            full: Arc::default(),
+        }
+    }
+
+    fn open(&self, stack: &GcStack) -> Vfs<MemEngine, SimDir, ObjectData<Self>> {
+        let tier = LocalTier::open(self.clone(), DATASET, 64 << 20, 64 << 10).unwrap();
+        let data = ObjectData::new(tier, DATASET, None, stack.policy, 64 << 20);
+        Vfs::open(
+            Arc::clone(&stack.engine),
+            stack.dir.clone(),
+            Arc::new(data),
+            DATASET,
+            dyn_clock(&stack.clock),
+            manual_options(),
+        )
+        .unwrap()
+    }
+}
+
+impl PackBackend for HeldPacks {
+    fn list_packs(&self) -> nerofs_core::Result<Vec<u64>> {
+        self.inner.list_packs()
+    }
+    fn write_pack(&self, id: u64, bytes: &[u8]) -> nerofs_core::Result<()> {
+        if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(nerofs_core::Error::new(ErrorKind::NoSpace, "disk full"));
+        }
+        self.inner.write_pack(id, bytes)
+    }
+    fn read_pack(&self, id: u64) -> nerofs_core::Result<Vec<u8>> {
+        self.inner.read_pack(id)
+    }
+    fn read_pack_range(&self, id: u64, at: u64, len: usize) -> nerofs_core::Result<Vec<u8>> {
+        if thread::current().name() == Some("reader")
+            && !self.held.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.gate.wait();
+            self.gate.wait();
+        }
+        self.inner.read_pack_range(id, at, len)
+    }
+    fn remove_pack(&self, id: u64) -> nerofs_core::Result<()> {
+        self.inner.remove_pack(id)
+    }
+    fn sync_pack(&self, id: u64) -> nerofs_core::Result<()> {
+        self.inner.sync_pack(id)
+    }
+    fn sync_dir(&self) -> nerofs_core::Result<()> {
+        self.inner.sync_dir()
+    }
+}
+
+#[test]
+fn a_read_overtaken_by_compaction_finds_the_moved_chunk() {
+    let stack = GcStack::new(DATASET);
+    let packs = HeldPacks::new(&stack);
+    let vfs = packs.open(&stack);
+    let keep = file(&vfs, "keep", 7, 4096);
+    file(&vfs, "drop", 9, 40 << 10);
+    vfs.checkpoint().unwrap();
+    vfs.unlink(&root(), ROOT, b"drop").unwrap();
+    vfs.checkpoint().unwrap();
+    thread::scope(|s| {
+        let read = thread::Builder::new()
+            .name("reader".to_owned())
+            .spawn_scoped(s, || vfs.read(&root(), keep, 0, 4096))
+            .unwrap();
+        packs.gate.wait();
+        let r = vfs.run_gc(&GcPolicy::default()).unwrap();
+        packs.gate.wait();
+        assert_eq!(r.compacted_source_packs_removed, 1);
+        assert_eq!(read.join().unwrap().unwrap(), vec![7; 4096]);
+    });
+}
+
+#[test]
+fn a_full_disk_during_compaction_does_not_stop_the_dataset() {
+    let stack = GcStack::new(DATASET);
+    let packs = HeldPacks::new(&stack);
+    let vfs = packs.open(&stack);
+    let keep = file(&vfs, "keep", 1, 1024);
+    file(&vfs, "drop", 2, 32 << 10);
+    vfs.checkpoint().unwrap();
+    vfs.unlink(&root(), ROOT, b"drop").unwrap();
+    vfs.checkpoint().unwrap();
+    packs.full.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        vfs.run_gc(&no_grace()).unwrap_err().kind(),
+        ErrorKind::NoSpace
+    );
+    packs.full.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(vfs.failures().is_empty());
+    let next = file(&vfs, "next", 3, 100);
+    vfs.checkpoint().unwrap();
+    assert_eq!(vfs.run_gc(&no_grace()).unwrap().compacted_packs_created, 1);
+    assert_eq!(vfs.read(&root(), keep, 0, 1024).unwrap(), vec![1; 1024]);
+    assert_eq!(vfs.read(&root(), next, 0, 100).unwrap(), vec![3; 100]);
 }

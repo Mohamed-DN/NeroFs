@@ -34,7 +34,9 @@ use nerofs_journal::journal::SEGMENT_SUFFIX;
 use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::redb_engine::{self, RedbBackend};
-use nerofs_metadata::schema::{InodeRecord, PREFIX_INODE, SemanticProfile, format_key};
+use nerofs_metadata::schema::{
+    InodeRecord, PREFIX_INODE, PREFIX_MANIFEST, SemanticProfile, format_key,
+};
 use nerofs_nfs::export::CREATE_VERIFIER_LEN;
 use nerofs_nfs::handle::{HandleKeys, KEY_FILE_NAME, load_keys, load_or_create_keys};
 use nerofs_nfs::secure_file::{
@@ -485,9 +487,49 @@ fn is_fresh(engine: &RealEngine, journal_dir: &Path) -> Result<bool> {
     if engine.read()?.get(&format_key())?.is_some() {
         return Ok(false);
     }
-    let mut entries =
-        std::fs::read_dir(journal_dir).map_err(|e| io_error("cannot list", journal_dir, e))?;
-    Ok(entries.next().is_none())
+    Ok(!has_entry(journal_dir, |n| n.ends_with(SEGMENT_SUFFIX))?)
+}
+
+/// Refuses a dataset that looks new although it was open before: its metadata and journal are
+/// lost, or not restored yet. Going on would start an empty dataset in its place.
+fn check_not_partial(cfg: &DatasetConfig) -> Result<()> {
+    for path in [
+        cfg.metadata_dir.join(DATA_MARKED_FILE),
+        cfg.data_dir.join(DATA_OWNER_FILE),
+    ] {
+        if exists(&path)? {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                format!(
+                    "the dataset has neither metadata nor a journal, but {} says that it was in use: \
+                     restore metadata_dir and journal_dir, or use new directories for a new dataset",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to open the data of an object-mode dataset as a native one when the file that names the
+/// data plane is lost.
+fn check_not_object(cfg: &DatasetConfig, engine: &RealEngine) -> Result<()> {
+    let manifests = engine.read()?.range(
+        Bound::Included(&[PREFIX_MANIFEST]),
+        Bound::Excluded(&[PREFIX_MANIFEST + 1]),
+        1,
+    )?;
+    if manifests.is_empty() && !has_entry(&cfg.data_dir, |n| n.ends_with(PACK_SUFFIX))? {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::InvalidConfig,
+        format!(
+            "the dataset was created with mode = \"object\" (its file {} in metadata_dir is \
+             lost); set that mode and restore the file, which holds the one word object",
+            storage::DATA_PLANE_FILE
+        ),
+    ))
 }
 
 impl OpenDataset {
@@ -555,8 +597,12 @@ impl OpenDataset {
         let engine = Arc::new(redb_engine::open(&cfg.metadata_dir)?);
         let fresh = is_fresh(&engine, &cfg.journal_dir)?;
         let object = cfg.mode == DataMode::Object;
+        if object && fresh {
+            check_not_partial(cfg)?;
+        }
         storage::pin_data_plane(&cfg.metadata_dir, object, fresh)?;
         if !object {
+            check_not_object(cfg, &engine)?;
             check_data_present(cfg, &engine)?;
         }
         let options = VfsOptions {

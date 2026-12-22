@@ -7,7 +7,7 @@
 //! verification, optional local hydration, and sequential prefetch (`WP-2.2a`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use nerofs_core::crypto::{chunk_address, ct_eq};
@@ -323,6 +323,31 @@ impl RemoteCatalog {
 pub const DRAIN_BATCH_PACKS: usize = 64;
 /// Chunks after which a batch ends (44 bytes each in the record; the journal limit is 16 MiB).
 pub const DRAIN_BATCH_CHUNKS: usize = 64 * 1024;
+/// Time after which a batch ends, so that what a slow line has uploaded is committed.
+const DRAIN_BATCH_TIME: Duration = Duration::from_secs(60);
+
+/// What one [`RemoteBridge::drain_sealed_packs`] call did.
+#[derive(Debug)]
+pub struct DrainBatch<P = DrainedPack> {
+    /// Uploaded and verified packs, in the order of their ids. The caller commits them also when
+    /// there is an `error`.
+    pub packs: Vec<P>,
+    /// The batch ended at a limit; another call continues.
+    pub more: bool,
+    /// The first failure. A damaged or refused pack is skipped and later packs still go up; when
+    /// the store is unavailable the batch ends.
+    pub error: Option<Error>,
+}
+impl<P> Default for DrainBatch<P> {
+    fn default() -> Self {
+        Self {
+            packs: Vec::new(),
+            more: false,
+            error: None,
+        }
+    }
+}
+
 /// Keys a listing may return beyond the packs the catalog knows, before it is given up: a store
 /// must not be able to keep a pass running, or its memory growing, for ever.
 const MAX_UNKNOWN_KEYS: usize = 1 << 20;
@@ -408,14 +433,11 @@ impl RemoteBridge {
     }
 
     /// Acquires the per-remote serialization lock for GC, drain, reconcile, or purge (`WP-2.2b`).
-    ///
-    /// # Errors
-    ///
-    /// Lock poison errors.
-    pub fn lock_remote_ops(&self) -> Result<MutexGuard<'_, ()>> {
+    /// It guards no data, so a panic of another dataset's thread does not spoil it.
+    pub fn lock_remote_ops(&self) -> MutexGuard<'_, ()> {
         self.remote_op_lock
             .lock()
-            .map_err(|_| Error::new(ErrorKind::Io, "RemoteBridge remote_op_lock poisoned"))
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Loads persisted remote pack metadata from the metadata engine at open.
@@ -568,7 +590,7 @@ impl RemoteBridge {
     }
 
     /// Uploads the next batch of sealed local packs not yet committed in [`RemoteCatalog`], at
-    /// most [`DRAIN_BATCH_PACKS`]. An empty result means that nothing is left.
+    /// most [`DRAIN_BATCH_PACKS`] and for about a minute.
     ///
     /// Enforces `INV-5`: uploads `NFRO`, handles `AlreadyExists` (from an earlier lost ack), and
     /// verifies both `HEAD` size and `NFRO` footer hash/pack_hash/identity strictly before adding
@@ -577,22 +599,20 @@ impl RemoteBridge {
     ///
     /// # Errors
     ///
-    /// `Unavailable` if the remote tier is offline or suffers a transient upload/verify failure;
-    /// `Corrupt` if a local chunk is damaged, or if remote verification detects a mismatch or
-    /// rollback.
+    /// Lock poison errors. A failed upload is in [`DrainBatch::error`]: `Unavailable` if the remote
+    /// tier is offline or suffers a transient upload/verify failure; `Corrupt` if a local chunk is
+    /// damaged, or if remote verification detects a mismatch or rollback.
     pub fn drain_sealed_packs<B: PackBackend>(
         &self,
         local: &LocalTier<B>,
         dataset_id: DatasetId,
-    ) -> Result<Vec<DrainedPack>> {
+    ) -> Result<DrainBatch> {
         let mut summaries = local.pack_summaries()?;
         summaries.sort_unstable_by_key(|s| s.pack_id);
-        let mut drained = Vec::new();
+        let mut batch = DrainBatch::default();
         let mut chunks = 0usize;
+        let started = self.health.clock.monotonic();
         for summary in summaries {
-            if drained.len() >= DRAIN_BATCH_PACKS || chunks >= DRAIN_BATCH_CHUNKS {
-                break;
-            }
             let pid = summary.pack_id;
             if self.catalog.contains_pack(pid)? {
                 continue;
@@ -610,15 +630,42 @@ impl RemoteBridge {
                     continue;
                 }
             }
-            let pack_bytes = local.read_raw_pack(pid)?;
-            let rec = self.upload_and_verify_pack(dataset_id, pid, &pack_bytes)?;
+            let taken = self
+                .health
+                .clock
+                .monotonic()
+                .saturating_duration_since(started);
+            if batch.packs.len() >= DRAIN_BATCH_PACKS
+                || chunks >= DRAIN_BATCH_CHUNKS
+                || (taken >= DRAIN_BATCH_TIME && !batch.packs.is_empty())
+            {
+                batch.more = true;
+                break;
+            }
+            let uploaded = local
+                .read_raw_pack(pid)
+                .and_then(|bytes| self.upload_and_verify_pack(dataset_id, pid, &bytes));
+            let rec = match uploaded {
+                Ok(rec) => rec,
+                Err(e) => {
+                    let offline = e.kind() == ErrorKind::Unavailable;
+                    batch.error.get_or_insert_with(|| {
+                        Error::new(e.kind(), format!("pack {pid:016x}: {}", e.message()))
+                            .with_source(e)
+                    });
+                    if offline {
+                        break;
+                    }
+                    continue;
+                }
+            };
             // INV-5: do NOT insert into `self.catalog` here — the caller MUST commit these packs
             // via `Record::RemoteCommit` and then call `commit_catalog` so a partial failure can
             // never skip an uncommitted pack on retry.
             chunks = chunks.saturating_add(rec.chunks.len());
-            drained.push(rec);
+            batch.packs.push(rec);
         }
-        Ok(drained)
+        Ok(batch)
     }
 
     /// Fetches one chunk envelope from `local`, `cache`, or `remote` (ranged read + `INV-6`
@@ -867,8 +914,10 @@ impl RemoteBridge {
         let mut seen_committed = BTreeSet::new();
         let mut orphans = Vec::new();
         let mut unrecognized_keys = Vec::new();
+        let mut highest_pack_id = 0;
         self.for_each_object(&prefix, committed.len(), |meta| {
             if let Some(pid) = parse_remote_object_key(dataset_id, &meta.key) {
+                highest_pack_id = highest_pack_id.max(pid);
                 if committed.contains(&pid) {
                     seen_committed.insert(pid);
                 } else if !pinned_packs.contains(&pid) {
@@ -888,6 +937,7 @@ impl RemoteBridge {
             orphans,
             missing_committed_packs,
             unrecognized_keys,
+            highest_pack_id,
         })
     }
 
