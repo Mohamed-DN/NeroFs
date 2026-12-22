@@ -109,8 +109,19 @@ where
             report.compacted_packs_created = 1;
             let mut old_remote_ids: Vec<u64> = Vec::new();
             if let Some(ref rb) = remote {
+                // An equal pack id does not prove equal contents: retire a remote pack only if every
+                // live chunk it holds was in the compacted sources, and so is in the new pack (INV-7).
+                let copied: BTreeSet<_> = summaries
+                    .iter()
+                    .filter(|s| compacted.source_pack_ids.contains(&s.pack_id))
+                    .flat_map(|s| s.chunks.iter().map(|&(addr, _)| addr))
+                    .collect();
                 for &pid in &compacted.source_pack_ids {
-                    if rb.catalog().contains_pack(pid)? {
+                    if let Some(p) = rb.catalog().get_pack(pid)?
+                        && p.chunks
+                            .iter()
+                            .all(|(addr, _, _)| copied.contains(addr) || !mark_set.contains(addr))
+                    {
                         old_remote_ids.push(pid);
                     }
                 }

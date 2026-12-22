@@ -22,11 +22,12 @@ use std::sync::Arc;
 use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
 use nerofs_metadata::schema::{
     CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord, XattrValue,
-    alloc_key, casefold_key, checkpoint_key, cookie_key, dirent_key, domain_key, drained_key,
-    encode_data_lsn, encode_drained_lsn, encode_limit, encrypted_casefold_key,
+    acl_key, alloc_key, casefold_key, checkpoint_key, cookie_key, dirent_key, domain_key,
+    drained_key, encode_data_lsn, encode_drained_lsn, encode_limit, encrypted_casefold_key,
     encrypted_dirent_key, encrypted_xattr_key, fold_name_bytes, format_key, inode_key,
     open_domain_name, open_domain_symlink, open_meta_value, orphan_key, profile_key,
     remote_pack_key, seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
@@ -34,7 +35,7 @@ use nerofs_metadata::schema::{
 };
 
 use crate::crypto::DatasetCrypto;
-use crate::record::{self, EngineEffect, Record};
+use crate::record::{self, CreateAclKind, EngineEffect, Record};
 
 /// One data effect of a record, borrowing the record's bytes (mirrors
 /// [`record::effects`]`(..).data`, without copying WRITE data).
@@ -68,6 +69,9 @@ impl DataOp<'_> {
 pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
     match r {
         Record::Create(e) => vec![DataOp::Create(e.child)],
+        Record::CreateWithAcl(e) if e.kind == CreateAclKind::Create => {
+            vec![DataOp::Create(e.entry.child)]
+        }
         // A regular file's host file goes with its last name (R-MB3-23); a survivor keeps it.
         Record::Unlink(e) if e.survivor.is_none() && e.victim_type == FileType::Regular => {
             vec![DataOp::Remove(e.victim)]
@@ -86,6 +90,9 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
             _ => Vec::new(),
         },
         Record::Setattr(e) if e.size_changed => vec![DataOp::Truncate(e.id, e.inode.size)],
+        Record::SetattrAcl(e) if e.attrs.size_changed => {
+            vec![DataOp::Truncate(e.attrs.id, e.attrs.inode.size)]
+        }
         Record::Write(e) => vec![DataOp::Write(e.id, e.offset, &e.data)],
         Record::PunchHole(e) => vec![DataOp::PunchHole(e.id, e.offset, e.len)],
         Record::Init { .. }
@@ -101,6 +108,10 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
         | Record::Setattr(_)
         | Record::SetXattr(_)
         | Record::RemoveXattr(_)
+        | Record::SetAcl(_)
+        | Record::DeleteAcl(_)
+        | Record::SetattrAcl(_)
+        | Record::CreateWithAcl(_)
         | Record::RemoteCommit(_)
         | Record::RemoteGc(_) => Vec::new(),
     }
@@ -222,6 +233,19 @@ pub(crate) fn effect_kvs(
         }
         // Range delete handled inside `apply::apply_kvs_with_effects` on the write txn.
         EngineEffect::DeleteAllXattrs(_) => Vec::new(),
+        EngineEffect::PutAcl(ino, acl) => {
+            let key = acl_key(*ino);
+            let plain = acl.encode()?;
+            let val = if let Some(c) = crypto {
+                c.with_rng(|rng| {
+                    seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &plain, rng)
+                })?
+            } else {
+                plain
+            };
+            vec![(key, Some(val))]
+        }
+        EngineEffect::DeleteAcl(ino) => vec![(acl_key(*ino), None)],
         EngineEffect::PutOrphan(ino) => vec![(orphan_key(*ino), Some(Vec::new()))],
         EngineEffect::DeleteOrphan(ino) => vec![(orphan_key(*ino), None)],
         EngineEffect::PutInode(id, v) => {
@@ -396,6 +420,7 @@ pub(crate) fn charged(record: &Record, payload_len: usize) -> u64 {
             EngineEffect::PutXattr { name, value, .. } => {
                 (name.len() as u64).saturating_add(value.len() as u64)
             }
+            EngineEffect::PutAcl(_, acl) => acl.encode().map_or(0, |v| v.len() as u64),
             _ => 0,
         })
         .sum();
@@ -630,6 +655,25 @@ pub(crate) fn get_inode<R: ReadTxn>(
         inode.target_encrypted = false;
     }
     Ok(Some(inode))
+}
+
+/// The stored ACL of `id`, if it has one (decrypted when `crypto` is `Some`). `None` means the
+/// mode bits are authoritative (`PC-40`).
+pub(crate) fn get_acl<R: ReadTxn>(
+    r: &R,
+    id: InodeId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<Acl>> {
+    let key = acl_key(id);
+    let Some(raw) = r.get(&key)? else {
+        return Ok(None);
+    };
+    let plain = if let Some(c) = crypto {
+        open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &raw)?
+    } else {
+        raw
+    };
+    Acl::decode(&plain).map(Some)
 }
 
 /// The entry `name` of directory `parent`, if it exists.

@@ -21,7 +21,7 @@ use nerofs_metadata::schema::{
 };
 
 use super::ops::{corrupt, dir_inode, named_inode};
-use super::overlay::{decode_cookie_entry, get_dirent, get_inode};
+use super::overlay::{decode_cookie_entry, get_acl, get_dirent, get_inode};
 use super::{Attr, Vfs, perm};
 use crate::data::DataStore;
 use crate::record::Record;
@@ -84,7 +84,14 @@ where
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
             let d = dir_inode(v, dir, crypto)?;
-            perm::require(p, &d, perm::X, "search permission denied on the directory")?;
+            let acl = get_acl(v, dir, crypto)?;
+            perm::require(
+                p,
+                &d,
+                acl.as_ref(),
+                perm::X,
+                "search permission denied on the directory",
+            )?;
             validate_name(name, NameUse::Lookup)?;
             if name == b"." {
                 return Ok(Attr::new(dir, &d));
