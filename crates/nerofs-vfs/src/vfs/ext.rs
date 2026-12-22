@@ -12,6 +12,7 @@ use nerofs_core::id::{Generation, InodeId};
 use nerofs_core::principal::Principal;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
+use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::ReadTxn;
 use nerofs_metadata::schema::{
     FileType, InodeRecord, MAX_XATTR_TOTAL_PER_INODE, MAX_XATTR_VALUE_LEN, Mode, NameUse,
@@ -21,9 +22,10 @@ use nerofs_metadata::schema::{
 };
 
 use super::ops::{
-    bump, check_data_file, corrupt, dir_inode, map_state_conflict, next_cookie, stale, touch_dir,
+    bump, check_data_file, corrupt, creation_record, dir_inode, map_state_conflict, next_cookie,
+    stale, touch_dir,
 };
-use super::overlay::{get_inode, resolve_dirent};
+use super::overlay::{get_acl, get_inode, resolve_dirent};
 use super::{Attr, Vfs, perm};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
@@ -170,7 +172,7 @@ fn range_bounds(b: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> (Bound<&[u8]>, Bound<&[
     (s, e)
 }
 
-fn require_xattr_write_rights(p: &Principal, inode: &InodeRecord) -> Result<()> {
+fn require_xattr_write_rights(p: &Principal, inode: &InodeRecord, acl: Option<&Acl>) -> Result<()> {
     if inode.file_type == FileType::Symlink {
         if !perm::owner_or_root(p, inode) {
             return Err(Error::new(
@@ -180,9 +182,10 @@ fn require_xattr_write_rights(p: &Principal, inode: &InodeRecord) -> Result<()> 
         }
         Ok(())
     } else {
-        perm::require(
+        perm::require_xattr(
             p,
             inode,
+            acl,
             perm::W,
             "write permission denied for xattr mutation",
         )
@@ -234,11 +237,13 @@ where
         let attr = {
             let mut lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();
-            let parent = self.with_view(|v| {
+            let (parent, parent_acl) = self.with_view(|v| {
                 let parent = dir_inode(v, dir, crypto)?;
+                let parent_acl = get_acl(v, dir, crypto)?;
                 perm::require(
                     p,
                     &parent,
+                    parent_acl.as_ref(),
                     perm::X,
                     "search permission denied on the directory",
                 )?;
@@ -266,13 +271,14 @@ where
                 {
                     return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
                 }
-                perm::require(
+                perm::require_add(
                     p,
                     &parent,
-                    perm::W | perm::X,
+                    parent_acl.as_ref(),
+                    kind.to_file_type(),
                     "write permission denied on the directory",
                 )?;
-                Ok(parent)
+                Ok((parent, parent_acl))
             })?;
             let id = self.alloc_id(&mut lock)?;
             let now = self.inner.clock.now();
@@ -306,17 +312,15 @@ where
             let mut parent_inode = parent;
             touch_dir(&mut parent_inode, now, 1, 0)?;
             let cookie = next_cookie(&parent_inode)?;
-            self.log(
-                &lock,
-                Record::Mknod(NewEntry {
-                    parent: dir,
-                    name: name.to_vec(),
-                    child: id,
-                    child_inode: child.clone(),
-                    parent_inode,
-                    cookie,
-                }),
-            )?;
+            let entry = NewEntry {
+                parent: dir,
+                name: name.to_vec(),
+                child: id,
+                child_inode: child.clone(),
+                parent_inode,
+                cookie,
+            };
+            self.log(&lock, creation_record(entry, parent_acl.as_ref())?)?;
             Attr::new(id, &child)
         };
         self.make_durable()?;
@@ -353,7 +357,8 @@ where
                 if inode.nlink == 0 || v.get(&orphan_key(ino))?.is_some() {
                     return Err(stale(ino));
                 }
-                require_xattr_write_rights(p, &inode)?;
+                let acl = get_acl(v, ino, crypto)?;
+                require_xattr_write_rights(p, &inode, acl.as_ref())?;
                 let target_key = xattr_storage_key(ino, &inode, ns, &canon_name, crypto)?;
                 let range = xattr_range(ino);
                 let (s, e) = range_bounds(&range);
@@ -433,7 +438,14 @@ where
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
             let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
-            perm::require(p, &inode, perm::R, "read permission denied for getxattr")?;
+            let acl = get_acl(v, ino, crypto)?;
+            perm::require_xattr(
+                p,
+                &inode,
+                acl.as_ref(),
+                perm::R,
+                "read permission denied for getxattr",
+            )?;
             let key = xattr_storage_key(ino, &inode, ns, &canon_name, crypto)?;
             let raw = v
                 .get(&key)?
@@ -464,7 +476,14 @@ where
         let bridge_ea = self.inner.options.xattr_bridge == XattrBridge::Ea;
         self.with_view(|v| {
             let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
-            perm::require(p, &inode, perm::R, "read permission denied for listxattr")?;
+            let acl = get_acl(v, ino, crypto)?;
+            perm::require_xattr(
+                p,
+                &inode,
+                acl.as_ref(),
+                perm::R,
+                "read permission denied for listxattr",
+            )?;
             let range = xattr_range(ino);
             let (s, e) = range_bounds(&range);
             let rows = v.range(s, e, MAX_XATTR_COUNT_PER_INODE.saturating_add(1))?;
@@ -512,7 +531,8 @@ where
                 if inode.nlink == 0 || v.get(&orphan_key(ino))?.is_some() {
                     return Err(stale(ino));
                 }
-                require_xattr_write_rights(p, &inode)?;
+                let acl = get_acl(v, ino, crypto)?;
+                require_xattr_write_rights(p, &inode, acl.as_ref())?;
                 let key = xattr_storage_key(ino, &inode, ns, &canon_name, crypto)?;
                 if v.get(&key)?.is_none() {
                     return Err(Error::new(ErrorKind::NotFound, "xattr not found"));
@@ -561,7 +581,8 @@ where
             let inode = self.with_view(|v| {
                 let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
                 check_data_file(&inode, "punch_hole")?;
-                perm::require(p, &inode, perm::W, "write permission denied")?;
+                let acl = get_acl(v, ino, crypto)?;
+                perm::require(p, &inode, acl.as_ref(), perm::W, "write permission denied")?;
                 Ok(inode)
             })?;
             self.inner
@@ -622,19 +643,15 @@ where
             .ok_or_else(|| Error::new(ErrorKind::FileTooLarge, "allocate range too large"))?;
         let (attr, extended) = {
             let lock = self.begin()?;
-            let inode = self.with_view(|v| {
-                let inode =
-                    get_inode(v, ino, self.inner.crypto.as_deref())?.ok_or_else(|| stale(ino))?;
-                check_data_file(&inode, "allocate")?;
-                perm::require(p, &inode, perm::W, "write permission denied")?;
-                if end > self.max_file_size() {
-                    return Err(Error::new(
-                        ErrorKind::FileTooLarge,
-                        "allocate range exceeds maximum file size",
-                    ));
-                }
-                Ok(inode)
-            })?;
+            let (inode, acl) = self.inode_and_acl(ino)?;
+            check_data_file(&inode, "allocate")?;
+            perm::require(p, &inode, acl.as_ref(), perm::W, "write permission denied")?;
+            if end > self.max_file_size() {
+                return Err(Error::new(
+                    ErrorKind::FileTooLarge,
+                    "allocate range exceeds maximum file size",
+                ));
+            }
             if end <= inode.size {
                 (Attr::new(ino, &inode), false)
             } else {
@@ -688,9 +705,11 @@ where
         let inode = self.with_view(|v| {
             let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             check_data_file(&inode, "allocated_ranges")?;
+            let acl = get_acl(v, ino, crypto)?;
             perm::require(
                 p,
                 &inode,
+                acl.as_ref(),
                 perm::R,
                 "read permission denied for allocated_ranges",
             )?;
@@ -715,9 +734,14 @@ where
     /// Serialized under the mutation lock (`mutation -> overlay -> StateManager`) so concurrent
     /// `unlink` cannot delete the inode between liveness validation and open registration.
     ///
+    /// Every requested access is checked. `DELETE` needs the `DELETE` right of the ACL, or without an
+    /// ACL ownership or uid 0; what the parent directory would allow is not looked at. A handle
+    /// without access blocks no read, write or delete of others, whatever `share_mode` says; it still
+    /// counts as an open (`PC-7`, R-2.4c-15).
+    ///
     /// # Errors
     ///
-    /// `Stale`, `IsADirectory`, `InvalidArgument`, `PermissionDenied` (share violation or
+    /// `Stale`, `IsADirectory`, `InvalidArgument`, `PermissionDenied` (no right, share violation or
     /// delete-pending), `NoSpace`.
     pub fn open_handle(
         &self,
@@ -735,12 +759,38 @@ where
             if inode.nlink == 0 || v.get(&orphan_key(ino))?.is_some() {
                 return Err(stale(ino));
             }
+            let acl = get_acl(v, ino, crypto)?;
             if access.contains(ShareAccess::READ) {
-                perm::require(p, &inode, perm::R, "read permission denied on open")?;
+                perm::require(
+                    p,
+                    &inode,
+                    acl.as_ref(),
+                    perm::R,
+                    "read permission denied on open",
+                )?;
             }
             if access.contains(ShareAccess::WRITE) {
-                perm::require(p, &inode, perm::W, "write permission denied on open")?;
+                perm::require(
+                    p,
+                    &inode,
+                    acl.as_ref(),
+                    perm::W,
+                    "write permission denied on open",
+                )?;
             }
+            if access.contains(ShareAccess::DELETE) {
+                perm::require_delete_self(
+                    p,
+                    &inode,
+                    acl.as_ref(),
+                    "delete permission denied on open",
+                )?;
+            }
+            let share_mode = if access == ShareAccess::NONE {
+                ShareMode::ALL
+            } else {
+                share_mode
+            };
             self.inner.state.open_file(ino, owner, access, share_mode)
         })
     }
@@ -751,7 +801,8 @@ where
     ///
     /// # Errors
     ///
-    /// `NotFound` if the open id does not exist.
+    /// `NotFound` if the open id does not exist; `PermissionDenied` if it was opened without
+    /// [`ShareAccess::DELETE`].
     pub fn set_delete_pending(&self, open_id: OpenId, pending: bool) -> Result<InodeId> {
         self.inner.state.set_delete_pending(open_id, pending)
     }

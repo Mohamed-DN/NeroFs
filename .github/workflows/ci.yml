@@ -108,6 +108,7 @@ jobs:
       - run: bash scripts/check-headers.sh
       - run: bash scripts/check-unsafe.sh
       - run: bash scripts/check-crate-graph.sh
+      - run: bash scripts/check-erase-ledger.sh
       - run: shellcheck scripts/*.sh
       - run: shellcheck tools/bench/*.sh
       - run: shellcheck tools/crash/*.sh

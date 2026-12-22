@@ -1017,6 +1017,7 @@ dependencies = [
  "nerofs-security",
  "nerofs-storage",
  "nerofs-vfs",
+ "rustix",
  "tempfile",
  "tokio",
  "tracing",

@@ -5,7 +5,8 @@
 > `PRODUCT_VISION.md` (C1–C7), `UPSTREAM_CODE_ANALYSIS.md` (DittoFS v0.37.0 facts, `file:line` there).
 > Method: STRIDE per trust boundary, then one risk row per threat named in spec §11.
 > Ratings are qualitative judgements by the author, not measurements. Test IDs are **proposed names**
-> to be registered in `TESTING_STRATEGY.md`; none exists yet. External claims carry a URL or are
+> to be registered in `TESTING_STRATEGY.md`; most do not exist, and existing tests often have other names
+> (§4.0). External claims carry a URL or are
 > marked `UNVERIFIED`.
 
 ## 1. Scope, assets, attackers
@@ -128,6 +129,46 @@ Likelihood and impact: L/M/H. "Design ref" points at the section that holds the 
 "proposed" means the doc is not written yet, so the reference is a promise, not a fact.
 Residual risk is what remains **after** the mitigation works as designed.
 
+### 4.0 What the code does today (2026-12-22)
+
+A code review compared every row with the code. **Where a row below reads as if a mitigation exists and
+this table says otherwise, this table is right.** The review was done by agents of this project; it is
+not an external audit and not a certification. "Library" means the code exists and is tested, but the
+server has no configuration that uses it.
+
+| State | Rows | What to know |
+|---|---|---|
+| Built and tested | TM-AC-03, TM-AC-05 (NFS), TM-CF-01, TM-CX-01, TM-DS-03 (explicit failure), TM-MC-01, 02, 05, 07, 08, TM-MP-01, 03, 04, 06, TM-PE-01, 07, TM-PT-01, 02, 03, 07, TM-RP-01, 03, TM-SC-05, 08 | TM-MC-05: the journal header carries the dataset id, there is no instance id. TM-AC-05: `AUTH_NONE` is accepted as the anonymous user |
+| Partly built | TM-AC-01, 02, TM-CR-05, 07, 08, TM-CX-06, TM-DS-04, TM-JR-01, TM-MC-03, TM-MP-02, TM-NW-01, 02, 03, 04, TM-PA-01, 04, TM-PE-02, 04, 05, TM-PT-04, 05, TM-SC-01, 06, 07, TM-XT-01, 05 | See the notes below |
+| Library, not served | TM-CX-02, 03, TM-MC-04, TM-PA-03, TM-RP-02, TM-XT-02 | The server cannot turn on encryption, a remote tier or object mode, so **data, metadata and journal are plaintext on disk today** |
+| Not built | TM-AC-06, TM-CR-04, TM-DS-01, TM-MC-06, TM-NW-05, TM-PE-06, TM-RW-01 to 04, TM-SC-02, 03 | No Kerberos or TLS: **NFS traffic and identities are cleartext**. No audit trail of file operations and no hash chain. No quotas. No signed releases or SBOM |
+| Not applicable yet | TM-AC-04, 07, 08, 09, TM-CC-01 to 05, TM-CR-01, 02, 03, 06, TM-CX-04, 05, TM-DS-02, TM-MP-05, TM-NW-06, TM-PA-02, TM-PE-03, TM-PL-01 to 08, TM-PT-06, TM-RA-01 to 08, TM-SC-04, TM-XT-03, 04 | The component does not exist |
+
+Notes on the partly built rows:
+
+- **TM-AC-01:** there is no `decide()` step; access is the zone, the export and the permission check of the
+  VFS. `nerofs-nfs` does import the VFS.
+- **TM-AC-02:** only uid 0 and gid 0 are squashed by default; `all_squash` is an option. An export accepts
+  only reserved source ports by default (`require_reserved_port`), so an ordinary user of a trusted client
+  cannot forge a uid. Root on such a client still can.
+- **TM-CR-05, TM-CX-06:** the server process is not dumpable and secrets are redacted in debug output. Not every key
+  buffer is wiped and none is locked in memory.
+- **TM-CR-07:** handle keys are plaintext in `metadata_dir` (mode 0600), and so are backups of it.
+- **TM-CR-08:** there is no switch to skip verification; there is also no custom CA option and no lint.
+- **TM-DS-04:** a directory depth limit is not enforced on every path.
+- **TM-JR-01:** the segment tag of journal format 3 is what lets recovery trust a later record as proof.
+  Damage in the last acknowledged records with no later record after them still looks like a torn tail.
+- **TM-MC-03:** checksums exist in object mode only. In the served native mode damage by the disk is not
+  detected. There is no scrub.
+- **TM-MP-02:** memory after authentication is bounded per connection, not for the whole server.
+- **TM-NW-01, 03:** the zone comes from the peer address only, and `address` has no loopback default.
+- **TM-PA-01:** the write verifier changes at every start; the partition test named in the row does not exist.
+- **TM-PA-04:** the zone is checked when a connection opens.
+- **TM-PE-05, TM-PT-05:** rules exist in the VFS; the server configuration cannot select a profile yet.
+- **TM-SC-01:** no vendored registry.
+- **TM-SC-06, TM-SC-07:** processes, not code.
+- TM-BE-01, TM-BE-02 and TM-BE-03 appear in §3 and have no row yet.
+
 ### 4.1 Unauthorized access and authentication bypass
 
 | ID | Asset | Attacker | Attack | L | I | Mitigation (design ref) | Test that proves it | Residual risk |
@@ -159,13 +200,13 @@ Residual risk is what remains **after** the mitigation works as designed.
 
 | ID | Asset | Attacker | Attack | L | I | Mitigation (design ref) | Test | Residual |
 |---|---|---|---|---|---|---|---|---|
-| TM-PE-01 | A1 | X2 | `chmod`/`chown`/ACL set by non-owner; setuid/setgid bit abuse via SMB/NFS | M | H | ACL eval and attribute-change permission rules in VFS only; `chown` requires owner-change right per profile; setuid cleared on write by non-owner (POSIX behavior). **Implemented in MB-3 at the VFS level (R-MB3-8..12):** every VFS operation takes a `Principal` (uid, gid, supplementary gids) and applies owner, group, other classes in the Linux order, `_POSIX_CHOWN_RESTRICTED` rules for chown, chmod and utimes, the sticky bit, and clears set-uid and set-gid on a write or size change by a non-root caller and on any SETATTR that carries a uid or a gid, root included, after an explicit mode of the same call (R-MB3-25, as Linux `notify_change`); `access` answers with the same predicates; root squash stays in the NFS adapter, and the owner override is an explicit flag that only lets the inode's owner write or truncate (R-MB3-29) | `pjdfstest` chmod/chown/setuid subsets (the suite DittoFS also uses, `UPSTREAM_CODE_ANALYSIS.md` §0); `sec_acl_matrix` | Matches POSIX; no more |
-| TM-PE-02 | A1 | X2 | Admin-as-root over SMB / root squash bypass (DittoFS removed "admin-as-root over SMB" as a fix, PRODUCT_VISION C6) | M | H | Control-plane admin ≠ filesystem root; data-plane root only via an explicit `data_admin` role and audited; `root_squash` default on for NFS | `sec_admin_not_root`: admin principal over SMB/NFS gets only its ACL rights | Operator grants `data_admin` |
+| TM-PE-01 | A1 | X2 | `chmod`/`chown`/ACL set by non-owner; setuid/setgid bit abuse via SMB/NFS | M | H | ACL eval and attribute-change permission rules in VFS only; `chown` requires owner-change right per profile; setuid cleared on write by non-owner (POSIX behavior). **Implemented in MB-3 at the VFS level (R-MB3-8..12):** every VFS operation takes a `Principal` (uid, gid, supplementary gids) and applies owner, group, other classes in the Linux order, `_POSIX_CHOWN_RESTRICTED` rules for chown, chmod and utimes, the sticky bit, and clears set-uid and set-gid on a write or size change by a non-root caller and on any SETATTR that carries a uid or a gid, root included, after an explicit mode of the same call (R-MB3-25, as Linux `notify_change`); `access` answers with the same predicates; root squash stays in the NFS adapter, and the owner override is an explicit flag that only lets the inode's owner write or truncate (R-MB3-29). **ACLs (WP-2.4c):** with a stored ACL every one of these checks evaluates it; `setacl` needs ownership, uid 0 or `WRITE_ACL`, and a `WRITE_ACL` delegate cannot chmod and clears set-uid and set-gid | `pjdfstest` chmod/chown/setuid subsets (the suite DittoFS also uses, `UPSTREAM_CODE_ANALYSIS.md` §0); `sec_acl_matrix` | Matches POSIX; no more |
+| TM-PE-02 | A1 | X2 | Admin-as-root over SMB / root squash bypass (DittoFS removed "admin-as-root over SMB" as a fix, PRODUCT_VISION C6) | M | H | Control-plane admin ≠ filesystem root; data-plane root only via an explicit `data_admin` role and audited; `root_squash` default on for NFS | `sec_admin_not_root` (VFS level done in WP-2.4c: no group or SID gives a bypass, only uid 0 has one): admin principal over SMB/NFS gets only its ACL rights | Operator grants `data_admin` |
 | TM-PE-03 | A5 | X2, X4 | Edit policy/catalog via API without being admin; mass-assignment in REST handlers | M | H | RBAC check per endpoint from a table; OpenAPI schema with `additionalProperties:false`; policy edits require role and are audited | `sec_api_rbac_matrix`; schema fuzz (e.g. Schemathesis, UNVERIFIED tool choice) | Misconfigured custom roles |
 | TM-PE-04 | A1 | X2 | Take over another owner's lock/lease/delegation (owner confusion across protocols; NFSv4 clientid hijack) | L | M | State manager keys owners by `(protocol, client/session id, owner)` bound to authenticated principal; NFSv4 clientid confirmation per RFC 7530 §16.33 / 8881; SMB lease keys bound to session | `sec_lock_owner_spoof` | Protocol-level weaknesses accepted from RFCs |
 | TM-PE-05 | A1 | X2 | Bypass mandatory byte-range lock by using NFSv3, which does not check it in DittoFS (`UPSTREAM_CODE_ANALYSIS.md` §5 asymmetry; UNVERIFIED by test upstream) | M | M | All protocols call `check_io` (ARCH §4.4); NFSv3 locks are advisory per RFC 1813/NLM but a mandatory SMB lock blocks NFSv3 I/O on shares with profile `windows`/`mixed`; documented in `PROTOCOL_COMPATIBILITY.md` | `xp_mandatory_lock_nfsv3_write` (cross-protocol conformance) | Behavior differs per profile; users must read the guarantee table |
 | TM-PE-06 | A1 | X2 | Exploit local escalation: agent or server running as root with excess capabilities | M | H | Run as dedicated user, `NoNewPrivileges`, capability set only `CAP_NET_BIND_SERVICE` when <1024, seccomp filter, read-only root (`DEPLOYMENT_ARCHITECTURE.md`, proposed) | `sec_unit_hardening`: `systemd-analyze security` score gate (UNVERIFIED threshold); container runs as non-root | Kernel bugs |
-| TM-PE-07 | A1 | X2 | Permission bypass through the namespace operations MB-3 adds: a hard link gives access to a file through a directory the caller controls, a rename over a name with several links drops the other names, an exclusive-create retransmission creates or reveals a file without the directory right, a stale or wrong readdir cookie leaks or skips entries, a Phase 1 dataset or an old binary misreads the new records | M | H | Every operation checks the caller in the Linux order (R-MB3-9), `link` needs w+x on the target directory and refuses directories (it checks no right on the source inode, as knfsd; see the residual risk), `rename` and `unlink` apply the sticky rule on the entry and keep the other names (R-MB3-6), a retransmission returns the file only when the stored verifier equals the argument and the entry is a regular file (R-MB3-13), a cookie with a wrong non-zero verifier is `BadCookie` and cookies are recorded in the journal so replay is exact (R-MB3-4), the `F` stamp carries incompat bit 1 and the journal payload version is 2 so older binaries refuse the dataset (R-MB3-1) | `permission_order_per_operation`, `sticky_directory`, `rename_over_hard_link_keeps_the_other_name`, `create_exclusive_is_idempotent_and_durable_across_reopen`, `cookie_verifier_and_bad_cookie`, `phase1_stamp_and_payload_v1_are_refused`; property test `vfs_agrees_with_the_model` over 10 000 sequences with five principals; crash tests `crash_link_and_unlink_survivor_is_atomic`, `crash_symlink_is_atomic`, `crash_cookie_index_matches_dirents`; fuzz target `vfs_record_decode` | No ACLs and no set-gid directory inheritance yet (R-MB3-19); `link` checks no right on the source inode (Linux `protected_hardlinks` is applied by `linkat(2)`, not by `vfs_link`, and knfsd has none): whoever holds a handle of a file can pin it with a name in a directory they control, so the handle must be unforgeable (MB-2) and the adapter must compare the datasets of both handles (`XDEV`); an attacker with host access to the metadata engine can still edit modes (out of scope) |
+| TM-PE-07 | A1 | X2 | Permission bypass through the namespace operations MB-3 adds: a hard link gives access to a file through a directory the caller controls, a rename over a name with several links drops the other names, an exclusive-create retransmission creates or reveals a file without the directory right, a stale or wrong readdir cookie leaks or skips entries, a Phase 1 dataset or an old binary misreads the new records | M | H | Every operation checks the caller in the Linux order (R-MB3-9), `link` needs w+x on the target directory and refuses directories (it checks no right on the source inode, as knfsd; see the residual risk), `rename` and `unlink` apply the sticky rule on the entry and keep the other names (R-MB3-6), a retransmission returns the file only when the stored verifier equals the argument and the entry is a regular file (R-MB3-13), a cookie with a wrong non-zero verifier is `BadCookie` and cookies are recorded in the journal so replay is exact (R-MB3-4), the `F` stamp carries incompat bit 1 and the journal payload version is 2 so older binaries refuse the dataset (R-MB3-1) | `permission_order_per_operation`, `sticky_directory`, `rename_over_hard_link_keeps_the_other_name`, `create_exclusive_is_idempotent_and_durable_across_reopen`, `cookie_verifier_and_bad_cookie`, `phase1_stamp_and_payload_v1_are_refused`; property test `vfs_agrees_with_the_model` over 10 000 sequences with five principals; crash tests `crash_link_and_unlink_survivor_is_atomic`, `crash_symlink_is_atomic`, `crash_cookie_index_matches_dirents`; fuzz target `vfs_record_decode` | No set-gid directory inheritance yet (R-MB3-19); ACLs (WP-2.4c) are protected from an older binary by `INCOMPAT_ACL`, and an owner can grant itself `DELETE` on its file and so remove it from a directory it cannot write (RFC 7530 §6.2.1.3.2, as Windows; the sticky bit prevents it); a lost ACL row falls back to the mode and is not detected (R-2.4c-18); `link` checks no right on the source inode (Linux `protected_hardlinks` is applied by `linkat(2)`, not by `vfs_link`, and knfsd has none): whoever holds a handle of a file can pin it with a name in a directory they control, so the handle must be unforgeable (MB-2) and the adapter must compare the datasets of both handles (`XDEV`); an attacker with host access to the metadata engine can still edit modes (out of scope) |
 
 ### 4.4 Path traversal and symlink attacks
 

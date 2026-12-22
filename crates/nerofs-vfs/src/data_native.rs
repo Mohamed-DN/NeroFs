@@ -113,6 +113,8 @@ pub struct NativeData {
     state: Mutex<State>,
     /// The host limit, measured once at open (R-1.8-6).
     max_file_size: u64,
+    /// Descriptors kept for unsynced files before an internal sync.
+    max_dirty_files: usize,
 }
 
 #[derive(Debug, Default)]
@@ -205,7 +207,7 @@ impl NativeData {
     /// the format maximum bounded by `RLIMIT_FSIZE`; the open still succeeds.
     pub fn new(plane: NativePlane, dataset: DatasetId) -> Result<Self> {
         let ctx = IoContext::new(dataset, IoClass::Foreground);
-        let max_file_size = match plane.probe_max_file_size(ctx, &rel(PROBE_NAME)?) {
+        let max_file_size = match plane.probe_max_file_size(ctx.clone(), &rel(PROBE_NAME)?) {
             Ok(max) => max,
             // The host answered "too large" to every size: nothing can be stored here.
             Err(e) if e.kind() == ErrorKind::InvalidArgument => return Err(e),
@@ -229,7 +231,17 @@ impl NativeData {
             ctx,
             state: Mutex::new(State::default()),
             max_file_size,
+            max_dirty_files: MAX_DIRTY_FILES,
         })
+    }
+
+    /// Bounds the descriptors kept for unsynced files to `n` (1 to [`MAX_DIRTY_FILES`]), for a
+    /// process whose limit of open files does not leave room for the default. Running out of
+    /// descriptors fails the dataset, a lower bound only syncs more often.
+    #[must_use]
+    pub fn with_max_dirty_files(mut self, n: usize) -> Self {
+        self.max_dirty_files = n.clamp(1, MAX_DIRTY_FILES);
+        self
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
@@ -263,7 +275,7 @@ impl NativeData {
 
     /// Frees descriptors by syncing when the dirty set is full.
     fn make_room(&self, st: &mut State) -> Result<()> {
-        if st.files.len() >= MAX_DIRTY_FILES {
+        if st.files.len() >= self.max_dirty_files {
             self.sync_locked(st)?;
         }
         Ok(())
@@ -394,7 +406,7 @@ impl NativeData {
         let mut pending = Vec::with_capacity(st.files.len());
         let mut first_err: Option<Error> = None;
         for file in st.files.values() {
-            match self.plane.sync(self.ctx, file, SyncKind::Data) {
+            match self.plane.sync(self.ctx.clone(), file, SyncKind::Data) {
                 Ok(p) => pending.push(p),
                 Err(e) => {
                     first_err.get_or_insert(e);
@@ -423,7 +435,7 @@ impl NativeData {
     fn create_empty_locked(&self, st: &mut State, id: InodeId) -> Result<()> {
         let (file, created) = self.create_or_open(st, id)?;
         if !created {
-            self.plane.set_len(self.ctx, &file, 0)?.wait()?;
+            self.plane.set_len(self.ctx.clone(), &file, 0)?.wait()?;
         }
         Ok(())
     }
@@ -441,12 +453,12 @@ impl NativeData {
             // As SimData: an empty write past the end still extends the file to `off`.
             let size = self.plane.stat(&rel(&file_name(id))?)?.size;
             if size < off {
-                self.plane.set_len(self.ctx, &file, off)?.wait()?;
+                self.plane.set_len(self.ctx.clone(), &file, off)?.wait()?;
             }
             return Ok(());
         }
         self.plane
-            .write(self.ctx, &file, off, bytes.to_vec())?
+            .write(self.ctx.clone(), &file, off, bytes.to_vec())?
             .wait()
     }
 
@@ -515,7 +527,7 @@ impl DataStore for NativeData {
         Self::writable(&st)?;
         let r = self.mutable_handle(&mut st, id, mode).and_then(|file| {
             self.plane
-                .set_len(self.ctx, &file, size)
+                .set_len(self.ctx.clone(), &file, size)
                 .and_then(nerofs_storage::Pending::wait)
         });
         Self::track(&mut st, r)
@@ -546,7 +558,7 @@ impl DataStore for NativeData {
             if n == 0 {
                 break;
             }
-            let chunk = self.plane.read(self.ctx, &file, at, n)?.wait()?;
+            let chunk = self.plane.read(self.ctx.clone(), &file, at, n)?.wait()?;
             let got = chunk.len();
             out.extend_from_slice(&chunk);
             if got < n {
