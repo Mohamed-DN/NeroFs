@@ -57,6 +57,16 @@ pub trait KeyHolder: Send + Sync {
     /// transport/storage failure.
     fn create_wek(&self, dataset_id: DatasetId, epoch: WekEpoch, rng: &mut dyn Rng) -> Result<()>;
 
+    /// Returns whether `(dataset_id, epoch)` currently exists in this holder.
+    ///
+    /// Changes nothing. `Ok(false)` means the holder answered that the key is absent; a holder that
+    /// cannot tell returns an error, never `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Io`] on storage/transport failure.
+    fn wek_exists(&self, dataset_id: DatasetId, epoch: WekEpoch) -> Result<bool>;
+
     /// Wraps `plaintext` (typically a 32-byte `K_ds` or `K_d`) under `(dataset_id, epoch)` bound
     /// to `aad`.
     ///
@@ -174,6 +184,14 @@ impl KeyHolder for MemoryKeyHolder {
         Ok(())
     }
 
+    fn wek_exists(&self, dataset_id: DatasetId, epoch: WekEpoch) -> Result<bool> {
+        let map = self
+            .weks
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "memory key holder lock poisoned"))?;
+        Ok(map.contains_key(&(dataset_id, epoch)))
+    }
+
     fn wrap(
         &self,
         dataset_id: DatasetId,
@@ -247,8 +265,10 @@ mod tests {
         let ep = WekEpoch::INITIAL;
 
         assert!(holder.capabilities().can_confirm_destroy);
+        assert!(!holder.wek_exists(ds, ep).unwrap());
         holder.create_wek(ds, ep, &mut rng).unwrap();
         assert!(holder.has_wek(ds, ep));
+        assert!(holder.wek_exists(ds, ep).unwrap());
         assert_eq!(
             holder.create_wek(ds, ep, &mut rng).unwrap_err().kind(),
             ErrorKind::AlreadyExists

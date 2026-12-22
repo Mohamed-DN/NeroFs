@@ -359,6 +359,45 @@ impl OpenBaoTransitKeyHolder {
         self.transport
             .request(method, path, self.config.token.expose(), json_body)
     }
+
+    /// Asks OpenBao whether key `name` exists. Only 200 and 404 are answers; everything else
+    /// (sealed server, missing policy, proxy error) is an error.
+    fn key_exists(&self, name: &str) -> Result<bool> {
+        let mount = self.mount();
+        let resp = self.call("GET", &format!("/v1/{mount}/keys/{name}"), None)?;
+        match resp.status {
+            200 => Ok(true),
+            404 => Ok(false),
+            other => Err(Error::new(
+                ErrorKind::Io,
+                format!("OpenBao probe key {name} returned HTTP {other}"),
+            )),
+        }
+    }
+
+    /// Sets `deletion_allowed` on key `name`; the server refuses to delete a key without it.
+    fn allow_deletion(&self, name: &str) -> Result<()> {
+        let mount = self.mount();
+        let cfg = serde_json::to_string(&KeyConfigReq {
+            deletion_allowed: true,
+        })
+        .map_err(|e| Error::new(ErrorKind::Io, format!("serialize config req: {e}")))?;
+        let resp = self.call(
+            "POST",
+            &format!("/v1/{mount}/keys/{name}/config"),
+            Some(&cfg),
+        )?;
+        if resp.status != 200 && resp.status != 204 {
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!(
+                    "OpenBao enable deletion on {name} failed with HTTP {}",
+                    resp.status
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -414,18 +453,11 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
         let name = Self::key_name(dataset_id, epoch);
         let mount = self.mount();
 
-        // Require 404 to treat the key as absent; any other status surfaces as an error.
-        let probe = self.call("GET", &format!("/v1/{mount}/keys/{name}"), None)?;
-        if probe.status == 200 {
+        // Only a 404 counts as absent; any other status surfaces as an error.
+        if self.key_exists(&name)? {
             return Err(Error::new(
                 ErrorKind::AlreadyExists,
                 format!("OpenBao WEK {name} already exists"),
-            ));
-        }
-        if probe.status != 404 {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("OpenBao probe key {name} returned HTTP {}", probe.status),
             ));
         }
 
@@ -443,25 +475,11 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
                 format!("OpenBao create key {name} failed with HTTP {}", resp.status),
             ));
         }
-        let cfg = serde_json::to_string(&KeyConfigReq {
-            deletion_allowed: true,
-        })
-        .map_err(|e| Error::new(ErrorKind::Io, format!("serialize config req: {e}")))?;
-        let cfg_resp = self.call(
-            "POST",
-            &format!("/v1/{mount}/keys/{name}/config"),
-            Some(&cfg),
-        )?;
-        if cfg_resp.status != 200 && cfg_resp.status != 204 {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!(
-                    "OpenBao enable deletion on {name} failed with HTTP {}",
-                    cfg_resp.status
-                ),
-            ));
-        }
-        Ok(())
+        self.allow_deletion(&name)
+    }
+
+    fn wek_exists(&self, dataset_id: DatasetId, epoch: WekEpoch) -> Result<bool> {
+        self.key_exists(&Self::key_name(dataset_id, epoch))
     }
 
     fn wrap(
@@ -545,22 +563,23 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
     fn destroy_wek(&self, dataset_id: DatasetId, epoch: WekEpoch) -> Result<DestroyReceipt> {
         let name = Self::key_name(dataset_id, epoch);
         let mount = self.mount();
-        let del = self.call("DELETE", &format!("/v1/{mount}/keys/{name}"), None)?;
-        if del.status != 200 && del.status != 204 && del.status != 404 {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("OpenBao delete {name} failed with HTTP {}", del.status),
-            ));
-        }
-        let confirm = self.call("GET", &format!("/v1/{mount}/keys/{name}"), None)?;
-        if confirm.status != 404 {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!(
-                    "OpenBao delete confirmation for {name} returned HTTP {} (expected 404)",
-                    confirm.status
-                ),
-            ));
+        if self.key_exists(&name)? {
+            // A crash between key creation and its config call leaves a key without
+            // `deletion_allowed`, which could never be deleted; set it again first (WP-2.5d).
+            self.allow_deletion(&name)?;
+            let del = self.call("DELETE", &format!("/v1/{mount}/keys/{name}"), None)?;
+            if del.status != 200 && del.status != 204 && del.status != 404 {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!("OpenBao delete {name} failed with HTTP {}", del.status),
+                ));
+            }
+            if self.key_exists(&name)? {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!("OpenBao still reports key {name} after its deletion"),
+                ));
+            }
         }
         Ok(DestroyReceipt {
             confirmed: true,
@@ -791,6 +810,9 @@ mod tests {
             ErrorKind::AlreadyExists
         );
 
+        assert!(holder.wek_exists(ds, ep).unwrap());
+        assert!(!holder.wek_exists(ds, WekEpoch::new(2)).unwrap());
+
         let wrapped = holder
             .wrap(ds, ep, b"aad-x", b"secret-kd-32", &mut rng)
             .unwrap();
@@ -806,8 +828,14 @@ mod tests {
             ErrorKind::Corrupt
         );
 
+        // As after a crash between key creation and its config call: deletion is not allowed yet.
+        for entry in keys.lock().unwrap().values_mut() {
+            entry.0 = false;
+        }
         let receipt = holder.destroy_wek(ds, ep).unwrap();
         assert!(receipt.confirmed);
+        // Repeating the request is harmless and gives the same answer.
+        assert!(holder.destroy_wek(ds, ep).unwrap().confirmed);
         assert_eq!(
             holder
                 .unwrap(ds, ep, b"aad-x", &wrapped)

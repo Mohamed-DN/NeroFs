@@ -4,8 +4,9 @@
 
 //! Binary codec for flat key-store records (`NFKS`, ADR-0014 D2/D7/D10, WP-2.1a).
 //!
-//! Each record encodes one dataset key (`K_ds`), one flat domain key (`K_d`), or one permanent
-//! erase tombstone `(domain_id, erase_lsn)`. The 64-byte [`KeyRecordHeader::aad_bytes`] binds
+//! Each record encodes one dataset key (`K_ds`), one flat domain key (`K_d`), one permanent
+//! erase tombstone `(domain_id, erase_lsn)`, or one retired wrapping epoch whose destruction the
+//! key holder has not confirmed yet (WP-2.5d). The 64-byte [`KeyRecordHeader::aad_bytes`] binds
 //! magic, version, record kind, dataset, domain, `wek_epoch`, and `key_epoch` as AAD when the
 //! key holder wraps or unwraps key material.
 
@@ -39,6 +40,23 @@ pub enum KeyRecordKind {
     DomainKey = 2,
     /// Permanent tombstone recorded once a domain is erased (R2-01).
     Tombstone = 3,
+    /// A wrapping epoch other than the current one whose destruction is not confirmed (WP-2.5d).
+    ///
+    /// `wek_epoch` names the epoch; `domain_id` is [`DomainId::ZERO`] and there is no wrapped key.
+    /// A binary that does not know this kind refuses the key store instead of forgetting the epoch.
+    RetiredWek = 4,
+}
+
+impl KeyRecordKind {
+    /// Whether records of this kind name an erase domain (and so need a non-zero domain id).
+    const fn names_domain(self) -> bool {
+        matches!(self, Self::DomainKey | Self::Tombstone)
+    }
+
+    /// Whether records of this kind carry wrapped key bytes.
+    const fn carries_key(self) -> bool {
+        matches!(self, Self::DatasetKey | Self::DomainKey)
+    }
 }
 
 impl KeyRecordKind {
@@ -47,6 +65,7 @@ impl KeyRecordKind {
             1 => Ok(Self::DatasetKey),
             2 => Ok(Self::DomainKey),
             3 => Ok(Self::Tombstone),
+            4 => Ok(Self::RetiredWek),
             _ => Err(Error::new(
                 ErrorKind::UnsupportedFormat,
                 format!("unknown key-store record kind {raw}"),
@@ -62,7 +81,8 @@ pub struct KeyRecordHeader {
     pub kind: KeyRecordKind,
     /// Owning dataset id.
     pub dataset_id: DatasetId,
-    /// Erase domain id ([`DomainId::ZERO`] for [`KeyRecordKind::DatasetKey`]).
+    /// Erase domain id ([`DomainId::ZERO`] for [`KeyRecordKind::DatasetKey`] and
+    /// [`KeyRecordKind::RetiredWek`]).
     pub domain_id: DomainId,
     /// Wrapping-epoch key epoch (`WEK_n`).
     pub wek_epoch: WekEpoch,
@@ -169,6 +189,48 @@ impl KeyStoreRecord {
             wrapped_key: Vec::new(),
         }
     }
+
+    /// Constructs a `RetiredWek` record for a wrapping epoch that must still be destroyed.
+    #[must_use]
+    pub fn retired_wek(dataset_id: DatasetId, wek_epoch: WekEpoch) -> Self {
+        Self {
+            stamp: FormatStamp::current(STAMP_SUPPORT),
+            header: KeyRecordHeader {
+                kind: KeyRecordKind::RetiredWek,
+                dataset_id,
+                domain_id: DomainId::ZERO,
+                wek_epoch,
+                key_epoch: KeyEpoch::INITIAL,
+            },
+            erase_lsn: Lsn::ZERO,
+            erased_at_ns: 0,
+            wrapped_key: Vec::new(),
+        }
+    }
+
+    /// The rule a record breaks, if any. Shared by the encoder and the decoder, so the two accept
+    /// the same records.
+    fn invariant_violation(&self) -> Option<&'static str> {
+        let kind = self.header.kind;
+        let zero_domain = self.header.domain_id == DomainId::ZERO;
+        if kind.names_domain() && zero_domain {
+            return Some("DomainKey and Tombstone records must have a non-zero DomainId");
+        }
+        if !kind.names_domain() && !zero_domain {
+            return Some("DatasetKey and RetiredWek records must have DomainId::ZERO");
+        }
+        if !kind.carries_key() && !self.wrapped_key.is_empty() {
+            return Some("Tombstone and RetiredWek records must not carry wrapped key bytes");
+        }
+        if kind == KeyRecordKind::RetiredWek
+            && (self.erase_lsn != Lsn::ZERO
+                || self.erased_at_ns != 0
+                || self.header.key_epoch != KeyEpoch::INITIAL)
+        {
+            return Some("RetiredWek record must have zero erase fields and key epoch");
+        }
+        None
+    }
 }
 
 /// Encodes a [`KeyStoreRecord`] to bytes.
@@ -178,23 +240,8 @@ impl KeyStoreRecord {
 /// Returns [`ErrorKind::InvalidArgument`] if wrapped key exceeds [`MAX_WRAPPED_KEY_LEN`] or
 /// violates kind invariants (for example a non-empty key on a tombstone).
 pub fn encode_key_record(rec: &KeyStoreRecord) -> Result<Vec<u8>> {
-    if rec.header.kind == KeyRecordKind::DatasetKey && rec.header.domain_id != DomainId::ZERO {
-        return Err(Error::new(
-            ErrorKind::InvalidArgument,
-            "DatasetKey record must have DomainId::ZERO",
-        ));
-    }
-    if rec.header.kind != KeyRecordKind::DatasetKey && rec.header.domain_id == DomainId::ZERO {
-        return Err(Error::new(
-            ErrorKind::InvalidArgument,
-            "DomainKey and Tombstone records must have a non-zero DomainId",
-        ));
-    }
-    if rec.header.kind == KeyRecordKind::Tombstone && !rec.wrapped_key.is_empty() {
-        return Err(Error::new(
-            ErrorKind::InvalidArgument,
-            "Tombstone record must not carry wrapped key bytes",
-        ));
+    if let Some(rule) = rec.invariant_violation() {
+        return Err(Error::new(ErrorKind::InvalidArgument, rule));
     }
     if rec.wrapped_key.len() > MAX_WRAPPED_KEY_LEN {
         return Err(Error::new(
@@ -313,25 +360,7 @@ pub fn decode_key_record(bytes: &[u8]) -> Result<KeyStoreRecord> {
     }
     let dataset_id = DatasetId::from_bytes(ds);
     let domain_id = DomainId::from_bytes(dom);
-    if kind == KeyRecordKind::DatasetKey && domain_id != DomainId::ZERO {
-        return Err(Error::new(
-            ErrorKind::Corrupt,
-            "DatasetKey record must have DomainId::ZERO",
-        ));
-    }
-    if kind != KeyRecordKind::DatasetKey && domain_id == DomainId::ZERO {
-        return Err(Error::new(
-            ErrorKind::Corrupt,
-            "DomainKey and Tombstone records must have a non-zero DomainId",
-        ));
-    }
-    if kind == KeyRecordKind::Tombstone && wrapped_usize != 0 {
-        return Err(Error::new(
-            ErrorKind::Corrupt,
-            "Tombstone record must not carry wrapped key bytes",
-        ));
-    }
-    Ok(KeyStoreRecord {
+    let rec = KeyStoreRecord {
         stamp,
         header: KeyRecordHeader {
             kind,
@@ -343,7 +372,11 @@ pub fn decode_key_record(bytes: &[u8]) -> Result<KeyStoreRecord> {
         erase_lsn,
         erased_at_ns,
         wrapped_key: bytes[pos..].to_vec(),
-    })
+    };
+    match rec.invariant_violation() {
+        Some(rule) => Err(Error::new(ErrorKind::Corrupt, rule)),
+        None => Ok(rec),
+    }
 }
 
 #[cfg(test)]
@@ -412,6 +445,47 @@ mod tests {
         assert_eq!(
             encode_key_record(&bad).unwrap_err().kind(),
             ErrorKind::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn retired_wek_round_trip_and_invariants() {
+        let ds = DatasetId::from_bytes([1; 16]);
+        let rec = KeyStoreRecord::retired_wek(ds, WekEpoch::new(7));
+        let enc = encode_key_record(&rec).unwrap();
+        // The kind byte follows the magic and the stamp.
+        assert_eq!(enc[4 + FormatStamp::ENCODED_LEN], 4);
+        assert_eq!(decode_key_record(&enc).unwrap(), rec);
+
+        let mut with_domain = rec.clone();
+        with_domain.header.domain_id = DomainId::from_bytes([2; 16]);
+        let mut with_key = rec.clone();
+        with_key.wrapped_key = vec![1];
+        let mut with_lsn = rec.clone();
+        with_lsn.erase_lsn = Lsn::new(1);
+        let mut with_time = rec;
+        with_time.erased_at_ns = 1;
+        for bad in [with_domain, with_key, with_lsn, with_time] {
+            assert_eq!(
+                encode_key_record(&bad).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+
+        // The decoder applies the same rule: set the last byte of `erased_at_ns`, which sits just
+        // before the 4-byte wrapped-key length.
+        let mut tampered = enc.clone();
+        let at = tampered.len() - 5;
+        tampered[at] = 1;
+        assert_eq!(
+            decode_key_record(&tampered).unwrap_err().kind(),
+            ErrorKind::Corrupt
+        );
+        let mut unknown = enc;
+        unknown[4 + FormatStamp::ENCODED_LEN] = 5;
+        assert_eq!(
+            decode_key_record(&unknown).unwrap_err().kind(),
+            ErrorKind::UnsupportedFormat
         );
     }
 }
