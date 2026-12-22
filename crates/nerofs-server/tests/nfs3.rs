@@ -1077,6 +1077,57 @@ fn two_names_for_one_directory_are_refused_by_serve() {
 // Handles: forged, garbled and foreign ones are refused (R-MB2-11, R-MB2-20, R-MB2-33)
 // ---------------------------------------------------------------------------------------------
 
+/// Copies the directory tree `from` to the new directory `to` (without a child process, which would
+/// hold the locks of other tests for a moment).
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir(to).unwrap();
+    std::fs::set_permissions(to, std::fs::metadata(from).unwrap().permissions()).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A restore gives inode ids out again, so `nerofs-backup restore` leaves out the handle keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn handles_from_before_a_restore_do_not_reach_other_files() {
+    let (dir, config) = tempconfig();
+    let at = |p: &str| dir.path().join(p);
+    start(&config).await.stop().await;
+    for part in ["j", "m", "d"] {
+        copy_tree(&at(part), &at(&format!("{part}-backup")));
+    }
+    let running = start(&config).await;
+    let mut c = lan(&running, 1000).await;
+    let root = c.mount("proj").await;
+    let old = c.create(&root, "after-the-backup", 0o600).await.1.unwrap();
+    let before = c.getattr(&old).await.1.unwrap();
+    drop(c);
+    running.stop().await;
+
+    for part in ["j", "m", "d"] {
+        std::fs::rename(at(part), at(&format!("{part}-lost"))).unwrap();
+        std::fs::rename(at(&format!("{part}-backup")), at(part)).unwrap();
+    }
+    std::fs::remove_file(at("m/nfs-handle-keys")).unwrap();
+    let running = start(&config).await;
+    let mut c = lan(&running, 1000).await;
+    assert_eq!(c.getattr(&root).await.0, BADHANDLE);
+    let root = c.mount("proj").await;
+    let new = c.create(&root, "other", 0o600).await.1.unwrap();
+    let other = c.getattr(&new).await.1.unwrap();
+    assert_eq!(before.fileid, other.fileid, "the case this test is about");
+    assert_eq!(c.getattr(&old).await.0, BADHANDLE);
+    assert_eq!(c.read(&old, 0, 16).await.0, BADHANDLE);
+    drop(c);
+    running.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn forged_garbled_and_foreign_handles_are_refused() {
     let (_dir, config) = tempconfig();
