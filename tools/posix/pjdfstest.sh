@@ -43,6 +43,13 @@ for variant in full supported; do
 done
 cc -Wall -Wextra -Werror -shared -fPIC -o "$work/suite/refuse-mknod.so" \
     "$(dirname "$0")/refuse-mknod.c" -ldl
+# A failed check that the suite marks TODO does not say what it got. Make it say so, or the
+# classifier could compare only its number.
+for variant in full supported; do
+    sed -i "/^expect()/,/^}/s/echo \"not ok \${ntest} # TODO \${todomsg}\"/echo \"not ok \${ntest} - tried '\$*', expected \${e}, got \${r} # TODO \${todomsg}\"/" \
+        "$work/suite/$variant/tests/misc.sh"
+    grep -q "got \${r} # TODO" "$work/suite/$variant/tests/misc.sh"
+done
 tests="$work/suite/supported/tests"
 rm -r "$tests/mkfifo" "$tests/mknod" "$tests/open/17.t" "$tests/open/24.t"
 find "$tests" -name '*.t' -exec sed -i -E \
