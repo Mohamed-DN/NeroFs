@@ -87,7 +87,8 @@ pub enum EraseGap {
     /// Earlier key rolls were interrupted. Their wrapping keys go only when an administrator confirms
     /// that the key store is not a copy ([`Vfs::confirm_live_key_store`]).
     InterruptedRolls(Vec<WekEpoch>),
-    /// The old wrapping key may still exist: the key holder has not carried out its destruction yet.
+    /// The old wrapping key may still exist: the key holder was not asked to destroy it since the server
+    /// started, or it failed.
     WrappingKeyNotDestroyed,
     /// The key holder has not confirmed yet that the old wrapping key is destroyed.
     NotConfirmed,
@@ -96,7 +97,7 @@ pub enum EraseGap {
     /// The unreadable remains still take up space.
     NotPurged,
     /// The older copies of the key store are useless now, and the server has not saved a new one since
-    /// it started. Without a copy by other means, the file of the key store is the only way to the data
+    /// it started or since a domain was created. Without a copy by other means, the file of the key store is the only way to the data
     /// that was *not* erased.
     KeyStoreNotCopied,
 }
@@ -116,7 +117,8 @@ impl fmt::Display for EraseGap {
                 return epochs.iter().try_for_each(|epoch| write!(f, " {epoch}"));
             }
             Self::WrappingKeyNotDestroyed => {
-                "the old wrapping key may still exist: the key holder has not destroyed it yet"
+                "the old wrapping key may still exist: the key holder has not answered since the \
+                 server started, or it failed"
             }
             Self::NotConfirmed => {
                 "the key holder has not confirmed yet that the old wrapping key is destroyed"
@@ -127,7 +129,7 @@ impl fmt::Display for EraseGap {
             Self::NotPurged => "the unreadable remains have not been removed yet",
             Self::KeyStoreNotCopied => {
                 "older copies of the key store are useless now, and the server has not saved a new one \
-                 since it started"
+                 since it started or since a domain was created"
             }
         })
     }
@@ -273,8 +275,13 @@ where
                 }
             }
         }
-        // After a roll, a restart may have left the dataset without a copy of the key store.
-        if let Some(job) = jobs.iter().find(|job| job.new_wek != WekEpoch::new(0)) {
+        // After a roll, a restart or a new domain leaves the dataset without a copy of the key store.
+        // A destruction that is still to come saves one itself.
+        let pending = self.domain_keys()?.1.lock()?.destruction_pending();
+        let rolled = |job: &&EraseJob| job.new_wek != WekEpoch::new(0);
+        if let Some(job) = jobs.iter().rev().find(rolled)
+            && !pending
+        {
             let (now_ns, mono) = (self.now_ns(), self.inner.clock.monotonic());
             if let Some(pause) = retry.copy.pause(mono) {
                 progress.wake_at(after_pause(now_ns, pause));
@@ -325,6 +332,8 @@ where
 
         let tombstones = tombstone_epochs(&*store);
         let (current, can_confirm) = (store.current_epoch(), store.can_confirm_destroy());
+        // What a job has on record may be an answer from before a restore.
+        let pending = store.destruction_pending();
         let window = u64::try_from(self.inner.options.key_roll_window.as_nanos())
             .map_or(MAX_ROLL_WINDOW_NS, |w| w.min(MAX_ROLL_WINDOW_NS));
         // Jobs that need a roll, jobs that wait for the holder after one, and the end of the window.
@@ -334,7 +343,7 @@ where
             match deletion_epochs(job, &tombstones) {
                 Err(e) => progress.fail(job.id, &e),
                 Ok((_, last)) if last < current => {
-                    if can_confirm || !answered(job, last) {
+                    if can_confirm || pending || !answered(job, last) {
                         asking.push(job);
                     }
                 }
@@ -465,16 +474,17 @@ where
                     if !served {
                         gaps.push(EraseGap::WrappingKeyInUse);
                     }
-                    // Later ones do not matter once the roll is done, but at their limit they stop it.
+                    // While a roll is due, they need nobody unless they stop it.
                     let mut interrupted = store.interrupted_epochs();
-                    interrupted.retain(|epoch| !served || *epoch < current);
+                    let refused = !served && store.refuses_rolls();
+                    interrupted.retain(|epoch| refused || (served && *epoch < current));
                     if !interrupted.is_empty() {
                         gaps.push(EraseGap::InterruptedRolls(interrupted));
                     }
                     if store.can_confirm_destroy() {
                         gaps.push(EraseGap::NotConfirmed);
                     } else {
-                        if served && !answered(&job, last) {
+                        if served && (store.destruction_pending() || !answered(&job, last)) {
                             gaps.push(EraseGap::WrappingKeyNotDestroyed);
                         }
                         gaps.push(EraseGap::HolderCannotConfirm);

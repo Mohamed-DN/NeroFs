@@ -15,7 +15,7 @@ use nerofs_metadata::erase::{EraseJob, EraseState};
 use nerofs_metadata::schema::DomainState;
 
 use super::object::ObjVfs;
-use super::sim_keys::{Fault, Holder};
+use super::sim_keys::{Fault, Holder, MAX_INTERRUPTED};
 use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file};
 use crate::vfs::{EraseGap, EraseOptions, EraseProgress};
 
@@ -214,9 +214,10 @@ fn interrupted_rolls_wait_for_the_administrator() {
     assert_eq!(epochs(&job(&v, id)), (0, 0));
     assert_eq!(gaps(&v, id)[0], EraseGap::WrappingKeyInUse);
 
-    let open = EraseGap::InterruptedRolls(vec![WekEpoch::new(2)]);
-    assert_eq!(gaps(&v, id)[1], open);
+    // The next roll may still work without anybody.
+    assert_eq!(gaps(&v, id)[1], EraseGap::NotConfirmed);
 
+    let open = EraseGap::InterruptedRolls(vec![WekEpoch::new(2)]);
     // The holder is back, but its answer is not enough.
     s.keys.set_holder(Holder::Confirms);
     s.s.clock.advance(MINUTE);
@@ -532,6 +533,7 @@ fn a_missing_copy_is_made_up_for() {
     let s = setup(0x25D_0411, Duration::ZERO);
     let v = s.open();
     let (_, id) = erased(&v, b"a");
+    v.advance_erases().unwrap();
     s.keys.forget_copy(true);
     v.advance_erases().unwrap();
     assert_eq!(gaps(&v, id).last(), Some(&EraseGap::KeyStoreNotCopied));
@@ -588,5 +590,90 @@ fn a_rebuilt_receipt_says_so() {
     assert!(text.contains("the original request is unknown"));
     assert!(text.contains("Time keys first deleted: 77 ns"));
     assert!(!text.contains("requested"));
+    v.close().unwrap();
+}
+
+/// Too many interrupted rolls stop the next one, and the receipt says who can help.
+#[test]
+fn the_receipt_names_the_rolls_that_block_another() {
+    let s = setup(0x25D_0414, Duration::ZERO);
+    let v = s.open();
+    s.keys.set_holder(Holder::Down);
+    let (_, id) = erased(&v, b"a");
+    for _ in 0..=MAX_INTERRUPTED {
+        assert!(!matches!(
+            gaps(&v, id).get(1),
+            Some(EraseGap::InterruptedRolls(_))
+        ));
+        let progress = v.advance_erases().unwrap();
+        assert_eq!(progress.failed.len(), 1);
+        s.s.clock.advance(24 * HOUR);
+        if s.keys.refuses_rolls() {
+            break;
+        }
+    }
+    let all = (2..).take(MAX_INTERRUPTED).map(WekEpoch::new).collect();
+    assert_eq!(gaps(&v, id)[1], EraseGap::InterruptedRolls(all));
+    s.keys.set_holder(Holder::Confirms);
+    let progress = v.advance_erases().unwrap();
+    assert_eq!(progress.failed[0].kind, ErrorKind::NotPermitted);
+    v.confirm_live_key_store(&admin()).unwrap();
+    assert_eq!(job(&v, id).state, EraseState::Destroyed);
+    v.close().unwrap();
+}
+
+/// What the holder said before the key store and the holder were restored together proves nothing about
+/// the roll after that.
+#[test]
+fn an_old_answer_does_not_stand_for_a_new_one() {
+    let mut s = setup(0x25D_0415, Duration::ZERO);
+    let v = s.open();
+    s.keys.set_holder(Holder::CannotConfirm);
+    let (domain, id) = erased(&v, b"a");
+    v.advance_erases().unwrap();
+    assert_eq!(epochs(&job(&v, id)), (1, 2));
+    v.close().unwrap();
+    s.keys.restore_first_epoch();
+    s.keys.undo_delete(domain);
+    s.restored = true;
+
+    let v = s.open();
+    s.keys.set_holder(Holder::CannotConfirmNorAnswer);
+    assert_eq!(v.advance_erases().unwrap().failed.len(), 1);
+    assert_eq!(gaps(&v, id)[0], EraseGap::WrappingKeyNotDestroyed);
+    s.s.clock.advance(MINUTE);
+    s.keys.set_holder(Holder::CannotConfirm);
+    let asked = s.keys.asked();
+    assert!(v.advance_erases().unwrap().failed.is_empty());
+    assert_eq!(s.keys.asked(), asked + 1);
+    assert_eq!(gaps(&v, id)[0], EraseGap::HolderCannotConfirm);
+
+    // The same after a confirmation that failed half way.
+    s.keys.set_holder(Holder::CannotConfirmNorAnswer);
+    assert!(v.confirm_live_key_store(&admin()).is_err());
+    assert_eq!(gaps(&v, id)[0], EraseGap::WrappingKeyNotDestroyed);
+    s.keys.set_holder(Holder::CannotConfirm);
+    v.advance_erases().unwrap();
+    assert_eq!(gaps(&v, id)[0], EraseGap::HolderCannotConfirm);
+    assert!(v.advance_erases().unwrap().moved.is_empty());
+    assert_eq!(s.keys.asked(), asked + 3);
+    v.close().unwrap();
+}
+
+/// A copy that fails is tried once in a call, and only the erase that needs it is held up.
+#[test]
+fn a_failed_copy_is_reported_once() {
+    let s = setup(0x25D_0416, Duration::ZERO);
+    let v = s.open();
+    erased(&v, b"done");
+    v.advance_erases().unwrap();
+    let tried = s.keys.copies_tried();
+    s.keys.forget_copy(true);
+    let (_, id) = erased(&v, b"a");
+    let progress = v.advance_erases().unwrap();
+    let failed: Vec<_> = progress.failed.iter().map(|f| (f.id, f.kind)).collect();
+    assert_eq!(failed, [(id, ErrorKind::NoSpace)]);
+    assert_eq!(s.keys.copies_tried(), tried + 1);
+    assert_eq!(gaps(&v, id)[0], EraseGap::NotConfirmed);
     v.close().unwrap();
 }

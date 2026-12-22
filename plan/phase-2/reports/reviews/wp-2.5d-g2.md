@@ -185,3 +185,19 @@ The merge of `main` = `79eba71` (damage fixes) needed no change by hand: `keep_p
 file's own domain. Checked by the author in a cloud container: 1060 passed, 0 failed, 1 ignored. The reviewer has also
 looked at `c42e48d` and `7bad99f` and approved them; the one open remark, incomplete error documentation of
 `unused_keys`, is fixed with step 7.
+
+### Second look at step 7
+
+The same reviewer checked `54c786a`. Verdict: **changes required**: no Critical, one Important and four Minor findings, 12 of the
+first 13 resolved. All five are fixed in the commit that adds this section.
+
+| # | Finding | Fix |
+|---|---|---|
+| N1 | With a holder that cannot confirm, the answer to an old roll stood in for one that never came: after a restore of key store and holder together, or a confirmation that failed half way | The key store says whether an answer is missing (`destruction_pending`), also after a restart. The holder is asked and the receipt names it until then |
+| N2 | A saved copy of the key store lacks domains created later, and the dataset does not open with it | A new domain makes the copy count as missing, so the next call saves one |
+| N3 | The receipt called for the administrator although the next roll could still work alone | Only when a roll is refused, or when one has passed the interrupted ones |
+| N4 | With a holder that cannot confirm, one confirmation was not always enough | An interrupted epoch that the holder does not have is forgotten after the next roll |
+| N5 | A failing copy was tried twice in a call and also blamed on another erase | Once, for the erase that needs it |
+
+Checks by the author, in a cloud container and not on the lab VM: `cargo test --workspace` 1086 passed, 0 failed,
+1 ignored, with `main` = `79eba71` merged in. 12 mutants of these fixes by hand, all killed.

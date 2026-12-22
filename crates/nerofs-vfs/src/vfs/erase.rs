@@ -152,7 +152,8 @@ pub struct EraseFailure {
 pub struct EraseProgress {
     /// The jobs that took a step, as they are now.
     pub moved: Vec<EraseJob>,
-    /// The jobs that could not take a step that is due.
+    /// The jobs that could not take a step that is due. If the key store could not be copied after a roll,
+    /// the last rolled job stands for it.
     pub failed: Vec<EraseFailure>,
     /// When the next step is due, in nanoseconds since the Unix epoch, if one is planned.
     pub next_at_ns: Option<u64>,

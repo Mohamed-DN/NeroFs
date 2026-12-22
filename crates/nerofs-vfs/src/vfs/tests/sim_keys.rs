@@ -40,6 +40,8 @@ struct State {
     /// The wrapping epoch of the last copy.
     saved: Option<WekEpoch>,
     copy_fails: bool,
+    unanswered: bool,
+    copies_tried: u32,
     hidden_epoch: Option<WekEpoch>,
     rng: SeededRng,
     fault: Option<Fault>,
@@ -48,6 +50,9 @@ struct State {
     on_ask: Option<Box<dyn Fn() + Send>>,
     on_create: Option<Box<dyn FnOnce() + Send>>,
 }
+
+/// How many rolls can be interrupted before the store refuses another.
+pub(super) const MAX_INTERRUPTED: usize = 5;
 
 /// How the next deletion of keys fails.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,6 +101,8 @@ impl SimKeys {
             saves_copies: true,
             saved: None,
             copy_fails: false,
+            unanswered: false,
+            copies_tried: 0,
             hidden_epoch: None,
             rng,
             fault: None,
@@ -135,6 +142,17 @@ impl SimKeys {
         s.hidden_epoch = Some(s.current);
         s.current = WekEpoch::new(s.current.get() - 1);
         s.needs_reopen = true;
+    }
+
+    pub(super) fn copies_tried(&self) -> u32 {
+        self.state().copies_tried
+    }
+
+    /// Goes back to the first wrapping epoch, before any key was deleted, together with its holder.
+    pub(super) fn restore_first_epoch(&self) {
+        let mut s = self.state();
+        (s.current, s.last) = (WekEpoch::new(1), WekEpoch::new(1));
+        s.outstanding.clear();
     }
 
     /// How many rolls were tried.
@@ -306,12 +324,14 @@ impl DomainKeyStore for SimKeys {
 
     fn save_copy(&mut self) -> Result<()> {
         let mut s = self.state();
+        if !s.saves_copies || s.saved == Some(s.current) {
+            return Ok(());
+        }
+        s.copies_tried += 1;
         if s.copy_fails {
             return Err(Error::new(ErrorKind::NoSpace, "no space for a copy"));
         }
-        if s.saves_copies {
-            s.saved = Some(s.current);
-        }
+        s.saved = Some(s.current);
         Ok(())
     }
 
@@ -325,6 +345,9 @@ impl DomainKeyStore for SimKeys {
             let mut s = self.state();
             if s.needs_reopen {
                 return Err(Error::new(ErrorKind::Io, "key store refuses changes"));
+            }
+            if s.interrupted.len() >= MAX_INTERRUPTED {
+                return Err(Error::new(ErrorKind::NotPermitted, "too many rolls"));
             }
             s.rolls += 1;
             let (old_epoch, new_epoch) = (s.current, WekEpoch::new(s.last.get() + 1));
@@ -349,6 +372,15 @@ impl DomainKeyStore for SimKeys {
         self.state().interrupted.iter().copied().collect()
     }
 
+    fn refuses_rolls(&self) -> bool {
+        self.state().interrupted.len() >= MAX_INTERRUPTED
+    }
+
+    fn destruction_pending(&self) -> bool {
+        let s = self.state();
+        s.unanswered && !s.outstanding.is_empty()
+    }
+
     fn needs_reopen(&self) -> bool {
         self.state().needs_reopen
     }
@@ -363,6 +395,10 @@ impl DomainKeyStore for SimKeys {
     }
 
     fn retry_destroy(&mut self) -> Result<HolderAnswer> {
+        self.state().unanswered = true;
+        if !self.state().outstanding.is_empty() {
+            self.save_copy()?;
+        }
         let mut s = self.state();
         s.asked += 1;
         if let Some(wait) = &s.on_ask {
@@ -378,6 +414,7 @@ impl DomainKeyStore for SimKeys {
                 return Err(Error::new(ErrorKind::Unavailable, "holder keeps old keys"));
             }
         };
+        s.unanswered = false;
         Ok(HolderAnswer {
             holder_kind: "sim".to_owned(),
             detail: detail.to_owned(),
