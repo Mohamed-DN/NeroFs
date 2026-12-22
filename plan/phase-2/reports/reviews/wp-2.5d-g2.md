@@ -145,3 +145,8 @@ the commit that adds this section. That commit was checked by its author only: f
 
 Not reviewed or tested yet: the VFS on the real key store file and on OpenBao, and crashes inside
 `set_directory_domain` and `delete_unused_key`. They belong to step 9 of the brief.
+
+The merge of `main` = `79eba71` (damage fixes) needed no change by hand: `keep_part` there already uses the newest key of the
+file's own domain. Checked by the author in a cloud container: 1060 passed, 0 failed, 1 ignored. The reviewer has also
+looked at `c42e48d` and `7bad99f` and approved them; the one open remark, incomplete error documentation of
+`unused_keys`, is fixed with step 7.

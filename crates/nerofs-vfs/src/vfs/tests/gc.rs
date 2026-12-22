@@ -258,7 +258,7 @@ fn gc_holds_protect_open_unlinked_snapshot_and_inflight() {
         .iter()
         .filter_map(|e| match e.kind {
             ExtentKind::Chunk { address, .. } => Some(address),
-            ExtentKind::Hole => None,
+            ExtentKind::Hole | ExtentKind::Slice { .. } => None,
         })
         .collect();
 
@@ -277,7 +277,7 @@ fn gc_holds_protect_open_unlinked_snapshot_and_inflight() {
         .iter()
         .filter_map(|e| match e.kind {
             ExtentKind::Chunk { address, .. } => Some(address),
-            ExtentKind::Hole => None,
+            ExtentKind::Hole | ExtentKind::Slice { .. } => None,
         })
         .collect();
 
@@ -638,7 +638,7 @@ fn gc_never_deletes_referenced_t_p5() {
                                 .iter()
                                 .filter_map(|e| match e.kind {
                                     ExtentKind::Chunk { address, .. } => Some(address),
-                                    ExtentKind::Hole => None,
+                                    ExtentKind::Hole | ExtentKind::Slice { .. } => None,
                                 })
                                 .collect();
                             if !addrs.is_empty() {
