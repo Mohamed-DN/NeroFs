@@ -37,9 +37,12 @@ File Provider for iOS; this plan confirms it and makes it concrete.
 | Can it be built without a Mac? | GitHub's macOS machines are free and unlimited for public repositories [V][9], and include Xcode and the simulator |
 | Can it be tested without paying? | Partly. A free Apple account installs on one's own phone, but it expires after 7 days and "advanced" capabilities are excluded [V][10]. Whether a File Provider and its shared app group work with it is **not confirmed**. One developer reports that the replicated extension fails in the simulator for lack of an entitlement and works on a phone [V][11]: step 2 tests this |
 
-**Two findings for stage 3C (native SMB) [V][12]:** Apple devices mount a share read-only if the server has no named
-streams, and drop directory entries whose file id is zero. Both must be in 3C's acceptance tests. The macOS client
-test of the bridge can be reused for 3C unchanged.
+**Requirements for stage 3C (native SMB) [V][12]:**
+
+1. **Named streams.** Apple devices mount a share read-only if the server has none.
+2. **A real, non-zero file id in every directory entry.** Apple devices drop entries whose id is zero.
+
+Both belong in 3C's acceptance tests. The macOS client test of the bridge can be reused for 3C unchanged.
 
 ## 3. What NeroFS must offer first: the sync interface
 
@@ -89,6 +92,11 @@ Steps 2 and 3 touch no server code and can start now. Step 4 waits for stage 3A,
 seam of 3A.5 and the format promise of 3A.4. It can then run **beside** NFSv4.1 (3B): it has its own listener and shares
 no lock state machine. That keeps "Linux first, then Windows" and brings the iPhone app forward from Phase 6.
 The cost is review and lab time taken from 3B.
+
+**A permanent home for the bridge.** The bridge must run on the machine that runs NeroFS, and that machine must stay on.
+A new small virtual machine is the owner's choice. Suggested [J]: Ubuntu 24.04, 2 CPU cores, 2 GB of memory, 16 GB for the
+system, a separate virtual disk for the files (sized for what will be stored, and backed up elsewhere), and one network
+card on the home network with a fixed address. No port is opened on the router.
 
 ## 6. Risks
 

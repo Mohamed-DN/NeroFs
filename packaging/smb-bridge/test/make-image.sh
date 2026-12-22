@@ -15,7 +15,7 @@ trap 'rm -rf -- "${root:?}"' EXIT
 mkdir -p "$out"
 
 debootstrap --variant=minbase --components=main,universe \
-    --include=systemd,systemd-sysv,udev,dbus,samba,samba-vfs-modules,nfs-common,iproute2,procps,python3,openssh-server,kmod,linux-image-virtual \
+    --include=systemd,systemd-sysv,udev,dbus,samba,samba-vfs-modules,nfs-common,nftables,iproute2,procps,python3,openssh-server,kmod,linux-image-virtual \
     noble "$root" "${MIRROR:-http://archive.ubuntu.com/ubuntu}"
 install -d -m 0700 "$root/root/.ssh"
 install -m 0600 "$key" "$root/root/.ssh/authorized_keys"

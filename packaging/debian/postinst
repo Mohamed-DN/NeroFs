@@ -13,6 +13,10 @@ if [ "$1" = configure ]; then
             echo "nerofs: the old version is still running. Without a backup made before this upgrade, make one now with 'nerofs-backup create'; then run 'systemctl restart nerofs'."
         fi
     fi
+    if [ -n "$2" ] && [ -e /etc/nerosmb/smb.conf ] \
+        && ! cmp -s /usr/lib/nerofs/smb-bridge/smb.conf /etc/nerosmb/smb.conf; then
+        echo "nerofs: this version has new settings for the SMB bridge. Run 'nerofs-smb-bridge install' with your networks again, then 'nerofs-smb-bridge start'."
+    fi
     if [ -z "$2" ]; then
         echo "nerofs: edit /etc/nerofs/nerofs.toml, then run 'systemctl enable --now nerofs'."
     fi

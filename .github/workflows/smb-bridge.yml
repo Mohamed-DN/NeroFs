@@ -55,7 +55,7 @@ jobs:
       - name: install Samba and the test client
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends samba samba-vfs-modules nfs-common
+          sudo apt-get install -y --no-install-recommends samba samba-vfs-modules nfs-common nftables
           sudo systemctl disable --now smbd nmbd
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet smbprotocol==1.17.0
@@ -67,6 +67,8 @@ jobs:
         run: |
           sudo "$RUNNER_TEMP/venv/bin/python" packaging/smb-bridge/test/bridge_test.py --server 127.0.0.1 \
             --user "$(sudo sed -n 1p /root/users)" --user "$(sudo sed -n 2p /root/users)" --large-mib 1024 suite
+      - name: confinement tests
+        run: sudo packaging/smb-bridge/test/confinement-test.sh "$RUNNER_TEMP/venv/bin/python" /root/users
       - name: kill tests
         run: sudo packaging/smb-bridge/test/crash-test.sh "$RUNNER_TEMP/venv/bin/python" /root/users
       - name: logs

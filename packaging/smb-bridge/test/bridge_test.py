@@ -27,7 +27,14 @@ import smbclient
 from smbclient import shutil as smbshutil
 from smbprotocol.connection import Connection, Dialects
 from smbprotocol.exceptions import SMBException, SMBOSError, SMBResponseException
-from smbprotocol.open import SMB2LockElement, LockFlags
+from smbprotocol.open import (
+    CreateDisposition,
+    FilePipePrinterAccessMask,
+    ImpersonationLevel,
+    LockFlags,
+    Open,
+    SMB2LockElement,
+)
 from smbprotocol.session import Session
 from smbprotocol.tree import TreeConnect
 
@@ -150,6 +157,28 @@ def test_no_guest_no_wrong_password(args, a, b, d):
             with contextlib.suppress(Exception):
                 c.disconnect(close=False)
         raise AssertionError(f"login as {user} succeeded")
+
+
+def test_no_remote_administration(args, a, b, d):
+    """Samba would take every session for its administrator, see smb.conf."""
+    c = raw_connect(args)
+    try:
+        s = Session(c, a.name, a.password, require_encryption=True)
+        s.connect()
+        t = TreeConnect(s, rf"\\{args.server}\IPC$")
+        t.connect()
+        for pipe in ("samr", "lsarpc", "winreg", "svcctl", "srvsvc", "netlogon", "wkssvc", "eventlog"):
+            try:
+                Open(t, pipe).create(
+                    ImpersonationLevel.Impersonation,
+                    FilePipePrinterAccessMask.FILE_READ_DATA | FilePipePrinterAccessMask.FILE_WRITE_DATA,
+                    0, 3, CreateDisposition.FILE_OPEN, 0)
+            except SMBException:
+                continue
+            raise AssertionError(f"the service {pipe} answers")
+    finally:
+        with contextlib.suppress(Exception):
+            c.disconnect(close=False)
 
 
 # --- names, metadata --------------------------------------------------------------------------

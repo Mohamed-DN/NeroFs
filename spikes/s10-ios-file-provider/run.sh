@@ -11,7 +11,8 @@ xcodegen generate --quiet
 xcodebuild -project Spike.xcodeproj -scheme Spike -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
     -derivedDataPath build -quiet build
 app=build/Build/Products/Debug-iphonesimulator/Spike.app
-codesign -d --entitlements - "$app" || true
+ls "$app/PlugIns"
+plutil -p "$app/PlugIns/Provider.appex/Info.plist"
 
 device="$(xcrun simctl list devices available --json | python3 -c '
 import json, sys
@@ -28,9 +29,10 @@ for _ in $(seq 240); do
     grep -q 'SPIKE done' app.log && break
     sleep 1
 done
+xcrun simctl spawn "$device" pluginkit -m -v -p com.apple.fileprovider-nonui || true
 grep SPIKE app.log || tail -n 40 app.log
 xcrun simctl io "$device" screenshot screen.png || true
 echo '--- requests the system made'; grep -c . server.log || true; tail -n 25 server.log
 xcrun simctl spawn "$device" log show --last 5m --style compact \
-    --predicate 'process == "Provider" OR (process == "fileproviderd" AND messageType == error)' 2>/dev/null | tail -n 40 || true
+    --predicate 'process == "Provider" OR (process IN {"fileproviderd", "pkd"} AND messageType == error) OR eventMessage CONTAINS "org.nerofs.spike.provider"' 2>/dev/null | cut -c1-600 | tail -n 60 || true
 grep -q 'SPIKE done, 0 failed' app.log

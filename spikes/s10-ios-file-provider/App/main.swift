@@ -58,7 +58,8 @@ func checks() async {
 
     await check("add the provider") {
         try? await NSFileProviderManager.remove(domain)
-        try await NSFileProviderManager.add(domain)
+        // The system finds the extension some time after the installation.
+        try await until("extension", seconds: 90) { try await NSFileProviderManager.add(domain); return true }
     }
     await check("find its folder") {
         guard let manager = NSFileProviderManager(for: domain) else { throw Wrong(description: "no manager") }

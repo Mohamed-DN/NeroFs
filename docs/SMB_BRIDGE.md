@@ -49,13 +49,17 @@ other Samba server there: both would need port 445. Then, with your own home net
 `192.168.1.0/24`:
 
 ```sh
-sudo apt install --no-install-recommends samba samba-vfs-modules nfs-common
+sudo apt install --no-install-recommends samba samba-vfs-modules nfs-common nftables
 sudo systemctl disable --now smbd nmbd          # the bridge has its own service
 sudo nerofs-smb-bridge install --allow 192.168.1.0/24
 ```
 
-The last command creates the user `nerosmb`, the services
-`nerosmb` and `var-lib-nerosmb-share.mount`, and `/etc/nerosmb/`. It starts nothing.
+The last command creates the user `nerosmb`, the services `nerosmb`, `nerosmb-firewall` and
+`var-lib-nerosmb-share.mount`, and `/etc/nerosmb/`. It starts nothing.
+
+After an upgrade of the `nerofs` package, run the same `install` command again and then
+`sudo nerofs-smb-bridge start`: the package does not touch an installed bridge. Users, `share.conf` and
+`firewall.nft` are kept.
 
 The package `nfs-common` also starts `rpcbind`, which listens on port 111 on every address. The bridge
 does not need it. If nothing else on the machine does: `sudo systemctl disable --now rpcbind.socket rpcbind`.
@@ -72,9 +76,9 @@ sudo nerofs-smb-bridge start
 ```
 
 If the file already has a listener on port 2049 for your network, use another port for the bridge, for
-example 2050, there and in both places of
+example 2050, there, in `/etc/nerosmb/firewall.nft` (`nfs_port`) and in both places of
 `/etc/systemd/system/var-lib-nerosmb-share.mount` (`port=`, `mountport=`), and run
-`sudo systemctl daemon-reload`.
+`sudo systemctl daemon-reload`. Change the mount unit again after each `install`.
 
 The files in the share must belong to `nerosmb`. That is why a new dataset is the easy way. To show an
 existing dataset instead, export it to the bridge and first give its files to `nerosmb`, from an NFS
@@ -89,16 +93,18 @@ sudo nerofs-smb-bridge add-user anna
 
 It prints a random password once. Use one name for each device, so that a lost phone can be shut out
 alone: `remove-user anna` also ends its open connections. Running `add-user` again gives a new password.
-All users see the same files.
+Both commands interrupt the other users for a moment; their devices connect again by themselves, but a
+copy that is running may stop. All users see the same files.
 
 ## 5. On the iPhone
 
 The phone must be on the home network, or connected to it as in section 6.
 
 1. Open **Files**, tap **Browse**, then the **⋯** button at the top, then **Connect to Server**.
-2. Server: `smb://192.168.1.10`, with your server's address. Tap **Connect**.
+2. Server: `smb://192.168.1.10/NeroFS`, with your server's address. The name of the share is needed: the
+   bridge does not list it. Tap **Connect**.
 3. Choose **Registered User**, type the name and the password from section 4, tap **Next**.
-4. Tap **NeroFS**. It now stands under **Shared** in Browse.
+4. The share opens, and stands under **Shared** in Browse.
 
 To check that it works: long-press an empty place, **New Folder**, then save a photo there from the Photos
 app with **Share > Save to Files**, and open it again. If *New Folder* is missing, the phone sees the
@@ -127,18 +133,29 @@ When the phone moves between Wi-Fi and mobile data, an open copy may stop. Start
 
 | Protection | How |
 |---|---|
-| Nobody on the network can read or change the traffic | SMB 3.1.1 only, encryption and signing required; older versions and unencrypted clients are refused |
+| The server never speaks unencrypted | SMB 3.1.1 only, encryption and signing required; older versions and unencrypted clients are refused |
 | Nobody without a password gets in | No guest access; passwords have about 99 random bits |
 | Other networks cannot even connect | The service's firewall (systemd `IPAddressAllow`) and Samba's `hosts allow` both admit only `--allow` networks |
-| A hole in Samba does not give the machine away | Samba runs as `nerosmb`, not as root, with one capability (port 445) and a read-only system |
-| ... nor the other NeroFS datasets | The NFS listener is on 127.0.0.1, takes root-only ports, and its export maps every request to one user in one dataset |
+| A user cannot administer the server | Samba's remote administration services are off, and the list of accounts can be changed only by root |
+| One device cannot keep the others out | At most 32 connections from one address; dead ones are closed after about two minutes |
+| A hole in Samba does not give the machine away | Samba runs as `nerosmb`, not as root, with one capability (port 445) and a read-only system, and cannot open connections to other machines or services |
+| ... nor the other NeroFS datasets | The NFS listener is on 127.0.0.1, takes root-only ports, and its export maps every request to one user in one dataset. Another program that took NeroFS's port while it is stopped would not be heard |
 | You can see who came in | `journalctl -u nerosmb --grep Auth`: every login, accepted or refused, with name and address |
 
-What remains: files are stored unencrypted on the server's disk, as everywhere in NeroFS today. Whoever
+What remains:
+
+- SMB proves the server to the phone only through the password. Somebody who controls your network can
+  pretend to be the server; they do not learn the password, but can record the login and try to guess it.
+  The random passwords are what makes that hopeless, so do not replace them with ones of your own.
+- All users share one set of files, and a taken-over Samba could read and change all of them.
+- `nft flush ruleset`, typed by hand or by another firewall program, removes the bridge's rules too.
+  `sudo nft list table inet nerosmb` shows them; `sudo nerofs-smb-bridge start` loads them again.
+
+Files are stored unencrypted on the server's disk, as everywhere in NeroFS today. Whoever
 has a phone that remembers the password has the share, so keep the phone locked. Samba is updated by your
 distribution, but the bridge uses a new version only after `sudo systemctl restart nerosmb`.
 
-Names and passwords live in `/var/lib/nerosmb/state` and are **not** part of `nerofs-backup`. After a
+Names and passwords live in `/etc/nerosmb/private` and are **not** part of `nerofs-backup`. After a
 restore on a new machine, install the bridge and add the users again. The files, with their tags, are in
 the dataset and in its backup.
 
@@ -146,14 +163,15 @@ the dataset and in its backup.
 
 | You see | Do |
 |---|---|
-| The phone cannot connect | `sudo nerofs-smb-bridge status`; check that the phone's address is inside an `--allow` network |
+| The phone cannot connect | Is `/NeroFS` at the end of the address? `sudo nerofs-smb-bridge status`; check that the phone's address is inside an `--allow` network |
 | Wrong name or password | `sudo journalctl -u nerosmb --grep Auth -n 5` says why; `add-user` gives a new password |
 | The share is there, but read-only | Check `/etc/nerosmb/share.conf` against the original: Apple devices need the `vfs objects` line |
 | Copies fail after the disk was full | Free some space, then `sudo systemctl restart nerofs` |
 | `nerosmb` does not start | It never starts without the NeroFS mount: `systemctl status var-lib-nerosmb-share.mount nerofs` |
 | Names look strange on Linux | Apple devices send `:` and other characters that SMB forbids as substitutes; Apple and Windows clients show them correctly |
 
-`sudo nerofs-smb-bridge uninstall` removes the bridge and its users. The files stay in NeroFS.
+`sudo nerofs-smb-bridge uninstall` removes the bridge and its users, and prints what to take out of
+`nerofs.toml`. The files stay in NeroFS.
 
 ## 9. What was checked
 

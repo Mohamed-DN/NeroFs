@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# Rules for the bridge only, in a table of their own (nerosmb-firewall.service).
+
+define nfs_port = 2049
+
+table inet nerosmb
+delete table inet nerosmb
+
+table inet nerosmb {
+    set clients4 { type ipv4_addr; size 65535; flags dynamic; }
+    set clients6 { type ipv6_addr; size 65535; flags dynamic; }
+
+    chain input {
+        type filter hook input priority filter; policy accept;
+        # One address cannot use up all the sessions. Devices behind a VPN router share an address.
+        tcp dport 445 ct state new add @clients4 { ip saddr ct count over 32 } reject with tcp reset
+        tcp dport 445 ct state new add @clients6 { ip6 saddr ct count over 32 } reject with tcp reset
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+        # Samba only answers. A taken-over Samba cannot connect to this or any other machine, for
+        # example to an NFS server that trusts this address.
+        meta skuid nerosmb ct direction original reject
+        # Another program that takes the NFS port while NeroFS is down cannot talk to the mount.
+        oifname "lo" ip saddr 127.0.0.1 tcp sport $nfs_port meta skuid != nerofs drop
+    }
+}
