@@ -1,0 +1,173 @@
+# Open NeroFS from an iPhone: the SMB bridge
+
+> Status: **Experimental**. Section 9 says what was tested and what was not.
+>
+> **NeroFS is beta software. Never keep the only copy of your data in it**, and that includes photos
+> you delete from the phone after copying them here.
+
+NeroFS speaks NFS, which an iPhone does not. The Files app of iPhone and iPad connects to file servers
+over SMB. The bridge is Samba, configured to do one thing: offer one NeroFS export over encrypted SMB.
+Macs and Windows PCs can use it too.
+
+```text
+iPhone ── SMB 3.1.1, encrypted ──> Samba (user nerosmb) ── NFS inside the machine ──> NeroFS
+```
+
+1. [What you get, and what you do not](#1-what-you-get-and-what-you-do-not)
+2. [Install](#2-install)
+3. [Connect it to NeroFS](#3-connect-it-to-nerofs)
+4. [Add a user](#4-add-a-user)
+5. [On the iPhone](#5-on-the-iphone)
+6. [Away from home](#6-away-from-home)
+7. [Security](#7-security)
+8. [Problems](#8-problems)
+9. [What was checked](#9-what-was-checked)
+
+## 1. What you get, and what you do not
+
+You can browse, open, copy, rename, move and delete files in the Files app, and other apps can open and
+save there. It is a network drive, not a sync service:
+
+| Works | Does not |
+|---|---|
+| Two or more devices at once: Samba keeps their locks and tells one that the other has a file open | Files are not kept on the phone: without a connection to the server there is nothing to open |
+| Accents, emoji, long names, tags | A copy that is cut off must be started again; the unfinished file stays and can be deleted |
+| A file is safe on the server's disk once the copy has ended, also if the server then crashes | Photos are not uploaded by themselves: you choose them and use *Save to Files* |
+
+**Do not change the same files over NFS at the same time.** The locks exist only inside the bridge. An
+NFS client that writes to a file which a phone holds open is not stopped, and one of the two changes is
+lost. Reading over NFS is fine; changes appear within about a second.
+
+**Watch the free space.** NeroFS has no quotas yet, and when its disk is full the dataset refuses writes
+until there is room **and** `nerofs` was restarted ([OPERATIONS.md](OPERATIONS.md#53-watch-the-free-space)).
+A phone full of videos can do that. Give the dataset its own disk if you can.
+
+## 2. Install
+
+You need NeroFS installed from its package ([OPERATIONS.md](OPERATIONS.md)), on the same machine, and no
+other Samba server there: both would need port 445. Then, with your own home network in place of
+`192.168.1.0/24`:
+
+```sh
+sudo apt install --no-install-recommends samba samba-vfs-modules nfs-common
+sudo systemctl disable --now smbd nmbd          # the bridge has its own service
+sudo nerofs-smb-bridge install --allow 192.168.1.0/24
+```
+
+The last command creates the user `nerosmb`, the services
+`nerosmb` and `var-lib-nerosmb-share.mount`, and `/etc/nerosmb/`. It starts nothing.
+
+The package `nfs-common` also starts `rpcbind`, which listens on port 111 on every address. The bridge
+does not need it. If nothing else on the machine does: `sudo systemctl disable --now rpcbind.socket rpcbind`.
+
+## 3. Connect it to NeroFS
+
+The install command prints the lines to add to `/etc/nerofs/nerofs.toml`: a listener that only this
+machine can reach, a dataset called `phone`, and its export. Copy them, then:
+
+```sh
+sudo -u nerofs nerofs-server check --config /etc/nerofs/nerofs.toml
+sudo systemctl restart nerofs
+sudo nerofs-smb-bridge start
+```
+
+If the file already has a listener on port 2049 for your network, use another port for the bridge, for
+example 2050, there and in both places of
+`/etc/systemd/system/var-lib-nerosmb-share.mount` (`port=`, `mountport=`), and run
+`sudo systemctl daemon-reload`.
+
+The files in the share must belong to `nerosmb`. That is why a new dataset is the easy way. To show an
+existing dataset instead, export it to the bridge and first give its files to `nerosmb`, from an NFS
+client that may (`root_squash = false`): `sudo chown -R UID:GID /mnt/share`, with the numbers the install
+command printed. Your other NFS clients then need `all_squash` with the same numbers.
+
+## 4. Add a user
+
+```sh
+sudo nerofs-smb-bridge add-user anna
+```
+
+It prints a random password once. Use one name for each device, so that a lost phone can be shut out
+alone: `remove-user anna` also ends its open connections. Running `add-user` again gives a new password.
+All users see the same files.
+
+## 5. On the iPhone
+
+The phone must be on the home network, or connected to it as in section 6.
+
+1. Open **Files**, tap **Browse**, then the **⋯** button at the top, then **Connect to Server**.
+2. Server: `smb://192.168.1.10`, with your server's address. Tap **Connect**.
+3. Choose **Registered User**, type the name and the password from section 4, tap **Next**.
+4. Tap **NeroFS**. It now stands under **Shared** in Browse.
+
+To check that it works: long-press an empty place, **New Folder**, then save a photo there from the Photos
+app with **Share > Save to Files**, and open it again. If *New Folder* is missing, the phone sees the
+share as read-only: see section 8.
+
+## 6. Away from home
+
+**Never forward port 445 on your router.** Use a VPN that ends in your home network.
+
+With **Tailscale**, nothing has to be installed on the NeroFS server if a machine at home is already a
+[subnet router](https://tailscale.com/docs/features/subnet-routers) for the home network. The iPhone uses
+its routes by itself. Turn Tailscale on and use the same `smb://` address as at home.
+
+- With the default settings, the server sees the subnet router's own home address, so `--allow` needs
+  only the home network. If you turned that off (`--snat-subnet-routes=false`), run `install` again with
+  `--allow 100.64.0.0/10` added, then `start`.
+- The server's log then shows the address of the subnet router, not of the phone. The user name still
+  tells the devices apart.
+- By default a subnet route is open to whatever your tailnet's access rules allow. If other people are
+  in your tailnet, limit port 445 of the server to your own devices in those rules.
+- Do not use Tailscale Funnel for this. It publishes to the Internet.
+
+When the phone moves between Wi-Fi and mobile data, an open copy may stop. Start it again.
+
+## 7. Security
+
+| Protection | How |
+|---|---|
+| Nobody on the network can read or change the traffic | SMB 3.1.1 only, encryption and signing required; older versions and unencrypted clients are refused |
+| Nobody without a password gets in | No guest access; passwords have about 99 random bits |
+| Other networks cannot even connect | The service's firewall (systemd `IPAddressAllow`) and Samba's `hosts allow` both admit only `--allow` networks |
+| A hole in Samba does not give the machine away | Samba runs as `nerosmb`, not as root, with one capability (port 445) and a read-only system |
+| ... nor the other NeroFS datasets | The NFS listener is on 127.0.0.1, takes root-only ports, and its export maps every request to one user in one dataset |
+| You can see who came in | `journalctl -u nerosmb --grep Auth`: every login, accepted or refused, with name and address |
+
+What remains: files are stored unencrypted on the server's disk, as everywhere in NeroFS today. Whoever
+has a phone that remembers the password has the share, so keep the phone locked. Samba is updated by your
+distribution, but the bridge uses a new version only after `sudo systemctl restart nerosmb`.
+
+Names and passwords live in `/var/lib/nerosmb/state` and are **not** part of `nerofs-backup`. After a
+restore on a new machine, install the bridge and add the users again. The files, with their tags, are in
+the dataset and in its backup.
+
+## 8. Problems
+
+| You see | Do |
+|---|---|
+| The phone cannot connect | `sudo nerofs-smb-bridge status`; check that the phone's address is inside an `--allow` network |
+| Wrong name or password | `sudo journalctl -u nerosmb --grep Auth -n 5` says why; `add-user` gives a new password |
+| The share is there, but read-only | Check `/etc/nerosmb/share.conf` against the original: Apple devices need the `vfs objects` line |
+| Copies fail after the disk was full | Free some space, then `sudo systemctl restart nerofs` |
+| `nerosmb` does not start | It never starts without the NeroFS mount: `systemctl status var-lib-nerosmb-share.mount nerofs` |
+| Names look strange on Linux | Apple devices send `:` and other characters that SMB forbids as substitutes; Apple and Windows clients show them correctly |
+
+`sudo nerofs-smb-bridge uninstall` removes the bridge and its users. The files stay in NeroFS.
+
+## 9. What was checked
+
+On 2026-12-22, on Ubuntu 24.04 with Samba 4.19.5 in an emulated virtual machine, installed as above:
+
+| Checked there | Result |
+|---|---|
+| `packaging/smb-bridge/test/bridge_test.py`, two SMB clients: old dialects, unencrypted clients, guests and wrong passwords refused; names, tags, locks, rename and delete of open files, replace, folders, 300 files in one folder, a file beyond 4 GiB | 19 of 19 tests passed |
+| NeroFS killed twice during a copy | the client waited and carried on; 45 acknowledged files, none damaged |
+| Samba killed during a copy | the client had to connect again; 33 acknowledged files, none damaged |
+| The whole machine killed during a copy | 27 acknowledged files, none damaged; one unfinished file left behind |
+| A client outside the `--allow` networks | cannot connect; also refused by Samba alone with the firewall removed |
+| NeroFS's disk full | the write fails, and the dataset refuses writes until `nerofs` is restarted |
+| An NFS client writes to a file that an SMB client holds open for itself | **not stopped**, see section 1 |
+
+**Not checked: a real iPhone.** Also not checked: loss of power of real hardware, Debian, other Samba
+versions, speed on real hardware, and a phone that changes network during a copy.
