@@ -13,10 +13,16 @@
 # (their dirty page cache goes to devices that drop it), loads the normal tables and mounts
 # again, so the stores hold exactly what reached the devices before the cut.
 #
+# With --error-writes it runs T-K3 instead (plan/phase-2/WP-2.5b.md section 10.3, B-P2-06): the
+# named device fails every write with an I/O error, while its reads work, until the test
+# lets it recover. A run counts only if the kernel log shows an error on that device.
+#
 # Usage (root, Linux):
 #   NEROFS_VFS_TEST_BIN=<nerofs-vfs lib test binary> tools/crash/power-cut.sh BACKING_DIR ITERATIONS [SEED]
+#   NEROFS_VFS_TEST_BIN=<...> tools/crash/power-cut.sh --error-writes journal|meta|data BACKING_DIR RUNS [SEED]
+#   NEROFS_JOURNAL_TEST_BIN=<nerofs-journal lib test binary> tools/crash/power-cut.sh --error-writes journal BACKING_DIR RUNS [SEED]
 #
-# BACKING_DIR holds the loop files, the mount points and the two helper scripts. SEED is a
+# BACKING_DIR holds the loop files, the mount points and the helper scripts. SEED is a
 # decimal u64 (default: the test's own). Optional environment:
 #   NEROFS_PC_PREFIX     device name prefix (default nerofs-pc; devices <prefix>-journal, ...)
 #   NEROFS_PC_SIZE_MIB   size of each loop file in MiB (default 2048; sparse)
@@ -31,10 +37,16 @@ die() {
 }
 
 usage() {
-    sed -n '16,25p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '/^# Usage/,/^# Everything/p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
+error_dev=
+if [[ ${1:-} == --error-writes ]]; then
+    error_dev=${2:-}
+    [[ $error_dev == journal || $error_dev == meta || $error_dev == data ]] || usage
+    shift 2
+fi
 [[ $# -ge 2 && $# -le 3 ]] || usage
 backing_arg=$1
 iterations=$2
@@ -46,8 +58,23 @@ fi
 [[ $(uname -s) == Linux ]] || die "Linux only"
 ((EUID == 0)) || die "must run as root (dmsetup, losetup, mount)"
 bin=${NEROFS_VFS_TEST_BIN:-}
+test_name=vfs::tests::real::sigkill_then_recover_keeps_every_acknowledged_operation
+if [[ -n $error_dev ]]; then
+    test_name=vfs::tests::real::error_writes_latch_then_recover_keeps_every_acknowledged_operation
+    if [[ -n ${NEROFS_JOURNAL_TEST_BIN:-} ]]; then
+        [[ -z $bin ]] || die "set NEROFS_VFS_TEST_BIN or NEROFS_JOURNAL_TEST_BIN, not both"
+        [[ $error_dev == journal ]] || die "NEROFS_JOURNAL_TEST_BIN covers only the journal device"
+        bin=$NEROFS_JOURNAL_TEST_BIN
+        test_name=tests::error_writes::error_writes_latch_the_journal_and_lose_nothing_acknowledged
+    fi
+fi
 [[ -n $bin && -x $bin ]] || die "NEROFS_VFS_TEST_BIN must name the prebuilt nerofs-vfs test binary"
 bin=$(realpath "$bin")
+if [[ -n $error_dev ]]; then
+    # A filter that matches nothing passes with 0 tests.
+    listed=$("$bin" "$test_name" --exact --list) || die "$bin does not list its tests"
+    grep -qxF "$test_name: test" <<<"$listed" || die "$bin has no test $test_name"
+fi
 prefix=${NEROFS_PC_PREFIX:-nerofs-pc}
 [[ $prefix =~ ^[A-Za-z0-9_.-]+$ ]] || die "NEROFS_PC_PREFIX may hold only letters, digits, '_', '.', '-'"
 size_mib=${NEROFS_PC_SIZE_MIB:-2048}
@@ -58,6 +85,11 @@ fi
 for tool in dmsetup losetup mkfs.ext4 blockdev mount umount mountpoint realpath truncate setsid; do
     command -v "$tool" >/dev/null || die "missing tool: $tool"
 done
+if [[ -n $error_dev ]]; then
+    for tool in dmesg e2fsck; do
+        command -v "$tool" >/dev/null || die "missing tool: $tool"
+    done
+fi
 targets=$(dmsetup targets)
 if ! grep -q '^flakey' <<<"$targets"; then
     modprobe dm_flakey || die "the dm-flakey target is not available"
@@ -114,7 +146,8 @@ cleanup() {
     for l in "${loops[@]}"; do
         losetup -d "$l" || echo "power-cut: could not detach $l" >&2
     done
-    rm -f "$backing/cut.sh" "$backing/restore.sh"
+    rm -f "$backing/cut.sh" "$backing/restore.sh" "$backing/inject.sh" "$backing/check.sh" \
+        "$backing/recover.sh" "$backing/remount.sh" "$backing/injected.log"
     if [[ ${NEROFS_PC_KEEP_IMAGES:-0} != 1 ]]; then
         for s in "${stores[@]}"; do
             rm -f "$backing/$prefix-$s.img"
@@ -128,7 +161,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-declare -A up_table drop_table
+declare -A up_table drop_table error_table
 for s in "${stores[@]}"; do
     img=$backing/$prefix-$s.img
     rm -f "$img"
@@ -139,6 +172,8 @@ for s in "${stores[@]}"; do
     # Up forever; down forever with every write dropped (the xfstests flakey tables).
     up_table[$s]="0 $sectors flakey $loop 0 180 0"
     drop_table[$s]="0 $sectors flakey $loop 0 0 180 1 drop_writes"
+    # Down forever with every write, flushes included, failed with EIO; reads are passed on.
+    error_table[$s]="0 $sectors flakey $loop 0 0 180 1 error_writes"
     dmsetup create "$prefix-$s" --table "${up_table[$s]}"
     created_devs+=("$prefix-$s")
     mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 "/dev/mapper/$prefix-$s"
@@ -213,25 +248,124 @@ EOF
 } >"$backing/restore.sh"
 chmod 0755 "$backing/cut.sh" "$backing/restore.sh"
 
+# The helpers of --error-writes. The test passes the number of the run, unique in one invocation
+# of this script, in NEROFS_TK3_RUN.
+write_error_helpers() {
+    local dev=$prefix-$error_dev minor kernel_name marker s
+    minor=$(dmsetup info -c --noheadings -o minor "$dev")
+    minor=${minor//[[:space:]]/}
+    [[ $minor =~ ^[0-9]+$ ]] || die "cannot find the minor number of $dev"
+    kernel_name=dm-$minor
+    marker="nerofs-power-cut $$ $(date +%s): error_writes on $kernel_name, run"
+    switch_table() {
+        # --nolockfs: freezing the file system would first write out what the errors must hit, and
+        # would hang on one that has already failed. A device left suspended would hang the test.
+        printf 'trap %q EXIT\n' "dmsetup resume $dev || true"
+        printf 'dmsetup suspend --nolockfs %q\n' "$dev"
+        printf 'dmsetup load %q --table %q\n' "$dev" "$1"
+        printf 'dmsetup resume %q\n' "$dev"
+        printf 'trap - EXIT\n'
+        printf 'dmsetup table %q | grep -q %q\n' "$dev" "$2"
+    }
+    {
+        echo '#!/usr/bin/env bash'
+        echo '# From here on every write to the device fails.'
+        echo 'set -euo pipefail'
+        printf 'echo %q"${NEROFS_TK3_RUN:?}." >/dev/kmsg\n' "$marker "
+        switch_table "${error_table[$error_dev]}" 'error_writes'
+    } >"$backing/inject.sh"
+    {
+        echo '#!/usr/bin/env bash'
+        echo '# Was an error injected since inject.sh of this run? 0: yes, 3: the log shows none.'
+        echo 'set -euo pipefail'
+        printf 'marker=%q"${NEROFS_TK3_RUN:?}."\n' "$marker "
+        printf 'name=%q\nresults=%q\n' "$kernel_name" "$backing/injected.log"
+        cat <<'EOF'
+for _ in $(seq 20); do
+    log=$(dmesg)
+    # A marker that the ring buffer has lost is no evidence either.
+    if [[ $log == *"$marker"* ]]; then
+        lines=$(grep -E "(^|[^[:alnum:]-])$name([^0-9]|\$)" <<<"${log##*"$marker"}" |
+            grep -Ei 'error|abort|lost' || true)
+        if [[ -n $lines ]]; then
+            echo "$NEROFS_TK3_RUN" >>"$results"
+            head -n 3 <<<"$lines"
+            exit 0
+        fi
+    fi
+    sleep 0.1
+done
+echo "run $NEROFS_TK3_RUN: no error on $name in the kernel log" >&2
+exit 3
+EOF
+    } >"$backing/check.sh"
+    {
+        echo '#!/usr/bin/env bash'
+        echo '# The device works again; the file system stays mounted, as failed as it is.'
+        echo 'set -euo pipefail'
+        switch_table "${up_table[$error_dev]}" 'flakey .* 0 180 0'
+    } >"$backing/recover.sh"
+    {
+        echo '#!/usr/bin/env bash'
+        echo '# Unmount all three (this drops their page cache), check, mount again. The test has'
+        echo '# closed its files.'
+        # The unmount function of restore.sh.
+        sed -n '/^set -euo/,/^}/p' "$backing/restore.sh"
+        for s in "${stores[@]}"; do
+            printf 'unmount %q\n' "$backing/mnt/$s"
+            printf 'blockdev --flushbufs %q\n' "/dev/mapper/$prefix-$s"
+            # Exit status 1: errors were corrected, such as the error flag the failed writes set.
+            printf 'e2fsck -p %q || (($? == 1))\n' "/dev/mapper/$prefix-$s"
+            printf 'mount %q %q\n' "/dev/mapper/$prefix-$s" "$backing/mnt/$s"
+        done
+    } >"$backing/remount.sh"
+    chmod 0755 "$backing"/{inject,check,recover,remount}.sh
+    : >"$backing/injected.log"
+}
+
 echo "power-cut: devices ${created_devs[*]} on ${loops[*]}, ${size_mib} MiB each, under $backing"
-echo "power-cut: $iterations cuts${seed:+, seed $seed}; test binary $bin"
+if [[ -n $error_dev ]]; then
+    write_error_helpers
+    echo "power-cut: $iterations error_writes runs on $error_dev${seed:+, seed $seed}; test binary $bin"
+else
+    echo "power-cut: $iterations cuts${seed:+, seed $seed}; test binary $bin"
+fi
 started=$(date +%s)
 cd /
 export NEROFS_VFS_KILL_JOURNAL_DIR=$backing/mnt/journal
 export NEROFS_VFS_KILL_META_DIR=$backing/mnt/meta
 export NEROFS_VFS_KILL_DATA_DIR=$backing/mnt/data
-export NEROFS_VFS_KILL_ITERS=$iterations
-if [[ -n $seed ]]; then
-    export NEROFS_VFS_KILL_SEED=$seed
+if [[ -n $error_dev ]]; then
+    export NEROFS_TK3_DEVICE=$error_dev
+    export NEROFS_TK3_RUNS=$iterations
+    if [[ -n $seed ]]; then
+        export NEROFS_TK3_SEED=$seed
+    fi
+    export NEROFS_TK3_INJECT_CMD="bash $backing/inject.sh"
+    export NEROFS_TK3_CHECK_CMD="bash $backing/check.sh"
+    export NEROFS_TK3_RECOVER_CMD="bash $backing/recover.sh"
+    export NEROFS_TK3_REMOUNT_CMD="bash $backing/remount.sh"
+else
+    export NEROFS_VFS_KILL_ITERS=$iterations
+    if [[ -n $seed ]]; then
+        export NEROFS_VFS_KILL_SEED=$seed
+    fi
+    export NEROFS_VFS_CUT_CMD="bash $backing/cut.sh"
+    export NEROFS_VFS_RESTORE_CMD="bash $backing/restore.sh"
 fi
-NEROFS_VFS_CUT_CMD="bash $backing/cut.sh"
-NEROFS_VFS_RESTORE_CMD="bash $backing/restore.sh"
-export NEROFS_VFS_CUT_CMD NEROFS_VFS_RESTORE_CMD
-setsid "$bin" vfs::tests::real::sigkill_then_recover_keeps_every_acknowledged_operation \
-    --exact --nocapture --test-threads=1 &
+setsid "$bin" "$test_name" --exact --nocapture --test-threads=1 &
 test_pid=$!
 status=0
 wait "$test_pid" || status=$?
 test_pid=
 echo "power-cut: test exit status $status after $(($(date +%s) - started)) s"
+if [[ -n $error_dev ]]; then
+    # Not left to the test alone: a run without an injected error proves nothing.
+    injected=$(sort -un "$backing/injected.log" | wc -l)
+    echo "power-cut: $injected runs with an error injected on $error_dev"
+    if ((status == 0 && injected < 10#$iterations)); then
+        echo "power-cut: fewer than the $iterations runs asked for" >&2
+        status=1
+    fi
+fi
 exit "$status"
