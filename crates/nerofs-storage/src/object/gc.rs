@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use nerofs_core::id::{ChunkAddress, InodeId};
 use nerofs_core::time::MonoInstant;
+use nerofs_core::{Error, ErrorKind, Result};
 
 /// Default GC grace period (`T-O6`: 1 hour).
 pub const DEFAULT_GC_GRACE: Duration = Duration::from_secs(3600);
@@ -52,6 +53,7 @@ struct HoldsState {
     snapshots: BTreeMap<u64, BTreeSet<ChunkAddress>>,
     carve_chunks: BTreeMap<u64, BTreeSet<ChunkAddress>>,
     drain_packs: BTreeMap<u64, BTreeSet<u64>>,
+    repairs: BTreeMap<u64, (BTreeSet<ChunkAddress>, BTreeSet<u64>)>,
 }
 
 impl HoldsState {
@@ -149,6 +151,32 @@ impl GcHolds {
         }
     }
 
+    /// Pins the chunks and packs, source and target, of a repair until the returned guard drops.
+    /// Take it before any repair I/O and keep it until the result is committed (WP-2.5b §8).
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the registry lock is poisoned: nothing is pinned, so the repair must not start.
+    pub fn pin_repair(
+        self: &Arc<Self>,
+        addresses: BTreeSet<ChunkAddress>,
+        packs: BTreeSet<u64>,
+    ) -> Result<RepairHoldGuard> {
+        let token = {
+            let mut s = self
+                .state
+                .lock()
+                .map_err(|_| Error::new(ErrorKind::Io, "GcHolds lock poisoned"))?;
+            let tok = s.alloc_token();
+            s.repairs.insert(tok, (addresses, packs));
+            tok
+        };
+        Ok(RepairHoldGuard {
+            holds: Arc::clone(self),
+            token,
+        })
+    }
+
     /// Returns the union of all chunks currently pinned by any hold.
     #[must_use]
     pub fn snapshot_held_chunks(&self) -> BTreeSet<ChunkAddress> {
@@ -163,16 +191,22 @@ impl GcHolds {
             for set in s.carve_chunks.values() {
                 out.extend(set.iter().copied());
             }
+            for (set, _) in s.repairs.values() {
+                out.extend(set.iter().copied());
+            }
         }
         out
     }
 
-    /// Returns the union of all pack ids currently pinned by in-flight drains.
+    /// Returns the union of all pack ids currently pinned by in-flight drains and repairs.
     #[must_use]
     pub fn snapshot_pinned_packs(&self) -> BTreeSet<u64> {
         let mut out = BTreeSet::new();
         if let Ok(s) = self.state.lock() {
             for set in s.drain_packs.values() {
+                out.extend(set.iter().copied());
+            }
+            for (_, set) in s.repairs.values() {
                 out.extend(set.iter().copied());
             }
         }
@@ -210,6 +244,22 @@ impl Drop for DrainHoldGuard {
             && let Ok(mut s) = self.holds.state.lock()
         {
             s.drain_packs.remove(&tok);
+        }
+    }
+}
+
+/// RAII guard releasing the hold of [`GcHolds::pin_repair`] on drop.
+#[derive(Debug)]
+#[must_use = "the hold ends when the guard is dropped"]
+pub struct RepairHoldGuard {
+    holds: Arc<GcHolds>,
+    token: u64,
+}
+
+impl Drop for RepairHoldGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.holds.state.lock() {
+            s.repairs.remove(&self.token);
         }
     }
 }
@@ -366,6 +416,36 @@ mod tests {
         holds.remove_open_unlinked(ino);
         holds.remove_snapshot(7);
         assert!(holds.snapshot_held_chunks().is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::panic, reason = "poisons the lock on purpose")]
+    fn repair_hold_pins_chunks_and_packs_and_refuses_a_poisoned_lock() {
+        let holds = Arc::new(GcHolds::new());
+        let guard = holds
+            .pin_repair(BTreeSet::from([addr(1)]), BTreeSet::from([4, 9]))
+            .unwrap();
+        let second = holds
+            .pin_repair(BTreeSet::from([addr(1)]), BTreeSet::new())
+            .unwrap();
+        assert_eq!(holds.snapshot_pinned_packs(), BTreeSet::from([4, 9]));
+        drop(guard);
+        assert_eq!(holds.snapshot_held_chunks(), BTreeSet::from([addr(1)]));
+        assert!(holds.snapshot_pinned_packs().is_empty());
+        drop(second);
+        assert!(holds.snapshot_held_chunks().is_empty());
+
+        let poisoner = Arc::clone(&holds);
+        let res = std::thread::spawn(move || {
+            let _state = poisoner.state.lock().unwrap();
+            panic!("poison the registry lock");
+        })
+        .join();
+        assert!(res.is_err());
+        let err = holds
+            .pin_repair(BTreeSet::from([addr(1)]), BTreeSet::new())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
     }
 
     #[test]

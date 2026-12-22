@@ -33,7 +33,7 @@ pub use cdc::{ChunkPolicy, FastCdc};
 pub use gc::{
     CarveHoldGuard, DEFAULT_COMPACTION_DEAD_RATIO_PCT, DEFAULT_GC_GRACE,
     DEFAULT_MAX_ORPHAN_RECLAIM_PER_PASS, DrainHoldGuard, GcCandidate, GcHolds, GcPolicy, GcReport,
-    GcTracker, OrphanObject, PurgeReport, ReconcileReport,
+    GcTracker, OrphanObject, PurgeReport, ReconcileReport, RepairHoldGuard,
 };
 pub use manifest::{
     ChunkRef, Extent, ExtentKind, FLAG_HAS_SLICES, HASH_ALG_BLAKE3, MANIFEST_HEADER_LEN,
