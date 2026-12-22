@@ -39,13 +39,13 @@ use nerofs_metadata::schema::{
 };
 use nerofs_storage::object::cdc::{ChunkPolicy, FastCdc};
 use nerofs_storage::object::gc::{CarveHoldGuard, GcHolds};
-use nerofs_storage::object::manifest::{Extent, ExtentKind, Manifest, ReadSpan};
+use nerofs_storage::object::manifest::{ChunkRef, Extent, ExtentKind, Manifest, ReadSpan};
 use nerofs_storage::object::pack::{PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN};
 use nerofs_storage::object::remote_tier::{DrainedPack, RemoteBridge};
 use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary, LocalTier, PackBackend};
 
 use crate::crypto::DatasetCrypto;
-use crate::data::{ApplyMode, DataEdit, DataSpace, DataStore, MAX_IO};
+use crate::data::{ApplyMode, DataEdit, DataSpace, DataStore, MAX_IO, RemoteDrain};
 
 /// Default maximum logical file size for the object plane (16 TiB, matching ext4).
 pub const DEFAULT_OBJECT_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024 * 1024;
@@ -177,7 +177,7 @@ impl<B: PackBackend> ObjectData<B> {
         let mut seen = BTreeSet::new();
         let mut found = false;
         for ext in &manifest.extents {
-            if let ExtentKind::Chunk { address, .. } = ext.kind {
+            if let Some(ChunkRef { address, .. }) = ext.chunk_ref() {
                 if !found {
                     if address == after_addr {
                         found = true;
@@ -506,6 +506,91 @@ impl<B: PackBackend> ObjectData<B> {
         Ok(extents)
     }
 
+    /// Reads the bytes of a chunk-backed extent that an edit partially overlaps.
+    ///
+    /// `Ok(None)` means the chunk cannot be read now: damaged everywhere, or only on a remote that
+    /// is offline. The edit was acknowledged, so the carve must go on (`INV-1`); the caller keeps
+    /// the untouched part as an [`ExtentKind::Slice`] of the same chunk. That gives nothing up: a
+    /// read of the slice verifies the chunk as before, fails while it is unreadable, and works
+    /// again as soon as any copy verifies.
+    ///
+    /// # Errors
+    ///
+    /// Any other failure, such as a missing domain key.
+    fn read_extent_for_carve(
+        &self,
+        ino: InodeId,
+        domain: DomainId,
+        ext: &Extent,
+    ) -> Result<Option<Vec<u8>>> {
+        let c = ext.chunk_ref().ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidArgument,
+                "extent is not backed by a chunk",
+            )
+        })?;
+        let mut res = self.read_verified_full_chunk(domain, c.key_epoch, c.address, c.tag);
+        if matches!(&res, Err(e) if matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::Io)) {
+            // Rule out a transient bad read before giving up on merging.
+            res = self.read_verified_full_chunk(domain, c.key_epoch, c.address, c.tag);
+        }
+        let err = match res {
+            Ok(pt) => {
+                let start = usize::try_from(c.chunk_offset).ok();
+                let len = usize::try_from(ext.plain_len).ok();
+                let part = start
+                    .zip(len)
+                    .and_then(|(s, l)| Some(s..s.checked_add(l)?))
+                    .and_then(|r| pt.get(r));
+                match part {
+                    Some(bytes) => return Ok(Some(bytes.to_vec())),
+                    None => Error::new(
+                        ErrorKind::Corrupt,
+                        "chunk plaintext shorter than manifest extent",
+                    ),
+                }
+            }
+            Err(e) => e,
+        };
+        if !matches!(
+            err.kind(),
+            ErrorKind::Corrupt | ErrorKind::Io | ErrorKind::Unavailable
+        ) {
+            return Err(err);
+        }
+        tracing::warn!(
+            inode = ino.get(),
+            file_offset = ext.file_offset,
+            len = ext.plain_len,
+            kind = ?err.kind(),
+            "edit overlaps an unreadable chunk; its untouched bytes are kept by reference"
+        );
+        Ok(None)
+    }
+
+    /// Extents for the part `[start, end)` of `ext` that an edit leaves alone: freshly carved from
+    /// `plain` (the extent's bytes), or a slice of the same chunk when it could not be read.
+    fn keep_part(
+        &self,
+        domain: DomainId,
+        ext: &Extent,
+        plain: Option<&[u8]>,
+        (start, end): (u64, u64),
+        pin_guards: &mut Vec<CarveHoldGuard>,
+    ) -> Result<Vec<Extent>> {
+        let Some(plain) = plain else {
+            return Ok(vec![ext.slice(start, end)?]);
+        };
+        let range = || {
+            let from = usize::try_from(start.checked_sub(ext.file_offset)?).ok()?;
+            let to = usize::try_from(end.checked_sub(ext.file_offset)?).ok()?;
+            plain.get(from..to)
+        };
+        let part = range()
+            .ok_or_else(|| Error::new(ErrorKind::Corrupt, "kept range outside its extent"))?;
+        self.carve_and_stage(domain, self.write_epoch(domain), start, part, pin_guards)
+    }
+
     /// Applies one `PendingEdit` onto a working `Manifest`, keeping untouched sparse holes intact
     /// and rewriting only chunks partially overlapped by the edit.
     fn apply_edit_to_manifest(
@@ -528,48 +613,31 @@ impl<B: PackBackend> ObjectData<B> {
                     return m.truncate(new_size);
                 }
                 // Check if `new_size` cuts inside an existing chunk extent.
-                let mut split_target: Option<(u64, u64, Vec<u8>)> = None;
+                let mut split: Option<Extent> = None;
                 for ext in &m.extents {
                     let ext_end = ext
                         .end()
                         .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
-                    if ext.file_offset < new_size
-                        && ext_end > new_size
-                        && let ExtentKind::Chunk {
-                            address,
-                            tag,
-                            key_epoch,
-                        } = ext.kind
-                    {
-                        let pt = self.read_verified_full_chunk(domain, key_epoch, address, tag)?;
-                        let keep = usize::try_from(new_size - ext.file_offset).map_err(|_| {
-                            Error::new(ErrorKind::Corrupt, "truncate keep overflow")
-                        })?;
-                        let prefix = pt
-                            .get(..keep)
-                            .ok_or_else(|| {
-                                Error::new(
-                                    ErrorKind::Corrupt,
-                                    "chunk plaintext shorter than manifest extent during truncate",
-                                )
-                            })?
-                            .to_vec();
-                        split_target = Some((ext.file_offset, ext_end, prefix));
+                    if ext.file_offset < new_size && ext_end > new_size {
+                        split = ext.chunk_ref().map(|_| *ext);
                         break;
                     }
                 }
-                if let Some((start, _end, prefix)) = split_target {
-                    let new_chunks =
-                        self.carve_and_stage(domain, epoch, start, &prefix, pin_guards)?;
-                    // Drop the cut chunk first, then insert the carved prefix.
-                    m.truncate(start)?;
-                    if !new_chunks.is_empty() {
-                        m.replace_range(start, new_size, new_chunks)?;
-                    }
-                    Ok(())
-                } else {
-                    m.truncate(new_size)
-                }
+                let Some(ext) = split else {
+                    return m.truncate(new_size);
+                };
+                let start = ext.file_offset;
+                let plain = self.read_extent_for_carve(m.inode, domain, &ext)?;
+                let kept = self.keep_part(
+                    domain,
+                    &ext,
+                    plain.as_deref(),
+                    (start, new_size),
+                    pin_guards,
+                )?;
+                // Drop the cut chunk first, then insert what is kept of it.
+                m.truncate(start)?;
+                m.replace_range(start, new_size, kept)
             }
             PendingEdit::PunchHole { offset, len } => {
                 if *len == 0 || *offset >= m.file_size {
@@ -580,78 +648,46 @@ impl<B: PackBackend> ObjectData<B> {
                 if p_end <= p_start {
                     return Ok(());
                 }
-                // Preserve untouched prefix/suffix of partially overlapped chunks as freshly
-                // carved chunks; replace [p_start, p_end) with an explicit Hole (INV-3, PC-63).
-                let mut left_prefix: Option<(u64, Vec<u8>)> = None;
-                let mut right_suffix: Option<(u64, Vec<u8>)> = None;
+                // Preserve the untouched prefix/suffix of partially overlapped chunks, freshly carved
+                // or, if the chunk cannot be read, by reference; replace [p_start, p_end) with an
+                // explicit Hole (INV-3, PC-63).
+                let mut r_start = p_start;
+                let mut r_end = p_end;
+                let mut repl = Vec::new();
+                let mut right = Vec::new();
                 for ext in &m.extents {
                     let ext_end = ext
                         .end()
                         .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
-                    if ext_end <= p_start || ext.file_offset >= p_end {
+                    if ext_end <= p_start || ext.file_offset >= p_end || ext.chunk_ref().is_none() {
                         continue;
                     }
-                    if let ExtentKind::Chunk {
-                        address,
-                        tag,
-                        key_epoch,
-                    } = ext.kind
-                    {
-                        let need_left = ext.file_offset < p_start;
-                        let need_right = ext_end > p_end;
-                        if need_left || need_right {
-                            let pt =
-                                self.read_verified_full_chunk(domain, key_epoch, address, tag)?;
-                            let expected_len = usize::try_from(ext.plain_len).map_err(|_| {
-                                Error::new(ErrorKind::Corrupt, "extent plain_len overflows usize")
-                            })?;
-                            if pt.len() != expected_len {
-                                return Err(Error::new(
-                                    ErrorKind::Corrupt,
-                                    "chunk plaintext length differs from manifest extent on punch",
-                                ));
-                            }
-                            if need_left {
-                                let keep =
-                                    usize::try_from(p_start - ext.file_offset).map_err(|_| {
-                                        Error::new(ErrorKind::Corrupt, "punch keep overflow")
-                                    })?;
-                                let pre = pt
-                                    .get(..keep)
-                                    .ok_or_else(|| {
-                                        Error::new(
-                                            ErrorKind::Corrupt,
-                                            "chunk plaintext shorter than manifest extent on punch",
-                                        )
-                                    })?
-                                    .to_vec();
-                                left_prefix = Some((ext.file_offset, pre));
-                            }
-                            if need_right {
-                                let skip =
-                                    usize::try_from(p_end - ext.file_offset).map_err(|_| {
-                                        Error::new(ErrorKind::Corrupt, "punch skip overflow")
-                                    })?;
-                                let suf = pt
-                                    .get(skip..)
-                                    .ok_or_else(|| {
-                                        Error::new(
-                                            ErrorKind::Corrupt,
-                                            "chunk plaintext shorter than manifest extent on punch",
-                                        )
-                                    })?
-                                    .to_vec();
-                                right_suffix = Some((p_end, suf));
-                            }
-                        }
+                    let need_left = ext.file_offset < p_start;
+                    let need_right = ext_end > p_end;
+                    if !need_left && !need_right {
+                        continue;
                     }
-                }
-                let mut r_start = p_start;
-                let mut r_end = p_end;
-                let mut repl = Vec::new();
-                if let Some((ls, pre)) = left_prefix {
-                    r_start = ls;
-                    repl.extend(self.carve_and_stage(domain, epoch, ls, &pre, pin_guards)?);
+                    let plain = self.read_extent_for_carve(m.inode, domain, ext)?;
+                    if need_left {
+                        r_start = ext.file_offset;
+                        repl = self.keep_part(
+                            domain,
+                            ext,
+                            plain.as_deref(),
+                            (ext.file_offset, p_start),
+                            pin_guards,
+                        )?;
+                    }
+                    if need_right {
+                        r_end = ext_end;
+                        right = self.keep_part(
+                            domain,
+                            ext,
+                            plain.as_deref(),
+                            (p_end, ext_end),
+                            pin_guards,
+                        )?;
+                    }
                 }
                 let mut hole_pos = p_start;
                 let mut rem = p_end - p_start;
@@ -668,10 +704,7 @@ impl<B: PackBackend> ObjectData<B> {
                     hole_pos += seg;
                     rem -= seg;
                 }
-                if let Some((rs, suf)) = right_suffix {
-                    r_end = rs.saturating_add(suf.len() as u64);
-                    repl.extend(self.carve_and_stage(domain, epoch, rs, &suf, pin_guards)?);
-                }
+                repl.extend(right);
                 m.replace_range(r_start, r_end, repl)
             }
             PendingEdit::Write { offset, bytes } => {
@@ -683,22 +716,36 @@ impl<B: PackBackend> ObjectData<B> {
                     Error::new(ErrorKind::InvalidArgument, "write range overflows u64")
                 })?;
 
-                // Expand [w_start, w_end) to cover any partially overlapped non-hole Chunk extents.
+                // Expand [w_start, w_end) over every partially overlapped chunk that can be read, and
+                // keep the untouched part of one that cannot by reference. Chunks lying fully
+                // inside the write are replaced without being read.
                 let mut r_start = w_start;
                 let mut r_end = w_end;
+                let mut loaded: Vec<(u64, Vec<u8>)> = Vec::new();
+                let mut kept_left: Option<Extent> = None;
+                let mut kept_right: Option<Extent> = None;
                 for ext in &m.extents {
                     let ext_end = ext
                         .end()
                         .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
-                    if ext_end <= r_start || ext.file_offset >= r_end {
+                    if ext_end <= w_start || ext.file_offset >= w_end || ext.chunk_ref().is_none() {
                         continue;
                     }
-                    if matches!(ext.kind, ExtentKind::Chunk { .. }) {
-                        if ext.file_offset < r_start {
-                            r_start = ext.file_offset;
+                    let need_left = ext.file_offset < w_start;
+                    let need_right = ext_end > w_end;
+                    if !need_left && !need_right {
+                        continue;
+                    }
+                    if let Some(pt) = self.read_extent_for_carve(m.inode, domain, ext)? {
+                        r_start = r_start.min(ext.file_offset);
+                        r_end = r_end.max(ext_end);
+                        loaded.push((ext.file_offset, pt));
+                    } else {
+                        if need_left {
+                            kept_left = Some(ext.slice(ext.file_offset, w_start)?);
                         }
-                        if ext_end > r_end {
-                            r_end = ext_end;
+                        if need_right {
+                            kept_right = Some(ext.slice(w_end, ext_end)?);
                         }
                     }
                 }
@@ -706,42 +753,16 @@ impl<B: PackBackend> ObjectData<B> {
                     Error::new(ErrorKind::InvalidArgument, "merged chunk too large")
                 })?;
                 let mut merged = vec![0u8; merged_len];
-
-                // Fill existing bytes inside [r_start, r_end) (only chunks need reads; holes stay 0).
-                for ext in &m.extents {
-                    let ext_end = ext
-                        .end()
-                        .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
-                    if ext_end <= r_start || ext.file_offset >= r_end {
-                        continue;
-                    }
-                    if let ExtentKind::Chunk {
-                        address,
-                        tag,
-                        key_epoch,
-                    } = ext.kind
-                    {
-                        let pt = self.read_verified_full_chunk(domain, key_epoch, address, tag)?;
-                        let copy_start = r_start.max(ext.file_offset);
-                        let copy_end = r_end.min(ext_end);
-                        let src_off = usize::try_from(copy_start - ext.file_offset)
-                            .map_err(|_| Error::new(ErrorKind::Corrupt, "offset overflow"))?;
-                        let dst_off = usize::try_from(copy_start - r_start)
-                            .map_err(|_| Error::new(ErrorKind::Corrupt, "offset overflow"))?;
-                        let count = usize::try_from(copy_end - copy_start)
-                            .map_err(|_| Error::new(ErrorKind::Corrupt, "len overflow"))?;
-                        if let (Some(dst), Some(src)) = (
-                            merged.get_mut(dst_off..dst_off + count),
-                            pt.get(src_off..src_off + count),
-                        ) {
-                            dst.copy_from_slice(src);
-                        } else {
-                            return Err(Error::new(
-                                ErrorKind::Corrupt,
-                                "chunk plaintext shorter than extent during merge",
-                            ));
-                        }
-                    }
+                for (start, pt) in &loaded {
+                    let dst_off = usize::try_from(start - r_start)
+                        .map_err(|_| Error::new(ErrorKind::Corrupt, "offset overflow"))?;
+                    let dst = dst_off
+                        .checked_add(pt.len())
+                        .and_then(|end| merged.get_mut(dst_off..end))
+                        .ok_or_else(|| {
+                            Error::new(ErrorKind::Corrupt, "chunk out of bounds during merge")
+                        })?;
+                    dst.copy_from_slice(pt);
                 }
 
                 // Overlay the new write bytes.
@@ -760,7 +781,17 @@ impl<B: PackBackend> ObjectData<B> {
                 }
                 let new_chunks =
                     self.carve_and_stage(domain, epoch, r_start, &merged, pin_guards)?;
-                m.replace_range(r_start, r_end, new_chunks)
+                let mut repl = Vec::with_capacity(new_chunks.len().saturating_add(2));
+                if let Some(ext) = kept_left {
+                    r_start = ext.file_offset;
+                    repl.push(ext);
+                }
+                repl.extend(new_chunks);
+                if let Some(ext) = kept_right {
+                    r_end = r_end.saturating_add(u64::from(ext.plain_len));
+                    repl.push(ext);
+                }
+                m.replace_range(r_start, r_end, repl)
             }
         }
     }
@@ -1021,6 +1052,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     }
 
     fn load_remote_packs(&self, packs: Vec<RemotePackMeta>) -> Result<()> {
+        // Also without a remote attached: packs written now must not reuse the ids of remote packs
+        // that a later open with the remote will see again.
+        if let Some(max) = packs.iter().map(|p| p.pack_id).max() {
+            self.tier.reserve_pack_ids_through(max)?;
+        }
         let Some(remote) = &self.remote else {
             return Ok(());
         };
@@ -1062,7 +1098,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         remote.commit_catalog(converted)
     }
 
-    fn drain_remote(&self) -> Result<Vec<RemotePackMeta>> {
+    fn drain_remote(&self) -> Result<RemoteDrain> {
         let Some(remote) = &self.remote else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -1071,8 +1107,21 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         };
         let pinned: BTreeSet<u64> = self.tier.pack_ids()?.into_iter().collect();
         let _guard = self.holds.pin_drain_packs(pinned);
-        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id)?;
-        Ok(drained.into_iter().map(drained_to_meta).collect())
+        let live = self.live_chunk_addresses()?;
+        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id, &live)?;
+        let incomplete = (!drained.blocked.is_empty()).then(|| {
+            Error::new(
+                ErrorKind::Corrupt,
+                format!(
+                    "{} live chunks have no verified copy to upload; remote durability is on hold",
+                    drained.blocked.len()
+                ),
+            )
+        });
+        Ok(RemoteDrain {
+            packs: drained.packs.into_iter().map(drained_to_meta).collect(),
+            incomplete,
+        })
     }
 
     fn apply_remote_gc(
@@ -1096,7 +1145,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut live = BTreeSet::new();
         for m in st.committed.values() {
             for ext in &m.extents {
-                if let ExtentKind::Chunk { address, .. } = ext.kind {
+                if let Some(ChunkRef { address, .. }) = ext.chunk_ref() {
                     live.insert(address);
                 }
             }
@@ -1190,7 +1239,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut segs: Vec<(u64, u64)> = Vec::new();
         if let Some(m) = base_opt {
             for ext in &m.extents {
-                if matches!(ext.kind, ExtentKind::Chunk { .. }) {
+                if ext.chunk_ref().is_some() {
                     let start = ext.file_offset;
                     let end = start.saturating_add(u64::from(ext.plain_len));
                     if end > start {
@@ -1261,7 +1310,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut out = BTreeSet::new();
         if let Some(m) = st.committed.get(&id) {
             for ext in &m.extents {
-                if let ExtentKind::Chunk { address, .. } = ext.kind {
+                if let Some(ChunkRef { address, .. }) = ext.chunk_ref() {
                     out.insert(address);
                 }
             }
@@ -1543,7 +1592,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 break;
             }
             for ext in &m.extents {
-                if let ExtentKind::Chunk { address, .. } = ext.kind {
+                if let Some(ChunkRef { address, .. }) = ext.chunk_ref() {
                     carved_addrs.insert(address);
                 }
             }
