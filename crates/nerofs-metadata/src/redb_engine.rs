@@ -327,15 +327,35 @@ impl RedbBackend {
     /// Compacts the file if its file system is nearly full and much of the file is unused: removed
     /// rows leave room inside the file that large rows cannot always use, and the file shrinks by
     /// itself only when its end is free. Returns `false` if the compaction failed.
+    ///
+    /// It rewrites the used part of the file, however long that takes, so it runs only if it can
+    /// give back a reserve and the free room is either below two reserves or less than that.
     fn give_back_unused_space(&mut self) -> Result<bool> {
         let Some(room) = self.host_room()? else {
             return Ok(true);
         };
         let reserve = room.reserve_bytes();
-        if room.avail_bytes >= reserve.saturating_mul(2) || self.reusable_bytes()? < reserve {
+        let reusable = self.reusable_bytes()?;
+        if reusable < reserve || room.avail_bytes >= reserve.saturating_mul(2).max(reusable) {
             return Ok(true);
         }
-        Ok(self.db.compact(CompactionMode::Balanced).is_ok())
+        let file = self.path.display();
+        tracing::info!(
+            %file,
+            available_bytes = room.avail_bytes,
+            reusable_bytes = reusable,
+            "compacting the metadata file, its file system is nearly full; this may take minutes"
+        );
+        let result = self.db.compact(CompactionMode::Balanced);
+        let available_bytes = self.host_room()?.map_or(0, |r| r.avail_bytes);
+        match &result {
+            Ok(_) => tracing::info!(%file, available_bytes, "metadata file compacted"),
+            Err(error) => tracing::warn!(
+                %file, available_bytes, %error,
+                "metadata file not compacted; it is intact, the dataset opens with less room"
+            ),
+        }
+        Ok(result.is_ok())
     }
 
     /// Fail-stop on a redb error inside `apply` (commit or any mid-batch operation).

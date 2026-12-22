@@ -831,58 +831,47 @@ impl<B: PackBackend> ObjectData<B> {
         }
         let groups = group_writes(m, run)?;
         for group in groups.into_iter().flat_map(WriteGroup::windows) {
-            match self.merge_writes(m, &group)? {
-                Some(merged) => self.apply_edit_to_manifest(m, &merged, pin_guards)?,
-                None => {
-                    for (offset, bytes) in group.writes {
-                        let edit = PendingEdit::Write {
-                            offset,
-                            bytes: bytes.to_vec(),
-                        };
-                        self.apply_edit_to_manifest(m, &edit, pin_guards)?;
-                    }
-                }
+            for edit in self.merge_writes(m, &group)? {
+                self.apply_edit_to_manifest(m, &edit, pin_guards)?;
             }
         }
         Ok(())
     }
 
-    /// One write with the effect of the whole group; the bytes between its parts come from the
-    /// chunks they share. `None` if there is nothing to merge or those bytes cannot be read now:
-    /// the writes then go one by one, and each fails only if a chunk it touches itself is unreadable.
-    fn merge_writes(&self, m: &Manifest, group: &WriteGroup<'_>) -> Result<Option<PendingEdit>> {
-        if group.writes.len() < 2 {
-            return Ok(None);
+    /// Writes with the effect of the whole group, as few as possible; the bytes between its parts
+    /// come from the chunks they share.
+    ///
+    /// Between chunks that cannot be read now there is one write, so each readable chunk is made
+    /// again once. Over an unreadable chunk only the written bytes are joined, which needs no read;
+    /// the rest of that chunk is kept by reference.
+    fn merge_writes(&self, m: &Manifest, group: &WriteGroup<'_>) -> Result<Vec<PendingEdit>> {
+        if let [(offset, bytes)] = group.writes[..] {
+            return Ok(vec![PendingEdit::Write {
+                offset,
+                bytes: bytes.to_vec(),
+            }]);
         }
-        let ends = group.writes.iter().map(|(o, b)| o + b.len() as u64);
-        let start = group.writes.iter().map(|(o, _)| *o).min().unwrap_or(0);
-        let end = ends.max().unwrap_or(0);
-        let len = usize::try_from(end - start)
-            .map_err(|_| Error::new(ErrorKind::InvalidArgument, "merged writes too large"))?;
-        let mut merged = match self.read_manifest_slice(m, start, len) {
-            Ok(bytes) => bytes,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::Corrupt | ErrorKind::Io | ErrorKind::Unavailable
-                ) =>
-            {
-                return Ok(None);
+        let mut chunks = Vec::new();
+        for ext in &m.extents {
+            let end = ext
+                .end()
+                .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
+            if end > group.start && ext.file_offset < group.end && ext.chunk_ref().is_some() {
+                let plain = self.read_extent_for_carve(m.inode, m.domain_id, ext)?;
+                chunks.push((ext.file_offset, end, plain));
             }
-            Err(e) => return Err(e),
-        };
-        merged.resize(len, 0);
-        for (offset, bytes) in &group.writes {
-            let dst = usize::try_from(offset - start)
-                .ok()
-                .and_then(|at| merged.get_mut(at..at.checked_add(bytes.len())?))
-                .ok_or_else(|| Error::new(ErrorKind::Corrupt, "write outside its group"))?;
-            dst.copy_from_slice(bytes);
         }
-        Ok(Some(PendingEdit::Write {
-            offset: start,
-            bytes: merged,
-        }))
+        let mut edits = Vec::new();
+        let mut from = group.start;
+        for (start, end, _) in chunks.iter().filter(|c| c.2.is_none()) {
+            edits.extend(merge_parts(&group.within(from, *start), &chunks)?);
+            for joined in touching(&group.within(*start, *end)) {
+                edits.extend(merge_parts(&joined, &chunks)?);
+            }
+            from = *end;
+        }
+        edits.extend(merge_parts(&group.within(from, group.end), &chunks)?);
+        Ok(edits)
     }
 
     fn encode_manifest_for_kv(&self, ino: InodeId, manifest: &Manifest) -> Result<Vec<u8>> {
@@ -908,7 +897,20 @@ struct WriteGroup<'a> {
     writes: Vec<(u64, &'a [u8])>,
 }
 
-impl WriteGroup<'_> {
+impl<'a> WriteGroup<'a> {
+    /// The parts of the writes inside `[from, to)`, in log order.
+    fn within(&self, from: u64, to: u64) -> Vec<Part<'a>> {
+        let cut = |&(offset, bytes): &Part<'a>| {
+            let end = offset.checked_add(bytes.len() as u64)?;
+            let start = offset.max(from);
+            let first = usize::try_from(start.checked_sub(offset)?).ok()?;
+            let after = usize::try_from(end.min(to).checked_sub(offset)?).ok()?;
+            let part = bytes.get(first..after).filter(|p| !p.is_empty())?;
+            Some((start, part))
+        };
+        self.writes.iter().filter_map(cut).collect()
+    }
+
     /// Cuts a group that is too long for one buffer at every [`MAX_MERGE`] bytes of the file. The
     /// parts write different bytes, so their order does not matter, and a chunk is made again at
     /// most once per part that touches it, however many writes there are.
@@ -938,6 +940,72 @@ impl WriteGroup<'_> {
         }
         parts.into_values().collect()
     }
+}
+
+/// Written bytes and their offset in the file.
+type Part<'a> = (u64, &'a [u8]);
+
+/// What is known of a chunk under a group of writes: its range in the file and its bytes, if it
+/// can be read.
+type ChunkBytes = (u64, u64, Option<Vec<u8>>);
+
+/// Splits the parts into sets that cover one range each without a gap, keeping the log order.
+fn touching<'a>(parts: &[Part<'a>]) -> Vec<Vec<Part<'a>>> {
+    let mut sorted: Vec<(usize, Part<'a>)> = parts.iter().copied().enumerate().collect();
+    sorted.sort_by_key(|(_, (offset, _))| *offset);
+    let mut sets: Vec<Vec<(usize, Part<'a>)>> = Vec::new();
+    let mut covered = 0;
+    for part in sorted {
+        let (offset, bytes) = part.1;
+        match sets.last_mut() {
+            Some(set) if offset <= covered => set.push(part),
+            _ => sets.push(vec![part]),
+        }
+        covered = covered.max(offset + bytes.len() as u64);
+    }
+    for set in &mut sets {
+        set.sort_by_key(|(place, _)| *place);
+    }
+    sets.into_iter()
+        .map(|set| set.into_iter().map(|(_, part)| part).collect())
+        .collect()
+}
+
+/// One write with the effect of all `parts`, given in log order. Bytes between them come from
+/// `chunks`, which must all be readable there, and are zero in holes.
+fn merge_parts(parts: &[Part<'_>], chunks: &[ChunkBytes]) -> Result<Option<PendingEdit>> {
+    let outside = || Error::new(ErrorKind::Corrupt, "merged bytes outside their range");
+    let ends = parts.iter().map(|(o, b)| o + b.len() as u64);
+    let (Some(start), Some(end)) = (parts.iter().map(|p| p.0).min(), ends.max()) else {
+        return Ok(None);
+    };
+    let mut merged = vec![0u8; usize::try_from(end - start).map_err(|_| outside())?];
+    let mut put = |offset: u64, bytes: &[u8]| {
+        let at = usize::try_from(offset.checked_sub(start)?).ok()?;
+        merged
+            .get_mut(at..at.checked_add(bytes.len())?)?
+            .copy_from_slice(bytes);
+        Some(())
+    };
+    for (offset, _, plain) in chunks {
+        let Some(plain) = plain else { continue };
+        let first = usize::try_from(start.saturating_sub(*offset)).map_err(|_| outside())?;
+        let after = usize::try_from(end.saturating_sub(*offset)).map_err(|_| outside())?;
+        // Nothing for a chunk that lies outside.
+        if let Some(part) = plain
+            .get(first..after.min(plain.len()))
+            .filter(|p| !p.is_empty())
+        {
+            put(offset + first as u64, part).ok_or_else(outside)?;
+        }
+    }
+    for (offset, bytes) in parts {
+        put(*offset, bytes).ok_or_else(outside)?;
+    }
+    Ok(Some(PendingEdit::Write {
+        offset: start,
+        bytes: merged,
+    }))
 }
 
 /// A write as `(place in the log, offset, bytes)`.

@@ -398,6 +398,7 @@ dependencies = [
  "nerofs-core",
  "redb",
  "rustix",
+ "tracing",
 ]
 
 [[package]]

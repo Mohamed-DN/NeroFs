@@ -1053,6 +1053,63 @@ fn many_small_edits_of_one_chunk_do_not_fill_the_tier() {
     }
 }
 
+/// The same beside an unreadable chunk, which cannot be merged: writes over the border, and inside a
+/// large write over the damaged part, must not make every write seal its chunk again (WP-2.5a).
+#[test]
+fn many_small_edits_beside_a_damaged_chunk_do_not_fill_the_tier() {
+    const LEN: usize = 256 << 10;
+    // Covers the end of the damaged first chunk and several healthy ones.
+    const BIG: std::ops::Range<usize> = 100..100 + (80 << 10);
+    for encrypted in [false, true] {
+        let s = Stack::new(encrypted, false);
+        let v = s.open().unwrap();
+        let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+        let mut want = noise(3, LEN);
+        let put = |v: &DamageVfs, want: &mut [u8], at: usize, data: &[u8]| {
+            v.write(&root(), f, at as u64, data, Durability::LocalDurable)
+                .unwrap();
+            want[at..at + data.len()].copy_from_slice(data);
+        };
+        put(&v, &mut want, 0, &noise(3, LEN));
+        flush(&v).unwrap();
+        let first = s.packs.list_packs().unwrap()[0];
+        s.flip(first);
+        let stored = || -> u64 {
+            let packs = s.packs.list_packs().unwrap();
+            packs
+                .iter()
+                .map(|p| s.packs.read_pack(*p).unwrap().len() as u64)
+                .sum()
+        };
+        let before = stored();
+        put(&v, &mut want, BIG.start, &noise(4, BIG.len()));
+        for i in 0..4000 {
+            let at = (i * 37) % (LEN - 1000) + 500;
+            put(&v, &mut want, at, &[i as u8; 16]);
+        }
+        flush(&v).unwrap();
+        assert!(v.failures().is_empty());
+        let grown = stored() - before;
+        assert!(grown < 2 * LEN as u64, "{grown} bytes for {LEN}");
+        drop(v);
+        for _ in 0..2 {
+            let v = s.open().unwrap();
+            assert_eq!(
+                v.read(&root(), f, 0, 50).unwrap_err().kind(),
+                ErrorKind::Corrupt
+            );
+            let good = v.read(&root(), f, BIG.start as u64, LEN as u32).unwrap();
+            assert!(good == want[BIG.start..]);
+            v.close().unwrap();
+        }
+        // Nothing but the bytes the chunk held is lost.
+        s.flip(first);
+        let v = s.open().unwrap();
+        assert!(v.read(&root(), f, 0, LEN as u32).unwrap() == want);
+        v.close().unwrap();
+    }
+}
+
 /// A write is acknowledged only if the local tier has room for it, so a full tier neither fails the
 /// dataset nor keeps it closed, and removing files works (WP-2.5a).
 #[test]
