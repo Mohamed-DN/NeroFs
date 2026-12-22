@@ -218,3 +218,32 @@ other run dies again while it opens. The key store is simulated here. By the aut
 deletion before it happens, that do not make a request or a step durable, or that always claim `Destroyed` are killed by it;
 a deletion without the checkpoint before it is only caught by its own unit test, because recovery copes with that
 as well. `cargo test --workspace`: 1089 passed, 0 failed, 1 ignored.
+
+### Crash matrix and `2d15fb9`: independent look at `db5a2a4`
+
+Verdict: approved, with no Critical or Important finding and four Minor ones. The fixes are checked by their author only.
+
+| # | Finding | Fix |
+|---|---|---|
+| M1 | The matrix took each step in a call of its own. Production takes them all in one, and a deletion moved before the seal there went unnoticed | `erase_crash_matrix_in_one_call`: one call, then up to three more crashes while the dataset opens, the erase goes on and an administrator confirms the key store |
+| M2 | The matrix did not check where its crashes landed: without any crash in the key store it still passed | Each kind of access must be the last one in at least 2 % of the runs. Survivors are also looked up by name |
+| M3 | A key store that cannot be reopened was not reported when no erase waits | It is reported for the last rolled erase |
+| M4 | The simulated key store was stricter or looser than the real one in three rules | Aligned |
+
+Mutants for these: no report (M3), deletion before the seal (M1), no crash in the key store (M2). All killed.
+
+### A real OpenBao server
+
+`erase_key_holder_destroy_confirmed`, run by `scripts/openbao-lab.sh` with OpenBao 2.7.4 on PostgreSQL, not reviewed yet. A
+database trigger makes the server fail between the two writes of a key deletion.
+
+- The server answers 400 to the deletion and 404 for the key from then on, while the bytes of the key are still stored.
+- The erase stays at `KeysDeleted`, also after a restart and a second failure. That second try replaces the stored bytes.
+- When the server works again, both entries go, and only then does the receipt say `Destroyed`. The old copy of the dataset does not open.
+- `encrypt` with a missing key creates it if the token may. `wrap` now looks the key up first, and the policy in the script
+  refuses the creation (403).
+
+A mutant that takes the 404 as proof is killed by the live test, and one without the lookup by the mock test.
+
+Checks by the author, in a cloud container and not on the lab VM, with the quotas (`b942b07`) and the backup tool (`2c5dec0`)
+merged in: `cargo test --workspace` 1171 passed, 0 failed, 3 ignored; both matrices with 1000 seeds in a release build.
