@@ -183,14 +183,14 @@ fn run(plane: &NativePlane, op: u8, a: &[u8], b: &[u8]) {
     let mode = 0o700 | (u32::from(op) & 0o55);
     let _ = match op % 12 {
         0 => plane.create(&pa, 0o600).and_then(|f| {
-            plane.write(ctx, &f, 0, b"fuzz".to_vec())?.wait()?;
+            plane.write(ctx.clone(), &f, 0, b"fuzz".to_vec())?.wait()?;
             plane.sync(ctx, &f, SyncKind::Data)?.wait()
         }),
         1 => plane
             .open_file(&pa, Access::Read)
             .and_then(|f| plane.read(ctx, &f, 0, 64)?.wait().map(drop)),
         2 => plane.open_file(&pa, Access::ReadWrite).and_then(|f| {
-            plane.write(ctx, &f, 0, b"X".to_vec())?.wait()?;
+            plane.write(ctx.clone(), &f, 0, b"X".to_vec())?.wait()?;
             plane.set_len(ctx, &f, 2)?.wait()
         }),
         3 => plane.mkdir(&pa, mode),

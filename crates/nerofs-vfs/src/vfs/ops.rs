@@ -23,6 +23,7 @@ use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
+use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
     CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, SmbNameCheck,
@@ -30,8 +31,8 @@ use nerofs_metadata::schema::{
 };
 
 use super::overlay::{
-    DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_inode,
-    has_entries, record_kvs, resolve_dirent,
+    DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
+    get_inode, has_entries, record_kvs, resolve_dirent,
 };
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
@@ -40,8 +41,8 @@ use super::{
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataStore, MAX_IO};
 use crate::record::{
-    self, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry, OrphanUnlink, Record, Removal,
-    Rename, Replaced, Setattr, Unlink, Write,
+    self, CreateAclKind, CreateWithAcl, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry,
+    OrphanUnlink, Record, Removal, Rename, Replaced, Setattr, SetattrAcl, Unlink, Write,
 };
 use crate::state::{ByteRange, IoMode, ProtocolKind};
 
@@ -112,6 +113,33 @@ pub(super) fn bump(i: &mut InodeRecord) -> Result<()> {
         .checked_add(1)
         .ok_or_else(|| corrupt("change counter overflow"))?;
     Ok(())
+}
+
+/// The ACL a new inode gets from its parent (PC-43): the inherited ACEs with the mode of the call
+/// applied on top (R-2.4c-5), or `None` when the parent passes nothing on.
+fn inherited_acl(parent_acl: Option<&Acl>, child: &InodeRecord) -> Result<Option<Acl>> {
+    let Some(parent_acl) = parent_acl else {
+        return Ok(None);
+    };
+    let is_dir = child.file_type == FileType::Directory;
+    parent_acl
+        .inherit_for_child(is_dir, child.uid, child.gid)?
+        .map(|a| a.apply_chmod(child.mode.get(), is_dir))
+        .transpose()
+}
+
+/// The record that creates `entry`, with the ACL it inherits, if any.
+pub(super) fn creation_record(entry: NewEntry, parent_acl: Option<&Acl>) -> Result<Record> {
+    let kind = CreateAclKind::for_type(entry.child_inode.file_type);
+    Ok(
+        match (inherited_acl(parent_acl, &entry.child_inode)?, kind) {
+            (Some(acl), _) => Record::CreateWithAcl(CreateWithAcl { kind, entry, acl }),
+            (None, CreateAclKind::Create) => Record::Create(entry),
+            (None, CreateAclKind::Mkdir) => Record::Mkdir(entry),
+            (None, CreateAclKind::Symlink) => Record::Symlink(entry),
+            (None, CreateAclKind::Mknod) => Record::Mknod(entry),
+        },
+    )
 }
 
 /// What `make` creates.
@@ -213,6 +241,7 @@ fn dir_verifier(dir: InodeId, btime: Timestamp) -> u64 {
 fn check_setattr_rights(
     p: &Principal,
     inode: &InodeRecord,
+    acl: Option<&Acl>,
     set: &SetAttr,
     flags: AccessFlags,
 ) -> Result<()> {
@@ -220,8 +249,9 @@ fn check_setattr_rights(
     let owner = perm::owner_or_root(p, inode);
     let is_owner = p.uid() == inode.uid;
     if set.size.is_some() {
-        perm::require_write(p, inode, flags, "write permission denied")?;
+        perm::require_write(p, inode, acl, flags, "write permission denied")?;
     }
+    // Not even an ACL's WRITE_ACL allows chmod: it could set the set-user-id bit (R-2.4c-6).
     if set.mode.is_some() && !owner {
         return Err(not_permitted("only the owner may change the mode"));
     }
@@ -242,7 +272,7 @@ fn check_setattr_rights(
             SetTime::At(_) if !owner => {
                 return Err(not_permitted("only the owner may set explicit times"));
             }
-            SetTime::Now if !(owner || perm::may(p, inode, perm::W)) => {
+            SetTime::Now if !(owner || perm::may(p, inode, acl, perm::W)) => {
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
                     "setting times to now needs ownership or write permission",
@@ -588,6 +618,15 @@ where
         f(&v)
     }
 
+    /// The inode `ino` and its ACL from one view; `Stale` when it does not exist.
+    pub(super) fn inode_and_acl(&self, ino: InodeId) -> Result<(InodeRecord, Option<Acl>)> {
+        let crypto = self.inner.crypto.as_deref();
+        self.with_view(|v| {
+            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            Ok((inode, get_acl(v, ino, crypto)?))
+        })
+    }
+
     /// `lookup(p, dir, name)`: `.` is the directory itself, `..` its parent (the root's parent is
     /// the root, PC-2). The entry itself is returned, a symlink is never followed (TM-PT-02).
     ///
@@ -600,7 +639,14 @@ where
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
             let d = dir_inode(v, dir, crypto)?;
-            perm::require(p, &d, perm::X, "search permission denied on the directory")?;
+            let acl = get_acl(v, dir, crypto)?;
+            perm::require(
+                p,
+                &d,
+                acl.as_ref(),
+                perm::X,
+                "search permission denied on the directory",
+            )?;
             validate_name(name, NameUse::Lookup)?;
             if name == b"." {
                 return Ok(Attr::new(dir, &d));
@@ -659,7 +705,8 @@ where
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
             let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
-            Ok(perm::access_mask(p, &inode, requested, flags))
+            let acl = get_acl(v, ino, crypto)?;
+            Ok(perm::access_mask(p, &inode, acl.as_ref(), requested, flags))
         })
     }
 
@@ -761,11 +808,13 @@ where
         let result = {
             let mut lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();
-            let (parent, existing) = self.with_view(|v| {
+            let (parent, parent_acl, existing) = self.with_view(|v| {
                 let parent = dir_inode(v, dir, crypto)?;
+                let parent_acl = get_acl(v, dir, crypto)?;
                 perm::require(
                     p,
                     &parent,
+                    parent_acl.as_ref(),
                     perm::X,
                     "search permission denied on the directory",
                 )?;
@@ -797,7 +846,7 @@ where
                     None => None,
                     Some((_stored, e)) => Some((e.child, named_inode(v, e.child, crypto)?)),
                 };
-                Ok((parent, existing))
+                Ok((parent, parent_acl, existing))
             })?;
             if let Some((child, inode)) = existing {
                 // A retransmitted exclusive create finds its own file and needs no new right.
@@ -816,10 +865,15 @@ where
                 }
                 return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
             }
-            perm::require(
+            perm::require_add(
                 p,
                 &parent,
-                perm::W | perm::X,
+                parent_acl.as_ref(),
+                match &what {
+                    Make::File { .. } => FileType::Regular,
+                    Make::Dir { .. } => FileType::Directory,
+                    Make::Symlink(_) => FileType::Symlink,
+                },
                 "write permission denied on the directory",
             )?;
             // N-2: a new subdirectory adds a name (its `..`) to the parent.
@@ -879,23 +933,7 @@ where
                 parent_inode,
                 cookie,
             };
-            self.log(
-                &lock,
-                match file_type {
-                    FileType::Regular => Record::Create(entry),
-                    FileType::Directory => Record::Mkdir(entry),
-                    FileType::Symlink => Record::Symlink(entry),
-                    FileType::Fifo
-                    | FileType::Socket
-                    | FileType::CharDevice
-                    | FileType::BlockDevice => {
-                        return Err(Error::new(
-                            ErrorKind::Unsupported,
-                            "use mknod for special files",
-                        ));
-                    }
-                },
-            )?;
+            self.log(&lock, creation_record(entry, parent_acl.as_ref())?)?;
             (Attr::new(id, &child), true)
         };
         self.make_durable()?;
@@ -917,9 +955,11 @@ where
             let (parent, target) = self.with_view(|v| {
                 let parent = dir_inode(v, dir, crypto)?;
                 let target = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+                let parent_acl = get_acl(v, dir, crypto)?;
                 perm::require(
                     p,
                     &parent,
+                    parent_acl.as_ref(),
                     perm::X,
                     "search permission denied on the directory",
                 )?;
@@ -946,10 +986,11 @@ where
                 {
                     return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
                 }
-                perm::require(
+                perm::require_add(
                     p,
                     &parent,
-                    perm::W | perm::X,
+                    parent_acl.as_ref(),
+                    FileType::Regular,
                     "write permission denied on the directory",
                 )?;
                 if target.file_type == FileType::Directory {
@@ -1031,9 +1072,11 @@ where
             overlay: &ov,
             snap: self.inner.engine.read()?,
         };
-        let inode = get_inode(&v, ino, self.inner.crypto.as_deref())?.ok_or_else(|| stale(ino))?;
+        let crypto = self.inner.crypto.as_deref();
+        let inode = get_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?;
         check_data_file(&inode, "read")?;
-        perm::require_read(p, &inode, flags, "read permission denied")?;
+        let acl = get_acl(&v, ino, crypto)?;
+        perm::require_read(p, &inode, acl.as_ref(), flags, "read permission denied")?;
         let len = usize::try_from(len).unwrap_or(usize::MAX);
         if len > MAX_IO {
             return Err(Error::new(
@@ -1130,11 +1173,9 @@ where
         }
         let (written, write_lsn) = {
             let lock = self.begin()?;
-            let inode = self.with_view(|v| {
-                get_inode(v, ino, self.inner.crypto.as_deref())?.ok_or_else(|| stale(ino))
-            })?;
+            let (inode, acl) = self.inode_and_acl(ino)?;
             check_data_file(&inode, "write")?;
-            perm::require_write(p, &inode, flags, "write permission denied")?;
+            perm::require_write(p, &inode, acl.as_ref(), flags, "write permission denied")?;
             if data.len() > MAX_IO {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
@@ -1248,9 +1289,7 @@ where
     ) -> Result<Attr> {
         let attr = {
             let lock = self.begin()?;
-            let inode = self.with_view(|v| {
-                get_inode(v, ino, self.inner.crypto.as_deref())?.ok_or_else(|| stale(ino))
-            })?;
+            let (inode, acl) = self.inode_and_acl(ino)?;
             let mode = set.mode.map(Mode::new).transpose()?;
             if let Some(size) = set.size {
                 match inode.file_type {
@@ -1282,7 +1321,7 @@ where
             if set == SetAttr::default() {
                 Attr::new(ino, &inode)
             } else {
-                check_setattr_rights(p, &inode, &set, flags)?;
+                check_setattr_rights(p, &inode, acl.as_ref(), &set, flags)?;
                 if let Some(size) = set.size {
                     // PC-31/PC-32/PC-33: check truncate range [min(old, new), ∞) against locks/shares.
                     let from = inode.size.min(size);
@@ -1346,14 +1385,20 @@ where
                 }
                 image.ctime = now;
                 bump(&mut image)?;
-                self.log(
-                    &lock,
-                    Record::Setattr(Setattr {
-                        id: ino,
-                        inode: image.clone(),
-                        size_changed,
+                let attrs = Setattr {
+                    id: ino,
+                    inode: image.clone(),
+                    size_changed,
+                };
+                // chmod rewrites an existing ACL in the same record (PC-40, R-2.4c-4, R-2.4c-9).
+                let record = match acl {
+                    Some(acl) if mode.is_some() => Record::SetattrAcl(SetattrAcl {
+                        attrs,
+                        acl: acl.apply_chmod(bits, image.file_type == FileType::Directory)?,
                     }),
-                )?;
+                    _ => Record::Setattr(attrs),
+                };
+                self.log(&lock, record)?;
                 Attr::new(ino, &image)
             }
         };
@@ -1387,9 +1432,11 @@ where
             let crypto = self.inner.crypto.as_deref();
             let (parent, stored_name, entry, victim) = self.with_view(|v| {
                 let parent = dir_inode(v, dir, crypto)?;
+                let parent_acl = get_acl(v, dir, crypto)?;
                 perm::require(
                     p,
                     &parent,
+                    parent_acl.as_ref(),
                     perm::X,
                     "search permission denied on the directory",
                 )?;
@@ -1405,13 +1452,14 @@ where
                     casefold,
                 )?
                 .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
-                perm::require(
+                let victim = named_inode(v, e.child, crypto)?;
+                let victim_acl = get_acl(v, e.child, crypto)?;
+                perm::require_delete(
                     p,
-                    &parent,
-                    perm::W | perm::X,
+                    (&parent, parent_acl.as_ref()),
+                    (&victim, victim_acl.as_ref()),
                     "write permission denied on the directory",
                 )?;
-                let victim = named_inode(v, e.child, crypto)?;
                 perm::require_sticky(p, &parent, &victim)?;
                 match (victim.file_type, want_dir) {
                     (FileType::Directory, false) => {
@@ -1564,15 +1612,19 @@ where
             let plan = self.with_view(|v| {
                 let src_dir = dir_inode(v, sdir, crypto)?;
                 let dst_dir = dir_inode(v, ddir, crypto)?;
+                let src_dir_acl = get_acl(v, sdir, crypto)?;
+                let dst_dir_acl = get_acl(v, ddir, crypto)?;
                 perm::require(
                     p,
                     &src_dir,
+                    src_dir_acl.as_ref(),
                     perm::X,
                     "search permission denied on the source",
                 )?;
                 perm::require(
                     p,
                     &dst_dir,
+                    dst_dir_acl.as_ref(),
                     perm::X,
                     "search permission denied on the target",
                 )?;
@@ -1636,17 +1688,19 @@ where
                 if moved_is_dir {
                     Self::check_not_inside(v, src.child, ddir, crypto)?;
                 }
-                perm::require(
+                let moved_acl = get_acl(v, src.child, crypto)?;
+                perm::require_delete(
                     p,
-                    &src_dir,
-                    perm::W | perm::X,
+                    (&src_dir, src_dir_acl.as_ref()),
+                    (&moved, moved_acl.as_ref()),
                     "write permission denied on the source directory",
                 )?;
                 perm::require_sticky(p, &src_dir, &moved)?;
-                perm::require(
+                perm::require_add(
                     p,
                     &dst_dir,
-                    perm::W | perm::X,
+                    dst_dir_acl.as_ref(),
+                    moved.file_type,
                     "write permission denied on the target directory",
                 )?;
                 let replaced = match dst_replace {
@@ -1667,6 +1721,13 @@ where
                                 "cannot replace the last link of an open regular file (PC-7)",
                             ));
                         }
+                        let target_acl = get_acl(v, d.child, crypto)?;
+                        perm::require_delete(
+                            p,
+                            (&dst_dir, dst_dir_acl.as_ref()),
+                            (&target, target_acl.as_ref()),
+                            "no permission to replace the target entry",
+                        )?;
                         perm::require_sticky(p, &dst_dir, &target)?;
                         Some((dst_stored, d, target))
                     }
@@ -1676,6 +1737,7 @@ where
                     perm::require(
                         p,
                         &moved,
+                        moved_acl.as_ref(),
                         perm::W,
                         "write permission denied on the moved directory",
                     )?;
@@ -1838,7 +1900,14 @@ where
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
             let d = dir_inode(v, dir, crypto)?;
-            perm::require(p, &d, perm::R, "read permission denied on the directory")?;
+            let acl = get_acl(v, dir, crypto)?;
+            perm::require(
+                p,
+                &d,
+                acl.as_ref(),
+                perm::R,
+                "read permission denied on the directory",
+            )?;
             if limit == 0 || limit > MAX_READDIR {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
