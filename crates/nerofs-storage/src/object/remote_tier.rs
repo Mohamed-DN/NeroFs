@@ -23,7 +23,26 @@ use super::remote_object::{
     REMOTE_FOOTER_LEN, encode_remote_object_with_index, parse_remote_footer,
     parse_remote_object_key, remote_dataset_prefix, remote_object_key,
 };
+use super::repair::RepairedPack;
 use super::tier::{LocalTier, PackBackend};
+
+/// Result of [`RemoteBridge::drain_sealed_packs`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SealedDrain {
+    /// Packs uploaded and verified, not yet in the catalog.
+    pub packs: Vec<DrainedPack>,
+    /// Live chunks with no verified copy to upload, or known to be damaged on both tiers. While
+    /// there are any, nothing at or above the LSN being drained may be acknowledged as
+    /// remote-durable.
+    pub blocked: BTreeSet<ChunkAddress>,
+    /// New local packs written because their source was damaged or its id was taken.
+    pub restaged: Vec<RepairedPack>,
+    /// Local packs whose live chunks were all verified in other local packs, so that they may be
+    /// removed, under the same rule as [`PackEvacuation::source_removable`].
+    ///
+    /// [`PackEvacuation::source_removable`]: super::repair::PackEvacuation::source_removable
+    pub retirable: Vec<u64>,
+}
 
 /// Default cooldown before probing a remote store after transitioning offline.
 pub const DEFAULT_OFFLINE_COOLDOWN: Duration = Duration::from_secs(5);
@@ -208,26 +227,6 @@ impl RemoteCatalog {
             .lock()
             .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
         Ok(s.packs.contains_key(&pack_id))
-    }
-
-    /// Whether the record of `pack_id` lists exactly these chunks, given in address order as packs
-    /// and their records store them.
-    pub(super) fn is_same_pack(
-        &self,
-        pack_id: u64,
-        chunks: &[(ChunkAddress, u32)],
-    ) -> Result<bool> {
-        let s = self
-            .state
-            .lock()
-            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
-        Ok(s.packs.get(&pack_id).is_some_and(|p| {
-            p.chunks.len() == chunks.len()
-                && p.chunks
-                    .iter()
-                    .zip(chunks)
-                    .all(|(r, l)| r.0 == l.0 && r.2 == l.1)
-        }))
     }
 
     /// Looks up a committed remote chunk location.
@@ -633,68 +632,6 @@ impl RemoteBridge {
         }))
     }
 
-    /// Drains all sealed local packs not yet committed in [`RemoteCatalog`].
-    ///
-    /// Enforces `INV-5`: uploads `NFRO`, handles `AlreadyExists` (from an earlier lost ack), and
-    /// verifies both `HEAD` size and `NFRO` footer hash/pack_hash/identity strictly before adding
-    /// the pack to the returned list. Skips local packs whose chunks are already entirely present
-    /// in [`RemoteCatalog`] (preventing re-upload amplification after local hydration, Minor #11).
-    ///
-    /// # Errors
-    ///
-    /// `Unavailable` if the remote tier is offline or suffers a transient upload/verify failure;
-    /// `Corrupt` if a local chunk is damaged, a quarantined pack was never drained, or remote
-    /// verification detects a mismatch or rollback. [`Self::drain_live_packs`] gets past damage
-    /// that has another verified copy.
-    pub fn drain_sealed_packs<B: PackBackend>(
-        &self,
-        local: &LocalTier<B>,
-        dataset_id: DatasetId,
-    ) -> Result<Vec<DrainedPack>> {
-        // INV-5: what a quarantined pack holds is unknown, so without a catalog entry it may be
-        // the only copy of data this drain would acknowledge.
-        for q in local.quarantined_packs()? {
-            if !self.catalog.contains_pack(q.pack_id)? {
-                return Err(Error::new(
-                    ErrorKind::Corrupt,
-                    "a quarantined local pack was never drained; salvage it first (INV-5)",
-                ));
-            }
-        }
-        let summaries = local.pack_summaries()?;
-        let mut drained = Vec::new();
-        for summary in summaries {
-            let pid = summary.pack_id;
-            if self.catalog.is_same_pack(pid, &summary.chunks)? {
-                continue;
-            }
-            // Skip hydrated packs whose chunks are all already durably indexed remotely.
-            let mut all_remote = !summary.chunks.is_empty();
-            for &(addr, _len) in &summary.chunks {
-                if !self.catalog.contains_chunk(addr)? {
-                    all_remote = false;
-                    break;
-                }
-            }
-            if all_remote {
-                continue;
-            }
-            if self.catalog.contains_pack(pid)? {
-                return Err(Error::new(
-                    ErrorKind::Corrupt,
-                    "local pack has the id of a different remote pack (INV-5)",
-                ));
-            }
-            let pack_bytes = local.read_raw_pack(pid)?;
-            let rec = self.upload_and_verify_pack(dataset_id, pid, &pack_bytes)?;
-            // INV-5: do NOT insert into `self.catalog` here — the caller MUST commit these packs
-            // via `Record::RemoteCommit` and then call `commit_catalog` so a partial failure can
-            // never skip an uncommitted pack on retry.
-            drained.push(rec);
-        }
-        Ok(drained)
-    }
-
     /// Fetches one chunk envelope from `cache`, `local`, or `remote` (ranged read + `INV-6`
     /// BLAKE3 verification + optional local hydration + sequential prefetch). A damaged copy falls
     /// through to the next one.
@@ -804,6 +741,19 @@ impl RemoteBridge {
                 return Err(Error::new(
                     ErrorKind::Corrupt,
                     "remote pack object backing referenced chunk disappeared",
+                ));
+            }
+            // A refusal (expired credentials, missing rights) says nothing about the data. Report an
+            // outage, so that it cannot be mistaken for a local error that fails the dataset.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::Unsupported
+                ) =>
+            {
+                return Err(Error::new(
+                    ErrorKind::Unavailable,
+                    format!("remote tier refused the read: {e}"),
                 ));
             }
             Err(e) => return Err(e),

@@ -104,7 +104,8 @@ impl PackEvacuation {
 
     /// Whether each live chunk of the damaged pack was verified in another local pack. The answer
     /// is as old as the live set of the call: remove the pack while writers that could refer to it
-    /// again are held off, as GC does.
+    /// again are held off, as GC does. Remove it before evacuating the next pack, too: two damaged
+    /// packs may each rely on the other's good copy.
     #[must_use]
     pub fn source_removable(&self) -> bool {
         self.unrecoverable.is_empty()
@@ -225,6 +226,18 @@ impl<B: PackBackend> LocalTier<B> {
         source: &dyn RepairSource,
         live_now: &LiveNow<'_>,
     ) -> Result<PackEvacuation> {
+        self.evacuate_beside(pack_id, &BTreeSet::new(), live, source, live_now)
+    }
+
+    /// Like [`Self::evacuate_pack`], but does not rely on the copies in the packs `distrusted`.
+    pub(super) fn evacuate_beside(
+        &self,
+        pack_id: u64,
+        distrusted: &BTreeSet<u64>,
+        live: &BTreeSet<ChunkAddress>,
+        source: &dyn RepairSource,
+        live_now: &LiveNow<'_>,
+    ) -> Result<PackEvacuation> {
         let pack = self.sealed_pack(pack_id)?.ok_or_else(|| {
             Error::new(ErrorKind::NotFound, "pack is not indexed in the local tier")
         })?;
@@ -241,6 +254,7 @@ impl<B: PackBackend> LocalTier<B> {
         };
         self.restage(
             PackEvacuation::new(pack_id),
+            distrusted,
             &members,
             &mut own,
             source,
@@ -272,17 +286,17 @@ impl<B: PackBackend> LocalTier<B> {
     pub(super) fn restage(
         &self,
         mut out: PackEvacuation,
+        distrusted: &BTreeSet<u64>,
         members: &BTreeSet<ChunkAddress>,
         own: &mut dyn FnMut(ChunkAddress) -> OwnCopy,
         source: &dyn RepairSource,
         live_now: &LiveNow<'_>,
     ) -> Result<PackEvacuation> {
         let mut envelopes = BTreeMap::new();
+        let mut exclude = distrusted.clone();
+        exclude.insert(out.source_pack_id);
         for &address in members {
-            if matches!(
-                self.read_sealed(address, Some(out.source_pack_id), true),
-                Ok(Some(_))
-            ) {
+            if matches!(self.read_sealed(address, &exclude, true), Ok(Some(_))) {
                 continue;
             }
             match own(address) {

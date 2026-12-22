@@ -19,7 +19,7 @@ use super::repair::NoRepairSource;
 use super::salvage::salvage_scan;
 use super::scrub::{ScrubBudget, ScrubItem, ScrubVerdict};
 use super::testkit::{
-    DS, all_live, bridge, envelope, open_tier, scrub_local, scrub_remote, seal_pack,
+    DS, all_live, bridge, drain_all, envelope, open_tier, scrub_local, scrub_remote, seal_pack,
 };
 use super::tier::{ChunkSpan, LocalTier, PackBackend, SimObject, SimReadFault};
 
@@ -147,8 +147,7 @@ fn local_chunk_is_repaired_from_the_remote_and_not_twice() {
     let tier = open_tier(&packs);
     let id = seal_pack(&tier, &envelopes(&all));
     let br = bridge(&remote);
-    br.commit_catalog(br.drain_sealed_packs(&tier, DS).unwrap())
-        .unwrap();
+    drain_all(&br, &tier);
     damage_local(&packs, &tier, id, all[1].0);
 
     let found = scrub_local(&tier, 1500);
@@ -190,8 +189,7 @@ fn damage_without_another_copy_keeps_the_pack() {
     let br = bridge(&remote);
     let other = open_tier(&SimObject::new());
     seal_pack(&other, &envelopes(&all));
-    br.commit_catalog(br.drain_sealed_packs(&other, DS).unwrap())
-        .unwrap();
+    drain_all(&br, &other);
     remote.set_offline(true).unwrap();
     let done = br
         .repair_local_pack(&tier, DS, id, &live, &all_live)
@@ -321,31 +319,29 @@ fn drain_gets_past_damage_only_if_nothing_live_is_lost() {
 
     // The damaged chunk is live and has no other copy.
     let live = addresses(&all);
-    for _ in 0..2 {
-        let err = br
-            .drain_live_packs(&tier, DS, &live, &all_live)
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Corrupt);
+    for round in 0..2 {
+        let out = br.drain_sealed_packs(&tier, DS, &live, &all_live).unwrap();
+        assert_eq!(out.blocked, BTreeSet::from([all[0].0]));
+        assert!(out.packs.iter().any(|p| p.pack_id == good));
+        assert!(out.packs.iter().all(|p| p.pack_id != bad));
+        assert_eq!(out.restaged.len(), usize::from(round == 0));
+        assert!(out.retirable.is_empty());
     }
-    let partial = br
-        .drain_live_packs_partial(&tier, DS, &live, &all_live)
-        .unwrap();
-    assert_eq!(partial.blocked, vec![all[0].0]);
-    assert!(partial.drained.iter().any(|p| p.pack_id == good));
-    assert!(partial.drained.iter().all(|p| p.pack_id != bad));
 
     // The damaged chunk is dead: its pack no longer blocks the rest, and is never uploaded.
     let live = addresses(&all[1..]);
-    let out = br.drain_live_packs(&tier, DS, &live, &all_live).unwrap();
-    assert!(out.drained.iter().all(|p| p.pack_id != bad));
-    br.commit_catalog(out.drained).unwrap();
+    let out = br.drain_sealed_packs(&tier, DS, &live, &all_live).unwrap();
+    assert!(out.blocked.is_empty());
+    assert_eq!(out.retirable, vec![bad]);
+    assert!(out.packs.iter().all(|p| p.pack_id != bad));
+    br.commit_catalog(out.packs).unwrap();
     for address in &live {
         assert!(br.catalog().contains_chunk(*address).unwrap());
     }
     assert!(!br.catalog().contains_chunk(all[0].0).unwrap());
     assert!(scrub_remote(&br, true).is_empty());
-    let again = br.drain_live_packs(&tier, DS, &live, &all_live).unwrap();
-    assert!(again.drained.is_empty() && again.restaged.is_empty());
+    let again = br.drain_sealed_packs(&tier, DS, &live, &all_live).unwrap();
+    assert!(again.packs.is_empty() && again.restaged.is_empty());
 }
 
 #[test]
@@ -360,23 +356,16 @@ fn drain_never_acknowledges_a_quarantined_pack() {
     packs.corrupt_pack_byte(id, 0, 0x01).unwrap();
     let tier = open_tier(&packs);
     let br = bridge(&remote);
-    assert_eq!(
-        br.drain_sealed_packs(&tier, DS).unwrap_err().kind(),
-        ErrorKind::Corrupt
-    );
-    assert_eq!(
-        br.drain_live_packs(&tier, DS, &live, &all_live)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Corrupt
-    );
+    let out = br.drain_sealed_packs(&tier, DS, &live, &all_live).unwrap();
+    assert_eq!(out.blocked, live);
+    assert!(out.packs.is_empty());
     assert!(remote.all_object_versions().unwrap().is_empty());
     let done = br
         .repair_local_pack(&tier, DS, id, &live, &all_live)
         .unwrap();
     assert!(done.source_removable());
-    let out = br.drain_live_packs(&tier, DS, &live, &all_live).unwrap();
-    assert_eq!(out.drained.len(), 1);
+    let out = br.drain_sealed_packs(&tier, DS, &live, &all_live).unwrap();
+    assert_eq!(out.packs.len(), 1);
 }
 
 #[test]
@@ -386,25 +375,80 @@ fn drain_takes_another_id_when_the_object_is_foreign() {
     let br = bridge(&remote);
     let old = open_tier(&SimObject::new());
     seal_pack(&old, &envelopes(&all[..2]));
-    br.drain_sealed_packs(&old, DS).unwrap();
+    let live = addresses(&all[..2]);
+    br.drain_sealed_packs(&old, DS, &live, &all_live).unwrap();
     let foreign = remote.get_object(&remote_object_key(DS, 1)).unwrap();
     assert_eq!(br.max_listed_pack_id(DS).unwrap(), Some(1));
 
     let tier = open_tier(&SimObject::new());
     seal_pack(&tier, &envelopes(&all[2..]));
-    assert_eq!(
-        br.drain_sealed_packs(&tier, DS).unwrap_err().kind(),
-        ErrorKind::Corrupt
-    );
     let live = addresses(&all[2..]);
-    let out = br.drain_live_packs(&tier, DS, &live, &all_live).unwrap();
-    assert_eq!(out.drained.len(), 1);
-    assert_eq!(out.drained[0].pack_id, 2);
+    let out = br.drain_sealed_packs(&tier, DS, &live, &all_live).unwrap();
+    assert_eq!(out.packs.len(), 1);
+    assert_eq!(out.packs[0].pack_id, 2);
     assert_eq!(out.retirable, vec![1]);
     assert_eq!(
         remote.get_object(&remote_object_key(DS, 1)).unwrap(),
         foreign,
         "the other object is left alone"
+    );
+}
+
+#[test]
+fn drain_of_two_damaged_packs_does_not_let_them_vouch_for_each_other() {
+    let all = items(15, 3);
+    let live = addresses(&all);
+    let packs = SimObject::new();
+    let tier = open_tier(&packs);
+    // Both packs hold the good chunk 1, and each has lost another chunk that the other pack or
+    // nobody has.
+    let first = seal_pack(&tier, &envelopes(&all[..2]));
+    let second = tier
+        .stage_repair(all[1..].iter().cloned().collect(), &all_live)
+        .unwrap()
+        .unwrap()
+        .pack_id;
+    damage_local(&packs, &tier, first, all[0].0);
+    damage_local(&packs, &tier, second, all[2].0);
+
+    let br = bridge(&SimRemote::new());
+    let out = br.drain_sealed_packs(&tier, DS, &live, &all_live).unwrap();
+    assert_eq!(out.blocked, BTreeSet::from([all[0].0, all[2].0]));
+    assert_eq!(out.packs.len(), 1);
+    assert_eq!(out.packs[0].chunks.len(), 1);
+    assert_eq!(out.packs[0].chunks[0].0, all[1].0);
+
+    // With only the shared chunk live, both packs may go at once.
+    let br = bridge(&SimRemote::new());
+    let live = addresses(&all[1..2]);
+    let tier = open_tier(&packs);
+    tier.remove_packs(&[out.restaged[0].pack_id]).unwrap();
+    let out = br.drain_sealed_packs(&tier, DS, &live, &all_live).unwrap();
+    assert!(out.blocked.is_empty());
+    tier.remove_packs(&out.retirable).unwrap();
+    assert_eq!(tier.get_chunk(all[1].0).unwrap(), all[1].1);
+}
+
+#[test]
+fn drain_with_an_outdated_live_set_asks_for_another_one() {
+    let all = items(16, 2);
+    let live = addresses(&all);
+    let packs = SimObject::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+    damage_local(&packs, &tier, id, all[0].0);
+    let br = bridge(&SimRemote::new());
+    let none_live = |_: &BTreeSet<ChunkAddress>| Ok(BTreeSet::new());
+    assert_eq!(
+        br.drain_sealed_packs(&tier, DS, &live, &none_live)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unavailable
+    );
+    assert_eq!(
+        packs.list_packs().unwrap(),
+        vec![id],
+        "nothing brought back"
     );
 }
 
@@ -417,8 +461,7 @@ fn both_tiers_damaged_in_different_chunks_are_merged() {
     let tier = open_tier(&packs);
     let id = seal_pack(&tier, &envelopes(&all));
     let br = bridge(&remote);
-    br.commit_catalog(br.drain_sealed_packs(&tier, DS).unwrap())
-        .unwrap();
+    drain_all(&br, &tier);
     damage_local(&packs, &tier, id, all[0].0);
     let (_, offset, _) = span_of(&tier, id, all[1].0);
     let key = remote_object_key(DS, id);
@@ -470,8 +513,7 @@ fn unrecoverable_remote_chunk_keeps_the_object() {
     let br = bridge(&remote);
     let source = open_tier(&SimObject::new());
     let id = seal_pack(&source, &envelopes(&all));
-    br.commit_catalog(br.drain_sealed_packs(&source, DS).unwrap())
-        .unwrap();
+    drain_all(&br, &source);
     let (_, offset, _) = span_of(&source, id, all[2].0);
     let key = remote_object_key(DS, id);
     remote
@@ -494,8 +536,7 @@ fn remote_outage_pauses_scrub_without_findings() {
     let br = bridge(&remote);
     let tier = open_tier(&SimObject::new());
     let id = seal_pack(&tier, &envelopes(&all));
-    br.commit_catalog(br.drain_sealed_packs(&tier, DS).unwrap())
-        .unwrap();
+    drain_all(&br, &tier);
     let start = br.begin_remote_scrub().unwrap();
     remote.set_offline(true).unwrap();
     for deep in [false, true] {

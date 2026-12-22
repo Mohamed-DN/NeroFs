@@ -73,10 +73,10 @@ pub use remote_object::{
     RemoteObjectFooter, encode_remote_object, encode_remote_object_with_index, parse_remote_footer,
     parse_remote_object_key, remote_dataset_prefix, remote_object_key, verify_remote_object_bytes,
 };
-pub use remote_repair::{DrainOutcome, RemoteRepair, RemoteRepairSource};
+pub use remote_repair::{RemoteRepair, RemoteRepairSource};
 pub use remote_tier::{
     DEFAULT_OFFLINE_COOLDOWN, DrainedPack, HealthGate, RemoteBridge, RemoteCatalog,
-    RemoteChunkEntry, RemoteTierConfig,
+    RemoteChunkEntry, RemoteTierConfig, SealedDrain,
 };
 pub use repair::{LiveNow, NoRepairSource, PackEvacuation, RepairSource, RepairedPack};
 #[cfg(feature = "s3")]

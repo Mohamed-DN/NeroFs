@@ -452,12 +452,14 @@ impl SimObject {
         s.fail_sync_in = None;
         s.read_faults.clear();
         s.data_dirty.clear();
-        s.data_synced.clear();
-        s.dir_dirty_packs.clear();
-        s.dir_dirty = false;
         if mode == SimObjectCrashMode::PowerLoss {
+            s.data_synced.clear();
+            s.dir_dirty_packs.clear();
+            s.dir_dirty = false;
             s.current = s.durable.clone();
         }
+        // After a kill the kernel still holds unsynced directory entries: a later `sync_dir`, by any
+        // process, makes them durable for packs whose contents were synced.
         Ok(())
     }
 
@@ -916,6 +918,10 @@ impl<B: PackBackend> LocalTier<B> {
             pending_bytes: 0,
             failed: false,
         };
+        // A kill between a pack's rename and its directory sync leaves a pack that reads fine but
+        // whose name a power loss can still drop. Everything indexed here can satisfy a later
+        // `stage_chunk` without being written again, so make the names durable first (INV-5).
+        backend.sync_dir()?;
         for pid in backend.list_packs()? {
             let next_after = pid
                 .checked_add(1)
@@ -1135,20 +1141,21 @@ impl<B: PackBackend> LocalTier<B> {
                 return Ok(Some(env.clone()));
             }
         }
-        self.read_sealed(address, None, false)
+        self.read_sealed(address, &BTreeSet::new(), false)
     }
 
-    /// Reads a verified envelope from any sealed pack that lists `address`, except `exclude`.
+    /// Reads a verified envelope from any sealed pack that lists `address`, except those in
+    /// `exclude`.
     /// `Ok(None)` if none lists it; the first error if none of the listed copies verifies.
     ///
     /// Later reads prefer the copy that verified.
     pub(super) fn read_sealed(
         &self,
         address: ChunkAddress,
-        exclude: Option<u64>,
+        exclude: &BTreeSet<u64>,
         uncached: bool,
     ) -> Result<Option<Vec<u8>>> {
-        let mut tried: BTreeSet<u64> = exclude.into_iter().collect();
+        let mut tried = exclude.clone();
         let mut first_err = None;
         loop {
             // Looked up again after each failure: compaction may have moved the chunk meanwhile.
@@ -1311,9 +1318,11 @@ impl<B: PackBackend> LocalTier<B> {
     /// temporarily allowing `used_bytes > max_bytes` until [`Self::remove_packs`] deletes the
     /// superseded source packs.
     ///
+    /// A source pack listing a live chunk that cannot be read is left out, and so is missing from
+    /// [`CompactedLocalPack::source_pack_ids`]: damage in one pack must not stop reclamation.
+    /// [`Self::compact_packs`] also reports those packs.
+    ///
     /// Returns `Ok(None)` if zero live chunks remain or if the compacted pack would not save space.
-    /// Sources holding an unreadable live chunk are left out of the returned `source_pack_ids`; use
-    /// [`Self::compact_packs`] to see them.
     ///
     /// # Errors
     ///
@@ -1377,7 +1386,7 @@ impl<B: PackBackend> LocalTier<B> {
                 if envelopes.contains_key(&addr) {
                     continue;
                 }
-                match self.read_sealed(addr, None, false) {
+                match self.read_sealed(addr, &BTreeSet::new(), false) {
                     Ok(Some(env)) => copied.push((addr, env)),
                     Ok(None) | Err(_) => unreadable.push(addr),
                 }

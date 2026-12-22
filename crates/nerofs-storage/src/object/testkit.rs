@@ -86,6 +86,22 @@ pub(super) fn all_live(asked: &BTreeSet<ChunkAddress>) -> Result<BTreeSet<ChunkA
     Ok(asked.clone())
 }
 
+/// Drains everything indexed in `tier` and commits it to the catalog.
+pub(super) fn drain_all(bridge: &RemoteBridge, tier: &LocalTier<SimObject>) {
+    let live = tier
+        .pack_summaries()
+        .unwrap()
+        .into_iter()
+        .flat_map(|s| s.chunks)
+        .map(|(address, _)| address)
+        .collect();
+    let done = bridge
+        .drain_sealed_packs(tier, DS, &live, &all_live)
+        .unwrap();
+    assert!(done.blocked.is_empty() && done.restaged.is_empty());
+    bridge.commit_catalog(done.packs).unwrap();
+}
+
 /// A whole local pass, in steps of `max_bytes`.
 pub(super) fn scrub_local(tier: &LocalTier<SimObject>, max_bytes: u64) -> Vec<ScrubFinding> {
     let mut findings = Vec::new();

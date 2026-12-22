@@ -43,7 +43,7 @@ use nerofs_storage::object::remote_tier::{DrainedPack, RemoteBridge};
 use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary, LocalTier, PackBackend};
 
 use crate::crypto::DatasetCrypto;
-use crate::data::{ApplyMode, DataSpace, DataStore, MAX_IO};
+use crate::data::{ApplyMode, DataSpace, DataStore, MAX_IO, RemoteDrain};
 
 /// Default maximum logical file size for the object plane (16 TiB, matching ext4).
 pub const DEFAULT_OBJECT_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024 * 1024;
@@ -839,12 +839,14 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     }
 
     fn load_remote_packs(&self, packs: Vec<RemotePackMeta>) -> Result<()> {
-        let Some(remote) = &self.remote else {
-            return Ok(());
-        };
+        // Also without a remote attached: packs written now must not reuse the ids of remote packs
+        // that a later open with the remote will see again.
         if let Some(max) = packs.iter().map(|p| p.pack_id).max() {
             self.tier.reserve_pack_ids_through(max)?;
         }
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
         let converted = packs
             .into_iter()
             .map(|p| DrainedPack {
@@ -883,7 +885,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         remote.commit_catalog(converted)
     }
 
-    fn drain_remote(&self) -> Result<Vec<RemotePackMeta>> {
+    fn drain_remote(&self) -> Result<RemoteDrain> {
         let Some(remote) = &self.remote else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -892,8 +894,28 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         };
         let pinned: BTreeSet<u64> = self.tier.pack_ids()?.into_iter().collect();
         let _guard = self.holds.pin_drain_packs(pinned);
-        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id)?;
-        Ok(drained.into_iter().map(drained_to_meta).collect())
+        let live = self.live_chunk_addresses()?;
+        let live_now = |asked: &BTreeSet<nerofs_core::id::ChunkAddress>| {
+            Ok(self
+                .live_chunk_addresses()?
+                .intersection(asked)
+                .copied()
+                .collect())
+        };
+        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id, &live, &live_now)?;
+        let incomplete = (!drained.blocked.is_empty()).then(|| {
+            Error::new(
+                ErrorKind::Corrupt,
+                format!(
+                    "{} live chunks have no verified copy to upload; remote durability is on hold",
+                    drained.blocked.len()
+                ),
+            )
+        });
+        Ok(RemoteDrain {
+            packs: drained.packs.into_iter().map(drained_to_meta).collect(),
+            incomplete,
+        })
     }
 
     fn apply_remote_gc(

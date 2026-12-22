@@ -194,7 +194,7 @@ impl<B: PackBackend> LocalTier<B> {
             Some(env) => OwnCopy::Good(env.to_vec()),
             None => OwnCopy::Bad,
         };
-        self.restage(out, &members, &mut own, source, live_now)
+        self.restage(out, &BTreeSet::new(), &members, &mut own, source, live_now)
     }
 
     /// Reads a pack for salvage, with zeros in place of what the medium cannot return.

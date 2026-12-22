@@ -28,7 +28,7 @@ use super::remote_tier::RemoteBridge;
 use super::salvage::verified_span;
 use super::scrub::{ScrubFinding, ScrubVerdict};
 use super::testkit::{
-    DS, all_live, bridge, envelope, open_tier, scrub_local, scrub_remote, seal_pack,
+    DS, all_live, bridge, drain_all, envelope, open_tier, scrub_local, scrub_remote, seal_pack,
 };
 use super::tier::{ChunkSpan, LocalTier, PackBackend, SimObject};
 
@@ -169,9 +169,8 @@ impl World {
         }
         let bridge = bridge(&remote);
         if drained {
-            let done = bridge.drain_sealed_packs(&tier, DS).unwrap();
-            assert_eq!(done.len(), 2);
-            bridge.commit_catalog(done).unwrap();
+            drain_all(&bridge, &tier);
+            assert_eq!(bridge.catalog().pack_ids().unwrap().len(), 2);
         }
         let spans = tier.sealed_pack(TARGET).unwrap().unwrap().spans;
         assert_eq!(spans.len(), CHUNKS);
