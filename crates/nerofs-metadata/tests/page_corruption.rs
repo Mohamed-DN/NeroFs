@@ -321,6 +321,8 @@ struct Tally {
     rolled_back: usize,
     intact: usize,
     corrupt_reads: usize,
+    /// Cases in which a get or scan met the damage.
+    cases_seen_by_reads: usize,
     scrub_found: usize,
     scrub_unsynced: usize,
 }
@@ -438,6 +440,7 @@ fn case_running(t: &Template, rng: &mut SeededRng, tally: &mut Tally, seed: u64)
     let reads = read_everything(&engine, 4, &models[&4]);
     assert!(reads.wrong.is_empty(), "{what}: {reads:?}");
     tally.corrupt_reads += reads.corrupt;
+    tally.cases_seen_by_reads += usize::from(reads.corrupt > 0);
 
     let newest: &[u64] = match commit(&engine, &mut models, t.style, 5, Commit::Checkpoint) {
         Ok(()) => {
