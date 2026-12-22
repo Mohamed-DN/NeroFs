@@ -22,9 +22,11 @@ use nerofs_core::rand::{Rng, SeededRng};
 
 use super::{DATASET, kind, payload, small};
 use crate::dir::JournalDir;
-use crate::format::{Decoded, SEGMENT_HEADER_LEN, SegmentHeader, decode_record, encode_record};
+use crate::format::{
+    Decoded, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, decode_record, encode_record,
+};
 use crate::journal::{Journal, Record};
-use crate::scrub::{ScrubOutcome, ScrubProgress};
+use crate::scrub::{DamageClass, ScrubOutcome, ScrubProgress};
 use crate::sim::{CrashMode, Damage, SimDir};
 
 const OTHER_DATASET: DatasetId = DatasetId::from_bytes([0x99; 16]);
@@ -285,7 +287,13 @@ fn draw_swap(d: &mut Draw, case: &Case, seg: usize) -> Option<Hit> {
                 return None;
             }
             let to = &s.items[d.below(s.items.len())];
-            let mut body = vec![0; 1 + d.below(200)];
+            // Half of them have the size of the original: then only the digest can tell.
+            let size = if d.one_in(2) {
+                to.end - to.start - RECORD_HEADER_LEN
+            } else {
+                1 + d.below(200)
+            };
+            let mut body = vec![0; size];
             d.0.fill_bytes(&mut body).unwrap();
             let mut with = Vec::new();
             encode_record(to.lsn, to.known_durable, 3, &body, &mut with).unwrap();
@@ -315,7 +323,7 @@ fn tk1_running_journal_detects_every_corruption() {
     let goal = env("NEROFS_TK1_JOURNAL_CASES", 300);
     let first_seed = env("NEROFS_TK1_JOURNAL_SEED", 1);
     let mut per_kind = [0u64; 6];
-    let mut redrawn = 0u64;
+    let (mut redrawn, mut by_digest) = (0u64, 0u64);
     for seed in first_seed..first_seed + goal {
         let _seed = SeedOnPanic(seed);
         let mut d = Draw(SeededRng::new(seed));
@@ -343,6 +351,7 @@ fn tk1_running_journal_detects_every_corruption() {
         assert_eq!(r.damaged.len(), 1, "{ctx}: {r:?}");
         assert_eq!(r.damaged[0].name, s.name, "{ctx}");
         assert_eq!(r.verified, r.segments - 1, "{ctx}: {r:?}");
+        by_digest += u64::from(r.damaged[0].class == DamageClass::Digest);
         // The claimed good records really are the original ones.
         let media = case.dir.durable_bytes(&s.name).unwrap().unwrap();
         for item in &s.items {
@@ -377,10 +386,13 @@ fn tk1_running_journal_detects_every_corruption() {
     }
     println!(
         "T-K1 journal, running: {goal} of {goal} detected from seed {first_seed}, {redrawn} \
-         redrawn; per kind {KINDS:?}: {per_kind:?}"
+         redrawn, {by_digest} found by the digest alone; per kind {KINDS:?}: {per_kind:?}"
     );
     if goal >= 6 {
         assert_every_kind(&per_kind, "running");
+    }
+    if goal >= 300 {
+        assert!(by_digest > 0, "no case needed the digest");
     }
 }
 

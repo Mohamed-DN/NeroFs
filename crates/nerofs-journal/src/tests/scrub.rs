@@ -256,6 +256,13 @@ fn a_differing_second_read_is_unstable_not_damaged() {
     assert_eq!(r.inconclusive[0].reason, InconclusiveReason::UnstableRead);
     assert_eq!(dir.medium_reads().unwrap(), 2);
 
+    // Bad both times, but not the same way: the medium may still be good.
+    dir.garble_medium_read_in(0).unwrap();
+    dir.fail_medium_read_in(1).unwrap();
+    let r = j.scrub().unwrap();
+    assert!(r.damaged.is_empty(), "{r:?}");
+    assert_eq!(r.inconclusive[0].reason, InconclusiveReason::UnstableRead);
+
     // One unreadable sector that reads on the second try is the same case.
     dir.fail_medium_read_in(0).unwrap();
     let r = j.scrub().unwrap();
