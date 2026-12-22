@@ -19,7 +19,7 @@ use std::sync::Arc;
 use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, ProfileConfig};
 use nerofs_server::{
     HandlerRegistry, NfsStack, OpenDataset, Server, ServerOptions, StorageServices, check_datasets,
-    generate_kek_file, log_filter, semantic_profile,
+    generate_kek_file, harden_process, log_filter, semantic_profile,
 };
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
@@ -235,6 +235,7 @@ fn serve(path: &Path) -> ExitCode {
         config = %path.display(),
         "nerofs-server starting"
     );
+    harden_process();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -301,6 +302,7 @@ fn switch_profile(path: &Path, dataset: &str, to: ProfileConfig) -> Result<(), S
         .iter()
         .find(|d| d.name == dataset)
         .ok_or_else(|| format!("{}: no dataset \"{dataset}\"", path.display()))?;
+    harden_process();
     let run = || -> nerofs_core::Result<()> {
         let backend: Arc<dyn IoBackend> =
             Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);

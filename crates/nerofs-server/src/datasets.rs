@@ -14,6 +14,8 @@
 //! encrypted and copied to an S3 store ([`crate::storage`]); [`crate::maintenance`] does its
 //! background work. **Experimental** until the lab evidence of these modes is recorded.
 
+use std::fs::File;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -28,10 +30,11 @@ use nerofs_core::rand::OsRng;
 use nerofs_core::time::SystemClock;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::FsDir;
+use nerofs_journal::journal::SEGMENT_SUFFIX;
 use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::redb_engine::{self, RedbBackend};
-use nerofs_metadata::schema::{SemanticProfile, format_key};
+use nerofs_metadata::schema::{InodeRecord, PREFIX_INODE, SemanticProfile, format_key};
 use nerofs_nfs::export::CREATE_VERIFIER_LEN;
 use nerofs_nfs::handle::{HandleKeys, KEY_FILE_NAME, load_keys, load_or_create_keys};
 use nerofs_nfs::secure_file::{
@@ -41,9 +44,11 @@ use nerofs_nfs::{Dataset, NodeRef, Resolved};
 use nerofs_storage::IoBackend;
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
-use nerofs_storage::object::tier::{DEFAULT_TARGET_PACK_BYTES, FsPackBackend, LocalTier};
+use nerofs_storage::object::tier::{
+    DEFAULT_TARGET_PACK_BYTES, FsPackBackend, LocalTier, PACK_SUFFIX,
+};
 use nerofs_vfs::data::DataStore;
-use nerofs_vfs::data_native::NativeData;
+use nerofs_vfs::data_native::{MAX_DIRTY_FILES, NativeData};
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
 use nerofs_vfs::{
     Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions, WriteReply,
@@ -72,6 +77,13 @@ enum Plane {
 /// File name of the dataset identity inside `metadata_dir`.
 pub const DATASET_ID_FILE: &str = "dataset-id";
 
+/// File in `data_dir` naming the dataset its files belong to.
+pub(crate) const DATA_OWNER_FILE: &str = ".nerofs-dataset";
+
+/// File in `metadata_dir` that says [`DATA_OWNER_FILE`] was written: from then on a data directory
+/// without it is the wrong one, for example the empty mount point of a disk that is not mounted.
+pub(crate) const DATA_MARKED_FILE: &str = "data-dir-marked";
+
 /// A dataset opened on the real stack.
 pub struct OpenDataset {
     name: String,
@@ -79,6 +91,8 @@ pub struct OpenDataset {
     keys: Arc<HandleKeys>,
     plane: Plane,
     maintenance: Option<Maintenance>,
+    /// Keeps other processes out of the data directory while anything uses the dataset.
+    data_lock: Arc<File>,
 }
 
 impl std::fmt::Debug for OpenDataset {
@@ -106,6 +120,155 @@ pub(crate) fn private_dir(dir: &Path) -> Result<()> {
         .mode(0o700)
         .create(dir)
         .map_err(|e| io_error("cannot create directory", dir, e))
+}
+
+/// Locks data directory `dir` for this process until the returned file is dropped. The lock is on
+/// the directory itself, so it needs no write and no file that could be removed.
+fn lock_data_dir(dir: &Path) -> Result<File> {
+    let file = File::open(dir).map_err(|e| io_error("cannot open", dir, e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!("{} is in use by another server process", dir.display()),
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(io_error("cannot lock", dir, e)),
+    }
+}
+
+/// Whether `path` exists (a symlink counts, wherever it points).
+fn exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_error("cannot inspect", path, e)),
+    }
+}
+
+/// Whether `name` is a pack file of the object data plane or a first-level directory of the native
+/// one.
+fn is_data(name: &str) -> bool {
+    is_shard(name) || name.ends_with(PACK_SUFFIX)
+}
+
+/// Whether `name` is a first-level directory of the native data plane.
+fn is_shard(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether an entry of `dir` satisfies `wanted`.
+fn has_entry(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<bool> {
+    for entry in std::fs::read_dir(dir).map_err(|e| io_error("cannot list", dir, e))? {
+        let entry = entry.map_err(|e| io_error("cannot list", dir, e))?;
+        if entry.file_name().to_str().is_some_and(&wanted) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Checks that the files in the data directory can belong to dataset `id`: file names there are
+/// inode numbers, so two datasets sharing a directory would overwrite each other's files. This runs
+/// before the journal is replayed, because a replay into the wrong directory counts as done and its
+/// records are then gone.
+///
+/// A directory that holds data is refused while the dataset has neither metadata nor journal: a new
+/// dataset would write over that data.
+fn check_data_owner(cfg: &DatasetConfig, id: DatasetId) -> Result<()> {
+    let dir = &cfg.data_dir;
+    if !exists(&cfg.metadata_dir.join(redb_engine::FILE_NAME))?
+        && !has_entry(&cfg.journal_dir, |n| n.ends_with(SEGMENT_SUFFIX))?
+        && has_entry(dir, is_data)?
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!(
+                "{} already holds data, but the dataset has no metadata: check data_dir and \
+                 metadata_dir, or restore the metadata",
+                dir.display()
+            ),
+        ));
+    }
+    let path = dir.join(DATA_OWNER_FILE);
+    if !exists(&path)? {
+        if exists(&cfg.metadata_dir.join(DATA_MARKED_FILE))? {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                format!(
+                    "{} is not the data directory of this dataset ({DATA_OWNER_FILE} is missing): is \
+                     its disk mounted?",
+                    dir.display()
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    let owner = read_private_file(&path, 128)?;
+    if DatasetId::from_str(owner.trim()).ok() != Some(id) {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!(
+                "{} belongs to another dataset (see {DATA_OWNER_FILE} in it): use its own data_dir",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a data directory without any data when the metadata knows files. A dataset older than
+/// [`DATA_OWNER_FILE`] has nothing else that tells an empty mount point from its data directory.
+fn check_data_present(cfg: &DatasetConfig, engine: &RealEngine) -> Result<()> {
+    if exists(&cfg.data_dir.join(DATA_OWNER_FILE))? || has_entry(&cfg.data_dir, is_shard)? {
+        return Ok(());
+    }
+    let view = engine.read()?;
+    let end = [PREFIX_INODE + 1];
+    let mut from = vec![PREFIX_INODE];
+    loop {
+        let rows = view.range(Bound::Excluded(&from), Bound::Excluded(&end), 1024)?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(());
+        };
+        from.clone_from(last);
+        // The checkpoint syncs the data of a file before its metadata row, and shard directories are
+        // never removed, so one such row proves that the data directory had one.
+        if rows.iter().any(|(_, row)| {
+            InodeRecord::decode(row).is_ok_and(|inode| inode.file_type == FileType::Regular)
+        }) {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                format!(
+                    "{} is empty, but the dataset has files: is its disk mounted?",
+                    cfg.data_dir.display()
+                ),
+            ));
+        }
+    }
+}
+
+/// Names dataset `id` as the owner of its data directory, then notes in the metadata directory that
+/// this was done. A full or read-only disk is only logged, so that a damaged dataset can still be
+/// inspected; the next start tries again.
+fn record_data_owner(cfg: &DatasetConfig, id: DatasetId) {
+    for path in [
+        cfg.data_dir.join(DATA_OWNER_FILE),
+        cfg.metadata_dir.join(DATA_MARKED_FILE),
+    ] {
+        let done = exists(&path).and_then(|there| {
+            if !there {
+                remove_stale_temp_files(&path);
+                create_private_file(&path, format!("{id}\n").as_bytes())?;
+            }
+            Ok(())
+        });
+        if let Err(e) = done {
+            tracing::warn!(
+                dataset = %cfg.name, error = %e, "cannot record the owner of the data directory"
+            );
+            return;
+        }
+    }
 }
 
 /// Reads the dataset id at `path`, or creates it (random, 0600, atomically) when the file is
@@ -219,7 +382,7 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
                 Ok(_) => {
                     let text =
                         read_private_file(&id_path, 128).map_err(|e| with_dataset(&d.name, e))?;
-                    DatasetId::from_str(text.trim()).map_err(|e| {
+                    let id = DatasetId::from_str(text.trim()).map_err(|e| {
                         with_dataset(
                             &d.name,
                             Error::new(
@@ -229,6 +392,9 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
                             .with_source(e),
                         )
                     })?;
+                    if d.data_dir.is_dir() && d.journal_dir.is_dir() {
+                        check_data_owner(d, id).map_err(|e| with_dataset(&d.name, e))?;
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -336,8 +502,10 @@ impl OpenDataset {
         cfg: &DatasetConfig,
         backend: &Arc<dyn IoBackend>,
         services: &StorageServices,
+        max_dirty_files: usize,
     ) -> Result<Self> {
-        Self::open_inner(cfg, backend, services, true).map_err(|e| with_dataset(&cfg.name, e))
+        Self::open_inner(cfg, backend, services, max_dirty_files, true)
+            .map_err(|e| with_dataset(&cfg.name, e))
     }
 
     /// As [`OpenDataset::open`], without background work (offline commands).
@@ -350,13 +518,27 @@ impl OpenDataset {
         backend: &Arc<dyn IoBackend>,
         services: &StorageServices,
     ) -> Result<Self> {
-        Self::open_inner(cfg, backend, services, false).map_err(|e| with_dataset(&cfg.name, e))
+        Self::open_inner(cfg, backend, services, MAX_DIRTY_FILES, false)
+            .map_err(|e| with_dataset(&cfg.name, e))
+    }
+
+    /// Creates the three directories of a dataset (mode 0700) where they are missing.
+    ///
+    /// # Errors
+    ///
+    /// `Io`, prefixed with the dataset name.
+    pub fn create_dirs(cfg: &DatasetConfig) -> Result<()> {
+        for dir in [&cfg.journal_dir, &cfg.metadata_dir, &cfg.data_dir] {
+            private_dir(dir).map_err(|e| with_dataset(&cfg.name, e))?;
+        }
+        Ok(())
     }
 
     fn open_inner(
         cfg: &DatasetConfig,
         backend: &Arc<dyn IoBackend>,
         services: &StorageServices,
+        max_dirty_files: usize,
         background: bool,
     ) -> Result<Self> {
         for dir in [&cfg.journal_dir, &cfg.metadata_dir, &cfg.data_dir] {
@@ -364,6 +546,8 @@ impl OpenDataset {
             check_private_dir(dir)?;
         }
         let id = load_or_create_dataset_id(&cfg.metadata_dir.join(DATASET_ID_FILE))?;
+        let data_lock = lock_data_dir(&cfg.data_dir)?;
+        check_data_owner(cfg, id)?;
         let keys = Arc::new(load_or_create_keys(
             &cfg.metadata_dir.join(KEY_FILE_NAME),
             &mut OsRng,
@@ -372,6 +556,9 @@ impl OpenDataset {
         let fresh = is_fresh(&engine, &cfg.journal_dir)?;
         let object = cfg.mode == DataMode::Object;
         storage::pin_data_plane(&cfg.metadata_dir, object, fresh)?;
+        if !object {
+            check_data_present(cfg, &engine)?;
+        }
         let options = VfsOptions {
             root_uid: cfg.root_uid,
             root_gid: cfg.root_gid,
@@ -402,12 +589,17 @@ impl OpenDataset {
             Plane::Native(Arc::new(RealVfs::open(
                 engine,
                 FsDir::create(cfg.journal_dir.clone())?,
-                Arc::new(NativeData::open(&cfg.data_dir, id, Arc::clone(backend))?),
+                Arc::new(
+                    NativeData::open(&cfg.data_dir, id, Arc::clone(backend))?
+                        .with_max_dirty_files(max_dirty_files),
+                ),
                 id,
                 Arc::new(SystemClock::new()),
                 options,
             )?))
         };
+        // Only now: the metadata and the journal have confirmed the id.
+        record_data_owner(cfg, id);
         tracing::info!(
             dataset = %cfg.name,
             id = %id,
@@ -429,6 +621,7 @@ impl OpenDataset {
             keys,
             plane,
             maintenance,
+            data_lock: Arc::new(data_lock),
         })
     }
 
@@ -558,11 +751,13 @@ impl OpenDataset {
                 id: self.id,
                 vfs: Arc::clone(vfs),
                 space: None,
+                _data_lock: Arc::clone(&self.data_lock),
             }),
             Plane::Object { vfs, space } => Arc::new(RealDataset {
                 id: self.id,
                 vfs: Arc::clone(vfs),
                 space: Some(space.clone()),
+                _data_lock: Arc::clone(&self.data_lock),
             }),
         }
     }
@@ -650,6 +845,7 @@ struct RealDataset<S: DataStore + 'static> {
     id: DatasetId,
     vfs: Arc<AnyVfs<S>>,
     space: Option<SpaceGuard>,
+    _data_lock: Arc<File>,
 }
 
 impl<S: DataStore + 'static> Dataset for RealDataset<S> {

@@ -119,8 +119,11 @@ fn map_io(what: &str, e: std::io::Error) -> Error {
     Error::new(kind, format!("{what}: {e}"))
 }
 
+/// Suffix of every pack file name.
+pub const PACK_SUFFIX: &str = ".nfpk";
+
 fn parse_pack_filename(name: &str) -> Option<u64> {
-    let hex = name.strip_suffix(".nfpk")?;
+    let hex = name.strip_suffix(PACK_SUFFIX)?;
     if hex.len() != 16
         || !hex
             .bytes()

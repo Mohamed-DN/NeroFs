@@ -408,6 +408,21 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     pack when the upload fails; private CA for S3; a data plane that does not encrypt as the
     dataset requires is refused, and so is a remote store on an unencrypted dataset without an opt-in.
   - Docs: `CONFIGURATION.md`, `USER_GUIDE.md` §13, `config/nerofs.example.toml`, `THREAT_MODEL.md`.
+- 2026-12-22 — Security hardening after an internal review of the whole code (no external audit yet):
+  - **Changed, may need action:** an `[[export]]` accepts only clients that connect from a port below 1024
+    (`require_reserved_port`, default `true`). Set it to `false` for clients that cannot.
+  - **Changed, no downgrade:** journal segment format 3. Every record is bound to a random tag of its
+    segment. Older journals are read; an older server refuses the new ones.
+  - Added: export option `all_squash`; the uid and gid 4294967295 are always anonymous.
+  - Added: `data_dir` names its owner dataset in `.nerofs-dataset` and is locked while in use; a data disk
+    that is not mounted now stops the start instead of losing the last writes.
+  - Added: umask 077, no memory dumps of the process, open file limit raised and shared among datasets.
+  - Fixed: checkpoints run under steady load, so the journal is retired; a failed dataset is logged.
+  - Fixed: `..` never leads out of an export; `READDIRPLUS` returns attributes and handles only to callers
+    who could look the names up.
+  - Fixed: a connection holds at most `max_inflight` replies; a request that runs when its connection
+    breaks finishes and its reply is remembered for the retry.
+  - Release builds check integer overflow. `docs/THREAT_MODEL.md` §4.0 lists what is and is not built.
 - 2026-12-22 — WP-2.4c audit follow-up (`plan/phase-2/WP-2.4c.md` R-2.4c-14..18): a DENY for a SID or a
   group fails closed for callers whose identity is only partly known; `open_handle` checks `DELETE`, a
   handle without access blocks no read, write or delete of others, and `set_delete_pending` needs a `DELETE` handle; an

@@ -22,6 +22,7 @@
 
 mod conn;
 mod datasets;
+mod hardening;
 mod logging;
 mod maintenance;
 mod nfs_stack;
@@ -34,6 +35,7 @@ pub use conn::{
 pub use datasets::{
     DATASET_ID_FILE, ObjectVfs, OpenDataset, RealEngine, RealVfs, check_datasets, semantic_profile,
 };
+pub use hardening::harden_process;
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
 pub use nfs_stack::{NfsHandler, NfsStack};
 pub use server::{

@@ -3249,6 +3249,7 @@ mod tests {
         let (wk, wp) = encode(&wr, None).unwrap();
         let mut frame = Vec::new();
         nerofs_journal::format::encode_record(
+            nerofs_journal::format::SegmentTag::NONE,
             nerofs_core::id::Lsn::new(1),
             nerofs_core::id::Lsn::ZERO,
             wk,
@@ -3259,7 +3260,7 @@ mod tests {
         // Flip a bit in the inode id field inside the journal payload (32B jrnl hdr + 22B v3 hdr).
         frame[32 + OUTER_HEADER_LEN + 7] ^= 0x01;
         assert!(matches!(
-            nerofs_journal::format::decode_record(&frame),
+            nerofs_journal::format::decode_record(nerofs_journal::format::SegmentTag::NONE, &frame),
             nerofs_journal::format::Decoded::Invalid(_)
         ));
     }

@@ -305,6 +305,8 @@ only path it can use, and a sub-directory mount is refused.
 | `path` | string | `"/"` | Directory of the dataset that is exported: absolute, no `.` or `..`, at most 1024 bytes, each component at most 255 bytes |
 | `zones` | array of zone names | required | 1 to 64 zones that see and may mount the export; each must be a trusted `[[zone]]` (AUTH_SYS trusts the network). Peers of other zones get the same answer as for an export that does not exist |
 | `root_squash` | boolean | `true` | Map uid 0 and gid 0 of AUTH_SYS to the anonymous ids (and drop gid 0 from the supplementary groups) |
+| `all_squash` | boolean | `false` | Map every caller to the anonymous ids, for an export where all files belong to one user |
+| `require_reserved_port` | boolean | `true` | Refuse mounts and requests from source ports of 1024 and above. On a client only root can use a lower port, so an ordinary user there cannot open a connection of their own and claim another uid. Linux mounts use a reserved port by default, macOS with `resvport`. Set it to `false` only for clients that cannot, such as user-space clients or clients behind a NAT that changes ports |
 | `anon_uid` | integer 1 or more | `65534` | uid of the anonymous principal (AUTH_NULL, squashed root); 0 is refused: the anonymous principal is never root |
 | `anon_gid` | integer 1 or more | `65534` | gid of the anonymous principal; 0 is refused |
 
@@ -319,6 +321,20 @@ the metadata stamp and the start is refused) and `nfs-handle-keys` (up to four l
 the first line signs new file handles and every line verifies; to rotate, add a line at the top).
 Both files are created atomically (temporary file, sync, link, directory sync). At every start the file must be a regular file (not a symlink) owned by the user running the server, with no group or other permission bits, in a directory that group and others cannot write, and the key file must parse; otherwise the start is refused with a message naming the rule. The `export` names also give the handles their export id: two export names whose ids collide (a 1 in 4 billion chance per pair) stop the start, rename one.
 Back both files up with the metadata directory: handles signed with a lost key are refused.
+
+`data_dir` holds a file `.nerofs-dataset` with the id of the dataset that owns it. A start is refused when
+it names another dataset, when another server process uses the directory, or when a new dataset would be
+created over existing data. It is also refused when the file is missing although it was written before
+(`data-dir-marked` in `metadata_dir` records that): the usual cause is a data disk that is not mounted. A
+directory from an older version gets the file at its first successful start. A backup must include it. If only this file was lost (for example a
+copy that skipped hidden files), first make sure that the directory is the right one, then create it again with the content of
+`dataset-id` and mode 600; do not delete `data-dir-marked`. The file systems of both directories must support
+hard links and, for `data_dir`, file locks; use a local file system. If all three directories are on one disk that is not
+mounted, the server cannot notice: let the service wait for the mount (`RequiresMountsFor=` in systemd).
+
+At start the server sets its umask to 077, disables memory dumps of its process, and raises its limit of
+open files to the hard limit. If the log warns that the limit is too low, raise it (`LimitNOFILE` in a
+systemd unit).
 
 The NFSv3 procedures read no configuration keys of their own: the exports, zones and listeners above
 decide what a client sees. The metadata directory's file system must support hard links, because the

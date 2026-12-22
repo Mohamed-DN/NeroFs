@@ -16,7 +16,9 @@ use nerofs_core::principal::Principal;
 use nerofs_core::rand::SeededRng;
 use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::dir::{JournalDir, JournalFile};
-use nerofs_journal::format::{Decoded, SEGMENT_HEADER_LEN, decode_record, encode_record};
+use nerofs_journal::format::{
+    Decoded, SEGMENT_HEADER_LEN, SegmentHeader, decode_record, encode_record,
+};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{FormatRecord, SemanticProfile, format_key};
 
@@ -293,10 +295,11 @@ fn segment(s: &Stack) -> (String, Vec<u8>, Vec<Frame>) {
     let names = s.dir.list().unwrap();
     assert_eq!(names.len(), 1);
     let bytes = s.dir.open(&names[0]).unwrap().read_all().unwrap();
+    let tag = SegmentHeader::decode(&bytes).unwrap().tag;
     let mut frames = Vec::new();
     let mut at = SEGMENT_HEADER_LEN;
     while at < bytes.len() {
-        let Decoded::Record(r) = decode_record(&bytes[at..]) else {
+        let Decoded::Record(r) = decode_record(tag, &bytes[at..]) else {
             panic!("journal does not decode");
         };
         frames.push((r.lsn, r.known_durable, r.kind, r.payload.to_vec()));
@@ -311,11 +314,12 @@ fn segment(s: &Stack) -> (String, Vec<u8>, Vec<Frame>) {
 
 /// Writes the records back with valid checksums.
 fn store(s: &Stack, name: &str, header: &[u8], frames: &[Frame]) {
+    let tag = SegmentHeader::decode(header).unwrap().tag;
     let mut out = header.to_vec();
     let mut frame = Vec::new();
     for (lsn, durable, k, payload) in frames {
         frame.clear();
-        encode_record(*lsn, *durable, *k, payload, &mut frame).unwrap();
+        encode_record(tag, *lsn, *durable, *k, payload, &mut frame).unwrap();
         out.extend_from_slice(&frame);
     }
     s.dir.put_durable(name, out).unwrap();
@@ -442,8 +446,12 @@ fn unencrypted_dataset_bytes_are_unchanged() {
     v.apply_pending().unwrap();
     drop(v);
     let mut all = Vec::new();
-    for name in s.dir.list().unwrap() {
-        all.extend_from_slice(&s.dir.open(&name).unwrap().read_all().unwrap());
+    // Records without their frames: those carry a random tag of the segment.
+    for (lsn, durable, k, payload) in segment(&s).2 {
+        all.extend_from_slice(&lsn.get().to_be_bytes());
+        all.extend_from_slice(&durable.get().to_be_bytes());
+        all.extend_from_slice(&k.to_be_bytes());
+        all.extend_from_slice(&payload);
     }
     let snap = s.engine.inner.read().unwrap();
     for (k, val) in snap
@@ -460,6 +468,6 @@ fn unencrypted_dataset_bytes_are_unchanged() {
         .collect();
     assert_eq!(
         hex,
-        "168c83ef8f1be28e2e3a9ccb0112110d46fad81d5de76a82da8bea2a813e81ca"
+        "7e8dd35a5c538aab6c5a0f684803e3e06f91c09d93ffc41c233cbbfea8519357"
     );
 }

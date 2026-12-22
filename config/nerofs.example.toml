@@ -51,6 +51,8 @@ format = "text"
 # path = "/"                            # default; directory inside the dataset
 # zones = ["lan"]                       # trusted zones that see and may mount it
 # root_squash = true                    # default
+# all_squash = false                    # default; true maps every client user to anon_uid
+# require_reserved_port = true          # default; clients must connect from a port below 1024
 # anon_uid = 65534                      # default
 # anon_gid = 65534                      # default
 #

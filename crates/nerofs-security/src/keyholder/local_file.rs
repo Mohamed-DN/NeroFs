@@ -430,13 +430,24 @@ pub(crate) fn lock_private_dir(dir: &Path, lock_name: &str) -> Result<File> {
         opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
     }
     let file = opts.open(dir.join(lock_name))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(Error::new(
-            ErrorKind::Unavailable,
-            format!("key directory {} is already in use", dir.display()),
-        )),
-        Err(TryLockError::Error(e)) => Err(Error::from(e)),
+    // A child process shares the descriptors of its parent until it runs its own program, so a lock
+    // can outlive its owner for a moment.
+    let mut tries = 0;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(Error::new(
+                    ErrorKind::Unavailable,
+                    format!("key directory {} is already in use", dir.display()),
+                ));
+            }
+            Err(TryLockError::Error(e)) => return Err(Error::from(e)),
+        }
     }
 }
 

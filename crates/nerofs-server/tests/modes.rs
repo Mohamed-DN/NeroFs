@@ -466,7 +466,7 @@ impl Lab {
              [[dataset]]\nname = \"tank\"\nroot_mode = \"0777\"\n\
              journal_dir = \"@/{tag}j\"\nmetadata_dir = \"@/{tag}m\"\ndata_dir = \"@/{tag}d\"\n\
              {dataset}\n\
-             [[export]]\nname = \"tank\"\ndataset = \"tank\"\nzones = [\"lan\"]\n\
+             [[export]]\nname = \"tank\"\ndataset = \"tank\"\nzones = [\"lan\"]\nrequire_reserved_port = false\n\
              [[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n\
              {tables}\n"
         )
@@ -1300,7 +1300,11 @@ fn an_s3_copy_is_uploaded_catches_up_after_an_outage_and_is_garbage_collected() 
 
     // The copy is complete: without the local packs, the files are read from the store.
     std::fs::rename(lab.path("d"), lab.path("d-away")).unwrap();
-    let s = lab.start(&lab.config("", &[&dataset, NO_GC].concat(), &tables));
+    let config = lab.config("", &[&dataset, NO_GC].concat(), &tables);
+    // An empty directory may as well be a disk that is not mounted, so this needs a decision.
+    lab.refused(&config, "is its disk mounted?");
+    std::fs::remove_file(lab.path("m").join("data-dir-marked")).unwrap();
+    let s = lab.start(&config);
     verify(&mut s.client(), &tree);
     s.term();
 }

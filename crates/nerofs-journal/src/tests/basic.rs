@@ -27,7 +27,7 @@ fn empty_directory_starts_a_journal() {
             .unwrap()
             .unwrap()
             .len(),
-        64
+        crate::format::SEGMENT_HEADER_LEN
     );
 }
 

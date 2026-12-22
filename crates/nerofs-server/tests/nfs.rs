@@ -37,7 +37,7 @@ fn config_text(root: &Path) -> String {
          [[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"127.0.0.2/32\"]\n\
          [[zone]]\nname = \"lab\"\ntrusted = true\ncidrs = [\"127.0.0.3/32\"]\n\
          [[dataset]]\nname = \"tank\"\njournal_dir = \"{r}/j\"\nmetadata_dir = \"{r}/m\"\ndata_dir = \"{r}/d\"\n\
-         [[export]]\nname = \"proj\"\ndataset = \"tank\"\npath = \"/proj\"\nzones = [\"lan\"]\n\
+         [[export]]\nrequire_reserved_port = false\nname = \"proj\"\ndataset = \"tank\"\npath = \"/proj\"\nzones = [\"lan\"]\n\
          [[listener]]\nname = \"nfs-lan\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n\
          [[listener]]\nname = \"nfs-lab\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lab\"]\n\
          [[listener]]\nname = \"portmap\"\nprotocol = \"rpcbind\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\", \"lab\"]\n"

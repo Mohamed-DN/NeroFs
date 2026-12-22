@@ -609,6 +609,13 @@ pub struct ExportConfig {
     /// Map uid 0 and gid 0 of AUTH_SYS callers to `anon_uid` and `anon_gid` (default `true`).
     #[serde(default = "default_root_squash")]
     pub root_squash: bool,
+    /// Map every caller to `anon_uid` and `anon_gid` (default `false`).
+    #[serde(default)]
+    pub all_squash: bool,
+    /// Serve only clients that use a source port below 1024 (default `true`), which an ordinary
+    /// user of a client machine cannot do.
+    #[serde(default = "default_require_reserved_port")]
+    pub require_reserved_port: bool,
     /// Identity of squashed and AUTH_NULL callers (default 65534).
     #[serde(default = "default_anon_id")]
     pub anon_uid: u32,
@@ -622,6 +629,10 @@ fn default_export_path() -> String {
 }
 
 const fn default_root_squash() -> bool {
+    true
+}
+
+const fn default_require_reserved_port() -> bool {
     true
 }
 
@@ -1394,6 +1405,12 @@ fn validate_exports(
                 e.name
             )));
         }
+        if e.anon_uid == u32::MAX || e.anon_gid == u32::MAX {
+            return Err(ConfigError::new(format!(
+                "export \"{}\": anon_uid and anon_gid must not be 4294967295 (it means \"no id\")",
+                e.name
+            )));
+        }
         if let Some(why) = export_path_error(&e.path) {
             return Err(ConfigError::new(format!(
                 "export \"{}\": path {:?} {why}",
@@ -2073,15 +2090,15 @@ cidrs = [\"{cidr}\"]
             (e.name.as_str(), e.dataset.as_str(), e.path.as_str()),
             ("proj", "tank", "/")
         );
-        assert!(e.root_squash);
+        assert!(e.root_squash && e.require_reserved_port && !e.all_squash);
         assert_eq!((e.anon_uid, e.anon_gid), (65534, 65534));
         let c = Config::from_toml_str(&v2(&export_body(
-            "path = \"/a/b\"\nroot_squash = false\nanon_uid = 1000\nanon_gid = 1001\n",
+            "path = \"/a/b\"\nroot_squash = false\nall_squash = true\nrequire_reserved_port = false\nanon_uid = 1000\nanon_gid = 1001\n",
         )))
         .unwrap();
         let e = &c.exports[0];
         assert_eq!(e.path, "/a/b");
-        assert!(!e.root_squash);
+        assert!(!e.root_squash && !e.require_reserved_port && e.all_squash);
         assert_eq!((e.anon_uid, e.anon_gid), (1000, 1001));
     }
 
@@ -2116,6 +2133,9 @@ cidrs = [\"{cidr}\"]
                 refused(&export_body(extra)).contains("must not be 0"),
                 "{extra}"
             );
+        }
+        for extra in ["anon_uid = 4294967295\n", "anon_gid = 4294967295\n"] {
+            assert!(refused(&export_body(extra)).contains("no id"), "{extra}");
         }
         assert!(
             Config::from_toml_str(&v2(&export_body("anon_uid = 1000\nanon_gid = 1000\n"))).is_ok()
