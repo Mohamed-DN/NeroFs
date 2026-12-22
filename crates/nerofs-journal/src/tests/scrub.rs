@@ -14,11 +14,11 @@ use nerofs_core::id::Lsn;
 use nerofs_core::rand::SeededRng;
 
 use super::recovery::tag_of;
-use super::{DATASET, kind, open_sim, payload, small};
+use super::{DATASET, downgraded, kind, open_sim, payload, small, v2_header};
 #[cfg(unix)]
 use crate::dir::FsDir;
 use crate::dir::{JournalDir, ReadSource};
-use crate::format::SEGMENT_HEADER_LEN;
+use crate::format::{SEGMENT_HEADER_LEN, SEGMENT_HEADER_LEN_V2, SegmentHeader};
 use crate::group::GroupCommit;
 use crate::journal::{Journal, segment_name};
 use crate::scrub::{
@@ -395,4 +395,137 @@ fn scrub_of_real_files() {
     std::fs::remove_file(&path).unwrap();
     let r = j.scrub().unwrap();
     assert_eq!(r.damaged[0].class, DamageClass::Missing);
+}
+
+/// How many live segments are still of format 2.
+fn untagged(dir: &SimDir) -> usize {
+    let names = dir.list().unwrap();
+    let old = |n: &&String| {
+        let bytes = dir.durable_bytes(n).unwrap().unwrap();
+        SegmentHeader::decode(&bytes).unwrap().is_untagged()
+    };
+    names.iter().filter(old).count()
+}
+
+fn assert_clean(j: &Journal<SimDir>, what: &str) {
+    for max_bytes in [1, 100, usize::MAX] {
+        let r = finish(j, j.begin_scrub().unwrap(), max_bytes);
+        assert_eq!(r.outcome(), ScrubOutcome::Clean, "{what}: {r:?}");
+        assert_eq!(
+            (r.segments, r.verified),
+            (j.segment_count(), j.segment_count()),
+            "{what}"
+        );
+        assert_eq!(r.durable_lsn, j.durable_lsn(), "{what}");
+    }
+}
+
+#[test]
+fn a_segment_recreated_with_a_tag_at_open_is_clean() {
+    // Records in the segments before the empty one: none, then some.
+    for before in [0u64, 7] {
+        let dir = if before == 0 {
+            SimDir::new()
+        } else {
+            let (dir, j) = filled(before);
+            drop(j);
+            downgraded(&dir)
+        };
+        let old = untagged(&dir);
+        let last = Lsn::new(before);
+        let empty = Lsn::new(before + 1);
+        let name = segment_name(empty);
+        dir.put_durable(&name, v2_header(DATASET, empty).encode())
+            .unwrap();
+        let mut j = open_sim(&dir, last);
+        assert_eq!(untagged(&dir), old, "the empty segment got a tag");
+        assert_clean(&j, "recreated");
+
+        append(&mut j, 1);
+        j.sync().unwrap();
+        assert_clean(&j, "recreated, one record");
+        append(&mut j, 60);
+        j.sync().unwrap();
+        assert!(j.segment_count() > 3);
+        assert_clean(&j, "recreated, then rolled");
+
+        // The digest of the new header is the one that is checked.
+        let flip = Damage::BitFlip {
+            offset: SEGMENT_HEADER_LEN - 8,
+            bit: 0,
+        };
+        assert!(dir.damage_media(&name, &flip).unwrap());
+        let r = j.scrub().unwrap();
+        assert_eq!(r.outcome(), ScrubOutcome::Damaged);
+        assert_eq!((r.damaged.len(), &r.damaged[0].name), (1, &name));
+        assert!(dir.damage_media(&name, &flip).unwrap());
+
+        drop(j);
+        let j = open_sim(&dir, last);
+        assert_clean(&j, "opened again");
+    }
+}
+
+#[test]
+fn an_upgraded_journal_with_format_2_segments_is_clean() {
+    let (dir, j) = filled(60);
+    let segments = j.segment_count();
+    assert!(segments > 2 && j.first_lsn() == Lsn::new(1));
+    drop(j);
+    let dir = downgraded(&dir);
+    let mut j = open_sim(&dir, Lsn::new(60));
+    assert_eq!(untagged(&dir), segments, "segments with records stay");
+    assert_clean(&j, "opened");
+
+    // The active segment takes no record without a tag. A scrub that began before the roll has to
+    // finish as well.
+    let mut early = j.begin_scrub().unwrap();
+    assert_eq!(j.scrub_step(&mut early, 100).unwrap(), ScrubProgress::More);
+    append(&mut j, 1);
+    j.sync().unwrap();
+    assert_eq!(j.segment_count(), segments + 1);
+    let r = finish(&j, early, 100);
+    assert_eq!(r.outcome(), ScrubOutcome::Clean, "{r:?}");
+    assert_clean(&j, "both formats");
+    append(&mut j, 30);
+    j.sync().unwrap();
+    assert_eq!(untagged(&dir), segments);
+    assert_clean(&j, "both formats, more records");
+    drop(j);
+
+    let mut j = open_sim(&dir, Lsn::new(91));
+    assert_clean(&j, "both formats, opened again");
+    // Damage in what the old binary wrote is still found.
+    let name = first_segment();
+    let flip = Damage::BitFlip {
+        offset: SEGMENT_HEADER_LEN_V2 + 40,
+        bit: 3,
+    };
+    assert!(dir.damage_media(&name, &flip).unwrap());
+    let r = j.scrub().unwrap();
+    assert_eq!((r.damaged.len(), &r.damaged[0].name), (1, &name));
+    // Retirement ends the old format.
+    j.retire_before(Lsn::new(61)).unwrap();
+    assert_eq!(untagged(&dir), 0);
+    assert_clean(&j, "old segments retired");
+}
+
+#[test]
+fn a_lone_empty_format_2_segment_is_clean_before_and_after_its_record() {
+    let dir = SimDir::new();
+    let first = Lsn::new(9);
+    dir.put_durable(&segment_name(first), v2_header(DATASET, first).encode())
+        .unwrap();
+    let mut j = open_sim(&dir, Lsn::new(8));
+    assert_eq!(untagged(&dir), 1, "its first LSN is known from it alone");
+    assert_clean(&j, "lone");
+    append(&mut j, 1);
+    j.sync().unwrap();
+    assert_eq!((untagged(&dir), j.segment_count()), (1, 1));
+    assert_clean(&j, "one record without a tag");
+    append(&mut j, 3);
+    j.sync().unwrap();
+    assert!(j.segment_count() > 1);
+    assert_eq!(untagged(&dir), 1);
+    assert_clean(&j, "rolled");
 }
