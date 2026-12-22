@@ -17,6 +17,7 @@ pub mod profile;
 pub mod redb_engine;
 pub mod schema;
 mod schema_crypto;
+pub mod scrub_rows;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod conformance;

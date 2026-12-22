@@ -40,6 +40,7 @@ planned. This table is about what the keys protect.
 | `M` | Chunk manifest | Erased + Residual (row 2) | Keyed tags cannot be linked to a plaintext without `K_d`; lengths and addresses stay |
 | `Z` | Orphan marker | Residual (row 3) | Inode id only |
 | `O` | Remote pack record | Residual (row 2) | Chunk addresses and lengths |
+| `B` | Scrub state and findings | Residual (rows 2, 3) | Chunk addresses, pack ids, inode ids, LSNs and times; no names, no content. Findings are capped and go away once the item is no longer seen |
 | `T` | Domain table | Residual (row 3) | Domain ids, nesting, state |
 | `L` | Erase ledger | Residual (row 3) | Kept for ever by design: domain ids, times, key holder answer, root inode |
 | `S` | Snapshot | Not defined yet | Reserved; WP-2.5c fills this row |
