@@ -33,9 +33,8 @@ Native File Mode.
 drain skipped a new pack whose id matched a remote one and still acknowledged it as remote-durable. Drain
 and GC now judge remote coverage by chunk address, never by pack id. A live chunk with no verified copy
 holds `W`, and so `RemoteDurable`, for the whole dataset until its file is rewritten or deleted; other
-packs are still uploaded and recorded. Open points left to this package: an acknowledged overwrite of a
-damaged chunk cannot be read before the next checkpoint, and a remote orphan with a reused pack id blocks
-the drain until GC reclaims it.
+packs are still uploaded and recorded. The open points left to this package are listed in
+`reports/reviews/damage-fixes-g2.md`.
 
 | # | Finding | Where | Consequence |
 |---|---|---|---|
