@@ -59,6 +59,7 @@ this profile must say "time-limited"; `phase2_report.py` prints it. Both profile
 | T-B6 | report, `--baseline` | loss above 10 % against an earlier result of the same profile; the first baseline has nothing to compare with |
 | T-B7 | `key-roll` | roll with 4,096 domains, one erased, on the sealed file and on the lab OpenBao |
 | B-P2-14 | `pool` | large-file phases with 4, 8 and 16 pool threads on Native File Mode, 15 s per phase |
+| — | `gc` | one GC pass over a 2 GiB file whose packs are two thirds dead: its duration, and the latency of 4 KiB `local-durable` writes sent every 2 ms before, during and after it. Object stores only; no remote tier |
 | — | `drain` | `drain_remote` of 4 GiB to the lab S3 server |
 | — | every group | CPU per operation, applier-thread CPU (this is where carving and sealing run), bytes written to disk per byte of data |
 | — | **not implemented** | scrub throughput: the scrub API arrives with WP-2.5b, which has to come first |
@@ -99,8 +100,8 @@ Estimates from `phase2.py plan`, to be replaced by the trial run's observations:
 | `recovery-native` | 27 |
 | `large-native`, `pool` | 101 |
 | `large-object-plain`, `large-object-enc` | 96 |
-| `drain`, `key-roll` | 48 |
-| **Total** | **about 10 h: 5 or 6 windows** |
+| `gc`, `drain`, `key-roll` | 68 |
+| **Total** | **about 10.5 h: 5 or 6 windows** |
 
 A window is 130 minutes of measuring by default, which leaves 50 of the failsafe's 180 minutes for
 shutting VMs down, starting them, the upload, the build and restarting VM 110. `phase2.py` starts a job
@@ -123,6 +124,7 @@ By reading; none of this is measured on the lab. The benchmark is built to show 
 | R4 | Nothing outside tests calls `run_gc`. | search of `crates/` | The driver reclaims dead packs itself between phases, outside the measured time. |
 | R5 | A file written in 1 MiB pieces is chunked piece by piece, so its chunks are at most 1 MiB, not the 4 MiB average of the policy. | `carve_and_stage` | Chunk size and pack index size differ from the design values. |
 | R6 | Every read clones the file's whole manifest. | `ObjectData::read_at` | For a 16 GiB file of 1 MiB chunks that is about 16,000 extents per 4 KiB read. |
+| R7 | A GC pass holds the mutation lock from start to end, so every write waits for it, and it builds one compacted pack of all live chunks in memory. | `nerofs-vfs/src/vfs/gc.rs`, `run_gc`; `LocalTier::stage_compacted_pack` | In the cloud trial a write waited as long as the whole pass took. The `gc` group shows the pause as the largest write latency. With much fragmented data the pass may also need more memory than the lab has. |
 
 R1 and R2 are worth fixing before the baseline: they would otherwise dominate the object-plane numbers.
 That is a scheduling decision for the controller, not part of this package.
@@ -132,6 +134,7 @@ That is a scheduling decision for the controller, not part of this package.
 Done: trial run in a cloud container (2026-12-22, commit `dbfeb5a`, shared disk), a check of function
 only. All 34 smoke jobs completed, among them six aborts each followed by a reopen, `drain` against
 RustFS and `key-roll` against OpenBao, both in throwaway containers. Its speeds say nothing about the lab.
+The `gc` group was added afterwards and tried in the same way.
 
 1. **Trial run** (`--profile smoke`, about 36 minutes estimated) in a lab window that is open anyway,
    on any commit that has this branch. It checks the harness; its numbers are never published.
@@ -156,7 +159,8 @@ python3 -m unittest discover -s tools/bench -p 'test_*.py'
 # Trial: every group except the two that need lab servers.
 python3 -I tools/bench/phase2.py run --profile smoke --out ~/bench-smoke --window-min 60 \
     --group small-object --group recovery-object --group small-native --group recovery-native \
-    --group large-native --group pool --group large-object-plain --group large-object-enc
+    --group large-native --group pool --group large-object-plain --group large-object-enc \
+    --group gc
 python3 -I tools/bench/phase2_report.py ~/bench-smoke   # exits 1: a smoke run has no verdicts
 
 # Measured run: the same line in every window, with the same tree and build directory.

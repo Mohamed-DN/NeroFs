@@ -91,24 +91,24 @@ def result_tables(rows, out):
     out.append("## Phases (median over runs)\n")
     out.append("`sustained` counts the time until everything is applied and checkpointed. "
                "`disk w/B` is bytes the process wrote to disk per byte of file data written "
-               "(journal, metadata and data together).\n")
+               "(journal, metadata and data together). `max us` is the slowest of all runs.\n")
     out.append("| group | store | phase | threads | pool | runs | ops/s | min | max | sustained "
-               "ops/s | MiB/s | p50 us | p99 us | p99.9 us | CPU us/op | applier CPU us/op "
+               "ops/s | MiB/s | p50 us | p99 us | p99.9 us | max us | CPU us/op | applier CPU us/op "
                "| disk w/B |")
-    out.append("|---|---|---|" + "---:|" * 14)
+    out.append("|---|---|---|" + "---:|" * 15)
     for key, g in sorted(grouped(rows).items()):
         if key[2].startswith("open-"):
             continue
         ops = [r["ops_per_s"] for r in g]
         # Only phases that write file data have a meaningful ratio.
-        writes = any(w in key[2] for w in ("create", "write", "prepare"))
+        writes = not key[2].startswith("paced-") and any(w in key[2] for w in ("create", "write", "prepare"))
         amp = median(g, lambda r: per(r, "disk_write_bytes", "bytes")) if writes else None
         cells = [str(k) for k in key] + [
             str(len(g)), fmt(statistics.median(ops)), fmt(min(ops)), fmt(max(ops)),
             fmt(median(g, sustained)),
             fmt(median(g, lambda r: r["mib_per_s"] if r["bytes"] > 0 else None)),
             fmt(median(g, lambda r: r["p50_us"]), 0), fmt(median(g, lambda r: r["p99_us"]), 0),
-            fmt(median(g, lambda r: r["p999_us"]), 0),
+            fmt(median(g, lambda r: r["p999_us"]), 0), fmt(max(r["max_us"] for r in g), 0),
             fmt(median(g, lambda r: per(r, "cpu_s", "ops", 1e6))),
             fmt(median(g, lambda r: per(r, "applier_cpu_s", "ops", 1e6))), fmt(amp, 2)]
         out.append("| " + " | ".join(cells) + " |")
@@ -204,7 +204,8 @@ def check_regressions(meta, rows, baseline, v):
         raise ValueError("--baseline was measured with another profile or other settings")
     old = grouped(old_rows)
     for key, g in sorted(grouped(rows).items()):
-        if key[2].startswith("open-") or key not in old:
+        # Paced writes have a fixed rate; their latency is the result.
+        if key[2].startswith(("open-", "paced-")) or key not in old:
             continue
         before = median(old[key], lambda r: r["ops_per_s"])
         now = median(g, lambda r: r["ops_per_s"])

@@ -246,6 +246,17 @@ class Report(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("| T-B6 | small-object object-plain create 1 4 | -11.0% | 6 | FAIL |", text)
 
+    def test_paced_writes_show_the_longest_pause_and_are_no_regression(self):
+        def paced(name, max_us):
+            line = row("object-enc", "paced-write-during-gc", 1, 1, 50.0 / max_us)
+            jobs = self.good() | {"gc.run1.object-enc": [line.replace(",1,2,3,4,",
+                                                                     f",1,2,3,{max_us},")]}
+            return self.result(name, jobs)
+        old, new = paced("p1", 10), paced("p2", 2_500_000)
+        ok, _, text = self.verdicts(new, old)
+        self.assertTrue(ok, text)
+        self.assertIn("| 2,500,000 |", text)
+
     def test_a_malformed_row_is_an_error(self):
         path = self.result("x", {"small-object.run1.object-plain": ["object-plain,stat,1"]})
         with self.assertRaises(ValueError):

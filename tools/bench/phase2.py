@@ -43,11 +43,11 @@ SYNCS_PER_S = 579.0
 
 PROFILES = {
     "timed": {"files": 1_000_000, "dirs": 10_000, "size_mib": 16384, "secs": 30, "runs": 6,
-              "drain_mib": 4096, "domains": 4096},
+              "drain_mib": 4096, "gc_mib": 2048, "domains": 4096},
     "full": {"files": 1_000_000, "dirs": 10_000, "size_mib": 16384, "secs": 30, "runs": 6,
-             "drain_mib": 4096, "domains": 4096},
+             "drain_mib": 4096, "gc_mib": 2048, "domains": 4096},
     "smoke": {"files": 20_000, "dirs": 200, "size_mib": 1024, "secs": 3, "runs": 1,
-              "drain_mib": 128, "domains": 64},
+              "drain_mib": 128, "gc_mib": 256, "domains": 64},
 }
 # A 4 KiB write into the object plane rewrites the whole chunk it lands in when the data is carved
 # (by code reading), so the count is bounded to keep the 64 GiB data disk from filling up.
@@ -178,6 +178,12 @@ def build_jobs(profile):
                     "--pool", n], 7 * (secs / 2 + 12) + 5, dataset="large-native", kind="run",
                     wipe_after=r == p["runs"] and n == rotate(pools, r)[-1])
 
+    # Writers wait while a garbage-collection pass runs: how long.
+    for r in runs:
+        for s in rotate(OBJECT_STORES, r):
+            add("gc", f"run{r}.{s}", ["gc", "--store", s, "--run", r, "--size-mib", p["gc_mib"],
+                "--tier-gib", 52], 30 + p["gc_mib"] / 30, dataset=f"gc-{s}", wipe_before=True,
+                wipe_after=True, need_gib=p["gc_mib"] / 1024 * 3, kind="run")
     for r in runs:
         for s in rotate(OBJECT_STORES, r):
             add("drain", f"run{r}.{s}", ["drain", "--store", s, "--run", r, "--size-mib",

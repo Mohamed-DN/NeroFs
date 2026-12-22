@@ -26,6 +26,8 @@
 //! - `large-prepare`, `large-run`: the T-B2/T-B3 file and its sequential and random phases.
 //! - `crash`, `reopen`: leaves one full checkpoint interval in the journal and aborts; then times
 //!   the recovering open (T-B5).
+//! - `gc`: one garbage-collection pass over packs that are two thirds dead, while another thread
+//!   writes 4 KiB `local-durable` at a fixed pace (object stores only).
 //! - `drain` (feature `s3`): times `Vfs::drain_remote` of fresh data to the lab S3 server.
 //!
 //! What a row means:
@@ -50,7 +52,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nerofs_core::crypto::{DatasetKey, DomainKey};
@@ -809,6 +811,120 @@ fn payload_pair() -> (Payload, Payload) {
     (Payload::new(4 * KIB), Payload::new(MIB))
 }
 
+// --- garbage collection ---------------------------------------------------------------------------
+
+/// Pause between two paced writes, so the load is the same whatever the store does.
+const PACE: Duration = Duration::from_millis(2);
+/// Paced writes before and after the pass, to compare with.
+const GC_MARGIN: Duration = Duration::from_secs(2);
+
+/// `Vfs::run_gc` holds the mutation lock for the whole pass, so writers wait for it. The rows:
+/// `gc-pass` (`bytes` = reclaimed), `paced-write-idle` and `paced-write-during-gc` (writes that
+/// overlap the pass; `max_us` is the longest pause). The writer has a 4 KiB file of its own: a
+/// write into the large file would rewrite a whole chunk and hide the wait. CPU and disk counters
+/// are in the `gc-pass` row and cover the writer too.
+fn gc_pause<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
+    let p = Principal::root();
+    let big = vfs.create(&p, InodeId::ROOT, BIG_FILE, 0o644)?.ino;
+    let small = vfs.create(&p, InodeId::ROOT, b"paced", 0o644)?.ino;
+    let (block, mib) = payload_pair();
+    for salt in [0, 1] {
+        for n in 0..a.size_mib {
+            // The second pass leaves every third MiB as it is, so no pack is dead as a whole.
+            if salt == 0 || !n.is_multiple_of(3) {
+                let data = mib.stamped(MIB, n, salt);
+                vfs.write(&p, big, n * MIB as u64, &data, Durability::Volatile)?;
+            }
+        }
+        quiesce(vfs)?;
+    }
+    drop_caches()?;
+
+    let done = AtomicBool::new(false);
+    let start = Instant::now();
+    let (writes, pass) = std::thread::scope(|s| {
+        let writer = s.spawn(|| -> Res<Vec<(Duration, Duration)>> {
+            let mut spans = Vec::new();
+            let mut n = 0;
+            while !done.load(Ordering::Relaxed) {
+                let data = block.stamped(4 * KIB, n, a.run);
+                let from = start.elapsed();
+                vfs.write(&p, small, 0, &data, Durability::LocalDurable)?;
+                spans.push((from, start.elapsed()));
+                n += 1;
+                std::thread::sleep(PACE);
+            }
+            Ok(spans)
+        });
+        let pass = || -> Res<(Duration, Duration)> {
+            std::thread::sleep(GC_MARGIN);
+            let before = Usage::now()?;
+            let from = start.elapsed();
+            let report = vfs.run_gc(&GcPolicy {
+                grace_period: Duration::ZERO,
+                ..GcPolicy::default()
+            })?;
+            let to = start.elapsed();
+            if report.compacted_source_packs_removed == 0 {
+                return Err("the pass compacted nothing; it measured no real work".into());
+            }
+            print_step(
+                a,
+                "gc-pass",
+                to - from,
+                report.local_bytes_reclaimed,
+                before,
+            )?;
+            std::thread::sleep(GC_MARGIN);
+            Ok((from, to))
+        }();
+        // Also after an error: the writer would never stop otherwise.
+        done.store(true, Ordering::Relaxed);
+        let writes = writer
+            .join()
+            .unwrap_or_else(|_| Err("the writer panicked".into()));
+        (writes, pass)
+    });
+    let ((from, to), writes) = (pass?, writes?);
+    let total = start.elapsed();
+    let now = Usage::now()?;
+    type Spans<'a> = Vec<&'a (Duration, Duration)>;
+    let (during, idle): (Spans<'_>, Spans<'_>) =
+        writes.iter().partition(|w| w.0 < to && w.1 > from);
+    for (name, spans, seconds) in [
+        ("paced-write-idle", idle, total - (to - from)),
+        ("paced-write-during-gc", during, to - from),
+    ] {
+        let lat_us: Vec<u32> = spans
+            .iter()
+            .map(|w| u32::try_from((w.1 - w.0).as_micros()).unwrap_or(u32::MAX))
+            .collect();
+        print_row(
+            a,
+            name,
+            1,
+            Outcome {
+                seconds: seconds.as_secs_f64(),
+                tail_s: 0.0,
+                ops: lat_us.len() as u64,
+                bytes: lat_us.len() as u64 * 4 * KIB as u64,
+                lat_us,
+                before: now,
+                after: now,
+            },
+        );
+    }
+    // What the pass kept must still be readable.
+    for n in 0..a.size_mib {
+        let data = vfs.read(&p, big, n * MIB as u64, MIB as u32)?;
+        if data.len() != MIB {
+            return Err("short read after the pass".into());
+        }
+        verify_stamp(&data, n)?;
+    }
+    Ok(())
+}
+
 // --- recovery (T-B5) -----------------------------------------------------------------------------
 
 /// Leaves one checkpoint interval in the journal, applied but not checkpointed, and aborts the
@@ -941,6 +1057,7 @@ fn run_job<S: DataStore + 'static>(a: &Args, vfs: BenchVfs<S>) -> Res<()> {
         "small-delete" => delete_all(a, &vfs, &Tree::open(a, &vfs)?, false)?,
         "large-prepare" => large_prepare(a, &vfs)?,
         "large-run" => large_run(a, &vfs)?,
+        "gc" => gc_pause(a, &vfs)?,
         "crash" => crash(a, &vfs)?,
         "reopen" => {
             // The files a `meta` crash left are removed, so every repetition starts equal.
