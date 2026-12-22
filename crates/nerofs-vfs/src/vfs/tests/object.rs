@@ -142,23 +142,32 @@ impl ObjStack {
         &self,
         opts: VfsOptions,
     ) -> Result<(ObjVfs, Arc<ObjectData<SimObject>>), nerofs_core::Error> {
+        let data = Arc::new(self.data(opts.crypto.clone())?);
+        Ok((self.open_on(Arc::clone(&data), opts)?, data))
+    }
+
+    /// The object store of the dataset with these keys.
+    pub(super) fn data(
+        &self,
+        crypto: Option<Arc<DatasetCrypto>>,
+    ) -> Result<ObjectData<SimObject>, nerofs_core::Error> {
         let tier = LocalTier::open(self.pack_backend.clone(), DATASET, self.cap_bytes, 64 << 10)?;
-        let data = Arc::new(ObjectData::new(
-            tier,
-            DATASET,
-            opts.crypto.clone(),
-            self.policy,
-            1 << 30,
-        ));
-        let v = Vfs::open(
+        Ok(ObjectData::new(tier, DATASET, crypto, self.policy, 1 << 30))
+    }
+
+    pub(super) fn open_on(
+        &self,
+        data: Arc<ObjectData<SimObject>>,
+        opts: VfsOptions,
+    ) -> Result<ObjVfs, nerofs_core::Error> {
+        Vfs::open(
             Arc::clone(&self.engine),
             self.dir.clone(),
-            Arc::clone(&data),
+            data,
             DATASET,
             dyn_clock(&self.clock),
             opts,
-        )?;
-        Ok((v, data))
+        )
     }
 
     pub(super) fn crash(&mut self, power: bool, rng: &mut SeededRng) {

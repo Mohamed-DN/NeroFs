@@ -54,19 +54,19 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FileType, FormatRecord, InodeRecord, Mode, PREFIX_COOKIE, PREFIX_MANIFEST, PREFIX_REMOTE_PACK,
-    ProfileRecord, RemotePackMeta, SemanticProfile, UNICODE_CASEFOLD_VERSION, all_casefold_range,
-    alloc_key, carved_key, casefold_key, checkpoint_key, decode_carved_lsn, decode_data_lsn,
-    decode_drained_lsn, decode_limit, drained_key, encode_limit, encrypted_casefold_key, epoch_key,
-    fold_name_bytes, format_key, open_meta_value, orphan_range, parse_cookie_key, parse_orphan_key,
-    parse_remote_pack_key, profile_key,
+    FileType, FormatRecord, InodeRecord, KeyRange, Mode, PREFIX_COOKIE, PREFIX_MANIFEST,
+    PREFIX_REMOTE_PACK, ProfileRecord, RemotePackMeta, SemanticProfile, UNICODE_CASEFOLD_VERSION,
+    all_casefold_range, alloc_key, carved_key, casefold_key, checkpoint_key, decode_carved_lsn,
+    decode_data_lsn, decode_drained_lsn, decode_limit, drained_key, encode_limit,
+    encrypted_casefold_key, epoch_key, fold_name_bytes, format_key, open_meta_value, orphan_range,
+    parse_cookie_key, parse_orphan_key, parse_remote_pack_key, profile_key,
 };
 use nerofs_storage::object::gc::GcTracker;
 
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
-    is_erased, live_inode, record_kvs, seal_casefold_name, sealed_domains,
+    is_erased, live_inode, record_kvs, seal_casefold_name, sealed_domains, unreadable_leftovers,
 };
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
@@ -206,6 +206,20 @@ fn decode_start_profile(
     }
 }
 
+/// The deletion of every row of `range`, for the overlay of a read-only open.
+fn range_deletes<R: ReadTxn>(view: &R, range: &KeyRange, out: &mut Vec<Kv>) -> Result<()> {
+    let end = range.1.as_ref().map(Vec::as_slice);
+    let mut from = range.0.clone();
+    loop {
+        let rows = view.range(from.as_ref().map(Vec::as_slice), end, 1024)?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(());
+        };
+        from = Bound::Excluded(last.clone());
+        out.extend(rows.into_iter().map(|(k, _)| (k, None)));
+    }
+}
+
 /// Computes overlay KV updates for `RebuildCasefoldIndex(enable)` against a read-only view.
 fn rebuild_casefold_kvs<R: ReadTxn>(
     view: &R,
@@ -213,32 +227,7 @@ fn rebuild_casefold_kvs<R: ReadTxn>(
     crypto: Option<&DatasetCrypto>,
 ) -> Result<Vec<Kv>> {
     let mut out = Vec::new();
-    let (start, end) = all_casefold_range();
-    let s = match &start {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    let e = match &end {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let rs = match &cursor {
-            None => s,
-            Some(k) => Bound::Excluded(k.as_slice()),
-        };
-        let rows = view.range(rs, e, 1024)?;
-        if rows.is_empty() {
-            break;
-        }
-        cursor = rows.last().map(|(k, _)| k.clone());
-        for (k, _) in rows {
-            out.push((k, None));
-        }
-    }
+    range_deletes(view, &all_casefold_range(), &mut out)?;
     if !enable {
         return Ok(out);
     }
@@ -733,6 +722,19 @@ where
                 ));
             }
         }
+        if data.uses_carve_cursor() {
+            let same = match (data.key_context(), &crypto) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return Err(Error::new(
+                    ErrorKind::InvalidConfig,
+                    "the data store and the dataset must share one key context",
+                ));
+            }
+        }
         if let Some(store) = &options.key_store
             && (crypto.is_none() || store.lock()?.dataset_id() != dataset)
         {
@@ -788,10 +790,11 @@ where
                 undead =
                     super::erase::check_key_store(&*store.lock()?, c, table, records, restored)?;
             }
-            _ if start
-                .format
-                .as_ref()
-                .is_some_and(super::erase::needs_key_store) =>
+            (None, Some(_))
+                if super::erase::needs_key_store(
+                    start.format.as_ref(),
+                    journal.replay(next(start.applied))?,
+                )? =>
             {
                 return Err(Error::new(
                     ErrorKind::InvalidConfig,
@@ -1036,6 +1039,13 @@ where
                 Arc::new(Vec::new())
             } else {
                 let mut kvs = record_kvs(&record, crypto.as_deref(), casefold)?;
+                for range in unreadable_leftovers(&record, crypto.as_deref())? {
+                    let view = View {
+                        overlay: &overlay,
+                        snap: engine.read()?,
+                    };
+                    range_deletes(&view, &range, &mut kvs)?;
+                }
                 if let Record::SetProfile { profile, .. } = &record {
                     active_profile = *profile;
                     casefold = active_profile.uses_casefold();
@@ -1062,13 +1072,18 @@ where
                 ));
             }
         }
+        let last = journal.last_lsn();
         let view = View {
             overlay: &overlay,
             snap: engine.read()?,
         };
         bar_sealed_domains(&view, crypto.as_deref())?;
+        let hidden = match crypto.as_deref() {
+            Some(c) => super::erase::erased_entries(&view, clock.now(), casefold, c)?,
+            None => Vec::new(),
+        };
         drop(view);
-        let last = journal.last_lsn();
+        overlay.hide(last, hidden);
         let failures = Failures::default();
         failures.set(
             FailureCause::ReadOnlyFormat,

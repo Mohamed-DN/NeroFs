@@ -33,6 +33,7 @@ struct State {
     fault: Option<Fault>,
     needs_reopen: bool,
     on_delete: Option<Box<dyn Fn() + Send>>,
+    on_create: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// How the next deletion of keys fails.
@@ -63,6 +64,7 @@ impl SimKeys {
             fault: None,
             needs_reopen: false,
             on_delete: None,
+            on_create: None,
         })))
     }
 
@@ -77,6 +79,11 @@ impl SimKeys {
     /// Runs `check` whenever keys are about to be deleted.
     pub(super) fn on_delete(&self, check: impl Fn() + Send + 'static) {
         self.state().on_delete = Some(Box::new(check));
+    }
+
+    /// Runs `change` when the next key is created.
+    pub(super) fn on_create(&self, change: impl FnOnce() + Send + 'static) {
+        self.state().on_create = Some(Box::new(change));
     }
 
     /// Loses the key of `domain`, as a copy of the store from before that domain does.
@@ -134,7 +141,14 @@ impl DomainKeyStore for SimKeys {
     }
 
     fn create_domain(&mut self, domain: DomainId) -> Result<KeyEpoch> {
+        let change = self.state().on_create.take();
+        if let Some(change) = change {
+            change();
+        }
         let mut s = self.state();
+        if s.needs_reopen {
+            return Err(Error::new(ErrorKind::Io, "key store refuses changes"));
+        }
         if s.live.contains_key(&domain) || s.tombstones.contains_key(&domain) {
             return Err(Error::new(ErrorKind::AlreadyExists, "domain exists"));
         }

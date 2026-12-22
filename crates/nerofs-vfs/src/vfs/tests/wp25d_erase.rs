@@ -19,15 +19,17 @@ use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::{EraseJob, EraseOrigin, EraseState};
 use nerofs_metadata::schema::{
     DomainState, SemanticProfile, UNICODE_CASEFOLD_VERSION, XattrNamespace, checkpoint_key,
-    decode_data_lsn, format_key, orphan_key,
+    cookie_key, decode_data_lsn, directory_ranges, format_key, orphan_key,
 };
 
 use super::manual_options;
 use super::object::ObjVfs;
 use super::sim_keys::{DEFAULT, Fault};
 use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file, root};
-use crate::record::Record;
+use crate::record::{EngineEffect, Record};
 use crate::state::{LockOwner, OpenId, ProtocolKind, ShareAccess, ShareMode};
+use crate::vfs::apply::apply_kvs;
+use crate::vfs::overlay::{effect_kvs, find_entry_of, get_domain};
 use crate::vfs::{
     EraseOptions, EraseProgress, SetAttr, SetXattrFlags, SpecialFileKind, VfsOptions,
 };
@@ -40,6 +42,11 @@ fn now() -> EraseOptions {
     EraseOptions {
         delay: Duration::ZERO,
     }
+}
+
+fn sorted<const N: usize>(mut domains: [DomainId; N]) -> [DomainId; N] {
+    domains.sort_unstable();
+    domains
 }
 
 fn open_handle(v: &ObjVfs, ino: InodeId) -> Result<OpenId> {
@@ -674,6 +681,44 @@ fn erase_domains_need_the_key_store_at_open() {
     );
 }
 
+/// The first domain is still in the journal only.
+#[test]
+fn erase_domains_in_the_journal_need_the_key_store_too() {
+    let s = Setup::new(0x25D_0351);
+    let v = s.open();
+    let dir = mkdir(&v, ROOT, b"secret");
+    v.checkpoint().unwrap();
+    v.set_directory_domain(&admin(), dir).unwrap();
+    drop(v);
+    let without = s.s.open_with_keys(Some(s.keys.crypto()), None, u64::MAX);
+    assert_eq!(kind(without.map(drop)), ErrorKind::InvalidConfig);
+    s.open().close().unwrap();
+}
+
+/// A key that was reported as destroyed is there again. Whatever happened, the report was wrong.
+#[test]
+fn a_destroyed_key_that_is_back_is_damage() {
+    let mut s = Setup::new(0x25D_0352);
+    let v = s.open();
+    let t = tree(&v);
+    v.request_erase(&admin(), t.domain, now()).unwrap();
+    v.advance_erases().unwrap();
+    v.close().unwrap();
+    let crypto = s.keys.crypto();
+    let mut w = s.s.engine.write().unwrap();
+    let mut row = get_domain(&w, t.domain, Some(&crypto)).unwrap().unwrap();
+    row.state = DomainState::Destroyed;
+    let effect = EngineEffect::PutDomain(t.domain, row.encode().to_vec());
+    apply_kvs(&mut w, &effect_kvs(&effect, Some(&crypto), false).unwrap()).unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+    s.open().close().unwrap();
+    s.keys.undo_delete(t.domain);
+    for restored in [false, true] {
+        s.restored = restored;
+        assert_eq!(kind(s.try_open().map(drop)), ErrorKind::Corrupt);
+    }
+}
+
 /// A crash between the key and the record of a new domain. The key is useless, not a reason to
 /// refuse the dataset.
 #[test]
@@ -886,6 +931,79 @@ fn an_old_backup_does_not_bring_erased_data_back() {
     }
 }
 
+/// A key store with a write in doubt is opened again for whatever comes next, not only for an erase.
+#[test]
+fn a_new_domain_reopens_the_key_store() {
+    let s = Setup::new(0x25D_0390);
+    let v = s.open();
+    let t = tree(&v);
+    v.request_erase(&admin(), t.domain, now()).unwrap();
+    s.keys.fail_next_delete(Fault::InDoubt);
+    assert_eq!(v.advance_erases().unwrap().failed.len(), 1);
+    assert!(s.keys.needs_reopen());
+    let dir = mkdir(&v, ROOT, b"new");
+    v.set_directory_domain(&admin(), dir).unwrap();
+    assert_eq!(v.advance_erases().unwrap().moved.len(), 1);
+    v.close().unwrap();
+}
+
+/// Damage in one directory holds up the erases there, not the others.
+#[test]
+fn an_erase_that_cannot_be_sealed_does_not_stop_the_others() {
+    let s = Setup::new(0x25D_0391);
+    let v = s.open();
+    let t = tree(&v);
+    let dir = mkdir(&v, ROOT, b"other");
+    let other = v.set_directory_domain(&admin(), dir).unwrap();
+    v.checkpoint().unwrap();
+    let entry = v
+        .with_view(|r| find_entry_of(r, ROOT, DEFAULT, t.dir, v.inner.crypto.as_deref()))
+        .unwrap();
+    let (_, cookie) = entry.unwrap();
+    let mut w = s.s.engine.write().unwrap();
+    w.delete(&cookie_key(ROOT, cookie)).unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+    let stuck = v.request_erase(&admin(), t.domain, now()).unwrap();
+    v.request_erase(&admin(), other, now()).unwrap();
+    let progress = v.advance_erases().unwrap();
+    let failed: Vec<_> = progress.failed.iter().map(|f| (f.id, f.kind)).collect();
+    assert_eq!(failed, [(stuck.id, ErrorKind::Corrupt)]);
+    assert_eq!(progress.moved.len(), 1);
+    assert_eq!(progress.moved[0].root, other);
+    assert_eq!(state_of(&v, t.domain), DomainState::Requested);
+}
+
+/// An operation that found the domain open just before the seal finishes before the seal is reported.
+#[test]
+fn a_seal_waits_for_operations_under_way() {
+    let s = Setup::new(0x25D_0392);
+    let v = Arc::new(s.open());
+    let t = tree(&v);
+    let job = v.request_erase(&admin(), t.domain, now()).unwrap();
+    let crypto = v.inner.crypto.clone().unwrap();
+    let (done, sealed) = std::sync::mpsc::channel();
+    let sealer = Arc::clone(&v);
+    // Stops the seal between its record and the moment from which the domain is barred.
+    let keys = crypto.hold_keys();
+    let thread = std::thread::spawn(move || {
+        sealer.seal_erase(job.id).unwrap();
+        done.send(()).unwrap();
+    });
+    while v.list_erases().unwrap()[0].state != EraseState::Sealed {
+        std::thread::yield_now();
+    }
+    let operation = v.inner.overlay.read().unwrap();
+    drop(keys);
+    while !crypto.is_domain_sealed(t.domain).unwrap() {
+        std::thread::yield_now();
+    }
+    let early = sealed.recv_timeout(Duration::from_millis(200));
+    assert!(early.is_err(), "sealed during an operation");
+    drop(operation);
+    thread.join().unwrap();
+    assert_out_of_reach(&v, &t);
+}
+
 /// Erases of different times stay different jobs, and an open request gives way.
 #[test]
 fn a_restored_backup_gets_one_job_for_each_erase() {
@@ -955,9 +1073,10 @@ fn a_wrong_order_of_erase_times_does_no_harm() {
     v.close().unwrap();
 }
 
-/// A key store that lost only the outer key contradicts itself. Nothing is guessed.
+/// A backup with a domain that the dataset did not have when the one around it was erased: an erase
+/// takes everything inside, so this domain goes too, with its key.
 #[test]
-fn a_live_domain_inside_an_erased_one_is_refused() {
+fn a_domain_inside_an_erased_one_goes_with_it() {
     let mut s = Setup::new(0x25D_0430);
     let v = s.open();
     let t = tree(&v);
@@ -965,8 +1084,20 @@ fn a_live_domain_inside_an_erased_one_is_refused() {
     let mut keys = s.keys.clone();
     keys.delete_domain_keys(&[t.domain], Lsn::new(5), 1)
         .unwrap();
-    s.restored = true;
     assert_eq!(kind(s.try_open().map(drop)), ErrorKind::InvalidConfig);
+    s.restored = true;
+    let v = s.open();
+    assert_out_of_reach(&v, &t);
+    let moved = v.advance_erases().unwrap().moved;
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].domains, sorted([t.domain, t.nested]));
+    let live: Vec<_> = s.keys.live_domains();
+    assert_eq!(live, [(DEFAULT, KeyEpoch::INITIAL)]);
+    v.close().unwrap();
+    s.restored = false;
+    let v = s.open();
+    assert_out_of_reach(&v, &t);
+    v.close().unwrap();
 }
 
 /// The other direction: a key store from before the erase. The keys go again before anyone can use
@@ -1022,6 +1153,15 @@ fn a_missing_key_is_never_taken_for_an_erased_one() {
     assert!(e.to_string().contains("never had the key"), "{e}");
 }
 
+/// An unknown `ro_compat` feature: such a dataset opens for reading only.
+fn make_read_only(s: &Setup) {
+    let mut format = s.format();
+    format.stamp.ro_compat |= 1 << 7;
+    let mut w = s.s.engine.write().unwrap();
+    w.put(&format_key(), &format.encode()).unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+}
+
 /// A read-only open cannot seal again, but it does not show the erased data either.
 #[test]
 fn a_read_only_open_of_an_old_backup_hides_erased_data() {
@@ -1034,19 +1174,137 @@ fn a_read_only_open_of_an_old_backup_hides_erased_data() {
     let all = v.list_domains().unwrap().into_iter().map(|d| d.id);
     let erased: Vec<_> = all.filter(|d| *d != DEFAULT).chain(erased).collect();
     drop(v);
-    let mut format = s.format();
-    format.stamp.ro_compat |= 1 << 7;
-    let mut w = s.s.engine.write().unwrap();
-    w.put(&format_key(), &format.encode()).unwrap();
-    w.commit(Commit::Checkpoint).unwrap();
+    make_read_only(&s);
     s.keys
         .clone()
         .delete_domain_keys(&erased, Lsn::new(5), 1)
         .unwrap();
     s.restored = true;
     let v = s.open();
+    assert_hidden(&v, &t);
+}
+
+/// [`assert_out_of_reach`] for a read-only dataset, which refuses changes first.
+fn assert_hidden(v: &ObjVfs, t: &Tree) {
+    let r = root();
     for ino in [t.dir, t.sub, t.inner, t.file, t.link] {
-        assert_eq!(kind(v.getattr(ino)), ErrorKind::Stale);
+        for answer in [
+            v.getattr(ino).map(drop),
+            v.read(&r, ino, 0, 1).map(drop),
+            v.readlink(ino).map(drop),
+            v.lookup(&r, ino, b"sub").map(drop),
+            v.readdir(&r, ino, 0, 0, 10).map(drop),
+            v.listxattr(&r, ino, USER).map(drop),
+        ] {
+            assert_eq!(kind(answer), ErrorKind::Stale);
+        }
+    }
+}
+
+/// The same backup with nothing left in its journal: the directory entry is there and must not show.
+#[test]
+fn a_read_only_open_of_an_old_backup_has_no_entry_of_erased_data() {
+    for profile in [SemanticProfile::Posix, SemanticProfile::Mixed] {
+        let mut s = Setup::new(0x25D_0465);
+        s.profile = profile;
+        let v = s.open();
+        let t = tree(&v);
+        let two = mkdir(&v, ROOT, b"two");
+        let two = v.set_directory_domain(&admin(), two).unwrap();
+        let open = put_file(&v, ROOT, b"open", b"public");
+        v.checkpoint().unwrap();
+        let links = v.getattr(ROOT).unwrap().nlink;
+        drop(v);
+        make_read_only(&s);
+        let mut keys = s.keys.clone();
+        keys.delete_domain_keys(&[t.domain, t.nested, two], Lsn::new(5), 1)
+            .unwrap();
+        s.restored = true;
+        let v = s.open();
+        let r = root();
+        for name in [&b"secret"[..], b"two"] {
+            assert_eq!(kind(v.lookup(&r, ROOT, name)), ErrorKind::NotFound);
+        }
+        if profile.uses_casefold() {
+            let folded = v.lookup_smb_compat(&r, ROOT, b"SECRET");
+            assert_eq!(kind(folded), ErrorKind::NotFound);
+        }
+        let names = v.readdir(&r, ROOT, 0, 0, 10).unwrap().entries;
+        let names: Vec<_> = names.into_iter().map(|e| (e.name, e.ino)).collect();
+        assert_eq!(names, [(b"open".to_vec(), open)]);
+        assert_eq!(v.getattr(ROOT).unwrap().nlink, links - 2);
+        assert_hidden(&v, &t);
+    }
+}
+
+/// Unlinks and removals in the journal of a backup name nothing that can be found without the key.
+/// None of the rows they leave behind may outlive its directory, or a later index has no parent for it.
+#[test]
+fn directories_removed_in_an_old_backup_leave_no_names() {
+    let r = root();
+    for case in 0..24_u64 {
+        let (replace, switch, read_only) = (case % 2 == 1, case / 2 % 3, case / 6 % 2 == 1);
+        let folding = case >= 12;
+        if folding && switch > 0 {
+            continue;
+        }
+        let mut s = Setup::new(0x25D_0480 + case);
+        if folding {
+            s.profile = SemanticProfile::Mixed;
+        }
+        let v = s.open();
+        let t = tree(&v);
+        let gone = mkdir(&v, t.sub, b"gone");
+        for n in 0..3 {
+            v.create(&r, gone, format!("f{n}").as_bytes(), 0o600)
+                .unwrap();
+        }
+        mkdir(&v, t.sub, b"moved");
+        v.checkpoint().unwrap();
+        let rows = |v: &ObjVfs| {
+            v.with_view(|view| {
+                let mut found = 0;
+                for (from, to) in directory_ranges(gone) {
+                    let (from, to) = (from.as_ref(), to.as_ref());
+                    let page = view.range(from.map(Vec::as_slice), to.map(Vec::as_slice), 100)?;
+                    found += page.len();
+                }
+                Ok(found)
+            })
+            .unwrap()
+        };
+        assert_eq!(rows(&v), if folding { 9 } else { 6 });
+        for n in 0..3 {
+            v.unlink(&r, gone, format!("f{n}").as_bytes()).unwrap();
+        }
+        if replace {
+            v.rename(&r, t.sub, b"moved", t.sub, b"gone").unwrap();
+        } else {
+            v.rmdir(&r, t.sub, b"gone").unwrap();
+        }
+        if switch == 1 {
+            log_profile_switch(&s, &v);
+        }
+        drop(v);
+        if read_only {
+            make_read_only(&s);
+        }
+        let mut keys = s.keys.clone();
+        keys.delete_domain_keys(&[t.domain, t.nested], Lsn::new(5_000), 1)
+            .unwrap();
+        s.restored = true;
+        let v = s.open();
+        assert_eq!(rows(&v), 0, "case {case}");
+        assert_hidden(&v, &t);
+        if read_only {
+            v.preflight_profile_switch(SemanticProfile::Mixed).unwrap();
+            continue;
+        }
+        if switch == 2 {
+            v.switch_profile(SemanticProfile::Mixed).unwrap();
+        }
+        v.advance_erases().unwrap();
+        v.close().unwrap();
     }
 }
 

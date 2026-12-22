@@ -17,7 +17,7 @@ use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::{EraseOrigin, EraseState};
 use nerofs_metadata::schema::{
     DomainRecord, DomainState, FileType, FormatRecord, INCOMPAT_ACL, INCOMPAT_CASEFOLD_INDEX,
-    INCOMPAT_ERASE_DOMAINS, InodeRecord, PREFIX_COOKIE, ProfileRecord, RemotePackMeta,
+    INCOMPAT_ERASE_DOMAINS, InodeRecord, KeyRange, PREFIX_COOKIE, ProfileRecord, RemotePackMeta,
     UNICODE_CASEFOLD_VERSION, acl_key, all_casefold_range, alloc_key, carved_key, casefold_key,
     checkpoint_key, cookie_key, decode_drained_lsn, decode_limit, drained_key, encode_carved_lsn,
     encode_data_lsn, encrypted_casefold_key, fold_name_bytes, format_key, manifest_key,
@@ -27,7 +27,7 @@ use nerofs_metadata::schema::{
 use super::overlay::{
     DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_casefold_entry,
     get_dirent, get_domain, get_domain_root, get_domains, get_erase_job, get_inode, has_entries,
-    has_xattrs, is_erased, seal_casefold_name, sealed_domains,
+    has_xattrs, is_erased, seal_casefold_name, sealed_domains, unreadable_leftovers,
 };
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
@@ -917,29 +917,19 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
     }
 }
 
-/// Deletes every extended attribute row (`X ‖ ino ‖ *`) inside the current write transaction.
-fn apply_delete_all_xattrs<W: WriteTxn>(w: &mut W, ino: InodeId) -> Result<()> {
-    let (start, end) = xattr_range(ino);
-    let s = match &start {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    let e = match &end {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
+/// Deletes every row of `range` inside the current write transaction, in batches of 1024.
+fn delete_range<W: WriteTxn>(w: &mut W, range: &KeyRange) -> Result<()> {
+    let start = range.0.as_ref().map(Vec::as_slice);
+    let end = range.1.as_ref().map(Vec::as_slice);
     loop {
-        let rows = w.range(s, e, 1024)?;
+        let rows = w.range(start, end, 1024)?;
         if rows.is_empty() {
-            break;
+            return Ok(());
         }
         for (k, _) in rows {
             w.delete(&k)?;
         }
     }
-    Ok(())
 }
 
 /// Clears (and optionally rebuilds) the casefold index `C` inside the current write transaction
@@ -949,26 +939,7 @@ fn apply_rebuild_casefold_index<W: WriteTxn>(
     enable: bool,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
-    let (start, end) = all_casefold_range();
-    let s = match &start {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    let e = match &end {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    loop {
-        let rows = w.range(s, e, 1024)?;
-        if rows.is_empty() {
-            break;
-        }
-        for (k, _) in rows {
-            w.delete(&k)?;
-        }
-    }
+    delete_range(w, &all_casefold_range())?;
     if !enable {
         return Ok(());
     }
@@ -1077,7 +1048,7 @@ pub(crate) fn apply_engine<W: WriteTxn>(
     for eff in engine_effects(rec) {
         mark_feature(w, &eff)?;
         match eff {
-            EngineEffect::DeleteAllXattrs(ino) => apply_delete_all_xattrs(w, ino)?,
+            EngineEffect::DeleteAllXattrs(ino) => delete_range(w, &xattr_range(ino))?,
             EngineEffect::RebuildCasefoldIndex(enable) => {
                 apply_rebuild_casefold_index(w, enable, crypto)?;
                 casefold = enable;
@@ -1087,6 +1058,9 @@ pub(crate) fn apply_engine<W: WriteTxn>(
                 apply_kvs(w, &kvs)?;
             }
         }
+    }
+    for range in unreadable_leftovers(rec, crypto)? {
+        delete_range(w, &range)?;
     }
     Ok(())
 }
@@ -1166,7 +1140,7 @@ where
             mark_feature(&mut w, &eff).map_err(|e| fail(FailureCause::Engine, e))?;
             match eff {
                 EngineEffect::DeleteAllXattrs(ino) => {
-                    apply_delete_all_xattrs(&mut w, ino)
+                    delete_range(&mut w, &xattr_range(ino))
                         .map_err(|e| fail(FailureCause::Engine, e))?;
                 }
                 EngineEffect::RebuildCasefoldIndex(enable) => {

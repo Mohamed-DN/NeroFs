@@ -286,6 +286,12 @@ impl DatasetCrypto {
             })
     }
 
+    /// Keeps the key map as it is while the guard lives.
+    #[cfg(test)]
+    pub(crate) fn hold_keys(&self) -> impl Drop + '_ {
+        self.domains.read().unwrap()
+    }
+
     /// Runs `f` with exclusive access to the injected RNG.
     ///
     /// # Errors

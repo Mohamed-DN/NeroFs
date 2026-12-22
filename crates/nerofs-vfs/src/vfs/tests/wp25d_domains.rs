@@ -16,7 +16,7 @@ use nerofs_core::principal::Principal;
 use nerofs_core::rand::SeededRng;
 use nerofs_core::{ErrorKind, Result};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
-use nerofs_metadata::erase::EraseJob;
+use nerofs_metadata::erase::{EraseJob, MAX_ERASE_DOMAINS};
 use nerofs_metadata::schema::{
     DomainKind, DomainRecord, DomainState, FileType, FormatRecord, INCOMPAT_ERASE_DOMAINS,
     SCHEMA_FORMAT, SemanticProfile, XattrNamespace, format_key,
@@ -29,10 +29,13 @@ use super::sim_keys::{DEFAULT, SimKeys};
 use super::wp25d::{journal_keys, pack_keys};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
-use crate::record::{EraseSeal, EraseStep, Record, Removal, SetDomain};
-use crate::vfs::apply::{apply_engine, check_preconditions};
+use crate::record::{
+    EngineEffect, EraseSeal, EraseStep, Record, Removal, Rename, Replaced, SetDomain,
+};
+use crate::state::{LockOwner, ProtocolKind, ShareAccess, ShareMode};
+use crate::vfs::apply::{apply_engine, apply_kvs, check_preconditions};
 use crate::vfs::ops::touch_dir;
-use crate::vfs::overlay::{get_dirent, get_domain, get_inode};
+use crate::vfs::overlay::{effect_kvs, find_entry_of, get_dirent, get_domain, get_inode};
 use crate::vfs::{DomainInfo, EraseCapability, SetXattrFlags, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -233,7 +236,13 @@ fn a_domain_needs_an_empty_directory() {
     assert_eq!(kind(set(tagged)), ErrorKind::NotPermitted);
     assert_eq!((v.last_lsn(), keys()), before, "nothing may change");
 
+    // Clients cannot open a directory yet. When a protocol can, its handle counts.
     let dir = mkdir(&v, ROOT, b"d");
+    let owner = LockOwner::new(ProtocolKind::Smb, b"h".to_vec());
+    let state = v.state();
+    let open = state.open_file(dir, owner, ShareAccess::READ, ShareMode::ALL);
+    assert_eq!(kind(set(dir)), ErrorKind::NotPermitted);
+    state.close_open(open.unwrap()).unwrap();
     let outer = set(dir).unwrap();
     assert_eq!(kind(set(dir)), ErrorKind::AlreadyExists);
     // Domains nest.
@@ -245,6 +254,108 @@ fn a_domain_needs_an_empty_directory() {
     // A former file or subdirectory does not matter.
     v.unlink(&root(), full, b"f").unwrap();
     set(full).unwrap();
+    v.close().unwrap();
+}
+
+/// The key store may take its time, so the directory is checked once more before the record is logged.
+#[test]
+fn a_directory_that_fills_meanwhile_gets_no_domain() {
+    let t = Setup::new(0x25D_0121);
+    let v = Arc::new(t.open());
+    let dir = mkdir(&v, ROOT, b"d");
+    let other = Arc::clone(&v);
+    t.keys.on_create(move || {
+        mkdir(&other, dir, b"sub");
+    });
+    let refused = v.set_directory_domain(&admin(), dir);
+    assert_eq!(kind(refused), ErrorKind::DirectoryNotEmpty);
+    assert_eq!(v.list_domains().unwrap().len(), 1);
+
+    // Its key is one of those that nothing uses.
+    let unused = v.unused_keys().unwrap();
+    assert_eq!(unused.len(), 1);
+    v.delete_unused_key(&admin(), unused[0]).unwrap();
+    assert_eq!(v.unused_keys().unwrap(), []);
+    assert_eq!(t.keys.live_domains().len(), 1);
+    // Neither one that was never there nor one in use.
+    let used = mkdir(&v, ROOT, b"used");
+    let used = v.set_directory_domain(&admin(), used).unwrap();
+    for domain in [unused[0], used, DEFAULT] {
+        let refused = v.delete_unused_key(&admin(), domain);
+        assert_eq!(kind(refused), ErrorKind::NotPermitted);
+    }
+    assert_eq!(t.keys.live_domains().len(), 2);
+    Arc::into_inner(v).unwrap().close().unwrap();
+    t.open().close().unwrap();
+}
+
+#[test]
+fn the_number_of_live_domains_is_limited() {
+    let t = Setup::new(0x25D_0122);
+    t.open().close().unwrap();
+    let crypto = t.keys.crypto();
+    let row = |n: usize, state| {
+        let mut id = [0x55; 16];
+        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        let row = DomainRecord {
+            kind: DomainKind::Directory,
+            state,
+            key_epoch: KeyEpoch::INITIAL,
+            parent_domain: Some(DEFAULT),
+            create_lsn: Lsn::new(1),
+            erase_lsn: Lsn::ZERO,
+        };
+        let domain = DomainId::from_bytes(id);
+        t.keys.clone().create_domain(domain).unwrap();
+        EngineEffect::PutDomain(domain, row.encode().to_vec())
+    };
+    let mut w = t.s.engine.write().unwrap();
+    // One is left. A sealed domain does not count.
+    for n in 0..MAX_ERASE_DOMAINS - 2 {
+        let kvs = effect_kvs(&row(n, DomainState::Active), Some(&crypto), false).unwrap();
+        apply_kvs(&mut w, &kvs).unwrap();
+    }
+    let sealed = row(MAX_ERASE_DOMAINS, DomainState::Sealed);
+    apply_kvs(&mut w, &effect_kvs(&sealed, Some(&crypto), false).unwrap()).unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+    let v = t.open();
+    let [last, more] = [&b"last"[..], b"more"].map(|name| mkdir(&v, ROOT, name));
+    v.set_directory_domain(&admin(), last).unwrap();
+    let refused = v.set_directory_domain(&admin(), more);
+    assert_eq!(kind(refused), ErrorKind::NoSpace);
+    v.close().unwrap();
+}
+
+/// Two copies of the keys, or one from before the last change, would leave a sealed domain open in
+/// one place, or a live one closed.
+#[test]
+fn everything_shares_one_current_key_context() {
+    let t = Setup::new(0x25D_0131);
+    let old = t.keys.crypto();
+    let v = t.open();
+    let dir = mkdir(&v, ROOT, b"d");
+    v.set_directory_domain(&admin(), dir).unwrap();
+    v.checkpoint().unwrap();
+    v.close().unwrap();
+    let open = |vfs, data| {
+        let data = Arc::new(t.s.data(data)?);
+        let options = VfsOptions {
+            crypto: vfs,
+            key_store: Some(t.keys.handle()),
+            ..manual_options()
+        };
+        t.s.open_on(data, options)
+    };
+    let new = t.keys.crypto();
+    for (vfs, data) in [
+        (Some(Arc::clone(&new)), Some(t.keys.crypto())),
+        (Some(Arc::clone(&new)), None),
+        (Some(Arc::clone(&old)), Some(old)),
+    ] {
+        let refused = open(vfs, data).map(drop);
+        assert_eq!(kind(refused), ErrorKind::InvalidConfig);
+    }
+    let v = open(Some(Arc::clone(&new)), Some(new)).unwrap();
     v.close().unwrap();
 }
 
@@ -376,7 +487,12 @@ struct Bench {
 impl Bench {
     /// `secret` holds the domain root `inner`; `other` is a third domain. All in the engine.
     fn new() -> (Self, [(InodeId, DomainId); 3], InodeId) {
-        let t = Setup::new(0x25D_0170);
+        Self::with_profile(SemanticProfile::Posix)
+    }
+
+    fn with_profile(profile: SemanticProfile) -> (Self, [(InodeId, DomainId); 3], InodeId) {
+        let mut t = Setup::new(0x25D_0170);
+        t.profile = profile;
         let v = t.open();
         let secret = mkdir(&v, ROOT, b"secret");
         let d1 = v.set_directory_domain(&admin(), secret).unwrap();
@@ -491,6 +607,67 @@ fn set_domain_preconditions() {
     let job = EraseJob::request(Lsn::new(900), DEFAULT, 1, 0).unwrap();
     b.apply(&Record::EraseRequest(b.step(&job)), Lsn::new(900));
     b.refuse(&Record::SetDomain(good), lsn, "a domain being erased");
+}
+
+/// A rename that a damaged or forged journal aims at a domain root.
+#[test]
+fn a_replayed_rename_never_replaces_a_domain_root() {
+    for profile in [SemanticProfile::Posix, SemanticProfile::Mixed] {
+        let (b, [_, _, (other, _)], plain) = Bench::with_profile(profile);
+        let target = replacement(&b, plain, other);
+        let to = Lsn::new(1_000);
+        b.refuse(&Record::Rename(target.clone()), to, "a domain root");
+        if profile.uses_casefold() {
+            let record = Record::CasefoldRename {
+                rename: Rename {
+                    dst_name: b"OTHER".to_vec(),
+                    ..target
+                },
+                replaced_name: b"other".to_vec(),
+            };
+            b.refuse(&record, to, "a domain root of another spelling");
+        }
+        // Everything else about these records is right.
+        let snap = b.t.s.engine.read().unwrap();
+        let rename = replacement(&b, other, plain);
+        check_preconditions(&snap, &Record::Rename(rename), to, Some(&b.crypto)).unwrap();
+    }
+}
+
+/// `moved` takes the place of `replaced`, both directories in the root directory.
+fn replacement(b: &Bench, moved: InodeId, replaced: InodeId) -> Rename {
+    let snap = b.t.s.engine.read().unwrap();
+    let crypto = Some(&*b.crypto);
+    let entry = |id| {
+        find_entry_of(&snap, ROOT, DEFAULT, id, crypto)
+            .unwrap()
+            .unwrap()
+    };
+    let inode = |id| get_inode(&snap, id, crypto).unwrap().unwrap();
+    let ((src_name, src_cookie), (dst_name, cookie)) = (entry(moved), entry(replaced));
+    let mut dir = inode(ROOT);
+    let dst_cookie = dir.change + 2;
+    let now = dir.mtime;
+    touch_dir(&mut dir, now, -1, -1).unwrap();
+    Rename {
+        src_dir: ROOT,
+        src_name,
+        src_cookie,
+        dst_dir: ROOT,
+        dst_name,
+        dst_cookie,
+        moved,
+        moved_inode: inode(moved),
+        src_dir_inode: dir,
+        dst_dir_inode: None,
+        replaced: Some(Replaced {
+            id: replaced,
+            cookie,
+            file_type: FileType::Directory,
+            survivor: None,
+        }),
+        entry_type: FileType::Directory,
+    }
 }
 
 /// Every record of an erase fits only where the state machine is, and the seal takes the whole

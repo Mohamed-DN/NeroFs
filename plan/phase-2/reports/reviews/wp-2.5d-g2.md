@@ -95,3 +95,36 @@ adds this section; that commit itself was checked by its author only.
 | M7 | The error for a lost manifest did not name the file | It names the inode |
 
 Open from M6: the hook between the commit of a roll and the destruction (brief §5.2) comes with the roll step.
+
+### Second look at the first slice
+
+The fixes above were reviewed again, up to `33c4618`. Verdict: **approve**, with four remarks, all fixed in `ccdd9d1`:
+`reopen` refuses an older copy of the store and another directory at the same path, `needs_reopen` shows a
+store that is blocked although its roll stands, and a test covers a failure after the rename.
+
+## Part B, steps 3 to 6 (records, domains, seal, key deletion, old backups)
+
+Reviewed: `ccdd9d1..5ec793a`. Independent reviewer, own copy of the repository, with tests of their own: random histories
+with an old backup, random crashes, four threads against running erases. Verdict: **changes required**: no Critical, two
+Important and nine Minor findings. No way was found to read or change sealed or erased data, or to bring a key back.
+
+| # | Finding | Fix |
+|---|---|---|
+| I1 | A directory of an erased domain that the replay removes left `R` rows behind. A profile switch, in the journal or later, then failed, or the backup did not open | The removal takes every `D`, `R` and `C` row of the directory along, also in a read-only open. `directories_removed_in_an_old_backup_leave_no_names` |
+| I2 | A live domain inside an erased one, which two backups of different age can produce, was refused after the open had written, and the backup could never be opened | It is erased with the domain around it (ADR-0014 D6). `a_domain_inside_an_erased_one_goes_with_it` |
+| M1 | Nothing checked that the data store and the `Vfs` share one key context | `DataStore::key_context`, compared at open |
+| M2 | A key context without a live key of the store was accepted | Compared at open |
+| M3 | Only the key deletion opened a blocked store again | One helper for every change of the store; the simulated store is as strict as the real one |
+| M4 | Unused keys fill the key store, with no way to see or delete them | `unused_keys`, `delete_unused_key` |
+| M5 | A read-only open listed the root of an erased domain and answered `Corrupt` for it | The entry is hidden |
+| M6 | A dataset whose first domain is only in the journal opened without its key store | The journal is checked too |
+| M7 | One job that could not be sealed stopped all others | Reported for that job; only a failed dataset ends the call |
+| M8 | Six guards had no test: the wait for running operations at the seal, the second check of the directory, a key that is back after `Destroyed`, the limit of domains, the open directory, the rename over a domain root | One test for each |
+| M9 | The status line of the brief was out of date | Corrected |
+
+For the next steps, noted in the brief (§5.4, §8): the purge must not lose the receipt, and a key that was deleted
+again needs a new roll.
+
+Checks by the author, in a cloud container and not on the lab VM: `cargo test --workspace` 1018 passed, 0 failed,
+1 ignored; `cargo fmt --check`, `cargo clippy -D warnings` and the four policy scripts clean. 22 mutants of the new
+code by hand, all killed. The reviewer's random tests, run again on the fixed code: no failure.

@@ -939,6 +939,10 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         self.remote.clone()
     }
 
+    fn key_context(&self) -> Option<&Arc<DatasetCrypto>> {
+        self.crypto.as_ref()
+    }
+
     fn dataset_id(&self) -> Option<DatasetId> {
         Some(self.dataset_id)
     }

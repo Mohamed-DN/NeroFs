@@ -39,19 +39,20 @@ pub use crate::profile::{
 };
 pub use crate::schema_crypto::{
     DEDUP_KEY_LEN, DOMAIN_KEY_LEN, DOMAIN_RECORD_LEN, DomainKind, DomainRecord, DomainState,
-    ENCRYPTED_DIRENT_KEY_LEN, EncryptedCookieEntry, EncryptedDirent, MAX_XATTR_NAME_LEN,
+    ENCRYPTED_DIRENT_KEY_LEN, EncryptedCookieEntry, EncryptedDirent, KeyRange, MAX_XATTR_NAME_LEN,
     MAX_XATTR_TOTAL_PER_INODE, MAX_XATTR_VALUE_LEN, META_AEAD_AES256_GCM, NAME_PAD_BUCKET,
     NFDV_HEADER_LEN, NFDV_MAGIC, NFDV_VERSION, NFMV_HEADER_LEN, NFMV_MAGIC, NFMV_VERSION,
     NameBinding, PREFIX_ACL, PREFIX_CASEFOLD, PREFIX_DEDUP, PREFIX_DOMAIN, PREFIX_MANIFEST,
     PREFIX_PROTOCOL, PREFIX_QUOTA, PREFIX_SNAPSHOT, PREFIX_XATTR, XattrNamespace, XattrValue,
     acl_key, all_casefold_range, canonical_xattr_name, casefold_key, casefold_range,
-    dedup_domain_range, dedup_key, domain_key, domain_range, encrypted_casefold_key,
-    encrypted_dirent_key, encrypted_xattr_key, manifest_key, manifest_range, open_domain_name,
-    open_domain_symlink, open_domain_xattr, open_meta_value, parse_acl_key, parse_casefold_key,
-    parse_dedup_key, parse_domain_key, parse_encrypted_dirent_key, parse_manifest_key,
-    parse_protocol_key, parse_quota_key, parse_snapshot_key, parse_xattr_key, protocol_key,
-    quota_key, seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
-    snapshot_key, validate_nfdv_header, xattr_key, xattr_range,
+    dedup_domain_range, dedup_key, directory_ranges, domain_key, domain_range,
+    encrypted_casefold_key, encrypted_dirent_key, encrypted_xattr_key, manifest_key,
+    manifest_range, open_domain_name, open_domain_symlink, open_domain_xattr, open_meta_value,
+    parse_acl_key, parse_casefold_key, parse_dedup_key, parse_domain_key,
+    parse_encrypted_dirent_key, parse_manifest_key, parse_protocol_key, parse_quota_key,
+    parse_snapshot_key, parse_xattr_key, protocol_key, quota_key, seal_domain_name,
+    seal_domain_symlink, seal_domain_xattr, seal_meta_value, snapshot_key, validate_nfdv_header,
+    xattr_key, xattr_range,
 };
 
 /// Key prefix of the schema stamp.

@@ -30,17 +30,17 @@ use nerofs_metadata::erase::{
 };
 use nerofs_metadata::schema::{
     CookieEntry, Dirent, DomainRecord, EncryptedCookieEntry, EncryptedDirent, FileType,
-    InodeRecord, NAME_PAD_BUCKET, NameBinding, XattrValue, acl_key, alloc_key, casefold_key,
-    checkpoint_key, cookie_key, cookie_range, dirent_key, domain_key, domain_range, drained_key,
-    encode_data_lsn, encode_drained_lsn, encode_limit, encrypted_casefold_key,
-    encrypted_dirent_key, encrypted_xattr_key, fold_name_bytes, format_key, inode_key,
-    open_domain_name, open_domain_symlink, open_meta_value, orphan_key, parse_cookie_key,
-    parse_domain_key, profile_key, remote_pack_key, seal_domain_name, seal_domain_symlink,
-    seal_domain_xattr, seal_meta_value, validate_nfdv_header, xattr_key,
+    InodeRecord, KeyRange, NAME_PAD_BUCKET, NameBinding, XattrValue, acl_key, alloc_key,
+    casefold_key, checkpoint_key, cookie_key, cookie_range, directory_ranges, dirent_key,
+    domain_key, domain_range, drained_key, encode_data_lsn, encode_drained_lsn, encode_limit,
+    encrypted_casefold_key, encrypted_dirent_key, encrypted_xattr_key, fold_name_bytes, format_key,
+    inode_key, open_domain_name, open_domain_symlink, open_meta_value, orphan_key,
+    parse_cookie_key, parse_domain_key, profile_key, remote_pack_key, seal_domain_name,
+    seal_domain_symlink, seal_domain_xattr, seal_meta_value, validate_nfdv_header, xattr_key,
 };
 
 use crate::crypto::DatasetCrypto;
-use crate::record::{self, CreateAclKind, EngineEffect, Record};
+use crate::record::{self, CreateAclKind, EngineEffect, Record, record_domain};
 
 /// One data effect of a record, borrowing the record's bytes (mirrors
 /// [`record::effects`]`(..).data`, without copying WRITE data).
@@ -427,6 +427,24 @@ pub(crate) fn effect_kvs(
     })
 }
 
+/// What stays behind in the engine when `record`, of an erased domain, removes a directory: the rows
+/// of names that were removed before. Without the key, [`effect_kvs`] cannot tell which rows these
+/// are, but none of them may outlive the directory.
+pub(crate) fn unreadable_leftovers(
+    record: &Record,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Vec<KeyRange>> {
+    if !is_erased(crypto, record_domain(record))? {
+        return Ok(Vec::new());
+    }
+    let effects = engine_effects(record);
+    let removed = effects.iter().filter_map(|e| match e {
+        EngineEffect::DeleteInode(id) => Some(*id),
+        _ => None,
+    });
+    Ok(removed.flat_map(directory_ranges).collect())
+}
+
 /// Computes all KV mutations for `record` once (avoiding re-encrypting on prune or apply).
 pub(crate) fn record_kvs(
     record: &Record,
@@ -528,6 +546,12 @@ impl Overlay {
         self.bytes = self.bytes.saturating_add(p.bytes);
         self.queue.push_back(p);
         Ok(())
+    }
+
+    /// Lays `kvs` over the state of a read-only open, which ends at `last`.
+    pub(crate) fn hide(&mut self, last: Lsn, kvs: Vec<Kv>) {
+        self.keys
+            .extend(kvs.into_iter().map(|(k, v)| (k, (last, v))));
     }
 
     /// Removes every record up to and including `applied`; returns the pending bytes left.

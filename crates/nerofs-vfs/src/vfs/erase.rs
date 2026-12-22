@@ -13,11 +13,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nerofs_core::crypto::{DomainKeyStore, DomainTombstone};
-use nerofs_core::id::{DomainId, InodeId, Lsn};
+use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::principal::Principal;
 use nerofs_core::time::{Clock, Timestamp};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -34,14 +35,14 @@ use nerofs_metadata::schema::{
 
 use super::ops::{bump, corrupt, dir_inode, touch_dir};
 use super::overlay::{
-    find_entry_of, get_domain, get_domain_root, get_domains, get_erase_job, get_erase_jobs,
-    get_inode, has_entries, has_xattrs,
+    Kv, effect_kvs, find_entry_of, get_domain, get_domain_root, get_domains, get_erase_job,
+    get_erase_jobs, get_inode, has_entries, has_xattrs,
 };
 use super::recovery::log_at_open;
 use super::{Vfs, poisoned};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
-use crate::record::{self, EraseSeal, EraseStep, Record, Removal, SetDomain};
+use crate::record::{self, EraseSeal, EraseStep, Record, Removal, SetDomain, domain_entry_effects};
 
 /// The key store of a dataset, shared between the [`Vfs`] and its owner.
 #[derive(Clone)]
@@ -61,6 +62,16 @@ impl KeyStoreHandle {
     /// [`ErrorKind::Io`] if a panic poisoned the lock.
     pub fn lock(&self) -> Result<MutexGuard<'_, dyn DomainKeyStore + 'static>> {
         self.0.lock().map_err(|_| poisoned("key store"))
+    }
+
+    /// [`Self::lock`] for a change of the store, which it refuses after a write in doubt until it was
+    /// opened again.
+    fn lock_for_change(&self) -> Result<MutexGuard<'_, dyn DomainKeyStore + 'static>> {
+        let mut store = self.lock()?;
+        if store.needs_reopen() {
+            store.reopen()?;
+        }
+        Ok(store)
     }
 }
 
@@ -125,7 +136,8 @@ impl Default for EraseOptions {
     }
 }
 
-/// A step that the key store or its key holder refused. The job stays where it was.
+/// A step that failed, in most cases because the key store or its key holder refused it. The job stays
+/// where it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EraseFailure {
     /// The job.
@@ -234,10 +246,44 @@ fn root_entry<R: ReadTxn>(
     }))
 }
 
+/// What takes the roots of the domains that only the key store shows as erased out of their parent
+/// directories, for a read-only open, which cannot seal them again.
+pub(super) fn erased_entries<R: ReadTxn>(
+    r: &R,
+    now: Timestamp,
+    casefold: bool,
+    crypto: &DatasetCrypto,
+) -> Result<Vec<Kv>> {
+    let mut parents: BTreeMap<InodeId, InodeRecord> = BTreeMap::new();
+    let mut kvs = Vec::new();
+    for (domain, row) in get_domains(r, Some(crypto))? {
+        if row.state.is_sealed() || !crypto.is_domain_erased(domain)? {
+            continue;
+        }
+        let Some(mut entry) = root_entry(r, domain, now, crypto)? else {
+            continue;
+        };
+        // Several of them may share a parent, which counts them all.
+        if let Some(parent) = parents.get(&entry.parent) {
+            entry.parent_inode = parent.clone();
+            touch_dir(&mut entry.parent_inode, now, -1, -1)?;
+        }
+        parents.insert(entry.parent, entry.parent_inode.clone());
+        for effect in domain_entry_effects(&entry) {
+            kvs.extend(effect_kvs(&effect, Some(crypto), casefold)?);
+        }
+    }
+    Ok(kvs)
+}
+
 /// Brings metadata and key store of different age to the state of the newer one (brief §5.5): the
 /// keys of `undead` are deleted again, and every domain that the key store has erased and the
 /// metadata shows as live is sealed again, in one job for each erase. [`Vfs::advance_erases`]
 /// continues these jobs like any other.
+///
+/// An erase takes everything nested in its domain (ADR-0014 D6), also a domain that the metadata of
+/// that time did not have, because it came from another backup. Such a domain still has its key,
+/// which goes with this job.
 pub(super) fn erase_again<E: MetadataEngine, D: JournalDir, S: DataStore + ?Sized>(
     engine: &E,
     journal: &mut Journal<D>,
@@ -249,7 +295,7 @@ pub(super) fn erase_again<E: MetadataEngine, D: JournalDir, S: DataStore + ?Size
 ) -> Result<()> {
     let now = clock.now();
     let now_ns = u64::try_from(now.as_unix_nanos()).unwrap_or(0);
-    let mut store = store.lock()?;
+    let mut store = store.lock_for_change()?;
     for (domain, erase_lsn) in undead {
         tracing::warn!(%domain, "deleting the key of an erased domain from an older key store again");
         store.delete_domain_keys(&[domain], erase_lsn, now_ns)?;
@@ -259,7 +305,6 @@ pub(super) fn erase_again<E: MetadataEngine, D: JournalDir, S: DataStore + ?Size
     // A restored backup uses LSNs again, so only the time tells two erases apart for sure. A domain
     // that was erased before the one around it is sealed first and then left out.
     dead.sort_by_key(|t| (t.erased_at_ns, t.erase_lsn, t.domain));
-    let all: BTreeSet<DomainId> = dead.iter().map(|t| t.domain).collect();
     let same_erase = |a: &DomainTombstone, b: &DomainTombstone| {
         (a.erased_at_ns, a.erase_lsn) == (b.erased_at_ns, b.erase_lsn)
     };
@@ -284,12 +329,6 @@ pub(super) fn erase_again<E: MetadataEngine, D: JournalDir, S: DataStore + ?Size
                 continue;
             }
             let domains = nested_domains(&table, root);
-            if let Some(live) = domains.iter().find(|d| !all.contains(d)) {
-                return Err(Error::new(
-                    ErrorKind::InvalidConfig,
-                    format!("domain {root} is erased but domain {live} inside it is not"),
-                ));
-            }
             for job in get_erase_jobs(&snap, Some(crypto))? {
                 if job.state == EraseState::Requested && domains.contains(&job.root) {
                     let job = job.cancel(now_ns)?;
@@ -357,20 +396,28 @@ pub(super) fn check_key_store(
             _ => {}
         }
     }
-    let live: BTreeSet<DomainId> = store.live_domains().iter().map(|(d, _)| *d).collect();
+    let live: BTreeMap<DomainId, KeyEpoch> = store.live_domains().into_iter().collect();
     let dead: BTreeSet<DomainId> = store.tombstones().iter().map(|t| t.domain).collect();
     if states.is_empty() {
         // A new dataset. It starts with the domain of the dataset.
         states.insert(crypto.default_domain(), (DomainState::Active, Lsn::ZERO));
     }
     for (domain, (state, erase_lsn)) in &states {
-        let problem = if live.contains(domain) {
+        let problem = if let Some(epoch) = live.get(domain) {
             // A seal comes before the deletion, so a sealed domain may have its key.
             if matches!(
                 state,
                 DomainState::Active | DomainState::Requested | DomainState::Sealed
             ) {
-                continue;
+                if crypto.domain_subkeys(*domain, *epoch).is_ok() {
+                    continue;
+                }
+                return Err(Error::new(
+                    ErrorKind::InvalidConfig,
+                    format!(
+                        "the key context was not built from this key store: no key of domain {domain}"
+                    ),
+                ));
             }
             if matches!(state, DomainState::Destroyed | DomainState::Purged) {
                 return Err(corrupt(format!(
@@ -396,7 +443,7 @@ pub(super) fn check_key_store(
         ));
     }
     // A crash between the two steps of a new domain leaves such a key. It opens nothing.
-    for domain in live.iter().filter(|d| !states.contains_key(d)) {
+    for domain in live.keys().filter(|d| !states.contains_key(d)) {
         tracing::warn!(%domain, "the key store has a key that no directory uses");
     }
     // The key store decides: nothing uses a key that it has deleted.
@@ -407,9 +454,21 @@ pub(super) fn check_key_store(
     Ok(undead)
 }
 
-/// Whether the dataset has erase domains, which only its key store can vouch for.
-pub(super) fn needs_key_store(format: &FormatRecord) -> bool {
-    format.stamp.incompat & INCOMPAT_ERASE_DOMAINS != 0
+/// Whether the dataset has erase domains, which only its key store can vouch for: by its `format`, or
+/// by `records`, the journal that is not applied yet.
+pub(super) fn needs_key_store(
+    format: Option<&FormatRecord>,
+    records: impl Iterator<Item = Result<JournalRecord>>,
+) -> Result<bool> {
+    if format.is_some_and(|f| f.stamp.incompat & INCOMPAT_ERASE_DOMAINS != 0) {
+        return Ok(true);
+    }
+    for record in records {
+        if record::uses_erase_domains(record?.kind) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether directory `dir` with the row `inode` is where its domain begins.
@@ -506,13 +565,15 @@ where
     /// erased; `NoSpace` at the limit of domains; key store errors.
     pub fn set_directory_domain(&self, _cap: &EraseCapability, dir: InodeId) -> Result<DomainId> {
         let (crypto, store) = self.domain_keys()?;
+        // Until its record is logged, the new key looks like one that nothing uses.
+        let _one_at_a_time = self.lock_erases()?;
         self.inner.failures.check_mutable()?;
         self.check_new_domain(dir)?;
         // The key holder may be a server elsewhere, so it is asked before the mutation lock is
         // taken. If the directory changes meanwhile, a key stays behind that nothing uses.
         let domain = crypto.with_rng(|rng| DomainId::random(rng))?;
         let epoch = {
-            let mut store = store.lock()?;
+            let mut store = store.lock_for_change()?;
             let epoch = store.create_domain(domain)?;
             crypto.register_domain(domain, epoch, &store.domain_key(domain)?)?;
             epoch
@@ -631,41 +692,70 @@ where
         self.with_view(|v| get_erase_jobs(v, crypto))
     }
 
-    /// Takes every step that is due. The caller repeats this at [`EraseProgress::next_at_ns`]. A crash
-    /// at any point is harmless: the next call continues. A job that the key store holds up does not
-    /// stop the others.
+    /// Serializes everything that changes the key store.
+    fn lock_erases(&self) -> Result<MutexGuard<'_, ()>> {
+        self.inner.erase_lock.lock().map_err(|_| poisoned("erase"))
+    }
+
+    /// The domains whose key the key store has and no directory uses. A crash while a domain was
+    /// created leaves such a key, and so does the restore of a backup from before that. They count
+    /// against the limit of the key store.
     ///
     /// # Errors
     ///
-    /// `Unsupported` as for [`Self::set_directory_domain`]; `ReadOnly`; engine errors.
+    /// `Unsupported` as for [`Self::set_directory_domain`]; engine errors.
+    pub fn unused_keys(&self) -> Result<Vec<DomainId>> {
+        let (_, store) = self.domain_keys()?;
+        let _one_at_a_time = self.lock_erases()?;
+        self.find_unused_keys(store)
+    }
+
+    fn find_unused_keys(&self, store: &KeyStoreHandle) -> Result<Vec<DomainId>> {
+        let live = store.lock()?.live_domains();
+        let table = self.with_view(|v| get_domains(v, self.inner.crypto.as_deref()))?;
+        let unused = |d: &DomainId| table.binary_search_by_key(d, |(id, _)| *id).is_err();
+        Ok(live.into_iter().map(|(d, _)| d).filter(unused).collect())
+    }
+
+    /// Deletes the key of `domain`, one of [`Self::unused_keys`], at once and for good. If a newer
+    /// backup has a directory with this domain, its content can never be read again.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` as for [`Self::set_directory_domain`]; `ReadOnly`; `NotPermitted` for a domain in
+    /// use or without a key; key store errors.
+    pub fn delete_unused_key(&self, _cap: &EraseCapability, domain: DomainId) -> Result<()> {
+        let (crypto, store) = self.domain_keys()?;
+        let _one_at_a_time = self.lock_erases()?;
+        self.inner.failures.check_mutable()?;
+        if !self.find_unused_keys(store)?.contains(&domain) {
+            return Err(refused("the key store has no unused key of this domain"));
+        }
+        let at = Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst));
+        store
+            .lock_for_change()?
+            .delete_domain_keys(&[domain], at, self.now_ns())?;
+        crypto.erase_domain_keys(&[domain])
+    }
+
+    /// Takes every step that is due. The caller repeats this at [`EraseProgress::next_at_ns`]. A crash
+    /// at any point is harmless: the next call continues. A job that cannot take its step does not stop
+    /// the others.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` as for [`Self::set_directory_domain`]; `ReadOnly`; whatever made the dataset fail.
     pub fn advance_erases(&self) -> Result<EraseProgress> {
         self.domain_keys()?;
-        let _one_at_a_time = self
-            .inner
-            .erase_lock
-            .lock()
-            .map_err(|_| poisoned("erase"))?;
+        let _one_at_a_time = self.lock_erases()?;
         self.inner.failures.check_mutable()?;
         let mut progress = EraseProgress::default();
         for mut job in self.list_erases()? {
             let before = job.state;
             loop {
-                match job.next_action(self.now_ns(), 0, false) {
-                    EraseAction::Seal => match self.seal_erase(job.id)? {
-                        Some(sealed) => job = sealed,
-                        None => break,
-                    },
-                    EraseAction::DeleteKeys => match self.delete_keys(&job)? {
-                        Ok(deleted) => job = deleted,
-                        Err(e) => {
-                            progress.failed.push(EraseFailure {
-                                id: job.id,
-                                kind: e.kind(),
-                                message: e.message().to_owned(),
-                            });
-                            break;
-                        }
-                    },
+                let step = match job.next_action(self.now_ns(), 0, false) {
+                    EraseAction::Seal => self.seal_erase(job.id),
+                    EraseAction::DeleteKeys => self.delete_keys(&job).map(Some),
                     EraseAction::WaitUntil(at) => {
                         let next = progress.next_at_ns.map_or(at, |next| next.min(at));
                         progress.next_at_ns = Some(next);
@@ -673,6 +763,19 @@ where
                     }
                     // Not wired yet: a job whose keys are deleted stays where it is.
                     _ => break,
+                };
+                match step {
+                    Ok(Some(next)) => job = next,
+                    Ok(None) => break,
+                    Err(e) => {
+                        self.inner.failures.check_mutable()?;
+                        progress.failed.push(EraseFailure {
+                            id: job.id,
+                            kind: e.kind(),
+                            message: e.message().to_owned(),
+                        });
+                        break;
+                    }
                 }
             }
             if job.state != before {
@@ -682,9 +785,8 @@ where
         Ok(progress)
     }
 
-    /// Deletes the keys of the sealed `job` from the key store and from memory. The inner error is
-    /// one of the key store: the job then waits for the next call. The outer one is of the dataset.
-    fn delete_keys(&self, job: &EraseJob) -> Result<Result<EraseJob>> {
+    /// Deletes the keys of the sealed `job` from the key store and from memory.
+    fn delete_keys(&self, job: &EraseJob) -> Result<EraseJob> {
         let (crypto, store) = self.domain_keys()?;
         // Recovery decodes every record after the last checkpoint. None of these may need the keys.
         if self.replay_floor()? < job.seal_lsn {
@@ -693,15 +795,9 @@ where
                 return Err(corrupt("a checkpoint does not cover the seal of an erase"));
             }
         }
-        let deleted = store.lock().and_then(|mut store| {
-            if store.needs_reopen() {
-                store.reopen()?;
-            }
-            store.delete_domain_keys(&job.domains, job.seal_lsn, self.now_ns())
-        });
-        if let Err(e) = deleted {
-            return Ok(Err(e));
-        }
+        store
+            .lock_for_change()?
+            .delete_domain_keys(&job.domains, job.seal_lsn, self.now_ns())?;
         crypto.erase_domain_keys(&job.domains)?;
         let job = {
             let lock = self.begin()?;
@@ -715,7 +811,7 @@ where
             job
         };
         self.make_durable()?;
-        Ok(Ok(job))
+        Ok(job)
     }
 
     /// Recovery starts after this LSN, by the last durable checkpoint.

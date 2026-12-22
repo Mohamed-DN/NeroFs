@@ -143,7 +143,11 @@ pub const KIND_ERASE_PROGRESS: u16 = 0x0164;
 
 /// Whether a record of this kind can change the domain table.
 pub(crate) const fn changes_domains(kind: u16) -> bool {
-    kind == KIND_INIT || (kind >= KIND_SET_DOMAIN && kind <= KIND_ERASE_PROGRESS)
+    kind == KIND_INIT || uses_erase_domains(kind)
+}
+/// Whether only a dataset with erase domains has records of this kind.
+pub(crate) const fn uses_erase_domains(kind: u16) -> bool {
+    kind >= KIND_SET_DOMAIN && kind <= KIND_ERASE_PROGRESS
 }
 /// Reserved kind range for WP-2.2a/2.2b (remote tier, GC).
 pub const KIND_WP22_START: u16 = 0x0170;
@@ -2939,8 +2943,7 @@ pub fn effects(record: &Record) -> Effects {
         Record::Erase(e) => {
             erase_step_effects(&mut fx, &e.step);
             if let Some(entry) = &e.entry {
-                fx.engine.push(delete_removed_entry(entry));
-                put_inode_effect(&mut fx, entry.parent, &entry.parent_inode);
+                fx.engine.extend(domain_entry_effects(entry));
             }
         }
         Record::Write(e) => {
@@ -2964,6 +2967,14 @@ fn delete_removed_entry(e: &Removal) -> EngineEffect {
         name: e.name.clone(),
         cookie: e.cookie,
     }
+}
+
+/// The root of an erased domain leaves its parent directory. Its inode stays for the purge.
+pub(crate) fn domain_entry_effects(entry: &Removal) -> [EngineEffect; 2] {
+    [
+        delete_removed_entry(entry),
+        EngineEffect::PutInode(entry.parent, entry.parent_inode.encode()),
+    ]
 }
 
 fn erase_step_effects(fx: &mut Effects, e: &EraseStep) {
