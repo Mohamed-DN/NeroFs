@@ -10,11 +10,13 @@
 //! engine and does the work again from the start before it serves anything; every step only sets a
 //! row to what the snapshot says, so repeating it is harmless.
 
+use std::fmt;
+
 use nerofs_core::id::InodeId;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::acl::Acl;
-use nerofs_metadata::cow::{CowTxn, RestoreCursor, SnapRead, restore_step};
+use nerofs_metadata::cow::{CowTxn, RestoreCursor, SnapRead, check_preserved_since, restore_step};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
     CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord, PREFIX_ACL,
@@ -74,6 +76,34 @@ pub struct RestoreReport {
     pub damaged_files: Vec<InodeId>,
 }
 
+/// A restore that did not happen, or did not end.
+pub struct RestoreError<E, D, S>
+where
+    E: MetadataEngine + 'static,
+    D: JournalDir + 'static,
+    S: DataStore + 'static,
+{
+    /// Why.
+    pub error: Error,
+    /// The dataset, open and with its handles and locks, if the restore was refused before it
+    /// began. `None` if it began or may have: the next [`Vfs::open`] then completes it.
+    pub dataset: Option<Box<Vfs<E, D, S>>>,
+}
+
+impl<E, D, S> fmt::Debug for RestoreError<E, D, S>
+where
+    E: MetadataEngine + 'static,
+    D: JournalDir + 'static,
+    S: DataStore + 'static,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestoreError")
+            .field("error", &self.error)
+            .field("refused", &self.dataset.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<E, D, S> Vfs<E, D, S>
 where
     E: MetadataEngine + 'static,
@@ -83,7 +113,8 @@ where
     /// Puts the whole dataset back to snapshot `id` and closes it; open it again to use it. Stop
     /// exporting it first. No snapshot is lost, newer ones included, and inode ids are not reused.
     ///
-    /// If this returns an error after the restore began, the next [`Vfs::open`] completes it.
+    /// A refusal gives the dataset back as it was ([`RestoreError::dataset`]). If the restore fails
+    /// after it began, the next [`Vfs::open`] completes it.
     ///
     /// # Errors
     ///
@@ -91,7 +122,31 @@ where
     /// `Corrupt` if the snapshot is damaged (see [`RestoreOptions::allow_damaged`]);
     /// `InvalidArgument` if there is no room for the safety snapshot or after 65 535 restores;
     /// `Unsupported` while a domain is being erased. Later: journal and engine errors.
-    pub fn restore_snapshot(mut self, id: u64, options: RestoreOptions) -> Result<RestoreReport> {
+    pub fn restore_snapshot(
+        mut self,
+        id: u64,
+        options: RestoreOptions,
+    ) -> std::result::Result<RestoreReport, RestoreError<E, D, S>> {
+        let report = match self.prepare_restore(id, options) {
+            Ok(report) => report,
+            Err(error) => {
+                return Err(RestoreError {
+                    error,
+                    dataset: Some(Box::new(self)),
+                });
+            }
+        };
+        self.run_restore(&report).map_err(|error| RestoreError {
+            error,
+            dataset: None,
+        })?;
+        Ok(report)
+    }
+
+    /// Every check that can refuse the restore, then the safety snapshot. Nothing can open a file in
+    /// between, because the caller owns the dataset.
+    fn prepare_restore(&self, id: u64, options: RestoreOptions) -> Result<RestoreReport> {
+        self.require_snapshots()?;
         if self.state().snapshot().opens > 0 && !options.force_open_handles {
             return Err(Error::new(
                 ErrorKind::Unavailable,
@@ -129,6 +184,16 @@ where
         } else {
             None
         };
+        Ok(RestoreReport {
+            snapshot_id: id,
+            safety_snapshot,
+            restore_epoch: new_restore_epoch,
+            damaged_files,
+        })
+    }
+
+    /// Logs the restore and carries it out.
+    fn run_restore(&mut self, report: &RestoreReport) -> Result<()> {
         {
             let lock = self.begin()?;
             self.sync()?;
@@ -136,21 +201,16 @@ where
             self.log(
                 &lock,
                 Record::SnapshotRestore {
-                    snapshot_id: id,
-                    new_restore_epoch,
+                    snapshot_id: report.snapshot_id,
+                    new_restore_epoch: report.restore_epoch,
                 },
             )?;
             self.make_durable()?;
             self.run_checkpoint(true)?;
         }
         self.stop_thread();
-        finish_restore(&*self.inner.engine, crypto)?;
-        Ok(RestoreReport {
-            snapshot_id: id,
-            safety_snapshot,
-            restore_epoch: new_restore_epoch,
-            damaged_files,
-        })
+        finish_restore(&*self.inner.engine, self.inner.crypto.as_deref())?;
+        Ok(())
     }
 
     /// Everything that could make the restore fail halfway, checked before it changes anything:
@@ -161,6 +221,7 @@ where
         {
             let r = self.inner.engine.read()?;
             let set = load_snapshot_set(&r, crypto)?;
+            check_preserved_since(&r, id)?;
             check_rows(&SnapRead::new(&r, &set, id)?, crypto)?;
         }
         if deep {

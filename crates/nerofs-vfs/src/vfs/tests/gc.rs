@@ -875,3 +875,161 @@ fn gc_crash_during_mark_sweep_and_compaction_t_c1() {
     );
     eprintln!("T-C1 PASS: {CRASH_POINTS} crash points, {remote_gc_in_flight} with RemoteGc");
 }
+
+/// Snapshots under everything that runs at once in production: the applier thread, writers, drain
+/// to the remote tier, GC with compaction, create, seal, deep verify, delete and restore.
+fn snapshots_under_load<E: MetadataEngine + 'static>(engine: &Arc<E>, seed: u64, encrypted: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use nerofs_core::rand::Rng as _;
+
+    use crate::vfs::{ApplierMode, RestoreOptions, SnapshotState};
+
+    let stack = GcStack::new(DATASET);
+    let crypto = encrypted.then(|| make_crypto(DATASET, seed));
+    let open = || {
+        let tier =
+            LocalTier::open(stack.pack_backend.clone(), stack.ds, 256 << 20, 16 << 10).unwrap();
+        let bridge = RemoteBridge::new(
+            Arc::new(stack.remote.clone()),
+            dyn_clock(&stack.clock),
+            stack.cfg,
+        )
+        .with_remote_lock(Arc::clone(&stack.remote_lock));
+        let data = ObjectData::new(tier, stack.ds, crypto.clone(), stack.policy, 64 << 20)
+            .with_remote(Arc::new(bridge));
+        let options = VfsOptions {
+            crypto: crypto.clone(),
+            retain_journal_until_drained: true,
+            checkpoint_bytes: 32 << 10,
+            applier: ApplierMode::Thread,
+            ..manual_options()
+        };
+        Vfs::open(
+            Arc::clone(engine),
+            stack.dir.clone(),
+            Arc::new(data),
+            stack.ds,
+            dyn_clock(&stack.clock),
+            options,
+        )
+        .unwrap()
+    };
+    let policy = GcPolicy {
+        grace_period: Duration::ZERO,
+        compaction_dead_ratio_pct: 20,
+        ..GcPolicy::default()
+    };
+    let mut vfs = open();
+    let files: Vec<InodeId> = (0..6)
+        .map(|i| {
+            vfs.create(&root(), ROOT, format!("f{i}").as_bytes(), 0o644)
+                .unwrap()
+                .ino
+        })
+        .collect();
+    let mut kept: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
+    for cycle in 0..3u64 {
+        let stop = AtomicBool::new(false);
+        let running = || !stop.load(Ordering::SeqCst);
+        // Ends the background threads if an assertion below fails, so that the test does not hang.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        std::thread::scope(|sc| {
+            let _stop = Stop(&stop);
+            let (vfs, files, policy, running) = (&vfs, &files, &policy, &running);
+            let view = |id: u64| -> Vec<Vec<u8>> {
+                let v = vfs.snapshot_view(id).unwrap();
+                files
+                    .iter()
+                    .map(|&f| v.read(&root(), f, 0, 64 << 10).unwrap())
+                    .collect()
+            };
+            for t in 0..2u64 {
+                sc.spawn(move || {
+                    let mut rng = SeededRng::new(seed + cycle * 10 + t);
+                    let mut data = vec![0u8; 3000];
+                    for n in 0u64.. {
+                        if !running() {
+                            break;
+                        }
+                        rng.fill_bytes(&mut data).unwrap();
+                        let f = files[usize::try_from(t * 3 + n % 3).unwrap()];
+                        vfs.write(&root(), f, n % 5 * 1700, &data, Durability::Volatile)
+                            .unwrap();
+                        if n % 7 == 6 {
+                            let name = format!("t{cycle}-{t}");
+                            vfs.create(&root(), ROOT, name.as_bytes(), 0o600).unwrap();
+                            vfs.unlink(&root(), ROOT, name.as_bytes()).unwrap();
+                        }
+                    }
+                });
+            }
+            sc.spawn(move || {
+                while running() {
+                    vfs.drain_remote().unwrap();
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            });
+            sc.spawn(move || {
+                while running() {
+                    vfs.run_gc(policy).unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            for i in 0..15usize {
+                let name = format!("c{cycle}-{i}");
+                let id = vfs.create_snapshot(&name).unwrap().snapshot_id;
+                kept.push((id, view(id)));
+                if i % 3 == 0 {
+                    vfs.seal_snapshot(id).unwrap();
+                }
+                assert!(vfs.verify_snapshot(id, true).unwrap().is_clean());
+                if kept.len() > 6 {
+                    let (old, _) = kept.remove(i * 7 % kept.len());
+                    vfs.delete_snapshot(old).unwrap();
+                }
+                for (id, want) in &kept {
+                    assert!(view(*id) == *want, "snapshot {id} changed");
+                }
+            }
+        });
+        let (id, want) = kept[usize::try_from(cycle).unwrap() * 3 % kept.len()].clone();
+        let done = vfs.restore_snapshot(id, RestoreOptions::default()).unwrap();
+        vfs = open();
+        for (&f, want) in files.iter().zip(&want) {
+            assert!(vfs.read(&root(), f, 0, 64 << 10).unwrap() == *want);
+        }
+        vfs.delete_snapshot(done.safety_snapshot.unwrap()).unwrap();
+        vfs.run_gc(&policy).unwrap();
+        for s in vfs.list_snapshots().unwrap() {
+            assert_eq!(s.state, SnapshotState::Live);
+            assert!(vfs.verify_snapshot(s.snapshot_id, true).unwrap().is_clean());
+        }
+        for (id, want) in &kept {
+            let v = vfs.snapshot_view(*id).unwrap();
+            for (&f, want) in files.iter().zip(want) {
+                assert!(v.read(&root(), f, 0, 64 << 10).unwrap() == *want);
+            }
+        }
+    }
+}
+
+#[test]
+fn snapshots_under_load_in_memory() {
+    snapshots_under_load(&Arc::new(MemEngine::new()), 7, false);
+    snapshots_under_load(&Arc::new(MemEngine::new()), 8, true);
+}
+
+#[test]
+fn snapshots_under_load_on_redb() {
+    for (seed, encrypted) in [(17, false), (18, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = nerofs_metadata::redb_engine::open(dir.path()).unwrap();
+        snapshots_under_load(&Arc::new(engine), seed, encrypted);
+    }
+}

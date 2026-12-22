@@ -300,7 +300,7 @@ where
             return Ok(());
         }
         // A snapshot needs the casefold index as it was, so it would show wrong names.
-        if !self.list_snapshots()?.is_empty() {
+        if !self.snapshot_records()?.is_empty() {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "cannot switch profile while the dataset has snapshots, or deleted ones that are still \

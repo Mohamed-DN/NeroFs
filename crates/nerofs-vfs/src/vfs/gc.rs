@@ -356,7 +356,7 @@ where
     /// errors from subsequent purge steps.
     pub fn purge(mut self) -> Result<PurgeReport> {
         if self
-            .list_snapshots()?
+            .snapshot_records()?
             .iter()
             .any(|s| s.hold_mode != HoldMode::None)
         {

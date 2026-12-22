@@ -82,7 +82,7 @@ pub use nerofs_metadata::schema::{
 };
 pub use nerofs_metadata::snapshot::{HoldMode, SnapshotRecord, SnapshotRoot, SnapshotState};
 pub use profile::{CasefoldCollision, ProfilePreflightReport};
-pub use restore::{RestoreOptions, RestoreReport};
+pub use restore::{RestoreError, RestoreOptions, RestoreReport};
 pub use snapshot::{MAX_LIVE_SNAPSHOTS, SnapshotSpaceReport, SnapshotVerifyReport, SnapshotView};
 
 use crate::crypto::DatasetCrypto;

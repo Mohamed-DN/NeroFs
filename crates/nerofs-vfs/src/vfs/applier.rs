@@ -154,9 +154,13 @@ where
             break;
         }
         total += n;
+        // One bounded step per batch: records never wait long behind the cleanup, and a constant
+        // stream of them does not keep it from ending.
+        if !inner.failures.any() {
+            cleanup_once(inner, &mut st)?;
+        }
     }
     maybe_checkpoint(inner, &mut st);
-    // One bounded step per round, so records never wait long behind the cleanup.
     if !inner.failures.any() {
         cleanup_once(inner, &mut st)?;
     }

@@ -28,7 +28,7 @@ use nerofs_metadata::schema::{
     format_key, parse_manifest_key, snapshot_key,
 };
 use nerofs_metadata::snapshot::{
-    PREFIX_PRESERVED, RO_COMPAT_SNAPSHOTS, SnapshotGlobal, snapshot_global_key,
+    PREFIX_PRESERVED, RO_COMPAT_SNAPSHOTS, SnapshotGlobal, preserved_key, snapshot_global_key,
 };
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::GcPolicy;
@@ -195,6 +195,14 @@ impl Stack {
         let mut w = self.engine.inner.write().unwrap();
         w.put(key, value).unwrap();
         w.commit(Commit::Checkpoint).unwrap();
+    }
+
+    /// The dataset after a restore that must be refused, and the reason.
+    fn refused(v: SnapVfs, id: u64) -> (SnapVfs, ErrorKind) {
+        let refused = v
+            .restore_snapshot(id, RestoreOptions::default())
+            .unwrap_err();
+        (*refused.dataset.unwrap(), refused.error.kind())
     }
 
     fn restore(&self, v: SnapVfs, id: u64, options: RestoreOptions) -> SnapVfs {
@@ -463,6 +471,27 @@ fn held_recount(s: &Stack, v: &SnapVfs, ids: &[u64]) -> u64 {
     held.difference(&live).map(|a| u64::from(sizes[a])).sum()
 }
 
+/// GC removes no chunk that a preserved row still names, whatever the state of its snapshot.
+fn preserved_chunks_exist(s: &Stack, v: &SnapVfs, ctx: &str) {
+    let mut stored = BTreeSet::new();
+    for pack in v.inner.data.local_pack_summaries().unwrap() {
+        stored.extend(pack.chunks.iter().map(|&(address, _)| address));
+    }
+    let r = s.engine.inner.read().unwrap();
+    for_each_preserved(&r, b'M', |epoch, key, manifest| {
+        if let Some(manifest) = manifest {
+            let (ino, _) = parse_manifest_key(key).unwrap();
+            let chunks = v.inner.data.manifest_chunk_addresses(ino, manifest)?;
+            assert!(
+                chunks.is_subset(&stored),
+                "{ctx}: snapshot {epoch} lost chunks of inode {ino}"
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 fn cleaned_up(v: &SnapVfs) {
     while v
         .list_snapshots()
@@ -696,7 +725,8 @@ fn at_every_crash_point(
         s.cd.calls() - start
     };
     assert!(total > 0);
-    for point in 1..=total {
+    // The last round crashes after everything is done, when only lazy commits can still be lost.
+    for point in 1..=total + 1 {
         for power in [false, true] {
             let mut resume = 1;
             loop {
@@ -789,6 +819,7 @@ fn crash_during_delete_and_cleanup_and_gc() {
         |s, v, first, want, before, done, ctx| {
             assert_eq!(live_state(v), *before, "{ctx}");
             assert_eq!(view_state(v, first), *want, "{ctx}");
+            preserved_chunks_exist(s, v, ctx);
             let second = v
                 .list_snapshots()
                 .unwrap()
@@ -1007,14 +1038,13 @@ fn open_unlinked_files_are_not_shown_and_are_reclaimed_after_a_restore() {
         kind(v.snapshot_view(id).unwrap().getattr(f)),
         ErrorKind::Stale
     );
-    let v = {
-        // An open handle stops the restore, unless it is forced.
-        assert_eq!(
-            kind(v.restore_snapshot(id, RestoreOptions::default())),
-            ErrorKind::Unavailable
-        );
-        s.open()
-    };
+    // An open handle stops the restore, unless it is forced, and stays open.
+    let (v, why) = Stack::refused(v, id);
+    assert_eq!(why, ErrorKind::Unavailable);
+    assert_eq!(v.state().snapshot().opens, 1);
+    assert_eq!(v.read(&root(), f, 0, 4000).unwrap(), [3; 4000]);
+    drop(v);
+    let v = s.open();
     assert_eq!(
         kind(v.getattr(f)),
         ErrorKind::Stale,
@@ -1062,11 +1092,8 @@ fn names_times_and_limits() {
         ErrorKind::InvalidArgument
     );
     // No room for the safety snapshot: refused, and nothing is deleted to make room.
-    assert_eq!(
-        kind(v.restore_snapshot(first.snapshot_id, RestoreOptions::default())),
-        ErrorKind::InvalidArgument
-    );
-    let v = s.open();
+    let (v, why) = Stack::refused(v, first.snapshot_id);
+    assert_eq!(why, ErrorKind::InvalidArgument);
     assert_eq!(v.list_snapshots().unwrap().len(), MAX_LIVE_SNAPSHOTS);
 
     // Deleting makes room at once, for the count, the name and the second; and a create at the
@@ -1087,7 +1114,16 @@ fn names_times_and_limits() {
 fn refusals() {
     let native = super::crash::Stack::new();
     let n = native.open(manual_options()).unwrap();
-    assert_eq!(kind(n.create_snapshot("s")), ErrorKind::Unsupported);
+    let no = ErrorKind::Unsupported;
+    assert_eq!(kind(n.create_snapshot("s")), no);
+    assert_eq!(kind(n.list_snapshots()), no);
+    assert_eq!(kind(n.delete_snapshot(1)), no);
+    assert_eq!(kind(n.seal_snapshot(1)), no);
+    assert_eq!(kind(n.verify_snapshot(1, false)), no);
+    assert_eq!(kind(n.snapshot_view(1).map(drop)), no);
+    assert_eq!(kind(n.snapshot_space()), no);
+    let refused = n.restore_snapshot(1, RestoreOptions::default());
+    assert_eq!(refused.unwrap_err().error.kind(), no);
 
     let s = Stack::new(None);
     let v = s.open();
@@ -1116,10 +1152,8 @@ fn refusals() {
     let domain = domain_key(DomainId::from_bytes([9; 16]));
     s.put_row(&domain, &erasing.encode());
     assert_eq!(kind(v.create_snapshot("t")), ErrorKind::Unsupported);
-    assert_eq!(
-        kind(v.restore_snapshot(id, RestoreOptions::default())),
-        ErrorKind::Unsupported
-    );
+    let (_, why) = Stack::refused(v, id);
+    assert_eq!(why, ErrorKind::Unsupported);
     let mut w = s.engine.inner.write().unwrap();
     w.delete(&domain).unwrap();
     w.commit(Commit::Checkpoint).unwrap();
@@ -1131,10 +1165,8 @@ fn refusals() {
     s.put_row(&snapshot_global_key(), &global.encode());
     let v = s.open();
     assert_eq!(v.getattr(ROOT).unwrap().change >> 48, 0xFFFF);
-    assert_eq!(
-        kind(v.restore_snapshot(id, RestoreOptions::default())),
-        ErrorKind::InvalidArgument
-    );
+    let (_, why) = Stack::refused(v, id);
+    assert_eq!(why, ErrorKind::InvalidArgument);
     let v = s.open();
     assert_eq!(kind(v.snapshot_view(id + 999)), ErrorKind::NotFound);
     v.delete_snapshot(id).unwrap();
@@ -1207,12 +1239,9 @@ fn damaged_snapshots() {
         v.verify_snapshot(id, false)
             .map_or(true, |r| r.root_matches == Some(false))
     );
-    assert_eq!(
-        kind(v.restore_snapshot(id, RestoreOptions::default())),
-        ErrorKind::Corrupt
-    );
+    let (v, why) = Stack::refused(v, id);
+    assert_eq!(why, ErrorKind::Corrupt);
     s.put_row(&key, &old);
-    let v = s.open();
     assert_eq!(live_state(&v), before);
     assert_eq!(
         v.list_snapshots().unwrap().len(),
@@ -1256,19 +1285,53 @@ fn damaged_snapshots() {
         kind(v.snapshot_view(id).unwrap().read(&root(), a, 0, 9000)),
         ErrorKind::Corrupt
     );
-    assert_eq!(
-        kind(v.restore_snapshot(id, RestoreOptions::default())),
-        ErrorKind::Corrupt
-    );
+    let (v, why) = Stack::refused(v, id);
+    assert_eq!(why, ErrorKind::Corrupt);
     let accept = RestoreOptions {
         allow_damaged: true,
         ..RestoreOptions::default()
     };
-    let done = s.open().restore_snapshot(id, accept).unwrap();
+    let done = v.restore_snapshot(id, accept).unwrap();
     assert_eq!(done.damaged_files, report.damaged_files);
     let v = s.open();
     assert_eq!(v.getattr(a).unwrap().size, 9000);
     assert_eq!(kind(v.read(&root(), a, 0, 9000)), ErrorKind::Corrupt);
+}
+
+/// A preserved row that no view shows, but that the restore would stumble over, refuses the restore
+/// while the dataset is still whole.
+#[test]
+fn restore_finds_unusable_rows_before_it_starts() {
+    for original in [&b"Q12345678"[..], b"I123", b"I\0\0\0\0\0\0\0\0"] {
+        let s = Stack::new(None);
+        let (v, id, want) = seeded(&s);
+        v.checkpoint().unwrap();
+        let before = live_state(&v);
+        let newer = v.create_snapshot("newer").unwrap().snapshot_id;
+        s.put_row(&preserved_key(newer, original), &[0]);
+        let (v, why) = Stack::refused(v, id);
+        assert_eq!(why, ErrorKind::Corrupt, "{original:?}");
+        assert_eq!(v.list_snapshots().unwrap().len(), 2, "{original:?}");
+        drop(v);
+        let v = s.open();
+        assert_eq!(live_state(&v), before);
+        assert_eq!(view_state(&v, id), want);
+    }
+}
+
+/// If the journal takes no more records, a delete reports it and nothing is half deleted.
+#[test]
+fn delete_without_a_journal_changes_nothing() {
+    let s = Stack::new(None);
+    let (v, id, want) = seeded(&s);
+    s.dir.fail_write_in(0).unwrap();
+    assert_eq!(kind(v.delete_snapshot(id)), ErrorKind::ReadOnly);
+    assert_eq!(view_state(&v, id), want);
+    drop(v);
+    let v = s.open();
+    assert_eq!(view_state(&v, id), want);
+    v.delete_snapshot(id).unwrap();
+    cleaned_up(&v);
 }
 
 /// Criterion 12.1.9: nothing a user wrote is in the clear under `S` or `H`, and the rows open again.
@@ -1458,4 +1521,20 @@ fn every_engine_writer_is_known() {
         found, known,
         "a new writer: wrap it in CowTxn, then list it here"
     );
+}
+
+/// GC deletes chunks right after the cleanup, so a power cut must not bring the rows back.
+#[test]
+fn finished_cleanup_survives_a_power_cut() {
+    // A power cut keeps a random part of the lazy commits, so one seed proves nothing.
+    for seed in 0..20 {
+        let mut s = Stack::new(None);
+        let (v, id, _) = seeded(&s);
+        v.delete_snapshot(id).unwrap();
+        assert_ne!(s.rows(PREFIX_PRESERVED), Vec::new());
+        v.finish_snapshot_cleanup().unwrap();
+        drop(v);
+        s.crash(true, &mut SeededRng::new(seed));
+        assert_eq!(s.rows(PREFIX_PRESERVED), Vec::new(), "seed {seed}");
+    }
 }

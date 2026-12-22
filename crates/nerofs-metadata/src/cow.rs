@@ -333,6 +333,31 @@ impl<W: WriteTxn> CowTxn<W> {
 }
 
 /// The inode id of a protected key, `None` for other keys.
+/// Checks every preserved row a restore to `id` reads, visible in that snapshot or not. A row that
+/// [`restore_step`] cannot use must be found before the restore starts.
+///
+/// # Errors
+///
+/// Engine errors, [`ErrorKind::Corrupt`] for a malformed row.
+pub fn check_preserved_since<R: ReadTxn>(r: &R, id: u64) -> Result<()> {
+    let end = [PREFIX_PRESERVED + 1];
+    let mut from = Bound::Included(preserved_key(id, &[]));
+    loop {
+        let rows = r.range(as_slice(&from), Bound::Excluded(&end[..]), FETCH_ROWS)?;
+        for (key, raw) in &rows {
+            let (_, original) = parse_preserved_key(key)?;
+            if !matches!(check_protected_key(original), Ok(Some(_))) {
+                return Err(corrupt("preserved row of an unprotected or malformed key"));
+            }
+            decode_preserved(raw)?;
+        }
+        let Some((last, _)) = rows.into_iter().next_back() else {
+            return Ok(());
+        };
+        from = Bound::Excluded(last);
+    }
+}
+
 fn check_protected_key(key: &[u8]) -> Result<Option<u64>> {
     if !key.first().is_some_and(|p| is_protected_prefix(*p)) {
         return Ok(None);

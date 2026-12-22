@@ -303,18 +303,25 @@ where
         self.create_snapshot_named(|_| name.to_owned(), false)
     }
 
+    /// Refuses a data store that has no manifests to preserve.
+    pub(super) fn require_snapshots(&self) -> Result<()> {
+        if self.inner.data.uses_carve_cursor() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "snapshots need the object data plane; this dataset stores plain host files",
+            ))
+        }
+    }
+
     pub(super) fn create_snapshot_named(
         &self,
         name: impl FnOnce(u64) -> String,
         safety: bool,
     ) -> Result<SnapshotRecord> {
+        self.require_snapshots()?;
         let lock = self.begin()?;
-        if !self.inner.data.uses_carve_cursor() {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "snapshots need the object data plane; this dataset stores plain host files",
-            ));
-        }
         // The create record must be the first one after a checkpoint, so that replay applies it to
         // exactly this state (§3).
         self.sync()?;
@@ -370,8 +377,15 @@ where
     ///
     /// # Errors
     ///
-    /// Engine errors; `Corrupt` for a damaged record.
+    /// `Unsupported` on a data store without manifests; engine errors; `Corrupt` for a damaged
+    /// record.
     pub fn list_snapshots(&self) -> Result<Vec<SnapshotRecord>> {
+        self.require_snapshots()?;
+        self.snapshot_records()
+    }
+
+    /// As [`Self::list_snapshots`], for any data store.
+    pub(super) fn snapshot_records(&self) -> Result<Vec<SnapshotRecord>> {
         load_snapshot_records(&self.inner.engine.read()?, self.inner.crypto.as_deref())
     }
 
@@ -382,6 +396,7 @@ where
     ///
     /// `ReadOnly`; `NotFound`, `Stale` (already deleted); `NotPermitted` while it has a hold.
     pub fn delete_snapshot(&self, id: u64) -> Result<()> {
+        self.require_snapshots()?;
         let lock = self.begin()?;
         let crypto = self.inner.crypto.as_deref();
         let stored = live_snapshot(&self.inner.engine.read()?, id, crypto)?;
@@ -411,6 +426,7 @@ where
     ///
     /// `ReadOnly`; `NotFound`, `Stale`; `Corrupt` for damaged rows.
     pub fn seal_snapshot(&self, id: u64) -> Result<SnapshotRecord> {
+        self.require_snapshots()?;
         let crypto = self.inner.crypto.as_deref();
         let computed = {
             let r = self.inner.engine.read()?;
@@ -453,6 +469,7 @@ where
     /// `NotFound`, `Stale` (also when the snapshot is deleted meanwhile); `Corrupt` for rows that
     /// cannot be decoded; engine errors.
     pub fn verify_snapshot(&self, id: u64, deep: bool) -> Result<SnapshotVerifyReport> {
+        self.require_snapshots()?;
         let result = self.verify_snapshot_inner(id, deep);
         // Cleanup and GC may have run in between; then the answer means nothing.
         live_snapshot(&self.inner.engine.read()?, id, self.inner.crypto.as_deref())?;
@@ -514,6 +531,7 @@ where
     ///
     /// `NotFound`, `Stale`; engine errors.
     pub fn snapshot_view(&self, id: u64) -> Result<SnapshotView<'_, E, D, S>> {
+        self.require_snapshots()?;
         live_snapshot(&self.inner.engine.read()?, id, self.inner.crypto.as_deref())?;
         Ok(SnapshotView { vfs: self, id })
     }
@@ -525,6 +543,7 @@ where
     ///
     /// `Unsupported` on a data store without manifests; `Corrupt` for a damaged row; engine errors.
     pub fn snapshot_space(&self) -> Result<SnapshotSpaceReport> {
+        self.require_snapshots()?;
         let crypto = self.inner.crypto.as_deref();
         let data = &*self.inner.data;
         let (r, live_chunks, sizes) = {
