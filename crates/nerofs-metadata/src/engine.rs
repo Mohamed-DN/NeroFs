@@ -113,9 +113,94 @@ pub trait WriteTxn: ReadTxn {
     ///
     /// [`ErrorKind::Corrupt`] if a second writer moved the applied LSN (nothing is visible then).
     /// On an I/O error during the commit the batch may or may not be durable and the engine may
-    /// stop accepting writes (later commits return [`ErrorKind::ReadOnly`]; reads continue). The
-    /// stored applied LSN tells which; the caller must reopen the engine and replay the journal.
+    /// stop accepting writes (later commits return [`ErrorKind::ReadOnly`]; reads continue where
+    /// they do not need the failed storage). The stored applied LSN tells which; the caller must
+    /// reopen the engine and replay the journal.
     fn commit(self, mode: Commit) -> Result<()>;
+}
+
+/// What an engine found out about its file while opening it (WP-2.5b §7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenReport {
+    /// The complete integrity check ran and passed before the file was opened for writing.
+    pub verified: bool,
+    /// The previous process did not close the file cleanly, so the engine recovered it.
+    pub unclean: bool,
+    /// The state was recovered from an older commit than the newest one the file names. After a
+    /// crash this can be a commit that was still being written and was never acknowledged. It can
+    /// also be damage to a finished commit, so the caller must record it as a finding and must not
+    /// trust state that the journal does not cover (for example the boot counter).
+    pub rolled_back: bool,
+}
+
+/// Why a scrub reports a block of the metadata file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaScrubFault {
+    /// Two uncached reads returned the same wrong bytes.
+    Damaged,
+    /// Two reads of an unchanged block differed: suspect memory, cable or controller.
+    Unstable,
+    /// The block could not be read.
+    Unreadable,
+}
+
+/// One bad block found by a metadata scrub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetaScrubFinding {
+    /// Byte offset of the block in the metadata file.
+    pub offset: u64,
+    /// What is wrong with it.
+    pub fault: MetaScrubFault,
+}
+
+/// Overall result of a scrub step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaScrubOutcome {
+    /// Every block of the step was read without the page cache and is intact.
+    Clean,
+    /// At least one block is damaged, unstable or unreadable.
+    Damaged,
+    /// Nothing bad was found, but some blocks could not be checked on the medium.
+    Inconclusive,
+}
+
+/// Result of one [`MetadataEngine::scrub_step`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaScrubStep {
+    /// Offset to pass to the next step; `None` at the end of the file.
+    pub next: Option<u64>,
+    /// Bytes that were read again and are intact.
+    pub matched_bytes: u64,
+    /// Bytes that were not checked because they are not synced to the medium yet, or changed
+    /// during the step.
+    pub unchecked_bytes: u64,
+    /// Bad blocks, in file order.
+    pub findings: Vec<MetaScrubFinding>,
+    /// The kernel accepted the request to drop its cached copy before every read. The request is
+    /// advisory; when it was refused, the reads may show the page cache and not the medium.
+    pub uncached: bool,
+}
+
+impl MetaScrubStep {
+    /// The overall result; never [`MetaScrubOutcome::Clean`] if anything was left unchecked.
+    #[must_use]
+    pub const fn outcome(&self) -> MetaScrubOutcome {
+        if !self.findings.is_empty() {
+            MetaScrubOutcome::Damaged
+        } else if self.unchecked_bytes > 0 || !self.uncached {
+            MetaScrubOutcome::Inconclusive
+        } else {
+            MetaScrubOutcome::Clean
+        }
+    }
+}
+
+/// The error of an engine without online scrub.
+pub(crate) fn scrub_unsupported() -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        "this metadata engine cannot check its storage while it runs",
+    )
 }
 
 /// A metadata engine.
@@ -146,6 +231,26 @@ pub trait MetadataEngine: Send + Sync {
 
     /// The engine's on-disk format stamp (INV-9).
     fn format(&self) -> FormatStamp;
+
+    /// What the engine found when it opened its file. The default (nothing verified) is for
+    /// engines without a file.
+    fn open_report(&self) -> OpenReport {
+        OpenReport::default()
+    }
+
+    /// Checks part of the stored file against what the engine wrote, reading the medium and not
+    /// the page cache. `from` is a byte offset: 0 to start a pass, then [`MetaScrubStep::next`].
+    /// It stays valid across restarts. At most `max_bytes` (at least one block, at most 4 MiB) are
+    /// read. Findings do not stop the engine; the caller decides (WP-2.5b §4.1).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unsupported`] for an engine that cannot do this (the default);
+    /// [`ErrorKind::Corrupt`] if the engine already stopped because of damage.
+    fn scrub_step(&self, from: u64, max_bytes: usize) -> Result<MetaScrubStep> {
+        let _ = (from, max_bytes);
+        Err(scrub_unsupported())
+    }
 }
 
 /// Checks key and value sizes; engines call it in `put`.
