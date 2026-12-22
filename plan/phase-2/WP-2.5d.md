@@ -177,13 +177,17 @@ that lists an interrupted epoch *above* its current one may have been taken insi
 administrator ends it with an explicit call, `Vfs::confirm_live_key_store(cap)`, after checking that the dataset is not
 running from a copy. It is not automatic, because a copy of the whole dataset would answer the same way.
 
-**Before automatic retries** (Low findings N2 to N4 and N6 of the second security review), step 6 of §8 settles:
+**Automatic retries** (Low findings N2 to N4 and N6 of the second security review). In the key store:
 
-- a failed roll records one epoch each time, so retries back off and the number of recorded epochs gets a limit;
-- the size limit of the file is checked before a commit, with headroom for a roll, or tombstones could block it;
-- `destroy_interrupted_weks` before a later roll does nothing yet and must say so; "the holder has an epoch that this
-  store does not know" needs a documented way out;
-- a crash between creating an absent epoch again and deleting it leaves a key that waits for the administrator.
+- every failed roll records one epoch. A holder that can confirm gets at most 64 (`MAX_INTERRUPTED_ROLLS`);
+  then a roll is refused until the administrator's call. Retries still back off (step 7 of §8);
+- a store larger than the reader accepts is refused before it is written, and new domains leave 1 MiB free, so
+  that tombstones never block a deletion or a roll;
+- `destroy_interrupted_weks` works at once, without a later roll. It keeps the highest number recorded, because
+  a number is never used twice;
+- "the holder has an epoch that this store does not know" means an old copy of the store. The way out is the
+  newest copy, and the runbook must say so. A crash between creating an absent epoch again and deleting it
+  leaves a key that waits for the administrator's call.
 
 **In-flight readers.** `erase_domain_keys` drops the context's keys, but a running read can hold its own reference.
 *Delete keys* therefore waits for the operations that began before the seal, and evicts plaintext caches (ADR-0014
@@ -291,8 +295,9 @@ confirms.
 
 ### 5.6 Interfaces
 
-`nerofs-vfs` must not depend on `nerofs-security` (`ARCHITECTURE.md` §6), so a trait in `nerofs-core` covers
-create, delete, roll, retry and status; `nerofs-security` implements it over `FlatKeyStore` and a `KeyHolder`.
+`nerofs-vfs` must not depend on `nerofs-security` (`ARCHITECTURE.md` §6), so the trait `DomainKeyStore` in
+`nerofs-core` covers create, delete, roll, retry and status; `HeldKeyStore` in `nerofs-security` implements it over
+`FlatKeyStore` and a `KeyHolder` (written).
 
 ```rust
 Vfs::set_directory_domain(&self, cap: &EraseCapability, dir: InodeId) -> Result<DomainId>
@@ -352,8 +357,8 @@ sweep every row without an `I` row; reconcile without the first pass.
 ## 8. Work order
 
 1. Part A: compile, test, G2. It can merge on its own once WP-2.4c is in.
-2. F5: domain in `DataStore`. 3. Flag, kinds, codecs, golden bytes. 4. `SET_DOMAIN`, rename and `rmdir` rules.
-5. Request, cancel, seal, access checks. 6. Key trait, key deletion, open reconciliation. 7. Roll.
+2. F5: domain in `DataStore` (written). 3. Flag, kinds, codecs, golden bytes. 4. `SET_DOMAIN`, rename and `rmdir` rules.
+5. Request, cancel, seal, access checks. 6. Key trait (written), key deletion, open reconciliation. 7. Roll.
 8. Purge, GC, quotas, snapshots. 9. Crash matrix, reachability, mutants, OpenBao lab run. 10. Docs
 (`ADR-0014` D9, `THREAT_MODEL.md`, `METADATA_ENGINE_DESIGN.md` §3, `USER_GUIDE.md`), wrap-up.
 
