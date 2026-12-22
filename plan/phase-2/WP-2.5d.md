@@ -7,7 +7,7 @@
 - Rules bound here: `ADR-0014` D1, D2, D6 to D9 and acceptance criteria 2 and 3; `Q2-03` to `Q2-06`,
   `Q2-08`, `Q2-09`; `R2-01`; `INV-7`, `INV-8`; `T-O1`, `T-O7`, `T-C4`, `T-B7`
 - Status: part A (§3) and steps 2 to 6 of part B (§8) are merged, with their lab gate. Step 7 is written and
-  reviewed, and T-C4 covers the first four transitions (not reviewed yet), both tested in a cloud container only.
+  reviewed, and T-C4 covers the first four transitions. Both passed the lab at `db5a2a4`; later changes are tested in a cloud container only.
   An erase gets as far as `Destroyed`, with a receipt. There is no purge yet.
   Findings F1 to F9 describe `main` = `2b89d8f`; part A is based on `a3524e2` (with WP-2.4c). `UNVERIFIED` marks what was not checked.
 
@@ -72,8 +72,8 @@ directory domain can be created. F1 to F3 are the reason why part A does not wai
 - `RollOutcome` separates "the roll is committed" from "everything is destroyed". `all_destroyed` covers every
   outstanding epoch, not only the last one; a destroy failure is part of the outcome, so nobody rolls twice.
 - A failed commit destroys nothing and blocks the store until it is reopened (F1).
-- OpenBao removes a key in two writes, its policy and then the archive with the key bytes (upstream source, `main`,
-  2026-12-22; `UNVERIFIED` on a live server). After a failure between them the key looks absent. `destroy_wek` therefore
+- OpenBao removes a key in two writes, its policy and then the archive with the key bytes (seen on
+  OpenBao 2.7.4 with `scripts/openbao-lab.sh`). After a failure between them the key looks absent. `destroy_wek` therefore
   creates an absent key again and deletes it, and confirms only a deletion that succeeded in the same call.
 - A roll refuses when the holder has the next epoch and the store does not know it: the store is an old copy.
   Limits: a copy so old that its next epoch is destroyed too is not recognised this way, nor are two equal copies used
@@ -345,7 +345,7 @@ Proposed text for the controller; the table version becomes 2 when it is accepte
 | Snapshots | Names and times of snapshots; past tree shape in `H` keys; the domain root's own name in snapshots of the parent domain |
 | Erase ledger, key store tombstones | Domain ids, times, wrapping epochs, the holder's answer, the root's inode number, for ever |
 | Dataset erase | Attributes stay readable under `K_ds` until the dataset is purged, and in backups for as long as a wrapping key for `K_ds` lives |
-| OpenBao storage | Backups and replicas of OpenBao itself (row 10). `UNVERIFIED`: whether `encrypt` on an absent key creates it when the token may `create`; the lab policy should not grant that on the encrypt path |
+| OpenBao storage | Backups and replicas of OpenBao itself (row 10). `encrypt` on an absent key creates it when the token may `create` (seen on 2.7.4), so `wrap` looks the key up first, and the token policy grants only `update` on the encrypt path |
 
 ## 7. Acceptance criteria
 
@@ -366,7 +366,8 @@ Tests in `crates/nerofs-vfs/src/vfs/tests/wp25d.rs`, encrypted `ObjectData`, can
 5. Purge with 0, 1 and several snapshots: no row of the domain is left; every other row and every other
    snapshot is unchanged; the space comes back after grace; `verify_quotas()` is empty after seal and purge.
 6. `Destroyed` is never reported with `LocalSealedKeyHolder`, with the holder offline, or with a wrong holder.
-   `erase_key_holder_destroy_confirmed` runs against OpenBao in the lab, with a DELETE that fails half way.
+   `erase_key_holder_destroy_confirmed` runs against OpenBao, with a DELETE that fails half way
+   (`scripts/openbao-lab.sh`; also in CI).
 7. Every public operation returns `Stale` on a sealed domain. Erase after a restore leaves the plain directory alone.
 8. A dataset erase can be finished after a restart, and its receipt outlives `Vfs::purge`.
 9. Part A unit tests; `erase_record`, `key_store_record`, `vfs_record_v2_decode` at T-F1; T-B7 measured.

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nerofs_core::durability::Durability;
-use nerofs_core::id::{DatasetId, DomainId, InodeId};
+use nerofs_core::id::{DatasetId, DomainId, InodeId, WekEpoch};
 use nerofs_core::principal::Principal;
 use nerofs_core::rand::SeededRng;
 use nerofs_core::time::{Clock, ManualClock};
@@ -25,7 +25,11 @@ use nerofs_journal::dir::FsDir;
 use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::erase::EraseState;
 use nerofs_metadata::redb_engine::{self, RedbBackend};
-use nerofs_security::{FlatKeyStore, HeldKeyStore, KeyHolder, MemoryKeyHolder};
+use nerofs_security::keyholder::openbao::{LabHttpTransport, OpenBaoToken};
+use nerofs_security::{
+    FlatKeyStore, HeldKeyStore, KeyHolder, MemoryKeyHolder, OpenBaoConfig, OpenBaoTransitKeyHolder,
+    OpenBaoTransport,
+};
 use nerofs_storage::object::{ChunkPolicy, FsPackBackend, LocalTier};
 use nerofs_vfs::data_object::ObjectData;
 use nerofs_vfs::vfs::{EraseCapability, EraseGap, EraseOptions, KeyStoreHandle};
@@ -42,7 +46,7 @@ const KEY_STORE: &str = "keys/keystore.nfks";
 struct Site {
     tmp: tempfile::TempDir,
     /// Outside the server, like a key management service.
-    holder: Arc<MemoryKeyHolder>,
+    holder: Arc<dyn KeyHolder>,
     clock: Arc<ManualClock>,
     /// The copies of the key store that the server saved.
     saved: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -58,10 +62,10 @@ fn private_dir(dir: &Path) {
 }
 
 impl Site {
-    fn new() -> Self {
+    fn new(holder: Arc<dyn KeyHolder>) -> Self {
         let site = Self {
             tmp: tempfile::tempdir().unwrap(),
-            holder: Arc::new(MemoryKeyHolder::new()),
+            holder,
             clock: Arc::new(ManualClock::new(1_700_000_000_000_000_000)),
             saved: Arc::default(),
         };
@@ -96,7 +100,7 @@ impl Site {
         let root = self.root(name);
         let store = FlatKeyStore::open(DATASET, root.join("keys"), &*self.holder)?;
         let saved = Arc::clone(&self.saved);
-        let holder = Arc::clone(&self.holder) as Arc<dyn KeyHolder>;
+        let holder = Arc::clone(&self.holder);
         let store = HeldKeyStore::new(store, holder, Box::new(SeededRng::new(2))).with_copies(
             Box::new(move |copy| {
                 saved.lock().unwrap().push(copy.to_vec());
@@ -154,7 +158,7 @@ fn write(v: &FileVfs, dir: InodeId, name: &[u8], body: &[u8]) {
 
 #[test]
 fn an_old_copy_of_everything_does_not_open_erased_data() {
-    let site = Site::new();
+    let site = Site::new(Arc::new(MemoryKeyHolder::new()));
     let admin = EraseCapability::for_administrator(&Principal::root()).unwrap();
     let secret: &[&[u8]] = &[b"case", b"file"];
     let v = site.open("live", false).unwrap();
@@ -211,4 +215,123 @@ fn an_old_copy_of_everything_does_not_open_erased_data() {
     let gone = read(&old, secret).unwrap_err().kind();
     assert!(matches!(gone, ErrorKind::NotFound | ErrorKind::Stale));
     old.close().unwrap();
+}
+
+fn lab(name: &str) -> String {
+    let name = format!("NEROFS_LAB_OPENBAO_{name}");
+    std::env::var(&name).expect("set by scripts/openbao-lab.sh")
+}
+
+/// Runs `query` in the database that the OpenBao server keeps its keys in.
+fn sql(query: &str) -> String {
+    let script = lab("SCRIPT");
+    let done = std::process::Command::new(script)
+        .args(["sql", query])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    String::from_utf8(done.stdout).unwrap().trim().to_owned()
+}
+
+/// The stored entries of the wrapping key `epoch`, as `policy` or `archive` and a hash of the content.
+fn stored(epoch: u64) -> Vec<(String, String)> {
+    let rows = sql(&format!(
+        "select split_part(path, '/', 4), md5(value) from openbao_kv_store \
+         where key = 'nerofs-wek-{DATASET}-{epoch}' order by 1"
+    ));
+    rows.lines()
+        .map(|row| row.split_once('|').unwrap())
+        .map(|(kind, hash)| (kind.to_owned(), hash.to_owned()))
+        .collect()
+}
+
+/// Criterion 6 of the brief, against a real OpenBao server that fails half way through the deletion of
+/// the old wrapping key. The key then looks absent, but its bytes are still stored.
+#[test]
+#[ignore = "needs a real OpenBao server: scripts/openbao-lab.sh"]
+fn erase_key_holder_destroy_confirmed() {
+    let (url, token) = (lab("ADDR"), lab("TOKEN"));
+    let transport = Arc::new(LabHttpTransport::new(&url, true).unwrap());
+    let config = OpenBaoConfig {
+        base_url: url,
+        mount: "transit".to_owned(),
+        token: OpenBaoToken::new(token.clone()),
+        allow_insecure_http_lab: true,
+    };
+    let holder = OpenBaoTransitKeyHolder::with_transport(config, Arc::clone(&transport) as _);
+    let site = Site::new(Arc::new(holder.unwrap()));
+    let admin = EraseCapability::for_administrator(&Principal::root()).unwrap();
+    let v = site.open("live", false).unwrap();
+    let dir = v
+        .mkdir(&Principal::root(), InodeId::ROOT, b"case", 0o700)
+        .unwrap()
+        .ino;
+    let domain = v.set_directory_domain(&admin, dir).unwrap();
+    write(&v, dir, b"file", b"the secret");
+    write(&v, InodeId::ROOT, b"open", b"public");
+    v.close().unwrap();
+    site.back_up("copy");
+    let before = stored(1);
+    assert_eq!(before.len(), 2, "{before:?}");
+
+    let v = site.open("live", false).unwrap();
+    let now = EraseOptions {
+        delay: Duration::ZERO,
+    };
+    let id = v.request_erase(&admin, domain, now).unwrap().id;
+    assert_eq!(v.advance_erases().unwrap().failed, []);
+    let old = site.open("copy", false).unwrap();
+    assert_eq!(read(&old, &[b"case", b"file"]).unwrap(), b"the secret");
+    old.close().unwrap();
+
+    // The roll itself works. The old key loses its policy and keeps its bytes.
+    sql(
+        "create function fail() returns trigger language plpgsql as \
+         $$ begin raise exception 'injected failure'; end $$; \
+         create trigger fail before delete on openbao_kv_store for each row \
+         when (old.path like '%/archive/') execute function fail()",
+    );
+    site.clock.advance(DAY);
+    let progress = v.advance_erases().unwrap();
+    assert_eq!(progress.failed.len(), 1, "{progress:?}");
+    let old_epoch = WekEpoch::INITIAL;
+    assert!(!site.holder.wek_exists(DATASET, old_epoch).unwrap());
+    assert_eq!(stored(1), before[..1], "only the key bytes are left");
+    let unproven = |v: &FileVfs| {
+        let receipt = v.erase_receipt(id).unwrap();
+        assert_eq!(receipt.job.state, EraseState::KeysDeleted);
+        assert_eq!(receipt.gaps[0], EraseGap::NotConfirmed);
+    };
+    unproven(&v);
+
+    // A restart does not mistake the absent key for a destroyed one, nor does a second failure.
+    v.close().unwrap();
+    let v = site.open("live", false).unwrap();
+    unproven(&v);
+    assert_eq!(v.advance_erases().unwrap().failed.len(), 1);
+    unproven(&v);
+    let after = stored(1);
+    assert_eq!(after.len(), 1);
+    assert_ne!(after[0].1, before[0].1, "the old key bytes were replaced");
+
+    // Once the server works again nothing of the key is left, and only then is it confirmed.
+    sql("drop trigger fail on openbao_kv_store");
+    site.clock.advance(DAY);
+    assert_eq!(v.advance_erases().unwrap().failed, []);
+    let receipt = v.erase_receipt(id).unwrap();
+    assert_eq!(receipt.job.state, EraseState::Destroyed);
+    assert_eq!(receipt.gaps, [EraseGap::NotPurged]);
+    assert_eq!(receipt.job.holder_kind, "openbao-transit");
+    assert_eq!(stored(1), []);
+    assert_eq!(read(&v, &[b"open"]).unwrap(), b"public");
+    v.close().unwrap();
+    let refused = site.open("copy", true).map(drop).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::NotFound, "{refused}");
+
+    // The policy of the lab script does not let `encrypt` create the missing key again.
+    let path = format!("/v1/transit/encrypt/nerofs-wek-{DATASET}-1");
+    let body = r#"{"plaintext":"AAAA","context":"AAAA"}"#;
+    let answer = transport.request("POST", &path, &token, Some(body));
+    assert_eq!(answer.unwrap().status, 403);
+    assert_eq!(stored(1), []);
 }
