@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+set -e
+
+if [ "$1" = configure ]; then
+    systemd-sysusers /usr/lib/sysusers.d/nerofs.conf
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        # Never restarted here: the operator takes a backup first (docs/OPERATIONS.md, Upgrade).
+        if systemctl is-active --quiet nerofs.service; then
+            echo "nerofs: the old version is still running. Without a backup made before this upgrade, make one now with 'nerofs-backup create'; then run 'systemctl restart nerofs'."
+        fi
+    fi
+    if [ -z "$2" ]; then
+        echo "nerofs: edit /etc/nerofs/nerofs.toml, then run 'systemctl enable --now nerofs'."
+    fi
+fi
