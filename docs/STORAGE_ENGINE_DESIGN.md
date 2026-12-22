@@ -120,8 +120,10 @@ verify and reclaim storage cleanly. *(Residual limits are tracked in `ADR-0014`.
 
 ## 6. Snapshots, versioning, recycle bin
 
-- Virtual Object Mode: snapshots are metadata-level (copy-on-write manifests + a snapshot epoch);
-  chunk references are held by GC. Optional immutability: a snapshot can be time-locked (cannot be
+- Virtual Object Mode: snapshots are metadata-level (ADR-0016, WP-2.5c): the first change of a row
+  after a snapshot keeps its old bytes under `H`, and GC marks the chunks of the kept manifests.
+  Create, list, read-only view, verify, delete and whole-dataset restore exist as a library API;
+  no protocol or CLI exposes them yet. Optional immutability: a snapshot can be time-locked (cannot be
   deleted before T, even by admins, unless the dataset key-holder quorum agrees — Phase 6).
 - File versioning and recycle bin reuse the same mechanism (per-file version chain, trash
   directory per share with retention policy).

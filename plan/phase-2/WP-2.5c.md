@@ -8,10 +8,9 @@
 - Rules bound here: `INV-1..INV-9`, `I-01`, `I-14` (hold fields only), `Q2-03`, `TM-MC-04`,
   `TM-RW-01`, `TM-RW-03`, `TM-XT-02`, ADR-0005, ADR-0014
 - Exit criterion served: **E5**, snapshot half
-- Status: the engine-level parts are written and pass their tests in a cloud container (not the lab
-  gate): row codecs, `CowTxn`, `SnapRead`, cleanup and restore steps, Merkle root. ADR-0016 is proposed.
-  The VFS wiring waits for WP-2.4c, 2.5a and 2.5b. Facts about the code were read at `main` = `2b89d8f`; re-check them at the
-  branch point, because WP-2.4c and WP-2.5a land first. `UNVERIFIED` marks what was not checked.
+- Status: written on top of WP-2.4c and tested in a cloud container, which is not the lab gate. Open:
+  the lab run, the quota rebuild of §7 step 5 (waits for WP-2.5a), the measurements of §12.4 and the
+  power cuts of §12.2.4. ADR-0016 is proposed. `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal
 
@@ -137,8 +136,9 @@ the record before the carve of earlier writes, and the snapshot would keep old m
 may lose it. A limit that counted `Deleting` rows could pass at log time and fail at replay, turning
 the dataset read-only. Count `Live` rows only.
 
-**Format flag.** The first create also carries an `F` post-image that sets
-`RO_COMPAT_SNAPSHOTS = 1 << 0` (`known_ro_compat` is 0 today). It is never cleared. An older binary
+**Format flag.** Applying a create sets `RO_COMPAT_SNAPSHOTS = 1 << 0` in the `F` row, in the same
+transaction, as storing an ACL sets `INCOMPAT_ACL`. A post-image of `F` in the record could undo a flag
+that another record set in between. The flag is never cleared. An older binary
 then opens the dataset read-only; it must not write, because it would skip the copies.
 
 Creating stalls mutations for one flush and carve. WP-2.6 measures it (§12.4).
@@ -151,8 +151,8 @@ From that moment the snapshot is not listed as usable and open views of it retur
 
 Cleanup applies the delete rule in steps of at most 1 024 rows, one engine transaction each, on the
 applier thread between batches. It is not journaled: every step is idempotent and any prefix of them
-is a valid state, so a lost lazy commit only repeats work. It resumes after open. `run_gc` drives it to
-completion first when asked (`GcPolicy::finish_snapshot_cleanup`, default `true`).
+is a valid state, so a lost lazy commit only repeats work. It resumes after open. `run_gc` always
+drives it to completion first and makes the result durable.
 
 Snapshots are never deleted automatically, not even on a full device. Deleting must work on a full
 device: `SnapshotDelete` carries no data and skips the space admission of WP-2.5a §3.5. If the journal
@@ -206,7 +206,7 @@ Decoders reject unknown versions, states, flags and modes, non-zero reserved byt
 
 | Kind | Name | Payload |
 |---|---|---|
-| `0x0150` | `SNAPSHOT_CREATE` | `S` record; `has_format(1)`; if 1, the `F` post-image as in `SET_PROFILE` |
+| `0x0150` | `SNAPSHOT_CREATE` | `S` record |
 | `0x0151` | `SNAPSHOT_DELETE` | `S` record post-image, state `Deleting` |
 | `0x0152` | `SNAPSHOT_RESTORE` | `snapshot_id(8) ‖ new_restore_epoch(4)` |
 | `0x0153` | `SNAPSHOT_SEAL` | `S` record post-image with the root; `count(4)`; `count` × (`domain_id(16)`, `inode_count(8)`, `subroot(32)`) |

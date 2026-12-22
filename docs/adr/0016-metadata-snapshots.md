@@ -58,4 +58,5 @@ Option 1.
 
 ## Acceptance criteria
 
-`plan/phase-2/WP-2.5c.md` §12. Not met yet: this ADR is a proposal, and nothing has run.
+`plan/phase-2/WP-2.5c.md` §12. Not met yet: the tests have run in a cloud
+container only, not on the lab gate, and this ADR is still a proposal.
