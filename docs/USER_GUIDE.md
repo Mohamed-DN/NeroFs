@@ -647,7 +647,8 @@ tail --pid="$(cat "$NERO_DIR/server.pid")" -f /dev/null      # wait until it has
 - Move both archives off this machine, to different places. Whoever has both can read everything. The
   first one also holds the S3 credentials.
 - `nerofs-backup` ([`OPERATIONS.md`](OPERATIONS.md)) refuses these datasets for now, because it does not know
-  about the key holder and the store. `verify-copy` does check a restored one.
+  about the key holder and the store. `verify-copy` does check a restored one. It never contacts the
+  bucket, so it finds out whether `data_dir` alone holds everything.
 - `metadata_dir`, `journal_dir` and `data_dir` belong together. Always copy and restore all three from
   the same moment.
 - Copy the key holder directory again after you create another encrypted dataset: that adds a key.
@@ -722,6 +723,8 @@ free space to rewrite packs.
 - **Damaged data is not repaired yet.** A damaged pack is not rewritten; the log names it. What is still
   readable in it is uploaded, and a chunk that is damaged here but intact in the store is read from
   there. Otherwise restore the files from another copy.
+- **A pack file whose own header, index or footer is damaged stops the start.** The message names the file. Restore the
+  dataset from another copy; a repair is planned.
 - **Keys are not rotated**, and nothing moves a dataset to another root key or key holder.
 - **Deleting a dataset has no command.** Remove its directories and the objects under
   `packs/<dataset id>/` yourself. Destroying the keys as a way to erase data is not offered yet.

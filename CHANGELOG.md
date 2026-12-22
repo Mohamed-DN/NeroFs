@@ -412,7 +412,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     packs, never takes the room of accepted writes, and removes what a crash left. A read that a collection
     overtakes is repeated.
   - Uploads: what was uploaded before an outage counts; ids that are taken in the store are passed over.
-  - `verify-copy` also checks object datasets, and reads their files whole.
+  - Local space is freed while the store is down; remote packs are compacted on their own.
+  - A first start or a `switch-profile` that is interrupted leaves the dataset with the old or the new name
+    rules, never with others than the server says.
+  - `verify-copy` also checks object datasets, and reads their files whole, without using the store.
   - Docs: `CONFIGURATION.md`, `USER_GUIDE.md` §13, `config/nerofs.example.toml`, `THREAT_MODEL.md`.
 - 2026-12-22 — Installable package and operations guide:
   - `packaging/`: Debian package and archive for amd64 and arm64 (built against glibc 2.36), sandboxed

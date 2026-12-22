@@ -40,7 +40,7 @@ listener.
 | `nerofs-server serve --config <path>` | Validates the file, starts logging, binds the configured listeners and serves until SIGTERM or SIGINT; then stops accepting, drains (up to 30 s, then aborts what is left) and exits 0 | 0 clean stop · 1 invalid config or the server could not start (a bind failed, or no handler exists for a listener's protocol) · 2 usage error |
 | `nerofs-server keygen --out <path>` | Creates the root key file of a `local-file` key holder: 64 random hex digits, mode 0600. Never overwrites. The directory must exist | 0 created · 1 the file exists or cannot be written · 2 usage error |
 | `nerofs-server switch-profile --config <path> --dataset <name> --to <profile>` | Changes the file name rules of a dataset to `posix`, `windows` or `mixed` ("Changing the profile" below). The server must be stopped | 0 switched · 1 refused, nothing changed · 2 usage error |
-| `nerofs-server verify-copy --config <path>` | For restored copies only, refused for a configuration with a `[[listener]]`: opens every dataset (replaying its journal, creating none), reads the last byte of every regular file (in object mode the whole file), lists the first 20 files per dataset whose data is missing or short, and closes them | 0 nothing missing · 1 damage found, invalid config, or a dataset that is missing, in use or does not open · 2 usage error |
+| `nerofs-server verify-copy --config <path>` | For restored copies only, refused for a configuration with a `[[listener]]`: opens every dataset (replaying its journal, creating none), reads the last byte of every regular file (in object mode the whole file, from `data_dir` alone: the S3 store and its credentials are not used, and data that only the store has counts as damaged), lists the first 20 files per dataset whose data is missing or short, and closes them | 0 nothing missing · 1 damage found, invalid config, or a dataset that is missing, in use or does not open · 2 usage error |
 
 A bare `nerofs-server --config <path>` is a usage error: only `serve` starts a network service.
 With no `[[listener]]` the server opens nothing, logs "no listener configured; nothing is served"
@@ -216,7 +216,10 @@ defaults space comes back after one to two hours. A pack that is at least half u
 that wait. A collection also starts early, at most once a minute, when less than a
 quarter of `local_capacity_gib` (at least 256 MiB, at most 8 GiB) is left. A rewrite needs room for
 the new pack first and never takes the room of data that was already accepted: on a full disk it waits.
+While it runs, its copy counts as used, so a nearly full dataset may refuse a write that fits a moment later.
 A pack that holds a damaged chunk is left as it is, the log names it, and the rest is collected.
+Local space is freed whether or not the S3 store answers. Objects in the store are collected and
+rewritten by the same rules, at their own time: rewriting one uploads its used data again.
 Writers wait for short steps of a collection (`USER_GUIDE.md` 13.7).
 
 **Uploads.** They run in batches of about a minute and make way for a collection that is due. A damaged
@@ -238,7 +241,8 @@ nothing is created in its place. The mode of a dataset never changes.
 
 While the first start runs, `metadata_dir/first-start` marks that. If the server is stopped in between, the
 next start begins again with a **new dataset id**. No key is ever destroyed: the first keys move to
-`keystore.unused-<old id>`, and the key made for the old id stays in the key holder. Both open
+`keystore.unused-<old id>`, and the key made for the old id stays in the key holder. An attempt that
+ended before it had a key, for example because the key holder did not answer, leaves nothing. Both open
 nothing if no file was stored; delete them only if this was not a copy of a dataset in use.
 
 A start is also refused if one of the directories looks new but another shows that the dataset was in
@@ -294,8 +298,8 @@ that no dataset names is not opened.
 OpenBao must be reachable at every start; after it, the keys stay in memory. The key of a dataset is
 `nerofs-wek-<dataset id>-1`. The first start of a dataset reads, creates and configures it
 (`<mount>/keys/<key>`, `<mount>/keys/<key>/config`) and uses `<mount>/encrypt/<key>` and
-`<mount>/decrypt/<key>`; later starts use only `decrypt`. A first start that was interrupted may also
-delete the unused key and create it again. If that key is deleted in OpenBao, the dataset is lost.
+`<mount>/decrypt/<key>`; later starts use only `decrypt`. The server never deletes a
+key. If that key is deleted in OpenBao, the dataset is lost.
 
 `dir`, `kek_file`, `token_file` and the `ca_file` of OpenBao must be outside every dataset directory
 and contain no `..`. With `local-file`, someone who takes the whole machine has both the data and the
@@ -316,7 +320,7 @@ one wait for the other.
 | `credentials_file` | absolute path | required | Credentials file (format below). Outside every dataset directory, no `..` |
 | `ca_file` | absolute path | none | PEM file with the CA of a private store. Trusted **in addition** to the system's CAs |
 | `path_style` | boolean | `true` | `true`: `endpoint/bucket/key`. `false`: `bucket.endpoint/key` |
-| `request_timeout_secs` | integer 1-3600 | `30` | Longest time for one request |
+| `request_timeout_secs` | integer 1-3600 | `30` | Longest time for one request. A stop of the server may wait that long. Keep it well below the time after which systemd kills the server (120 s in the packaged unit) |
 | `allow_insecure_http_lab` | boolean | `false` | Accepts an `http://` endpoint. For a lab only |
 
 Server certificates are always checked; there is no switch to skip it. The start does not contact the

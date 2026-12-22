@@ -75,6 +75,11 @@ None is met until its evidence is linked here.
 - A small overwrite rewrites whole chunks. Truncating inside a chunk may be refused on a full dataset.
 - A checkpoint that needs a chunk which is only in the store may wait for the store, and writers with it. So may
   a read of a file that has unapplied writes and whose chunks are only in the store.
+- During a rewrite the new pack counts as used beside the old ones, so a nearly full dataset may refuse a write for
+  that time.
+- A pack whose header, index or footer is damaged stops the start of the dataset (WP-2.5b).
+- A remote pack with a chunk that has no readable copy anywhere is tried again by every collection, and the readable
+  chunks of its group are uploaded for nothing each time.
 - A damaged pack is not compacted and not repaired (WP-2.5b). Its readable chunks are uploaded in new packs.
 - Failing background work is in the log only, not in the health check or the metrics.
 - `nerofs-backup` refuses these datasets.

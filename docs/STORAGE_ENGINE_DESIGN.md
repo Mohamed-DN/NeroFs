@@ -136,8 +136,10 @@ verify and reclaim storage cleanly. *(Residual limits are tracked in `ADR-0014`.
 
 - **GC, compaction, reconcile, and dataset purge (`WP-2.2b`, Implemented and Tested):**
   - Mark-and-sweep keyed by object identity (`pack_id` + `ChunkAddress`) in `Vfs::run_gc`
-    (`crates/nerofs-vfs/src/vfs/gc.rs`), holding `drain_lock → remote_op_lock → mutation` across
-    flush, checkpoint, mark, compaction, sweep, and `Record::RemoteGc` (`0x0171`) commit (`INV-7`).
+    (`crates/nerofs-vfs/src/vfs/gc.rs`), in the lock order `drain_lock → remote_op_lock → mutation`.
+    `mutation` is held only while a bounded group of packs is checked again and removed, or its
+    `Record::RemoteGc` (`0x0171`) is committed (`INV-7`), so writers do not wait for copies or the store.
+    The local tier is swept and compacted first and needs nothing from the store (`WP-2.2c`).
   - Shared `GcHolds` registry (`crates/nerofs-storage/src/object/gc.rs`): open-unlinked hook
     (`WP-2.4a`), snapshot hook (`WP-2.5c`), and RAII `CarveHoldGuard` / `DrainHoldGuard` (per-chunk
     carve guards acquired before `LocalTier::stage_chunk`).

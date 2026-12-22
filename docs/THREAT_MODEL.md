@@ -154,7 +154,7 @@ Notes on the partly built rows:
 - **TM-CR-05, TM-CX-06:** the server process is not dumpable and secrets are redacted in debug output. Not every key
   buffer is wiped and none is locked in memory; the S3 client library keeps its own unwiped copies of the credentials.
 - **TM-CR-07:** handle keys are plaintext in `metadata_dir` (mode 0600), and so are backups of it.
-- **TM-CR-08:** there is no switch to skip verification; there is also no custom CA option and no lint.
+- **TM-CR-08:** there is no switch to skip verification. `ca_file` replaces the trusted CAs of one S3 store or OpenBao server; there is no lint.
 - **TM-DS-04:** a directory depth limit is not enforced on every path.
 - **TM-JR-01:** the segment tag of journal format 3 is what lets recovery trust a later record as proof.
   Damage in the last acknowledged records with no later record after them still looks like a torn tail.
