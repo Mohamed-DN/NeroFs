@@ -42,8 +42,8 @@ use crate::record::{self, CreateAclKind, EngineEffect, Record};
 /// [`record::effects`]`(..).data`, without copying WRITE data).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DataOp<'a> {
-    /// Create the file, or truncate it to 0.
-    Create(InodeId),
+    /// Create the file in the erase domain of its inode, or truncate it to 0.
+    Create(InodeId, DomainId),
     /// Write bytes at an offset.
     Write(InodeId, u64, &'a [u8]),
     /// Set the file size.
@@ -57,7 +57,7 @@ pub(crate) enum DataOp<'a> {
 impl DataOp<'_> {
     pub(crate) const fn id(&self) -> InodeId {
         match *self {
-            Self::Create(id)
+            Self::Create(id, _)
             | Self::Write(id, ..)
             | Self::Truncate(id, _)
             | Self::Remove(id)
@@ -69,9 +69,9 @@ impl DataOp<'_> {
 /// The data effects of `r` in application order.
 pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
     match r {
-        Record::Create(e) => vec![DataOp::Create(e.child)],
+        Record::Create(e) => vec![DataOp::Create(e.child, e.child_inode.domain_id)],
         Record::CreateWithAcl(e) if e.kind == CreateAclKind::Create => {
-            vec![DataOp::Create(e.entry.child)]
+            vec![DataOp::Create(e.entry.child, e.entry.child_inode.domain_id)]
         }
         // A regular file's host file goes with its last name (R-MB3-23); a survivor keeps it.
         Record::Unlink(e) if e.survivor.is_none() && e.victim_type == FileType::Regular => {

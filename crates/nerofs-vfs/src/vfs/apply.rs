@@ -856,7 +856,7 @@ pub(crate) fn apply_data<S: DataStore + ?Sized>(
 ) -> Result<()> {
     for op in data_ops(rec) {
         match op {
-            DataOp::Create(id) => data.create_empty(id)?,
+            DataOp::Create(id, domain) => data.create_empty(id, domain)?,
             DataOp::Write(id, off, bytes) => data.write_at(id, off, bytes, mode(id))?,
             DataOp::Truncate(id, size) => data.truncate(id, size, mode(id))?,
             DataOp::Remove(id) => data.remove(id, mode(id))?,

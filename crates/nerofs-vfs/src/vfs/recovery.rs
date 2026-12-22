@@ -465,7 +465,7 @@ fn check_replay_limit<S: DataStore + ?Sized>(data: &S, lsn: Lsn, r: &Record) -> 
         let needed = match op {
             DataOp::Write(_, off, bytes) => off.saturating_add(bytes.len() as u64),
             DataOp::Truncate(_, size) => size,
-            DataOp::Create(_) | DataOp::Remove(_) | DataOp::PunchHole(..) => continue,
+            DataOp::Create(..) | DataOp::Remove(_) | DataOp::PunchHole(..) => continue,
         };
         if needed > limit {
             return Err(Error::new(

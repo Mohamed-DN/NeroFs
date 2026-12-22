@@ -85,7 +85,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nerofs_core::id::{DatasetId, InodeId};
+use nerofs_core::id::{DatasetId, DomainId, InodeId};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_storage::backend::MAX_READ_BYTES;
 use nerofs_storage::{
@@ -494,7 +494,7 @@ impl DataStore for NativeData {
         })
     }
 
-    fn create_empty(&self, id: InodeId) -> Result<()> {
+    fn create_empty(&self, id: InodeId, _domain: DomainId) -> Result<()> {
         let mut st = self.lock()?;
         Self::writable(&st)?;
         let r = self.create_empty_locked(&mut st, id);
@@ -590,7 +590,7 @@ mod tests {
     use std::sync::Arc;
 
     use nerofs_core::ErrorKind;
-    use nerofs_core::id::{DatasetId, InodeId};
+    use nerofs_core::id::{DatasetId, DomainId, InodeId};
     use nerofs_core::rand::{Rng, SeededRng};
     use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
@@ -600,6 +600,9 @@ mod tests {
     use nerofs_storage::NativePlane;
 
     use ApplyMode::{Recovery, Steady};
+
+    /// These stores keep plain files and ignore the domain.
+    const DOMAIN: DomainId = DomainId::from_bytes([0; 16]);
 
     fn id(n: u64) -> InodeId {
         InodeId::new(n).unwrap()
@@ -710,7 +713,7 @@ mod tests {
         let d = fx.open();
         assert_eq!(d.size(id(2)).unwrap(), None);
         assert_eq!(kind(d.read_at(id(2), 0, 1)), ErrorKind::NotFound);
-        d.create_empty(id(2)).unwrap();
+        d.create_empty(id(2), DOMAIN).unwrap();
         assert_eq!(d.size(id(2)).unwrap(), Some(0));
         d.write_at(id(2), 2, b"abc", Steady).unwrap();
         assert_eq!(d.size(id(2)).unwrap(), Some(5));
@@ -724,7 +727,7 @@ mod tests {
         assert_eq!(d.read_at(id(2), 0, 10).unwrap(), b"\0\0a");
         d.truncate(id(2), 5, Steady).unwrap();
         assert_eq!(d.read_at(id(2), 0, 10).unwrap(), b"\0\0a\0\0");
-        d.create_empty(id(2)).unwrap();
+        d.create_empty(id(2), DOMAIN).unwrap();
         assert_eq!(d.size(id(2)).unwrap(), Some(0));
         d.write_at(id(2), 0, b"x", Steady).unwrap();
         d.remove(id(2), Steady).unwrap();
@@ -761,7 +764,7 @@ mod tests {
     fn oversized_arguments_are_rejected_without_failing_the_store() {
         let fx = Fixture::new();
         let d = fx.open();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         assert_eq!(
             kind(d.truncate(id(1), u64::MAX, Steady)),
             ErrorKind::InvalidArgument
@@ -790,7 +793,7 @@ mod tests {
         let d = fx.open();
         let sim = SimData::new();
         for s in [&d as &dyn DataStore, &sim] {
-            s.create_empty(id(3)).unwrap();
+            s.create_empty(id(3), DOMAIN).unwrap();
             s.write_at(id(3), MAX_IO as u64, b"end", Steady).unwrap();
             let all = s.read_at(id(3), 0, MAX_IO).unwrap();
             assert_eq!(all.len(), MAX_IO);
@@ -825,7 +828,7 @@ mod tests {
         {
             // Process A: creates shard 01/01 and file 0x0101, then is killed before any sync.
             let a = fx.open();
-            a.create_empty(id(0x0101)).unwrap();
+            a.create_empty(id(0x0101), DOMAIN).unwrap();
             a.write_at(id(0x0101), 0, b"abc", Steady).unwrap();
         }
         // Process B replays the same effects; the file is already there.
@@ -833,7 +836,7 @@ mod tests {
             let b = fx.open();
             assert!(dirs(&b).is_empty());
             match variant {
-                0 => b.create_empty(id(0x0101)).unwrap(),
+                0 => b.create_empty(id(0x0101), DOMAIN).unwrap(),
                 1 => b.write_at(id(0x0101), 0, b"abc", Steady).unwrap(),
                 2 => b.truncate(id(0x0101), 3, Steady).unwrap(),
                 _ => b.write_at(id(0x0101), 0, b"abc", Recovery).unwrap(),
@@ -845,7 +848,8 @@ mod tests {
             b.write_at(id(0x0101), 1, b"z", Steady).unwrap();
             assert!(dirs(&b).is_empty());
             // Another id in the same shard directories needs no extra coverage either.
-            b.create_empty(id(0x1_0101 + variant * 0x1_0000)).unwrap();
+            b.create_empty(id(0x1_0101 + variant * 0x1_0000), DOMAIN)
+                .unwrap();
             assert_eq!(dirs(&b), std::iter::once(b"01/01".to_vec()).collect());
             b.sync_dirty().unwrap();
         }
@@ -870,7 +874,7 @@ mod tests {
     fn a_non_regular_data_file_is_corrupt_and_does_not_fail_the_store() {
         let fx = Fixture::new();
         let d = fx.open();
-        d.create_empty(id(0xcdef)).unwrap();
+        d.create_empty(id(0xcdef), DOMAIN).unwrap();
         d.sync_dirty().unwrap();
         fs::remove_file(fx.root.join("ef/cd/000000000000cdef")).unwrap();
         fs::create_dir(fx.root.join("ef/cd/000000000000cdef")).unwrap();
@@ -886,7 +890,7 @@ mod tests {
         );
         assert_eq!(kind(d.remove(id(0xcdef), Steady)), ErrorKind::Corrupt);
         assert_eq!(kind(d.remove(id(0xcdef), Recovery)), ErrorKind::Corrupt);
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
     }
 
     /// A shard directory replaced by a regular file makes the host refuse, a real fault.
@@ -900,8 +904,8 @@ mod tests {
         for op in 0..3 {
             let fx = Fixture::new();
             let d = fx.open();
-            d.create_empty(id(0xcdef)).unwrap();
-            d.create_empty(id(1)).unwrap();
+            d.create_empty(id(0xcdef), DOMAIN).unwrap();
+            d.create_empty(id(1), DOMAIN).unwrap();
             d.write_at(id(1), 0, b"one", Steady).unwrap();
             d.sync_dirty().unwrap();
             shard_replaced_by_file(&fx);
@@ -911,7 +915,11 @@ mod tests {
                 _ => kind(d.remove(id(0xcdef), Steady)),
             };
             assert_ne!(e, ErrorKind::Corrupt, "op {op}");
-            assert_eq!(kind(d.create_empty(id(2))), ErrorKind::ReadOnly, "op {op}");
+            assert_eq!(
+                kind(d.create_empty(id(2), DOMAIN)),
+                ErrorKind::ReadOnly,
+                "op {op}"
+            );
             assert_eq!(kind(d.sync_dirty()), ErrorKind::ReadOnly, "op {op}");
             assert_eq!(d.read_at(id(1), 0, 9).unwrap(), b"one");
         }
@@ -923,7 +931,7 @@ mod tests {
         let d = fx.open();
         let ids = [1u64, 2, 0xcdef, 0x0123_4567_89ab_cdef, u64::MAX, 1 << 40];
         for n in ids {
-            d.create_empty(id(n)).unwrap();
+            d.create_empty(id(n), DOMAIN).unwrap();
             d.write_at(id(n), 0, &n.to_le_bytes(), Steady).unwrap();
         }
         d.sync_dirty().unwrap();
@@ -978,9 +986,12 @@ mod tests {
         symlink(&outside, fx.root.join("ab")).unwrap();
         let d = fx.open();
         // Low byte 0xab: the shard directory is the planted link.
-        assert_eq!(kind(d.create_empty(id(0xab))), ErrorKind::PermissionDenied);
+        assert_eq!(
+            kind(d.create_empty(id(0xab), DOMAIN)),
+            ErrorKind::PermissionDenied
+        );
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-        assert_eq!(kind(d.create_empty(id(1))), ErrorKind::ReadOnly);
+        assert_eq!(kind(d.create_empty(id(1), DOMAIN)), ErrorKind::ReadOnly);
     }
 
     #[test]
@@ -988,14 +999,14 @@ mod tests {
         let fx = Fixture::new();
         {
             let d = fx.open();
-            d.create_empty(id(10)).unwrap();
+            d.create_empty(id(10), DOMAIN).unwrap();
             d.write_at(id(10), 0, b"hello", Steady).unwrap();
             d.write_at(id(10), 4096, b"tail", Steady).unwrap();
-            d.create_empty(id(11)).unwrap();
+            d.create_empty(id(11), DOMAIN).unwrap();
             d.write_at(id(11), 0, b"gone", Steady).unwrap();
             d.sync_dirty().unwrap();
             d.remove(id(11), Steady).unwrap();
-            d.create_empty(id(0x1_0203)).unwrap();
+            d.create_empty(id(0x1_0203), DOMAIN).unwrap();
             d.truncate(id(0x1_0203), 9, Steady).unwrap();
             d.sync_dirty().unwrap();
             // A second sync with nothing dirty is fine.
@@ -1010,7 +1021,7 @@ mod tests {
         // A fresh store (new process) can keep writing and syncing: directories that exist from
         // before are noted as dirty again, which only costs an fsync.
         d.write_at(id(10), 0, b"HE", Steady).unwrap();
-        d.create_empty(id(12)).unwrap();
+        d.create_empty(id(12), DOMAIN).unwrap();
         d.sync_dirty().unwrap();
         assert_eq!(d.read_at(id(10), 0, 5).unwrap(), b"HEllo");
     }
@@ -1021,7 +1032,7 @@ mod tests {
         let d = fx.open();
         let n = u64::try_from(MAX_DIRTY_FILES).unwrap() * 2 + 10;
         for i in 1..=n {
-            d.create_empty(id(i)).unwrap();
+            d.create_empty(id(i), DOMAIN).unwrap();
             d.write_at(id(i), 0, &i.to_le_bytes(), Steady).unwrap();
             assert!(d.state.lock().unwrap().files.len() <= MAX_DIRTY_FILES);
         }
@@ -1037,16 +1048,16 @@ mod tests {
     fn a_failed_sync_fails_the_store_and_reads_keep_working() {
         let fx = Fixture::new();
         let d = fx.open();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         d.write_at(id(1), 0, b"one", Steady).unwrap();
         d.sync_dirty().unwrap();
         // The leaf shard directory of 0xcdef vanishes under the store: its directory sync fails.
-        d.create_empty(id(0xcdef)).unwrap();
+        d.create_empty(id(0xcdef), DOMAIN).unwrap();
         d.write_at(id(0xcdef), 0, b"two", Steady).unwrap();
         fs::rename(fx.root.join("ef/cd"), fx.root.join("ef/moved")).unwrap();
         assert!(d.sync_dirty().is_err());
         for e in [
-            kind(d.create_empty(id(2))),
+            kind(d.create_empty(id(2), DOMAIN)),
             kind(d.write_at(id(1), 0, b"x", Steady)),
             kind(d.write_at(id(1), 0, b"x", Recovery)),
             kind(d.truncate(id(1), 0, Steady)),
@@ -1074,7 +1085,7 @@ mod tests {
             kind(d.truncate(id(8), u64::MAX, Steady)),
             ErrorKind::InvalidArgument
         );
-        d.create_empty(id(8)).unwrap();
+        d.create_empty(id(8), DOMAIN).unwrap();
         d.sync_dirty().unwrap();
     }
 
@@ -1114,8 +1125,8 @@ mod tests {
                     seed,
                     step,
                     "create",
-                    sim.create_empty(who),
-                    native.create_empty(who),
+                    sim.create_empty(who, DOMAIN),
+                    native.create_empty(who, DOMAIN),
                 ),
                 3..=6 => {
                     let off = pick(&mut rng, 20_000);
