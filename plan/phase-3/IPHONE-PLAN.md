@@ -1,8 +1,8 @@
 # NeroFS on the iPhone: from a network drive to storage that feels built in
 
-> Document status: **Proposed**. Step 1 is built (`docs/SMB_BRIDGE.md`). Steps 2 to 7 are not started. This plan adds
-> to `PHASE-3-PROPOSAL.md` and does not change its order (ADR-0017). `docs/ROADMAP.md` puts mobile apps after
-> Phase 4; starting them earlier, as section 5 recommends, is the owner's decision.
+> Document status: direction **Accepted** (owner, 2026-12-22, R-3.0-2): the app is built after stage 3A, beside NFSv4.1. The
+> order of `PHASE-3-PROPOSAL.md` (ADR-0017) does not change. Step 1 is built (`docs/SMB_BRIDGE.md`), step 2 is done, step 3 is
+> drafted (`docs/adr/0018-sync-interface-for-the-iphone-app.md`, **Proposed**). Steps 4 to 7 are not started.
 > Marks: **[V]** read at the source by the author, partly through a page extraction tool · **[T]** tested in this
 > repository · **[J]** judgement.
 
@@ -46,14 +46,15 @@ Both belong in 3C's acceptance tests. The macOS client test of the bridge can be
 
 ## 3. What NeroFS must offer first: the sync interface
 
-One new listener type, HTTPS only, off by default, bound to zones like every listener (ADR-0008).
+One new listener type, HTTPS only, off by default, bound to zones like every listener (ADR-0008). This section gives the
+reasons; the design is ADR-0018 with `docs/api/sync-v1.yaml`, and it wins where the two differ.
 
 | Need | NeroFS today | To build |
 |---|---|---|
 | An id that survives rename and is never used again | **Has it**: inode ids are never reused (`crates/nerofs-vfs/src/model.rs`) | Expose it, signed like NFS handles |
 | A version of each file, to notice conflicts | **Partly**: one `change` counter per inode for content and attributes together | A second counter for content only. Changes the on-disk record, so it belongs in 3A.4, before the format promise, also if the interface comes later |
 | "What changed since my last visit?" | Missing. The journal has the facts and backlog item I-18 describes a feed | A bounded change list with an anchor. When the anchor is too old the server says so and the phone starts over, which the File Provider supports [V][2] |
-| Replace a file completely or not at all, only if nobody changed it | Atomic rename exists; the condition does not | `upload to a hidden file` + `replace if version is N`, in one journal record |
+| Replace a file completely or not at all, only if nobody changed it | Atomic rename exists; the condition does not | A staged file + `replace if version is N`, in one journal record that also keeps the item's id |
 | Range reads, listing in pages | Has both in the VFS | HTTP mapping |
 | Who is calling | NFS trusts the network | A device identity (below) |
 
@@ -102,9 +103,12 @@ It does not show how a real phone behaves: background time, memory limits and lo
 ## 5. Where it fits
 
 Step 2 is done, and step 3 touches no server code and can start now. Step 4 waits for stage 3A, because it needs the shared
-seam of 3A.5 and the format promise of 3A.4. It can then run **beside** NFSv4.1 (3B): it has its own listener and shares
-no lock state machine. That keeps "Linux first, then Windows" and brings the iPhone app forward from Phase 6.
+seam of 3A.5 and the format promise of 3A.4. It then runs **beside** NFSv4.1 (3B): it has its own listener and shares
+no lock state machine. The owner chose this on 2026-12-22 instead of Phase 6; "Linux first, then Windows" stays.
 The cost is review and lab time taken from 3B.
+
+**What 3A.4 must include for it:** a version counter for contents alone in the inode record, a random epoch
+of the dataset that every restore renews, and reserved key prefixes (ADR-0018).
 
 **A permanent home for the bridge.** The bridge must run on the machine that runs NeroFS, and that machine must stay on.
 A new small virtual machine is the owner's choice. Suggested [J]: Ubuntu 24.04, 2 CPU cores, 2 GB of memory, 16 GB for the
