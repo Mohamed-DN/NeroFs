@@ -546,13 +546,16 @@ where
         let crypto = self.inner.crypto.as_deref();
         // Both refusals come before the append: nothing is logged and nothing changes.
         let record = self.count_against_quota(record)?;
-        let (kind, payload) = record::encode(&record, crypto)?;
+        // The mutation lock makes this the only appender, so the next LSN is known before the
+        // payload is sealed for it; `append_at` refuses the record if that ever fails to hold.
+        let next = Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1));
+        let (kind, payload) = record::encode(&record, next, crypto)?;
         let bytes = charged(&record, payload.len());
         self.admit_space(&record, bytes)?;
         let lsn = match self
             .inner
             .journal
-            .append(kind, &payload, Durability::Volatile)
+            .append_at(next, kind, &payload, Durability::Volatile)
         {
             Ok(lsn) => lsn,
             Err(e) => {

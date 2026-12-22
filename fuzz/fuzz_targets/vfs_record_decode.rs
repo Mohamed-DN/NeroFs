@@ -18,8 +18,11 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use nerofs_core::id::Lsn;
 use nerofs_metadata::schema::{CookieEntry, Dirent, FormatRecord, InodeRecord};
 use nerofs_vfs::record::{decode, effects, encode};
+
+const LSN: Lsn = Lsn::new(7);
 
 fn schema(selector: u8, bytes: &[u8]) {
     match selector {
@@ -66,9 +69,9 @@ fuzz_target!(|data: &[u8]| {
     } else {
         tail.to_vec()
     };
-    if let Ok(record) = decode(kind, &payload, None) {
+    if let Ok(record) = decode(kind, &payload, LSN, None) {
         let _ = effects(&record);
-        let encoded = encode(&record, None);
+        let encoded = encode(&record, LSN, None);
         assert!(encoded.is_ok());
         if let Ok((k, again)) = encoded {
             assert_eq!(k, kind);

@@ -149,7 +149,7 @@ impl Reader<'_> {
         let mut entries = Vec::new();
         for (k, val) in rows.into_iter().take(take) {
             let (_, cookie) = parse_cookie_key(&k)?;
-            let e = decode_cookie_entry(&val, dir, d.domain_id, self.crypto)?;
+            let e = decode_cookie_entry(&val, dir, cookie, d.domain_id, self.crypto)?;
             entries.push(DirEntry {
                 name: e.name,
                 ino: e.child,

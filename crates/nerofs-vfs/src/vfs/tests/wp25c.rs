@@ -1395,8 +1395,8 @@ fn preconditions_refuse_records_that_do_not_fit() {
     let r = s.engine.inner.read().unwrap();
     let check = |rec: &Record, lsn: u64| {
         // What is logged must also survive the codec.
-        let (k, p) = record::encode(rec, None).unwrap();
-        assert_eq!(record::decode(k, &p, None).unwrap(), *rec);
+        let (k, p) = record::encode(rec, Lsn::new(lsn), None).unwrap();
+        assert_eq!(record::decode(k, &p, Lsn::new(lsn), None).unwrap(), *rec);
         check_preconditions(&r, rec, Lsn::new(lsn), None)
     };
     let next = SnapshotRecord {

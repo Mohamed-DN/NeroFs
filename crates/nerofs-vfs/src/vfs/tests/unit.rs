@@ -932,7 +932,7 @@ fn recovery_refuses_unknown_payloads_and_bad_records() {
     // A well-formed record that violates a precondition: refused with Corrupt.
     let (s, v) = fresh();
     v.close().unwrap();
-    let (k, payload) = record::encode(&create_under(id(77)), None).unwrap();
+    let (k, payload) = record::encode(&create_under(id(77)), Lsn::new(1), None).unwrap();
     append_raw(&s, k, &payload);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::Corrupt);
     // Minor-5: the violating record's data effect (create the child file) never ran.
@@ -1157,7 +1157,7 @@ fn a_replayed_init_is_checked_before_anything_is_written() {
         root_inode: root_image(),
         limit: 2,
     };
-    let (k, payload) = record::encode(&init, None).unwrap();
+    let (k, payload) = record::encode(&init, Lsn::new(1), None).unwrap();
     append_raw(&s, k, &payload);
     let v = s.open(manual_options()).unwrap();
     assert_eq!(v.failures(), vec![FailureCause::ReadOnlyFormat]);
@@ -1177,7 +1177,7 @@ fn a_replayed_init_is_checked_before_anything_is_written() {
         root_inode: root_image(),
         limit: 2,
     };
-    let (k, payload) = record::encode(&init, None).unwrap();
+    let (k, payload) = record::encode(&init, Lsn::new(1), None).unwrap();
     append_raw(&s, k, &payload);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::Corrupt);
     assert_eq!(

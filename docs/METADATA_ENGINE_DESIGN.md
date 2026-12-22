@@ -74,7 +74,7 @@ there is no in-place upgrade (`Q2-15`).
 | `I` | `ino[8]` | `InodeRecord` v2 (121-byte fixed header + optional target / create verifier / label) | Active (v2) |
 | `D` | `parent[8]` ‖ `name` (plain) or `BLAKE3-keyed(K_d.name, name)[32]` (encrypted) | `Dirent` (17 bytes: `child[8]`, `type[1]`, `cookie[8]`) or `EncryptedDirent` (`child[8]`, `type[1]`, `cookie[8]`, `NFDV` name envelope) | Active (v2) |
 | `R` | `parent[8]` ‖ `cookie[8]` | `CookieEntry` (`child[8]`, `type[1]`, plain `name`) or `EncryptedCookieEntry` (`child[8]`, `type[1]`, `NFDV` name envelope); drives `readdir` in cookie order (`PC-4`) | Active (v2) |
-| `C` | `parent[8]` ‖ `casefold(name)` or keyed hash `[32]` | canonical name bytes / envelope (for case-insensitive lookup) | Active (WP-2.4b) |
+| `C` | `parent[8]` ‖ `casefold(name)` or keyed hash `[32]` | canonical name bytes, or an `NFDV` name envelope sealed for this row (for case-insensitive lookup) | Active (WP-2.4b) |
 | `X` | `ino[8]` ‖ `ns[1]` ‖ `name` or keyed hash `[32]` | xattr value (bounded per inode) | Active (WP-2.4a) |
 | `A` | `ino[8]` | ACL v1 (NFSv4 ACE list, ≤ 128 ACEs, `crates/nerofs-metadata/src/acl.rs`), sealed as `NFMV` on encrypted datasets; the first row sets `INCOMPAT_ACL = 1 << 3` in `F` | Active (WP-2.4c) |
 | `M` | `ino[8]` ‖ `offset[8]` | chunk locator list (Virtual Object Mode manifest segment) | Reserved (WP-2.1c) |
@@ -116,13 +116,21 @@ set), 8-byte create verifier (`FLAG_VERIFIER`), and optional I-29 label (`FLAG_L
   `magic "NFMV"(4) | ver=1(1) | alg=1(1) | reserved=0(2) | salt[32] | ciphertext || tag[16]`.
   Key and nonce are derived via `derive_labeled_aead(&K_ds.metadata, &salt, b"nerofs-meta-val-v2")`
   (AES-256-GCM / HKDF-SHA256). AAD = `header[40] || dataset_id[16] || kv_key`.
-- **`NFDV` (domain name and symlink AEAD envelope, `Q2-02`, `ADR-0014` D6)**:
-  `magic "NFDV"(4) | ver=1(1) | alg=1(1) | pad_bucket(1) | reserved=0(1) | key_epoch(4) | salt[32] | ciphertext || tag[16]`.
+- **`NFDV` (domain name and symlink AEAD envelope, `Q2-02`, `ADR-0014` D6 and addendum A1)**:
+  `magic "NFDV"(4) | ver=2(1) | alg=1(1) | pad_bucket(1) | reserved=0(1) | key_epoch(4) | salt[32] | ciphertext || tag[16]`.
   AAD = `header[44] || dataset_id[16] || domain_id[16] || context_bytes`.
   - Directory names use `K_d.name`, `pad_bucket = 32` (`u16` length prefix + name + zero-padding to
-    a multiple of 32 bytes; non-zero or non-minimal padding is rejected as `Corrupt`), and
-    `context = parent_ino_be[8]`.
+    a multiple of 32 bytes; non-zero or non-minimal padding is rejected as `Corrupt`). Their
+    context names the place of the envelope (integers big-endian):
+    - `D` row and its `R` row, which share one envelope:
+      `'D' | parent(8) | child(8) | type(1) | cookie(8)`;
+    - `C` row: the whole row key, `'C' | parent(8) | keyed_hash(32)`;
+    - name inside a journal record: `'J' | parent(8)`.
+  - A lookup opens the name envelope of the `D` row and compares the name with the requested one;
+    `readdir`, scans and index rebuilds open the `R` row with the cookie of its key. A row whose
+    child, type, cookie or key changed is `Corrupt`.
   - Symlink targets use `K_d.data`, `pad_bucket = 0` (exact bytes), and `context = ino_be[8]`.
+  - Version 1 bound a directory name to its parent only. It is refused with `UnsupportedFormat`.
 - Encrypted `D` keys store `BLAKE3-keyed(K_d.name, name)[32]`. Readdir scans `R‖parent` in cookie
   order (the post-image `change` of the parent plus one, minimum 3), so cursors remain stable under
   concurrent mutation even when directory keys are keyed hashes (`PC-4`).

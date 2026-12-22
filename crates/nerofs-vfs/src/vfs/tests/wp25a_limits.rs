@@ -568,7 +568,10 @@ fn records_that_miscount_are_refused() {
     unsorted.swap(0, 1);
     let twice = vec![rows[0], rows[0]];
     for rows in [unsorted, twice] {
-        assert_eq!(kind(record::encode(&with(rows), None)), ErrorKind::Corrupt);
+        assert_eq!(
+            kind(record::encode(&with(rows), Lsn::new(1), None)),
+            ErrorKind::Corrupt
+        );
     }
 
     // A record that changes no counter must not be wrapped.
