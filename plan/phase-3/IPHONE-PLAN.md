@@ -90,7 +90,8 @@ review [V][13]. The App Store is a later, separate decision.
 **Step 2 is done (2026-12-22).** `spikes/s10-ios-file-provider` ran on GitHub's `macos-26` machine in an iOS 26.2 simulator
 ([run 51118584821](https://github.com/Mohamed-DN/NeroFs/actions/runs/51118584821), commit `21d59ac`): 8 of 8 checks passed. The system listed the provider's files, downloaded one
 on demand, uploaded a new and a changed one, fetched a change made on the server after a signal, and renamed and deleted.
-What it taught:
+The same code passed again at `979111d` and failed once at `0f02ca4`: a new file was not uploaded within the 40 seconds the
+test allowed. The system chooses the moment of an upload, so the app must show what still waits. What else it taught:
 
 - A new provider is off until the person switches it on in Files. The app must explain that step. In the simulator the
   entitlement `com.apple.developer.fileprovider.testing-mode` does it.

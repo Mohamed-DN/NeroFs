@@ -11,7 +11,8 @@ func say(_ s: String) { print("SPIKE " + s); fflush(stdout) }
 
 struct Wrong: Error, CustomStringConvertible { let description: String }
 
-func until(_ what: String, seconds: Double = 40, _ ok: () async throws -> Bool) async throws {
+// The system chooses the moment of each upload; on a busy test machine that took longer than 40 seconds.
+func until(_ what: String, seconds: Double = 150, _ ok: () async throws -> Bool) async throws {
     let end = Date().addingTimeInterval(seconds)
     var last: Error?
     while Date() < end {
@@ -50,7 +51,8 @@ func coordinatedWrite(_ url: URL, _ options: NSFileCoordinator.WritingOptions, _
 func checks() async {
     var failed = 0
     func check(_ name: String, _ work: () async throws -> Void) async {
-        do { try await work(); say("ok   \(name)") } catch { failed += 1; say("FAIL \(name): \(error)") }
+        let start = Date()
+        do { try await work(); say("ok   \(name) (\(Int(Date().timeIntervalSince(start))) s)") } catch { failed += 1; say("FAIL \(name): \(error)") }
     }
     let domain = NSFileProviderDomain(identifier: .init("spike"), displayName: "Spike")
     // A new provider is off until the person switches it on in the Files app. This test permission does it.

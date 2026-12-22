@@ -25,14 +25,14 @@ python3 server.py > server.log 2>&1 &
 trap 'kill %1' EXIT
 xcrun simctl install "$device" "$app"
 xcrun simctl launch --console-pty "$device" org.nerofs.spike > app.log 2>&1 &
-for _ in $(seq 240); do
+for _ in $(seq 900); do
     grep -q 'SPIKE done' app.log && break
     sleep 1
 done
 xcrun simctl spawn "$device" pluginkit -m -v -p com.apple.fileprovider-nonui || true
 grep SPIKE app.log || tail -n 40 app.log
 xcrun simctl io "$device" screenshot screen.png || true
-echo '--- requests the system made'; grep -c . server.log || true; tail -n 25 server.log
-xcrun simctl spawn "$device" log show --last 5m --style compact \
+echo '--- requests the system made'; grep -c . server.log || true; grep -v 'GET /tree' server.log | tail -n 40
+xcrun simctl spawn "$device" log show --last 15m --style compact \
     --predicate 'process == "Provider" OR (process IN {"fileproviderd", "pkd"} AND messageType == error)' 2>/dev/null | cut -c1-600 | tail -n 60 || true
 grep -q 'SPIKE done, 0 failed' app.log
