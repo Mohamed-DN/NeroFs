@@ -7,10 +7,11 @@ versions to patch. What the current code protects against, and what it does not,
 
 ## Reporting a vulnerability
 
-- Do not open a public issue for a suspected vulnerability.
-- **The private channel is not open yet** (tracked in `docs/BACKLOG.md` as B-OWN-18). Until it is,
-  open an issue that says only that you have a security report and need a private contact. Do not
-  put any detail of the problem in it.
+- Do not describe a suspected vulnerability in a public issue.
+- Report it privately on GitHub: [**Report a vulnerability**](https://github.com/Mohamed-DN/NeroFs/security/advisories/new)
+  (the button is on the repository's Security tab). Only the maintainers see it.
+- If GitHub does not offer that page, open an issue that says only that you have a security report
+  and need a private contact.
 - Include affected version, configuration, protocol, reproduction steps and impact.
 
 ## Our commitments (from the first public release)

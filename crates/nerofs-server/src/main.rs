@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES};
-use nerofs_server::{HandlerRegistry, NfsStack, Server, ServerOptions, check_datasets, log_filter};
+use nerofs_server::{
+    HandlerRegistry, NfsStack, Server, ServerOptions, check_datasets, log_filter, verify_datasets,
+};
 
 /// Exit status for an invalid config or a server that could not start.
 const EXIT_FAILURE: u8 = 1;
@@ -26,11 +28,13 @@ const EXIT_USAGE: u8 = 2;
 const USAGE: &str = "\
 Usage: nerofs-server serve --config <PATH>
        nerofs-server check --config <PATH>
+       nerofs-server verify --config <PATH>
        nerofs-server --version | --help
 
 Commands:
   serve          Start the server: open the configured listeners and run until SIGTERM
   check          Validate the configuration file and exit
+  verify         Open every dataset of a stopped server and check that no file lost its data
 
 Options:
   --config <PATH>  Configuration file (docs/CONFIGURATION.md)
@@ -48,6 +52,7 @@ enum Command {
     Help,
     Serve(PathBuf),
     Check(PathBuf),
+    Verify(PathBuf),
     Invalid(String),
 }
 
@@ -60,17 +65,21 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Command {
         ["-h" | "--help"] => Command::Help,
         ["serve", "--config", path] => Command::Serve(PathBuf::from(path)),
         ["check", "--config", path] => Command::Check(PathBuf::from(path)),
+        ["verify", "--config", path] => Command::Verify(PathBuf::from(path)),
         ["--config", ..] => {
             Command::Invalid("use `serve --config <PATH>` to start the server".to_owned())
         }
-        ["serve" | "check", "--config"] => Command::Invalid("--config requires a path".to_owned()),
+        ["serve" | "check" | "verify", "--config"] => {
+            Command::Invalid("--config requires a path".to_owned())
+        }
         ["serve"] => Command::Invalid("serve requires --config <PATH>".to_owned()),
         ["check"] => Command::Invalid("check requires --config <PATH>".to_owned()),
+        ["verify"] => Command::Invalid("verify requires --config <PATH>".to_owned()),
         ["-V" | "--version" | "-h" | "--help", extra, ..]
-        | ["serve" | "check", "--config", _, extra, ..] => {
+        | ["serve" | "check" | "verify", "--config", _, extra, ..] => {
             Command::Invalid(format!("unexpected argument: {extra}"))
         }
-        ["serve" | "check", other, ..] | [other, ..] => {
+        ["serve" | "check" | "verify", other, ..] | [other, ..] => {
             Command::Invalid(format!("unknown argument: {other}"))
         }
     }
@@ -235,6 +244,37 @@ fn check(path: &Path) -> ExitCode {
     }
 }
 
+fn verify(path: &Path) -> ExitCode {
+    let reports = load_config(path).and_then(|config| {
+        init_logging(&config.log)?;
+        verify_datasets(&config).map_err(|e| e.to_string())
+    });
+    match reports {
+        Ok(reports) => {
+            let mut damaged = 0;
+            for r in &reports {
+                damaged += r.damaged;
+                for line in &r.listed {
+                    eprintln!("dataset \"{}\": damaged: {line}", r.dataset);
+                }
+                println!(
+                    "dataset \"{}\": {} files checked, {} damaged",
+                    r.dataset, r.files, r.damaged
+                );
+            }
+            if damaged == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EXIT_FAILURE)
+            }
+        }
+        Err(message) => {
+            eprintln!("nerofs-server: {message}");
+            ExitCode::from(EXIT_FAILURE)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let command = match std::env::args_os()
         .skip(1)
@@ -258,6 +298,7 @@ fn main() -> ExitCode {
         }
         Command::Serve(path) => serve(&path),
         Command::Check(path) => check(&path),
+        Command::Verify(path) => verify(&path),
         Command::Invalid(message) => {
             eprintln!("nerofs-server: {message}\n\n{USAGE}");
             ExitCode::from(EXIT_USAGE)
@@ -305,6 +346,10 @@ mod tests {
             parse(args(&["check", "--config", "a.toml"])),
             Command::Check(PathBuf::from("a.toml"))
         );
+        assert_eq!(
+            parse(args(&["verify", "--config", "a.toml"])),
+            Command::Verify(PathBuf::from("a.toml"))
+        );
     }
 
     #[test]
@@ -315,6 +360,7 @@ mod tests {
         assert_eq!(invalid(&["check", "--config"]), "--config requires a path");
         assert_eq!(invalid(&["serve"]), "serve requires --config <PATH>");
         assert_eq!(invalid(&["check"]), "check requires --config <PATH>");
+        assert_eq!(invalid(&["verify"]), "verify requires --config <PATH>");
         assert_eq!(invalid(&["check", "a.toml"]), "unknown argument: a.toml");
         assert_eq!(invalid(&["serve", "a.toml"]), "unknown argument: a.toml");
         assert_eq!(

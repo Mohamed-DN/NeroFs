@@ -10,7 +10,7 @@ if [ "$1" = configure ]; then
         systemctl daemon-reload
         # Never restarted here: the operator takes a backup first (docs/OPERATIONS.md, Upgrade).
         if systemctl is-active --quiet nerofs.service; then
-            echo "nerofs: the old version is still running; run 'systemctl restart nerofs' when your backup is done."
+            echo "nerofs: the old version is still running. Without a backup made before this upgrade, make one now with 'nerofs-backup create'; then run 'systemctl restart nerofs'."
         fi
     fi
     if [ -z "$2" ]; then

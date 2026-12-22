@@ -378,6 +378,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     systemd unit, `nerofs` service user, license texts of all linked crates.
   - `nerofs-backup`: offline `create`, `verify`, `drill` and `restore` of whole datasets. It refuses a
     dataset that a server has open, one with settings it does not know, and a target that is not empty.
+  - `nerofs-server verify --config <path>`: opens the datasets of a stopped server and names every file
+    whose data is missing or short. The drill uses it, so a backup of an empty data directory fails.
   - `.github/workflows/package.yml`: builds the package and tests install, NFS service, crash,
     backup, restore, upgrade and removal on a clean host; a version tag prepares a draft release.
   - New `docs/OPERATIONS.md`. Corrected `README.md` (NFSv3 exists; files are stored under numbers and

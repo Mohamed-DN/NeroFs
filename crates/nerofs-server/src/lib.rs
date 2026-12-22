@@ -25,6 +25,7 @@ mod datasets;
 mod logging;
 mod nfs_stack;
 mod server;
+mod verify;
 
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
@@ -35,3 +36,4 @@ pub use nfs_stack::{NfsHandler, NfsStack};
 pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,
 };
+pub use verify::{VerifyReport, verify_datasets};

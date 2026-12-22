@@ -8,6 +8,8 @@
 # It installs and purges packages and writes to /etc/nerofs and /var/lib/nerofs, so run it as root
 # on a machine you can throw away. It refuses to start where NeroFS is already present.
 # Usage: packaging/test/package-test.sh PACKAGE.deb NEWER_PACKAGE.deb
+# Scripts for `client bash -c` are single-quoted on purpose: $1 belongs to the inner shell.
+# shellcheck disable=SC2016
 set -euo pipefail
 
 if (( $# != 2 )) || (( EUID != 0 )); then
@@ -162,7 +164,7 @@ refused "is open in a running server" nerofs-backup create --to "$work/backups"
 ok "refuses to copy a dataset that is in use"
 output="$(nerofs-backup create --to "$work/backups" --service nerofs)"
 printf '%s\n' "$output"
-backup="$(tail -n 1 <<< "$output")"
+backup="$(grep "^$work/backups/" <<< "$output")"
 wait_ready
 same_tree first
 nerofs-backup verify --from "$backup"
@@ -171,6 +173,50 @@ nerofs-backup drill --from "$backup" --workdir "$work"
 (( $(stat -c '%b * %B' "$backup/main.data.tar") < 500 * 1024 * 1024 )) || die "holes were not kept"
 ok "a backup with --service verifies, passes the drill and leaves the service running"
 
+step "an interrupted backup"
+# A slow tar keeps the copy running while it is interrupted.
+mkdir "$work/slow"
+printf '#!/bin/sh\nsleep 5\nexec /usr/bin/tar "$@"\n' > "$work/slow/tar"
+chmod +x "$work/slow/tar"
+mkdir "$work/interrupted"
+PATH="$work/slow:$PATH" nerofs-backup create --to "$work/interrupted" --service nerofs &
+tool=$!
+for (( i = 0; i < 100; i++ )); do
+    if systemctl is-active --quiet nerofs; then sleep 0.2; else break; fi
+done
+kill -HUP "$tool"
+if wait "$tool"; then die "an interrupted backup reported success"; fi
+wait_ready
+[[ -z "$(ls -A "$work/interrupted")" ]] || die "an interrupted backup left files behind"
+ok "a hang-up during the copy starts the service again and leaves no partial copy"
+nerofs-backup create --to "$work/interrupted" --service nerofs | head -n 1
+wait_ready
+nerofs-backup verify --from "$work"/interrupted/nerofs-*
+ok "a closed pipe neither stops the backup nor leaves the service down"
+
+step "a dataset that lost data"
+systemctl stop nerofs
+cp -a /var/lib/nerofs "$work/complete"
+victim="$(find /var/lib/nerofs/data/main -type f -size +1M | head -n 1)"
+rm "$victim"
+if runuser -u nerofs -- nerofs-server verify --config /etc/nerofs/nerofs.toml; then
+    die "verify missed a deleted data file"
+fi
+mkdir "$work/incomplete"
+nerofs-backup create --to "$work/incomplete"
+refused "DRILL FAILED" nerofs-backup drill --from "$work"/incomplete/nerofs-*
+rm -r /var/lib/nerofs/data/main/*
+rm -r "$work"/incomplete/*
+nerofs-backup create --to "$work/incomplete"
+refused "DRILL FAILED" nerofs-backup drill --from "$work"/incomplete/nerofs-*
+rm -r /var/lib/nerofs
+mv "$work/complete" /var/lib/nerofs
+runuser -u nerofs -- nerofs-server verify --config /etc/nerofs/nerofs.toml
+systemctl start nerofs
+wait_ready
+same_tree first
+ok "the drill fails when one data file, or all of them, are missing"
+
 step "backup of a crashed server"
 mount_share
 client bash -euc 'cd "$1"; echo later > later.txt; rm many/5; mv empty docs/empty; sync' _ "$mnt"
@@ -178,7 +224,7 @@ snapshot > "$work/second"
 umount "$mnt"
 systemctl kill --signal=KILL nerofs
 systemctl stop nerofs
-crashed="$(nerofs-backup create --to "$work/backups" | tail -n 1)"
+crashed="$(nerofs-backup create --to "$work/backups" | grep "^$work/backups/")"
 nerofs-backup drill --from "$crashed" --workdir "$work"
 ok "a dataset that needs journal recovery can be backed up"
 
@@ -221,7 +267,7 @@ grep -q '^name = "share"$' /etc/nerofs/nerofs.toml || die "the upgrade lost the 
 systemctl restart nerofs
 wait_ready
 same_tree first
-ok "an upgrade keeps the configuration and leaves the restart to the operator"
+ok "a package upgrade keeps the configuration and leaves the restart to the operator (same server code)"
 
 step "remove and purge"
 apt-get remove -y nerofs

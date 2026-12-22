@@ -26,8 +26,9 @@ Read next: [`USER_GUIDE.md`](USER_GUIDE.md) for mounting and daily use,
 - A local disk for the datasets. For real use give the journal, the metadata and the data a disk
   each (section 5.2).
 - A second disk or another machine for backups.
-- Clients on a network you control. NFSv3 has no passwords and no encryption: any machine in a
-  trusted zone can claim to be any user ([security notes](USER_GUIDE.md#9-security-notes)).
+- Clients on a network you control. NFSv3 has no passwords and nothing is encrypted on the wire: any
+  machine in a trusted zone, and any program on it, can claim to be any user
+  ([security notes](USER_GUIDE.md#9-security-notes)). Files are stored unencrypted.
 
 ## 2. Get a package
 
@@ -160,25 +161,39 @@ it stops trying, and `systemctl reset-failed nerofs` lets you start again.
 
 ### 5.2 Datasets on their own disks
 
-Mount the disks at `/var/lib/nerofs/journal`, `/var/lib/nerofs/metadata` and `/var/lib/nerofs/data`
-(ext4 or XFS), and keep the datasets one level below, as in section 4. The service waits for these
-mounts. The mounted directories must let `nerofs` in:
+List the disks in `/etc/fstab`, mounted at `/var/lib/nerofs/journal`, `/var/lib/nerofs/metadata` and `/var/lib/nerofs/data`
+(ext4 or XFS), and keep the datasets one level below, as in section 4. The service waits for mounts
+that are in `/etc/fstab` and does not start without them. **It cannot know about a disk you mount by
+hand:** it would start on the empty directory below and create new, empty datasets there. The
+mounted directories must let `nerofs` in:
 
 ```sh
 sudo chown nerofs: /var/lib/nerofs/{journal,metadata,data}
 sudo chmod 700 /var/lib/nerofs/{journal,metadata,data}
 ```
 
-For any other location, allow it in the service's sandbox with `sudo systemctl edit nerofs`:
+For any other location, allow it in the service's sandbox and wait for its disk, with
+`sudo systemctl edit nerofs`:
 
 ```ini
+[Unit]
+RequiresMountsFor=/srv/nerofs
+
 [Service]
 ReadWritePaths=/srv/nerofs
 ```
 
 Paths below `/home` do not work: the service cannot see them.
 
-### 5.3 Port 111
+### 5.3 Watch the free space
+
+There are no quotas yet, and any client that may write can fill a disk. When the data disk is full,
+the dataset stops serving, reads included, and the server may not start again until there is room:
+you cannot delete files through NFS to get out of it. Enlarge the file system, or free space that is
+not NeroFS's. Alert on free space for all three directories; `df` on a client shows the data disk
+only.
+
+### 5.4 Port 111
 
 Only the optional `rpcbind` listener needs a privileged port. Allow it the same way:
 
@@ -200,7 +215,7 @@ sudo nerofs-backup create --to /mnt/backup --service nerofs
 
 It stops the service, copies every configured dataset and the configuration file into a new
 directory such as `/mnt/backup/nerofs-20260101T020000Z`, and starts the service again, also when
-the copy fails. **The share is unavailable during the copy**, so its length is how long it takes to
+the copy fails or your session is cut off. **The share is unavailable during the copy**, so its length is how long it takes to
 read all your data once. There is no backup without a stop yet.
 
 Without `--service` the tool never stops anything: it refuses a dataset that a server has open.
@@ -216,9 +231,15 @@ sudo nerofs-backup drill --from /mnt/backup/nerofs-20260101T020000Z --workdir /m
 ```
 
 The drill checks all checksums, restores into a temporary directory below `--workdir` (which needs
-room for a full copy), starts a server there that listens on nothing, waits until every dataset has
-opened, and removes the copy. It does not compare the files with the originals. `nerofs-backup
-verify --from ...` checks only the checksums.
+room for a full copy and must be reachable by the user `nerofs`), opens every dataset there, checks
+that every file still has its data to the end, and removes the copy. **Never delete older backups
+before the newest one has passed its drill:** `create` copies a dataset as it is, also one that has
+already lost files, for example because the data disk was not mounted. The drill cannot find bytes
+that changed on the disk before the backup; NeroFS does not checksum file contents in this mode.
+`nerofs-backup verify --from ...` checks only the checksums of the copy.
+
+To run the same check on the live dataset, stop the service and run
+`sudo -u nerofs nerofs-server verify --config /etc/nerofs/nerofs.toml`.
 
 The tool refuses a dataset with configuration keys it does not know, because part of such a dataset
 could be somewhere it does not look.

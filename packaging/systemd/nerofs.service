@@ -29,6 +29,8 @@ RestartSec=5s
 TimeoutStopSec=120s
 # Files written since the last sync stay open (up to 512 per dataset), next to client connections.
 LimitNOFILE=65536
+# Memory holds the keys that sign file handles.
+LimitCORE=0
 UMask=0077
 
 # /var/lib/nerofs is created on the first start and is the only writable place. For datasets

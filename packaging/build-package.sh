@@ -49,6 +49,7 @@ install -D -m 0755 "$root/packaging/nerofs-backup.py" "$tree/usr/sbin/nerofs-bac
 install -D -m 0644 "$root/packaging/systemd/nerofs.service" "$tree/usr/lib/systemd/system/nerofs.service"
 install -D -m 0644 "$root/packaging/sysusers.d/nerofs.conf" "$tree/usr/lib/sysusers.d/nerofs.conf"
 install -D -m 0644 "$root/config/nerofs.example.toml" "$tree/etc/nerofs/nerofs.toml"
+install -D -m 0644 "$root/packaging/needrestart.conf" "$tree/etc/needrestart/conf.d/nerofs.conf"
 doc="$tree/usr/share/doc/nerofs"
 install -d "$doc"
 install -m 0644 "$root/docs/OPERATIONS.md" "$root/docs/USER_GUIDE.md" "$root/docs/CONFIGURATION.md" \

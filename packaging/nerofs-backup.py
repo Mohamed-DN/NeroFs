@@ -9,14 +9,14 @@ This tool copies the three while the server is stopped, so they belong to the sa
 
   nerofs-backup create  --to DIR [--config FILE] [--service UNIT]
   nerofs-backup verify  --from BACKUP
-  nerofs-backup drill   --from BACKUP [--workdir DIR] [--server PATH]
+  nerofs-backup drill   --from BACKUP [--workdir DIR] [--server PATH] [--owner USER]
   nerofs-backup restore --from BACKUP [--config FILE] [--dataset NAME] [--owner USER]
 
 create   writes a new directory below DIR. With --service it stops that systemd unit first and
          starts it again afterwards, also when the backup fails.
 verify   checks every archive against the checksums in the backup.
-drill    restores into a scratch directory, starts a server on it that listens on nothing, waits
-         until every dataset has opened, and stops it.
+drill    restores into a scratch directory and runs `nerofs-server verify` on it: every dataset
+         must open, and every file in the metadata must have its data.
 restore  fills the dataset directories named in the configuration. They must be missing or empty:
          this tool never deletes or overwrites a dataset.
 """
@@ -35,7 +35,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
+import time
 import tomllib
 from pathlib import Path
 
@@ -58,8 +58,19 @@ class Failure(Exception):
     """A problem the operator has to solve; printed without a traceback."""
 
 
+STOP_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+
+
+def show(text):
+    """Prints a line. A closed terminal or pipe must never stop a backup half way."""
+    try:
+        print(text, flush=True)
+    except OSError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
 def say(text):
-    print(f"nerofs-backup: {text}", flush=True)
+    show(f"nerofs-backup: {text}")
 
 
 def load_config(path):
@@ -166,11 +177,11 @@ def stopped_service(unit):
     if unit is None:
         yield problems
         return
-    show = subprocess.run(
+    properties = subprocess.run(
         ["systemctl", "show", "--property=LoadState,ActiveState", unit],
         capture_output=True, text=True, check=False,
     ).stdout
-    state = dict(line.split("=", 1) for line in show.splitlines())
+    state = dict(line.split("=", 1) for line in properties.splitlines())
     if state.get("LoadState") != "loaded":
         raise Failure(f"{unit}: no such systemd unit")
     # Anything but these two is running or about to run (a crashed server waits in "activating").
@@ -183,8 +194,17 @@ def stopped_service(unit):
         yield problems
     finally:
         if restart:
-            say(f"starting {unit}")
-            if subprocess.run(["systemctl", "start", unit], check=False).returncode != 0:
+            # Nothing may come before the start or interrupt it: not a hang-up, not a full pipe.
+            handlers = {s: signal.signal(s, signal.SIG_IGN) for s in STOP_SIGNALS}
+            started = subprocess.run(["systemctl", "start", unit], check=False).returncode == 0
+            say(f"started {unit}")
+            # The unit counts as started before the datasets are open; one that cannot open ends
+            # the server at once.
+            time.sleep(3)
+            active = subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False)
+            for s, handler in handlers.items():
+                signal.signal(s, handler)
+            if not started or active.returncode != 0:
                 problems.append(f"{unit} did not start again: check 'systemctl status {unit}'")
                 say(problems[-1])
 
@@ -236,7 +256,8 @@ def create(args):
         shutil.rmtree(partial, ignore_errors=True)
         raise
     say("done; the backup is in:")
-    print(final)
+    show(final)
+    say("run 'nerofs-backup drill' on it before you rely on it")
     if problems:
         raise Failure(problems[0])
 
@@ -279,6 +300,23 @@ def make_parents(directory, owner):
             os.chown(p, *owner)
 
 
+def owner_ids(name):
+    """The user and group the server runs as; only root can act for another user."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        user = pwd.getpwnam(name)
+    except KeyError as e:
+        raise Failure(f"no user \"{name}\"; name the user that runs the server with --owner") from e
+    return (user.pw_uid, user.pw_gid)
+
+
+def run_as(owner):
+    if owner is None:
+        return {}
+    return {"user": owner[0], "group": owner[1], "extra_groups": [], "cwd": "/"}
+
+
 def restore_into(source, datasets, owner):
     """Extracts the datasets next to their targets, then moves them into place."""
     moves = []
@@ -300,18 +338,18 @@ def restore_into(source, datasets, owner):
             say(f"restoring {target}")
             make_parents(target, owner)
             staging.mkdir(mode=0o700)
+            if owner is not None:
+                os.chown(staging, *owner, follow_symlinks=False)
+            # Unpacked as the user the files will belong to, never as root in that user's directory.
             command = [
                 "tar", "--extract", "--preserve-permissions", "--no-same-owner",
-                "--directory", str(staging), "--file", str(tarball),
+                "--directory", str(staging), "--file=-",
             ]
-            if subprocess.run(command, check=False).returncode != 0:
-                raise Failure(f"cannot extract {tarball}")
-            if owner is not None:
-                os.chown(staging, *owner)
-                for base, dirs, files in os.walk(staging):
-                    for name in dirs + files:
-                        os.chown(os.path.join(base, name), *owner, follow_symlinks=False)
-        os.sync()
+            with open(tarball, "rb") as f:
+                if subprocess.run(command, stdin=f, check=False, **run_as(owner)).returncode != 0:
+                    raise Failure(f"cannot extract {tarball}")
+            if subprocess.run(["sync", "--file-system", str(staging)], check=False).returncode != 0:
+                raise Failure(f"cannot write {target} to disk")
     except BaseException:
         for _, staging, _ in moves:
             shutil.rmtree(staging, ignore_errors=True)
@@ -327,13 +365,7 @@ def restore(args):
         datasets = [d for d in datasets if d["name"] == args.dataset]
         if not datasets:
             raise Failure(f"{args.config}: no dataset \"{args.dataset}\"")
-    owner = None
-    if os.geteuid() == 0:
-        try:
-            user = pwd.getpwnam(args.owner)
-        except KeyError as e:
-            raise Failure(f"no user \"{args.owner}\"; name the user that runs the server with --owner") from e
-        owner = (user.pw_uid, user.pw_gid)
+    owner = owner_ids(args.owner)
     manifest = verify(args.source)
     for d in datasets:
         if d["name"] not in manifest["datasets"]:
@@ -355,31 +387,18 @@ def drill(args):
             d.update({f"{part}_dir": f"{scratch}/{number}/{part}" for part in PARTS})
             # A JSON string or integer is also a TOML string or integer.
             lines += [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in d.items()]
-        restore_into(args.source, saved, None)
+        owner = owner_ids(args.owner)
+        if owner is not None:
+            os.chown(scratch, *owner)
+        restore_into(args.source, saved, owner)
         config = Path(scratch) / CONFIG_COPY
         config.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        say("starting a server without listeners on the restored copy")
-        command = [server, "serve", "--config", str(config)]
-        with subprocess.Popen(command, stderr=subprocess.PIPE, text=True, errors="replace") as process:
-            # Reading ends when the server exits, so stopping it also ends the wait below.
-            timer = threading.Timer(args.timeout, process.kill)
-            timer.start()
-            log, ready = [], False
-            try:
-                for line in process.stderr:
-                    log.append(line)
-                    if not ready and "nerofs-server ready" in line:
-                        ready = True
-                        process.send_signal(signal.SIGTERM)
-                status = process.wait()
-            finally:
-                timer.cancel()
-                if process.poll() is None:
-                    process.kill()
-        if not ready or status != 0:
-            sys.stderr.writelines(log[-20:])
-            raise Failure(f"the restored copy did not open and close cleanly (exit status {status})")
-    say(f"drill passed: {len(saved)} dataset(s) opened and closed cleanly from this backup")
+        config.chmod(0o644)
+        say("checking the restored copy")
+        command = [os.path.abspath(server), "verify", "--config", str(config)]
+        if subprocess.run(command, check=False, **run_as(owner)).returncode != 0:
+            raise Failure("DRILL FAILED: this backup does not hold every file; keep your older backups")
+    say(f"drill passed: {len(saved)} dataset(s) opened and every file has its data")
 
 
 def main():
@@ -399,7 +418,7 @@ def main():
     p.add_argument("--from", **source)
     p.add_argument("--workdir", type=Path)
     p.add_argument("--server", default="nerofs-server")
-    p.add_argument("--timeout", type=float, default=3600)
+    p.add_argument("--owner", default="nerofs")
     p = commands.add_parser("restore")
     p.add_argument("--from", **source)
     p.add_argument("--config", **config)
@@ -408,8 +427,9 @@ def main():
     args = parser.parse_args()
 
     os.umask(0o077)
-    # Turn SIGTERM into an exception, so the service is started again and partial copies go away.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit("nerofs-backup: terminated"))
+    # Turn these signals into an exception, so the service is started again and partial copies go away.
+    for s in STOP_SIGNALS:
+        signal.signal(s, lambda *_: sys.exit(1))
     try:
         if args.command == "verify":
             verify(args.source)

@@ -114,12 +114,13 @@ cargo build --release --locked -p nerofs-server
 
 The binary is `target/release/nerofs-server`. `--locked` makes cargo use the exact versions in `Cargo.lock`.
 
-The command line has two commands and one option:
+The command line has three commands and one option:
 
 | Command | Effect |
 |---|---|
 | `nerofs-server check --config <PATH>` | Validates the configuration file and exits. `0` valid, `1` invalid. |
 | `nerofs-server serve --config <PATH>` | Opens the datasets, binds the listeners and serves until SIGTERM or SIGINT. |
+| `nerofs-server verify --config <PATH>` | With the server stopped: opens every dataset (replaying its journal) and checks that no file has lost its data. `0` all there, `1` something is missing. |
 
 A bare `nerofs-server --config <PATH>` is refused with exit status 2: only `serve` starts a
 network service.
@@ -405,6 +406,8 @@ be harmless. If macOS complains about locking, add `nolocks`.
   zone, that zone is on a listener, and (for a mount) on an export. Everything else is closed
   before a byte is read. Membership never grants access to files: ordinary mode bits are checked
   on every operation.
+- **Nothing is encrypted**, neither on the network nor on the disk. Anyone who can capture the
+  traffic or read the disk can read the files.
 - **`AUTH_SYS` trusts the client.** The server cannot tell a real uid 1000 from a forged one. Any
   host in a trusted zone can read and change any file its claimed uid is allowed to. Make trusted
   zones only networks you fully control, and do not add `0.0.0.0/0` or a network that guests or
@@ -439,9 +442,9 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
 - **NFSv3 over TCP only.** No NFSv2, NFSv4, UDP, Kerberos, NFS over TLS or the ACL side-band.
 - **`MKNOD` is refused** (no device, socket or FIFO nodes).
 - **Exports are whole directories.** A client mounts `/<export name>` only, not a sub-path.
-- **After a failed durability step** (for example a full journal disk) the dataset turns
-  read-only until restart: writes answer `NFS3ERR_ROFS`, reads keep working. `df` shows the
-  data disk, not the journal disk, so it can look healthy.
+- **A full or failing disk stops the dataset until restart.** If the journal fails, writes answer
+  `NFS3ERR_ROFS` and reads keep working; if the data disk fails or fills up, reads fail too, and the
+  server may not start until there is space again. `df` shows the data disk, not the journal disk.
 - **Write durability.** `UNSTABLE` writes are acknowledged before they reach the disk; `COMMIT`,
   `fsync` and synchronous writes make them durable. After a server restart clients resend writes
   they had not committed.
