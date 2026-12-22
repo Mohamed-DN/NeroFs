@@ -26,8 +26,8 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
-    CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, SmbNameCheck,
-    cookie_range, is_smb_representable, parse_cookie_key, validate_name,
+    CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, RemotePackMeta,
+    SmbNameCheck, cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
 
 use super::overlay::{
@@ -39,10 +39,11 @@ use super::{
     MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply, perm, poisoned,
 };
 use crate::crypto::DatasetCrypto;
-use crate::data::{DataStore, MAX_IO};
+use crate::data::{DataStore, MAX_IO, RemoteDrain};
 use crate::record::{
-    self, CreateAclKind, CreateWithAcl, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry,
-    OrphanUnlink, Record, Removal, Rename, Replaced, Setattr, SetattrAcl, Unlink, Write,
+    self, CreateAclKind, CreateWithAcl, LINK_MAX, Link, MAX_FILE_SIZE, MAX_REMOTE_COMMIT_BYTES,
+    MAX_REMOTE_COMMIT_PACKS, MIN_COOKIE, NewEntry, OrphanUnlink, Record, Removal, Rename, Replaced,
+    Setattr, SetattrAcl, Unlink, Write,
 };
 use crate::state::{ByteRange, IoMode, ProtocolKind};
 
@@ -2051,23 +2052,104 @@ where
         self.sync()?;
         self.run_checkpoint(true)?;
         let target = self.carved_lsn()?;
-        let packs = self.inner.data.drain_remote()?;
+        let RemoteDrain { packs, incomplete } = self.inner.data.drain_remote()?;
         let current_drained = self.drained_lsn()?;
+        // What was uploaded is recorded either way; `W` moves only if nothing is missing (INV-5).
+        let target = if incomplete.is_some() {
+            current_drained
+        } else {
+            target
+        };
         if packs.is_empty() && target <= current_drained {
-            return Ok(current_drained);
+            return incomplete.map_or(Ok(current_drained), Err);
         }
-        {
+        let mut batches = remote_commit_batches(packs)?.into_iter().peekable();
+        while let Some(packs) = batches.next() {
+            // Only the last record moves `W`: recovery may keep a prefix of them.
+            let drained_lsn = if batches.peek().is_none() {
+                target
+            } else {
+                current_drained
+            };
             let lock = self.begin()?;
             self.log(
                 &lock,
-                Record::RemoteCommit(crate::record::RemoteCommit {
-                    drained_lsn: target,
-                    packs,
-                }),
+                Record::RemoteCommit(crate::record::RemoteCommit { drained_lsn, packs }),
             )?;
         }
         self.make_durable()?;
         self.run_checkpoint(true)?;
+        if let Some(e) = incomplete {
+            return Err(e);
+        }
         self.drained_lsn()
+    }
+}
+
+/// Splits drained packs into groups that each fit one [`Record::RemoteCommit`]; always at least one
+/// group, so that `W` can move when there is nothing to upload.
+fn remote_commit_batches(packs: Vec<RemotePackMeta>) -> Result<Vec<Vec<RemotePackMeta>>> {
+    let mut batches = vec![Vec::new()];
+    let mut bytes = 0usize;
+    for pack in packs {
+        let len = pack.encode()?.len();
+        let last = batches.last().map_or(0, Vec::len);
+        if last == MAX_REMOTE_COMMIT_PACKS || (last > 0 && bytes + len > MAX_REMOTE_COMMIT_BYTES) {
+            batches.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += len;
+        if let Some(batch) = batches.last_mut() {
+            batch.push(pack);
+        }
+    }
+    Ok(batches)
+}
+
+#[cfg(test)]
+mod tests {
+    use nerofs_core::id::ChunkAddress;
+    use nerofs_metadata::schema::RemoteChunkSpan;
+
+    use super::*;
+
+    fn pack(pack_id: u64, chunks: usize) -> RemotePackMeta {
+        RemotePackMeta {
+            pack_id,
+            pack_len: 1 << 30,
+            pack_hash: [0; 32],
+            etag: "e".to_owned(),
+            chunks: vec![
+                RemoteChunkSpan {
+                    address: ChunkAddress::from_bytes([1; 32]),
+                    offset: 0,
+                    length: 1,
+                };
+                chunks
+            ],
+        }
+    }
+
+    #[test]
+    fn remote_commit_batches_fit_one_record_each() {
+        assert_eq!(remote_commit_batches(Vec::new()).unwrap().len(), 1);
+        for (packs, chunks) in [
+            (2 * MAX_REMOTE_COMMIT_PACKS + 1, 0),
+            (40, 10_000),
+            (3, 1 << 18),
+        ] {
+            let all: Vec<_> = (1..=packs as u64).map(|id| pack(id, chunks)).collect();
+            let batches = remote_commit_batches(all.clone()).unwrap();
+            assert!(batches.len() > 1);
+            for b in &batches {
+                let bytes: usize = b.iter().map(|p| p.encode().unwrap().len()).sum();
+                assert!(!b.is_empty() && b.len() <= MAX_REMOTE_COMMIT_PACKS);
+                assert!(b.len() == 1 || bytes <= MAX_REMOTE_COMMIT_BYTES);
+            }
+            assert!(
+                batches.into_iter().flatten().eq(all),
+                "nothing lost or reordered"
+            );
+        }
     }
 }
