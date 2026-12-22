@@ -30,6 +30,7 @@ use nerofs_metadata::schema::{
     SmbNameCheck, cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
 
+use super::apply::check_preconditions;
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
     get_acl_for_removal, get_inode, has_entries, record_kvs, resolve_dirent,
@@ -530,6 +531,12 @@ where
         // The mutation lock makes this the only appender, so the next LSN is known before the
         // payload is sealed for it; `append_at` refuses the record if that ever fails to hold.
         let next = Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1));
+        // A record that cannot be applied must never reach the journal: replay would refuse it on
+        // every open. Damaged metadata can get past the checks of an operation, which read only what
+        // they need. Data writes are left out, because all their checks read the same inode.
+        if !matches!(record, Record::Write { .. }) {
+            self.with_view(|v| check_preconditions(v, &record, next, crypto))?;
+        }
         let (kind, payload) = record::encode(&record, next, crypto)?;
         let lsn = match self
             .inner
