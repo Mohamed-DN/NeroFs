@@ -335,8 +335,19 @@ impl RedbBackend {
             return Ok(true);
         };
         let reserve = room.reserve_bytes();
+        let enough = |reusable: u64| room.avail_bytes >= reserve.saturating_mul(2).max(reusable);
+        // At most the whole file is unused. Finding out how much reads all of it, so not on a file
+        // system with room.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "this file is the I/O seam (B-P2-04)"
+        )]
+        let file_bytes = std::fs::metadata(&self.path).map_or(u64::MAX, |m| m.len());
+        if enough(file_bytes) {
+            return Ok(true);
+        }
         let reusable = self.reusable_bytes()?;
-        if reusable < reserve || room.avail_bytes >= reserve.saturating_mul(2).max(reusable) {
+        if reusable < reserve || enough(reusable) {
             return Ok(true);
         }
         let file = self.path.display();

@@ -1113,6 +1113,46 @@ fn many_small_edits_beside_a_damaged_chunk_do_not_fill_the_tier() {
     }
 }
 
+/// Unreadable slices that the writes cover completely do not cut the merged write in pieces.
+#[test]
+fn a_large_write_over_many_damaged_slices_stays_whole() {
+    const LEN: usize = 64 << 10;
+    let s = Stack::new(true, false);
+    let v = s.open().unwrap();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+    let put = |at: usize, data: &[u8]| {
+        v.write(&root(), f, at as u64, data, Durability::LocalDurable)
+            .unwrap();
+    };
+    let packs = || s.packs.list_packs().unwrap();
+    let stored = || -> usize {
+        let len = |p: &u64| s.packs.read_pack(*p).unwrap().len();
+        packs().iter().map(len).sum()
+    };
+    // Every chunk is alone in its pack and damaged, then cut into slices.
+    for at in (0..LEN).step_by(4096) {
+        put(at, &noise(at as u64, 4096));
+        flush(&v).unwrap();
+    }
+    for pack in packs() {
+        s.flip(pack);
+    }
+    for at in (0..LEN).step_by(64) {
+        put(at, &[1; 8]);
+    }
+    flush(&v).unwrap();
+    let before = stored();
+    let mut want = noise(9, LEN);
+    put(0, &want);
+    put(5000, &[2; 8]);
+    want[5000..5008].fill(2);
+    flush(&v).unwrap();
+    let grown = stored() - before;
+    assert!(grown < LEN + LEN / 16, "{grown} bytes for {LEN}");
+    assert!(v.read(&root(), f, 0, LEN as u32).unwrap() == want);
+    v.close().unwrap();
+}
+
 /// A write is acknowledged only if the local tier has room for it, so a full tier neither fails the
 /// dataset nor keeps it closed, and removing files works (WP-2.5a).
 #[test]

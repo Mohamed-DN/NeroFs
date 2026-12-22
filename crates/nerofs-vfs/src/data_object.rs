@@ -851,12 +851,21 @@ impl<B: PackBackend> ObjectData<B> {
                 bytes: bytes.to_vec(),
             }]);
         }
+        let written: Vec<(u64, u64)> = touching(&group.writes)
+            .iter()
+            .filter_map(|parts| range_of(parts))
+            .collect();
         let mut chunks = Vec::new();
         for ext in &m.extents {
             let end = ext
                 .end()
                 .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
-            if end > group.start && ext.file_offset < group.end && ext.chunk_ref().is_some() {
+            // Nothing is left of what the writes cover completely, so it is neither read nor a border.
+            if end > group.start
+                && ext.file_offset < group.end
+                && ext.chunk_ref().is_some()
+                && !group.covers(&written, ext.file_offset, end)
+            {
                 let plain = self.read_extent_for_carve(m.inode, m.domain_id, ext)?;
                 chunks.push((ext.file_offset, end, plain));
             }
@@ -909,6 +918,17 @@ impl<'a> WriteGroup<'a> {
             Some((start, part))
         };
         self.writes.iter().filter_map(cut).collect()
+    }
+
+    /// Whether `written`, the sorted separate ranges of the writes, has all of `[from, to)` that
+    /// lies inside the group.
+    fn covers(&self, written: &[(u64, u64)], from: u64, to: u64) -> bool {
+        let (from, to) = (from.max(self.start), to.min(self.end));
+        let after = written.partition_point(|(start, _)| *start <= from);
+        after
+            .checked_sub(1)
+            .and_then(|i| written.get(i))
+            .is_some_and(|(_, end)| *end >= to)
     }
 
     /// Cuts a group that is too long for one buffer at every [`MAX_MERGE`] bytes of the file. The
@@ -971,12 +991,18 @@ fn touching<'a>(parts: &[Part<'a>]) -> Vec<Vec<Part<'a>>> {
         .collect()
 }
 
+/// The range from the first to the last byte of the parts.
+fn range_of(parts: &[Part<'_>]) -> Option<(u64, u64)> {
+    let start = parts.iter().map(|(o, _)| *o).min()?;
+    let end = parts.iter().map(|(o, b)| o + b.len() as u64).max()?;
+    Some((start, end))
+}
+
 /// One write with the effect of all `parts`, given in log order. Bytes between them come from
 /// `chunks`, which must all be readable there, and are zero in holes.
 fn merge_parts(parts: &[Part<'_>], chunks: &[ChunkBytes]) -> Result<Option<PendingEdit>> {
     let outside = || Error::new(ErrorKind::Corrupt, "merged bytes outside their range");
-    let ends = parts.iter().map(|(o, b)| o + b.len() as u64);
-    let (Some(start), Some(end)) = (parts.iter().map(|p| p.0).min(), ends.max()) else {
+    let Some((start, end)) = range_of(parts) else {
         return Ok(None);
     };
     let mut merged = vec![0u8; usize::try_from(end - start).map_err(|_| outside())?];
