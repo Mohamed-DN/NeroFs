@@ -7,7 +7,7 @@ same data** over **SMB 3.1.1, NFSv3/v4.x, S3, WebDAV and SFTP**, with one identi
 model, deny-by-default access over private LAN and the NeroNet fabric, and a documented durability
 promise for every acknowledged write.
 
-> **Status: Phase 1 — foundation, in its exit review.** What exists: the Cargo workspace and the CI
+> **Status: Phase 1 — foundation done; Phase 2 — filesystem core in progress.** What exists: the Cargo workspace and the CI
 > integrity gate; the core types (ids, errors, config decoder, durability classes, determinism
 > seams); the crash-tested write-ahead journal; the metadata engine (redb 5 behind a tested
 > contract); the storage plane (a blocking-pool backend and an opt-in io_uring backend, the first
@@ -15,8 +15,11 @@ promise for every acknowledged write.
 > (11 operations through the journal, tested against a reference model); and the harnesses: property
 > tests, simulated crashes, SIGKILL loops, dm-flakey power cuts, fuzz targets and a benchmark
 > harness. Every Phase 1 exit criterion has its evidence (the blocking pool stays the default I/O
-> backend, ADR-0013); still pending: the owner sign-off. No network
-> protocol or user-facing file service is implemented, so every product feature is *Planned*.
+> backend, ADR-0013).
+> On top of that there is an NFSv3 mini beta. **Experimental**, off by default and not yet checked on the
+> lab VM: object mode with encryption, S3 copies and garbage collection, switched on in the
+> configuration file ([guide](docs/USER_GUIDE.md#13-encrypted-datasets-and-s3-copies-experimental)).
+> Every other product feature is *Planned*. Nothing is ready for production.
 > Every controller decision is logged in
 > [`plan/DECISIONS.md`](plan/DECISIONS.md).
 > How the work is staged and checked: [`docs/EXECUTION_PLAN.md`](docs/EXECUTION_PLAN.md).
@@ -234,6 +237,10 @@ flowchart LR
 | Dedup, tiering, immutability | no | yes (per dataset) |
 | Out-of-band edits | detected (fanotify) and reported | not possible |
 
+The table shows the design. Today the server's default is Native File Mode; object mode is Experimental
+and has checksums, encryption and an S3 copy of file data, but no compression, dedup or snapshots yet, and it
+never frees local space by moving data to S3.
+
 Details: [storage engine](docs/STORAGE_ENGINE_DESIGN.md) · [metadata engine](docs/METADATA_ENGINE_DESIGN.md).
 
 ## 7. Durability: what an "OK" means
@@ -268,7 +275,8 @@ flowchart LR
 - **Deny by default**, authentication and authorization are separate steps.
 - **Transport:** SMB 3.1.1 with pre-auth integrity, signing and encryption (3.0.x and 2.1 only by explicit per-share opt-in), NFS with
   Kerberos or NFS-over-TLS outside trusted zones, TLS 1.3 for HTTP.
-- **At rest:** per-dataset encryption of journal, metadata and every data tier; crypto-erase on delete.
+- **At rest:** per-dataset encryption of journal, metadata and every data tier (Experimental, object mode
+  only; a native dataset is not encrypted); crypto-erase on delete (Planned).
 - **NFS file handles are signed** (keyed MAC), so they cannot be guessed or forged.
 - **Ransomware:** time-locked immutable snapshots, then detection signals (Phase 6).
 - **Supply chain:** `cargo deny`, SBOM, signed releases.

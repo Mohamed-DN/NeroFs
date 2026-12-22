@@ -1,0 +1,1664 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Black-box tests of the storage modes a configuration file can switch on: native, object,
+//! encrypted object (`local-file` and OpenBao key holders) and object with an S3 copy.
+//!
+//! Every test runs the real `nerofs-server` binary and talks NFSv3 to it over TCP. The S3 store
+//! and the OpenBao server are small stand-ins inside this file: they show that the server sends
+//! and expects the right requests, not that a certain product accepts them.
+//!
+//! Every server runs at log level `debug`, and whenever one ends, everything it printed is
+//! searched for the secrets of the test.
+#![cfg(target_os = "linux")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers; a failure is a failed test"
+)]
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use nerofs_nfs::record::frame;
+use nerofs_nfs::rpc::{encode_auth_sys, encode_call};
+use nerofs_nfs::xdr::{XdrReader, XdrWriter};
+use nerofs_security::keyholder::openbao::{base64_decode, base64_encode};
+
+/// In every file name the workload makes.
+const NAME_MARK: &str = "PLAINNAMEq7";
+/// In the content of every file the workload makes.
+const DATA_MARK: &str = "PLAINDATAq7-this-must-not-be-readable";
+/// For everything that is expected to happen soon, on a busy machine.
+const SOON: Duration = Duration::from_secs(60);
+const MIB: usize = 1 << 20;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + SOON;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ---- NFSv3 client ---------------------------------------------------------------------------
+
+const NFS: u32 = 100_003;
+const MOUNT: u32 = 100_005;
+const OK: u32 = 0;
+const NOENT: u32 = 2;
+const DIRECTORY: u32 = 2;
+
+struct Client {
+    stream: TcpStream,
+    xid: u32,
+    cred: Vec<u8>,
+    root: Vec<u8>,
+}
+
+fn finish(w: &mut XdrWriter) -> Vec<u8> {
+    std::mem::take(w).finish().unwrap()
+}
+
+/// Reads `post_op_attr`; the file type and size.
+fn post_op(r: &mut XdrReader<'_>) -> Option<(u32, u64)> {
+    r.bool().unwrap().then(|| {
+        let ftype = r.u32().unwrap();
+        r.fixed_opaque(16).unwrap();
+        let size = r.u64().unwrap();
+        r.fixed_opaque(56).unwrap();
+        (ftype, size)
+    })
+}
+
+impl Client {
+    /// Connects as uid 1000 and mounts the export.
+    fn connect(to: SocketAddr) -> Self {
+        let stream = TcpStream::connect(to).expect("connect");
+        stream.set_read_timeout(Some(SOON)).unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut c = Self {
+            stream,
+            xid: 1,
+            cred: encode_auth_sys(1, b"client", 1000, 1000, &[]),
+            root: Vec::new(),
+        };
+        let mut w = XdrWriter::new();
+        w.string(b"/tank");
+        let (st, rest) = c.call(MOUNT, 1, &finish(&mut w));
+        assert_eq!(st, OK, "MNT");
+        c.root = XdrReader::new(&rest).opaque(64).unwrap().to_vec();
+        c
+    }
+
+    /// The status of a `SUCCESS` reply, and what follows it.
+    fn call(&mut self, program: u32, procedure: u32, args: &[u8]) -> (u32, Vec<u8>) {
+        self.xid += 1;
+        let record = encode_call(self.xid, program, 3, procedure, (1, &self.cred), args);
+        self.stream.write_all(&frame(&record).unwrap()).unwrap();
+        let mut mark = [0u8; 4];
+        self.stream.read_exact(&mut mark).expect("reply");
+        let mark = u32::from_be_bytes(mark);
+        assert!(mark >> 31 == 1, "a reply in one fragment");
+        let mut body = vec![0u8; usize::try_from(mark & 0x7fff_ffff).unwrap()];
+        self.stream.read_exact(&mut body).expect("reply body");
+        let mut r = XdrReader::new(&body);
+        assert_eq!(r.u32().unwrap(), self.xid);
+        // REPLY, accepted, empty verifier, SUCCESS.
+        let head: Vec<u32> = (0..5).map(|_| r.u32().unwrap()).collect();
+        assert_eq!(head, [1, 0, 0, 0, 0]);
+        (r.u32().unwrap(), r.rest().to_vec())
+    }
+
+    fn lookup(&mut self, dir: &[u8], name: &str) -> Option<Vec<u8>> {
+        let mut w = XdrWriter::new();
+        w.opaque(dir).string(name.as_bytes());
+        let (st, rest) = self.call(NFS, 3, &finish(&mut w));
+        assert!(st == OK || st == NOENT, "LOOKUP {name}: {st}");
+        (st == OK).then(|| XdrReader::new(&rest).opaque(64).unwrap().to_vec())
+    }
+
+    /// The handle of `path` ("" is the root).
+    fn find(&mut self, path: &str) -> Option<Vec<u8>> {
+        let mut at = self.root.clone();
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            at = self.lookup(&at, part)?;
+        }
+        Some(at)
+    }
+
+    /// The handle of the directory of `path`, and its last component.
+    fn parent<'a>(&mut self, path: &'a str) -> (Vec<u8>, &'a str) {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        (self.find(dir).expect(dir), name)
+    }
+
+    /// CREATE (guarded) or MKDIR.
+    fn make(&mut self, path: &str, dir: bool) -> (u32, Vec<u8>) {
+        let (parent, name) = self.parent(path);
+        let mut w = XdrWriter::new();
+        w.opaque(&parent).string(name.as_bytes());
+        if !dir {
+            w.u32(1);
+        }
+        w.bool(true).u32(if dir { 0o755 } else { 0o644 });
+        w.bool(false).bool(false).bool(false).u32(0).u32(0);
+        let (st, rest) = self.call(NFS, if dir { 9 } else { 8 }, &finish(&mut w));
+        if st != OK {
+            return (st, Vec::new());
+        }
+        let mut r = XdrReader::new(&rest);
+        assert!(r.bool().unwrap(), "the reply carries the handle");
+        (st, r.opaque(64).unwrap().to_vec())
+    }
+
+    fn mkdir(&mut self, path: &str) {
+        assert_eq!(self.make(path, true).0, OK, "MKDIR {path}");
+    }
+
+    fn create(&mut self, path: &str) -> Vec<u8> {
+        let (st, fh) = self.make(path, false);
+        assert_eq!(st, OK, "CREATE {path}");
+        fh
+    }
+
+    /// WRITE; `stable` is `FILE_SYNC`, otherwise `UNSTABLE`.
+    fn write(&mut self, fh: &[u8], mut offset: u64, data: &[u8], stable: bool) {
+        for part in data.chunks(MIB) {
+            let len = u32::try_from(part.len()).unwrap();
+            let mut w = XdrWriter::new();
+            w.opaque(fh).u64(offset).u32(len);
+            w.u32(if stable { 2 } else { 0 }).opaque(part);
+            let (st, rest) = self.call(NFS, 7, &finish(&mut w));
+            assert_eq!(st, OK, "WRITE at {offset}");
+            let mut r = XdrReader::new(&rest);
+            if r.bool().unwrap() {
+                r.fixed_opaque(24).unwrap();
+            }
+            post_op(&mut r);
+            assert_eq!(r.u32().unwrap(), len, "a short write");
+            offset += u64::from(len);
+        }
+    }
+
+    fn commit(&mut self, fh: &[u8]) {
+        let mut w = XdrWriter::new();
+        w.opaque(fh).u64(0).u32(0);
+        assert_eq!(self.call(NFS, 21, &finish(&mut w)).0, OK, "COMMIT");
+    }
+
+    fn truncate(&mut self, path: &str, size: u64) {
+        let fh = self.find(path).expect(path);
+        let mut w = XdrWriter::new();
+        w.opaque(&fh).bool(false).bool(false).bool(false);
+        w.bool(true).u64(size).u32(0).u32(0).bool(false);
+        assert_eq!(self.call(NFS, 2, &finish(&mut w)).0, OK, "SETATTR {path}");
+    }
+
+    fn remove(&mut self, path: &str) {
+        let (dir, name) = self.parent(path);
+        let mut w = XdrWriter::new();
+        w.opaque(&dir).string(name.as_bytes());
+        assert_eq!(self.call(NFS, 12, &finish(&mut w)).0, OK, "REMOVE {path}");
+    }
+
+    fn rename(&mut self, from: &str, to: &str) {
+        let ((d1, n1), (d2, n2)) = (self.parent(from), self.parent(to));
+        let mut w = XdrWriter::new();
+        w.opaque(&d1).string(n1.as_bytes());
+        w.opaque(&d2).string(n2.as_bytes());
+        assert_eq!(self.call(NFS, 14, &finish(&mut w)).0, OK, "RENAME {from}");
+    }
+
+    fn read_all(&mut self, fh: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut w = XdrWriter::new();
+            w.opaque(fh)
+                .u64(out.len() as u64)
+                .u32(u32::try_from(MIB).unwrap());
+            let (st, rest) = self.call(NFS, 6, &finish(&mut w));
+            assert_eq!(st, OK, "READ at {}", out.len());
+            let mut r = XdrReader::new(&rest);
+            post_op(&mut r);
+            r.u32().unwrap();
+            let eof = r.bool().unwrap();
+            let data = r.opaque(2 * MIB).unwrap();
+            out.extend_from_slice(data);
+            if eof {
+                return out;
+            }
+            assert!(!data.is_empty(), "READ made no progress");
+        }
+    }
+
+    /// Names, handles, types and sizes of a directory's entries (READDIRPLUS).
+    fn list(&mut self, dir: &[u8]) -> Vec<(String, Vec<u8>, u32, u64)> {
+        let (mut out, mut cookie, mut verf) = (Vec::new(), 0u64, [0u8; 8]);
+        loop {
+            let mut w = XdrWriter::new();
+            w.opaque(dir).u64(cookie).fixed_opaque(&verf);
+            w.u32(4096).u32(32 * 1024);
+            let (st, rest) = self.call(NFS, 17, &finish(&mut w));
+            assert_eq!(st, OK, "READDIRPLUS");
+            let mut r = XdrReader::new(&rest);
+            post_op(&mut r);
+            verf.copy_from_slice(r.fixed_opaque(8).unwrap());
+            while r.bool().unwrap() {
+                r.u64().unwrap();
+                let name = String::from_utf8(r.string(255).unwrap().to_vec()).unwrap();
+                cookie = r.u64().unwrap();
+                let (ftype, size) = post_op(&mut r).expect("attributes");
+                assert!(r.bool().unwrap(), "a handle");
+                let fh = r.opaque(64).unwrap().to_vec();
+                if name != "." && name != ".." {
+                    out.push((name, fh, ftype, size));
+                }
+            }
+            if r.bool().unwrap() {
+                return out;
+            }
+        }
+    }
+}
+
+// ---- the files a test expects ---------------------------------------------------------------
+
+/// Path to content; `None` is a directory.
+type Tree = BTreeMap<String, Option<Vec<u8>>>;
+
+/// `len` bytes that do not compress, with [`DATA_MARK`] every 64 KiB.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    for block in out.chunks_mut(64 << 10) {
+        if let Some(head) = block.get_mut(..DATA_MARK.len()) {
+            head.copy_from_slice(DATA_MARK.as_bytes());
+        }
+    }
+    out
+}
+
+/// Creates directories, sub-directories and files, overwrites part of one, truncates one, renames
+/// two and removes one. Everything is stable when it returns.
+fn work(c: &mut Client, tree: &mut Tree, round: u64) {
+    let top = format!("{NAME_MARK}-dir{round}");
+    let sub = format!("{top}/{NAME_MARK}-sub");
+    for dir in [top.clone(), sub.clone()] {
+        c.mkdir(&dir);
+        tree.insert(dir, None);
+    }
+
+    let mut big = noise(round, 5 * MIB + 12_345);
+    let path = format!("{sub}/{NAME_MARK}-big");
+    let fh = c.create(&path);
+    c.write(&fh, 0, &big, false);
+    c.commit(&fh);
+    let patch = noise(round + 100, 300_000);
+    big[1_500_001..1_800_001].copy_from_slice(&patch);
+    c.write(&fh, 1_500_001, &patch, false);
+    c.commit(&fh);
+    tree.insert(path, Some(big));
+
+    for i in 0..12u64 {
+        let data = format!("{DATA_MARK} round {round} file {i}\n").repeat(1 + 40 * i as usize);
+        let path = format!("{top}/{NAME_MARK}-small{i}");
+        let fh = c.create(&path);
+        c.write(&fh, 0, data.as_bytes(), true);
+        tree.insert(path, Some(data.into_bytes()));
+    }
+
+    let path = format!("{top}/{NAME_MARK}-cut");
+    let mut cut = noise(round + 200, 700_000);
+    let fh = c.create(&path);
+    c.write(&fh, 0, &cut, true);
+    c.truncate(&path, 123_457);
+    cut.truncate(123_457);
+    tree.insert(path, Some(cut));
+
+    for (from, to) in [
+        (
+            format!("{top}/{NAME_MARK}-small1"),
+            format!("{sub}/{NAME_MARK}-moved"),
+        ),
+        (
+            format!("{top}/{NAME_MARK}-small2"),
+            format!("{top}/{NAME_MARK}-small3"),
+        ),
+    ] {
+        c.rename(&from, &to);
+        let data = tree.remove(&from).unwrap();
+        tree.insert(to, data);
+    }
+    let path = format!("{top}/{NAME_MARK}-small4");
+    c.remove(&path);
+    tree.remove(&path);
+}
+
+/// Less of the same, for tests about something else.
+fn small_work(c: &mut Client, tree: &mut Tree) {
+    let dir = format!("{NAME_MARK}-dir");
+    c.mkdir(&dir);
+    let path = format!("{dir}/{NAME_MARK}-file");
+    let data = noise(7, 200_000);
+    let fh = c.create(&path);
+    c.write(&fh, 0, &data, true);
+    tree.insert(dir, None);
+    tree.insert(path, Some(data));
+}
+
+/// The server holds exactly `tree`: no name more, no name less, every byte equal.
+fn verify(c: &mut Client, tree: &Tree) {
+    let mut found = Tree::new();
+    let mut todo = vec![(String::new(), c.root.clone())];
+    while let Some((dir, fh)) = todo.pop() {
+        for (name, fh, ftype, size) in c.list(&fh) {
+            let path = format!("{dir}{name}");
+            if ftype == DIRECTORY {
+                todo.push((format!("{path}/"), fh));
+                found.insert(path, None);
+            } else {
+                let data = c.read_all(&fh);
+                assert_eq!(data.len() as u64, size, "{path}: size");
+                found.insert(path, Some(data));
+            }
+        }
+    }
+    let names = |t: &Tree| t.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(names(&found), names(tree), "the names differ");
+    for (path, want) in tree {
+        assert!(&found[path] == want, "{path}: the content differs");
+    }
+}
+
+// ---- the server process ---------------------------------------------------------------------
+
+/// A temporary directory with one dataset's directories, its configuration and its secrets.
+struct Lab {
+    dir: tempfile::TempDir,
+    /// None of these may appear in what a server prints.
+    secrets: Mutex<Vec<String>>,
+}
+
+impl Lab {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            secrets: Mutex::default(),
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// Writes a file with mode 0600 whose content (or `secret`, a part of it) must stay secret.
+    fn secret_file(&self, name: &str, content: &str, secret: &str) {
+        let mut f = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(self.path(name))
+            .unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        lock(&self.secrets).push(secret.to_owned());
+    }
+
+    /// Runs `keygen` and registers the key as a secret.
+    fn keygen(&self, name: &str) {
+        let out = self.run(&["keygen", "--out", self.path(name).to_str().unwrap()]);
+        assert_eq!(out.0, Some(0), "{}", out.1);
+        let key = std::fs::read_to_string(self.path(name)).unwrap();
+        assert_eq!(key.trim_end().len(), 64);
+        assert!(!out.1.contains(key.trim_end()), "keygen printed the key");
+        let mode = self.path(name).metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        lock(&self.secrets).push(key.trim_end().to_owned());
+    }
+
+    /// Runs a command that ends by itself; its exit code and all output.
+    fn run(&self, args: &[&str]) -> (Option<i32>, String) {
+        let out = command(args).output().unwrap();
+        let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        self.check_output(&text);
+        (out.status.code(), text)
+    }
+
+    fn check_output(&self, text: &str) {
+        let lower = text.to_ascii_lowercase();
+        for s in lock(&self.secrets).iter() {
+            assert!(
+                !lower.contains(&s.to_ascii_lowercase()),
+                "a secret was printed (it starts with {:?})",
+                &s[..4]
+            );
+        }
+    }
+
+    /// Writes a configuration that serves one dataset, whose directories are `{tag}j`, `{tag}m`
+    /// and `{tag}d`. In `dataset` and `tables`, `@` stands for the temporary directory.
+    fn config(&self, tag: &str, dataset: &str, tables: &str) -> PathBuf {
+        let text = format!(
+            "config_version = 2\n[log]\nlevel = \"debug\"\n\
+             [[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"127.0.0.0/8\"]\n\
+             [[dataset]]\nname = \"tank\"\nroot_mode = \"0777\"\n\
+             journal_dir = \"@/{tag}j\"\nmetadata_dir = \"@/{tag}m\"\ndata_dir = \"@/{tag}d\"\n\
+             {dataset}\n\
+             [[export]]\nname = \"tank\"\ndataset = \"tank\"\nzones = [\"lan\"]\n\
+             [[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n\
+             {tables}\n"
+        )
+        .replace('@', self.dir.path().to_str().unwrap());
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let path = self.path(&format!("c{}.toml", N.fetch_add(1, Ordering::Relaxed)));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn start(&self, config: &Path) -> Serving<'_> {
+        let mut s = self.spawn(config);
+        s.wait_for("nerofs-server ready");
+        s
+    }
+
+    fn spawn(&self, config: &Path) -> Serving<'_> {
+        let mut child = command(&["serve", "--config", config.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let outputs: [Box<dyn Read + Send>; 2] = [
+            Box::new(child.stdout.take().unwrap()),
+            Box::new(child.stderr.take().unwrap()),
+        ];
+        let readers = outputs
+            .into_iter()
+            .map(|out| {
+                let log = Arc::clone(&log);
+                std::thread::spawn(move || {
+                    for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
+                        lock(&log).push(String::from_utf8_lossy(&line).into_owned());
+                    }
+                })
+            })
+            .collect();
+        Serving {
+            lab: self,
+            child,
+            log,
+            readers,
+            seen: 0,
+        }
+    }
+
+    /// The server refuses to start with `config`: exit code 1 and a message with `needle`.
+    fn refused(&self, config: &Path, needle: &str) {
+        let mut s = self.spawn(config);
+        let code = s.wait_exit();
+        let text = s.output();
+        assert_eq!(code, Some(1), "wanted `{needle}`:\n{text}");
+        assert!(!text.contains("listening"), "{text}");
+        let error = text.lines().find(|l| l.contains(needle));
+        let error = error.unwrap_or_else(|| panic!("no `{needle}` in:\n{text}"));
+        eprintln!("refused: {error}");
+    }
+
+    /// Files of the dataset `tag` that contain `needle`.
+    fn files_with(&self, tag: &str, needle: &str) -> Vec<PathBuf> {
+        let has = |b: &[u8]| b.windows(needle.len()).any(|w| w == needle.as_bytes());
+        self.dataset_files(tag)
+            .into_iter()
+            .filter(|(path, data)| has(data) || path.to_string_lossy().contains(needle))
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    /// Every file under the three directories of the dataset `tag`.
+    fn dataset_files(&self, tag: &str) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut todo: Vec<PathBuf> = ["j", "m", "d"]
+            .iter()
+            .map(|d| self.path(&format!("{tag}{d}")))
+            .collect();
+        while let Some(dir) = todo.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    todo.push(path);
+                } else {
+                    let data = std::fs::read(&path).unwrap();
+                    out.insert(path, data);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The server binary without the proxy settings of the machine.
+fn command(args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_nerofs-server"));
+    c.args(args).stdin(Stdio::null());
+    for name in ["http_proxy", "https_proxy", "all_proxy"] {
+        c.env_remove(name).env_remove(name.to_ascii_uppercase());
+    }
+    c
+}
+
+struct Serving<'a> {
+    lab: &'a Lab,
+    child: Child,
+    log: Arc<Mutex<Vec<String>>>,
+    readers: Vec<JoinHandle<()>>,
+    /// Lines that `wait_for` went past.
+    seen: usize,
+}
+
+impl Serving<'_> {
+    /// Waits for a new line with `needle`.
+    fn wait_for(&mut self, needle: &str) -> String {
+        let deadline = Instant::now() + SOON;
+        loop {
+            // Looked at before the log, so that the last lines of a dead server are still read.
+            let ended = self.readers.iter().all(JoinHandle::is_finished);
+            {
+                let log = lock(&self.log);
+                while let Some(line) = log.get(self.seen) {
+                    self.seen += 1;
+                    if line.contains(needle) {
+                        return line.clone();
+                    }
+                }
+            }
+            assert!(
+                !ended && Instant::now() < deadline,
+                "`{needle}` not seen in:\n{}",
+                self.output()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn output(&self) -> String {
+        lock(&self.log).join("\n")
+    }
+
+    fn client(&self) -> Client {
+        let log = self.output();
+        let addr = log
+            .lines()
+            .filter(|l| l.contains("listening"))
+            .find_map(|l| l.split("address=").nth(1)?.split(' ').next()?.parse().ok())
+            .unwrap_or_else(|| panic!("no address in:\n{log}"));
+        Client::connect(addr)
+    }
+
+    fn wait_exit(&mut self) -> Option<i32> {
+        let deadline = Instant::now() + SOON;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the server did not exit:\n{}",
+                self.output()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for r in self.readers.drain(..) {
+            r.join().unwrap();
+        }
+        status.code()
+    }
+
+    /// SIGTERM, and a clean end.
+    fn term(mut self) {
+        let pid = rustix::process::Pid::from_child(&self.child);
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        let code = self.wait_exit();
+        let text = self.output();
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("nerofs-server stopped"), "{text}");
+    }
+
+    /// SIGKILL.
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        assert_eq!(self.wait_exit(), None);
+    }
+}
+
+impl Drop for Serving<'_> {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for r in self.readers.drain(..) {
+            let _ = r.join();
+        }
+        if std::thread::panicking() {
+            eprintln!("--- server output\n{}", self.output());
+        } else {
+            self.lab.check_output(&self.output());
+        }
+    }
+}
+
+// ---- small HTTP server ----------------------------------------------------------------------
+
+struct Request {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct Response {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+fn answer(status: u16, body: impl Into<Vec<u8>>) -> Response {
+    Response {
+        status,
+        headers: Vec::new(),
+        body: body.into(),
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// An HTTP/1.1 server on its own thread, one request per connection. Dropping it closes the port.
+struct Http {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Http {
+    fn start(
+        addr: SocketAddr,
+        handler: impl Fn(&Request) -> Response + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind(addr).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopping, handler) = (Arc::clone(&stop), Arc::new(handler));
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopping.load(Ordering::Acquire) {
+                    return;
+                }
+                let (stream, handler) = (stream.unwrap(), Arc::clone(&handler));
+                // A client may give up in the middle; that only ends its connection.
+                std::thread::spawn(move || drop(Self::serve(stream, &*handler)));
+            }
+        });
+        Self {
+            addr,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn serve(stream: TcpStream, handler: &dyn Fn(&Request) -> Response) -> std::io::Result<()> {
+        stream.set_read_timeout(Some(SOON))?;
+        let mut input = BufReader::new(stream);
+        let mut line = String::new();
+        input.read_line(&mut line)?;
+        let mut words = line.split_whitespace();
+        let (Some(method), Some(target)) = (words.next(), words.next()) else {
+            return Ok(());
+        };
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let mut req = Request {
+            method: method.to_owned(),
+            path: percent_decode(path),
+            query: query
+                .split('&')
+                .map(|kv| kv.split_once('=').unwrap_or((kv, "")))
+                .map(|(k, v)| (percent_decode(k), percent_decode(v)))
+                .collect(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        loop {
+            let mut line = String::new();
+            input.read_line(&mut line)?;
+            let Some((name, value)) = line.split_once(':') else {
+                break;
+            };
+            req.headers
+                .insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        }
+        if let Some(len) = req.headers.get("content-length") {
+            req.body = vec![0; len.parse().unwrap()];
+            input.read_exact(&mut req.body)?;
+        }
+        let res = handler(&req);
+        let mut head = format!("HTTP/1.1 {} X\r\nConnection: close\r\n", res.status);
+        for (name, value) in &res.headers {
+            head += &format!("{name}: {value}\r\n");
+        }
+        if !res.headers.iter().any(|(n, _)| *n == "Content-Length") && res.status != 204 {
+            head += &format!("Content-Length: {}\r\n", res.body.len());
+        }
+        let mut stream = input.into_inner();
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(b"\r\n")?;
+        stream.write_all(&res.body)
+    }
+}
+
+impl Drop for Http {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+// ---- S3 stand-in ----------------------------------------------------------------------------
+
+const S3_SECRET: &str = "s3SecretKeyThatMustStayHidden0123456789x";
+/// As small as can be, so that every listing of more objects needs a continuation token.
+const S3_PAGE: usize = 1;
+
+#[derive(Default)]
+struct Bucket {
+    /// Key (with the bucket name in front) to content.
+    objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Refuses everything with 503 while set.
+    down: AtomicBool,
+    refused: AtomicUsize,
+    /// `METHOD status`, or `next page` of a listing, to how often it was answered.
+    answers: Mutex<BTreeMap<String, usize>>,
+}
+
+struct S3 {
+    bucket: Arc<Bucket>,
+    http: Http,
+}
+
+fn etag(data: &[u8]) -> String {
+    let hash = data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("\"{hash:016x}\"")
+}
+
+impl Bucket {
+    fn handle(&self, req: &Request) -> Response {
+        if self.down.load(Ordering::Acquire) {
+            self.refused.fetch_add(1, Ordering::AcqRel);
+            return answer(503, "<Error><Code>ServiceUnavailable</Code></Error>");
+        }
+        let res = self.answer(req);
+        let what = match req.query.contains_key("continuation-token") {
+            true => "next page".to_owned(),
+            false => format!("{} {}", req.method, res.status),
+        };
+        *lock(&self.answers).entry(what).or_default() += 1;
+        res
+    }
+
+    fn answer(&self, req: &Request) -> Response {
+        let signed = req
+            .headers
+            .get("authorization")
+            .is_some_and(|a| a.starts_with("AWS4-HMAC-SHA256 Credential=LABKEYID/"));
+        if !signed {
+            return answer(403, "<Error><Code>AccessDenied</Code></Error>");
+        }
+        let key = req.path.trim_start_matches('/').to_owned();
+        let mut objects = lock(&self.objects);
+        match req.method.as_str() {
+            "PUT" => {
+                if req.headers.get("if-none-match").is_some_and(|v| v == "*")
+                    && objects.contains_key(&key)
+                {
+                    return answer(412, "<Error><Code>PreconditionFailed</Code></Error>");
+                }
+                let mut res = answer(200, "");
+                res.headers.push(("ETag", etag(&req.body)));
+                objects.insert(key, req.body.clone());
+                res
+            }
+            "GET" if req.query.get("list-type").is_some_and(|v| v == "2") => {
+                Self::list(&objects, key.trim_end_matches('/'), &req.query)
+            }
+            "GET" | "HEAD" => {
+                let Some(data) = objects.get(&key) else {
+                    return answer(404, "<Error><Code>NoSuchKey</Code></Error>");
+                };
+                let range = req.headers.get("range").map(|r| {
+                    let (a, b) = r.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    let end = b.parse().map_or(data.len(), |b: usize| b + 1);
+                    a.parse().unwrap()..end.min(data.len())
+                });
+                let mut res = match range {
+                    Some(r) if r.start >= data.len() => return answer(416, ""),
+                    Some(r) => {
+                        let mut res = answer(206, &data[r.clone()]);
+                        let shown = format!("bytes {}-{}/{}", r.start, r.end - 1, data.len());
+                        res.headers.push(("Content-Range", shown));
+                        res
+                    }
+                    None => answer(200, data.clone()),
+                };
+                res.headers.push(("ETag", etag(data)));
+                res.headers
+                    .push(("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT".to_owned()));
+                if req.method == "HEAD" {
+                    res.headers.push(("Content-Length", data.len().to_string()));
+                    res.body.clear();
+                }
+                res
+            }
+            "DELETE" => {
+                objects.remove(&key);
+                answer(204, "")
+            }
+            // DeleteObjects.
+            "POST" if req.query.contains_key("delete") => {
+                let text = std::str::from_utf8(&req.body).unwrap();
+                let mut xml = "<DeleteResult>".to_owned();
+                for part in text.split("<Key>").skip(1) {
+                    let name = part.split("</Key>").next().unwrap();
+                    objects.remove(&format!("{}/{name}", key.trim_end_matches('/')));
+                    xml += &format!("<Deleted><Key>{name}</Key></Deleted>");
+                }
+                answer(200, xml + "</DeleteResult>")
+            }
+            _ => answer(405, ""),
+        }
+    }
+
+    /// `ListObjectsV2`, in key order.
+    fn list(
+        objects: &BTreeMap<String, Vec<u8>>,
+        bucket: &str,
+        query: &BTreeMap<String, String>,
+    ) -> Response {
+        let get = |name: &str| query.get(name).cloned().unwrap_or_default();
+        let after = get("start-after").max(get("continuation-token"));
+        let max = get("max-keys").parse().unwrap_or(1000).min(S3_PAGE);
+        let found: Vec<(&str, &Vec<u8>)> = objects
+            .iter()
+            .filter_map(|(k, v)| Some((k.strip_prefix(bucket)?.strip_prefix('/')?, v)))
+            .filter(|(k, _)| k.starts_with(&get("prefix")) && *k > after.as_str())
+            .collect();
+        let more = found.len() > max;
+        let mut xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>{more}</IsTruncated>"
+        );
+        for (k, v) in found.iter().take(max) {
+            xml += &format!(
+                "<Contents><Key>{k}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
+                etag(v).replace('"', "&quot;"),
+                v.len()
+            );
+        }
+        if more {
+            let last = found[max - 1].0;
+            xml += &format!("<NextContinuationToken>{last}</NextContinuationToken>");
+        }
+        answer(200, xml + "</ListBucketResult>")
+    }
+
+    fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::Release);
+    }
+
+    fn count(&self) -> usize {
+        lock(&self.objects).len()
+    }
+
+    fn bytes(&self) -> usize {
+        lock(&self.objects).values().map(Vec::len).sum()
+    }
+}
+
+impl S3 {
+    fn start() -> Self {
+        let bucket = Arc::new(Bucket::default());
+        let theirs = Arc::clone(&bucket);
+        Self {
+            http: Http::start("127.0.0.1:0".parse().unwrap(), move |r| theirs.handle(r)),
+            bucket,
+        }
+    }
+
+    /// The `[[s3]]` table, and its credentials file.
+    fn table(&self, lab: &Lab, bucket: &str) -> String {
+        lab.secret_file(
+            "s3.cred",
+            &format!("# lab\naccess_key_id = LABKEYID\nsecret_access_key = {S3_SECRET}\n"),
+            S3_SECRET,
+        );
+        format!(
+            "[[s3]]\nname = \"far\"\nendpoint = \"http://{}\"\nbucket = \"{bucket}\"\nprefix = \"lab\"\n\
+             credentials_file = \"@/s3.cred\"\nallow_insecure_http_lab = true\nrequest_timeout_secs = 2\n",
+            self.http.addr
+        )
+    }
+}
+
+// ---- OpenBao stand-in -----------------------------------------------------------------------
+
+const BAO_TOKEN: &str = "s.OpenBaoTokenThatMustStayHidden";
+
+/// The transit endpoints the key holder uses. "Encryption" is an XOR with a pad made from the key
+/// name and the context, plus a checksum, so that a wrong key or context is noticed.
+#[derive(Default)]
+struct Transit {
+    /// Key name to whether it may be deleted.
+    keys: Mutex<BTreeMap<String, bool>>,
+    decrypted: AtomicUsize,
+}
+
+fn json_field(body: &[u8], name: &str) -> String {
+    let text = std::str::from_utf8(body).unwrap();
+    let start = format!("\"{name}\":\"");
+    let rest = text.split_once(&start).expect("the field").1;
+    rest.split('"').next().unwrap().to_owned()
+}
+
+impl Transit {
+    fn pad(name: &str, context: &str, data: &[u8]) -> Vec<u8> {
+        let pad = format!("{name}|{context}|");
+        data.iter()
+            .zip(pad.bytes().cycle())
+            .map(|(a, b)| a ^ b ^ 0xa5)
+            .collect()
+    }
+
+    fn handle(&self, req: &Request) -> Response {
+        if req.headers.get("x-vault-token").map(String::as_str) != Some(BAO_TOKEN) {
+            return answer(403, "{\"errors\":[\"permission denied\"]}");
+        }
+        let Some(rest) = req.path.strip_prefix("/v1/lab-transit/") else {
+            return answer(404, "{}");
+        };
+        let mut keys = lock(&self.keys);
+        let parts: Vec<&str> = rest.split('/').collect();
+        match (req.method.as_str(), parts.as_slice()) {
+            ("GET", ["keys", name]) => match keys.contains_key(*name) {
+                true => answer(200, "{\"data\":{}}"),
+                false => answer(404, "{\"errors\":[]}"),
+            },
+            ("POST", ["keys", name]) => {
+                keys.insert((*name).to_owned(), false);
+                answer(204, "")
+            }
+            ("POST", ["keys", name, "config"]) => {
+                keys.insert((*name).to_owned(), true);
+                answer(204, "")
+            }
+            ("DELETE", ["keys", name]) => match keys.get(*name) {
+                Some(true) => {
+                    keys.remove(*name);
+                    answer(204, "")
+                }
+                Some(false) => answer(400, "{}"),
+                None => answer(404, "{}"),
+            },
+            ("POST", [op @ ("encrypt" | "decrypt"), name]) => {
+                if !keys.contains_key(*name) {
+                    return answer(404, "{}");
+                }
+                let context = json_field(&req.body, "context");
+                if *op == "encrypt" {
+                    let mut plain = base64_decode(&json_field(&req.body, "plaintext")).unwrap();
+                    plain.extend(etag(&plain).into_bytes());
+                    let sealed = base64_encode(&Self::pad(name, &context, &plain));
+                    let body = format!("{{\"data\":{{\"ciphertext\":\"vault:v1:{sealed}\"}}}}");
+                    return answer(200, body);
+                }
+                let sealed = json_field(&req.body, "ciphertext");
+                let sealed = base64_decode(sealed.strip_prefix("vault:v1:").unwrap()).unwrap();
+                let plain = Self::pad(name, &context, &sealed);
+                match plain.split_at_checked(plain.len().saturating_sub(18)) {
+                    Some((data, sum)) if etag(data).as_bytes() == sum => {
+                        self.decrypted.fetch_add(1, Ordering::AcqRel);
+                        let data = base64_encode(data);
+                        answer(200, format!("{{\"data\":{{\"plaintext\":\"{data}\"}}}}"))
+                    }
+                    _ => answer(400, "{}"),
+                }
+            }
+            _ => answer(405, "{}"),
+        }
+    }
+}
+
+// ---- configurations -------------------------------------------------------------------------
+
+/// Garbage collection is off here; the tests about it switch it on.
+const OBJECT: &str = "mode = \"object\"\nlocal_capacity_gib = 1\n";
+const PLAIN: &str = "encryption = false\n";
+const SEALED: &str = "key_holder = \"disk\"\n";
+const NO_GC: &str = "gc_interval_secs = 0\n";
+const DISK: &str = "[[key_holder]]\nname = \"disk\"\nkind = \"local-file\"\ndir = \"@/holder\"\nkek_file = \"@/kek\"\n";
+
+/// Data written before SIGTERM and data written right before SIGKILL are both there afterwards.
+/// `look` sees the files the killed server left, with the last writes still in the journal.
+fn survives_restarts(lab: &Lab, config: &Path, look: impl Fn()) {
+    let mut tree = Tree::new();
+    let s = lab.start(config);
+    let mut c = s.client();
+    work(&mut c, &mut tree, 1);
+    verify(&mut c, &tree);
+    s.term();
+
+    let s = lab.start(config);
+    let mut c = s.client();
+    verify(&mut c, &tree);
+    work(&mut c, &mut tree, 2);
+    s.kill();
+    look();
+
+    let s = lab.start(config);
+    verify(&mut s.client(), &tree);
+    s.term();
+}
+
+fn assert_no_plaintext(lab: &Lab) {
+    for mark in [NAME_MARK, DATA_MARK] {
+        let found = lab.files_with("", mark);
+        assert!(found.is_empty(), "{mark} is readable in {found:?}");
+    }
+}
+
+// ---- tests ----------------------------------------------------------------------------------
+
+#[test]
+fn native_data_survives_restarts_and_the_dataset_is_not_marked() {
+    let lab = Lab::new();
+    let config = lab.config("", "", "");
+    survives_restarts(&lab, &config, || ());
+    assert!(!lab.path("m/data-plane").exists());
+    assert!(!lab.path("m/keystore").exists());
+}
+
+#[test]
+fn object_data_without_encryption_survives_restarts() {
+    let lab = Lab::new();
+    let config = lab.config("", &[OBJECT, PLAIN, NO_GC].concat(), "");
+    let found = |dir: &str, mark| {
+        let dir = lab.path(dir);
+        lab.files_with("", mark).iter().any(|p| p.starts_with(&dir))
+    };
+    // The control for `assert_no_plaintext`: here the same search does find the marks.
+    survives_restarts(&lab, &config, || {
+        assert!(found("j", DATA_MARK) && found("j", NAME_MARK));
+    });
+    assert!(found("d", DATA_MARK) && found("m", NAME_MARK));
+    assert_eq!(
+        std::fs::read_to_string(lab.path("m/data-plane")).unwrap(),
+        "object\n"
+    );
+}
+
+#[test]
+fn encrypted_data_survives_restarts_and_leaves_no_plaintext_on_disk() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let before = std::fs::read(lab.path("kek")).unwrap();
+    let (code, text) = lab.run(&["keygen", "--out", lab.path("kek").to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("exists and was not changed"), "{text}");
+    assert_eq!(std::fs::read(lab.path("kek")).unwrap(), before);
+
+    let config = lab.config("", &[OBJECT, SEALED, NO_GC].concat(), DISK);
+    survives_restarts(&lab, &config, || assert_no_plaintext(&lab));
+    assert_no_plaintext(&lab);
+}
+
+#[test]
+fn an_openbao_key_holder_is_needed_at_start_and_only_then() {
+    let lab = Lab::new();
+    lab.secret_file("token", &format!("{BAO_TOKEN}\n"), BAO_TOKEN);
+    let transit = Arc::new(Transit::default());
+    let serve = |addr: &str| {
+        let transit = Arc::clone(&transit);
+        Http::start(addr.parse().unwrap(), move |r| transit.handle(r))
+    };
+    // An address of its own: nobody else takes the port while the server is down.
+    let bao = serve("127.0.0.8:0");
+    let addr = bao.addr.to_string();
+    let holder = format!(
+        "[[key_holder]]\nname = \"bao\"\nkind = \"openbao\"\nurl = \"http://{addr}\"\nmount = \"lab-transit\"\n\
+         token_file = \"@/token\"\nallow_insecure_http_lab = true\n"
+    );
+    let dataset = [
+        OBJECT,
+        NO_GC,
+        "key_holder = \"bao\"\nchunking = \"large\"\n",
+    ]
+    .concat();
+    let config = lab.config("", &dataset, &holder);
+    survives_restarts(&lab, &config, || assert_no_plaintext(&lab));
+    assert_no_plaintext(&lab);
+    assert!(transit.decrypted.load(Ordering::Acquire) >= 3);
+    let keys = lock(&transit.keys).len();
+    assert_eq!(keys, 1, "one wrapping key per dataset");
+
+    // A running server does not need it.
+    let s = lab.start(&config);
+    drop(bao);
+    let mut c = s.client();
+    let fh = c.create("while-down");
+    c.write(&fh, 0, b"written without OpenBao", true);
+    s.term();
+    lab.refused(&config, "OpenBao connect failed");
+
+    let _bao = serve(&addr);
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let fh = c.find("while-down").unwrap();
+    assert_eq!(c.read_all(&fh), b"written without OpenBao");
+    s.term();
+
+    // A token that is not accepted is an error too, and is not repeated.
+    lab.secret_file(
+        "token",
+        "s.anotherTokenOfTheLab\n",
+        "s.anotherTokenOfTheLab",
+    );
+    lab.refused(&config, "HTTP 403");
+}
+
+#[test]
+fn an_s3_copy_is_uploaded_catches_up_after_an_outage_and_is_garbage_collected() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let s3 = S3::start();
+    let tables = [DISK, &s3.table(&lab, "vault")].concat();
+    let dataset = [OBJECT, SEALED, "s3 = \"far\"\ndrain_interval_secs = 1\n"].concat();
+    let config = lab.config("", &[&dataset, NO_GC].concat(), &tables);
+    let uploaded = "S3 copy is up to date";
+
+    // Upload.
+    let mut tree = Tree::new();
+    let mut s = lab.start(&config);
+    work(&mut s.client(), &mut tree, 1);
+    s.wait_for(uploaded);
+    wait_until("the first upload", || s3.bucket.bytes() > 5 * MIB);
+    s.term();
+
+    // The store is down: start, read, write.
+    s3.bucket.set_down(true);
+    let (objects, bytes) = (s3.bucket.count(), s3.bucket.bytes());
+    let mut s = lab.start(&config);
+    let mut c = s.client();
+    verify(&mut c, &tree);
+    work(&mut c, &mut tree, 2);
+    verify(&mut c, &tree);
+    s.wait_for("failed; local data is not affected, will retry");
+    assert!(s3.bucket.refused.load(Ordering::Acquire) > 0);
+    assert_eq!(s3.bucket.count(), objects);
+
+    // It returns: the backlog arrives without a restart.
+    s3.bucket.set_down(false);
+    s.wait_for(uploaded);
+    wait_until("the backlog", || s3.bucket.bytes() > bytes + 5 * MIB);
+    s.term();
+
+    for (key, data) in lock(&s3.bucket.objects).iter() {
+        assert!(key.starts_with("vault/lab/"), "{key}");
+        for mark in [NAME_MARK, DATA_MARK] {
+            let has = data.windows(mark.len()).any(|w| w == mark.as_bytes());
+            assert!(!has && !key.contains(mark), "{mark} is readable in {key}");
+        }
+    }
+    assert_no_plaintext(&lab);
+
+    // Garbage collection after deletes.
+    let gc = "gc_interval_secs = 1\ngc_grace_secs = 1\n";
+    let config = lab.config("", &[&dataset, gc].concat(), &tables);
+    let local = || {
+        let d = lab.path("d");
+        lab.dataset_files("")
+            .iter()
+            .filter(|(p, _)| p.starts_with(&d))
+            .map(|(_, data)| data.len())
+            .sum::<usize>()
+    };
+    let (objects, bytes, on_disk) = (s3.bucket.count(), s3.bucket.bytes(), local());
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let big: Vec<String> = tree
+        .keys()
+        .filter(|p| p.ends_with("-big"))
+        .cloned()
+        .collect();
+    assert_eq!(big.len(), 2);
+    for path in &big {
+        c.remove(path);
+        tree.remove(path);
+    }
+    wait_until("the store shrinks", || s3.bucket.bytes() + 9 * MIB < bytes);
+    drop(c);
+    // Files may vanish while the server compacts, so the sizes are read after it stopped.
+    let mut c = s.client();
+    verify(&mut c, &tree);
+    s.term();
+    let (left, local_left) = (s3.bucket.bytes(), local());
+    eprintln!(
+        "S3: {objects} objects, {bytes} bytes -> {} objects, {left} bytes; local: {on_disk} -> {local_left} bytes; answers: {:?}",
+        s3.bucket.count(),
+        lock(&s3.bucket.answers)
+    );
+    assert!(local_left + 9 * MIB < on_disk, "local space was not freed");
+    assert!(
+        lock(&s3.bucket.answers).contains_key("next page"),
+        "no listing was longer than a page"
+    );
+    let s = lab.start(&config);
+    verify(&mut s.client(), &tree);
+    s.term();
+
+    // The copy is complete: without the local packs, the files are read from the store.
+    std::fs::rename(lab.path("d"), lab.path("d-away")).unwrap();
+    let s = lab.start(&lab.config("", &[&dataset, NO_GC].concat(), &tables));
+    verify(&mut s.client(), &tree);
+    s.term();
+}
+
+#[test]
+fn a_changed_mode_key_or_store_is_refused_and_changes_nothing() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    lab.keygen("other-kek");
+    let s3 = S3::start();
+    let store = s3.table(&lab, "vault");
+    let sealed = [OBJECT, SEALED, NO_GC].concat();
+    let far = [&sealed, "s3 = \"far\"\n"].concat();
+    let far_tables = [DISK, &store].concat();
+
+    // One dataset of each kind: tag, dataset keys, tables.
+    let kinds = [
+        ("native-", String::new(), String::new()),
+        ("plain-", [OBJECT, PLAIN, NO_GC].concat(), String::new()),
+        ("sealed-", sealed.clone(), DISK.to_owned()),
+        ("far-", far.clone(), far_tables.clone()),
+    ];
+    let mut tree = Tree::new();
+    small_work_all(&lab, &kinds, &mut tree);
+
+    let wrong_kek = DISK.replace("@/kek", "@/other-kek");
+    let other_bucket = [DISK, &s3.table(&lab, "elsewhere")].concat();
+    for (tag, dataset, tables, needle) in [
+        (
+            "native-",
+            [OBJECT, PLAIN].concat(),
+            "",
+            "created with mode = \"native\"",
+        ),
+        (
+            "native-",
+            sealed.clone(),
+            DISK,
+            "created with mode = \"native\"",
+        ),
+        (
+            "plain-",
+            String::new(),
+            "",
+            "created with mode = \"object\"",
+        ),
+        (
+            "sealed-",
+            String::new(),
+            "",
+            "created with mode = \"object\"",
+        ),
+        (
+            "sealed-",
+            [OBJECT, PLAIN].concat(),
+            "",
+            "created with encryption",
+        ),
+        (
+            "plain-",
+            sealed.clone(),
+            DISK,
+            "created with encryption = false, or its keys are lost",
+        ),
+        (
+            "sealed-",
+            sealed.clone(),
+            &wrong_kek,
+            "kek_file does not open the sealed keys",
+        ),
+        ("far-", sealed.clone(), DISK, "keep its `s3` key"),
+        (
+            "far-",
+            far.clone(),
+            &other_bucket,
+            "points to another store",
+        ),
+    ] {
+        let before = lab.dataset_files(tag);
+        lab.refused(&lab.config(tag, &dataset, tables), needle);
+        assert_same_files(&before, &lab.dataset_files(tag));
+    }
+
+    // The wrapped keys are gone: refused, and not made anew.
+    let (keys, away) = (lab.path("sealed-m/keystore"), lab.path("keystore-away"));
+    std::fs::rename(&keys, &away).unwrap();
+    let config = lab.config("sealed-", &sealed, DISK);
+    lab.refused(&config, "is missing: the dataset was created with");
+    assert!(!keys.exists(), "a new keystore was made");
+    std::fs::rename(&away, &keys).unwrap();
+
+    // Secrets that others can read.
+    for (file, tag, dataset, tables) in [
+        ("kek", "sealed-", &sealed, DISK),
+        ("s3.cred", "far-", &far, far_tables.as_str()),
+    ] {
+        let set = |mode| {
+            std::fs::set_permissions(lab.path(file), PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let config = lab.config(tag, dataset, tables);
+        set(0o644);
+        lab.refused(&config, "a secret must not be open to others");
+        let (code, text) = lab.run(&["check", "--config", config.to_str().unwrap()]);
+        assert_eq!(code, Some(1), "{text}");
+        set(0o600);
+    }
+
+    // A second process with another dataset on the same key holder.
+    let s = lab.start(&config);
+    let second = lab.config("second-", &sealed, DISK);
+    lab.refused(&second, "in use by another process");
+    assert!(!lab.path("second-m").exists());
+    verify(&mut s.client(), &tree);
+    s.term();
+    lab.start(&second).term();
+
+    // Every dataset still opens and is complete.
+    for (tag, dataset, tables) in &kinds {
+        let s = lab.start(&lab.config(tag, dataset, tables));
+        verify(&mut s.client(), &tree);
+        s.term();
+    }
+}
+
+fn small_work_all(lab: &Lab, kinds: &[(&str, String, String)], tree: &mut Tree) {
+    for (tag, dataset, tables) in kinds {
+        let s = lab.start(&lab.config(tag, dataset, tables));
+        tree.clear();
+        small_work(&mut s.client(), tree);
+        s.term();
+    }
+}
+
+/// The same files with the same content. Opening the database rewrites its own bookkeeping, so of
+/// `metadata.redb` only the presence is compared; the test reopens every dataset at its end.
+fn assert_same_files(before: &BTreeMap<PathBuf, Vec<u8>>, after: &BTreeMap<PathBuf, Vec<u8>>) {
+    let names = |m: &BTreeMap<PathBuf, Vec<u8>>| m.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(names(before), names(after));
+    for (path, data) in before {
+        let same = path.ends_with("metadata.redb") || &after[path] == data;
+        assert!(same, "{} changed", path.display());
+    }
+}
+
+/// Besides the check at the end of every other server in this file: malformed secret files, whose
+/// errors could quote them.
+#[test]
+fn secrets_are_never_printed() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let kek = std::fs::read_to_string(lab.path("kek")).unwrap();
+    let s3 = S3::start();
+    let tables = [DISK, &s3.table(&lab, "vault")].concat();
+    let dataset = [OBJECT, SEALED, "s3 = \"far\"\ndrain_interval_secs = 1\n"].concat();
+    let config = lab.config("", &dataset, &tables);
+
+    // Positive control: the search works on this kind of output.
+    let mut s = lab.start(&config);
+    small_work(&mut s.client(), &mut Tree::new());
+    s.wait_for("S3 copy is up to date");
+    let text = s.output();
+    assert!(text.contains("DEBUG"), "not at debug level:\n{text}");
+    assert!(text.contains("nerofs-server ready"));
+    s3.bucket.set_down(true);
+    let fh = s.client().create("one-more");
+    s.client().write(&fh, 0, b"x", true);
+    s.wait_for("will retry");
+    s.term();
+
+    let trace = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("level = \"debug\"", "level = \"trace\"");
+    std::fs::write(&config, trace).unwrap();
+    s3.bucket.set_down(false);
+    let mut s = lab.start(&config);
+    s.wait_for("S3 copy is up to date");
+    s.term();
+
+    for (content, needle) in [
+        (format!("{S3_SECRET}\n"), "expected `name = value`"),
+        (format!("{S3_SECRET} = x\n"), "the name must be"),
+        (
+            format!("secret_access_key = {S3_SECRET}\n"),
+            "access_key_id is missing",
+        ),
+    ] {
+        lab.secret_file("s3.cred", &content, S3_SECRET);
+        lab.refused(&config, needle);
+    }
+    s3.table(&lab, "vault");
+    let part = &kek[..60];
+    for content in [format!("{part}\n"), format!("{part}zzzz\n")] {
+        lab.secret_file("kek", &content, part);
+        lab.refused(&config, "not a root key");
+    }
+
+    let holder = "[[key_holder]]\nname = \"bao\"\nkind = \"openbao\"\nurl = \"http://127.0.0.1:1\"\n\
+                  token_file = \"@/token\"\nallow_insecure_http_lab = true\n";
+    let config = lab.config("bao-", &[OBJECT, "key_holder = \"bao\"\n"].concat(), holder);
+    lab.secret_file("token", &format!("{BAO_TOKEN}\r\nmore\n"), BAO_TOKEN);
+    lab.refused(&config, "OpenBao token");
+}
+
+#[test]
+fn switch_profile_changes_the_name_rules_unless_names_collide() {
+    let lab = Lab::new();
+    let posix = lab.config("", "", "");
+    let mixed = lab.config("", "profile = \"mixed\"", "");
+    let switch = |config: &Path| {
+        let config = config.to_str().unwrap();
+        lab.run(&[
+            "switch-profile",
+            "--config",
+            config,
+            "--dataset",
+            "tank",
+            "--to",
+            "mixed",
+        ])
+    };
+
+    let s = lab.start(&posix);
+    let mut c = s.client();
+    for (name, data) in [("A", b"upper"), ("a", b"lower"), ("Other", b"third")] {
+        let fh = c.create(name);
+        c.write(&fh, 0, data, true);
+    }
+    // Not while the server runs.
+    let (code, text) = switch(&posix);
+    assert_eq!(code, Some(1), "{text}");
+    s.term();
+
+    let (code, text) = switch(&posix);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("\"A\"") && text.contains("\"a\""), "{text}");
+    assert!(!text.contains("Other"), "{text}");
+    eprintln!("refused: {text}");
+
+    // Nothing changed: still case-sensitive.
+    let s = lab.start(&posix);
+    let mut c = s.client();
+    for (name, data) in [("A", b"upper"), ("a", b"lower")] {
+        let fh = c.find(name).unwrap();
+        assert_eq!(c.read_all(&fh), data);
+    }
+    assert!(c.find("other").is_none());
+    c.rename("a", "b");
+    s.term();
+
+    let (code, text) = switch(&posix);
+    assert_eq!(code, Some(0), "{text}");
+    // The configuration has to follow.
+    lab.refused(&posix, "does not match configured");
+    let s = lab.start(&mixed);
+    let mut c = s.client();
+    for (name, data) in [("a", b"upper"), ("B", b"lower"), ("oTHER", b"third")] {
+        let fh = c.find(name).unwrap();
+        assert_eq!(c.read_all(&fh), data, "{name}");
+    }
+    let names: Vec<String> = c.list(&c.root.clone()).into_iter().map(|e| e.0).collect();
+    assert_eq!(names.len(), 3);
+    assert!(
+        ["A", "Other", "b"]
+            .iter()
+            .all(|n| names.iter().any(|m| m == n)),
+        "case is preserved: {names:?}"
+    );
+    assert_ne!(c.make("A", false).0, OK);
+    assert_ne!(c.make("OTHER", false).0, OK);
+    s.term();
+}
+
+#[test]
+fn writers_wait_only_briefly_for_garbage_collection() {
+    const BIG: usize = 64 * MIB;
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let gc = "gc_interval_secs = 1\ngc_grace_secs = 0\n";
+    let config = lab.config("", &[OBJECT, SEALED, gc].concat(), DISK);
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let mut small = s.client();
+    let stop = AtomicBool::new(false);
+
+    let latencies = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut all: Vec<Duration> = Vec::new();
+            while !stop.load(Ordering::Acquire) {
+                let started = Instant::now();
+                let fh = small.create(&format!("small{}", all.len()));
+                let created = started.elapsed();
+                small.write(&fh, 0, DATA_MARK.as_bytes(), true);
+                all.extend([created, started.elapsed() - created]);
+            }
+            all
+        });
+        // Stops the writer when an assertion below fails, or the scope would never end.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _stop = Stop(&stop);
+        let passes = || s.output().matches("garbage collection finished").count();
+        let wait_for_pass = || {
+            // The next pass may have started before the data was there; the one after has not.
+            let target = passes() + 2;
+            wait_until("a collection", || passes() >= target);
+        };
+        // Whole packs die at the end; before that, packs that are half dead are rewritten.
+        let fh = c.create("big");
+        c.write(&fh, 0, &noise(1, BIG), false);
+        c.commit(&fh);
+        for seed in [2, 3] {
+            for (i, part) in noise(seed, BIG).chunks(2 * MIB).enumerate().step_by(2) {
+                c.write(&fh, (i * 2 * MIB) as u64, part, false);
+            }
+            c.commit(&fh);
+            wait_for_pass();
+        }
+        c.remove("big");
+        let freed = || {
+            s.output()
+                .lines()
+                .filter_map(|l| {
+                    let n = l.split("local_bytes_freed=").nth(1)?;
+                    n.split(' ').next()?.parse::<usize>().ok()
+                })
+                .sum::<usize>()
+        };
+        // Not all 128 MiB: what is overwritten before it was stored never reaches a pack.
+        wait_until("the space is freed", || freed() >= BIG);
+        stop.store(true, Ordering::Release);
+        writer.join().unwrap()
+    });
+    let passes: Vec<u64> = s
+        .output()
+        .lines()
+        .filter(|l| l.contains("garbage collection finished"))
+        .filter_map(|l| l.split("millis=").nth(1)?.split(' ').next()?.parse().ok())
+        .collect();
+    s.term();
+
+    let mut sorted = latencies.clone();
+    sorted.sort_unstable();
+    let longest = *sorted.last().unwrap();
+    let build = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    eprintln!(
+        "GC pause ({build}): longest call {longest:?}, median {:?}, {} CREATE and WRITE calls; {} passes, longest {} ms",
+        sorted[sorted.len() / 2],
+        sorted.len(),
+        passes.len(),
+        passes.iter().max().unwrap()
+    );
+    assert!(longest < Duration::from_secs(10), "{longest:?}");
+}

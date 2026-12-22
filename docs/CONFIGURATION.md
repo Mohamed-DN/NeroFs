@@ -1,7 +1,8 @@
 # NeroFS — Configuration reference
 
 > Status: **Accepted**; schema version 1 **Implemented** (WP-1.1c); schema version 2 (zones,
-> listeners, datasets, exports, rpcbind) **Implemented** (WP-MB1/MB-2, mini-beta lane). Keys are added by the work package
+> listeners, datasets, exports, rpcbind) **Implemented** (WP-MB1/MB-2, mini-beta lane). Object mode, encryption, S3 copies
+> and scheduled garbage collection **Experimental** (WP-2.2c): no lab evidence for the server yet. Keys are added by the work package
 > that first reads them; a key that nothing reads does not exist.
 
 One declarative TOML file, `/etc/nerofs/nerofs.toml` by convention (`DEPLOYMENT_ARCHITECTURE.md`
@@ -18,15 +19,16 @@ listener.
   newer schema is refused with an upgrade message before any schema check, so its new keys are not
   reported as typos.
 - **Schema 1 files keep loading.** Schema 1 is exactly `config_version` and `[log]`, which are also
-  schema-2 keys with the same meaning. A schema-1 file that contains `[[zone]]`, `[[listener]]`, `[[export]]` or
-  `[[dataset]]` is refused with "need config_version = 2".
+  schema-2 keys with the same meaning. A schema-1 file that contains `[[zone]]`, `[[listener]]`, `[[export]]`,
+  `[[dataset]]`, `[[key_holder]]` or `[[s3]]` is refused with "need config_version = 2".
 - **`config_version` is an integer in every schema.** The version probe reads it as an integer
   before any schema check, so a binary that meets a newer schema can say "newer than this binary
   supports". A future schema may change the other keys but not the type of `config_version`.
 - The file must be UTF-8 and at most 1 MiB. Errors give the line and column when the problem has
   a position. Rules that span tables (below) have no position; the message names the table and the
   item.
-- Secrets are never inlined (`DEPLOYMENT_ARCHITECTURE.md` §2.2); schemas 1 and 2 have none.
+- Secrets are never inlined (`DEPLOYMENT_ARCHITECTURE.md` §2.2). `[[key_holder]]` and `[[s3]]` name
+  files that hold secrets ("Secret files" below); no key takes a secret itself.
 - Keys added to schema 2 before the first release are additive; after it, a change to an existing
   key bumps the version.
 
@@ -34,8 +36,10 @@ listener.
 
 | Command | Effect | Exit status |
 |---|---|---|
-| `nerofs-server check --config <path>` | Validates the file (all rules below) and prints `configuration is valid` | 0 valid · 1 invalid or unreadable · 2 usage error |
+| `nerofs-server check --config <path>` | Validates the file (all rules below), the dataset directories that exist and the secret files that a dataset uses, and prints `configuration is valid`. Creates nothing and uses no network. It does not open a dataset, so a changed `mode`, `encryption`, `profile` or `s3` target is found only by `serve`. Run it as the server's user | 0 valid · 1 invalid or unreadable · 2 usage error |
 | `nerofs-server serve --config <path>` | Validates the file, starts logging, binds the configured listeners and serves until SIGTERM or SIGINT; then stops accepting, drains (up to 30 s, then aborts what is left) and exits 0 | 0 clean stop · 1 invalid config or the server could not start (a bind failed, or no handler exists for a listener's protocol) · 2 usage error |
+| `nerofs-server keygen --out <path>` | Creates the root key file of a `local-file` key holder: 64 random hex digits, mode 0600. Never overwrites. The directory must exist | 0 created · 1 the file exists or cannot be written · 2 usage error |
+| `nerofs-server switch-profile --config <path> --dataset <name> --to <profile>` | Changes the file name rules of a dataset to `posix`, `windows` or `mixed` ("Changing the profile" below). The server must be stopped | 0 switched · 1 refused, nothing changed · 2 usage error |
 
 A bare `nerofs-server --config <path>` is a usage error: only `serve` starts a network service.
 With no `[[listener]]` the server opens nothing, logs "no listener configured; nothing is served"
@@ -117,12 +121,177 @@ byte per interval is bounded by the protocol parser's own request limits (MB-2).
 | `root_uid` | integer ≥ 0 | `0` | Owner uid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
 | `root_gid` | integer ≥ 0 | `0` | Owner gid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
 | `root_mode` | octal string | `"0755"` | 3 or 4 octal digits (permission bits only, `0000`–`0777`) applied once when the dataset is created; ignored afterwards (R-MB2-45) |
+| `profile` | `posix`, `windows`, `mixed` | `posix` | File name rules ("Changing the profile" below). Applies to both modes. Changed later only with `switch-profile`; a value that does not match the dataset stops the start |
+| `mode` | `native`, `object` | `native` | How file data is stored. `native`: one host file per file. `object`: verified chunks in pack files, needed for encryption and S3 (**Experimental**). Fixed when the dataset is created |
 
 The directories must be absolute, contain no `..`, and be pairwise separate: none may equal or lie
 inside another directory of the same or another dataset. `serve` opens every dataset before it
 binds a listener (creating the three directories with mode 0700, replaying the journal when the last run did not close) and closes it (journal sync, checkpoint) after the drain on SIGTERM.
 
 Peers that are IPv4-compatible (`::a.b.c.d`) or NAT64 (`64:ff9b::/96`) addresses are classified as IPv6 and so never match an IPv4 rule (fail closed).
+
+#### Object mode keys (Experimental)
+
+These keys need `mode = "object"`; with `native` they are refused (`encryption = false` is accepted).
+
+| Key | Type | Default | Meaning | Change later? |
+|---|---|---|---|---|
+| `encryption` | boolean | `true` | Encrypts file data, names, metadata values and the content of the journal. The shape of the directory tree, name lengths rounded up to 32 bytes and the sizes of the chunks stay visible (ADR-0014 D9) | No |
+| `key_holder` | string | required when encrypted | A `[[key_holder]]` name. Refused with `encryption = false` | The name may; the holder must still have the dataset's key, and nothing moves a key to another holder |
+| `local_capacity_gib` | integer 1-1048576 | required | Most local space for file data, in GiB. A part is kept in reserve (below) | Yes |
+| `chunking` | `small`, `large` | `small` | Chunk size: `small` about 256 KiB (64 KiB to 1 MiB), `large` about 4 MiB (1 to 16 MiB) | Yes, for data written afterwards |
+| `gc_interval_secs` | integer 0-2592000 | `3600` | Seconds between garbage collections. `0` switches collection off, also when space is low: deleted data then never frees space | Yes |
+| `gc_grace_secs` | integer 0-2592000 | `3600` | Seconds a pack that nothing uses is kept before it is deleted. A restart starts the wait again | Yes |
+| `s3` | string | none | A `[[s3]]` name. The store receives a second copy of file data | It can be added at any time. It cannot be removed, or point to another store, once set ("S3 target" below) |
+| `drain_interval_secs` | integer 1-2592000 | `60` | Seconds between uploads. Needs `s3` | Yes |
+| `allow_unencrypted_s3` | boolean | `false` | Must be `true` to use `s3` with `encryption = false`: the store then holds readable data | Not back to `false` while `s3` is set |
+
+A change takes effect at the next start. A dataset that was created in one mode is never opened in
+the other, and encryption cannot be switched on or off: make a new dataset and copy the files.
+
+**Reserve.** The object plane stores data after a write was acknowledged, so the server refuses new
+writes with "no space" while there is still room for everything it accepted. The reserve is one
+eighth of `local_capacity_gib`, at least 128 MiB and at most 4 GiB. Writes stop when less than the
+reserve is left of `local_capacity_gib`, or of the host file system. The available space that
+`df` shows on a client already leaves the reserve out. To get more room, raise `local_capacity_gib` (and enlarge the volume if the
+host file system is the limit) and restart.
+
+**Garbage collection.** One thread per object dataset does the uploads and the collections. Deleted
+data is noticed by one collection and removed by the first one after `gc_grace_secs`, so with the
+defaults space comes back after one to two hours. A pack that is at least half unused is rewritten without
+that wait. A collection also starts early, at most once a minute, when less than twice the
+reserve is left of `local_capacity_gib`. Writers wait for short steps of a collection
+(`USER_GUIDE.md` 13.7).
+
+**S3 target.** The first start with `s3` writes the endpoint, bucket and prefix to
+`<metadata_dir>/remote-target`. From then on a start with another target, or without `s3`, is
+refused, because the metadata names objects in that store. This happens even if nothing was uploaded
+yet: after a typing error in a dataset that has uploaded nothing, correct the `[[s3]]` table and
+delete that file. If data was uploaded, delete the file only after every object was moved to the
+new target. The name, region, credentials, CA and timeout of the table may change freely.
+
+An object-mode dataset has more files in `metadata_dir`, all created by the first start: `data-plane`
+(marks the mode) and, when encrypted, `keystore/` (the wrapped keys). Keys are created
+only for a dataset that has never held data. If a key is missing later, the start is refused and
+nothing is created in its place.
+
+#### Changing the profile
+
+| Profile | Names |
+|---|---|
+| `posix` | Case-sensitive |
+| `windows` | Not case-sensitive, the case is kept; names that Windows cannot represent are refused |
+| `mixed` | Not case-sensitive, the case is kept; names that Windows cannot represent are allowed |
+
+For a new dataset, set `profile` before the first start. For an existing one:
+
+1. Stop the server.
+2. Leave the old `profile` in the file and run
+   `nerofs-server switch-profile --config <path> --dataset <name> --to <profile>`.
+3. Set `profile` to the new value and start the server.
+
+The switch is refused, and nothing changes, if two names in one directory differ only by case, if a
+name is not valid UTF-8, or (for `windows`) if Windows cannot represent a name. The message lists up
+to 10 names to rename first. The command also opens the key holders and S3 stores of the file, so
+their secret files must be readable.
+
+### `[[key_holder]]` (repeatable, at most 16; Experimental)
+
+Where the keys that open encrypted datasets live. Several datasets may share one holder. A table
+that no dataset names is not opened.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | string | required | Same syntax as zone names; unique |
+| `kind` | `local-file`, `openbao` | required | A sealed file on this machine, or the transit engine of an OpenBao server. A key of the other kind is refused |
+
+`kind = "local-file"`:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `dir` | absolute path | required | Directory of the sealed key file `weks.sealed`. Created with mode 0700; must belong to the server's user with no group or other permissions, and not be a symlink. One holder per directory, one server at a time |
+| `kek_file` | absolute path | required | The root key (KEK), made with `keygen`. Not inside `dir`: a copy of `dir` would carry the key that opens it. It cannot be replaced by another key: there is no key rotation yet |
+
+`kind = "openbao"`:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `url` | URL | required | `https://host[:port]`, without a path |
+| `mount` | string | `transit` | Mount path of the transit engine |
+| `token_file` | absolute path | required | File that holds only the access token. The server does not renew it |
+| `ca_file` | absolute path | the system's CAs | PEM file. When set, these are the **only** CAs trusted for this server |
+| `allow_insecure_http_lab` | boolean | `false` | Accepts an `http://` URL. For a lab only: keys and token cross the network in clear |
+
+OpenBao must be reachable at every start; after it, the keys stay in memory. The key of a dataset is
+`nerofs-wek-<dataset id>-1`. The first start of a dataset reads, creates and configures it
+(`<mount>/keys/<key>`, `<mount>/keys/<key>/config`) and uses `<mount>/encrypt/<key>` and
+`<mount>/decrypt/<key>`; later starts use only `decrypt`. A first start that was interrupted may also
+delete the unused key and create it again. If that key is deleted in OpenBao, the dataset is lost.
+
+`dir`, `kek_file`, `token_file` and the `ca_file` of OpenBao must be outside every dataset directory
+and contain no `..`. With `local-file`, someone who takes the whole machine has both the data and the
+key; it protects a disk or a backup that does not hold `kek_file`.
+
+### `[[s3]]` (repeatable, at most 16; Experimental)
+
+An S3-compatible object store. Datasets that share a table take turns: uploads and collections of
+one wait for the other.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | string | required | Same syntax as zone names; unique |
+| `endpoint` | URL | required | `https://…`, without user information, query or fragment |
+| `bucket` | string | required | Bucket name, no `/`. The bucket must exist |
+| `region` | string | `us-east-1` | Region |
+| `prefix` | string | empty | Key prefix inside the bucket, no empty or `..` part |
+| `credentials_file` | absolute path | required | Credentials file (format below). Outside every dataset directory, no `..` |
+| `ca_file` | absolute path | none | PEM file with the CA of a private store. Trusted **in addition** to the system's CAs |
+| `path_style` | boolean | `true` | `true`: `endpoint/bucket/key`. `false`: `bucket.endpoint/key` |
+| `request_timeout_secs` | integer 1-3600 | `30` | Longest time for one request |
+| `allow_insecure_http_lab` | boolean | `false` | Accepts an `http://` endpoint. For a lab only |
+
+Server certificates are always checked; there is no switch to skip it. The start does not contact the
+store, so a store that is down does not stop it. A wrong bucket or credential shows only as an
+`S3 upload` warning in the log, once there is something to upload.
+
+Objects are named `<prefix>/packs/<dataset id>/<pack number>.nfro`. The credentials need to get, put
+and delete objects under `<prefix>/packs/` and to list the bucket for that prefix. Do not set a
+lifecycle rule that expires these objects. If the bucket keeps old versions, objects that NeroFS
+deletes still use space there.
+
+**Never run two servers with the same dataset id on one bucket**, for example a cloned VM or a
+restored backup next to the original. Each would delete the objects of the other. Nothing detects
+this.
+
+### Secret files
+
+`kek_file`, `token_file` and `credentials_file` are read at start. Each must be a regular file (not a
+symlink) of at most 16 KiB, in one of two forms:
+
+| Owner | Mode | Use |
+|---|---|---|
+| the server's user | no group or other permissions (`0600`) | simplest |
+| `root`, server runs as another user | at most `0640`, with the server's group | the service cannot change its own secrets |
+
+The directory must belong to root or the server's user and must not be writable by group or others.
+Anything else stops the start, and the message names the rule, never the content. Replace a token or
+credentials file and restart to use the new values.
+
+`keygen` creates the file for the user who runs it. If root runs it for a service user, hand it over:
+`chown root:nerofs <path>` and `chmod 640 <path>`.
+
+**Credentials file.** One `name = value` per line. Empty lines and lines that start with `#` are skipped.
+The value is taken as written, without quotes; a comment after it would be part of it.
+
+```text
+# /etc/nerofs/secrets/offsite.s3
+access_key_id = <access key id>
+secret_access_key = <secret access key>
+# session_token = <token>        optional, for temporary credentials; not refreshed
+```
+
+Other names, a name used twice or a missing required name are errors. The message gives the line
+number, not the text.
 
 ### `[[export]]` (repeatable, at most 256)
 

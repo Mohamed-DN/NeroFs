@@ -373,3 +373,21 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     Verified on `nerofs-lab`: workspace 832/832 (`nerofs-metadata` 45, `nerofs-vfs` 238 + 1
     `gc_sigkill`), `s3` 71/71, `io-uring` 88/88 + 7/7, release `wp24b` 9/9 (0.02 s), headers 204 /
     unsafe 194 (1 allow-listed) / crate-graph 10 ok, `cargo deny` root + fuzz ok.
+- 2026-12-22 — Phase 2 WP-2.2c (object mode, encryption, S3 copies, garbage collection and name
+  profiles in the server; **Experimental**, not yet run on the lab VM):
+  - `nerofs-core`: additive schema 2 keys: `[[key_holder]]`, `[[s3]]`, and in `[[dataset]]` `mode`,
+    `encryption`, `key_holder`, `s3`, `allow_unencrypted_s3`, `profile`, `local_capacity_gib`,
+    `chunking`, `gc_interval_secs`, `gc_grace_secs`, `drain_interval_secs`. Existing files keep their
+    meaning; the default is still an unencrypted native dataset.
+  - `nerofs-server`: secret files with owner, mode and directory checks; keys created only for a dataset
+    that never held data; `data-plane` and `remote-target` files that refuse a changed mode or
+    store; a space reserve that refuses new writes before the local tier is full; one maintenance thread
+    per object dataset for uploads and garbage collection; commands `keygen` and `switch-profile`; `check`
+    also reads the secret files in use. Cargo feature `s3`, on by default.
+  - `nerofs-security`: TLS transport for the OpenBao key holder, with an optional private CA and no
+    switch to skip the certificate check.
+  - `nerofs-storage`, `nerofs-vfs`: uploads are committed in batches; the store is listed page by page, in
+    order and with a limit, before writers are stopped; compaction works in bounded groups and removes its new
+    pack when the upload fails; private CA for S3; a data plane that does not encrypt as the
+    dataset requires is refused, and so is a remote store on an unencrypted dataset without an opt-in.
+  - Docs: `CONFIGURATION.md`, `USER_GUIDE.md` §13, `config/nerofs.example.toml`, `THREAT_MODEL.md`.

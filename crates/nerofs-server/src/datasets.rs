@@ -9,12 +9,18 @@
 //! random identity, which `Vfs::open` takes as input and the metadata stamp then enforces) and
 //! `nfs-handle-keys` (the file-handle MAC keys, R-MB2-11). Both are created on first start with
 //! mode 0600 and read on every later start.
+//!
+//! `mode = "object"` swaps the native data plane for verified chunks in pack files, optionally
+//! encrypted and copied to an S3 store ([`crate::storage`]); [`crate::maintenance`] does its
+//! background work. **Experimental** until the lab evidence of these modes is recorded.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
-use nerofs_core::config::{Config, DatasetConfig};
+use nerofs_core::config::{ChunkingConfig, Config, DataMode, DatasetConfig, ProfileConfig};
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, InodeId};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
@@ -23,7 +29,9 @@ use nerofs_core::time::SystemClock;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::FsDir;
 use nerofs_metadata::batch::BatchEngine;
+use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::redb_engine::{self, RedbBackend};
+use nerofs_metadata::schema::{SemanticProfile, format_key};
 use nerofs_nfs::export::CREATE_VERIFIER_LEN;
 use nerofs_nfs::handle::{HandleKeys, KEY_FILE_NAME, load_keys, load_or_create_keys};
 use nerofs_nfs::secure_file::{
@@ -31,15 +39,35 @@ use nerofs_nfs::secure_file::{
 };
 use nerofs_nfs::{Dataset, NodeRef, Resolved};
 use nerofs_storage::IoBackend;
+use nerofs_storage::object::cdc::ChunkPolicy;
+use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
+use nerofs_storage::object::tier::{DEFAULT_TARGET_PACK_BYTES, FsPackBackend, LocalTier};
+use nerofs_vfs::data::DataStore;
 use nerofs_vfs::data_native::NativeData;
+use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
 use nerofs_vfs::{
     Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions, WriteReply,
 };
+
+use crate::maintenance::{Maintenance, Schedule};
+use crate::storage::{self, StoppableRemote, StorageServices, check_services};
 
 /// The metadata engine of the real stack.
 pub type RealEngine = BatchEngine<RedbBackend>;
 /// The VFS of the real stack.
 pub type RealVfs = Vfs<RealEngine, FsDir, NativeData>;
+
+/// The VFS of an object-mode dataset.
+pub type ObjectVfs = Vfs<RealEngine, FsDir, ObjectData<FsPackBackend>>;
+
+/// The two data planes a dataset can have.
+enum Plane {
+    Native(Arc<RealVfs>),
+    Object {
+        vfs: Arc<ObjectVfs>,
+        space: SpaceGuard,
+    },
+}
 
 /// File name of the dataset identity inside `metadata_dir`.
 pub const DATASET_ID_FILE: &str = "dataset-id";
@@ -49,7 +77,8 @@ pub struct OpenDataset {
     name: String,
     id: DatasetId,
     keys: Arc<HandleKeys>,
-    vfs: Arc<RealVfs>,
+    plane: Plane,
+    maintenance: Option<Maintenance>,
 }
 
 impl std::fmt::Debug for OpenDataset {
@@ -70,7 +99,7 @@ fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
 }
 
 /// Creates `dir` (and its parents) with mode 0700 when it does not exist.
-fn private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -123,7 +152,24 @@ fn load_or_create_dataset_id(path: &Path) -> Result<DatasetId> {
 /// `InvalidConfig` or `Io` if an existing directory or file breaks a rule or cannot be read.
 pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
     let mut notes = Vec::new();
-    let mut canonical: Vec<(String, std::path::PathBuf)> = Vec::new();
+    check_services(config)?;
+    for d in config
+        .datasets
+        .iter()
+        .filter(|d| d.mode == DataMode::Object)
+    {
+        notes.push(format!(
+            "dataset \"{}\": object mode is experimental; keep another copy of the data",
+            d.name
+        ));
+        if !d.encrypted() && d.s3.is_some() {
+            notes.push(format!(
+                "dataset \"{}\": not encrypted; the S3 store will hold readable data",
+                d.name
+            ));
+        }
+    }
+    let mut canonical: Vec<(String, PathBuf)> = Vec::new();
     for d in &config.datasets {
         for (key, dir) in [
             ("journal_dir", &d.journal_dir),
@@ -210,18 +256,109 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
     Ok(notes)
 }
 
+/// Keeps an object-mode dataset from filling up.
+///
+/// The object plane stores data after a write was acknowledged. If there is no room then, the
+/// dataset fails and stays closed until `local_capacity_gib` is raised, so new data is refused
+/// while there is still room for everything already accepted and for the chunks its small writes
+/// will rewrite.
+#[derive(Debug, Clone)]
+struct SpaceGuard {
+    data_dir: PathBuf,
+    reserve: u64,
+}
+
+impl SpaceGuard {
+    const MIN_RESERVE: u64 = 128 << 20;
+    const MAX_RESERVE: u64 = 4 << 30;
+
+    fn new(data_dir: &Path, capacity: u64) -> Self {
+        Self {
+            data_dir: data_dir.to_owned(),
+            reserve: (capacity / 8).clamp(Self::MIN_RESERVE, Self::MAX_RESERVE),
+        }
+    }
+
+    /// `tier` limited to what the host file system can still take, less the reserve.
+    fn limit(&self, mut tier: StatFs) -> Result<StatFs> {
+        let host = rustix::fs::statvfs(&self.data_dir)
+            .map_err(|e| io_error("cannot get the free space of", &self.data_dir, e.into()))?;
+        let host_avail = host.f_bavail.saturating_mul(host.f_frsize);
+        tier.free_bytes = tier.free_bytes.min(host_avail);
+        tier.avail_bytes = tier
+            .avail_bytes
+            .min(host_avail)
+            .saturating_sub(self.reserve);
+        Ok(tier)
+    }
+
+    fn admit(&self, tier: StatFs, len: usize) -> Result<()> {
+        if self.limit(tier)?.avail_bytes < len as u64 {
+            return Err(Error::new(
+                ErrorKind::NoSpace,
+                "the dataset has reached its local capacity",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The VFS name of a configured profile.
+#[must_use]
+pub fn semantic_profile(p: ProfileConfig) -> SemanticProfile {
+    match p {
+        ProfileConfig::Windows => SemanticProfile::Windows,
+        ProfileConfig::Mixed => SemanticProfile::Mixed,
+        _ => SemanticProfile::Posix,
+    }
+}
+
+/// Whether the dataset has never held anything: no metadata and no journal. Only then may keys
+/// and markers be created.
+fn is_fresh(engine: &RealEngine, journal_dir: &Path) -> Result<bool> {
+    if engine.read()?.get(&format_key())?.is_some() {
+        return Ok(false);
+    }
+    let mut entries =
+        std::fs::read_dir(journal_dir).map_err(|e| io_error("cannot list", journal_dir, e))?;
+    Ok(entries.next().is_none())
+}
+
 impl OpenDataset {
     /// Opens (creating the directories, the identity and the handle keys on first use) and
-    /// recovers the dataset. The journal is replayed here when the last run did not close.
+    /// recovers the dataset. The journal is replayed here when the last run did not close. An
+    /// object-mode dataset also starts its background work.
     ///
     /// # Errors
     ///
     /// Any error of the stack, prefixed with the dataset name.
-    pub fn open(cfg: &DatasetConfig, backend: &Arc<dyn IoBackend>) -> Result<Self> {
-        Self::open_inner(cfg, backend).map_err(|e| with_dataset(&cfg.name, e))
+    pub fn open(
+        cfg: &DatasetConfig,
+        backend: &Arc<dyn IoBackend>,
+        services: &StorageServices,
+    ) -> Result<Self> {
+        Self::open_inner(cfg, backend, services, true).map_err(|e| with_dataset(&cfg.name, e))
     }
 
-    fn open_inner(cfg: &DatasetConfig, backend: &Arc<dyn IoBackend>) -> Result<Self> {
+    /// As [`OpenDataset::open`], without background work (offline commands).
+    ///
+    /// # Errors
+    ///
+    /// As [`OpenDataset::open`].
+    pub fn open_offline(
+        cfg: &DatasetConfig,
+        backend: &Arc<dyn IoBackend>,
+        services: &StorageServices,
+    ) -> Result<Self> {
+        Self::open_inner(cfg, backend, services, false).map_err(|e| with_dataset(&cfg.name, e))
+    }
+
+    fn open_inner(
+        cfg: &DatasetConfig,
+        backend: &Arc<dyn IoBackend>,
+        services: &StorageServices,
+        background: bool,
+    ) -> Result<Self> {
         for dir in [&cfg.journal_dir, &cfg.metadata_dir, &cfg.data_dir] {
             private_dir(dir)?;
             check_private_dir(dir)?;
@@ -232,29 +369,149 @@ impl OpenDataset {
             &mut OsRng,
         )?);
         let engine = Arc::new(redb_engine::open(&cfg.metadata_dir)?);
-        let journal = FsDir::create(cfg.journal_dir.clone())?;
-        let data = Arc::new(NativeData::open(&cfg.data_dir, id, Arc::clone(backend))?);
+        let fresh = is_fresh(&engine, &cfg.journal_dir)?;
+        let object = cfg.mode == DataMode::Object;
+        storage::pin_data_plane(&cfg.metadata_dir, object, fresh)?;
         let options = VfsOptions {
             root_uid: cfg.root_uid,
             root_gid: cfg.root_gid,
             root_mode: cfg.root_mode_bits(),
+            profile: semantic_profile(cfg.profile),
             ..VfsOptions::default()
         };
-        let vfs = RealVfs::open(
-            engine,
-            journal,
-            data,
-            id,
-            Arc::new(SystemClock::new()),
-            options,
-        )?;
-        tracing::info!(dataset = %cfg.name, id = %id, "dataset opened");
+        let mut maintenance = None;
+        let plane = if object {
+            let (vfs, space, stopping) =
+                Self::open_object(cfg, id, engine, services, options, fresh)?;
+            if background {
+                let secs = |n: u32| Duration::from_secs(u64::from(n));
+                maintenance = Some(Maintenance::start(
+                    &cfg.name,
+                    Arc::clone(&vfs),
+                    Schedule {
+                        drain: cfg.s3.as_ref().map(|_| secs(cfg.drain_interval())),
+                        gc: (cfg.gc_interval() > 0).then(|| secs(cfg.gc_interval())),
+                        gc_grace: secs(cfg.gc_grace()),
+                        low_space: space.reserve.saturating_mul(2),
+                    },
+                    stopping,
+                )?);
+            }
+            Plane::Object { vfs, space }
+        } else {
+            Plane::Native(Arc::new(RealVfs::open(
+                engine,
+                FsDir::create(cfg.journal_dir.clone())?,
+                Arc::new(NativeData::open(&cfg.data_dir, id, Arc::clone(backend))?),
+                id,
+                Arc::new(SystemClock::new()),
+                options,
+            )?))
+        };
+        tracing::info!(
+            dataset = %cfg.name,
+            id = %id,
+            mode = cfg.mode.as_str(),
+            encrypted = cfg.encrypted(),
+            s3 = cfg.s3.as_deref().unwrap_or("none"),
+            profile = ?cfg.profile,
+            "dataset opened"
+        );
+        if object {
+            tracing::warn!(
+                dataset = %cfg.name,
+                "object mode is experimental; keep another copy of the data"
+            );
+        }
         Ok(Self {
             name: cfg.name.clone(),
             id,
             keys,
-            vfs: Arc::new(vfs),
+            plane,
+            maintenance,
         })
+    }
+
+    fn open_object(
+        cfg: &DatasetConfig,
+        id: DatasetId,
+        engine: Arc<RealEngine>,
+        services: &StorageServices,
+        options: VfsOptions,
+        fresh: bool,
+    ) -> Result<(Arc<ObjectVfs>, SpaceGuard, Arc<AtomicBool>)> {
+        let crypto = if cfg.encrypted() {
+            let holder = services.holder(cfg)?;
+            Some(storage::open_crypto(
+                &cfg.metadata_dir,
+                id,
+                &*holder,
+                fresh,
+            )?)
+        } else {
+            storage::refuse_lost_encryption(&cfg.metadata_dir)?;
+            None
+        };
+        let capacity = cfg.local_capacity_gib.unwrap_or(1).saturating_mul(1 << 30);
+        let space = SpaceGuard::new(&cfg.data_dir, capacity);
+        let tier = LocalTier::open(
+            FsPackBackend::open(cfg.data_dir.clone())?,
+            id,
+            capacity,
+            DEFAULT_TARGET_PACK_BYTES,
+        )?;
+        let policy = match cfg.chunking {
+            Some(ChunkingConfig::Large) => ChunkPolicy::DefaultFastCdc,
+            _ => ChunkPolicy::SmallFileFastCdc,
+        };
+        let clock = Arc::new(SystemClock::new());
+        let mut data = ObjectData::new(
+            tier,
+            id,
+            crypto.clone(),
+            policy,
+            DEFAULT_OBJECT_MAX_FILE_SIZE,
+        );
+        let stopping = Arc::new(AtomicBool::new(false));
+        let remote = services.remote(cfg)?;
+        storage::pin_remote_target(
+            &cfg.metadata_dir,
+            remote.as_ref().map(|r| r.target.as_str()),
+        )?;
+        if let Some(remote) = remote {
+            let store = Arc::new(StoppableRemote {
+                inner: remote.store,
+                stopping: Arc::clone(&stopping),
+            });
+            data = data.with_remote(Arc::new(
+                RemoteBridge::new(
+                    store,
+                    clock.clone(),
+                    RemoteTierConfig {
+                        // Configuration validation asked for the opt-in already.
+                        allow_plaintext: cfg.allow_unencrypted_s3,
+                        ..RemoteTierConfig::default()
+                    },
+                )
+                .with_remote_lock(remote.lock),
+            ));
+        }
+        // What is accepted but not yet stored has to fit in the reserve.
+        let options = VfsOptions {
+            crypto,
+            max_pending_bytes: options.max_pending_bytes.min(space.reserve / 2),
+            checkpoint_bytes: options.checkpoint_bytes.min(space.reserve / 4),
+            ..options
+        };
+        let vfs = ObjectVfs::open(
+            engine,
+            FsDir::create(cfg.journal_dir.clone())?,
+            Arc::new(data),
+            id,
+            clock,
+            options,
+        )?;
+        Ok((Arc::new(vfs), space, stopping))
     }
 
     /// The configured name.
@@ -275,19 +532,61 @@ impl OpenDataset {
         Arc::clone(&self.keys)
     }
 
-    /// The VFS (shared with the protocol code).
+    /// The VFS of a native dataset (shared with the protocol code).
     #[must_use]
-    pub fn vfs(&self) -> &Arc<RealVfs> {
-        &self.vfs
+    pub fn vfs(&self) -> Option<&Arc<RealVfs>> {
+        match &self.plane {
+            Plane::Native(vfs) => Some(vfs),
+            Plane::Object { .. } => None,
+        }
+    }
+
+    /// The VFS of an object-mode dataset.
+    #[must_use]
+    pub fn object_vfs(&self) -> Option<&Arc<ObjectVfs>> {
+        match &self.plane {
+            Plane::Native(_) => None,
+            Plane::Object { vfs, .. } => Some(vfs),
+        }
     }
 
     /// The protocol-facing view of the dataset.
     #[must_use]
     pub fn dataset(&self) -> Arc<dyn Dataset> {
-        Arc::new(RealDataset {
-            id: self.id,
-            vfs: Arc::clone(&self.vfs),
-        })
+        match &self.plane {
+            Plane::Native(vfs) => Arc::new(RealDataset {
+                id: self.id,
+                vfs: Arc::clone(vfs),
+                space: None,
+            }),
+            Plane::Object { vfs, space } => Arc::new(RealDataset {
+                id: self.id,
+                vfs: Arc::clone(vfs),
+                space: Some(space.clone()),
+            }),
+        }
+    }
+
+    /// Moves the dataset to other file name rules (`PC-14`, `PC-88`). The configuration has to
+    /// name the new profile from then on.
+    ///
+    /// # Errors
+    ///
+    /// `AlreadyExists` or `InvalidArgument` when existing names do not fit the new rules, with
+    /// the first of them; nothing is changed then.
+    pub fn switch_profile(&self, target: SemanticProfile) -> Result<()> {
+        match &self.plane {
+            Plane::Native(vfs) => switch(vfs, target),
+            Plane::Object { vfs, .. } => switch(vfs, target),
+        }
+        .map_err(|e| with_dataset(&self.name, e))
+    }
+
+    /// Asks the background work to end, without waiting ([`OpenDataset::close`] waits).
+    pub fn request_stop(&self) {
+        if let Some(m) = &self.maintenance {
+            m.request_stop();
+        }
     }
 
     /// Clean shutdown: journal sync, apply, checkpoint (`Vfs::close`). Every other holder of
@@ -297,27 +596,63 @@ impl OpenDataset {
     ///
     /// The close error, or an error naming the dataset when something still holds the VFS (the
     /// journal replays at the next start: nothing is lost).
-    pub fn close(self) -> Result<()> {
-        let name = self.name;
-        match Arc::try_unwrap(self.vfs) {
-            Ok(vfs) => vfs.close().map_err(|e| with_dataset(&name, e)),
-            Err(_) => Err(Error::new(
-                ErrorKind::Io,
-                format!(
-                    "dataset \"{name}\" is still in use and was not closed (the journal replays at the next start)"
-                ),
-            )),
+    pub fn close(mut self) -> Result<()> {
+        if let Some(m) = self.maintenance.take() {
+            m.stop();
+        }
+        match self.plane {
+            Plane::Native(vfs) => close(&self.name, vfs),
+            Plane::Object { vfs, .. } => close(&self.name, vfs),
         }
     }
 }
 
-/// `Dataset` over the real VFS.
-struct RealDataset {
-    id: DatasetId,
-    vfs: Arc<RealVfs>,
+type AnyVfs<S> = Vfs<RealEngine, FsDir, S>;
+
+fn close<S: DataStore + 'static>(name: &str, vfs: Arc<AnyVfs<S>>) -> Result<()> {
+    match Arc::try_unwrap(vfs) {
+        Ok(vfs) => vfs.close().map_err(|e| with_dataset(name, e)),
+        Err(_) => Err(Error::new(
+            ErrorKind::Io,
+            format!(
+                "dataset \"{name}\" is still in use and was not closed (the journal replays at the next start)"
+            ),
+        )),
+    }
 }
 
-impl Dataset for RealDataset {
+/// Names shown when a profile switch is refused.
+const SHOWN_NAMES: usize = 10;
+
+fn switch<S: DataStore + 'static>(vfs: &AnyVfs<S>, target: SemanticProfile) -> Result<()> {
+    vfs.switch_profile(target).map_err(|e| {
+        let Ok(report) = vfs.preflight_profile_switch(target) else {
+            return e;
+        };
+        let names: Vec<String> = report
+            .collisions
+            .iter()
+            .flat_map(|c| &c.names)
+            .chain(report.non_utf8.iter().map(|(_, n)| n))
+            .chain(report.windows_illegal.iter().map(|(_, n, _)| n))
+            .take(SHOWN_NAMES)
+            .map(|n| format!("{:?}", String::from_utf8_lossy(n)))
+            .collect();
+        Error::new(
+            e.kind(),
+            format!("{}; rename first: {}", e.message(), names.join(", ")),
+        )
+    })
+}
+
+/// `Dataset` over a VFS with either data plane.
+struct RealDataset<S: DataStore + 'static> {
+    id: DatasetId,
+    vfs: Arc<AnyVfs<S>>,
+    space: Option<SpaceGuard>,
+}
+
+impl<S: DataStore + 'static> Dataset for RealDataset<S> {
     fn id(&self) -> DatasetId {
         self.id
     }
@@ -407,6 +742,9 @@ impl Dataset for RealDataset {
         class: Durability,
         flags: AccessFlags,
     ) -> Result<WriteReply> {
+        if let Some(space) = &self.space {
+            space.admit(self.vfs.statfs()?, data.len())?;
+        }
         self.vfs.write_with(p, ino, offset, data, class, flags)
     }
 
@@ -451,7 +789,8 @@ impl Dataset for RealDataset {
     }
 
     fn statfs(&self) -> Result<StatFs> {
-        self.vfs.statfs()
+        let s = self.vfs.statfs()?;
+        self.space.as_ref().map_or(Ok(s), |space| space.limit(s))
     }
 
     fn pathconf(&self) -> PathConf {

@@ -160,6 +160,7 @@ async fn zones_see_their_own_ports_exports_and_handles() {
     let attr = {
         let tank = stack.dataset("tank").expect("tank");
         tank.vfs()
+            .expect("native")
             .mkdir(&Principal::root(), InodeId::ROOT, b"proj", 0o755)
             .expect("mkdir")
     };
@@ -276,7 +277,13 @@ async fn a_shutdown_after_fresh_writes_leaves_nothing_to_replay() {
     let config = load(dir.path());
     let running = start(&config).await;
     let last = {
-        let vfs = running.stack.dataset("tank").expect("tank").vfs().clone();
+        let vfs = running
+            .stack
+            .dataset("tank")
+            .expect("tank")
+            .vfs()
+            .expect("native")
+            .clone();
         for i in 0..20 {
             vfs.mkdir(
                 &Principal::root(),

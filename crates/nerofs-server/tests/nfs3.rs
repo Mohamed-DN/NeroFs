@@ -112,7 +112,12 @@ struct Running {
 async fn start(config: &Config) -> Running {
     let stack = NfsStack::open(config).expect("open datasets");
     {
-        let tank = stack.dataset("tank").expect("tank").vfs().clone();
+        let tank = stack
+            .dataset("tank")
+            .expect("tank")
+            .vfs()
+            .expect("native")
+            .clone();
         let root = Principal::root();
         for name in [&b"proj"[..], b"other"] {
             if tank.lookup(&root, InodeId::ROOT, name).is_err() {
@@ -121,7 +126,12 @@ async fn start(config: &Config) -> Running {
             }
         }
         // The root of the second dataset is open too.
-        let two = stack.dataset("scratch").expect("scratch").vfs().clone();
+        let two = stack
+            .dataset("scratch")
+            .expect("scratch")
+            .vfs()
+            .expect("native")
+            .clone();
         two.setattr(
             &root,
             InodeId::ROOT,

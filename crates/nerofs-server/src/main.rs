@@ -14,9 +14,14 @@ use std::fs::File;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES};
-use nerofs_server::{HandlerRegistry, NfsStack, Server, ServerOptions, check_datasets, log_filter};
+use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, ProfileConfig};
+use nerofs_server::{
+    HandlerRegistry, NfsStack, OpenDataset, Server, ServerOptions, StorageServices, check_datasets,
+    generate_kek_file, log_filter, semantic_profile,
+};
+use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
 /// Exit status for an invalid config or a server that could not start.
 const EXIT_FAILURE: u8 = 1;
@@ -26,11 +31,16 @@ const EXIT_USAGE: u8 = 2;
 const USAGE: &str = "\
 Usage: nerofs-server serve --config <PATH>
        nerofs-server check --config <PATH>
+       nerofs-server keygen --out <PATH>
+       nerofs-server switch-profile --config <PATH> --dataset <NAME> --to <PROFILE>
        nerofs-server --version | --help
 
 Commands:
   serve          Start the server: open the configured listeners and run until SIGTERM
   check          Validate the configuration file and exit
+  keygen         Create the root key file of a local-file key holder (never overwrites)
+  switch-profile Change the file name rules of a dataset (posix, windows or mixed); the
+                 server must be stopped
 
 Options:
   --config <PATH>  Configuration file (docs/CONFIGURATION.md)
@@ -48,6 +58,12 @@ enum Command {
     Help,
     Serve(PathBuf),
     Check(PathBuf),
+    Keygen(PathBuf),
+    SwitchProfile {
+        config: PathBuf,
+        dataset: String,
+        to: ProfileConfig,
+    },
     Invalid(String),
 }
 
@@ -60,6 +76,32 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Command {
         ["-h" | "--help"] => Command::Help,
         ["serve", "--config", path] => Command::Serve(PathBuf::from(path)),
         ["check", "--config", path] => Command::Check(PathBuf::from(path)),
+        ["keygen", "--out", path] => Command::Keygen(PathBuf::from(path)),
+        ["keygen", ..] => Command::Invalid("keygen requires --out <PATH>".to_owned()),
+        [
+            "switch-profile",
+            "--config",
+            path,
+            "--dataset",
+            name,
+            "--to",
+            profile,
+        ] => {
+            let to = match *profile {
+                "posix" => ProfileConfig::Posix,
+                "windows" => ProfileConfig::Windows,
+                "mixed" => ProfileConfig::Mixed,
+                other => return Command::Invalid(format!("unknown profile: {other}")),
+            };
+            Command::SwitchProfile {
+                config: PathBuf::from(path),
+                dataset: (*name).to_owned(),
+                to,
+            }
+        }
+        ["switch-profile", ..] => Command::Invalid(
+            "switch-profile requires --config <PATH> --dataset <NAME> --to <PROFILE>".to_owned(),
+        ),
         ["--config", ..] => {
             Command::Invalid("use `serve --config <PATH>` to start the server".to_owned())
         }
@@ -235,6 +277,42 @@ fn check(path: &Path) -> ExitCode {
     }
 }
 
+fn keygen(path: &Path) -> ExitCode {
+    match generate_kek_file(path) {
+        Ok(()) => {
+            println!(
+                "{}: root key created. Keep a copy in a safe place away from this machine: without it the encrypted data cannot be read.",
+                path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("nerofs-server: {e}");
+            ExitCode::from(EXIT_FAILURE)
+        }
+    }
+}
+
+fn switch_profile(path: &Path, dataset: &str, to: ProfileConfig) -> Result<(), String> {
+    let config = load_config(path)?;
+    init_logging(&config.log)?;
+    let cfg = config
+        .datasets
+        .iter()
+        .find(|d| d.name == dataset)
+        .ok_or_else(|| format!("{}: no dataset \"{dataset}\"", path.display()))?;
+    let run = || -> nerofs_core::Result<()> {
+        let backend: Arc<dyn IoBackend> =
+            Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
+        let services = StorageServices::open(&config)?;
+        let open = OpenDataset::open_offline(cfg, &backend, &services)?;
+        let switched = open.switch_profile(semantic_profile(to));
+        let closed = open.close();
+        switched.and(closed)
+    };
+    run().map_err(|e| e.to_string())
+}
+
 fn main() -> ExitCode {
     let command = match std::env::args_os()
         .skip(1)
@@ -258,6 +336,24 @@ fn main() -> ExitCode {
         }
         Command::Serve(path) => serve(&path),
         Command::Check(path) => check(&path),
+        Command::Keygen(path) => keygen(&path),
+        Command::SwitchProfile {
+            config,
+            dataset,
+            to,
+        } => match switch_profile(&config, &dataset, to) {
+            Ok(()) => {
+                println!(
+                    "dataset \"{dataset}\" switched; now set its profile in {} before the next start",
+                    config.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("nerofs-server: {message}");
+                ExitCode::from(EXIT_FAILURE)
+            }
+        },
         Command::Invalid(message) => {
             eprintln!("nerofs-server: {message}\n\n{USAGE}");
             ExitCode::from(EXIT_USAGE)

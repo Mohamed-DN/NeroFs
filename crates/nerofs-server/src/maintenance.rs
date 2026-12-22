@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Background work of an object-mode dataset, one thread each: uploads to the S3 store and
+//! garbage collection, at the configured intervals. Failures are logged and retried; they never
+//! stop the dataset. While a store is unreachable the retries slow down and the log has one
+//! warning per outage.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_storage::object::gc::GcPolicy;
+
+use crate::datasets::ObjectVfs;
+
+/// Longest pause between two attempts while a task keeps failing.
+const MAX_RETRY: Duration = Duration::from_secs(600);
+/// How often free space is looked at.
+const SPACE_TICK: Duration = Duration::from_secs(15);
+/// Shortest time between two collections started because space is low.
+const LOW_SPACE_GC: Duration = Duration::from_secs(60);
+
+/// When to do what.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Schedule {
+    /// `None` without an S3 store.
+    pub(crate) drain: Option<Duration>,
+    /// `None` when switched off.
+    pub(crate) gc: Option<Duration>,
+    pub(crate) gc_grace: Duration,
+    /// Below this much available space, collect without waiting for `gc`.
+    pub(crate) low_space: u64,
+}
+
+#[derive(Debug, Default)]
+struct Signal {
+    stop: Mutex<bool>,
+    wake: Condvar,
+}
+
+/// The running thread. [`Maintenance::stop`] must be called before the VFS is closed: the thread
+/// holds a reference to it.
+#[derive(Debug)]
+pub(crate) struct Maintenance {
+    signal: Arc<Signal>,
+    /// Makes the S3 store refuse further requests (see `StoppableRemote`).
+    stopping: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// One repeated task: when it is due, and how its failures are reported.
+struct Task {
+    what: &'static str,
+    every: Duration,
+    due: Instant,
+    failures: u32,
+}
+
+impl Task {
+    fn new(what: &'static str, every: Duration, first: Instant) -> Self {
+        Self {
+            what,
+            every,
+            due: first,
+            failures: 0,
+        }
+    }
+
+    fn finish(&mut self, dataset: &str, result: Result<()>) {
+        let now = Instant::now();
+        match result {
+            Ok(()) => {
+                if self.failures > 0 {
+                    tracing::info!(dataset, task = self.what, "works again");
+                }
+                self.failures = 0;
+                self.due = now + self.every;
+            }
+            Err(e) => {
+                let retry = Duration::from_secs(5)
+                    .saturating_mul(1 << self.failures.min(10))
+                    .min(MAX_RETRY)
+                    .max(self.every.min(MAX_RETRY));
+                self.due = now + retry;
+                // An outage is one warning; anything else is worth repeating.
+                if e.kind() == ErrorKind::Unavailable && self.failures > 0 {
+                    tracing::debug!(dataset, task = self.what, error = %e, "still failing");
+                } else {
+                    tracing::warn!(
+                        dataset,
+                        task = self.what,
+                        error = %e,
+                        retry_secs = retry.as_secs(),
+                        "failed; local data is not affected, will retry"
+                    );
+                }
+                self.failures = self.failures.saturating_add(1);
+            }
+        }
+    }
+}
+
+impl Maintenance {
+    pub(crate) fn start(
+        dataset: &str,
+        vfs: Arc<ObjectVfs>,
+        schedule: Schedule,
+        stopping: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let signal = Arc::new(Signal::default());
+        let (name, theirs) = (dataset.to_owned(), Arc::clone(&signal));
+        let thread = std::thread::Builder::new()
+            .name("nerofs-maint".to_owned())
+            .spawn(move || run(&name, &vfs, schedule, &theirs))
+            .map_err(|e| {
+                Error::new(ErrorKind::Io, "cannot start the maintenance thread").with_source(e)
+            })?;
+        Ok(Self {
+            signal,
+            stopping,
+            thread: Some(thread),
+        })
+    }
+
+    /// Asks the thread to end after the request it is in.
+    pub(crate) fn request_stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        *self
+            .signal
+            .stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = true;
+        self.signal.wake.notify_all();
+    }
+
+    /// Ends the thread and waits for it.
+    pub(crate) fn stop(mut self) {
+        self.join();
+    }
+
+    fn join(&mut self) {
+        self.request_stop();
+        if let Some(t) = self.thread.take()
+            && t.join().is_err()
+        {
+            tracing::error!("the maintenance thread panicked");
+        }
+    }
+}
+
+impl Drop for Maintenance {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+/// Uploads what is new. Returns the last LSN if nothing else was logged meanwhile: until that
+/// number changes there is nothing to do.
+fn drain(dataset: &str, vfs: &ObjectVfs) -> Result<Option<u64>> {
+    let before = vfs.last_lsn().get();
+    let r = vfs.drain_remote_counted()?;
+    if r.packs > 0 {
+        tracing::info!(
+            dataset,
+            packs = r.packs,
+            drained_lsn = r.drained.get(),
+            "S3 copy is up to date"
+        );
+    }
+    let after = vfs.last_lsn().get();
+    Ok((after == before + r.commits).then_some(after))
+}
+
+fn collect(dataset: &str, vfs: &ObjectVfs, grace: Duration) -> Result<()> {
+    let started = Instant::now();
+    let r = vfs.run_gc(&GcPolicy {
+        grace_period: grace,
+        ..GcPolicy::default()
+    })?;
+    tracing::info!(
+        dataset,
+        local_packs_removed = r.local_packs_swept + r.compacted_source_packs_removed,
+        local_bytes_freed = r.local_bytes_reclaimed,
+        remote_objects_removed = r.remote_packs_swept + r.remote_orphans_reclaimed,
+        waiting_for_grace = r.retained_in_grace,
+        millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "garbage collection finished"
+    );
+    if !r.reconcile_missing_remote_packs.is_empty() {
+        tracing::error!(
+            dataset,
+            missing = r.reconcile_missing_remote_packs.len(),
+            "objects are missing from the S3 store; the copy there is incomplete"
+        );
+    }
+    Ok(())
+}
+
+fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
+    let start = Instant::now();
+    let mut upload = schedule
+        .drain
+        .map(|every| Task::new("S3 upload", every, start));
+    let mut gc = schedule
+        .gc
+        .map(|every| Task::new("garbage collection", every, start + every));
+    let mut last_gc = start;
+    let mut idle_at = None;
+    loop {
+        let now = Instant::now();
+        let wait = [
+            upload.as_ref().map(|t| t.due),
+            gc.as_ref().map(|t| t.due),
+            Some(now + SPACE_TICK),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map_or(SPACE_TICK, |due| due.saturating_duration_since(now));
+        {
+            let stop = signal.stop.lock().unwrap_or_else(PoisonError::into_inner);
+            let (stop, _) = signal
+                .wake
+                .wait_timeout_while(stop, wait, |stop| !*stop)
+                .unwrap_or_else(PoisonError::into_inner);
+            if *stop {
+                return;
+            }
+        }
+        if !vfs.failures().is_empty() {
+            // Read-only until it is reopened; the VFS has already logged why.
+            tracing::error!(dataset, "the dataset has failed; background work stops");
+            return;
+        }
+        if let Some(t) = upload.as_mut().filter(|t| t.due <= Instant::now()) {
+            let result = if idle_at == Some(vfs.last_lsn().get()) {
+                Ok(())
+            } else {
+                drain(dataset, vfs).map(|idle| idle_at = idle)
+            };
+            t.finish(dataset, result);
+        }
+        if let Some(t) = &mut gc {
+            let low = last_gc.elapsed() >= LOW_SPACE_GC
+                && t.failures == 0
+                && vfs
+                    .statfs()
+                    .is_ok_and(|s| s.avail_bytes < schedule.low_space);
+            if low || t.due <= Instant::now() {
+                let result = collect(dataset, vfs, schedule.gc_grace);
+                last_gc = Instant::now();
+                t.finish(dataset, result);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failing_task_backs_off_and_recovers() {
+        let mut t = Task::new("test", Duration::from_secs(1), Instant::now());
+        let down = || Err(Error::new(ErrorKind::Unavailable, "down"));
+        let mut last = Duration::ZERO;
+        for _ in 0..12 {
+            t.finish("d", down());
+            let pause = t.due.saturating_duration_since(Instant::now());
+            assert!(
+                pause + Duration::from_secs(1) >= last,
+                "{pause:?} < {last:?}"
+            );
+            last = pause;
+        }
+        assert!(last <= MAX_RETRY && last > MAX_RETRY / 2);
+        t.finish("d", Ok(()));
+        assert!(t.due <= Instant::now() + Duration::from_secs(1));
+        assert_eq!(t.failures, 0);
+    }
+}

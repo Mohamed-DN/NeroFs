@@ -23,6 +23,7 @@ use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
 use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHandler};
 use crate::datasets::OpenDataset;
+use crate::storage::StorageServices;
 
 /// Serves RPC on accepted connections (the adapter between the handler seam and the driver).
 pub struct NfsHandler {
@@ -87,6 +88,8 @@ impl ProtocolHandler for NfsHandler {
 /// Everything MB-2 puts behind the `nfs` and `rpcbind` protocols.
 pub struct NfsStack {
     datasets: Vec<OpenDataset>,
+    /// Held while the datasets are open: it owns the locks on key holder directories.
+    _services: StorageServices,
     nfs: Arc<NfsHandler>,
     rpcbind: Arc<NfsHandler>,
     ports: Arc<PortTable>,
@@ -113,9 +116,10 @@ impl NfsStack {
     pub fn open(config: &Config) -> Result<Self> {
         let backend: Arc<dyn IoBackend> =
             Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
+        let services = StorageServices::open(config)?;
         let mut datasets: Vec<OpenDataset> = Vec::new();
         for cfg in &config.datasets {
-            match OpenDataset::open(cfg, &backend) {
+            match OpenDataset::open(cfg, &backend, &services) {
                 Ok(d) => datasets.push(d),
                 Err(e) => {
                     close_all(datasets);
@@ -123,7 +127,7 @@ impl NfsStack {
                 }
             }
         }
-        match Self::build(config, datasets) {
+        match Self::build(config, datasets, services) {
             Ok(stack) => Ok(stack),
             Err((e, datasets)) => {
                 close_all(datasets);
@@ -135,6 +139,7 @@ impl NfsStack {
     fn build(
         config: &Config,
         datasets: Vec<OpenDataset>,
+        services: StorageServices,
     ) -> std::result::Result<Self, (Error, Vec<OpenDataset>)> {
         let mut by_name: HashMap<String, Arc<dyn Dataset>> = HashMap::new();
         let mut handles = HandleRegistry::new();
@@ -175,6 +180,7 @@ impl NfsStack {
             .collect();
         Ok(Self {
             datasets,
+            _services: services,
             nfs: Arc::new(NfsHandler::new(nfs_service).with_options(options.clone())),
             rpcbind: Arc::new(NfsHandler::new(rpcbind_service).with_options(options)),
             ports,
@@ -235,6 +241,8 @@ impl NfsStack {
         } = self;
         drop(nfs);
         drop(rpcbind);
+        // All at once, so that several slow uploads end together and not one after the other.
+        datasets.iter().for_each(OpenDataset::request_stop);
         let mut first: Option<Error> = None;
         for d in datasets {
             if let Err(e) = d.close() {

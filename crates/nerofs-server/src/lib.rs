@@ -23,15 +23,20 @@
 mod conn;
 mod datasets;
 mod logging;
+mod maintenance;
 mod nfs_stack;
 mod server;
+mod storage;
 
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };
-pub use datasets::{DATASET_ID_FILE, OpenDataset, RealEngine, RealVfs, check_datasets};
+pub use datasets::{
+    DATASET_ID_FILE, ObjectVfs, OpenDataset, RealEngine, RealVfs, check_datasets, semantic_profile,
+};
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
 pub use nfs_stack::{NfsHandler, NfsStack};
 pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,
 };
+pub use storage::{StorageServices, generate_kek_file};
