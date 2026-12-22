@@ -8,7 +8,7 @@
 - Rules bound here: `T-B1` to `T-B7`, `Q2-26`, `R-1.3-10`, `R-1.7b-9`, `R-1.7b-13`, `R-1.7b-14`,
   `BENCHMARK_STRATEGY.md` §1
 - Status: harness checked against `main` at `e2c09a2`; §6 was read at `2b89d8f`. Trial-run in a cloud
-  container (§7); **nothing has been measured on the lab.** Times below
+  container (§7); **no result has been measured on the lab.** Times below
   marked "estimate" come from `phase2.py plan`; statements marked "by reading" come from the code.
 
 ## 1. Goal
@@ -37,7 +37,7 @@ changed until the first measured run.** `T-B1` as accepted has every phase visit
 | | `T-B1` as accepted (`--profile full`) | Provisional (`--profile timed`) |
 |---|---|---|
 | Data set | 1M files, 10,000 directories | the same |
-| stat, read, readdir | every file or directory | random order, at most 30 s per phase; readdir repeats its directories for 30 s |
+| stat, read, readdir | every file or directory | random order, 30 s per phase, starting again when every one was visited |
 | create, rename, delete | every file (rename 10 %) | extra files on top of the 1M, 30 s per phase |
 | Threads, runs, stores | 1, 8, 32; 6 runs; 3 stores | the same |
 | Create over all 1M files | 6 runs per thread count | once per store, 32 threads (population) |
@@ -57,7 +57,7 @@ this profile must say "time-limited"; `phase2_report.py` prints it. Both profile
 | T-B4 | `small-object` | encrypted / plain ratio of median create and lookup throughput, per thread count, ≥ 0.85 |
 | T-B5 | `recovery-*` | engine open and total open after an abort that leaves a full checkpoint interval: 64 MiB of data, or 30 s (at most 262,144) of creates |
 | T-B6 | report, `--baseline` | loss above 10 % against an earlier result of the same profile; the first baseline has nothing to compare with |
-| T-B7 | `key-roll` | roll with 4,096 domains, one erased, on the sealed file and on the lab OpenBao |
+| T-B7 | `key-roll`, `key-roll-openbao` | roll with 4,096 domains, one erased, on the sealed file and on the lab OpenBao |
 | B-P2-14 | `pool` | large-file phases with 4, 8 and 16 pool threads on Native File Mode, 15 s per phase |
 | — | `gc` | one GC pass over a 2 GiB file whose packs are two thirds dead: its duration, and the latency of 4 KiB `local-durable` writes sent every 2 ms before, during and after it. Object stores only; no remote tier |
 | — | `drain` | `drain_remote` of 4 GiB to the lab S3 server |
@@ -77,7 +77,8 @@ Verdict rules, fixed before any run:
    `VfsOptions`.
 2. Before every phase everything is checkpointed, dirty pages are written back and the page cache is
    dropped. The program stops if it cannot do that. redb's own 256 MiB cache stays warm between phases
-   of a process, as in a running server; thread counts rotate per run to spread the effect.
+   of a process, as in a running server; an unmeasured lookup of every file fills it before
+   the first thread count, and thread counts rotate per run.
 3. An acknowledged mutation is not finished work: the time to apply and checkpoint afterwards is
    recorded separately (`tail_s`) and included in "sustained".
 4. Reads check a stamp in the data. Written content is always new, because the object plane stores an
@@ -94,14 +95,14 @@ Estimates from `phase2.py plan`, to be replaced by the trial run's observations:
 
 | Group | Minutes |
 |---|---:|
-| `small-object` | 161 |
-| `recovery-object` | 100 |
-| `small-native` | 75 |
-| `recovery-native` | 27 |
+| `small-object` | 157 |
+| `recovery-object` | 98 |
+| `small-native` | 83 |
+| `recovery-native` | 31 |
 | `large-native`, `pool` | 101 |
 | `large-object-plain`, `large-object-enc` | 96 |
-| `gc`, `drain`, `key-roll` | 68 |
-| **Total** | **about 10.5 h: 5 or 6 windows** |
+| `gc`, `drain`, `key-roll`, `key-roll-openbao` | 67 |
+| **Total** | **about 10.6 h: 6 windows** |
 
 A window is 130 minutes of measuring by default, which leaves 50 of the failsafe's 180 minutes for
 shutting VMs down, starting them, the upload, the build and restarting VM 110. `phase2.py` starts a job
@@ -139,16 +140,33 @@ there on this branch merged with `main` at `e2c09a2`, with umask 000. A lab tria
 14 of 32 jobs, because NeroFS now refuses a data directory that its group can write to; the harness creates
 its directories with mode 0700 since then.
 
+Done: lab trial of `d08bbda` (2026-12-22), 32 of 32 jobs in 19 minutes, one run per value, so nothing in it is a
+result. It showed what the harness had to change, and what the measured run should expect:
+
+- More than half of the time went into waiting for the load average to fall after the harness's own jobs. The
+  check now looks at the CPU in use at that moment.
+- Lookups of 20,000 files ended in 26 to 811 ms, with a cold metadata cache at 1 thread only. They now run for the
+  full time, after an unmeasured warm-up.
+- A recovery row did not say how much was replayed. The crash job now prints a `crash-fill-*` row.
+- Encrypted lookups cost about twice the CPU of plain ones and encrypted listings about twelve times, so the
+  lookup half of `T-B4` will probably fail.
+- Native recovery after 3 s of creates took 5.9 s. The measured run creates for 30 s (at most 262,144 files), so
+  `T-B5` may fail on Native File Mode as well.
+- On the object plane, ops/s of `rand-write-4k` is only the journal's speed: 1,024 writes were acknowledged in 0.13
+  to 1.7 s and applied in 11 s more. Only the sustained rate may be quoted.
+- `drain` and `key-roll` have not run on the lab yet.
+
 1. **Trial run** (`--profile smoke`, about 36 minutes estimated) in a lab window that is open anyway,
    on any commit that has this branch. It checks the harness; its numbers are never published.
 2. After each feature merge, rebuild. Expected touch points: `Principal` and `IoContext` (2.4c),
    `VfsOptions` and record kinds (2.5a, 2.5c), dataset creation with domains (2.5d).
 3. After WP-2.5b: add the scrub job and its row in §3.
-4. Decide R1 and R2 (§6) before the measured run.
-5. Measured run on the merged Phase 2 commit with a clean tree, in 5 or 6 windows.
-6. Report and scrubbed raw data in `plan/phase-2/reports/bench-2.6/`; a ruling or ADR for every
+4. Set up the S3 and OpenBao servers on the lab and try `drain` and `key-roll-openbao` there.
+5. Decide R1 and R2 (§6) before the measured run.
+6. Measured run on the merged Phase 2 commit with a clean tree, in 5 or 6 windows.
+7. Report and scrubbed raw data in `plan/phase-2/reports/bench-2.6/`; a ruling or ADR for every
    threshold that fails; the pool-size decision for B-P2-14.
-7. Package wrap-up: `LEDGER.md`, `CHANGELOG.md`, `PROJECT_STATUS.md`.
+8. Package wrap-up: `LEDGER.md`, `CHANGELOG.md`, `PROJECT_STATUS.md`.
 
 ## 8. Lab commands
 
@@ -163,14 +181,14 @@ python3 -m unittest discover -s tools/bench -p 'test_*.py'
 python3 -I tools/bench/phase2.py run --profile smoke --out ~/bench-smoke --window-min 60 \
     --group small-object --group recovery-object --group small-native --group recovery-native \
     --group large-native --group pool --group large-object-plain --group large-object-enc \
-    --group gc
+    --group gc --group key-roll
 python3 -I tools/bench/phase2_report.py ~/bench-smoke   # exits 1: a smoke run has no verdicts
 
 # Measured run: the same line in every window, with the same tree and build directory.
 python3 -I tools/bench/phase2.py run --out ~/bench-2.6 --window-min 130
 ```
 
-`drain` needs an S3 server (as in `reports/wp-2.2a-s3-lab.md`) and `key-roll` an OpenBao server with the
+`drain` needs an S3 server (as in `reports/wp-2.2a-s3-lab.md`) and `key-roll-openbao` an OpenBao server with the
 Transit engine. `Q2-26` asks for the S3 server in a separate container; if it shares the lab VM, the
 report must say so. Credentials go in environment variables only.
 
