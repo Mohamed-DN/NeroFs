@@ -20,8 +20,8 @@ use nerofs_core::id::{ChunkAddress, DatasetId};
 use nerofs_core::{Error, ErrorKind, Result};
 
 use super::pack::{
-    PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN, PackBuilder, PackIndex, read_verified_chunk,
-    verify_pack_bytes,
+    PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN, PackBuilder, PackIndex, parse_pack_header,
+    read_verified_chunk, verify_pack_bytes,
 };
 
 /// Default target size when auto-sealing a local pack file (16 MiB).
@@ -629,17 +629,121 @@ pub struct CompactedLocalPack {
     pub live_chunks: usize,
 }
 
+/// Source pack left alone by [`LocalTier::compact_packs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedPack {
+    /// Pack id.
+    pub pack_id: u64,
+    /// Live chunks of this pack with no readable local copy.
+    pub unreadable: Vec<ChunkAddress>,
+}
+
+/// Result of [`LocalTier::compact_packs`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionOutcome {
+    /// The replacement pack; `None` if no live chunk was copied or no space would be saved. Only
+    /// its `source_pack_ids` may be removed.
+    pub compacted: Option<CompactedLocalPack>,
+    /// Sources that were not compacted and must be kept.
+    pub skipped: Vec<SkippedPack>,
+}
+
+/// Pack file that [`LocalTier::open_degraded`] could not index. It is kept for salvage, counts
+/// towards the capacity, and its id is never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuarantinedPack {
+    /// Pack id, from the file name.
+    pub pack_id: u64,
+    /// File length in bytes (0 if it could not be read).
+    pub byte_len: u64,
+    /// Why the pack could not be indexed.
+    pub reason: ErrorKind,
+}
+
+/// `(address, offset, length)` of one envelope inside a pack.
+pub(super) type ChunkSpan = (ChunkAddress, u64, u32);
+
+/// One indexed pack as scrub and repair see it.
+#[derive(Debug, Clone)]
+pub(super) struct SealedPack {
+    pub(super) pack_id: u64,
+    pub(super) byte_len: u64,
+    /// Sorted by offset.
+    pub(super) spans: Vec<ChunkSpan>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum StoredPack {
+    Sealed(SealedPack),
+    Quarantined(QuarantinedPack),
+}
+
 #[derive(Debug)]
 struct TierState {
     next_pack_id: u64,
     sealed_bytes: u64,
+    /// Indexed packs only.
     pack_ids: Vec<u64>,
+    /// Indexed and quarantined packs.
     pack_sizes: BTreeMap<u64, u64>,
-    pack_chunks: BTreeMap<u64, Vec<(ChunkAddress, u64, u32)>>,
+    /// Spans per indexed pack, sorted by address.
+    pack_chunks: BTreeMap<u64, Vec<ChunkSpan>>,
+    quarantined: BTreeMap<u64, QuarantinedPack>,
     chunks: BTreeMap<ChunkAddress, LocatedChunk>,
     pending: BTreeMap<ChunkAddress, Vec<u8>>,
     pending_bytes: u64,
     failed: bool,
+}
+
+impl TierState {
+    fn check_writable(&self) -> Result<()> {
+        if self.failed {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "local tier has failed (INV-2)",
+            ));
+        }
+        Ok(())
+    }
+
+    fn index_sealed(&mut self, pack_id: u64, byte_len: u64, idx: PackIndex) {
+        self.sealed_bytes = self.sealed_bytes.saturating_add(byte_len);
+        self.pack_ids.push(pack_id);
+        self.pack_sizes.insert(pack_id, byte_len);
+        let mut spans = Vec::with_capacity(idx.len());
+        for (addr, span) in idx {
+            spans.push((addr, span.offset, span.length));
+            self.chunks.insert(
+                addr,
+                LocatedChunk {
+                    pack_id,
+                    offset: span.offset,
+                    length: span.length,
+                },
+            );
+        }
+        self.pack_chunks.insert(pack_id, spans);
+    }
+
+    /// The preferred copy of `address`, or another pack that lists it once that one was `tried`.
+    fn locate_untried(&self, address: ChunkAddress, tried: &BTreeSet<u64>) -> Option<LocatedChunk> {
+        let preferred = *self.chunks.get(&address)?;
+        if !tried.contains(&preferred.pack_id) {
+            return Some(preferred);
+        }
+        self.pack_chunks
+            .iter()
+            .filter(|(pid, _)| !tried.contains(pid))
+            .find_map(|(&pack_id, spans)| {
+                let at = spans.binary_search_by(|s| s.0.cmp(&address)).ok()?;
+                let &(_, offset, length) = spans.get(at)?;
+                Some(LocatedChunk {
+                    pack_id,
+                    offset,
+                    length,
+                })
+            })
+    }
 }
 
 /// Size-bounded local pack tier storing `NFCE` chunks inside immutable `NFPK` pack files.
@@ -665,53 +769,95 @@ impl<B: PackBackend> LocalTier<B> {
         max_bytes: u64,
         target_pack_bytes: usize,
     ) -> Result<Self> {
-        let ids = backend.list_packs()?;
-        let mut chunks = BTreeMap::new();
-        let mut pack_sizes = BTreeMap::new();
-        let mut pack_chunks = BTreeMap::new();
-        let mut sealed_bytes = 0u64;
-        let mut next_pack_id = 1u64;
-        for &pid in &ids {
-            let bytes = backend.read_pack(pid)?;
-            let (_hdr, _ftr, idx): (_, _, PackIndex) = verify_pack_bytes(&bytes, Some(dataset_id))?;
-            let blen = bytes.len() as u64;
-            sealed_bytes = sealed_bytes.saturating_add(blen);
-            pack_sizes.insert(pid, blen);
-            let mut summary = Vec::with_capacity(idx.len());
-            for (addr, span) in idx {
-                summary.push((addr, span.offset, span.length));
-                chunks.insert(
-                    addr,
-                    LocatedChunk {
-                        pack_id: pid,
-                        offset: span.offset,
-                        length: span.length,
-                    },
-                );
-            }
-            pack_chunks.insert(pid, summary);
+        Self::open_with(backend, dataset_id, max_bytes, target_pack_bytes, false)
+    }
+
+    /// Opens a local tier like [`Self::open`], but quarantines a pack that cannot be read or fails
+    /// validation instead of failing (WP-2.5b §5.4). See [`Self::quarantined_packs`].
+    ///
+    /// # Errors
+    ///
+    /// Backend errors listing packs; `NoSpace` if the pack id space is exhausted;
+    /// [`ErrorKind::UnsupportedFormat`] for an intact pack of a newer format (`INV-9`), which is
+    /// not damage.
+    pub fn open_degraded(
+        backend: B,
+        dataset_id: DatasetId,
+        max_bytes: u64,
+        target_pack_bytes: usize,
+    ) -> Result<Self> {
+        Self::open_with(backend, dataset_id, max_bytes, target_pack_bytes, true)
+    }
+
+    fn open_with(
+        backend: B,
+        dataset_id: DatasetId,
+        max_bytes: u64,
+        target_pack_bytes: usize,
+        degraded: bool,
+    ) -> Result<Self> {
+        let mut st = TierState {
+            next_pack_id: 1,
+            sealed_bytes: 0,
+            pack_ids: Vec::new(),
+            pack_sizes: BTreeMap::new(),
+            pack_chunks: BTreeMap::new(),
+            quarantined: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+            failed: false,
+        };
+        for pid in backend.list_packs()? {
             let next_after = pid
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
-            next_pack_id = next_pack_id.max(next_after);
+            st.next_pack_id = st.next_pack_id.max(next_after);
+            let loaded = backend.read_pack(pid).and_then(|bytes| {
+                let (hdr, _ftr, idx) = verify_pack_bytes(&bytes, Some(dataset_id))?;
+                if degraded && hdr.pack_id != pid {
+                    return Err(Error::new(
+                        ErrorKind::Corrupt,
+                        "pack header id disagrees with its file name",
+                    ));
+                }
+                Ok((bytes.len() as u64, idx))
+            });
+            match loaded {
+                Ok((byte_len, idx)) => st.index_sealed(pid, byte_len, idx),
+                Err(e) if degraded && !Self::is_newer_format(&backend, pid, &e) => {
+                    let byte_len = backend.pack_len(pid).unwrap_or(0);
+                    st.sealed_bytes = st.sealed_bytes.saturating_add(byte_len);
+                    st.pack_sizes.insert(pid, byte_len);
+                    st.quarantined.insert(
+                        pid,
+                        QuarantinedPack {
+                            pack_id: pid,
+                            byte_len,
+                            reason: e.kind(),
+                        },
+                    );
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(Self {
             backend,
             dataset_id,
             max_bytes,
             target_pack_bytes: target_pack_bytes.max(1024),
-            state: Mutex::new(TierState {
-                next_pack_id,
-                sealed_bytes,
-                pack_ids: ids,
-                pack_sizes,
-                pack_chunks,
-                chunks,
-                pending: BTreeMap::new(),
-                pending_bytes: 0,
-                failed: false,
-            }),
+            state: Mutex::new(st),
         })
+    }
+
+    /// Whether `err` comes from an intact header of a newer format: its hash is checked before its
+    /// version, so damage cannot look like this. A footer's version is not protected that way.
+    fn is_newer_format(backend: &B, pack_id: u64, err: &Error) -> bool {
+        err.kind() == ErrorKind::UnsupportedFormat
+            && backend
+                .read_pack_range(pack_id, 0, PACK_HEADER_LEN)
+                .and_then(|h| parse_pack_header(&h))
+                .is_err_and(|e| e.kind() == ErrorKind::UnsupportedFormat)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, TierState>> {
@@ -756,19 +902,17 @@ impl<B: PackBackend> LocalTier<B> {
         }
         let addr = chunk_address(&envelope);
         let mut st = self.lock()?;
-        if st.failed {
-            return Err(Error::new(
-                ErrorKind::ReadOnly,
-                "local tier has failed (INV-2)",
-            ));
-        }
+        st.check_writable()?;
         if st.pending.contains_key(&addr) {
             return Ok(addr);
         }
-        if let Some(&loc) = st.chunks.get(&addr)
-            && self.read_located(loc, addr).is_ok()
-        {
-            return Ok(addr);
+        let mut tried = BTreeSet::new();
+        while let Some(loc) = st.locate_untried(addr, &tried) {
+            if self.read_located(loc, addr, false).is_ok() {
+                st.chunks.insert(addr, loc);
+                return Ok(addr);
+            }
+            tried.insert(loc.pack_id);
         }
         let framing = (PACK_HEADER_LEN + PACK_FOOTER_LEN + 4) as u64;
         let next_entries = (st.pending.len() as u64)
@@ -802,12 +946,7 @@ impl<B: PackBackend> LocalTier<B> {
     /// `ReadOnly` if failed (`INV-2`); backend I/O errors (which trip the sticky latch).
     pub fn sync(&self) -> Result<()> {
         let mut st = self.lock()?;
-        if st.failed {
-            return Err(Error::new(
-                ErrorKind::ReadOnly,
-                "local tier has failed (INV-2)",
-            ));
-        }
+        st.check_writable()?;
         self.flush_locked(&mut st)
     }
 
@@ -846,24 +985,8 @@ impl<B: PackBackend> LocalTier<B> {
             st.failed = true;
             return Err(e);
         }
-        let blen = bytes.len() as u64;
-        st.sealed_bytes = st.sealed_bytes.saturating_add(blen);
-        st.pack_ids.push(pack_id);
-        st.pack_sizes.insert(pack_id, blen);
-        let mut summary = Vec::with_capacity(idx.len());
         st.next_pack_id = next_pack_id;
-        for (addr, span) in idx {
-            summary.push((addr, span.offset, span.length));
-            st.chunks.insert(
-                addr,
-                LocatedChunk {
-                    pack_id,
-                    offset: span.offset,
-                    length: span.length,
-                },
-            );
-        }
-        st.pack_chunks.insert(pack_id, summary);
+        st.index_sealed(pack_id, bytes.len() as u64, idx);
         st.pending.clear();
         st.pending_bytes = 0;
         Ok(())
@@ -884,13 +1007,14 @@ impl<B: PackBackend> LocalTier<B> {
     }
 
     /// Reads one chunk envelope if present in the local tier, verifying `BLAKE3(envelope) == address`
-    /// (`INV-6`). Returns `Ok(None)` when absent so a remote tier can serve it instead.
+    /// (`INV-6`). Returns `Ok(None)` when absent so a remote tier can serve it instead. If the copy
+    /// in one pack is damaged, the other packs that list the address are tried.
     ///
     /// # Errors
     ///
-    /// `Corrupt` if present locally but truncated, missing its pack, or failing BLAKE3 check.
+    /// `Corrupt` or `Io` if listed locally but no copy can be read and verified.
     pub fn get_chunk_if_present(&self, address: ChunkAddress) -> Result<Option<Vec<u8>>> {
-        let loc = {
+        {
             let st = self.lock()?;
             if let Some(env) = st.pending.get(&address) {
                 let got = chunk_address(env);
@@ -902,31 +1026,74 @@ impl<B: PackBackend> LocalTier<B> {
                 }
                 return Ok(Some(env.clone()));
             }
-            let Some(&loc) = st.chunks.get(&address) else {
-                return Ok(None);
+        }
+        self.read_sealed(address, None, false)
+    }
+
+    /// Reads a verified envelope from any sealed pack that lists `address`, except `exclude`.
+    /// `Ok(None)` if none lists it; the first error if none of the listed copies verifies.
+    ///
+    /// Later reads prefer the copy that verified.
+    pub(super) fn read_sealed(
+        &self,
+        address: ChunkAddress,
+        exclude: Option<u64>,
+        uncached: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut tried: BTreeSet<u64> = exclude.into_iter().collect();
+        let mut first_err = None;
+        loop {
+            // Looked up again after each failure: compaction may have moved the chunk meanwhile.
+            let Some(loc) = self.lock()?.locate_untried(address, &tried) else {
+                break;
             };
-            loc
-        };
-        self.read_located(loc, address).map(Some)
+            match self.read_located(loc, address, uncached) {
+                Ok(env) => {
+                    if first_err.is_some() {
+                        let mut st = self.lock()?;
+                        if st.pack_chunks.contains_key(&loc.pack_id) {
+                            st.chunks.insert(address, loc);
+                        }
+                    }
+                    return Ok(Some(env));
+                }
+                Err(e) => {
+                    tried.insert(loc.pack_id);
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        first_err.map_or(Ok(None), Err)
     }
 
     /// Reads one sealed envelope and verifies `BLAKE3(envelope) == address` (`INV-6`).
-    fn read_located(&self, loc: LocatedChunk, address: ChunkAddress) -> Result<Vec<u8>> {
+    fn read_located(
+        &self,
+        loc: LocatedChunk,
+        address: ChunkAddress,
+        uncached: bool,
+    ) -> Result<Vec<u8>> {
         let len = usize::try_from(loc.length)
             .map_err(|_| Error::new(ErrorKind::Corrupt, "chunk length overflows usize"))?;
-        let env = self
-            .backend
-            .read_pack_range(loc.pack_id, loc.offset, len)
-            .map_err(|e| {
-                if e.kind() == ErrorKind::NotFound {
-                    Error::new(
-                        ErrorKind::Corrupt,
-                        "pack file backing referenced chunk disappeared",
-                    )
-                } else {
-                    e
-                }
-            })?;
+        let read = if uncached {
+            self.backend
+                .read_pack_range_uncached(loc.pack_id, loc.offset, len)
+                .map(|(env, _path)| env)
+        } else {
+            self.backend.read_pack_range(loc.pack_id, loc.offset, len)
+        };
+        let env = read.map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    "pack file backing referenced chunk disappeared",
+                )
+            } else {
+                e
+            }
+        })?;
         let got = chunk_address(&env);
         if !ct_eq(got.as_bytes(), address.as_bytes()) {
             return Err(Error::new(
@@ -990,7 +1157,16 @@ impl<B: PackBackend> LocalTier<B> {
         self.max_bytes
     }
 
-    /// Current list of sealed pack ids.
+    /// Packs that [`Self::open_degraded`] could not index and that were not removed since.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn quarantined_packs(&self) -> Result<Vec<QuarantinedPack>> {
+        Ok(self.lock()?.quarantined.values().copied().collect())
+    }
+
+    /// Current list of sealed pack ids (quarantined packs excluded).
     ///
     /// # Errors
     ///
@@ -1000,6 +1176,7 @@ impl<B: PackBackend> LocalTier<B> {
     }
 
     /// Returns per-pack size and chunk membership summaries for GC and compaction (`WP-2.2b`).
+    /// Quarantined packs are not listed, so nothing sweeps them.
     ///
     /// # Errors
     ///
@@ -1027,121 +1204,216 @@ impl<B: PackBackend> LocalTier<B> {
     /// superseded source packs.
     ///
     /// Returns `Ok(None)` if zero live chunks remain or if the compacted pack would not save space.
+    /// Sources holding an unreadable live chunk are left out of the returned `source_pack_ids`; use
+    /// [`Self::compact_packs`] to see them.
     ///
     /// # Errors
     ///
-    /// `ReadOnly` if failed; `Corrupt` if a live chunk fails `BLAKE3` verification; backend I/O
-    /// errors (which trip the sticky latch).
+    /// As [`Self::compact_packs`].
     pub fn stage_compacted_pack(
         &self,
         source_pack_ids: &[u64],
         live_chunks: &BTreeSet<ChunkAddress>,
     ) -> Result<Option<CompactedLocalPack>> {
-        if source_pack_ids.is_empty() {
-            return Ok(None);
-        }
-        let (source_bytes, to_copy, new_pack_id, next_pack_id) = {
-            let mut st = self.lock()?;
-            if st.failed {
-                return Err(Error::new(
-                    ErrorKind::ReadOnly,
-                    "local tier has failed (INV-2)",
-                ));
-            }
-            let mut source_bytes = 0u64;
-            let mut unique: BTreeMap<ChunkAddress, u64> = BTreeMap::new();
-            for &pid in source_pack_ids {
-                if let Some(&sz) = st.pack_sizes.get(&pid) {
-                    source_bytes = source_bytes.saturating_add(sz);
-                }
-                if let Some(entries) = st.pack_chunks.get(&pid) {
-                    for &(addr, _off, _len) in entries {
-                        if live_chunks.contains(&addr) {
-                            unique.entry(addr).or_insert(pid);
-                        }
-                    }
-                }
-            }
-            if unique.is_empty() {
-                return Ok(None);
-            }
-            let new_pid = st.next_pack_id;
-            let next_pid = new_pid
-                .checked_add(1)
-                .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
-            let mut copy_list = Vec::with_capacity(unique.len());
-            for (addr, _src_pid) in unique {
-                let loc = st.chunks.get(&addr).copied().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::Corrupt,
-                        "live chunk missing from local tier index during compaction (INV-6)",
-                    )
-                })?;
-                copy_list.push((addr, loc));
-            }
-            // Reserve new_pid strictly before releasing `st` so concurrent flushes never collide.
-            st.next_pack_id = next_pid;
-            (source_bytes, copy_list, new_pid, next_pid)
-        };
-
-        let mut builder = PackBuilder::new(self.dataset_id, new_pack_id);
-        for (addr, loc) in &to_copy {
-            let len = usize::try_from(loc.length)
-                .map_err(|_| Error::new(ErrorKind::Corrupt, "chunk length overflows usize"))?;
-            let env = self.backend.read_pack_range(loc.pack_id, loc.offset, len)?;
-            if !ct_eq(chunk_address(&env).as_bytes(), addr.as_bytes()) {
-                return Err(Error::new(
-                    ErrorKind::Corrupt,
-                    "live chunk failed BLAKE3 check during compaction (INV-6)",
-                ));
-            }
-            builder.push(&env)?;
-        }
-        let (bytes, idx) = builder.finish()?;
-        let new_len = bytes.len() as u64;
-        if new_len >= source_bytes {
-            return Ok(None);
-        }
-
-        if let Err(e) = self
-            .backend
-            .write_pack(new_pack_id, &bytes)
-            .and_then(|()| self.backend.sync_pack(new_pack_id))
-            .and_then(|()| self.backend.sync_dir())
-        {
-            let mut st = self.lock()?;
-            st.failed = true;
-            return Err(e);
-        }
-
-        let live_count = idx.len();
-        let mut st = self.lock()?;
-        st.sealed_bytes = st.sealed_bytes.saturating_add(new_len);
-        st.pack_ids.push(new_pack_id);
-        st.pack_sizes.insert(new_pack_id, new_len);
-        st.next_pack_id = st.next_pack_id.max(next_pack_id);
-        let mut summary = Vec::with_capacity(idx.len());
-        for (addr, span) in idx {
-            summary.push((addr, span.offset, span.length));
-            st.chunks.insert(
-                addr,
-                LocatedChunk {
-                    pack_id: new_pack_id,
-                    offset: span.offset,
-                    length: span.length,
-                },
-            );
-        }
-        st.pack_chunks.insert(new_pack_id, summary);
-        Ok(Some(CompactedLocalPack {
-            new_pack_id,
-            byte_len: new_len,
-            source_pack_ids: source_pack_ids.to_vec(),
-            live_chunks: live_count,
-        }))
+        Ok(self.compact_packs(source_pack_ids, live_chunks)?.compacted)
     }
 
-    /// Removes sealed local packs and rebuilds `chunks` from surviving packs so shared chunk
+    /// Like [`Self::stage_compacted_pack`], and reports the sources it skipped: a pack with a live
+    /// chunk that no local copy can provide is kept whole for repair, and does not stop the others.
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly` if failed; `NoSpace` if the new pack does not fit on the disk; other backend
+    /// errors writing it (which trip the sticky latch).
+    pub fn compact_packs(
+        &self,
+        source_pack_ids: &[u64],
+        live_chunks: &BTreeSet<ChunkAddress>,
+    ) -> Result<CompactionOutcome> {
+        let mut out = CompactionOutcome::default();
+        let mut sources: Vec<(u64, u64, Vec<ChunkAddress>)> = Vec::new();
+        {
+            let st = self.lock()?;
+            st.check_writable()?;
+            let mut seen = BTreeSet::new();
+            for &pid in source_pack_ids {
+                if !seen.insert(pid) {
+                    continue;
+                }
+                if st.quarantined.contains_key(&pid) {
+                    out.skipped.push(SkippedPack {
+                        pack_id: pid,
+                        unreadable: Vec::new(),
+                    });
+                    continue;
+                }
+                let live = st
+                    .pack_chunks
+                    .get(&pid)
+                    .into_iter()
+                    .flatten()
+                    .map(|&(addr, _, _)| addr)
+                    .filter(|addr| live_chunks.contains(addr))
+                    .collect();
+                sources.push((pid, st.pack_sizes.get(&pid).copied().unwrap_or(0), live));
+            }
+        }
+
+        let mut source_bytes = 0u64;
+        let mut compacted_ids = Vec::with_capacity(sources.len());
+        let mut envelopes: BTreeMap<ChunkAddress, Vec<u8>> = BTreeMap::new();
+        for (pid, byte_len, live) in sources {
+            let mut copied = Vec::with_capacity(live.len());
+            let mut unreadable = Vec::new();
+            for addr in live {
+                if envelopes.contains_key(&addr) {
+                    continue;
+                }
+                match self.read_sealed(addr, None, false) {
+                    Ok(Some(env)) => copied.push((addr, env)),
+                    Ok(None) | Err(_) => unreadable.push(addr),
+                }
+            }
+            if unreadable.is_empty() {
+                envelopes.extend(copied);
+                source_bytes = source_bytes.saturating_add(byte_len);
+                compacted_ids.push(pid);
+            } else {
+                out.skipped.push(SkippedPack {
+                    pack_id: pid,
+                    unreadable,
+                });
+            }
+        }
+        if envelopes.is_empty() {
+            return Ok(out);
+        }
+
+        // Reserved before the write so concurrent flushes never collide with it.
+        let new_pack_id = self.reserve_pack_id()?;
+        let (bytes, idx) = self.build_pack(new_pack_id, &envelopes)?;
+        let byte_len = bytes.len() as u64;
+        if byte_len >= source_bytes {
+            return Ok(out);
+        }
+        let live_chunks = idx.len();
+        self.write_sealed(new_pack_id, &bytes)?;
+        self.index_sealed(new_pack_id, byte_len, idx)?;
+        out.compacted = Some(CompactedLocalPack {
+            new_pack_id,
+            byte_len,
+            source_pack_ids: compacted_ids,
+            live_chunks,
+        });
+        Ok(out)
+    }
+
+    pub(super) const fn dataset_id(&self) -> DatasetId {
+        self.dataset_id
+    }
+
+    /// Takes the next id from the space shared by local and remote packs.
+    pub(super) fn reserve_pack_id(&self) -> Result<u64> {
+        let mut st = self.lock()?;
+        st.check_writable()?;
+        let pack_id = st.next_pack_id;
+        st.next_pack_id = pack_id
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
+        Ok(pack_id)
+    }
+
+    pub(super) fn build_pack(
+        &self,
+        pack_id: u64,
+        envelopes: &BTreeMap<ChunkAddress, Vec<u8>>,
+    ) -> Result<(Vec<u8>, PackIndex)> {
+        let mut builder = PackBuilder::new(self.dataset_id, pack_id);
+        for env in envelopes.values() {
+            builder.push(env)?;
+        }
+        builder.finish()
+    }
+
+    /// Writes and syncs a pack that nothing refers to yet, without holding the lock.
+    pub(super) fn write_sealed(&self, pack_id: u64, bytes: &[u8]) -> Result<()> {
+        let written = match self.backend.write_pack(pack_id, bytes) {
+            // A full disk costs the caller its new pack and nothing already stored.
+            Err(e) if e.kind() == ErrorKind::NoSpace => return Err(e),
+            res => res,
+        };
+        let res = written
+            .and_then(|()| self.backend.sync_pack(pack_id))
+            .and_then(|()| self.backend.sync_dir());
+        if res.is_err() {
+            self.lock()?.failed = true;
+        }
+        res
+    }
+
+    /// Makes a pack written by [`Self::write_sealed`] visible and prefers its copies.
+    pub(super) fn index_sealed(&self, pack_id: u64, byte_len: u64, idx: PackIndex) -> Result<()> {
+        let mut st = self.lock()?;
+        st.check_writable()?;
+        st.index_sealed(pack_id, byte_len, idx);
+        Ok(())
+    }
+
+    /// Removes a pack written by [`Self::write_sealed`] that was never indexed.
+    pub(super) fn discard_unindexed(&self, pack_id: u64) -> Result<()> {
+        let res = match self.backend.remove_pack(pack_id) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            res => res,
+        }
+        .and_then(|()| self.backend.sync_dir());
+        if res.is_err() {
+            self.lock()?.failed = true;
+        }
+        res
+    }
+
+    /// The indexed pack `pack_id`, or `None` if there is none.
+    pub(super) fn sealed_pack(&self, pack_id: u64) -> Result<Option<SealedPack>> {
+        Ok(match self.stored_pack(pack_id, pack_id)? {
+            Some(StoredPack::Sealed(pack)) => Some(pack),
+            _ => None,
+        })
+    }
+
+    /// The first stored pack with an id in `from..=through`.
+    pub(super) fn stored_pack(&self, from: u64, through: u64) -> Result<Option<StoredPack>> {
+        if from > through {
+            return Ok(None);
+        }
+        let st = self.lock()?;
+        let Some((&pack_id, &byte_len)) = st.pack_sizes.range(from..=through).next() else {
+            return Ok(None);
+        };
+        if let Some(&q) = st.quarantined.get(&pack_id) {
+            return Ok(Some(StoredPack::Quarantined(q)));
+        }
+        let mut spans = st.pack_chunks.get(&pack_id).cloned().unwrap_or_default();
+        drop(st);
+        spans.sort_unstable_by_key(|s| s.1);
+        Ok(Some(StoredPack::Sealed(SealedPack {
+            pack_id,
+            byte_len,
+            spans,
+        })))
+    }
+
+    /// Highest stored pack id, or 0.
+    pub(super) fn last_pack_id(&self) -> Result<u64> {
+        let st = self.lock()?;
+        Ok(st.pack_sizes.last_key_value().map_or(0, |(&id, _)| id))
+    }
+
+    /// Whether `address` is staged but not yet in a sealed pack.
+    pub(super) fn is_pending(&self, address: ChunkAddress) -> Result<bool> {
+        Ok(self.lock()?.pending.contains_key(&address))
+    }
+
+    /// Removes sealed or quarantined local packs and rebuilds `chunks` from surviving packs so shared chunk
     /// addresses remain reachable (`WP-2.2b`, `INV-7`). Returns reclaimed bytes.
     ///
     /// # Errors
@@ -1153,12 +1425,7 @@ impl<B: PackBackend> LocalTier<B> {
         }
         let remove_set: BTreeSet<u64> = pack_ids.iter().copied().collect();
         let mut st = self.lock()?;
-        if st.failed {
-            return Err(Error::new(
-                ErrorKind::ReadOnly,
-                "local tier has failed (INV-2)",
-            ));
-        }
+        st.check_writable()?;
         let mut reclaimed = 0u64;
         let mut removed_any = false;
         for &pid in &remove_set {
@@ -1176,6 +1443,7 @@ impl<B: PackBackend> LocalTier<B> {
                 reclaimed = reclaimed.saturating_add(sz);
             }
             st.pack_chunks.remove(&pid);
+            st.quarantined.remove(&pid);
         }
         if removed_any && let Err(e) = self.backend.sync_dir() {
             st.failed = true;
@@ -1198,6 +1466,12 @@ impl<B: PackBackend> LocalTier<B> {
                         },
                     );
                 }
+            }
+        }
+        // Keep the copies already preferred: they may have been chosen over a damaged one.
+        for (addr, loc) in std::mem::take(&mut st.chunks) {
+            if !remove_set.contains(&loc.pack_id) {
+                rebuilt.insert(addr, loc);
             }
         }
         st.chunks = rebuilt;
@@ -1239,6 +1513,7 @@ impl<B: PackBackend> LocalTier<B> {
         st.pack_ids.clear();
         st.pack_sizes.clear();
         st.pack_chunks.clear();
+        st.quarantined.clear();
         st.chunks.clear();
         st.pending.clear();
         st.pending_bytes = 0;
@@ -1344,6 +1619,120 @@ mod tests {
                 .kind(),
             ErrorKind::Corrupt
         );
+    }
+
+    #[test]
+    fn degraded_open_quarantines_only_the_bad_pack() {
+        let backend = SimObject::new();
+        let tier = LocalTier::open(backend.clone(), DS, 64 << 10, 1024).unwrap();
+        let a = tier.stage_chunk(vec![0x11; 300]).unwrap();
+        tier.sync().unwrap();
+        let b = tier.stage_chunk(vec![0x22; 300]).unwrap();
+        tier.sync().unwrap();
+        let used = tier.used_bytes().unwrap();
+        drop(tier);
+        backend.corrupt_pack_byte(2, 20, 0x01).unwrap();
+
+        assert_eq!(
+            LocalTier::open(backend.clone(), DS, 64 << 10, 1024)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+        let tier = LocalTier::open_degraded(backend.clone(), DS, 64 << 10, 1024).unwrap();
+        let bad = tier.quarantined_packs().unwrap();
+        assert_eq!(bad.len(), 1);
+        assert_eq!((bad[0].pack_id, bad[0].reason), (2, ErrorKind::Corrupt));
+        assert_eq!(tier.pack_ids().unwrap(), vec![1]);
+        assert_eq!(tier.pack_summaries().unwrap().len(), 1);
+        assert_eq!(tier.used_bytes().unwrap(), used, "still counted");
+        assert_eq!(tier.get_chunk(a).unwrap(), vec![0x11; 300]);
+        assert!(tier.get_chunk_if_present(b).unwrap().is_none());
+
+        // Its id is reserved, compaction leaves it alone, and only an explicit removal drops it.
+        tier.stage_chunk(vec![0x33; 300]).unwrap();
+        tier.sync().unwrap();
+        assert_eq!(tier.pack_ids().unwrap(), vec![1, 3]);
+        let out = tier.compact_packs(&[2], &BTreeSet::from([b])).unwrap();
+        assert!(out.compacted.is_none());
+        assert_eq!(out.skipped.len(), 1);
+        assert_eq!(backend.list_packs().unwrap(), vec![1, 2, 3]);
+        tier.remove_packs(&[2]).unwrap();
+        assert!(tier.quarantined_packs().unwrap().is_empty());
+        assert_eq!(backend.list_packs().unwrap(), vec![1, 3]);
+    }
+
+    /// Two packs that both hold `env`, the second also `other`.
+    fn duplicated(backend: &SimObject, env: &[u8], other: &[u8]) {
+        for (pid, envs) in [(1, vec![env]), (2, vec![env, other])] {
+            let mut b = PackBuilder::new(DS, pid);
+            for e in envs {
+                b.push(e).unwrap();
+            }
+            backend.write_pack(pid, &b.finish().unwrap().0).unwrap();
+            backend.sync_pack(pid).unwrap();
+        }
+        backend.sync_dir().unwrap();
+    }
+
+    #[test]
+    fn damaged_duplicate_falls_back_to_the_other_pack() {
+        for damaged in [1, 2] {
+            let backend = SimObject::new();
+            duplicated(&backend, &[0x11; 300], &[0x22; 300]);
+            let tier = LocalTier::open(backend.clone(), DS, 64 << 10, 1024).unwrap();
+            let a = chunk_address(&[0x11; 300]);
+            backend
+                .corrupt_pack_byte(damaged, PACK_HEADER_LEN + 5, 0x40)
+                .unwrap();
+            assert_eq!(tier.get_chunk(a).unwrap(), vec![0x11; 300]);
+            // Staging it again finds the good copy, so nothing is written.
+            tier.stage_chunk(vec![0x11; 300]).unwrap();
+            tier.sync().unwrap();
+            assert_eq!(tier.pack_ids().unwrap(), vec![1, 2]);
+            // With both copies bad the read fails closed.
+            backend
+                .corrupt_pack_byte(3 - damaged, PACK_HEADER_LEN + 5, 0x40)
+                .unwrap();
+            assert_eq!(tier.get_chunk(a).unwrap_err().kind(), ErrorKind::Corrupt);
+        }
+    }
+
+    #[test]
+    fn compaction_skips_and_reports_a_pack_with_an_unreadable_live_chunk() {
+        let backend = SimObject::new();
+        let tier = LocalTier::open(backend.clone(), DS, 64 << 10, 4096).unwrap();
+        let mut addrs = Vec::new();
+        for fill in 1..=4u8 {
+            addrs.push(tier.stage_chunk(vec![fill; 400]).unwrap());
+            if fill % 2 == 0 {
+                tier.sync().unwrap();
+            }
+        }
+        let live = BTreeSet::from([addrs[0], addrs[2]]);
+        // Damage the live chunk of pack 1.
+        let raw = backend.read_pack(1).unwrap();
+        let at = raw.windows(8).position(|w| w == [1u8; 8]).unwrap();
+        backend.corrupt_pack_byte(1, at, 0x80).unwrap();
+
+        let out = tier.compact_packs(&[1, 2], &live).unwrap();
+        assert_eq!(
+            out.skipped,
+            vec![SkippedPack {
+                pack_id: 1,
+                unreadable: vec![addrs[0]],
+            }]
+        );
+        let done = out.compacted.unwrap();
+        assert_eq!(done.source_pack_ids, vec![2]);
+        tier.remove_packs(&done.source_pack_ids).unwrap();
+        assert_eq!(tier.get_chunk(addrs[2]).unwrap(), vec![3; 400]);
+        assert!(tier.pack_ids().unwrap().contains(&1), "kept for repair");
+        // A damaged chunk that is dead does not matter.
+        let live = BTreeSet::from([addrs[1]]);
+        let out = tier.compact_packs(&[1], &live).unwrap();
+        assert!(out.skipped.is_empty());
+        assert_eq!(out.compacted.unwrap().source_pack_ids, vec![1]);
     }
 
     #[test]

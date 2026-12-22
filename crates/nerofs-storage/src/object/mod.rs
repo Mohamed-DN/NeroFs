@@ -61,7 +61,8 @@ pub use remote_tier::{
 #[cfg(feature = "s3")]
 pub use s3::S3RemoteStore;
 pub use tier::{
-    CompactedLocalPack, FsPackBackend, LocalPackSummary, LocalTier, PackBackend, ReadPath,
+    CompactedLocalPack, CompactionOutcome, FsPackBackend, LocalPackSummary, LocalTier, PackBackend,
+    QuarantinedPack, ReadPath, SkippedPack,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use tier::{SimObject, SimObjectCrashMode};
