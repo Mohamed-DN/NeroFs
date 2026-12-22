@@ -8,7 +8,9 @@
 - Rules bound here: `INV-1..INV-9`, `I-01`, `I-14` (hold fields only), `Q2-03`, `TM-MC-04`,
   `TM-RW-01`, `TM-RW-03`, `TM-XT-02`, ADR-0005, ADR-0014
 - Exit criterion served: **E5**, snapshot half
-- Status: brief, no code. Facts about the code were read at `main` = `2b89d8f`; re-check them at the
+- Status: the engine-level parts are written and pass their tests in a cloud container (not the lab
+  gate): row codecs, `CowTxn`, `SnapRead`, cleanup and restore steps, Merkle root. ADR-0016 is proposed.
+  The VFS wiring waits for WP-2.4c, 2.5a and 2.5b. Facts about the code were read at `main` = `2b89d8f`; re-check them at the
   branch point, because WP-2.4c and WP-2.5a land first. `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal
@@ -84,7 +86,7 @@ covers neither crashes nor encryption nor real code; §12 repeats the property o
 ### 2.3 One choke point
 
 A missed copy silently corrupts a snapshot, so the rule must not depend on each call site. Add
-`CowTxn<'a, W: WriteTxn>` in new `vfs/cow.rs`: it implements `WriteTxn`, intercepts `put` and `delete`,
+`CowTxn<'a, W: WriteTxn>` in new `nerofs-metadata/src/cow.rs`: it implements `WriteTxn`, intercepts `put` and `delete`,
 applies the writer rule and forwards. It must wrap **every** write transaction that touches a
 protected prefix:
 
@@ -99,7 +101,8 @@ key. A unit test greps the crate for `begin_write`-style calls outside an allow-
 against new unwrapped writers.
 
 `MAX_KEY` (4 096) leaves room for the 9 added bytes. A protected value may have at most
-`MAX_VALUE − 1` bytes: check it at the original `put`, so that preserving can never fail later.
+`MAX_VALUE − 1` bytes: check it at the original `put`, so that preserving cannot fail later. (A row of exactly
+`MAX_VALUE` bytes written by an older binary would make its next change fail, never lose data.)
 
 ## 3. Snapshot id, create and the journal
 
@@ -218,13 +221,13 @@ examined through `Record::inner()`.
 The root covers **stored bytes**. Sealed rows are preserved verbatim, so the root is stable, needs no
 domain key to verify, and right after a restore the live state produces the same root.
 
-- Leaf per inode: `BLAKE3("nerofs snap inode v1" ‖ inode_id ‖ rows)`; `rows` are the visible rows of
-  `I`, `D`, `R`, `C`, `X`, `A`, `M`, `Z` for that id in key order, each as
-  `key_len(4) ‖ key ‖ value_len(4) ‖ value`.
-- Domain subroot: BLAKE3 over a label, the domain id, and the `(inode_id, leaf)` pairs in ascending
-  order. The domain is the one in the inode row.
-- Dataset root: BLAKE3 over a label, `snapshot_id`, `alloc_next`, `profile`, the counts and the
-  `(domain_id, subroot)` pairs in ascending order.
+- `leaf = BLAKE3("nerofs snap inode v1" ‖ inode_id(8) ‖ rows)`, where `rows` are the visible rows of that
+  inode, by prefix in the order `I`, `D`, `R`, `C`, `X`, `A`, `M`, `Z` and ascending by key inside a prefix,
+  each as `key_len(4) ‖ key ‖ value_len(4) ‖ value`.
+- `subroot = BLAKE3("nerofs snap domain v1" ‖ domain_id(16) ‖ (inode_id(8) ‖ leaf(32))* ‖ inode_count(8))`,
+  inodes ascending. The domain is the one in the inode row.
+- `root = BLAKE3("nerofs snap root v1" ‖ snapshot_id(8) ‖ alloc_next(8) ‖ profile(1) ‖ inode_count(8) ‖
+  row_count(8) ‖ domain_count(4) ‖ (domain_id(16) ‖ subroot(32))*)`, domains ascending.
 - A row whose inode has no `I` row in the view is `Corrupt`.
 
 Manifests contain chunk addresses, so the root commits to file content once each chunk is checked
@@ -278,7 +281,7 @@ manager has open handles; today it counts opens per inode, so add a total), `saf
    every visible manifest is present in the local tier or the remote index; with `deep_verify`, also
    the root and every chunk. A restore that would find damage halfway must fail here. A chunk that is
    only remote needs the index entry, not a download. Rows that do not decode always refuse the
-   restore. Missing chunks, including those of `Damaged` extents
+   restore. Missing chunks, including those of slice extents
    (WP-2.5b §5.3) whose address does not resolve, refuse it with the list of affected
    files, unless `allow_damaged` is set: one bad file must not make the whole snapshot useless, and
    those ranges then fail on read as they do in the live dataset.
@@ -288,7 +291,10 @@ manager has open handles; today it counts opens per inode, so add a total), `saf
    until the restore ends. Its effect sets `restoring_id`.
 4. In transactions of at most 1 024 rows, all through `CowTxn`:
    a. delete the live protected rows with `inode_id ≥ s.alloc_next`;
-   b. for every key `k` with an `H` row in any epoch `≥ s`, set the live value to the view of `s`.
+   b. for every key `k` with an `H` row in any epoch `≥ s`, set the live value to the view of `s`. Visit
+   the epochs **from the newest to the oldest**: a cleanup step of §4 between two batches moves rows to
+   older epochs, and in the opposite order a moved row lands behind the cursor and is never restored.
+   Store the new cursor only after its batch is committed.
    Going through `CowTxn` is what keeps newer snapshots correct: they receive before-images of the
    state being replaced.
 5. Rebuild quota usage when accounting is on (§8).
@@ -350,8 +356,9 @@ refused at the mutation rather than carried into the epoch bits.
   grace. Compaction moves packs, not chunk addresses, so preserved manifests stay valid.
 - WP-2.5b adds one function that enumerates every manifest source, used by scrub and repair. This WP
   extends it with the `H` rows, and GC uses the same function.
-- A preserved manifest may contain the `Damaged` extent of WP-2.5b (`NFMF` kind 2). Its address stays
-  in the mark set, because a good copy may still turn up. Repair rewrites the extent in the live
+- A preserved manifest may contain the slice extent of WP-2.5b (`NFMF` kind 2, `ExtentKind::Slice`: part
+  of a chunk that could not be read during an edit). Collect addresses with `Extent::chunk_ref()`, never
+  by matching `ExtentKind::Chunk` alone, or GC sweeps chunks a slice still needs. Repair rewrites the extent in the live
   manifest; it must **not** rewrite an `H` row, which would change the snapshot root. It need not:
   reads try the address first, so a repaired chunk serves the snapshot too.
 - `purge` deletes `S` and `H` with the other rows and refuses while any snapshot has a hold.
@@ -431,10 +438,11 @@ pending), `InvalidArgument` (limits), `Corrupt`. No new `ErrorKind`, so no proto
 | File | Change |
 |---|---|
 | `nerofs-metadata/src/snapshot.rs` (new) | `S`, `H` keys and values, encode, decode |
+| `nerofs-metadata/src/cow.rs` (new) | `CowTxn`, `SnapRead`, cleanup and restore steps, generic over the engine |
+| `nerofs-metadata/src/snapshot_root.rs` (new) | Merkle root of §5.4 |
 | `nerofs-metadata/src/schema.rs`, `schema_crypto.rs` | prefix `H`, `RO_COMPAT_SNAPSHOTS`, parsers |
 | `nerofs-core` | streaming BLAKE3 wrapper |
-| `nerofs-vfs/src/vfs/cow.rs` (new) | `CowTxn`, writer rule, cleanup step |
-| `nerofs-vfs/src/vfs/snapshot.rs` (new) | public calls, `SnapRead`, view, root, space report |
+| `nerofs-vfs/src/vfs/snapshot.rs` (new) | public calls, view, sealing, space report |
 | `nerofs-vfs/src/vfs/restore.rs` (new) | preflight, batches, resume at open |
 | `nerofs-vfs/src/record.rs`, `vfs/{apply,overlay,recovery,ops,gc,profile}.rs` | kinds, wrapping, resume, `change` and verifier, mark set, refusals |
 | `nerofs-vfs/src/{data,data_object}.rs`, `nerofs-storage/src/object/gc.rs` | `read_manifest`, hold registry returns `Result` |
@@ -446,7 +454,7 @@ README (`PHASE-2-PLAN.md` §6 rule 3).
 
 ## 11. Work order
 
-1. ADR "metadata snapshots" (next free number): §2, §3, §5 and §7.1. Accepted before any format code.
+1. ADR-0016 "metadata snapshots": §2, §3, §5 and §7.1. Accepted before any format code.
 2. Row and record codecs, key parsers, fuzz target.
 3. `CowTxn` wrapped around every writer, with no snapshot ever created: the existing suite must pass
    unchanged. Then the writer rule.
