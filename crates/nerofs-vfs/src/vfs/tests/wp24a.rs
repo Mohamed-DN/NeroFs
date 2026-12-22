@@ -44,7 +44,7 @@ use crate::vfs::{
 const ROOT: InodeId = InodeId::ROOT;
 type ObjVfs = Vfs<MemEngine, SimDir, ObjectData<SimObject>>;
 
-fn make_crypto(seed: u64) -> Arc<DatasetCrypto> {
+pub(super) fn make_crypto(seed: u64) -> Arc<DatasetCrypto> {
     let mut rng = SeededRng::new(seed);
     let dk = DatasetKey::random(&mut rng).unwrap();
     let domk = DomainKey::random(&mut rng).unwrap();

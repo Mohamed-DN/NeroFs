@@ -30,7 +30,7 @@ use nerofs_metadata::schema::{
     SmbNameCheck, cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
 
-use super::apply::check_preconditions;
+use super::apply::check_operation;
 use super::erase::is_domain_root;
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
@@ -542,9 +542,14 @@ where
         // every open. Damaged metadata can get past the checks of an operation, which read only what
         // they need. Data writes are left out, because all their checks read the same inode.
         if !matches!(record, Record::Write { .. }) {
-            self.with_view(|v| check_preconditions(v, &record, next, crypto))?;
+            self.with_view(|v| check_operation(v, &record, next, crypto))?;
         }
+        // The refusals for a quota and for space come before the append: nothing is logged and nothing
+        // changes.
+        let record = self.count_against_quota(record)?;
         let (kind, payload) = record::encode(&record, next, crypto)?;
+        let bytes = charged(&record, payload.len());
+        self.admit_space(&record, bytes)?;
         let lsn = match self
             .inner
             .journal
@@ -560,7 +565,6 @@ where
             }
         };
         self.inner.last_lsn.store(lsn.get(), Ordering::SeqCst);
-        let bytes = charged(&record, payload.len());
         let casefold = self.profile().uses_casefold();
         let kvs = match record_kvs(&record, crypto, casefold) {
             Ok(k) => Arc::new(k),
@@ -629,6 +633,25 @@ where
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::NoSpace, "inode ids are exhausted"))?;
         Ok(id)
+    }
+
+    /// Logs the creation of the child [`Self::alloc_id`] just named. A refusal for a quota or for space gives the
+    /// id back (nothing was logged and nobody saw it): a client that keeps trying at its limit
+    /// must not use up ids, each block of which costs a synced ALLOC record.
+    pub(super) fn log_creation(
+        &self,
+        lock: &mut MutexGuard<'_, Alloc>,
+        entry: NewEntry,
+        parent_acl: Option<&Acl>,
+    ) -> Result<Lsn> {
+        let id = entry.child;
+        let logged = self.log(lock, creation_record(entry, parent_acl)?);
+        if matches!(&logged, Err(e) if matches!(e.kind(), ErrorKind::QuotaExceeded | ErrorKind::NoSpace))
+            && self.inner.failures.check_mutable().is_ok()
+        {
+            lock.next = id.get();
+        }
+        logged
     }
 
     /// Runs `f` on the merged view (overlay over an engine snapshot) the reads and the
@@ -960,7 +983,7 @@ where
                 parent_inode,
                 cookie,
             };
-            self.log(&lock, creation_record(entry, parent_acl.as_ref())?)?;
+            self.log_creation(&mut lock, entry, parent_acl.as_ref())?;
             (Attr::new(id, &child), true)
         };
         self.make_durable()?;

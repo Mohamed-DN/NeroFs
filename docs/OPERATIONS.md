@@ -193,11 +193,19 @@ Paths below `/home` do not work: the service cannot see them.
 
 ### 5.3 Watch the free space
 
-There are no quotas yet, and any client that may write can fill a disk. When the data disk is full,
-the dataset stops serving, reads included, and the server may not start again until there is room:
-you cannot delete files through NFS to get out of it. Enlarge the file system, or free space that is
-not NeroFS's. Alert on free space for all three directories; `df` on a client shows the data disk
-only.
+Quotas cannot be set from the server yet, and any client that may write can fill a disk. NeroFS keeps
+a reserve on each file system it uses: 1/16 of its size, at most 64 MiB, and 1/16 of its inodes, at
+most 1,024. When only the reserve is left, changes that need room fail with "no space"; reading and
+removing files through NFS keep working and make room again.
+
+Other programs do not respect that reserve. If one takes the last space, the dataset can stop as with
+a failed disk, and may not start until there is room; free space that is not NeroFS's, or enlarge the
+file system. Give NeroFS file systems of its own, and alert on the free space of all three
+directories: `df` on a client shows the data disk only.
+
+A start may take minutes when the metadata file system is nearly full and much of `metadata.redb` is
+unused: the file is compacted first. The log says when that starts (`compacting the metadata file`),
+when it ends, and the sizes. It is safe to interrupt.
 
 ### 5.4 Port 111
 

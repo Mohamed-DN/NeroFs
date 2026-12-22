@@ -17,6 +17,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::{Ace, AceFlags, AceMask, AceType, AceWho, Acl};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::{EraseJob, EraseOrigin, EraseState};
+use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::schema::{
     DomainState, SemanticProfile, UNICODE_CASEFOLD_VERSION, XattrNamespace, checkpoint_key,
     cookie_key, decode_data_lsn, directory_ranges, format_key, orphan_key,
@@ -98,6 +99,22 @@ fn tree(v: &ObjVfs) -> Tree {
         inner,
         file,
         link,
+    }
+}
+
+/// Turns quota accounting on, if `quotas` says so.
+fn count_usage(v: &ObjVfs, quotas: bool) {
+    if quotas {
+        v.set_quota_accounting(true).unwrap();
+    }
+}
+
+/// With accounting on, the counters equal a recount: what a sealed domain holds stays counted until
+/// the purge removes it.
+fn assert_counted(v: &ObjVfs, quotas: bool) {
+    assert_eq!(v.quota_accounting(), quotas);
+    if quotas {
+        assert_eq!(v.verify_quotas().unwrap(), []);
     }
 }
 
@@ -191,9 +208,10 @@ fn assert_out_of_reach(v: &ObjVfs, t: &Tree) {
 #[test]
 fn a_sealed_domain_is_out_of_reach() {
     for crash in [None, Some(false), Some(true)] {
-        for applied in [false, true] {
+        for (applied, quotas) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut s = Setup::new(0x25D_0201);
             let v = s.open();
+            count_usage(&v, quotas);
             let r = root();
             let open = put_file(&v, ROOT, b"open", b"public");
             let t = tree(&v);
@@ -220,6 +238,7 @@ fn a_sealed_domain_is_out_of_reach() {
             // The name is free again.
             let again = mkdir(&v, ROOT, b"secret");
             assert_eq!(v.seal_erase(job.id).unwrap(), None);
+            assert_counted(&v, quotas);
 
             if applied {
                 v.checkpoint().unwrap();
@@ -238,6 +257,7 @@ fn a_sealed_domain_is_out_of_reach() {
             }
             assert_out_of_reach(&v, &t);
             assert_eq!(v.lookup(&r, ROOT, b"secret").unwrap().ino, again);
+            assert_counted(&v, quotas);
             v.close().unwrap();
 
             // Nothing in the journal needs the keys any more, so they can go.
@@ -246,6 +266,8 @@ fn a_sealed_domain_is_out_of_reach() {
             let v = s.open();
             assert_out_of_reach(&v, &t);
             assert_eq!(v.read(&r, open, 0, 100).unwrap(), b"public");
+            put_file(&v, ROOT, b"after", b"counted");
+            assert_counted(&v, quotas);
             v.close().unwrap();
         }
     }
@@ -401,6 +423,7 @@ fn the_whole_dataset_can_be_sealed() {
 fn an_orphan_of_a_sealed_domain_is_left_to_the_purge() {
     let s = Setup::new(0x25D_0250);
     let v = s.open();
+    count_usage(&v, true);
     let t = tree(&v);
     let handle = open_handle(&v, t.file).unwrap();
     v.unlink(&root(), t.sub, b"file").unwrap();
@@ -425,6 +448,7 @@ fn an_orphan_of_a_sealed_domain_is_left_to_the_purge() {
     let v = s.open();
     assert_eq!(v.last_lsn().get(), last.get() + 1, "only the plain one");
     assert!(marked(t.file) && !marked(plain));
+    assert_counted(&v, true);
     v.close().unwrap();
 }
 
@@ -840,10 +864,12 @@ fn busy_history(v: &ObjVfs, dir: InodeId) {
 #[test]
 fn an_old_backup_does_not_bring_erased_data_back() {
     for profile in [SemanticProfile::Posix, SemanticProfile::Mixed] {
-        for (cut, apply) in (0..4).flat_map(|c| [(c, false), (c, true)]) {
+        let cuts = (0..4).flat_map(|c| [(c, false), (c, true)]);
+        for ((cut, apply), quotas) in cuts.flat_map(|c| [(c, false), (c, true)]) {
             let mut s = Setup::new(0x25D_0400 + cut);
             s.profile = profile;
             let v = s.open();
+            count_usage(&v, quotas);
             let checkpoint = |at| {
                 if cut == at {
                     v.checkpoint().unwrap();
@@ -912,6 +938,8 @@ fn an_old_backup_does_not_bring_erased_data_back() {
                 ErrorKind::NotFound
             );
             assert_eq!(entries(&v), before);
+            assert_counted(&v, quotas);
+            put_file(&v, ROOT, b"after", b"counted");
             assert_eq!(v.read(&root(), open, 0, 100).unwrap(), b"public");
             let jobs = v.list_erases().unwrap();
             assert_eq!(jobs.len(), 1);
@@ -930,7 +958,62 @@ fn an_old_backup_does_not_bring_erased_data_back() {
             // From now on the two agree.
             let v = s.open();
             assert_eq!(v.list_erases().unwrap(), moved);
+            assert_counted(&v, quotas);
             assert_out_of_reach(&v, &t);
+            v.close().unwrap();
+        }
+    }
+}
+
+/// The metadata is lost, or older than an erase, and the journal still has what happened in the erased
+/// domain. The replay cannot store the attributes it had, wherever the journal counts usage anew.
+#[test]
+fn metadata_older_than_an_erase_is_rebuilt_with_the_usage() {
+    for (early, late) in [(true, false), (false, true), (true, true), (false, false)] {
+        for older in [false, true] {
+            let mut s = Setup::new(0x25D_0480);
+            let v = s.open();
+            count_usage(&v, early);
+            let open = put_file(&v, ROOT, b"open", b"public");
+            let t = tree(&v);
+            v.checkpoint().unwrap();
+            let copy = s.s.engine.crash(&mut SeededRng::new(6)).unwrap();
+            count_usage(&v, late);
+            let flags = SetXattrFlags::default();
+            v.setxattr(&root(), t.file, USER, b"more", b"value", flags)
+                .unwrap();
+            v.setxattr(&root(), open, USER, b"tag", b"value", flags)
+                .unwrap();
+            count_usage(&v, late);
+            put_file(&v, ROOT, b"next", b"counted");
+            seal(&v, t.domain);
+            assert_eq!(v.advance_erases().unwrap().moved.len(), 1);
+            put_file(&v, ROOT, b"last", b"counted");
+            drop(v);
+
+            s.s.engine = Arc::new(if older { copy } else { MemEngine::new() });
+            // Opens that fail when they log something, after the replay, must not end the matter.
+            let mut failed = 0;
+            let v = loop {
+                s.s.dir.fail_write_in(failed).unwrap();
+                match s.try_open() {
+                    Ok(v) => break v,
+                    Err(_) => failed += 1,
+                }
+            };
+            s.s.dir.fail_write_in(u64::MAX).unwrap();
+            assert!(
+                failed > 0 || !(early || late),
+                "the recount was never interrupted"
+            );
+            assert_out_of_reach(&v, &t);
+            assert_eq!(v.read(&root(), open, 0, 100).unwrap(), b"public");
+            assert_counted(&v, early || late);
+            put_file(&v, ROOT, b"after", b"counted");
+            assert_counted(&v, early || late);
+            v.close().unwrap();
+            let v = s.open();
+            assert_counted(&v, early || late);
             v.close().unwrap();
         }
     }
