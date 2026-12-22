@@ -22,8 +22,7 @@ use nerofs_metadata::schema::{
 };
 
 use super::ops::{
-    bump, check_data_file, corrupt, creation_record, dir_inode, map_state_conflict, next_cookie,
-    stale, touch_dir,
+    bump, check_data_file, corrupt, dir_inode, map_state_conflict, next_cookie, stale, touch_dir,
 };
 use super::overlay::{get_acl, get_inode, resolve_dirent};
 use super::{Attr, Vfs, perm};
@@ -320,7 +319,7 @@ where
                 parent_inode,
                 cookie,
             };
-            self.log(&lock, creation_record(entry, parent_acl.as_ref())?)?;
+            self.log_creation(&mut lock, entry, parent_acl.as_ref())?;
             Attr::new(id, &child)
         };
         self.make_durable()?;

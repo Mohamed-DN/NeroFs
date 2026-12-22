@@ -149,16 +149,31 @@ fn gc_sigkill_child_worker() {
 #[test]
 #[ignore = "real ext4 SIGKILL campaign (1,000 cycles); run on Linux lab VM"]
 fn gc_sigkill_1000_cycles_on_ext4() {
+    gc_sigkill_cycles("gc", false);
+}
+
+/// The same with quota accounting on (`WP-2.5a`): after the kills the counters equal a recount.
+#[test]
+#[ignore = "real ext4 SIGKILL campaign (1,000 cycles); run on Linux lab VM"]
+fn quota_gc_sigkill_1000_cycles_on_ext4() {
+    gc_sigkill_cycles("quota", true);
+}
+
+fn gc_sigkill_cycles(label: &str, quotas: bool) {
     let cycles: u64 = std::env::var("NEROFS_GC_SIGKILL_CYCLES")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1000);
-    let tmp_root = std::env::temp_dir().join(format!("nerofs-gc-sigkill-{}", std::process::id()));
+    let tmp_root =
+        std::env::temp_dir().join(format!("nerofs-{label}-sigkill-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_root);
     fs::create_dir_all(&tmp_root).unwrap();
 
     let p = Principal::root();
     let vfs = open_real(&tmp_root);
+    if quotas {
+        vfs.set_quota_accounting(true).unwrap();
+    }
     let keep = vfs.create(&p, ROOT, b"anchor", 0o644).unwrap();
     let anchor_bytes = vec![0xA5; 4096];
     vfs.write(&p, keep.ino, 0, &anchor_bytes, Durability::LocalDurable)
@@ -191,10 +206,16 @@ fn gc_sigkill_1000_cycles_on_ext4() {
                 anchor_bytes,
                 "anchor file corrupted after SIGKILL cycle {cycle}"
             );
+            assert_eq!(vfs.quota_accounting(), quotas);
+            if quotas {
+                assert_eq!(vfs.verify_quotas().unwrap(), [], "cycle {cycle}");
+            }
             vfs.close().unwrap();
         }
     }
 
     let _ = fs::remove_dir_all(&tmp_root);
-    eprintln!("T-C2 PASS: {cycles}/{cycles} real ext4 SIGKILL GC+compaction cycles verified");
+    eprintln!(
+        "T-C2 PASS: {cycles}/{cycles} real ext4 SIGKILL GC+compaction cycles verified (quotas {quotas})"
+    );
 }

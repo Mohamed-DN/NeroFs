@@ -519,7 +519,13 @@ where
         // The dataset may have failed during validation (a poisoned overlay, C1-20).
         self.inner.failures.check_mutable()?;
         let crypto = self.inner.crypto.as_deref();
+        // Both refusals come before the append: nothing is logged and nothing changes.
+        let record = self.count_against_quota(record)?;
         let (kind, payload) = record::encode(&record, crypto)?;
+        let bytes = charged(&record, payload.len());
+        if matches!(record.inner(), Record::Write(_)) {
+            self.admit_space(bytes)?;
+        }
         let lsn = match self
             .inner
             .journal
@@ -535,7 +541,6 @@ where
             }
         };
         self.inner.last_lsn.store(lsn.get(), Ordering::SeqCst);
-        let bytes = charged(&record, payload.len());
         let casefold = self.profile().uses_casefold();
         let kvs = match record_kvs(&record, crypto, casefold) {
             Ok(k) => Arc::new(k),
@@ -602,6 +607,23 @@ where
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::NoSpace, "inode ids are exhausted"))?;
         Ok(id)
+    }
+
+    /// Logs the creation of the child [`Self::alloc_id`] just named. A refusal by a quota gives the
+    /// id back (nothing was logged and nobody saw it): a client that keeps trying at its limit
+    /// must not use up ids, each block of which costs a synced ALLOC record.
+    pub(super) fn log_creation(
+        &self,
+        lock: &mut MutexGuard<'_, Alloc>,
+        entry: NewEntry,
+        parent_acl: Option<&Acl>,
+    ) -> Result<Lsn> {
+        let id = entry.child;
+        let logged = self.log(lock, creation_record(entry, parent_acl)?);
+        if matches!(&logged, Err(e) if e.kind() == ErrorKind::QuotaExceeded) {
+            lock.next = id.get();
+        }
+        logged
     }
 
     /// Runs `f` on the merged view (overlay over an engine snapshot) the reads and the
@@ -933,7 +955,7 @@ where
                 parent_inode,
                 cookie,
             };
-            self.log(&lock, creation_record(entry, parent_acl.as_ref())?)?;
+            self.log_creation(&mut lock, entry, parent_acl.as_ref())?;
             (Attr::new(id, &child), true)
         };
         self.make_durable()?;

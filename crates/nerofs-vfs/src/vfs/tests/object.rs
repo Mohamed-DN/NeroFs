@@ -36,7 +36,7 @@ use crate::model::{self, Model, Outcome};
 use crate::vfs::{SetAttr, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
-type ObjVfs = Vfs<MemEngine, SimDir, ObjectData<SimObject>>;
+pub(super) type ObjVfs = Vfs<MemEngine, SimDir, ObjectData<SimObject>>;
 
 fn root() -> Principal {
     Principal::root()
@@ -58,7 +58,7 @@ fn make_crypto(seed: u64) -> Arc<DatasetCrypto> {
     )
 }
 
-struct ObjStack {
+pub(super) struct ObjStack {
     engine: Arc<MemEngine>,
     dir: SimDir,
     pack_backend: SimObject,
@@ -68,7 +68,7 @@ struct ObjStack {
 }
 
 impl ObjStack {
-    fn new(cap_bytes: u64, policy: ChunkPolicy) -> Self {
+    pub(super) fn new(cap_bytes: u64, policy: ChunkPolicy) -> Self {
         Self {
             engine: Arc::new(MemEngine::new()),
             dir: SimDir::new(),
@@ -93,19 +93,37 @@ impl ObjStack {
         checkpoint_bytes: u64,
         cap_bytes: u64,
     ) -> Result<ObjVfs, nerofs_core::Error> {
-        let tier = LocalTier::open(self.pack_backend.clone(), DATASET, cap_bytes, 64 << 10)?;
-        let data = Arc::new(ObjectData::new(
-            tier,
-            DATASET,
-            crypto.clone(),
-            self.policy,
-            1 << 30,
-        ));
         let opts = VfsOptions {
             crypto,
             checkpoint_bytes,
             ..manual_options()
         };
+        self.open_with_options(cap_bytes, opts)
+    }
+
+    /// Without space admission, so that a full tier is met by the applier.
+    fn open_unadmitted(&self) -> Result<ObjVfs, nerofs_core::Error> {
+        let opts = VfsOptions {
+            checkpoint_bytes: u64::MAX,
+            space_admission: false,
+            ..manual_options()
+        };
+        self.open_with_options(self.cap_bytes, opts)
+    }
+
+    pub(super) fn open_with_options(
+        &self,
+        cap_bytes: u64,
+        opts: VfsOptions,
+    ) -> Result<ObjVfs, nerofs_core::Error> {
+        let tier = LocalTier::open(self.pack_backend.clone(), DATASET, cap_bytes, 64 << 10)?;
+        let data = Arc::new(ObjectData::new(
+            tier,
+            DATASET,
+            opts.crypto.clone(),
+            self.policy,
+            1 << 30,
+        ));
         Vfs::open(
             Arc::clone(&self.engine),
             self.dir.clone(),
@@ -491,7 +509,8 @@ fn object_tk1_corruption_injection_smoke() {
 #[test]
 fn object_local_tier_capacity_backpressure_nospace() {
     let s = ObjStack::new(2048, ChunkPolicy::TestSmallFastCdc);
-    let v = s.open(None, u64::MAX).unwrap();
+    // The last resort when a write was logged anyway (OQ-5): admission is off.
+    let v = s.open_unadmitted().unwrap();
     let f = v.create(&root(), ROOT, b"cap.bin", 0o644).unwrap().ino;
     v.write(&root(), f, 0, &[0x41; 1024], Durability::LocalDurable)
         .unwrap();

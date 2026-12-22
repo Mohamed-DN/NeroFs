@@ -192,7 +192,7 @@ flags: bit 0 = byte limit set, bit 1 = inode limit set; an unset limit is stored
 
 | Kind | Name | Body |
 |---|---|---|
-| `0x0140` | `KIND_SET_QUOTA_ACCOUNTING` | `on(1) ‖ format(58)`; `format` is the `F` post-image and differs only in `INCOMPAT_QUOTA` |
+| `0x0140` | `KIND_SET_QUOTA_ACCOUNTING` | `on(1) ‖ dataset(16) ‖ stamp(26) ‖ default_domain(16)` (the layout INIT and SET_PROFILE use); the `F` post-image, differs only in `INCOMPAT_QUOTA` |
 | `0x0141` | `KIND_SET_QUOTA` | `row_kind(1) ‖ subject_id(8) ‖ present(1) ‖ QuotaLimits(32)` if present; `row_kind` in `0x80..=0x82`; `present = 0` removes the limits |
 | `0x0142` | `KIND_CHARGED` | below |
 

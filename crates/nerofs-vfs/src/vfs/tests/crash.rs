@@ -981,7 +981,7 @@ pub(crate) fn reopen(s: &mut Stack, rng: &mut SeededRng, options: VfsOptions, ag
     s.open(options).expect("recovery after a crash")
 }
 
-fn sweep_options() -> VfsOptions {
+pub(super) fn sweep_options() -> VfsOptions {
     VfsOptions {
         checkpoint_bytes: 3000,
         ..manual_options()
@@ -991,9 +991,22 @@ fn sweep_options() -> VfsOptions {
 /// One point of the sweep: a dry run counts the I/O calls of the workload, the real run crashes
 /// before a random one of them (or after the end).
 pub(super) fn sweep_point_with_options(seed: u64, mix: &Mix, options: VfsOptions) {
+    sweep_point_with(seed, mix, options, |_| (), |_, _| ());
+}
+
+/// As above, with `setup` on the new dataset and `check` on the recovered one, before and after
+/// [`check_recovered`] uses it.
+pub(super) fn sweep_point_with(
+    seed: u64,
+    mix: &Mix,
+    options: VfsOptions,
+    setup: fn(&TVfs),
+    check: fn(&TVfs, &str),
+) -> Option<&'static str> {
     let total = {
         let s = Stack::new();
         let v = s.open(options.clone()).unwrap();
+        setup(&v);
         let start = s.cd.calls();
         let mut m = Model::new(&*s.clock);
         let mut t = Trace::new(&v, &m);
@@ -1005,6 +1018,7 @@ pub(super) fn sweep_point_with_options(seed: u64, mix: &Mix, options: VfsOptions
     let point = 1 + below(&mut pick, total + 1);
     let mut s = Stack::new();
     let v = s.open(options.clone()).unwrap();
+    setup(&v);
     let mut m = Model::new(&*s.clock);
     let mut t = Trace::new(&v, &m);
     s.cd.arm(point, None);
@@ -1016,12 +1030,11 @@ pub(super) fn sweep_point_with_options(seed: u64, mix: &Mix, options: VfsOptions
     s.crash(power, &mut pick);
     let again = below(&mut pick, 4) == 0;
     let v = reopen(&mut s, &mut pick, options, again);
-    check_recovered(
-        &s,
-        &v,
-        &t,
-        &format!("seed {seed} point {point}/{total} power {power} again {again}"),
-    );
+    let ctx = format!("seed {seed} point {point}/{total} power {power} again {again}");
+    check(&v, &ctx);
+    check_recovered(&s, &v, &t, &ctx);
+    check(&v, &ctx);
+    t.fired
 }
 
 fn sweep_point(seed: u64, mix: &Mix) {

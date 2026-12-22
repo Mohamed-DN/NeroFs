@@ -43,9 +43,9 @@ use crate::vfs::{SetAttr, SetXattrFlags, SpecialFileKind, Vfs, VfsOptions};
 use QuotaSubject::{Dataset, Group, User};
 
 const ROOT: InodeId = InodeId::ROOT;
-type Usage = BTreeMap<QuotaSubject, QuotaUsage>;
+pub(super) type Usage = BTreeMap<QuotaSubject, QuotaUsage>;
 
-fn used(bytes: u128, inodes: u64) -> QuotaUsage {
+pub(super) fn used(bytes: u128, inodes: u64) -> QuotaUsage {
     QuotaUsage { bytes, inodes }
 }
 
@@ -53,7 +53,7 @@ fn delta(bytes: i128, inodes: i64) -> QuotaDelta {
     QuotaDelta { bytes, inodes }
 }
 
-fn options(crypto: Option<Arc<DatasetCrypto>>) -> VfsOptions {
+pub(super) fn options(crypto: Option<Arc<DatasetCrypto>>) -> VfsOptions {
     VfsOptions {
         crypto,
         ..manual_options()
@@ -61,7 +61,7 @@ fn options(crypto: Option<Arc<DatasetCrypto>>) -> VfsOptions {
 }
 
 /// Usage by decrypting and decoding every inode and attribute.
-fn naive_count<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Usage {
+pub(super) fn naive_count<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Usage {
     let table = |prefix: u8| {
         r.range(
             Bound::Included(&[prefix][..]),

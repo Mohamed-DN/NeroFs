@@ -246,6 +246,18 @@ fn prepare(layout: &Layout) {
     }
 }
 
+fn clock_at(wall: i64) -> Arc<ManualClock> {
+    Arc::new(ManualClock::new(wall))
+}
+
+/// Creates the dataset and turns quota accounting on.
+fn count_quotas(layout: &Layout, clock: &Arc<ManualClock>) {
+    let clock = Arc::clone(clock) as Arc<dyn Clock>;
+    let v = open_real(layout, clock, ApplierMode::Manual);
+    v.set_quota_accounting(true).unwrap();
+    v.close().unwrap();
+}
+
 /// The I/O backend of the real stack: the blocking pool, or with `NEROFS_VFS_IO_BACKEND=uring`
 /// (feature `io-uring`) the io_uring backend (WP-1.7b). The child inherits the variable.
 fn io_backend() -> Arc<dyn IoBackend> {
@@ -1105,6 +1117,17 @@ impl std::fmt::Display for Timing {
 
 #[test]
 fn sigkill_then_recover_keeps_every_acknowledged_operation() {
+    sigkill_loop(false);
+}
+
+/// The same loop with quota accounting on (`WP-2.5a`, T-C2): after every kill the counters equal a
+/// recount.
+#[test]
+fn quota_sigkill() {
+    sigkill_loop(true);
+}
+
+fn sigkill_loop(quotas: bool) {
     let iterations = env_count("NEROFS_VFS_KILL_ITERS", 3);
     let mut seed = env_count("NEROFS_VFS_KILL_SEED", 0x1234_5678);
     let cut = power_cut();
@@ -1124,6 +1147,9 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         }
     }
     prepare(&layout);
+    if quotas {
+        count_quotas(&layout, &clock_at(START_NANOS));
+    }
     if cut.is_some() {
         let devs = layout.dirs().map(dev_of);
         let tmp_dev = dev_of(&std::env::temp_dir());
@@ -1173,6 +1199,9 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             // The new root is stamped with the wall time at which the next child starts.
             clock.set_wall(wall);
             model = Model::new(&*clock);
+            if quotas {
+                count_quotas(&layout, &clock);
+            }
             fresh = 0;
             last_acked = Lsn::ZERO;
             epochs += 1;
@@ -1366,6 +1395,10 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
             );
         }
         candidate.check_invariants().unwrap();
+        assert_eq!(v.quota_accounting(), quotas, "{ctx}");
+        if quotas {
+            assert_eq!(v.verify_quotas().unwrap(), [], "{ctx}");
+        }
         // I-2: no id the model handed out (a reader may have seen it) is reissued.
         let next = v.next_inode_id().unwrap();
         assert!(

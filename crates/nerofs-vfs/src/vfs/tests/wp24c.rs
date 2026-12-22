@@ -61,7 +61,7 @@ fn make_crypto(seed: u64) -> Arc<DatasetCrypto> {
     )
 }
 
-fn count_prefix(engine: &MemEngine, prefix: u8) -> usize {
+pub(super) fn count_prefix(engine: &MemEngine, prefix: u8) -> usize {
     let r = engine.read().unwrap();
     r.range(
         Bound::Included(&[prefix][..]),
@@ -88,7 +88,7 @@ fn ace(ace_type: AceType, who: AceWho, mask: AceMask) -> Ace {
     }
 }
 
-fn allow(who: AceWho, mask: AceMask) -> Ace {
+pub(super) fn allow(who: AceWho, mask: AceMask) -> Ace {
     ace(AceType::Allow, who, mask)
 }
 
@@ -96,7 +96,7 @@ fn deny(who: AceWho, mask: AceMask) -> Ace {
     ace(AceType::Deny, who, mask)
 }
 
-fn inheritable(mut a: Ace) -> Ace {
+pub(super) fn inheritable(mut a: Ace) -> Ace {
     a.flags = AceFlags::FILE_INHERIT.union(AceFlags::DIRECTORY_INHERIT);
     a
 }
