@@ -113,6 +113,8 @@ pub struct NativeData {
     state: Mutex<State>,
     /// The host limit, measured once at open (R-1.8-6).
     max_file_size: u64,
+    /// Descriptors kept for unsynced files before an internal sync.
+    max_dirty_files: usize,
 }
 
 #[derive(Debug, Default)]
@@ -229,7 +231,17 @@ impl NativeData {
             ctx,
             state: Mutex::new(State::default()),
             max_file_size,
+            max_dirty_files: MAX_DIRTY_FILES,
         })
+    }
+
+    /// Bounds the descriptors kept for unsynced files to `n` (1 to [`MAX_DIRTY_FILES`]), for a
+    /// process whose limit of open files does not leave room for the default. Running out of
+    /// descriptors fails the dataset, a lower bound only syncs more often.
+    #[must_use]
+    pub fn with_max_dirty_files(mut self, n: usize) -> Self {
+        self.max_dirty_files = n.clamp(1, MAX_DIRTY_FILES);
+        self
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
@@ -263,7 +275,7 @@ impl NativeData {
 
     /// Frees descriptors by syncing when the dirty set is full.
     fn make_room(&self, st: &mut State) -> Result<()> {
-        if st.files.len() >= MAX_DIRTY_FILES {
+        if st.files.len() >= self.max_dirty_files {
             self.sync_locked(st)?;
         }
         Ok(())

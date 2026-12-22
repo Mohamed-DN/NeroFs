@@ -394,8 +394,8 @@ sudo mkdir -p /Volumes/nerofs
 sudo mount -t nfs -o vers=3,resvport nas.example:/proj /Volumes/nerofs
 ```
 
-`resvport` makes the client use a reserved source port; NeroFS does not require one, so it should
-be harmless. If macOS complains about locking, add `nolocks`.
+`resvport` makes the client use a reserved source port. NeroFS requires one unless the export sets
+`require_reserved_port = false`; without it the mount is refused with "access denied". If macOS complains about locking, add `nolocks`.
 
 ## 9. Security notes
 
@@ -403,6 +403,9 @@ be harmless. If macOS complains about locking, add `nolocks`.
   zone, that zone is on a listener, and (for a mount) on an export. Everything else is closed
   before a byte is read. Membership never grants access to files: ordinary mode bits are checked
   on every operation.
+- **Nothing is encrypted.** Files, names and user ids cross the network as plain text, and data,
+  metadata and journal are plain text on disk. Use a network you trust and, against a stolen disk,
+  an encrypted file system under the data directories.
 - **`AUTH_SYS` trusts the client.** The server cannot tell a real uid 1000 from a forged one. Any
   host in a trusted zone can read and change any file its claimed uid is allowed to. Make trusted
   zones only networks you fully control, and do not add `0.0.0.0/0` or a network that guests or

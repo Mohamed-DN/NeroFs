@@ -242,6 +242,8 @@ impl Call<'_> {
 pub struct SquashPolicy {
     /// Map uid 0 and gid 0 to the anonymous ids.
     pub root_squash: bool,
+    /// Map every caller to the anonymous ids.
+    pub all_squash: bool,
     /// Anonymous uid.
     pub anon_uid: u32,
     /// Anonymous gid.
@@ -267,38 +269,38 @@ const INVALID_ID: u32 = u32::MAX;
 impl Principal {
     /// Applies `policy` to a credential (R-MB2-8): anonymous callers get the anonymous ids; with
     /// root squash, uid 0 and gid 0 become the anonymous ids and gid 0 leaves the supplementary
-    /// list. The invalid id `0xffff_ffff` is always treated that way.
+    /// list; with all squash every caller is anonymous. The invalid id `0xffff_ffff` is always
+    /// treated as anonymous.
     #[must_use]
     pub fn squash(cred: &Credential, policy: &SquashPolicy) -> Self {
-        match cred {
-            Credential::Anonymous => Self {
-                uid: policy.anon_uid,
-                gid: policy.anon_gid,
-                gids: Vec::new(),
-                gids_complete: true,
-            },
-            Credential::Sys(sys) => {
-                let refused = |id: u32| id == INVALID_ID || (policy.root_squash && id == 0);
-                Self {
-                    uid: if refused(sys.uid) {
-                        policy.anon_uid
-                    } else {
-                        sys.uid
-                    },
-                    gid: if refused(sys.gid) {
-                        policy.anon_gid
-                    } else {
-                        sys.gid
-                    },
-                    gids: sys.gids.iter().copied().filter(|g| !refused(*g)).collect(),
-                    gids_complete: sys.gids.len() < MAX_AUTH_SYS_GIDS,
-                }
+        let sys = match cred {
+            Credential::Sys(sys) if !policy.all_squash => sys,
+            Credential::Sys(_) | Credential::Anonymous => {
+                return Self {
+                    uid: policy.anon_uid,
+                    gid: policy.anon_gid,
+                    gids: Vec::new(),
+                    gids_complete: true,
+                };
             }
+        };
+        let refused = |id: u32| id == INVALID_ID || (policy.root_squash && id == 0);
+        Self {
+            uid: if refused(sys.uid) {
+                policy.anon_uid
+            } else {
+                sys.uid
+            },
+            gid: if refused(sys.gid) {
+                policy.anon_gid
+            } else {
+                sys.gid
+            },
+            gids: sys.gids.iter().copied().filter(|g| !refused(*g)).collect(),
+            gids_complete: sys.gids.len() < MAX_AUTH_SYS_GIDS,
         }
     }
-}
 
-impl Principal {
     /// The caller as the VFS checks it.
     ///
     /// # Errors
@@ -609,9 +611,42 @@ mod tests {
     }
 
     #[test]
+    fn all_squash_and_the_reserved_id_are_anonymous() {
+        let cred = |uid, gid, gids: &[u32]| {
+            let body = encode_auth_sys(0, b"h", uid, gid, gids);
+            Credential::Sys(parse_auth_sys(&body).unwrap())
+        };
+        let policy = |all_squash| SquashPolicy {
+            root_squash: false,
+            all_squash,
+            anon_uid: 65534,
+            anon_gid: 65533,
+        };
+        let anonymous = Principal {
+            uid: 65534,
+            gid: 65533,
+            gids: Vec::new(),
+            gids_complete: true,
+        };
+        for c in [cred(1000, 1000, &[4]), cred(0, 0, &[0])] {
+            assert_eq!(Principal::squash(&c, &policy(true)), anonymous);
+        }
+        // (uid_t)-1 is never an identity, with any policy.
+        let c = cred(u32::MAX, u32::MAX, &[u32::MAX, 7]);
+        assert_eq!(
+            Principal::squash(&c, &policy(false)),
+            Principal {
+                gids: vec![7],
+                ..anonymous
+            }
+        );
+    }
+
+    #[test]
     fn root_squash_maps_root_and_leaves_others() {
         let policy = SquashPolicy {
             root_squash: true,
+            all_squash: false,
             anon_uid: 65534,
             anon_gid: 65533,
         };
