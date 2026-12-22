@@ -31,10 +31,12 @@ use nerofs_metadata::schema::{
 };
 
 use super::apply::check_preconditions;
+use super::erase::is_domain_root;
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
-    get_acl_for_removal, get_inode, has_entries, record_kvs, resolve_dirent,
+    get_acl_for_removal, has_entries, live_inode, record_kvs, resolve_dirent,
 };
+use super::recovery::check_ids_unused;
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
     MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply, perm, poisoned,
@@ -66,7 +68,7 @@ pub(super) fn dir_inode<R: ReadTxn>(
     dir: InodeId,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<InodeRecord> {
-    let inode = get_inode(r, dir, crypto)?.ok_or_else(|| stale(dir))?;
+    let inode = live_inode(r, dir, crypto)?.ok_or_else(|| stale(dir))?;
     if inode.file_type != FileType::Directory {
         return Err(Error::new(
             ErrorKind::NotADirectory,
@@ -82,7 +84,7 @@ pub(super) fn named_inode<R: ReadTxn>(
     id: InodeId,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<InodeRecord> {
-    get_inode(r, id, crypto)?.ok_or_else(|| corrupt(format!("inode {id} is named but missing")))
+    live_inode(r, id, crypto)?.ok_or_else(|| corrupt(format!("inode {id} is named but missing")))
 }
 
 /// Directory effect of §7.3: mtime = ctime = now, change + 1, size and nlink deltas.
@@ -522,15 +524,20 @@ where
         MAX_FILE_SIZE.min(self.inner.data.max_file_size())
     }
 
+    /// The LSN of the next record, which only the holder of the mutation lock can append.
+    pub(super) fn next_lsn(&self, _lock: &MutexGuard<'_, Alloc>) -> Lsn {
+        Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1))
+    }
+
     /// Appends `record` (`volatile`) and inserts it into the overlay. The caller holds the
-    /// mutation lock (`_lock`), so LSN order and overlay order are the same.
-    pub(super) fn log(&self, _lock: &MutexGuard<'_, Alloc>, record: Record) -> Result<Lsn> {
+    /// mutation lock (`lock`), so LSN order and overlay order are the same.
+    pub(super) fn log(&self, lock: &MutexGuard<'_, Alloc>, record: Record) -> Result<Lsn> {
         // The dataset may have failed during validation (a poisoned overlay, C1-20).
         self.inner.failures.check_mutable()?;
         let crypto = self.inner.crypto.as_deref();
         // The mutation lock makes this the only appender, so the next LSN is known before the
         // payload is sealed for it; `append_at` refuses the record if that ever fails to hold.
-        let next = Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1));
+        let next = self.next_lsn(lock);
         // A record that cannot be applied must never reach the journal: replay would refuse it on
         // every open. Damaged metadata can get past the checks of an operation, which read only what
         // they need. Data writes are left out: their only check on metadata reads the inode again.
@@ -618,6 +625,8 @@ where
                 .limit
                 .checked_add(ID_BLOCK)
                 .ok_or_else(|| Error::new(ErrorKind::NoSpace, "inode ids are exhausted"))?;
+            check_ids_unused(&*self.inner.data, lock.limit, limit)
+                .inspect_err(|e| tracing::error!(error = %e, "no new file can be created"))?;
             self.log(lock, Record::Alloc { limit })?;
             // Durable before any id of the block is used: a new inode is visible to readers
             // before its record is durable, so a lost ALLOC must not let an id be reissued.
@@ -650,7 +659,7 @@ where
     pub(super) fn inode_and_acl(&self, ino: InodeId) -> Result<(InodeRecord, Option<Acl>)> {
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             Ok((inode, get_acl(v, ino, crypto)?))
         })
     }
@@ -703,7 +712,7 @@ where
         self.with_view(|v| {
             Ok(Attr::new(
                 ino,
-                &get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?,
+                &live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?,
             ))
         })
     }
@@ -732,7 +741,7 @@ where
     ) -> Result<AccessMask> {
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             let acl = get_acl(v, ino, crypto)?;
             Ok(perm::access_mask(p, &inode, acl.as_ref(), requested, flags))
         })
@@ -813,7 +822,7 @@ where
     pub fn readlink(&self, ino: InodeId) -> Result<Vec<u8>> {
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             if inode.file_type != FileType::Symlink {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
@@ -982,7 +991,7 @@ where
             let crypto = self.inner.crypto.as_deref();
             let (parent, target) = self.with_view(|v| {
                 let parent = dir_inode(v, dir, crypto)?;
-                let target = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+                let target = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
                 let parent_acl = get_acl(v, dir, crypto)?;
                 perm::require(
                     p,
@@ -1103,7 +1112,7 @@ where
         let crypto = self.inner.crypto.as_deref();
         let inode = self
             .inner
-            .checked(get_inode(&v, ino, crypto))?
+            .checked(live_inode(&v, ino, crypto))?
             .ok_or_else(|| stale(ino))?;
         check_data_file(&inode, "read")?;
         let acl = self.inner.checked(get_acl(&v, ino, crypto))?;
@@ -1229,6 +1238,7 @@ where
             }
             let mut logged_lsn = self.last_lsn();
             if written > 0 {
+                self.inner.data.check_edit(ino, inode.size)?;
                 // PC-31/PC-32/PC-33: StateManager is a strict leaf lock below mutation/overlay.
                 self.inner
                     .state
@@ -1452,7 +1462,8 @@ where
     ///
     /// # Errors
     ///
-    /// As [`Vfs::unlink`], with `NotADirectory` (target) and `DirectoryNotEmpty`.
+    /// As [`Vfs::unlink`], with `NotADirectory` (target) and `DirectoryNotEmpty`. `NotPermitted` for
+    /// a directory with an erase domain of its own.
     pub fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
         self.remove_entry(p, dir, name, true)
     }
@@ -1511,6 +1522,14 @@ where
                         return Err(Error::new(
                             ErrorKind::DirectoryNotEmpty,
                             "directory has entries",
+                        ));
+                    }
+                    // Its key would live on with nothing left that names it, and a snapshot may
+                    // still need that key: only an erase ends a domain.
+                    (FileType::Directory, true) if is_domain_root(v, e.child, &victim, crypto)? => {
+                        return Err(Error::new(
+                            ErrorKind::NotPermitted,
+                            "the directory has an erase domain of its own; erase the domain",
                         ));
                     }
                     _ => {}
@@ -1628,7 +1647,8 @@ where
     /// R-MB3-9 order: `ReadOnly`, `Stale`, `NotADirectory`, `PermissionDenied` (x on both),
     /// name errors, `NotFound`, `InvalidArgument` (into itself or a descendant),
     /// `PermissionDenied` (w+x on both directories, w on a moved directory), `NotPermitted`
-    /// (sticky), `IsADirectory`, `NotADirectory`, `DirectoryNotEmpty`.
+    /// (sticky), `IsADirectory`, `NotADirectory`, `DirectoryNotEmpty`. `CrossDevice` between erase
+    /// domains; `NotPermitted` to replace a directory with an erase domain of its own.
     pub fn rename(
         &self,
         p: &Principal,
@@ -1709,7 +1729,11 @@ where
                 }
                 let dst_replace = if case_only_rename { None } else { dst };
                 let moved = named_inode(v, src.child, crypto)?;
-                if moved.domain_id != dst_dir.domain_id {
+                // The entry of a domain root belongs to the domain around it, so the directory can
+                // move within that domain although it has another one itself.
+                if moved.domain_id != dst_dir.domain_id
+                    && !is_domain_root(v, src.child, &moved, crypto)?
+                {
                     return Err(Error::new(
                         ErrorKind::CrossDevice,
                         "cannot rename across erase domains (ADR-0014 D1)",
@@ -1737,6 +1761,12 @@ where
                 let replaced = match dst_replace {
                     Some((dst_stored, d)) => {
                         let target = named_inode(v, d.child, crypto)?;
+                        if is_domain_root(v, d.child, &target, crypto)? {
+                            return Err(Error::new(
+                                ErrorKind::NotPermitted,
+                                "a directory with an erase domain of its own cannot be replaced",
+                            ));
+                        }
                         if target.domain_id != dst_dir.domain_id {
                             return Err(Error::new(
                                 ErrorKind::CrossDevice,

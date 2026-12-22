@@ -20,16 +20,18 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::JournalOptions;
 use nerofs_journal::dir::JournalDir;
 use nerofs_journal::sim::{CrashMode as DirCrash, Damage, SimDir};
-use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::engine::{Commit, MAX_VALUE, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::redb_engine;
 use nerofs_metadata::schema::{
     PREFIX_CASEFOLD, PREFIX_MANIFEST, PREFIX_REMOTE_PACK, SemanticProfile, inode_key, manifest_key,
+    seal_meta_value,
 };
 use nerofs_metadata::scrub_rows::{FindingRow, PREFIX_SCRUB, ScrubStateRow};
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::damage::RawDamage;
 use nerofs_storage::object::gc::GcPolicy;
+use nerofs_storage::object::manifest::Extent;
 use nerofs_storage::object::pack::PACK_FOOTER_LEN;
 use nerofs_storage::object::remote::{
     ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteFault, RemoteHealth, RemoteStore, SimRemote,
@@ -48,7 +50,7 @@ use crate::vfs::scrub::{
     FindingClass, FindingItem, FindingState, RepairAction, RepairPolicy, RepairReport, ScrubBudget,
     ScrubOutcome, ScrubPolicy, ScrubRates, ScrubReport, ScrubSchedule, ScrubTarget,
 };
-use crate::vfs::{ApplierMode, FailureCause, Vfs, VfsOptions};
+use crate::vfs::{ApplierMode, FailureCause, SetAttr, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 /// A byte of the first envelope of a pack.
@@ -1843,4 +1845,74 @@ fn a_target_is_scrubbed_by_one_caller_at_a_time() {
         v.scrub_step(ScrubTarget::LocalPacks, ScrubBudget::default())
             .is_ok()
     );
+}
+
+/// A large manifest is stored in pieces. All of them together are checked, a lost one costs one file,
+/// and nothing of the manifest is left once the file is removed.
+#[test]
+fn a_lost_piece_of_a_large_manifest_costs_one_file() {
+    for encrypted in [false, true] {
+        let mut env = Env::new(encrypted, false);
+        let v = env.open().unwrap();
+        let big = put(&v, "big", &[7; 1000]);
+        env.add(&v, "other", 9000);
+        let mut m = v.inner.data.committed_manifest(big).unwrap().unwrap();
+        let chunk = m.extents[0];
+        while m.encode().len() <= 2 * MAX_VALUE {
+            for _ in 0..4096 {
+                m.extents.push(Extent {
+                    file_offset: m.extents.len() as u64 * 1000,
+                    ..chunk
+                });
+            }
+        }
+        m.file_size = m.extents.len() as u64 * 1000;
+        m.recompute_merkle();
+        let attr = SetAttr {
+            size: Some(m.file_size),
+            ..SetAttr::default()
+        };
+        v.setattr(&root(), big, attr).unwrap();
+        flush(&v);
+        v.close().unwrap();
+        let mut raw = m.encode();
+        if let Some(c) = &env.crypto {
+            let (sub, ds) = (c.dataset_subkeys(), c.dataset_id());
+            let key = manifest_key(big, 0);
+            raw = c
+                .with_rng(|rng| seal_meta_value(sub, ds, &key, &raw, rng))
+                .unwrap();
+        }
+        let mut w = env.engine.write().unwrap();
+        for (i, piece) in raw.chunks(MAX_VALUE).enumerate() {
+            w.put(&manifest_key(big, (i * MAX_VALUE) as u64), piece)
+                .unwrap();
+        }
+        w.commit(Commit::Checkpoint).unwrap();
+        let of_big = |env: &Env| {
+            let keys = rows(&env.engine, PREFIX_MANIFEST).into_iter();
+            keys.filter(|(k, _)| k[..9] == manifest_key(big, 0)[..9])
+                .count()
+        };
+        assert_eq!(of_big(&env), 3);
+
+        let v = env.open().unwrap();
+        assert_eq!(v.read(&root(), big, m.file_size - 5, 5).unwrap(), [7; 5]);
+        let report = env.scrub(&v, ScrubTarget::Manifests);
+        assert_eq!(report.outcome, ScrubOutcome::Clean);
+        v.close().unwrap();
+
+        let middle = manifest_key(big, MAX_VALUE as u64);
+        env.edit_rows(PREFIX_MANIFEST, |k, row| (k != middle).then_some(row));
+        let v = env.open().unwrap();
+        env.check_files(&v, "other files");
+        assert_eq!(kind(v.read(&root(), big, 0, 10)), ErrorKind::Corrupt);
+        let report = env.scrub(&v, ScrubTarget::Manifests);
+        assert_eq!(report.outcome, ScrubOutcome::Damaged);
+        v.unlink(&root(), ROOT, b"big").unwrap();
+        flush(&v);
+        assert_eq!(of_big(&env), 0, "also what lies behind the lost piece");
+        v.close().unwrap();
+        env.check_files(&env.open().unwrap(), "after the removal");
+    }
 }

@@ -12,16 +12,20 @@ use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 
 use nerofs_core::crypto::{
-    DatasetKey, DatasetSubkeys, DomainKey, DomainSubkeys, derive_dataset_subkeys,
+    DatasetKey, DatasetSubkeys, DomainKey, DomainKeyStore, DomainSubkeys, derive_dataset_subkeys,
     derive_domain_subkeys,
 };
 use nerofs_core::id::{DatasetId, DomainId, KeyEpoch};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 
-/// Live domain subkeys and the domains whose keys were erased.
+/// Live domain subkeys, and the domains that left the namespace.
 struct DomainKeys {
     live: BTreeMap<(DomainId, KeyEpoch), Arc<DomainSubkeys>>,
+    /// Domains that no client operation may use any more. Their keys still serve the records logged
+    /// before the seal.
+    sealed: BTreeSet<DomainId>,
+    /// Domains whose keys are gone.
     erased: BTreeSet<DomainId>,
 }
 
@@ -73,7 +77,48 @@ impl DatasetCrypto {
             dataset_subkeys,
             domains: RwLock::new(DomainKeys {
                 live: map,
+                sealed: BTreeSet::new(),
                 erased: BTreeSet::new(),
+            }),
+            rng: Mutex::new(rng),
+        })
+    }
+
+    /// The context for everything `store` holds: a key for each live domain, and every domain with a
+    /// tombstone marked as erased. The domain of the dataset may be erased too, so that such an erase
+    /// can be finished after a restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] if the store does not know `default_domain`; key holder
+    /// and derivation errors.
+    pub fn from_key_store(
+        store: &dyn DomainKeyStore,
+        default_domain: DomainId,
+        rng: Box<dyn Rng>,
+    ) -> Result<Self> {
+        let dataset_id = store.dataset_id();
+        let mut live = BTreeMap::new();
+        for (domain, epoch) in store.live_domains() {
+            let subkeys = derive_domain_subkeys(&store.domain_key(domain)?, domain, epoch)?;
+            live.insert((domain, epoch), Arc::new(subkeys));
+        }
+        let erased: BTreeSet<DomainId> = store.tombstones().iter().map(|t| t.domain).collect();
+        if !erased.contains(&default_domain) && !live.keys().any(|(d, _)| *d == default_domain) {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "the key store does not know the domain of the dataset",
+            ));
+        }
+        Ok(Self {
+            dataset_id,
+            default_domain,
+            default_epoch: KeyEpoch::INITIAL,
+            dataset_subkeys: derive_dataset_subkeys(&store.dataset_key()?, dataset_id)?,
+            domains: RwLock::new(DomainKeys {
+                live,
+                sealed: BTreeSet::new(),
+                erased,
             }),
             rng: Mutex::new(rng),
         })
@@ -130,6 +175,34 @@ impl DatasetCrypto {
         Ok(())
     }
 
+    /// Bars `domains` from every client operation, for the lifetime of this context (ADR-0014 D7
+    /// `Sealed`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Io`] if the lock is poisoned.
+    pub fn seal_domains(&self, domains: &[DomainId]) -> Result<()> {
+        self.domains
+            .write()
+            .map_err(|_| Error::new(ErrorKind::Io, "domain key map lock poisoned"))?
+            .sealed
+            .extend(domains.iter().copied());
+        Ok(())
+    }
+
+    /// Whether `domain_id` was sealed for an erase or its key was erased.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Io`] if the lock is poisoned.
+    pub fn is_domain_sealed(&self, domain_id: DomainId) -> Result<bool> {
+        let map = self
+            .domains
+            .read()
+            .map_err(|_| Error::new(ErrorKind::Io, "domain key map lock poisoned"))?;
+        Ok(map.sealed.contains(&domain_id) || map.erased.contains(&domain_id))
+    }
+
     /// Drops every subkey of `domains` and marks them erased, for the lifetime of this context
     /// (ADR-0014 D7 `KeysDeleted`).
     ///
@@ -146,7 +219,7 @@ impl DatasetCrypto {
             .write()
             .map_err(|_| Error::new(ErrorKind::Io, "domain key map lock poisoned"))?;
         map.erased.extend(domains.iter().copied());
-        let DomainKeys { live, erased } = &mut *map;
+        let DomainKeys { live, erased, .. } = &mut *map;
         live.retain(|(domain, _), _| !erased.contains(domain));
         Ok(())
     }
@@ -213,6 +286,12 @@ impl DatasetCrypto {
             })
     }
 
+    /// Keeps the key map as it is while the guard lives.
+    #[cfg(test)]
+    pub(crate) fn hold_keys(&self) -> impl Drop + '_ {
+        self.domains.read().unwrap()
+    }
+
     /// Runs `f` with exclusive access to the injected RNG.
     ///
     /// # Errors
@@ -259,6 +338,13 @@ mod tests {
         assert!(held.upgrade().is_some());
         assert!(!c.is_domain_erased(DIR).unwrap());
 
+        // A sealed domain keeps its key for the records logged before.
+        c.seal_domains(&[DIR]).unwrap();
+        assert!(c.is_domain_sealed(DIR).unwrap());
+        assert!(!c.is_domain_sealed(ROOT).unwrap());
+        assert!(!c.is_domain_erased(DIR).unwrap());
+        assert!(c.domain_subkeys(DIR, next).is_ok());
+
         c.erase_domain_keys(&[DIR]).unwrap();
         assert!(held.upgrade().is_none(), "the subkeys must be dropped");
         for epoch in [KeyEpoch::INITIAL, next] {
@@ -274,5 +360,7 @@ mod tests {
         );
         assert!(!c.is_domain_erased(ROOT).unwrap());
         assert!(c.domain_subkeys(ROOT, KeyEpoch::INITIAL).is_ok());
+        c.erase_domain_keys(&[ROOT]).unwrap();
+        assert!(c.is_domain_sealed(ROOT).unwrap(), "erased without a seal");
     }
 }

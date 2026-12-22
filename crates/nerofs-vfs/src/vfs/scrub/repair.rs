@@ -14,12 +14,13 @@ use nerofs_core::id::{ChunkAddress, Lsn};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::MetadataEngine;
-use nerofs_metadata::schema::{manifest_key, remote_pack_key};
+use nerofs_metadata::schema::remote_pack_key;
 use nerofs_metadata::scrub_rows::{
     FindingClass, FindingId, FindingItem, FindingState, RepairAction, ScrubKey, ScrubTarget,
 };
 use nerofs_storage::object::gc::RepairHoldGuard;
 
+use super::super::apply::stored_manifest;
 use super::super::recovery::decode_remote_pack_row;
 use super::super::{Vfs, poisoned};
 use crate::data::DataStore;
@@ -612,7 +613,7 @@ where
         let FindingItem::Manifest(ino) = item else {
             return Ok(Verdict::Unrepairable);
         };
-        let intact = match self.row_now(&manifest_key(ino, 0))? {
+        let intact = match stored_manifest(&self.inner.engine.read()?, ino)? {
             None => true,
             Some(raw) => {
                 matches!(data.check_manifest(ino, &raw), Ok(missing) if missing.is_empty())

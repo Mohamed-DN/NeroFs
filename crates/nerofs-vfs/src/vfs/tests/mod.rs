@@ -30,12 +30,15 @@ mod prop;
 mod real;
 mod remote;
 mod scrub;
+mod sim_keys;
 mod unit;
 mod v2;
 mod wp24a;
 mod wp24b;
 mod wp24c;
 mod wp25d;
+mod wp25d_domains;
+mod wp25d_erase;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

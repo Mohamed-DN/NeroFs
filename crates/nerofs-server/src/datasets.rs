@@ -151,7 +151,7 @@ fn check_data_owner(cfg: &DatasetConfig, id: DatasetId) -> Result<()> {
             ErrorKind::InvalidConfig,
             format!(
                 "{} already holds data, but the dataset has no metadata: check data_dir and \
-                 metadata_dir, or restore the metadata",
+                 metadata_dir, or restore a backup (docs/OPERATIONS.md, section 7)",
                 dir.display()
             ),
         ));
@@ -175,7 +175,8 @@ fn check_data_owner(cfg: &DatasetConfig, id: DatasetId) -> Result<()> {
         return Err(Error::new(
             ErrorKind::InvalidConfig,
             format!(
-                "{} belongs to another dataset (see {DATA_OWNER_FILE} in it): use its own data_dir",
+                "{} belongs to another dataset (see {DATA_OWNER_FILE} in it): use its own data_dir, \
+                 or, if metadata_dir was lost or is not mounted, bring it back or restore a backup",
                 dir.display()
             ),
         ));
@@ -183,10 +184,15 @@ fn check_data_owner(cfg: &DatasetConfig, id: DatasetId) -> Result<()> {
     Ok(())
 }
 
+/// Whether a dataset has used this data directory: it names an owner or holds data.
+fn data_dir_in_use(cfg: &DatasetConfig) -> Result<bool> {
+    Ok(exists(&cfg.data_dir.join(DATA_OWNER_FILE))? || has_entry(&cfg.data_dir, is_shard)?)
+}
+
 /// Refuses a data directory without any data when the metadata knows files. A dataset older than
 /// [`DATA_OWNER_FILE`] has nothing else that tells an empty mount point from its data directory.
 fn check_data_present(cfg: &DatasetConfig, engine: &RealEngine) -> Result<()> {
-    if exists(&cfg.data_dir.join(DATA_OWNER_FILE))? || has_entry(&cfg.data_dir, is_shard)? {
+    if data_dir_in_use(cfg)? {
         return Ok(());
     }
     let view = engine.read()?;
@@ -426,6 +432,9 @@ impl OpenDataset {
             root_uid: cfg.root_uid,
             root_gid: cfg.root_gid,
             root_mode: cfg.root_mode_bits(),
+            // A refused start leaves an empty metadata file behind, so the files that exist do not
+            // tell whether this dataset is new. Only the recovery knows.
+            allow_create: !data_dir_in_use(cfg)?,
             ..VfsOptions::default()
         };
         let vfs = RealVfs::open(

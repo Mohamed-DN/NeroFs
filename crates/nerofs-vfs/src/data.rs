@@ -73,6 +73,7 @@ use nerofs_storage::object::gc::GcHolds;
 use nerofs_storage::object::remote_tier::RemoteBridge;
 use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary};
 
+use crate::crypto::DatasetCrypto;
 use crate::data_scrub::ScrubData;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -177,6 +178,17 @@ pub trait DataStore: Send + Sync {
     /// `Io` if the host cannot answer.
     fn space(&self) -> Result<DataSpace>;
 
+    /// Calls `f` with the inode id of every data file, for the check of a dataset whose metadata was
+    /// rebuilt from the journal. A store that cannot list its files by inode (the default) calls it
+    /// for none, and the check finds nothing.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the host cannot answer, and any error of `f`, which ends the walk.
+    fn for_each_file(&self, _f: &mut dyn FnMut(InodeId) -> Result<()>) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether this store persists chunk manifests via the third recovery cursor `V` (`WP-2.1c`).
     fn uses_carve_cursor(&self) -> bool {
         false
@@ -192,10 +204,20 @@ pub trait DataStore: Send + Sync {
         Ok(())
     }
 
+    /// Whether the store can take one more edit of `id`, whose size is `size`, asked before the edit
+    /// is logged.
+    ///
+    /// # Errors
+    ///
+    /// `FileTooLarge` if the file is in too many pieces already; lock errors.
+    fn check_edit(&self, _id: InodeId, _size: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns manifest updates produced by the most recent `sync_dirty` carve pass, to be
     /// committed atomically alongside cursor `V` during checkpoint (`WP-2.1c`, `INV-5`).
     ///
-    /// `Some(bytes)` puts `M ‖ ino ‖ 0`; `None` deletes it.
+    /// `Some(bytes)` replaces the manifest of the file, however long it is; `None` deletes it.
     ///
     /// # Errors
     ///
@@ -326,6 +348,13 @@ pub trait DataStore: Send + Sync {
 
     /// Borrows the attached [`RemoteBridge`], if any (`WP-2.2b`).
     fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {
+        None
+    }
+
+    /// The keys that seal its chunks, `None` if they are stored in plain. A store with a carve cursor
+    /// has to share them with its `Vfs`: a domain that is sealed or erased in one of two copies would
+    /// stay open in the other (`WP-2.5d`).
+    fn key_context(&self) -> Option<&Arc<DatasetCrypto>> {
         None
     }
 

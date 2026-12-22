@@ -15,6 +15,7 @@ use nerofs_core::Result;
 use nerofs_core::crypto::{DatasetKey, DomainKey, SecretKey};
 use nerofs_core::id::{DatasetId, DomainId, Lsn};
 use nerofs_core::rand::Rng;
+use nerofs_metadata::schema::seal_meta_value;
 use nerofs_vfs::crypto::DatasetCrypto;
 use nerofs_vfs::record::{
     FLAG_ENCRYPTED, OUTER_HEADER_LEN, PAYLOAD_VERSION, PAYLOAD_VERSION_ENCRYPTED, decode, effects,
@@ -50,6 +51,20 @@ fn fixed_crypto() -> Option<DatasetCrypto> {
     DatasetCrypto::new_single_domain(DATASET, DOMAIN, &dk, &domk, Box::new(FuzzRng(1))).ok()
 }
 
+/// `body` as the sealed body of a record of `kind` in the zero domain: random payloads never get
+/// past the seal, and the erase records exist only in encrypted datasets.
+fn sealed_payload(crypto: &DatasetCrypto, kind: u16, body: &[u8]) -> Option<Vec<u8>> {
+    let mut aad_key = kind.to_be_bytes().to_vec();
+    aad_key.extend_from_slice(&[0; 20]);
+    aad_key.extend_from_slice(&LSN.get().to_be_bytes());
+    let mut payload = vec![PAYLOAD_VERSION_ENCRYPTED, FLAG_ENCRYPTED];
+    payload.extend_from_slice(&[0; OUTER_HEADER_LEN - 2]);
+    let sealed = crypto
+        .with_rng(|rng| seal_meta_value(crypto.dataset_subkeys(), DATASET, &aad_key, body, rng));
+    payload.extend_from_slice(&sealed.ok()?);
+    Some(payload)
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((head, tail)) = data.split_at_checked(2) else {
         return;
@@ -58,6 +73,17 @@ fuzz_target!(|data: &[u8]| {
     if head[0] & 0x80 != 0 {
         // Focus generated inputs across valid and reserved VFS kind ranges (0x0100..=0x017F).
         kind = 0x0100 | u16::from(head[1] & 0x7F);
+    }
+    if head[0] & 0x10 != 0
+        && let Some(crypto) = fixed_crypto()
+        && let Some(payload) = sealed_payload(&crypto, kind, tail)
+        && let Ok(rec) = decode(kind, &payload, LSN, Some(&crypto))
+    {
+        let _ = effects(&rec);
+        let re = encode(&rec, LSN, Some(&crypto));
+        assert!(re.is_ok_and(|(k, p)| {
+            k == kind && decode(k, &p, LSN, Some(&crypto)).ok() == Some(rec)
+        }));
     }
     let encrypted_hint = head[0] & 0x40 != 0;
     let payload: Vec<u8> = if head[0] & 0x20 != 0 {

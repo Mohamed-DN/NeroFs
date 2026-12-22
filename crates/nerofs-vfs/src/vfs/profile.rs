@@ -259,6 +259,12 @@ where
                     let (parent, cookie) = parse_cookie_key(&k)?;
                     let p_ino = get_inode(v, parent, crypto)?
                         .ok_or_else(|| corrupt("cookie index references missing directory"))?;
+                    // The names of an erased directory cannot be read and collide with nothing.
+                    if let Some(c) = crypto
+                        && c.is_domain_sealed(p_ino.domain_id)?
+                    {
+                        continue;
+                    }
                     let ce = decode_cookie_entry(&val, parent, cookie, p_ino.domain_id, crypto)?;
                     match fold_name_bytes(&ce.name) {
                         Err(_) => report.non_utf8.push((parent, ce.name)),

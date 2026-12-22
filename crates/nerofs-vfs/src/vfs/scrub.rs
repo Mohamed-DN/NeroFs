@@ -51,6 +51,7 @@ pub use nerofs_storage::object::scrub::ScrubBudget;
 pub use repair::{DEFAULT_MAX_REPAIRS, RepairPolicy, RepairReport};
 pub(super) use state::ScrubRuntime;
 
+use super::apply::stored_manifest;
 use super::overlay::{
     decode_cookie_entry, get_casefold_entry, get_dirent, get_inode, open_row_name,
 };
@@ -844,7 +845,6 @@ where
         budget: ScrubBudget,
         out: &mut StepResult,
     ) -> Result<()> {
-        // A manifest can be large, so few rows are held at a time.
         const ROWS: usize = 8;
         let (mut from, prefix) = match at {
             StoredCursor::CatalogRow(id) => (remote_pack_key(id), PREFIX_REMOTE_PACK),
@@ -858,36 +858,37 @@ where
             let rows = self.inner.engine.read()?.range(
                 Bound::Included(&from),
                 Bound::Excluded(&[prefix + 1]),
-                ROWS,
+                if prefix == PREFIX_MANIFEST { 1 } else { ROWS },
             )?;
             let Some((last, _)) = rows.last() else {
                 out.next = (prefix == PREFIX_MANIFEST).then_some(StoredCursor::CatalogRow(0));
                 return Ok(());
             };
+            if prefix == PREFIX_MANIFEST {
+                // One file at a time: its manifest can take several rows.
+                let (ino, _) = parse_manifest_key(last)?;
+                self.check_manifest_of(data, ino, out)?;
+                let next = ino.get().checked_add(1).and_then(InodeId::new);
+                from = next.map_or_else(|| vec![prefix + 1], |i| manifest_key(i, 0));
+                out.next = next.map(|i| StoredCursor::Offset(i.get()));
+                continue;
+            }
             from.clone_from(last);
             from.push(0);
             for (key, value) in rows {
                 out.bytes = out.bytes.saturating_add(value.len() as u64);
-                if prefix == PREFIX_MANIFEST {
-                    let (ino, _) = parse_manifest_key(&key)?;
-                    self.check_manifest_row(data, ino, &key, &value, out)?;
-                    out.next = ino.get().checked_add(1).map(StoredCursor::Offset);
-                } else {
-                    let pack_id = parse_remote_pack_key(&key)?;
-                    self.check_catalog_row(data, pack_id, &key, &value, out)?;
-                    out.next = pack_id.checked_add(1).map(StoredCursor::CatalogRow);
-                }
+                let pack_id = parse_remote_pack_key(&key)?;
+                self.check_catalog_row(data, pack_id, &key, &value, out)?;
+                out.next = pack_id.checked_add(1).map(StoredCursor::CatalogRow);
             }
         }
         Ok(())
     }
 
-    fn check_manifest_row(
+    fn check_manifest_of(
         &self,
         data: &dyn ScrubData,
         ino: InodeId,
-        key: &[u8],
-        value: &[u8],
         out: &mut StepResult,
     ) -> Result<()> {
         let judge = |raw: &[u8]| match data.check_manifest(ino, raw) {
@@ -899,11 +900,15 @@ where
             }
             Err(e) => Err(e),
         };
-        if judge(value)?.is_none() {
+        let Some(raw) = stored_manifest(&self.inner.engine.read()?, ino)? else {
+            return Ok(());
+        };
+        out.bytes = out.bytes.saturating_add(raw.len() as u64);
+        if judge(&raw)?.is_none() {
             return Ok(());
         }
-        // The row may have been replaced or deleted meanwhile, with the chunks it refers to.
-        let Some(again) = self.row_now(key)? else {
+        // It may have been replaced or deleted meanwhile, with the chunks it refers to.
+        let Some(again) = stored_manifest(&self.inner.engine.read()?, ino)? else {
             return Ok(());
         };
         if let Some(class) = judge(&again)? {

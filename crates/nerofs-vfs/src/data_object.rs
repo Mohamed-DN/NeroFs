@@ -50,6 +50,11 @@ mod scrub;
 
 /// Default maximum logical file size for the object plane (16 TiB, matching ext4).
 pub const DEFAULT_OBJECT_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+/// A file with this many extents takes no more edits. Each edit walks all of them when it is carved,
+/// also after a crash, and the manifest is in memory several times (up to 90 MB each) while it is
+/// written. As each write is carved on its own, this also bounds the size of a file: about 1 TiB in
+/// writes of 1 MiB, 4 GiB in writes of 4 KiB.
+const MAX_EDITABLE_EXTENTS: usize = 1 << 20;
 /// Fixed file-slot count reported in `DataSpace`.
 const REPORTED_FILE_SLOTS: u64 = 1 << 24;
 
@@ -115,6 +120,7 @@ pub struct ObjectData<B: PackBackend> {
     crypto: Option<Arc<DatasetCrypto>>,
     policy: ChunkPolicy,
     max_file_size: u64,
+    max_extents: usize,
     remote: Option<Arc<RemoteBridge>>,
     holds: Arc<GcHolds>,
     state: Mutex<State>,
@@ -138,11 +144,19 @@ impl<B: PackBackend> ObjectData<B> {
             crypto,
             policy,
             max_file_size,
+            max_extents: MAX_EDITABLE_EXTENTS,
             remote: None,
             holds: Arc::new(GcHolds::new()),
             state: Mutex::new(State::default()),
             any_unreadable: AtomicBool::new(false),
         }
+    }
+
+    /// Replaces [`MAX_EDITABLE_EXTENTS`].
+    #[cfg(test)]
+    pub(crate) fn with_max_extents(mut self, max: usize) -> Self {
+        self.max_extents = max;
+        self
     }
 
     /// Attaches a [`RemoteBridge`] for `remote-durable` draining, remote ranged reads, offline
@@ -605,7 +619,8 @@ impl<B: PackBackend> ObjectData<B> {
     }
 
     /// Applies one `PendingEdit` onto a working `Manifest`, keeping untouched sparse holes intact
-    /// and rewriting only chunks partially overlapped by the edit.
+    /// and rewriting only chunks partially overlapped by the edit. The caller ends with
+    /// [`Manifest::finish`].
     fn apply_edit_to_manifest(
         &self,
         m: &mut Manifest,
@@ -623,7 +638,7 @@ impl<B: PackBackend> ObjectData<B> {
             PendingEdit::Truncate { size: new_size } => {
                 let new_size = *new_size;
                 if new_size >= m.file_size {
-                    return m.truncate(new_size);
+                    return m.splice_truncate(new_size);
                 }
                 // Check if `new_size` cuts inside an existing chunk extent.
                 let mut split: Option<Extent> = None;
@@ -637,7 +652,7 @@ impl<B: PackBackend> ObjectData<B> {
                     }
                 }
                 let Some(ext) = split else {
-                    return m.truncate(new_size);
+                    return m.splice_truncate(new_size);
                 };
                 let start = ext.file_offset;
                 let plain = self.read_extent_for_carve(m.inode, domain, &ext)?;
@@ -649,8 +664,8 @@ impl<B: PackBackend> ObjectData<B> {
                     pin_guards,
                 )?;
                 // Drop the cut chunk first, then insert what is kept of it.
-                m.truncate(start)?;
-                m.replace_range(start, new_size, kept)
+                m.splice_truncate(start)?;
+                m.splice_range(start, new_size, kept)
             }
             PendingEdit::PunchHole { offset, len } => {
                 if *len == 0 || *offset >= m.file_size {
@@ -718,7 +733,7 @@ impl<B: PackBackend> ObjectData<B> {
                     rem -= seg;
                 }
                 repl.extend(right);
-                m.replace_range(r_start, r_end, repl)
+                m.splice_range(r_start, r_end, repl)
             }
             PendingEdit::Write { offset, bytes } => {
                 if bytes.is_empty() {
@@ -804,7 +819,7 @@ impl<B: PackBackend> ObjectData<B> {
                     r_end = r_end.saturating_add(u64::from(ext.plain_len));
                     repl.push(ext);
                 }
-                m.replace_range(r_start, r_end, repl)
+                m.splice_range(r_start, r_end, repl)
             }
         }
     }
@@ -859,6 +874,23 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             }
         }
         self.publish_unreadable(&st);
+        Ok(())
+    }
+
+    fn check_edit(&self, id: InodeId, size: u64) -> Result<()> {
+        let st = self.lock()?;
+        // As of the last checkpoint, without what a truncate cut off since. The edits since then can
+        // take the file over the limit. That is harmless, a manifest of any size can be stored.
+        let extents = st
+            .committed
+            .get(&id)
+            .map_or(0, |m| m.extents.partition_point(|e| e.file_offset < size));
+        if extents >= self.max_extents {
+            return Err(Error::new(
+                ErrorKind::FileTooLarge,
+                "file is stored in too many pieces to take more edits",
+            ));
+        }
         Ok(())
     }
 
@@ -1025,6 +1057,10 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {
         self.remote.clone()
+    }
+
+    fn key_context(&self) -> Option<&Arc<DatasetCrypto>> {
+        self.crypto.as_ref()
     }
 
     fn dataset_id(&self) -> Option<DatasetId> {
@@ -1453,6 +1489,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                     staged_res = Err(e);
                     break;
                 }
+            }
+            if staged_res.is_ok() {
+                staged_res = m.finish();
             }
             if staged_res.is_err() {
                 break;
