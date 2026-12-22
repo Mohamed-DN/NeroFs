@@ -497,6 +497,8 @@ tests cover. Raising it later changes no format.
 3. **GC.** `gc_never_deletes_referenced` (T-P5) extended with snapshots: every chunk of every `Live`
    view reads back after GC, compaction and drain; after deletion and grace the chunks are reclaimed.
    A poisoned hold registry keeps every hold.
+   The remote drain covers the same chunks: one that only a snapshot holds is uploaded, and while it has
+   no verified copy, or a preserved row cannot be read, cursor `W` does not move (`vfs/tests/damage.rs`).
 4. **Restore.** Live state equals the model at the snapshot; the live root equals the sealed root; newer
    snapshots, the safety snapshot included, are unchanged; no inode id is issued twice; undo through the
    safety snapshot gives back the state before the restore.
@@ -547,6 +549,8 @@ resumed restore; `restore_epoch` missing from `change`; overlay consulted by the
 | Large manifests are copied once per file and snapshot | Measured; chunked manifests are a separate format change |
 | A manifest above about 207 000 chunk extents exceeds `MAX_VALUE` although `MAX_MANIFEST_EXTENTS` is 2^20 | Existing defect, listed as a follow-up in `WP-2.5b.md` §14; not solved here |
 | The metadata device fills up during a restore, because newer snapshots keep what it replaces | The dataset opens again once space is freed; put it in the runbook |
+| A damaged chunk that only a snapshot holds keeps remote durability on hold | Intended: `W` promises everything up to its LSN. Repairing the chunk or deleting the snapshot releases it |
+| `nerofs-server verify-copy` reads the live files only | It does not check snapshots in a restored backup; `verify_snapshot` in deep mode does. Follow-up when snapshots get a CLI |
 | Interrupted restore plus a damaged engine | Preflight before any change; the safety snapshot remains |
 | WP-2.4c adds prefixes or effects | Classify each new prefix as protected or not in §2.2; the codec test enumerates all prefixes |
 

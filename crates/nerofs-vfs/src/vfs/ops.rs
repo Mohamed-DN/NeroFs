@@ -12,13 +12,13 @@
 //! lock; for `local-durable`, `GroupCommit::sync()` outside the lock so concurrent operations
 //! share one fsync; wake the applier.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, RwLockReadGuard};
 use std::time::Duration;
 
 use nerofs_core::durability::Durability;
-use nerofs_core::id::{Generation, InodeId, Lsn};
+use nerofs_core::id::{ChunkAddress, Generation, InodeId, Lsn};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
@@ -2005,7 +2005,9 @@ where
         self.sync()?;
         self.run_checkpoint(true)?;
         let target = self.carved_lsn()?;
-        let RemoteDrain { packs, incomplete } = self.inner.data.drain_remote()?;
+        let (in_use, unread) = self.chunks_in_use()?;
+        let RemoteDrain { packs, incomplete } = self.inner.data.drain_remote(&in_use)?;
+        let incomplete = incomplete.or(unread);
         let current_drained = self.drained_lsn()?;
         // What was uploaded is recorded either way; `W` moves only if nothing is missing (INV-5).
         let target = if incomplete.is_some() {
@@ -2036,6 +2038,26 @@ where
             return Err(e);
         }
         self.drained_lsn()
+    }
+
+    /// Chunks of the live files and of everything snapshots preserved. `W` covers both.
+    ///
+    /// An unreadable preserved row leaves the set incomplete and is returned next to it: it holds
+    /// `W` back, not the uploads.
+    pub(super) fn chunks_in_use(&self) -> Result<(BTreeSet<ChunkAddress>, Option<Error>)> {
+        let (mut in_use, r) = {
+            // A checkpoint takes a chunk out of the live set first and adds the `H` row that keeps it
+            // for a snapshot later. None runs while the applier is locked, so no chunk is missed.
+            let _applier = self.inner.lock_applier()?;
+            (
+                self.inner.data.live_chunk_addresses()?,
+                self.inner.engine.read()?,
+            )
+        };
+        match self.add_preserved_chunks(&r, &mut in_use) {
+            Err(e) if e.kind() != ErrorKind::Corrupt => Err(e),
+            res => Ok((in_use, res.err())),
+        }
     }
 }
 

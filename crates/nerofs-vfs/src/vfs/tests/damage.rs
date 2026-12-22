@@ -8,6 +8,7 @@
 //!   or on reopen, and must lose only the bytes that chunk held (`INV-1`, `PC-63`);
 //! - a damaged chunk must never be uploaded or acknowledged as remote-durable (`INV-5`, `INV-6`).
 
+use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -20,7 +21,10 @@ use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::ManualClock;
 use nerofs_core::{Error, ErrorKind};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
+use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::MemEngine;
+use nerofs_metadata::schema::PREFIX_MANIFEST;
+use nerofs_metadata::snapshot::PREFIX_PRESERVED;
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::GcPolicy;
 use nerofs_storage::object::pack::{PackBuilder, read_verified_chunk, verify_pack_bytes};
@@ -33,6 +37,7 @@ use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectC
 
 use super::{DATASET, dyn_clock, manual_options};
 use crate::crypto::DatasetCrypto;
+use crate::data::DataStore;
 use crate::data_object::ObjectData;
 use crate::vfs::{SetAttr, Vfs, VfsOptions};
 
@@ -1016,5 +1021,157 @@ fn gc_leaves_no_copy_behind_while_the_remote_is_offline() {
     );
     assert_eq!(s.packs.list_packs().unwrap().len(), 1);
     assert_eq!(v.read(&root(), a, 0, 3000).unwrap(), noise(1, 3000));
+    v.close().unwrap();
+}
+
+/// A file whose only content is held by a snapshot: written, snapshotted, then overwritten.
+fn only_in_a_snapshot(s: &Stack, v: &DamageVfs) -> (InodeId, u64, u64) {
+    let (f, pack) = s.victim(v);
+    let snap = v.create_snapshot("s").unwrap().snapshot_id;
+    v.write(&root(), f, 0, &[0xEE; VICTIM_LEN], Durability::LocalDurable)
+        .unwrap();
+    flush(v).unwrap();
+    (f, pack, snap)
+}
+
+#[test]
+fn drain_covers_chunks_that_only_a_snapshot_holds() {
+    for encrypted in [false, true] {
+        let s = Stack::new(encrypted, true);
+        let v = s.open().unwrap();
+        let (f, _, snap) = only_in_a_snapshot(&s, &v);
+        v.drain_remote().unwrap();
+        v.close().unwrap();
+        for pack in s.packs.list_packs().unwrap() {
+            s.packs.delete_pack_raw(pack).unwrap();
+        }
+
+        let v = s.open().unwrap();
+        let view = v.snapshot_view(snap).unwrap();
+        assert_eq!(
+            view.read(&root(), f, 0, VICTIM_LEN as u32).unwrap(),
+            victim_payload(),
+            "encrypted={encrypted}: the snapshot must survive the loss of the local packs"
+        );
+        v.close().unwrap();
+    }
+}
+
+#[test]
+fn a_damaged_chunk_of_a_snapshot_holds_the_remote_cursor() {
+    for encrypted in [false, true] {
+        for delete in [false, true] {
+            let ctx = format!("encrypted={encrypted} delete={delete}");
+            let s = Stack::new(encrypted, true);
+            let v = s.open().unwrap();
+            let (f, pack, snap) = only_in_a_snapshot(&s, &v);
+            let before = v.drained_lsn().unwrap();
+            s.flip(pack);
+
+            for _ in 0..2 {
+                assert_eq!(
+                    v.drain_remote().unwrap_err().kind(),
+                    ErrorKind::Corrupt,
+                    "{ctx}"
+                );
+                assert_eq!(v.drained_lsn().unwrap(), before, "{ctx}");
+            }
+            // The rest is uploaded all the same, and the dataset stays healthy.
+            let catalog = v.inner.data.remote().unwrap().catalog();
+            for addr in v.inner.data.live_chunk_addresses().unwrap() {
+                assert!(catalog.contains_chunk(addr).unwrap(), "{ctx}");
+            }
+            assert!(v.failures().is_empty(), "{ctx}");
+
+            // It goes on once the chunk reads again, or once no snapshot needs it.
+            if delete {
+                v.delete_snapshot(snap).unwrap();
+                flush(&v).unwrap();
+                v.finish_snapshot_cleanup().unwrap();
+            } else {
+                s.flip(pack);
+            }
+            assert!(v.drain_remote().unwrap() > before, "{ctx}");
+            assert_eq!(
+                v.read(&root(), f, 0, VICTIM_LEN as u32).unwrap(),
+                [0xEE; VICTIM_LEN],
+                "{ctx}"
+            );
+            v.close().unwrap();
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_snapshot_row_holds_the_remote_cursor() {
+    let s = Stack::new(true, true);
+    let v = s.open().unwrap();
+    let (f, _, _) = only_in_a_snapshot(&s, &v);
+    let before = v.drained_lsn().unwrap();
+    let end = [PREFIX_PRESERVED + 1];
+    let rows = s
+        .engine
+        .read()
+        .unwrap()
+        .range(
+            Bound::Included(&[PREFIX_PRESERVED]),
+            Bound::Excluded(&end),
+            usize::MAX,
+        )
+        .unwrap();
+    // `H`, the snapshot id, then the key of the row that was preserved.
+    let (key, good) = rows
+        .into_iter()
+        .find(|(k, _)| k.get(9) == Some(&PREFIX_MANIFEST))
+        .unwrap();
+    let put = |value: &[u8]| {
+        let mut w = s.engine.write().unwrap();
+        w.put(&key, value).unwrap();
+        w.commit(Commit::Checkpoint).unwrap();
+    };
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    put(&bad);
+    assert_eq!(v.drain_remote().unwrap_err().kind(), ErrorKind::Corrupt);
+    assert_eq!(v.drained_lsn().unwrap(), before);
+    let catalog = v.inner.data.remote().unwrap().catalog();
+    for addr in v.inner.data.live_chunk_addresses().unwrap() {
+        assert!(catalog.contains_chunk(addr).unwrap());
+    }
+    put(&good);
+    assert!(v.drain_remote().unwrap() > before);
+    assert_eq!(v.read(&root(), f, 0, 1).unwrap(), [0xEE]);
+    v.close().unwrap();
+}
+
+/// Overwrites and checkpoints move chunks from the live files into the snapshot while a drain
+/// collects what the remote must hold; none may fall between the two.
+#[test]
+fn no_chunk_is_missed_while_it_moves_into_a_snapshot() {
+    let s = Stack::new(false, true);
+    let v = s.open().unwrap();
+    let files: Vec<_> = (0..100u8)
+        .map(|i| add_file(&v, format!("f{i}").as_bytes(), i, 1000))
+        .collect();
+    for round in 0..20u8 {
+        v.create_snapshot(&format!("s{round}")).unwrap();
+        let kept = v.chunks_in_use().unwrap().0;
+        std::thread::scope(|t| {
+            let writer = t.spawn(|| {
+                for (i, f) in files.iter().enumerate() {
+                    let mut data = [100 + round; 1000];
+                    data[0] = i as u8;
+                    v.write(&root(), *f, 0, &data, Durability::LocalDurable)
+                        .unwrap();
+                }
+                flush(&v).unwrap();
+            });
+            while !writer.is_finished() {
+                let (now, unread) = v.chunks_in_use().unwrap();
+                assert!(unread.is_none());
+                assert!(now.is_superset(&kept), "round {round}: a chunk was missed");
+            }
+        });
+    }
     v.close().unwrap();
 }

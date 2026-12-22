@@ -1089,7 +1089,10 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         remote.commit_catalog(converted)
     }
 
-    fn drain_remote(&self) -> Result<RemoteDrain> {
+    fn drain_remote(
+        &self,
+        in_use: &BTreeSet<nerofs_core::id::ChunkAddress>,
+    ) -> Result<RemoteDrain> {
         let Some(remote) = &self.remote else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -1098,13 +1101,13 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         };
         let pinned: BTreeSet<u64> = self.tier.pack_ids()?.into_iter().collect();
         let _guard = self.holds.pin_drain_packs(pinned);
-        let live = self.live_chunk_addresses()?;
-        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id, &live)?;
+        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id, in_use)?;
         let incomplete = (!drained.blocked.is_empty()).then(|| {
             Error::new(
                 ErrorKind::Corrupt,
                 format!(
-                    "{} live chunks have no verified copy to upload; remote durability is on hold",
+                    "{} chunks of files or snapshots have no verified copy to upload; remote \
+                     durability is on hold",
                     drained.blocked.len()
                 ),
             )

@@ -83,7 +83,7 @@ where
             None => (BTreeSet::new(), BTreeSet::new()),
         };
         mark_set.extend(held_chunks);
-        mark_set.extend(self.preserved_chunk_addresses()?);
+        self.add_preserved_chunks(&self.inner.engine.read()?, &mut mark_set)?;
 
         // Phase 1: Copy-before-delete compaction of fragmented non-pinned local packs.
         let summaries = self.inner.data.local_pack_summaries()?;
@@ -344,20 +344,21 @@ where
         Ok(report)
     }
 
-    /// Chunks of every manifest that a snapshot preserved (`WP-2.5c`), read from the engine at
-    /// each pass: an in-memory list would be empty after a restart, and one missed refill would
-    /// delete data. A row that cannot be read aborts the pass.
-    fn preserved_chunk_addresses(&self) -> Result<BTreeSet<ChunkAddress>> {
-        let mut out = BTreeSet::new();
-        let r = self.inner.engine.read()?;
-        for_each_preserved(&r, PREFIX_MANIFEST, |_, key, manifest| {
+    /// Adds the chunks of every manifest that a snapshot preserved (`WP-2.5c`), read from the engine
+    /// each time: an in-memory list would be empty after a restart, and one missed refill would
+    /// delete data. On an error `out` is incomplete, and nothing may be deleted by it.
+    pub(super) fn add_preserved_chunks(
+        &self,
+        r: &impl ReadTxn,
+        out: &mut BTreeSet<ChunkAddress>,
+    ) -> Result<()> {
+        for_each_preserved(r, PREFIX_MANIFEST, |_, key, manifest| {
             if let Some(manifest) = manifest {
                 let (ino, _) = parse_manifest_key(key)?;
                 out.extend(self.inner.data.manifest_chunk_addresses(ino, manifest)?);
             }
             Ok(())
-        })?;
-        Ok(out)
+        })
     }
 
     fn commit_remote_gc(

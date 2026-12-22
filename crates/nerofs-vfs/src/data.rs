@@ -256,14 +256,16 @@ pub trait DataStore: Send + Sync {
         Ok(())
     }
 
-    /// Uploads and verifies all un-drained sealed local packs to the remote tier (`WP-2.2a`,
-    /// `INV-5`). Returns newly verified [`RemotePackMeta`] records ready for `Record::RemoteCommit`.
+    /// Uploads and verifies the chunks of `in_use` that the remote tier does not hold yet (`WP-2.2a`,
+    /// `INV-5`). `in_use` must name every chunk of the live files and of what snapshots preserved:
+    /// cursor `W` may advance once all of them are covered. Returns newly verified
+    /// [`RemotePackMeta`] records ready for `Record::RemoteCommit`.
     ///
     /// # Errors
     ///
     /// `Unavailable` if the remote tier is offline or suffers a transient failure (does not trip
     /// the local sticky failure latch); `Corrupt` if remote verification fails.
-    fn drain_remote(&self) -> Result<RemoteDrain> {
+    fn drain_remote(&self, _in_use: &BTreeSet<ChunkAddress>) -> Result<RemoteDrain> {
         Ok(RemoteDrain::default())
     }
 
