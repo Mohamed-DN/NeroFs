@@ -165,6 +165,17 @@ pub trait DataStore: Send + Sync {
     /// `Io` if the host cannot answer.
     fn space(&self) -> Result<DataSpace>;
 
+    /// Calls `f` with the inode id of every data file, for the check of a dataset whose metadata was
+    /// rebuilt from the journal. A store that cannot list its files by inode (the default) calls it
+    /// for none, and the check finds nothing.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the host cannot answer, and any error of `f`, which ends the walk.
+    fn for_each_file(&self, _f: &mut dyn FnMut(InodeId) -> Result<()>) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether this store persists chunk manifests via the third recovery cursor `V` (`WP-2.1c`).
     fn uses_carve_cursor(&self) -> bool {
         false
