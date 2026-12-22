@@ -182,10 +182,14 @@ impl Fabric for NeroNetFabric {
     fn classify(&self, conn: &PeerInfo) -> ZoneInfo {
         let mut zone = self.zones.classify(conn);
         if zone.name == self.zone {
-            zone.identity = self
-                .view
-                .borrow()
-                .identify(conn.peer_ip(), self.timing.silence);
+            // This host itself: any account on it, whatever the node may say about its own address.
+            zone.identity = if conn.peer_ip() == canonical(conn.local.ip()) {
+                Identity::Refused(CallerRefusal::UnknownDevice)
+            } else {
+                self.view
+                    .borrow()
+                    .identify(conn.peer_ip(), self.timing.silence)
+            };
         }
         zone
     }
@@ -503,6 +507,8 @@ mod tests {
             r#"{"addresses":["100.64.0.11","junk"],"node_id":"p","public_key":"K6","kind":"person","person_id":"usr-7"}"#,
             r#"{"addresses":["100.64.0.11"],"node_id":"q","public_key":"K7","kind":"person","person_id":"usr-7"}"#,
             r#"{"node_id":"none"}"#,
+            // The address the peers connect to.
+            r#"{"addresses":["100.64.0.1"],"node_id":"self","public_key":"K8","kind":"person","person_id":"usr-7"}"#,
         ];
         send(&mut node, &table(1, false, &devices.join(","))).await;
         r.until("100.64.0.5", None).await;
@@ -515,6 +521,7 @@ mod tests {
         }
         for (ip, why) in [
             ("100.64.0.99", CallerRefusal::UnknownDevice),
+            ("100.64.0.1", CallerRefusal::UnknownDevice),
             ("100.64.0.6", CallerRefusal::NoPerson),
             ("100.64.0.7", CallerRefusal::UnmappedPerson),
             ("100.64.0.8", CallerRefusal::Forwards),

@@ -283,13 +283,7 @@ fn bind(
             )
             .with_source(e)
         })?;
-    let local = socket.local_addr().map_err(|e| {
-        Error::new(
-            ErrorKind::Io,
-            format!("listener \"{}\": no local address: {e}", l.name),
-        )
-        .with_source(e)
-    })?;
+    let local = socket.local_addr();
     tracing::info!(
         listener = %l.name,
         protocol = %l.protocol,
@@ -526,7 +520,7 @@ fn admit(
     };
     let (withdraw, withdrawn) = watch::channel(false);
     let conn = AcceptedConnection {
-        stream: ConnStream::new(stream, listener.idle),
+        stream: ConnStream::new(stream, listener.idle, withdrawn.clone()),
         peer,
         local,
         zone,

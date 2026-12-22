@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::time::Instant;
 
 /// Length of the queue of connections the kernel completed and nobody accepted yet.
 const BACKLOG: u32 = 1024;
@@ -20,7 +21,8 @@ const INTERFACE_CHECK: Duration = Duration::from_secs(2);
 ///
 /// The kernel ties the socket to the interface that has the name now. When a tunnel restarts it
 /// makes a new one of the same name, and the old socket would never hear anything again, so the
-/// socket is then opened anew.
+/// socket is then opened anew. An interface that is not there yet is waited for: the other
+/// listeners do not depend on it.
 pub(crate) struct ListenSocket {
     /// `None` while the interface or its address is missing.
     tcp: Option<TcpListener>,
@@ -30,54 +32,87 @@ pub(crate) struct ListenSocket {
 
 struct Bound {
     name: Arc<str>,
+    /// The interface the socket is tied to; 0 is none.
     index: u32,
+    /// Kept here, not in the future of `accept`, which is dropped each time a connection ends.
+    next_check: Instant,
+}
+
+impl Bound {
+    fn check_later(&mut self) {
+        let now = Instant::now();
+        self.next_check = now.checked_add(INTERFACE_CHECK).unwrap_or(now);
+    }
 }
 
 impl ListenSocket {
-    /// Opens the socket. A port of 0 is resolved once and kept.
+    /// Opens the socket. A port of 0 is resolved once and kept, so it needs the interface now.
     pub(crate) fn bind(address: SocketAddr, interface: Option<Arc<str>>) -> io::Result<Self> {
-        // The index is read first: if the interface is replaced in between, the next check sees it.
-        let interface = match interface {
-            Some(name) => Some(Bound {
-                index: interface_index(&name)?,
-                name,
-            }),
-            None => None,
+        let Some(name) = interface else {
+            let tcp = open(address, None)?;
+            return Ok(Self {
+                address: tcp.local_addr()?,
+                tcp: Some(tcp),
+                interface: None,
+            });
         };
-        let tcp = open(address, interface.as_ref().map(|b| &*b.name))?;
+        // The index is read first: if the interface is replaced in between, the next check sees it.
+        let opened = interface_index(&name)
+            .and_then(|index| open(address, Some(&name)).map(|tcp| (index, tcp)));
+        let (index, tcp) = match opened {
+            Ok((index, tcp)) => (index, Some(tcp)),
+            Err(e) if address.port() != 0 && not_there_yet(&e) => {
+                tracing::warn!(interface = %name, %address, error = %e, "the interface is not ready; the listener opens when it is");
+                (0, None)
+            }
+            Err(e) => return Err(e),
+        };
+        let mut bound = Bound {
+            name,
+            index,
+            next_check: Instant::now(),
+        };
+        bound.check_later();
         Ok(Self {
-            address: tcp.local_addr()?,
-            tcp: Some(tcp),
-            interface,
+            address: match &tcp {
+                Some(tcp) => tcp.local_addr()?,
+                None => address,
+            },
+            tcp,
+            interface: Some(bound),
         })
     }
 
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "the same shape as TcpListener::local_addr"
-    )]
-    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(self.address)
+    /// The address asked for, with the port the system chose if that was left to it.
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.address
     }
 
     /// The next connection. Cancel safe, like `TcpListener::accept`.
     pub(crate) async fn accept(&mut self, listener: &str) -> io::Result<(TcpStream, SocketAddr)> {
         loop {
-            let Some(bound) = &mut self.interface else {
-                return match &self.tcp {
+            let next = async {
+                match &self.tcp {
                     Some(tcp) => tcp.accept().await,
                     None => std::future::pending().await,
-                };
-            };
-            if let Some(tcp) = &self.tcp {
-                tokio::select! {
-                    accepted = tcp.accept() => return accepted,
-                    () = tokio::time::sleep(INTERFACE_CHECK) => {}
                 }
-            } else {
-                tokio::time::sleep(INTERFACE_CHECK).await;
+            };
+            let Some(bound) = &mut self.interface else {
+                return next.await;
+            };
+            tokio::select! {
+                // The check first: a steady stream of connections must not put it off.
+                biased;
+                () = tokio::time::sleep_until(bound.next_check) => {}
+                accepted = next => return accepted,
             }
-            let index = interface_index(&bound.name).ok();
+            bound.check_later();
+            let index = match interface_index(&bound.name) {
+                Ok(index) => Some(index),
+                Err(e) if not_there_yet(&e) => None,
+                // Out of descriptors, for example: that says nothing about the interface.
+                Err(_) => continue,
+            };
             if self.tcp.is_some() && index == Some(bound.index) {
                 continue;
             }
@@ -89,7 +124,7 @@ impl ListenSocket {
                 Ok(tcp) => {
                     bound.index = index;
                     self.tcp = Some(tcp);
-                    tracing::info!(listener, interface = %bound.name, address = %self.address, "listening again");
+                    tracing::info!(listener, interface = %bound.name, address = %self.address, "listening on the interface");
                 }
                 Err(e) => {
                     tracing::debug!(listener, interface = %bound.name, error = %e, "not listening yet");
@@ -97,6 +132,20 @@ impl ListenSocket {
             }
         }
     }
+}
+
+/// Whether `e` says that the interface, or its address, does not exist now.
+#[cfg(target_os = "linux")]
+fn not_there_yet(e: &io::Error) -> bool {
+    use rustix::io::Errno;
+    e.raw_os_error()
+        .map(Errno::from_raw_os_error)
+        .is_some_and(|e| e == Errno::NODEV || e == Errno::ADDRNOTAVAIL)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn not_there_yet(_e: &io::Error) -> bool {
+    false
 }
 
 fn open(address: SocketAddr, interface: Option<&str>) -> io::Result<TcpListener> {
@@ -157,7 +206,7 @@ mod tests {
     #[tokio::test]
     async fn a_listener_tied_to_an_interface_accepts_and_opens_again() {
         let mut l = ListenSocket::bind("127.0.0.1:0".parse().unwrap(), Some("lo".into())).unwrap();
-        let at = l.local_addr().unwrap();
+        let at = l.local_addr();
         let (client, accepted) = tokio::join!(TcpStream::connect(at), l.accept("t"));
         client.unwrap();
         accepted.unwrap();
@@ -172,8 +221,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unknown_interface_is_refused() {
-        let e = ListenSocket::bind("127.0.0.1:0".parse().unwrap(), Some("no-such-if".into()));
-        assert!(e.is_err());
+    async fn the_check_is_not_put_off_by_calls_that_are_dropped() {
+        let mut l = ListenSocket::bind("127.0.0.1:0".parse().unwrap(), Some("lo".into())).unwrap();
+        l.interface.as_mut().unwrap().index = u32::MAX;
+        // As when connections end one after another in the accept loop.
+        for _ in 0..12 {
+            let pause = std::time::Duration::from_millis(250);
+            let _ = tokio::time::timeout(pause, l.accept("t")).await;
+        }
+        assert_ne!(l.interface.as_ref().unwrap().index, u32::MAX);
+        assert!(l.tcp.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_missing_interface_is_waited_for_unless_the_port_is_open() {
+        let none = Some("no-such-if".into());
+        assert!(ListenSocket::bind("127.0.0.1:0".parse().unwrap(), none.clone()).is_err());
+        let mut l = ListenSocket::bind("127.0.0.1:20491".parse().unwrap(), none).unwrap();
+        assert!(TcpStream::connect(l.local_addr()).await.is_err());
+        l.interface.as_mut().unwrap().name = "lo".into();
+        let accepting = tokio::spawn(async move { l.accept("t").await.map(|_| ()) });
+        tokio::time::sleep(super::INTERFACE_CHECK + std::time::Duration::from_millis(500)).await;
+        TcpStream::connect("127.0.0.1:20491").await.unwrap();
+        accepting.await.unwrap().unwrap();
     }
 }

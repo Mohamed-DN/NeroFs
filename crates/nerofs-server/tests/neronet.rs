@@ -122,8 +122,19 @@ impl Client {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_device_decides_who_calls_and_its_removal_ends_the_connection() {
+struct Rig {
+    at: SocketAddr,
+    stop: nerofs_server::ShutdownHandle,
+    stats: std::sync::Arc<nerofs_server::GateStats>,
+    run: tokio::task::JoinHandle<nerofs_server::DrainReport>,
+    whois: UnixListener,
+    registry: HandlerRegistry,
+    stack: NfsStack,
+    _dir: tempfile::TempDir,
+}
+
+/// A server whose NeroNet zone is the loopback network, with Alice and Bob in its configuration.
+async fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let r = dir.path().display();
     let config = Config::from_toml_str(&format!(
@@ -152,13 +163,41 @@ async fn the_device_decides_who_calls_and_its_removal_ends_the_connection() {
     let server = Server::start(&config, &registry, ServerOptions::default())
         .await
         .unwrap();
-    let (at, stop, stats) = (
-        server.local_addrs()[0].1,
-        server.shutdown_handle(),
-        server.stats(),
-    );
-    let run = tokio::spawn(server.run());
+    Rig {
+        at: server.local_addrs()[0].1,
+        stop: server.shutdown_handle(),
+        stats: server.stats(),
+        run: tokio::spawn(server.run()),
+        whois,
+        registry,
+        stack,
+        _dir: dir,
+    }
+}
 
+impl Rig {
+    async fn finish(self) {
+        self.stop.shutdown();
+        assert_eq!(self.run.await.unwrap().aborted, 0);
+        drop(self.registry);
+        self.stack.close().unwrap();
+    }
+
+    /// A mounted connection, once the server has read the table that allows it.
+    async fn mounted(&self, from: &str) -> (Client, Vec<u8>) {
+        loop {
+            let mut c = Client::connect(from, self.at).await;
+            if let Some(root) = c.mount(Some(0)).await {
+                return (c, root);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_device_decides_who_calls_and_its_removal_ends_the_connection() {
+    let r = rig().await;
+    let at = r.at;
     // Before the node answers nobody gets in.
     assert!(
         Client::connect("127.0.0.2", at)
@@ -167,20 +206,15 @@ async fn the_device_decides_who_calls_and_its_removal_ends_the_connection() {
             .await
             .is_none()
     );
-    assert_eq!(stats.snapshot().denied_not_vouched, 1);
+    assert_eq!(r.stats.snapshot().denied_not_vouched, 1);
 
-    let (mut node, _) = whois.accept().await.unwrap();
+    let (mut node, _) = r.whois.accept().await.unwrap();
     let (alice, bob) = (
         device("127.0.0.2", "KA", "alice"),
         device("127.0.0.3", "KB", "bob"),
     );
     send_table(&mut node, 1, &[alice.clone(), bob.clone()]).await;
-    let mut a = loop {
-        let mut c = Client::connect("127.0.0.2", at).await;
-        if c.mount(Some(0)).await.is_some() {
-            break c;
-        }
-    };
+    let (mut a, _) = r.mounted("127.0.0.2").await;
     let mut b = Client::connect("127.0.0.3", at).await;
     let root = b.mount(Some(1001)).await.unwrap();
 
@@ -243,8 +277,46 @@ async fn the_device_decides_who_calls_and_its_removal_ends_the_connection() {
     b.create(&root, "b", Some(1002)).await;
 
     drop(b);
-    stop.shutdown();
-    assert_eq!(run.await.unwrap().aborted, 0);
-    drop(registry);
-    stack.close().unwrap();
+    r.finish().await;
+}
+
+/// A peer that asks for a lot and does not read the answers: they are not its any more once its
+/// device is removed, whether or not it has closed its own side.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_not_yet_delivered_are_lost_with_the_device() {
+    const MIB: u32 = 1024 * 1024;
+    for half_close in [false, true] {
+        let r = rig().await;
+        let (mut node, _) = r.whois.accept().await.unwrap();
+        send_table(&mut node, 1, &[device("127.0.0.2", "KA", "alice")]).await;
+        let (mut a, root) = r.mounted("127.0.0.2").await;
+        let (file, ..) = a.create(&root, "big", None).await;
+        let status = a.write(&file, 0, &vec![7; MIB as usize], 0).await;
+        assert_eq!(status, Some(0));
+        let mut asked = Vec::new();
+        for xid in 1000..1016 {
+            let mut w = XdrWriter::new();
+            w.opaque(&file).u64(0).u32(MIB);
+            let call = encode_call(xid, NFS, 3, 6, (0, &[]), &w.finish().unwrap());
+            asked.extend(frame(&call).unwrap());
+        }
+        a.stream.write_all(&asked).await.unwrap();
+        if half_close {
+            a.stream.shutdown().await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        send_table(&mut node, 2, &[]).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // What reached this side's own buffer is here; the rest never comes.
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), a.stream.read_to_end(&mut got));
+        let end = end.await.expect("the connection is over");
+        assert!(
+            end.is_err(),
+            "half_close {half_close}: {} bytes and an orderly end",
+            got.len()
+        );
+        r.finish().await;
+    }
 }

@@ -408,6 +408,7 @@ where
     };
 
     let graceful = matches!(reason, CloseReason::PeerClosed | CloseReason::Shutdown);
+    let mut reader = Some(reader);
     if !graceful {
         // Nobody reads the replies any more, but the requests are not cancelled: a VFS call that
         // started cannot be stopped, and its request must still record the reply for a client that
@@ -415,14 +416,31 @@ where
         writer.abort();
         // With the reading half gone too the socket closes now, so the peer can reconnect while a
         // slow request still runs.
-        drop(reader);
+        drop(reader.take());
     }
     drop(tx);
-    while tasks.join_next().await.is_some() {}
-    let end = match writer_end {
-        Some(end) => end,
-        None if graceful => (&mut writer).await.unwrap_or(WriteEnd::Error),
-        None => WriteEnd::Done,
+    let answered = async {
+        while tasks.join_next().await.is_some() {}
+        match writer_end {
+            Some(end) => end,
+            None if graceful => (&mut writer).await.unwrap_or(WriteEnd::Error),
+            None => WriteEnd::Done,
+        }
+    };
+    // A peer that closed its side may take minutes to read its last answers: it loses them too when
+    // the network stops vouching for it.
+    let end = {
+        let mut answered = std::pin::pin!(answered);
+        tokio::select! {
+            end = &mut answered => Some(end),
+            () = ctx.withdrawn(), if graceful => None,
+        }
+    };
+    let Some(end) = end else {
+        writer.abort();
+        drop(reader.take());
+        while tasks.join_next().await.is_some() {}
+        return CloseReason::Withdrawn;
     };
     if graceful && end != WriteEnd::Done {
         return write_reason(end);

@@ -161,6 +161,17 @@ pub struct ConnStream {
     read_timer: Option<Pin<Box<Sleep>>>,
     write_timer: Option<Pin<Box<Sleep>>>,
     timed_out: bool,
+    withdrawn: watch::Receiver<bool>,
+}
+
+impl Drop for ConnStream {
+    /// What the kernel still holds for a peer that is no longer vouched for is thrown away: a reset
+    /// instead of an ordinary close, which would go on delivering it.
+    fn drop(&mut self) {
+        if *self.withdrawn.borrow() {
+            let _ = self.inner.set_zero_linger();
+        }
+    }
 }
 
 fn timeout_error() -> io::Error {
@@ -168,7 +179,7 @@ fn timeout_error() -> io::Error {
 }
 
 impl ConnStream {
-    pub(crate) fn new(inner: TcpStream, idle: Duration) -> Self {
+    pub(crate) fn new(inner: TcpStream, idle: Duration, withdrawn: watch::Receiver<bool>) -> Self {
         Self {
             inner,
             idle,
@@ -176,6 +187,7 @@ impl ConnStream {
             read_timer: None,
             write_timer: None,
             timed_out: false,
+            withdrawn,
         }
     }
 

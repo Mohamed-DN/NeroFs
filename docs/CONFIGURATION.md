@@ -268,11 +268,11 @@ A connection is refused, with this `reason`, when the node does not answer (`ide
 
 An open connection is closed as soon as the node reports that the device is gone or stands for somebody else
 (audit event `caller_withdrawn`), and after 30 s without a word from the node. Requests already being carried out
-finish; nothing more is read or answered. While the node's list is stale, open connections stay and new ones are
+finish; nothing more is read or answered, and answers not yet delivered are thrown away. While the node's list is stale, open connections stay and new ones are
 refused.
 
-The node must be up when NeroFS starts, because the listeners need its interface; restart NeroFS on failure or start
-it after the node. When the node restarts later, the listeners follow the new interface within a few seconds.
+The node may start after NeroFS and restart at any time: the zone's listeners open within about 2 s of its interface
+being there (with `port = 0` it must be there first). Programs on the NeroFS host itself are refused in this zone.
 A device is one person: whoever can use its network, any account on it, acts as them. A server or a shared device
 has no person and cannot connect in this zone.
 
