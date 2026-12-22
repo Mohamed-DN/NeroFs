@@ -1,8 +1,7 @@
 # Phase 3 proposal: a server people can use, then safe sharing
 
-> Document status: **Proposed** (2026-12-22). The owner chooses the goal (section 2). Nothing here changes an
-> accepted document: if the goal is approved, `ROADMAP.md`, `EXECUTION_PLAN.md` and ADR-0007 are amended in
-> their own commit. Code facts are from `main` at `2b89d8f` (server wiring re-checked at `a3524e2`), read, not run.
+> Document status: goal and order **Accepted** (owner, 2026-12-22, option A: Linux first, then Windows; ADR-0017).
+> Work package details and sizes stay **Proposed** until each has its own brief. Code facts are from `main` at `2b89d8f` (server wiring re-checked at `a3524e2`), read, not run.
 > Source marks: **[V]** checked by the author of this plan, some through a page extraction tool · **[A]** read by
 > a research agent, not re-checked, so check it before relying on it · **[J]** judgement.
 
@@ -21,17 +20,17 @@
    it needs separate services and NFSv4.1 has locking built in.
 6. **S3, WebDAV, SFTP, web UI, HA and Kubernetes work stay where they are**, after Phase 3.
 
-## 2. The decision for the owner: whom Phase 3 serves first
+## 2. Whom Phase 3 serves first (decided: option A)
 
 | Option | Order after 3A | For | Against |
 |---|---|---|---|
-| **A. Linux first (recommended)** | NFSv4.1 with locks → SMB 3.1.1 | Reuses the RPC, handle and export code that exists; proves persisted locks and restart recovery before SMB needs them; suits Proxmox and Kubernetes users | Windows and most Mac users wait; gains nothing for the built-in Windows NFS client, which is v2/v3 only [V][1] |
+| **A. Linux first (chosen)** | NFSv4.1 with locks → SMB 3.1.1 | Reuses the RPC, handle and export code that exists; proves persisted locks and restart recovery before SMB needs them; suits Proxmox and Kubernetes users | Windows and most Mac users wait; gains nothing for the built-in Windows NFS client, which is v2/v3 only [V][1] |
 | B. Windows first | SMB 3.1.1 → NFSv4.1 | Largest desktop audience; the order ADR-0007 already accepted | Largest and riskiest step first: accounts, signing, security descriptors and leases arrive together |
 | C. Both at once | NFSv4.1 and SMB 3.1.1 in parallel after shared identity | Shortest calendar path if enough review and lab time exists | Both change the same state manager and VFS files, and there is one lab; the two hardest packages would be reviewed together |
 
 No survey comparing SMB and NFS use was found, so A over B is a judgement about risk and reuse, not a
-measured demand. All options begin with 3A and the authentication spike S-03. One self-hosting survey (about 890 answers) reports Windows clients at 63 %, Linux 59 %,
-macOS 34 % [A][3]. That is the best argument for B.
+measured demand. All options begin with 3A and the authentication spike S-03. One self-hosting survey (about
+890 answers) reports Windows clients at 63 %, Linux 59 %, macOS 34 % [A][3]. That is the best argument for B.
 
 ## 3. What the research changed
 
@@ -102,7 +101,7 @@ Time Machine needs durable handles and Apple extensions [A][11], so it stays in 
 
 | Spike | Question | Stop rule |
 |---|---|---|
-| S-03 Authentication | Can `sspi` accept NTLM and Kerberos logins from Windows 11 and `smbclient`, and return the session key? | If neither it nor an isolated system GSSAPI helper works, option B is not viable yet |
+| S-03 Authentication | Can `sspi` accept NTLM and Kerberos logins from Windows 11 and `smbclient`, and return the session key? | If neither it nor an isolated system GSSAPI helper works, 3B.5 and 3C are re-planned |
 | S-09 NFSv4.1 session | Does a Linux client mount, lock, survive a server kill and reclaim against an in-memory file system? | If reclaim cannot be made reliable, 3B is re-planned before 3B.2 |
 | S-04 SMB messages | Are the `smb-msg` decoders robust under fuzzing, and do they refuse bad input? | Any unfixable panic or unbounded allocation means an own codec |
 
