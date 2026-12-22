@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use nerofs_core::durability::Durability;
 use nerofs_core::format::FormatStamp;
-use nerofs_core::id::{InodeId, Lsn};
+use nerofs_core::id::{DomainId, InodeId, Lsn};
 use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::space::HostRoom;
 use nerofs_core::time::ManualClock;
@@ -315,9 +315,9 @@ impl DataStore for CrashData {
         self.limit.unwrap_or_else(|| self.inner.max_file_size())
     }
 
-    fn create_empty(&self, id: InodeId) -> Result<()> {
+    fn create_empty(&self, id: InodeId, domain: DomainId) -> Result<()> {
         self.cd.tick(Io::Data)?;
-        self.inner.create_empty(id)
+        self.inner.create_empty(id, domain)
     }
 
     fn write_at(&self, id: InodeId, off: u64, bytes: &[u8], mode: ApplyMode) -> Result<()> {

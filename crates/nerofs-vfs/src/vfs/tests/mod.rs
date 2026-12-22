@@ -35,6 +35,7 @@ mod wp24c;
 mod wp25a;
 mod wp25a_limits;
 mod wp25c;
+mod wp25d;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

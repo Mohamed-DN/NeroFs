@@ -336,7 +336,7 @@ impl Window {
 
     fn apply(&mut self, op: DataOp<'_>) -> Result<()> {
         match op {
-            DataOp::Create(_) => {
+            DataOp::Create(..) => {
                 self.len = 0;
                 self.known.fill(false);
             }
@@ -393,7 +393,8 @@ fn rebuild<S: DataStore>(
 ) -> Result<Vec<u8>> {
     let created = pending.is_some_and(|list| {
         list.iter()
-            .any(|(_, r)| data_ops(r).contains(&DataOp::Create(id)))
+            .flat_map(|(_, r)| data_ops(r))
+            .any(|op| matches!(op, DataOp::Create(new, _) if new == id))
     });
     let mut w = Window {
         off,

@@ -12,6 +12,7 @@
 pub mod envelope;
 pub mod keys;
 pub mod keystore;
+pub mod store_api;
 
 pub use envelope::{
     AEAD_TAG_LEN, AeadAlg, CompressionAlg, ENVELOPE_MAGIC, ENVELOPE_VERSION, EnvelopeHeader,
@@ -27,6 +28,7 @@ pub use keystore::{
     KEY_RECORD_AAD_LEN, KEY_RECORD_MAGIC, KEY_RECORD_VERSION, KeyRecordHeader, KeyRecordKind,
     KeyStoreRecord, decode_key_record, encode_key_record,
 };
+pub use store_api::{DomainKeyStatus, DomainKeyStore, DomainTombstone, HolderAnswer, KeyRoll};
 
 /// Constant-time equality check over byte slices.
 #[must_use]
