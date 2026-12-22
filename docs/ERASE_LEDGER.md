@@ -77,6 +77,11 @@ inside it are sealed again under `K_d`. "Attributes" below means inode images (r
 | `0x0131` | Delete ACL | Residual (row 1) | |
 | `0x0132` | Setattr with ACL | Erased + Residual (row 1) | As Setattr |
 | `0x0133` | Create with ACL | Erased + Residual (rows 1, 3, 4) | As Create and Mkdir |
+| `0x0160` | Set domain | Residual (rows 1, 3) | Attributes of the directory and the domain ids; no name |
+| `0x0161` | Erase request | Residual (row 3) | As `L` |
+| `0x0162` | Erase cancel | Residual (row 3) | As `L` |
+| `0x0163` | Erase | Erased + Residual (rows 1, 3) | The name of the root directory is sealed for the parent domain, so it goes with that one; the rest as `L` |
+| `0x0164` | Erase progress | Residual (row 3) | As `L` |
 | `0x0170` | Remote commit | Residual (row 2) | Chunk addresses and lengths |
 | `0x0171` | Remote GC | Residual (row 2) | Chunk addresses and lengths |
 
