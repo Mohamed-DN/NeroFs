@@ -21,7 +21,7 @@ flowchart TB
 | Property-based | Invariants: rename atomicity, link counts, quota accounting, journal replay idempotence | `proptest`, model-based tests against an in-memory reference VFS | every commit |
 | Concurrency | No data races or lost updates in locking, leases, cache | `loom` for lock primitives, stress tests with many tasks | every commit (loom: nightly) |
 | Deterministic simulation | Crash at any point, network partition, slow disk, reordered messages | `turmoil`, custom fault-injecting storage driver | nightly |
-| Fuzzing | Protocol parsers and on-disk decoders never panic or misbehave on hostile input | `cargo-fuzz` (libFuzzer), structure-aware fuzzers per protocol | continuous (OSS-Fuzz later) |
+| Fuzzing | Protocol parsers and on-disk decoders never panic or misbehave on hostile input | `cargo-fuzz` (libFuzzer), structure-aware fuzzers per protocol | every push (60 s per target), nightly (12 min per target); OSS-Fuzz later |
 | POSIX semantics | Filesystem behavior through a real client mount | pjdfstest (as DittoFS uses), xfstests subset, fsx | nightly |
 | NFS conformance | NFSv3/v4.x protocol correctness | pynfs (v4.0/v4.1), Connectathon tests, Linux/macOS/BSD clients | nightly |
 | SMB conformance | SMB2/3 protocol correctness | Samba `smbtorture` (run as an external GPL tool, not linked), Microsoft WindowsProtocolTestSuites (MIT license, to verify) | nightly |
@@ -74,6 +74,12 @@ A failure blocks the release; it is never waived for performance.
   systems are unmounted and mounted again, so the page cache is lost. Only operations acknowledged
   before the cut must survive; the recovered state must be the model after a prefix of the issued
   operations. Usage in `tools/crash/README.md`.
+
+**Object data plane (Implemented).** `object_crash.rs` fails the n-th I/O call of a GC pass, a drain
+or a scripted operation, for every n, and runs random sequences against the reference model with GC
+and drains among them; `crates/nerofs-vfs/tests/gc_sigkill.rs` kills a real process inside GC. The
+nightly workflow holds the counts, `plan/phase-2/reports/test-evidence.md` the results.
+`tools/posix/` runs pjdfstest every night and gives each failure a cause.
 
 The fuzz target `vfs_record_decode` covers the journal record decoder. The counts that G4 requires are
 evidence in the phase ledger, not in this document. Engine power-cut tests and the A3 report belong to
