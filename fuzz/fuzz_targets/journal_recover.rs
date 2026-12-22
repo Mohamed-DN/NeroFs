@@ -13,12 +13,14 @@
 use libfuzzer_sys::fuzz_target;
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, Lsn};
-use nerofs_journal::format::SegmentHeader;
+use nerofs_journal::format::{SegmentHeader, SegmentTag};
 use nerofs_journal::journal::segment_name;
 use nerofs_journal::sim::SimDir;
 use nerofs_journal::{Journal, JournalOptions};
 
 const DATASET: DatasetId = DatasetId::from_bytes([3; 16]);
+
+const TAG: SegmentTag = SegmentTag::from_bytes([1, 2, 3, 4, 5, 6, 7, 8]);
 
 fuzz_target!(|data: &[u8]| {
     let Some((&mode, body)) = data.split_first() else {
@@ -26,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut bytes = Vec::new();
     if mode & 1 == 1 {
-        bytes.extend_from_slice(&SegmentHeader::new(DATASET, Lsn::new(1)).encode());
+        bytes.extend_from_slice(&SegmentHeader::new(DATASET, Lsn::new(1), TAG).encode());
     }
     bytes.extend_from_slice(body);
     let dir = SimDir::new();

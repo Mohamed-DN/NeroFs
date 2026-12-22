@@ -16,12 +16,13 @@
 
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, Lsn};
+use nerofs_core::rand::OsRng;
 use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::dir::{JournalDir, JournalFile, SyncHandle};
 use crate::format::{
-    Decoded, MAX_PAYLOAD, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, decode_record,
-    encode_record, witness_candidate,
+    Decoded, MAX_PAYLOAD, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, SegmentTag,
+    decode_record, encode_record, witness_candidate,
 };
 
 /// File-name suffix of journal segments.
@@ -130,6 +131,8 @@ pub struct Journal<D: JournalDir> {
     options: JournalOptions,
     segments: Vec<Segment>,
     active: D::File,
+    /// Tag of the active segment; `None` when that segment is of a version without one.
+    active_tag: Option<SegmentTag>,
     active_len: u64,
     active_records: u64,
     last_lsn: Lsn,
@@ -155,6 +158,7 @@ pub struct Replay<'a, D: JournalDir> {
     journal: &'a Journal<D>,
     from: Lsn,
     segment: usize,
+    tag: SegmentTag,
     bytes: Vec<u8>,
     pos: usize,
     expected: Lsn,
@@ -197,7 +201,8 @@ impl<D: JournalDir> Replay<'_, D> {
             None => self.journal.last_lsn,
         };
         self.bytes = bytes;
-        self.pos = SEGMENT_HEADER_LEN;
+        self.pos = header.encoded_len();
+        self.tag = header.tag;
         self.expected = header.first_lsn;
         self.loaded = true;
         Ok(true)
@@ -220,7 +225,7 @@ impl<D: JournalDir> Replay<'_, D> {
                 .get(self.segment)
                 .map_or("segment", |s| s.name.as_str());
             let rest = self.bytes.get(self.pos..).unwrap_or_default();
-            let Decoded::Record(r) = decode_record(rest) else {
+            let Decoded::Record(r) = decode_record(self.tag, rest) else {
                 return Err(corrupt(format!(
                     "{name}: record {} no longer decodes",
                     self.expected
@@ -290,13 +295,13 @@ fn scan(
     name: &str,
     mut prev_known_durable: Lsn,
 ) -> Result<Scan> {
-    let mut pos = SEGMENT_HEADER_LEN;
+    let mut pos = header.encoded_len();
     let mut expected = header.first_lsn;
     let mut records = 0u64;
     let mut stop = None;
     while pos < bytes.len() {
         let rest = bytes.get(pos..).unwrap_or_default();
-        match decode_record(rest) {
+        match decode_record(header.tag, rest) {
             Decoded::Record(r) => {
                 if r.lsn != expected {
                     return Err(corrupt(format!(
@@ -341,15 +346,21 @@ fn scan(
 /// durable when a later record was written, so the damage MUST be reported as `Corrupt` rather
 /// than silently truncated as a torn unsynced tail.
 ///
-/// Threat-model note: CRC32C is non-cryptographic; encrypted datasets authenticate payloads with
-/// AES-256-GCM (so user data cannot craft a valid journal witness), and fallback CRC work is
-/// bounded to `2 * segment_len` bytes to avoid quadratic CPU amplification during recovery.
-fn has_proven_durable_witness(bytes: &[u8], corrupt_pos: usize, corrupt_lsn: Lsn) -> Option<Lsn> {
+/// Payloads hold bytes that clients chose, so this scan must not take payload bytes for a record:
+/// only a record carrying this segment's `tag` counts. Version-2 segments have no tag; the
+/// journal leaves such a segment at the first append it can. CRC work is bounded to
+/// `2 * segment_len` bytes to avoid quadratic CPU amplification during recovery.
+fn has_proven_durable_witness(
+    tag: SegmentTag,
+    bytes: &[u8],
+    corrupt_pos: usize,
+    corrupt_lsn: Lsn,
+) -> Option<Lsn> {
     let crc_budget = bytes.len().saturating_mul(2);
     let mut crc_spent = 0usize;
     let mut check_at = |at: usize| -> Option<Option<Lsn>> {
         let rest = bytes.get(at..)?;
-        let (len, _lsn, _kd) = match witness_candidate(rest, corrupt_lsn) {
+        let (len, _lsn, _kd) = match witness_candidate(tag, rest, corrupt_lsn) {
             Some(c) => c,
             None => return Some(None),
         };
@@ -359,7 +370,7 @@ fn has_proven_durable_witness(bytes: &[u8], corrupt_pos: usize, corrupt_lsn: Lsn
             return None;
         }
         crc_spent = next_spent;
-        if let Decoded::Record(r) = decode_record(rest)
+        if let Decoded::Record(r) = decode_record(tag, rest)
             && r.lsn > corrupt_lsn
             && r.known_durable >= corrupt_lsn
         {
@@ -451,7 +462,7 @@ impl<D: JournalDir> Journal<D> {
                 )));
             }
             let first = Lsn::new(1);
-            let active = Self::create_segment(&dir, dataset, first)?;
+            let (active, tag) = Self::create_segment(&dir, dataset, first)?;
             report.initialized = true;
             report.segments = 1;
             let journal = Self {
@@ -463,6 +474,7 @@ impl<D: JournalDir> Journal<D> {
                     name: segment_name(first),
                 }],
                 active,
+                active_tag: Some(tag),
                 active_len: to_u64(SEGMENT_HEADER_LEN),
                 active_records: 0,
                 last_lsn: Lsn::ZERO,
@@ -514,10 +526,10 @@ impl<D: JournalDir> Journal<D> {
             prev_last = Some(s.last_lsn);
             prev_known_durable = s.last_known_durable;
             if is_last {
-                tail = Some((file, bytes, s));
+                tail = Some((file, bytes, s, header));
             }
         }
-        let Some((mut active, bytes, s)) = tail else {
+        let Some((mut active, bytes, s, header)) = tail else {
             return Err(corrupt("journal has no active segment"));
         };
         // Refuse before repairing anything: the bytes past the cut stay for investigation.
@@ -534,7 +546,8 @@ impl<D: JournalDir> Journal<D> {
         // refuse without truncating the segment.
         if let Some(why) = s.stop
             && let Some(corrupt_lsn) = s.last_lsn.checked_next()
-            && let Some(witness) = has_proven_durable_witness(&bytes, s.valid_len, corrupt_lsn)
+            && let Some(witness) =
+                has_proven_durable_witness(header.tag, &bytes, s.valid_len, corrupt_lsn)
         {
             return Err(corrupt(format!(
                 "acknowledged record {corrupt_lsn} is damaged ({why} at offset {}); \
@@ -564,6 +577,7 @@ impl<D: JournalDir> Journal<D> {
             options,
             segments,
             active,
+            active_tag: (!header.is_untagged()).then_some(header.tag),
             active_len: to_u64(s.valid_len),
             active_records: s.records,
             last_lsn: s.last_lsn,
@@ -574,12 +588,17 @@ impl<D: JournalDir> Journal<D> {
         Ok((journal, report))
     }
 
-    fn create_segment(dir: &D, dataset: DatasetId, first_lsn: Lsn) -> Result<D::File> {
+    fn create_segment(
+        dir: &D,
+        dataset: DatasetId,
+        first_lsn: Lsn,
+    ) -> Result<(D::File, SegmentTag)> {
+        let tag = SegmentTag::random(&mut OsRng)?;
         let mut file = dir.create_new(&segment_name(first_lsn))?;
-        file.write_at(0, &SegmentHeader::new(dataset, first_lsn).encode())?;
+        file.write_at(0, &SegmentHeader::new(dataset, first_lsn, tag).encode())?;
         file.sync_data()?;
         dir.sync_dir()?;
-        Ok(file)
+        Ok((file, tag))
     }
 
     /// The dataset this journal belongs to.
@@ -678,7 +697,14 @@ impl<D: JournalDir> Journal<D> {
         }
         if kind == 0 || payload.len() > MAX_PAYLOAD {
             let mut scratch = Vec::new();
-            encode_record(Lsn::new(1), Lsn::ZERO, kind, payload, &mut scratch)?;
+            encode_record(
+                SegmentTag::NONE,
+                Lsn::new(1),
+                Lsn::ZERO,
+                kind,
+                payload,
+                &mut scratch,
+            )?;
         }
         let lsn = self
             .last_lsn
@@ -690,7 +716,8 @@ impl<D: JournalDir> Journal<D> {
         }
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
-        encode_record(lsn, self.durable_lsn, kind, payload, &mut buf)?;
+        let tag = self.active_tag.unwrap_or(SegmentTag::NONE);
+        encode_record(tag, lsn, self.durable_lsn, kind, payload, &mut buf)?;
         let written = self.active.write_at(self.active_len, &buf);
         self.buf = buf;
         if let Err(e) = written {
@@ -702,10 +729,13 @@ impl<D: JournalDir> Journal<D> {
         Ok(lsn)
     }
 
-    /// Whether appending a payload of `payload_len` bytes would roll to a new segment.
+    /// Whether appending a payload of `payload_len` bytes would roll to a new segment. A segment
+    /// of a version without a tag is left as soon as it holds a record.
     pub(crate) fn would_roll(&self, payload_len: usize) -> bool {
         let len = to_u64(RECORD_HEADER_LEN + payload_len);
-        self.active_records > 0 && self.active_len.saturating_add(len) > self.options.segment_bytes
+        self.active_records > 0
+            && (self.active_tag.is_none()
+                || self.active_len.saturating_add(len) > self.options.segment_bytes)
     }
 
     /// Seals the active segment and starts a new one whose first record is `first`.
@@ -715,8 +745,9 @@ impl<D: JournalDir> Journal<D> {
         }
         self.durable_lsn = self.last_lsn;
         match Self::create_segment(&self.dir, self.dataset, first) {
-            Ok(file) => {
+            Ok((file, tag)) => {
                 self.active = file;
+                self.active_tag = Some(tag);
                 self.active_len = to_u64(SEGMENT_HEADER_LEN);
                 self.active_records = 0;
                 self.segments.push(Segment {
@@ -798,6 +829,7 @@ impl<D: JournalDir> Journal<D> {
             journal: self,
             from,
             segment: start,
+            tag: SegmentTag::NONE,
             bytes: Vec::new(),
             pos: 0,
             expected: Lsn::ZERO,

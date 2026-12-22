@@ -13,16 +13,18 @@
 
 use libfuzzer_sys::fuzz_target;
 use nerofs_core::id::{DatasetId, Lsn};
-use nerofs_journal::format::{SegmentHeader, decode_record, encode_record};
+use nerofs_journal::format::{SEGMENT_HEADER_LEN, SegmentHeader, SegmentTag, decode_record, encode_record};
 use nerofs_journal::journal::segment_name;
 use nerofs_journal::sim::SimDir;
 use nerofs_journal::{Journal, JournalOptions};
 
 const DATASET: DatasetId = DatasetId::from_bytes([0x95; 16]);
 
+const TAG: SegmentTag = SegmentTag::from_bytes([1, 2, 3, 4, 5, 6, 7, 8]);
+
 fuzz_target!(|data: &[u8]| {
     let _ = SegmentHeader::decode(data);
-    let _ = decode_record(data);
+    let _ = decode_record(TAG, data);
 
     let Some((&mode, body)) = data.split_first() else {
         return;
@@ -30,8 +32,8 @@ fuzz_target!(|data: &[u8]| {
     let applied = Lsn::new(u64::from(mode & 0x07));
 
     let bytes = if mode & 0x80 != 0 {
-        // Structured multi-record v2 segment with an optional bit flip to hit B-P2-01 witness scan.
-        let mut seg = SegmentHeader::new(DATASET, Lsn::new(1)).encode().to_vec();
+        // Structured multi-record segment with an optional bit flip to hit B-P2-01 witness scan.
+        let mut seg = SegmentHeader::new(DATASET, Lsn::new(1), TAG).encode().to_vec();
         let count = 1 + usize::from((mode >> 3) & 0x07);
         let mut durable = Lsn::ZERO;
         for i in 1..=count {
@@ -43,20 +45,20 @@ fuzz_target!(|data: &[u8]| {
             };
             let slice_len = body.len().min(32);
             let payload = &body[..slice_len];
-            if encode_record(lsn, kd, 1, payload, &mut seg).is_err() {
+            if encode_record(TAG, lsn, kd, 1, payload, &mut seg).is_err() {
                 return;
             }
             if i % 2 == 0 {
                 durable = lsn;
             }
         }
-        if seg.len() > 64 && !body.is_empty() {
-            let flip_at = 64 + (usize::from(body[0]) % (seg.len() - 64));
+        if seg.len() > SEGMENT_HEADER_LEN && !body.is_empty() {
+            let flip_at = SEGMENT_HEADER_LEN + (usize::from(body[0]) % (seg.len() - SEGMENT_HEADER_LEN));
             seg[flip_at] ^= 0x01;
         }
         seg
     } else {
-        let mut seg = SegmentHeader::new(DATASET, Lsn::new(1)).encode().to_vec();
+        let mut seg = SegmentHeader::new(DATASET, Lsn::new(1), TAG).encode().to_vec();
         seg.extend_from_slice(body);
         seg
     };
