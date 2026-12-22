@@ -25,7 +25,16 @@ only, or merge history whose content was already in it.
 | Fuzz `vfs_record_v2_decode`, 62 s | 771,856 runs, no crash |
 | Fuzz `schema_v2_value`, 62 s | 7,665,012 runs, no crash |
 
-The brief asks for 10,000 cases of 400 operations; 2,000 were run here.
+Different from the brief (§8, items 3 and 5):
+
+- The brief asks for 10,000 model cases of 400 operations; 2,000 were run here. The lab run below does all.
+- The brief asks for 1,000 crash points for each new record kind. Setting and removing a limit had 480 together
+  here. The lab run below gives 1,000 for each.
+- The brief asks for the model runs on each plane. The model and the crash sweep run on the native plane only,
+  on simulated storage, in part encrypted. On the object plane, `quota_gc_sigkill_1000_cycles_on_ext4` and
+  targeted tests check the counters. Usage is computed from metadata, which is the same on both planes.
+
+The results of the small file system tests and of the fuzz targets were read from the terminal; no log was kept.
 
 ### Lab run
 
@@ -41,8 +50,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
 cargo test -p nerofs-storage --features s3 --locked
-cargo test -p nerofs-storage --features io-uring --locked
-cargo test -p nerofs-vfs --features io-uring --lib vfs::tests::real --locked
+NEROFS_TEST_BACKEND=uring cargo test -p nerofs-storage --features io-uring --locked
+NEROFS_VFS_IO_BACKEND=uring cargo test -p nerofs-vfs --features io-uring --lib vfs::tests::real --locked
 for s in scripts/check-*.sh; do bash "$s" || echo "FAILED $s"; done
 cargo deny check && (cd fuzz && cargo deny check)
 
@@ -51,7 +60,7 @@ Q=vfs::tests::wp25a_limits
 NEROFS_VFS_SMALL_FS_DIR=/mnt/nerofs-small NEROFS_VFS_FEW_FILES_DIR=/mnt/nerofs-few \
   $L -- --nocapture --test-threads=1 a_full_file_system each_store_may removed_metadata large_rows_in
 NEROFS_VFS_QUOTA_CRASH_POINTS=10000 $L -- --nocapture --exact $Q::quota_recount_after_crash_t_c1
-NEROFS_VFS_QUOTA_ADMIN_ROUNDS=120 $L -- --nocapture --exact $Q::quota_admin_crash_points
+NEROFS_VFS_QUOTA_ADMIN_ROUNDS=500 $L -- --nocapture --exact $Q::quota_admin_crash_points
 NEROFS_VFS_QUOTA_MODEL_CASES=10000 NEROFS_VFS_QUOTA_MODEL_OPS=400 \
   $L -- --nocapture --exact $Q::random_operations_under_limits_agree_with_the_model
 # On ext4: a directory on the disk to test.
@@ -66,7 +75,7 @@ for t in quota_record vfs_record_v2_decode schema_v2_value; do
 done
 ```
 
-Create `$HOME/kill` first. The small file systems must be empty before each run and are empty after it.
+Create `$HOME/kill` first. Keep the output of every command in a log that starts with the commit. The small file systems must be empty before each run and are empty after it.
 Unmount both at the end. Three server tests failed in an earlier container only, so look at them:
 `nfs_listeners_open_the_datasets_and_close_them_on_sigterm`,
 `the_default_configuration_serves_nothing_and_exits_zero_on_sigterm`,

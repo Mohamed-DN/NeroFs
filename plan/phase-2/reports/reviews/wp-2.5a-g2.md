@@ -67,3 +67,13 @@
 - Large metadata rows stay refused after a full metadata disk until the dataset is opened again.
 - The walk for reusable room runs under the mutation lock; its cost is measured in WP-2.6.
 - Shard directories are never removed.
+
+## Round 10 (`ed2f417`)
+
+Mergeable: 0 Critical, 0 Important, 3 Minor. W-1 is closed and its test fails without the fix. The merges of
+main bring nothing that breaks the quotas.
+
+- X-1 (Minor): the lab commands missed the crash points per record kind, and the report did not say that the
+  model runs on the native plane only. Corrected in the evidence report.
+- X-2 (Minor): the io_uring lab commands did not select the io_uring backend. Corrected.
+- X-3 (Minor): no log was kept of the fuzz and small file system runs. The lab run keeps them.
