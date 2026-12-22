@@ -131,6 +131,14 @@ impl DomainKeyStore for HeldKeyStore {
         })
     }
 
+    fn interrupted_epochs(&self) -> Vec<WekEpoch> {
+        self.store.interrupted_epochs().iter().copied().collect()
+    }
+
+    fn reopen(&mut self) -> Result<()> {
+        self.store.reopen(&*self.holder)
+    }
+
     fn retry_destroy(&mut self) -> Result<HolderAnswer> {
         let outcomes = self.store.destroy_retired_weks(&*self.holder)?;
         Ok(self.answer(&outcomes))
@@ -214,6 +222,73 @@ mod tests {
             survivor.secret()
         ));
         assert!(same(keys.dataset_key().unwrap().secret(), dataset.secret()));
+        keys.reopen().unwrap();
+        assert_eq!(keys.status(DOM_A), DomainKeyStatus::Destroyed);
+    }
+
+    /// A holder that dies in the middle of the first roll: it creates the epoch, then fails once.
+    struct DiesOnce(MemoryKeyHolder, std::sync::atomic::AtomicU32);
+
+    impl DiesOnce {
+        fn dying(&self) -> Result<()> {
+            let left = &self.1;
+            if left.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Ok(());
+            }
+            left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Err(nerofs_core::Error::new(ErrorKind::Io, "injected failure"))
+        }
+    }
+
+    impl KeyHolder for DiesOnce {
+        fn capabilities(&self) -> crate::KeyHolderCaps {
+            self.0.capabilities()
+        }
+        fn create_wek(&self, ds: DatasetId, epoch: WekEpoch, rng: &mut dyn Rng) -> Result<()> {
+            self.0.create_wek(ds, epoch, rng)
+        }
+        fn wek_exists(&self, ds: DatasetId, epoch: WekEpoch) -> Result<bool> {
+            self.0.wek_exists(ds, epoch)
+        }
+        fn wrap(
+            &self,
+            ds: DatasetId,
+            epoch: WekEpoch,
+            aad: &[u8],
+            plaintext: &[u8],
+            rng: &mut dyn Rng,
+        ) -> Result<Vec<u8>> {
+            self.dying()?;
+            self.0.wrap(ds, epoch, aad, plaintext, rng)
+        }
+        fn unwrap(&self, ds: DatasetId, e: WekEpoch, aad: &[u8], w: &[u8]) -> Result<Vec<u8>> {
+            self.0.unwrap(ds, e, aad, w)
+        }
+        fn destroy_wek(&self, ds: DatasetId, e: WekEpoch) -> Result<crate::DestroyReceipt> {
+            self.dying()?;
+            self.0.destroy_wek(ds, e)
+        }
+    }
+
+    #[test]
+    fn an_interrupted_roll_is_visible_and_ends_with_confirm_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let holder = Arc::new(DiesOnce(MemoryKeyHolder::new(), 0.into()));
+        let mut keys = held(private_dir(tmp.path(), "keys"), Arc::clone(&holder) as _);
+        keys.create_domain(DOM_A).unwrap();
+        // One failure for the wrap, one for the cleanup.
+        holder.1.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(keys.roll().is_err());
+        let interrupted = keys.interrupted_epochs();
+        assert_eq!(interrupted, vec![WekEpoch::new(2)]);
+        keys.delete_domain_keys(&[DOM_A], Lsn::new(9), 77).unwrap();
+        keys.roll().unwrap();
+        keys.retry_destroy().unwrap();
+        assert_eq!(keys.status(DOM_A), DomainKeyStatus::KeysDeleted);
+        assert_eq!(keys.interrupted_epochs(), interrupted);
+        keys.confirm_live().unwrap();
+        assert_eq!(keys.status(DOM_A), DomainKeyStatus::Destroyed);
+        assert!(keys.interrupted_epochs().is_empty());
     }
 
     #[test]

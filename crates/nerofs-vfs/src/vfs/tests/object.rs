@@ -60,7 +60,7 @@ pub(super) fn make_crypto(seed: u64) -> Arc<DatasetCrypto> {
 
 pub(super) struct ObjStack {
     pub(super) engine: Arc<MemEngine>,
-    dir: SimDir,
+    pub(super) dir: SimDir,
     pub(super) pack_backend: SimObject,
     clock: Arc<ManualClock>,
     cap_bytes: u64,

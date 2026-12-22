@@ -231,10 +231,13 @@ impl<B: PackBackend> ObjectData<B> {
             .map_or_else(|| DomainId::from_bytes([0u8; 16]), |c| c.default_domain())
     }
 
-    fn default_epoch(&self) -> KeyEpoch {
+    /// The key epoch for new chunks of `domain`. Without a key the answer does not matter: sealing a
+    /// chunk then fails, while an edit that seals nothing still works.
+    fn write_epoch(&self, domain: DomainId) -> KeyEpoch {
         self.crypto
             .as_ref()
-            .map_or(KeyEpoch::INITIAL, |c| c.default_epoch())
+            .and_then(|c| c.write_epoch(domain).ok())
+            .unwrap_or(KeyEpoch::INITIAL)
     }
 
     fn is_live(st: &State, id: InodeId) -> bool {
@@ -510,7 +513,7 @@ impl<B: PackBackend> ObjectData<B> {
         pin_guards: &mut Vec<CarveHoldGuard>,
     ) -> Result<()> {
         let domain = m.domain_id;
-        let epoch = self.default_epoch();
+        let epoch = self.write_epoch(domain);
         match edit {
             PendingEdit::CreateEmpty { domain: new } => {
                 let domain = new.unwrap_or(domain);
@@ -1334,7 +1337,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 // manifest is lost and so is the domain: no key may be guessed for these bytes.
                 staged_res = Err(Error::new(
                     ErrorKind::Corrupt,
-                    "manifest missing for a live file of an encrypted dataset",
+                    format!("manifest missing for live file {ino} of an encrypted dataset"),
                 ));
                 break;
             }

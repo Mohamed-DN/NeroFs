@@ -77,3 +77,21 @@ Run in a cloud container, not on the lab VM, so this is **not** the G1/G3 gate:
 - Mutants by hand, first round: five, one of which survived until its test was strengthened. After the security review:
   eight (no MAC check, no rewrite at open, no rewrite before destroying, destroy or ignore an interrupted epoch, forget
   an unconfirmed one, no holder proof, absent counts as confirmed), all killed.
+
+## Part B, first slice (F5 and the key store interface)
+
+Reviewed: `717730d` and `30e1270`, as merged in `2fb3344`. Independent reviewer, own copy of the repository.
+Verdict: **approve**, no Critical or Important finding, seven Minor ones. All seven are fixed in the commit that
+adds this section; that commit itself was checked by its author only.
+
+| # | Finding | Fix |
+|---|---|---|
+| M1 | Chunks were sealed under the default key epoch, whatever epochs the domain had (not reachable yet) | `DatasetCrypto::write_epoch`: the newest registered epoch of the domain; tested with epoch 2 |
+| M2 | The limit of interrupted rolls was reported as a retryable error, and the trait did not show the state | `NotPermitted`; `DomainKeyStore::interrupted_epochs` |
+| M3 | One interrupted epoch that failed kept the retired ones from being tried | Both steps run, then the first error is returned |
+| M4 | Six mutants survived | Tests for each; all are killed, and so is one for M1 (seven run, cloud) |
+| M5 | Comments that claimed more than the code does; truncate, punch and the journal were not tested | Comments corrected, tests extended |
+| M6 | No way back from a failed commit through the trait | `reopen`, which keeps the directory lock |
+| M7 | The error for a lost manifest did not name the file | It names the inode |
+
+Open from M6: the hook between the commit of a roll and the destruction (brief §5.2) comes with the roll step.

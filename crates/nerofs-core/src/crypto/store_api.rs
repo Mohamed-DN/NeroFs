@@ -64,7 +64,8 @@ pub struct KeyRoll {
 /// The keys of one encrypted dataset, with the holder of its wrapping keys.
 ///
 /// Changes are durable when a method returns `Ok`. After an error from a change, the store may
-/// refuse every further change until it is opened again; it never destroys a key in that case.
+/// refuse every further change until [`Self::reopen`] succeeds. Whatever fails, no wrapping key is
+/// destroyed that the stored keys may still need.
 pub trait DomainKeyStore: Send {
     /// The dataset these keys belong to.
     fn dataset_id(&self) -> DatasetId;
@@ -94,7 +95,8 @@ pub trait DomainKeyStore: Send {
     /// # Errors
     ///
     /// [`crate::ErrorKind::AlreadyExists`] if the store has or had this domain,
-    /// [`crate::ErrorKind::InvalidArgument`] at the limit of domains, or holder and I/O errors.
+    /// [`crate::ErrorKind::InvalidArgument`] at the limit of domains, [`crate::ErrorKind::NoSpace`]
+    /// if the store file is full, or holder and I/O errors.
     fn create_domain(&mut self, domain: DomainId) -> Result<KeyEpoch>;
 
     /// Deletes the keys of `domains` and writes their tombstones. Returns the domains this call
@@ -125,9 +127,23 @@ pub trait DomainKeyStore: Send {
     ///
     /// # Errors
     ///
-    /// The roll did not take effect, or its commit is in doubt. A failure to destroy the old epochs
+    /// [`crate::ErrorKind::NotPermitted`] if too many rolls were interrupted: only
+    /// [`Self::confirm_live`] helps. Otherwise the roll did not take effect, or its commit is in
+    /// doubt. A failure to destroy the old epochs
     /// is not an error; it is in [`KeyRoll::answer`].
     fn roll(&mut self) -> Result<KeyRoll>;
+
+    /// Wrapping epochs of interrupted rolls. While one of them is before the current epoch, no key
+    /// deleted since is reported as destroyed, and only an administrator can end that, with
+    /// [`Self::confirm_live`].
+    fn interrupted_epochs(&self) -> Vec<WekEpoch>;
+
+    /// Reads the store again after a change failed, and accepts changes again.
+    ///
+    /// # Errors
+    ///
+    /// Holder and I/O errors; the store then still refuses changes.
+    fn reopen(&mut self) -> Result<()>;
 
     /// Asks the holder again for the confirmations that are missing.
     ///

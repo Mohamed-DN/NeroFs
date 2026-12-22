@@ -147,8 +147,8 @@ without xattrs or open handles, in an `Active` domain; at most 4 096 domains (T-
 key store **first**, then log `SET_DOMAIN`. A crash between the two leaves an unused key. It is reported, not
 deleted: after a metadata restore it may belong to a domain in a newer backup.
 
-- New children take the domain of their parent, as now. `DataStore::create_empty` gains the domain and its
-  key epoch, through `DataOp::Create` (F5). This comes first, with a test that opens the envelopes.
+- New children take the domain of their parent, as now. `DataStore::create_empty` gains the domain, through
+  `DataOp::Create` (F5); chunks are sealed under the newest registered key epoch of that domain. This comes first, with a test that opens the envelopes.
 - Renaming a domain root is allowed when source and target directory are in the domain that holds its
   entry (F8). Everything else stays `CrossDevice`.
 - `rmdir` of a domain root is refused with `NotPermitted`. Removing a directory must neither destroy a key
