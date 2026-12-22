@@ -299,7 +299,7 @@ in memory. At rest, two cases cannot be told apart from normal events with the c
   later record witnesses, looks exactly like a torn tail.
 - On an **unencrypted** journal, a record from another dataset with the same LSN and a valid CRC.
 
-Decision D1 (§13) settles how these are counted. They are always listed by number and seed.
+Provisional decision D1 (§13) counts them separately from the percentage. They are always listed by number and seed.
 
 ### 10.2 `T-K2`: 1 000 metadata page corruptions
 
@@ -375,10 +375,17 @@ F1 and F2 are the most serious. If this package is delayed, steps 2 and 3 can sh
 
 | # | Question | Recommendation | Status |
 |---|---|---|---|
-| D1 | How do the two at-rest journal cases of §10.1 count towards "100 % detected"? | Exclude them from the percentage and report them separately. The alternative for the tail is a durable watermark, at the price of an extra sync for each acknowledged batch. The dataset case would need a journal format change. | **Owner: open** (changes the reading of an approved threshold) |
+| D1 | How do the two at-rest journal cases of §10.1 count towards "100 % detected"? | Exclude them from the percentage and report them separately. The alternative for the tail is a durable watermark, at the price of an extra sync for each acknowledged batch. The dataset case would need a journal format change. | **Provisional, 2026-12-22**: recommendation adopted for planning; not an owner decision (see below) |
 | D2 | Check metadata integrity at every open? | Yes, subject to `T-B5` measured in WP-2.6 | Default |
 | D3 | Automatic repair? | On, with the circuit breaker of rule 7 | Default |
 | D4 | Remote deep scrub cadence? It downloads every object once per cycle, which some providers charge for. | 90 days, configurable, can be disabled | Default |
+
+**Effect of provisional D1 on `T-K1`.** The approved threshold says that 100 % of injected corruptions
+are detected. Under D1 the two at-rest journal cases of §10.1 leave both the numerator and the
+denominator, so "100 %" covers all other cases, and the 10 000 journal cases are counted without
+them. `reports/e2-corruption.md` states this next to the percentage and lists the excluded cases by
+count and seed. The owner has not approved this reading and can change it. Confirm it with the owner
+before implementation starts, and record the answer in `DECISIONS.md` through the integrator.
 
 ## 14. Coordination and follow-ups
 
