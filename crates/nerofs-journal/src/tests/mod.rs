@@ -13,6 +13,8 @@
 
 mod basic;
 mod crash;
+#[cfg(target_os = "linux")]
+mod error_writes;
 mod failure;
 #[cfg(unix)]
 mod kill;
