@@ -140,6 +140,11 @@ pub const KIND_ERASE_CANCEL: u16 = 0x0162;
 pub const KIND_ERASE: u16 = 0x0163;
 /// A later step of a sealed erase.
 pub const KIND_ERASE_PROGRESS: u16 = 0x0164;
+
+/// Whether a record of this kind can change the domain table.
+pub(crate) const fn changes_domains(kind: u16) -> bool {
+    kind == KIND_INIT || (kind >= KIND_SET_DOMAIN && kind <= KIND_ERASE_PROGRESS)
+}
 /// Reserved kind range for WP-2.2a/2.2b (remote tier, GC).
 pub const KIND_WP22_START: u16 = 0x0170;
 /// End of WP-2.2a/2.2b kind range.

@@ -5,11 +5,12 @@
 //! WP-2.5d tests: requesting, cancelling and sealing an erase, and what clients see from the seal on
 //! (brief §5.2).
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nerofs_core::crypto::DomainKeyStore;
 use nerofs_core::durability::Durability;
-use nerofs_core::id::{DomainId, InodeId, Lsn};
+use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::principal::{AccessFlags, AccessMask};
 use nerofs_core::rand::SeededRng;
 use nerofs_core::{Error, ErrorKind, Result};
@@ -17,15 +18,16 @@ use nerofs_metadata::acl::{AceMask, Acl};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::{EraseJob, EraseState};
 use nerofs_metadata::schema::{
-    DomainState, SemanticProfile, UNICODE_CASEFOLD_VERSION, XattrNamespace, format_key, orphan_key,
+    DomainState, SemanticProfile, UNICODE_CASEFOLD_VERSION, XattrNamespace, checkpoint_key,
+    decode_data_lsn, format_key, orphan_key,
 };
 
 use super::object::ObjVfs;
-use super::sim_keys::DEFAULT;
+use super::sim_keys::{DEFAULT, Fault};
 use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file, root};
 use crate::record::Record;
 use crate::state::{LockOwner, OpenId, ProtocolKind, ShareAccess, ShareMode};
-use crate::vfs::{EraseOptions, SetAttr, SetXattrFlags, SpecialFileKind};
+use crate::vfs::{EraseOptions, EraseProgress, SetAttr, SetXattrFlags, SpecialFileKind};
 
 const ROOT: InodeId = InodeId::ROOT;
 const USER: XattrNamespace = XattrNamespace::User;
@@ -45,10 +47,9 @@ fn open_handle(v: &ObjVfs, ino: InodeId) -> Result<OpenId> {
 /// Requests the erase of `domain` without delay and seals it.
 fn seal(v: &ObjVfs, domain: DomainId) -> EraseJob {
     let job = v.request_erase(&admin(), domain, now()).unwrap();
-    let progress = v.advance_erases().unwrap();
-    let sealed = progress.moved.iter().find(|j| j.id == job.id).unwrap();
-    assert_eq!(sealed.state, EraseState::Sealed);
-    sealed.clone()
+    let sealed = v.seal_erase(job.id).unwrap().unwrap();
+    assert_eq!((sealed.id, sealed.state), (job.id, EraseState::Sealed));
+    sealed
 }
 
 fn state_of(v: &ObjVfs, domain: DomainId) -> DomainState {
@@ -195,9 +196,7 @@ fn a_sealed_domain_is_out_of_reach() {
             put_file(&v, t.sub, b"late", b"still accepted");
             let handle = open_handle(&v, t.file).unwrap();
 
-            let progress = v.advance_erases().unwrap();
-            assert_eq!(progress.moved.len(), 1);
-            let sealed = &progress.moved[0];
+            let sealed = &v.seal_erase(job.id).unwrap().unwrap();
             let mut both = vec![t.domain, t.nested];
             both.sort_unstable();
             assert_eq!((sealed.id, &sealed.domains), (job.id, &both));
@@ -210,7 +209,7 @@ fn a_sealed_domain_is_out_of_reach() {
             v.close_handle(handle).unwrap();
             // The name is free again.
             let again = mkdir(&v, ROOT, b"secret");
-            assert_eq!(v.advance_erases().unwrap().moved, []);
+            assert_eq!(v.seal_erase(job.id).unwrap(), None);
 
             if applied {
                 v.checkpoint().unwrap();
@@ -479,4 +478,243 @@ fn a_read_only_open_honours_an_unapplied_seal() {
     let request = v.request_erase(&admin(), DEFAULT, now());
     assert_eq!(kind(request), ErrorKind::ReadOnly);
     assert_eq!(kind(v.advance_erases()), ErrorKind::ReadOnly);
+}
+
+/// The keys go only once no replay can need them, and stay gone. The rest of the dataset, and what
+/// the erase left of its own, survives every kind of restart.
+#[test]
+fn keys_are_deleted_after_a_checkpoint_past_the_seal() {
+    for crash in [None, Some(false), Some(true)] {
+        let mut s = Setup::new(0x25D_0301);
+        let v = s.open();
+        let t = tree(&v);
+        let open = put_file(&v, ROOT, b"open", b"public");
+        let crypto = v.inner.crypto.clone().unwrap();
+        let held = Arc::downgrade(&crypto.domain_subkeys(t.domain, KeyEpoch::INITIAL).unwrap());
+        let floor = Arc::new(Mutex::new(None));
+        let (engine, seen) = (Arc::clone(&s.s.engine), Arc::clone(&floor));
+        s.keys.on_delete(move || {
+            let raw = engine.read().unwrap().get(&checkpoint_key()).unwrap();
+            *seen.lock().unwrap() = Some(decode_data_lsn(&raw.unwrap()).unwrap());
+        });
+
+        let asked = v.request_erase(&admin(), t.domain, now()).unwrap();
+        let progress = v.advance_erases().unwrap();
+        assert_eq!((progress.moved.len(), progress.failed.len()), (1, 0));
+        let job = &progress.moved[0];
+        assert_eq!((job.id, job.state), (asked.id, EraseState::KeysDeleted));
+        assert!(floor.lock().unwrap().unwrap() >= job.seal_lsn);
+        let mut both = vec![t.domain, t.nested];
+        both.sort_unstable();
+        let dead = s.keys.tombstones();
+        assert_eq!(dead.iter().map(|d| d.domain).collect::<Vec<_>>(), both);
+        assert!(dead.iter().all(|d| d.erase_lsn == job.seal_lsn));
+        assert!(held.upgrade().is_none(), "the key is still in memory");
+        assert_out_of_reach(&v, &t);
+        assert_eq!(v.advance_erases().unwrap(), EraseProgress::default());
+
+        match crash {
+            None => v.close().unwrap(),
+            Some(power) => {
+                drop(v);
+                s.s.crash(power, &mut SeededRng::new(6));
+            }
+        }
+        let v = s.open();
+        assert_eq!(v.list_erases().unwrap(), std::slice::from_ref(job));
+        for d in both {
+            assert_eq!(state_of(&v, d), DomainState::KeysDeleted);
+        }
+        assert_out_of_reach(&v, &t);
+        assert_eq!(v.read(&root(), open, 0, 100).unwrap(), b"public");
+        put_file(&v, ROOT, b"after", b"goes on");
+        v.checkpoint().unwrap();
+        v.close().unwrap();
+    }
+}
+
+/// A key store that refuses holds up its job and no other, and the job does not claim more than what
+/// happened.
+#[test]
+fn a_failing_key_store_delays_the_job() {
+    for fault in [Fault::Refused, Fault::InDoubt] {
+        let s = Setup::new(0x25D_0310);
+        let v = s.open();
+        let t = tree(&v);
+        let other = mkdir(&v, ROOT, b"other");
+        let other = v.set_directory_domain(&admin(), other).unwrap();
+        let job = v.request_erase(&admin(), t.domain, now()).unwrap();
+        let second = v.request_erase(&admin(), other, now()).unwrap();
+        s.keys.fail_next_delete(fault);
+
+        let progress = v.advance_erases().unwrap();
+        let failed: Vec<_> = progress.failed.iter().map(|f| (f.id, f.kind)).collect();
+        assert_eq!(failed, [(job.id, ErrorKind::Io)]);
+        let moved: Vec<_> = progress.moved.iter().map(|j| (j.id, j.state)).collect();
+        assert_eq!(
+            moved,
+            [
+                (job.id, EraseState::Sealed),
+                (second.id, EraseState::KeysDeleted)
+            ]
+        );
+        assert_eq!(state_of(&v, t.domain), DomainState::Sealed);
+        assert_out_of_reach(&v, &t);
+
+        let progress = v.advance_erases().unwrap();
+        assert_eq!(progress.failed, []);
+        assert_eq!(progress.moved.len(), 1);
+        assert_eq!(state_of(&v, t.domain), DomainState::KeysDeleted);
+        v.close().unwrap();
+        s.open().close().unwrap();
+    }
+}
+
+/// A crash after the key store deleted the keys and before the journal says so.
+#[test]
+fn an_interrupted_deletion_is_finished() {
+    for power in [false, true] {
+        let mut s = Setup::new(0x25D_0320);
+        let v = s.open();
+        let t = tree(&v);
+        s.keys.fail_next_delete(Fault::InDoubt);
+        v.request_erase(&admin(), t.domain, now()).unwrap();
+        assert_eq!(v.advance_erases().unwrap().failed.len(), 1);
+        drop(v);
+        s.s.crash(power, &mut SeededRng::new(7));
+
+        let v = s.open();
+        assert_eq!(state_of(&v, t.domain), DomainState::Sealed);
+        assert_out_of_reach(&v, &t);
+        assert_eq!(v.advance_erases().unwrap().moved.len(), 1);
+        assert_eq!(state_of(&v, t.nested), DomainState::KeysDeleted);
+        v.close().unwrap();
+    }
+}
+
+/// The erase of the whole dataset can go on after a restart, without the key of its domain.
+#[test]
+fn a_dataset_erase_goes_on_after_a_restart() {
+    let s = Setup::new(0x25D_0330);
+    let v = s.open();
+    let t = tree(&v);
+    seal(&v, DEFAULT);
+    v.close().unwrap();
+    let v = s.open();
+    assert_eq!(v.advance_erases().unwrap().moved.len(), 1);
+    v.close().unwrap();
+    assert_eq!(s.keys.live_domains(), []);
+    let v = s.open();
+    assert_eq!(state_of(&v, DEFAULT), DomainState::KeysDeleted);
+    assert_out_of_reach(&v, &t);
+    assert_eq!(kind(v.getattr(ROOT)), ErrorKind::Stale);
+    v.close().unwrap();
+}
+
+/// A key store and metadata that do not belong together: the open refuses before it writes, whether
+/// the metadata is in the engine or still in the journal.
+#[test]
+fn a_foreign_key_store_is_refused() {
+    let refused = |s: &Setup, what: &str| {
+        let before = s.s.engine.read().unwrap().applied_lsn().unwrap();
+        let e = s.try_open().map(drop).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidConfig, "{what}: {e}");
+        assert!(e.to_string().contains(what), "{what}: {e}");
+        let after = s.s.engine.read().unwrap().applied_lsn().unwrap();
+        assert_eq!(before, after);
+    };
+    for applied in [false, true] {
+        let setup = |seed| {
+            let s = Setup::new(seed);
+            let v = s.open();
+            let t = tree(&v);
+            (s, v, t)
+        };
+        let end = |v: ObjVfs| {
+            if applied {
+                v.close().unwrap();
+            } else {
+                drop(v);
+            }
+        };
+        // Erased in the key store, live in the metadata: an old backup, or a copy.
+        let (s, v, t) = setup(0x25D_0340);
+        end(v);
+        s.keys
+            .clone()
+            .delete_domain_keys(&[t.nested], Lsn::new(5), 1)
+            .unwrap();
+        refused(&s, "the metadata shows as live");
+        refused(&s, &t.nested.to_string());
+
+        // The other way round: an old key store, which would bring erased data back.
+        let (s, v, t) = setup(0x25D_0341);
+        v.request_erase(&admin(), t.domain, now()).unwrap();
+        v.advance_erases().unwrap();
+        end(v);
+        s.keys.undo_delete(t.nested);
+        refused(&s, "older than the metadata");
+
+        // A copy of the key store from before the domain was created.
+        let (s, v, t) = setup(0x25D_0342);
+        end(v);
+        s.keys.forget(t.domain);
+        refused(&s, "never had the key");
+    }
+}
+
+#[test]
+fn erase_domains_need_the_key_store_at_open() {
+    let s = Setup::new(0x25D_0350);
+    let v = s.open();
+    v.close().unwrap();
+    let without = || s.s.open_with_keys(Some(s.keys.crypto()), None, u64::MAX);
+    let (v, _) = without().unwrap();
+    v.close().unwrap();
+    let v = s.open();
+    tree(&v);
+    v.close().unwrap();
+    assert_eq!(
+        without().map(drop).unwrap_err().kind(),
+        ErrorKind::InvalidConfig
+    );
+}
+
+/// A crash between the key and the record of a new domain. The key is useless, not a reason to
+/// refuse the dataset.
+#[test]
+fn an_unused_key_is_accepted() {
+    let s = Setup::new(0x25D_0360);
+    let v = s.open();
+    put_file(&v, ROOT, b"f", b"x");
+    v.close().unwrap();
+    let unused = DomainId::from_bytes([0x77; 16]);
+    s.keys.clone().create_domain(unused).unwrap();
+    let v = s.open();
+    assert_eq!(v.list_domains().unwrap().len(), 1);
+    v.close().unwrap();
+}
+
+/// Key material that the caller read before the deletion does not get in through the open.
+#[test]
+fn an_outdated_key_context_loses_the_deleted_keys() {
+    let s = Setup::new(0x25D_0370);
+    let v = s.open();
+    let t = tree(&v);
+    let outdated = s.keys.crypto();
+    v.request_erase(&admin(), t.domain, now()).unwrap();
+    v.advance_erases().unwrap();
+    v.close().unwrap();
+    let store = Some(s.keys.handle());
+    let opened =
+        s.s.open_with_keys(Some(Arc::clone(&outdated)), store, u64::MAX);
+    let (v, _) = opened.unwrap();
+    for domain in [t.domain, t.nested] {
+        let key = outdated.domain_subkeys(domain, KeyEpoch::INITIAL);
+        assert_eq!(
+            key.map(drop).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+    v.close().unwrap();
 }

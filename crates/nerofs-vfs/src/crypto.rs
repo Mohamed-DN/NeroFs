@@ -12,7 +12,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 
 use nerofs_core::crypto::{
-    DatasetKey, DatasetSubkeys, DomainKey, DomainSubkeys, derive_dataset_subkeys,
+    DatasetKey, DatasetSubkeys, DomainKey, DomainKeyStore, DomainSubkeys, derive_dataset_subkeys,
     derive_domain_subkeys,
 };
 use nerofs_core::id::{DatasetId, DomainId, KeyEpoch};
@@ -79,6 +79,46 @@ impl DatasetCrypto {
                 live: map,
                 sealed: BTreeSet::new(),
                 erased: BTreeSet::new(),
+            }),
+            rng: Mutex::new(rng),
+        })
+    }
+
+    /// The context for everything `store` holds: a key for each live domain, and every domain with a
+    /// tombstone marked as erased. The domain of the dataset may be erased too, so that such an erase
+    /// can be finished after a restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] if the store does not know `default_domain`; key holder
+    /// and derivation errors.
+    pub fn from_key_store(
+        store: &dyn DomainKeyStore,
+        default_domain: DomainId,
+        rng: Box<dyn Rng>,
+    ) -> Result<Self> {
+        let dataset_id = store.dataset_id();
+        let mut live = BTreeMap::new();
+        for (domain, epoch) in store.live_domains() {
+            let subkeys = derive_domain_subkeys(&store.domain_key(domain)?, domain, epoch)?;
+            live.insert((domain, epoch), Arc::new(subkeys));
+        }
+        let erased: BTreeSet<DomainId> = store.tombstones().iter().map(|t| t.domain).collect();
+        if !erased.contains(&default_domain) && !live.keys().any(|(d, _)| *d == default_domain) {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "the key store does not know the domain of the dataset",
+            ));
+        }
+        Ok(Self {
+            dataset_id,
+            default_domain,
+            default_epoch: KeyEpoch::INITIAL,
+            dataset_subkeys: derive_dataset_subkeys(&store.dataset_key()?, dataset_id)?,
+            domains: RwLock::new(DomainKeys {
+                live,
+                sealed: BTreeSet::new(),
+                erased,
             }),
             rng: Mutex::new(rng),
         })

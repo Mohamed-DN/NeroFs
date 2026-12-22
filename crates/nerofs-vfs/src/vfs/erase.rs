@@ -11,7 +11,7 @@
 //! A domain is created in two steps, the key first and then the journal record. A crash between
 //! them leaves a key that nothing uses, never a directory without its key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -20,12 +20,16 @@ use nerofs_core::crypto::DomainKeyStore;
 use nerofs_core::id::{DomainId, InodeId, Lsn};
 use nerofs_core::principal::Principal;
 use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_journal::Record as JournalRecord;
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::erase::{
     DEFAULT_ERASE_DELAY_NS, EraseAction, EraseJob, EraseState, MAX_ERASE_DOMAINS,
 };
-use nerofs_metadata::schema::{DomainKind, DomainRecord, DomainState, FileType, InodeRecord};
+use nerofs_metadata::schema::{
+    DomainKind, DomainRecord, DomainState, FileType, FormatRecord, INCOMPAT_ERASE_DOMAINS,
+    InodeRecord, carved_key, checkpoint_key, decode_carved_lsn, decode_data_lsn,
+};
 
 use super::ops::{bump, corrupt, dir_inode, named_inode, touch_dir};
 use super::overlay::{
@@ -35,7 +39,7 @@ use super::overlay::{
 use super::{Vfs, poisoned};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
-use crate::record::{EraseSeal, EraseStep, Record, Removal, SetDomain};
+use crate::record::{self, EraseSeal, EraseStep, Record, Removal, SetDomain};
 
 /// The key store of a dataset, shared between the [`Vfs`] and its owner.
 #[derive(Clone)]
@@ -119,11 +123,24 @@ impl Default for EraseOptions {
     }
 }
 
+/// A step that the key store or its key holder refused. The job stays where it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EraseFailure {
+    /// The job.
+    pub id: Lsn,
+    /// Kind of the error.
+    pub kind: ErrorKind,
+    /// Its message. Never holds key material.
+    pub message: String,
+}
+
 /// What one call of [`Vfs::advance_erases`] did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EraseProgress {
     /// The jobs that moved, in their new state.
     pub moved: Vec<EraseJob>,
+    /// The jobs that could not take a step that is due.
+    pub failed: Vec<EraseFailure>,
     /// When the next step is due, in nanoseconds since the Unix epoch, if one is planned.
     pub next_at_ns: Option<u64>,
 }
@@ -178,6 +195,87 @@ fn rows_after<R: ReadTxn>(
             })
         })
         .collect()
+}
+
+/// Compares the key store with the domain table as recovery will leave it (brief §5.5): the rows of
+/// the engine and those that `records`, the journal after them, still bring. Reads only, and runs
+/// before the open writes anything.
+///
+/// # Errors
+///
+/// `InvalidConfig` if the two do not belong together.
+pub(super) fn check_key_store(
+    store: &dyn DomainKeyStore,
+    crypto: &DatasetCrypto,
+    table: Vec<(DomainId, DomainRecord)>,
+    records: impl Iterator<Item = Result<JournalRecord>>,
+) -> Result<()> {
+    let mut states: BTreeMap<DomainId, DomainState> = table
+        .into_iter()
+        .map(|(domain, row)| (domain, row.state))
+        .collect();
+    for record in records {
+        let record = record?;
+        if !record::changes_domains(record.kind) {
+            continue;
+        }
+        match record::decode(record.kind, &record.payload, record.lsn, Some(crypto))? {
+            Record::Init { format, .. } => {
+                states.insert(format.default_domain, DomainState::Active);
+            }
+            Record::SetDomain(set) => {
+                states.insert(set.inode.domain_id, set.row.state);
+            }
+            Record::EraseRequest(step)
+            | Record::EraseCancel(step)
+            | Record::EraseProgress(step)
+            | Record::Erase(EraseSeal { step, .. }) => {
+                let domains = step.job.covered_domains().iter().copied();
+                states.extend(domains.zip(step.rows.iter().map(|row| row.state)));
+            }
+            _ => {}
+        }
+    }
+    let live: BTreeSet<DomainId> = store.live_domains().iter().map(|(d, _)| *d).collect();
+    let dead: BTreeSet<DomainId> = store.tombstones().iter().map(|t| t.domain).collect();
+    if states.is_empty() {
+        // A new dataset. It starts with the domain of the dataset.
+        states.insert(crypto.default_domain(), DomainState::Active);
+    }
+    for (domain, state) in &states {
+        let problem = if live.contains(domain) {
+            // A seal comes before the deletion, so a sealed domain may have its key.
+            if matches!(
+                state,
+                DomainState::Active | DomainState::Requested | DomainState::Sealed
+            ) {
+                continue;
+            }
+            "the key store still has the key of an erased domain: it is older than the metadata"
+        } else if !dead.contains(domain) {
+            "the key store has never had the key of a domain: it is not the one of this dataset"
+        } else if state.is_sealed() {
+            continue;
+        } else {
+            "the key store has erased a domain that the metadata shows as live: the metadata is \
+             older, or the key store is not the one of this dataset"
+        };
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!("{problem} (domain {domain})"),
+        ));
+    }
+    // A crash between the two steps of a new domain leaves such a key. It opens nothing.
+    for domain in live.iter().filter(|d| !states.contains_key(d)) {
+        tracing::warn!(%domain, "the key store has a key that no directory uses");
+    }
+    // The key store decides: nothing uses a key that it has deleted.
+    crypto.erase_domain_keys(&dead.into_iter().collect::<Vec<_>>())
+}
+
+/// Whether the dataset has erase domains, which only its key store can vouch for.
+pub(super) fn needs_key_store(format: &FormatRecord) -> bool {
+    format.stamp.incompat & INCOMPAT_ERASE_DOMAINS != 0
 }
 
 /// Whether directory `dir` with the row `inode` is where its domain begins.
@@ -400,7 +498,8 @@ where
     }
 
     /// Takes every step that is due. The caller repeats this at [`EraseProgress::next_at_ns`]. A crash
-    /// at any point is harmless: the next call continues.
+    /// at any point is harmless: the next call continues. A job that the key store holds up does not
+    /// stop the others.
     ///
     /// # Errors
     ///
@@ -414,26 +513,90 @@ where
             .map_err(|_| poisoned("erase"))?;
         self.inner.failures.check_mutable()?;
         let mut progress = EraseProgress::default();
-        for job in self.list_erases()? {
-            // Only the first step is wired so far: a sealed job stays where it is.
-            if job.state != EraseState::Requested {
-                continue;
-            }
-            match job.next_action(self.now_ns(), 0, false) {
-                EraseAction::Seal => progress.moved.extend(self.seal_erase(job.id)?),
-                EraseAction::WaitUntil(at) => {
-                    let next = progress.next_at_ns.map_or(at, |next| next.min(at));
-                    progress.next_at_ns = Some(next);
+        for mut job in self.list_erases()? {
+            let before = job.state;
+            loop {
+                match job.next_action(self.now_ns(), 0, false) {
+                    EraseAction::Seal => match self.seal_erase(job.id)? {
+                        Some(sealed) => job = sealed,
+                        None => break,
+                    },
+                    EraseAction::DeleteKeys => match self.delete_keys(&job)? {
+                        Ok(deleted) => job = deleted,
+                        Err(e) => {
+                            progress.failed.push(EraseFailure {
+                                id: job.id,
+                                kind: e.kind(),
+                                message: e.message().to_owned(),
+                            });
+                            break;
+                        }
+                    },
+                    EraseAction::WaitUntil(at) => {
+                        let next = progress.next_at_ns.map_or(at, |next| next.min(at));
+                        progress.next_at_ns = Some(next);
+                        break;
+                    }
+                    // Not wired yet: a job whose keys are deleted stays where it is.
+                    _ => break,
                 }
-                _ => {}
+            }
+            if job.state != before {
+                progress.moved.push(job);
             }
         }
         Ok(progress)
     }
 
+    /// Deletes the keys of the sealed `job` from the key store and from memory. The inner error is
+    /// one of the key store: the job then waits for the next call. The outer one is of the dataset.
+    fn delete_keys(&self, job: &EraseJob) -> Result<Result<EraseJob>> {
+        let (crypto, store) = self.domain_keys()?;
+        // Recovery decodes every record after the last checkpoint. None of these may need the keys.
+        if self.replay_floor()? < job.seal_lsn {
+            self.run_checkpoint(true)?;
+            if self.replay_floor()? < job.seal_lsn {
+                return Err(corrupt("a checkpoint does not cover the seal of an erase"));
+            }
+        }
+        let deleted = store.lock().and_then(|mut store| {
+            if store.needs_reopen() {
+                store.reopen()?;
+            }
+            store.delete_domain_keys(&job.domains, job.seal_lsn, self.now_ns())
+        });
+        if let Err(e) = deleted {
+            return Ok(Err(e));
+        }
+        crypto.erase_domain_keys(&job.domains)?;
+        let job = {
+            let lock = self.begin()?;
+            let step = self.with_view(|v| {
+                let job = job.keys_deleted(self.now_ns())?;
+                let rows = rows_after(v, &job, Some(crypto))?;
+                Ok(EraseStep { job, rows })
+            })?;
+            let job = step.job.clone();
+            self.log(&lock, Record::EraseProgress(step))?;
+            job
+        };
+        self.make_durable()?;
+        Ok(Ok(job))
+    }
+
+    /// Recovery starts after this LSN, by the last durable checkpoint.
+    fn replay_floor(&self) -> Result<Lsn> {
+        let snap = self.inner.engine.read()?;
+        let synced = snap.get(&checkpoint_key())?;
+        let synced = synced.map_or(Ok(Lsn::ZERO), |raw| decode_data_lsn(&raw))?;
+        let carved = snap.get(&carved_key())?;
+        let carved = carved.map_or(Ok(synced), |raw| decode_carved_lsn(&raw))?;
+        Ok(synced.min(carved))
+    }
+
     /// Seals the requested erase `id`: its domains leave the namespace, durably and for good. `None`
     /// if the request was cancelled meanwhile.
-    fn seal_erase(&self, id: Lsn) -> Result<Option<EraseJob>> {
+    pub(super) fn seal_erase(&self, id: Lsn) -> Result<Option<EraseJob>> {
         let (crypto, _) = self.domain_keys()?;
         let job = {
             let lock = self.begin()?;
@@ -460,6 +623,14 @@ where
             crypto.seal_domains(&job.domains)?;
             job
         };
+        // Every operation holds the overlay while it uses a key. One that found a domain still open
+        // is over once this lock was free.
+        drop(
+            self.inner
+                .overlay
+                .write()
+                .map_err(|_| poisoned("overlay"))?,
+        );
         self.make_durable()?;
         Ok(Some(job))
     }

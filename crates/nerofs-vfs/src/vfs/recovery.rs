@@ -752,6 +752,24 @@ where
                 next(replay_floor)
             )));
         }
+        match (&options.key_store, &crypto) {
+            (Some(store), Some(c)) => {
+                let table = super::overlay::get_domains(&engine.read()?, Some(c))?;
+                let records = journal.replay(next(start.applied))?;
+                super::erase::check_key_store(&*store.lock()?, c, table, records)?;
+            }
+            _ if start
+                .format
+                .as_ref()
+                .is_some_and(super::erase::needs_key_store) =>
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidConfig,
+                    "a dataset with erase domains needs its key store",
+                ));
+            }
+            _ => {}
+        }
         if data.uses_carve_cursor() {
             let rows = engine.read()?.range(
                 Bound::Included(&[PREFIX_MANIFEST][..]),

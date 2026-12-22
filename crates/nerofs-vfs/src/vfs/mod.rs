@@ -65,7 +65,9 @@ use nerofs_metadata::engine::MetadataEngine;
 use nerofs_metadata::schema::InodeRecord;
 use nerofs_storage::object::gc::GcTracker;
 
-pub use erase::{DomainInfo, EraseCapability, EraseOptions, EraseProgress, KeyStoreHandle};
+pub use erase::{
+    DomainInfo, EraseCapability, EraseFailure, EraseOptions, EraseProgress, KeyStoreHandle,
+};
 pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };

@@ -64,13 +64,17 @@ impl Setup {
     }
 
     pub(super) fn open(&self) -> ObjVfs {
+        self.try_open().unwrap()
+    }
+
+    pub(super) fn try_open(&self) -> Result<ObjVfs> {
         let options = VfsOptions {
             crypto: Some(self.keys.crypto()),
             key_store: Some(self.keys.handle()),
             checkpoint_bytes: u64::MAX,
             ..manual_options()
         };
-        self.s.open_with(options).unwrap().0
+        self.s.open_with(options).map(|(v, _)| v)
     }
 
     pub(super) fn format(&self) -> FormatRecord {

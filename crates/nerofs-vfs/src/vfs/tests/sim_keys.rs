@@ -30,6 +30,18 @@ struct State {
     /// Earlier wrapping epochs that the holder has not confirmed as destroyed.
     outstanding: BTreeSet<WekEpoch>,
     rng: SeededRng,
+    fault: Option<Fault>,
+    needs_reopen: bool,
+    on_delete: Option<Box<dyn Fn() + Send>>,
+}
+
+/// How the next deletion of keys fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fault {
+    /// Nothing was written.
+    Refused,
+    /// The keys are gone, but the caller cannot know. The store refuses changes until it is reopened.
+    InDoubt,
 }
 
 /// Handle to the simulated store; clones share it.
@@ -48,11 +60,36 @@ impl SimKeys {
             current: WekEpoch::new(1),
             outstanding: BTreeSet::new(),
             rng,
+            fault: None,
+            needs_reopen: false,
+            on_delete: None,
         })))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap()
+    }
+
+    pub(super) fn fail_next_delete(&self, fault: Fault) {
+        self.state().fault = Some(fault);
+    }
+
+    /// Runs `check` whenever keys are about to be deleted.
+    pub(super) fn on_delete(&self, check: impl Fn() + Send + 'static) {
+        self.state().on_delete = Some(Box::new(check));
+    }
+
+    /// Loses the key of `domain`, as a copy of the store from before that domain does.
+    pub(super) fn forget(&self, domain: DomainId) {
+        self.state().live.remove(&domain).unwrap();
+    }
+
+    /// Forgets that `domain` was erased, as an older copy of the store does.
+    pub(super) fn undo_delete(&self, domain: DomainId) {
+        let mut s = self.state();
+        s.tombstones.remove(&domain);
+        let key = DomainKey::random(&mut s.rng).unwrap();
+        s.live.insert(domain, (KeyEpoch::INITIAL, key));
     }
 
     pub(super) fn handle(&self) -> KeyStoreHandle {
@@ -61,22 +98,8 @@ impl SimKeys {
 
     /// A key context with everything the store holds, as after a restart.
     pub(super) fn crypto(&self) -> Arc<DatasetCrypto> {
-        let mut s = self.state();
-        let rng = SeededRng::new(s.rng.next_u64().unwrap());
-        let (_, default) = &s.live[&DEFAULT];
-        let crypto = DatasetCrypto::new_single_domain(
-            DATASET,
-            DEFAULT,
-            &s.dataset_key,
-            default,
-            Box::new(rng),
-        )
-        .unwrap();
-        for (domain, (epoch, key)) in &s.live {
-            crypto.register_domain(*domain, *epoch, key).unwrap();
-        }
-        let erased: Vec<DomainId> = s.tombstones.keys().copied().collect();
-        crypto.erase_domain_keys(&erased).unwrap();
+        let rng = SeededRng::new(self.state().rng.next_u64().unwrap());
+        let crypto = DatasetCrypto::from_key_store(self, DEFAULT, Box::new(rng)).unwrap();
         Arc::new(crypto)
     }
 }
@@ -127,6 +150,13 @@ impl DomainKeyStore for SimKeys {
         erased_at_ns: u64,
     ) -> Result<Vec<DomainId>> {
         let mut s = self.state();
+        if let Some(check) = &s.on_delete {
+            check();
+        }
+        if s.needs_reopen || s.fault == Some(Fault::Refused) {
+            s.fault = None;
+            return Err(Error::new(ErrorKind::Io, "key store refuses changes"));
+        }
         let known = |d| s.live.contains_key(d) || s.tombstones.contains_key(d);
         if !domains.iter().all(known) {
             return Err(Error::new(ErrorKind::NotFound, "no such domain key"));
@@ -144,6 +174,10 @@ impl DomainKeyStore for SimKeys {
                 s.tombstones.insert(domain, tombstone);
                 deleted.push(domain);
             }
+        }
+        if s.fault.take().is_some() {
+            s.needs_reopen = true;
+            return Err(Error::new(ErrorKind::Io, "commit in doubt"));
         }
         Ok(deleted)
     }
@@ -189,10 +223,11 @@ impl DomainKeyStore for SimKeys {
     }
 
     fn needs_reopen(&self) -> bool {
-        false
+        self.state().needs_reopen
     }
 
     fn reopen(&mut self) -> Result<()> {
+        self.state().needs_reopen = false;
         Ok(())
     }
 
