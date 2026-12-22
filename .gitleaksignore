@@ -1,0 +1,6 @@
+# Findings of the secret scan that a person or agent has read and that are not secrets.
+# One exact fingerprint per line, with the reason; never a whole file or rule.
+
+# A made-up marker number in `quota_values_are_never_stored_in_the_clear`: the test searches the
+# stored bytes for it to prove that quota values are encrypted.
+9b98941ba8bc9097678c24f949bc2f0690683ae5:crates/nerofs-vfs/src/vfs/tests/wp25a_limits.rs:generic-api-key:623

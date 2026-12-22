@@ -33,6 +33,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - run: cargo fmt --all --check
 
@@ -42,6 +44,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The opt-in io_uring backend (feature io-uring, WP-1.7b) is linted too.
@@ -61,6 +65,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
@@ -79,6 +85,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories bans licenses sources
@@ -94,6 +102,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - run: bash scripts/check-headers.sh
       - run: bash scripts/check-unsafe.sh
@@ -102,36 +112,67 @@ jobs:
       - run: shellcheck scripts/*.sh
       - run: shellcheck tools/bench/*.sh
       - run: shellcheck tools/crash/*.sh
+      - run: shellcheck tools/posix/*.sh
+      - run: python3 tools/posix/classify.py --self-test
       - run: python3 -m unittest discover -s tools/bench -p 'test_*.py'
 
-  fuzz:
-    # G5 smoke run of every fuzz target; long runs happen on the lab VM (WP-1.6c).
-    name: fuzz smoke
+  s3:
+    # The S3 client (feature `s3`): its tests, then the live tests against a real S3 server.
+    name: s3 (live server)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # RustFS 1.1.0, the server and version of the lab run (plan/phase-2/reports/wp-2.2a-s3-lab.md).
+      RUSTFS: rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+      NEROFS_LAB_S3_ENDPOINT: http://127.0.0.1:9000
+      NEROFS_LAB_S3_BUCKET: nerofs-ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo test -p nerofs-storage --features s3 --locked
+      - name: start the S3 server on loopback, with one-run credentials
+        run: |
+          access="ci$(openssl rand -hex 8)"
+          secret="$(openssl rand -hex 20)"
+          echo "::add-mask::$secret"
+          docker run -d --name s3 -p 127.0.0.1:9000:9000 --tmpfs /data:uid=10001,gid=10001 \
+            -e RUSTFS_ACCESS_KEY="$access" -e RUSTFS_SECRET_KEY="$secret" "$RUSTFS" /data
+          for _ in $(seq 30); do
+            if curl -fsS -X PUT --aws-sigv4 aws:amz:us-east-1:s3 -u "$access:$secret" \
+                "$NEROFS_LAB_S3_ENDPOINT/$NEROFS_LAB_S3_BUCKET"; then
+              echo "NEROFS_LAB_S3_ACCESS_KEY=$access" >> "$GITHUB_ENV"
+              echo "NEROFS_LAB_S3_SECRET_KEY=$secret" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs s3
+          exit 1
+      - name: live tests, 100 uploads cut by SIGKILL
+        run: |
+          bash scripts/run-tests.sh 2 --release -p nerofs-storage --features s3 --test s3_lab --locked -- \
+            --ignored --nocapture --skip s3_lab_child_uploader
+
+  fuzz:
+    # G5 smoke run of every target that `cargo fuzz list` knows, so a new target joins by itself.
+    # Longer runs: nightly.yml, and the lab VM (WP-1.6c).
+    name: fuzz smoke (all targets)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       NIGHTLY: nightly-2026-11-28 # libFuzzer needs nightly; pinned like the stable toolchain
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install "$NIGHTLY" --profile minimal
       - run: cargo +"$NIGHTLY" install cargo-fuzz --version 0.13.2 --locked
       - name: fuzz/Cargo.lock is up to date
         run: cargo +"$NIGHTLY" metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
-      - name: config decoder, 60 s
-        run: |
-          mkdir -p fuzz/corpus/config_decode
-          cp config/nerofs.example.toml fuzz/corpus/config_decode/
-          cargo +"$NIGHTLY" fuzz run config_decode -- -max_total_time=60
-      - name: journal record decoder, 60 s
-        run: cargo +"$NIGHTLY" fuzz run journal_record -- -max_total_time=60
-      - name: journal recovery, 60 s
-        run: cargo +"$NIGHTLY" fuzz run journal_recover -- -max_total_time=60
-      - name: vfs record decoder, 60 s
-        run: cargo +"$NIGHTLY" fuzz run vfs_record_decode -- -max_total_time=60
-      - name: storage path confinement, 60 s
-        run: cargo +"$NIGHTLY" fuzz run storage_path -- -max_total_time=60
-      - name: erase ledger decoder, 60 s
-        run: cargo +"$NIGHTLY" fuzz run erase_record -- -max_total_time=60
+      - name: every target, 60 s each
+        run: bash scripts/fuzz-all.sh 60
       - name: keep the crashing input
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -141,19 +182,29 @@ jobs:
           if-no-files-found: ignore
 
   secrets:
-    name: secret scan
+    name: secret scan (whole history)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    permissions:
-      contents: read
-      pull-requests: read
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+      # Not the gitleaks action: it reads `--no-merges --first-parent`, which skips the
+      # whole content of a merge to main. This reads the whole history behind the tested commit,
+      # merges included, on every event, and every branch in the weekly and manual runs.
+      - name: gitleaks
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REVS: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--all' || 'HEAD' }}
+        run: |
+          url="https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION"
+          curl -fsSLo "$RUNNER_TEMP/gitleaks.tar.gz" "$url/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          bash scripts/scan-secrets.sh "$RUNNER_TEMP/gitleaks" "$REVS"
 
   links:
     name: docs links
@@ -161,6 +212,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
           args: --offline --no-progress --exclude-path research --exclude-path target './**/*.md'
@@ -175,6 +228,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: every commit in the pull request is signed off
         env:

@@ -175,8 +175,9 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 fn object_v2_matches_reference_model_property() {
     let cases = super::env_count("NEROFS_OBJ_PROPTEST_CASES", 24);
     let ops = super::env_count("NEROFS_OBJ_PROPTEST_OPS", 55);
+    let base = super::env_count("NEROFS_OBJ_PROPTEST_SEED", 0);
     for encrypted in [false, true] {
-        for seed in 0..cases {
+        for seed in base..base + cases {
             let crypto = encrypted.then(|| make_crypto(seed + 10));
             let s = ObjStack::new(64 << 20, ChunkPolicy::TestSmallFastCdc);
             let v = s.open(crypto.clone(), 4096).unwrap();
