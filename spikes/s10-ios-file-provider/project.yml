@@ -27,6 +27,7 @@ targets:
       path: App/App.entitlements
       properties:
         com.apple.security.application-groups: [group.org.nerofs.spike]
+        com.apple.developer.fileprovider.testing-mode: true
     settings: {PRODUCT_BUNDLE_IDENTIFIER: org.nerofs.spike}
   Provider:
     type: app-extension
@@ -46,4 +47,5 @@ targets:
       path: Provider/Provider.entitlements
       properties:
         com.apple.security.application-groups: [group.org.nerofs.spike]
+        com.apple.developer.fileprovider.testing-mode: true
     settings: {PRODUCT_BUNDLE_IDENTIFIER: org.nerofs.spike.provider}

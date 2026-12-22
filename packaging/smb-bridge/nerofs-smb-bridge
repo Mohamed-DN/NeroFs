@@ -34,7 +34,15 @@ as_bridge() { setpriv --reuid=nerosmb --regid=nerosmb --clear-groups --no-new-pr
 # The accounts, in a directory that only root can read or write.
 passdb() { pdbedit --configfile="$conf/admin.conf" "$@"; }
 
+# Call accounts_readable first: an unreadable list looks like an empty one.
 has_account() { passdb --list 2>/dev/null | cut -d: -f1 | grep -qxF -- "$1"; }
+
+accounts_readable() {
+    # Without its configuration file pdbedit would quietly look at another list.
+    if [[ ! -r "$conf/admin.conf" || ! -s "$conf/private/passdb.tdb" ]] || ! passdb --list >/dev/null 2>&1; then
+        die "cannot read the accounts in $conf/private/passdb.tdb with $conf/admin.conf"
+    fi
+}
 
 in_group() { getent group nerosmb-users | cut -d: -f4 | tr , '\n' | grep -qxF -- "$1"; }
 
@@ -97,13 +105,18 @@ PY
     install -d -m 0755 "$conf"
     install -d -m 0700 "$conf/private"
     install -m 0644 "$here/smb.conf" "$here/admin.conf" "$conf/"
-    [[ -e "$conf/firewall.nft" ]] || install -m 0644 "$here/firewall.nft" "$conf/firewall.nft"
+    if [[ ! -e "$conf/firewall.nft" ]]; then
+        install -m 0644 "$here/firewall.nft" "$conf/firewall.nft"
+    elif ! cmp -s "$here/firewall.nft" "$conf/firewall.nft"; then
+        echo "note: kept $conf/firewall.nft, which differs from $here/firewall.nft" >&2
+    fi
     [[ -e "$conf/share.conf" ]] || install -m 0644 "$here/share.conf" "$conf/share.conf"
     printf '# Written by nerofs-smb-bridge install.\nhosts allow = 127.0.0.1 %s\nhosts deny = ALL\n' \
         "${allow[*]}" > "$conf/allow.conf"
     chmod 0644 "$conf/allow.conf"
 
-    install -m 0644 "$here/nerosmb.service" "$here/nerosmb-firewall.service" "$here/$mount_unit" "$units/"
+    install -m 0644 "$here/nerosmb.service" "$here/nerosmb-firewall.service" \
+        "$here/nerosmb-firewall-again.service" "$here/$mount_unit" "$units/"
     install -d -m 0755 "$units/nerosmb.service.d"
     {
         echo '# Written by nerofs-smb-bridge install.'
@@ -160,7 +173,7 @@ TEXT
 }
 
 cmd_start() {
-    systemctl enable --quiet nerosmb.service
+    systemctl enable --quiet nerosmb.service nerosmb-firewall-again.service
     # Also stops and mounts again whatever needs the rules, so that every changed file is used.
     systemctl restart nerosmb-firewall.service || die "no firewall rules; see: journalctl -u nerosmb-firewall -n 30"
     systemctl restart nerosmb.service || die "it did not start; see: journalctl -u nerosmb -u $mount_unit -n 30"
@@ -194,6 +207,7 @@ cmd_add_user() {
 
 cmd_remove_user() {
     check_name "$1"
+    accounts_readable
     getent passwd "$1" >/dev/null || has_account "$1" || die "there is no user $1"
     # Each step may find its work already done. What counts is checked at the end.
     ! has_account "$1" || passdb --delete --user="$1" || true
@@ -201,6 +215,7 @@ cmd_remove_user() {
     ! is_ours "$1" || userdel "$1" || true
     # Ends the sessions that the user still has.
     systemctl try-restart nerosmb.service || systemctl stop nerosmb.service
+    accounts_readable
     if has_account "$1" || in_group "$1"; then
         die "$1 STILL HAS ACCESS; stop the bridge: systemctl stop nerosmb"
     fi
@@ -216,7 +231,7 @@ cmd_status() {
 }
 
 cmd_uninstall() {
-    systemctl disable --now --quiet nerosmb.service || true
+    systemctl disable --now --quiet nerosmb.service nerosmb-firewall-again.service || true
     systemctl stop "$mount_unit" || true
     ! mountpoint -q "$base/share" || die "$base/share is still mounted; nothing was removed"
     systemctl stop nerosmb-firewall.service || true
@@ -226,7 +241,7 @@ cmd_uninstall() {
     done
     # Only files that install wrote, by full name. The mount point and the share are not touched.
     rm -f -- "${units:?}/nerosmb.service.d/10-allow.conf" "${units:?}/nerosmb.service" \
-        "${units:?}/nerosmb-firewall.service" "${units:?}/${mount_unit:?}" "${conf:?}/smb.conf" \
+        "${units:?}/nerosmb-firewall.service" "${units:?}/nerosmb-firewall-again.service" "${units:?}/${mount_unit:?}" "${conf:?}/smb.conf" \
         "${conf:?}/admin.conf" "${conf:?}/allow.conf" "${conf:?}/firewall.nft" \
         "${conf:?}/private/passdb.tdb" "${conf:?}/private/secrets.tdb"
     systemctl daemon-reload

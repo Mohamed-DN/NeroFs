@@ -137,8 +137,8 @@ When the phone moves between Wi-Fi and mobile data, an open copy may stop. Start
 | Nobody without a password gets in | No guest access; passwords have about 99 random bits |
 | Other networks cannot even connect | The service's firewall (systemd `IPAddressAllow`) and Samba's `hosts allow` both admit only `--allow` networks |
 | A user cannot administer the server | Samba's remote administration services are off, and the list of accounts can be changed only by root |
-| One device cannot keep the others out | At most 32 connections from one address; dead ones are closed after about two minutes |
-| A hole in Samba does not give the machine away | Samba runs as `nerosmb`, not as root, with one capability (port 445) and a read-only system, and cannot open connections to other machines or services |
+| One address cannot use up all the connections | At most 32 of 256 from one address; dead ones are closed after about two minutes |
+| A hole in Samba does not give the machine away | Samba runs as `nerosmb`, not as root, with one capability (port 445) and a read-only system, cannot open network connections and does not see D-Bus or the name service |
 | ... nor the other NeroFS datasets | The NFS listener is on 127.0.0.1, takes root-only ports, and its export maps every request to one user in one dataset. Another program that took NeroFS's port while it is stopped would not be heard |
 | You can see who came in | `journalctl -u nerosmb --grep Auth`: every login, accepted or refused, with name and address |
 
@@ -147,6 +147,8 @@ What remains:
 - SMB proves the server to the phone only through the password. Somebody who controls your network can
   pretend to be the server; they do not learn the password, but can record the login and try to guess it.
   The random passwords are what makes that hopeless, so do not replace them with ones of your own.
+- A hostile device inside an `--allow` network that takes many addresses can use up the connections and
+  keep the others out until it is gone. It does not get in.
 - All users share one set of files, and a taken-over Samba could read and change all of them.
 - `nft flush ruleset`, typed by hand or by another firewall program, removes the bridge's rules too.
   `sudo nft list table inet nerosmb` shows them; `sudo nerofs-smb-bridge start` loads them again.

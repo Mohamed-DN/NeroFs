@@ -34,5 +34,5 @@ grep SPIKE app.log || tail -n 40 app.log
 xcrun simctl io "$device" screenshot screen.png || true
 echo '--- requests the system made'; grep -c . server.log || true; tail -n 25 server.log
 xcrun simctl spawn "$device" log show --last 5m --style compact \
-    --predicate 'process == "Provider" OR (process IN {"fileproviderd", "pkd"} AND messageType == error) OR eventMessage CONTAINS "org.nerofs.spike.provider"' 2>/dev/null | cut -c1-600 | tail -n 60 || true
+    --predicate 'process == "Provider" OR (process IN {"fileproviderd", "pkd"} AND messageType == error)' 2>/dev/null | cut -c1-600 | tail -n 60 || true
 grep -q 'SPIKE done, 0 failed' app.log

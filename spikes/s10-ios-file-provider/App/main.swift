@@ -53,6 +53,8 @@ func checks() async {
         do { try await work(); say("ok   \(name)") } catch { failed += 1; say("FAIL \(name): \(error)") }
     }
     let domain = NSFileProviderDomain(identifier: .init("spike"), displayName: "Spike")
+    // A new provider is off until the person switches it on in the Files app. This test permission does it.
+    domain.testingModes = [.alwaysEnabled]
     var root = URL(fileURLWithPath: "/nonexistent")
     let manager = NSFileProviderManager(for: domain)
 
