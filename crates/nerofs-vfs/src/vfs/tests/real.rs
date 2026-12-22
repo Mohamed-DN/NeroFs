@@ -74,6 +74,13 @@
 //! `tools/crash/power-cut.sh` sets up three dm-flakey devices and runs this test in that mode;
 //! each cut prints one `vfs power cut` line (timings, reported, recovered and lost operations).
 //!
+//! # Write errors (`T-K3`, `WP-2.5b.md` §10.3, `B-P2-06`)
+//!
+//! `error_writes_latch_then_recover_keeps_every_acknowledged_operation` runs the stack in this
+//! process while one of the three devices fails every write. It takes its commands from
+//! `tools/crash/power-cut.sh --error-writes` (the contract is in `tools/crash/README.md`) and does
+//! nothing without them.
+//!
 //! With the feature `io-uring` and `NEROFS_VFS_IO_BACKEND=uring`, the real stack (parent and child)
 //! uses the io_uring backend instead of the blocking pool (WP-1.7b).
 
@@ -107,7 +114,7 @@ use super::{
 use crate::data::DataStore as _;
 use crate::data_native::NativeData;
 use crate::model::{self, Call, Model, Op, Outcome, SetAttr, SetTime};
-use crate::vfs::{ApplierMode, Vfs, VfsOptions};
+use crate::vfs::{ApplierMode, FailureCause, Vfs, VfsOptions};
 
 type RealEngine = BatchEngine<RedbBackend>;
 type RealVfs = Vfs<RealEngine, FsDir, NativeData>;
@@ -1444,6 +1451,234 @@ fn sigkill_then_recover_keeps_every_acknowledged_operation() {
         for t in &tmps {
             std::fs::remove_dir_all(t.path()).unwrap();
         }
+    }
+}
+
+/// Exit status of the `T-K3` check command when the kernel log shows no injected error.
+const NOT_INJECTED: i32 = 3;
+/// How long a run waits for the injected error to reach the stack. A checkpoint is due every
+/// 100 ms, so all three stores are synced many times over.
+const LATCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Runs one `T-K3` command with the number of the run; returns its exit status.
+fn error_writes_hook(var: &str, run: u64) -> i32 {
+    let cmd = std::env::var(var).unwrap_or_else(|e| panic!("{var}: {e}"));
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(&cmd)
+        .env("NEROFS_TK3_RUN", run.to_string())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let code = out.status.code().unwrap_or(-1);
+    assert!(
+        code == 0 || (code == NOT_INJECTED && var == "NEROFS_TK3_CHECK_CMD"),
+        "{var} failed in run {run} with {code}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    code
+}
+
+/// Nothing that changes the dataset succeeds any more, and nothing more is logged.
+fn assert_latched(v: &RealVfs, ctx: &str) {
+    let causes = v.failures();
+    assert!(!causes.is_empty(), "{ctx}: the failure is gone");
+    let last = v.last_lsn();
+    let root = Principal::root();
+    let read_only = nerofs_core::ErrorKind::ReadOnly;
+    for class in [Durability::Volatile, Durability::LocalDurable] {
+        let e = v
+            .write(&root, InodeId::ROOT, 0, b"late", class)
+            .unwrap_err();
+        assert_eq!(e.kind(), read_only, "{ctx}: write {class}: {e}");
+    }
+    let e = v.create(&root, InodeId::ROOT, b"late", 0o644).unwrap_err();
+    assert_eq!(e.kind(), read_only, "{ctx}: create: {e}");
+    let e = v.sync().unwrap_err();
+    assert_eq!(e.kind(), read_only, "{ctx}: sync: {e}");
+    assert_eq!(v.last_lsn(), last, "{ctx}: something was logged");
+    assert!(
+        causes.iter().all(|c| v.failures().contains(c)),
+        "{ctx}: a cause is gone"
+    );
+}
+
+/// `T-K3`: one device fails every write. The first failure latches the dataset, also after the
+/// device works again; after a remount every acknowledged operation is present. A run in which the
+/// kernel reported no injected error does not count and is repeated.
+#[test]
+fn error_writes_latch_then_recover_keeps_every_acknowledged_operation() {
+    if std::env::var_os("NEROFS_TK3_INJECT_CMD").is_none() {
+        return;
+    }
+    let runs = env_count("NEROFS_TK3_RUNS", 100);
+    let seed = env_count("NEROFS_TK3_SEED", 1);
+    let device = std::env::var("NEROFS_TK3_DEVICE").unwrap();
+    let cause = match device.as_str() {
+        "journal" => FailureCause::Journal,
+        "meta" => FailureCause::Engine,
+        "data" => FailureCause::DataPlane,
+        other => panic!("NEROFS_TK3_DEVICE is {other}"),
+    };
+    let (mut tmps, layout) = kill_layout();
+    // Kept for inspection when the test fails.
+    for t in &mut tmps {
+        t.disable_cleanup(true);
+    }
+    prepare(&layout);
+    let devs = layout.dirs().map(dev_of);
+    assert!(
+        devs[0] != devs[1] && devs[1] != devs[2] && devs[0] != devs[2],
+        "the three stores must be on three file systems (devices {devs:?})"
+    );
+    println!("vfs T-K3 {device}: seed {seed}, {runs} runs, stores {layout:?}");
+
+    let mut rng = SeededRng::new(seed);
+    let model_clock = ManualClock::new(START_NANOS);
+    let vfs_clock = Arc::new(OpClock {
+        wall: AtomicI64::new(START_NANOS),
+        sys: SystemClock::new(),
+    });
+    let open = |mode| open_parts(&layout, Arc::clone(&vfs_clock) as Arc<dyn Clock>, mode);
+    let mut model = Model::new(&model_clock);
+    let (mut wall, mut fresh) = (START_NANOS, 0u64);
+    let mut last_acked = Lsn::ZERO;
+    let (mut counted, mut attempts, mut operations, mut lost) = (0u64, 0u64, 0usize, 0usize);
+    while counted < runs {
+        attempts += 1;
+        assert!(
+            attempts <= runs * 2 + 10,
+            "only {counted} of {attempts} runs saw an injected error"
+        );
+        let ctx = format!("seed {seed} device {device} run {attempts}");
+        let (v, engine) = open(ApplierMode::Thread);
+        let mut ahead = model.clone();
+        let mut plan = Vec::<Planned>::new();
+        // The journal end after each operation that ended as the model says.
+        let mut done = Vec::<Lsn>::new();
+        let mut acked = last_acked;
+        // One operation; false once the dataset has failed.
+        let mut step = |acked: &mut Lsn| -> bool {
+            wall += WALL_STEP;
+            model_clock.set_wall(wall);
+            vfs_clock.wall.store(wall, Ordering::SeqCst);
+            let call = plan_op(&mut rng, &ahead, &mut fresh);
+            let want = model::apply(&mut ahead, &call, &model_clock);
+            assert_ne!(want, Outcome::ModelLimit);
+            let got = run_vfs(&v, &call);
+            let end = v.last_lsn();
+            let acks = acks_durably(&call, &want);
+            let ok = got == want;
+            assert!(
+                ok || (matches!(got, Outcome::Err(_)) && !v.failures().is_empty()),
+                "{ctx}: {call:?} ended with {got:?}, the model says {want:?}, failures {:?}",
+                v.failures()
+            );
+            plan.push(Planned {
+                acks,
+                hash: outcome_hash(&want),
+                op: StoredOp::new(call),
+                wall,
+            });
+            if ok {
+                done.push(end);
+                if acks {
+                    *acked = end;
+                }
+            }
+            ok && v.failures().is_empty()
+        };
+
+        // 1. Acknowledge some operations.
+        let mut left = 1 + SeededRng::new(seed ^ attempts).next_u64().unwrap() % 200;
+        while left > 0 || acked == last_acked {
+            assert!(step(&mut acked), "{ctx}: failed before the injection");
+            left = left.saturating_sub(1);
+        }
+        // 2. Inject, and go on until the dataset fails.
+        error_writes_hook("NEROFS_TK3_INJECT_CMD", attempts);
+        let deadline = Instant::now() + LATCH_TIMEOUT;
+        let mut latched = false;
+        while !latched && Instant::now() < deadline {
+            latched = !step(&mut acked);
+        }
+        // 3. Did the kernel report an error?
+        let injected = error_writes_hook("NEROFS_TK3_CHECK_CMD", attempts) == 0;
+        assert!(
+            latched || !injected,
+            "{ctx}: the device failed writes for {LATCH_TIMEOUT:?} and nobody noticed"
+        );
+        if latched {
+            assert_latched(&v, &ctx);
+            assert!(
+                v.failures().contains(&cause),
+                "{ctx}: failed with {:?}",
+                v.failures()
+            );
+        }
+        // 4. The device works again; the dataset stays failed.
+        error_writes_hook("NEROFS_TK3_RECOVER_CMD", attempts);
+        if latched {
+            assert_latched(&v, &ctx);
+        }
+        drop(v);
+        drop(engine);
+
+        // 5. Remount, reopen, compare with the model.
+        error_writes_hook("NEROFS_TK3_REMOUNT_CMD", attempts);
+        let (v, engine) = open(ApplierMode::Manual);
+        let end = v.last_lsn();
+        assert!(
+            end >= acked,
+            "{ctx}: acknowledged {acked}, journal ends at {end}"
+        );
+        let covered = done.iter().take_while(|lsn| **lsn <= end).count();
+        let mut candidate = model_after(&model, &plan, covered, &model_clock);
+        let state = vfs_state(&v).unwrap();
+        let mut matched = covered;
+        if !state_matches(&state, &candidate) && covered == done.len() && covered < plan.len() {
+            // The operation that failed may be in the journal.
+            model_clock.set_wall(plan[covered].wall);
+            model::apply(&mut candidate, &plan[covered].op.op(), &model_clock);
+            matched = covered + 1;
+        }
+        assert!(
+            state_matches(&state, &candidate),
+            "{ctx}: recovered state (journal end {end}) is not the model after {matched} of {} operations",
+            plan.len()
+        );
+        candidate.check_invariants().unwrap();
+        let next = v.next_inode_id().unwrap();
+        assert!(
+            next >= model_next(&candidate),
+            "{ctx}: next id {next} is below the model's {}",
+            model_next(&candidate)
+        );
+        let entries = state.dirs.values().map(Vec::len).sum::<usize>();
+        assert_eq!(
+            engine_counts(&*engine),
+            (state.attrs.len(), entries, entries),
+            "{ctx}: orphan or missing keys"
+        );
+        assert!(
+            host_files_match(&layout.data, &candidate),
+            "{ctx}: host data files differ from the model"
+        );
+        assert!(candidate.set_next_inode(InodeId::new(next).unwrap()));
+        v.close().unwrap();
+        operations += done.len();
+        lost += done.len().saturating_sub(matched);
+        model = candidate;
+        last_acked = end;
+        counted += u64::from(injected);
+    }
+    println!(
+        "vfs T-K3 {device}: {counted} runs counted of {attempts}, {operations} operations, {lost} \
+         unacknowledged ones lost, last journal end {last_acked}"
+    );
+    for t in &tmps {
+        std::fs::remove_dir_all(t.path()).unwrap();
     }
 }
 

@@ -70,9 +70,9 @@ from cut to cut.
 
 ## Write errors (`power-cut.sh --error-writes`)
 
-Status: the script and the test for the journal device are written but have **not been run yet**.
-The VFS test that the metadata and data devices need does not exist yet; the script refuses to
-start without it.
+Status: the script and both tests are written, but the script has **not been run yet**, so there is
+no `T-K3` result. The tests alone were run with failures injected into the sync calls of the test
+process, on tmpfs and without a remount; that checks the tests, not the behaviour on a failing device.
 
 `T-K3` (`plan/phase-2/WP-2.5b.md` §10.3, `B-P2-06`). The same three devices, but one of them
 (`journal`, `meta` or `data`) gets a dm-flakey `error_writes` table: every write and flush fails with
@@ -90,7 +90,8 @@ It also sets `NEROFS_TK3_DEVICE`, `NEROFS_TK3_RUNS` and `NEROFS_TK3_SEED` (if gi
 directories as in the power-cut mode. The test must do, in each run:
 
 1. acknowledge some writes, then inject;
-2. write until the first failed sync, and check that it latches;
+2. write until the first failed sync, and check that it latches (the VFS test gives an error 60 s to
+   reach the dataset, and fails if the kernel saw one and the dataset did not);
 3. run the check; a run without an injected error (exit 3) does not count and is repeated;
 4. recover the device, and check that no later write or sync succeeds;
 5. close everything, remount, reopen, and check that every acknowledged write is present.
