@@ -730,13 +730,16 @@ free space to rewrite packs.
 
 ### 13.7 Limits you will notice
 
-- **Small random overwrites are slow.** A change of a few bytes rewrites whole chunks, about 256 KiB each,
-  or about 4 MiB with `chunking = "large"`. The old chunks use space until they are collected. Do not
-  put databases or virtual disks here.
+- **Small random overwrites cost more than their size.** A change of a few bytes stores the 64 KiB around it again. The
+  old bytes use space until less than half of their chunk is in use and it is collected, so such a file can take
+  about twice its size. Do not put databases or virtual disks here.
+- **Overwritten or cut off bytes can stay for a long time.** They remain inside their old chunk, also in the store, for
+  as long as the file uses at least half of it. In an encrypted dataset they are encrypted like the rest, and they go
+  when their domain is erased.
 - **A file written in many small, scattered pieces gets expensive.** The server keeps the list of pieces of such a file in
   memory, up to about 90 MB for one file, and reads it again at the next start. From 1,048,576 pieces on, the file takes no
-  more writes: that is 4 GiB in writes of 4 KiB. Copy the file to get a new one with few pieces. A change that is planned
-  joins small writes.
+  more writes. Neighbouring small writes are joined, so mostly files with very many holes get there. Copy the file to get
+  a new one with few pieces.
 - **Names are hidden, their lengths are not.** Someone who has the disk of an encrypted dataset sees the number of files,
   their sizes, the lengths of names (rounded up to 32 bytes), of link targets and of extended attribute values.
 - **The start gets slower as data grows.** The server reads all pack files in `data_dir` at every start.

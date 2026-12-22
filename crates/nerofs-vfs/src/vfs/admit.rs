@@ -39,7 +39,7 @@ use super::overlay::{
 };
 use super::{Vfs, poisoned, quota};
 use crate::crypto::DatasetCrypto;
-use crate::data::{DataEdit, DataStore};
+use crate::data::DataStore;
 use crate::record::{EngineEffect, Record};
 
 /// How long an answer of the stores about their free space is used: others may write to the same
@@ -90,6 +90,16 @@ impl Need {
             log: self.log.saturating_add(other.log),
             meta: self.meta.saturating_add(other.meta),
             rows: self.rows.saturating_add(other.rows),
+        }
+    }
+
+    /// The same with nothing from the data plane.
+    const fn without_data(self) -> Self {
+        Self {
+            data: 0,
+            host: 0,
+            files: 0,
+            ..self
         }
     }
 
@@ -263,6 +273,9 @@ pub(crate) struct SpaceBudget {
     room: Room,
     /// When the stores were asked; `None` before the first time.
     asked: Option<MonoInstant>,
+    /// How many checkpoints there had been: each may store more than was admitted, as long as it
+    /// fits.
+    asked_after: u64,
     /// Admitted since the stores last held everything logged.
     unsettled: Need,
     /// For copies that are being written ([`Vfs::hold_space`]). Until a copy is complete, what of
@@ -274,18 +287,14 @@ pub(crate) struct SpaceBudget {
     looked_inside: Option<Look>,
     /// An estimate of what was removed from the metadata engine since then.
     removed: u64,
-    /// Per file, how much was counted for what writes keep of the chunks they cut. The writes
-    /// of one checkpoint are merged, so together they keep at most the whole file once; twice
-    /// is counted, because records logged before a checkpoint may be applied after it.
-    kept: HashMap<InodeId, u64>,
     /// Per file, how often its list of chunks was counted. A checkpoint writes it again as a whole, once
-    /// for all changes of the file since the last one. Twice is counted here as well: a change that is
-    /// logged while a checkpoint runs is written by the next one.
+    /// for all changes of the file since the last one. Twice is counted: a change that is logged while a
+    /// checkpoint runs is written by the next one.
     listed: HashMap<InodeId, u8>,
     /// Files whose manifest was counted as a copy for a snapshot since then: it can be large, and
     /// every write to the file would count it again.
     copied: HashSet<InodeId>,
-    /// The checkpoint count `kept`, `listed` and `copied` belong to.
+    /// The checkpoint count `listed` and `copied` belong to.
     checkpoints: u64,
 }
 
@@ -299,17 +308,8 @@ impl SpaceBudget {
     }
 
     fn start_counting(&mut self) {
-        self.kept.clear();
         self.listed.clear();
         self.copied.clear();
-    }
-
-    /// The part of `cost` for kept bytes that was not counted since the last checkpoint.
-    fn new_kept(&mut self, id: InodeId, cost: u64, file: u64) -> u64 {
-        let counted = self.kept.entry(id).or_default();
-        let new = cost.min(file.saturating_sub(*counted));
-        *counted = counted.saturating_add(new);
-        new
     }
 }
 
@@ -469,9 +469,9 @@ pub(super) fn check_restore_room<E: MetadataEngine>(engine: &E, growth: Growth) 
 /// How the data store sees a record.
 enum Edit<'a> {
     /// Bytes written; the whole record is refused when there is no room.
-    Write(DataEdit),
-    /// Bytes removed: refused only if removing them takes room.
-    Shrink(DataEdit),
+    Write { payload: u64, end: u64 },
+    /// Bytes removed: what that takes of the data store is counted, but no reason to refuse it.
+    Shrink,
     /// No data, but the metadata grows.
     Grow,
     /// Never refused.
@@ -485,21 +485,14 @@ fn edit_of(rec: &Record) -> Edit<'_> {
     match rec {
         Record::Write(w) => {
             let payload = w.data.len() as u64;
-            Edit::Write(DataEdit {
-                old_size: 0,
-                start: w.offset,
-                end: w.offset.saturating_add(payload),
+            Edit::Write {
                 payload,
-            })
+                end: w.offset.saturating_add(payload),
+            }
         }
         Record::Setattr(s) if resize(s) => Edit::Resize(s.id, &s.inode),
         Record::SetattrAcl(s) if resize(&s.attrs) => Edit::Resize(s.attrs.id, &s.attrs.inode),
-        Record::PunchHole(p) => Edit::Shrink(DataEdit {
-            old_size: 0,
-            start: p.offset,
-            end: p.offset.saturating_add(p.len),
-            payload: 0,
-        }),
+        Record::PunchHole(_) => Edit::Shrink,
         Record::Create(_)
         | Record::Mkdir(_)
         | Record::Symlink(_)
@@ -548,13 +541,16 @@ where
             .lock()
             .map_err(|_| poisoned("space budget"))?;
         let now = self.inner.clock.monotonic();
+        let checkpoints = self.inner.checkpoints.load(Ordering::SeqCst);
         let fresh = !budget.room.nearly_full()
+            && budget.asked_after == checkpoints
             && budget
                 .asked
                 .is_some_and(|at| now.saturating_duration_since(at) < ROOM_AGE);
         if !fresh {
             budget.room = self.room(&budget, budget.unsettled)?;
             budget.asked = Some(now);
+            budget.asked_after = checkpoints;
         }
         // An erase that was asked for must not wait for room. Its copies are few and use the reserve.
         let must_pass = matches!(record.inner(), Record::Erase(_));
@@ -567,6 +563,12 @@ where
             budget.room = self.room(&budget, budget.unsettled)?;
             budget.asked = Some(now);
             admitted = budget.room.take(need);
+        }
+        // What removes bytes is refused for its list of chunks only, not for want of room for data.
+        let removes = matches!(edit_of(record.inner()), Edit::Shrink | Edit::Resize(..));
+        let must_fit = |need: Need| if removes { need.without_data() } else { need };
+        if !admitted && refusable && removes {
+            refusable = !budget.room.take(must_fit(need));
         }
         if !refusable {
             budget.removed = budget.removed.saturating_add(PAGE);
@@ -599,10 +601,16 @@ where
             need = plain.with_copies(&copies);
             refusable = plain_refusable || (!copies.is_empty() && !must_pass);
             admitted = budget.room.take(need);
+            if !admitted && refusable && removes {
+                refusable = !budget.room.take(must_fit(need));
+            }
         }
-        if !admitted && refusable && budget.room.lacks_metadata(need) {
+        if !admitted && refusable && budget.room.lacks_metadata(must_fit(need)) {
             self.look_inside(&mut budget, now)?;
             admitted = budget.room.take(need);
+            if !admitted && removes {
+                refusable = !budget.room.take(must_fit(need));
+            }
         }
         if !admitted && refusable {
             // Nothing of it is logged, so nothing of it counts for the next one.
@@ -611,7 +619,6 @@ where
                 _ => None,
             };
             if let Some(id) = edited_inode(record.inner()).or(resized) {
-                budget.kept.remove(&id);
                 budget.listed.remove(&id);
             }
             return Err(Error::new(
@@ -727,14 +734,14 @@ where
             Ok::<_, Error>(if *times <= 2 { room } else { 0 })
         };
         let list = match (edit_of(rec), edited_inode(rec)) {
-            (Edit::Write(_) | Edit::Shrink(_), Some(id)) => list(id, u64::MAX)?,
+            (Edit::Write { .. } | Edit::Shrink, Some(id)) => list(id, u64::MAX)?,
             (Edit::Resize(id, image), _) => list(id, image.size)?,
             _ => 0,
         };
         // A file that grows gets holes, each an entry of a list that the store does not have yet. The
         // first two checkpoints may write them, as above.
         let (edited, end) = match edit_of(rec) {
-            Edit::Write(e) => (edited_inode(rec), e.end),
+            Edit::Write { end, .. } => (edited_inode(rec), end),
             Edit::Resize(id, image) => (Some(id), image.size),
             _ => (edited_inode(rec), 0),
         };
@@ -746,51 +753,22 @@ where
             ..need
         };
         Ok(match edit_of(rec) {
-            Edit::Write(edit) => {
-                let edit = DataEdit {
-                    old_size: old,
-                    ..edit
-                };
-                let plain = store.edit_cost(&DataEdit {
-                    old_size: 0,
-                    ..edit
-                });
-                let kept = store.edit_cost(&edit).saturating_sub(plain);
-                let kept = match edited_inode(rec) {
-                    Some(id) if kept > 0 => budget.new_kept(id, kept, old.saturating_mul(2)),
-                    _ => kept,
-                };
-                let data = plain
-                    .saturating_add(kept)
-                    .saturating_add(bytes.saturating_sub(edit.payload));
-                (with_list(of(data, edit.payload)), true)
+            Edit::Write { payload, .. } => {
+                let data = store
+                    .edit_cost(payload)
+                    .saturating_add(bytes.saturating_sub(payload));
+                (with_list(of(data, payload)), true)
             }
-            Edit::Shrink(edit) => {
-                // It ends the run of writes that are merged.
-                if let Some(id) = edited_inode(rec) {
-                    budget.kept.remove(&id);
-                }
-                let data = store.edit_cost(&DataEdit {
-                    old_size: old,
-                    ..edit
-                });
-                (with_list(of(data, 0)), data > 0 || list > 0)
-            }
-            Edit::Resize(id, image) => {
-                budget.kept.remove(&id);
+            Edit::Shrink => (with_list(of(store.edit_cost(0), 0)), list > 0),
+            Edit::Resize(_, image) => {
                 let data = if image.size < old {
-                    store.edit_cost(&DataEdit {
-                        old_size: old,
-                        start: image.size,
-                        end: u64::MAX,
-                        payload: 0,
-                    })
+                    store.edit_cost(0)
                 } else {
                     0
                 };
                 // Also a short list of holes takes a page.
                 let grows = grown > 0 && store.rewrites_chunks();
-                (with_list(of(data, 0)), data > 0 || list > 0 || grows)
+                (with_list(of(data, 0)), list > 0 || grows)
             }
             Edit::Grow => {
                 let files = match rec {
@@ -899,14 +877,12 @@ mod tests {
         let id = InodeId::ROOT;
         budget.see_checkpoints(1);
         for _ in 0..2 {
-            budget.kept.insert(id, 1);
             budget.listed.insert(id, 2);
             budget.copied.insert(id);
             budget.see_checkpoints(budget.checkpoints);
-            assert_eq!((budget.kept.len(), budget.listed.len()), (1, 1));
+            assert_eq!(budget.listed.len(), 1);
             budget.see_checkpoints(budget.checkpoints + 1);
-            assert!(budget.kept.is_empty() && budget.listed.is_empty());
-            assert!(budget.copied.is_empty());
+            assert!(budget.listed.is_empty() && budget.copied.is_empty());
         }
     }
 

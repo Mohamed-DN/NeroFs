@@ -225,14 +225,16 @@ pub trait DataStore: Send + Sync {
         Ok(())
     }
 
-    /// Whether [`DataStore::edit_cost`] depends on the old size of the file.
+    /// Whether file data is kept as a list of chunks: every edit stores new ones, and holes are
+    /// entries of the list.
     fn rewrites_chunks(&self) -> bool {
         false
     }
 
-    /// The most bytes the store may need to apply `edit`, before anything is freed (OQ-5).
-    fn edit_cost(&self, edit: &DataEdit) -> u64 {
-        edit.payload
+    /// The most bytes the store may need to apply an edit that brings `payload` new bytes, 0 for one
+    /// that only removes some, before anything is freed (OQ-5).
+    fn edit_cost(&self, payload: u64) -> u64 {
+        payload
     }
 
     /// What the metadata engine may need to store the list of the chunks of file `id` again, up to
@@ -632,19 +634,6 @@ pub trait DataStore: Send + Sync {
             "this data store has no manifests",
         ))
     }
-}
-
-/// A change to the bytes of one file, for [`DataStore::edit_cost`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DataEdit {
-    /// File size before it (0 if the store does not ask, see [`DataStore::rewrites_chunks`]).
-    pub old_size: u64,
-    /// First byte it changes.
-    pub start: u64,
-    /// End of the range it changes; `u64::MAX` for a truncate.
-    pub end: u64,
-    /// New bytes it brings.
-    pub payload: u64,
 }
 
 /// Space of the file system under a data store, in bytes and file slots.

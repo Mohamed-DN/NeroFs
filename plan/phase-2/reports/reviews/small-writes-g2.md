@@ -1,0 +1,38 @@
+# Review: small writes in the object data plane
+
+Object data plane only. The server does not offer it yet.
+
+**Problem.** Each edit stored the whole chunk it touched again, so a 4 KiB overwrite stored about 1 MiB,
+and every edit walked the whole manifest.
+
+**Change.** A checkpoint folds all edits of a file and stores every new byte once, with the rest of its
+64 KiB block. The rest of an old chunk stays a slice of it until the file uses less than half of it.
+The rules are in `STORAGE_ENGINE_DESIGN.md` ("Carve pass" and "Known limits of object mode").
+
+**Independent review:** six rounds, approved, the last one on the merge with the encryption and S3 work. No round found wrong bytes, a lost chunk or a key
+error, in random edits with collections, damaged and remote chunks and crashes. All Important findings
+were about space, each reproduced by the reviewer and then fixed.
+
+| # | Finding | Answer |
+|---|---|---|
+| I-1 | Blocks grew with the logical size of a file, so a thin 4 TiB file filled a small tier | They grow with the data and the number of pieces |
+| I-2 | Above 7/8 full, old chunks were no longer given up, so overwrites filled the tier for good | Giving up goes on there, and starts earlier |
+| I-3 | One small edit could then take the room of the writes after it | In a nearly full tier, at most 1 MiB and four times the new bytes per file and checkpoint |
+| I-4 | The framing of new pieces was not counted | Counted, with a margin for other files |
+| I-5 | Punches cost nothing at admission, but cut admitted writes into pieces | Counted, never refused |
+| I-6 | The room on the host did not include the pack still in memory | Taken off |
+
+The Minor findings are fixed, except that a tier nearly full of live data still fills up under small
+overwrites; writes are then refused (`NoSpace`) and the dataset stays usable. This is a known limit in
+the design document. When the tier or its disk is full, a trim forces checkpoints: in the largest case
+the reviewer ran (130 000 punches in 1 GiB) it took 42 s instead of 22 s.
+
+In the last round the reviewer ran readers, a writer, checkpoints, drain and collections together against a
+simulated remote: 539 674 reads checked, 2 634 collections, no wrong block. It also found that a punch in a
+file with a long list of chunks was refused for want of room for data; it is now refused only if that
+list has no room.
+
+**Runs (cloud container, not the lab), on the merge:** `nerofs-storage` 75, `nerofs-vfs` 494 and 2 tests
+passed. Clippy with warnings denied: clean.
+
+**Not covered:** a real disk or S3 store.
