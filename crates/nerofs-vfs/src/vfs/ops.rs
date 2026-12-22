@@ -2194,19 +2194,9 @@ where
                 current_drained
             };
             if !batch.packs.is_empty() || drained_lsn > current_drained {
-                let mut records = remote_commit_batches(batch.packs)?.into_iter().peekable();
-                while let Some(packs) = records.next() {
-                    // Only the last record moves `W`: recovery may keep a prefix of them.
-                    let drained_lsn = if records.peek().is_none() {
-                        drained_lsn
-                    } else {
-                        current_drained
-                    };
+                for commit in remote_commits(batch.packs, current_drained, drained_lsn)? {
                     let lock = self.begin()?;
-                    self.log(
-                        &lock,
-                        Record::RemoteCommit(crate::record::RemoteCommit { drained_lsn, packs }),
-                    )?;
+                    self.log(&lock, Record::RemoteCommit(commit))?;
                     report.commits += 1;
                 }
                 self.make_durable()?;
@@ -2226,6 +2216,26 @@ where
             }
         }
     }
+}
+
+/// The records of one batch of uploads. Only the last one moves `W` from `before` to `after`:
+/// recovery may keep a prefix of them.
+fn remote_commits(
+    packs: Vec<RemotePackMeta>,
+    before: Lsn,
+    after: Lsn,
+) -> Result<Vec<crate::record::RemoteCommit>> {
+    let mut commits: Vec<_> = remote_commit_batches(packs)?
+        .into_iter()
+        .map(|packs| crate::record::RemoteCommit {
+            drained_lsn: before,
+            packs,
+        })
+        .collect();
+    if let Some(last) = commits.last_mut() {
+        last.drained_lsn = after;
+    }
+    Ok(commits)
 }
 
 /// Splits drained packs into groups that each fit one [`Record::RemoteCommit`]; always at least one
@@ -2270,6 +2280,18 @@ mod tests {
                 chunks
             ],
         }
+    }
+
+    #[test]
+    fn only_the_last_record_of_a_batch_moves_the_drained_lsn() {
+        let (before, after) = (Lsn::new(5), Lsn::new(9));
+        let packs = (1..=2 * MAX_REMOTE_COMMIT_PACKS as u64 + 1).map(|id| pack(id, 0));
+        let commits = remote_commits(packs.collect(), before, after).unwrap();
+        let lsns: Vec<Lsn> = commits.iter().map(|c| c.drained_lsn).collect();
+        assert_eq!(lsns, [before, before, after]);
+        let commits = remote_commits(Vec::new(), before, after).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].drained_lsn, after);
     }
 
     #[test]

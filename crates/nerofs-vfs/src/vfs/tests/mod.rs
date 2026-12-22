@@ -27,6 +27,7 @@ mod prop;
 #[cfg(target_os = "linux")]
 mod real;
 mod remote;
+mod tiers;
 mod unit;
 mod v2;
 mod wp24a;

@@ -241,6 +241,10 @@ fn log_set_profile(s: &Stack, o: &VfsOptions) {
 
 #[test]
 fn changed_cookie_rows_fail_the_index_rebuild_of_recovery() {
+    let mixed = |o: &VfsOptions| VfsOptions {
+        profile: SemanticProfile::Mixed,
+        ..o.clone()
+    };
     for read_only in [false, true] {
         let mark = |s: &Stack| {
             if read_only {
@@ -255,7 +259,7 @@ fn changed_cookie_rows_fail_the_index_rebuild_of_recovery() {
             log_set_profile(s, o);
             mark(s);
             assert_eq!(
-                kind(s.open(o.clone())),
+                kind(s.open(mixed(o))),
                 ErrorKind::Corrupt,
                 "{what} read_only={read_only}"
             );
@@ -265,7 +269,7 @@ fn changed_cookie_rows_fail_the_index_rebuild_of_recovery() {
         drop(v);
         log_set_profile(&s, &o);
         mark(&s);
-        let v = s.open(o).unwrap();
+        let v = s.open(mixed(&o)).unwrap();
         assert_eq!(
             v.lookup(&root(), ROOT, b"A").unwrap().ino,
             v.lookup(&root(), ROOT, b"a").unwrap().ino

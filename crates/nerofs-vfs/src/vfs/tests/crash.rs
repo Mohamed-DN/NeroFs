@@ -29,7 +29,9 @@ use nerofs_journal::dir::{JournalDir, JournalFile, SyncHandle};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir, SimFileHandle};
 use nerofs_metadata::engine::{Commit, Entry, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::{MemEngine, MemRead, MemWrite};
-use nerofs_metadata::schema::{alloc_key, checkpoint_key, decode_data_lsn, decode_limit};
+use nerofs_metadata::schema::{
+    SemanticProfile, alloc_key, checkpoint_key, decode_data_lsn, decode_limit,
+};
 
 use super::{
     State, VARIANTS, acks_durably, clock, dyn_clock, engine_counts, env_count, id, manual_options,
@@ -1358,6 +1360,109 @@ fn crash_during_init() {
             check_recovered(&s, &v, &t, &format!("init point {point} power {power}"));
         }
     }
+}
+
+fn with_profile(profile: SemanticProfile) -> VfsOptions {
+    VfsOptions {
+        profile,
+        ..manual_options()
+    }
+}
+
+/// INIT and the profile are two records: a first open stopped anywhere, also between them, must
+/// leave a dataset that opens with the configured profile, and only with that one.
+#[test]
+fn crash_during_init_keeps_the_configured_profile() {
+    for profile in [SemanticProfile::Mixed, SemanticProfile::Windows] {
+        let total = {
+            let s = Stack::new();
+            let _v = s.open(with_profile(profile)).unwrap();
+            s.cd.calls()
+        };
+        for point in 1..=total {
+            for power in [false, true] {
+                let ctx = format!("{profile:?} point {point} power {power}");
+                let mut s = Stack::new();
+                s.cd.arm(point, None);
+                assert!(s.open(with_profile(profile)).is_err(), "{ctx}");
+                s.crash(power, &mut SeededRng::new(point));
+                let v = s.open(with_profile(profile)).expect(&ctx);
+                assert_eq!(v.profile(), profile, "{ctx}");
+                v.create(&root(), InodeId::ROOT, b"Report", 0o644).unwrap();
+                let e = v
+                    .create(&root(), InodeId::ROOT, b"report", 0o644)
+                    .unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{ctx}");
+                v.close().unwrap();
+                s.open(with_profile(profile)).expect(&ctx);
+                let e = s.open(manual_options()).map(|_| ()).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::InvalidConfig, "{ctx}");
+            }
+        }
+    }
+}
+
+/// Only an unfinished first open takes the profile from the configuration. An empty dataset that
+/// has been open once keeps its own.
+#[test]
+fn an_empty_posix_dataset_is_not_switched_by_the_configuration() {
+    let s = Stack::new();
+    s.open(manual_options()).unwrap().close().unwrap();
+    let e = s
+        .open(with_profile(SemanticProfile::Windows))
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidConfig);
+    s.open(manual_options()).unwrap();
+}
+
+/// A profile switch stopped anywhere has happened or has not. The dataset opens with that profile
+/// in the configuration, and refuses the other one.
+#[test]
+fn crash_during_switch_profile_is_atomic() {
+    let to = SemanticProfile::Mixed;
+    let prepare = || {
+        let s = Stack::new();
+        let v = s.open(manual_options()).unwrap();
+        v.create(&root(), InodeId::ROOT, b"Report", 0o644).unwrap();
+        (s, v)
+    };
+    let total = {
+        let (s, v) = prepare();
+        let before = s.cd.calls();
+        v.switch_profile(to).unwrap();
+        s.cd.calls() - before
+    };
+    let (mut old, mut new) = (0, 0);
+    for point in 1..=total {
+        for power in [false, true] {
+            let ctx = format!("point {point} power {power}");
+            let (mut s, v) = prepare();
+            s.cd.arm(point, None);
+            let _ = v.switch_profile(to);
+            drop(v);
+            s.crash(power, &mut SeededRng::new(point));
+            let posix = s.open(manual_options()).map(|v| v.profile());
+            let mixed = s.open(with_profile(to)).map(|v| {
+                assert!(v.lookup(&root(), InodeId::ROOT, b"rEPORT").is_ok(), "{ctx}");
+                v.profile()
+            });
+            match (posix, mixed) {
+                (Ok(p), Err(e)) => {
+                    assert_eq!(p, SemanticProfile::Posix, "{ctx}");
+                    assert_eq!(e.kind(), ErrorKind::InvalidConfig, "{ctx}");
+                    old += 1;
+                }
+                (Err(e), Ok(p)) => {
+                    assert_eq!(p, to, "{ctx}");
+                    assert_eq!(e.kind(), ErrorKind::InvalidConfig, "{ctx}");
+                    new += 1;
+                }
+                (p, m) => panic!("{ctx}: posix {p:?}, mixed {m:?}"),
+            }
+        }
+    }
+    assert!(old > 0 && new > 0, "{old} not switched, {new} switched");
 }
 
 /// §8.3 ALLOC + CREATE/MKDIR: a handle to a lost create never resolves to a new inode.

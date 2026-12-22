@@ -54,6 +54,10 @@ const MAX_OVERTAKEN_READS: u32 = 16;
 /// Fixed file-slot count reported in `DataSpace`.
 const REPORTED_FILE_SLOTS: u64 = 1 << 24;
 
+/// Chunks that one checkpoint found unreadable in a file. They count as unreadable until it is
+/// done, so that all edits beside such a chunk are treated alike, and it is asked for only once.
+type Lost = BTreeSet<nerofs_core::id::ChunkAddress>;
+
 #[derive(Debug, Clone)]
 enum PendingEdit {
     /// `None` if a replayed record touches a file that is not there (see `ensure_live`).
@@ -524,6 +528,7 @@ impl<B: PackBackend> ObjectData<B> {
         ino: InodeId,
         domain: DomainId,
         ext: &Extent,
+        lost: &mut Lost,
     ) -> Result<Option<Vec<u8>>> {
         let c = ext.chunk_ref().ok_or_else(|| {
             Error::new(
@@ -531,6 +536,9 @@ impl<B: PackBackend> ObjectData<B> {
                 "extent is not backed by a chunk",
             )
         })?;
+        if lost.contains(&c.address) {
+            return Ok(None);
+        }
         let mut res = self.read_verified_full_chunk(domain, c.key_epoch, c.address, c.tag);
         if matches!(&res, Err(e) if matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::Io)) {
             // Rule out a transient bad read before giving up on merging.
@@ -567,6 +575,7 @@ impl<B: PackBackend> ObjectData<B> {
             kind = ?err.kind(),
             "edit overlaps an unreadable chunk; its untouched bytes are kept by reference"
         );
+        lost.insert(c.address);
         Ok(None)
     }
 
@@ -600,6 +609,7 @@ impl<B: PackBackend> ObjectData<B> {
         m: &mut Manifest,
         edit: &PendingEdit,
         pin_guards: &mut Vec<CarveHoldGuard>,
+        lost: &mut Lost,
     ) -> Result<()> {
         let domain = m.domain_id;
         let epoch = self.write_epoch(domain);
@@ -629,7 +639,7 @@ impl<B: PackBackend> ObjectData<B> {
                     return m.truncate(new_size);
                 };
                 let start = ext.file_offset;
-                let plain = self.read_extent_for_carve(m.inode, domain, &ext)?;
+                let plain = self.read_extent_for_carve(m.inode, domain, &ext, lost)?;
                 let kept = self.keep_part(
                     domain,
                     &ext,
@@ -669,7 +679,7 @@ impl<B: PackBackend> ObjectData<B> {
                     if !need_left && !need_right {
                         continue;
                     }
-                    let plain = self.read_extent_for_carve(m.inode, domain, ext)?;
+                    let plain = self.read_extent_for_carve(m.inode, domain, ext, lost)?;
                     if need_left {
                         r_start = ext.file_offset;
                         repl = self.keep_part(
@@ -738,7 +748,7 @@ impl<B: PackBackend> ObjectData<B> {
                     if !need_left && !need_right {
                         continue;
                     }
-                    if let Some(pt) = self.read_extent_for_carve(m.inode, domain, ext)? {
+                    if let Some(pt) = self.read_extent_for_carve(m.inode, domain, ext, lost)? {
                         r_start = r_start.min(ext.file_offset);
                         r_end = r_end.max(ext_end);
                         loaded.push((ext.file_offset, pt));
@@ -806,6 +816,7 @@ impl<B: PackBackend> ObjectData<B> {
         m: &mut Manifest,
         edits: &[PendingEdit],
         pin_guards: &mut Vec<CarveHoldGuard>,
+        lost: &mut Lost,
     ) -> Result<()> {
         let both_write = |a: &PendingEdit, b: &PendingEdit| {
             matches!(
@@ -814,7 +825,7 @@ impl<B: PackBackend> ObjectData<B> {
             )
         };
         for run in edits.chunk_by(both_write) {
-            self.apply_run(m, run, pin_guards)?;
+            self.apply_run(m, run, pin_guards, lost)?;
         }
         Ok(())
     }
@@ -824,56 +835,86 @@ impl<B: PackBackend> ObjectData<B> {
         m: &mut Manifest,
         run: &[PendingEdit],
         pin_guards: &mut Vec<CarveHoldGuard>,
+        lost: &mut Lost,
     ) -> Result<()> {
         if run.len() < 2 {
             for edit in run {
-                self.apply_edit_to_manifest(m, edit, pin_guards)?;
+                self.apply_edit_to_manifest(m, edit, pin_guards, lost)?;
             }
             return Ok(());
         }
         let groups = group_writes(m, run)?;
         for group in groups.into_iter().flat_map(WriteGroup::windows) {
-            match self.merge_writes(m, &group)? {
-                Some(merged) => self.apply_edit_to_manifest(m, &merged, pin_guards)?,
-                None => {
-                    for (offset, bytes) in group.writes {
-                        let edit = PendingEdit::Write {
-                            offset,
-                            bytes: bytes.to_vec(),
-                        };
-                        self.apply_edit_to_manifest(m, &edit, pin_guards)?;
-                    }
-                }
+            for merged in self.merge_writes(m, &group, lost)? {
+                self.apply_edit_to_manifest(m, &merged, pin_guards, lost)?;
             }
         }
         Ok(())
     }
 
-    /// One write with the effect of the whole group; the bytes between its parts come from the
-    /// chunks they share. `None` if there is nothing to merge or those bytes cannot be read now:
-    /// the writes then go one by one, and each fails only if a chunk it touches itself is unreadable.
-    fn merge_writes(&self, m: &Manifest, group: &WriteGroup<'_>) -> Result<Option<PendingEdit>> {
-        if group.writes.len() < 2 {
-            return Ok(None);
+    /// The fewest writes with the effect of the whole group. The bytes between its parts come from
+    /// the chunks they share, so each chunk is cut by one of them only and made again once. That is
+    /// what the admission of the writes counted on. Only bytes between two parts that cannot be read
+    /// now keep the parts separate.
+    fn merge_writes(
+        &self,
+        m: &Manifest,
+        group: &WriteGroup<'_>,
+        lost: &mut Lost,
+    ) -> Result<Vec<PendingEdit>> {
+        if let [(offset, bytes)] = group.writes.as_slice() {
+            return Ok(vec![PendingEdit::Write {
+                offset: *offset,
+                bytes: bytes.to_vec(),
+            }]);
         }
         let ends = group.writes.iter().map(|(o, b)| o + b.len() as u64);
         let start = group.writes.iter().map(|(o, _)| *o).min().unwrap_or(0);
         let end = ends.max().unwrap_or(0);
         let len = usize::try_from(end - start)
             .map_err(|_| Error::new(ErrorKind::InvalidArgument, "merged writes too large"))?;
-        let mut merged = match self.read_manifest_slice(m, start, len) {
-            Ok(bytes) => bytes,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::Corrupt | ErrorKind::Io | ErrorKind::Unavailable
-                ) =>
-            {
-                return Ok(None);
+        // What the writes cover, in file order.
+        let mut covered: Vec<(u64, u64)> = Vec::new();
+        let mut parts: Vec<(u64, u64)> = group
+            .writes
+            .iter()
+            .map(|(o, b)| (*o, o + b.len() as u64))
+            .collect();
+        parts.sort_unstable();
+        for (from, to) in parts {
+            match covered.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => covered.push((from, to)),
             }
-            Err(e) => return Err(e),
-        };
-        merged.resize(len, 0);
+        }
+        let mut merged = vec![0u8; len];
+        // Bytes between the writes that stay as they are, by reference.
+        let mut unread: Vec<(u64, u64)> = Vec::new();
+        for ext in &m.extents {
+            let ext_end = ext
+                .end()
+                .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
+            let (from, to) = (ext.file_offset.max(start), ext_end.min(end));
+            let after = covered.partition_point(|c| c.0 <= from);
+            let whole = after
+                .checked_sub(1)
+                .and_then(|i| covered.get(i))
+                .is_some_and(|c| c.1 >= to);
+            if from >= to || whole || ext.chunk_ref().is_none() {
+                continue;
+            }
+            let Some(plain) = self.read_extent_for_carve(m.inode, m.domain_id, ext, lost)? else {
+                unread.push((from, to));
+                continue;
+            };
+            let range = |at: u64, base: u64| usize::try_from(at - base).unwrap_or(usize::MAX);
+            let src = plain.get(range(from, ext.file_offset)..range(to, ext.file_offset));
+            let dst = merged.get_mut(range(from, start)..range(to, start));
+            let (Some(src), Some(dst)) = (src, dst) else {
+                return Err(Error::new(ErrorKind::Corrupt, "chunk outside its group"));
+            };
+            dst.copy_from_slice(src);
+        }
         for (offset, bytes) in &group.writes {
             let dst = usize::try_from(offset - start)
                 .ok()
@@ -881,10 +922,15 @@ impl<B: PackBackend> ObjectData<B> {
                 .ok_or_else(|| Error::new(ErrorKind::Corrupt, "write outside its group"))?;
             dst.copy_from_slice(bytes);
         }
-        Ok(Some(PendingEdit::Write {
-            offset: start,
-            bytes: merged,
-        }))
+        // Cut the merged bytes at the gaps that stay.
+        let mut out = Vec::new();
+        let mut from = start;
+        for gap in gaps(&covered, &unread) {
+            push_write(&mut out, &merged, start, (from, gap.0))?;
+            from = gap.1;
+        }
+        push_write(&mut out, &merged, start, (from, end))?;
+        Ok(out)
     }
 
     /// The bytes of a file in the state `base` with `edits` on top.
@@ -1056,6 +1102,50 @@ impl WriteGroup<'_> {
 
 /// A write as `(place in the log, offset, bytes)`.
 type SeqWrite<'a> = (usize, u64, &'a [u8]);
+
+/// The parts of `unread` that no range of `covered` holds, in file order. Both are sorted and
+/// without overlaps.
+fn gaps(covered: &[(u64, u64)], unread: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &(mut from, to) in unread {
+        let first = covered.partition_point(|c| c.1 <= from);
+        for &(c_from, c_to) in covered.get(first..).unwrap_or(&[]) {
+            if c_from >= to {
+                break;
+            }
+            if c_from > from {
+                out.push((from, c_from));
+            }
+            from = from.max(c_to);
+        }
+        if from < to {
+            out.push((from, to));
+        }
+    }
+    out
+}
+
+/// Adds the write of the bytes `from..to` of the file; `bytes` begins at `base`.
+fn push_write(
+    out: &mut Vec<PendingEdit>,
+    bytes: &[u8],
+    base: u64,
+    (from, to): (u64, u64),
+) -> Result<()> {
+    if from >= to {
+        return Ok(());
+    }
+    let part = usize::try_from(from - base)
+        .ok()
+        .zip(usize::try_from(to - base).ok())
+        .and_then(|(a, b)| bytes.get(a..b))
+        .ok_or_else(|| Error::new(ErrorKind::Corrupt, "write outside its group"))?;
+    out.push(PendingEdit::Write {
+        offset: from,
+        bytes: part.to_vec(),
+    });
+    Ok(())
+}
 
 /// Splits a run of writes into groups; two groups never touch the same chunk, so their order does
 /// not matter.
@@ -1307,17 +1397,21 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         self.tier.stage_compacted_pack(source_pack_ids, live_chunks)
     }
 
-    fn upload_remote_pack(&self, pack_id: u64) -> Result<RemotePackMeta> {
+    fn upload_chunks(
+        &self,
+        chunks: &BTreeSet<nerofs_core::id::ChunkAddress>,
+    ) -> Result<(
+        Option<RemotePackMeta>,
+        BTreeSet<nerofs_core::id::ChunkAddress>,
+    )> {
         let Some(remote) = &self.remote else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "remote tier is not configured",
             ));
         };
-        let _guard = self.holds.pin_drain_packs(BTreeSet::from([pack_id]));
-        let bytes = self.tier.read_raw_pack(pack_id)?;
-        let drained = remote.upload_and_verify_pack(self.dataset_id, pack_id, &bytes)?;
-        Ok(drained_to_meta(drained))
+        let (pack, unreadable) = remote.upload_chunks(&self.tier, self.dataset_id, chunks)?;
+        Ok((pack.map(drained_to_meta), unreadable))
     }
 
     fn remove_local_packs(&self, pack_ids: &[u64]) -> Result<u64> {
@@ -1638,7 +1732,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                     self.policy.id(),
                 )
             });
-            if let Err(e) = self.apply_edits_to_manifest(&mut m, edits, &mut pin_guards) {
+            if let Err(e) =
+                self.apply_edits_to_manifest(&mut m, edits, &mut pin_guards, &mut Lost::new())
+            {
                 staged_res = Err(e);
             }
             if staged_res.is_err() {

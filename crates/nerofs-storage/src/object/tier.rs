@@ -1063,11 +1063,11 @@ impl<B: PackBackend> LocalTier<B> {
                     .is_some_and(|c| c.iter().any(|l| l.pack_id != pid))
             };
             // Whole dead packs are not the subject here.
-            let mut any_live = entries.iter().any(|(a, ..)| live.contains(a));
-            any_live &= entries
-                .iter()
-                .all(|(a, ..)| !live.contains(a) || has_other(a));
-            if !any_live || keep.contains(&pid) {
+            let is_live = |addr: &ChunkAddress| live.contains(addr);
+            if keep.contains(&pid)
+                || !entries.iter().any(|(a, ..)| is_live(a))
+                || !entries.iter().all(|(a, ..)| !is_live(a) || has_other(a))
+            {
                 continue;
             }
             let verified = |addr: &ChunkAddress| {
@@ -1076,14 +1076,17 @@ impl<B: PackBackend> LocalTier<B> {
                         .any(|&l| l.pack_id != pid && self.read_located(l, *addr).is_ok())
                 })
             };
-            if !entries
+            // Also of dead chunks: one that is stored again before the pack goes may count on the
+            // copy in it.
+            let only_here: BTreeSet<ChunkAddress> = entries
                 .iter()
-                .all(|(a, ..)| !live.contains(a) || verified(a))
-            {
+                .map(|&(a, ..)| a)
+                .filter(|a| !verified(a))
+                .collect();
+            if only_here.iter().any(is_live) {
                 continue;
             }
-            let only_here = entries.iter().map(|&(a, ..)| a).filter(|a| !has_other(a));
-            spare.push((pid, only_here.collect()));
+            spare.push((pid, only_here));
             // It does not count as a copy for the packs that follow.
             for (addr, ..) in entries {
                 if let Some(c) = copies.get_mut(addr) {

@@ -328,6 +328,8 @@ struct Scan {
     init_access: Option<Access>,
     /// On an empty engine: the `default_domain` recorded in INIT.
     init_domain: Option<DomainId>,
+    /// The profile set by the last `SetProfile` that replay will apply.
+    profile: Option<SemanticProfile>,
 }
 
 /// Pass 1 over `(min(K, V), last]`.
@@ -340,6 +342,7 @@ fn scan<D: JournalDir>(
     let mut removed = BTreeMap::new();
     let mut init_access = None;
     let mut init_domain = None;
+    let mut profile = None;
     let replay_floor = start.checkpoint.min(start.carved);
     for rec in journal.replay(next(replay_floor))? {
         let rec = rec?;
@@ -373,6 +376,9 @@ fn scan<D: JournalDir>(
                 init_access = Some(format.check(dataset)?);
                 init_domain = Some(format.default_domain);
             }
+            Record::SetProfile { profile: to, .. } if rec.lsn > start.applied => {
+                profile = Some(*to);
+            }
             _ => {}
         }
     }
@@ -380,6 +386,7 @@ fn scan<D: JournalDir>(
         removed,
         init_access,
         init_domain,
+        profile,
     })
 }
 
@@ -555,9 +562,10 @@ fn log_and_apply<E: MetadataEngine, D: JournalDir, S: DataStore>(
     clippy::too_many_arguments,
     reason = "initialise takes dataset bootstrap config (owner/mode/crypto)"
 )]
-fn initialise<E: MetadataEngine, D: JournalDir>(
+fn initialise<E: MetadataEngine, D: JournalDir, S: DataStore>(
     engine: &E,
     journal: &mut Journal<D>,
+    data: &S,
     dataset: DatasetId,
     default_domain: DomainId,
     profile: SemanticProfile,
@@ -611,21 +619,50 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
     w.commit(Commit::Lazy)?;
 
     if profile != SemanticProfile::Posix {
-        let sp = Record::SetProfile {
-            profile,
-            unicode_version: UNICODE_CASEFOLD_VERSION,
-            format: format.with_casefold(profile.uses_casefold()),
-        };
-        let slsn = journal.next_lsn()?;
-        let (sk, spayload) = record::encode(&sp, slsn, crypto)?;
-        journal.append_at(slsn, sk, &spayload, Durability::LocalDurable)?;
-        let mut sw = engine.write()?;
-        check_preconditions(&sw, &sp, slsn, crypto)?;
-        apply_engine(&mut sw, &sp, crypto)?;
-        sw.set_applied_lsn(slsn)?;
-        sw.commit(Commit::Lazy)?;
+        set_first_profile(engine, journal, data, profile, crypto)?;
     }
     Ok(())
+}
+
+/// The second record of a new dataset that is not `posix`. A crash can separate it from INIT; the
+/// next open then appends it (see [`profile_is_missing`]).
+fn set_first_profile<E: MetadataEngine, D: JournalDir, S: DataStore>(
+    engine: &E,
+    journal: &mut Journal<D>,
+    data: &S,
+    profile: SemanticProfile,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let format = engine
+        .read()?
+        .get(&format_key())?
+        .ok_or_else(|| corrupt("format record missing"))?;
+    let format = FormatRecord::decode(&format)?.with_casefold(profile.uses_casefold());
+    let rec = Record::SetProfile {
+        profile,
+        unicode_version: UNICODE_CASEFOLD_VERSION,
+        format,
+    };
+    log_and_apply(engine, journal, data, &rec, crypto)
+}
+
+/// Whether the first open stopped between INIT and the record of its profile: INIT is the whole
+/// history and no open ever finished, so nobody has used the dataset with another profile.
+fn profile_is_missing<E: MetadataEngine>(engine: &E, last: Lsn) -> Result<bool> {
+    Ok(last == Lsn::new(1) && read_boot(&engine.read()?)? == 0)
+}
+
+fn check_profile(stored: SemanticProfile, configured: SemanticProfile) -> Result<()> {
+    if stored == configured {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::InvalidConfig,
+        format!(
+            "dataset semantic profile {stored:?} does not match configured {configured:?}; \
+             configure {stored:?}, or use switch-profile to change the dataset"
+        ),
+    ))
 }
 
 /// The boot counter of the engine key `E` (absent = 0).
@@ -749,15 +786,6 @@ where
                 ),
             ));
         }
-        if start.access.is_some() && start_profile != options.profile {
-            return Err(Error::new(
-                ErrorKind::InvalidConfig,
-                format!(
-                    "dataset semantic profile {start_profile:?} does not match configured {:?}; use switch_profile to migrate",
-                    options.profile
-                ),
-            ));
-        }
         let default_domain = start
             .format
             .map(|f| f.default_domain)
@@ -813,6 +841,14 @@ where
             ));
         }
         let default_domain = pass1.init_domain.unwrap_or(default_domain);
+        // The profile after replay, so that an interrupted change counts; checked before any write.
+        let stored_profile = pass1.profile.unwrap_or(start_profile);
+        let finish_profile = stored_profile == SemanticProfile::Posix
+            && options.profile != SemanticProfile::Posix
+            && profile_is_missing(&*engine, journal.last_lsn())?;
+        if (start.access.is_some() || pass1.init_access.is_some()) && !finish_profile {
+            check_profile(stored_profile, options.profile)?;
+        }
         if pass1.init_access == Some(Access::ReadOnly) {
             return Self::open_read_only(
                 engine,
@@ -839,6 +875,7 @@ where
             initialise(
                 &*engine,
                 &mut journal,
+                &*data,
                 dataset,
                 default_domain,
                 options.profile,
@@ -863,6 +900,19 @@ where
                 existing_mode = format_args!("{:04o}", root.mode.get()),
                 "dataset root owner/mode already initialized; configured values ignored"
             );
+        }
+        if finish_profile {
+            tracing::warn!(
+                profile = ?options.profile,
+                "the first start was interrupted; setting the dataset profile now"
+            );
+            set_first_profile(
+                &*engine,
+                &mut journal,
+                &*data,
+                options.profile,
+                crypto.as_deref(),
+            )?;
         }
         // Reclaim any surviving open-unlinked orphans (`Z ‖ ino`, `PC-7`, `WP-2.4a`).
         reclaim_orphans(&*engine, &mut journal, &*data, crypto.as_deref())?;
@@ -1041,6 +1091,7 @@ where
                 ));
             }
         }
+        check_profile(active_profile, options.profile)?;
         let last = journal.last_lsn();
         let failures = Failures::default();
         failures.set(

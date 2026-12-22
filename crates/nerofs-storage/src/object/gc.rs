@@ -312,6 +312,8 @@ pub struct GcReport {
     pub compacted_source_packs_removed: usize,
     /// Number of committed remote packs removed after `Record::RemoteGc` committed.
     pub remote_packs_swept: usize,
+    /// Fragmented remote packs whose live chunks were moved to new ones.
+    pub remote_packs_compacted: usize,
     /// Number of orphan remote objects reclaimed after grace.
     pub remote_orphans_reclaimed: usize,
     /// Committed remote packs missing from the remote store (surfaced, never silently deleted).

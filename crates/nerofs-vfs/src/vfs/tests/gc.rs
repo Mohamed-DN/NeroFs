@@ -969,7 +969,11 @@ fn gc_during_an_outage_leaves_no_extra_copies() {
         grace_period: Duration::ZERO,
         ..GcPolicy::default()
     };
-    let packs = stack.pack_backend.list_packs().unwrap();
+    let objects = || {
+        let bridge = v.inner.data.remote().unwrap();
+        bridge.catalog().pack_ids().unwrap()
+    };
+    let before = objects();
     // Down for the listing, and down only from the upload on.
     stack.remote.set_offline(true).unwrap();
     for _ in 0..3 {
@@ -988,9 +992,15 @@ fn gc_during_an_outage_leaves_no_extra_copies() {
         );
         stack.clock.advance(Duration::from_secs(60));
     }
-    assert_eq!(stack.pack_backend.list_packs().unwrap(), packs);
+    // The first pass rewrote the local pack; no later pass wrote another one.
+    assert_eq!(stack.pack_backend.list_packs().unwrap(), [2]);
+    assert_eq!(objects(), before);
     let r = v.run_gc(&policy).unwrap();
-    assert_eq!(r.compacted_packs_created, 1);
+    assert_eq!(
+        (r.compacted_packs_created, r.remote_packs_compacted),
+        (0, 1)
+    );
+    assert_ne!(objects(), before);
     assert_eq!(read_all(&v, ino, keep.len()), keep);
     v.close().unwrap();
 }
@@ -1052,11 +1062,14 @@ fn gc_beside_writers_never_deletes_a_chunk_that_came_back() {
             }
             deleted
         });
-        for w in writers {
-            w.join().unwrap();
-        }
+        // First stop the collections, or a writer that failed would leave the test waiting for ever.
+        let writers: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        gc.join().unwrap()
+        let deleted = gc.join().unwrap();
+        for w in writers {
+            w.unwrap();
+        }
+        deleted
     });
     assert!(deleted > 0, "GC never deleted anything beside the writers");
     v.checkpoint().unwrap();

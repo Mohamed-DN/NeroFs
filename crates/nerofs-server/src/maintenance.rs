@@ -219,7 +219,8 @@ fn collect(dataset: &str, vfs: &ObjectVfs, grace: Duration) -> Result<()> {
         dataset,
         local_packs_removed = r.local_packs_swept + r.compacted_source_packs_removed,
         local_bytes_freed = r.local_bytes_reclaimed,
-        remote_objects_removed = r.remote_packs_swept + r.remote_orphans_reclaimed,
+        remote_objects_removed =
+            r.remote_packs_swept + r.remote_packs_compacted + r.remote_orphans_reclaimed,
         waiting_for_grace = r.retained_in_grace,
         millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "garbage collection finished"

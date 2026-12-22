@@ -350,12 +350,16 @@ pub trait DataStore: Send + Sync {
         Ok(Compaction::default())
     }
 
-    /// Uploads and `INV-5`-verifies a single sealed local pack to the remote tier (`WP-2.2b`).
+    /// Uploads verified copies of `chunks`, from any tier, as one new remote pack. Also returns the
+    /// chunks without a readable copy; there is no pack if that is all of them.
     ///
     /// # Errors
     ///
-    /// `Unsupported` when no remote tier is attached; `Unavailable` or `Corrupt` on failure.
-    fn upload_remote_pack(&self, _pack_id: u64) -> Result<RemotePackMeta> {
+    /// `Unsupported` without a remote tier; `Unavailable` if it cannot be reached.
+    fn upload_chunks(
+        &self,
+        _chunks: &BTreeSet<ChunkAddress>,
+    ) -> Result<(Option<RemotePackMeta>, BTreeSet<ChunkAddress>)> {
         Err(Error::new(
             ErrorKind::Unsupported,
             "remote tier is not configured",

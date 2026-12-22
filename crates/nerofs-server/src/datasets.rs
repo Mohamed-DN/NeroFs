@@ -539,6 +539,15 @@ fn check_not_object(cfg: &DatasetConfig, engine: &RealEngine) -> Result<()> {
     ))
 }
 
+impl Plane {
+    fn profile(&self) -> SemanticProfile {
+        match self {
+            Self::Native(vfs) => vfs.profile(),
+            Self::Object(vfs) => vfs.profile(),
+        }
+    }
+}
+
 impl OpenDataset {
     /// Opens (creating the directories, the identity and the handle keys on first use) and
     /// recovers the dataset. The journal is replayed here when the last run did not close. An
@@ -682,7 +691,7 @@ impl OpenDataset {
             mode = cfg.mode.as_str(),
             encrypted = cfg.encrypted(),
             s3 = cfg.s3.as_deref().unwrap_or("none"),
-            profile = ?cfg.profile,
+            profile = ?plane.profile(),
             "dataset opened"
         );
         if object {
