@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# Installable packages: build, install on a clean systemd host, serve, back up, restore, upgrade.
+# A version tag also prepares a DRAFT release; only the owner publishes it.
+# Actions are pinned by commit SHA (tag in the comment); Dependabot proposes updates.
+name: package
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "config/**"
+      - "crates/**"
+      - "Cargo.*"
+      - "rust-toolchain.toml"
+      - "docs/OPERATIONS.md"
+      - ".github/workflows/package.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-24.04
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    # Debian 12: a binary linked against its glibc (2.36) also runs on newer distributions.
+    # rust:1.100.1-bookworm (Docker official image, Amazon ECR Public mirror), pinned by digest.
+    container: public.ecr.aws/docker/library/rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: trust the checkout (the container runs as another user)
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: rustup toolchain install
+      - run: cargo build --release --locked -p nerofs-server
+      - run: python3 packaging/collect-licenses.py target/licenses.txt
+      - name: package
+        shell: bash
+        run: |
+          args=(--binary target/release/nerofs-server --licenses target/licenses.txt)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/v}"
+            grep -qxF "version = \"$version\"" Cargo.toml || {
+              echo "tag v$version does not match the workspace version in Cargo.toml"
+              exit 1
+            }
+            args+=(--version "$version")
+          fi
+          packaging/build-package.sh "${args[@]}" --out dist
+          # Only for the upgrade test: the same files with a version that sorts later.
+          packaging/build-package.sh "${args[@]}" --out dist-newer --version 9999.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nerofs-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-newer-${{ matrix.arch }}
+          path: dist-newer/
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    name: install, backup, restore (${{ matrix.arch }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-24.04
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: shellcheck packaging/*.sh packaging/test/*.sh packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nerofs-${{ matrix.arch }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-newer-${{ matrix.arch }}
+          path: dist-newer
+      - run: (cd dist && sha256sum --check SHA256SUMS-*)
+      - run: sudo apt-get update
+      - run: sudo packaging/test/package-test.sh dist/*.deb dist-newer/*.deb
+
+  release:
+    name: draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nerofs-*
+          path: dist
+          merge-multiple: true
+      - name: create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "NeroFS $GITHUB_REF_NAME" --notes "See CHANGELOG.md." dist/*

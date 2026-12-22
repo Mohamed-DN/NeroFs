@@ -390,6 +390,18 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   directory entry names are bound to their child, type and cookie (`NFDV` 2), and every encrypted journal
   record to its LSN, with WRITE data bound to its inode and offset (record payload 4, encrypted only).
   Unencrypted formats are unchanged. Older encrypted values are refused as unsupported.
+- 2026-12-22 — Installable package and operations guide:
+  - `packaging/`: Debian package and archive for amd64 and arm64 (built against glibc 2.36), sandboxed
+    systemd unit, `nerofs` service user, license texts of all linked crates.
+  - `nerofs-backup`: offline `create`, `verify`, `drill` and `restore` of whole datasets. It refuses a
+    dataset that a server has open, one with settings it does not know, and a target that is not empty.
+  - `nerofs-server verify-copy --config <path>`: opens a restored copy and names every file whose data
+    is missing or short. The drill uses it, so a backup of an empty data directory fails.
+  - `.github/workflows/package.yml`: builds the package and tests install, NFS service, crash,
+    backup, restore, upgrade and removal on a clean host; a version tag prepares a draft release.
+  - New `docs/OPERATIONS.md`. Corrected `README.md` (NFSv3 exists; files are stored under numbers and
+    need the metadata), `docs/USER_GUIDE.md` (no longer checks out an old branch) and `SECURITY.md`
+    (no longer says Phase 0). The sample configuration uses `/var/lib/nerofs`.
 - 2026-12-22 — Security hardening after an internal review of the whole code (no external audit yet):
   - **Changed, may need action:** an `[[export]]` accepts only clients that connect from a port below 1024
     (`require_reserved_port`, default `true`). Set it to `false` for clients that cannot.
@@ -410,3 +422,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   handle without access blocks no read, write or delete of others, and `set_delete_pending` needs a `DELETE` handle; an
   unreadable ACL can be replaced by the owner or uid 0 and cleared away by uid 0; the NFS squash maps
   the invalid id `0xffff_ffff` to the anonymous user.
+- 2026-12-22 — Step 3.0 / plan 3A.3 (`nerofs-server`, `nerofs-core`): health and metrics endpoint. A
+  `[[listener]]` with `protocol = "metrics"` serves `/healthz`, `/readyz` (503 once a dataset is read-only)
+  and `/metrics` (OpenMetrics) over HTTP/1 on hyper. Off by default, behind the network gate, trusted zones
+  only, loopback unless the new listener key `allow_remote` is set; datasets appear by id only. New direct
+  dependencies of the server: `hyper`, `hyper-util`, `http-body-util`, `prometheus-client`.

@@ -1268,6 +1268,27 @@ fn a_poisoned_overlay_fails_the_dataset_but_metadata_reads_are_served() {
     assert_eq!(v.last_lsn(), last);
 }
 
+#[test]
+fn a_poisoned_mutation_lock_fails_the_dataset() {
+    let (_s, v) = fresh();
+    std::thread::scope(|scope| {
+        let poisoner = scope.spawn(|| {
+            let _guard = v.inner.mutation.lock().unwrap();
+            panic!("injected panic while holding the mutation lock");
+        });
+        assert!(poisoner.join().is_err());
+    });
+    let last = v.last_lsn();
+    assert!(v.create(&root(), ROOT, b"f", 0o644).is_err());
+    assert!(v.failures().contains(&FailureCause::Engine));
+    assert_eq!(
+        kind(v.create(&root(), ROOT, b"f", 0o644)),
+        ErrorKind::ReadOnly
+    );
+    assert_eq!(v.last_lsn(), last);
+    assert_eq!(v.getattr(ROOT).unwrap().ino, ROOT);
+}
+
 // ---------------------------------------------------------------------------------------------
 // G6 fix wave: the data store's file size limit (R-1.8-6), the recovery report (R-1.8-4), the
 // overlay's per-record charge (VF-2)
