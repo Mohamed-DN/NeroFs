@@ -207,7 +207,7 @@ impl NativeData {
     /// the format maximum bounded by `RLIMIT_FSIZE`; the open still succeeds.
     pub fn new(plane: NativePlane, dataset: DatasetId) -> Result<Self> {
         let ctx = IoContext::new(dataset, IoClass::Foreground);
-        let max_file_size = match plane.probe_max_file_size(ctx, &rel(PROBE_NAME)?) {
+        let max_file_size = match plane.probe_max_file_size(ctx.clone(), &rel(PROBE_NAME)?) {
             Ok(max) => max,
             // The host answered "too large" to every size: nothing can be stored here.
             Err(e) if e.kind() == ErrorKind::InvalidArgument => return Err(e),
@@ -406,7 +406,7 @@ impl NativeData {
         let mut pending = Vec::with_capacity(st.files.len());
         let mut first_err: Option<Error> = None;
         for file in st.files.values() {
-            match self.plane.sync(self.ctx, file, SyncKind::Data) {
+            match self.plane.sync(self.ctx.clone(), file, SyncKind::Data) {
                 Ok(p) => pending.push(p),
                 Err(e) => {
                     first_err.get_or_insert(e);
@@ -435,7 +435,7 @@ impl NativeData {
     fn create_empty_locked(&self, st: &mut State, id: InodeId) -> Result<()> {
         let (file, created) = self.create_or_open(st, id)?;
         if !created {
-            self.plane.set_len(self.ctx, &file, 0)?.wait()?;
+            self.plane.set_len(self.ctx.clone(), &file, 0)?.wait()?;
         }
         Ok(())
     }
@@ -453,12 +453,12 @@ impl NativeData {
             // As SimData: an empty write past the end still extends the file to `off`.
             let size = self.plane.stat(&rel(&file_name(id))?)?.size;
             if size < off {
-                self.plane.set_len(self.ctx, &file, off)?.wait()?;
+                self.plane.set_len(self.ctx.clone(), &file, off)?.wait()?;
             }
             return Ok(());
         }
         self.plane
-            .write(self.ctx, &file, off, bytes.to_vec())?
+            .write(self.ctx.clone(), &file, off, bytes.to_vec())?
             .wait()
     }
 
@@ -527,7 +527,7 @@ impl DataStore for NativeData {
         Self::writable(&st)?;
         let r = self.mutable_handle(&mut st, id, mode).and_then(|file| {
             self.plane
-                .set_len(self.ctx, &file, size)
+                .set_len(self.ctx.clone(), &file, size)
                 .and_then(nerofs_storage::Pending::wait)
         });
         Self::track(&mut st, r)
@@ -558,7 +558,7 @@ impl DataStore for NativeData {
             if n == 0 {
                 break;
             }
-            let chunk = self.plane.read(self.ctx, &file, at, n)?.wait()?;
+            let chunk = self.plane.read(self.ctx.clone(), &file, at, n)?.wait()?;
             let got = chunk.len();
             out.extend_from_slice(&chunk);
             if got < n {
