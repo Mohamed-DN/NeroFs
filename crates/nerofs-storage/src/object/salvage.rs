@@ -71,6 +71,11 @@ pub fn salvage_scan<'a>(
         if !live.contains(&address) || out.chunks.contains_key(&address) {
             continue;
         }
+        // Past the end of a truncated pack there is nothing to hash, so it costs nothing.
+        if offset.saturating_add(u64::from(length)) > bytes.len() as u64 {
+            need_walk = true;
+            continue;
+        }
         let Some(left) = budget.checked_sub(u64::from(length)) else {
             out.complete = false;
             return out;

@@ -90,6 +90,18 @@ fn salvage_scan_finds_every_undamaged_live_chunk() {
 }
 
 #[test]
+fn salvage_scan_of_a_stub_is_complete() {
+    // Found by the T-K1 harness: the spans past the end used up the hashing budget.
+    let all = items(17, 4);
+    let tier = open_tier(&SimObject::new());
+    let id = seal_pack(&tier, &envelopes(&all));
+    let spans = tier.sealed_pack(id).unwrap().unwrap().spans;
+    let bytes = tier.read_raw_pack(id).unwrap();
+    let scan = salvage_scan(&bytes[..200], Some(&spans), &addresses(&all));
+    assert!(scan.complete && scan.chunks.is_empty());
+}
+
+#[test]
 fn quarantined_pack_is_salvaged_without_a_catalog() {
     let all = items(2, 4);
     let live = addresses(&all);
