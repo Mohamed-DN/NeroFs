@@ -66,7 +66,7 @@ use nerofs_storage::object::gc::GcTracker;
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
-    live_inode, record_kvs, seal_casefold_name, sealed_domains,
+    is_erased, live_inode, record_kvs, seal_casefold_name, sealed_domains,
 };
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
@@ -74,7 +74,7 @@ use super::{
 };
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
-use crate::record::{self, Record};
+use crate::record::{self, Record, record_domain};
 
 /// Reports what `Journal::open` repaired (R-1.8-4, CJ-1). A cut tail may hold records that were
 /// acknowledged `local-durable` but are past the engine's applied LSN (a bit flip inside one
@@ -427,7 +427,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
         if lsn <= start.applied {
             // Already in the engine: only the data plane is redone (from K + 1, R-1.5-5).
             check_replay_limit(data, lsn, &r)?;
-            apply_data(data, &r, mode)?;
+            replay_data(data, &r, mode, crypto)?;
         } else {
             let mut w = match txn.take() {
                 Some(w) => w,
@@ -437,7 +437,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             // (Minor-5).
             check_preconditions(&w, &r, lsn, crypto)?;
             check_replay_limit(data, lsn, &r)?;
-            apply_data(data, &r, mode)?;
+            replay_data(data, &r, mode, crypto)?;
             apply_engine(&mut w, &r, crypto)?;
             w.set_applied_lsn(lsn)?;
             in_txn += 1;
@@ -453,6 +453,23 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
         w.commit(Commit::Lazy)?;
     }
     Ok(initialised)
+}
+
+/// [`apply_data`], but of a file in an erased domain only its creation and removal: every other
+/// change needs the key, and the content is out of reach anyway.
+fn replay_data<S: DataStore + ?Sized>(
+    data: &S,
+    r: &Record,
+    mode: impl Fn(InodeId) -> ApplyMode,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let changes_content = data_ops(r)
+        .iter()
+        .any(|op| !matches!(op, DataOp::Create(..) | DataOp::Remove(_)));
+    if changes_content && is_erased(crypto, record_domain(r))? {
+        return Ok(());
+    }
+    apply_data(data, r, mode)
 }
 
 /// Refuses a record whose write end or size is above the data store's maximum file size before
@@ -488,6 +505,25 @@ fn bar_sealed_domains<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Resu
     }
 }
 
+/// Logs `rec` durably and applies it, while nothing else runs yet.
+pub(super) fn log_at_open<E: MetadataEngine, D: JournalDir, S: DataStore + ?Sized>(
+    engine: &E,
+    journal: &mut Journal<D>,
+    data: &S,
+    rec: &Record,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let lsn = journal.next_lsn()?;
+    let (kind, payload) = record::encode(rec, lsn, crypto)?;
+    journal.append_at(lsn, kind, &payload, Durability::LocalDurable)?;
+    let mut w = engine.write()?;
+    check_preconditions(&w, rec, lsn, crypto)?;
+    apply_data(data, rec, |_| ApplyMode::Recovery)?;
+    apply_engine(&mut w, rec, crypto)?;
+    w.set_applied_lsn(lsn)?;
+    w.commit(Commit::Lazy)
+}
+
 /// Reclaims all surviving orphan markers (`Z ‖ ino`) on a writable open (`PC-7`, `WP-2.4a`).
 fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
     engine: &E,
@@ -521,16 +557,7 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
             if live_inode(&snap, id, crypto)?.is_none() {
                 continue;
             }
-            let rec = Record::ReclaimOrphan { id };
-            let lsn = journal.next_lsn()?;
-            let (kind, payload) = record::encode(&rec, lsn, crypto)?;
-            journal.append_at(lsn, kind, &payload, Durability::LocalDurable)?;
-            let mut w = engine.write()?;
-            check_preconditions(&w, &rec, lsn, crypto)?;
-            apply_data(data, &rec, |_| ApplyMode::Recovery)?;
-            apply_engine(&mut w, &rec, crypto)?;
-            w.set_applied_lsn(lsn)?;
-            w.commit(Commit::Lazy)?;
+            log_at_open(engine, journal, data, &Record::ReclaimOrphan { id }, crypto)?;
         }
     }
     Ok(())
@@ -752,11 +779,14 @@ where
                 next(replay_floor)
             )));
         }
+        let mut undead = Vec::new();
         match (&options.key_store, &crypto) {
             (Some(store), Some(c)) => {
                 let table = super::overlay::get_domains(&engine.read()?, Some(c))?;
                 let records = journal.replay(next(start.applied))?;
-                super::erase::check_key_store(&*store.lock()?, c, table, records)?;
+                let restored = options.accept_restored_backup;
+                undead =
+                    super::erase::check_key_store(&*store.lock()?, c, table, records, restored)?;
             }
             _ if start
                 .format
@@ -859,6 +889,11 @@ where
                 existing_mode = format_args!("{:04o}", root.mode.get()),
                 "dataset root owner/mode already initialized; configured values ignored"
             );
+        }
+        if options.accept_restored_backup
+            && let (Some(store), Some(c)) = (&options.key_store, &crypto)
+        {
+            super::erase::erase_again(&*engine, &mut journal, &*data, c, store, undead, &*clock)?;
         }
         // Before anything is served or logged: what an `ERASE` record sealed stays out of reach.
         bar_sealed_domains(&engine.read()?, crypto.as_deref())?;

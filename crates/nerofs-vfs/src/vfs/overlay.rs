@@ -138,6 +138,11 @@ pub(crate) fn engine_effects(r: &Record) -> Vec<EngineEffect> {
 /// One engine key with its new value (`None` = delete).
 pub(crate) type Kv = (Vec<u8>, Option<Vec<u8>>);
 
+/// Whether the key of `domain` was erased, so that names and values sealed with it are out of reach.
+pub(crate) fn is_erased(crypto: Option<&DatasetCrypto>, domain: DomainId) -> Result<bool> {
+    crypto.map_or(Ok(false), |c| c.is_domain_erased(domain))
+}
+
 /// The put of a row whose value is sealed under the dataset key, if there is one.
 fn sealed_row(key: Vec<u8>, plain: Vec<u8>, crypto: Option<&DatasetCrypto>) -> Result<Kv> {
     let value = match crypto {
@@ -150,12 +155,26 @@ fn sealed_row(key: Vec<u8>, plain: Vec<u8>, crypto: Option<&DatasetCrypto>) -> R
 }
 
 /// The keys and values (`None` = delete) of one engine effect: one, two for a directory entry
-/// (the `D` key and its `R` cookie-index key), or three when `casefold` maintains `C`.
+/// (the `D` key and its `R` cookie-index key), or three when `casefold` maintains `C`. None for an
+/// entry or attribute of an erased domain, which only the replay of an old backup meets: the purge
+/// removes what is stored of it.
 pub(crate) fn effect_kvs(
     e: &EngineEffect,
     crypto: Option<&DatasetCrypto>,
     casefold: bool,
 ) -> Result<Vec<Kv>> {
+    if let EngineEffect::PutDirent { parent_domain, .. }
+    | EngineEffect::DeleteDirent { parent_domain, .. } = e
+        && is_erased(crypto, *parent_domain)?
+    {
+        return Ok(Vec::new());
+    }
+    if let EngineEffect::PutXattr { domain_id, .. } | EngineEffect::DeleteXattr { domain_id, .. } =
+        e
+        && is_erased(crypto, *domain_id)?
+    {
+        return Ok(Vec::new());
+    }
     Ok(match e {
         EngineEffect::PutFormat(v) => vec![(format_key(), Some(v.clone()))],
         EngineEffect::PutProfile(v) => {
@@ -713,6 +732,9 @@ fn open_target(
                 "encrypted symlink inode missing target",
             ));
         };
+        if c.is_domain_erased(inode.domain_id)? {
+            return Ok(inode);
+        }
         let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
         let (_ep, pt) =
             open_domain_symlink(&sub.data, c.dataset_id(), inode.domain_id, id, sealed)?;
@@ -811,14 +833,18 @@ pub(crate) fn get_domains<R: ReadTxn>(
         .collect()
 }
 
-/// The domains that a durable or pending `ERASE` record has sealed.
+/// The domains that a durable or pending `ERASE` record has sealed, and those whose key is gone.
 pub(crate) fn sealed_domains<R: ReadTxn>(
     r: &R,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<Vec<DomainId>> {
-    let mut domains = get_domains(r, crypto)?;
-    domains.retain(|(_, row)| row.state.is_sealed());
-    Ok(domains.into_iter().map(|(id, _)| id).collect())
+    let mut sealed = Vec::new();
+    for (id, row) in get_domains(r, crypto)? {
+        if row.state.is_sealed() || is_erased(crypto, id)? {
+            sealed.push(id);
+        }
+    }
+    Ok(sealed)
 }
 
 /// Every erase job, oldest first.

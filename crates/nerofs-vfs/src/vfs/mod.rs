@@ -146,6 +146,11 @@ pub struct VfsOptions {
     pub prealloc_policy: PreallocPolicy,
     /// Optional bridge exposing SMB `Ea` xattrs under `user.nerofs.ea.<NAME>` (`PC-50`).
     pub xattr_bridge: XattrBridge,
+    /// Opens a dataset whose metadata and key store are of different age, because one of them comes
+    /// from a backup. What either of them shows as erased is erased again before anything is served.
+    /// Without it such a dataset is refused, since the key store could belong to a copy. Set it for
+    /// one open, never permanently.
+    pub accept_restored_backup: bool,
     /// Dataset semantic profile (`WP-2.4b`, `ADR-0006`, `Q2-17`).
     pub profile: SemanticProfile,
     /// Applier thread or hand-driven applier.
@@ -168,6 +173,7 @@ impl Default for VfsOptions {
             root_mode: 0o755,
             crypto: None,
             key_store: None,
+            accept_restored_backup: false,
             retain_journal_until_drained: false,
             allow_device_nodes: false,
             prealloc_policy: PreallocPolicy::BestEffort,

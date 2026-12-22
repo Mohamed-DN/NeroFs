@@ -16,12 +16,13 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use nerofs_core::crypto::DomainKeyStore;
+use nerofs_core::crypto::{DomainKeyStore, DomainTombstone};
 use nerofs_core::id::{DomainId, InodeId, Lsn};
 use nerofs_core::principal::Principal;
+use nerofs_core::time::{Clock, Timestamp};
 use nerofs_core::{Error, ErrorKind, Result};
-use nerofs_journal::Record as JournalRecord;
 use nerofs_journal::dir::JournalDir;
+use nerofs_journal::{Journal, Record as JournalRecord};
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::erase::{
     DEFAULT_ERASE_DELAY_NS, EraseAction, EraseJob, EraseState, MAX_ERASE_DOMAINS,
@@ -31,11 +32,12 @@ use nerofs_metadata::schema::{
     InodeRecord, carved_key, checkpoint_key, decode_carved_lsn, decode_data_lsn,
 };
 
-use super::ops::{bump, corrupt, dir_inode, named_inode, touch_dir};
+use super::ops::{bump, corrupt, dir_inode, touch_dir};
 use super::overlay::{
     find_entry_of, get_domain, get_domain_root, get_domains, get_erase_job, get_erase_jobs,
-    has_entries, has_xattrs, live_inode,
+    get_inode, has_entries, has_xattrs,
 };
+use super::recovery::log_at_open;
 use super::{Vfs, poisoned};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
@@ -197,23 +199,142 @@ fn rows_after<R: ReadTxn>(
         .collect()
 }
 
+/// The removal of the directory entry of the root of `domain`. `None` if there is nothing to remove:
+/// the domain of the dataset, a directory that is gone or, after the restore of a snapshot, belongs
+/// to the domain around it, or an entry in a directory that is erased itself.
+fn root_entry<R: ReadTxn>(
+    r: &R,
+    domain: DomainId,
+    now: Timestamp,
+    crypto: &DatasetCrypto,
+) -> Result<Option<Removal>> {
+    let Some(dir) = get_domain_root(r, domain, Some(crypto))? else {
+        return Ok(None);
+    };
+    let Some(inode) = get_inode(r, dir, Some(crypto))?.filter(|i| i.domain_id == domain) else {
+        return Ok(None);
+    };
+    let parent = inode
+        .parent
+        .ok_or_else(|| corrupt("directory without a parent"))?;
+    let mut parent_inode = get_inode(r, parent, Some(crypto))?
+        .ok_or_else(|| corrupt("domain root without its parent directory"))?;
+    if crypto.is_domain_sealed(parent_inode.domain_id)? {
+        return Ok(None);
+    }
+    let (name, cookie) = find_entry_of(r, parent, parent_inode.domain_id, dir, Some(crypto))?
+        .ok_or_else(|| corrupt("domain root has no entry in its parent directory"))?;
+    touch_dir(&mut parent_inode, now, -1, -1)?;
+    Ok(Some(Removal {
+        parent,
+        name,
+        victim: dir,
+        cookie,
+        parent_inode,
+    }))
+}
+
+/// Brings metadata and key store of different age to the state of the newer one (brief §5.5): the
+/// keys of `undead` are deleted again, and every domain that the key store has erased and the
+/// metadata shows as live is sealed again, in one job for each erase. [`Vfs::advance_erases`]
+/// continues these jobs like any other.
+pub(super) fn erase_again<E: MetadataEngine, D: JournalDir, S: DataStore + ?Sized>(
+    engine: &E,
+    journal: &mut Journal<D>,
+    data: &S,
+    crypto: &DatasetCrypto,
+    store: &KeyStoreHandle,
+    undead: Vec<(DomainId, Lsn)>,
+    clock: &dyn Clock,
+) -> Result<()> {
+    let now = clock.now();
+    let now_ns = u64::try_from(now.as_unix_nanos()).unwrap_or(0);
+    let mut store = store.lock()?;
+    for (domain, erase_lsn) in undead {
+        tracing::warn!(%domain, "deleting the key of an erased domain from an older key store again");
+        store.delete_domain_keys(&[domain], erase_lsn, now_ns)?;
+    }
+    let mut dead = store.tombstones();
+    drop(store);
+    // A restored backup uses LSNs again, so only the time tells two erases apart for sure. A domain
+    // that was erased before the one around it is sealed first and then left out.
+    dead.sort_by_key(|t| (t.erased_at_ns, t.erase_lsn, t.domain));
+    let all: BTreeSet<DomainId> = dead.iter().map(|t| t.domain).collect();
+    let same_erase = |a: &DomainTombstone, b: &DomainTombstone| {
+        (a.erased_at_ns, a.erase_lsn) == (b.erased_at_ns, b.erase_lsn)
+    };
+    for group in dead.chunk_by(same_erase) {
+        for tombstone in group {
+            let root = tombstone.domain;
+            let snap = engine.read()?;
+            let table = get_domains(&snap, Some(crypto))?;
+            let unsealed = |id: DomainId| {
+                let at = table.binary_search_by_key(&id, |(id, _)| *id).ok()?;
+                table.get(at).filter(|(_, row)| !row.state.is_sealed())
+            };
+            let Some((_, row)) = unsealed(root) else {
+                continue;
+            };
+            let in_group = |id: DomainId| group.iter().any(|t| t.domain == id);
+            if row
+                .parent_domain
+                .is_some_and(|p| in_group(p) && unsealed(p).is_some())
+            {
+                // Goes with the domain around it.
+                continue;
+            }
+            let domains = nested_domains(&table, root);
+            if let Some(live) = domains.iter().find(|d| !all.contains(d)) {
+                return Err(Error::new(
+                    ErrorKind::InvalidConfig,
+                    format!("domain {root} is erased but domain {live} inside it is not"),
+                ));
+            }
+            for job in get_erase_jobs(&snap, Some(crypto))? {
+                if job.state == EraseState::Requested && domains.contains(&job.root) {
+                    let job = job.cancel(now_ns)?;
+                    let rows = rows_after(&snap, &job, Some(crypto))?;
+                    let cancel = Record::EraseCancel(EraseStep { job, rows });
+                    log_at_open(engine, journal, data, &cancel, Some(crypto))?;
+                }
+            }
+            let snap = engine.read()?;
+            let lsn = journal.next_lsn()?;
+            let job = EraseJob::recovered(lsn, root, tombstone.erased_at_ns, now_ns, domains)?;
+            tracing::warn!(domain = %root, erase = %lsn, "erasing a domain again that the key store shows as erased");
+            let rows = rows_after(&snap, &job, Some(crypto))?;
+            let entry = root_entry(&snap, root, now, crypto)?;
+            let seal = Record::Erase(EraseSeal {
+                step: EraseStep { job, rows },
+                entry,
+            });
+            log_at_open(engine, journal, data, &seal, Some(crypto))?;
+        }
+    }
+    Ok(())
+}
+
 /// Compares the key store with the domain table as recovery will leave it (brief §5.5): the rows of
 /// the engine and those that `records`, the journal after them, still bring. Reads only, and runs
-/// before the open writes anything.
+/// before the open writes anything. With `restored`, one of the two may be older than the other:
+/// returns the erased domains whose keys the store still has, with the LSN of their erase.
 ///
 /// # Errors
 ///
-/// `InvalidConfig` if the two do not belong together.
+/// `InvalidConfig` if the two do not belong together; `Corrupt` if the store has a key that was
+/// reported as destroyed.
 pub(super) fn check_key_store(
     store: &dyn DomainKeyStore,
     crypto: &DatasetCrypto,
     table: Vec<(DomainId, DomainRecord)>,
     records: impl Iterator<Item = Result<JournalRecord>>,
-) -> Result<()> {
-    let mut states: BTreeMap<DomainId, DomainState> = table
+    restored: bool,
+) -> Result<Vec<(DomainId, Lsn)>> {
+    let mut states: BTreeMap<DomainId, (DomainState, Lsn)> = table
         .into_iter()
-        .map(|(domain, row)| (domain, row.state))
+        .map(|(domain, row)| (domain, (row.state, row.erase_lsn)))
         .collect();
+    let mut undead = Vec::new();
     for record in records {
         let record = record?;
         if !record::changes_domains(record.kind) {
@@ -221,17 +342,17 @@ pub(super) fn check_key_store(
         }
         match record::decode(record.kind, &record.payload, record.lsn, Some(crypto))? {
             Record::Init { format, .. } => {
-                states.insert(format.default_domain, DomainState::Active);
+                states.insert(format.default_domain, (DomainState::Active, Lsn::ZERO));
             }
             Record::SetDomain(set) => {
-                states.insert(set.inode.domain_id, set.row.state);
+                states.insert(set.inode.domain_id, (set.row.state, Lsn::ZERO));
             }
             Record::EraseRequest(step)
             | Record::EraseCancel(step)
             | Record::EraseProgress(step)
             | Record::Erase(EraseSeal { step, .. }) => {
                 let domains = step.job.covered_domains().iter().copied();
-                states.extend(domains.zip(step.rows.iter().map(|row| row.state)));
+                states.extend(domains.zip(step.rows.iter().map(|row| (row.state, row.erase_lsn))));
             }
             _ => {}
         }
@@ -240,9 +361,9 @@ pub(super) fn check_key_store(
     let dead: BTreeSet<DomainId> = store.tombstones().iter().map(|t| t.domain).collect();
     if states.is_empty() {
         // A new dataset. It starts with the domain of the dataset.
-        states.insert(crypto.default_domain(), DomainState::Active);
+        states.insert(crypto.default_domain(), (DomainState::Active, Lsn::ZERO));
     }
-    for (domain, state) in &states {
+    for (domain, (state, erase_lsn)) in &states {
         let problem = if live.contains(domain) {
             // A seal comes before the deletion, so a sealed domain may have its key.
             if matches!(
@@ -251,10 +372,19 @@ pub(super) fn check_key_store(
             ) {
                 continue;
             }
+            if matches!(state, DomainState::Destroyed | DomainState::Purged) {
+                return Err(corrupt(format!(
+                    "the key store has the key of domain {domain}, which was reported as destroyed"
+                )));
+            }
+            if restored {
+                undead.push((*domain, *erase_lsn));
+                continue;
+            }
             "the key store still has the key of an erased domain: it is older than the metadata"
         } else if !dead.contains(domain) {
             "the key store has never had the key of a domain: it is not the one of this dataset"
-        } else if state.is_sealed() {
+        } else if state.is_sealed() || restored {
             continue;
         } else {
             "the key store has erased a domain that the metadata shows as live: the metadata is \
@@ -270,7 +400,11 @@ pub(super) fn check_key_store(
         tracing::warn!(%domain, "the key store has a key that no directory uses");
     }
     // The key store decides: nothing uses a key that it has deleted.
-    crypto.erase_domain_keys(&dead.into_iter().collect::<Vec<_>>())
+    let gone = dead
+        .into_iter()
+        .chain(undead.iter().map(|(domain, _)| *domain));
+    crypto.erase_domain_keys(&gone.collect::<Vec<_>>())?;
+    Ok(undead)
 }
 
 /// Whether the dataset has erase domains, which only its key store can vouch for.
@@ -610,7 +744,7 @@ where
                 let domains = nested_domains(&get_domains(v, Some(crypto))?, requested.root);
                 let job = requested.seal(seal_lsn, self.now_ns(), domains)?;
                 let rows = rows_after(v, &job, Some(crypto))?;
-                let entry = self.root_entry(v, job.root)?;
+                let entry = root_entry(v, job.root, self.inner.clock.now(), crypto)?;
                 let step = EraseStep { job, rows };
                 Ok(Some(EraseSeal { step, entry }))
             })?;
@@ -633,33 +767,6 @@ where
         );
         self.make_durable()?;
         Ok(Some(job))
-    }
-
-    /// The removal of the directory entry of the root of `domain`. `None` if there is nothing to
-    /// remove: the domain of the dataset, or a directory that is gone or, after the restore of a
-    /// snapshot, belongs to the domain around it.
-    fn root_entry<R: ReadTxn>(&self, r: &R, domain: DomainId) -> Result<Option<Removal>> {
-        let crypto = self.inner.crypto.as_deref();
-        let Some(dir) = get_domain_root(r, domain, crypto)? else {
-            return Ok(None);
-        };
-        let Some(inode) = live_inode(r, dir, crypto)?.filter(|i| i.domain_id == domain) else {
-            return Ok(None);
-        };
-        let parent = inode
-            .parent
-            .ok_or_else(|| corrupt("directory without a parent"))?;
-        let mut parent_inode = named_inode(r, parent, crypto)?;
-        let (name, cookie) = find_entry_of(r, parent, parent_inode.domain_id, dir, crypto)?
-            .ok_or_else(|| corrupt("domain root has no entry in its parent directory"))?;
-        touch_dir(&mut parent_inode, self.inner.clock.now(), -1, -1)?;
-        Ok(Some(Removal {
-            parent,
-            name,
-            victim: dir,
-            cookie,
-            parent_inode,
-        }))
     }
 
     /// Every erase domain of the dataset, erased ones included.

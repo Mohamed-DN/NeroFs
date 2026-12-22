@@ -27,12 +27,14 @@ use nerofs_metadata::schema::{
 use super::overlay::{
     DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_casefold_entry,
     get_dirent, get_domain, get_domain_root, get_domains, get_erase_job, get_inode, has_entries,
-    has_xattrs, seal_casefold_name, sealed_domains,
+    has_xattrs, is_erased, seal_casefold_name, sealed_domains,
 };
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
-use crate::record::{EngineEffect, EraseSeal, EraseStep, Record, SetDomain, Setattr};
+use crate::record::{
+    EngineEffect, EraseSeal, EraseStep, NewEntry, Record, SetDomain, Setattr, record_domain,
+};
 
 fn violated(what: &str) -> Error {
     Error::new(
@@ -173,8 +175,9 @@ fn check_set_domain<R: ReadTxn>(
         get_domain_root(r, stored.domain_id, crypto)? != Some(e.dir),
         "SET_DOMAIN of a directory that already is a domain root",
     )?;
+    // Replay does not remove the entries of an erased domain, so there may be some left.
     require(
-        !has_entries(r, e.dir)? && !has_xattrs(r, e.dir)?,
+        is_erased(crypto, stored.domain_id)? || (!has_entries(r, e.dir)? && !has_xattrs(r, e.dir)?),
         "SET_DOMAIN of a directory with entries or xattrs",
     )?;
     let domain = e.inode.domain_id;
@@ -286,6 +289,9 @@ fn check_erase_seal<R: ReadTxn>(
         crypto,
         "parent of an erased domain root is not a directory",
     )?;
+    if is_erased(crypto, dom)? {
+        return Ok(());
+    }
     require_entry(
         r,
         entry.parent,
@@ -299,6 +305,66 @@ fn check_erase_seal<R: ReadTxn>(
         "entry of an erased domain root",
     )?;
     Ok(())
+}
+
+/// The preconditions of a record that changes entries of an erased domain, met only when the journal
+/// of an old backup is replayed: those on inodes, without those on names. `None` for any other
+/// record, whose normal preconditions need no name.
+fn check_without_names<R: ReadTxn>(
+    r: &R,
+    rec: &Record,
+    crypto: Option<&DatasetCrypto>,
+) -> Option<Result<()>> {
+    let stored = |id, t, what| {
+        get_inode(r, id, crypto)?
+            .filter(|i: &InodeRecord| i.file_type == t)
+            .ok_or_else(|| violated(what))
+    };
+    let new_entry = |e: &NewEntry| {
+        require_dir(
+            r,
+            e.parent,
+            crypto,
+            "parent of a new entry is not a directory",
+        )?;
+        require(
+            get_inode(r, e.child, crypto)?.is_none(),
+            "new inode already exists",
+        )
+    };
+    let removal = |id, t, survivor: Option<&InodeRecord>| {
+        let inode = stored(id, t, "removed inode is missing or of another type")?;
+        if t == FileType::Directory {
+            return Ok(());
+        }
+        require_links(
+            &inode,
+            survivor,
+            "link count of a removed name differs from the stored one",
+        )
+    };
+    Some(match rec {
+        Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) | Record::Mknod(e) => {
+            new_entry(e)
+        }
+        Record::CreateWithAcl(e) => new_entry(&e.entry),
+        Record::Link(e) => {
+            let what = "LINK target is missing, of another type, or its link count differs";
+            stored(e.target, e.target_inode.file_type, what)
+                .and_then(|s| require(s.nlink.checked_add(1) == Some(e.target_inode.nlink), what))
+        }
+        Record::Unlink(e) => removal(e.victim, e.victim_type, e.survivor.as_ref()),
+        Record::OrphanUnlink(e) => removal(e.victim, FileType::Regular, None),
+        Record::Rmdir(e) => removal(e.victim, FileType::Directory, None),
+        Record::Rename(e) | Record::CasefoldRename { rename: e, .. } => {
+            stored(e.moved, e.entry_type, "renamed inode is missing").and_then(|_| {
+                e.replaced.as_ref().map_or(Ok(()), |rep| {
+                    removal(rep.id, rep.file_type, rep.survivor.as_ref())
+                })
+            })
+        }
+        _ => return None,
+    })
 }
 
 fn is_casefold_active<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<bool> {
@@ -325,6 +391,11 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
     lsn: Lsn,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
+    if is_erased(crypto, record_domain(rec))?
+        && let Some(checked) = check_without_names(r, rec, crypto)
+    {
+        return checked;
+    }
     match rec {
         Record::Init { .. } => {
             require(

@@ -833,6 +833,20 @@ fn meta_aad_key(kind: u16, domain_id: DomainId, key_epoch: KeyEpoch, lsn: Lsn) -
     k
 }
 
+/// The domain whose keys seal the names and data of `record`; the zero id if it holds none.
+pub(crate) fn record_domain(record: &Record) -> DomainId {
+    record_domain_and_epoch(record).0
+}
+
+/// What [`decode`] puts in place of a name whose key was erased. The effects and preconditions of
+/// such a record do not use it, see [`DatasetCrypto::is_domain_erased`]. It only has to be a valid
+/// name, and another one for every sealed name.
+fn erased_name(sealed: &[u8]) -> Vec<u8> {
+    let tag = sealed.iter().rev().take(16);
+    let hex: String = tag.map(|b| format!("{b:02x}")).collect();
+    format!("erased-{hex}").into_bytes()
+}
+
 fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
     match record {
         Record::Init { format, .. } => (format.default_domain, KeyEpoch::INITIAL),
@@ -931,6 +945,9 @@ fn open_inode_from_wire(
     let Some(sealed) = &inode.target else {
         return Err(corrupt("encrypted symlink inode missing target"));
     };
+    if c.is_domain_erased(inode.domain_id)? {
+        return Ok(inode);
+    }
     let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
     let (_ep, pt) = open_domain_symlink(&sub.data, c.dataset_id(), inode.domain_id, id, sealed)?;
     let mut out = inode;
@@ -980,6 +997,9 @@ fn read_name_wire(
             } else {
                 return Err(corrupt("encrypted name blob truncated"));
             };
+            if c.is_domain_erased(domain)? {
+                return Ok(erased_name(sealed));
+            }
             let sub = c.domain_subkeys(domain, ep)?;
             let binding = NameBinding::Record { parent };
             let (_ep, pt) = open_domain_name(&sub.name, c.dataset_id(), domain, binding, sealed)?;
@@ -1126,7 +1146,14 @@ pub fn decode(
                     usize::try_from(r.u32()?).map_err(|_| corrupt("SETXATTR wire len overflow"))?;
                 let wire = r.take(wire_len)?;
                 let inode = open_inode_from_wire(id, r.inode()?, crypto)?;
-                let xv = if let Some(c) = crypto {
+                let xv = if let Some(c) = crypto
+                    && c.is_domain_erased(inode.domain_id)?
+                {
+                    XattrValue {
+                        name: canonical_xattr_name(ns, &erased_name(wire))?,
+                        value: Vec::new(),
+                    }
+                } else if let Some(c) = crypto {
                     let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
                     let (ep, plain) = open_domain_xattr(
                         &sub.data,
@@ -1159,7 +1186,11 @@ pub fn decode(
                     .map_err(|_| corrupt("REMOVEXATTR wire len overflow"))?;
                 let wire = r.take(wire_len)?;
                 let inode = open_inode_from_wire(id, r.inode()?, crypto)?;
-                let name = if let Some(c) = crypto {
+                let name = if let Some(c) = crypto
+                    && c.is_domain_erased(inode.domain_id)?
+                {
+                    canonical_xattr_name(ns, &erased_name(wire))?
+                } else if let Some(c) = crypto {
                     let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
                     let (ep, plain) = open_domain_xattr(
                         &sub.data,
@@ -1227,7 +1258,13 @@ pub fn decode(
                     .dst_dir_inode
                     .as_ref()
                     .map_or(rename.src_dir_inode.domain_id, |i| i.domain_id);
-                let replaced_name = read_name_wire(&mut r, rename.dst_dir, dst_dom, crypto)?;
+                let mut replaced_name = read_name_wire(&mut r, rename.dst_dir, dst_dom, crypto)?;
+                if let Some(c) = crypto
+                    && c.is_domain_erased(dst_dom)?
+                {
+                    // Two spellings of one name.
+                    replaced_name = rename.dst_name.to_ascii_uppercase();
+                }
                 Record::CasefoldRename {
                     rename,
                     replaced_name,
@@ -1564,6 +1601,16 @@ fn decode_write_outer(
         outer.finish()?;
         (id, offset, inode, None, env)
     };
+    if let Some(c) = crypto
+        && c.is_domain_erased(inode.domain_id)?
+    {
+        return Ok(Write {
+            id,
+            offset,
+            inode,
+            data: Vec::new(),
+        });
+    }
     let opened = if let Some(c) = crypto {
         let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
         let o = open_chunk(
@@ -1932,6 +1979,8 @@ fn check_acl(acl: &Acl, inode: &InodeRecord) -> Result<()> {
 /// passes here encodes to bytes that decode.
 fn check_image(inode: &InodeRecord) -> Result<()> {
     match (&inode.target, inode.file_type) {
+        // Only the image of a symlink in an erased domain is still sealed after decoding.
+        (Some(_), FileType::Symlink) if inode.target_encrypted => {}
         (Some(t), FileType::Symlink) => {
             check(
                 !t.is_empty() && t.len() <= MAX_SYMLINK_TARGET,

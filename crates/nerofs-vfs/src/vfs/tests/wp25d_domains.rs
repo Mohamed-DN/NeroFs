@@ -53,6 +53,9 @@ pub(super) fn kind<T: std::fmt::Debug>(r: Result<T>) -> ErrorKind {
 pub(super) struct Setup {
     pub(super) s: ObjStack,
     pub(super) keys: SimKeys,
+    pub(super) profile: SemanticProfile,
+    /// Opens with `accept_restored_backup`.
+    pub(super) restored: bool,
 }
 
 impl Setup {
@@ -60,6 +63,8 @@ impl Setup {
         Self {
             s: ObjStack::new(16 << 20, ChunkPolicy::TestSmallFastCdc),
             keys: SimKeys::new(seed),
+            profile: SemanticProfile::Posix,
+            restored: false,
         }
     }
 
@@ -72,6 +77,8 @@ impl Setup {
             crypto: Some(self.keys.crypto()),
             key_store: Some(self.keys.handle()),
             checkpoint_bytes: u64::MAX,
+            profile: self.profile,
+            accept_restored_backup: self.restored,
             ..manual_options()
         };
         self.s.open_with(options).map(|(v, _)| v)
