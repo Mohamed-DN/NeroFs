@@ -10,6 +10,7 @@
 //! `nfs-handle-keys` (the file-handle MAC keys, R-MB2-11). Both are created on first start with
 //! mode 0600 and read on every later start.
 
+use std::fs::File;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -44,12 +45,17 @@ pub type RealVfs = Vfs<RealEngine, FsDir, NativeData>;
 /// File name of the dataset identity inside `metadata_dir`.
 pub const DATASET_ID_FILE: &str = "dataset-id";
 
+/// File in `data_dir` naming the dataset its files belong to.
+pub(crate) const DATA_OWNER_FILE: &str = ".nerofs-dataset";
+
 /// A dataset opened on the real stack.
 pub struct OpenDataset {
     name: String,
     id: DatasetId,
     keys: Arc<HandleKeys>,
     vfs: Arc<RealVfs>,
+    /// Keeps other processes out of the data directory while the dataset is open.
+    _data_lock: File,
 }
 
 impl std::fmt::Debug for OpenDataset {
@@ -77,6 +83,36 @@ fn private_dir(dir: &Path) -> Result<()> {
         .mode(0o700)
         .create(dir)
         .map_err(|e| io_error("cannot create directory", dir, e))
+}
+
+/// Records in `dir` that its files belong to dataset `id` and locks it for this process. File names
+/// in a data directory are inode numbers, so two datasets sharing one would overwrite each other's
+/// files. A data directory from before this file existed is claimed by the first dataset that
+/// opens it.
+fn claim_data_dir(dir: &Path, id: DatasetId) -> Result<File> {
+    let path = dir.join(DATA_OWNER_FILE);
+    remove_stale_temp_files(&path);
+    // `No` means the file was already there: it is read and compared below.
+    create_private_file(&path, format!("{id}\n").as_bytes())?;
+    let owner = read_private_file(&path, 128)?;
+    if DatasetId::from_str(owner.trim()).ok() != Some(id) {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!(
+                "{} belongs to another dataset (see {DATA_OWNER_FILE} in it): use its own data_dir",
+                dir.display()
+            ),
+        ));
+    }
+    let file = File::open(&path).map_err(|e| io_error("cannot open", &path, e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!("{} is in use by another server process", dir.display()),
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(io_error("cannot lock", &path, e)),
+    }
 }
 
 /// Reads the dataset id at `path`, or creates it (random, 0600, atomically) when the file is
@@ -217,23 +253,47 @@ impl OpenDataset {
     /// # Errors
     ///
     /// Any error of the stack, prefixed with the dataset name.
-    pub fn open(cfg: &DatasetConfig, backend: &Arc<dyn IoBackend>) -> Result<Self> {
-        Self::open_inner(cfg, backend).map_err(|e| with_dataset(&cfg.name, e))
+    pub fn open(
+        cfg: &DatasetConfig,
+        backend: &Arc<dyn IoBackend>,
+        max_dirty_files: usize,
+    ) -> Result<Self> {
+        Self::open_inner(cfg, backend, max_dirty_files).map_err(|e| with_dataset(&cfg.name, e))
     }
 
-    fn open_inner(cfg: &DatasetConfig, backend: &Arc<dyn IoBackend>) -> Result<Self> {
+    /// Creates the three directories of a dataset (mode 0700) where they are missing.
+    ///
+    /// # Errors
+    ///
+    /// `Io`, prefixed with the dataset name.
+    pub fn create_dirs(cfg: &DatasetConfig) -> Result<()> {
+        for dir in [&cfg.journal_dir, &cfg.metadata_dir, &cfg.data_dir] {
+            private_dir(dir).map_err(|e| with_dataset(&cfg.name, e))?;
+        }
+        Ok(())
+    }
+
+    fn open_inner(
+        cfg: &DatasetConfig,
+        backend: &Arc<dyn IoBackend>,
+        max_dirty_files: usize,
+    ) -> Result<Self> {
         for dir in [&cfg.journal_dir, &cfg.metadata_dir, &cfg.data_dir] {
             private_dir(dir)?;
             check_private_dir(dir)?;
         }
         let id = load_or_create_dataset_id(&cfg.metadata_dir.join(DATASET_ID_FILE))?;
+        let data_lock = claim_data_dir(&cfg.data_dir, id)?;
         let keys = Arc::new(load_or_create_keys(
             &cfg.metadata_dir.join(KEY_FILE_NAME),
             &mut OsRng,
         )?);
         let engine = Arc::new(redb_engine::open(&cfg.metadata_dir)?);
         let journal = FsDir::create(cfg.journal_dir.clone())?;
-        let data = Arc::new(NativeData::open(&cfg.data_dir, id, Arc::clone(backend))?);
+        let data = Arc::new(
+            NativeData::open(&cfg.data_dir, id, Arc::clone(backend))?
+                .with_max_dirty_files(max_dirty_files),
+        );
         let options = VfsOptions {
             root_uid: cfg.root_uid,
             root_gid: cfg.root_gid,
@@ -254,6 +314,7 @@ impl OpenDataset {
             id,
             keys,
             vfs: Arc::new(vfs),
+            _data_lock: data_lock,
         })
     }
 

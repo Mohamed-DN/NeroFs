@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES};
-use nerofs_server::{HandlerRegistry, NfsStack, Server, ServerOptions, check_datasets, log_filter};
+use nerofs_server::{
+    HandlerRegistry, NfsStack, Server, ServerOptions, check_datasets, harden_process, log_filter,
+};
 
 /// Exit status for an invalid config or a server that could not start.
 const EXIT_FAILURE: u8 = 1;
@@ -193,6 +195,7 @@ fn serve(path: &Path) -> ExitCode {
         config = %path.display(),
         "nerofs-server starting"
     );
+    harden_process();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -170,7 +170,7 @@ fn nfs_config(root: &Path) -> String {
         "config_version = 2\n\
          [[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"127.0.0.0/8\"]\n\
          [[dataset]]\nname = \"tank\"\njournal_dir = \"{r}/j\"\nmetadata_dir = \"{r}/m\"\ndata_dir = \"{r}/d\"\n\
-         [[export]]\nname = \"tank\"\ndataset = \"tank\"\nzones = [\"lan\"]\n\
+         [[export]]\nrequire_reserved_port = false\nname = \"tank\"\ndataset = \"tank\"\nzones = [\"lan\"]\n\
          [[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n\
          [[listener]]\nname = \"portmap\"\nprotocol = \"rpcbind\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n"
     )
