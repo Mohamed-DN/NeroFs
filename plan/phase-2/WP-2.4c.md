@@ -122,6 +122,28 @@
 - **R-2.4c-13 (downgrade).** `INCOMPAT_ACL = 1 << 3` is set in the format record in the transaction that
   stores the first ACL row and is never cleared. An older binary would enforce the mode instead of the
   ACL, so it must refuse the dataset (TM-PE-07).
+- **R-2.4c-14 (partly known caller).** A DENY fails closed: `DENY Sid` matches every caller without SIDs
+  (all NFS callers until `PC-42` exists), and `DENY Gid`/`DENY GROUP@` match a caller whose group list may
+  be cut (AUTH_SYS with all 16 places used). An ALLOW never matches on a guess. A client that leaves a gid
+  out of a shorter list is not detected: under AUTH_SYS it could claim any uid as well. Gid 0 removed by
+  root squash counts as not held. The ruling covers stored ACLs: without one the mode decides as before,
+  and `check_acl_access`, which evaluates the ACL the mode stands for, can then report less than is allowed.
+- **R-2.4c-15 (handles).** `open_handle` with `DELETE` needs `DELETE` in the ACL, or ownership or uid 0
+  without one; the SMB adapter has to add the right the parent directory gives (`DELETE_CHILD`). A handle
+  without access blocks no read, write or delete through its share mode; it still counts as an open, so
+  a rename cannot replace the file meanwhile (PC-7; to settle with the SMB adapter). `set_delete_pending` needs a handle opened with `DELETE`.
+- **R-2.4c-16 (read for execute).** NFSv3 READ is allowed to whoever may execute the file, even when the
+  ACL denies `READ_DATA` explicitly. RFC 7530 §6.3.1.1 describes exactly this case (the ACL denies
+  `READ_DATA` and allows `EXECUTE`), because the server cannot tell reading from executing; the client
+  enforces the difference with ACCESS, whose answer does not include READ.
+- **R-2.4c-17 (unreadable ACL).** A corrupt ACL row or one of a later version denies every operation that
+  needs it. The owner and uid 0 can replace or remove it, and uid 0 can remove or rename the object.
+- **R-2.4c-18 (accepted consequences).** The mode of a create can give more than the inherited ACL
+  (RFC 7530 §6.4.3, R-2.4c-5), also when an NFSv3 client sends no mode and the adapter uses its default.
+  A former owner keeps an ACE that names its uid, one made from `CREATOR_OWNER` included, over chown and
+  chmod, as on Windows. chmod does not touch `WRITE_ACL`, `DELETE` and the other rights without a mode bit
+  on the special ACEs. A lost ACL row falls back to the mode and is not detected; an inode flag that would
+  expose it is left to the scrub work.
 - **Deferred.** Recursive propagation of a changed parent ACL to existing children (PC-43) belongs to the
   SMB adapter (Phase 3), which does it with `setacl` per child; identity mapping between SIDs and uids is
   `PC-42` (Phase 3).

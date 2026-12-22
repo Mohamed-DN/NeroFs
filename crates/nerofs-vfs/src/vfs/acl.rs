@@ -11,7 +11,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::acl::{AceMask, Acl, AclFidelity};
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
-use nerofs_metadata::schema::{FileType, InodeRecord, Mode, orphan_key};
+use nerofs_metadata::schema::{FileType, InodeRecord, Mode, acl_key, orphan_key};
 
 use super::ops::{bump, stale};
 use super::overlay::{get_acl, get_inode};
@@ -22,13 +22,11 @@ use crate::record::{DeleteAcl, Record, SetAcl};
 /// Who may replace or remove an ACL (R-2.4c-6): the owner, uid 0, or a caller the current ACL
 /// grants `WRITE_ACL`.
 fn require_acl_write(p: &Principal, inode: &InodeRecord, acl: Option<&Acl>) -> Result<()> {
-    if perm::owner_or_root(p, inode)
-        || acl.is_some_and(|a| {
-            perm::decide(p, inode, a)
-                .allowed
-                .contains(AceMask::WRITE_ACL)
-        })
-    {
+    if acl.is_some_and(|a| {
+        perm::decide(p, inode, a)
+            .allowed
+            .contains(AceMask::WRITE_ACL)
+    }) {
         Ok(())
     } else {
         Err(Error::new(
@@ -97,11 +95,18 @@ where
                 if inode.nlink == 0 || v.get(&orphan_key(ino))?.is_some() {
                     return Err(stale(ino));
                 }
-                let current = get_acl(v, ino, crypto)?;
-                require_acl_write(p, &inode, current.as_ref())?;
+                // The owner and uid 0 need nothing from the current ACL, so they can replace or
+                // remove one that cannot be read (R-2.4c-17).
+                let has_acl = if perm::owner_or_root(p, &inode) {
+                    v.get(&acl_key(ino))?.is_some()
+                } else {
+                    let current = get_acl(v, ino, crypto)?;
+                    require_acl_write(p, &inode, current.as_ref())?;
+                    current.is_some()
+                };
                 match new {
                     Some(acl) => acl.validate_for(inode.file_type == FileType::Directory)?,
-                    None if current.is_none() => {
+                    None if !has_acl => {
                         return Err(Error::new(ErrorKind::NotFound, "the inode has no ACL"));
                     }
                     None => {}

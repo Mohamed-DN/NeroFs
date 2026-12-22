@@ -20,6 +20,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
+use nerofs_core::principal::Principal;
 use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::Acl;
@@ -721,6 +722,26 @@ pub(crate) fn get_acl<R: ReadTxn>(
         raw
     };
     Acl::decode(&plain).map(Some)
+}
+
+/// [`get_acl`] for removing or moving an entry: an ACL that cannot be read does not stop uid 0,
+/// whom no ACL stops, so a damaged object can always be cleared away (R-2.4c-17). Everyone else
+/// gets the error.
+pub(crate) fn get_acl_for_removal<R: ReadTxn>(
+    r: &R,
+    p: &Principal,
+    id: InodeId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<Acl>> {
+    match get_acl(r, id, crypto) {
+        Err(e)
+            if p.is_root()
+                && matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::UnsupportedFormat) =>
+        {
+            Ok(None)
+        }
+        other => other,
+    }
 }
 
 /// The entry `name` of directory `parent`, if it exists.

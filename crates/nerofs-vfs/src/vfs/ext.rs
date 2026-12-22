@@ -679,9 +679,14 @@ where
     /// Serialized under the mutation lock (`mutation -> overlay -> StateManager`) so concurrent
     /// `unlink` cannot delete the inode between liveness validation and open registration.
     ///
+    /// Every requested access is checked. `DELETE` needs the `DELETE` right of the ACL, or without an
+    /// ACL ownership or uid 0; what the parent directory would allow is not looked at. A handle
+    /// without access blocks no read, write or delete of others, whatever `share_mode` says; it still
+    /// counts as an open (`PC-7`, R-2.4c-15).
+    ///
     /// # Errors
     ///
-    /// `Stale`, `IsADirectory`, `InvalidArgument`, `PermissionDenied` (share violation or
+    /// `Stale`, `IsADirectory`, `InvalidArgument`, `PermissionDenied` (no right, share violation or
     /// delete-pending), `NoSpace`.
     pub fn open_handle(
         &self,
@@ -718,6 +723,19 @@ where
                     "write permission denied on open",
                 )?;
             }
+            if access.contains(ShareAccess::DELETE) {
+                perm::require_delete_self(
+                    p,
+                    &inode,
+                    acl.as_ref(),
+                    "delete permission denied on open",
+                )?;
+            }
+            let share_mode = if access == ShareAccess::NONE {
+                ShareMode::ALL
+            } else {
+                share_mode
+            };
             self.inner.state.open_file(ino, owner, access, share_mode)
         })
     }
@@ -728,7 +746,8 @@ where
     ///
     /// # Errors
     ///
-    /// `NotFound` if the open id does not exist.
+    /// `NotFound` if the open id does not exist; `PermissionDenied` if it was opened without
+    /// [`ShareAccess::DELETE`].
     pub fn set_delete_pending(&self, open_id: OpenId, pending: bool) -> Result<InodeId> {
         self.inner.state.set_delete_pending(open_id, pending)
     }

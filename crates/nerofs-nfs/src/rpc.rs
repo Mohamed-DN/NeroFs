@@ -257,12 +257,17 @@ pub struct Principal {
     pub gid: u32,
     /// Effective supplementary gids.
     pub gids: Vec<u32>,
+    /// Whether the client can have listed every group: AUTH_SYS has room for 16.
+    pub gids_complete: bool,
 }
+
+/// The id that stands for no user and no group.
+const INVALID_ID: u32 = u32::MAX;
 
 impl Principal {
     /// Applies `policy` to a credential (R-MB2-8): anonymous callers get the anonymous ids; with
     /// root squash, uid 0 and gid 0 become the anonymous ids and gid 0 leaves the supplementary
-    /// list.
+    /// list. The invalid id `0xffff_ffff` is always treated that way.
     #[must_use]
     pub fn squash(cred: &Credential, policy: &SquashPolicy) -> Self {
         match cred {
@@ -270,26 +275,42 @@ impl Principal {
                 uid: policy.anon_uid,
                 gid: policy.anon_gid,
                 gids: Vec::new(),
+                gids_complete: true,
             },
-            Credential::Sys(sys) if policy.root_squash => Self {
-                uid: if sys.uid == 0 {
-                    policy.anon_uid
-                } else {
-                    sys.uid
-                },
-                gid: if sys.gid == 0 {
-                    policy.anon_gid
-                } else {
-                    sys.gid
-                },
-                gids: sys.gids.iter().copied().filter(|g| *g != 0).collect(),
-            },
-            Credential::Sys(sys) => Self {
-                uid: sys.uid,
-                gid: sys.gid,
-                gids: sys.gids.clone(),
-            },
+            Credential::Sys(sys) => {
+                let refused = |id: u32| id == INVALID_ID || (policy.root_squash && id == 0);
+                Self {
+                    uid: if refused(sys.uid) {
+                        policy.anon_uid
+                    } else {
+                        sys.uid
+                    },
+                    gid: if refused(sys.gid) {
+                        policy.anon_gid
+                    } else {
+                        sys.gid
+                    },
+                    gids: sys.gids.iter().copied().filter(|g| !refused(*g)).collect(),
+                    gids_complete: sys.gids.len() < MAX_AUTH_SYS_GIDS,
+                }
+            }
         }
+    }
+}
+
+impl Principal {
+    /// The caller as the VFS checks it.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for more groups than a VFS principal holds.
+    pub fn for_vfs(&self) -> nerofs_core::Result<nerofs_core::principal::Principal> {
+        let p = nerofs_core::principal::Principal::new(self.uid, self.gid, &self.gids)?;
+        Ok(if self.gids_complete {
+            p
+        } else {
+            p.with_incomplete_groups()
+        })
     }
 }
 
@@ -611,6 +632,16 @@ mod tests {
         };
         let p = Principal::squash(&sys(0, 0, &[0]), &open);
         assert_eq!((p.uid, p.gid, p.gids), (0, 0, vec![0]));
+        // The invalid id is nobody, with or without squash.
+        for policy in [&policy, &open] {
+            let p = Principal::squash(&sys(u32::MAX, u32::MAX, &[u32::MAX, 5]), policy);
+            assert_eq!((p.uid, p.gid, p.gids), (65534, 65533, vec![5]));
+        }
+        // A full list may be a cut one, whatever the squash removes from it.
+        for (n, complete) in [(15, true), (16, false)] {
+            let p = Principal::squash(&sys(1, 1, &vec![0; n]), &policy);
+            assert_eq!(p.for_vfs().unwrap().groups_complete(), complete);
+        }
         // AUTH_NONE is never root, with or without squash.
         let p = Principal::squash(&Credential::Anonymous, &open);
         assert_eq!(p.uid, 65534);

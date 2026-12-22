@@ -12,6 +12,7 @@ pub mod acl;
 pub mod batch;
 pub mod cow;
 pub mod engine;
+pub mod erase;
 pub mod profile;
 pub mod redb_engine;
 pub mod schema;
