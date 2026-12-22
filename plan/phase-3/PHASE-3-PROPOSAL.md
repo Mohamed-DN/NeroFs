@@ -12,11 +12,14 @@
    options (`crates/nerofs-server/src/datasets.rs`, `open_inner`), and `[[dataset]]` has no key for object
    mode, encryption, S3 or semantic profiles (`crates/nerofs-core/src/config.rs`, `DatasetConfig`) [V].
    ACLs (merged as WP-2.4c), quotas, scrub and snapshots need the same wiring.
-2. **Phase 3 should start by closing that gap** (stage 3A), not by adding a protocol.
+2. **Phase 3 should start only when that gap is closed** (stage 3A). The owner asked for this on 2026-12-22 and
+   most of it is already being built, so 3A is mainly a list of what must be true before a new protocol starts.
 3. **Then NFSv4.1 with locks (3B), then SMB 3.1.1 (3C)**, both on one lock and permission model.
-4. **NLM/NSM (locking for NFSv3) moves to "on demand".** It needs separate services, and NFSv4.1 has
-   locking built in.
-5. **S3, WebDAV, SFTP, web UI, HA and Kubernetes work stay where they are**, after Phase 3.
+4. **Security comes with each protocol, not after it** (owner priority, 2026-12-22): real identities and
+   encrypted transport are exit criteria of 3B and 3C.
+5. **No planned feature is dropped.** NLM/NSM (locking for NFSv3) moves from first to last in the phase, because
+   it needs separate services and NFSv4.1 has locking built in.
+6. **S3, WebDAV, SFTP, web UI, HA and Kubernetes work stay where they are**, after Phase 3.
 
 ## 2. The decision for the owner: whom Phase 3 serves first
 
@@ -24,10 +27,10 @@
 |---|---|---|---|
 | **A. Linux first (recommended)** | NFSv4.1 with locks → SMB 3.1.1 | Reuses the RPC, handle and export code that exists; proves persisted locks and restart recovery before SMB needs them; suits Proxmox and Kubernetes users | Windows and most Mac users wait; gains nothing for the built-in Windows NFS client, which is v2/v3 only [V][1] |
 | B. Windows first | SMB 3.1.1 → NFSv4.1 | Largest desktop audience; the order ADR-0007 already accepted | Largest and riskiest step first: accounts, signing, security descriptors and leases arrive together |
-| C. Storage engine first | Encrypted, S3-tiered object mode as the headline; protocols later | Closest to finished in the library | NFSv3 without locks limits who can use it; ZeroFS already offers encrypted NFS over S3 [V][2] |
+| C. Both at once | NFSv4.1 and SMB 3.1.1 in parallel after shared identity | Shortest calendar path if enough review and lab time exists | Both change the same state manager and VFS files, and there is one lab; the two hardest packages would be reviewed together |
 
 No survey comparing SMB and NFS use was found, so A over B is a judgement about risk and reuse, not a
-measured demand. One self-hosting survey (about 890 answers) reports Windows clients at 63 %, Linux 59 %,
+measured demand. All options begin with 3A and the authentication spike S-03. One self-hosting survey (about 890 answers) reports Windows clients at 63 %, Linux 59 %,
 macOS 34 % [A][3]. That is the best argument for B.
 
 ## 3. What the research changed
@@ -44,18 +47,18 @@ macOS 34 % [A][3]. That is the best argument for B.
 
 ## 4. Stage 3A: usable server (before any new protocol)
 
-Packaging, a systemd unit, offline backup/restore and corrected docs are **already in progress in PR 5** and
-are not repeated here. Sizes are relative (S, M, L), not dates.
+Work on 3A.1, 3A.6 and 3A.7 had started in other branches when this was written (packaging, offline
+backup/restore and corrected docs are in PR 5). Sizes are relative (S, M, L), not dates.
 
-| WP | Content | Size | Done when |
-|---|---|---|---|
-| 3A.1 Dataset options | Config keys and server wiring for object mode, encryption with a key holder, S3 tier, profile. Options fixed at creation are refused if changed later | M | Each option works end to end over an NFS mount, with restart and kill tests; an unsupported combination fails in `check` |
-| 3A.2 Operator commands | `status`, offline `check --data`, `scrub`, `snapshot`, `quota`, `gc`, key roll. Local only (Unix socket or offline), no network API | M | Every Phase 2 feature can be used without writing Rust; each command has a test on a real dataset |
-| 3A.3 Health and metrics | The Prometheus endpoint left over from step 3.0, on the management zone; a signal when a dataset turns read-only | S | An alert can be raised on a failed journal without reading logs |
-| 3A.4 Format promise | Freeze formats after WP-2.5d; keep one golden dataset per release in CI; write the compatibility policy; build the first converter only when a format changes | M | CI opens every golden dataset; an older or newer format gives a clear refusal and never damages data |
-| 3A.5 Multi-protocol seam | Move the `Dataset` trait out of `nerofs-nfs`; pass protocol, owner and open id through every VFS call; add release-by-client and a distinct "locked" error | M | No `ProtocolKind::NfsV3` literal remains in `vfs/ops.rs` or `vfs/ext.rs`; NFSv3 behaves as before |
-| 3A.6 Evidence gaps | Fuzz NFS, RPC and MOUNT decoders in CI; run the S3 feature tests in CI; prove that `gc_sigkill` kills during GC; finish the 24 h pre-auth fuzz run (T-L2) | S | CI log shows each; the GC test counts kills that landed inside a GC pass |
-| 3A.7 First beta | `v0.1.0-beta.1`, private vulnerability reporting, a "how durability is tested" page, issue templates, five small starter issues | S | A person outside the project installs it, stores data, restarts, backs up and restores using the docs alone |
+| WP | Content | State | Size | Done when |
+|---|---|---|---|---|
+| 3A.1 Dataset options | Config keys and server wiring for object mode, encryption with a key holder, S3 tier, profile | Started | M | Each option works over an NFS mount with restart and kill tests; an unsupported combination fails in `check` |
+| 3A.2 Operator commands | `status`, offline data check, scrub, snapshot, quota, GC, key roll. Local only, no network API | New | M | Every Phase 2 feature can be used without writing Rust; each command has a test on a real dataset |
+| 3A.3 Health and metrics | The Prometheus endpoint left over from step 3.0, on the management zone; a signal when a dataset turns read-only | New | S | A failed journal raises an alert without reading logs |
+| 3A.4 Format promise | Freeze formats after WP-2.5d; one golden dataset per release in CI; a written compatibility policy | New | M | CI opens every golden dataset; an unknown format is refused clearly and never damaged |
+| 3A.5 Multi-protocol seam | Move the `Dataset` trait out of `nerofs-nfs`; pass protocol, owner and open id through every VFS call; release-by-client; a distinct "locked" error | New | M | No `ProtocolKind::NfsV3` literal remains in `vfs/ops.rs` or `vfs/ext.rs`; NFSv3 behaves as before |
+| 3A.6 Evidence gaps | Fuzz NFS, RPC and MOUNT decoders and run the S3 tests in CI; prove that `gc_sigkill` kills during GC; finish the 24 h pre-auth fuzz run (T-L2) | Started | S | CI shows each; the GC test counts kills that landed inside a GC pass |
+| 3A.7 First beta | Package, guide, backup drill, private vulnerability reporting, a "how durability is tested" page, issue templates | Started | S | A person outside the project installs it, stores data, restarts, backs up and restores using the docs alone |
 
 Two reasons for 3A.5 now: the read path passes no lock owner and no open id to `check_io` (`vfs/ops.rs`)
 [V], so a stateful client could be blocked by its own lock; and `map_state_conflict` turns every conflict into
@@ -75,18 +78,23 @@ pause in WP-2.6 before 3A.1 exposes object mode.
    NFSv4 ACLs. Delegations wait.
 4. **3B.4 Conformance** (M). `pynfs` against a loopback server; Linux and current macOS clients on the lab.
 
+5. **3B.5 Kerberos for NFS** (M). RPCSEC_GSS with integrity and privacy, after spike S-03. Until it passes, NFSv4.1
+   stays in zones marked trusted, like NFSv3, because AUTH_SYS trusts the uid the client sends.
+
 **Exit:** two Linux clients contend for locks with no lost update; locks survive 200 server kills or are refused
 explicitly; the pynfs result is published with its failures; NFSv3 results are unchanged.
 
 ## 6. Stage 3C: SMB 3.1.1 on the same files
 
-1. **3C.1 Identity** (M). Local users and a stable SID to uid/gid map, then LDAP. Quota keys stay 8 bytes
+1. **3C.1 Identity** (M; starts beside 3B, which needs it for 3B.5). Local users and a stable SID to uid/gid map, then LDAP. Quota keys stay 8 bytes
    because a SID always resolves to a local id first (PC-42).
 2. **3C.2 Codec decision, spike S-04** (S). Fuzz and round-trip `smb-msg` behind a wrapper.
 3. **3C.3 Session and signed I/O** (L). Negotiate, authenticate, sign, read and write from Windows 11.
 4. **3C.4 Leases, encryption, security descriptors, share listing** (L).
 5. **3C.5 Cross-protocol proof** (M). SMB and NFSv4.1 clients work on the same files under a seeded test, with
    server kills. This is the result that sets NeroFS apart, and it is published whatever it shows.
+
+**After 3C: NLM/NSM** (M), for clients that must stay on NFSv3, such as the built-in Windows NFS client.
 
 Time Machine needs durable handles and Apple extensions [A][11], so it stays in Phase 5.
 
@@ -113,11 +121,10 @@ Scope and order of WP-2.4c to WP-2.7 do not change. Two checks were sent to the 
 Before SMB or NFS show snapshots, file handles also need a snapshot id. The handle is 50 bytes and NFSv3 allows
 64 (`crates/nerofs-nfs/src/handle.rs`) [V], so this fits in a later handle version.
 
-## 9. Not in Phase 3
+## 9. Later than Phase 3 (kept in the roadmap, none removed)
 
 | Item | Why not now |
 |---|---|
-| NLM/NSM | Windows NFS clients lose locking, and that is accepted: they get SMB. Reopen if users ask |
 | S3, WebDAV, SFTP front ends | Garage, RustFS, SeaweedFS and versitygw already serve S3 users |
 | Web interface | A command line covers the need; no evidence of stronger demand was found |
 | HA, replication, CSI driver | One node must be trusted first (challenge C3 in `PRODUCT_VISION.md`) |
