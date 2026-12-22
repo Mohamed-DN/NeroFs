@@ -375,7 +375,7 @@ where
         Ok(())
     }
 
-    fn commit_remote_gc(
+    pub(super) fn commit_remote_gc(
         &self,
         lock: &std::sync::MutexGuard<'_, super::Alloc>,
         gc: RemoteGc,

@@ -27,6 +27,7 @@ use super::overlay::{
     DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_casefold_entry,
     get_dirent, get_inode, seal_casefold_name,
 };
+use super::recovery::decode_remote_pack_row;
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
@@ -161,6 +162,23 @@ fn is_casefold_active<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Resu
     Ok(ProfileRecord::decode(&plain)?.profile.uses_casefold())
 }
 
+/// The catalog row at `key`. A damaged one counts as absent: the record that names the same pack
+/// replaces it, which is how it is repaired (WP-2.5b §4.1).
+fn existing_remote_pack<R: ReadTxn>(
+    r: &R,
+    key: &[u8],
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<RemotePackMeta>> {
+    let Some(raw) = r.get(key)? else {
+        return Ok(None);
+    };
+    match decode_remote_pack_row(key, &raw, crypto) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == ErrorKind::Corrupt => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Checks the state-dependent preconditions of `rec` against the state before it (R-1.5-12).
 ///
 /// # Errors
@@ -236,13 +254,7 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
             )?;
             for p in &rc.packs {
                 let key = remote_pack_key(p.pack_id);
-                if let Some(existing_raw) = r.get(&key)? {
-                    let plain = if let Some(c) = crypto {
-                        open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &existing_raw)?
-                    } else {
-                        existing_raw
-                    };
-                    let existing = RemotePackMeta::decode(&plain)?;
+                if let Some(existing) = existing_remote_pack(r, &key, crypto)? {
                     require(
                         existing.pack_hash == p.pack_hash
                             && existing.pack_len == p.pack_len
@@ -260,13 +272,7 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
             )?;
             for p in &gc.added_packs {
                 let key = remote_pack_key(p.pack_id);
-                if let Some(existing_raw) = r.get(&key)? {
-                    let plain = if let Some(c) = crypto {
-                        open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &existing_raw)?
-                    } else {
-                        existing_raw
-                    };
-                    let existing = RemotePackMeta::decode(&plain)?;
+                if let Some(existing) = existing_remote_pack(r, &key, crypto)? {
                     require(
                         existing.pack_hash == p.pack_hash
                             && existing.pack_len == p.pack_len
@@ -978,7 +984,8 @@ where
 /// The order is what makes it safe: `K = C` claims the host holds every data effect up to C
 /// durably, so the host sync comes first; the journal records up to C are the only other copy of
 /// that state, so they are retired only after both the host data and the engine state are
-/// durable. Nothing runs while the dataset is failed (§4.6). Skipped when `K` already is C.
+/// durable. Nothing runs while the dataset is failed (§4.6). Skipped when `K` already is C
+/// and scrub has nothing to store.
 ///
 /// # Errors
 ///
@@ -992,7 +999,7 @@ where
 {
     inner.failures.check_mutable()?;
     let c = st.applied;
-    if c == st.checkpoint && c == st.carved {
+    if c == st.checkpoint && c == st.carved && !inner.scrub.is_dirty() {
         return Ok(());
     }
     let fail = |cause: FailureCause, e: Error| {
@@ -1003,10 +1010,25 @@ where
         .data
         .sync_dirty()
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
-    write_checkpoint_with_carve(&*inner.engine, &*inner.data, c)
+    let scrub_rows = inner.scrub.take_rows(inner.crypto.as_deref());
+    write_checkpoint_with_carve(&*inner.engine, &*inner.data, c, scrub_rows)
         .map_err(|e| fail(FailureCause::Engine, e))?;
     st.checkpoint = c;
     st.carved = c;
+    retire_applied(inner, st)?;
+    inner.checkpoints.fetch_add(1, Ordering::SeqCst);
+    st.bytes_since_checkpoint = 0;
+    st.last_checkpoint = inner.clock.monotonic();
+    Ok(())
+}
+
+/// Step 3 of the checkpoint: retires the journal segments that nothing needs any more.
+pub(crate) fn retire_applied<E, D, S>(inner: &Inner<E, D, S>, st: &ApplierState) -> Result<()>
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
     let mut floor = st.checkpoint.min(st.carved);
     if inner.options.retain_journal_until_drained {
         floor = floor.min(st.drained);
@@ -1014,18 +1036,16 @@ where
     let retired = inner
         .journal
         .with_journal(|j| j.retire_before(Lsn::new(floor.get().saturating_add(1))))
-        .map_err(|e| fail(FailureCause::Journal, e))?;
-    inner.checkpoints.fetch_add(1, Ordering::SeqCst);
+        .inspect_err(|e| inner.fail(FailureCause::Journal, e))?;
     inner
         .retired_segments
         .fetch_add(retired as u64, Ordering::SeqCst);
-    st.bytes_since_checkpoint = 0;
-    st.last_checkpoint = inner.clock.monotonic();
     Ok(())
 }
 
 /// Step 2 of the checkpoint: atomically commits `K = c`, any object-plane manifest updates (`M`),
-/// and (when `data.uses_carve_cursor()`) `V = c` with [`Commit::Checkpoint`] (`INV-5`).
+/// (when `data.uses_carve_cursor()`) `V = c`, and the changed rows of scrub (`B`) with
+/// [`Commit::Checkpoint`] (`INV-5`).
 ///
 /// # Errors
 ///
@@ -1034,6 +1054,7 @@ pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Siz
     engine: &E,
     data: &S,
     c: Lsn,
+    scrub_rows: Vec<super::overlay::Kv>,
 ) -> Result<()> {
     let manifest_updates = data.take_manifest_updates()?;
     let mut w = engine.write()?;
@@ -1047,6 +1068,12 @@ pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Siz
     }
     if data.uses_carve_cursor() {
         w.put(&carved_key(), &encode_carved_lsn(c))?;
+    }
+    for (key, val) in scrub_rows {
+        match val {
+            Some(bytes) => w.put(&key, &bytes)?,
+            None => w.delete(&key)?,
+        }
     }
     w.set_applied_lsn(c)?;
     w.commit(Commit::Checkpoint)

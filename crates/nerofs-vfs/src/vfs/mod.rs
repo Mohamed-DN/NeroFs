@@ -46,6 +46,7 @@ mod overlay;
 mod perm;
 mod profile;
 mod recovery;
+pub mod scrub;
 #[cfg(test)]
 mod tests;
 
@@ -528,6 +529,8 @@ struct Inner<E, D: JournalDir, S> {
     checkpoints: AtomicU64,
     /// Journal segments retired since open.
     retired_segments: AtomicU64,
+    /// Cursors, findings and pacing of scrub and repair (leaf lock, WP-2.5b).
+    scrub: scrub::ScrubRuntime<D>,
     /// Unified per-dataset state manager (leaf lock below every VFS lock, WP-2.3).
     state: StateManager,
 }

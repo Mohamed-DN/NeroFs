@@ -866,6 +866,7 @@ pub struct LocalTier<B: PackBackend> {
     max_bytes: u64,
     target_pack_bytes: usize,
     state: Mutex<TierState>,
+    degraded: bool,
 }
 
 impl<B: PackBackend> LocalTier<B> {
@@ -899,6 +900,13 @@ impl<B: PackBackend> LocalTier<B> {
         target_pack_bytes: usize,
     ) -> Result<Self> {
         Self::open_with(backend, dataset_id, max_bytes, target_pack_bytes, true)
+    }
+
+    /// Whether the tier was opened with [`Self::open_degraded`]: what is built on it should then
+    /// contain damage in its own metadata too, instead of refusing to open.
+    #[must_use]
+    pub const fn is_degraded(&self) -> bool {
+        self.degraded
     }
 
     fn open_with(
@@ -959,6 +967,7 @@ impl<B: PackBackend> LocalTier<B> {
             }
         }
         Ok(Self {
+            degraded,
             backend,
             dataset_id,
             max_bytes,

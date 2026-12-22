@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::MutexGuard;
 use std::sync::atomic::Ordering;
 
 use nerofs_core::id::InodeId;
@@ -22,7 +23,7 @@ use nerofs_metadata::schema::{
 
 use super::ops::{corrupt, dir_inode, named_inode};
 use super::overlay::{decode_cookie_entry, get_acl, get_dirent, get_inode};
-use super::{Attr, Vfs, perm};
+use super::{Alloc, Attr, Vfs, perm};
 use crate::data::DataStore;
 use crate::record::Record;
 
@@ -307,6 +308,33 @@ where
         // index C inside the write txn (I-2; lock order is acyclic: applier never locks mutation).
         self.make_durable()?;
         self.run_checkpoint(true)?;
+        self.log_profile(&lock, from, target)?;
+        self.inner.profile.store(target.as_u8(), Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Builds the casefold index again from the directory entries, if the profile has one
+    /// (WP-2.5b §4.1). It is derived data, so replacing it loses nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::switch_profile`].
+    pub(super) fn rebuild_casefold_index(&self) -> Result<()> {
+        let lock = self.begin()?;
+        let profile = self.profile();
+        self.make_durable()?;
+        self.run_checkpoint(true)?;
+        self.log_profile(&lock, profile, profile)
+    }
+
+    /// Checks every name against `target`, then logs and applies the profile. The applier builds
+    /// the casefold index from the directory entries.
+    fn log_profile(
+        &self,
+        lock: &MutexGuard<'_, Alloc>,
+        from: SemanticProfile,
+        target: SemanticProfile,
+    ) -> Result<()> {
         let report = self.preflight_inner(from, target)?;
         if !report.collisions.is_empty() {
             return Err(Error::new(
@@ -340,7 +368,7 @@ where
             .ok_or_else(|| corrupt("format record missing"))?;
         let format = FormatRecord::decode(&fmt_raw)?.with_casefold(target.uses_casefold());
         self.log(
-            &lock,
+            lock,
             Record::SetProfile {
                 profile: target,
                 unicode_version: UNICODE_CASEFOLD_VERSION,
@@ -348,8 +376,6 @@ where
             },
         )?;
         self.make_durable()?;
-        self.run_checkpoint(true)?;
-        self.inner.profile.store(target.as_u8(), Ordering::SeqCst);
-        Ok(())
+        self.run_checkpoint(true)
     }
 }

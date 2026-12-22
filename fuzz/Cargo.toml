@@ -183,3 +183,10 @@ path = "fuzz_targets/erase_record.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "scrub_record"
+path = "fuzz_targets/scrub_record.rs"
+test = false
+doc = false
+bench = false
