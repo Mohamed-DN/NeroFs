@@ -18,7 +18,8 @@
 //! | `I` ‖ inode id | [`InodeRecord`] v2 (121-byte header + target + label + verifier) |
 //! | `D` ‖ parent id ‖ name/hash | [`Dirent`] (17 bytes) or [`EncryptedDirent`] |
 //! | `R` ‖ parent id ‖ cookie | [`CookieEntry`] or [`EncryptedCookieEntry`] |
-//! | `C`, `X`, `A`, `M`, `S`, `Q`, `P`, `U` | reserved v2 key prefixes (see [`crate::schema_crypto`]) |
+//! | `Q` ‖ row kind ‖ subject id | [`QuotaUsage`] or [`QuotaLimits`] (32 bytes each, `WP-2.5a`) |
+//! | `C`, `X`, `A`, `M`, `S`, `P`, `U` | reserved v2 key prefixes (see [`crate::schema_crypto`]) |
 
 use std::ops::Bound;
 
@@ -32,6 +33,11 @@ pub use crate::profile::{
     PREFIX_PROFILE, PROFILE_RECORD_LEN, ProfileRecord, SemanticProfile, SmbNameCheck,
     SmbNameReason, UNICODE_CASEFOLD_VERSION, fold_name_bytes, fold_name_key, is_smb_representable,
     profile_key, smb_map_private_use, smb_unmap_private_use, validate_utf16_name,
+};
+pub use crate::quota::{
+    MAX_QUOTA_USAGE_ROWS, QUOTA_LIMITS_LEN, QUOTA_USAGE_LEN, QuotaCharge, QuotaDelta, QuotaDeltas,
+    QuotaLimits, QuotaRow, QuotaSubject, QuotaUsage, QuotaUsageRow, accept_usage,
+    decode_usage_rows, encode_usage_rows, quota_limits_range, quota_usage_range,
 };
 pub use crate::schema_crypto::{
     DEDUP_KEY_LEN, DOMAIN_KEY_LEN, DOMAIN_RECORD_LEN, DomainKind, DomainRecord, DomainState,
@@ -47,7 +53,7 @@ pub use crate::schema_crypto::{
     parse_domain_key, parse_encrypted_dirent_key, parse_manifest_key, parse_protocol_key,
     parse_quota_key, parse_snapshot_key, parse_xattr_key, protocol_key, quota_key,
     seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value, snapshot_key,
-    validate_nfdv_header, xattr_key, xattr_range,
+    validate_nfdv_header, xattr_key, xattr_range, xattr_row_charge,
 };
 
 /// Key prefix of the schema stamp.
@@ -79,13 +85,19 @@ pub const INCOMPAT_ENCRYPTED_META: u64 = 1 << 0;
 pub const INCOMPAT_NAMES_ENCRYPTED: u64 = 1 << 1;
 /// `incompat` bit 2: dataset maintains the Unicode 18.0 casefold/NFD index `C` (`WP-2.4b`, `ADR-0015`).
 pub const INCOMPAT_CASEFOLD_INDEX: u64 = 1 << 2;
+/// `incompat` bit 3: every inode change also updates the usage rows under `Q` (`WP-2.5a`). An
+/// older binary would change inodes without counting them.
+pub const INCOMPAT_QUOTA: u64 = 1 << 3;
 
 /// What this binary understands of the schema stamp (`F`).
 pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
     min_version: 2,
     max_version: 2,
     known_ro_compat: 0,
-    known_incompat: INCOMPAT_ENCRYPTED_META | INCOMPAT_NAMES_ENCRYPTED | INCOMPAT_CASEFOLD_INDEX,
+    known_incompat: INCOMPAT_ENCRYPTED_META
+        | INCOMPAT_NAMES_ENCRYPTED
+        | INCOMPAT_CASEFOLD_INDEX
+        | INCOMPAT_QUOTA,
 };
 
 /// Longest entry name in bytes (PC-3).
@@ -837,6 +849,23 @@ impl FormatRecord {
         self.stamp.incompat & INCOMPAT_CASEFOLD_INDEX != 0
     }
 
+    /// Sets or clears [`INCOMPAT_QUOTA`] (`WP-2.5a`).
+    #[must_use]
+    pub const fn with_quota(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.stamp.incompat |= INCOMPAT_QUOTA;
+        } else {
+            self.stamp.incompat &= !INCOMPAT_QUOTA;
+        }
+        self
+    }
+
+    /// Returns whether [`INCOMPAT_QUOTA`] is set on this format record.
+    #[must_use]
+    pub const fn has_quota(&self) -> bool {
+        self.stamp.incompat & INCOMPAT_QUOTA != 0
+    }
+
     /// Encodes as stamp (26 bytes), dataset id (16 bytes), then default domain id (16 bytes).
     #[must_use]
     pub fn encode(&self) -> [u8; FORMAT_RECORD_LEN] {
@@ -1502,11 +1531,33 @@ mod tests {
         assert_eq!(SCHEMA_FORMAT.known_ro_compat, 0);
         assert_eq!(
             SCHEMA_FORMAT.known_incompat,
-            INCOMPAT_ENCRYPTED_META | INCOMPAT_NAMES_ENCRYPTED | INCOMPAT_CASEFOLD_INDEX
+            INCOMPAT_ENCRYPTED_META
+                | INCOMPAT_NAMES_ENCRYPTED
+                | INCOMPAT_CASEFOLD_INDEX
+                | INCOMPAT_QUOTA
         );
         assert_eq!(INCOMPAT_ENCRYPTED_META, 1);
         assert_eq!(INCOMPAT_NAMES_ENCRYPTED, 2);
         assert_eq!(INCOMPAT_CASEFOLD_INDEX, 4);
+        assert_eq!(INCOMPAT_QUOTA, 8);
+    }
+
+    #[test]
+    fn quota_flag_is_independent_of_the_others() {
+        let dataset = DatasetId::from_bytes([1; 16]);
+        let domain = DomainId::from_bytes([2; 16]);
+        for base in [
+            FormatRecord::current_unencrypted(dataset, domain),
+            FormatRecord::current_encrypted(dataset, domain).with_casefold(true),
+        ] {
+            assert!(!base.has_quota());
+            let on = base.with_quota(true);
+            assert!(on.has_quota());
+            assert_eq!(on.has_casefold(), base.has_casefold());
+            assert_eq!(on.is_encrypted(), base.is_encrypted());
+            assert_eq!(FormatRecord::decode(&on.encode()).unwrap(), on);
+            assert_eq!(on.with_quota(false), base);
+        }
     }
 
     #[test]
