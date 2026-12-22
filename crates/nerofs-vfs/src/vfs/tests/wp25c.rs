@@ -17,10 +17,10 @@ use nerofs_core::durability::Durability;
 use nerofs_core::id::{ChunkAddress, DomainId, InodeId, Lsn};
 use nerofs_core::principal::{AccessMask, Principal};
 use nerofs_core::rand::{Rng, SeededRng};
-use nerofs_core::time::{ManualClock, Timestamp};
+use nerofs_core::time::{Clock, ManualClock, Timestamp};
 use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
-use nerofs_metadata::cow::{SnapRead, for_each_preserved};
+use nerofs_metadata::cow::{CowTxn, RestoreCursor, SnapRead, for_each_preserved, restore_step};
 use nerofs_metadata::engine::{Commit, Entry, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::schema::{
@@ -45,8 +45,8 @@ use crate::state::{LockOwner, ShareAccess, ShareMode};
 use crate::vfs::snapshot::load_snapshot_set;
 use crate::vfs::{
     Acl, AclFidelity, Attr, DirPage, FileType, HoldMode, MAX_LIVE_SNAPSHOTS, MAX_READDIR,
-    RestoreOptions, SemanticProfile, SetAttr, SetXattrFlags, SnapshotRecord, SnapshotState,
-    SnapshotView, SpecialFileKind, Vfs, VfsOptions, XattrNamespace,
+    RestoreOptions, SemanticProfile, SetAttr, SetXattrFlags, SnapshotOrigin, SnapshotRecord,
+    SnapshotState, SnapshotView, SpecialFileKind, Vfs, VfsOptions, XattrNamespace,
 };
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -892,7 +892,12 @@ fn crash_during_restore_and_during_its_completion() {
                     assert_eq!(epoch, 1, "{ctx}");
                 }
                 assert_eq!(view_state(v, id), *want, "{ctx}");
-                for rec in v.list_snapshots().unwrap().iter().filter(|r| r.safety) {
+                for rec in v
+                    .list_snapshots()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.origin == SnapshotOrigin::BeforeRestore)
+                {
                     assert_eq!(view_state(v, rec.snapshot_id), *before, "{ctx}");
                 }
                 // The dataset works on, and data that only the views need survives GC.
@@ -919,7 +924,10 @@ fn restore_can_be_undone() {
     assert_eq!(live_state(&v), want);
     let list = v.list_snapshots().unwrap();
     assert_eq!(list.len(), 2);
-    assert!(list[1].safety && list[1].name == format!("pre-restore-{safety}"));
+    assert!(
+        list[1].origin == SnapshotOrigin::BeforeRestore
+            && list[1].name == format!("pre-restore-{safety}")
+    );
 
     // Right after the restore the live rows have the same leaves as the sealed snapshot: the same
     // subtree root, taken as a new snapshot.
@@ -1701,5 +1709,133 @@ fn a_manifest_in_two_rows_is_kept_whole() {
         assert_eq!((read(&v), v.getattr(f).unwrap().size), (short, step));
         check_all(&v, &[(older, &long)]);
         v.close().unwrap();
+    }
+}
+
+/// A restore stopped between any two rows is completed by the next open, also when a manifest is half
+/// written or half removed then. A dataset that only opens read-only says that it waits for that.
+#[test]
+fn a_restore_stopped_within_a_manifest_is_completed() {
+    let mut s = ObjStack::new(64 << 20, ChunkPolicy::TestSmallFastCdc);
+    let open = |s: &ObjStack| s.open_with_data(None, u64::MAX).map(|(v, _)| v);
+    let v = open(&s).unwrap();
+    let empty = v.create_snapshot("empty").unwrap().snapshot_id;
+    v.close().unwrap();
+    let (f, step, _) = manifest_at_the_limit(&s, None);
+    let v = open(&s).unwrap();
+    let fill = |holes: std::ops::Range<u64>| {
+        for i in holes {
+            v.write(&root(), f, i * step - 1, b"x", Durability::LocalDurable)
+                .unwrap();
+        }
+        v.checkpoint().unwrap();
+    };
+    fill(1..13);
+    let long = v.create_snapshot("long").unwrap().snapshot_id;
+    fill(13..14);
+    v.create_snapshot("safety").unwrap();
+    v.close().unwrap();
+
+    let start = s.engine.crash(&mut SeededRng::new(0)).unwrap();
+    let copy = |e: &MemEngine| Arc::new(e.crash(&mut SeededRng::new(0)).unwrap());
+    for id in [empty, long] {
+        let mut cursor = RestoreCursor::default();
+        let partial = copy(&start);
+        let global = SnapshotGlobal {
+            restore_epoch: 1,
+            restoring_id: Some(id),
+        };
+        let mut w = partial.write().unwrap();
+        w.put(&snapshot_global_key(), &global.encode()).unwrap();
+        w.commit(Commit::Checkpoint).unwrap();
+        for steps in 0.. {
+            let ctx = format!("snapshot {id} after {steps} steps");
+            // The file is not in the first snapshot at all.
+            let check = |v: &ObjVfs| {
+                if id == empty {
+                    assert_eq!(kind(v.getattr(f)), ErrorKind::Stale, "{ctx}");
+                } else {
+                    let read = |i| v.read(&root(), f, i * step - 1, 1).unwrap();
+                    assert_eq!([read(12), read(13)], [vec![b'x'], vec![0]], "{ctx}");
+                }
+                v.run_gc(&gc_now()).unwrap();
+                for rec in v.list_snapshots().unwrap() {
+                    let report = v.verify_snapshot(rec.snapshot_id, false).unwrap();
+                    assert!(report.is_clean(), "{ctx}: {}", rec.name);
+                }
+            };
+            s.engine = copy(&partial);
+            let raw = s.engine.read().unwrap().get(&format_key()).unwrap();
+            let mut format = FormatRecord::decode(&raw.unwrap()).unwrap();
+            let known = format.encode();
+            format.stamp.ro_compat |= 1 << 40;
+            let set_format = |raw: &[u8]| {
+                let mut w = s.engine.write().unwrap();
+                w.put(&format_key(), raw).unwrap();
+                w.commit(Commit::Checkpoint).unwrap();
+            };
+            set_format(&format.encode());
+            assert_eq!(kind(open(&s)), ErrorKind::Unavailable, "{ctx}");
+            set_format(&known);
+            let v = open(&s).unwrap();
+            check(&v);
+            drop(v);
+
+            if cursor == RestoreCursor::Done {
+                assert!(steps >= 3, "{ctx}");
+                break;
+            }
+            let w = partial.write().unwrap();
+            let set = load_snapshot_set(&w, None).unwrap();
+            let mut w = CowTxn::new(w, set);
+            cursor = restore_step(&mut w, id, &cursor, 1).unwrap();
+            w.commit(Commit::Checkpoint).unwrap();
+        }
+    }
+}
+
+/// Who took a snapshot and until when it is needed are kept, also through a restart, a seal and a
+/// deletion that has not ended. Nothing else depends on them.
+#[test]
+fn origin_and_end_of_a_snapshot_are_kept() {
+    for encrypted in [false, true] {
+        let s = Stack::new(encrypted.then(|| make_crypto(0x25C_2002)));
+        let v = s.open();
+        let end = Timestamp::new(s.clock.now().secs() + 60, 5);
+        let mut want = vec![(SnapshotOrigin::Manual, None)];
+        let by_hand = v.create_snapshot("by hand").unwrap();
+        assert_eq!((by_hand.origin, by_hand.keep_until), want[0]);
+        for (i, origin) in [
+            SnapshotOrigin::Schedule,
+            SnapshotOrigin::Alarm,
+            SnapshotOrigin::Backup,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let end = end.filter(|_| i > 0);
+            let rec = v.create_snapshot_for(&format!("{i}"), origin, end).unwrap();
+            v.seal_snapshot(rec.snapshot_id).unwrap();
+            want.push((origin, end));
+        }
+        let now = Some(s.clock.now());
+        let late = v.create_snapshot_for("late", SnapshotOrigin::Schedule, now);
+        assert_eq!(kind(late), ErrorKind::InvalidArgument);
+        let restore = v.create_snapshot_for("r", SnapshotOrigin::BeforeRestore, None);
+        assert_eq!(kind(restore), ErrorKind::InvalidArgument);
+        drop(v);
+        s.clock.advance(Duration::from_secs(3600));
+        let v = s.open();
+        let listed = v.list_snapshots().unwrap();
+        let got: Vec<_> = listed.iter().map(|r| (r.origin, r.keep_until)).collect();
+        assert_eq!(got, want);
+        v.delete_snapshot(listed[3].snapshot_id).unwrap();
+        v.restore_snapshot(listed[2].snapshot_id, RestoreOptions::default())
+            .unwrap();
+        let listed = s.open().list_snapshots().unwrap();
+        assert_eq!((listed[2].origin, listed[2].keep_until), want[2]);
+        let last = listed.last().unwrap();
+        assert_eq!(last.origin, SnapshotOrigin::BeforeRestore);
+        assert_eq!(last.keep_until, None);
     }
 }

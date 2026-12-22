@@ -27,7 +27,8 @@ const STEPS: usize = 60;
 fn record(id: u64, alloc_next: u64, state: SnapshotState) -> Vec<u8> {
     SnapshotRecord {
         state,
-        safety: false,
+        origin: crate::snapshot::SnapshotOrigin::Manual,
+        keep_until: None,
         snapshot_id: id,
         alloc_next,
         created: Timestamp::new(1, 0).unwrap(),

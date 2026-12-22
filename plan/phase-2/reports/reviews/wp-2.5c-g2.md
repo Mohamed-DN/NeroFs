@@ -62,11 +62,42 @@ time:
 
 ## Merge with quotas (WP-2.5a), erase domains (WP-2.5d) and long manifests
 
-The merge changed how snapshots work in these places, which the next reviewer should read first:
+The merge changed how snapshots work in these places:
 
-- manifests in several rows: `nerofs-metadata/src/manifest.rs`, `cow.rs` (`cleanup_units`, `SnapRead::at`);
+- manifests in several rows: `nerofs-metadata/src/manifest.rs`, `cow.rs` (`cleanup_units`);
 - sealed domains in a view: `vfs/read.rs` (`hides_sealed`), `snapshot.rs`;
 - admission: rows that need several pages are counted apart (`cow::Growth`, `admit.rs`);
 - the order at open: a pending restore, then the erases, then the recount, then removed open files.
 
-The fixes of round 3 and this merge have not been read by another reviewer yet.
+## Round 4, the fixes of round 3 and the merge (aeef184)
+
+A fourth reviewer read both. Verdict: **changes required**. No finding loses data, and no way was found for GC
+to delete a chunk that is still needed.
+
+| ID | Severity | Finding | Resolution |
+|---|---|---|---|
+| S1 | Critical | A restore interrupted between two rows of one manifest left a dataset that never opened: the manifests were loaded before the restore was completed | A pending restore is completed first; a read-only open says that it waits for it |
+| S2 | Important | Metadata lost or older than a snapshot in the journal ended with a misleading error | A clear refusal that says what to do; documented as a limit in the brief and ADR-0016 |
+| S3 | Minor | A restore preserved only the changed rows of a long manifest, so a later GC could report false damage while a snapshot was being deleted | A restore writes all rows of such a manifest; preserved rows are joined without a view |
+| S4 | Minor | A seal did not wait for reads through a snapshot | Views and the deep check hold the lock that a seal waits for |
+| S5 | Minor | An erase could be refused for the copies a snapshot needs | It uses the reserve |
+
+The same commit adds `origin` and `keep_until` to the snapshot record, at the request of the roadmap review.
+
+Faults inserted, one at a time:
+
+| Fault | Noticed by |
+|---|---|
+| The manifests are loaded before the pending restore is completed | `a_restore_stopped_within_a_manifest_is_completed` |
+| A read-only open does not look for a pending restore first | the same |
+| No check for metadata older than a snapshot | `metadata_older_than_a_snapshot_is_refused` |
+| A restore leaves equal rows of a long manifest alone | `a_restore_preserves_whole_manifests` |
+| A view reads without the lock | `a_seal_waits_for_readers_of_a_snapshot` |
+| The deep check reads without the lock | the same |
+| The deep check opens files of a sealed domain | the same |
+| An erase is refused for its copies | `an_erase_needs_no_room` |
+| A `keep_until` in the past is accepted | `origin_and_end_of_a_snapshot_are_kept` |
+
+`copies_for_a_snapshot_never_fill_the_metadata` failed once on a 24 MiB file system and passed three times with
+the same program: with 20 % free, the room was sometimes enough for removing every file. The test now
+starts with 15 % free for that case.

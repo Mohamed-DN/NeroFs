@@ -86,7 +86,9 @@ pub use nerofs_metadata::schema::{
     XattrNamespace, fold_name_key, is_smb_representable, smb_map_private_use,
     smb_unmap_private_use, validate_utf16_name,
 };
-pub use nerofs_metadata::snapshot::{HoldMode, SnapshotRecord, SnapshotRoot, SnapshotState};
+pub use nerofs_metadata::snapshot::{
+    HoldMode, SnapshotOrigin, SnapshotRecord, SnapshotRoot, SnapshotState,
+};
 pub use profile::{CasefoldCollision, ProfilePreflightReport};
 pub use quota::{QuotaMismatch, QuotaStatus};
 pub use restore::{RestoreError, RestoreOptions, RestoreReport};

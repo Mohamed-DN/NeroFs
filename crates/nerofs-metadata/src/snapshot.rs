@@ -9,7 +9,7 @@
 //! | Key | Value |
 //! |---|---|
 //! | `S` | [`SnapshotGlobal`] (16 bytes) |
-//! | `S` ‖ snapshot id | [`SnapshotRecord`] (108 bytes + name) |
+//! | `S` ‖ snapshot id | [`SnapshotRecord`] (120 bytes + name) |
 //! | `S` ‖ snapshot id ‖ domain id | [`SnapshotDomainRoot`] (44 bytes) |
 //! | `H` ‖ snapshot id ‖ original key | before-image, see [`encode_preserved`] |
 
@@ -50,7 +50,7 @@ pub const PROTECTED_PREFIXES: [u8; 8] = [
 pub const RO_COMPAT_SNAPSHOTS: u64 = 1 << 0;
 
 /// Encoded length of a [`SnapshotRecord`] without its name.
-pub const SNAPSHOT_RECORD_LEN: usize = 108;
+pub const SNAPSHOT_RECORD_LEN: usize = 120;
 /// Encoded length of a [`SnapshotGlobal`].
 pub const SNAPSHOT_STATE_LEN: usize = 16;
 /// Encoded length of a [`SnapshotDomainRoot`].
@@ -64,9 +64,7 @@ const SNAPSHOT_DOMAIN_VERSION: u8 = 1;
 
 /// `flags` bit 0: the root fields are valid.
 const FLAG_SEALED: u16 = 1 << 0;
-/// `flags` bit 1: automatic safety snapshot.
-const FLAG_SAFETY: u16 = 1 << 1;
-const KNOWN_SNAPSHOT_FLAGS: u16 = FLAG_SEALED | FLAG_SAFETY;
+const KNOWN_SNAPSHOT_FLAGS: u16 = FLAG_SEALED;
 
 const ROOT_ALG_NONE: u8 = 0;
 /// The BLAKE3 tree of WP-2.5c §5.4.
@@ -124,6 +122,40 @@ impl SnapshotState {
     }
 }
 
+/// Who or what took a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SnapshotOrigin {
+    /// A person.
+    Manual = 1,
+    /// A schedule.
+    Schedule = 2,
+    /// An alarm, such as one for many files changed at once.
+    Alarm = 3,
+    /// A backup that reads from it.
+    Backup = 4,
+    /// A restore, as a copy of the state it replaces.
+    BeforeRestore = 5,
+}
+
+impl SnapshotOrigin {
+    /// Decodes a stored origin byte.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Corrupt`] for unknown values.
+    pub fn from_u8(raw: u8) -> Result<Self> {
+        match raw {
+            1 => Ok(Self::Manual),
+            2 => Ok(Self::Schedule),
+            3 => Ok(Self::Alarm),
+            4 => Ok(Self::Backup),
+            5 => Ok(Self::BeforeRestore),
+            _ => Err(corrupt("unknown snapshot origin")),
+        }
+    }
+}
+
 /// Retention hold on a snapshot (`I-14`). Phase 6 adds the setter; readers honour every value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -170,8 +202,8 @@ pub struct SnapshotRoot {
 pub struct SnapshotRecord {
     /// Lifecycle state.
     pub state: SnapshotState,
-    /// Whether the snapshot was taken automatically as a safety copy before a restore.
-    pub safety: bool,
+    /// Who or what took the snapshot.
+    pub origin: SnapshotOrigin,
     /// Snapshot id, equal to the id in the key; never 0.
     pub snapshot_id: u64,
     /// First inode id not yet allocated at creation; never 0.
@@ -183,6 +215,9 @@ pub struct SnapshotRecord {
     /// End of the hold: `Some` and not the Unix epoch exactly when `hold_mode` is not
     /// [`HoldMode::None`].
     pub hold_until: Option<Timestamp>,
+    /// When whoever took the snapshot no longer needs it, never the Unix epoch; `None` for no such
+    /// time. It protects nothing, unlike a hold, and nothing is deleted because of it alone.
+    pub keep_until: Option<Timestamp>,
     /// Semantic profile of the dataset at creation.
     pub profile: SemanticProfile,
     /// Root of the snapshot, `None` until sealed.
@@ -192,7 +227,7 @@ pub struct SnapshotRecord {
 }
 
 impl SnapshotRecord {
-    /// Encodes the record into `108 + name.len()` big-endian bytes.
+    /// Encodes the record into `120 + name.len()` big-endian bytes.
     ///
     /// # Errors
     ///
@@ -213,6 +248,10 @@ impl SnapshotRecord {
             (_, Some(until)) if until != Timestamp::UNIX_EPOCH => until,
             _ => return Err(invalid("snapshot hold has no end time")),
         };
+        if self.keep_until == Some(Timestamp::UNIX_EPOCH) {
+            return Err(invalid("snapshot keep_until must not be the Unix epoch"));
+        }
+        let keep_until = self.keep_until.unwrap_or(Timestamp::UNIX_EPOCH);
         validate_snapshot_name(&self.name)?;
         let name_len = u16::try_from(self.name.len())
             .map_err(|_| invalid("snapshot name length must be 1..=255"))?;
@@ -220,9 +259,6 @@ impl SnapshotRecord {
         let mut flags = 0u16;
         if self.sealed.is_some() {
             flags |= FLAG_SEALED;
-        }
-        if self.safety {
-            flags |= FLAG_SAFETY;
         }
         let (root_alg, root) = match self.sealed {
             Some(root) => (ROOT_ALG_BLAKE3_TREE, root),
@@ -246,7 +282,8 @@ impl SnapshotRecord {
         out.extend_from_slice(&encode_timestamp(self.created));
         out.push(self.hold_mode as u8);
         out.push(root_alg);
-        out.extend_from_slice(&[0u8; 2]);
+        out.push(self.origin as u8);
+        out.push(0);
         out.extend_from_slice(&encode_timestamp(hold_until));
         out.push(self.profile.as_u8());
         out.extend_from_slice(&[0u8; 5]);
@@ -254,6 +291,7 @@ impl SnapshotRecord {
         out.extend_from_slice(&root.inode_count.to_be_bytes());
         out.extend_from_slice(&root.row_count.to_be_bytes());
         out.extend_from_slice(&root.domain_count.to_be_bytes());
+        out.extend_from_slice(&encode_timestamp(keep_until));
         out.extend_from_slice(&name_len.to_be_bytes());
         out.extend_from_slice(self.name.as_bytes());
         Ok(out)
@@ -284,7 +322,8 @@ impl SnapshotRecord {
         let created = r.timestamp()?;
         let hold_mode = HoldMode::from_u8(r.u8()?)?;
         let root_alg = r.u8()?;
-        if r.take::<2>()? != [0u8; 2] {
+        let origin = SnapshotOrigin::from_u8(r.u8()?)?;
+        if r.u8()? != 0 {
             return Err(corrupt("snapshot record reserved bytes are not 0"));
         }
         let hold_raw = r.timestamp()?;
@@ -322,6 +361,7 @@ impl SnapshotRecord {
             }
             None
         };
+        let keep_until = Some(r.timestamp()?).filter(|t| *t != Timestamp::UNIX_EPOCH);
         let name_len = usize::from(r.u16()?);
         let name = std::str::from_utf8(r.take_slice(name_len)?)
             .map_err(|_| corrupt("snapshot name is not valid UTF-8"))?;
@@ -329,7 +369,8 @@ impl SnapshotRecord {
         validate_snapshot_name(name).map_err(|_| corrupt("snapshot record has an invalid name"))?;
         Ok(Self {
             state,
-            safety: flags & FLAG_SAFETY != 0,
+            origin,
+            keep_until,
             snapshot_id,
             alloc_next,
             created,
@@ -619,7 +660,8 @@ mod tests {
     fn plain() -> SnapshotRecord {
         SnapshotRecord {
             state: SnapshotState::Live,
-            safety: false,
+            origin: SnapshotOrigin::Manual,
+            keep_until: None,
             snapshot_id: 0x0102_0304_0506_0708,
             alloc_next: 0x1112_1314_1516_1718,
             created: ts(0x2122_2324_2526_2728, 0x0A0B_0C0D),
@@ -634,7 +676,8 @@ mod tests {
     fn full() -> SnapshotRecord {
         SnapshotRecord {
             state: SnapshotState::Deleting,
-            safety: true,
+            origin: SnapshotOrigin::Schedule,
+            keep_until: Some(ts(-3, 9)),
             hold_mode: HoldMode::Compliance,
             hold_until: Some(ts(-2, 7)),
             profile: SemanticProfile::Mixed,
@@ -664,9 +707,10 @@ mod tests {
         want.extend_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]);
         want.extend_from_slice(&[0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28]);
         want.extend_from_slice(&[0x0A, 0x0B, 0x0C, 0x0D]);
-        want.extend_from_slice(&[0; 16]); // hold mode, root alg, reserved, hold_until
+        want.extend_from_slice(&[0, 0, 1, 0]); // hold mode, root alg, origin, reserved
+        want.extend_from_slice(&[0; 12]); // hold_until
         want.push(1);
-        want.extend_from_slice(&[0; 57]); // reserved, root, three counts
+        want.extend_from_slice(&[0; 69]); // reserved, root, three counts, keep_until
         want.extend_from_slice(&[0, 1, b'a']);
         assert_eq!(b, want);
         assert_eq!(b.len(), SNAPSHOT_RECORD_LEN + 1);
@@ -677,14 +721,14 @@ mod tests {
         let b = full().encode().unwrap();
         assert_eq!(b[0], 1);
         assert_eq!(b[1], 2);
-        assert_eq!(b[2..4], [0, 3]);
+        assert_eq!(b[2..4], [0, 1]);
         assert_eq!(b[4..12], 0x0102_0304_0506_0708u64.to_be_bytes());
         assert_eq!(b[12..20], 0x1112_1314_1516_1718u64.to_be_bytes());
         assert_eq!(b[20..28], 0x2122_2324_2526_2728i64.to_be_bytes());
         assert_eq!(b[28..32], 0x0A0B_0C0Du32.to_be_bytes());
         assert_eq!(b[32], 2);
         assert_eq!(b[33], 1);
-        assert_eq!(b[34..36], [0; 2]);
+        assert_eq!(b[34..36], [2, 0]);
         assert_eq!(b[36..44], (-2i64).to_be_bytes());
         assert_eq!(b[44..48], 7u32.to_be_bytes());
         assert_eq!(b[48], 3);
@@ -693,8 +737,10 @@ mod tests {
         assert_eq!(b[86..94], 0x3132_3334_3536_3738u64.to_be_bytes());
         assert_eq!(b[94..102], 0x4142_4344_4546_4748u64.to_be_bytes());
         assert_eq!(b[102..106], 0x5152_5354u32.to_be_bytes());
-        assert_eq!(b[106..108], 10u16.to_be_bytes());
-        assert_eq!(&b[108..], "nightly è".as_bytes());
+        assert_eq!(b[106..114], (-3i64).to_be_bytes());
+        assert_eq!(b[114..118], 9u32.to_be_bytes());
+        assert_eq!(b[118..120], 10u16.to_be_bytes());
+        assert_eq!(&b[120..], "nightly è".as_bytes());
     }
 
     #[test]
@@ -704,9 +750,15 @@ mod tests {
         let mut governance = plain();
         governance.hold_mode = HoldMode::Governance;
         governance.hold_until = Some(ts(0, 1));
-        let mut safety = plain();
-        safety.safety = true;
-        for rec in [plain(), full(), long, governance, safety] {
+        let origins = (1..=5).map(|raw| {
+            let origin = SnapshotOrigin::from_u8(raw).unwrap();
+            assert_eq!(origin as u8, raw);
+            SnapshotRecord { origin, ..plain() }
+        });
+        for rec in [plain(), full(), long, governance]
+            .into_iter()
+            .chain(origins)
+        {
             let b = rec.encode().unwrap();
             let back = SnapshotRecord::decode(&b).unwrap();
             assert_eq!(back, rec);
@@ -723,7 +775,7 @@ mod tests {
         for state in [0, 3] {
             assert_eq!(patched(&b, 1, &[state]), ErrorKind::Corrupt);
         }
-        for flags in [0x0004u16, 0x8000] {
+        for flags in [0x0002u16, 0x8000] {
             assert_eq!(patched(&b, 2, &flags.to_be_bytes()), ErrorKind::Corrupt);
         }
         assert_eq!(patched(&b, 4, &[0; 8]), ErrorKind::Corrupt); // snapshot_id 0
@@ -735,7 +787,12 @@ mod tests {
         for profile in [0, 4] {
             assert_eq!(patched(&b, 48, &[profile]), ErrorKind::Corrupt);
         }
-        for reserved in [34, 35, 49, 50, 51, 52, 53] {
+        for origin in [0, 6] {
+            assert_eq!(patched(&b, 34, &[origin]), ErrorKind::Corrupt);
+        }
+        // Nanoseconds out of range in keep_until.
+        assert_eq!(patched(&b, 114, &[0xFF; 4]), ErrorKind::Corrupt);
+        for reserved in [35, 49, 50, 51, 52, 53] {
             assert_eq!(patched(&b, reserved, &[1]), ErrorKind::Corrupt);
         }
     }
@@ -766,22 +823,22 @@ mod tests {
         for alg in [0, 2] {
             assert_eq!(patched(&sealed, 33, &[alg]), ErrorKind::Corrupt);
         }
-        assert_eq!(patched(&sealed, 2, &[0, 2]), ErrorKind::Corrupt); // flag cleared
+        assert_eq!(patched(&sealed, 2, &[0, 0]), ErrorKind::Corrupt); // flag cleared
     }
 
     #[test]
     fn record_rejects_bad_name_and_length() {
         let b = plain().encode().unwrap();
-        assert_eq!(patched(&b, 108, b"\n"), ErrorKind::Corrupt);
-        assert_eq!(patched(&b, 108, &[0xFF]), ErrorKind::Corrupt);
-        assert_eq!(patched(&b, 106, &[0, 2]), ErrorKind::Corrupt);
+        assert_eq!(patched(&b, 120, b"\n"), ErrorKind::Corrupt);
+        assert_eq!(patched(&b, 120, &[0xFF]), ErrorKind::Corrupt);
+        assert_eq!(patched(&b, 118, &[0, 2]), ErrorKind::Corrupt);
         // Empty name with a consistent length.
         let mut empty = b[..SNAPSHOT_RECORD_LEN].to_vec();
-        empty[107] = 0;
+        empty[119] = 0;
         assert_eq!(kind(SnapshotRecord::decode(&empty)), ErrorKind::Corrupt);
         // 256-byte name with a consistent length.
         let mut long = b[..SNAPSHOT_RECORD_LEN].to_vec();
-        long[106..108].copy_from_slice(&256u16.to_be_bytes());
+        long[118..120].copy_from_slice(&256u16.to_be_bytes());
         long.extend_from_slice(&[b'x'; 256]);
         assert_eq!(kind(SnapshotRecord::decode(&long)), ErrorKind::Corrupt);
 
@@ -795,7 +852,7 @@ mod tests {
 
     #[test]
     fn record_encode_refuses_what_decode_refuses() {
-        let edits: [fn(&mut SnapshotRecord); 7] = [
+        let edits: [fn(&mut SnapshotRecord); 8] = [
             |r| r.snapshot_id = 0,
             |r| r.alloc_next = 0,
             |r| r.hold_until = Some(Timestamp::UNIX_EPOCH),
@@ -804,6 +861,7 @@ mod tests {
                 r.hold_mode = HoldMode::Compliance;
                 r.hold_until = Some(Timestamp::UNIX_EPOCH);
             },
+            |r| r.keep_until = Some(Timestamp::UNIX_EPOCH),
             |r| r.name.clear(),
             |r| r.name = "x".repeat(256),
         ];

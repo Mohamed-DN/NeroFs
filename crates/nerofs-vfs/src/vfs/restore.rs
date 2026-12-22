@@ -27,7 +27,7 @@ use nerofs_metadata::schema::{
     PREFIX_XATTR, XattrValue, inode_key, manifest_key,
 };
 use nerofs_metadata::snapshot::{
-    PROTECTED_PREFIXES, SnapshotGlobal, protected_inode, snapshot_global_key,
+    PROTECTED_PREFIXES, SnapshotGlobal, SnapshotOrigin, protected_inode, snapshot_global_key,
 };
 
 use super::Vfs;
@@ -185,7 +185,9 @@ where
             )));
         }
         let safety_snapshot = if options.safety_snapshot {
-            let rec = self.create_snapshot_named(|lsn| format!("pre-restore-{lsn}"), true)?;
+            let origin = SnapshotOrigin::BeforeRestore;
+            let name = |lsn| format!("pre-restore-{lsn}");
+            let rec = self.create_snapshot_named(name, origin, None)?;
             Some(rec.snapshot_id)
         } else {
             None

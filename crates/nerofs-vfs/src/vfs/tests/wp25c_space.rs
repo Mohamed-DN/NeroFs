@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nerofs_core::durability::Durability;
 use nerofs_core::id::InodeId;
@@ -26,10 +27,12 @@ use nerofs_metadata::redb_engine::{self, RedbBackend};
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::tier::{LocalTier, SimObject};
 
+use super::sim_keys::SimKeys;
+use super::wp25d_domains::admin;
 use super::{DATASET, env_count, root};
 use crate::data_object::ObjectData;
 use crate::state::{LockOwner, ProtocolKind, ShareAccess, ShareMode};
-use crate::vfs::{RestoreOptions, SetAttr, SnapshotState, Vfs, VfsOptions};
+use crate::vfs::{EraseOptions, RestoreOptions, SetAttr, SnapshotState, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 
@@ -40,6 +43,7 @@ struct Disk {
     tmp: tempfile::TempDir,
     journal: SimDir,
     packs: SimObject,
+    keys: Option<SimKeys>,
 }
 
 impl Disk {
@@ -48,19 +52,26 @@ impl Disk {
             tmp: tempfile::tempdir_in(base).unwrap(),
             journal: SimDir::new(),
             packs: SimObject::new(),
+            keys: None,
         }
     }
 
     fn open(&self) -> SmallVfs {
         let tier = LocalTier::open(self.packs.clone(), DATASET, 1 << 30, 1 << 20).unwrap();
-        let data = ObjectData::new(tier, DATASET, None, ChunkPolicy::TestSmallFastCdc, 1 << 40);
+        let crypto = self.keys.as_ref().map(SimKeys::crypto);
+        let policy = ChunkPolicy::TestSmallFastCdc;
+        let data = ObjectData::new(tier, DATASET, crypto.clone(), policy, 1 << 40);
         Vfs::open(
             Arc::new(redb_engine::open(self.tmp.path()).unwrap()),
             self.journal.clone(),
             Arc::new(data),
             DATASET,
             Arc::new(SystemClock::new()),
-            VfsOptions::default(),
+            VfsOptions {
+                crypto,
+                key_store: self.keys.as_ref().map(SimKeys::handle),
+                ..VfsOptions::default()
+            },
         )
         .unwrap()
     }
@@ -136,8 +147,9 @@ fn small_dir() -> Option<std::path::PathBuf> {
 #[test]
 fn copies_for_a_snapshot_never_fill_the_metadata() {
     let Some(base) = small_dir() else { return };
-    for change in [Change::Chmod(0o640), Change::Unlink] {
-        for free in [20, 10] {
+    // Removing a file also gives room back, so with 20 % free all of them may fit.
+    for (change, room) in [(Change::Chmod(0o640), [20, 10]), (Change::Unlink, [15, 10])] {
+        for free in room {
             let ctx = format!("{change:?}, {free} % free");
             let disk = Disk::new(&base);
             let (v, files) = disk.filled(free);
@@ -163,6 +175,38 @@ fn copies_for_a_snapshot_never_fill_the_metadata() {
             drop(disk.open());
         }
     }
+}
+
+/// An erase copies rows for a snapshot too, but nothing may stop it: it uses the reserve.
+#[test]
+fn an_erase_needs_no_room() {
+    let Some(base) = small_dir() else { return };
+    let mut disk = Disk::new(&base);
+    disk.keys = Some(SimKeys::new(0x25C_5001));
+    let v = disk.open();
+    let secret = v.mkdir(&root(), ROOT, b"secret", 0o700).unwrap().ino;
+    let domain = v.set_directory_domain(&admin(), secret).unwrap();
+    v.create(&root(), secret, b"f", 0o600).unwrap();
+    v.close().unwrap();
+    let (v, files) = disk.filled(10);
+    let snap = v.create_snapshot("s").unwrap().snapshot_id;
+    let stopped = Change::Chmod(0o640).until_refused(&v, 0..files);
+    assert!(stopped.is_some());
+
+    let delay = Duration::ZERO;
+    let job = v.request_erase(&admin(), domain, EraseOptions { delay });
+    v.seal_erase(job.unwrap().id).unwrap().unwrap();
+    while !v.advance_erases().unwrap().moved.is_empty() {}
+    healthy(&v, "erased");
+    let e = v.lookup(&root(), ROOT, b"secret").unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound);
+    // Ordinary changes are still refused.
+    let again = Change::Chmod(0o640).until_refused(&v, stopped.unwrap()..files);
+    assert_eq!(again, stopped);
+    drop(v);
+    let v = disk.open();
+    assert!(v.verify_snapshot(snap, true).unwrap().is_clean());
+    healthy(&v, "opened again");
 }
 
 /// Deleting the newer of two snapshots hands its copies to the older one. That is done on a full

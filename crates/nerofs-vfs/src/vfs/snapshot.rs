@@ -26,15 +26,16 @@ use nerofs_metadata::schema::{
     inode_key, manifest_key, snapshot_key,
 };
 use nerofs_metadata::snapshot::{
-    HoldMode, PROTECTED_PREFIXES, SnapshotGlobal, SnapshotRecord, SnapshotState, protected_inode,
-    snapshot_domain_key, snapshot_domain_range, snapshot_global_key, validate_snapshot_name,
+    HoldMode, PROTECTED_PREFIXES, SnapshotGlobal, SnapshotOrigin, SnapshotRecord, SnapshotState,
+    protected_inode, snapshot_domain_key, snapshot_domain_range, snapshot_global_key,
+    validate_snapshot_name,
 };
 use nerofs_metadata::snapshot_root::{ComputedRoot, SnapshotRootInput, compute_snapshot_root};
 
 use super::admit::METADATA_PAGES;
 use super::ext::resolve_xattr_target;
 use super::ops::{check_data_file, corrupt, stale};
-use super::overlay::{as_ref, get_acl, get_inode_row, is_erased, live_inode, open_value};
+use super::overlay::{as_ref, get_acl, get_inode_row, live_inode, open_value};
 use super::read::Reader;
 use super::{ApplierState, Attr, DirPage, FailureCause, Inner, Vfs, perm};
 use crate::crypto::DatasetCrypto;
@@ -347,8 +348,36 @@ where
     /// `AlreadyExists` for a name in use; `Unsupported` on a data store without manifests or while
     /// a domain is being erased; journal and engine errors.
     pub fn create_snapshot(&self, name: &str) -> Result<SnapshotRecord> {
+        self.create_snapshot_for(name, SnapshotOrigin::Manual, None)
+    }
+
+    /// As [`Self::create_snapshot`], for a caller that is not a person. `keep_until` tells whoever
+    /// removes old snapshots when this one is no longer needed; nothing here deletes it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_snapshot`]; `InvalidArgument` also for a `keep_until` that has passed and for
+    /// [`SnapshotOrigin::BeforeRestore`], which only a restore may use.
+    pub fn create_snapshot_for(
+        &self,
+        name: &str,
+        origin: SnapshotOrigin,
+        keep_until: Option<Timestamp>,
+    ) -> Result<SnapshotRecord> {
         validate_snapshot_name(name)?;
-        self.create_snapshot_named(|_| name.to_owned(), false)
+        if origin == SnapshotOrigin::BeforeRestore {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "only a restore takes a snapshot with this origin",
+            ));
+        }
+        if keep_until.is_some_and(|t| t <= self.inner.clock.now()) {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "the snapshot would no longer be needed when it is taken",
+            ));
+        }
+        self.create_snapshot_named(|_| name.to_owned(), origin, keep_until)
     }
 
     /// Refuses a data store that has no manifests to preserve.
@@ -366,7 +395,8 @@ where
     pub(super) fn create_snapshot_named(
         &self,
         name: impl FnOnce(u64) -> String,
-        safety: bool,
+        origin: SnapshotOrigin,
+        keep_until: Option<Timestamp>,
     ) -> Result<SnapshotRecord> {
         self.require_snapshots()?;
         let lock = self.begin()?;
@@ -404,7 +434,8 @@ where
         };
         let record = SnapshotRecord {
             state: SnapshotState::Live,
-            safety,
+            origin,
+            keep_until,
             snapshot_id: id,
             alloc_next: lock.next,
             created,
@@ -511,7 +542,7 @@ where
 
     /// Recomputes the root of snapshot `id`, compares it with the sealed one, and checks that every
     /// chunk of its files is stored. With `deep` it also reads and checks every chunk, except those
-    /// of files in an erase domain whose key is gone.
+    /// of files in an erase domain that was sealed or erased.
     ///
     /// # Errors
     ///
@@ -556,15 +587,12 @@ where
         let chunks = ChunkIndex::new(data)?;
         let mut damaged_files = Vec::new();
         for_each_manifest(&view, |ino, manifest| {
-            // What was erased since cannot be read by anybody, which is no damage.
-            let readable = || -> Result<bool> {
-                let Some(inode) = get_inode_row(&view, ino, crypto)? else {
-                    return Ok(true);
-                };
-                Ok(!is_erased(crypto, inode.domain_id)?)
+            let reads_back = || -> Result<bool> {
+                let inode = get_inode_row(&view, ino, crypto)?;
+                self.file_reads_back(ino, manifest, inode.map(|i| i.domain_id))
             };
             if !chunks.has_all(&data.manifest_chunk_addresses(ino, manifest)?)
-                || (deep && readable()? && !file_reads_back(data, ino, manifest)?)
+                || (deep && !reads_back()?)
             {
                 damaged_files.push(ino);
             }
@@ -588,6 +616,34 @@ where
             computed: computed.root,
             damaged_files,
         })
+    }
+
+    /// Reads a file version from start to end. `false` if a chunk is missing or damaged. What is in a
+    /// sealed or erased domain cannot be read by anybody, which is no damage.
+    fn file_reads_back(
+        &self,
+        ino: InodeId,
+        manifest: &[u8],
+        domain: Option<DomainId>,
+    ) -> Result<bool> {
+        let mut off = 0u64;
+        loop {
+            // An erase waits for this lock to know that nobody uses the key any more.
+            let _operation = self.overlay_read()?;
+            if let (Some(c), Some(domain)) = (self.inner.crypto.as_deref(), domain)
+                && c.is_domain_sealed(domain)?
+            {
+                return Ok(true);
+            }
+            match self.inner.data.read_manifest(ino, manifest, off, MAX_IO) {
+                Ok(bytes) if bytes.is_empty() => return Ok(true),
+                Ok(bytes) => off = off.saturating_add(bytes.len() as u64),
+                Err(e) if matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::NotFound) => {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// The dataset as it was when snapshot `id` was taken, read-only.
@@ -645,13 +701,13 @@ where
         // previous row of the same file, up to its own.
         let mut previous: BTreeMap<InodeId, u64> = BTreeMap::new();
         let mut chunks: BTreeMap<ChunkAddress, SeenBy> = BTreeMap::new();
-        for_each_preserved_manifest(&r, &set, |epoch, manifest| {
+        for_each_preserved_manifest(&r, |epoch, manifest| {
             let (ino, manifest) = manifest?;
             let after = previous.insert(ino, epoch).unwrap_or(0);
             let Some(manifest) = manifest else {
                 return Ok(());
             };
-            let addresses = data.manifest_chunk_addresses(ino, &manifest)?;
+            let addresses = data.manifest_chunk_addresses(ino, manifest)?;
             let showing: Vec<u64> = set
                 .epochs()
                 .iter()
@@ -722,21 +778,6 @@ fn free_second(now: Timestamp, live: &[SnapshotRecord]) -> Result<Timestamp> {
         .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "the clock is out of range"))
 }
 
-/// Reads a file version from start to end. `false` if a chunk is missing or damaged.
-fn file_reads_back<S: DataStore + ?Sized>(data: &S, ino: InodeId, manifest: &[u8]) -> Result<bool> {
-    let mut off = 0u64;
-    loop {
-        match data.read_manifest(ino, manifest, off, MAX_IO) {
-            Ok(bytes) if bytes.is_empty() => return Ok(true),
-            Ok(bytes) => off = off.saturating_add(bytes.len() as u64),
-            Err(e) if matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::NotFound) => {
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
 /// The dataset as it was at one snapshot ([`Vfs::snapshot_view`]). It has no call that changes
 /// anything. Every call answers `Stale` once the snapshot is deleted.
 #[derive(Debug)]
@@ -762,10 +803,12 @@ where
         self.id
     }
 
-    /// Runs `f` on the rows of the snapshot. The overlay plays no part: the records in it are newer
-    /// than every snapshot.
+    /// Runs `f` on the rows of the snapshot. The records in the overlay are newer than every snapshot
+    /// and play no part, but an erase waits for its lock to know that no operation still uses a key
+    /// ([`Vfs::seal_erase`]).
     // PERF: the snapshot list is read again on each call, which is what makes `Stale` immediate.
     fn with<T>(&self, f: impl FnOnce(&SnapRead<'_, E::Read<'_>>) -> Result<T>) -> Result<T> {
+        let _operation = self.vfs.overlay_read()?;
         let r = self.vfs.inner.engine.read()?;
         let set = load_snapshot_set(&r, self.vfs.inner.crypto.as_deref())?;
         if set.get(self.id).is_none() {

@@ -33,7 +33,8 @@ use crate::state::{LockOwner, OpenId, ProtocolKind, ShareAccess, ShareMode};
 use crate::vfs::apply::apply_kvs;
 use crate::vfs::overlay::{effect_kvs, find_entry_of, get_domain};
 use crate::vfs::{
-    EraseOptions, EraseProgress, FailureCause, SetAttr, SetXattrFlags, SpecialFileKind, VfsOptions,
+    EraseOptions, EraseProgress, FailureCause, RestoreOptions, SetAttr, SetXattrFlags,
+    SpecialFileKind, VfsOptions,
 };
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -1605,7 +1606,7 @@ fn a_snapshot_does_not_show_a_sealed_domain() {
         let gone = [DomainState::KeysDeleted, DomainState::Destroyed];
         assert!(gone.contains(&state_of(&v, t.domain)));
         hidden(&v, "keys deleted");
-        let refused = v.restore_snapshot(snap, crate::vfs::RestoreOptions::default());
+        let refused = v.restore_snapshot(snap, RestoreOptions::default());
         let refused = refused.unwrap_err();
         assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
         refused.dataset.unwrap().close().unwrap();
@@ -1618,5 +1619,87 @@ fn a_snapshot_does_not_show_a_sealed_domain() {
         assert_eq!(v.read(&r, g, 0, 99).unwrap(), b"for all");
         v.close().unwrap();
         s.open().close().unwrap();
+    }
+}
+
+/// Views and the deep check of a snapshot use keys too, so a seal waits for them as for any operation.
+#[test]
+fn a_seal_waits_for_readers_of_a_snapshot() {
+    let s = Setup::new(0x25D_0902);
+    let v = Arc::new(s.open());
+    let t = tree(&v);
+    let snap = v.create_snapshot("s").unwrap().snapshot_id;
+    let readers: [fn(&ObjVfs, u64, InodeId); 2] = [
+        |v, snap, file| {
+            let view = v.snapshot_view(snap).unwrap();
+            assert_eq!(view.read(&root(), file, 0, 99).unwrap(), b"the secret");
+        },
+        |v, snap, _| assert!(v.verify_snapshot(snap, true).unwrap().is_clean()),
+    ];
+    for reader in readers {
+        // As a seal takes it.
+        let sealing = v.inner.overlay.write().unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        let other = Arc::clone(&v);
+        let thread = std::thread::spawn(move || {
+            reader(&other, snap, t.file);
+            done.send(()).unwrap();
+        });
+        let early = ended.recv_timeout(Duration::from_millis(200));
+        assert!(early.is_err(), "a key was used without the lock");
+        drop(sealing);
+        thread.join().unwrap();
+    }
+
+    // The domain is sealed while the check runs: what it has not read yet is no damage.
+    let sealing = v.inner.overlay.write().unwrap();
+    let other = Arc::clone(&v);
+    let check = std::thread::spawn(move || other.verify_snapshot(snap, true).unwrap());
+    std::thread::sleep(Duration::from_millis(100));
+    let crypto = v.inner.crypto.as_deref().unwrap();
+    crypto.seal_domains(&[t.domain, t.nested]).unwrap();
+    crypto.erase_domain_keys(&[t.domain, t.nested]).unwrap();
+    drop(sealing);
+    assert!(check.join().unwrap().is_clean());
+}
+
+/// Metadata that was lost or is older than a snapshot or a restore in the journal is not rebuilt: the
+/// snapshot could lack content. The error says what to do.
+#[test]
+fn metadata_older_than_a_snapshot_is_refused() {
+    for restore in [false, true] {
+        for older in [false, true] {
+            let mut s = Setup::new(0x25D_0903);
+            let v = s.open();
+            let f = put_file(&v, ROOT, b"f", b"one");
+            let snap = restore.then(|| v.create_snapshot("s").unwrap().snapshot_id);
+            v.checkpoint().unwrap();
+            let copy = s.s.engine.crash(&mut SeededRng::new(6)).unwrap();
+            v.write(&root(), f, 0, b"two", Durability::LocalDurable)
+                .unwrap();
+            if let Some(snap) = snap {
+                let options = RestoreOptions {
+                    safety_snapshot: false,
+                    ..RestoreOptions::default()
+                };
+                v.restore_snapshot(snap, options).unwrap();
+            } else {
+                v.create_snapshot("s").unwrap();
+                drop(v);
+            }
+            let kept = std::mem::replace(
+                &mut s.s.engine,
+                Arc::new(if older { copy } else { MemEngine::new() }),
+            );
+            let e = s.try_open().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Corrupt);
+            assert!(e.to_string().contains("from the same backup"), "{e}");
+
+            // The refusal changed nothing: with its own metadata the dataset opens.
+            s.s.engine = kept;
+            let v = s.open();
+            let want: &[u8] = if restore { b"one" } else { b"two" };
+            assert_eq!(v.read(&root(), f, 0, 9).unwrap(), want);
+        }
     }
 }

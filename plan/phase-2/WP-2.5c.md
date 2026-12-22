@@ -8,7 +8,7 @@
 - Rules bound here: `INV-1..INV-9`, `I-01`, `I-14` (hold fields only), `Q2-03`, `TM-MC-04`,
   `TM-RW-01`, `TM-RW-03`, `TM-XT-02`, ADR-0005, ADR-0014
 - Exit criterion served: **E5**, snapshot half
-- Status: written on top of WP-2.4c and tested in a cloud container, which is not the lab gate. Open:
+- Status: written, merged with WP-2.5a and WP-2.5d, and tested in a cloud container, which is not the lab gate. Open:
   the lab run, the merge with WP-2.5b, the measurements of §12.4 and the power cuts of §12.2.4. ADR-0016 is proposed. `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal
@@ -101,10 +101,10 @@ against new unwrapped writers.
 `MAX_KEY` (4 096) leaves room for the 9 added bytes. A protected value may have at most
 `MAX_VALUE − 1` bytes, which is 16 MiB: check it at the original `put`, so that preserving cannot fail later.
 
-A manifest above 16 MiB is stored in several rows. A checkpoint writes all of them, but a snapshot may
-hold only some: a restore does not touch a row that is right already. The manifest of a snapshot is
-therefore always read through its view (`nerofs-metadata/src/manifest.rs`), and a cleanup moves the
-manifest rows of one file in one step or not at all.
+A manifest above 16 MiB is stored in several rows. A checkpoint and a restore write all of them, changed or
+not, so the rows that a snapshot preserved of a manifest are always the whole manifest
+(`nerofs-metadata/src/manifest.rs`). A cleanup moves the manifest rows of one file in one step or not at
+all.
 
 ## 3. Snapshot id, create and the journal
 
@@ -134,6 +134,11 @@ limit among `Live` snapshots.
 The cursor condition carries the design. A create is always the first record after a checkpoint, so a
 crash replays it against exactly the state it was logged against. Without it, recovery could apply
 the record before the carve of earlier writes, and the snapshot would keep old manifests.
+
+The price: metadata that was lost, or put back from an older copy, cannot be rebuilt from a journal that
+holds a later create or restore. Open refuses that with `Corrupt` and changes nothing; metadata, journal
+and data have to come from one backup (`docs/OPERATIONS.md` §7). Rebuilding would give a snapshot that may
+lack content without anybody noticing.
 
 **Preconditions may look only at journaled state.** Cleanup progress (§4) is not journaled and a crash
 may lose it. A limit that counted `Deleting` rows could pass at log time and fail at replay, turning
@@ -178,6 +183,7 @@ copies nothing keeps the rule of WP-2.5a. The way out is to delete a snapshot, t
   open or change of the snapshots tries again; without an older snapshot the row is simply dropped.
 - A restore that may not fit is refused before it starts. Without a safety snapshot, rows that no snapshot
   needs are not counted, so going back to a state with fewer files works on a full device.
+- An erase (WP-2.5d) that copies rows is never refused: they are few and use the reserve.
 - An unlinked file whose rows cannot be copied stays as an orphan until a later open. Recovery takes a
   checkpoint whenever the orphans it removed may have used up the room it measured.
 
@@ -190,19 +196,20 @@ sealed again.
 
 ### 5.1 Metadata rows
 
-`S ‖ snapshot_id[8]` — snapshot record, 108 bytes plus the name:
+`S ‖ snapshot_id[8]` — snapshot record, 120 bytes plus the name:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | `version` = 1 |
 | 1 | 1 | `state`: 1 `Live`, 2 `Deleting` |
-| 2 | 2 | `flags`: bit 0 sealed (root valid), bit 1 automatic safety snapshot |
+| 2 | 2 | `flags`: bit 0 sealed (root valid) |
 | 4 | 8 | `snapshot_id`, equal to the key |
 | 12 | 8 | `alloc_next`: the first inode id not yet allocated |
 | 20 | 12 | `created`: seconds (i64) and nanoseconds (u32), wall clock, immutable, unique per whole second among `Live` snapshots (§3) |
 | 32 | 1 | `hold_mode`: 0 none, 1 governance, 2 compliance |
 | 33 | 1 | `root_alg`: 0 none, 1 = the BLAKE3 tree of §5.4 |
-| 34 | 2 | reserved = 0 |
+| 34 | 1 | `origin`: 1 by hand, 2 schedule, 3 alarm, 4 backup, 5 automatic copy before a restore |
+| 35 | 1 | reserved = 0 |
 | 36 | 12 | `hold_until`: as `created`, zero when `hold_mode` = 0 |
 | 48 | 1 | `profile` at creation |
 | 49 | 5 | reserved = 0 |
@@ -210,8 +217,13 @@ sealed again.
 | 86 | 8 | `inode_count`, zero until sealed |
 | 94 | 8 | `row_count`, zero until sealed |
 | 102 | 4 | `domain_count`, zero until sealed |
-| 106 | 2 | `name_len` (1..=255) |
-| 108 | n | `name` |
+| 106 | 12 | `keep_until`: as `created`, zero for none |
+| 118 | 2 | `name_len` (1..=255) |
+| 120 | n | `name` |
+
+`origin` and `keep_until` are there so that schedules, alarms and backups (roadmap review of December 2026,
+§4) need no format change. `keep_until` says when whoever took the snapshot no longer needs it. It is no
+hold: it protects nothing, and nothing in this WP deletes a snapshot because of it.
 
 `S` alone (1 byte) — dataset-wide snapshot state, 16 bytes:
 `version(1)=1 | reserved(3)=0 | restore_epoch(4) | restoring_id(8)`; `restoring_id` 0 = none. An
@@ -224,7 +236,7 @@ absent row equals epoch 0 and no restore.
 (empty for tag 0).
 
 `parse_snapshot_key` accepts exactly 9 bytes today; add separate parsers for the two other lengths.
-Decoders reject unknown versions, states, flags and modes, non-zero reserved bytes, a wrong length, an
+Decoders reject unknown versions, states, flags, origins and modes, non-zero reserved bytes, a wrong length, an
 `original_key` outside the protected prefixes, and a name that breaks §3.
 
 ### 5.2 Journal kinds (range `0x0150..=0x015F`)
@@ -318,7 +330,7 @@ manager has open handles; today it counts opens per inode, so add a total), `saf
    (WP-2.5b §5.3) whose address does not resolve, refuse it with the list of affected
    files, unless `allow_damaged` is set: one bad file must not make the whole snapshot useless, and
    those ranges then fail on read as they do in the live dataset.
-2. With `safety_snapshot`, create a snapshot named `pre-restore-<lsn>` with flag bit 1. It is the undo.
+2. With `safety_snapshot`, create a snapshot named `pre-restore-<lsn>` with origin 5. It is the undo.
    If the limit T-O9 is reached, refuse and say so; never delete another snapshot to make room.
 3. `sync()`, `run_checkpoint(true)`, log `SnapshotRestore`, `make_durable()`. This is the last record
    until the restore ends. Its effect sets `restoring_id`.
@@ -340,9 +352,10 @@ runs**: when no newer snapshot than `s` exists, `t = s` in the writer rule, and 
 gets one with its present value, which is what the view already returned. The model checked restores
 interrupted between arbitrary steps.
 
-**Crash.** `Vfs::open` replays the journal as usual. If `restoring_id ≠ 0` it then finishes steps 4 to
-6 before serving, and **loads the manifests again**, because `Vfs::open` loads them into `ObjectData`
-before replay. A read-only open with a restore pending returns `Unavailable`: the state is mixed.
+**Crash.** If the engine says `restoring_id ≠ 0`, `Vfs::open` finishes steps 4 to 6 **before it loads the
+manifests**: the rows of one manifest may belong to two states until then. After the replay it looks
+again, because only the journal may have had the restore; then it finishes that one and loads the
+manifests a second time. A read-only open with a restore pending returns `Unavailable`: the state is mixed.
 
 **What is not rolled back:** the id allocator `N` (ids are never reused, `ARCHITECTURE.md` §4.3), the
 boot counter, format flags, quota limits, keys and domain states, remote pack rows, the snapshots
@@ -437,7 +450,8 @@ which is what ADR-0014 requires. WP-2.5d has to add:
 6. ADR-0014 D9 rows for what stays: snapshot names and times, `H` keys (tree shape in the past), and
    the domain root's own name in snapshots of the parent domain.
 
-**State.** Point 1 is implemented here, because a view must not show what is sealed. Points 2 to 6 come
+**State.** Point 1 is implemented here, because a view must not show what is sealed; every call of a
+view and every read of `verify_snapshot` holds the lock that a seal waits for. Points 2 to 6 come
 with the purge. Until then any `T` row in a state other than `Active` makes create and restore return
 `Unsupported`, also after the erase has ended; the chunks of an erased domain stay as long as a snapshot
 lists them, unreadable; and `verify_snapshot` checks that they are stored but does not open them. No
@@ -457,6 +471,7 @@ API can delete snapshots without a hold (TM-RW-03, Phase 4 role and Phase 6 lock
 ```rust
 // nerofs-vfs::vfs::snapshot: administrative calls, no Principal (as switch_profile)
 Vfs::create_snapshot(&self, name: &str) -> Result<SnapshotInfo>
+Vfs::create_snapshot_for(&self, name: &str, origin: SnapshotOrigin, keep_until: Option<Timestamp>) -> Result<SnapshotInfo>
 Vfs::list_snapshots(&self) -> Result<Vec<SnapshotInfo>>          // ascending id; Deleting ones flagged
 Vfs::delete_snapshot(&self, id: SnapshotId) -> Result<()>
 Vfs::seal_snapshot(&self, id: SnapshotId) -> Result<SnapshotInfo>

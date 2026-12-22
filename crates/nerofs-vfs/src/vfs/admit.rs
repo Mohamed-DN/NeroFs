@@ -533,10 +533,12 @@ where
             budget.room = self.room(&budget, budget.unsettled)?;
             budget.asked = Some(now);
         }
+        // An erase that was asked for must not wait for room. Its copies are few and use the reserve.
+        let must_pass = matches!(record.inner(), Record::Erase(_));
         let (plain, plain_refusable) = self.need(record.inner(), bytes, &mut budget)?;
         let mut copies = self.copies(record, kvs, &mut budget)?;
         let mut need = plain.with_copies(&copies);
-        let mut refusable = plain_refusable || !copies.is_empty();
+        let mut refusable = plain_refusable || (!copies.is_empty() && !must_pass);
         let mut admitted = budget.room.take(need);
         if !admitted && fresh {
             budget.room = self.room(&budget, budget.unsettled)?;
@@ -573,7 +575,7 @@ where
             // A change that waited may have made the copy already.
             copies = self.copies(record, kvs, &mut budget)?;
             need = plain.with_copies(&copies);
-            refusable = plain_refusable || !copies.is_empty();
+            refusable = plain_refusable || (!copies.is_empty() && !must_pass);
             admitted = budget.room.take(need);
         }
         if !admitted && refusable && budget.room.lacks_metadata(need) {

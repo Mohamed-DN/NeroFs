@@ -5,23 +5,27 @@
 //! Encoded file manifests in the rows `M ‖ ino ‖ offset`: one row, or for a very long manifest several
 //! pieces of [`MAX_PROTECTED_VALUE`] bytes and a rest, each at its offset in the encoded bytes.
 //!
-//! A checkpoint writes all pieces of a file, but the rows that a snapshot preserved may be fewer: a
-//! restore leaves pieces alone that are already right. So a piece among them stands for the whole
-//! manifest only if it is the first one and shorter than a full piece; otherwise the manifest is read
-//! as that snapshot shows it.
+//! A checkpoint and a restore write all pieces of a file, changed or not. So the rows that a snapshot
+//! preserved of a manifest are always all of it, and can be put together without any other row.
 
-use std::borrow::Cow;
 use std::ops::Bound;
 
 use nerofs_core::id::InodeId;
 use nerofs_core::{Error, ErrorKind, Result};
 
-use crate::cow::{MAX_PROTECTED_VALUE, SnapRead, SnapshotSet, for_each_preserved_or_damaged};
+use crate::cow::{MAX_PROTECTED_VALUE, for_each_preserved_or_damaged};
 use crate::engine::{Entry, ReadTxn};
 use crate::schema::{PREFIX_MANIFEST, manifest_range, parse_manifest_key};
 
 /// Rows fetched at once; a piece may have 16 MiB.
 const FETCH_ROWS: usize = 4;
+
+fn missing_piece(ino: InodeId, at: u64) -> Error {
+    Error::new(
+        ErrorKind::Corrupt,
+        format!("a piece of the manifest of file {ino} is missing before offset {at}"),
+    )
+}
 
 /// Puts the pieces of each manifest, in key order, together again. A missing last piece is found
 /// when the manifest is opened or decoded.
@@ -37,10 +41,7 @@ pub fn join_manifests(rows: Vec<Entry>) -> Result<Vec<(InodeId, Vec<u8>)>> {
             _ if at == 0 => out.push((ino, value)),
             Some((last, bytes)) if *last == ino && bytes.len() as u64 == at => bytes.extend(value),
             _ => {
-                return Err(Error::new(
-                    ErrorKind::Corrupt,
-                    format!("a piece of the manifest of file {ino} is missing before offset {at}"),
-                ));
+                return Err(missing_piece(ino, at));
             }
         }
     }
@@ -101,9 +102,19 @@ where
     }
 }
 
+/// What the preserved rows of one manifest gave so far.
+enum Pieces {
+    /// Full pieces from the start on, so more may follow.
+    Open(Vec<u8>),
+    /// Handed over, whole.
+    Done,
+    /// Handed over as an error.
+    Damaged,
+}
+
 /// Calls `f` once for each snapshot and file with preserved manifest rows, with the id of the snapshot
 /// and the encoded manifest the file had then (`None`: it had none). It walks the rows themselves, so
-/// it also covers snapshots being deleted. `set` must be the snapshots stored in `r`.
+/// it also covers snapshots being deleted.
 ///
 /// What cannot be read of a manifest is handed to `f` as the error, so that `f` can go on to the rows
 /// after it.
@@ -111,41 +122,65 @@ where
 /// # Errors
 ///
 /// Engine errors, [`ErrorKind::Corrupt`] for a malformed key of a preserved row, and the errors of `f`.
-pub fn for_each_preserved_manifest<R, F>(r: &R, set: &SnapshotSet, mut f: F) -> Result<()>
+pub fn for_each_preserved_manifest<R, F>(r: &R, mut f: F) -> Result<()>
 where
     R: ReadTxn,
-    F: FnMut(u64, Result<(InodeId, Option<Cow<'_, [u8]>>)>) -> Result<()>,
+    F: FnMut(u64, Result<(InodeId, Option<&[u8]>)>) -> Result<()>,
 {
-    let mut done = None;
+    let mut current: Option<(u64, InodeId, Pieces)> = None;
     for_each_preserved_or_damaged(r, PREFIX_MANIFEST, |epoch, key, value| {
         let (ino, offset) = match parse_manifest_key(key) {
             Ok(parsed) => parsed,
             Err(e) => return f(epoch, Err(e)),
         };
-        if done.replace((epoch, ino)) == Some((epoch, ino)) {
-            return Ok(());
-        }
-        let whole = |v: &Option<&[u8]>| v.is_none_or(|v| v.len() < MAX_PROTECTED_VALUE);
-        match value {
-            Ok(value) if offset == 0 && whole(&value) => {
-                f(epoch, Ok((ino, value.map(Cow::Borrowed))))
-            }
-            Ok(_) => {
-                let then = SnapRead::at(r, set, epoch).and_then(|view| read_manifest(&view, ino));
-                match then {
-                    Err(e) if e.kind() != ErrorKind::Corrupt => Err(e),
-                    then => f(epoch, then.map(|bytes| (ino, bytes.map(Cow::Owned)))),
+        let pieces = match current.take() {
+            Some((e, i, pieces)) if (e, i) == (epoch, ino) => Some(pieces),
+            other => {
+                if let Some((epoch, ino, Pieces::Open(bytes))) = other {
+                    f(epoch, Ok((ino, Some(&bytes))))?;
                 }
+                None
             }
-            Err(e) => f(epoch, Err(e)),
-        }
-    })
+        };
+        let next = match (pieces, value) {
+            (Some(Pieces::Damaged), _) => Pieces::Damaged,
+            (_, Err(e)) => {
+                f(epoch, Err(e))?;
+                Pieces::Damaged
+            }
+            (None, Ok(Some(piece))) if offset == 0 && piece.len() == MAX_PROTECTED_VALUE => {
+                Pieces::Open(piece.to_vec())
+            }
+            (None, Ok(manifest)) if offset == 0 => {
+                f(epoch, Ok((ino, manifest)))?;
+                Pieces::Done
+            }
+            (Some(Pieces::Open(mut bytes)), Ok(Some(piece))) if bytes.len() as u64 == offset => {
+                bytes.extend_from_slice(piece);
+                Pieces::Open(bytes)
+            }
+            // The manifest had no such piece then.
+            (Some(pieces), Ok(None)) => pieces,
+            _ => {
+                f(epoch, Err(missing_piece(ino, offset)))?;
+                Pieces::Damaged
+            }
+        };
+        current = Some((epoch, ino, next));
+        Ok(())
+    })?;
+    if let Some((epoch, ino, Pieces::Open(bytes))) = current {
+        f(epoch, Ok((ino, Some(&bytes))))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cow::{CowTxn, SnapshotEpoch, StepLimit};
+    use crate::cow::{
+        CowTxn, RestoreCursor, SnapRead, SnapshotEpoch, SnapshotSet, StepLimit, restore_step,
+    };
     use crate::engine::{MetadataEngine, WriteTxn};
     use crate::mem::MemEngine;
     use crate::schema::manifest_key;
@@ -176,11 +211,11 @@ mod tests {
     /// First byte and length of each piece, by snapshot and file.
     type Seen = Vec<(u64, u64, Option<(u8, u8, usize)>)>;
 
-    fn preserved<R: ReadTxn>(r: &R, set: &SnapshotSet) -> Seen {
+    fn preserved<R: ReadTxn>(r: &R) -> Seen {
         let mut seen = Vec::new();
-        for_each_preserved_manifest(r, set, |epoch, manifest| {
+        for_each_preserved_manifest(r, |epoch, manifest| {
             let (ino, bytes) = manifest?;
-            let ends = |b: Cow<'_, [u8]>| (b[0], *b.last().unwrap(), b.len());
+            let ends = |b: &[u8]| (b[0], *b.last().unwrap(), b.len());
             seen.push((epoch, ino.get(), bytes.map(ends)));
             Ok(())
         })
@@ -200,55 +235,46 @@ mod tests {
         put(&mut w, 5, FULL, b"b");
         put(&mut w, 6, 0, b"six");
 
-        // Only the rest changes, as when a restore leaves an equal piece alone.
+        // Only the rest changes, but all pieces are written.
         w.set_snapshots(set(&[(1, Live)]));
+        put(&mut w, 5, 0, &piece(b'A'));
         put(&mut w, 5, FULL, b"cc");
         put(&mut w, 7, 0, b"new");
-        let one = set(&[(1, Live)]);
         let first = (1, 5, Some((b'A', b'b', FULL + 1)));
-        assert_eq!(preserved(&w, &one), [first, (1, 7, None)]);
+        assert_eq!(preserved(&w), [first, (1, 7, None)]);
 
         // Then all of it, and the manifest gets shorter.
         let two = set(&[(1, Live), (2, Live)]);
-        w.set_snapshots(two.clone());
+        w.set_snapshots(two);
         put(&mut w, 5, 0, b"short");
         w.delete(&manifest_key(ino(5), FULL as u64)).unwrap();
         let second = (2, 5, Some((b'A', b'c', FULL + 2)));
-        assert_eq!(preserved(&w, &two), [first, (1, 7, None), second]);
+        assert_eq!(preserved(&w), [first, (1, 7, None), second]);
 
         // It grows to two pieces, which a third snapshot keeps.
         put(&mut w, 5, 0, &piece(b'D'));
         put(&mut w, 5, FULL, b"e");
         let three = set(&[(1, Live), (2, Live), (3, Live)]);
-        w.set_snapshots(three.clone());
+        w.set_snapshots(three);
         put(&mut w, 5, 0, &piece(b'F'));
         put(&mut w, 5, FULL, b"g");
         put(&mut w, 6, 0, b"6");
         let third = (3, 5, Some((b'D', b'e', FULL + 1)));
         let six = |id| (id, 6, Some((b's', b'x', 3)));
-        assert_eq!(
-            preserved(&w, &three),
-            [first, (1, 7, None), second, third, six(3)]
-        );
+        assert_eq!(preserved(&w), [first, (1, 7, None), second, third, six(3)]);
 
-        // Snapshot 1 lacks the first piece only, so that one moves and the rest is dropped; without room
-        // both stay.
-        let deleted = set(&[(1, Live), (2, Deleting), (3, Live)]);
-        w.set_snapshots(deleted.clone());
+        // Snapshot 1 has its own rows of the file, so those of snapshot 2 go, both in one step.
+        w.set_snapshots(set(&[(1, Live), (2, Deleting), (3, Live)]));
         let limit = |largest_move| StepLimit {
             rows: 1,
             bytes: usize::MAX,
             largest_move,
         };
-        let step = w.cleanup(2, limit(FULL)).unwrap();
-        assert_eq!((step.moved, step.dropped, step.too_large), (0, 0, 2));
-        assert_eq!(preserved(&w, &deleted)[2], second);
-        let step = w.cleanup(2, limit(FULL + 1)).unwrap();
-        assert_eq!((step.moved, step.dropped, step.too_large), (1, 1, 0));
-        assert!(step.finished);
+        let step = w.cleanup(2, limit(0)).unwrap();
+        assert_eq!((step.moved, step.dropped, step.too_large), (0, 2, 0));
 
         let left = set(&[(1, Live), (3, Live)]);
-        assert_eq!(preserved(&w, &left), [first, (1, 7, None), third, six(3)]);
+        assert_eq!(preserved(&w), [first, (1, 7, None), third, six(3)]);
         for (id, want) in [(1, first), (3, third)] {
             let view = SnapRead::new(&w, &left, id).unwrap();
             let bytes = read_manifest(&view, ino(5)).unwrap().unwrap();
@@ -265,15 +291,69 @@ mod tests {
             assert_eq!(files, want.collect::<Vec<_>>());
         }
 
-        // Both pieces move in one step, although it was asked for one row.
+        // Both pieces move in one step, although it was asked for one row, or none does.
         let last = set(&[(1, Live), (3, Deleting)]);
         let mut w = CowTxn::new(w, last);
         w.delete(&preserved_key(1, &manifest_key(ino(5), 0)))
             .unwrap();
         w.delete(&preserved_key(1, &manifest_key(ino(5), FULL as u64)))
             .unwrap();
+        let step = w.cleanup(3, limit(FULL)).unwrap();
+        // Only the one of file 6 fits.
+        assert_eq!((step.moved, step.dropped, step.too_large), (1, 0, 2));
         let step = w.cleanup(3, limit(FULL + 100)).unwrap();
         assert_eq!((step.moved, step.dropped, step.too_large), (2, 0, 0));
+    }
+
+    /// A restore writes all pieces, equal ones too, so that a newer snapshot keeps the whole manifest;
+    /// stopped anywhere and started again, it ends the same.
+    #[test]
+    fn a_restore_preserves_whole_manifests() {
+        use SnapshotState::Live;
+        for stop_after in 0..12 {
+            let engine = MemEngine::new();
+            let mut w = CowTxn::new(engine.write().unwrap(), SnapshotSet::default());
+            put(&mut w, 5, 0, &vec![1; FULL]);
+            put(&mut w, 5, FULL, b"b");
+            put(&mut w, 6, 0, b"six");
+            w.set_snapshots(set(&[(1, Live)]));
+            // Longer, so that a piece has to go.
+            put(&mut w, 5, 0, &vec![1; FULL]);
+            put(&mut w, 5, FULL, &vec![2; FULL]);
+            put(&mut w, 5, 2 * FULL, b"c");
+            put(&mut w, 6, 0, b"6");
+            w.set_snapshots(set(&[(1, Live), (2, Live)]));
+            let mut cursor = RestoreCursor::default();
+            for step in 0.. {
+                if step == stop_after {
+                    cursor = RestoreCursor::default();
+                }
+                if cursor == RestoreCursor::Done {
+                    break;
+                }
+                cursor = restore_step(&mut w, 1, &cursor, 1).unwrap();
+            }
+            let mut seen = Vec::new();
+            for_each_preserved_manifest(&w, |epoch, manifest| {
+                let (ino, bytes) = manifest?;
+                seen.push((
+                    epoch,
+                    ino.get(),
+                    bytes.map(|b| (*b.last().unwrap(), b.len())),
+                ));
+                Ok(())
+            })
+            .unwrap();
+            let want = [
+                (1, 5, Some((b'b', FULL + 1))),
+                (1, 6, Some((b'x', 3))),
+                (2, 5, Some((b'c', 2 * FULL + 1))),
+                (2, 6, Some((b'6', 1))),
+            ];
+            assert_eq!(seen, want, "stopped after {stop_after}");
+            let bytes = read_manifest(&w, ino(5)).unwrap().unwrap();
+            assert_eq!((bytes[FULL], bytes.len()), (b'b', FULL + 1));
+        }
     }
 
     /// One that cannot be read is reported, and those after it still come.
@@ -286,7 +366,7 @@ mod tests {
             put(&mut w, file, 0, &vec![1; FULL]);
             put(&mut w, file, FULL, b"rest");
         }
-        w.set_snapshots(live.clone());
+        w.set_snapshots(live);
         for file in [5, 6] {
             put(&mut w, file, 0, b"");
             w.delete(&manifest_key(ino(file), FULL as u64)).unwrap();
@@ -294,7 +374,7 @@ mod tests {
         w.delete(&preserved_key(1, &manifest_key(ino(5), 0)))
             .unwrap();
         let mut seen = Vec::new();
-        for_each_preserved_manifest(&w, &live, |_, manifest| {
+        for_each_preserved_manifest(&w, |_, manifest| {
             seen.push(manifest.map(|(ino, _)| ino).map_err(|e| e.kind()));
             Ok(())
         })

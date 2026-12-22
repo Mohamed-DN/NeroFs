@@ -3819,7 +3819,8 @@ mod tests {
     fn snapshot(state: SnapshotState, sealed: Option<SnapshotRoot>) -> SnapshotRecord {
         SnapshotRecord {
             state,
-            safety: false,
+            origin: nerofs_metadata::snapshot::SnapshotOrigin::Alarm,
+            keep_until: Timestamp::new(9, 0),
             snapshot_id: 41,
             alloc_next: 12,
             created: Timestamp::UNIX_EPOCH,

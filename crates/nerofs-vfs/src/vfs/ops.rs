@@ -470,7 +470,7 @@ where
     /// computes everything fallible before it changes the maps, and `prune` runs after the
     /// engine commit, so a partly pruned record's keys and data operations are all already in
     /// the engine and on the host. Mutations are refused before they log anything.
-    fn overlay_read(&self) -> Result<RwLockReadGuard<'_, Overlay>> {
+    pub(super) fn overlay_read(&self) -> Result<RwLockReadGuard<'_, Overlay>> {
         match self.inner.overlay.read() {
             Ok(g) => Ok(g),
             Err(poison) => {

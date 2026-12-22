@@ -52,6 +52,8 @@ Option 1.
   bounds it.
 - A write that bypasses the wrapper corrupts the past without an error. A guard test and mutation
   tests cover this.
+- Metadata that was lost or is older than a snapshot or restore in the journal cannot be rebuilt from the
+  journal. Open refuses it, because the rebuilt snapshot could lack content.
 - The root detects damage. It does not prove authenticity against someone who can rewrite the engine.
 - Reconsider if WP-2.6 measures a write cost with one snapshot that users would notice, or if
   manifests become chunked, which would remove the whole-manifest copy.

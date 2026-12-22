@@ -434,6 +434,13 @@ fn cow_write<'a, E: MetadataEngine>(
     Ok(CowTxn::new(w, snapshots))
 }
 
+fn restore_pending() -> Error {
+    Error::new(
+        ErrorKind::Unavailable,
+        "a snapshot restore was interrupted; open the dataset writable to complete it",
+    )
+}
+
 /// What the replay leaves behind.
 struct Replayed {
     /// The engine holds a schema stamp.
@@ -488,6 +495,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
                 Some(w) => w,
                 None => cow_write(engine, crypto)?,
             };
+            check_snapshot_replay(start, &r, lsn)?;
             // As in the applier: a record that violates a precondition never reaches the host
             // (Minor-5).
             check_replayed(&w, &r, lsn, crypto, &mut usage_lost)?;
@@ -511,6 +519,25 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
         initialised,
         usage_lost,
     })
+}
+
+/// Refuses to rebuild metadata across a snapshot or a restore. Both are logged right after a
+/// checkpoint, so metadata from before that checkpoint was lost or replaced by an older copy. The
+/// manifests of that moment are then gone, and a snapshot rebuilt from the journal could lack content
+/// without anybody noticing.
+fn check_snapshot_replay(start: &EngineStart, r: &Record, lsn: Lsn) -> Result<()> {
+    if matches!(
+        r,
+        Record::SnapshotCreate(_) | Record::SnapshotRestore { .. }
+    ) && (next(start.checkpoint) != lsn || next(start.carved) != lsn)
+    {
+        return Err(corrupt(format!(
+            "the metadata was lost or is older than a snapshot or restore in the journal (record {lsn}) \
+             and cannot be rebuilt from it; put metadata, journal and data back from the same backup \
+             (docs/OPERATIONS.md §7)"
+        )));
+    }
+    Ok(())
 }
 
 /// [`apply_data`], but of a file in an erased domain only its creation and removal: every other
@@ -1024,6 +1051,15 @@ where
             _ => {}
         }
         if data.uses_carve_cursor() {
+            // A restore that was interrupted comes first: until it is done, the pieces of a manifest may
+            // belong to two states (WP-2.5c §7).
+            let pending = read_snapshot_global(&engine.read()?, crypto.as_deref())?.restoring_id;
+            if pending.is_some() && start.access == Some(Access::ReadOnly) {
+                return Err(restore_pending());
+            }
+            if finish_restore(&*engine, crypto.as_deref())? {
+                tracing::warn!("completed a snapshot restore that was interrupted");
+            }
             load_manifests_from_engine(&*engine, &*data)?;
             load_remote_packs_from_engine(&*engine, &*data, crypto.as_deref())?;
         }
@@ -1111,8 +1147,7 @@ where
                 "dataset root owner/mode already initialized; configured values ignored"
             );
         }
-        // A restore that was interrupted comes first: until it is done the rows are a mix of two
-        // states, and the manifests loaded above may be those from before it (WP-2.5c §7).
+        // A restore that only the journal had: the manifests loaded above are those from before it.
         if finish_restore(&*engine, crypto.as_deref())? {
             tracing::warn!("completed a snapshot restore that was interrupted");
             load_manifests_from_engine(&*engine, &*data)?;
@@ -1266,12 +1301,6 @@ where
         start_profile: SemanticProfile,
     ) -> Result<Self> {
         let crypto = options.crypto.clone();
-        let restore_pending = || {
-            Error::new(
-                ErrorKind::Unavailable,
-                "a snapshot restore was interrupted; open the dataset writable to complete it",
-            )
-        };
         let (snapshots, restore_epoch) = {
             let r = engine.read()?;
             let global = read_snapshot_global(&r, crypto.as_deref())?;

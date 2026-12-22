@@ -21,7 +21,6 @@ use nerofs_metadata::snapshot::HoldMode;
 use nerofs_storage::object::gc::{GcCandidate, GcHolds, GcPolicy, GcReport, PurgeReport};
 use nerofs_storage::object::remote_tier::MAX_PACK_CHUNKS;
 
-use super::snapshot::load_snapshot_set;
 use super::{Vfs, poisoned};
 use crate::data::DataStore;
 use crate::record::{MAX_REMOTE_GC_REMOVED, Record, RemoteGc};
@@ -356,11 +355,10 @@ where
         out: &mut BTreeSet<ChunkAddress>,
     ) -> Result<Option<Error>> {
         let mut damaged = None;
-        let set = load_snapshot_set(r, self.inner.crypto.as_deref())?;
-        for_each_preserved_manifest(r, &set, |_, manifest| {
+        for_each_preserved_manifest(r, |_, manifest| {
             let add = || -> Result<()> {
                 if let (ino, Some(manifest)) = manifest? {
-                    out.extend(self.inner.data.manifest_chunk_addresses(ino, &manifest)?);
+                    out.extend(self.inner.data.manifest_chunk_addresses(ino, manifest)?);
                 }
                 Ok(())
             };

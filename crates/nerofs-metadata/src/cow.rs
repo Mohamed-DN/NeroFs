@@ -29,7 +29,7 @@ use nerofs_core::id::Lsn;
 use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::engine::{Commit, Entry, MAX_KEY, MAX_VALUE, ReadTxn, WriteTxn, bounds_valid};
-use crate::schema::{PREFIX_MANIFEST, PREFIX_SNAPSHOT, corrupt, snapshot_key};
+use crate::schema::{PREFIX_MANIFEST, PREFIX_SNAPSHOT, corrupt, parse_manifest_key, snapshot_key};
 use crate::snapshot::{
     PREFIX_PRESERVED, PROTECTED_PREFIXES, SnapshotKey, SnapshotRecord, SnapshotState,
     decode_preserved, encode_preserved, is_protected_prefix, parse_any_snapshot_key,
@@ -512,6 +512,14 @@ pub fn restore_growth<R: ReadTxn>(
     }
 }
 
+/// Whether a row is one of several pieces of a manifest, see [`crate::manifest`].
+fn is_manifest_piece(key: &[u8], value: Option<&[u8]>) -> bool {
+    key.first() == Some(&PREFIX_MANIFEST)
+        && value.is_some_and(|v| {
+            v.len() == MAX_PROTECTED_VALUE || parse_manifest_key(key).is_ok_and(|(_, at)| at > 0)
+        })
+}
+
 /// The inode id of a protected key, `None` for other keys.
 fn check_protected_key(key: &[u8]) -> Result<Option<u64>> {
     if !key.first().is_some_and(|p| is_protected_prefix(*p)) {
@@ -582,16 +590,7 @@ impl<'a, R: ReadTxn> SnapRead<'a, R> {
     ///
     /// [`ErrorKind::NotFound`] for an unknown id, [`ErrorKind::Stale`] for a deleted snapshot.
     pub fn new(inner: &'a R, set: &SnapshotSet, id: u64) -> Result<Self> {
-        set.live(id)?;
-        Self::at(inner, set, id)
-    }
-
-    /// As [`Self::new`], also for a deleted snapshot. Cleanup takes rows away from it, but those of one
-    /// file's manifest all at once: while one is left, the whole manifest is right.
-    pub(crate) fn at(inner: &'a R, set: &SnapshotSet, id: u64) -> Result<Self> {
-        let epoch = *set
-            .get(id)
-            .ok_or_else(|| corrupt("preserved row of an unknown snapshot"))?;
+        let epoch = set.live(id)?;
         Ok(Self {
             inner,
             epochs: set.since(id).to_vec(),
@@ -977,7 +976,10 @@ pub fn restore_step<W: WriteTxn>(
                         for value in [&wanted, &present].into_iter().flatten() {
                             bytes = bytes.saturating_add(value.len());
                         }
-                        if present != wanted {
+                        // A newer snapshot keeps all pieces of a manifest or none.
+                        let piece = is_manifest_piece(original, wanted.as_deref())
+                            || is_manifest_piece(original, present.as_deref());
+                        if present != wanted || piece {
                             match wanted {
                                 Some(value) => w.put(original, &value)?,
                                 None => w.delete(original)?,
