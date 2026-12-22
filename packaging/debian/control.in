@@ -1,0 +1,17 @@
+Package: nerofs
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Mohamed-DN <63897548+Mohamed-DN@users.noreply.github.com>
+Section: net
+Priority: optional
+Homepage: https://github.com/Mohamed-DN/NeroFs
+Depends: libc6 (>= @GLIBC@), libgcc-s1, systemd, python3 (>= 3.11), tar
+Suggests: nfs-common
+Installed-Size: @SIZE@
+Description: self-hosted storage server (NFSv3 beta)
+ NeroFS exports datasets over NFSv3 with a crash-tested journal, network zones
+ that deny by default, and signed file handles. This is beta software: do not
+ keep the only copy of your data in it.
+ .
+ The service is installed stopped and disabled, and the shipped configuration
+ opens no network port.
