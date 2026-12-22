@@ -7,7 +7,8 @@
 - Absorbs: `B-P2-03` (recovery time), `B-P2-14` (blocking pool size), the ADR-0014 name-hash trigger
 - Rules bound here: `T-B1` to `T-B7`, `Q2-26`, `R-1.3-10`, `R-1.7b-9`, `R-1.7b-13`, `R-1.7b-14`,
   `BENCHMARK_STRATEGY.md` §1
-- Status: harness prepared against `main` at `2b89d8f`. **Nothing has been measured.** Times below
+- Status: harness prepared against `main` at `2b89d8f`. Trial-run in a cloud
+  container (§7); **nothing has been measured on the lab.** Times below
   marked "estimate" come from `phase2.py plan`; statements marked "by reading" come from the code.
 
 ## 1. Goal
@@ -36,7 +37,7 @@ changed until the first measured run.** `T-B1` as accepted has every phase visit
 | | `T-B1` as accepted (`--profile full`) | Provisional (`--profile timed`) |
 |---|---|---|
 | Data set | 1M files, 10,000 directories | the same |
-| stat, read, readdir | every file or directory | random order, 30 s per phase |
+| stat, read, readdir | every file or directory | random order, at most 30 s per phase; readdir repeats its directories for 30 s |
 | create, rename, delete | every file (rename 10 %) | extra files on top of the 1M, 30 s per phase |
 | Threads, runs, stores | 1, 8, 32; 6 runs; 3 stores | the same |
 | Create over all 1M files | 6 runs per thread count | once per store, 32 threads (population) |
@@ -112,12 +113,12 @@ starting next to VM 250 would spoil the measurement.
 
 ## 6. Expected trouble, by reading the code
 
-None of this is measured. The benchmark is built to show it, and not to be stopped by it.
+By reading; none of this is measured on the lab. The benchmark is built to show it, and not to be stopped by it.
 
 | # | Observation | Where | Effect on the baseline |
 |---|---|---|---|
-| R1 | Opening the object plane reads every local pack in full to verify it. | `nerofs-storage/src/object/tier.rs`, `LocalTier::open` | With 18.7 GiB of packs, 30 s needs more than 0.6 GiB/s. `T-B5` will probably fail on both object stores whatever the engine does. Reading only header, footer and index at open would remove it; the scrub of WP-2.5b could take over the full check. |
-| R2 | Each small write into a carved chunk re-reads, re-seals and stores the whole chunk, once per write and not once per checkpoint. | `nerofs-vfs/src/data_object.rs`, `apply_edit_to_manifest` | A 4 KiB random write costs about 1 MiB of pack data in this file. The harness caps the phase at 1,024 writes on the object plane, so read its write amplification and `tail_s`, not only ops/s. |
+| R1 | Opening the object plane reads every local pack in full to verify it. The cloud trial agrees: each open read about as much as the data set holds. | `nerofs-storage/src/object/tier.rs`, `LocalTier::open` | With 18.7 GiB of packs, 30 s needs more than 0.6 GiB/s. `T-B5` will probably fail on both object stores whatever the engine does. Reading only header, footer and index at open would remove it; the scrub of WP-2.5b could take over the full check. |
+| R2 | Each small write into a carved chunk re-reads, re-seals and stores the whole chunk, once per write and not once per checkpoint. The cloud trial agrees: about 257 bytes written to disk per byte of a 4 KiB write. | `nerofs-vfs/src/data_object.rs`, `apply_edit_to_manifest` | A 4 KiB random write costs about 1 MiB of pack data in this file. The harness caps the phase at 1,024 writes on the object plane, so read its write amplification and `tail_s`, not only ops/s. |
 | R3 | Space is checked when a record is applied, after the write was acknowledged, and a full tier fails the dataset (read-only). | `ObjectData::write_at`, `vfs/apply.rs` | With R2, a random-write load can fill the tier. This is also a product problem and belongs in the backlog. |
 | R4 | Nothing outside tests calls `run_gc`. | search of `crates/` | The driver reclaims dead packs itself between phases, outside the measured time. |
 | R5 | A file written in 1 MiB pieces is chunked piece by piece, so its chunks are at most 1 MiB, not the 4 MiB average of the policy. | `carve_and_stage` | Chunk size and pack index size differ from the design values. |
@@ -127,6 +128,10 @@ R1 and R2 are worth fixing before the baseline: they would otherwise dominate th
 That is a scheduling decision for the controller, not part of this package.
 
 ## 7. Work left
+
+Done: trial run in a cloud container (2026-12-22, commit `dbfeb5a`, shared disk), a check of function
+only. All 34 smoke jobs completed, among them six aborts each followed by a reopen, `drain` against
+RustFS and `key-roll` against OpenBao, both in throwaway containers. Its speeds say nothing about the lab.
 
 1. **Trial run** (`--profile smoke`, about 36 minutes estimated) in a lab window that is open anyway,
    on any commit that has this branch. It checks the harness; its numbers are never published.

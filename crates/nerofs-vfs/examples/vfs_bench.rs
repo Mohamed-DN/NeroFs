@@ -606,7 +606,14 @@ fn small_read_phases<S: DataStore + 'static>(
     // One operation is one directory listed to its end.
     let dirs = t.dirs.len() as u64;
     let order = Shuffle::new(dirs, seed + 2);
-    phase(a, vfs, "readdir", threads, dirs, box_for, |_, n| {
+    // One pass over the directories can end in milliseconds, too short for the CPU counters: a
+    // time-boxed phase lists them again, in the same order, until its time is over.
+    let lists = if box_for.is_some() {
+        dirs.saturating_mul(1 << 20)
+    } else {
+        dirs
+    };
+    phase(a, vfs, "readdir", threads, lists, box_for, |_, n| {
         let dir = t.dir(order.at(n))?;
         let (mut cookie, mut verifier) = (0, 0);
         loop {
