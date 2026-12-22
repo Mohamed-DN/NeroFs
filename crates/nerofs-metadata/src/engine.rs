@@ -252,6 +252,20 @@ pub trait MetadataEngine: Send + Sync {
         Err(scrub_unsupported())
     }
 
+    /// Makes the last [`Commit::Checkpoint`] survive the loss of the newest commit slot, so that
+    /// falling back to the older one gives the same state. Call it before anything that relies on
+    /// the checkpoint and cannot be undone (retiring the journal, handing out a boot counter,
+    /// deleting data). It also ends a rollback: until then [`OpenReport::rolled_back`] is reported
+    /// again by every open, because the state may not have been rebuilt yet. The default does
+    /// nothing, for engines that never fall back.
+    ///
+    /// # Errors
+    ///
+    /// As [`WriteTxn::commit`].
+    fn protect_checkpoint(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Refuses every later change of the storage, also the one that closing it would make, so the
     /// file keeps its bytes. Reads go on. The VFS calls it when it must not trust the medium any
     /// more; only a new open lifts it. The default does nothing, for engines without a file.

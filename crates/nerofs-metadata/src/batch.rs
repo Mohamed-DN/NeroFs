@@ -97,6 +97,15 @@ pub trait Backend: Send + Sync {
         Err(scrub_unsupported())
     }
 
+    /// See [`MetadataEngine::protect_checkpoint`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::apply`].
+    fn protect_checkpoint(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// See [`MetadataEngine::stop_writes`].
     fn stop_writes(&self) {}
 }
@@ -279,6 +288,14 @@ impl<B: Backend> MetadataEngine for BatchEngine<B> {
 
     fn scrub_step(&self, from: u64, max_bytes: usize) -> Result<MetaScrubStep> {
         self.backend.scrub_step(from, max_bytes)
+    }
+
+    fn protect_checkpoint(&self) -> Result<()> {
+        let _guard = self
+            .writer
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "metadata writer lock poisoned"))?;
+        self.backend.protect_checkpoint()
     }
 
     fn stop_writes(&self) {
