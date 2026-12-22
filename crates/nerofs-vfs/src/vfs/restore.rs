@@ -20,10 +20,11 @@ use nerofs_metadata::cow::{
     CowTxn, RestoreCursor, SnapRead, check_preserved_since, restore_growth, restore_step,
 };
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::manifest::for_each_manifest;
 use nerofs_metadata::schema::{
     CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord, PREFIX_ACL,
     PREFIX_CASEFOLD, PREFIX_COOKIE, PREFIX_DIRENT, PREFIX_INODE, PREFIX_MANIFEST, PREFIX_ORPHAN,
-    PREFIX_XATTR, XattrValue, inode_key, manifest_key, parse_manifest_key,
+    PREFIX_XATTR, XattrValue, inode_key, manifest_key,
 };
 use nerofs_metadata::snapshot::{
     PROTECTED_PREFIXES, SnapshotGlobal, protected_inode, snapshot_global_key,
@@ -248,8 +249,7 @@ where
         let data = &*self.inner.data;
         let chunks = ChunkIndex::new(data)?;
         let mut damaged = Vec::new();
-        for_each_row(&view, PREFIX_MANIFEST, |key, manifest| {
-            let (ino, _) = parse_manifest_key(key)?;
+        for_each_manifest(&view, |ino, manifest| {
             if !chunks.has_all(&data.manifest_chunk_addresses(ino, manifest)?) {
                 damaged.push(ino);
             }

@@ -25,6 +25,10 @@ client against `nerofs-server`, and gives **every** failed check a cause. Runs e
 header) and exits with 1 if one has none. `known-failures.txt` lists the checks explained by hand; an entry that is no
 longer needed fails the run.
 
+The kernel server must honour the supplementary groups that a client sends, as NeroFS does. Debian
+and Ubuntu turn that off (`manage-gids=y`): set `manage-gids=n` under `[mountd]` in
+`/etc/nfs.conf.d/` and restart `nfs-server`, or the control refuses four chowns that NeroFS accepts.
+
 ```bash
 sudo bash tools/posix/pjdfstest.sh target/release/nerofs-server ~/pjdfstest /mnt/pjdfstest
 python3 tools/posix/classify.py /mnt/pjdfstest/tap --known tools/posix/known-failures.txt --list

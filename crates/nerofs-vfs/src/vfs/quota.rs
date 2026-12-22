@@ -222,6 +222,8 @@ pub(crate) fn charge_delta<R: ReadTxn>(
             | EngineEffect::PutProfile(_)
             | EngineEffect::RebuildCasefoldIndex(_)
             | EngineEffect::PutDomain(..)
+            | EngineEffect::PutDomainRoot(..)
+            | EngineEffect::PutEraseJob(_)
             | EngineEffect::PutAllocLimit(_)
             | EngineEffect::PutCheckpoint(_)
             | EngineEffect::PutDrained(_)

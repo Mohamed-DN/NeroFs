@@ -193,14 +193,22 @@ fn cut(journal: &Path, n: usize, zero: bool) {
     }
 }
 
-/// Copies the directory tree `from` to `to`.
+/// Copies the directory tree `from` to the new directory `to`, with its permissions.
+///
+/// It must not start a process such as `cp`: between fork and exec the child holds a copy of every
+/// descriptor, so also the lock of a dataset that another test closes at that moment.
 fn copy(from: &Path, to: &Path) {
-    let status = std::process::Command::new("cp")
-        .arg("-a")
-        .args([from, to])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    std::fs::create_dir(to).unwrap();
+    std::fs::set_permissions(to, std::fs::metadata(from).unwrap().permissions()).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 /// Opens the dataset. If that works, creates files past one block of inode ids, then closes it.

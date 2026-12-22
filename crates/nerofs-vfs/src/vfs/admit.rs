@@ -29,11 +29,13 @@ use nerofs_core::space::HostRoom;
 use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
-use nerofs_metadata::cow::SnapshotSet;
+use nerofs_metadata::cow::{Growth, SnapshotSet};
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
-use nerofs_metadata::schema::{InodeRecord, manifest_key, xattr_range};
+use nerofs_metadata::schema::{InodeRecord, manifest_range, xattr_range};
 
-use super::overlay::{DataOp, Kv, as_ref, data_ops, engine_effects, record_kvs};
+use super::overlay::{
+    DataOp, Kv, as_ref, data_ops, engine_effects, record_kvs, unreadable_leftovers,
+};
 use super::{Vfs, poisoned, quota};
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataEdit, DataStore};
@@ -44,12 +46,10 @@ use crate::record::{EngineEffect, Record};
 const ROOM_AGE: Duration = Duration::from_secs(1);
 /// With less room than this the stores are asked every time.
 const NEARLY_FULL: u64 = 1 << 30;
-/// Kept free on every file system for what is never refused (removing files, changing attributes,
-/// checkpoints, opening again): this part of its size, at most [`MAX_RESERVE`].
-const RESERVE_PART: u64 = 16;
-/// See [`RESERVE_PART`].
-const MAX_RESERVE: u64 = 64 << 20;
-/// The same for file slots.
+/// File slots kept free for what is never refused, beside [`HostRoom::reserve_bytes`]: this part of
+/// all, at most [`MAX_FILE_RESERVE`].
+const FILE_RESERVE_PART: u64 = 16;
+/// See [`FILE_RESERVE_PART`].
 const MAX_FILE_RESERVE: u64 = 1024;
 /// What is never refused may take this part of the reserve before the backlog is checkpointed.
 const OVERDRAFT_PART: u64 = 4;
@@ -60,9 +60,11 @@ const FLOOR_PART: u64 = 8;
 const MIN_ENDED_SEGMENT: u64 = 256 << 10;
 /// Pages the metadata engine may write anew for one record, beside its rows: it never changes a
 /// page in place, and keeps the old ones until the next checkpoint.
-pub(super) const METADATA_PAGES: u64 = 8 * 4096;
+pub(super) const METADATA_PAGES: u64 = 8 * PAGE;
+/// Page size of the metadata engine; rows above it need several pages in one piece.
+const PAGE: u64 = 4096;
 /// Looking for reusable space inside the metadata engine reads all of it, so it takes at most one
-/// part in this many of the time.
+/// part in this many of the time, unless half of a large find was used up since, or as much as the reserve was removed.
 const LOOK_INSIDE_PART: u32 = 20;
 
 /// What one record takes from the stores.
@@ -76,8 +78,11 @@ struct Need {
     files: u64,
     /// From the file system of the journal.
     log: u64,
-    /// From the file system of the metadata engine.
+    /// From the metadata engine, in single pages: room inside its file will do.
     meta: u64,
+    /// From the file system of the metadata engine, for rows that need several pages in one
+    /// piece: free pages inside the file may not have that, so they never count for it.
+    rows: u64,
 }
 
 impl Need {
@@ -88,13 +93,15 @@ impl Need {
             files: self.files.saturating_add(other.files),
             log: self.log.saturating_add(other.log),
             meta: self.meta.saturating_add(other.meta),
+            rows: self.rows.saturating_add(other.rows),
         }
     }
 
     const fn with_copies(self, copies: &Copies) -> Self {
-        let extra = if copies.bytes > 0 { copies.need() } else { 0 };
+        let (meta, rows) = copies.need();
         Self {
-            meta: self.meta.saturating_add(extra),
+            meta: self.meta.saturating_add(meta),
+            rows: self.rows.saturating_add(rows),
             ..self
         }
     }
@@ -128,12 +135,12 @@ impl Side {
                 bytes: u64::MAX,
                 files: u64::MAX,
                 block: 0,
-                reserve: MAX_RESERVE,
+                reserve: u64::MAX,
                 exhausted: false,
             };
         };
-        let reserve = (h.total_bytes / RESERVE_PART).min(MAX_RESERVE);
-        let slots = (h.total_files / RESERVE_PART).min(MAX_FILE_RESERVE);
+        let reserve = h.reserve_bytes();
+        let slots = (h.total_files / FILE_RESERVE_PART).min(MAX_FILE_RESERVE);
         Self {
             device: Some(h.device),
             bytes: h.avail_bytes.saturating_sub(reserve),
@@ -170,6 +177,7 @@ impl Room {
     /// What `need` takes from the file system of `side`, in bytes and file slots.
     fn taken(&self, side: &Side, need: Need) -> (u64, u64) {
         let meta = need.meta.saturating_sub(self.inside);
+        let meta = meta.saturating_add(need.rows);
         let bytes = side
             .part(&self.host, need.host)
             .saturating_add(side.part(&self.log, need.log))
@@ -241,9 +249,15 @@ impl Room {
         self.sides().iter().map(|s| s.reserve).min().unwrap_or(0)
     }
 
-    /// Whether the file system of the metadata engine is what `need` does not fit in.
+    /// Whether `need` would fit if its rows found room inside the metadata engine.
     fn lacks_metadata(&self, need: Need) -> bool {
-        need.meta > 0 && self.taken(&self.meta, need).0 > self.meta.bytes
+        let others = Need { meta: 0, ..need };
+        self.meta.device.is_some() && need.meta > self.inside && self.minus(others).is_some()
+    }
+
+    /// Whether the metadata engine lives on the room inside its file.
+    fn leans_inside(&self) -> bool {
+        self.inside > 0 && self.meta.bytes < self.meta.reserve
     }
 }
 
@@ -257,8 +271,10 @@ pub(crate) struct SpaceBudget {
     unsettled: Need,
     /// Bytes taken from the reserve since then.
     overdraft: u64,
-    /// When the metadata engine was last searched for reusable space, and how long that took.
-    looked_inside: Option<(MonoInstant, Duration)>,
+    /// The last search for reusable space in the metadata engine.
+    looked_inside: Option<Look>,
+    /// An estimate of what was removed from the metadata engine since then.
+    removed: u64,
     /// Per file, how much was counted for what writes keep of the chunks they cut. The writes
     /// of one checkpoint are merged, so together they keep at most the whole file once; twice
     /// is counted, because records logged before a checkpoint may be applied after it.
@@ -290,10 +306,19 @@ impl SpaceBudget {
     }
 }
 
+/// A search for reusable space in the metadata engine.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    at: MonoInstant,
+    took: Duration,
+    /// What was then counted on.
+    found: u64,
+}
+
 /// Rows that a record makes the engine copy for the newest snapshot (`WP-2.5c` §2.2).
 #[derive(Debug, Default)]
 struct Copies {
-    bytes: u64,
+    rows: Growth,
     /// Files whose manifest is among them, or was copied before.
     manifests: Vec<InodeId>,
 }
@@ -305,22 +330,24 @@ impl Copies {
         set: &SnapshotSet,
         rec: &Record,
         kvs: &[Kv],
+        crypto: Option<&DatasetCrypto>,
         counted: impl Fn(InodeId) -> bool,
     ) -> Result<Self> {
         let mut copies = Self::default();
         let mut add = |key: &[u8]| -> Result<()> {
-            copies.bytes = copies.bytes.saturating_add(set.copy_bytes(r, key)?);
+            copies.rows.add(set.copy_bytes(r, key)?);
             Ok(())
         };
         for (key, _) in kvs {
             add(key)?;
         }
-        for effect in engine_effects(rec) {
-            if let EngineEffect::DeleteAllXattrs(id) = effect {
-                let (start, end) = xattr_range(id);
-                for (key, _) in r.range(as_ref(&start), as_ref(&end), usize::MAX)? {
-                    add(&key)?;
-                }
+        let xattrs = engine_effects(rec).into_iter().filter_map(|e| match e {
+            EngineEffect::DeleteAllXattrs(id) => Some(xattr_range(id)),
+            _ => None,
+        });
+        for (start, end) in xattrs.chain(unreadable_leftovers(rec, crypto)?) {
+            for (key, _) in r.range(as_ref(&start), as_ref(&end), usize::MAX)? {
+                add(&key)?;
             }
         }
         // The manifest changes with the next checkpoint.
@@ -333,17 +360,38 @@ impl Copies {
                 continue;
             };
             if !counted(id) {
-                add(&manifest_key(id, 0))?;
+                // Every piece is written anew.
+                let (start, end) = manifest_range(id);
+                for (key, _) in r.range(as_ref(&start), as_ref(&end), usize::MAX)? {
+                    add(&key)?;
+                }
                 copies.manifests.push(id);
             }
         }
         Ok(copies)
     }
 
-    /// Room to ask for: rows fill their pages in part.
-    const fn need(&self) -> u64 {
-        self.bytes.saturating_mul(2).saturating_add(METADATA_PAGES)
+    const fn is_empty(&self) -> bool {
+        self.rows.total() == 0
     }
+
+    /// Room to ask for, as [`Need::meta`] and [`Need::rows`].
+    const fn need(&self) -> (u64, u64) {
+        if self.is_empty() {
+            (0, 0)
+        } else {
+            room_for(self.rows)
+        }
+    }
+}
+
+/// Room to ask for `rows`, as [`Need::meta`] and [`Need::rows`]: they fill their pages in part.
+const fn room_for(rows: Growth) -> (u64, u64) {
+    let small = rows.small.saturating_mul(2);
+    (
+        small.saturating_add(METADATA_PAGES),
+        rows.large.saturating_mul(2),
+    )
 }
 
 /// What removing an open-unlinked file for good needs for the copies a snapshot keeps of it; `None`
@@ -358,8 +406,9 @@ pub(super) fn reclaim_need<E: MetadataEngine>(
         return Ok(None);
     }
     let kvs = record_kvs(rec, crypto, false)?;
-    let copies = Copies::of(&engine.read()?, set, rec, &kvs, |_| false)?;
-    Ok((copies.bytes > 0).then(|| copies.need()))
+    let copies = Copies::of(&engine.read()?, set, rec, &kvs, crypto, |_| false)?;
+    let (meta, rows) = copies.need();
+    Ok((!copies.is_empty()).then(|| meta.saturating_add(rows)))
 }
 
 /// Bytes on the file system of the metadata engine, without the reserve.
@@ -367,22 +416,28 @@ pub(super) fn metadata_room<E: MetadataEngine>(engine: &E) -> Result<u64> {
     Ok(Side::new(engine.host_room()?).bytes)
 }
 
-/// Refuses a restore that adds up to `growth` bytes of rows if they do not fit beside the reserve.
-/// Half of what is free inside the engine counts, as in [`Vfs::look_inside`]. A restore that adds next
+/// Refuses a restore that adds up to `growth` if it does not fit beside the reserve. Half of what is
+/// free inside the engine counts for the small rows, as in [`Vfs::look_inside`]. A restore that adds next
 /// to nothing may use the reserve, like removing files: it is a way to get room back.
-pub(super) fn check_restore_room<E: MetadataEngine>(engine: &E, growth: u64) -> Result<()> {
-    let need = growth.saturating_mul(2).saturating_add(METADATA_PAGES);
+pub(super) fn check_restore_room<E: MetadataEngine>(engine: &E, growth: Growth) -> Result<()> {
+    let (small, large) = room_for(growth);
+    let need = small.saturating_add(large);
     let host = engine.host_room()?;
     let side = Side::new(host);
     let left = host.map_or(u64::MAX, |h| h.avail_bytes);
     if need <= side.bytes || need <= (side.reserve / OVERDRAFT_PART).min(left / 2) {
         return Ok(());
     }
-    let room = side.bytes.saturating_add(engine.reusable_bytes()? / 2);
-    if room < need {
+    let inside = engine.reusable_bytes()? / 2;
+    if side.bytes < large.saturating_add(small.saturating_sub(inside)) {
+        let room = side.bytes.saturating_add(inside);
         return Err(Error::new(
             ErrorKind::NoSpace,
-            format!("the restore may add {need} bytes to the metadata and {room} are free"),
+            format!(
+                "the restore may add {need} bytes to the metadata, {large} of them in large rows, and \
+                 {room} are free, {} of them for large rows",
+                side.bytes
+            ),
         ));
     }
     Ok(())
@@ -432,6 +487,7 @@ fn edit_of(rec: &Record) -> Edit<'_> {
         | Record::SetAcl(_)
         // Every change after it keeps what it replaces.
         | Record::SnapshotCreate(_)
+        | Record::SetDomain(_)
         // The change of the mode may add entries to the list.
         | Record::SetattrAcl(_) => Edit::Grow,
         Record::Rename(r) if r.dst_name.len() > r.src_name.len() => Edit::Grow,
@@ -480,15 +536,28 @@ where
         let (plain, plain_refusable) = self.need(record.inner(), bytes, &mut budget)?;
         let mut copies = self.copies(record, kvs, &mut budget)?;
         let mut need = plain.with_copies(&copies);
-        let mut refusable = plain_refusable || copies.bytes > 0;
+        let mut refusable = plain_refusable || !copies.is_empty();
         let mut admitted = budget.room.take(need);
         if !admitted && fresh {
             budget.room = self.room(&budget, budget.unsettled)?;
             budget.asked = Some(now);
             admitted = budget.room.take(need);
         }
+        if !refusable {
+            budget.removed = budget.removed.saturating_add(PAGE);
+        }
+        // Before much is logged on the strength of the room inside the metadata engine, see what
+        // it really took from the host.
+        if admitted
+            && refusable
+            && budget.room.leans_inside()
+            && budget.unsettled.meta > budget.room.meta.reserve / OVERDRAFT_PART
+        {
+            admitted = false;
+        }
         if !admitted && !refusable {
-            let taken = need.host.saturating_add(need.log).saturating_add(need.meta);
+            let taken = need.host.saturating_add(need.log);
+            let taken = taken.saturating_add(need.meta).saturating_add(need.rows);
             budget.overdraft = budget.overdraft.saturating_add(taken);
         }
         let overdrawn = budget.overdraft > budget.room.reserve() / OVERDRAFT_PART;
@@ -504,7 +573,7 @@ where
             // A change that waited may have made the copy already.
             copies = self.copies(record, kvs, &mut budget)?;
             need = plain.with_copies(&copies);
-            refusable = plain_refusable || copies.bytes > 0;
+            refusable = plain_refusable || !copies.is_empty();
             admitted = budget.room.take(need);
         }
         if !admitted && refusable && budget.room.lacks_metadata(need) {
@@ -532,7 +601,10 @@ where
         }
         budget.start_checkpoint(self.inner.checkpoints.load(Ordering::SeqCst));
         let r = self.inner.engine.read()?;
-        Copies::of(&r, &set, record, kvs, |id| budget.copied.contains(&id))
+        let crypto = self.inner.crypto.as_deref();
+        Copies::of(&r, &set, record, kvs, crypto, |id| {
+            budget.copied.contains(&id)
+        })
     }
 
     /// What `rec` takes, and whether it may be refused.
@@ -549,8 +621,14 @@ where
         let block = budget.room.host.block;
         // Without a host the rows are counted with the journal only.
         let meta = |payload: u64| {
-            let rows = bytes.saturating_sub(payload).saturating_mul(2);
-            rows.saturating_add(METADATA_PAGES)
+            let rows = bytes.saturating_sub(payload);
+            // `bytes` holds every row twice, in the record and as it is stored, and the rest of the
+            // record.
+            if rows > 2 * PAGE - 1024 {
+                (METADATA_PAGES, rows.saturating_mul(2))
+            } else {
+                (METADATA_PAGES.saturating_add(rows), 0)
+            }
         };
         // Both ends of a range may lie inside a block.
         let of = |data: u64, payload: u64| Need {
@@ -562,7 +640,8 @@ where
             },
             files: u64::from(data > 0 && store.rewrites_chunks()),
             log: bytes,
-            meta: meta(payload),
+            meta: meta(payload).0,
+            rows: meta(payload).1,
         };
         let old = edited_inode(rec).map(old_size).transpose()?.unwrap_or(0);
         Ok(match edit_of(rec) {
@@ -634,10 +713,9 @@ where
     fn room(&self, budget: &SpaceBudget, unsettled: Need) -> Result<Room> {
         let data = self.inner.data.space()?.avail_bytes;
         let meta = self.inner.engine.host_room()?;
-        // Large rows need pages in one piece, so what is free inside the engine is no help once
-        // it has made the file grow into the reserve.
-        let usable = meta
-            .is_some_and(|m| m.avail_bytes >= (m.total_bytes / RESERVE_PART).min(MAX_RESERVE) / 2);
+        // The file may grow although there is room inside it, so that room counts only while the host
+        // has half the reserve left. Without it, replaying the journal could fail.
+        let usable = meta.is_some_and(|m| m.avail_bytes >= m.reserve_bytes() / 2);
         let room = Room {
             data: data.saturating_sub(self.inner.options.min_free_bytes),
             host: Side::new(self.inner.data.host_room()?),
@@ -652,15 +730,24 @@ where
     /// file does not shrink when rows are removed. Half of it is counted on, because it is in
     /// pieces.
     fn look_inside(&self, budget: &mut SpaceBudget, now: MonoInstant) -> Result<()> {
-        if let Some((at, took)) = budget.looked_inside {
-            let pause = took.saturating_mul(LOOK_INSIDE_PART).max(ROOM_AGE);
-            if now.saturating_duration_since(at) < pause {
+        if let Some(look) = budget.looked_inside {
+            let paused =
+                now.saturating_duration_since(look.at) < look.took.saturating_mul(LOOK_INSIDE_PART);
+            let used_up =
+                look.found >= budget.room.meta.reserve && budget.room.inside < look.found / 2;
+            let refilled = budget.removed >= budget.room.meta.reserve;
+            if paused && !used_up && !refilled {
                 return Ok(());
             }
         }
         budget.room.inside = self.inner.engine.reusable_bytes()? / 2;
         let done = self.inner.clock.monotonic();
-        budget.looked_inside = Some((done, done.saturating_duration_since(now)));
+        budget.removed = 0;
+        budget.looked_inside = Some(Look {
+            at: done,
+            took: done.saturating_duration_since(now),
+            found: budget.room.inside,
+        });
         budget.room = self.room(budget, budget.unsettled)?;
         Ok(())
     }

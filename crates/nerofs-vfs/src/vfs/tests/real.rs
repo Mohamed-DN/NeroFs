@@ -700,6 +700,66 @@ fn real_stack_agrees_with_the_model_and_recovers() {
     assert_eq!(vfs_state(&v).unwrap(), model_state(&m));
 }
 
+/// A dataset that counts usage lost its metadata. A complete journal builds it again, counters
+/// included; one that lost its end is refused, because the check looks inside CHARGED records.
+#[test]
+fn lost_metadata_is_rebuilt_with_the_usage_or_refused() {
+    for cut in [0, 1, 300] {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::under(tmp.path());
+        prepare(&layout);
+        let clock = || clock_at(START_NANOS) as Arc<dyn Clock>;
+        let su = Principal::root();
+        let v = open_real(&layout, clock(), ApplierMode::Manual);
+        v.set_quota_accounting(true).unwrap();
+        for n in 0..8u8 {
+            let name = [b'f', b'0' + n];
+            let f = v.create(&su, InodeId::ROOT, &name, 0o644).unwrap().ino;
+            v.write(&su, f, 0, &[n; 100], Durability::LocalDurable)
+                .unwrap();
+        }
+        v.unlink(&su, InodeId::ROOT, b"f0").unwrap();
+        v.rename(&su, InodeId::ROOT, b"f1", InodeId::ROOT, b"f2")
+            .unwrap();
+        let last = v.lookup(&su, InodeId::ROOT, b"f7").unwrap().ino;
+        v.write(&su, last, 100, &[9; 100], Durability::LocalDurable)
+            .unwrap();
+        // The files are written, but the journal is not retired.
+        crate::vfs::applier::run_steps(&v.inner, true).unwrap();
+        let usage = v.list_quotas(None, 100).unwrap();
+        drop(v);
+
+        std::fs::remove_dir_all(&layout.meta).unwrap();
+        std::fs::create_dir(&layout.meta).unwrap();
+        let mut segments: Vec<_> = std::fs::read_dir(&layout.journal)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        segments.sort();
+        let end = segments.last().unwrap();
+        let bytes = std::fs::read(end).unwrap();
+        std::fs::write(end, &bytes[..bytes.len() - cut]).unwrap();
+
+        let options = VfsOptions {
+            allow_create: false,
+            ..real_options(ApplierMode::Manual)
+        };
+        let engine = Arc::new(redb_engine::open(&layout.meta).unwrap());
+        let journal = FsDir::create(layout.journal.clone()).unwrap();
+        let data = NativeData::open(&layout.data, DATASET, io_backend()).unwrap();
+        let opened = Vfs::open(engine, journal, Arc::new(data), DATASET, clock(), options);
+        if cut == 0 {
+            let v = opened.unwrap();
+            assert_eq!(v.list_quotas(None, 100).unwrap(), usage);
+            assert_eq!(v.verify_quotas().unwrap(), []);
+            v.close().unwrap();
+        } else {
+            let e = opened.map(drop).unwrap_err();
+            assert_eq!(e.kind(), nerofs_core::ErrorKind::Corrupt, "{cut}: {e}");
+        }
+    }
+}
+
 /// R-1.8-6: a size or write end above what the host file system takes is refused before it is
 /// logged, so the dataset stays healthy and reopens (ext4 with 4 KiB blocks caps a file at
 /// 16 TiB; on a file system with no limit below `MAX_FILE_SIZE` there is nothing to refuse and
@@ -1213,6 +1273,135 @@ fn each_store_may_be_the_full_one() {
             // fewer free inodes on so small a file system.
             fill_and_recover(dir, "all", filler, 8);
             fill_and_recover(dir, "data", filler, 8);
+        }
+    }
+}
+
+/// The metadata alone on the small file system of `NEROFS_VFS_SMALL_FS_DIR`, the other stores
+/// elsewhere.
+fn small_metadata() -> Option<(Layout, [tempfile::TempDir; 2])> {
+    let small = std::env::var_os("NEROFS_VFS_SMALL_FS_DIR")?;
+    let dirs = [
+        tempfile::tempdir_in(small).unwrap(),
+        tempfile::tempdir().unwrap(),
+    ];
+    let layout = Layout {
+        journal: dirs[1].path().join("journal"),
+        meta: dirs[0].path().join("meta"),
+        data: dirs[1].path().join("data"),
+    };
+    prepare(&layout);
+    Some((layout, dirs))
+}
+
+fn open_default(layout: &Layout) -> RealVfs {
+    open_with(layout, Arc::new(SystemClock::new()), VfsOptions::default()).0
+}
+
+/// Creates files `<prefix>0`, `<prefix>1`, … with an extended attribute of `size(n)` bytes until
+/// one is refused, and returns how many there are.
+fn fill_with_xattrs(v: &RealVfs, prefix: &str, size: impl Fn(usize) -> usize) -> usize {
+    let su = Principal::root();
+    for n in 0.. {
+        let done = v
+            .create(&su, InodeId::ROOT, format!("{prefix}{n}").as_bytes(), 0o600)
+            .and_then(|f| {
+                let flags = crate::vfs::SetXattrFlags::Default;
+                let ns = nerofs_metadata::schema::XattrNamespace::User;
+                v.setxattr(&su, f.ino, ns, b"x", &vec![7; size(n)], flags)
+            });
+        if let Err(e) = done {
+            assert_eq!(
+                e.kind(),
+                nerofs_core::ErrorKind::NoSpace,
+                "{prefix}{n}: {e}"
+            );
+            assert!(v.failures().is_empty(), "{prefix}{n}: {:?}", v.failures());
+            return n;
+        }
+    }
+    unreachable!()
+}
+
+fn remove_if_there(v: &RealVfs, name: &str) {
+    match v.unlink(&Principal::root(), InodeId::ROOT, name.as_bytes()) {
+        Ok(_) => {}
+        Err(e) => assert_eq!(e.kind(), nerofs_core::ErrorKind::NotFound, "{name}: {e}"),
+    }
+}
+
+/// The file of the metadata engine need not shrink when rows are removed, but the next open gives the
+/// room back, for rows of every size.
+#[test]
+fn removed_metadata_makes_room_again() {
+    let Some((layout, _dirs)) = small_metadata() else {
+        return;
+    };
+    let mixed =
+        |round: usize| move |n: usize| [100, 900, 5_000, 20_000, 60_000][(n * 7 + round) % 5];
+    let mut first = [0; 2];
+    for round in 0..16 {
+        let v = open_default(&layout);
+        let files = if round % 2 == 0 {
+            fill_with_xattrs(&v, "f", mixed(round / 2))
+        } else {
+            fill_with_xattrs(&v, "f", |_| 900)
+        };
+        for n in 0..=files {
+            remove_if_there(&v, &format!("f{n}"));
+        }
+        // Without a reopen there may be room or not; it must not fail.
+        let more = fill_with_xattrs(&v, "g", mixed(round));
+        println!("metadata alone, round {round}: {files} files, {more} without a reopen");
+        for n in 0..=more {
+            remove_if_there(&v, &format!("g{n}"));
+        }
+        if round < 2 {
+            first[round] = files;
+        }
+        assert!(
+            files >= first[round % 2] / 2,
+            "{files} files, first {first:?}"
+        );
+        v.close().unwrap();
+    }
+    open_default(&layout).close().unwrap();
+}
+
+/// What is free inside the metadata engine is in pieces: large rows that do not fit in them must not
+/// take the last space of the file system.
+#[test]
+fn large_rows_in_a_fragmented_engine_leave_room_to_reopen() {
+    for small in [1_200usize, 3_000, 7_000] {
+        for keep in [2usize, 3, 8] {
+            let Some((layout, _dirs)) = small_metadata() else {
+                return;
+            };
+            let v = open_default(&layout);
+            let files = fill_with_xattrs(&v, "s", |_| small);
+            for n in (0..=files).filter(|n| n % keep != 0) {
+                remove_if_there(&v, &format!("s{n}"));
+            }
+            v.checkpoint().unwrap();
+            let large = fill_with_xattrs(&v, "l", |_| 60_000);
+            // Small rows may go on in what the large ones cannot use.
+            let more = fill_with_xattrs(&v, "t", |n| [100, 2_000][n % 2]);
+            v.checkpoint().unwrap();
+            let left = nerofs_metadata::engine::MetadataEngine::host_room(&*v.inner.engine)
+                .unwrap()
+                .unwrap()
+                .avail_bytes;
+            println!(
+                "rows of {small}, one in {keep} of {files} kept: {large} large, {more} small, {left} bytes left"
+            );
+            assert!(left >= 256 << 10, "{left} bytes left");
+            assert!(v.failures().is_empty(), "{:?}", v.failures());
+            drop(v);
+            let v = open_default(&layout);
+            let su = Principal::root();
+            assert!(v.lookup(&su, InodeId::ROOT, b"s0").is_ok());
+            remove_if_there(&v, "s0");
+            v.close().unwrap();
         }
     }
 }

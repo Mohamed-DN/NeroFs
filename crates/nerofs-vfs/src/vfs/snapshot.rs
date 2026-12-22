@@ -20,9 +20,10 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::acl::{Acl, AclFidelity};
 use nerofs_metadata::cow::{CowTxn, SnapRead, SnapshotSet, StepLimit, for_each_preserved};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::manifest::{for_each_manifest, for_each_preserved_manifest, read_manifest};
 use nerofs_metadata::schema::{
-    DomainRecord, DomainState, FileType, InodeRecord, PREFIX_DOMAIN, PREFIX_INODE, PREFIX_MANIFEST,
-    XattrNamespace, inode_key, manifest_key, parse_manifest_key, snapshot_key,
+    DomainRecord, DomainState, FileType, InodeRecord, PREFIX_DOMAIN, PREFIX_INODE, XattrNamespace,
+    inode_key, manifest_key, snapshot_key,
 };
 use nerofs_metadata::snapshot::{
     HoldMode, PROTECTED_PREFIXES, SnapshotGlobal, SnapshotRecord, SnapshotState, protected_inode,
@@ -33,7 +34,8 @@ use nerofs_metadata::snapshot_root::{ComputedRoot, SnapshotRootInput, compute_sn
 use super::admit::METADATA_PAGES;
 use super::ext::resolve_xattr_target;
 use super::ops::{check_data_file, corrupt, stale};
-use super::overlay::{as_ref, get_acl, get_inode, open_value};
+use super::overlay::{as_ref, get_acl, get_inode_row, is_erased, live_inode, open_value};
+use super::read::Reader;
 use super::{ApplierState, Attr, DirPage, FailureCause, Inner, Vfs, perm};
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataStore, MAX_IO};
@@ -508,7 +510,8 @@ where
     }
 
     /// Recomputes the root of snapshot `id`, compares it with the sealed one, and checks that every
-    /// chunk of its files is stored. With `deep` it also reads and checks every chunk.
+    /// chunk of its files is stored. With `deep` it also reads and checks every chunk, except those
+    /// of files in an erase domain whose key is gone.
     ///
     /// # Errors
     ///
@@ -552,10 +555,16 @@ where
         };
         let chunks = ChunkIndex::new(data)?;
         let mut damaged_files = Vec::new();
-        for_each_row(&view, PREFIX_MANIFEST, |key, manifest| {
-            let (ino, _) = parse_manifest_key(key)?;
+        for_each_manifest(&view, |ino, manifest| {
+            // What was erased since cannot be read by anybody, which is no damage.
+            let readable = || -> Result<bool> {
+                let Some(inode) = get_inode_row(&view, ino, crypto)? else {
+                    return Ok(true);
+                };
+                Ok(!is_erased(crypto, inode.domain_id)?)
+            };
             if !chunks.has_all(&data.manifest_chunk_addresses(ino, manifest)?)
-                || (deep && !file_reads_back(data, ino, manifest)?)
+                || (deep && readable()? && !file_reads_back(data, ino, manifest)?)
             {
                 damaged_files.push(ino);
             }
@@ -633,16 +642,16 @@ where
             })?;
         }
         // Rows come in ascending snapshot order: a row shows in the live snapshots after the
-        // previous row of the same key, up to its own.
-        let mut previous: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        // previous row of the same file, up to its own.
+        let mut previous: BTreeMap<InodeId, u64> = BTreeMap::new();
         let mut chunks: BTreeMap<ChunkAddress, SeenBy> = BTreeMap::new();
-        for_each_preserved(&r, PREFIX_MANIFEST, |epoch, key, manifest| {
-            let after = previous.insert(key.to_vec(), epoch).unwrap_or(0);
+        for_each_preserved_manifest(&r, &set, |epoch, manifest| {
+            let (ino, manifest) = manifest?;
+            let after = previous.insert(ino, epoch).unwrap_or(0);
             let Some(manifest) = manifest else {
                 return Ok(());
             };
-            let (ino, _) = parse_manifest_key(key)?;
-            let addresses = data.manifest_chunk_addresses(ino, manifest)?;
+            let addresses = data.manifest_chunk_addresses(ino, &manifest)?;
             let showing: Vec<u64> = set
                 .epochs()
                 .iter()
@@ -650,7 +659,7 @@ where
                     e.state == SnapshotState::Live
                         && e.id > after
                         && e.id <= epoch
-                        && protected_inode(key).is_some_and(|i| i < e.alloc_next)
+                        && ino.get() < e.alloc_next
                 })
                 .map(|e| e.id)
                 .collect();
@@ -766,14 +775,14 @@ where
     }
 
     /// As [`Self::with`], for a call that names `ino`: an inode without a name left at the time of
-    /// the snapshot is not part of it.
+    /// the snapshot is not part of it, and neither is one whose erase domain was sealed since.
     fn with_inode<T>(
         &self,
         ino: InodeId,
         f: impl FnOnce(&SnapRead<'_, E::Read<'_>>, InodeRecord) -> Result<T>,
     ) -> Result<T> {
         self.with(|r| {
-            let inode = get_inode(r, ino, self.vfs.inner.crypto.as_deref())?
+            let inode = live_inode(r, ino, self.vfs.inner.crypto.as_deref())?
                 .filter(|i| i.nlink > 0)
                 .ok_or_else(|| stale(ino))?;
             f(r, inode)
@@ -787,13 +796,20 @@ where
         )
     }
 
+    fn reader(&self) -> Reader<'_> {
+        Reader {
+            hides_sealed: true,
+            ..self.vfs.reader()
+        }
+    }
+
     /// As [`Vfs::lookup`].
     ///
     /// # Errors
     ///
     /// As [`Vfs::lookup`]; `Stale` once the snapshot is deleted.
     pub fn lookup(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Attr> {
-        self.with_inode(dir, |r, _| self.vfs.reader().lookup(r, p, dir, name))
+        self.with_inode(dir, |r, _| self.reader().lookup(r, p, dir, name))
     }
 
     /// As [`Vfs::getattr`].
@@ -815,7 +831,7 @@ where
             .union(AccessMask::LOOKUP)
             .union(AccessMask::EXECUTE);
         self.with_inode(ino, |r, _| {
-            self.vfs.reader().access(
+            self.reader().access(
                 r,
                 p,
                 ino,
@@ -831,7 +847,7 @@ where
     ///
     /// As [`Vfs::readlink`]; `Stale` once the snapshot is deleted.
     pub fn readlink(&self, ino: InodeId) -> Result<Vec<u8>> {
-        self.with_inode(ino, |r, _| self.vfs.reader().readlink(r, ino))
+        self.with_inode(ino, |r, _| self.reader().readlink(r, ino))
     }
 
     /// As [`Vfs::readdir`].
@@ -848,9 +864,7 @@ where
         limit: u32,
     ) -> Result<DirPage> {
         self.with_inode(dir, |r, _| {
-            self.vfs
-                .reader()
-                .readdir(r, p, dir, cookie, verifier, limit)
+            self.reader().readdir(r, p, dir, cookie, verifier, limit)
         })
     }
 
@@ -867,7 +881,7 @@ where
         name: &[u8],
     ) -> Result<Vec<u8>> {
         let (ns, name) = resolve_xattr_target(self.vfs.inner.options.xattr_bridge, ns, name)?;
-        self.with_inode(ino, |r, _| self.vfs.reader().getxattr(r, p, ino, ns, &name))
+        self.with_inode(ino, |r, _| self.reader().getxattr(r, p, ino, ns, &name))
     }
 
     /// As [`Vfs::listxattr`].
@@ -881,7 +895,7 @@ where
         ino: InodeId,
         ns: XattrNamespace,
     ) -> Result<Vec<Vec<u8>>> {
-        self.with_inode(ino, |r, _| self.vfs.reader().listxattr(r, p, ino, ns))
+        self.with_inode(ino, |r, _| self.reader().listxattr(r, p, ino, ns))
     }
 
     /// As [`Vfs::getacl`].
@@ -890,7 +904,7 @@ where
     ///
     /// As [`Vfs::getacl`]; `Stale` once the snapshot is deleted.
     pub fn getacl(&self, p: &Principal, ino: InodeId) -> Result<(Acl, AclFidelity)> {
-        self.with_inode(ino, |r, _| self.vfs.reader().getacl(r, p, ino))
+        self.with_inode(ino, |r, _| self.reader().getacl(r, p, ino))
     }
 
     /// As [`Vfs::read`], from the file version of the snapshot.
@@ -924,8 +938,7 @@ where
             if n == 0 {
                 return Ok(Vec::new());
             }
-            let manifest = r
-                .get(&manifest_key(ino, 0))?
+            let manifest = read_manifest(r, ino)?
                 .ok_or_else(|| corrupt(format!("inode {ino} has no manifest in the snapshot")))?;
             let bytes = inner.data.read_manifest(ino, &manifest, offset, n)?;
             if bytes.len() == n {

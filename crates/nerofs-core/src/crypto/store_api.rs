@@ -130,19 +130,26 @@ pub trait DomainKeyStore: Send {
     /// [`crate::ErrorKind::NotPermitted`] if too many rolls were interrupted: only
     /// [`Self::confirm_live`] helps. Otherwise the roll did not take effect, or its commit is in
     /// doubt. A failure to destroy the old epochs
-    /// is not an error; it is in [`KeyRoll::answer`].
+    /// is not an error; it is in [`KeyRoll::answer`], and [`Self::needs_reopen`] may be true then.
     fn roll(&mut self) -> Result<KeyRoll>;
 
-    /// Wrapping epochs of interrupted rolls. While one of them is before the current epoch, no key
-    /// deleted since is reported as destroyed, and only an administrator can end that, with
-    /// [`Self::confirm_live`].
+    /// Wrapping epochs of interrupted rolls.
+    ///
+    /// While one of them is before the current epoch, [`Self::status`] reports no deleted key as
+    /// destroyed, not even one that it reported before. If the holder no longer has that epoch,
+    /// [`Self::retry_destroy`] ends this; otherwise it takes an administrator and
+    /// [`Self::confirm_live`]. An epoch after the current one only keeps its number from being used
+    /// again.
     fn interrupted_epochs(&self) -> Vec<WekEpoch>;
+
+    /// Whether an earlier failure makes the store refuse changes until [`Self::reopen`].
+    fn needs_reopen(&self) -> bool;
 
     /// Reads the store again after a change failed, and accepts changes again.
     ///
     /// # Errors
     ///
-    /// Holder and I/O errors; the store then still refuses changes.
+    /// [`crate::ErrorKind::Corrupt`] if the store was replaced meanwhile. Holder and I/O errors; the store then still refuses changes.
     fn reopen(&mut self) -> Result<()>;
 
     /// Asks the holder again for the confirmations that are missing.

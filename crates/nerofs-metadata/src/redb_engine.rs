@@ -29,8 +29,8 @@ use nerofs_core::id::Lsn;
 use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use redb::{
-    Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    TableDefinition,
+    CompactionMode, Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, TableDefinition,
 };
 
 use crate::batch::{Backend, Batch, BatchEngine, Snapshot, lsn_conflict};
@@ -208,14 +208,25 @@ fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
         }
     };
     let stamp = check_or_init_format(&db)?;
-    Ok(RedbBackend {
+    let mut backend = RedbBackend {
         db,
         path,
         stamp,
         failed: AtomicBool::new(false),
         #[cfg(test)]
         fail_next_commit: AtomicBool::new(false),
-    })
+    };
+    if !backend.give_back_unused_space()? {
+        // The compaction stopped half way. Each of its steps is a commit of its own, so the file
+        // is intact, but redb refuses to go on with it until it is opened again.
+        let path = backend.path.clone();
+        drop(backend.db);
+        backend.db = Database::builder()
+            .set_cache_size(options.cache_bytes)
+            .create(&path)
+            .map_err(map)?;
+    }
+    Ok(backend)
 }
 
 fn check_or_init_format(db: &Database) -> Result<FormatStamp> {
@@ -311,6 +322,51 @@ impl RedbBackend {
                 "metadata write failed ({cause}); the batch may or may not be durable; reopen the engine and replay the journal"
             ),
         )
+    }
+
+    /// Compacts the file if its file system is nearly full and much of the file is unused: removed
+    /// rows leave room inside the file that large rows cannot always use, and the file shrinks by
+    /// itself only when its end is free. Returns `false` if the compaction failed.
+    ///
+    /// It rewrites the used part of the file, however long that takes, so it runs only if it can
+    /// give back a reserve and the free room is either below two reserves or less than that.
+    fn give_back_unused_space(&mut self) -> Result<bool> {
+        let Some(room) = self.host_room()? else {
+            return Ok(true);
+        };
+        let reserve = room.reserve_bytes();
+        let enough = |reusable: u64| room.avail_bytes >= reserve.saturating_mul(2).max(reusable);
+        // At most the whole file is unused. Finding out how much reads all of it, so not on a file
+        // system with room.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "this file is the I/O seam (B-P2-04)"
+        )]
+        let file_bytes = std::fs::metadata(&self.path).map_or(u64::MAX, |m| m.len());
+        if enough(file_bytes) {
+            return Ok(true);
+        }
+        let reusable = self.reusable_bytes()?;
+        if reusable < reserve || enough(reusable) {
+            return Ok(true);
+        }
+        let file = self.path.display();
+        tracing::info!(
+            %file,
+            available_bytes = room.avail_bytes,
+            reusable_bytes = reusable,
+            "compacting the metadata file, its file system is nearly full; this may take minutes"
+        );
+        let result = self.db.compact(CompactionMode::Balanced);
+        let available_bytes = self.host_room()?.map_or(0, |r| r.avail_bytes);
+        match &result {
+            Ok(_) => tracing::info!(%file, available_bytes, "metadata file compacted"),
+            Err(error) => tracing::warn!(
+                %file, available_bytes, %error,
+                "metadata file not compacted; it is intact, the dataset opens with less room"
+            ),
+        }
+        Ok(result.is_ok())
     }
 
     /// Fail-stop on a redb error inside `apply` (commit or any mid-batch operation).

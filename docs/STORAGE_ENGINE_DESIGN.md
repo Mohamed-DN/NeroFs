@@ -76,7 +76,7 @@ flowchart LR
 | Compression | Header byte frozen in `NFCE` (`compression = 0` = none only in Phase 2 per `Q2-12`); codecs deferred to Phase 5 | `0` (none, `Q2-12`) |
 | Encryption at rest | `NFCE` (84-byte header) with AES-256-GCM via `aws-lc-rs`, fresh 32-byte salt per chunk deriving a unique `(key, nonce)` via HKDF-SHA256 from `K_d.data` (epoch-bound). **Local tier encrypted too.** Journal payloads are decrypted in process during carve, re-chunked under `K_d.cdc`, and re-encrypted with fresh salts (`Q2-30`) | Per dataset (immutable at creation, `ADR-0014` D1) |
 | Local pack files (`NFPK`) | Immutable versioned packs (`nerofs-storage::object::pack`): 86-byte header (`NFPK`, stamp, `dataset_id`, `pack_id`, BLAKE3 header hash) + raw `NFCE` envelopes + sorted 48-byte-entry index + 64-byte footer (`NKPF`, BLAKE3 over `index ‖ footer[0..32]`) | Target 16 MiB packs *(tune)* |
-| Manifests (`NFMF`) | Stored under `M ‖ ino ‖ 0` (wrapped in `NFMV` under `K_ds.metadata` when encrypted). 84-byte header + strictly contiguous `Hole` / `Chunk` extents covering `[0..file_size)` with **zero gaps** (`INV-3`). Keyless BLAKE3 `merkle_root` covers identity and `(offset, len, kind, address)` (`I-01`) | Always on |
+| Manifests (`NFMF`) | Stored under `M ‖ ino ‖ 0` (wrapped in `NFMV` under `K_ds.metadata` when encrypted). One above 16 MiB continues under `M ‖ ino ‖ offset`, in pieces of 16 MiB keyed by their offset in the stored value; older versions refuse such a dataset. From 2^20 extents on, a file takes no more edits (`FileTooLarge`): about 1 TiB in writes of 1 MiB, 4 GiB in writes of 4 KiB, until the carve pass joins small writes. 84-byte header + strictly contiguous `Hole` / `Chunk` extents covering `[0..file_size)` with **zero gaps** (`INV-3`). Keyless BLAKE3 `merkle_root` covers identity and `(offset, len, kind, address)` (`I-01`) | Always on |
 | Local tier (`LocalTier`) | Size-bounded pack store (`PackBackend` trait, `FsPackBackend`, `SimObject` with `B-P2-10` kill semantics). When full, returns `ErrorKind::NoSpace` (never drops). Sticky-failed (`INV-2`) on I/O errors | Size-bounded |
 | Remote tier | S3-compatible via `RemoteStore` (`crates/nerofs-storage/src/object/remote.rs`), `S3RemoteStore` behind feature `s3` on `object_store =0.14.3` (`rustls` + `aws-lc-rs`, zero OpenSSL/`ring`), `NFRO` 104-byte self-describing footer (`I-04`/`TM-RP-02`), `RemoteBridge`, bounded LRU `ChunkReadCache` + `SeqTracker` prefetch, metadata cursor `W` (`PREFIX_DRAINED`) + `O ‖ pack_id` (`PREFIX_REMOTE_PACK`), `Record::RemoteCommit` (`0x0170`), `Durability::RemoteDurable`, offline mode with `ErrorKind::Unavailable` → `NFS3ERR_JUKEBOX` | Implemented and Tested (`WP-2.2a`) |
 | Verification (`INV-6`) | Keyless (scrub/GC/pack read): `BLAKE3(envelope) == address` + pack hashes + manifest `merkle_root`. With key (`ObjectData::read_at`): AEAD open + `(dataset_id, domain_id, key_epoch)` AAD + `keyed_tag(pt) == inner.tag == manifest.tag` + `plain_len`. Always fails closed (`Corrupt`, never zero-fill) | Always on |
@@ -193,5 +193,29 @@ pub trait RemoteStore: Send + Sync {
 | Power loss | Same; `volatile` writes may be lost — clients were told (NFS verifier changes, SMB durable handles reconnect) |
 | Journal device lost | Data not yet drained is lost unless `replicated-durable`/`remote-durable` was configured; dataset goes read-only, alert |
 | Remote store unavailable | Reads of non-local data fail with a retryable error; writes continue until journal/local tier full, then no-space error |
+| A store or its file system is full | The change is refused with a no-space error before it is logged, after the backlog was applied and checkpointed; removing files still works, and the dataset opens again (WP-2.5a, below) |
 | Bit rot | Detected by checksum (INV-6), healed or range marked damaged |
 | fsync error | Dataset switches to read-only, sticky error (INV-2), admin action required |
+
+**Space admission (WP-2.5a, Implemented; `crates/nerofs-vfs/src/vfs/admit.rs`).** Before a change is
+logged, the VFS checks that journal, metadata and data have room for it and for everything logged
+and not yet applied.
+
+- Each file system under a store keeps a reserve of 1/16 of its size, at most 64 MiB, and 1/16 of
+  its file slots, at most 1 024. Removals and most attribute changes are never refused and may use it.
+- In Virtual Object Mode an overwrite needs room for the whole chunks it cuts, until the old ones are
+  collected. The configured limit of the local tier is checked at this point only; data that was
+  acknowledged is always stored, also above the limit.
+- Free space is asked from the host at least once a second, and for every change below 1 GiB. Other
+  programs and other datasets on the same file system can still take the space in between; then the
+  dataset turns read-only as for any store failure. `min_free_bytes` keeps more room for them.
+- `space_admission = false` also removes the limit of the local tier.
+- The file of the metadata engine does not shrink reliably when rows are removed. On a metadata file
+  system of its own that ran full, the room inside the file is used for small rows only, because
+  large ones need it in one piece; large extended attributes, access lists and symlink targets are
+  refused until the dataset is opened again, which compacts the file. The search for that room, and
+  the compaction, read the whole file; the start and the end of a compaction are logged.
+- Small writes that wait for the applier are merged per chunk before they are stored, so each chunk
+  is made again once. Around a chunk that cannot be read the merged write is split; over it only the
+  written bytes are stored.
+

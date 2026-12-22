@@ -19,7 +19,9 @@ use super::ext::{
     EA_BRIDGE_PREFIX, MAX_XATTR_COUNT_PER_INODE, decode_xattr_row, range_bounds, xattr_storage_key,
 };
 use super::ops::{corrupt, dir_inode, dir_verifier, named_inode, stale};
-use super::overlay::{as_ref, decode_cookie_entry, get_acl, get_inode, resolve_dirent};
+use super::overlay::{
+    as_ref, decode_cookie_entry, get_acl, get_inode_row, live_inode, resolve_dirent,
+};
 use super::{Attr, DirEntry, DirPage, MAX_READDIR, perm};
 use crate::crypto::DatasetCrypto;
 
@@ -32,9 +34,28 @@ pub(super) struct Reader<'a> {
     /// `XattrBridge::Ea` is on.
     pub(super) bridge_ea: bool,
     pub(super) restore_epoch: u32,
+    /// The rows may still name the root of a domain that is sealed now: such an entry is left out. In the
+    /// live dataset the erase has removed it.
+    pub(super) hides_sealed: bool,
+}
+
+fn no_entry() -> Error {
+    Error::new(ErrorKind::NotFound, "no such entry")
 }
 
 impl Reader<'_> {
+    /// Whether the entry for `child` must not show. Only a directory can be the root of a domain.
+    fn is_hidden<R: ReadTxn>(&self, r: &R, child: InodeId, file_type: FileType) -> Result<bool> {
+        let (true, FileType::Directory, Some(crypto)) = (self.hides_sealed, file_type, self.crypto)
+        else {
+            return Ok(false);
+        };
+        match get_inode_row(r, child, Some(crypto))? {
+            Some(inode) => crypto.is_domain_sealed(inode.domain_id),
+            None => Ok(false),
+        }
+    }
+
     pub(super) fn attr(&self, ino: InodeId, inode: &InodeRecord) -> Attr {
         Attr::new(ino, inode, self.restore_epoch)
     }
@@ -74,14 +95,17 @@ impl Reader<'_> {
             self.crypto,
             self.casefold,
         )?
-        .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
+        .ok_or_else(no_entry)?;
+        if self.is_hidden(r, e.child, e.file_type)? {
+            return Err(no_entry());
+        }
         Ok(self.attr(e.child, &named_inode(r, e.child, self.crypto)?))
     }
 
     pub(super) fn getattr<R: ReadTxn>(&self, r: &R, ino: InodeId) -> Result<Attr> {
         Ok(self.attr(
             ino,
-            &get_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?,
+            &live_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?,
         ))
     }
 
@@ -93,13 +117,13 @@ impl Reader<'_> {
         requested: AccessMask,
         flags: AccessFlags,
     ) -> Result<AccessMask> {
-        let inode = get_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?;
+        let inode = live_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?;
         let acl = get_acl(r, ino, self.crypto)?;
         Ok(perm::access_mask(p, &inode, acl.as_ref(), requested, flags))
     }
 
     pub(super) fn readlink<R: ReadTxn>(&self, r: &R, ino: InodeId) -> Result<Vec<u8>> {
-        let inode = get_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?;
+        let inode = live_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?;
         if inode.file_type != FileType::Symlink {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
@@ -142,20 +166,29 @@ impl Reader<'_> {
                 "cookie verifier does not belong to this directory",
             ));
         }
-        let (start, end) = cookie_range(dir, cookie);
         let take = usize::try_from(limit).unwrap_or(usize::MAX);
-        let rows = r.range(as_ref(&start), as_ref(&end), take.saturating_add(1))?;
-        let eof = rows.len() <= take;
         let mut entries = Vec::new();
-        for (k, val) in rows.into_iter().take(take) {
-            let (_, cookie) = parse_cookie_key(&k)?;
-            let e = decode_cookie_entry(&val, dir, cookie, d.domain_id, self.crypto)?;
-            entries.push(DirEntry {
-                name: e.name,
-                ino: e.child,
-                file_type: e.file_type,
-                cookie,
-            });
+        let mut after = cookie;
+        let mut eof = false;
+        // An empty page would look like the end, so one with nothing but hidden entries is not one.
+        while entries.is_empty() && !eof {
+            let (start, end) = cookie_range(dir, after);
+            let rows = r.range(as_ref(&start), as_ref(&end), take.saturating_add(1))?;
+            eof = rows.len() <= take;
+            for (k, val) in rows.into_iter().take(take) {
+                let (_, cookie) = parse_cookie_key(&k)?;
+                after = cookie;
+                let e = decode_cookie_entry(&val, dir, cookie, d.domain_id, self.crypto)?;
+                if self.is_hidden(r, e.child, e.file_type)? {
+                    continue;
+                }
+                entries.push(DirEntry {
+                    name: e.name,
+                    ino: e.child,
+                    file_type: e.file_type,
+                    cookie,
+                });
+            }
         }
         Ok(DirPage {
             entries,
@@ -173,7 +206,7 @@ impl Reader<'_> {
         ns: XattrNamespace,
         canon_name: &[u8],
     ) -> Result<Vec<u8>> {
-        let inode = get_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?;
+        let inode = live_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?;
         let acl = get_acl(r, ino, self.crypto)?;
         perm::require_xattr(
             p,
@@ -200,7 +233,7 @@ impl Reader<'_> {
         ino: InodeId,
         ns: XattrNamespace,
     ) -> Result<Vec<Vec<u8>>> {
-        let inode = get_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?;
+        let inode = live_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?;
         let acl = get_acl(r, ino, self.crypto)?;
         perm::require_xattr(
             p,
@@ -240,7 +273,7 @@ impl Reader<'_> {
         p: &Principal,
         ino: InodeId,
     ) -> Result<(Acl, AclFidelity)> {
-        let inode = get_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?;
+        let inode = live_inode(r, ino, self.crypto)?.ok_or_else(|| stale(ino))?;
         let acl = get_acl(r, ino, self.crypto)?;
         let Some(acl) = acl else {
             let is_dir = inode.file_type == FileType::Directory;

@@ -17,7 +17,7 @@ change that makes the remote copy cover chunks that only a snapshot holds. Verdi
 | F1 | Important | With a snapshot, changes that are never refused (`unlink`, `chmod`) copied rows until the metadata device was full; the dataset failed and did not open again | Copies are counted before the change is logged and it can be refused; small durable cleanup and restore steps; a restore is refused before it starts; an orphan waits for room |
 | F2 | Minor | One unreadable preserved row stopped the upload of the chunks that later rows name | The other rows are still read; `W` stays held and GC still stops |
 | F3 | Minor | `verify_snapshot` called a snapshot clean although a file had lost its manifest | Such files are reported as damaged |
-| F4 | Minor | After an interrupted upload one GC pass ends with an error | N-1 of `damage-fixes-g2.md`, owned by WP-2.5b |
+| F4 | Minor | After an interrupted upload one GC pass ends with an error | N-1 of `damage-fixes-g2.md`, fixed with the encryption work |
 | F5 | Minor | An inaccurate code comment | Corrected |
 
 The reviewer found no way for the remote cursor `W` to pass data without a remote copy. After the fixes the
@@ -60,4 +60,13 @@ time:
 | Cleanup moves rows of any size | `a_large_row_that_cannot_move_waits` |
 | The restore counts copies as if a safety snapshot were taken | `a_restore_that_only_removes_files_needs_no_room` |
 
-These fixes have not been read by another reviewer yet.
+## Merge with quotas (WP-2.5a), erase domains (WP-2.5d) and long manifests
+
+The merge changed how snapshots work in these places, which the next reviewer should read first:
+
+- manifests in several rows: `nerofs-metadata/src/manifest.rs`, `cow.rs` (`cleanup_units`, `SnapRead::at`);
+- sealed domains in a view: `vfs/read.rs` (`hides_sealed`), `snapshot.rs`;
+- admission: rows that need several pages are counted apart (`cow::Growth`, `admit.rs`);
+- the order at open: a pending restore, then the erases, then the recount, then removed open files.
+
+The fixes of round 3 and this merge have not been read by another reviewer yet.

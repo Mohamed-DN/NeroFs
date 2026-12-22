@@ -34,8 +34,7 @@ use nerofs_core::rand::Rng;
 use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{
-    RemoteChunkSpan, RemotePackMeta, manifest_key, open_meta_value, parse_manifest_key,
-    seal_meta_value,
+    RemoteChunkSpan, RemotePackMeta, manifest_key, open_meta_value, seal_meta_value,
 };
 use nerofs_storage::object::cdc::{ChunkPolicy, FastCdc};
 use nerofs_storage::object::gc::{CarveHoldGuard, GcHolds};
@@ -49,6 +48,11 @@ use crate::data::{ApplyMode, DataEdit, DataSpace, DataStore, MAX_IO, RemoteDrain
 
 /// Default maximum logical file size for the object plane (16 TiB, matching ext4).
 pub const DEFAULT_OBJECT_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+/// A file with this many extents takes no more edits. Each edit walks all of them when it is carved,
+/// also after a crash, and the manifest is in memory several times (up to 90 MB each) while it is
+/// written. As each write is carved on its own, this also bounds the size of a file: about 1 TiB in
+/// writes of 1 MiB, 4 GiB in writes of 4 KiB.
+const MAX_EDITABLE_EXTENTS: usize = 1 << 20;
 /// Fixed file-slot count reported in `DataSpace`.
 const REPORTED_FILE_SLOTS: u64 = 1 << 24;
 
@@ -112,6 +116,7 @@ pub struct ObjectData<B: PackBackend> {
     crypto: Option<Arc<DatasetCrypto>>,
     policy: ChunkPolicy,
     max_file_size: u64,
+    max_extents: usize,
     remote: Option<Arc<RemoteBridge>>,
     holds: Arc<GcHolds>,
     state: Mutex<State>,
@@ -133,10 +138,18 @@ impl<B: PackBackend> ObjectData<B> {
             crypto,
             policy,
             max_file_size,
+            max_extents: MAX_EDITABLE_EXTENTS,
             remote: None,
             holds: Arc::new(GcHolds::new()),
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// Replaces [`MAX_EDITABLE_EXTENTS`].
+    #[cfg(test)]
+    pub(crate) fn with_max_extents(mut self, max: usize) -> Self {
+        self.max_extents = max;
+        self
     }
 
     /// Attaches a [`RemoteBridge`] for `remote-durable` draining, remote ranged reads, offline
@@ -592,7 +605,8 @@ impl<B: PackBackend> ObjectData<B> {
     }
 
     /// Applies one `PendingEdit` onto a working `Manifest`, keeping untouched sparse holes intact
-    /// and rewriting only chunks partially overlapped by the edit.
+    /// and rewriting only chunks partially overlapped by the edit. The caller ends with
+    /// [`Manifest::finish`].
     fn apply_edit_to_manifest(
         &self,
         m: &mut Manifest,
@@ -610,7 +624,7 @@ impl<B: PackBackend> ObjectData<B> {
             PendingEdit::Truncate { size: new_size } => {
                 let new_size = *new_size;
                 if new_size >= m.file_size {
-                    return m.truncate(new_size);
+                    return m.splice_truncate(new_size);
                 }
                 // Check if `new_size` cuts inside an existing chunk extent.
                 let mut split: Option<Extent> = None;
@@ -624,7 +638,7 @@ impl<B: PackBackend> ObjectData<B> {
                     }
                 }
                 let Some(ext) = split else {
-                    return m.truncate(new_size);
+                    return m.splice_truncate(new_size);
                 };
                 let start = ext.file_offset;
                 let plain = self.read_extent_for_carve(m.inode, domain, &ext)?;
@@ -636,8 +650,8 @@ impl<B: PackBackend> ObjectData<B> {
                     pin_guards,
                 )?;
                 // Drop the cut chunk first, then insert what is kept of it.
-                m.truncate(start)?;
-                m.replace_range(start, new_size, kept)
+                m.splice_truncate(start)?;
+                m.splice_range(start, new_size, kept)
             }
             PendingEdit::PunchHole { offset, len } => {
                 if *len == 0 || *offset >= m.file_size {
@@ -705,7 +719,7 @@ impl<B: PackBackend> ObjectData<B> {
                     rem -= seg;
                 }
                 repl.extend(right);
-                m.replace_range(r_start, r_end, repl)
+                m.splice_range(r_start, r_end, repl)
             }
             PendingEdit::Write { offset, bytes } => {
                 if bytes.is_empty() {
@@ -791,7 +805,7 @@ impl<B: PackBackend> ObjectData<B> {
                     r_end = r_end.saturating_add(u64::from(ext.plain_len));
                     repl.push(ext);
                 }
-                m.replace_range(r_start, r_end, repl)
+                m.splice_range(r_start, r_end, repl)
             }
         }
     }
@@ -849,58 +863,56 @@ impl<B: PackBackend> ObjectData<B> {
         }
         let groups = group_writes(m, run)?;
         for group in groups.into_iter().flat_map(WriteGroup::windows) {
-            match self.merge_writes(m, &group)? {
-                Some(merged) => self.apply_edit_to_manifest(m, &merged, pin_guards)?,
-                None => {
-                    for (offset, bytes) in group.writes {
-                        let edit = PendingEdit::Write {
-                            offset,
-                            bytes: bytes.to_vec(),
-                        };
-                        self.apply_edit_to_manifest(m, &edit, pin_guards)?;
-                    }
-                }
+            for edit in self.merge_writes(m, &group)? {
+                self.apply_edit_to_manifest(m, &edit, pin_guards)?;
             }
         }
         Ok(())
     }
 
-    /// One write with the effect of the whole group; the bytes between its parts come from the
-    /// chunks they share. `None` if there is nothing to merge or those bytes cannot be read now:
-    /// the writes then go one by one, and each fails only if a chunk it touches itself is unreadable.
-    fn merge_writes(&self, m: &Manifest, group: &WriteGroup<'_>) -> Result<Option<PendingEdit>> {
-        if group.writes.len() < 2 {
-            return Ok(None);
+    /// Writes with the effect of the whole group, as few as possible; the bytes between its parts
+    /// come from the chunks they share.
+    ///
+    /// Between chunks that cannot be read now there is one write, so each readable chunk is made
+    /// again once. Over an unreadable chunk only the written bytes are joined, which needs no read;
+    /// the rest of that chunk is kept by reference.
+    fn merge_writes(&self, m: &Manifest, group: &WriteGroup<'_>) -> Result<Vec<PendingEdit>> {
+        if let [(offset, bytes)] = group.writes[..] {
+            return Ok(vec![PendingEdit::Write {
+                offset,
+                bytes: bytes.to_vec(),
+            }]);
         }
-        let ends = group.writes.iter().map(|(o, b)| o + b.len() as u64);
-        let start = group.writes.iter().map(|(o, _)| *o).min().unwrap_or(0);
-        let end = ends.max().unwrap_or(0);
-        let len = usize::try_from(end - start)
-            .map_err(|_| Error::new(ErrorKind::InvalidArgument, "merged writes too large"))?;
-        let mut merged = match self.read_manifest_slice(m, start, len) {
-            Ok(bytes) => bytes,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::Corrupt | ErrorKind::Io | ErrorKind::Unavailable
-                ) =>
+        let written: Vec<(u64, u64)> = touching(&group.writes)
+            .iter()
+            .filter_map(|parts| range_of(parts))
+            .collect();
+        let mut chunks = Vec::new();
+        for ext in &m.extents {
+            let end = ext
+                .end()
+                .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
+            // Nothing is left of what the writes cover completely, so it is neither read nor a border.
+            if end > group.start
+                && ext.file_offset < group.end
+                && ext.chunk_ref().is_some()
+                && !group.covers(&written, ext.file_offset, end)
             {
-                return Ok(None);
+                let plain = self.read_extent_for_carve(m.inode, m.domain_id, ext)?;
+                chunks.push((ext.file_offset, end, plain));
             }
-            Err(e) => return Err(e),
-        };
-        merged.resize(len, 0);
-        for (offset, bytes) in &group.writes {
-            let dst = usize::try_from(offset - start)
-                .ok()
-                .and_then(|at| merged.get_mut(at..at.checked_add(bytes.len())?))
-                .ok_or_else(|| Error::new(ErrorKind::Corrupt, "write outside its group"))?;
-            dst.copy_from_slice(bytes);
         }
-        Ok(Some(PendingEdit::Write {
-            offset: start,
-            bytes: merged,
-        }))
+        let mut edits = Vec::new();
+        let mut from = group.start;
+        for (start, end, _) in chunks.iter().filter(|c| c.2.is_none()) {
+            edits.extend(merge_parts(&group.within(from, *start), &chunks)?);
+            for joined in touching(&group.within(*start, *end)) {
+                edits.extend(merge_parts(&joined, &chunks)?);
+            }
+            from = *end;
+        }
+        edits.extend(merge_parts(&group.within(from, group.end), &chunks)?);
+        Ok(edits)
     }
 
     fn encode_manifest_for_kv(&self, ino: InodeId, manifest: &Manifest) -> Result<Vec<u8>> {
@@ -926,7 +938,31 @@ struct WriteGroup<'a> {
     writes: Vec<(u64, &'a [u8])>,
 }
 
-impl WriteGroup<'_> {
+impl<'a> WriteGroup<'a> {
+    /// The parts of the writes inside `[from, to)`, in log order.
+    fn within(&self, from: u64, to: u64) -> Vec<Part<'a>> {
+        let cut = |&(offset, bytes): &Part<'a>| {
+            let end = offset.checked_add(bytes.len() as u64)?;
+            let start = offset.max(from);
+            let first = usize::try_from(start.checked_sub(offset)?).ok()?;
+            let after = usize::try_from(end.min(to).checked_sub(offset)?).ok()?;
+            let part = bytes.get(first..after).filter(|p| !p.is_empty())?;
+            Some((start, part))
+        };
+        self.writes.iter().filter_map(cut).collect()
+    }
+
+    /// Whether `written`, the sorted separate ranges of the writes, has all of `[from, to)` that
+    /// lies inside the group.
+    fn covers(&self, written: &[(u64, u64)], from: u64, to: u64) -> bool {
+        let (from, to) = (from.max(self.start), to.min(self.end));
+        let after = written.partition_point(|(start, _)| *start <= from);
+        after
+            .checked_sub(1)
+            .and_then(|i| written.get(i))
+            .is_some_and(|(_, end)| *end >= to)
+    }
+
     /// Cuts a group that is too long for one buffer at every [`MAX_MERGE`] bytes of the file. The
     /// parts write different bytes, so their order does not matter, and a chunk is made again at
     /// most once per part that touches it, however many writes there are.
@@ -956,6 +992,78 @@ impl WriteGroup<'_> {
         }
         parts.into_values().collect()
     }
+}
+
+/// Written bytes and their offset in the file.
+type Part<'a> = (u64, &'a [u8]);
+
+/// What is known of a chunk under a group of writes: its range in the file and its bytes, if it
+/// can be read.
+type ChunkBytes = (u64, u64, Option<Vec<u8>>);
+
+/// Splits the parts into sets that cover one range each without a gap, keeping the log order.
+fn touching<'a>(parts: &[Part<'a>]) -> Vec<Vec<Part<'a>>> {
+    let mut sorted: Vec<(usize, Part<'a>)> = parts.iter().copied().enumerate().collect();
+    sorted.sort_by_key(|(_, (offset, _))| *offset);
+    let mut sets: Vec<Vec<(usize, Part<'a>)>> = Vec::new();
+    let mut covered = 0;
+    for part in sorted {
+        let (offset, bytes) = part.1;
+        match sets.last_mut() {
+            Some(set) if offset <= covered => set.push(part),
+            _ => sets.push(vec![part]),
+        }
+        covered = covered.max(offset + bytes.len() as u64);
+    }
+    for set in &mut sets {
+        set.sort_by_key(|(place, _)| *place);
+    }
+    sets.into_iter()
+        .map(|set| set.into_iter().map(|(_, part)| part).collect())
+        .collect()
+}
+
+/// The range from the first to the last byte of the parts.
+fn range_of(parts: &[Part<'_>]) -> Option<(u64, u64)> {
+    let start = parts.iter().map(|(o, _)| *o).min()?;
+    let end = parts.iter().map(|(o, b)| o + b.len() as u64).max()?;
+    Some((start, end))
+}
+
+/// One write with the effect of all `parts`, given in log order. Bytes between them come from
+/// `chunks`, which must all be readable there, and are zero in holes.
+fn merge_parts(parts: &[Part<'_>], chunks: &[ChunkBytes]) -> Result<Option<PendingEdit>> {
+    let outside = || Error::new(ErrorKind::Corrupt, "merged bytes outside their range");
+    let Some((start, end)) = range_of(parts) else {
+        return Ok(None);
+    };
+    let mut merged = vec![0u8; usize::try_from(end - start).map_err(|_| outside())?];
+    let mut put = |offset: u64, bytes: &[u8]| {
+        let at = usize::try_from(offset.checked_sub(start)?).ok()?;
+        merged
+            .get_mut(at..at.checked_add(bytes.len())?)?
+            .copy_from_slice(bytes);
+        Some(())
+    };
+    for (offset, _, plain) in chunks {
+        let Some(plain) = plain else { continue };
+        let first = usize::try_from(start.saturating_sub(*offset)).map_err(|_| outside())?;
+        let after = usize::try_from(end.saturating_sub(*offset)).map_err(|_| outside())?;
+        // Nothing for a chunk that lies outside.
+        if let Some(part) = plain
+            .get(first..after.min(plain.len()))
+            .filter(|p| !p.is_empty())
+        {
+            put(offset + first as u64, part).ok_or_else(outside)?;
+        }
+    }
+    for (offset, bytes) in parts {
+        put(*offset, bytes).ok_or_else(outside)?;
+    }
+    Ok(Some(PendingEdit::Write {
+        offset: start,
+        bytes: merged,
+    }))
 }
 
 /// A write as `(place in the log, offset, bytes)`.
@@ -1038,6 +1146,23 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         for (ino, raw) in manifests {
             let m = self.open_manifest(ino, &raw)?;
             st.committed.insert(ino, m);
+        }
+        Ok(())
+    }
+
+    fn check_edit(&self, id: InodeId, size: u64) -> Result<()> {
+        let st = self.lock()?;
+        // As of the last checkpoint, without what a truncate cut off since. The edits since then can
+        // take the file over the limit. That is harmless, a manifest of any size can be stored.
+        let extents = st
+            .committed
+            .get(&id)
+            .map_or(0, |m| m.extents.partition_point(|e| e.file_offset < size));
+        if extents >= self.max_extents {
+            return Err(Error::new(
+                ErrorKind::FileTooLarge,
+                "file is stored in too many pieces to take more edits",
+            ));
         }
         Ok(())
     }
@@ -1185,6 +1310,10 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {
         self.remote.clone()
+    }
+
+    fn key_context(&self) -> Option<&Arc<DatasetCrypto>> {
+        self.crypto.as_ref()
     }
 
     fn dataset_id(&self) -> Option<DatasetId> {
@@ -1598,6 +1727,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             if let Err(e) = self.apply_edits_to_manifest(&mut m, edits, &mut pin_guards) {
                 staged_res = Err(e);
             }
+            if staged_res.is_ok() {
+                staged_res = m.finish();
+            }
             if staged_res.is_err() {
                 break;
             }
@@ -1697,11 +1829,6 @@ fn chunk_addresses(m: &Manifest) -> impl Iterator<Item = nerofs_core::id::ChunkA
     m.extents
         .iter()
         .filter_map(|ext| ext.chunk_ref().map(|c| c.address))
-}
-
-/// Helper used by `vfs::recovery` to decode an `M` prefix key (`M ‖ ino ‖ offset`).
-pub(crate) fn decode_manifest_kv_key(key: &[u8]) -> Result<(InodeId, u64)> {
-    parse_manifest_key(key)
 }
 
 fn drained_to_meta(p: DrainedPack) -> RemotePackMeta {

@@ -405,9 +405,9 @@ before implementation starts, and record the answer in `DECISIONS.md` through th
   fixed there; whichever package lands first carries the fix, since repair depends on it.
 - **WP-2.5a (quotas):** no effect. Slices keep logical size unchanged.
 - **WP-2.5d (erase):** a kind-2 slice refers to a chunk that must also become unreadable on erase.
-- **Backlog, not fixed here:** `MAX_MANIFEST_EXTENTS` is 2^20, but `MAX_VALUE` is 16 MiB and a chunk
-  extent takes 81 bytes. By arithmetic a manifest above about 207 000 extents cannot be stored, and the
-  checkpoint would fail the dataset. The integrator should log this.
+- **Fixed elsewhere:** a manifest above `MAX_VALUE` (16 MiB, about 207 000 chunk extents) could not be
+  stored, and the checkpoint failed the dataset. It is now stored in pieces, `M ‖ ino ‖ offset`: see
+  `reports/reviews/manifest-size-g2.md`. A scrub must join the pieces before it checks a manifest.
 
 ## 15. Risks
 

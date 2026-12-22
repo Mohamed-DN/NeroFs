@@ -205,8 +205,8 @@ impl<E: MetadataEngine> Harness<E> {
         let growth = {
             let r = self.engine.read().unwrap();
             let set = load(&r);
-            let growth = restore_growth(&r, &set, id, false).unwrap();
-            assert!(restore_growth(&r, &set, id, true).unwrap() >= growth);
+            let growth = restore_growth(&r, &set, id, false).unwrap().total();
+            assert!(restore_growth(&r, &set, id, true).unwrap().total() >= growth);
             growth
         };
         let before = self.size();

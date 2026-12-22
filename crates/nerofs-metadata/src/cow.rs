@@ -29,7 +29,7 @@ use nerofs_core::id::Lsn;
 use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::engine::{Commit, Entry, MAX_KEY, MAX_VALUE, ReadTxn, WriteTxn, bounds_valid};
-use crate::schema::{PREFIX_SNAPSHOT, corrupt, snapshot_key};
+use crate::schema::{PREFIX_MANIFEST, PREFIX_SNAPSHOT, corrupt, snapshot_key};
 use crate::snapshot::{
     PREFIX_PRESERVED, PROTECTED_PREFIXES, SnapshotKey, SnapshotRecord, SnapshotState,
     decode_preserved, encode_preserved, is_protected_prefix, parse_any_snapshot_key,
@@ -240,6 +240,35 @@ impl SnapshotSet {
     }
 }
 
+/// Bytes that rows add to the engine, by how they are stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Growth {
+    /// Rows that share a page: free pages anywhere in the engine will do for them.
+    pub small: u64,
+    /// Rows that need several pages in one piece.
+    pub large: u64,
+}
+
+impl Growth {
+    /// Rows above this need several pages of 4 KiB, with some room for the page itself.
+    const LARGE_ROW: u64 = 4096 - 512;
+
+    /// Adds one row.
+    pub const fn add(&mut self, row: u64) {
+        if row > Self::LARGE_ROW {
+            self.large = self.large.saturating_add(row);
+        } else {
+            self.small = self.small.saturating_add(row);
+        }
+    }
+
+    /// All bytes.
+    #[must_use]
+    pub const fn total(self) -> u64 {
+        self.small.saturating_add(self.large)
+    }
+}
+
 /// Size of the preserved row of `key` with an old value of `value` bytes.
 fn row_bytes(key: &[u8], value: usize) -> u64 {
     (key.len() + PRESERVED_KEY_OVERHEAD + 1 + value) as u64
@@ -425,7 +454,12 @@ pub fn check_preserved_since<R: ReadTxn>(r: &R, id: u64) -> Result<()> {
 ///
 /// Engine errors; [`ErrorKind::NotFound`] or [`ErrorKind::Stale`] if the snapshot is not live;
 /// [`ErrorKind::Corrupt`] for a malformed row.
-pub fn restore_growth<R: ReadTxn>(r: &R, set: &SnapshotSet, id: u64, safety: bool) -> Result<u64> {
+pub fn restore_growth<R: ReadTxn>(
+    r: &R,
+    set: &SnapshotSet,
+    id: u64,
+    safety: bool,
+) -> Result<Growth> {
     let snapshot = set.live(id)?;
     let mut then = set.clone();
     if safety {
@@ -435,7 +469,7 @@ pub fn restore_growth<R: ReadTxn>(r: &R, set: &SnapshotSet, id: u64, safety: boo
             state: SnapshotState::Live,
         });
     }
-    let mut total = 0u64;
+    let mut total = Growth::default();
     // Rows of inodes that did not exist yet are deleted.
     for prefix in PROTECTED_PREFIXES {
         let mut start = vec![prefix];
@@ -445,7 +479,7 @@ pub fn restore_growth<R: ReadTxn>(r: &R, set: &SnapshotSet, id: u64, safety: boo
         loop {
             let rows = r.range(as_slice(&from), Bound::Excluded(&end[..]), FETCH_ROWS)?;
             for (key, _) in &rows {
-                total = total.saturating_add(then.copy_bytes(r, key)?);
+                total.add(then.copy_bytes(r, key)?);
             }
             let Some((last, _)) = rows.into_iter().next_back() else {
                 break;
@@ -466,9 +500,9 @@ pub fn restore_growth<R: ReadTxn>(r: &R, set: &SnapshotSet, id: u64, safety: boo
             })?;
             if !seen {
                 if let Some(old) = decode_preserved(raw)? {
-                    total = total.saturating_add(row_bytes(original, old.len()));
+                    total.add(row_bytes(original, old.len()));
                 }
-                total = total.saturating_add(then.copy_bytes(r, original)?);
+                total.add(then.copy_bytes(r, original)?);
             }
         }
         let Some((last, _)) = rows.into_iter().next_back() else {
@@ -548,7 +582,16 @@ impl<'a, R: ReadTxn> SnapRead<'a, R> {
     ///
     /// [`ErrorKind::NotFound`] for an unknown id, [`ErrorKind::Stale`] for a deleted snapshot.
     pub fn new(inner: &'a R, set: &SnapshotSet, id: u64) -> Result<Self> {
-        let epoch = set.live(id)?;
+        set.live(id)?;
+        Self::at(inner, set, id)
+    }
+
+    /// As [`Self::new`], also for a deleted snapshot. Cleanup takes rows away from it, but those of one
+    /// file's manifest all at once: while one is left, the whole manifest is right.
+    pub(crate) fn at(inner: &'a R, set: &SnapshotSet, id: u64) -> Result<Self> {
+        let epoch = *set
+            .get(id)
+            .ok_or_else(|| corrupt("preserved row of an unknown snapshot"))?;
         Ok(Self {
             inner,
             epochs: set.since(id).to_vec(),
@@ -664,14 +707,51 @@ pub struct CleanupStep {
     pub moved: usize,
     /// Rows no snapshot needs any more.
     pub dropped: usize,
-    /// Rows above [`StepLimit::largest_move`], left in place. The snapshot stays until they can move.
+    /// Rows above [`StepLimit::largest_move`], alone or with the others of a manifest, left in place. The
+    /// snapshot stays until they can move.
     pub too_large: usize,
     /// The snapshot has no rows left, and its `S` rows are deleted in this transaction.
     pub finished: bool,
 }
 
+/// The preserved rows of snapshot `id` from `from` on that a cleanup takes together: all manifest rows
+/// of one file, else one row. At least one unit unless there are no rows left.
+fn cleanup_units<R: ReadTxn>(r: &R, id: u64, from: &Bound<Vec<u8>>) -> Result<Vec<Vec<Entry>>> {
+    let end = epoch_end(id);
+    let rows = r.range(as_slice(from), as_slice(&end), FETCH_ROWS)?;
+    let file_of = |key: &[u8]| -> Result<Option<u64>> {
+        let (_, original) = parse_preserved_key(key)?;
+        Ok(protected_inode(original).filter(|_| original.first() == Some(&PREFIX_MANIFEST)))
+    };
+    let mut units: Vec<Vec<Entry>> = Vec::new();
+    let mut last = None;
+    for row in rows {
+        let file = file_of(&row.0)?;
+        match units.last_mut() {
+            Some(unit) if file.is_some() && file == last => unit.push(row),
+            _ => units.push(vec![row]),
+        }
+        last = file;
+    }
+    // More pieces of the last file may follow, so it waits for the next call or is read whole.
+    if let Some(ino) = last
+        && let Some(cut) = units.pop()
+        && units.is_empty()
+    {
+        let (Some((first, _)), Some(next)) = (cut.first(), ino.checked_add(1)) else {
+            return Err(corrupt("preserved manifest row without a file"));
+        };
+        let mut after = vec![PREFIX_MANIFEST];
+        after.extend_from_slice(&next.to_be_bytes());
+        let after = preserved_key(id, &after);
+        units.push(r.range(Bound::Included(first), Bound::Excluded(&after), usize::MAX)?);
+    }
+    Ok(units)
+}
+
 /// Applies the delete rule to rows of the deleted snapshot `id`, up to `limit`. Not journaled: any
-/// prefix of steps leaves a valid state, so a step lost in a crash is simply repeated.
+/// prefix of steps leaves a valid state, so a step lost in a crash is simply repeated. The manifest rows
+/// of one file go in one step, see [`crate::manifest`].
 ///
 /// `set` must be the snapshots stored in `w`; when the step is `finished`, `id` has left them.
 ///
@@ -694,14 +774,13 @@ pub fn cleanup_step<W: WriteTxn>(
         return Err(invalid("cleanup needs a deleted snapshot and a row budget"));
     }
     let previous = set.predecessor(id).copied();
-    let end = epoch_end(id);
     // Rows before `from` are gone already; not reading over them again keeps a step linear.
     let mut from = Bound::Included(preserved_key(id, &[]));
     let mut step = CleanupStep::default();
     let mut bytes = 0usize;
     'step: loop {
-        let rows = w.range(as_slice(&from), as_slice(&end), FETCH_ROWS)?;
-        if rows.is_empty() {
+        let units = cleanup_units(w, id, &from)?;
+        if units.is_empty() {
             if step.too_large > 0 {
                 break;
             }
@@ -709,31 +788,46 @@ pub fn cleanup_step<W: WriteTxn>(
             step.finished = true;
             break;
         }
-        for (key, raw) in rows {
-            if step.moved + step.dropped == limit.rows || bytes >= limit.bytes {
+        for unit in units {
+            if step.moved + step.dropped >= limit.rows || bytes >= limit.bytes {
                 break 'step;
             }
-            let (_, original) = parse_preserved_key(&key)?;
-            let ino = protected_inode(original)
-                .ok_or_else(|| corrupt("preserved row of an unprotected key"))?;
-            let target = previous
-                .filter(|p| ino < p.alloc_next)
-                .map(|p| preserved_key(p.id, original));
-            match target {
-                Some(target) if w.get(&target)?.is_none() => {
-                    if raw.len() > limit.largest_move {
-                        step.too_large += 1;
-                        from = Bound::Excluded(key);
-                        continue;
+            // Where each row goes, `None` for those no snapshot needs.
+            let mut targets = Vec::with_capacity(unit.len());
+            let mut moving = 0usize;
+            for (key, raw) in &unit {
+                let (_, original) = parse_preserved_key(key)?;
+                let ino = protected_inode(original)
+                    .ok_or_else(|| corrupt("preserved row of an unprotected key"))?;
+                let mut target = previous
+                    .filter(|p| ino < p.alloc_next)
+                    .map(|p| preserved_key(p.id, original));
+                if let Some(key) = &target {
+                    if w.get(key)?.is_some() {
+                        target = None;
+                    } else {
+                        moving = moving.saturating_add(raw.len());
                     }
+                }
+                targets.push(target);
+            }
+            if let Some((last, _)) = unit.last() {
+                from = Bound::Excluded(last.clone());
+            }
+            if moving > limit.largest_move {
+                step.too_large += unit.len();
+                continue;
+            }
+            for ((key, raw), target) in unit.into_iter().zip(targets) {
+                if let Some(target) = target {
                     w.put(&target, &raw)?;
                     step.moved += 1;
+                } else {
+                    step.dropped += 1;
                 }
-                _ => step.dropped += 1,
+                w.delete(&key)?;
+                bytes = bytes.saturating_add(raw.len());
             }
-            w.delete(&key)?;
-            bytes = bytes.saturating_add(raw.len());
-            from = Bound::Excluded(key);
         }
     }
     Ok(step)

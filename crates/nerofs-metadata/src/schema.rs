@@ -45,19 +45,20 @@ pub use crate::quota::{
 };
 pub use crate::schema_crypto::{
     DEDUP_KEY_LEN, DOMAIN_KEY_LEN, DOMAIN_RECORD_LEN, DomainKind, DomainRecord, DomainState,
-    ENCRYPTED_DIRENT_KEY_LEN, EncryptedCookieEntry, EncryptedDirent, MAX_XATTR_NAME_LEN,
+    ENCRYPTED_DIRENT_KEY_LEN, EncryptedCookieEntry, EncryptedDirent, KeyRange, MAX_XATTR_NAME_LEN,
     MAX_XATTR_TOTAL_PER_INODE, MAX_XATTR_VALUE_LEN, META_AEAD_AES256_GCM, NAME_PAD_BUCKET,
     NFDV_HEADER_LEN, NFDV_MAGIC, NFDV_VERSION, NFMV_HEADER_LEN, NFMV_MAGIC, NFMV_VERSION,
     NameBinding, PREFIX_ACL, PREFIX_CASEFOLD, PREFIX_DEDUP, PREFIX_DOMAIN, PREFIX_MANIFEST,
     PREFIX_PROTOCOL, PREFIX_QUOTA, PREFIX_SNAPSHOT, PREFIX_XATTR, XattrNamespace, XattrValue,
     acl_key, all_casefold_range, canonical_xattr_name, casefold_key, casefold_range,
-    dedup_domain_range, dedup_key, domain_key, domain_range, encrypted_casefold_key,
-    encrypted_dirent_key, encrypted_xattr_key, manifest_key, manifest_range, open_domain_name,
-    open_domain_symlink, open_domain_xattr, open_meta_value, parse_acl_key, parse_casefold_key,
-    parse_dedup_key, parse_domain_key, parse_encrypted_dirent_key, parse_manifest_key,
-    parse_protocol_key, parse_quota_key, parse_snapshot_key, parse_xattr_key, protocol_key,
-    quota_key, seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
-    snapshot_key, validate_nfdv_header, xattr_key, xattr_range, xattr_row_charge,
+    dedup_domain_range, dedup_key, directory_ranges, domain_key, domain_range,
+    encrypted_casefold_key, encrypted_dirent_key, encrypted_xattr_key, manifest_key,
+    manifest_range, open_domain_name, open_domain_symlink, open_domain_xattr, open_meta_value,
+    parse_acl_key, parse_casefold_key, parse_dedup_key, parse_domain_key,
+    parse_encrypted_dirent_key, parse_manifest_key, parse_protocol_key, parse_quota_key,
+    parse_snapshot_key, parse_xattr_key, protocol_key, quota_key, seal_domain_name,
+    seal_domain_symlink, seal_domain_xattr, seal_meta_value, snapshot_key, validate_nfdv_header,
+    xattr_key, xattr_range, xattr_row_charge,
 };
 use crate::snapshot::RO_COMPAT_SNAPSHOTS;
 
@@ -96,6 +97,10 @@ pub const INCOMPAT_ACL: u64 = 1 << 3;
 /// `incompat` bit 4: every inode change also updates the usage rows under `Q` (`WP-2.5a`). An
 /// older binary would change inodes without counting them.
 pub const INCOMPAT_QUOTA: u64 = 1 << 4;
+/// `incompat` bit 5: the dataset has or had erase ledger rows `L` (`WP-2.5d`, ADR-0014 D7). It is set
+/// in the transaction that stores the first one: a binary that does not know erase domains would
+/// show erased data as damage. Bit 4 is taken by the quotas of `WP-2.5a`.
+pub const INCOMPAT_ERASE_DOMAINS: u64 = 1 << 5;
 
 /// What this binary understands of the schema stamp (`F`).
 pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
@@ -106,7 +111,8 @@ pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
         | INCOMPAT_NAMES_ENCRYPTED
         | INCOMPAT_CASEFOLD_INDEX
         | INCOMPAT_ACL
-        | INCOMPAT_QUOTA,
+        | INCOMPAT_QUOTA
+        | INCOMPAT_ERASE_DOMAINS,
 };
 
 /// Longest entry name in bytes (PC-3).
@@ -1545,12 +1551,14 @@ mod tests {
                 | INCOMPAT_CASEFOLD_INDEX
                 | INCOMPAT_ACL
                 | INCOMPAT_QUOTA
+                | INCOMPAT_ERASE_DOMAINS
         );
         assert_eq!(INCOMPAT_ENCRYPTED_META, 1);
         assert_eq!(INCOMPAT_NAMES_ENCRYPTED, 2);
         assert_eq!(INCOMPAT_CASEFOLD_INDEX, 4);
         assert_eq!(INCOMPAT_ACL, 8);
         assert_eq!(INCOMPAT_QUOTA, 16);
+        assert_eq!(INCOMPAT_ERASE_DOMAINS, 32);
     }
 
     #[test]

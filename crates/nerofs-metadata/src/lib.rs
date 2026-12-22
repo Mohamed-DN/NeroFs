@@ -13,6 +13,7 @@ pub mod batch;
 pub mod cow;
 pub mod engine;
 pub mod erase;
+pub mod manifest;
 pub mod profile;
 pub mod quota;
 pub mod redb_engine;

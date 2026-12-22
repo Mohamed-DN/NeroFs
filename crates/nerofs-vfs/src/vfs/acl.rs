@@ -14,7 +14,7 @@ use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{FileType, InodeRecord, Mode, acl_key, orphan_key};
 
 use super::ops::{bump, stale};
-use super::overlay::{get_acl, get_inode};
+use super::overlay::{get_acl, live_inode};
 use super::{Attr, Vfs, perm};
 use crate::data::DataStore;
 use crate::record::{DeleteAcl, Record, SetAcl};
@@ -91,7 +91,7 @@ where
             let lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();
             let inode = self.with_view(|v| {
-                let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+                let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
                 if inode.nlink == 0 || v.get(&orphan_key(ino))?.is_some() {
                     return Err(stale(ino));
                 }

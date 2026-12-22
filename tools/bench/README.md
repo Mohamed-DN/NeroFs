@@ -87,8 +87,8 @@ tools/bench/scrub.sh ./bench-results/phase2                # before committing r
 
 `run` works only inside `nerofs-bench/` on the three store disks. It stops with exit code 10 before a
 job that would not fit in `--window-min` (default 130); the same command continues later. It
-refuses a busy machine, a rebuilt binary, another commit or another profile in the same `--out`.
-The groups `drain` and `key-roll` need lab servers: `NEROFS_LAB_S3_ENDPOINT`, `_BUCKET`,
+refuses a busy machine (`--max-busy-cores`), a rebuilt binary, another commit or another profile in the same `--out`.
+The groups `drain` and `key-roll-openbao` need lab servers: `NEROFS_LAB_S3_ENDPOINT`, `_BUCKET`,
 `_ACCESS_KEY`, `_SECRET_KEY` and `NEROFS_LAB_BAO_ADDR`, `NEROFS_LAB_BAO_TOKEN`; use `--group` to run
 the others without them. The scheduler and the report have tests
 (`python3 -m unittest discover -s tools/bench -p 'test_*.py'`).

@@ -35,6 +35,7 @@ use nerofs_storage::object::gc::GcPolicy;
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
 use super::crash::{Countdown, CrashDir, CrashEngine, Io};
+use super::object::{ObjStack, ObjVfs, manifest_at_the_limit};
 use super::{DATASET, clock, dyn_clock, env_count, kind, manual_options, root, who};
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataStore, MAX_IO};
@@ -442,7 +443,7 @@ fn random_change(v: &SnapVfs, rng: &mut SeededRng) {
     }
 }
 
-fn gc_now() -> GcPolicy {
+pub(super) fn gc_now() -> GcPolicy {
     GcPolicy {
         grace_period: Duration::ZERO,
         compaction_dead_ratio_pct: 40,
@@ -1600,5 +1601,105 @@ fn deleting_a_snapshot_frees_a_full_tier() {
         write(&v, f, 0, &noise(&mut rng, 20_000));
         v.sync().unwrap();
         assert_eq!(view_state(&v, want[0].0), want[0].1);
+    }
+}
+
+/// Three bytes of a file, and its size.
+type Look = ([Vec<u8>; 3], u64);
+
+/// A file in so many pieces that its manifest needs two metadata rows: snapshots keep, show, move,
+/// check and restore both together.
+#[test]
+fn a_manifest_in_two_rows_is_kept_whole() {
+    for crypto in [None, Some(make_crypto(0x25C_2001))] {
+        let ctx = format!("encrypted={}", crypto.is_some());
+        let s = ObjStack::new(64 << 20, ChunkPolicy::TestSmallFastCdc);
+        let (f, step, size) = manifest_at_the_limit(&s, crypto.as_ref());
+        let open = || s.open_with_data(crypto.clone(), u64::MAX).unwrap().0;
+        let write = |v: &ObjVfs, at: u64, data: &[u8]| {
+            v.write(&root(), f, at, data, Durability::LocalDurable)
+                .unwrap();
+            v.sync().unwrap();
+            v.checkpoint().unwrap();
+        };
+        let fill = |v: &ObjVfs, holes: std::ops::Range<u64>| {
+            for i in holes {
+                write(v, i * step - 1, b"x");
+            }
+        };
+        let rows = |prefix: u8| {
+            let r = s.engine.read().unwrap();
+            let end = [prefix + 1];
+            let rows = r.range(Bound::Included(&[prefix]), Bound::Excluded(&end), 99);
+            rows.unwrap()
+                .into_iter()
+                .filter(|(k, _)| k[0] == b'M' || k[9] == b'M')
+                .count()
+        };
+        // The byte before the 2nd, 13th and 14th piece, and the size.
+        let look = |read: &dyn Fn(u64) -> Vec<u8>| [1, 12, 13].map(|i| read(i * step - 1));
+        let live = |v: &ObjVfs| {
+            let read = |at| v.read(&root(), f, at, 1).unwrap();
+            (look(&read), v.getattr(f).unwrap().size)
+        };
+        let shown = |v: &ObjVfs, id: u64| {
+            let view = v.snapshot_view(id).unwrap();
+            let read = |at| view.read(&root(), f, at, 1).unwrap();
+            (look(&read), view.getattr(f).unwrap().size)
+        };
+        let check_all = |v: &ObjVfs, want: &[(u64, &Look)]| {
+            v.run_gc(&gc_now()).unwrap();
+            for (id, state) in want {
+                assert_eq!(&shown(v, *id), *state, "{ctx}: snapshot {id}");
+                let report = v.verify_snapshot(*id, false).unwrap();
+                assert!(report.is_clean(), "{ctx}: snapshot {id}");
+            }
+            v.snapshot_space().unwrap();
+        };
+
+        let v = open();
+        fill(&v, 1..13);
+        assert_eq!(rows(b'M'), 2, "{ctx}");
+        let long = live(&v);
+        assert_eq!(long.0, [b"x".to_vec(), b"x".to_vec(), vec![0]], "{ctx}");
+        let older = v.create_snapshot("older").unwrap().snapshot_id;
+        let newer = v.create_snapshot("newer").unwrap().snapshot_id;
+        v.seal_snapshot(newer).unwrap();
+        fill(&v, 13..14);
+        assert_eq!((rows(b'M'), rows(b'H')), (2, 2), "{ctx}");
+        check_all(&v, &[(older, &long), (newer, &long)]);
+
+        // The newer one goes, and the older one takes both rows over.
+        v.delete_snapshot(newer).unwrap();
+        v.finish_snapshot_cleanup().unwrap();
+        assert_eq!(rows(b'H'), 2, "{ctx}");
+        check_all(&v, &[(older, &long)]);
+
+        // Now the live manifest fits one row, and a restore brings two back.
+        let attr = SetAttr {
+            size: Some(step),
+            ..SetAttr::default()
+        };
+        v.setattr(&root(), f, attr).unwrap();
+        v.checkpoint().unwrap();
+        assert_eq!(rows(b'M'), 1, "{ctx}");
+        let read = |v: &ObjVfs| v.read(&root(), f, 0, step as u32).unwrap();
+        let short = read(&v);
+        let done = v.restore_snapshot(older, RestoreOptions::default());
+        let safety = done.unwrap().safety_snapshot.unwrap();
+        let v = open();
+        assert_eq!(rows(b'M'), 2, "{ctx}");
+        assert_eq!(live(&v), long, "{ctx}");
+        check_all(&v, &[(older, &long)]);
+        assert_eq!(size, long.1);
+
+        // And back again.
+        v.restore_snapshot(safety, RestoreOptions::default())
+            .unwrap();
+        let v = open();
+        assert_eq!(rows(b'M'), 1, "{ctx}");
+        assert_eq!((read(&v), v.getattr(f).unwrap().size), (short, step));
+        check_all(&v, &[(older, &long)]);
+        v.close().unwrap();
     }
 }

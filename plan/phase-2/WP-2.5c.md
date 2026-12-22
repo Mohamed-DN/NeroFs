@@ -99,8 +99,12 @@ key. A unit test greps the crate for `begin_write`-style calls outside an allow-
 against new unwrapped writers.
 
 `MAX_KEY` (4 096) leaves room for the 9 added bytes. A protected value may have at most
-`MAX_VALUE − 1` bytes: check it at the original `put`, so that preserving cannot fail later. (A row of exactly
-`MAX_VALUE` bytes written by an older binary would make its next change fail, never lose data.)
+`MAX_VALUE − 1` bytes, which is 16 MiB: check it at the original `put`, so that preserving cannot fail later.
+
+A manifest above 16 MiB is stored in several rows. A checkpoint writes all of them, but a snapshot may
+hold only some: a restore does not touch a row that is right already. The manifest of a snapshot is
+therefore always read through its view (`nerofs-metadata/src/manifest.rs`), and a cleanup moves the
+manifest rows of one file in one step or not at all.
 
 ## 3. Snapshot id, create and the journal
 
@@ -369,7 +373,7 @@ refused at the mutation rather than carried into the epoch bits.
 
 **GC mark set.** Under the lock order already in `vfs/gc.rs`, after the forced checkpoint:
 
-`mark = chunks of live manifests ∪ chunks of every manifest in an H‖*‖M‖* row ∪ existing holds`
+`mark = chunks of live manifests ∪ chunks of every manifest with an H‖*‖M‖* row ∪ existing holds`
 
 - `for_each_preserved` walks the `H` rows themselves, not the `S` records. `H` rows count in **every** state, `Deleting` too, until the row itself is gone.
 - The metadata engine is the source of truth, read at every pass. Do not use the in-memory
@@ -433,8 +437,11 @@ which is what ADR-0014 requires. WP-2.5d has to add:
 6. ADR-0014 D9 rows for what stays: snapshot names and times, `H` keys (tree shape in the past), and
    the domain root's own name in snapshots of the parent domain.
 
-Until 2.5d lands, any `T` row in a state other than `Active` makes create and restore return
-`Unsupported`.
+**State.** Point 1 is implemented here, because a view must not show what is sealed. Points 2 to 6 come
+with the purge. Until then any `T` row in a state other than `Active` makes create and restore return
+`Unsupported`, also after the erase has ended; the chunks of an erased domain stay as long as a snapshot
+lists them, unreadable; and `verify_snapshot` checks that they are stored but does not open them. No
+configuration key offers snapshots or erase domains before that.
 
 **Hold fields (I-14).** This WP writes only `hold_mode` = 0. Every reader honours other values already:
 delete and purge refuse any hold. An unknown mode is a decode error, so it fails closed. Phase 6 adds
@@ -564,8 +571,7 @@ resumed restore; `restore_epoch` missing from `change`; overlay consulted by the
 |---|---|
 | A new code path writes protected rows without `CowTxn` | One wrapper, the guard test of §2.3, mutant in §12.3, G2 focus |
 | Create stalls writers while the overlay is flushed | Bounded by `max_pending_bytes`; measured; a two-phase create would weaken §3 |
-| Large manifests are copied once per file and snapshot | Measured; chunked manifests are a separate format change |
-| A manifest above about 207 000 chunk extents exceeds `MAX_VALUE` although `MAX_MANIFEST_EXTENTS` is 2^20 | Existing defect, listed as a follow-up in `WP-2.5b.md` §14; not solved here |
+| Large manifests are copied once per file and snapshot, in all their pieces | To be measured in WP-2.6; a manifest that changes in part is a separate format change |
 | The metadata device fills up | Changes that copy a row and restores that may not fit return `NoSpace`, see §4. Near full, a client can therefore fail to delete a file while a snapshot exists; the user guide must say so when a protocol or the server offers snapshots. Other programs filling the same device can still stop the dataset, as in WP-2.5a |
 | Looking for copies costs one engine read per changed row while a snapshot is live | Not measured; add it to WP-2.6 |
 | A damaged chunk that only a snapshot holds keeps remote durability on hold | Intended: `W` promises everything up to its LSN. Repairing the chunk or deleting the snapshot releases it |

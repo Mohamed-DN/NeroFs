@@ -24,7 +24,7 @@ use nerofs_metadata::schema::{
 use super::ops::{
     bump, check_data_file, corrupt, dir_inode, map_state_conflict, next_cookie, stale, touch_dir,
 };
-use super::overlay::{get_acl, get_inode, resolve_dirent};
+use super::overlay::{get_acl, live_inode, resolve_dirent};
 use super::{Attr, Vfs, perm};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
@@ -352,7 +352,7 @@ where
             let lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();
             let inode = self.with_view(|v| {
-                let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+                let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
                 if inode.nlink == 0 || v.get(&orphan_key(ino))?.is_some() {
                     return Err(stale(ino));
                 }
@@ -471,7 +471,7 @@ where
             let lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();
             let inode = self.with_view(|v| {
-                let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+                let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
                 if inode.nlink == 0 || v.get(&orphan_key(ino))?.is_some() {
                     return Err(stale(ino));
                 }
@@ -523,12 +523,13 @@ where
             let lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();
             let inode = self.with_view(|v| {
-                let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+                let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
                 check_data_file(&inode, "punch_hole")?;
                 let acl = get_acl(v, ino, crypto)?;
                 perm::require(p, &inode, acl.as_ref(), perm::W, "write permission denied")?;
                 Ok(inode)
             })?;
+            self.inner.data.check_edit(ino, inode.size)?;
             self.inner
                 .state
                 .check_io(
@@ -647,7 +648,7 @@ where
     pub fn allocated_ranges(&self, p: &Principal, ino: InodeId) -> Result<Vec<(u64, u64)>> {
         let crypto = self.inner.crypto.as_deref();
         let inode = self.with_view(|v| {
-            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             check_data_file(&inode, "allocated_ranges")?;
             let acl = get_acl(v, ino, crypto)?;
             perm::require(
@@ -698,7 +699,7 @@ where
         let _lock = self.lock_mutation()?;
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             check_data_file(&inode, "open")?;
             if inode.nlink == 0 || v.get(&orphan_key(ino))?.is_some() {
                 return Err(stale(ino));
@@ -765,20 +766,29 @@ where
                 let lock = self.begin()?;
                 // Re-check under `mutation` (valid lock order: mutation -> state leaf lock).
                 if self.inner.state.open_count(outcome.inode) == 0 {
-                    let is_orphan =
-                        self.with_view(|v| Ok(v.get(&orphan_key(outcome.inode))?.is_some()))?;
-                    if is_orphan {
+                    let crypto = self.inner.crypto.as_deref();
+                    let (is_orphan, live) = self.with_view(|v| {
+                        Ok((
+                            v.get(&orphan_key(outcome.inode))?.is_some(),
+                            live_inode(v, outcome.inode, crypto)?.is_some(),
+                        ))
+                    })?;
+                    let mut left_in_place = false;
+                    // No record may touch a sealed domain: its orphans go with the purge.
+                    if is_orphan && live {
                         match self.log(&lock, Record::ReclaimOrphan { id: outcome.inode }) {
-                            Ok(_) => reclaimed = true,
+                            Ok(_) => {}
                             // A snapshot keeps rows of the file and there is no room to copy them.
                             // The close stands; the next open of the dataset tries again.
                             Err(e) if e.kind() == ErrorKind::NoSpace => {
                                 tracing::warn!(inode = outcome.inode.get(), error = %e,
                                     "removed file left in place");
+                                left_in_place = true;
                             }
                             Err(e) => return Err(e),
                         }
                     }
+                    reclaimed = is_orphan && !left_in_place;
                 }
             }
             if reclaimed {

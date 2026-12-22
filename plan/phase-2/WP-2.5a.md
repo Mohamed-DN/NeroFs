@@ -7,8 +7,9 @@
 - Rules bound here: `PC-66`, `E5` (quota half), `TM-DS-01`, `T-C1`, `T-C2`, `T-P1`, `T-F1`,
   `ADR-0014` D5 (logical bytes) and D9 row 1 (quotas work without domain keys), `Q2-10`,
   `R-1.5-10`/OQ-5 (space admission)
-- Document status: **Draft**. Written against `main` `2b89d8f` (before WP-2.4c). Code references are
-  function names; confirm them after the WP-2.4c merge.
+- Document status: **Implemented**, lab run and merge pending. Written against `main` `2b89d8f`
+  (before WP-2.4c); §3.5, §5, §6 and §8 item 6 were corrected to the code. Review:
+  `reports/reviews/wp-2.5a-g2.md`; evidence: `reports/e5-snapshot-quota.md`.
 - **Owner decision (2026-12-22, project thread): option A of §2.1**, logical size charged to the
   owner, snapshot-held data excluded and reported apart. This is the owner agreement on charging
   rules that PHASE-2-PLAN asks of this brief. The detailed rules Q1–Q11 (§2.2) apply that choice and
@@ -152,19 +153,29 @@ any limit is set. Mutations wait for the scan; document this and measure it at 1
 
 ### 3.5 Space admission (OQ-5)
 
-Separate from accounting and active even when it is off. For a record with data bytes to store
-(`Write`), `Vfs::log` requires
-`data.space().avail_bytes >= pending_bytes + payload_len + min_free_bytes`, else `NoSpace` before
-the append. `pending_bytes` covers what is logged but not yet applied.
+Separate from accounting and active even when it is off. The draft checked the data plane only, for
+writes only. The review showed that journal and metadata can fill first, and that then the dataset
+does not open again. The rule is now (`vfs/admit.rs`, `STORAGE_ENGINE_DESIGN.md` §9):
+
+- Before a record is logged, journal, metadata and data must each have room for it and for everything
+  logged and not yet applied, in bytes and in file slots, and keep a reserve (1/16, at most 64 MiB and
+  1 024 slots per file system). Else `NoSpace`, before the append.
+- Removals and most attribute changes are never refused; they may use the reserve.
+- Before a refusal the backlog is applied and checkpointed and the journal retired, so the answer
+  rests on real figures.
+- Room inside the metadata file counts for small rows only, because large ones need it in one piece.
+  The file is compacted at open when its file system is nearly full.
+- Object plane: an overwrite counts the whole chunks it cuts. Data that was acknowledged is stored even
+  above the configured tier limit. Small writes are merged per chunk before they are stored.
 
 - `VfsOptions::space_admission: bool` (default `true`) and `min_free_bytes: u64` (default 0).
-- To avoid a host call per write, keep a credit from the last `space()` answer, subtract each
-  payload, and ask again when the credit is short or older than 1 s on `Clock::monotonic()`.
+- The host is asked again after 1 s on `Clock::monotonic()`, and for every change below 1 GiB.
 - Residual: other writers on the host file system can still take the space, so the sticky failure
   of R-1.5-10 stays as the last resort. In-place overwrites on a full Native File Mode disk are also
   refused; G2 should confirm that trade.
-- `vfs/tests/object.rs` expects the applier itself to fail with `NoSpace` on a 2 KiB tier: that test
-  sets `space_admission = false`, and a new test covers the admission path.
+- `object_local_tier_capacity_backpressure_nospace` asserted that a full tier refuses to open again.
+  `object_full_tier_refuses_writes_but_keeps_what_was_acknowledged` replaces it and asserts the
+  opposite.
 
 ## 4. Frozen wire layouts (all integers big-endian)
 
@@ -232,9 +243,11 @@ EngineEffect::{PutQuotaUsage, DeleteQuotaUsage, PutQuotaLimits, DeleteQuotaLimit
 // nerofs-vfs::vfs::quota: administrative calls, no Principal (as switch_profile)
 Vfs::set_quota_accounting(&self, on: bool) -> Result<()>
 Vfs::set_quota(&self, subject: QuotaSubject, limits: QuotaLimits) -> Result<()>
-Vfs::quota(&self, subject: QuotaSubject) -> Result<(QuotaUsage, QuotaLimits)>
-Vfs::list_quotas(&self, after: Option<QuotaSubject>, limit: u32)
-    -> Result<Vec<(QuotaSubject, QuotaUsage, QuotaLimits)>>                 // merges both row sets
+pub struct QuotaStatus { subject: QuotaSubject, usage: QuotaUsage, limits: QuotaLimits }
+Vfs::quota_accounting(&self) -> bool
+Vfs::quota(&self, subject: QuotaSubject) -> Result<QuotaStatus>
+Vfs::list_quotas(&self, after: Option<QuotaSubject>, limit: usize) -> Result<Vec<QuotaStatus>>
+                                                          // merges both row sets
 Vfs::verify_quotas(&self) -> Result<Vec<QuotaMismatch>>   // full recount, changes nothing
 ```
 
@@ -257,6 +270,9 @@ strength of Samba, not of a Windows test.
 | `nerofs-vfs/src/record.rs` | three kinds, codec, `validate`, `effects`, `record_domain_and_epoch`, kind gate in `decode`, unknown-reserved-kind test bumped to `KIND_WP25A_START + 3` |
 | `nerofs-vfs/src/vfs/quota.rs` (new) | `charge_delta`, limit check, recount, public API |
 | `nerofs-vfs/src/vfs/ops.rs` | `log` only (§3.1, §3.5) |
+| `nerofs-vfs/src/vfs/admit.rs` (new), `nerofs-core/src/space.rs` (new) | space admission (§3.5) |
+| `nerofs-journal/src/{dir,journal}.rs`, `nerofs-storage/src/{native,object/tier}.rs`, `nerofs-metadata/src/{engine,batch,redb_engine}.rs` | free room of each store; ending a journal segment; reusable bytes and compaction at open |
+| `nerofs-vfs/src/data_object.rs` | cost of an edit, merged writes |
 | `nerofs-vfs/src/vfs/{overlay,apply,recovery,mod}.rs` | see pitfalls; options; accounting flag |
 | `nerofs-vfs/src/model.rs`, `model/opgen.rs` | counters and limits in the reference model; `SetQuota` and quota-hitting operations at ≥ 5 % weight |
 | `nerofs-nfs/src/nfs3.rs` | `DQUOT` |
@@ -310,7 +326,8 @@ encrypted and not.
    and encryption setting; usage of every subject compared after each step.
 6. **Accounting switch.** On over an existing tree equals a hand count; crash points across on, off
    and repair; a deliberately altered `Q` row is reported by `verify_quotas`, makes the next charged
-   record `Corrupt`, and is fixed by repair after reopen; the flag survives `switch_profile`; a
+   record `Corrupt`, and is fixed by repair after reopen (accepted in the review, M-2: a damaged row
+   while a `Charged` record for it is still unapplied keeps the dataset closed, as any damaged row); the flag survives `switch_profile`; a
    binary without the bit refuses the dataset (stamp test).
 7. **Fail closed.** A hand-built unwrapped record with a non-zero delta, a `Charged` record with a
    wrong row, unsorted or duplicate rows, a nested `Charged`, and a mismatched outer header are all
@@ -335,6 +352,18 @@ cannot grow but nothing else fails. In addition:
 - `INCOMPAT_QUOTA` in `F` is current policy, like limits: a restore never rolls it back.
 - A restore is one record with its own effects, not a `Charged` record. `charge_delta` cannot
   describe it, so the precondition of §3.3 needs an explicit arm for it.
+
+### 9.1 Erase domains (WP-2.5d)
+
+WP-2.5d part B merged first. Until its purge exists:
+
+- What a sealed domain holds stays counted, because its inodes are still stored. `ERASE` changes no
+  counter and is logged unwrapped. The recount at the seal (WP-2.5d §5.4) comes with the purge.
+- The replay at open can meet records of a domain that was erased after them, when the metadata was lost or
+  comes from an old backup. Without the key it can neither store their attributes nor compute their
+  change. From the first such record on it takes usage rows as logged, and at its end it counts
+  everything again. A live operation is always checked strictly.
+- Every record except a data write is checked before it is logged, before its usage rows are added.
 
 ## 10. Risks and open points
 
