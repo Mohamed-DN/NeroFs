@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# NeroFS server (docs/OPERATIONS.md). Local changes belong in a drop-in
+# (`systemctl edit nerofs`), not in this file: a package upgrade replaces it.
+
+[Unit]
+Description=NeroFS storage server
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/OPERATIONS.md
+Wants=network-online.target
+After=network-online.target
+# With journal, metadata or data on their own disks: never start on the empty mount point.
+RequiresMountsFor=/var/lib/nerofs/journal /var/lib/nerofs/metadata /var/lib/nerofs/data
+# Give up after five starts in a minute (RestartSec is 5 s) instead of retrying a bad configuration
+# forever. systemd counts manual starts too, so the window is short.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# "exec", not "notify": the server does not send READY=1 yet. The log line "nerofs-server ready"
+# marks the end of journal recovery.
+Type=exec
+User=nerofs
+Group=nerofs
+ExecStart=/usr/bin/nerofs-server serve --config /etc/nerofs/nerofs.toml
+Restart=on-failure
+RestartSec=5s
+# The server drains requests for up to 30 s, then syncs the journal and checkpoints.
+TimeoutStopSec=120s
+# Files written since the last sync stay open (up to 512 per dataset), next to client connections.
+LimitNOFILE=65536
+# Memory holds the keys that sign file handles.
+LimitCORE=0
+UMask=0077
+
+# /var/lib/nerofs is created on the first start and is the only writable place. For datasets
+# elsewhere add ReadWritePaths= in a drop-in.
+StateDirectory=nerofs
+StateDirectoryMode=0700
+
+# Ports 2049 and above need no capability. The optional rpcbind listener on port 111 does; see
+# docs/OPERATIONS.md for the drop-in.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
