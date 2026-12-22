@@ -67,3 +67,51 @@ writes for a few milliseconds after an earlier one stopped; a real power loss wi
 caches can produce the same state. The cut can land inside an in-flight sync, checkpoint or
 retirement of the stopped child, so how much of its last operations reaches the devices varies
 from cut to cut.
+
+## Write errors (`power-cut.sh --error-writes`)
+
+Status: the script and both tests are written, but the script has **not been run yet**, so there is
+no `T-K3` result. The tests alone were run with failures injected into the sync calls of the test
+process, on tmpfs and without a remount; that checks the tests, not the behaviour on a failing device.
+
+`T-K3` (`plan/phase-2/WP-2.5b.md` §10.3, `B-P2-06`). The same three devices, but one of them
+(`journal`, `meta` or `data`) gets a dm-flakey `error_writes` table: every write and flush fails with
+an I/O error while reads still work. The script gives the test four commands, each run with `sh -c`
+and with the number of the run, unique in one invocation, in `NEROFS_TK3_RUN`:
+
+| Variable | What it does |
+|---|---|
+| `NEROFS_TK3_INJECT_CMD` | Writes a marker to the kernel log, then loads the `error_writes` table (`suspend --nolockfs`) |
+| `NEROFS_TK3_CHECK_CMD` | Exit 0 if the kernel log shows an I/O error on that device after the marker, 3 if not |
+| `NEROFS_TK3_RECOVER_CMD` | Loads the normal table; the file system stays mounted |
+| `NEROFS_TK3_REMOUNT_CMD` | Unmounts all three file systems, runs `e2fsck -p`, mounts them again |
+
+It also sets `NEROFS_TK3_DEVICE`, `NEROFS_TK3_RUNS` and `NEROFS_TK3_SEED` (if given), and the store
+directories as in the power-cut mode. The test must do, in each run:
+
+1. acknowledge some writes, then inject;
+2. write until the first failed sync, and check that it latches (the VFS test gives an error 60 s to
+   reach the dataset, and fails if the kernel saw one and the dataset did not);
+3. run the check; a run without an injected error (exit 3) does not count and is repeated;
+4. recover the device, and check that no later write or sync succeeds;
+5. close everything, remount, reopen, and check that every acknowledged write is present.
+
+The script counts the runs with an injected error itself and fails if there are fewer than asked
+for. It also refuses a test binary that does not contain the test, because a filter that matches
+nothing passes. All safety checks and the teardown are those of the power-cut mode.
+
+The journal device can be tested alone, with the test in `nerofs-journal`
+(`tests::error_writes`):
+
+```sh
+bin=$(cargo test --release -p nerofs-journal --lib --locked --no-run 2>&1 |
+    sed -n 's/.*Executable unittests src\/lib.rs (\(.*\))$/\1/p')
+sudo NEROFS_JOURNAL_TEST_BIN="$bin" tools/crash/power-cut.sh --error-writes journal /var/tmp/nerofs-pc 100
+```
+
+With `NEROFS_VFS_TEST_BIN` the script runs, for any of the three devices,
+`vfs::tests::real::error_writes_latch_then_recover_keeps_every_acknowledged_operation`.
+
+An error reaches NeroFS through ext4: the first failed write of file data fails the `fdatasync`, and
+a failed ext4 journal write turns the file system read-only until the remount. Errors on a raw device
+and errors on reads are not covered.

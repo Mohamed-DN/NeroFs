@@ -967,6 +967,7 @@ dependencies = [
 name = "nerofs-journal"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "crc32c",
  "nerofs-core",
  "rustix",

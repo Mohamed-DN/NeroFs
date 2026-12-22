@@ -30,7 +30,7 @@ fn filled(n: u64) -> (SimDir, Vec<String>) {
 }
 
 /// Tag of the segment that starts with these bytes.
-fn tag_of(segment: &[u8]) -> SegmentTag {
+pub(super) fn tag_of(segment: &[u8]) -> SegmentTag {
     SegmentHeader::decode(segment).unwrap().tag
 }
 

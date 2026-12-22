@@ -13,13 +13,20 @@
 
 mod basic;
 mod crash;
+#[cfg(target_os = "linux")]
+mod error_writes;
 mod failure;
 #[cfg(unix)]
 mod kill;
 mod recovery;
+mod rotate;
+mod scrub;
+mod tk1;
 
 use nerofs_core::id::{DatasetId, Lsn};
 
+use crate::dir::JournalDir;
+use crate::format::{Decoded, SegmentHeader, SegmentTag, decode_record, encode_record};
 use crate::journal::{Journal, JournalOptions};
 use crate::sim::SimDir;
 
@@ -46,4 +53,42 @@ pub(crate) fn open_sim(dir: &SimDir, known: Lsn) -> Journal<SimDir> {
     Journal::open(dir.clone(), DATASET, small(), known)
         .unwrap()
         .0
+}
+
+/// The header of a format-2 segment, as an older binary wrote it.
+pub(crate) fn v2_header(dataset: DatasetId, first: Lsn) -> SegmentHeader {
+    let mut h = SegmentHeader::new(dataset, first, SegmentTag::NONE);
+    h.stamp.version = 2;
+    h
+}
+
+/// The same segment in format 2: no tag, same records.
+pub(crate) fn to_v2(segment: &[u8]) -> Vec<u8> {
+    let h = SegmentHeader::decode(segment).unwrap();
+    let mut out = v2_header(h.dataset, h.first_lsn).encode();
+    let mut rest = &segment[h.encoded_len()..];
+    while let Decoded::Record(r) = decode_record(h.tag, rest) {
+        encode_record(
+            SegmentTag::NONE,
+            r.lsn,
+            r.known_durable,
+            r.kind,
+            r.payload,
+            &mut out,
+        )
+        .unwrap();
+        rest = &rest[r.encoded_len()..];
+    }
+    assert!(rest.is_empty(), "the segment is undamaged");
+    out
+}
+
+/// The media of `dir` as an older binary would have left them.
+pub(crate) fn downgraded(dir: &SimDir) -> SimDir {
+    let old = SimDir::new();
+    for name in dir.list().unwrap() {
+        let bytes = dir.durable_bytes(&name).unwrap().unwrap();
+        old.put_durable(&name, to_v2(&bytes)).unwrap();
+    }
+    old
 }

@@ -304,11 +304,17 @@ no second copy, and both copies damaged on different chunks. Detection is measur
 scrub and ordinary read. Remote cases must drive a **deep** scrub.
 
 **Journal limits.** In a running process all six kinds are detectable, because length and digest are
-in memory. At rest, two cases cannot be told apart from normal events with the current format:
+in memory. At rest, one case cannot be told apart from a normal event in journal format 3, and a
+second one remains in segments that an older version left behind:
 
-- After an unclean shutdown, truncation at a record boundary, or damage to the last batch that no
-  later record witnesses, looks exactly like a torn tail.
-- On an **unencrypted** journal, a record from another dataset with the same LSN and a valid CRC.
+- **Unwitnessed tail.** After an unclean shutdown, truncation at a record boundary, or damage to the
+  last batch that no later record witnesses, looks exactly like a torn tail. This includes a record
+  from another segment or another dataset in that batch: the CRC covers the random tag of the
+  segment, so the record is invalid there, like any damaged one. With a later witness, below the
+  LSN known to be durable, or in a sealed segment it is detected.
+- **Format 2 segments only** (no tag; they stay until retired): on an **unencrypted** journal, a
+  record from another dataset with the same LSN and a valid CRC. No format 3 segment has this case.
+  A lone empty format 2 segment above LSN 1 takes one record before new segments get a tag.
 
 Provisional decision D1 (§13) counts them separately from the percentage. They are always listed by number and seed.
 
@@ -386,13 +392,14 @@ F1 and F2 are the most serious. If this package is delayed, steps 2 and 3 can sh
 
 | # | Question | Recommendation | Status |
 |---|---|---|---|
-| D1 | How do the two at-rest journal cases of §10.1 count towards "100 % detected"? | Exclude them from the percentage and report them separately. The alternative for the tail is a durable watermark, at the price of an extra sync for each acknowledged batch. The dataset case would need a journal format change. | **Provisional, 2026-12-22**: recommendation adopted for planning; not an owner decision (see below) |
+| D1 | How do the at-rest journal cases of §10.1 count towards "100 % detected"? | Exclude them from the percentage and report them separately. The alternative for the tail is a durable watermark, at the price of an extra sync for each acknowledged batch. The dataset case is solved by the segment tag of journal format 3 and remains only in format 2 segments. | **Provisional, 2026-12-22**: recommendation adopted for planning; not an owner decision (see below) |
 | D2 | Check metadata integrity at every open? | Yes, subject to `T-B5` measured in WP-2.6 | Default |
 | D3 | Automatic repair? | On, with the circuit breaker of rule 7 | Default |
 | D4 | Remote deep scrub cadence? It downloads every object once per cycle, which some providers charge for. | 90 days, configurable, can be disabled | Default |
 
 **Effect of provisional D1 on `T-K1`.** The approved threshold says that 100 % of injected corruptions
-are detected. Under D1 the two at-rest journal cases of §10.1 leave both the numerator and the
+are detected. Under D1 the at-rest journal cases of §10.1 (the unwitnessed tail, and the record of
+another dataset in a format 2 segment) leave both the numerator and the
 denominator, so "100 %" covers all other cases, and the 10 000 journal cases are counted without
 them. `reports/e2-corruption.md` states this next to the percentage and lists the excluded cases by
 count and seed. The owner has not approved this reading and can change it. Confirm it with the owner
