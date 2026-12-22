@@ -675,23 +675,24 @@ simulated store, not with a real one.
 
 ### 13.6 Out of space
 
-New writes fail with `No space left on device` **before** the dataset is full. The server keeps a
-reserve, because it stores accepted data after it has answered the client:
+A write fails with `No space left on device` when the data would not fit in `local_capacity_gib`, or on the
+host file systems of `data_dir`, `journal_dir` and `metadata_dir`, where the server keeps up to 64 MiB
+free. Everything that was accepted stays safe, and the server can be stopped and started as usual.
 
-| `local_capacity_gib` | Reserve | Space for data |
-|---|---|---|
-| 1 | 128 MiB | 896 MiB |
-| 20 | 2.5 GiB | 17.5 GiB |
-| 32 or more | 4 GiB | the rest |
+- Removing files always works. Cutting a file short may be refused when the dataset is full, because the
+  rest of the last chunk is stored again. Remove a file instead.
+- Overwriting needs room for the new data. Changes scattered over a large file use up to one chunk each
+  until garbage collection has removed the old ones.
+- Deleted files count until garbage collection has removed them, one to two hours later with the defaults.
 
-The same reserve is kept free on the host file system of `data_dir`. Deleted files count until garbage
-collection has removed them, one to two hours later with the defaults. To get more room:
+To get more room:
 
 1. Make sure the volume of `data_dir` is large enough, and enlarge it if not.
 2. Raise `local_capacity_gib` in `nerofs.toml`.
 3. Restart the server.
 
-Leave room for growth: choose a value well above what you plan to store.
+Leave room for growth: choose a value well above what you plan to store. Garbage collection also needs some
+free space to rewrite packs.
 
 ### 13.7 Limits you will notice
 
@@ -707,6 +708,11 @@ Leave room for growth: choose a value well above what you plan to store.
 - **Stopping can take longer.** The server may wait for one S3 request (up to `request_timeout_secs`,
   30 seconds by default) and for the local part of a running garbage collection. Uploads that are not
   done continue after the next start.
+- **A slow store can delay some work.** Local reads and writes do not wait for an upload. A read of data that
+  is only in the store waits for it, up to `request_timeout_secs` for each request, and so may
+  a change of a chunk that is only there.
+- **Damaged data is not repaired yet.** A damaged pack is not uploaded and not rewritten; the log names
+  it. Restore the files from another copy.
 - **Keys are not rotated**, and nothing moves a dataset to another root key or key holder.
 - **Deleting a dataset has no command.** Remove its directories and the objects under
   `packs/<dataset id>/` yourself. Destroying the keys as a way to erase data is not offered yet.
@@ -717,6 +723,7 @@ Leave room for growth: choose a value well above what you plan to store.
 | `kek_file does not open the sealed keys, or they are damaged` | The wrong root key file, or a damaged `weks.sealed`. Restore the pair from the backup. |
 | `WEK <dataset id>:1 not found` | The key holder directory is empty or belongs to other datasets. Restore it. |
 | `.../keystore.nfks is missing` | Restore `metadata_dir` from the backup. |
+| `the dataset has neither metadata nor a journal, but ... says that it was in use` | `metadata_dir` and `journal_dir` are empty, not mounted or restored only in part. Mount them, or restore all three directories from the same moment. |
 | `<key holder dir>: in use by another process` | Another server, or `switch-profile` while the server runs. |
 | `the dataset was created with mode = "native"; the mode cannot be changed` | Create a new dataset and copy the files. |
 | `` `s3` points to another store than the one that holds the dataset's copies `` | Endpoint, bucket or prefix changed. Put the old values back, or see "S3 target" in [`CONFIGURATION.md`](CONFIGURATION.md). |

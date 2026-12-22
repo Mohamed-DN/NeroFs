@@ -140,7 +140,7 @@ server has no configuration that uses it.
 |---|---|---|
 | Built and tested | TM-AC-03, TM-AC-05 (NFS), TM-CF-01, TM-CX-01, TM-DS-03 (explicit failure), TM-MC-01, 02, 05, 07, 08, TM-MP-01, 03, 04, 06, TM-PE-01, 07, TM-PT-01, 02, 03, 07, TM-RP-01, 03, TM-SC-05, 08 | TM-MC-05: the journal header carries the dataset id, there is no instance id. TM-AC-05: `AUTH_NONE` is accepted as the anonymous user |
 | Partly built | TM-AC-01, 02, TM-CR-05, 07, 08, TM-CX-06, TM-DS-04, TM-JR-01, TM-MC-03, TM-MP-02, 05, TM-NW-01, 02, 03, 04, TM-PA-01, 04, TM-PE-02, 04, 05, TM-PT-04, 05, TM-SC-01, 06, 07, TM-XT-01, 04, 05 | See the notes below |
-| Library, not served | TM-CX-02, 03, TM-MC-04, TM-PA-03, TM-RP-02, TM-XT-02 | The server cannot turn on encryption, a remote tier or object mode, so **data, metadata and journal are plaintext on disk today** |
+| Experimental, off by default | TM-CX-02, 03, TM-MC-04, TM-PA-03, TM-RP-02, TM-XT-02 | Encryption, the remote tier and object mode can be switched on for a new dataset (WP-2.2c); they have no lab evidence yet. Going back to an old copy of the whole metadata is not detected. Separate S3 credentials for each dataset are up to the configuration. **In a dataset without them, the default, data, metadata and journal are plaintext on disk** |
 | Not built | TM-AC-06, TM-CR-04, TM-DS-01, TM-MC-06, TM-NW-05, TM-PE-06, TM-RW-01 to 04, TM-SC-02, 03 | No Kerberos or TLS: **NFS traffic and identities are cleartext**. No audit trail of file operations and no hash chain. No quotas. No signed releases or SBOM |
 | Not applicable yet | TM-AC-04, 07, 08, 09, TM-CC-01 to 05, TM-CR-01, 02, 03, 06, TM-CX-04, 05, TM-DS-02, TM-NW-06, TM-PA-02, TM-PE-03, TM-PL-01 to 08, TM-PT-06, TM-RA-01 to 08, TM-SC-04, TM-XT-03 | The component does not exist |
 
@@ -152,7 +152,7 @@ Notes on the partly built rows:
   only reserved source ports by default (`require_reserved_port`), so an ordinary user of a trusted client
   cannot forge a uid. Root on such a client still can.
 - **TM-CR-05, TM-CX-06:** the server process is not dumpable and secrets are redacted in debug output. Not every key
-  buffer is wiped and none is locked in memory.
+  buffer is wiped and none is locked in memory; the S3 client library keeps its own unwiped copies of the credentials.
 - **TM-CR-07:** handle keys are plaintext in `metadata_dir` (mode 0600), and so are backups of it.
 - **TM-CR-08:** there is no switch to skip verification; there is also no custom CA option and no lint.
 - **TM-DS-04:** a directory depth limit is not enforced on every path.

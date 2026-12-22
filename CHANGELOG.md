@@ -398,8 +398,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     meaning; the default is still an unencrypted native dataset.
   - `nerofs-server`: secret files with owner, mode and directory checks; keys created only for a dataset
     that never held data; `data-plane` and `remote-target` files that refuse a changed mode or
-    store; a space reserve that refuses new writes before the local tier is full; one maintenance thread
-    per object dataset for uploads and garbage collection; commands `keygen` and `switch-profile`; `check`
+    store; a dataset that was restored only in part is refused; one maintenance thread per object dataset
+    for uploads and garbage collection, which carries on after errors and damaged packs; commands `keygen` and `switch-profile`; `check`
     also reads the secret files in use. Cargo feature `s3`, on by default.
   - `nerofs-security`: TLS transport for the OpenBao key holder, with an optional private CA and no
     switch to skip the certificate check.
@@ -407,6 +407,7 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     order and with a limit, before writers are stopped; compaction works in bounded groups and removes its new
     pack when the upload fails; private CA for S3; a data plane that does not encrypt as the
     dataset requires is refused, and so is a remote store on an unencrypted dataset without an opt-in.
+  - S3 requests run side by side, and readers of the store no longer hold up writers.
   - Docs: `CONFIGURATION.md`, `USER_GUIDE.md` §13, `config/nerofs.example.toml`, `THREAT_MODEL.md`.
 - 2026-12-22 — Security hardening after an internal review of the whole code (no external audit yet):
   - **Changed, may need action:** an `[[export]]` accepts only clients that connect from a port below 1024

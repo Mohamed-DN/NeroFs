@@ -114,7 +114,7 @@ format = "text"
 # mode = "object"                       # default "native"; fixed when the dataset is created
 # encryption = true                     # default in object mode; fixed when the dataset is created
 # key_holder = "disk"                   # required when encrypted
-# local_capacity_gib = 100              # required; part of it is kept in reserve
+# local_capacity_gib = 100              # required; unused data counts until collected
 # chunking = "small"                    # default; "large" for big files written once
 # gc_interval_secs = 3600               # default; 0 = never
 # gc_grace_secs = 3600                  # default

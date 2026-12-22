@@ -6,7 +6,8 @@
 - Depends on: WP-2.1a, WP-2.1b, WP-2.1c, WP-2.2a, WP-2.2b, WP-2.4b
 - Rules bound here: `Q2-07`, `Q2-12`, `Q2-13`, `Q2-17`, `INV-5`, `INV-6`, `R-1.1-3`, `ADR-0014` D1/D2/D7, `TM-CR-05`, `TM-CR-08`,
   `TM-CX-02`, `TM-CX-03`
-- Status: **Experimental**. The code is written; no gate has passed and nothing has run on the lab VM.
+- Status: **Experimental**. The first G2 review asked for changes, which are made; the second is open. Nothing has run
+  on the lab VM.
 
 ## 1. Goal
 
@@ -34,11 +35,13 @@ removal, quotas, scrub.
    Another target, or none, stops the start: the catalog must not vouch for objects that are elsewhere.
 6. **Plaintext goes to S3 only by opt-in** (`allow_unencrypted_s3 = true`). The configuration checks it,
    and `Vfs::open` checks it again.
-7. **The server keeps a space reserve until the admission of WP-2.5a lands.** The object plane stores data after the
-   acknowledgement, and a full tier then fails the dataset. New writes are refused while one eighth of the
-   capacity is free (128 MiB to 4 GiB). Accepted but unstored data is limited to half of the reserve.
-8. **One maintenance thread per object dataset** uploads and collects. Failures are logged and retried, and never
-   stop the dataset. Datasets that share a store share a lock.
+7. **Space is admitted before a write is acknowledged (WP-2.5a).** The object plane stores data after the
+   acknowledgement, so the admission counts data, journal and metadata first, and the tier always takes what was
+   acknowledged. This replaced the interim reserve of the server.
+8. **One maintenance thread per object dataset** uploads and collects. Failures, also a panic in one round, are
+   logged and retried. An S3 error never fails the dataset; a local I/O error in a step that changes
+   the dataset still does. Uploads run in batches and make way for a due collection. Datasets that
+   share a store share a lock.
 9. **Acknowledgements stay `local-durable`.** An S3 outage must not stop local service.
 
 ## 3. Acceptance criteria
@@ -51,8 +54,8 @@ None is met until its evidence is linked here.
    leaves the dataset unchanged.
 4. Raw scan of all dataset directories and the bucket of an encrypted dataset finds no marker content and no
    marker name.
-5. Filling a dataset to its limit gives "no space", never a failed dataset; it works again after a deletion
-   and a collection, and after a higher limit.
+5. Filling a dataset to its limit gives "no space", never a failed dataset, also with small overwrites and after
+   `SIGKILL`; it works again after a deletion and a collection, and after a higher limit.
 6. S3 outage and recovery during writes and during a collection: no acknowledged data is lost, and the
    copy catches up.
 7. `SIGKILL` loop on the lab VM with uploads and collections active, and at every step of the first
@@ -67,7 +70,13 @@ None is met until its evidence is linked here.
 - Writers wait while a collection checks and removes a group of packs. The check reads every manifest in memory,
   so it grows with the dataset. Copies and uploads no longer hold writers.
 - Every start reads all local packs.
-- A small overwrite rewrites whole chunks.
+- A small overwrite rewrites whole chunks. Truncating inside a chunk may be refused on a full dataset.
+- A checkpoint that needs a chunk which is only in the store may wait for the store, and writers with it. So may
+  a read of a file that has unapplied writes and whose chunks are only in the store.
+- A damaged pack is neither uploaded nor compacted, and is not repaired (WP-2.5b).
+- Reconcile trusts the listing of the store to be complete and in key order; a store that lists out of order makes it
+  fail, not delete.
+- The S3 client library keeps copies of the credentials in memory that are not wiped (`TM-CR-05`).
 - S3 copies do not free local space, and metadata has no copy in the store. The bucket alone cannot be restored.
 - After an upload the size and footer of the object are checked, not its whole content (WP-2.5b).
 - Two servers with the same dataset id must not share a bucket. This is a documented rule, not a check.

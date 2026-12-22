@@ -190,7 +190,7 @@ These keys need `mode = "object"`; with `native` they are refused (`encryption =
 |---|---|---|---|---|
 | `encryption` | boolean | `true` | Encrypts file data, names, metadata values and the content of the journal. The shape of the directory tree, name lengths rounded up to 32 bytes and the sizes of the chunks stay visible (ADR-0014 D9) | No |
 | `key_holder` | string | required when encrypted | A `[[key_holder]]` name. Refused with `encryption = false` | The name may; the holder must still have the dataset's key, and nothing moves a key to another holder |
-| `local_capacity_gib` | integer 1-1048576 | required | Most local space for file data, in GiB. A part is kept in reserve (below) | Yes |
+| `local_capacity_gib` | integer 1-1048576 | required | Most local space for file data, in GiB. Unused data counts until it is collected ("Space" below) | Yes |
 | `chunking` | `small`, `large` | `small` | Chunk size: `small` about 256 KiB (64 KiB to 1 MiB), `large` about 4 MiB (1 to 16 MiB) | Yes, for data written afterwards |
 | `gc_interval_secs` | integer 0-2592000 | `3600` | Seconds between garbage collections. `0` switches collection off, also when space is low: deleted data then never frees space | Yes |
 | `gc_grace_secs` | integer 0-2592000 | `3600` | Seconds a pack that nothing uses is kept before it is deleted. A restart starts the wait again | Yes |
@@ -201,19 +201,25 @@ These keys need `mode = "object"`; with `native` they are refused (`encryption =
 A change takes effect at the next start. A dataset that was created in one mode is never opened in
 the other, and encryption cannot be switched on or off: make a new dataset and copy the files.
 
-**Reserve.** The object plane stores data after a write was acknowledged, so the server refuses new
-writes with "no space" while there is still room for everything it accepted. The reserve is one
-eighth of `local_capacity_gib`, at least 128 MiB and at most 4 GiB. Writes stop when less than the
-reserve is left of `local_capacity_gib`, or of the host file system. The available space that
-`df` shows on a client already leaves the reserve out. To get more room, raise `local_capacity_gib` (and enlarge the volume if the
-host file system is the limit) and restart.
+**Space.** The server refuses a write with "no space" before it accepts it, if the data, the journal
+or the metadata would not fit. Accepted data is always stored. File data may use all of
+`local_capacity_gib`. On the host file systems under the three directories, one sixteenth, at most
+64 MiB, stays free for changes that must always work, such as removing files. Cutting a file in the middle
+of a chunk stores the rest of that chunk again, so a full dataset may refuse it; removing the file
+always works. To get more room, raise `local_capacity_gib` (and enlarge the volume if the host file
+system is the limit) and restart.
 
 **Garbage collection.** One thread per object dataset does the uploads and the collections. Deleted
 data is noticed by one collection and removed by the first one after `gc_grace_secs`, so with the
 defaults space comes back after one to two hours. A pack that is at least half unused is rewritten without
-that wait. A collection also starts early, at most once a minute, when less than twice the
-reserve is left of `local_capacity_gib`. Writers wait for short steps of a collection
-(`USER_GUIDE.md` 13.7).
+that wait. A collection also starts early, at most once a minute, when less than a
+quarter of `local_capacity_gib` (at least 256 MiB, at most 8 GiB) is left. A rewrite needs room for
+the new pack first. A pack that holds a damaged chunk is left as it is, and the rest is collected.
+Writers wait for short steps of a collection (`USER_GUIDE.md` 13.7).
+
+**Uploads.** They run in batches of about a minute and make way for a collection that is due. A damaged
+pack is not uploaded: the log names it, and the others are still uploaded. A failed upload or
+collection is logged and tried again; it does not stop the dataset.
 
 **S3 target.** The first start with `s3` writes the endpoint, bucket and prefix to
 `<metadata_dir>/remote-target`. From then on a start with another target, or without `s3`, is
@@ -225,7 +231,11 @@ new target. The name, region, credentials, CA and timeout of the table may chang
 An object-mode dataset has more files in `metadata_dir`, all created by the first start: `data-plane`
 (marks the mode) and, when encrypted, `keystore/` (the wrapped keys). Keys are created
 only for a dataset that has never held data. If a key is missing later, the start is refused and
-nothing is created in its place.
+nothing is created in its place. While the first start creates keys, the file `creating-keys` marks
+that; if the server is stopped in between, the next start goes on from there.
+
+A start is also refused if `metadata_dir` or `journal_dir` looks new but the other directories show
+that the dataset was in use: that is a restore that is not complete.
 
 #### Changing the profile
 
