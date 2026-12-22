@@ -99,6 +99,9 @@ pub trait KeyHolder: Send + Sync {
     /// Destroys `(dataset_id, epoch)` and returns a receipt describing whether destruction was
     /// confirmed.
     ///
+    /// Repeatable. If the epoch is already absent, an earlier attempt may have failed half way: the
+    /// holder may confirm only if it can rule out that key bytes were left behind.
+    ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::Io`] on storage/transport failure.

@@ -11,6 +11,9 @@
 //! - permanent erase tombstones `(domain_id, erase_lsn, erased_at_ns)` (R2-01),
 //! - every other wrapping epoch whose destruction the holder has not confirmed (WP-2.5d).
 //!
+//! The file ends with a BLAKE3 MAC over everything before it, under a subkey of `K_ds`. Tombstones and
+//! retired epochs are the proof of an erase, so damage or an edit must not turn into a false one.
+//!
 //! # Erase in two steps (ADR-0014 D7)
 //!
 //! [`FlatKeyStore::delete_domain_keys`] removes the wrapped `K_d` records and writes tombstones
@@ -22,12 +25,17 @@
 //! A wrapping key must never outlive its use unnoticed: whatever it wrapped can still sit in a
 //! backup, on flash, or in the leftover temporary file of an interrupted commit. A roll therefore
 //!
-//! 1. commits the epoch it is about to create as *retired*, then creates it;
-//! 2. commits the rewrapped store, in which the new epoch is current and the old one is retired;
+//! 1. commits the epoch it is about to create as *interrupted*, then creates it;
+//! 2. commits the rewrapped store, in which the new epoch is current and the old one is *retired*;
 //! 3. asks the holder to destroy every retired epoch, and forgets an epoch only on confirmation.
 //!
 //! After a crash or an error at any point, [`FlatKeyStore::destroy_retired_weks`] or the next roll
 //! finishes the job. No step destroys an epoch that a committed store may still need.
+//!
+//! The epoch of a roll cut short by a crash is a special case. This store does not use it, but the same
+//! file can be a *copy* taken during a roll that then succeeded, and there it is the epoch in use. The
+//! two look alike, so such an epoch is destroyed only by [`FlatKeyStore::destroy_interrupted_weks`].
+//! Until then no erase it could affect is reported as destroyed.
 //!
 //! "Committed" means durable. A rename that is visible can still be undone by a power loss when its
 //! directory sync failed or was never reached, and an opened store cannot tell. Epochs are therefore
@@ -49,7 +57,10 @@
 //!
 //! - A roll makes every earlier copy of the store useless. Until the new file is backed up, it is the
 //!   only way to the dataset.
-//! - An old copy is recognised only while the holder still has the epoch after its current one.
+//! - An old copy is recognised only while the holder still has the epoch after its current one. Two
+//!   equal copies used side by side with one key holder are not recognised at all: the first roll of
+//!   one takes the key of the other. Give a cloned dataset its own key holder.
+//! - An old copy of the file carries a valid MAC. The MAC detects changes, not replacement.
 //! - With a holder that cannot confirm destruction, one retired epoch stays recorded per roll.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,8 +68,8 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use nerofs_core::crypto::{
-    DatasetKey, DomainKey, KeyRecordHeader, KeyRecordKind, KeyStoreRecord, SecretKey,
-    decode_key_record, encode_key_record,
+    DatasetKey, DomainKey, KeyRecordHeader, KeyRecordKind, KeyStoreRecord, SecretKey, ct_eq,
+    decode_key_record, derive_dataset_subkeys, encode_key_record, keyed_tag,
 };
 use nerofs_core::format::{FormatStamp, FormatSupport};
 use nerofs_core::id::{DatasetId, DomainId, KeyEpoch, Lsn, WekEpoch};
@@ -67,7 +78,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use zeroize::Zeroize;
 
 use crate::keyholder::local_file::{
-    atomic_write_private, check_private_dir, lock_private_dir, read_regular_private,
+    atomic_write_private, check_private_dir, lock_private_dir, read_regular_private, sync_dir,
 };
 use crate::keyholder::{DestroyReceipt, KeyHolder};
 
@@ -75,7 +86,10 @@ const STORE_FILE: &str = "keystore.nfks";
 const STORE_TMP: &str = "keystore.nfks.tmp";
 const LOCK_FILE: &str = "keystore.lock";
 const SNAPSHOT_MAGIC: [u8; 4] = *b"NFKB";
-const SNAPSHOT_VERSION: u16 = 1;
+/// Version 2 added the MAC and the retired and interrupted epochs (WP-2.5d). Version 1 was never used
+/// outside tests and is refused.
+const SNAPSHOT_VERSION: u16 = 2;
+const MAC_LEN: usize = 32;
 
 const SNAPSHOT_STAMP_SUPPORT: FormatSupport = FormatSupport {
     min_version: SNAPSHOT_VERSION,
@@ -137,7 +151,8 @@ pub struct RollOutcome {
 #[derive(Debug)]
 pub struct FlatKeyStore {
     state: StoreState,
-    dir: Option<LockedDir>,
+    /// `None` for a decoded copy, which can only be read.
+    access: Option<StoreAccess>,
     /// A commit failed, so the file may hold either version; no change is allowed until reopen.
     commit_unknown: bool,
 }
@@ -150,13 +165,30 @@ struct StoreState {
     dataset_key: KeyStoreRecord,
     domains: BTreeMap<DomainId, KeyStoreRecord>,
     tombstones: BTreeMap<DomainId, KeyStoreRecord>,
-    /// Epochs other than `current_epoch` whose destruction is not confirmed.
+    /// Epochs before `current_epoch` whose destruction is not confirmed.
     retired: BTreeSet<WekEpoch>,
+    /// Epochs of rolls whose outcome is not known (see the module documentation).
+    interrupted: BTreeSet<WekEpoch>,
+}
+
+/// What it takes to change a store: its locked directory and the key of its MAC.
+#[derive(Debug)]
+struct StoreAccess {
+    dir: LockedDir,
+    mac_key: SecretKey,
+}
+
+fn store_mac(mac_key: &SecretKey, contents: &[u8]) -> [u8; MAC_LEN] {
+    *keyed_tag(mac_key, contents).as_bytes()
 }
 
 impl StoreState {
-    fn encode(&self) -> Result<Vec<u8>> {
-        let total_records = 1 + self.domains.len() + self.tombstones.len() + self.retired.len();
+    fn encode(&self, mac_key: &SecretKey) -> Result<Vec<u8>> {
+        let total_records = 1
+            + self.domains.len()
+            + self.tombstones.len()
+            + self.retired.len()
+            + self.interrupted.len();
         let count = u32::try_from(total_records)
             .map_err(|_| Error::new(ErrorKind::InvalidArgument, "too many key-store records"))?;
         let mut out =
@@ -166,15 +198,17 @@ impl StoreState {
         out.extend_from_slice(&self.dataset_id.to_bytes());
         out.extend_from_slice(&self.current_epoch.to_be_bytes());
         out.extend_from_slice(&count.to_be_bytes());
-        let retired: Vec<KeyStoreRecord> = self
-            .retired
-            .iter()
-            .map(|&epoch| KeyStoreRecord::retired_wek(self.dataset_id, epoch))
+        let ds = self.dataset_id;
+        let retired = self.retired.iter();
+        let interrupted = self.interrupted.iter();
+        let epochs: Vec<KeyStoreRecord> = retired
+            .map(|&epoch| KeyStoreRecord::retired_wek(ds, epoch))
+            .chain(interrupted.map(|&epoch| KeyStoreRecord::interrupted_wek(ds, epoch)))
             .collect();
         for rec in std::iter::once(&self.dataset_key)
             .chain(self.domains.values())
             .chain(self.tombstones.values())
-            .chain(&retired)
+            .chain(&epochs)
         {
             let enc = encode_key_record(rec)?;
             let len = u32::try_from(enc.len())
@@ -182,6 +216,8 @@ impl StoreState {
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(&enc);
         }
+        let mac = store_mac(mac_key, &out);
+        out.extend_from_slice(&mac);
         Ok(out)
     }
 }
@@ -204,8 +240,8 @@ impl LockedDir {
 impl FlatKeyStore {
     /// Initializes a brand-new encrypted dataset key store with `WEK_1` and wrapped `K_ds`.
     ///
-    /// A crash or an unclear holder error inside this call can leave `WEK_1` in the holder without a store. Later calls for the
-    /// same dataset id then fail with [`ErrorKind::AlreadyExists`]; use a new dataset id.
+    /// A crash or an unclear holder error inside this call can leave `WEK_1` in the holder without a
+    /// store. Later calls for the same dataset id then fail with [`ErrorKind::AlreadyExists`]; use a new dataset id.
     ///
     /// # Errors
     ///
@@ -215,22 +251,20 @@ impl FlatKeyStore {
     pub fn init(
         dataset_id: DatasetId,
         holder: &dyn KeyHolder,
-        dir: Option<PathBuf>,
+        dir: impl Into<PathBuf>,
         rng: &mut dyn Rng,
     ) -> Result<Self> {
-        let dir = dir.map(LockedDir::acquire).transpose()?;
-        if let Some(ref d) = dir {
-            // Replacing an existing store would lose every key of its dataset.
-            match std::fs::symlink_metadata(d.path.join(STORE_FILE)) {
-                Ok(_) => {
-                    return Err(Error::new(
-                        ErrorKind::AlreadyExists,
-                        "the directory already holds a key store",
-                    ));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::from(e)),
+        let dir = LockedDir::acquire(dir.into())?;
+        // Replacing an existing store would lose every key of its dataset.
+        match std::fs::symlink_metadata(dir.path.join(STORE_FILE)) {
+            Ok(_) => {
+                return Err(Error::new(
+                    ErrorKind::AlreadyExists,
+                    "the directory already holds a key store",
+                ));
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::from(e)),
         }
         let epoch = WekEpoch::INITIAL;
         holder.create_wek(dataset_id, epoch, rng)?;
@@ -241,15 +275,16 @@ impl FlatKeyStore {
             wek_epoch: epoch,
             key_epoch: KeyEpoch::INITIAL,
         };
-        let wrapped = DatasetKey::random(rng)
+        let (wrapped, mac_key) = DatasetKey::random(rng)
             .and_then(|k_ds| {
-                holder.wrap(
+                let wrapped = holder.wrap(
                     dataset_id,
                     epoch,
                     &header.aad_bytes(),
                     k_ds.secret().as_bytes(),
                     rng,
-                )
+                )?;
+                Ok((wrapped, derive_dataset_subkeys(&k_ds, dataset_id)?.keystore))
             })
             .inspect_err(|_| {
                 let _ = holder.destroy_wek(dataset_id, epoch);
@@ -261,15 +296,20 @@ impl FlatKeyStore {
             domains: BTreeMap::new(),
             tombstones: BTreeMap::new(),
             retired: BTreeSet::new(),
+            interrupted: BTreeSet::new(),
         };
         let store = Self {
             state,
-            dir,
+            access: Some(StoreAccess { dir, mac_key }),
             commit_unknown: false,
         };
         if let Err(e) = store.persist(&store.state) {
             // No data exists yet. Take the file away before its key, so that no unusable store stays.
-            if store.dir.as_ref().is_none_or(|d| remove_store(&d.path)) {
+            if store
+                .access
+                .as_ref()
+                .is_some_and(|a| remove_store(&a.dir.path))
+            {
                 let _ = holder.destroy_wek(dataset_id, epoch);
             }
             return Err(e);
@@ -277,14 +317,20 @@ impl FlatKeyStore {
         Ok(store)
     }
 
-    /// Loads an existing key store from a private directory and makes what it read durable.
+    /// Loads an existing key store from a private directory, checks its MAC with the dataset key that
+    /// `holder` unwraps, and makes what it read durable.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Corrupt`] on bad framing or mismatched dataset ids, and
+    /// Returns [`ErrorKind::Corrupt`] on bad framing, a wrong MAC or mismatched dataset ids, the
+    /// holder's error if it cannot unwrap the dataset key, and
     /// [`ErrorKind::Unavailable`] if another instance has the store open. Also fails when the store
     /// cannot be written: its contents might then still be undone by a power loss.
-    pub fn open(dataset_id: DatasetId, dir: impl Into<PathBuf>) -> Result<Self> {
+    pub fn open(
+        dataset_id: DatasetId,
+        dir: impl Into<PathBuf>,
+        holder: &dyn KeyHolder,
+    ) -> Result<Self> {
         let dir = LockedDir::acquire(dir.into())?;
         let bytes = read_regular_private(&dir.path.join(STORE_FILE))?;
         let mut store = Self::decode_snapshot(&bytes)?;
@@ -294,7 +340,16 @@ impl FlatKeyStore {
                 "key store dataset_id mismatch",
             ));
         }
-        store.dir = Some(dir);
+        let k_ds = store.unwrap_dataset_key(holder)?;
+        let mac_key = derive_dataset_subkeys(&k_ds, dataset_id)?.keystore;
+        let (contents, mac) = bytes.split_at(bytes.len() - MAC_LEN);
+        if !ct_eq(&store_mac(&mac_key, contents), mac) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "key store failed authentication",
+            ));
+        }
+        store.access = Some(StoreAccess { dir, mac_key });
         store.commit(store.state.clone())?;
         Ok(store)
     }
@@ -323,7 +378,14 @@ impl FlatKeyStore {
         self.state.tombstones.contains_key(&domain_id)
     }
 
-    /// Wrapping epochs other than the current one whose destruction is not confirmed.
+    /// Epochs of rolls whose outcome this store does not know; see
+    /// [`Self::destroy_interrupted_weks`].
+    #[must_use]
+    pub const fn interrupted_epochs(&self) -> &BTreeSet<WekEpoch> {
+        &self.state.interrupted
+    }
+
+    /// Wrapping epochs before the current one whose destruction is not confirmed.
     #[must_use]
     pub const fn retired_epochs(&self) -> &BTreeSet<WekEpoch> {
         &self.state.retired
@@ -365,10 +427,13 @@ impl FlatKeyStore {
 
     /// Whether an epoch before the current one is not confirmed destroyed.
     fn has_outstanding_epoch(&self) -> bool {
-        self.state
-            .retired
-            .first()
-            .is_some_and(|&epoch| epoch < self.state.current_epoch)
+        !self.state.retired.is_empty() || self.passed_interrupted().next().is_some()
+    }
+
+    /// Interrupted epochs that a later roll has passed.
+    fn passed_interrupted(&self) -> impl Iterator<Item = WekEpoch> + '_ {
+        let current = self.state.current_epoch;
+        self.state.interrupted.range(..current).copied()
     }
 
     /// Creates a new flat erase domain wrapped under the current `WEK_n`.
@@ -404,6 +469,9 @@ impl FlatKeyStore {
                 format!("a dataset holds at most {MAX_LIVE_DOMAINS} erase domains (T-O1)"),
             ));
         }
+        // A wrong server or mount could create the missing key on first use and accept the new domain
+        // key; the domain would then be lost with it.
+        let _proof = self.unwrap_dataset_key(holder)?;
         let k_d = DomainKey::random(rng)?;
         let key_epoch = KeyEpoch::INITIAL;
         let header = KeyRecordHeader {
@@ -551,7 +619,7 @@ impl FlatKeyStore {
         // 2. Record the new epoch before it exists, then create it.
         let newest = self
             .state
-            .retired
+            .interrupted
             .last()
             .map_or(old_epoch, |&last| last.max(old_epoch));
         let new_epoch = newest
@@ -567,58 +635,21 @@ impl FlatKeyStore {
             ));
         }
         let mut intent = self.state.clone();
-        intent.retired.insert(new_epoch);
+        intent.interrupted.insert(new_epoch);
         self.commit(intent)?;
         holder.create_wek(self.state.dataset_id, new_epoch, rng)?;
 
-        // 3. Rewrap under the new epoch.
-        let mut next = self.state.clone();
-        let ds_header = KeyRecordHeader {
-            kind: KeyRecordKind::DatasetKey,
-            dataset_id: self.state.dataset_id,
-            domain_id: DomainId::ZERO,
-            wek_epoch: new_epoch,
-            key_epoch: KeyEpoch::INITIAL,
-        };
-        let ds_wrapped = holder.wrap(
-            self.state.dataset_id,
-            new_epoch,
-            &ds_header.aad_bytes(),
-            k_ds.secret().as_bytes(),
-            rng,
-        )?;
-        next.dataset_key =
-            KeyStoreRecord::dataset_key(self.state.dataset_id, new_epoch, ds_wrapped);
-        for (dom_id, key_epoch, k_d) in survivors {
-            let header = KeyRecordHeader {
-                kind: KeyRecordKind::DomainKey,
-                dataset_id: self.state.dataset_id,
-                domain_id: dom_id,
-                wek_epoch: new_epoch,
-                key_epoch,
-            };
-            let wrapped = holder.wrap(
-                self.state.dataset_id,
-                new_epoch,
-                &header.aad_bytes(),
-                k_d.secret().as_bytes(),
-                rng,
-            )?;
-            next.domains.insert(
-                dom_id,
-                KeyStoreRecord::domain_key(
-                    self.state.dataset_id,
-                    dom_id,
-                    new_epoch,
-                    key_epoch,
-                    wrapped,
-                ),
-            );
-        }
+        // 3. Rewrap under the new epoch. Until the next commit nothing can depend on it, so a failure
+        // here may destroy it at once. A failed commit may not.
+        let mut next = self
+            .rewrap(holder, rng, new_epoch, &k_ds, survivors)
+            .inspect_err(|_| {
+                let _ = holder.destroy_wek(self.state.dataset_id, new_epoch);
+            })?;
 
         // 4. Commit: the new epoch becomes current and the old one retired, in one step.
         next.current_epoch = new_epoch;
-        next.retired.remove(&new_epoch);
+        next.interrupted.remove(&new_epoch);
         next.retired.insert(old_epoch);
         let rewrapped_keys = 1 + next.domains.len();
         self.commit(next)?;
@@ -636,13 +667,77 @@ impl FlatKeyStore {
         })
     }
 
+    /// The state with every key wrapped under `new_epoch`.
+    fn rewrap(
+        &self,
+        holder: &dyn KeyHolder,
+        rng: &mut dyn Rng,
+        new_epoch: WekEpoch,
+        k_ds: &DatasetKey,
+        survivors: Vec<(DomainId, KeyEpoch, DomainKey)>,
+    ) -> Result<StoreState> {
+        let mut next = self.state.clone();
+        let ds_header = KeyRecordHeader {
+            kind: KeyRecordKind::DatasetKey,
+            dataset_id: self.state.dataset_id,
+            domain_id: DomainId::ZERO,
+            wek_epoch: new_epoch,
+            key_epoch: KeyEpoch::INITIAL,
+        };
+        let ds_wrapped = self.wrap_verified(holder, rng, &ds_header, k_ds.secret())?;
+        next.dataset_key =
+            KeyStoreRecord::dataset_key(self.state.dataset_id, new_epoch, ds_wrapped);
+        for (dom_id, key_epoch, k_d) in survivors {
+            let header = KeyRecordHeader {
+                kind: KeyRecordKind::DomainKey,
+                dataset_id: self.state.dataset_id,
+                domain_id: dom_id,
+                wek_epoch: new_epoch,
+                key_epoch,
+            };
+            let wrapped = self.wrap_verified(holder, rng, &header, k_d.secret())?;
+            next.domains.insert(
+                dom_id,
+                KeyStoreRecord::domain_key(
+                    self.state.dataset_id,
+                    dom_id,
+                    new_epoch,
+                    key_epoch,
+                    wrapped,
+                ),
+            );
+        }
+        Ok(next)
+    }
+
+    /// Wraps `key` for `header` and checks that the holder gives it back: once the roll commits, the
+    /// old wrapped copy becomes useless.
+    fn wrap_verified(
+        &self,
+        holder: &dyn KeyHolder,
+        rng: &mut dyn Rng,
+        header: &KeyRecordHeader,
+        key: &SecretKey,
+    ) -> Result<Vec<u8>> {
+        let (ds, epoch, aad) = (self.state.dataset_id, header.wek_epoch, header.aad_bytes());
+        let wrapped = holder.wrap(ds, epoch, &aad, key.as_bytes(), rng)?;
+        let mut raw = holder.unwrap(ds, epoch, &aad, &wrapped)?;
+        if !ct_eq(secret_from_vec(&mut raw)?.as_bytes(), key.as_bytes()) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "the key holder returned another key than it wrapped",
+            ));
+        }
+        Ok(wrapped)
+    }
+
     /// Asks the holder to destroy every epoch before the current one and forgets those it confirms.
     ///
     /// Repeatable. Epochs that the holder cannot confirm stay in [`Self::retired_epochs`].
     ///
-    /// The epoch of an interrupted roll is *after* the current one. It is left alone until a later roll
-    /// passes it: its number must not be used again, because a delayed request to create it could still
-    /// arrive, and in a copy of the store taken during a roll it is the epoch that the real store uses.
+    /// The epoch of an interrupted roll is left alone while the holder has it. Its number is never used
+    /// again, because a delayed request to create it could still arrive. Once a later roll has passed
+    /// it, it counts as outstanding; see [`Self::destroy_interrupted_weks`].
     ///
     /// The holder must first unwrap the current `K_ds`. Without that proof, a holder pointed at the
     /// wrong server or mount would answer "absent" for every epoch, and "absent" reads as destroyed.
@@ -666,7 +761,7 @@ impl FlatKeyStore {
         let mut next = self.state.clone();
         let mut outcomes = Vec::with_capacity(self.state.retired.len());
         let mut first_error = None;
-        for &epoch in self.state.retired.range(..self.state.current_epoch) {
+        for &epoch in &self.state.retired {
             match holder.destroy_wek(self.state.dataset_id, epoch) {
                 Ok(receipt) => {
                     if receipt.confirmed && can_confirm {
@@ -678,13 +773,62 @@ impl FlatKeyStore {
                 Err(_) => {}
             }
         }
-        if next.retired != self.state.retired {
+        for epoch in self.passed_interrupted() {
+            // Absent means that nobody uses it. Asking for its destruction removes what an attempt that
+            // failed half way may have left.
+            let answer = match holder.wek_exists(self.state.dataset_id, epoch) {
+                Ok(true) => Ok(DestroyReceipt {
+                    confirmed: false,
+                    holder_kind: holder.capabilities().kind.to_owned(),
+                    detail: "epoch of an interrupted roll; its destruction needs a decision"
+                        .to_owned(),
+                }),
+                Ok(false) => holder.destroy_wek(self.state.dataset_id, epoch),
+                Err(e) => Err(e),
+            };
+            match answer {
+                Ok(receipt) => {
+                    if receipt.confirmed && can_confirm {
+                        next.interrupted.remove(&epoch);
+                    }
+                    outcomes.push(RetiredWekOutcome { epoch, receipt });
+                }
+                Err(e) if first_error.is_none() => first_error = Some(e),
+                Err(_) => {}
+            }
+        }
+        if next.retired != self.state.retired || next.interrupted != self.state.interrupted {
             self.commit(next)?;
         }
         match first_error {
             Some(e) => Err(e),
             None => Ok(outcomes),
         }
+    }
+
+    /// Destroys the epochs of interrupted rolls that a later roll has passed, and every retired one.
+    ///
+    /// The caller thereby states that this store is the one in use and not a copy that was taken during
+    /// a roll. With such a copy, this call destroys the wrapping key of the real store.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::destroy_retired_weks`].
+    pub fn destroy_interrupted_weks(
+        &mut self,
+        holder: &dyn KeyHolder,
+    ) -> Result<Vec<RetiredWekOutcome>> {
+        self.check_usable()?;
+        let mut next = self.state.clone();
+        next.interrupted = self
+            .state
+            .interrupted
+            .range(self.state.current_epoch..)
+            .copied()
+            .collect();
+        next.retired.extend(self.passed_interrupted());
+        self.commit(next)?;
+        self.destroy_retired_weks(holder)
     }
 
     /// Deletes the keys of `erased` and rolls the wrapping epoch at once, for a caller without a
@@ -707,16 +851,20 @@ impl FlatKeyStore {
         Ok(outcome)
     }
 
-    /// Serialises the complete key store (for atomic disk commit or backup/restore testing).
+    /// Serialises the complete key store, as in its file.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidArgument`] if record encoding fails.
+    /// Returns [`ErrorKind::InvalidArgument`] if record encoding fails, and
+    /// [`ErrorKind::Unsupported`] for a decoded copy, which has no key for the MAC.
     pub fn encode_snapshot(&self) -> Result<Vec<u8>> {
-        self.state.encode()
+        self.state.encode(&self.access()?.mac_key)
     }
 
-    /// Decodes a snapshot produced by [`Self::encode_snapshot`] (in-memory, no `dir` bound).
+    /// Decodes the contents of a key store file for inspection.
+    ///
+    /// The MAC is **not** checked, since that needs the key holder; use [`Self::open`] for a store that
+    /// is to be trusted. The result refuses every change and every request to destroy a key.
     ///
     /// # Errors
     ///
@@ -724,7 +872,7 @@ impl FlatKeyStore {
     pub fn decode_snapshot(bytes: &[u8]) -> Result<Self> {
         const STAMP_END: usize = 4 + FormatStamp::ENCODED_LEN;
         const HDR: usize = STAMP_END + 16 + 8 + 4;
-        if bytes.len() < HDR {
+        if bytes.len() < HDR + MAC_LEN {
             return Err(Error::new(
                 ErrorKind::Corrupt,
                 "key store snapshot truncated",
@@ -736,6 +884,7 @@ impl FlatKeyStore {
                 "key store snapshot magic mismatch",
             ));
         }
+        let bytes = &bytes[..bytes.len() - MAC_LEN];
         let stamp = FormatStamp::decode(&bytes[4..STAMP_END])?;
         let _ = stamp.check(SNAPSHOT_STAMP_SUPPORT)?;
         let mut ds = [0u8; 16];
@@ -764,6 +913,7 @@ impl FlatKeyStore {
         let mut domains = BTreeMap::new();
         let mut tombstones = BTreeMap::new();
         let mut retired = BTreeSet::new();
+        let mut interrupted = BTreeSet::new();
         for _ in 0..count {
             if bytes.len().saturating_sub(pos) < 4 {
                 return Err(Error::new(
@@ -833,10 +983,19 @@ impl FlatKeyStore {
                 }
                 KeyRecordKind::RetiredWek => {
                     let epoch = rec.header.wek_epoch;
-                    if epoch == current_epoch || !retired.insert(epoch) {
+                    if epoch >= current_epoch || !retired.insert(epoch) {
                         return Err(Error::new(
                             ErrorKind::Corrupt,
-                            "duplicate RetiredWek record or one naming the current epoch",
+                            "duplicate RetiredWek record or one not before the current epoch",
+                        ));
+                    }
+                }
+                KeyRecordKind::InterruptedWek => {
+                    let epoch = rec.header.wek_epoch;
+                    if epoch == current_epoch || !interrupted.insert(epoch) {
+                        return Err(Error::new(
+                            ErrorKind::Corrupt,
+                            "duplicate InterruptedWek record or one naming the current epoch",
                         ));
                     }
                 }
@@ -846,6 +1005,12 @@ impl FlatKeyStore {
             return Err(Error::new(
                 ErrorKind::Corrupt,
                 "trailing bytes in key store snapshot",
+            ));
+        }
+        if !retired.is_disjoint(&interrupted) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "a wrapping epoch is both retired and interrupted",
             ));
         }
         let dataset_key = dataset_key
@@ -858,13 +1023,24 @@ impl FlatKeyStore {
                 domains,
                 tombstones,
                 retired,
+                interrupted,
             },
-            dir: None,
+            access: None,
             commit_unknown: false,
         })
     }
 
+    fn access(&self) -> Result<&StoreAccess> {
+        self.access.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unsupported,
+                "a decoded copy of a key store can only be read",
+            )
+        })
+    }
+
     fn check_usable(&self) -> Result<()> {
+        self.access()?;
         if self.commit_unknown {
             return Err(Error::new(
                 ErrorKind::Io,
@@ -890,18 +1066,16 @@ impl FlatKeyStore {
     }
 
     fn persist(&self, state: &StoreState) -> Result<()> {
-        let Some(ref dir) = self.dir else {
-            return Ok(());
-        };
-        let bytes = state.encode()?;
-        atomic_write_private(&dir.path, STORE_FILE, STORE_TMP, &bytes)
+        let access = self.access()?;
+        let bytes = state.encode(&access.mac_key)?;
+        atomic_write_private(&access.dir.path, STORE_FILE, STORE_TMP, &bytes)
     }
 }
 
-/// Removes the store file of a failed `init`; returns whether it is gone.
+/// Removes the store file of a failed `init`; returns whether it is gone for good.
 fn remove_store(dir: &Path) -> bool {
     match std::fs::remove_file(dir.join(STORE_FILE)) {
-        Ok(()) => true,
+        Ok(()) => sync_dir(dir).is_ok(),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
@@ -927,6 +1101,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use super::*;
+    use crate::keyholder::local_file::fault;
     use crate::keyholder::{KeyHolderCaps, LocalSealedKeyHolder, MemoryKeyHolder};
     use nerofs_core::rand::SeededRng;
 
@@ -1012,13 +1187,21 @@ mod tests {
         dir
     }
 
+    /// Opens `bytes` as the key store of another directory.
+    fn open_copy(bytes: &[u8], holder: &dyn KeyHolder) -> (tempfile::TempDir, FlatKeyStore) {
+        let dir = private_tempdir();
+        atomic_write_private(dir.path(), STORE_FILE, STORE_TMP, bytes).unwrap();
+        let store = FlatKeyStore::open(DS, dir.path(), holder).unwrap();
+        (dir, store)
+    }
+
     /// A store in `dir` with live domains A and B.
     fn store_with_two_domains(
         dir: &Path,
         holder: &dyn KeyHolder,
         rng: &mut SeededRng,
     ) -> FlatKeyStore {
-        let mut store = FlatKeyStore::init(DS, holder, Some(dir.to_path_buf()), rng).unwrap();
+        let mut store = FlatKeyStore::init(DS, holder, dir, rng).unwrap();
         store.create_domain(DOM_A, holder, rng).unwrap();
         store.create_domain(DOM_B, holder, rng).unwrap();
         store
@@ -1032,7 +1215,8 @@ mod tests {
         let dom_a = DomainId::from_bytes([0xaa; 16]);
         let dom_b = DomainId::from_bytes([0xbb; 16]);
 
-        let mut store = FlatKeyStore::init(ds, &holder, None, &mut rng).unwrap();
+        let dir = private_tempdir();
+        let mut store = FlatKeyStore::init(ds, &holder, dir.path(), &mut rng).unwrap();
         store.create_domain(dom_a, &holder, &mut rng).unwrap();
         store.create_domain(dom_b, &holder, &mut rng).unwrap();
 
@@ -1112,13 +1296,12 @@ mod tests {
         let ds = DatasetId::from_bytes([0x02; 16]);
         let dom = DomainId::from_bytes([0xcc; 16]);
 
-        let mut store =
-            FlatKeyStore::init(ds, &holder, Some(dir.path().to_path_buf()), &mut rng).unwrap();
+        let mut store = FlatKeyStore::init(ds, &holder, dir.path(), &mut rng).unwrap();
         store.create_domain(dom, &holder, &mut rng).unwrap();
         let k_before = store.unwrap_domain_key(dom, &holder).unwrap();
         drop(store);
 
-        let reopened = FlatKeyStore::open(ds, dir.path()).unwrap();
+        let reopened = FlatKeyStore::open(ds, dir.path(), &holder).unwrap();
         assert_eq!(
             reopened
                 .unwrap_domain_key(dom, &holder)
@@ -1155,7 +1338,7 @@ mod tests {
                 .is_empty()
         );
         drop(store);
-        let mut store = FlatKeyStore::open(DS, dir.path()).unwrap();
+        let mut store = FlatKeyStore::open(DS, dir.path(), &holder).unwrap();
         let tombstone = store.state.tombstones.get(&DOM_A).unwrap();
         assert_eq!(tombstone.erase_lsn, Lsn::new(9));
         assert_eq!(tombstone.erased_at_ns, 77);
@@ -1169,7 +1352,7 @@ mod tests {
             ErrorKind::NotFound
         );
         drop(store);
-        let reopened = FlatKeyStore::open(DS, dir.path()).unwrap();
+        let reopened = FlatKeyStore::open(DS, dir.path(), &holder).unwrap();
         assert_eq!(
             reopened.domain_key_status(DOM_A),
             DomainKeyStatus::Destroyed
@@ -1195,35 +1378,157 @@ mod tests {
         assert!(store.unwrap_domain_key(DOM_A, &holder).is_ok());
     }
 
+    /// Leaves the store as a crash between the two commits of a roll would: epoch 2 is created and
+    /// recorded, and epoch 1 is current.
+    fn crash_in_roll(store: &mut FlatKeyStore, holder: &FaultyHolder, rng: &mut SeededRng) {
+        holder.fail_wrap.store(true, Ordering::SeqCst);
+        holder.fail_destroy.store(true, Ordering::SeqCst);
+        assert!(store.roll_wek(holder, rng).is_err());
+        holder.fail_wrap.store(false, Ordering::SeqCst);
+        holder.fail_destroy.store(false, Ordering::SeqCst);
+    }
+
     #[test]
-    fn roll_interrupted_before_commit_leaves_no_forgotten_epoch() {
+    fn crash_during_a_roll_leaves_no_forgotten_epoch() {
         let dir = private_tempdir();
         let holder = FaultyHolder::default();
         let mut rng = SeededRng::new(402);
         let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
-
-        holder.fail_wrap.store(true, Ordering::SeqCst);
-        assert!(store.roll_wek(&holder, &mut rng).is_err());
-        holder.fail_wrap.store(false, Ordering::SeqCst);
+        crash_in_roll(&mut store, &holder, &mut rng);
         drop(store);
 
         // Epoch 2 exists in the holder, and the reopened store knows about it.
+        let two = BTreeSet::from([WekEpoch::new(2)]);
+        let mut store = FlatKeyStore::open(DS, dir.path(), &holder).unwrap();
         assert!(holder.inner.has_wek(DS, WekEpoch::new(2)));
-        let mut store = FlatKeyStore::open(DS, dir.path()).unwrap();
         assert_eq!(store.current_epoch(), WekEpoch::new(1));
-        assert_eq!(store.retired_epochs(), &BTreeSet::from([WekEpoch::new(2)]));
+        assert_eq!(store.interrupted_epochs(), &two);
         assert!(store.unwrap_domain_key(DOM_A, &holder).is_ok());
 
-        // The next roll uses a fresh epoch and removes both older ones.
+        // The next roll takes a fresh epoch and leaves epoch 2 alone, so it cannot claim `Destroyed`.
         let outcome = store
             .roll_wek_and_erase_domains(&[DOM_A], Lsn::new(5), 1, &holder, &mut rng)
             .unwrap();
         assert_eq!(outcome.new_epoch, WekEpoch::new(3));
         assert_eq!(outcome.erased_domains, vec![DOM_A]);
+        assert!(!outcome.all_destroyed);
         assert!(!holder.inner.has_wek(DS, WekEpoch::new(1)));
+        assert!(holder.inner.has_wek(DS, WekEpoch::new(2)));
+        assert_eq!(store.domain_key_status(DOM_A), DomainKeyStatus::KeysDeleted);
+        assert_eq!(store.interrupted_epochs(), &two);
+
+        // The explicit decision ends it.
+        store.destroy_interrupted_weks(&holder).unwrap();
         assert!(!holder.inner.has_wek(DS, WekEpoch::new(2)));
         assert_eq!(store.domain_key_status(DOM_A), DomainKeyStatus::Destroyed);
         assert!(store.unwrap_domain_key(DOM_B, &holder).is_ok());
+    }
+
+    #[test]
+    fn roll_that_fails_without_a_crash_cleans_up_by_itself() {
+        let dir = private_tempdir();
+        let holder = FaultyHolder::default();
+        let mut rng = SeededRng::new(417);
+        let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
+        holder.fail_wrap.store(true, Ordering::SeqCst);
+        assert!(store.roll_wek(&holder, &mut rng).is_err());
+        holder.fail_wrap.store(false, Ordering::SeqCst);
+        assert!(!holder.inner.has_wek(DS, WekEpoch::new(2)));
+
+        // Its number is still not used again.
+        let outcome = store.roll_wek(&holder, &mut rng).unwrap();
+        assert_eq!(outcome.new_epoch, WekEpoch::new(3));
+        assert!(outcome.all_destroyed);
+        assert!(store.interrupted_epochs().is_empty());
+    }
+
+    #[test]
+    fn directory_sync_that_fails_after_the_rename_loses_no_key() {
+        let dir = private_tempdir();
+        let holder = FaultyHolder::default();
+        let mut rng = SeededRng::new(418);
+        let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
+        // The commit of the intent succeeds; the one that makes epoch 2 current is renamed into place
+        // and then reported as failed.
+        fault::fail_dir_sync_after(1);
+        assert!(store.roll_wek(&holder, &mut rng).is_err());
+        assert!(holder.inner.has_wek(DS, WekEpoch::new(1)));
+        assert!(store.destroy_retired_weks(&holder).is_err());
+        drop(store);
+
+        let mut store = FlatKeyStore::open(DS, dir.path(), &holder).unwrap();
+        assert_eq!(store.current_epoch(), WekEpoch::new(2));
+        assert!(store.unwrap_domain_key(DOM_A, &holder).is_ok());
+        store.destroy_retired_weks(&holder).unwrap();
+        assert!(!holder.inner.has_wek(DS, WekEpoch::new(1)));
+        assert!(store.unwrap_domain_key(DOM_B, &holder).is_ok());
+    }
+
+    #[test]
+    fn every_changed_byte_of_the_file_is_refused() {
+        let dir = private_tempdir();
+        let holder = FaultyHolder::default();
+        let mut rng = SeededRng::new(419);
+        let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
+        // Tombstone for A, epoch 1 retired: the records that keep the answer at `KeysDeleted`.
+        holder.fail_destroy.store(true, Ordering::SeqCst);
+        store
+            .roll_wek_and_erase_domains(&[DOM_A], Lsn::new(5), 1, &holder, &mut rng)
+            .unwrap();
+        drop(store);
+        let path = dir.path().join(STORE_FILE);
+        let good = std::fs::read(&path).unwrap();
+        for at in 0..good.len() {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            assert!(
+                FlatKeyStore::open(DS, dir.path(), &holder).is_err(),
+                "byte {at}"
+            );
+        }
+        std::fs::write(&path, &good).unwrap();
+        assert!(FlatKeyStore::open(DS, dir.path(), &holder).is_ok());
+    }
+
+    #[test]
+    fn decoded_copy_can_only_be_read() {
+        let dir = private_tempdir();
+        let holder = MemoryKeyHolder::new();
+        let mut rng = SeededRng::new(420);
+        let store = store_with_two_domains(dir.path(), &holder, &mut rng);
+        let mut copy = FlatKeyStore::decode_snapshot(&store.encode_snapshot().unwrap()).unwrap();
+        assert!(copy.unwrap_domain_key(DOM_A, &holder).is_ok());
+        let third = DomainId::from_bytes([0xc3; 16]);
+        for refused in [
+            copy.roll_wek(&holder, &mut rng).map(drop),
+            copy.destroy_retired_weks(&holder).map(drop),
+            copy.destroy_interrupted_weks(&holder).map(drop),
+            copy.delete_domain_keys(&[DOM_A], Lsn::new(1), 1).map(drop),
+            copy.create_domain(third, &holder, &mut rng).map(drop),
+            copy.encode_snapshot().map(drop),
+        ] {
+            assert_eq!(refused.unwrap_err().kind(), ErrorKind::Unsupported);
+        }
+        assert!(holder.has_wek(DS, WekEpoch::new(1)));
+        assert!(!holder.has_wek(DS, WekEpoch::new(2)));
+    }
+
+    #[test]
+    fn domain_is_not_created_with_the_wrong_holder() {
+        let dir = private_tempdir();
+        let holder = MemoryKeyHolder::new();
+        let mut rng = SeededRng::new(421);
+        let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
+        // It has an epoch of the same name with another key, as after a request that created it.
+        let elsewhere = MemoryKeyHolder::new();
+        elsewhere
+            .create_wek(DS, WekEpoch::new(1), &mut rng)
+            .unwrap();
+        let third = DomainId::from_bytes([0xc3; 16]);
+        assert!(store.create_domain(third, &elsewhere, &mut rng).is_err());
+        assert!(!store.has_live_domain(third));
+        assert!(store.create_domain(third, &holder, &mut rng).is_ok());
     }
 
     #[test]
@@ -1240,7 +1545,7 @@ mod tests {
         assert!(outcome.destruction.is_err() && !outcome.all_destroyed);
         drop(store);
 
-        let mut store = FlatKeyStore::open(DS, dir.path()).unwrap();
+        let mut store = FlatKeyStore::open(DS, dir.path(), &holder).unwrap();
         assert_eq!(store.current_epoch(), WekEpoch::new(2));
         assert_eq!(store.retired_epochs(), &BTreeSet::from([WekEpoch::new(1)]));
         // The old epoch still opens old copies of A, so the store must not claim more.
@@ -1252,7 +1557,7 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         assert!(!holder.inner.has_wek(DS, WekEpoch::new(1)));
         drop(store);
-        let store = FlatKeyStore::open(DS, dir.path()).unwrap();
+        let store = FlatKeyStore::open(DS, dir.path(), &holder).unwrap();
         assert_eq!(store.domain_key_status(DOM_A), DomainKeyStatus::Destroyed);
     }
 
@@ -1301,7 +1606,7 @@ mod tests {
 
         // The rename that this instance reads may never have reached the disk: a power loss could
         // still bring back the file that needs epoch 1. If it cannot be rewritten, epoch 1 stays.
-        let mut store = FlatKeyStore::open(DS, dir.path()).unwrap();
+        let mut store = FlatKeyStore::open(DS, dir.path(), &holder).unwrap();
         std::fs::remove_dir_all(dir.path()).unwrap();
         assert!(store.destroy_retired_weks(&holder).is_err());
         assert!(holder.inner.has_wek(DS, WekEpoch::new(1)));
@@ -1320,9 +1625,9 @@ mod tests {
         // Otherwise the tombstone could be reported as `KeysDeleted` and vanish in a power loss.
         let blocker = dir.path().join(STORE_TMP);
         std::fs::create_dir(&blocker).unwrap();
-        assert!(FlatKeyStore::open(DS, dir.path()).is_err());
+        assert!(FlatKeyStore::open(DS, dir.path(), &holder).is_err());
         std::fs::remove_dir(&blocker).unwrap();
-        let store = FlatKeyStore::open(DS, dir.path()).unwrap();
+        let store = FlatKeyStore::open(DS, dir.path(), &holder).unwrap();
         assert_eq!(store.domain_key_status(DOM_A), DomainKeyStatus::KeysDeleted);
     }
 
@@ -1337,27 +1642,35 @@ mod tests {
         // What the file holds between the two commits of the next roll: 2 is current, 1 is not
         // destroyed yet, and 3 is recorded.
         let mut state = store.state.clone();
-        state.retired.insert(WekEpoch::new(3));
-        let copy = state.encode().unwrap();
+        state.interrupted.insert(WekEpoch::new(3));
+        let copy = state.encode(&store.access().unwrap().mac_key).unwrap();
         store.roll_wek(&holder, &mut rng).unwrap();
         assert_eq!(store.current_epoch(), WekEpoch::new(3));
         holder.fail_destroy.store(false, Ordering::SeqCst);
 
-        let mut copy = FlatKeyStore::decode_snapshot(&copy).unwrap();
+        let (_copy_dir, mut copy) = open_copy(&copy, &holder);
         assert_eq!(copy.destroy_retired_weks(&holder).unwrap().len(), 1);
         assert!(!holder.inner.has_wek(DS, WekEpoch::new(1)));
+        assert!(store.unwrap_domain_key(DOM_B, &holder).is_ok());
+
+        // Not even a roll of the copy, which passes epoch 3, destroys it.
+        let outcome = copy.roll_wek(&holder, &mut rng).unwrap();
+        assert_eq!(outcome.new_epoch, WekEpoch::new(4));
+        assert!(!outcome.all_destroyed);
+        assert!(holder.inner.has_wek(DS, WekEpoch::new(3)));
         assert!(store.unwrap_domain_key(DOM_B, &holder).is_ok());
     }
 
     #[test]
     fn failed_init_leaves_nothing_behind() {
+        let dir = private_tempdir();
         let holder = FaultyHolder::default();
         let mut rng = SeededRng::new(416);
         holder.fail_wrap.store(true, Ordering::SeqCst);
-        assert!(FlatKeyStore::init(DS, &holder, None, &mut rng).is_err());
+        assert!(FlatKeyStore::init(DS, &holder, dir.path(), &mut rng).is_err());
         assert!(!holder.inner.has_wek(DS, WekEpoch::INITIAL));
         holder.fail_wrap.store(false, Ordering::SeqCst);
-        assert!(FlatKeyStore::init(DS, &holder, None, &mut rng).is_ok());
+        assert!(FlatKeyStore::init(DS, &holder, dir.path(), &mut rng).is_ok());
     }
 
     #[test]
@@ -1367,17 +1680,19 @@ mod tests {
         let mut rng = SeededRng::new(411);
         let store = store_with_two_domains(dir.path(), &holder, &mut rng);
         assert_eq!(
-            FlatKeyStore::open(DS, dir.path()).unwrap_err().kind(),
+            FlatKeyStore::open(DS, dir.path(), &holder)
+                .unwrap_err()
+                .kind(),
             ErrorKind::Unavailable
         );
         assert_eq!(
-            FlatKeyStore::init(DS, &holder, Some(dir.path().to_path_buf()), &mut rng)
+            FlatKeyStore::init(DS, &holder, dir.path(), &mut rng)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Unavailable
         );
         drop(store);
-        assert!(FlatKeyStore::open(DS, dir.path()).is_ok());
+        assert!(FlatKeyStore::open(DS, dir.path(), &holder).is_ok());
     }
 
     #[test]
@@ -1410,32 +1725,6 @@ mod tests {
     }
 
     #[test]
-    fn epoch_of_an_interrupted_roll_is_never_used_again() {
-        let dir = private_tempdir();
-        let holder = FaultyHolder::default();
-        let mut rng = SeededRng::new(413);
-        let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
-        store
-            .roll_wek_and_erase_domains(&[DOM_A], Lsn::new(5), 1, &holder, &mut rng)
-            .unwrap();
-        holder.fail_wrap.store(true, Ordering::SeqCst);
-        assert!(store.roll_wek(&holder, &mut rng).is_err());
-        holder.fail_wrap.store(false, Ordering::SeqCst);
-
-        // Epoch 3 stays alone and recorded. It never wrapped the key of A.
-        assert!(store.destroy_retired_weks(&holder).unwrap().is_empty());
-        assert!(holder.inner.has_wek(DS, WekEpoch::new(3)));
-        assert_eq!(store.retired_epochs(), &BTreeSet::from([WekEpoch::new(3)]));
-        assert_eq!(store.domain_key_status(DOM_A), DomainKeyStatus::Destroyed);
-
-        let outcome = store.roll_wek(&holder, &mut rng).unwrap();
-        assert_eq!(outcome.new_epoch, WekEpoch::new(4));
-        assert!(outcome.all_destroyed);
-        assert!(!holder.inner.has_wek(DS, WekEpoch::new(3)));
-        assert!(store.retired_epochs().is_empty());
-    }
-
-    #[test]
     fn old_key_store_copy_cannot_roll_over_a_newer_epoch() {
         let dir = private_tempdir();
         let holder = FaultyHolder::default();
@@ -1451,7 +1740,7 @@ mod tests {
         assert!(outcome.destruction.is_err() && !outcome.all_destroyed);
         holder.fail_destroy.store(false, Ordering::SeqCst);
 
-        let mut old = FlatKeyStore::decode_snapshot(&old_copy).unwrap();
+        let (_old_dir, mut old) = open_copy(&old_copy, &holder);
         assert_eq!(old.domain_key_status(DOM_A), DomainKeyStatus::Live);
         assert_eq!(
             old.roll_wek(&holder, &mut rng).unwrap_err().kind(),
@@ -1503,7 +1792,7 @@ mod tests {
         assert!(!outcome.destruction.unwrap()[0].receipt.confirmed);
         store.roll_wek(&holder, &mut rng).unwrap();
         drop(store);
-        let store = FlatKeyStore::open(DS, dir.path()).unwrap();
+        let store = FlatKeyStore::open(DS, dir.path(), &holder).unwrap();
         assert_eq!(store.domain_key_status(DOM_A), DomainKeyStatus::KeysDeleted);
         assert!(store.unwrap_domain_key(DOM_B, &holder).is_ok());
     }
@@ -1518,30 +1807,47 @@ mod tests {
         store.roll_wek(&holder, &mut rng).unwrap();
         drop(store);
         assert_eq!(
-            FlatKeyStore::init(DS, &holder, Some(dir.path().to_path_buf()), &mut rng)
+            FlatKeyStore::init(DS, &holder, dir.path(), &mut rng)
                 .unwrap_err()
                 .kind(),
             ErrorKind::AlreadyExists
         );
-        let store = FlatKeyStore::open(DS, dir.path()).unwrap();
+        let store = FlatKeyStore::open(DS, dir.path(), &holder).unwrap();
         assert!(store.unwrap_domain_key(DOM_B, &holder).is_ok());
     }
 
     #[test]
-    fn snapshot_rejects_a_retired_record_for_the_current_epoch() {
+    fn snapshot_rejects_impossible_epoch_records() {
+        let dir = private_tempdir();
         let holder = MemoryKeyHolder::new();
         let mut rng = SeededRng::new(409);
-        let mut store = FlatKeyStore::init(DS, &holder, None, &mut rng).unwrap();
-        store.state.retired.insert(WekEpoch::new(2));
-        let decoded = FlatKeyStore::decode_snapshot(&store.encode_snapshot().unwrap()).unwrap();
-        assert_eq!(decoded.state.retired, store.state.retired);
-
-        store.state.retired.insert(store.state.current_epoch);
+        let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
+        store.roll_wek(&holder, &mut rng).unwrap();
+        let key = SecretKey::from_bytes([1; 32]);
+        let decode = |retired: &[u64], interrupted: &[u64]| {
+            let mut state = store.state.clone();
+            state.retired = retired.iter().map(|&e| WekEpoch::new(e)).collect();
+            state.interrupted = interrupted.iter().map(|&e| WekEpoch::new(e)).collect();
+            FlatKeyStore::decode_snapshot(&state.encode(&key)?)
+        };
+        let good = decode(&[1], &[3]).unwrap();
+        assert_eq!(good.retired_epochs(), &BTreeSet::from([WekEpoch::new(1)]));
         assert_eq!(
-            FlatKeyStore::decode_snapshot(&store.encode_snapshot().unwrap())
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corrupt
+            good.interrupted_epochs(),
+            &BTreeSet::from([WekEpoch::new(3)])
+        );
+        // Epoch 2 is current.
+        for (retired, interrupted) in [(&[2][..], &[][..]), (&[3], &[]), (&[], &[2]), (&[1], &[1])]
+        {
+            assert_eq!(
+                decode(retired, interrupted).unwrap_err().kind(),
+                ErrorKind::Corrupt
+            );
+        }
+        // Epoch 0 cannot even be written.
+        assert_eq!(
+            decode(&[0], &[]).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
         );
     }
 }

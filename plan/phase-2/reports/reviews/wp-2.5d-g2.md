@@ -40,14 +40,37 @@ All are fixed in the text; the code belongs to part B.
 Minor findings were fixed, or documented as limits in the module documentation and the brief. One stays open: the
 ledger check accepts the "Not defined yet" rows of `S`, `Q`, `P` and `U`, so the packages that define them must edit them.
 
+## Security review of 19d6362
+
+A second independent reviewer (security thread, reading only) asked for changes: 5 Medium, 8 Low.
+
+| ID | Finding | Resolution |
+| --- | --- | --- |
+| M1 | Records that prove an erase were not authenticated | MAC over the whole `NFKB` file under a `K_ds` subkey (version 2); epoch 0 refused; test changes every byte |
+| M2 | OpenBao: a deletion that failed half way was confirmed on retry | An absent key is created again and deleted; only a deletion that succeeded in the call is confirmed |
+| M3 | Rolling a copy taken inside a roll destroyed the key in use | `InterruptedWek` record; destroyed only by `destroy_interrupted_weks` |
+| M4 | A store without a directory destroyed keys with nothing saved | A decoded copy is read-only; `init` requires a directory |
+| M5 | `create_domain` did not prove the holder | It unwraps `K_ds` first |
+| Test gap | Directory sync failing after the rename | Fault injection; `directory_sync_that_fails_after_the_rename_loses_no_key` |
+| L1 | Lock file opened without `O_NOFOLLOW`, and removable | `O_NOFOLLOW` added. Still a file: the store and the local holder may share a directory and need two locks |
+| L2 | Writer could exceed the size the reader accepts | Same limit for both |
+| L3 | Rewrapped keys not checked before the old epoch goes | Unwrapped and compared before the commit |
+| L4 | OpenBao answers 400 for a missing key | The key is looked up, and `NotFound` reported; the mock answers 400 too |
+| L6 | Removal of a failed store not synced | Synced before `WEK_1` is destroyed |
+| L7 | No directory sync outside Linux | Done on all Unix systems; still nothing on others |
+| L5, L8 | Two `init` calls for one dataset in different directories; audit findings F10 and F12; confirmation over lab HTTP | Open. L8 belongs to the OpenBao transport work |
+
+These fixes still need the reviewer's second look.
+
 ## Checks by the author
 
 Run in a cloud container, not on the lab VM, so this is **not** the G1/G3 gate:
 
 - `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings`: clean.
-- `cargo test --workspace`: 906 passed, 3 failed, 1 ignored. The 3 failures are in `nerofs-server/tests/process.rs`; they
+- `cargo test --workspace`: 910 passed, 3 failed, 1 ignored. The 3 failures are in `nerofs-server/tests/process.rs`; they
   read `/proc/net/tcp6`, which the container lacks, and fail the same way on `main` at `a3524e2`.
-- `cargo fuzz run`, 60 s each: `erase_record` 8,433,035 runs, `key_store_record` 10,444,751 runs, no crash.
-- Five mutants of the key store by hand: open or destroy without writing again, destroy a later epoch, forget an
-  unconfirmed epoch, `all_destroyed` always true. One survived at first (later epoch); its test was strengthened, and
-  all five are now killed.
+- `cargo fuzz run`, 60 s each: `erase_record` 8,433,035 runs (before the security review; its code did not change since),
+  `key_store_record` 9,544,915 runs, no crash.
+- Mutants by hand, first round: five, one of which survived until its test was strengthened. After the security review:
+  eight (no MAC check, no rewrite at open, no rewrite before destroying, destroy or ignore an interrupted epoch, forget
+  an unconfirmed one, no holder proof, absent counts as confirmed), all killed.

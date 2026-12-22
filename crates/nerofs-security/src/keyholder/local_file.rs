@@ -39,6 +39,9 @@ const STAMP_SUPPORT: FormatSupport = FormatSupport {
     known_incompat: 0,
 };
 
+/// Largest key file that is read, and therefore the largest that is written.
+const MAX_KEY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// File-backed key holder sealing all `WEK_n` entries under a root `KEK`.
 ///
 /// Every change rewrites the whole file from memory, so an open holder locks its directory: a second
@@ -388,7 +391,6 @@ pub(crate) fn read_regular_private(path: &Path) -> Result<Vec<u8>> {
             format!("key file {} must be private to uid {euid}", path.display()),
         ));
     }
-    const MAX_KEY_FILE_BYTES: u64 = 16 * 1024 * 1024;
     if meta.len() > MAX_KEY_FILE_BYTES {
         return Err(Error::new(
             ErrorKind::Corrupt,
@@ -422,6 +424,11 @@ pub(crate) fn lock_private_dir(dir: &Path, lock_name: &str) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+    }
     let file = opts.open(dir.join(lock_name))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
@@ -439,6 +446,12 @@ pub(crate) fn atomic_write_private(
     tmp_name: &str,
     bytes: &[u8],
 ) -> Result<()> {
+    if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "key file would exceed the size that can be read back",
+        ));
+    }
     let tmp_path = dir.join(tmp_name);
     let final_path = dir.join(file_name);
     let _ = fs::remove_file(&tmp_path);
@@ -458,21 +471,46 @@ pub(crate) fn atomic_write_private(
     sync_dir(dir)
 }
 
-#[cfg(target_os = "linux")]
-fn sync_dir(dir: &Path) -> Result<()> {
-    let fd = rustix::fs::open(
-        dir,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(|e| Error::new(ErrorKind::Io, format!("open dir for fsync failed: {e}")))?;
-    let f = File::from(fd);
-    f.sync_all().map_err(Error::from)
+/// Makes the names in `dir` durable. On systems other than Unix a directory cannot be synced this way,
+/// and the call does nothing.
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    fault::check_dir_sync()?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn sync_dir(_dir: &Path) -> Result<()> {
-    Ok(())
+/// Injects a failure of a directory sync, after the rename that it should make durable.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+
+    use nerofs_core::{Error, ErrorKind, Result};
+
+    thread_local! {
+        static SYNCS_UNTIL_FAILURE: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Lets `ok` directory syncs of this thread succeed and fails the next one.
+    pub(crate) fn fail_dir_sync_after(ok: u32) {
+        SYNCS_UNTIL_FAILURE.set(Some(ok));
+    }
+
+    pub(super) fn check_dir_sync() -> Result<()> {
+        match SYNCS_UNTIL_FAILURE.get() {
+            Some(0) => {
+                SYNCS_UNTIL_FAILURE.set(None);
+                Err(Error::new(ErrorKind::Io, "injected directory sync failure"))
+            }
+            left => {
+                SYNCS_UNTIL_FAILURE.set(left.map(|n| n - 1));
+                Ok(())
+            }
+        }
+    }
 }
 
 #[cfg(test)]

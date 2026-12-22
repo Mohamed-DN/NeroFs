@@ -48,22 +48,34 @@ directory domain can be created. F1 to F3 are the reason why part A does not wai
 
 - Two steps: `delete_domain_keys` (`KeysDeleted`) and `roll_wek` (`Destroyed`). One roll serves every
   deletion since the previous one (`Q2-05`). The old combined call remains and uses both.
-- New `NFKS` record kind 4, `RetiredWek`: an epoch other than the current one whose destruction is not
-  confirmed. A roll commits the new epoch as retired **before** creating it, swaps the two in the commit
-  that makes it current, and removes an entry only on confirmation. Older binaries refuse the kind.
-  The epoch of an interrupted roll is never used again, since a delayed create request may still arrive.
+- `NFKB` version 2 ends with a BLAKE3 MAC over the whole file, under the `K_ds` subkey `nerofs-dataset-keystore-v1`.
+  Tombstones and epochs prove an erase; one flipped bit in them could end in a false `Destroyed`. So `open` needs the
+  key holder. Version 1 was never used outside tests and is refused. The MAC does not detect an old copy.
+- New `NFKS` record kind 4, `RetiredWek`: an earlier epoch whose destruction is not confirmed. An entry goes only on
+  confirmation. Older binaries refuse the kind.
+- New kind 5, `InterruptedWek`: the epoch a roll is about to create, committed **before** creating it and removed by the
+  commit that makes it current. After a crash the entry stays, and its number is never used again, since a delayed
+  create request may still arrive. In a *copy* taken during a roll it is the epoch the real store uses, and nothing in
+  the file tells the two apart. So it is never destroyed automatically while the holder has it; once a later roll
+  passed it, it keeps erases at `KeysDeleted` until `destroy_interrupted_weks`, by which the caller states that this is
+  the store in use. A roll that fails without a crash destroys its own epoch at once.
+- A roll unwraps every rewrapped key and compares it before it commits. `create_domain` first proves the holder.
+- A decoded copy (`decode_snapshot`) is read-only: it cannot roll or destroy.
 - `destroy_retired_weks` retries. It first unwraps the current `K_ds` with the same holder (F4), then writes
   the store again in full: a rename seen at open may not be durable, and a power loss could bring back the
   file that needs the old epoch. `open` does the same before it returns, or a retried deletion could report
   `KeysDeleted` from a tombstone that a power loss then takes away.
-- Only epochs *before* the current one are destroyed. In a copy taken during a roll, the later one is in use.
 - An open store holds an exclusive lock (`keystore.lock`; `weks.lock` for the local sealed holder) and cannot be cloned. A second writer with old
   contents would bring back a destroyed epoch and lose every key.
 - `RollOutcome` separates "the roll is committed" from "everything is destroyed". `all_destroyed` covers every
   outstanding epoch, not only the last one; a destroy failure is part of the outcome, so nobody rolls twice.
 - A failed commit destroys nothing and blocks the store until it is reopened (F1).
+- OpenBao removes a key in two writes, its policy and then the archive with the key bytes (upstream source, `main`,
+  2026-12-22; `UNVERIFIED` on a live server). After a failure between them the key looks absent. `destroy_wek` therefore
+  creates an absent key again and deletes it, and confirms only a deletion that succeeded in the same call.
 - A roll refuses when the holder has the next epoch and the store does not know it: the store is an old copy.
-  Limit: a copy so old that its next epoch is destroyed too is not recognised this way.
+  Limits: a copy so old that its next epoch is destroyed too is not recognised this way, nor are two equal copies used
+  side by side with one key holder. A cloned dataset needs its own key holder; the runbook must say so.
 - `domain_key_status` derives `Live`, `KeysDeleted`, `Destroyed` or `Unknown` from the store alone.
 - `delete_domain_keys` refuses unknown domains; `init` refuses to overwrite an existing store.
 
@@ -158,7 +170,11 @@ runs anyway; it needs no key holder.
 **Key store backup.** A roll makes every older copy of the key store useless, on purpose. From then until the next
 backup, one file holds the only way to the dataset. `roll_wek` therefore gets a hook between its commit and the
 destruction, where the caller can store a copy; without one, the receipt and the runbook state the exposure. A copy
-that lists a retired epoch *above* its current one was taken inside a roll and is no backup; a restore check refuses it.
+that lists an interrupted epoch *above* its current one may have been taken inside a roll; a restore check warns.
+
+**Interrupted rolls.** After a crash inside a roll, a job stays at `KeysDeleted` and the receipt names the reason. The
+administrator ends it with an explicit call, `Vfs::confirm_live_key_store(cap)`, after checking that the dataset is not
+running from a copy. It is not automatic, because a copy of the whole dataset would answer the same way.
 
 **In-flight readers.** `erase_domain_keys` drops the context's keys, but a running read can hold its own reference.
 *Delete keys* therefore waits for the operations that began before the seal, and evicts plaintext caches (ADR-0014
@@ -275,6 +291,7 @@ Vfs::list_domains(&self) -> Result<Vec<DomainInfo>>
 Vfs::request_erase(&self, cap: &EraseCapability, domain: DomainId, opts: EraseOptions) -> Result<EraseJob>
 Vfs::cancel_erase(&self, cap: &EraseCapability, id: Lsn) -> Result<EraseJob>
 Vfs::advance_erases(&self) -> Result<EraseProgress>
+Vfs::confirm_live_key_store(&self, cap: &EraseCapability) -> Result<EraseProgress>
 Vfs::erase_receipt(&self, id: Lsn) -> Result<EraseReceipt>
 ```
 
@@ -310,7 +327,7 @@ Tests in `crates/nerofs-vfs/src/vfs/tests/wp25d.rs`, encrypted `ObjectData`, can
 5. Purge with 0, 1 and several snapshots: no row of the domain is left; every other row and every other
    snapshot is unchanged; the space comes back after grace; `verify_quotas()` is empty after seal and purge.
 6. `Destroyed` is never reported with `LocalSealedKeyHolder`, with the holder offline, or with a wrong holder.
-   `erase_key_holder_destroy_confirmed` runs against OpenBao in the lab.
+   `erase_key_holder_destroy_confirmed` runs against OpenBao in the lab, with a DELETE that fails half way.
 7. Every public operation returns `Stale` on a sealed domain. Erase after a restore leaves the plain directory alone.
 8. A dataset erase can be finished after a restart, and its receipt outlives `Vfs::purge`.
 9. Part A unit tests; `erase_record`, `key_store_record`, `vfs_record_v2_decode` at T-F1; T-B7 measured.
@@ -320,7 +337,7 @@ Tests in `crates/nerofs-vfs/src/vfs/tests/wp25d.rs`, encrypted `ObjectData`, can
 `CowTxn`; no second hold check at the seal; nested domains left out; files sealed under the default domain;
 forget a retired epoch on an unconfirmed answer; destroy a key after a failed commit, or before the opened store is
 written again; report `Destroyed` from one receipt; delete the `I` row before its dependents; open
-without writing the store again; destroy an epoch above the current one;
+without writing the store again; destroy an interrupted epoch without the call;
 sweep every row without an `I` row; reconcile without the first pass.
 
 ## 8. Work order

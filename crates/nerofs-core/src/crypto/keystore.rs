@@ -45,12 +45,23 @@ pub enum KeyRecordKind {
     /// `wek_epoch` names the epoch; `domain_id` is [`DomainId::ZERO`] and there is no wrapped key.
     /// A binary that does not know this kind refuses the key store instead of forgetting the epoch.
     RetiredWek = 4,
+    /// A wrapping epoch that a roll was about to create, when the outcome of that roll is not known
+    /// (WP-2.5d). Same layout as [`Self::RetiredWek`].
+    ///
+    /// In the real store the epoch is unused. In a copy of the store taken during the roll it is the
+    /// epoch in use elsewhere, so it is never destroyed without an explicit decision.
+    InterruptedWek = 5,
 }
 
 impl KeyRecordKind {
     /// Whether records of this kind name an erase domain (and so need a non-zero domain id).
     const fn names_domain(self) -> bool {
         matches!(self, Self::DomainKey | Self::Tombstone)
+    }
+
+    /// Whether records of this kind only name a wrapping epoch.
+    const fn names_epoch_only(self) -> bool {
+        matches!(self, Self::RetiredWek | Self::InterruptedWek)
     }
 
     /// Whether records of this kind carry wrapped key bytes.
@@ -66,6 +77,7 @@ impl KeyRecordKind {
             2 => Ok(Self::DomainKey),
             3 => Ok(Self::Tombstone),
             4 => Ok(Self::RetiredWek),
+            5 => Ok(Self::InterruptedWek),
             _ => Err(Error::new(
                 ErrorKind::UnsupportedFormat,
                 format!("unknown key-store record kind {raw}"),
@@ -193,10 +205,20 @@ impl KeyStoreRecord {
     /// Constructs a `RetiredWek` record for a wrapping epoch that must still be destroyed.
     #[must_use]
     pub fn retired_wek(dataset_id: DatasetId, wek_epoch: WekEpoch) -> Self {
+        Self::epoch_only(KeyRecordKind::RetiredWek, dataset_id, wek_epoch)
+    }
+
+    /// Constructs an `InterruptedWek` record for the epoch of a roll that is about to begin.
+    #[must_use]
+    pub fn interrupted_wek(dataset_id: DatasetId, wek_epoch: WekEpoch) -> Self {
+        Self::epoch_only(KeyRecordKind::InterruptedWek, dataset_id, wek_epoch)
+    }
+
+    fn epoch_only(kind: KeyRecordKind, dataset_id: DatasetId, wek_epoch: WekEpoch) -> Self {
         Self {
             stamp: FormatStamp::current(STAMP_SUPPORT),
             header: KeyRecordHeader {
-                kind: KeyRecordKind::RetiredWek,
+                kind,
                 dataset_id,
                 domain_id: DomainId::ZERO,
                 wek_epoch,
@@ -213,21 +235,24 @@ impl KeyStoreRecord {
     fn invariant_violation(&self) -> Option<&'static str> {
         let kind = self.header.kind;
         let zero_domain = self.header.domain_id == DomainId::ZERO;
+        if self.header.wek_epoch.get() == 0 {
+            return Some("key-store record names wrapping epoch 0, which does not exist");
+        }
         if kind.names_domain() && zero_domain {
             return Some("DomainKey and Tombstone records must have a non-zero DomainId");
         }
         if !kind.names_domain() && !zero_domain {
-            return Some("DatasetKey and RetiredWek records must have DomainId::ZERO");
+            return Some("DatasetKey and epoch records must have DomainId::ZERO");
         }
         if !kind.carries_key() && !self.wrapped_key.is_empty() {
-            return Some("Tombstone and RetiredWek records must not carry wrapped key bytes");
+            return Some("Tombstone and epoch records must not carry wrapped key bytes");
         }
-        if kind == KeyRecordKind::RetiredWek
+        if kind.names_epoch_only()
             && (self.erase_lsn != Lsn::ZERO
                 || self.erased_at_ns != 0
                 || self.header.key_epoch != KeyEpoch::INITIAL)
         {
-            return Some("RetiredWek record must have zero erase fields and key epoch");
+            return Some("epoch record must have zero erase fields and key epoch");
         }
         None
     }
@@ -449,8 +474,12 @@ mod tests {
     }
 
     #[test]
-    fn retired_wek_round_trip_and_invariants() {
+    fn epoch_records_round_trip_and_invariants() {
         let ds = DatasetId::from_bytes([1; 16]);
+        let interrupted = KeyStoreRecord::interrupted_wek(ds, WekEpoch::new(7));
+        let enc = encode_key_record(&interrupted).unwrap();
+        assert_eq!(enc[4 + FormatStamp::ENCODED_LEN], 5);
+        assert_eq!(decode_key_record(&enc).unwrap(), interrupted);
         let rec = KeyStoreRecord::retired_wek(ds, WekEpoch::new(7));
         let enc = encode_key_record(&rec).unwrap();
         // The kind byte follows the magic and the stamp.
@@ -463,9 +492,11 @@ mod tests {
         with_key.wrapped_key = vec![1];
         let mut with_lsn = rec.clone();
         with_lsn.erase_lsn = Lsn::new(1);
+        let mut epoch_zero = rec.clone();
+        epoch_zero.header.wek_epoch = WekEpoch::new(0);
         let mut with_time = rec;
         with_time.erased_at_ns = 1;
-        for bad in [with_domain, with_key, with_lsn, with_time] {
+        for bad in [with_domain, with_key, with_lsn, epoch_zero, with_time] {
             assert_eq!(
                 encode_key_record(&bad).unwrap_err().kind(),
                 ErrorKind::InvalidArgument
@@ -482,7 +513,7 @@ mod tests {
             ErrorKind::Corrupt
         );
         let mut unknown = enc;
-        unknown[4 + FormatStamp::ENCODED_LEN] = 5;
+        unknown[4 + FormatStamp::ENCODED_LEN] = 6;
         assert_eq!(
             decode_key_record(&unknown).unwrap_err().kind(),
             ErrorKind::UnsupportedFormat

@@ -375,6 +375,39 @@ impl OpenBaoTransitKeyHolder {
         }
     }
 
+    /// Creates key `name` with the parameters of a wrapping key.
+    fn create_key(&self, name: &str) -> Result<()> {
+        let mount = self.mount();
+        let body = serde_json::to_string(&CreateKeyReq {
+            key_type: "aes256-gcm96",
+            derived: true,
+            exportable: false,
+            allow_plaintext_backup: false,
+        })
+        .map_err(|e| Error::new(ErrorKind::Io, format!("serialize create req: {e}")))?;
+        let resp = self.call("POST", &format!("/v1/{mount}/keys/{name}"), Some(&body))?;
+        if resp.status != 200 && resp.status != 204 {
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!("OpenBao create key {name} failed with HTTP {}", resp.status),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The error for a refused encrypt or decrypt request. The server answers 400 both for an absent
+    /// key and for a ciphertext or context that does not fit, so the key is looked up.
+    fn refused(&self, name: &str, operation: &str) -> Error {
+        match self.key_exists(name) {
+            Ok(false) => Error::new(ErrorKind::NotFound, format!("OpenBao WEK {name} not found")),
+            Ok(true) => Error::new(
+                ErrorKind::Corrupt,
+                format!("OpenBao {operation} {name} rejected ciphertext or context"),
+            ),
+            Err(e) => e,
+        }
+    }
+
     /// Sets `deletion_allowed` on key `name`; the server refuses to delete a key without it.
     fn allow_deletion(&self, name: &str) -> Result<()> {
         let mount = self.mount();
@@ -451,7 +484,6 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
 
     fn create_wek(&self, dataset_id: DatasetId, epoch: WekEpoch, _rng: &mut dyn Rng) -> Result<()> {
         let name = Self::key_name(dataset_id, epoch);
-        let mount = self.mount();
 
         // Only a 404 counts as absent; any other status surfaces as an error.
         if self.key_exists(&name)? {
@@ -461,20 +493,7 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
             ));
         }
 
-        let body = serde_json::to_string(&CreateKeyReq {
-            key_type: "aes256-gcm96",
-            derived: true,
-            exportable: false,
-            allow_plaintext_backup: false,
-        })
-        .map_err(|e| Error::new(ErrorKind::Io, format!("serialize create req: {e}")))?;
-        let resp = self.call("POST", &format!("/v1/{mount}/keys/{name}"), Some(&body))?;
-        if resp.status != 200 && resp.status != 204 {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("OpenBao create key {name} failed with HTTP {}", resp.status),
-            ));
-        }
+        self.create_key(&name)?;
         self.allow_deletion(&name)
     }
 
@@ -505,6 +524,9 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
                 ErrorKind::NotFound,
                 format!("OpenBao WEK {name} not found"),
             ));
+        }
+        if resp.status == 400 {
+            return Err(self.refused(&name, "encrypt"));
         }
         if resp.status != 200 {
             return Err(Error::new(
@@ -541,10 +563,7 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
             ));
         }
         if resp.status == 400 {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                format!("OpenBao decrypt {name} rejected ciphertext or context"),
-            ));
+            return Err(self.refused(&name, "decrypt"));
         }
         if resp.status != 200 {
             return Err(Error::new(
@@ -563,23 +582,28 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
     fn destroy_wek(&self, dataset_id: DatasetId, epoch: WekEpoch) -> Result<DestroyReceipt> {
         let name = Self::key_name(dataset_id, epoch);
         let mount = self.mount();
+        // The server removes a key in two writes: first its policy, then the archive that holds the key
+        // bytes. If the second one failed, the key already looks absent although the bytes are there.
+        // Creating the key again replaces the archive, and deleting it then removes both. So a
+        // confirmation always rests on a deletion that succeeded in this call (WP-2.5d).
+        if !self.key_exists(&name)? {
+            self.create_key(&name)?;
+        }
+        // A crash between key creation and its config call leaves a key without `deletion_allowed`,
+        // which could never be deleted; set it again.
+        self.allow_deletion(&name)?;
+        let del = self.call("DELETE", &format!("/v1/{mount}/keys/{name}"), None)?;
+        if del.status != 200 && del.status != 204 {
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!("OpenBao delete {name} failed with HTTP {}", del.status),
+            ));
+        }
         if self.key_exists(&name)? {
-            // A crash between key creation and its config call leaves a key without
-            // `deletion_allowed`, which could never be deleted; set it again first (WP-2.5d).
-            self.allow_deletion(&name)?;
-            let del = self.call("DELETE", &format!("/v1/{mount}/keys/{name}"), None)?;
-            if del.status != 200 && del.status != 204 && del.status != 404 {
-                return Err(Error::new(
-                    ErrorKind::Io,
-                    format!("OpenBao delete {name} failed with HTTP {}", del.status),
-                ));
-            }
-            if self.key_exists(&name)? {
-                return Err(Error::new(
-                    ErrorKind::Io,
-                    format!("OpenBao still reports key {name} after its deletion"),
-                ));
-            }
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!("OpenBao still reports key {name} after its deletion"),
+            ));
         }
         Ok(DestroyReceipt {
             confirmed: true,
@@ -753,12 +777,21 @@ mod tests {
         assert!(base64_decode("AAB=").is_err());
     }
 
+    /// Keys of the mock server. As upstream, the key bytes live in an archive apart from the policy.
+    #[derive(Default)]
+    struct MockKeys {
+        /// Whether deletion is allowed, by key name.
+        policy: BTreeMap<String, bool>,
+        archive: std::collections::BTreeSet<String>,
+        /// The next DELETE removes the policy and then fails.
+        fail_archive_delete: bool,
+    }
+
     #[test]
     fn end_to_end_against_local_mock_openbao_http_server() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let keys: Arc<Mutex<BTreeMap<String, (bool, String)>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
+        let keys: Arc<Mutex<MockKeys>> = Arc::new(Mutex::new(MockKeys::default()));
         let server_keys = Arc::clone(&keys);
 
         let handle = std::thread::spawn(move || {
@@ -829,11 +862,17 @@ mod tests {
         );
 
         // As after a crash between key creation and its config call: deletion is not allowed yet.
-        for entry in keys.lock().unwrap().values_mut() {
-            entry.0 = false;
+        for allowed in keys.lock().unwrap().policy.values_mut() {
+            *allowed = false;
         }
-        let receipt = holder.destroy_wek(ds, ep).unwrap();
-        assert!(receipt.confirmed);
+        // The server fails half way: the key looks absent, but its bytes are still stored.
+        keys.lock().unwrap().fail_archive_delete = true;
+        assert!(holder.destroy_wek(ds, ep).is_err());
+        assert!(!holder.wek_exists(ds, ep).unwrap());
+        assert_eq!(keys.lock().unwrap().archive.len(), 1);
+        // The confirmation comes only once they are gone.
+        assert!(holder.destroy_wek(ds, ep).unwrap().confirmed);
+        assert!(keys.lock().unwrap().archive.is_empty());
         // Repeating the request is harmless and gives the same answer.
         assert!(holder.destroy_wek(ds, ep).unwrap().confirmed);
         assert_eq!(
@@ -847,32 +886,32 @@ mod tests {
         drop(handle);
     }
 
-    fn handle_mock(
-        keys: &Mutex<BTreeMap<String, (bool, String)>>,
-        method: &str,
-        path: &str,
-        body: &str,
-    ) -> (u16, String) {
+    fn handle_mock(keys: &Mutex<MockKeys>, method: &str, path: &str, body: &str) -> (u16, String) {
         let mut map = keys.lock().unwrap();
         if let Some(rest) = path.strip_prefix("/v1/transit/keys/") {
             if let Some(name) = rest.strip_suffix("/config") {
                 if method == "POST"
-                    && let Some(entry) = map.get_mut(name)
+                    && let Some(allowed) = map.policy.get_mut(name)
                 {
-                    entry.0 = body.contains("true");
+                    *allowed = body.contains("true");
                     return (204, String::new());
                 }
                 return (404, String::new());
             }
             return match method {
-                "GET" if map.contains_key(rest) => (200, "{}".to_owned()),
+                "GET" if map.policy.contains_key(rest) => (200, "{}".to_owned()),
                 "GET" => (404, String::new()),
                 "POST" => {
-                    map.insert(rest.to_owned(), (false, "v1".to_owned()));
+                    map.policy.insert(rest.to_owned(), false);
+                    map.archive.insert(rest.to_owned());
                     (204, String::new())
                 }
-                "DELETE" if map.get(rest).is_some_and(|e| e.0) => {
-                    map.remove(rest);
+                "DELETE" if map.policy.get(rest) == Some(&true) => {
+                    map.policy.remove(rest);
+                    if std::mem::take(&mut map.fail_archive_delete) {
+                        return (500, String::new());
+                    }
+                    map.archive.remove(rest);
                     (204, String::new())
                 }
                 "DELETE" => (400, String::new()),
@@ -880,8 +919,8 @@ mod tests {
             };
         }
         if let Some(name) = path.strip_prefix("/v1/transit/encrypt/") {
-            if !map.contains_key(name) {
-                return (404, String::new());
+            if !map.policy.contains_key(name) {
+                return (400, String::new());
             }
             let v: serde_json::Value = serde_json::from_str(body).unwrap();
             let pt = v["plaintext"].as_str().unwrap();
@@ -893,8 +932,8 @@ mod tests {
             );
         }
         if let Some(name) = path.strip_prefix("/v1/transit/decrypt/") {
-            if !map.contains_key(name) {
-                return (404, String::new());
+            if !map.policy.contains_key(name) {
+                return (400, String::new());
             }
             let v: serde_json::Value = serde_json::from_str(body).unwrap();
             let ct = v["ciphertext"].as_str().unwrap();

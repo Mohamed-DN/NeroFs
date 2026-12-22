@@ -92,6 +92,6 @@ inside it are sealed again under `K_d`. "Attributes" below means inode images (r
 | `NFPK` | Local pack header | Residual (row 2) | |
 | `NKPF` | Local pack footer | Residual (row 2) | Chunk addresses and lengths |
 | `NFRO` | Remote object | Residual (row 2) | Old object versions: row 5 |
-| `NFKS` | Key store record | Erased (row 5) | A wrapped key opens only with its `WEK`; tombstones and retired epochs stay |
+| `NFKS` | Key store record | Erased (row 5) | A wrapped key opens only with its `WEK`; tombstones and the numbers of old epochs stay |
 | `NFKB` | Key store file | Erased (row 5) | As `NFKS`; old copies are useless after the roll |
 | `NFKH` | Local sealed key holder | Residual (row 10) | Old copies of this file still hold the old `WEK`: the reason why its receipts stop at `KeysDeleted` |
