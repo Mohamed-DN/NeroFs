@@ -39,6 +39,7 @@
 mod acl;
 mod applier;
 mod apply;
+mod erase;
 mod ext;
 mod gc;
 mod ops;
@@ -64,6 +65,9 @@ use nerofs_metadata::engine::MetadataEngine;
 use nerofs_metadata::schema::InodeRecord;
 use nerofs_storage::object::gc::GcTracker;
 
+pub use erase::{
+    DomainInfo, EraseCapability, EraseFailure, EraseOptions, EraseProgress, KeyStoreHandle,
+};
 pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };
@@ -124,6 +128,10 @@ pub struct VfsOptions {
     pub checkpoint_interval: Duration,
     /// Records per lazy engine commit during recovery replay (bounds the write transaction).
     pub recovery_commit_records: usize,
+    /// Whether `open` may create a dataset when neither the metadata nor the journal holds one
+    /// (default `true`). Set it to `false` when the data store already holds files: inode numbers
+    /// start again in a new dataset, so its files would replace them.
+    pub allow_create: bool,
     /// Owner uid applied once when creating a new dataset root inode (default 0, R-MB2-45).
     pub root_uid: u32,
     /// Owner gid applied once when creating a new dataset root inode (default 0, R-MB2-45).
@@ -132,6 +140,8 @@ pub struct VfsOptions {
     pub root_mode: u32,
     /// Dataset encryption context (`Some` for encrypted schema v2 datasets, `None` for unencrypted).
     pub crypto: Option<Arc<DatasetCrypto>>,
+    /// The key store that [`Self::crypto`] was built from. Needed for erase domains (`WP-2.5d`).
+    pub key_store: Option<KeyStoreHandle>,
     /// Retain journal segments until they are drained to the remote tier (`WP-2.2a`).
     pub retain_journal_until_drained: bool,
     /// Allow creating character and block device nodes via `mknod` (root only, `PC-64`).
@@ -140,6 +150,11 @@ pub struct VfsOptions {
     pub prealloc_policy: PreallocPolicy,
     /// Optional bridge exposing SMB `Ea` xattrs under `user.nerofs.ea.<NAME>` (`PC-50`).
     pub xattr_bridge: XattrBridge,
+    /// Opens a dataset whose metadata and key store are of different age, because one of them comes
+    /// from a backup. What either of them shows as erased is erased again before anything is served.
+    /// Without it such a dataset is refused, since the key store could belong to a copy. Set it for
+    /// one open, never permanently.
+    pub accept_restored_backup: bool,
     /// Dataset semantic profile (`WP-2.4b`, `ADR-0006`, `Q2-17`).
     pub profile: SemanticProfile,
     /// Applier thread or hand-driven applier.
@@ -157,10 +172,13 @@ impl Default for VfsOptions {
             checkpoint_bytes: 64 * 1024 * 1024,
             checkpoint_interval: Duration::from_secs(30),
             recovery_commit_records: 4096,
+            allow_create: true,
             root_uid: 0,
             root_gid: 0,
             root_mode: 0o755,
             crypto: None,
+            key_store: None,
+            accept_restored_backup: false,
             retain_journal_until_drained: false,
             allow_device_nodes: false,
             prealloc_policy: PreallocPolicy::BestEffort,
@@ -514,6 +532,8 @@ struct Inner<E, D: JournalDir, S> {
     /// Serializes concurrent `Vfs::drain_remote` and `Vfs::run_gc` calls so `W` advances
     /// monotonically and GC never races drain.
     drain_lock: Mutex<()>,
+    /// Serializes the steps of erase jobs (`WP-2.5d`); taken before the mutation lock.
+    erase_lock: Mutex<()>,
     /// In-memory monotonic grace-period tracker (`T-O6`, `WP-2.2b`). Resets conservatively on
     /// dataset reopen.
     gc_tracker: Mutex<GcTracker>,

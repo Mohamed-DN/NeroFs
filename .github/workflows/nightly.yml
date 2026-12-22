@@ -20,7 +20,7 @@
 #
 # Job object-harnesses, measured on four cores (about 6 minutes of test time):
 #
-#   GC crash sweep              1000 seeds   ~0.13 s per seed (164 crashes inside run_gc each)
+#   GC crash sweep              1000 seeds   ~0.13 s per seed (148 crashes inside run_gc each)
 #   drain crash sweep           1000 seeds   ~0.07 s per seed (115 crashes inside drain_remote each)
 #   object model crash sweep  100000 x 40    ~3.3 s per 10 000 sequences
 #                              20000 x 300   ~27 s per 10 000 sequences
@@ -255,6 +255,14 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -qy nfs-common nfs-kernel-server autoconf automake
+          # Ubuntu's mountd ignores the supplementary groups that a client sends (manage-gids) and
+          # looks the uid up itself; the suite changes files to such a group. Honour them, as
+          # NeroFS does, or the control refuses those chowns.
+          grep -n manage-gids /etc/nfs.conf
+          sudo mkdir -p /etc/nfs.conf.d
+          printf '[mountd]\nmanage-gids=n\n' | sudo tee /etc/nfs.conf.d/zz-pjdfstest.conf
+          sudo systemctl restart nfs-server nfs-mountd
+          nfsconf --get mountd manage-gids
       - name: pjdfstest at a pinned commit
         run: |
           git init -q "$RUNNER_TEMP/pjdfstest"

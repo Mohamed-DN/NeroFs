@@ -135,6 +135,10 @@ impl DomainKeyStore for HeldKeyStore {
         self.store.interrupted_epochs().iter().copied().collect()
     }
 
+    fn needs_reopen(&self) -> bool {
+        self.store.needs_reopen()
+    }
+
     fn reopen(&mut self) -> Result<()> {
         self.store.reopen(&*self.holder)
     }
