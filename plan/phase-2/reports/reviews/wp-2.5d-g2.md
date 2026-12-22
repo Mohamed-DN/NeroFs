@@ -111,7 +111,7 @@ Important and nine Minor findings. No way was found to read or change sealed or 
 | # | Finding | Fix |
 |---|---|---|
 | I1 | A directory of an erased domain that the replay removes left `R` rows behind. A profile switch, in the journal or later, then failed, or the backup did not open | The removal takes every `D`, `R` and `C` row of the directory along, also in a read-only open. `directories_removed_in_an_old_backup_leave_no_names` |
-| I2 | A live domain inside an erased one, which two backups of different age can produce, was refused after the open had written, and the backup could never be opened | It is erased with the domain around it (ADR-0014 D6). `a_domain_inside_an_erased_one_goes_with_it` |
+| I2 | A live domain inside an erased one, which two backups of different age can produce, was refused after the open had written, and the backup could never be opened | It is erased with the domain around it (ADR-0014 D1). `a_domain_inside_an_erased_one_goes_with_it` |
 | M1 | Nothing checked that the data store and the `Vfs` share one key context | `DataStore::key_context`, compared at open |
 | M2 | A key context without a live key of the store was accepted | Compared at open |
 | M3 | Only the key deletion opened a blocked store again | One helper for every change of the store; the simulated store is as strict as the real one |
@@ -128,3 +128,20 @@ again needs a new roll.
 Checks by the author, in a cloud container and not on the lab VM: `cargo test --workspace` 1018 passed, 0 failed,
 1 ignored; `cargo fmt --check`, `cargo clippy -D warnings` and the four policy scripts clean. 22 mutants of the new
 code by hand, all killed. The reviewer's random tests, run again on the fixed code: no failure.
+
+### Second look
+
+The same reviewer checked `c65f27f`. Verdict: **approve**, no Critical or Important finding, six Minor ones, all fixed in
+the commit that adds this section. That commit was checked by its author only: five mutants, all killed.
+
+| # | Finding | Fix |
+|---|---|---|
+| N1 | A directory of an erased domain that becomes a live domain during the replay kept rows of old names, and an index rebuild over it failed. Needs an engine copy older than the journal | `SET_DOMAIN` takes them along too |
+| N2 | A read-only open still served, by inode, a live domain nested in an erased one | Barred with it |
+| N3 | No test for the lock that keeps `delete_unused_key` away from a domain under creation | Test added |
+| N4 | No test that a failed dataset ends `advance_erases` | Test added |
+| N5 | After a write in doubt, `unused_keys` could miss a key | It reopens the store first |
+| N6 | The rule that an erase is recursive is in ADR-0014 D1, not D6 | Corrected |
+
+Not reviewed or tested yet: the VFS on the real key store file and on OpenBao, and crashes inside
+`set_directory_domain` and `delete_unused_key`. They belong to step 9 of the brief.

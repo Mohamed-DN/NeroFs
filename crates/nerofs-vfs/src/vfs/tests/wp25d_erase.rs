@@ -31,7 +31,7 @@ use crate::state::{LockOwner, OpenId, ProtocolKind, ShareAccess, ShareMode};
 use crate::vfs::apply::apply_kvs;
 use crate::vfs::overlay::{effect_kvs, find_entry_of, get_domain};
 use crate::vfs::{
-    EraseOptions, EraseProgress, SetAttr, SetXattrFlags, SpecialFileKind, VfsOptions,
+    EraseOptions, EraseProgress, FailureCause, SetAttr, SetXattrFlags, SpecialFileKind, VfsOptions,
 };
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -933,18 +933,28 @@ fn an_old_backup_does_not_bring_erased_data_back() {
 
 /// A key store with a write in doubt is opened again for whatever comes next, not only for an erase.
 #[test]
-fn a_new_domain_reopens_the_key_store() {
-    let s = Setup::new(0x25D_0390);
-    let v = s.open();
-    let t = tree(&v);
-    v.request_erase(&admin(), t.domain, now()).unwrap();
-    s.keys.fail_next_delete(Fault::InDoubt);
-    assert_eq!(v.advance_erases().unwrap().failed.len(), 1);
-    assert!(s.keys.needs_reopen());
-    let dir = mkdir(&v, ROOT, b"new");
-    v.set_directory_domain(&admin(), dir).unwrap();
-    assert_eq!(v.advance_erases().unwrap().moved.len(), 1);
-    v.close().unwrap();
+fn the_next_call_reopens_a_key_store_in_doubt() {
+    let follow_ups: [fn(&ObjVfs); 2] = [
+        |v| {
+            let dir = mkdir(v, ROOT, b"new");
+            v.set_directory_domain(&admin(), dir).unwrap();
+        },
+        // A key in doubt could be missing from the list.
+        |v| assert_eq!(v.unused_keys().unwrap(), []),
+    ];
+    for follow_up in follow_ups {
+        let s = Setup::new(0x25D_0390);
+        let v = s.open();
+        let t = tree(&v);
+        v.request_erase(&admin(), t.domain, now()).unwrap();
+        s.keys.fail_next_delete(Fault::InDoubt);
+        assert_eq!(v.advance_erases().unwrap().failed.len(), 1);
+        assert!(s.keys.needs_reopen());
+        follow_up(&v);
+        assert!(!s.keys.needs_reopen());
+        assert_eq!(v.advance_erases().unwrap().moved.len(), 1);
+        v.close().unwrap();
+    }
 }
 
 /// Damage in one directory holds up the erases there, not the others.
@@ -1002,6 +1012,100 @@ fn a_seal_waits_for_operations_under_way() {
     drop(operation);
     thread.join().unwrap();
     assert_out_of_reach(&v, &t);
+}
+
+/// While a domain is being created its key looks unused. Deleting it then would lose live data.
+#[test]
+fn the_key_of_a_domain_under_way_is_not_unused() {
+    let s = Setup::new(0x25D_0393);
+    let v = Arc::new(s.open());
+    let dir = mkdir(&v, ROOT, b"new");
+    // Stops the creation between the key and its record.
+    let changes = v.begin().unwrap();
+    let creator = Arc::clone(&v);
+    let creator = std::thread::spawn(move || creator.set_directory_domain(&admin(), dir));
+    while s.keys.live_domains().len() < 2 {
+        std::thread::yield_now();
+    }
+    let (done, deleted) = std::sync::mpsc::channel();
+    let cleaner = Arc::clone(&v);
+    let cleaner = std::thread::spawn(move || {
+        let unused = cleaner.unused_keys().unwrap();
+        for domain in &unused {
+            cleaner.delete_unused_key(&admin(), *domain).unwrap();
+        }
+        done.send(unused).unwrap();
+    });
+    let early = deleted.recv_timeout(Duration::from_millis(200));
+    assert!(early.is_err(), "looked at a half created domain");
+    drop(changes);
+    let domain = creator.join().unwrap().unwrap();
+    cleaner.join().unwrap();
+    assert_eq!(deleted.recv().unwrap(), []);
+    assert!(s.keys.domain_key(domain).is_ok());
+    put_file(&v, dir, b"f", b"x");
+}
+
+/// When the whole dataset has failed, that is the answer, not a problem of one job.
+#[test]
+fn a_failed_dataset_ends_the_call() {
+    let s = Setup::new(0x25D_0394);
+    let v = s.open();
+    let t = tree(&v);
+    v.request_erase(&admin(), t.domain, now()).unwrap();
+    let inner = Arc::clone(&v.inner);
+    s.keys.on_delete(move || {
+        inner.fail(
+            FailureCause::Engine,
+            &Error::new(ErrorKind::Io, "disk is gone"),
+        );
+    });
+    s.keys.fail_next_delete(Fault::Refused);
+    assert!(v.advance_erases().is_err());
+}
+
+/// The replay turns an emptied directory of an erased domain into a domain that still has its key.
+/// Rows of its old names, sealed under the erased key, would break every index over it.
+#[test]
+fn a_new_domain_in_an_old_backup_starts_without_old_names() {
+    for (read_only, switch) in [(false, true), (true, true), (false, false)] {
+        let mut s = Setup::new(0x25D_0395);
+        let v = s.open();
+        let t = tree(&v);
+        let dir = mkdir(&v, t.sub, b"emptied");
+        put_file(&v, dir, b"f", b"x");
+        // So that the format has its flag before the switch is logged.
+        v.checkpoint().unwrap();
+        v.unlink(&root(), dir, b"f").unwrap();
+        let live = v.set_directory_domain(&admin(), dir).unwrap();
+        put_file(&v, dir, b"g", b"y");
+        if switch {
+            log_profile_switch(&s, &v);
+        }
+        drop(v);
+        if read_only {
+            make_read_only(&s);
+        }
+        let mut keys = s.keys.clone();
+        keys.delete_domain_keys(&[t.domain, t.nested], Lsn::new(5_000), 1)
+            .unwrap();
+        s.restored = true;
+        let v = s.open();
+        assert_hidden(&v, &t);
+        // The live domain is inside the erased one, so it is out of reach as well.
+        assert!(s.keys.domain_key(live).is_ok());
+        assert_eq!(kind(v.getattr(dir)), ErrorKind::Stale);
+        assert_eq!(kind(v.readdir(&root(), dir, 0, 0, 10)), ErrorKind::Stale);
+        if read_only {
+            continue;
+        }
+        if !switch {
+            v.switch_profile(SemanticProfile::Mixed).unwrap();
+        }
+        assert_eq!(v.advance_erases().unwrap().moved.len(), 1);
+        assert_eq!(s.keys.live_domains().len(), 1);
+        v.close().unwrap();
+    }
 }
 
 /// Erases of different times stay different jobs, and an open request gives way.

@@ -277,7 +277,8 @@ holder that cannot confirm. For a dataset erase it replaces the *Purge* step.
    | `I`, `A` and `Z` rows; usage rows as stated, without recomputing the delta; creation and removal of the file's data object | `D`, `R`, `C`, `X` rows and every precondition on them (their keys contain a hash keyed with `K_d.name`); write, truncate and punch (a cut chunk must be read first) |
 
    The decoder returns the sealed parts as opaque bytes. What stays behind is unreadable and removed by the purge.
-   One exception: a record that removes a directory takes all its `D`, `R` and `C` rows along, by their prefix. A `R` row
+   One exception: a record that removes a directory takes all its `D`, `R` and `C` rows along, by their prefix, and
+   so does `SET_DOMAIN` of a directory in an erased domain. An `R` row
    without its directory would stop every later rebuild of the casefold index.
    One test per case, and one for a tree that was built and removed entirely inside the replayed range.
 2. **Reconcile.** Group the tombstones whose `T` row is not at least `KeysDeleted` by erase LSN **and** time (a restored
@@ -287,13 +288,13 @@ holder that cannot confirm. For a dataset erase it replaces the *Purge* step.
    the original request is unknown; the first receipt is only in newer metadata or with whoever saved it. An open
    request for one of these domains is replaced. The root of a group is the domain whose parent in `T` is outside it; a
    group with several gets one job each. There is no entry part if that parent is erased itself. A
-   domain nested in the root that still has its key came from another backup. ADR-0014 D6 makes an erase recursive, so it
+   domain nested in the root that still has its key came from another backup. ADR-0014 D1 makes an erase recursive, so it
    joins the job and loses its key too. A tombstone **without** a `T` row belongs to a domain created after
    the backup; nothing of it is in the metadata, so it is only reported.
 3. The reverse, a live key whose `T` row says `KeysDeleted` or later, means an older key store. The key is deleted
    again before anything is served, under the same explicit option, and never reaches `DatasetCrypto`. If the job
    says `Destroyed` and the key still opens, the receipt was wrong: report it as an error, do not repair it silently.
-   A read-only open can log nothing, so it hides the directory entries of these domains in memory.
+   A read-only open can log nothing, so it bars these domains, with all nested ones, and hides their directory entries, in memory.
 4. A `T` row of any state with neither key nor tombstone refuses the open with `InvalidConfig`: wrong key store.
 5. The data store and the `Vfs` must share one `DatasetCrypto`, and it must have every live key of the key store. Two copies,
    or an old one, would keep a sealed domain open in one place.

@@ -1079,7 +1079,7 @@ where
         };
         bar_sealed_domains(&view, crypto.as_deref())?;
         let hidden = match crypto.as_deref() {
-            Some(c) => super::erase::erased_entries(&view, clock.now(), casefold, c)?,
+            Some(c) => super::erase::hide_erased(&view, clock.now(), casefold, c)?,
             None => Vec::new(),
         };
         drop(view);

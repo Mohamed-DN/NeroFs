@@ -427,13 +427,19 @@ pub(crate) fn effect_kvs(
     })
 }
 
-/// What stays behind in the engine when `record`, of an erased domain, removes a directory: the rows
-/// of names that were removed before. Without the key, [`effect_kvs`] cannot tell which rows these
-/// are, but none of them may outlive the directory.
+/// The rows of names that were removed from a directory of an erased domain and stay behind in the
+/// engine, because without the key [`effect_kvs`] cannot tell which ones they are. They must go when
+/// `record` removes the directory, or makes it, empty as it is, the root of a domain of its own.
 pub(crate) fn unreadable_leftovers(
     record: &Record,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<Vec<KeyRange>> {
+    if let Record::SetDomain(set) = record
+        && let Some(outer) = set.row.parent_domain
+        && is_erased(crypto, outer)?
+    {
+        return Ok(directory_ranges(set.dir).into());
+    }
     if !is_erased(crypto, record_domain(record))? {
         return Ok(Vec::new());
     }

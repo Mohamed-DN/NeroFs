@@ -246,9 +246,10 @@ fn root_entry<R: ReadTxn>(
     }))
 }
 
-/// What takes the roots of the domains that only the key store shows as erased out of their parent
-/// directories, for a read-only open, which cannot seal them again.
-pub(super) fn erased_entries<R: ReadTxn>(
+/// Hides the domains that only the key store shows as erased, for a read-only open, which cannot seal
+/// them again: bars them and everything nested in them, and returns what takes their roots out of
+/// their parent directories.
+pub(super) fn hide_erased<R: ReadTxn>(
     r: &R,
     now: Timestamp,
     casefold: bool,
@@ -256,11 +257,13 @@ pub(super) fn erased_entries<R: ReadTxn>(
 ) -> Result<Vec<Kv>> {
     let mut parents: BTreeMap<InodeId, InodeRecord> = BTreeMap::new();
     let mut kvs = Vec::new();
-    for (domain, row) in get_domains(r, Some(crypto))? {
-        if row.state.is_sealed() || !crypto.is_domain_erased(domain)? {
+    let table = get_domains(r, Some(crypto))?;
+    for (domain, row) in &table {
+        if row.state.is_sealed() || !crypto.is_domain_erased(*domain)? {
             continue;
         }
-        let Some(mut entry) = root_entry(r, domain, now, crypto)? else {
+        crypto.seal_domains(&nested_domains(&table, *domain))?;
+        let Some(mut entry) = root_entry(r, *domain, now, crypto)? else {
             continue;
         };
         // Several of them may share a parent, which counts them all.
@@ -281,7 +284,7 @@ pub(super) fn erased_entries<R: ReadTxn>(
 /// metadata shows as live is sealed again, in one job for each erase. [`Vfs::advance_erases`]
 /// continues these jobs like any other.
 ///
-/// An erase takes everything nested in its domain (ADR-0014 D6), also a domain that the metadata of
+/// An erase takes everything nested in its domain (ADR-0014 D1), also a domain that the metadata of
 /// that time did not have, because it came from another backup. Such a domain still has its key,
 /// which goes with this job.
 pub(super) fn erase_again<E: MetadataEngine, D: JournalDir, S: DataStore + ?Sized>(
@@ -711,7 +714,8 @@ where
     }
 
     fn find_unused_keys(&self, store: &KeyStoreHandle) -> Result<Vec<DomainId>> {
-        let live = store.lock()?.live_domains();
+        // A key whose creation is in doubt shows only after that.
+        let live = store.lock_for_change()?.live_domains();
         let table = self.with_view(|v| get_domains(v, self.inner.crypto.as_deref()))?;
         let unused = |d: &DomainId| table.binary_search_by_key(d, |(id, _)| *id).is_err();
         Ok(live.into_iter().map(|(d, _)| d).filter(unused).collect())
