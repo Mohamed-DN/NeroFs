@@ -170,8 +170,8 @@ the append. `pending_bytes` covers what is logged but not yet applied.
 
 ### 4.1 `Q ‖ row_kind[1] ‖ subject_id[8]`: usage and limits in separate rows
 
-Usage follows the namespace (a snapshot restore rolls it back); limits are current policy and do
-not. They therefore never share a value (requirement of the WP-2.5c brief). `row_kind` is the byte
+Usage follows the namespace (a snapshot restore recounts it); limits are current policy and stay as
+they are. They therefore never share a value (requirement of the WP-2.5c brief). `row_kind` is the byte
 `quota_key` calls `subject_kind`: low bits 0 = dataset (id 0), 1 = uid, 2 = gid; bit 7 set = limits.
 So usage is `0x00..=0x02` and limits are `0x80..=0x82`; any other value is `Corrupt`. For uid and gid
 the id is at most `u32::MAX`; `u64::MAX` stays reserved for a later default limit.
@@ -326,13 +326,12 @@ encrypted and not.
 
 ## 9. Contract for WP-2.5c (snapshots)
 
-Agreed with the WP-2.5c brief: usage rows are preserved and restored with the namespace, limits rows
-are neither; snapshot-held data is charged to nobody and reported apart; a subject over its limit
-after a restore cannot grow but nothing else fails. In addition:
+Agreed with the WP-2.5c brief (its §8): snapshots preserve neither usage nor limits rows;
+snapshot-held data is charged to nobody and reported apart; a subject over its limit after a restore
+cannot grow but nothing else fails. In addition:
 
-- `verify_quotas()` is empty after every restore. Preserved usage rows are valid only if accounting
-  was on at the snapshot epoch **and is on now**. If it was off then and is on now, the restore must
-  run the `RebuildQuota(true)` effect; if it is off now, no usage row may come back.
+- A restore always runs the `RebuildQuota(true)` effect when accounting is on, and leaves no usage
+  row when it is off. `verify_quotas()` is empty after every restore.
 - `INCOMPAT_QUOTA` in `F` is current policy, like limits: a restore never rolls it back.
 - A restore is one record with its own effects, not a `Charged` record. `charge_delta` cannot
   describe it, so the precondition of §3.3 needs an explicit arm for it.
