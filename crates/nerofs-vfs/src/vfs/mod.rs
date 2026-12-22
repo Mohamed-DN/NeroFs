@@ -36,6 +36,7 @@
 //! [`ErrorKind::Io`] unless only the journal failed. An unknown `ro_compat` feature bit opens the
 //! dataset read-only.
 
+mod acl;
 mod applier;
 mod apply;
 mod ext;
@@ -65,6 +66,10 @@ use nerofs_storage::object::gc::GcTracker;
 
 pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
+};
+pub use nerofs_metadata::acl::{
+    Ace, AceFlags, AceMask, AceType, AceWho, Acl, AclFidelity, AclFlags, AclRefusalReason,
+    WindowsAce,
 };
 pub use nerofs_metadata::schema::{
     FileType, SemanticProfile, SmbNameCheck, SmbNameReason, UNICODE_CASEFOLD_VERSION,

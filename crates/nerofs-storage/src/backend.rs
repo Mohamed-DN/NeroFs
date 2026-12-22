@@ -36,6 +36,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use nerofs_core::id::DatasetId;
+use nerofs_core::principal::Principal;
 use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::errno::{Stage, io_error, sync_io_error};
@@ -55,33 +56,53 @@ pub enum IoClass {
     Background,
 }
 
-/// Who a request is for (BACKLOG I-22: every `IoBackend` call carries it). The principal and
-/// share are added when the security crate defines them; the type is `#[non_exhaustive]` so that
-/// does not change the trait (WP-1.4 ruling 2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Who a request is for (BACKLOG I-22: every `IoBackend` call carries it). The principal is
+/// carried for later scheduling and audit; this crate uses it for no access decision (the VFS has
+/// checked access before it calls). The share is added later; the type is `#[non_exhaustive]` so
+/// that does not change the trait (WP-1.4 ruling 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IoContext {
     dataset: DatasetId,
     class: IoClass,
+    principal: Option<Principal>,
 }
 
 impl IoContext {
-    /// A context for `dataset` in `class`.
+    /// A context for `dataset` in `class`, without a principal.
     #[must_use]
     pub const fn new(dataset: DatasetId, class: IoClass) -> Self {
-        Self { dataset, class }
+        Self {
+            dataset,
+            class,
+            principal: None,
+        }
+    }
+
+    /// The same context on behalf of `principal`.
+    #[must_use]
+    pub fn with_principal(mut self, principal: Principal) -> Self {
+        self.principal = Some(principal);
+        self
     }
 
     /// The dataset the request belongs to.
     #[must_use]
-    pub const fn dataset(self) -> DatasetId {
+    pub const fn dataset(&self) -> DatasetId {
         self.dataset
     }
 
     /// The scheduling class.
     #[must_use]
-    pub const fn class(self) -> IoClass {
+    pub const fn class(&self) -> IoClass {
         self.class
+    }
+
+    /// The caller the request is for; `None` for work of the system itself or when the caller is
+    /// not known here.
+    #[must_use]
+    pub const fn principal(&self) -> Option<&Principal> {
+        self.principal.as_ref()
     }
 }
 
@@ -826,4 +847,22 @@ pub trait IoBackend: Send + Sync + fmt::Debug {
     /// [`ErrorKind::Io`] when the backend is shut down.
     fn allocate(&self, ctx: IoContext, file: &IoFile, offset: u64, len: u64)
     -> Result<Pending<()>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_context_carries_the_principal() {
+        let dataset = DatasetId::from_bytes([7; 16]);
+        let plain = IoContext::new(dataset, IoClass::Background);
+        assert_eq!(plain.principal(), None);
+        let who = Principal::new(5, 6, &[7]).unwrap();
+        let ctx = plain.clone().with_principal(who.clone());
+        assert_eq!(ctx.principal(), Some(&who));
+        assert_eq!(ctx.dataset(), dataset);
+        assert_eq!(ctx.class(), IoClass::Background);
+        assert_ne!(ctx, plain);
+    }
 }

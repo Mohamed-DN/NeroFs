@@ -373,6 +373,19 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     Verified on `nerofs-lab`: workspace 832/832 (`nerofs-metadata` 45, `nerofs-vfs` 238 + 1
     `gc_sigkill`), `s3` 71/71, `io-uring` 88/88 + 7/7, release `wp24b` 9/9 (0.02 s), headers 204 /
     unsafe 194 (1 allow-listed) / crate-graph 10 ok, `cargo deny` root + fuzz ok.
+- 2026-12-22 — Phase 2 WP-2.4c (ACL model and evaluation, `PC-40`, `PC-41`, `PC-43`, `T-O3`,
+  `TM-PE-01`, `TM-PE-02`, `TM-PE-07`, `I-22`):
+  - `nerofs-metadata`: canonical NFSv4 ACL (`acl.rs`) with a strict v1 codec, first-match evaluation,
+    mode synchronization, inheritance and structural Windows ACE conversion; format flag
+    `INCOMPAT_ACL = 1 << 3`, set with the first stored ACL.
+  - `nerofs-core`: `Principal` carries up to 64 opaque SIDs. `nerofs-storage`: `IoContext` can carry the
+    principal (`I-22`).
+  - `nerofs-vfs`: records `KIND_SET_ACL`, `KIND_DELETE_ACL`, `KIND_SETATTR_ACL`, `KIND_CREATE_WITH_ACL`
+    (`0x0130..=0x0133`), ACL evaluation in every permission check, inheritance on create, mkdir, symlink
+    and mknod, `Vfs::{getacl, setacl, deleteacl, check_acl_access}`.
+  - Added `fuzz/fuzz_targets/acl_decode.rs` (3,168,264 runs / 61 s, 0 crashes). All G2 findings resolved
+    or documented (`plan/phase-2/reports/reviews/wp-2.4c-g2.md`). Verified on `nerofs-lab`: workspace
+    876/876, `s3` 72/72, `io-uring` 89/89 + 7/7, release `wp24c` 16/16 with 98 crash points.
 - 2026-12-22 — Installable package and operations guide:
   - `packaging/`: Debian package and archive for amd64 and arm64 (built against glibc 2.36), sandboxed
     systemd unit, `nerofs` service user, license texts of all linked crates.

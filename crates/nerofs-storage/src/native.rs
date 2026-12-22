@@ -765,7 +765,7 @@ impl NativePlane {
     ) -> Result<u64> {
         let sparse_probe = cap.min(1 << 20);
         if sparse_probe > 0 {
-            match self.set_len(ctx, file, sparse_probe)?.wait() {
+            match self.set_len(ctx.clone(), file, sparse_probe)?.wait() {
                 Ok(()) => {
                     let (dir, name) = self.locate(scratch)?;
                     let fd = self.open_at(dir.as_fd(), name, OFlags::PATH, Mode::empty())?;
@@ -795,7 +795,7 @@ impl NativePlane {
 
     fn bisect_max_len(&self, ctx: IoContext, file: &NativeFile, cap: u64) -> Result<u64> {
         let fits = |len: u64| -> Result<bool> {
-            match self.set_len(ctx, file, len)?.wait() {
+            match self.set_len(ctx.clone(), file, len)?.wait() {
                 Ok(()) => Ok(true),
                 Err(e) if e.kind() == ErrorKind::InvalidArgument => Ok(false),
                 Err(e) => Err(e),

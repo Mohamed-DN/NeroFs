@@ -11,7 +11,7 @@ promise for every acknowledged write.
 >
 > | You can use it today | In the code and tested, but the server cannot turn it on yet | Not written yet |
 > |---|---|---|
-> | NFSv3 server for Linux clients, network zones that deny by default, crash-tested journal, offline backup and restore | Encryption, object mode with an S3 remote tier, garbage collection, extended attributes, case-insensitive names, file locks | SMB, NFSv4, an S3 server, WebDAV, SFTP, web interface, users and groups, high availability |
+> | NFSv3 server for Linux clients, network zones that deny by default, crash-tested journal, offline backup and restore | Encryption, object mode with an S3 remote tier, garbage collection, access control lists (ACLs), extended attributes, case-insensitive names, file locks | NFSv4, SMB, an S3 server, WebDAV, SFTP, web interface, users and groups, high availability |
 >
 > There is no release yet, and the on-disk format may still change without a converter
 > ([upgrade policy](docs/OPERATIONS.md#8-upgrade)).
@@ -365,7 +365,7 @@ for small installs. Details: [deployment architecture](docs/DEPLOYMENT_ARCHITECT
 flowchart LR
   P0[0 · Research and<br/>architecture] --> P1[1 · Foundation<br/>M1: durable local core]
   P1 --> P2[2 · Filesystem core<br/>+ NFSv3 beta]:::now
-  P2 --> P3[3 · Protocols<br/>network gate · NFSv3 → SMB 3.1.1 → NFSv4.1]
+  P2 --> P3[3 · Protocols<br/>NFSv4.1 → SMB 3.1.1 → NLM/NSM]
   P3 --> P4[4 · NeroNet +<br/>management]
   P3 --> P5[5 · DittoFS parity<br/>S3 · WebDAV · SFTP]
   P4 --> P6[6 · Enterprise<br/>HA · snapshots+ · tenancy]

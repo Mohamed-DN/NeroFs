@@ -19,10 +19,10 @@ explains mounting, everyday use, security and troubleshooting for both.
 >   rpcbind; network zones with a deny-by-default gate; root squash; writes that are durable
 >   once acknowledged (see section 10); a clean shutdown on SIGTERM.
 > - **What does not:** file locking (no NLM/NSM, so clients mount with `nolock`), NFSv4, SMB, S3,
->   WebDAV, SFTP, quotas, ACLs, snapshots, a management UI. Section 10 has the full list.
+>   WebDAV, SFTP, quotas, snapshots, a management UI. Section 10 has the full list.
 > - **In the code, but not reachable from the server yet:** encryption, object mode, the S3 remote
->   tier, garbage collection, extended attributes and case-insensitive names. No configuration key
->   turns them on.
+>   tier, garbage collection, ACLs, extended attributes and case-insensitive names. No configuration
+>   key turns them on.
 
 ## Contents
 
@@ -448,7 +448,7 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
 - **Write durability.** `UNSTABLE` writes are acknowledged before they reach the disk; `COMMIT`,
   `fsync` and synchronous writes make them durable. After a server restart clients resend writes
   they had not committed.
-- **No quotas, ACLs or snapshots,** and extended attributes are not reachable over NFSv3.
+- **No quotas or snapshots.** ACLs and extended attributes are not reachable over NFSv3.
 - **Hard links** need a metadata file system with hard link support.
 - **One process per dataset directory set;** no clustering, no remote tier.
 - **No format stability before the first release** ([upgrade policy](OPERATIONS.md#8-upgrade)).
