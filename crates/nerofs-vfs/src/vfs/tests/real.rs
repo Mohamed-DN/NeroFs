@@ -1217,6 +1217,68 @@ fn each_store_may_be_the_full_one() {
     }
 }
 
+/// The file of the metadata engine does not shrink when rows are removed. With the metadata alone
+/// on the small file system of `NEROFS_VFS_SMALL_FS_DIR`, the room inside the file is used again,
+/// without a reopen and whatever the sizes of the rows.
+#[test]
+fn removed_metadata_makes_room_again() {
+    let Some(small) = std::env::var_os("NEROFS_VFS_SMALL_FS_DIR") else {
+        return;
+    };
+    let on_small = tempfile::tempdir_in(small).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let layout = Layout {
+        journal: elsewhere.path().join("journal"),
+        meta: on_small.path().join("meta"),
+        data: elsewhere.path().join("data"),
+    };
+    prepare(&layout);
+    let clock = Arc::new(SystemClock::new());
+    let v = open_with(&layout, clock, VfsOptions::default()).0;
+    let su = Principal::root();
+    let name = |n: usize| format!("f{n}").into_bytes();
+    let mut first = 0;
+    for round in 0..12 {
+        let mut files = 0;
+        let refused = loop {
+            let size = [100, 900, 5_000, 20_000, 60_000][(files * 7 + round) % 5];
+            let done = v
+                .create(&su, InodeId::ROOT, &name(files), 0o600)
+                .and_then(|f| {
+                    let flags = crate::vfs::SetXattrFlags::Default;
+                    let ns = nerofs_metadata::schema::XattrNamespace::User;
+                    v.setxattr(&su, f.ino, ns, b"x", &vec![7; size], flags)
+                });
+            match done {
+                Ok(_) => files += 1,
+                Err(e) => break e,
+            }
+        };
+        println!("metadata alone, mixed rows, round {round}: {files} files");
+        assert_eq!(refused.kind(), nerofs_core::ErrorKind::NoSpace, "{refused}");
+        assert!(v.failures().is_empty(), "{:?}", v.failures());
+        if round == 0 {
+            first = files;
+        }
+        assert!(
+            files >= first / 2,
+            "{files} files, {first} in the first round"
+        );
+        for n in 0..=files {
+            match v.unlink(&su, InodeId::ROOT, &name(n)) {
+                Ok(_) => {}
+                Err(e) => assert_eq!(e.kind(), nerofs_core::ErrorKind::NotFound, "{e}"),
+            }
+        }
+    }
+    v.close().unwrap();
+    let clock = Arc::new(SystemClock::new());
+    open_with(&layout, clock, VfsOptions::default())
+        .0
+        .close()
+        .unwrap();
+}
+
 /// Every round takes at least one part in `part` of the first one.
 fn fill_and_recover(small: &Path, stores: &str, filler: Filler, part: usize) {
     /// A store that is not limited never fills; enough to fill the small one several times.
