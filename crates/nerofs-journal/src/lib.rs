@@ -9,7 +9,7 @@
 //! Status: **Implemented** in WP-1.2. Record payloads are opaque here; the VFS (step 1.5) defines
 //! record kinds.
 //!
-//! - [`format`]: on-disk segment and record format (version 1).
+//! - [`mod@format`]: on-disk segment and record format.
 //! - [`dir`]: the file seam; [`dir::FsDir`] on POSIX, `sim::SimDir` for crash tests.
 //! - [`journal`]: [`Journal`] (single owner).
 //! - [`group`]: [`GroupCommit`] (shared, one fsync per batch).
