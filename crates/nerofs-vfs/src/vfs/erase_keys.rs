@@ -16,10 +16,12 @@ use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::MetadataEngine;
-use nerofs_metadata::erase::{EraseJob, EraseState, MAX_ROLL_WINDOW_NS, residual_table};
+use nerofs_metadata::erase::{
+    EraseJob, EraseOrigin, EraseState, MAX_ROLL_WINDOW_NS, residual_table,
+};
 
 use super::Vfs;
-use super::erase::{EraseCapability, EraseFailure, EraseProgress};
+use super::erase::{EraseCapability, EraseProgress};
 use super::ops::corrupt;
 use super::overlay::get_erase_job;
 use crate::data::DataStore;
@@ -29,14 +31,14 @@ const FIRST_PAUSE: Duration = Duration::from_secs(60);
 /// Every failed roll uses up a number, of which the key store records a limited amount.
 const LONGEST_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// When the key holder may be asked again. A restart forgets it.
+/// A growing pause after each failure in a row. A restart forgets it.
 #[derive(Debug, Default)]
-pub(super) struct HolderRetry {
+struct Backoff {
     failures: u32,
     not_before: Option<MonoInstant>,
 }
 
-impl HolderRetry {
+impl Backoff {
     /// How long to wait at `now`, if at all.
     fn pause(&self, now: MonoInstant) -> Option<Duration> {
         let left = self.not_before?.saturating_duration_since(now);
@@ -53,13 +55,29 @@ impl HolderRetry {
     }
 }
 
+/// When the key store may try again what failed. The three are apart so that an erase that waits for a
+/// confirmation, perhaps for the administrator, does not hold up the roll that a new erase needs.
+#[derive(Debug, Default)]
+pub(super) struct HolderRetry {
+    roll: Backoff,
+    confirm: Backoff,
+    copy: Backoff,
+}
+
 fn after_pause(now_ns: u64, pause: Duration) -> u64 {
     now_ns.saturating_add(u64::try_from(pause.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// When an erase is tried again whose seal or key deletion failed.
+pub(super) fn retry_at(now_ns: u64) -> u64 {
+    after_pause(now_ns, FIRST_PAUSE)
 }
 
 /// Something that an erase has not achieved or not proven.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EraseGap {
+    /// The request was cancelled. Nothing was erased.
+    Cancelled,
     /// Nothing is erased yet; the request can still be cancelled.
     NotSealed,
     /// The data left the namespace, but its keys are still in the key store.
@@ -69,20 +87,24 @@ pub enum EraseGap {
     /// Earlier key rolls were interrupted. Their wrapping keys go only when an administrator confirms
     /// that the key store is not a copy ([`Vfs::confirm_live_key_store`]).
     InterruptedRolls(Vec<WekEpoch>),
+    /// The old wrapping key may still exist: the key holder has not carried out its destruction yet.
+    WrappingKeyNotDestroyed,
     /// The key holder has not confirmed yet that the old wrapping key is destroyed.
     NotConfirmed,
     /// This kind of key holder can never confirm it. The erase ends here.
     HolderCannotConfirm,
     /// The unreadable remains still take up space.
     NotPurged,
-    /// Nothing saves a copy of the key store when a roll makes the older ones useless. Until it is
-    /// copied by other means, its file is the only way to the data that was *not* erased.
+    /// The older copies of the key store are useless now, and the server has not saved a new one since
+    /// it started. Without a copy by other means, the file of the key store is the only way to the data
+    /// that was *not* erased.
     KeyStoreNotCopied,
 }
 
 impl fmt::Display for EraseGap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Cancelled => "the request was cancelled; nothing was erased",
             Self::NotSealed => "nothing is erased yet; the request can still be cancelled",
             Self::KeysNotDeleted => "the keys of the erased data are still in the key store",
             Self::WrappingKeyInUse => {
@@ -93,6 +115,9 @@ impl fmt::Display for EraseGap {
                 f.write_str("an administrator must confirm the key store after interrupted rolls:")?;
                 return epochs.iter().try_for_each(|epoch| write!(f, " {epoch}"));
             }
+            Self::WrappingKeyNotDestroyed => {
+                "the old wrapping key may still exist: the key holder has not destroyed it yet"
+            }
             Self::NotConfirmed => {
                 "the key holder has not confirmed yet that the old wrapping key is destroyed"
             }
@@ -101,7 +126,8 @@ impl fmt::Display for EraseGap {
             }
             Self::NotPurged => "the unreadable remains have not been removed yet",
             Self::KeyStoreNotCopied => {
-                "no copy of the key store is saved automatically; older copies are useless now"
+                "older copies of the key store are useless now, and the server has not saved a new one \
+                 since it started"
             }
         })
     }
@@ -126,12 +152,21 @@ impl fmt::Display for EraseReceipt {
             "Erase {} of domain {}: {:?}",
             job.id, job.root, job.state
         )?;
-        writeln!(f, "Origin: {:?}", job.origin)?;
+        let asked = match job.origin {
+            EraseOrigin::Request => "requested",
+            EraseOrigin::KeyStore => {
+                writeln!(
+                    f,
+                    "Rebuilt from the key store after a restore; the original request is unknown"
+                )?;
+                "keys first deleted"
+            }
+        };
         for gap in &self.gaps {
             writeln!(f, "Open: {gap}")?;
         }
         for (step, at) in [
-            ("requested", job.requested_at_ns),
+            (asked, job.requested_at_ns),
             ("cancelled", job.cancelled_at_ns),
             ("sealed", job.sealed_at_ns),
             ("keys deleted", job.keys_deleted_at_ns),
@@ -175,8 +210,14 @@ fn tombstone_epochs(store: &dyn DomainKeyStore) -> BTreeMap<DomainId, WekEpoch> 
     tombstones.iter().map(|t| (t.domain, t.wek_epoch)).collect()
 }
 
-/// `job` after the wrapping key was replaced, by what `store` can prove now. `None` if that is no
-/// more than the job says already.
+/// Whether the roll that `job` records came after `last`, the epoch of its last key deletion. Then the
+/// key holder was asked to destroy every epoch that matters, and answered.
+fn answered(job: &EraseJob, last: WekEpoch) -> bool {
+    job.new_wek > last
+}
+
+/// `job` after the wrapping key was replaced and the holder gave `answer`, by what `store` can prove
+/// now. `None` if that is no more than the job says already.
 fn after_roll(
     job: &EraseJob,
     store: &dyn DomainKeyStore,
@@ -189,8 +230,8 @@ fn after_roll(
         "" => "no older wrapping key is left",
         said => said,
     };
-    if job.new_wek == WekEpoch::new(0) {
-        let (oldest, _) = deletion_epochs(job, &tombstone_epochs(store))?;
+    let (oldest, last) = deletion_epochs(job, &tombstone_epochs(store))?;
+    if !answered(job, last) {
         let (new, kind) = (store.current_epoch(), &answer.holder_kind);
         return job
             .rolled(now_ns, oldest, new, confirmed, kind, detail)
@@ -208,7 +249,7 @@ where
     S: DataStore + 'static,
 {
     /// Has the wrapping keys destroyed that can still open the erased keys of `jobs` in older copies of
-    /// the key store. Jobs that this does not concern stay as they are.
+    /// the key store, and records what the key holder said.
     ///
     /// Everything is read from the key store, so a crash between the roll and its record costs nothing:
     /// the next call finds the roll done.
@@ -218,124 +259,164 @@ where
         retry: &mut HolderRetry,
         progress: &mut EraseProgress,
     ) -> Result<()> {
-        let now_ns = self.now_ns();
-        let mut due: Vec<&mut EraseJob> = Vec::new();
-        let mut fail = |id: Lsn, kind, message: &str| {
-            progress.failed.push(EraseFailure {
-                id,
-                kind,
-                message: message.to_owned(),
-            });
-        };
-        let mut wake_at = Vec::new();
-        let mut waiting = Vec::new();
-        let mut roll = false;
-        let (_, store) = self.domain_keys()?;
-        let (tombstones, current, can_confirm) = {
-            let store = store.lock()?;
-            let can_confirm = store.can_confirm_destroy();
-            (
-                tombstone_epochs(&*store),
-                store.current_epoch(),
-                can_confirm,
-            )
-        };
+        for (id, step) in self.ask_key_holder(jobs, retry, progress)? {
+            match step.and_then(|after| self.log_erase_step(after)) {
+                Ok(after) => {
+                    if let Some(job) = jobs.iter_mut().find(|job| job.id == id) {
+                        *job = after;
+                    }
+                }
+                // The next call finds a roll that was not recorded.
+                Err(e) => {
+                    self.inner.failures.check_mutable()?;
+                    progress.fail(id, &e);
+                }
+            }
+        }
+        // After a roll, a restart may have left the dataset without a copy of the key store.
+        if let Some(job) = jobs.iter().find(|job| job.new_wek != WekEpoch::new(0)) {
+            let (now_ns, mono) = (self.now_ns(), self.inner.clock.monotonic());
+            if let Some(pause) = retry.copy.pause(mono) {
+                progress.wake_at(after_pause(now_ns, pause));
+                return Ok(());
+            }
+            let saved = self.domain_keys()?.1.lock()?.save_copy();
+            match saved {
+                Ok(()) => retry.copy = Backoff::default(),
+                Err(e) => {
+                    progress.fail(job.id, &e);
+                    self.back_off(&mut retry.copy, progress);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The steps of `jobs` that the key store can prove after it was rolled or its holder was asked
+    /// again. One roll serves every job whose keys are deleted.
+    fn ask_key_holder(
+        &self,
+        jobs: &[EraseJob],
+        retry: &mut HolderRetry,
+        progress: &mut EraseProgress,
+    ) -> Result<Vec<(Lsn, Result<EraseJob>)>> {
+        let mut steps = Vec::new();
+        let waits = |job: &&EraseJob| job.state == EraseState::KeysDeleted;
+        if !jobs.iter().any(|job| waits(&job)) {
+            return Ok(steps);
+        }
+        let clock = &self.inner.clock;
+        let (now_ns, mono) = (self.now_ns(), clock.monotonic());
+        let mut store = self.domain_keys()?.1.lock()?;
+        if store.needs_reopen() {
+            // Before anything is read from it: a roll may be in doubt.
+            if let Some(pause) = retry.roll.pause(mono) {
+                progress.wake_at(after_pause(now_ns, pause));
+                return Ok(steps);
+            }
+            if let Err(e) = store.reopen() {
+                jobs.iter()
+                    .filter(waits)
+                    .for_each(|job| progress.fail(job.id, &e));
+                self.back_off(&mut retry.roll, progress);
+                return Ok(steps);
+            }
+        }
+
+        let tombstones = tombstone_epochs(&*store);
+        let (current, can_confirm) = (store.current_epoch(), store.can_confirm_destroy());
         let window = u64::try_from(self.inner.options.key_roll_window.as_nanos())
             .map_or(MAX_ROLL_WINDOW_NS, |w| w.min(MAX_ROLL_WINDOW_NS));
-        for job in jobs {
-            if job.state != EraseState::KeysDeleted {
-                continue;
-            }
-            let served = match deletion_epochs(job, &tombstones) {
-                Ok((_, last)) => last < current,
-                Err(e) => {
-                    fail(job.id, e.kind(), e.message());
-                    continue;
+        // Jobs that need a roll, jobs that wait for the holder after one, and the end of the window.
+        let (mut unserved, mut asking) = (Vec::new(), Vec::new());
+        let (mut roll_due, mut window_end) = (false, None);
+        for job in jobs.iter().filter(waits) {
+            match deletion_epochs(job, &tombstones) {
+                Err(e) => progress.fail(job.id, &e),
+                Ok((_, last)) if last < current => {
+                    if can_confirm || !answered(job, last) {
+                        asking.push(job);
+                    }
                 }
-            };
-            let recorded = job.new_wek != WekEpoch::new(0);
-            let roll_at = job.keys_deleted_at_ns.saturating_add(window);
-            // If it is recorded but not served, a key came back from an old copy of the store and was
-            // deleted again.
-            if served && recorded && !can_confirm {
-                continue;
-            }
-            if !served && now_ns < roll_at {
-                waiting.push((job, roll_at));
-                continue;
-            }
-            roll |= !served;
-            due.push(job);
-        }
-        // A roll serves those that could still wait as well.
-        for (job, roll_at) in waiting {
-            if roll {
-                due.push(job);
-            } else {
-                wake_at.push(roll_at);
-            }
-        }
-        let mono = self.inner.clock.monotonic();
-        if !due.is_empty() {
-            if let Some(pause) = retry.pause(mono) {
-                wake_at.push(after_pause(now_ns, pause));
-            } else {
-                let mut store = store.lock()?;
-                let answer = if store.needs_reopen() {
-                    store.reopen()
-                } else {
-                    Ok(())
-                }
-                .and_then(|()| {
-                    if roll {
-                        store.roll().map(|r| r.answer)
+                Ok(_) => {
+                    // A deletion in the future means that the clock was corrected since.
+                    let roll_at = job.keys_deleted_at_ns.saturating_add(window);
+                    if (job.keys_deleted_at_ns..roll_at).contains(&now_ns) {
+                        window_end = window_end.into_iter().chain([roll_at]).min();
                     } else {
-                        store.retry_destroy()
+                        roll_due = true;
                     }
-                });
-                let mut steps = Vec::new();
-                let mut complete = true;
-                for job in due {
-                    let step = match &answer {
-                        Ok(answer) => after_roll(job, &*store, answer, now_ns),
-                        Err(e) => Err(Error::new(e.kind(), e.message().to_owned())),
-                    };
-                    let after = step.as_ref().ok().and_then(Option::as_ref);
-                    let destroyed = after.is_some_and(|j| j.state == EraseState::Destroyed);
-                    complete &= destroyed || (step.is_ok() && !can_confirm);
-                    match (&step, &answer) {
-                        (Err(e), _) => fail(job.id, e.kind(), e.message()),
-                        (Ok(_), Ok(answer)) if !destroyed && can_confirm => {
-                            fail(job.id, ErrorKind::Unavailable, &answer.detail);
-                        }
-                        _ => {}
-                    }
-                    if let Ok(Some(after)) = step {
-                        steps.push((job, after));
-                    }
-                }
-                drop(store);
-                if complete {
-                    *retry = HolderRetry::default();
-                } else {
-                    retry.failed(mono);
-                    let pause = retry.pause(mono).unwrap_or_default();
-                    wake_at.push(after_pause(now_ns, pause));
-                }
-                for (job, after) in steps {
-                    match self.log_erase_step(after) {
-                        Ok(after) => *job = after,
-                        // The next call finds the roll done and records it then.
-                        Err(e) => {
-                            self.inner.failures.check_mutable()?;
-                            fail(job.id, e.kind(), e.message());
-                        }
-                    }
+                    unserved.push(job);
                 }
             }
         }
-        progress.next_at_ns = progress.next_at_ns.into_iter().chain(wake_at).min();
-        Ok(())
+
+        let mut answer = None;
+        if !roll_due {
+            window_end.into_iter().for_each(|at| progress.wake_at(at));
+        } else if let Some(pause) = retry.roll.pause(mono) {
+            progress.wake_at(after_pause(now_ns, pause));
+        } else {
+            match store.roll() {
+                Ok(done) => {
+                    retry.roll = Backoff::default();
+                    asking.append(&mut unserved);
+                    answer = Some(done.answer);
+                }
+                Err(e) => {
+                    unserved.iter().for_each(|job| progress.fail(job.id, &e));
+                    self.back_off(&mut retry.roll, progress);
+                }
+            }
+        }
+        if asking.is_empty() {
+            return Ok(steps);
+        }
+        let answer = match (answer, retry.confirm.pause(mono)) {
+            (Some(answer), _) => answer,
+            (None, Some(pause)) => {
+                progress.wake_at(after_pause(now_ns, pause));
+                return Ok(steps);
+            }
+            (None, None) => store.retry_destroy(),
+        };
+
+        // The holder can take its time, and this is when it was done.
+        let now_ns = self.now_ns();
+        let mut complete = true;
+        for job in asking {
+            let step = match &answer {
+                Ok(answer) => after_roll(job, &*store, answer, now_ns),
+                Err(e) => Err(Error::new(e.kind(), e.message().to_owned())),
+            };
+            let destroyed =
+                matches!(&step, Ok(Some(after)) if after.state == EraseState::Destroyed);
+            if let (Ok(_), Ok(answer)) = (&step, &answer)
+                && !destroyed
+                && can_confirm
+            {
+                let missing = Error::new(ErrorKind::Unavailable, answer.detail.clone());
+                progress.fail(job.id, &missing);
+            }
+            complete &= destroyed || (step.is_ok() && !can_confirm);
+            if let Some(step) = step.transpose() {
+                steps.push((job.id, step));
+            }
+        }
+        if complete {
+            retry.confirm = Backoff::default();
+        } else {
+            self.back_off(&mut retry.confirm, progress);
+        }
+        Ok(steps)
+    }
+
+    /// Counts a failure that ended just now, and plans the next try.
+    fn back_off(&self, backoff: &mut Backoff, progress: &mut EraseProgress) {
+        let mono = self.inner.clock.monotonic();
+        backoff.failed(mono);
+        let pause = backoff.pause(mono).unwrap_or_default();
+        progress.wake_at(after_pause(self.now_ns(), pause));
     }
 
     /// States that the key store in use is not a copy, which allows it to destroy the wrapping keys of
@@ -374,30 +455,35 @@ where
         match job.state {
             EraseState::Requested => gaps.push(EraseGap::NotSealed),
             EraseState::Sealed => gaps.push(EraseGap::KeysNotDeleted),
-            EraseState::Cancelled => {}
+            EraseState::Cancelled => gaps.push(EraseGap::Cancelled),
             EraseState::KeysDeleted | EraseState::Destroyed => {
                 let store = store.lock()?;
                 if job.state == EraseState::KeysDeleted {
                     let current = store.current_epoch();
                     let (_, last) = deletion_epochs(&job, &tombstone_epochs(&*store))?;
-                    if last >= current {
+                    let served = last < current;
+                    if !served {
                         gaps.push(EraseGap::WrappingKeyInUse);
                     }
+                    // Later ones do not matter once the roll is done, but at their limit they stop it.
                     let mut interrupted = store.interrupted_epochs();
-                    interrupted.retain(|epoch| *epoch < current);
+                    interrupted.retain(|epoch| !served || *epoch < current);
                     if !interrupted.is_empty() {
                         gaps.push(EraseGap::InterruptedRolls(interrupted));
                     }
-                    gaps.push(if store.can_confirm_destroy() {
-                        EraseGap::NotConfirmed
+                    if store.can_confirm_destroy() {
+                        gaps.push(EraseGap::NotConfirmed);
                     } else {
-                        EraseGap::HolderCannotConfirm
-                    });
+                        if served && !answered(&job, last) {
+                            gaps.push(EraseGap::WrappingKeyNotDestroyed);
+                        }
+                        gaps.push(EraseGap::HolderCannotConfirm);
+                    }
                 }
                 if job.purged_at_ns == 0 {
                     gaps.push(EraseGap::NotPurged);
                 }
-                if job.new_wek != WekEpoch::new(0) && !store.saves_copies() {
+                if job.new_wek != WekEpoch::new(0) && !store.copy_saved() {
                     gaps.push(EraseGap::KeyStoreNotCopied);
                 }
             }

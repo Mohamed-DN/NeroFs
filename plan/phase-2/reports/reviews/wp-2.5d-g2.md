@@ -152,11 +152,31 @@ pause slows down writers (to limit when the server offers that call).
 
 ## Part B, step 7 (key roll, receipt)
 
-**Not reviewed yet.** It is planned together with step 8. Checks by the author, in a cloud container and not on the lab VM:
-`cargo test --workspace` 1051 passed, 0 failed, 1 ignored. 23 mutants by hand: 22 killed. The survivor asks whether *any*
-instead of *all* domains of an erase are destroyed; after a roll the key store gives the same answer for all of them.
-`crates/nerofs-server/tests/erase.rs` runs an erase on real files with the real key store: a full copy from
-before the erase opens the data until the roll and not after it.
+Reviewed: `b0ee74b`, by another independent reviewer, with faults injected at every call of the key holder and random
+faults on the real key store file. Verdict: **changes required**: no Critical, four Important and nine Minor findings. No
+false `Destroyed`, no lost wrapping key and no state without a way out was found.
+
+| # | Finding | Fix |
+|---|---|---|
+| I1 | With a holder that cannot confirm, a failed copy or destruction was never tried again, and the receipt did not say so | An error of the holder is no answer: it is reported, tried again and named (`WrappingKeyNotDestroyed`), and the roll is recorded only after an answer |
+| I2 | A clock that was ahead when the keys were deleted delayed the roll until it caught up | A deletion in the future makes the roll due |
+| I3 | An erase that waited for a confirmation delayed the roll of new ones by up to 24 h | Separate pauses |
+| I4 | The receipt said "no key opens" before `Destroyed`; a cancelled erase had no gap; the interrupted rolls that block a new one were not named; a rebuilt erase showed an invented request time | Text of row 5, `EraseGap::Cancelled`, interrupted rolls named while a roll is due, own wording for rebuilt erases |
+| M1 | After a commit in doubt the wrapping key was rolled twice | The store is reopened before anything is read from it |
+| M2, M3 | Times were taken before the holder's work: too early in the receipt, and too short a pause | Taken after it |
+| M4 | A restart hid that no copy of the key store had been saved | The server saves one at the next call and names the gap until then |
+| M5 | A failed seal or deletion gave no time for the next try | After one minute |
+| M6 | Error texts of the copy hook went into the receipt | Errors are no longer recorded |
+| M7 | The copy hook runs under locks, undocumented | Documented |
+| M8 | `EraseJob::next_action` was a second, unused schedule | Removed |
+| M9 | Missing tests | Added |
+
+Checks of the fixes by the author, in a cloud container and not on the lab VM: `cargo test --workspace` 1059 passed, 0 failed,
+1 ignored. 29 mutants of the reworked code by
+hand: 27 killed. One survivor was an equivalent condition, which is gone. The other asks whether *any* instead of *all*
+domains of an erase are destroyed; after a roll the key store gives the same answer for all of them.
+`crates/nerofs-server/tests/erase.rs` runs an erase on real files with the real key store: a full copy from before the
+erase opens the data until the roll and not after it.
 
 Not reviewed or tested yet: OpenBao, and crashes inside
 `set_directory_domain` and `delete_unused_key`. They belong to step 9 of the brief.

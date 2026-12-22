@@ -7,7 +7,7 @@
 - Rules bound here: `ADR-0014` D1, D2, D6 to D9 and acceptance criteria 2 and 3; `Q2-03` to `Q2-06`,
   `Q2-08`, `Q2-09`; `R2-01`; `INV-7`, `INV-8`; `T-O1`, `T-O7`, `T-C4`, `T-B7`
 - Status: part A (§3) is merged. Part B (§4 to §8) is in progress: steps 2 to 7 of §8 are written, with tests
-  that pass in a cloud container; their lab gate is still to come, and step 7 has had no G2 yet. An erase gets as far
+  that pass in a cloud container; their lab gate is still to come, and the fixes after the G2 of step 7 are not reviewed yet. An erase gets as far
   as `Destroyed`, with a receipt. There is no purge yet.
   Findings F1 to F9 describe `main` = `2b89d8f`; part A is based on `a3524e2` (with WP-2.4c). `UNVERIFIED` marks what was not checked.
 
@@ -107,7 +107,8 @@ request record.
 
 `purged` is separate from the state: with a holder that cannot confirm, data is purged while the receipt
 stays at `KeysDeleted`. The decoder rejects any job whose state lacks the fields that prove it.
-`EraseJob::next_action` is the whole schedule and is pure. `rolled` records one roll per job; `confirm_destroyed`
+`Vfs::advance_erases` holds the schedule (§5.2). `rolled` records the roll that counts: a second one replaces it only
+if a key came back with an old key store and was deleted again. `confirm_destroyed`
 adds a late confirmation and keeps the epochs, since other erases may have rolled further in the meantime.
 
 ### 3.3 The rest
@@ -183,7 +184,9 @@ that lists an interrupted epoch *above* its current one may have been taken insi
 default is **zero**: until the roll, an older copy of the key store still opens the erased keys, so waiting is
 something an administrator chooses. A roll serves every erase whose keys are deleted by then. If the holder fails or does
 not confirm, it is asked again after 1 minute, then after twice as long each time, up to 24 h. A restart forgets the
-pause.
+pause. Failed rolls and missing confirmations have pauses of their own, so that an erase that waits for the
+administrator does not hold up the roll for a new one. A roll is recorded only once the holder has answered: with a
+holder that cannot confirm, a failed copy or destruction is tried again like any other.
 
 **Interrupted rolls.** After a crash inside a roll, a job stays at `KeysDeleted` and the receipt names the reason. The
 administrator ends it with an explicit call, `Vfs::confirm_live_key_store(cap)`, after checking that the dataset is not

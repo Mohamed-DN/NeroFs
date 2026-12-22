@@ -31,7 +31,7 @@ use nerofs_metadata::schema::{
     InodeRecord, carved_key, checkpoint_key, decode_carved_lsn, decode_data_lsn,
 };
 
-use super::erase_keys::HolderRetry;
+use super::erase_keys::{HolderRetry, retry_at};
 use super::ops::{bump, corrupt, dir_inode, touch_dir};
 use super::overlay::{
     Kv, effect_kvs, find_entry_of, get_domain, get_domain_root, get_domains, get_erase_job,
@@ -156,6 +156,20 @@ pub struct EraseProgress {
     pub failed: Vec<EraseFailure>,
     /// When the next step is due, in nanoseconds since the Unix epoch, if one is planned.
     pub next_at_ns: Option<u64>,
+}
+
+impl EraseProgress {
+    pub(super) fn wake_at(&mut self, at_ns: u64) {
+        self.next_at_ns = self.next_at_ns.into_iter().chain([at_ns]).min();
+    }
+
+    pub(super) fn fail(&mut self, id: Lsn, error: &Error) {
+        self.failed.push(EraseFailure {
+            id,
+            kind: error.kind(),
+            message: error.message().to_owned(),
+        });
+    }
 }
 
 /// `root` and every domain nested in it that is not sealed yet, by the domain table.
@@ -764,8 +778,7 @@ where
             loop {
                 let step = match job.state {
                     EraseState::Requested if self.now_ns() < job.not_before_ns => {
-                        let next = progress.next_at_ns.into_iter().chain([job.not_before_ns]);
-                        progress.next_at_ns = next.min();
+                        progress.wake_at(job.not_before_ns);
                         break;
                     }
                     EraseState::Requested => self.seal_erase(job.id),
@@ -777,11 +790,8 @@ where
                     Ok(None) => break,
                     Err(e) => {
                         self.inner.failures.check_mutable()?;
-                        progress.failed.push(EraseFailure {
-                            id: job.id,
-                            kind: e.kind(),
-                            message: e.message().to_owned(),
-                        });
+                        progress.fail(job.id, &e);
+                        progress.wake_at(retry_at(self.now_ns()));
                         break;
                     }
                 }

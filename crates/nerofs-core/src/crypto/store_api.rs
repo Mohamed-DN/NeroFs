@@ -50,7 +50,7 @@ pub struct HolderAnswer {
 }
 
 /// A roll that took effect.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct KeyRoll {
     /// Wrapping epoch that was current before.
     pub old_epoch: WekEpoch,
@@ -58,7 +58,10 @@ pub struct KeyRoll {
     pub new_epoch: WekEpoch,
     /// What the holder said about the old ones. It proves nothing by itself: only
     /// [`DomainKeyStore::status`] tells whether a key is destroyed.
-    pub answer: HolderAnswer,
+    ///
+    /// An error as of [`DomainKeyStore::retry_destroy`], which has to be called again then. The roll
+    /// itself stands.
+    pub answer: Result<HolderAnswer>,
 }
 
 /// The keys of one encrypted dataset, with the holder of its wrapping keys.
@@ -152,14 +155,26 @@ pub trait DomainKeyStore: Send {
     /// [`crate::ErrorKind::Corrupt`] if the store was replaced meanwhile. Holder and I/O errors; the store then still refuses changes.
     fn reopen(&mut self) -> Result<()>;
 
-    /// Whether a copy of the store is saved elsewhere before a roll makes the older ones useless.
-    fn saves_copies(&self) -> bool;
+    /// Saves a copy of the store elsewhere, unless there is one with the current wrapping epoch from
+    /// this value, or no place for copies is known.
+    ///
+    /// [`Self::roll`], [`Self::retry_destroy`] and [`Self::confirm_live`] do this by themselves before
+    /// they make older copies useless.
+    ///
+    /// # Errors
+    ///
+    /// Errors while saving.
+    fn save_copy(&mut self) -> Result<()>;
+
+    /// Whether this value has saved a copy with the current wrapping epoch.
+    fn copy_saved(&self) -> bool;
 
     /// Asks the holder again for the confirmations that are missing.
     ///
     /// # Errors
     ///
-    /// Errors while saving a copy (see [`Self::saves_copies`]), before anything is destroyed. Holder errors, after the confirmations that did arrive were recorded.
+    /// Errors while saving a copy (see [`Self::save_copy`]), before anything is destroyed. Holder
+    /// errors, after the confirmations that did arrive were recorded.
     fn retry_destroy(&mut self) -> Result<HolderAnswer>;
 
     /// Destroys the wrapping epochs of interrupted rolls. The caller states that this store is the

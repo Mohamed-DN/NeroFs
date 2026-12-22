@@ -201,7 +201,7 @@ fn an_old_copy_of_everything_does_not_open_erased_data() {
     let v = site.open("live", false).unwrap();
     assert_eq!(read(&v, &[b"open"]).unwrap(), b"public");
     assert_eq!(read(&v, secret).unwrap_err().kind(), ErrorKind::NotFound);
-    assert_eq!(v.erase_receipt(id).unwrap(), receipt);
+    assert_eq!(v.erase_receipt(id).unwrap().job, receipt.job);
     v.close().unwrap();
     let saved = site.saved.lock().unwrap().clone();
     assert_eq!(saved.len(), 1);

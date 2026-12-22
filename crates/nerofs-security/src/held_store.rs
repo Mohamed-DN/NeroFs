@@ -56,6 +56,9 @@ impl HeldKeyStore {
     ///
     /// Their destruction makes every older copy useless. Without this, the file of the store is the only
     /// way to the dataset until somebody copies it. While `save` fails, no epoch is destroyed.
+    ///
+    /// `save` runs while the file system holds its locks for erases: it must not call back into it, or
+    /// it waits for itself, and it must not panic. Its errors are shown to whoever advances the erases.
     #[must_use]
     pub fn with_copies(mut self, save: SaveCopy) -> Self {
         self.save_copy = Some(save);
@@ -66,17 +69,6 @@ impl HeldKeyStore {
     #[must_use]
     pub const fn store(&self) -> &FlatKeyStore {
         &self.store
-    }
-
-    fn save_copy(&mut self) -> Result<()> {
-        let epoch = self.store.current_epoch();
-        if let Some(save) = &mut self.save_copy
-            && self.saved != Some(epoch)
-        {
-            save(&self.store.encode_snapshot()?)?;
-            self.saved = Some(epoch);
-        }
-        Ok(())
     }
 
     fn answer(&self, outcomes: &[RetiredWekOutcome]) -> HolderAnswer {
@@ -92,10 +84,6 @@ impl HeldKeyStore {
             })
             .collect::<Vec<_>>()
             .join("; ");
-        self.answer_text(detail)
-    }
-
-    fn answer_text(&self, detail: String) -> HolderAnswer {
         HolderAnswer {
             holder_kind: self.holder.capabilities().kind.to_owned(),
             detail,
@@ -153,9 +141,7 @@ impl DomainKeyStore for HeldKeyStore {
 
     fn roll(&mut self) -> Result<KeyRoll> {
         let (old_epoch, new_epoch) = self.store.replace_wek(&*self.holder, &mut *self.rng)?;
-        let answer = self.retry_destroy().unwrap_or_else(|e| {
-            self.answer_text(format!("the old epochs are not all destroyed yet: {e}"))
-        });
+        let answer = self.retry_destroy();
         Ok(KeyRoll {
             old_epoch,
             new_epoch,
@@ -175,8 +161,19 @@ impl DomainKeyStore for HeldKeyStore {
         self.store.reopen(&*self.holder)
     }
 
-    fn saves_copies(&self) -> bool {
-        self.save_copy.is_some()
+    fn save_copy(&mut self) -> Result<()> {
+        let epoch = self.store.current_epoch();
+        if let Some(save) = &mut self.save_copy
+            && self.saved != Some(epoch)
+        {
+            save(&self.store.encode_snapshot()?)?;
+            self.saved = Some(epoch);
+        }
+        Ok(())
+    }
+
+    fn copy_saved(&self) -> bool {
+        self.saved == Some(self.store.current_epoch())
     }
 
     fn retry_destroy(&mut self) -> Result<HolderAnswer> {
@@ -253,8 +250,9 @@ mod tests {
             (roll.old_epoch, roll.new_epoch),
             (first, keys.current_epoch())
         );
-        assert!(!roll.answer.holder_kind.is_empty());
-        assert!(roll.answer.detail.contains(": destroyed: "));
+        let answer = roll.answer.unwrap();
+        assert!(!answer.holder_kind.is_empty());
+        assert!(answer.detail.contains(": destroyed: "));
         assert_eq!(keys.status(DOM_A), DomainKeyStatus::Destroyed);
         assert_eq!(
             keys.domain_key(DOM_A).unwrap_err().kind(),
@@ -360,9 +358,8 @@ mod tests {
             Ok(())
         };
         let keys = HeldKeyStore::new(store, Arc::clone(&holder) as _, Box::new(rng));
-        assert!(!keys.saves_copies());
         let mut keys = keys.with_copies(Box::new(save));
-        assert!(keys.saves_copies());
+        assert!(!keys.copy_saved());
         keys.create_domain(DOM_A).unwrap();
         keys.create_domain(DOM_B).unwrap();
         keys.delete_domain_keys(&[DOM_A], Lsn::new(9), 77).unwrap();
@@ -370,7 +367,7 @@ mod tests {
         keys.retry_destroy().unwrap();
 
         let roll = keys.roll().unwrap();
-        assert!(roll.answer.detail.contains("backup is full"));
+        assert_eq!(roll.answer.unwrap_err().kind(), ErrorKind::NoSpace);
         assert!(holder.wek_exists(DS, first).unwrap());
         assert_eq!(keys.status(DOM_A), DomainKeyStatus::KeysDeleted);
         assert!(keys.retry_destroy().is_err());
@@ -382,8 +379,14 @@ mod tests {
         assert_eq!(keys.status(DOM_A), DomainKeyStatus::Destroyed);
         assert!(!holder.wek_exists(DS, first).unwrap());
         keys.confirm_live().unwrap();
+        keys.save_copy().unwrap();
+        assert!(keys.copy_saved());
         let saved = std::mem::take(&mut copies.lock().unwrap().1);
         assert_eq!(saved.len(), 1, "one copy for each epoch");
+        // A copy from before the next roll does not count after it.
+        copies.lock().unwrap().0 = true;
+        assert!(keys.roll().unwrap().answer.is_err());
+        assert!(!keys.copy_saved());
 
         // The copy is a complete store.
         let survivor = keys.domain_key(DOM_B).unwrap();
@@ -416,7 +419,7 @@ mod tests {
         keys.create_domain(DOM_A).unwrap();
         keys.delete_domain_keys(&[DOM_A], Lsn::new(9), 77).unwrap();
         let roll = keys.roll().unwrap();
-        assert!(roll.answer.detail.contains("not confirmed"));
+        assert!(roll.answer.unwrap().detail.contains("not confirmed"));
         assert_eq!(keys.status(DOM_A), DomainKeyStatus::KeysDeleted);
         keys.retry_destroy().unwrap();
         keys.confirm_live().unwrap();

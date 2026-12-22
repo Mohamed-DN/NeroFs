@@ -37,10 +37,15 @@ struct State {
     asked: u32,
     holder: Holder,
     saves_copies: bool,
+    /// The wrapping epoch of the last copy.
+    saved: Option<WekEpoch>,
+    copy_fails: bool,
+    hidden_epoch: Option<WekEpoch>,
     rng: SeededRng,
     fault: Option<Fault>,
     needs_reopen: bool,
     on_delete: Option<Box<dyn Fn() + Send>>,
+    on_ask: Option<Box<dyn Fn() + Send>>,
     on_create: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -60,6 +65,8 @@ pub(super) enum Holder {
     Confirms,
     /// Destroys, but can never confirm it.
     CannotConfirm,
+    /// The same, and it fails at the moment.
+    CannotConfirmNorAnswer,
     /// Creates keys, but does not destroy any at the moment.
     KeepsOldKeys,
     /// Fails before a roll takes effect.
@@ -87,10 +94,14 @@ impl SimKeys {
             asked: 0,
             holder: Holder::Confirms,
             saves_copies: true,
+            saved: None,
+            copy_fails: false,
+            hidden_epoch: None,
             rng,
             fault: None,
             needs_reopen: false,
             on_delete: None,
+            on_ask: None,
             on_create: None,
         })))
     }
@@ -111,6 +122,21 @@ impl SimKeys {
         self.state().saves_copies = false;
     }
 
+    /// Knows of no copy, as after a restart. A new one succeeds or not.
+    pub(super) fn forget_copy(&self, fails: bool) {
+        let mut s = self.state();
+        (s.saved, s.copy_fails) = (None, fails);
+    }
+
+    /// Refuses changes until it is reopened. The last roll shows only then, as if its commit had
+    /// reached the disk with an error.
+    pub(super) fn hide_last_roll(&self) {
+        let mut s = self.state();
+        s.hidden_epoch = Some(s.current);
+        s.current = WekEpoch::new(s.current.get() - 1);
+        s.needs_reopen = true;
+    }
+
     /// How many rolls were tried.
     pub(super) fn rolls(&self) -> u32 {
         self.state().rolls
@@ -129,6 +155,11 @@ impl SimKeys {
     /// Runs `check` whenever keys are about to be deleted.
     pub(super) fn on_delete(&self, check: impl Fn() + Send + 'static) {
         self.state().on_delete = Some(Box::new(check));
+    }
+
+    /// Runs `wait` whenever the holder is asked to destroy old keys.
+    pub(super) fn on_ask(&self, wait: impl Fn() + Send + 'static) {
+        self.state().on_ask = Some(Box::new(wait));
     }
 
     /// Runs `change` when the next key is created.
@@ -267,11 +298,26 @@ impl DomainKeyStore for SimKeys {
     }
 
     fn can_confirm_destroy(&self) -> bool {
-        self.state().holder != Holder::CannotConfirm
+        !matches!(
+            self.state().holder,
+            Holder::CannotConfirm | Holder::CannotConfirmNorAnswer
+        )
     }
 
-    fn saves_copies(&self) -> bool {
-        self.state().saves_copies
+    fn save_copy(&mut self) -> Result<()> {
+        let mut s = self.state();
+        if s.copy_fails {
+            return Err(Error::new(ErrorKind::NoSpace, "no space for a copy"));
+        }
+        if s.saves_copies {
+            s.saved = Some(s.current);
+        }
+        Ok(())
+    }
+
+    fn copy_saved(&self) -> bool {
+        let s = self.state();
+        s.saved == Some(s.current)
     }
 
     fn roll(&mut self) -> Result<KeyRoll> {
@@ -291,11 +337,7 @@ impl DomainKeyStore for SimKeys {
             s.current = new_epoch;
             (old_epoch, new_epoch)
         };
-        // A failure here is not one of the roll.
-        let answer = self.retry_destroy().unwrap_or_else(|e| HolderAnswer {
-            holder_kind: "sim".to_owned(),
-            detail: e.message().to_owned(),
-        });
+        let answer = self.retry_destroy();
         Ok(KeyRoll {
             old_epoch,
             new_epoch,
@@ -312,20 +354,27 @@ impl DomainKeyStore for SimKeys {
     }
 
     fn reopen(&mut self) -> Result<()> {
-        self.state().needs_reopen = false;
+        let mut s = self.state();
+        s.needs_reopen = false;
+        if let Some(epoch) = s.hidden_epoch.take() {
+            s.current = epoch;
+        }
         Ok(())
     }
 
     fn retry_destroy(&mut self) -> Result<HolderAnswer> {
         let mut s = self.state();
         s.asked += 1;
+        if let Some(wait) = &s.on_ask {
+            wait();
+        }
         let detail = match s.holder {
             Holder::Confirms => {
                 s.outstanding.clear();
                 "destroyed"
             }
             Holder::CannotConfirm => "deleted, unconfirmed",
-            Holder::KeepsOldKeys | Holder::Down => {
+            Holder::KeepsOldKeys | Holder::Down | Holder::CannotConfirmNorAnswer => {
                 return Err(Error::new(ErrorKind::Unavailable, "holder keeps old keys"));
             }
         };
@@ -336,6 +385,9 @@ impl DomainKeyStore for SimKeys {
     }
 
     fn confirm_live(&mut self) -> Result<HolderAnswer> {
+        if self.state().needs_reopen {
+            return Err(Error::new(ErrorKind::Io, "key store refuses changes"));
+        }
         let answer = self.retry_destroy()?;
         self.state().interrupted.clear();
         Ok(answer)
