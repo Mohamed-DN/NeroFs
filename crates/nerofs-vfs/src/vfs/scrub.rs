@@ -451,7 +451,9 @@ where
     }
 
     /// Runs one step of the target that is most in need of it. `None` if nothing is due. Meant for
-    /// a background task, which nothing starts by default.
+    /// a background task, which nothing starts by default. If the result has
+    /// [`ScrubProgress::retry_after`] or [`ScrubProgress::paused`], nothing else can be done now:
+    /// wait before calling again.
     ///
     /// # Errors
     ///
