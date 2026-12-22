@@ -1,0 +1,4 @@
+# Findings of the CI secret scan that were read and are not secrets: <commit>:<file>:<rule>:<line>.
+# A fingerprint covers one line of one commit, so it cannot hide a later leak.
+# A made-up quota limit that quota_values_are_never_stored_in_the_clear looks for on disk.
+9b98941ba8bc9097678c24f949bc2f0690683ae5:crates/nerofs-vfs/src/vfs/tests/wp25a_limits.rs:generic-api-key:623

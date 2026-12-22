@@ -192,15 +192,18 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       # Not the gitleaks action: on a push it reads `--no-merges --first-parent`, which skips the
-      # whole content of a merge to main. This reads every commit, merges included, on every event.
+      # whole content of a merge to main. This reads the whole history behind the tested commit,
+      # merges included, on every event, and every branch in the weekly and manual runs.
       - name: gitleaks
+        env:
+          REVS: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--all' || 'HEAD' }}
         run: |
           set -o pipefail # or `tee` would hide a finding
           url="https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION"
           curl -fsSLo "$RUNNER_TEMP/gitleaks.tar.gz" "$url/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
-          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --log-opts="--all --diff-merges=separate" . 2>&1 |
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --log-opts="$REVS --diff-merges=separate" . 2>&1 |
             tee "$RUNNER_TEMP/gitleaks.log"
           # A scan that read nothing must not pass.
           grep -Eq '[1-9][0-9]* commits scanned' "$RUNNER_TEMP/gitleaks.log"
