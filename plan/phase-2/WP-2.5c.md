@@ -115,13 +115,19 @@ names the exact point in time. `0` is never used and means "none".
    by another `Live` snapshot (`AlreadyExists`). Check the limit T-O9 (§11) and that no restore is
    pending.
 2. `sync()` and `run_checkpoint(true)`. Now every earlier record is applied, carved and in `M` rows.
+   Choose `created`: the wall clock, moved forward to the next whole second that no `Live` snapshot
+   uses if its second is taken. SMB Previous Versions names a snapshot by time alone, with one-second
+   resolution
+   ([MS-SMB2 3.3.5.9.4](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/da357ac3-fb52-4cb7-a389-6970b223cd74)),
+   so two snapshots in one second could not be told apart later. The time is not forced to increase: one
+   wrong clock reading in the future would otherwise shift every later snapshot. Order is given by the id.
 3. Log `SnapshotCreate` with `snapshot_id` = the LSN it will receive. All journal appends happen under
    the mutation lock, `drain_remote` included, so the prediction holds; a mismatch is `Corrupt`.
 4. `make_durable()`, then `run_checkpoint(true)`. Only then return the id.
 
 **Preconditions at apply and at replay:** `snapshot_id == lsn`; `applied == K == V == lsn − 1`;
-`alloc_next` not above the durable id limit in `N`; name unique and count below the limit among
-`Live` snapshots.
+`alloc_next` not above the durable id limit in `N`; name and `created` second unique and count below the
+limit among `Live` snapshots.
 
 The cursor condition carries the design. A create is always the first record after a checkpoint, so a
 crash replays it against exactly the state it was logged against. Without it, recovery could apply
@@ -168,7 +174,7 @@ sealed again.
 | 2 | 2 | `flags`: bit 0 sealed (root valid), bit 1 automatic safety snapshot |
 | 4 | 8 | `snapshot_id`, equal to the key |
 | 12 | 8 | `alloc_next`: the first inode id not yet allocated |
-| 20 | 12 | `created`: seconds (i64) and nanoseconds (u32), wall clock, informational only |
+| 20 | 12 | `created`: seconds (i64) and nanoseconds (u32), wall clock, immutable, unique per whole second among `Live` snapshots (§3) |
 | 32 | 1 | `hold_mode`: 0 none, 1 governance, 2 compliance |
 | 33 | 1 | `root_alg`: 0 none, 1 = the BLAKE3 tree of §5.4 |
 | 34 | 2 | reserved = 0 |
@@ -252,7 +258,7 @@ external anchor (later phase). State this in the documentation.
 - It runs on **one engine read transaction without the overlay**. Unapplied records are newer than
   every snapshot, so the overlay must not be consulted.
 - `read` decodes the `M` row of the view and calls a new
-  `DataStore::read_manifest(&manifest_bytes, off, len)`, based on `read_manifest_slice`. The default
+  `DataStore::read_manifest(inode, &manifest_bytes, off, len)`, based on `read_manifest_slice`. The default
   returns `Unsupported`. The in-memory `State.committed` map holds live manifests only: never use it.
 - Every call re-checks that the `S` row is `Live`, else `Stale`. A chunk missing because the snapshot
   was deleted during the read is `Stale`; a chunk missing while it is `Live` is `Corrupt`.
@@ -342,7 +348,7 @@ refused at the mutation rather than carried into the epoch bits.
 
 `mark = chunks of live manifests ∪ chunks of every manifest in an H‖*‖M‖* row ∪ existing holds`
 
-- `H` rows count in **every** state, `Deleting` too, until the row itself is gone.
+- `for_each_preserved` walks the `H` rows themselves, not the `S` records. `H` rows count in **every** state, `Deleting` too, until the row itself is gone.
 - The metadata engine is the source of truth, read at every pass. Do not use the in-memory
   `GcHolds::add_snapshot` registry: it is empty after a restart and one missed refill deletes data.
   Remove `add_snapshot` and `remove_snapshot`.
@@ -350,8 +356,9 @@ refused at the mutation rather than carried into the epoch bits.
 - Cleanup commits are lazy. If any ran since the last durable commit, make a `Commit::Checkpoint`
   before the first deletion. Otherwise a power cut could bring back an `H` row whose chunks are gone.
 - **Fail-open to fix:** `GcHolds::snapshot_held_chunks` and `snapshot_pinned_packs` return empty sets
-  when their mutex is poisoned, and the pin calls do nothing. Return `Result` and abort the GC pass.
-  WP-2.5b repair depends on this too: whichever WP lands first carries the fix, the other verifies it.
+  when their mutex is poisoned, and the pin calls do nothing. Fixed on this branch: the registry is
+  used as it is after a poisoning. Every critical section is one map operation, so the holds of other
+  threads are intact, and GC keeps protecting them. WP-2.5b repair depends on this fix.
 - The grace period T-O6 still applies, so space comes back at the first pass after delete, cleanup and
   grace. Compaction moves packs, not chunk addresses, so preserved manifests stay valid.
 - WP-2.5b adds one function that enumerates every manifest source, used by scrub and repair. This WP
@@ -409,7 +416,7 @@ Until 2.5d lands, any `T` row in a state other than `Active` makes create and re
 **Hold fields (I-14).** This WP writes only `hold_mode` = 0. Every reader honours other values already:
 delete and purge refuse any hold. An unknown mode is a decode error, so it fails closed. Phase 6 adds
 the setter, the "locks only get longer" rule and the clock rule. `created` and `hold_until` use the
-wall clock and this WP takes no decision from them.
+wall clock; this WP deletes and restores nothing because of them.
 
 **Threats.** TM-RW-01 is mitigated only against file-level damage: whoever holds the administrative
 API can delete snapshots without a hold (TM-RW-03, Phase 4 role and Phase 6 locks). Update
@@ -428,7 +435,8 @@ Vfs::snapshot_view(&self, id: SnapshotId) -> Result<SnapshotView<'_, E, D, S>>  
 Vfs::snapshot_space(&self) -> Result<SnapshotSpaceReport>
 Vfs::restore_snapshot(self, id: SnapshotId, opts: RestoreOptions) -> Result<RestoreReport>
 // nerofs-vfs::data
-DataStore::read_manifest(&self, manifest: &[u8], off: u64, len: usize) -> Result<Vec<u8>>
+DataStore::manifest_chunk_addresses(&self, id: InodeId, manifest: &[u8]) -> Result<BTreeSet<ChunkAddress>>
+DataStore::read_manifest(&self, id: InodeId, manifest: &[u8], off: u64, len: usize) -> Result<Vec<u8>>
 ```
 
 Errors reuse existing kinds: `NotFound` (no such id), `AlreadyExists` (name), `Unsupported` (Native File
@@ -445,7 +453,7 @@ pending), `InvalidArgument` (limits), `Corrupt`. No new `ErrorKind`, so no proto
 | `nerofs-vfs/src/vfs/snapshot.rs` (new) | public calls, view, sealing, space report |
 | `nerofs-vfs/src/vfs/restore.rs` (new) | preflight, batches, resume at open |
 | `nerofs-vfs/src/record.rs`, `vfs/{apply,overlay,recovery,ops,gc,profile}.rs` | kinds, wrapping, resume, `change` and verifier, mark set, refusals |
-| `nerofs-vfs/src/{data,data_object}.rs`, `nerofs-storage/src/object/gc.rs` | `read_manifest`, hold registry returns `Result` |
+| `nerofs-vfs/src/{data,data_object}.rs`, `nerofs-storage/src/object/gc.rs` | `read_manifest`, hold registry survives a poisoned lock |
 | `fuzz/fuzz_targets/snapshot_record.rs` (new) | decoders of §5 |
 | `docs/` | `METADATA_ENGINE_DESIGN.md` §3, `STORAGE_ENGINE_DESIGN.md` §7, `THREAT_MODEL.md`, ADR-0014 D9 |
 
@@ -483,7 +491,7 @@ tests cover. Raising it later changes no format.
    snapshots and finishing cleanup.
 3. **GC.** `gc_never_deletes_referenced` (T-P5) extended with snapshots: every chunk of every `Live`
    view reads back after GC, compaction and drain; after deletion and grace the chunks are reclaimed.
-   A poisoned hold registry makes GC fail and delete nothing.
+   A poisoned hold registry keeps every hold.
 4. **Restore.** Live state equals the model at the snapshot; the live root equals the sealed root; newer
    snapshots, the safety snapshot included, are unchanged; no inode id is issued twice; undo through the
    safety snapshot gives back the state before the restore.
