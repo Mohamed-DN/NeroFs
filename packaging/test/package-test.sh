@@ -243,8 +243,12 @@ step "restore after losing the dataset"
 refused "is not empty" nerofs-backup restore --from "$crashed"
 mv /var/lib/nerofs "$work/lost"
 nerofs-backup restore --from "$crashed"
+keys=/var/lib/nerofs/metadata/main/nfs-handle-keys
+[ ! -e "$keys" ] || die "the restore brought back the handle keys"
 start_service
 wait_ready
+[ -s "$keys" ] || die "the server made no new handle keys"
+! cmp -s "$keys" "$work/lost/metadata/main/nfs-handle-keys" || die "the handle keys did not change"
 same_tree second
 ok "the restored tree is identical, contents and attributes"
 systemctl stop nerofs
