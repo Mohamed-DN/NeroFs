@@ -39,7 +39,7 @@ from collections import Counter
 PINNED = {"full": (238, 8798, 2), "supported": (211, 3064, 2)}
 LINE = re.compile(r"^(not ok|ok) (\d+)(.*)$")
 TRIED = re.compile(r"^ - tried '(.*)', expected (.*), got (.*)$")
-NAME = re.compile(r"[0-9a-f]{32}")
+NAME = re.compile(r"[0-9a-f]{8,}|\S{300,}")  # a made-up name, a path near PATH_MAX
 # What the Linux client turns NFS3ERR_NOTSUPP into: errno 524 has no name in pjdfstest.
 REFUSED = {"EOPNOTSUPP", "ENOTSUPP", "ENOTSUP", "524"}
 
@@ -85,7 +85,7 @@ def answer(c):
             "#" if f == "inode" and v.isdigit() else v
             for f, v in zip(fields, got.split(","), strict=True)
         )
-    return NAME.sub("*", c.tried), got
+    return re.sub(r"\*+", "*", NAME.sub("*", c.tried)), got
 
 
 def explain(checks, control, refusing, known):

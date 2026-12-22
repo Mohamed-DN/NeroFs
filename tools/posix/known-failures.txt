@@ -1,3 +1,10 @@
 # pjdfstest checks that fail over NFSv3 on nerofs-server for a known reason that classify.py cannot
 # see by itself. Format: <full|supported> <file> <check numbers> <reason>. An entry that is no
 # longer needed fails the run, so this list cannot grow stale.
+
+# The check wants the times of the directory to change when the node is created. NeroFS refuses the
+# node and rightly changes nothing; the refusing control creates it and removes it again, so there
+# the times do change.
+full mkfifo/00.t 33,34 refused node: the directory does not change
+full mknod/00.t 33,34 refused node: the directory does not change
+full mknod/11.t 12,13,25,26 refused node: the directory does not change

@@ -3,8 +3,9 @@
 - **Date:** 2026-12-22
 - **Where:** a cloud container and GitHub-hosted runners. **None of this ran on the lab VM**, so it
   does not replace the lab gate.
-- **Code:** `main` 2b89d8f plus the damage fixes of `claude/project-thread-pry134` (8045b0e). The new
-  T-C5 fails without them.
+- **Code:** the crash sweeps ran on 6b7c9f2 (`main` 2b89d8f plus the damage fixes of
+  `claude/project-thread-pry134`, 8045b0e); pjdfstest on 25f68d5, which also has `main` 7cb874c. The
+  new T-C5 fails without the damage fixes.
 
 Some Phase 2 tests proved less than their report said. This lists what each one did, and what
 replaces it. No threshold was lowered.
@@ -24,7 +25,7 @@ replaces it. No threshold was lowered.
 
 | Harness | Property | Largest run | Result |
 |---|---|---|---|
-| `gc_crash_at_every_io_call` | the n-th mutating I/O call of a GC pass fails, for every n, then kill or power loss | GitHub, 164,000 crashes inside `run_gc` | PASS |
+| `gc_crash_at_every_io_call` | the n-th mutating I/O call of a GC pass fails, for every n, then kill or power loss | GitHub, 148,000 crashes inside `run_gc` | PASS |
 | `drain_crash_at_every_io_call` | the same for `drain_remote` | GitHub, 115,584 crashes | PASS |
 | `object_model_crash_sweep` | random operations against the reference model, GC and drain included, one crash each, then the state served by the remote alone | GitHub, 100,000 x 40 and 20,000 x 300 operations | PASS |
 | `extended_ops_crash_at_every_io_call` | xattrs, holes, nodes, open-unlinked files, case folding | every `cargo test`, 564 crashes | PASS |
@@ -46,14 +47,19 @@ Rerun on a GitHub runner over an NFSv3 loopback mount, with the Linux kernel NFS
 a control (`tools/posix/README.md`). The totals equal the lab run: 238 files, 8,798 checks, 5,203
 passed, 3,595 failed.
 
-- **3,593** follow from `MKNOD`, which NeroFS refuses over NFSv3 (R-MB2-17): 693 are the refusals and
-  2,900 are later checks on the node that was never created.
-- **2** fail in the same way on the Linux kernel server: one in `unlink/` and one in `utimensat/`.
+- **693** are the refusals themselves: NeroFS does not support NFSv3 `MKNOD` (R-MB2-17), so fifos,
+  devices and sockets cannot be created.
+- **2,900** follow from a refusal. 2,892 of them fail with the same answer on the kernel server when
+  it is made to refuse the same nodes (`refuse-mknod.c`). The other 8 want the times of a directory
+  to change because the node was created in it (`known-failures.txt`).
+- **2** fail in the same way on the unmodified kernel server: one in `unlink/`, one in `utimensat/`.
 
-The second line of evidence matters more than that attribution. In a variant of the suite in which
-nothing outside the `MKNOD` tests depends on such a node, 3,064 checks run and **only those same 2
-fail**. The tests left out of it are `mkfifo/`, `mknod/`, `open/17.t` and `open/24.t`: what NeroFS
-does with fifos, devices and sockets over NFS stays untested, because it does not support them.
+A further 21 checks that the suite itself marks `TODO` fail on a control run too.
+
+In a variant of the suite in which nothing depends on such a node, 3,064 checks run and only those
+same 2 fail. The tests left out of it are `mkfifo/`, `mknod/`, `open/17.t` and `open/24.t`: what
+NeroFS does with fifos, devices and sockets over NFS stays untested, because it does not support
+them.
 
 ## Limits
 
