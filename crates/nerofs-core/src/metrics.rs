@@ -9,8 +9,8 @@
 //! [`Metrics::registry_mut`]. Labels carry ids, never user, share or tenant names (THREAT_MODEL
 //! TM-XT-04).
 //!
-//! The HTTP endpoint is not here: it opens with the network gate in step 3.0, on the management
-//! zone only (WP-1.1 ruling 1, ADR-0008).
+//! The HTTP endpoint is not here: `nerofs-server` serves it behind the network gate, on a listener
+//! with `protocol = "metrics"` (WP-1.1 ruling 1, ADR-0008).
 
 use std::fmt;
 
