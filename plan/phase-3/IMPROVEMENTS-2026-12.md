@@ -21,7 +21,7 @@ Sizes are relative (S, M, L), not dates.
 
 | # | Improvement | Why | Size | Test that proves it |
 |---|---|---|---|---|
-| 1 | **Never start an empty dataset beside existing data.** Done in PR 17: a start refuses data that the metadata and the journal do not account for. Open: a damaged journal tail is still cut before the refusal | With the metadata lost and the journal damaged, the first start is refused but leaves a new empty metadata file. After the operator moves the damaged journal away, the server starts "ready" and empty, beside the old files [R]. File ids start again, so the first new file overwrote an old one in the test [R] | S | Every combination of lost, empty and damaged journal, metadata and data: the server starts with the old content or refuses, and creates nothing when it refuses |
+| 1 | **Never start an empty dataset beside existing data.** Creating a dataset becomes an explicit command; `serve` only opens | With the metadata lost and the journal damaged, the first start is refused but leaves a new empty metadata file. After the operator moves the damaged journal away, the server starts "ready" and empty, beside the old files [R]. File ids start again, so the first new file overwrote an old one in the test [R] | S | Every combination of lost, empty and damaged journal, metadata and data: the server starts with the old content or refuses, and creates nothing when it refuses |
 | 2 | **One bad dataset must not stop the others** | With two datasets and one damaged, the server exits and serves neither [R] | S | One of two datasets damaged: the other serves, `/readyz` names the failed one, and the exit code and log say so |
 | 3 | **A restore must invalidate old file handles** | File ids given out after the backup are given out again after a restore, with the same generation and the same handle keys [R]. A client that stayed mounted could address a different file | S | Mount, back up, create files, restore, create others: every old handle gets `NFS3ERR_STALE` or `BADHANDLE`. The guide says to unmount **before** restoring |
 | 4 | **A full disk must still allow reads, deletes and a restart** | Today a full data disk stops the dataset, reads included (`docs/OPERATIONS.md` 5.3) [V]. ZFS and CephFS both keep deletes working when full [V][1][2] | In progress with quotas (WP-2.5a); read-only open: S | Fill journal, metadata and data disks one at a time and together: read, delete, restart while full, delete again. Add a read-only open when replay cannot finish |
@@ -95,20 +95,20 @@ Two points to settle before its design is fixed:
 | Stage 3A | New **3A.8 Way back after a failure** (M): items 1, 2, 3, 5 and 6. Items 1 to 4 become a condition of 3A.7 |
 | 3A.1 | Add the S3 probe (item 11) |
 | 3A.2 | Add backup age and checks (item 9) |
-| 3A.4 | Add the N and N-1 rule, `upgrade-format`, and what the sync interface needs: a content version counter, a dataset epoch that every restore renews, reserved key prefixes |
+| 3A.4 | Add the N and N-1 rule, `upgrade-format`, and the decision on the content version counter |
 | 3A.5 | Pass an **authenticated person** with every call, whatever proved it, so A, B, C, SMB and the sync interface share one path |
 | 3A.6 | Add power-loss tests under redb (item 7) |
 | New 3B.0 | **Person from the network** (M): way A, for NFSv3 at once and for NFSv4.1 later. Needs 3A.5 and the NeroNet lookup |
 | 3B.5 | Kerberos stays, after 3B.0; its spike S-03 still runs, because SMB needs it too |
 | After 3B | Metadata copy and incremental backup (item 10); NFS over TLS (way B) |
 
-If accepted, ADR-0019 records the identity order and amends ADR-0017 points 2 and 4.
+If accepted, ADR-0018 records the identity order and amends ADR-0017 points 2 and 4.
 
 ## 5. What would change this advice
 
 - Several people regularly use one Linux computer: Kerberos moves before NFSv4.1 leaves trusted zones.
 - NeroNet cannot give a person, or cannot cut access in time: way B replaces way A.
-- The owner wants the iPhone app before file locking. Decided on 2026-12-22 (R-3.0-2): it is built **beside** NFSv4.1, after 3A.
+- The owner wants the iPhone app before file locking: the sync interface goes first. That is the owner's choice.
 
 ## 6. Not confirmed
 
