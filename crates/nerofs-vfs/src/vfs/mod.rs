@@ -37,6 +37,7 @@
 //! dataset read-only.
 
 mod acl;
+mod admit;
 mod applier;
 mod apply;
 mod ext;
@@ -45,6 +46,7 @@ mod ops;
 mod overlay;
 mod perm;
 mod profile;
+mod quota;
 mod read;
 mod recovery;
 mod restore;
@@ -52,7 +54,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -82,6 +84,7 @@ pub use nerofs_metadata::schema::{
 };
 pub use nerofs_metadata::snapshot::{HoldMode, SnapshotRecord, SnapshotRoot, SnapshotState};
 pub use profile::{CasefoldCollision, ProfilePreflightReport};
+pub use quota::{QuotaMismatch, QuotaStatus};
 pub use restore::{RestoreError, RestoreOptions, RestoreReport};
 pub use snapshot::{MAX_LIVE_SNAPSHOTS, SnapshotSpaceReport, SnapshotVerifyReport, SnapshotView};
 
@@ -151,6 +154,12 @@ pub struct VfsOptions {
     pub xattr_bridge: XattrBridge,
     /// Dataset semantic profile (`WP-2.4b`, `ADR-0006`, `Q2-17`).
     pub profile: SemanticProfile,
+    /// Refuse a change with `NoSpace` before it is acknowledged when the stores have no room for it
+    /// and for what is logged but not applied (OQ-5, `WP-2.5a`; default on). Without it the
+    /// configured limit of a local object tier is not enforced at all.
+    pub space_admission: bool,
+    /// Bytes `space_admission` keeps free on the data plane (default 0).
+    pub min_free_bytes: u64,
     /// Applier thread or hand-driven applier.
     pub applier: ApplierMode,
 }
@@ -175,6 +184,8 @@ impl Default for VfsOptions {
             prealloc_policy: PreallocPolicy::BestEffort,
             xattr_bridge: XattrBridge::Off,
             profile: SemanticProfile::Posix,
+            space_admission: true,
+            min_free_bytes: 0,
             applier: ApplierMode::Thread,
         }
     }
@@ -513,6 +524,10 @@ struct Inner<E, D: JournalDir, S> {
     options: VfsOptions,
     /// Active dataset semantic profile (`SemanticProfile::as_u8()`, `WP-2.4b`).
     profile: AtomicU8,
+    /// Quota accounting is on (`INCOMPAT_QUOTA`, `WP-2.5a`); changes under the mutation lock.
+    quota: AtomicBool,
+    /// Space admission (OQ-5).
+    space: Mutex<admit::SpaceBudget>,
     /// Schema v2 cryptographic context (`None` for unencrypted datasets, `WP-2.1b`).
     crypto: Option<Arc<DatasetCrypto>>,
     /// The mutation lock (§4.1); also guards id allocation.

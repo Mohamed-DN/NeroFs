@@ -67,6 +67,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nerofs_core::id::{ChunkAddress, DatasetId, InodeId};
+use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::RemotePackMeta;
 use nerofs_storage::object::gc::GcHolds;
@@ -162,6 +163,31 @@ pub trait DataStore: Send + Sync {
     ///
     /// `Io` if the host cannot answer.
     fn space(&self) -> Result<DataSpace>;
+
+    /// Room on the host file system under the store, to see whether the journal shares it
+    /// (OQ-5); `None` if there is no host.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the host cannot answer.
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        Ok(None)
+    }
+
+    /// Whether [`DataStore::edit_cost`] depends on the old size of the file.
+    fn rewrites_chunks(&self) -> bool {
+        false
+    }
+
+    /// The most bytes the store may need to apply `edit`, before anything is freed (OQ-5).
+    fn edit_cost(&self, edit: &DataEdit) -> u64 {
+        edit.payload
+    }
+
+    /// The most file slots of the host a new file takes, with the directories it may need.
+    fn files_per_create(&self) -> u64 {
+        0
+    }
 
     /// Whether this store persists chunk manifests via the third recovery cursor `V` (`WP-2.1c`).
     fn uses_carve_cursor(&self) -> bool {
@@ -428,6 +454,19 @@ pub trait DataStore: Send + Sync {
             "this data store has no manifests",
         ))
     }
+}
+
+/// A change to the bytes of one file, for [`DataStore::edit_cost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataEdit {
+    /// File size before it (0 if the store does not ask, see [`DataStore::rewrites_chunks`]).
+    pub old_size: u64,
+    /// First byte it changes.
+    pub start: u64,
+    /// End of the range it changes; `u64::MAX` for a truncate.
+    pub end: u64,
+    /// New bytes it brings.
+    pub payload: u64,
 }
 
 /// Space of the file system under a data store, in bytes and file slots.

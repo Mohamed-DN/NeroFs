@@ -17,6 +17,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use nerofs_core::crypto::{chunk_address, ct_eq};
 use nerofs_core::id::{ChunkAddress, DatasetId};
+use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 
 use super::pack::{
@@ -77,6 +78,15 @@ pub trait PackBackend: Send + Sync {
     ///
     /// I/O errors.
     fn sync_dir(&self) -> Result<()>;
+
+    /// Room on the host file system under the packs; `None` if there is no host.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        Ok(None)
+    }
 }
 
 /// Real directory-backed [`PackBackend`] writing `<pack_id:016x>.nfpk` files (zero `unsafe`).
@@ -147,6 +157,11 @@ fn fsync_dir_path(path: &Path) -> Result<()> {
     reason = "FsPackBackend is the local pack-file filesystem seam (WP-2.1c); filenames are fixed 16-hex-digit pack ids"
 )]
 impl PackBackend for FsPackBackend {
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        let dir = fs::File::open(&self.root).map_err(|e| map_io("open pack dir", e))?;
+        crate::native::host_room(&dir).map(Some)
+    }
+
     fn list_packs(&self) -> Result<Vec<u64>> {
         let mut out = Vec::new();
         for entry in fs::read_dir(&self.root).map_err(|e| map_io("list pack dir", e))? {
@@ -636,6 +651,26 @@ impl<B: PackBackend> LocalTier<B> {
         Ok(())
     }
 
+    /// Room on the host file system under the packs; see [`PackBackend::host_room`].
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    pub fn host_room(&self) -> Result<Option<HostRoom>> {
+        self.backend.host_room()
+    }
+
+    /// As [`Self::stage_chunk`] for a chunk of data that was already acknowledged: `max_bytes` is
+    /// not enforced. That limit is checked before the acknowledgement; refusing afterwards could
+    /// only fail the dataset, and again at every open.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::stage_chunk`], except `NoSpace` for the configured limit.
+    pub fn stage_acknowledged_chunk(&self, envelope: Vec<u8>) -> Result<ChunkAddress> {
+        self.stage(envelope, u64::MAX)
+    }
+
     /// Stages one `NFCE` envelope into the pending pack buffer, enforcing `max_bytes`.
     ///
     /// Returns [`ErrorKind::NoSpace`] when the bounded local tier is full (never drops).
@@ -646,6 +681,10 @@ impl<B: PackBackend> LocalTier<B> {
     ///
     /// `ReadOnly` if failed (`INV-2`); `NoSpace` if over capacity; `InvalidArgument` if empty.
     pub fn stage_chunk(&self, envelope: Vec<u8>) -> Result<ChunkAddress> {
+        self.stage(envelope, self.max_bytes)
+    }
+
+    fn stage(&self, envelope: Vec<u8>, max_bytes: u64) -> Result<ChunkAddress> {
         if envelope.is_empty() {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
@@ -678,7 +717,7 @@ impl<B: PackBackend> LocalTier<B> {
             .saturating_add(next_entries)
             .saturating_add(st.pending_bytes)
             .saturating_add(envelope.len() as u64);
-        if projected > self.max_bytes {
+        if projected > max_bytes {
             return Err(Error::new(
                 ErrorKind::NoSpace,
                 "local object tier is full; cannot accept chunk",

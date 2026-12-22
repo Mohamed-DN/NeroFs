@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod net;
 pub mod principal;
 pub mod rand;
+pub mod space;
 pub mod time;
 
 pub use error::{Error, ErrorKind, Result};

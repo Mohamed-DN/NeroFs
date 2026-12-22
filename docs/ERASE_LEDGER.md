@@ -44,7 +44,7 @@ planned. This table is about what the keys protect.
 | `L` | Erase ledger | Residual (row 3) | Kept for ever by design: domain ids, times, key holder answer, root inode |
 | `S` | Snapshot record, domain roots, restore state | Residual (rows 3, 13) | Snapshot name and time, domain ids, inode counts and hashes over the stored (sealed) bytes. Under `K_ds` |
 | `H` | Row preserved for a snapshot | As the original row, plus Residual (row 13) | The stored bytes of an `I`, `D`, `R`, `C`, `X`, `A`, `M` or `Z` row, never sealed again: what was under `K_d` stays under `K_d`. Snapshots keep past attributes and tree shape until they are deleted |
-| `Q` | Quota | Not defined yet | Reserved; WP-2.5a fills this row |
+| `Q` | Quota usage and limits | Residual (row 1) | Per dataset, uid and gid: totals of bytes and inodes, under `K_ds`; the uid or gid itself is in the key, in clear |
 | `P` | Protocol state | Not defined yet | Reserved (Phase 3/5); names must be under `K_d` (ADR-0014 D6) |
 | `U` | Dedup index | Not defined yet | Reserved (Phase 5); layout is `domain_id`, keyed tag |
 
@@ -78,6 +78,9 @@ inside it are sealed again under `K_d`. "Attributes" below means inode images (r
 | `0x0131` | Delete ACL | Residual (row 1) | |
 | `0x0132` | Setattr with ACL | Erased + Residual (row 1) | As Setattr |
 | `0x0133` | Create with ACL | Erased + Residual (rows 1, 3, 4) | As Create and Mkdir |
+| `0x0140` | Set quota accounting | None | On or off, and the format record |
+| `0x0141` | Set quota | Residual (row 1) | A uid or gid and its limits |
+| `0x0142` | Charged | As the wrapped record, plus Residual (row 1) | Usage totals of the uids and gids it changes |
 | `0x0150` | Snapshot create | Residual (row 13) | Snapshot name and time |
 | `0x0151` | Snapshot delete | Residual (row 13) | As Snapshot create |
 | `0x0152` | Snapshot restore | None | Snapshot id and restore count |

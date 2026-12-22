@@ -9,8 +9,7 @@
   `TM-RW-01`, `TM-RW-03`, `TM-XT-02`, ADR-0005, ADR-0014
 - Exit criterion served: **E5**, snapshot half
 - Status: written on top of WP-2.4c and tested in a cloud container, which is not the lab gate. Open:
-  the lab run, the quota rebuild of §7 step 5 (waits for WP-2.5a), the measurements of §12.4 and the
-  power cuts of §12.2.4. ADR-0016 is proposed. `UNVERIFIED` marks what was not checked.
+  the lab run, the merge with WP-2.5b, the measurements of §12.4 and the power cuts of §12.2.4. ADR-0016 is proposed. `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal
 
@@ -158,10 +157,9 @@ Snapshots are never deleted automatically, not even on a full device. Deleting m
 device: `SnapshotDelete` carries no data and skips the space admission of WP-2.5a §3.5. If the journal
 cannot append, delete returns `ReadOnly`, as every mutation does then, and nothing is half deleted.
 
-**Open.** Until that admission exists, a write that finds the local tier full fails when it is applied,
-which stops the dataset, and replay at the next open needs the same space. The delete that would free it
-is then refused. This is older than snapshots, but they make it easier to reach, because overwritten data
-stays in use. WP-2.5a must keep enough of the tier free for replay before snapshots are exposed.
+**Full local tier.** WP-2.5a refuses a write that does not fit before it is acknowledged, and replay may
+exceed the configured limit, so a full dataset opens and its snapshots can be deleted
+(`deleting_a_snapshot_frees_a_full_tier`). A create needs room; a delete is never refused for space.
 
 ## 5. Frozen wire layouts (all integers big-endian)
 

@@ -112,6 +112,8 @@ struct Stack {
     cd: Arc<Countdown>,
     clock: Arc<ManualClock>,
     crypto: Option<Arc<DatasetCrypto>>,
+    /// Size of the local tier.
+    capacity: u64,
 }
 
 impl Stack {
@@ -124,6 +126,7 @@ impl Stack {
             cd,
             clock: clock(),
             crypto,
+            capacity: 64 << 20,
         }
     }
 
@@ -132,7 +135,7 @@ impl Stack {
             inner: self.packs.clone(),
             cd: Arc::clone(&self.cd),
         };
-        let tier = LocalTier::open(packs, DATASET, 64 << 20, 8 << 10)?;
+        let tier = LocalTier::open(packs, DATASET, self.capacity, 8 << 10)?;
         let data = ObjectData::new(
             tier,
             DATASET,
@@ -145,6 +148,7 @@ impl Stack {
             CrashDir {
                 inner: self.dir.clone(),
                 cd: Arc::clone(&self.cd),
+                disk: None,
             },
             Arc::new(data),
             DATASET,
@@ -625,6 +629,11 @@ fn snapshots_keep_every_view_through_any_history() {
                         *seen.entry("crash").or_default() += 1;
                     }
                     13 => v.checkpoint().unwrap(),
+                    // Whether usage is counted differs between a snapshot and its restore.
+                    14 if step % 2 == 0 => {
+                        v.set_quota_accounting(!v.quota_accounting()).unwrap();
+                        *seen.entry("quota").or_default() += 1;
+                    }
                     _ => {
                         random_change(&v, &mut rng);
                         check_all = step % 8 == 0;
@@ -634,6 +643,9 @@ fn snapshots_keep_every_view_through_any_history() {
                 cache.check(&v, &live);
                 ids.extend(live.nodes.keys());
                 if check_all {
+                    if v.quota_accounting() {
+                        assert_eq!(v.verify_quotas().unwrap(), Vec::new(), "{ctx} step {step}");
+                    }
                     for (&id, want) in &snaps {
                         assert_eq!(view_state(&v, id), *want, "{ctx} step {step} op {op}: {id}");
                     }
@@ -861,10 +873,16 @@ fn crash_during_restore_and_during_its_completion() {
     for crypto in [false, true] {
         at_every_crash_point(
             crypto,
-            seeded,
+            |s| {
+                // Counted now, but not when the snapshot was taken.
+                let (v, id, want) = seeded(s);
+                v.set_quota_accounting(true).unwrap();
+                (v, id, want)
+            },
             |v, id| v.restore_snapshot(id, RestoreOptions::default()).is_ok(),
             |_, v, id, want, before, done, ctx| {
                 let live = live_state(v);
+                assert_eq!(v.verify_quotas().unwrap(), Vec::new(), "{ctx}");
                 let epoch = v.getattr(ROOT).unwrap().change >> 48;
                 if live == *before {
                     assert!(!done && epoch == 0, "{ctx}");
@@ -1536,5 +1554,51 @@ fn finished_cleanup_survives_a_power_cut() {
         drop(v);
         s.crash(true, &mut SeededRng::new(seed));
         assert_eq!(s.rows(PREFIX_PRESERVED), Vec::new(), "seed {seed}");
+    }
+}
+
+/// On a full tier writes are refused before they are acknowledged, the dataset opens again, and
+/// deleting a snapshot gives the space back.
+#[test]
+fn deleting_a_snapshot_frees_a_full_tier() {
+    for encrypted in [false, true] {
+        let mut s = Stack::new(encrypted.then(|| make_crypto(9)));
+        s.capacity = 256 << 10;
+        let mut rng = SeededRng::new(21);
+        let mut v = s.open();
+        let f = file(&v, b"f", &noise(&mut rng, 20_000));
+        let mut want = Vec::new();
+        let refused = (0..200).find_map(|i| {
+            match v.create_snapshot(&format!("s{i}")) {
+                Ok(rec) => want.push((rec.snapshot_id, live_state(&v))),
+                Err(e) => return Some(e.kind()),
+            }
+            let data = noise(&mut rng, 20_000);
+            let done = v.write(&root(), f, 0, &data, Durability::LocalDurable);
+            done.err().map(|e| e.kind())
+        });
+        assert_eq!(refused, Some(ErrorKind::NoSpace));
+        assert!(want.len() > 3, "{}", want.len());
+        assert!(v.failures().is_empty());
+        let live = live_state(&v);
+
+        for power in [false, true] {
+            drop(v);
+            s.crash(power, &mut rng);
+            v = s.open();
+            assert_eq!(live_state(&v), live);
+            let (id, _) = want.remove(0);
+            v.delete_snapshot(id).unwrap();
+        }
+        drop(v);
+        s.crash(true, &mut rng);
+        v = s.open();
+        for (id, _) in want.drain(..want.len() - 1) {
+            v.delete_snapshot(id).unwrap();
+        }
+        v.run_gc(&gc_now()).unwrap();
+        write(&v, f, 0, &noise(&mut rng, 20_000));
+        v.sync().unwrap();
+        assert_eq!(view_state(&v, want[0].0), want[0].1);
     }
 }

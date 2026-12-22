@@ -30,6 +30,7 @@ use nerofs_metadata::snapshot::{
 use super::Vfs;
 use super::ops::corrupt;
 use super::overlay::{open_value, seal_value};
+use super::quota;
 use super::snapshot::{
     ChunkIndex, STEP_ROWS, for_each_row, live_snapshot, load_snapshot_set, needs_manifest,
     read_snapshot_global, require_active_domains,
@@ -222,7 +223,11 @@ where
             let r = self.inner.engine.read()?;
             let set = load_snapshot_set(&r, crypto)?;
             check_preserved_since(&r, id)?;
-            check_rows(&SnapRead::new(&r, &set, id)?, crypto)?;
+            let view = SnapRead::new(&r, &set, id)?;
+            check_rows(&view, crypto)?;
+            if quota::is_counting(&r)? {
+                quota::recount(&view, crypto)?;
+            }
         }
         if deep {
             let report = self.verify_snapshot(id, true)?;
@@ -356,6 +361,15 @@ pub(super) fn finish_restore<E: MetadataEngine>(
     };
     let mut w = engine.write()?;
     w.put(&key, &seal_value(crypto, &key, done.encode().to_vec())?)?;
+    // Usage follows the files that are back; whether to count, and the limits, stay as they are now
+    // (`WP-2.5a` §9).
+    let counting = quota::is_counting(&w)?;
+    for (key, value) in quota::rebuild_kvs(&w, counting, crypto)? {
+        match value {
+            Some(value) => w.put(&key, &value)?,
+            None => w.delete(&key)?,
+        }
+    }
     w.set_applied_lsn(applied)?;
     w.commit(Commit::Checkpoint)?;
     Ok(true)

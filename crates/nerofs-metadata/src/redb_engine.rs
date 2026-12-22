@@ -21,11 +21,12 @@
 
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nerofs_core::format::{FormatStamp, FormatSupport};
 use nerofs_core::id::Lsn;
+use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use redb::{
     Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable, ReadableTableMetadata,
@@ -119,6 +120,8 @@ fn decode_lsn(raw: Option<&[u8]>) -> Result<Lsn> {
 /// The redb backend; use [`open`] to get a ready [`BatchEngine`].
 pub struct RedbBackend {
     db: Database,
+    /// The file `db` is in.
+    path: PathBuf,
     stamp: FormatStamp,
     /// Latched by a failed commit: later applies are refused (R-1.3-8).
     failed: AtomicBool,
@@ -207,6 +210,7 @@ fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
     let stamp = check_or_init_format(&db)?;
     Ok(RedbBackend {
         db,
+        path,
         stamp,
         failed: AtomicBool::new(false),
         #[cfg(test)]
@@ -376,6 +380,40 @@ impl Backend for RedbBackend {
     fn format(&self) -> FormatStamp {
         self.stamp
     }
+
+    #[cfg(target_os = "linux")]
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        let fs = rustix::fs::statvfs(&self.path).map_err(io)?;
+        let file = rustix::fs::stat(&self.path).map_err(io)?;
+        let unlimited = fs.f_files == 0;
+        Ok(Some(HostRoom {
+            total_bytes: fs.f_blocks.saturating_mul(fs.f_frsize),
+            avail_bytes: fs.f_bavail.saturating_mul(fs.f_frsize),
+            block_bytes: fs.f_frsize,
+            total_files: if unlimited { u64::MAX } else { fs.f_files },
+            avail_files: if unlimited { u64::MAX } else { fs.f_favail },
+            device: file.st_dev,
+        }))
+    }
+
+    /// The host blocks of the file that no page in use needs. Parts of the file that were never
+    /// written have no blocks and are not counted. Walks every page.
+    #[cfg(target_os = "linux")]
+    fn reusable_bytes(&self) -> Result<u64> {
+        /// `st_blocks` counts these whatever the block size is.
+        const STAT_BLOCK: u64 = 512;
+        let tx = self.db.begin_write().map_err(map)?;
+        let stats = tx.stats().map_err(map)?;
+        tx.abort().map_err(map)?;
+        let file = rustix::fs::stat(&self.path).map_err(io)?;
+        let held = u64::try_from(file.st_blocks)
+            .unwrap_or(0)
+            .saturating_mul(STAT_BLOCK);
+        let used = stats
+            .allocated_pages()
+            .saturating_mul(stats.page_size() as u64);
+        Ok(held.saturating_sub(used))
+    }
 }
 
 #[cfg(test)]
@@ -392,6 +430,37 @@ mod tests {
     use crate::engine::{Commit, MetadataEngine, WriteTxn};
     use nerofs_core::ErrorKind;
     use nerofs_core::id::Lsn;
+
+    /// What removed rows leave in the file is reported as reusable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removed_rows_leave_reusable_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let e = open(d.path()).unwrap();
+        let room = e.host_room().unwrap().unwrap();
+        assert!(room.total_bytes >= room.avail_bytes && room.block_bytes > 0);
+        let rows = 2_000u32;
+        let mut w = e.write().unwrap();
+        for n in 0..rows {
+            w.put(&n.to_be_bytes(), &[7; 1_000]).unwrap();
+        }
+        w.commit(Commit::Checkpoint).unwrap();
+        let full = e.reusable_bytes().unwrap();
+        let mut w = e.write().unwrap();
+        for n in 0..rows {
+            w.delete(&n.to_be_bytes()).unwrap();
+        }
+        w.commit(Commit::Checkpoint).unwrap();
+        // The pages of a commit are free once the next one is durable.
+        for _ in 0..2 {
+            let mut w = e.write().unwrap();
+            w.put(b"x", b"y").unwrap();
+            w.commit(Commit::Checkpoint).unwrap();
+        }
+        let empty = e.reusable_bytes().unwrap();
+        println!("reusable: {full} full, {empty} empty");
+        assert!(empty > full && empty > 500_000, "{full} {empty}");
+    }
 
     #[test]
     fn redb_engine_passes_the_conformance_suite() {
