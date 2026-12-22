@@ -582,6 +582,34 @@ impl DataStore for NativeData {
         }
     }
 
+    fn for_each_file(&self, f: &mut dyn FnMut(InodeId) -> Result<()>) -> Result<()> {
+        // `<lo>/<mid>/<id>`; whatever does not follow the layout is not a data file.
+        let shards = |path: &RelPath| -> Result<Vec<String>> {
+            let names = self.plane.readdir(path)?.into_iter();
+            let names = names.filter_map(|e| String::from_utf8(e.name).ok());
+            Ok(names
+                .filter(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+                .collect())
+        };
+        for lo in shards(&RelPath::root())? {
+            for mid in shards(&rel(&lo)?)? {
+                for entry in self.plane.readdir(&rel(&format!("{lo}/{mid}"))?)? {
+                    let id = std::str::from_utf8(&entry.name)
+                        .ok()
+                        .and_then(|n| u64::from_str_radix(n, 16).ok())
+                        .and_then(InodeId::new);
+                    if let Some(id) = id
+                        && file_name(id).as_bytes()
+                            == [lo.as_bytes(), mid.as_bytes(), &entry.name].join(&b'/')
+                    {
+                        f(id)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sync_dirty(&self) -> Result<()> {
         let mut st = self.lock()?;
         Self::writable(&st)?;

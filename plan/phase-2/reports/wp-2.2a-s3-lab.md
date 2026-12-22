@@ -7,6 +7,9 @@
 - **Endpoint:** loopback `http://127.0.0.1:9000` (path-style, `allow_insecure_http_lab = true`, bucket `nerofs-lab-test`, ephemeral credentials redacted)
 - **Test target:** `crates/nerofs-storage/tests/s3_lab.rs` (`--features s3`)
 
+> **Correction, 2026-12-22:** in the 100 cycles below, no kill landed during an upload. The test was
+> split in two and its kills now cut uploads. See `test-evidence.md`.
+
 ## Command
 
 ```bash

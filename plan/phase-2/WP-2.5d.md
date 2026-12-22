@@ -6,9 +6,9 @@
 - Depends on: 2.2b (GC), 2.4c (ACLs), 2.5a (quotas), 2.5b (scrub), 2.5c (snapshots). Merges last of these
 - Rules bound here: `ADR-0014` D1, D2, D6 to D9 and acceptance criteria 2 and 3; `Q2-03` to `Q2-06`,
   `Q2-08`, `Q2-09`; `R2-01`; `INV-7`, `INV-8`; `T-O1`, `T-O7`, `T-C4`, `T-B7`
-- Status: part A (§3) is merged. Part B (§4 to §8) is in progress: steps 2 to 7 of §8 are written, with tests
-  that pass in a cloud container; their lab gate is still to come, and the fixes after the G2 of step 7 are not reviewed yet. An erase gets as far
-  as `Destroyed`, with a receipt. There is no purge yet.
+- Status: part A (§3) and steps 2 to 6 of part B (§8) are merged, with their lab gate. Step 7 is written and
+  reviewed, and T-C4 covers the first four transitions (not reviewed yet), both tested in a cloud container only.
+  An erase gets as far as `Destroyed`, with a receipt. There is no purge yet.
   Findings F1 to F9 describe `main` = `2b89d8f`; part A is based on `a3524e2` (with WP-2.4c). `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal

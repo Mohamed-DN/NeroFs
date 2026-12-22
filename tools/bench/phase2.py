@@ -57,7 +57,7 @@ OBJECT_RAND_WRITE_OPS = 1024
 LAB_ENV = {
     "drain": ["NEROFS_LAB_S3_ENDPOINT", "NEROFS_LAB_S3_BUCKET", "NEROFS_LAB_S3_ACCESS_KEY",
               "NEROFS_LAB_S3_SECRET_KEY"],
-    "key-roll": ["NEROFS_LAB_BAO_ADDR", "NEROFS_LAB_BAO_TOKEN"],
+    "key-roll-openbao": ["NEROFS_LAB_BAO_ADDR", "NEROFS_LAB_BAO_TOKEN"],
 }
 
 
@@ -95,7 +95,8 @@ def build_jobs(profile):
     large_gib = p["size_mib"] / 1024
     # Object plane: every open reads all packs.
     open_s = {s: 5 + (small_gib * 3 if s != "native" else 0) for s in STORES}
-    populate_s = 30 + (2 * p["files"] + p["dirs"]) / (SYNCS_PER_S * 32) * 6
+    # Files per second until all is applied, rounded down from the lab trial of d08bbda.
+    populate_s = {s: 60 + p["files"] / (900 if s == "native" else 2000) for s in STORES}
     jobs = []
 
     def add(*a, **k):
@@ -104,7 +105,7 @@ def build_jobs(profile):
     def small_dataset(group, stores, tier):
         for s in stores:
             add(group, f"populate.{s}", ["small-populate", "--store", s, "--threads", 32,
-                "--tier-gib", tier] + small, populate_s, dataset=f"small-{s}", wipe_before=True,
+                "--tier-gib", tier] + small, populate_s[s], dataset=f"small-{s}", wipe_before=True,
                 need_gib=small_gib * 1.15, kind="populate")
         for r in runs:
             threads = ",".join(str(t) for t in rotate(THREADS, r))
@@ -127,7 +128,7 @@ def build_jobs(profile):
         if populate:
             for s in stores:
                 add(group, f"populate.{s}", ["small-populate", "--store", s, "--threads", 32,
-                    "--tier-gib", tier] + small, populate_s, dataset=f"small-{s}",
+                    "--tier-gib", tier] + small, populate_s[s], dataset=f"small-{s}",
                     wipe_before=True, need_gib=small_gib * 1.15, kind="populate")
         for r in runs:
             for s in rotate(stores, r):
@@ -140,7 +141,7 @@ def build_jobs(profile):
                         open_s[s] + 45, dataset=f"small-{s}", kind=f"reopen.{s}")
         for s in stores:
             add(group, f"delete.{s}", ["small-delete", "--store", s, "--threads", 32,
-                "--tier-gib", tier] + small, populate_s / 2 + open_s[s], dataset=f"small-{s}",
+                "--tier-gib", tier] + small, populate_s[s] / 2 + open_s[s], dataset=f"small-{s}",
                 wipe_after=True, kind="delete")
 
     # Both object stores live side by side, so T-B4 compares runs that follow each other.
@@ -190,8 +191,9 @@ def build_jobs(profile):
                 p["drain_mib"], "--tier-gib", 52], 30 + p["drain_mib"] / 30, dataset=f"drain-{s}",
                 wipe_before=True, wipe_after=True, need_gib=p["drain_mib"] / 1024 * 1.5,
                 kind="run")
-    for holder in ("local", "openbao"):
-        add("key-roll", holder, [holder, p["domains"], p["runs"]], 30 + p["domains"] * 0.1,
+    # Two groups: the sealed file needs no server.
+    for group, holder in (("key-roll", "local"), ("key-roll-openbao", "openbao")):
+        add(group, holder, [holder, p["domains"], p["runs"]], 30 + p["domains"] * 0.1,
             dataset=f"keys-{holder}", tool="key_roll_bench", wipe_before=True, wipe_after=True)
     return jobs
 
@@ -365,12 +367,26 @@ def capture_session(out, stores, jobs_left):
                 "loadavg": list(os.getloadavg())})
 
 
+def busy_cores(sample_s=2.0):
+    """CPU cores in use right now, over all processes. Not the load average: that still counts the
+    job that just ended for a minute or more, and in the lab trial of d08bbda waiting for it took
+    longer than all the jobs."""
+    def ticks():
+        with open("/proc/stat", encoding="ascii") as fh:
+            # user nice system idle iowait irq softirq steal (guest time is part of user)
+            v = [int(x) for x in fh.readline().split()[1:9]]
+        return sum(v) - v[3] - v[4]
+    before, t0 = ticks(), time.monotonic()
+    time.sleep(sample_s)
+    return (ticks() - before) / os.sysconf("SC_CLK_TCK") / (time.monotonic() - t0)
+
+
 def wait_until_idle(limit, patience_s):
-    """A build or another job would be measured too: wait for the load to fall, then refuse."""
+    """A build or another job would be measured too: wait for it to end, then refuse."""
     end = time.monotonic() + patience_s
-    while os.getloadavg()[0] > limit:
+    while (busy := busy_cores()) > limit:
         if time.monotonic() > end:
-            refuse(f"the machine is busy (load {os.getloadavg()[0]:.1f} > {limit}); "
+            refuse(f"the machine is busy ({busy:.1f} cores in use, limit {limit}); "
                    "nothing else may run during a measurement")
         time.sleep(5)
 
@@ -489,7 +505,7 @@ def cmd_run(a):
             free = stores.free_gib()
             if free < job.need_gib:
                 refuse(f"{job.id} needs {job.need_gib:.0f} GiB on the data disk, {free:.0f} free")
-        wait_until_idle(a.max_load, 180)
+        wait_until_idle(a.max_busy_cores, 180)
         attempt = 1
         while os.path.exists(os.path.join(a.out, "jobs", f"{job.id}.a{attempt}.stderr")):
             attempt += 1  # raw files are never overwritten
@@ -540,7 +556,7 @@ def main(argv):
             s.add_argument("--metadata", default="/srv/nerofs/metadata")
             s.add_argument("--data", default="/srv/nerofs/data")
             s.add_argument("--bin-dir", default="target/release/examples")
-            s.add_argument("--max-load", type=float, default=1.0)
+            s.add_argument("--max-busy-cores", type=float, default=0.5)
             s.add_argument("--allow-shared-disk", action="store_true")
     a = ap.parse_args(argv)
     return cmd_plan(a) if a.cmd == "plan" else cmd_run(a)

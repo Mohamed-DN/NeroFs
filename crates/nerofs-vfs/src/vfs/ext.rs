@@ -585,6 +585,7 @@ where
                 perm::require(p, &inode, acl.as_ref(), perm::W, "write permission denied")?;
                 Ok(inode)
             })?;
+            self.inner.data.check_edit(ino, inode.size)?;
             self.inner
                 .state
                 .check_io(

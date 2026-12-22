@@ -63,14 +63,16 @@ use nerofs_metadata::schema::{
 };
 use nerofs_storage::object::gc::GcTracker;
 
-use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
+use super::apply::{
+    apply_data, apply_engine, check_preconditions, join_manifests, write_checkpoint_with_carve,
+};
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
     is_erased, live_inode, record_kvs, seal_casefold_name, sealed_domains, unreadable_leftovers,
 };
 use super::{
-    Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
-    VfsOptions, applier,
+    Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, ID_BLOCK, INIT_LIMIT, Inner,
+    Vfs, VfsOptions, applier,
 };
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
@@ -321,6 +323,11 @@ struct Scan {
     init_access: Option<Access>,
     /// On an empty engine: the `default_domain` recorded in INIT.
     init_domain: Option<DomainId>,
+    /// Every file created in the range, with the largest size any record of the range gave it.
+    created: BTreeMap<InodeId, u64>,
+    /// The inode ids `[from, limit)` that the range reserved, so only it can have created their
+    /// files.
+    reserved: Option<(u64, u64)>,
 }
 
 /// Pass 1 over `(min(K, V), last]`.
@@ -333,10 +340,31 @@ fn scan<D: JournalDir>(
     let mut removed = BTreeMap::new();
     let mut init_access = None;
     let mut init_domain = None;
+    let mut created = BTreeMap::new();
+    let mut reserved = None;
     let replay_floor = start.checkpoint.min(start.carved);
     for rec in journal.replay(next(replay_floor))? {
         let rec = rec?;
-        match record::decode(rec.kind, &rec.payload, rec.lsn, crypto)? {
+        let r = record::decode(rec.kind, &rec.payload, rec.lsn, crypto)?;
+        for op in data_ops(&r) {
+            let (id, size) = match op {
+                DataOp::Create(id, _) => {
+                    created.insert(id, 0);
+                    continue;
+                }
+                DataOp::Write(id, off, bytes) => (id, off.saturating_add(bytes.len() as u64)),
+                DataOp::Truncate(id, size) => (id, size),
+                DataOp::Remove(_) | DataOp::PunchHole(..) => continue,
+            };
+            if let Some(max) = created.get_mut(&id) {
+                *max = size.max(*max);
+            }
+        }
+        if let Record::Alloc { limit } = &r {
+            let from = reserved.map_or(limit.saturating_sub(ID_BLOCK), |(from, _)| from);
+            reserved = Some((from, *limit));
+        }
+        match r {
             // Only a removal of the last name of a regular file removes its host file (R-MB3-23).
             Record::Unlink(e) if e.survivor.is_none() && e.victim_type == FileType::Regular => {
                 removed.insert(e.victim, rec.lsn);
@@ -373,6 +401,8 @@ fn scan<D: JournalDir>(
         removed,
         init_access,
         init_domain,
+        created,
+        reserved,
     })
 }
 
@@ -547,6 +577,75 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
                 continue;
             }
             log_at_open(engine, journal, data, &Record::ReclaimOrphan { id }, crypto)?;
+        }
+    }
+    Ok(())
+}
+
+/// The data directory holds more than the metadata and the journal account for.
+fn foreign_data(what: impl std::fmt::Display) -> Error {
+    Error::new(
+        ErrorKind::Corrupt,
+        format!(
+            "{what}: restore a backup (docs/OPERATIONS.md, section 7), or, to start empty on purpose, \
+             move the journal, metadata and data directories away together"
+        ),
+    )
+}
+
+/// Refuses data files that the metadata and the journal do not account for, before the replay writes
+/// anything: replaying a CREATE empties its file, so a journal that lost the records after it would
+/// lose the content too. Data effects follow the durable journal, so a crash alone never leads here.
+///
+/// The size check covers only files created in the replayed range: an older file may still have its
+/// size from before the checkpoint. Lost records that changed an older file, or that kept the size of a
+/// newer one, go unnoticed.
+fn check_data_accounted_for<E: MetadataEngine, S: DataStore>(
+    engine: &E,
+    data: &S,
+    pass1: &Scan,
+    metadata_lost: bool,
+) -> Result<()> {
+    for (&id, &max) in &pass1.created {
+        if data.size(id)?.is_some_and(|size| size > max) {
+            return Err(foreign_data(format_args!(
+                "data file {id} is longer than the journal ever made it, so the journal is incomplete"
+            )));
+        }
+    }
+    if metadata_lost {
+        data.for_each_file(&mut |id| {
+            if pass1.created.contains_key(&id) {
+                return Ok(());
+            }
+            Err(foreign_data(format_args!(
+                "the metadata was lost and the journal does not know data file {id}, so it is incomplete"
+            )))
+        })?;
+    }
+    let (from, reserved) = pass1.reserved.unwrap_or((INIT_LIMIT, INIT_LIMIT));
+    for id in (from..reserved).filter_map(InodeId::new) {
+        if !pass1.created.contains_key(&id) && data.size(id)?.is_some() {
+            return Err(foreign_data(format_args!(
+                "the journal does not know how data file {id} was created, so it is incomplete"
+            )));
+        }
+    }
+    let stored = engine.read()?.get(&alloc_key())?;
+    let stored = stored.map(|b| decode_limit(&b)).transpose()?.unwrap_or(0);
+    let limit = stored.max(reserved);
+    check_ids_unused(data, limit, limit.saturating_add(ID_BLOCK))
+}
+
+/// Refuses to hand out inode ids whose data files exist already: a new file would replace the old
+/// one. An id block is durable before its first use, so such a file means that the metadata and the
+/// journal are older than the data.
+pub(super) fn check_ids_unused<S: DataStore>(data: &S, from: u64, to: u64) -> Result<()> {
+    for id in (from..to).filter_map(InodeId::new) {
+        if data.size(id)?.is_some() {
+            return Err(foreign_data(format_args!(
+                "data file {id} exists, but the metadata and the journal are older than it"
+            )));
         }
     }
     Ok(())
@@ -775,6 +874,12 @@ where
         log_recovery(&report, start.applied, journal.last_lsn());
         let replay_floor = start.checkpoint.min(start.carved);
         if next(replay_floor) < journal.first_lsn() {
+            if start.access.is_none() && !options.allow_create {
+                return Err(foreign_data(format_args!(
+                    "the metadata was lost and the journal starts at {}, so the metadata cannot be rebuilt",
+                    journal.first_lsn()
+                )));
+            }
             return Err(corrupt(format!(
                 "journal starts at {} but replay must start at {}",
                 journal.first_lsn(),
@@ -809,15 +914,7 @@ where
                 Bound::Excluded(&[PREFIX_MANIFEST + 1][..]),
                 usize::MAX,
             )?;
-            let mut manifests = Vec::with_capacity(rows.len());
-            for (k, v) in rows {
-                let (ino, offset) = crate::data_object::decode_manifest_kv_key(&k)?;
-                if offset != 0 {
-                    return Err(corrupt("multi-segment manifests are not yet supported"));
-                }
-                manifests.push((ino, v));
-            }
-            data.load_manifests(manifests)?;
+            data.load_manifests(join_manifests(rows)?)?;
             load_remote_packs_from_engine(&*engine, &*data, crypto.as_deref())?;
         }
         if start.access == Some(Access::ReadOnly) {
@@ -854,6 +951,11 @@ where
                 start_profile,
             );
         }
+        // An empty journal is refused below, where the dataset would be created.
+        let metadata_lost = start.access.is_none() && !options.allow_create;
+        if !(metadata_lost && journal.last_lsn() == Lsn::ZERO) {
+            check_data_accounted_for(&*engine, &*data, &pass1, metadata_lost)?;
+        }
         let initialised = replay(
             &*engine,
             &journal,
@@ -865,6 +967,12 @@ where
         )?;
         drop(pass1);
         if !initialised {
+            if !options.allow_create {
+                return Err(foreign_data(
+                    "the metadata and the journal hold no dataset, but the data directory is already \
+                     in use, so no new dataset was created",
+                ));
+            }
             initialise(
                 &*engine,
                 &mut journal,

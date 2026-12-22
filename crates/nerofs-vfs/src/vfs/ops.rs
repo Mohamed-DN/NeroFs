@@ -30,11 +30,13 @@ use nerofs_metadata::schema::{
     SmbNameCheck, cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
 
+use super::apply::check_preconditions;
 use super::erase::is_domain_root;
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
     get_acl_for_removal, has_entries, live_inode, record_kvs, resolve_dirent,
 };
+use super::recovery::check_ids_unused;
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
     MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply, perm, poisoned,
@@ -536,6 +538,12 @@ where
         // The mutation lock makes this the only appender, so the next LSN is known before the
         // payload is sealed for it; `append_at` refuses the record if that ever fails to hold.
         let next = self.next_lsn(lock);
+        // A record that cannot be applied must never reach the journal: replay would refuse it on
+        // every open. Damaged metadata can get past the checks of an operation, which read only what
+        // they need. Data writes are left out, because all their checks read the same inode.
+        if !matches!(record, Record::Write { .. }) {
+            self.with_view(|v| check_preconditions(v, &record, next, crypto))?;
+        }
         let (kind, payload) = record::encode(&record, next, crypto)?;
         let lsn = match self
             .inner
@@ -607,6 +615,8 @@ where
                 .limit
                 .checked_add(ID_BLOCK)
                 .ok_or_else(|| Error::new(ErrorKind::NoSpace, "inode ids are exhausted"))?;
+            check_ids_unused(&*self.inner.data, lock.limit, limit)
+                .inspect_err(|e| tracing::error!(error = %e, "no new file can be created"))?;
             self.log(lock, Record::Alloc { limit })?;
             // Durable before any id of the block is used: a new inode is visible to readers
             // before its record is durable, so a lost ALLOC must not let an id be reissued.
@@ -1215,6 +1225,7 @@ where
             }
             let mut logged_lsn = self.last_lsn();
             if written > 0 {
+                self.inner.data.check_edit(ino, inode.size)?;
                 // PC-31/PC-32/PC-33: StateManager is a strict leaf lock below mutation/overlay.
                 self.inner
                     .state
