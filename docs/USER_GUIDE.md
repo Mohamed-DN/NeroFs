@@ -120,7 +120,7 @@ The command line has three commands and one option:
 |---|---|
 | `nerofs-server check --config <PATH>` | Validates the configuration file and exits. `0` valid, `1` invalid. |
 | `nerofs-server serve --config <PATH>` | Opens the datasets, binds the listeners and serves until SIGTERM or SIGINT. |
-| `nerofs-server verify --config <PATH>` | With the server stopped: opens every dataset (replaying its journal) and checks that no file has lost its data. `0` all there, `1` something is missing. |
+| `nerofs-server verify-copy --config <PATH>` | Checks that every file in a restored copy of a dataset has its data; used by `nerofs-backup drill`. Refuses a configuration with a listener, because it changes what it opens. |
 
 A bare `nerofs-server --config <PATH>` is refused with exit status 2: only `serve` starts a
 network service.

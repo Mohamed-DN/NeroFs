@@ -15,7 +15,7 @@ This tool copies the three while the server is stopped, so they belong to the sa
 create   writes a new directory below DIR. With --service it stops that systemd unit first and
          starts it again afterwards, also when the backup fails.
 verify   checks every archive against the checksums in the backup.
-drill    restores into a scratch directory and runs `nerofs-server verify` on it: every dataset
+drill    restores into a scratch directory and runs `nerofs-server verify-copy` on it: every dataset
          must open, and every file in the metadata must have its data.
 restore  fills the dataset directories named in the configuration. They must be missing or empty:
          this tool never deletes or overwrites a dataset.
@@ -59,6 +59,13 @@ class Failure(Exception):
 
 
 STOP_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+
+
+def stop(*_):
+    """Ends the program through its cleanup code, which a second signal must not interrupt."""
+    for s in STOP_SIGNALS:
+        signal.signal(s, signal.SIG_IGN)
+    sys.exit(1)
 
 
 def show(text):
@@ -380,9 +387,10 @@ def drill(args):
     server = shutil.which(args.server)
     if server is None:
         raise Failure(f"{args.server}: not found; name the server binary with --server")
+    workdir = args.workdir and args.workdir.resolve()
     manifest = verify(args.source)
     saved = [d for d in load_config(args.source / CONFIG_COPY) if d["name"] in manifest["datasets"]]
-    with tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=args.workdir) as scratch:
+    with tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=workdir) as scratch:
         lines = ["config_version = 2"]
         for number, d in enumerate(saved):
             lines.append("[[dataset]]")
@@ -391,13 +399,14 @@ def drill(args):
             lines += [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in d.items()]
         owner = owner_ids(args.owner)
         if owner is not None:
-            os.chown(scratch, *owner)
+            # Root keeps the directory that holds the configuration; the owner only passes through.
+            os.chmod(scratch, 0o711)
         restore_into(args.source, saved, owner)
         config = Path(scratch) / CONFIG_COPY
         config.write_text("\n".join(lines) + "\n", encoding="utf-8")
         config.chmod(0o644)
         say("checking the restored copy")
-        command = [os.path.abspath(server), "verify", "--config", str(config)]
+        command = [os.path.abspath(server), "verify-copy", "--config", str(config)]
         if subprocess.run(command, check=False, **run_as(owner)).returncode != 0:
             raise Failure("DRILL FAILED: this backup does not hold every file; keep your older backups")
     say(f"drill passed: {len(saved)} dataset(s) opened and every file has its data")
@@ -431,7 +440,9 @@ def main():
     os.umask(0o077)
     # Turn these signals into an exception, so the service is started again and partial copies go away.
     for s in STOP_SIGNALS:
-        signal.signal(s, lambda *_: sys.exit(1))
+        # nohup ignores SIGHUP before it starts us: keep that.
+        if signal.getsignal(s) != signal.SIG_IGN:
+            signal.signal(s, stop)
     try:
         if args.command == "verify":
             verify(args.source)

@@ -189,7 +189,8 @@ tool=$!
 for (( i = 0; i < 100; i++ )); do
     if systemctl is-active --quiet nerofs; then sleep 0.2; else break; fi
 done
-kill -HUP "$tool"
+# Both at once, as when a login session is ended.
+kill -HUP "$tool"; kill -TERM "$tool"
 if wait "$tool"; then die "an interrupted backup reported success"; fi
 wait_ready
 [[ -z "$(ls -A "$work/interrupted")" ]] || die "an interrupted backup left files behind"
@@ -204,9 +205,7 @@ systemctl stop nerofs
 cp -a /var/lib/nerofs "$work/complete"
 victim="$(find /var/lib/nerofs/data/main -type f -size +1M | head -n 1)"
 rm "$victim"
-if runuser -u nerofs -- nerofs-server verify --config /etc/nerofs/nerofs.toml; then
-    die "verify missed a deleted data file"
-fi
+refused "only for restored copies" nerofs-server verify-copy --config /etc/nerofs/nerofs.toml
 mkdir "$work/incomplete"
 nerofs-backup create --to "$work/incomplete"
 refused "DRILL FAILED" nerofs-backup drill --from "$work"/incomplete/nerofs-*
@@ -216,7 +215,6 @@ nerofs-backup create --to "$work/incomplete"
 refused "DRILL FAILED" nerofs-backup drill --from "$work"/incomplete/nerofs-*
 rm -r /var/lib/nerofs
 mv "$work/complete" /var/lib/nerofs
-runuser -u nerofs -- nerofs-server verify --config /etc/nerofs/nerofs.toml
 start_service
 wait_ready
 same_tree first

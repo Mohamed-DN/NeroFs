@@ -164,8 +164,9 @@ it stops trying, and `systemctl reset-failed nerofs` lets you start again.
 List the disks in `/etc/fstab`, mounted at `/var/lib/nerofs/journal`, `/var/lib/nerofs/metadata` and `/var/lib/nerofs/data`
 (ext4 or XFS), and keep the datasets one level below, as in section 4. The service waits for mounts
 that are in `/etc/fstab` and does not start without them. **It cannot know about a disk you mount by
-hand:** it would start on the empty directory below and create new, empty datasets there. The
-mounted directories must let `nerofs` in:
+hand:** it would start on the empty directory below, create new, empty datasets there, or lose the
+last writes before a crash by replaying them into the wrong place. If a disk is missing, mount it
+before you start anything. The mounted directories must let `nerofs` in:
 
 ```sh
 sudo chown nerofs: /var/lib/nerofs/{journal,metadata,data}
@@ -237,9 +238,6 @@ before the newest one has passed its drill:** `create` copies a dataset as it is
 already lost files, for example because the data disk was not mounted. The drill cannot find bytes
 that changed on the disk before the backup; NeroFS does not checksum file contents in this mode.
 `nerofs-backup verify --from ...` checks only the checksums of the copy.
-
-To run the same check on the live dataset, stop the service and run
-`sudo -u nerofs nerofs-server verify --config /etc/nerofs/nerofs.toml`.
 
 The tool refuses a dataset with configuration keys it does not know, because part of such a dataset
 could be somewhere it does not look.
