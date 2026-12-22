@@ -44,6 +44,7 @@ finish() {
     local status=$?
     if (( status != 0 )); then
         journalctl -u nerofs --no-pager -n 60 || true
+        journalctl -u nerofs-backup -u nerofs-backup-check --no-pager -n 40 || true
         umount -f -l "$mnt" 2>/dev/null || true
     fi
     exit "$status"
@@ -244,6 +245,8 @@ for how in "kill --signal=KILL" stop; do
     timeout 60 systemctl $how nerofs-backup.service || die "'$how' of the backup unit did not end"
     wait_ready
     while systemctl is-active --quiet nerofs-backup || [[ -e /run/nerofs-backup ]]; do sleep 0.2; done
+    # A backup is named after the second it starts in, and the killed one left its directory behind.
+    sleep 1
 done
 rm -r "$dropin"
 systemctl daemon-reload
