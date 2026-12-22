@@ -235,12 +235,21 @@ cmd_remove_user() {
     echo "Removed $1. Its files stay in the share."
 }
 
+# Who is connected. Since about Samba 4.22 smbstatus insists on user id 0, but only nerosmb can ask this
+# Samba. In a user namespace nerosmb is called 0 and still has the rights of nerosmb; it gets no capability.
+sessions() {
+    local list=(smbstatus --configfile="$conf/smb.conf" --processes)
+    as_bridge "${list[@]}" 2>/dev/null && return
+    as_bridge unshare --user --map-root-user setpriv --bounding-set=-all --inh-caps=-all "${list[@]}"
+}
+
 cmd_status() {
     systemctl --no-pager --lines=0 status nerofs.service "$mount_unit" nerosmb-files.service nerosmb.service || true
     echo; echo "Users:"
     passdb --list | cut -d: -f1 | sed 's/^/  /'
     echo; echo "Open sessions:"
-    as_bridge smbstatus --configfile="$conf/smb.conf" --processes 2>/dev/null || true
+    # Its complaint about the missing root, if any, comes before the list.
+    sessions | grep -v 'only works as root' || echo "  cannot be listed; is nerosmb running?"
 }
 
 cmd_uninstall() {

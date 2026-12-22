@@ -97,6 +97,28 @@ rules_survive() {
     nft flush ruleset
     "$bridge" start && nft list table inet nerosmb && no_way_out
 }
+sessions_listed() { # the operator sees who is connected, and asking gives no rights
+    local user listed=0 rights holder
+    user="$(sed -n 1p "$users")"
+    "$python" -c '
+import sys, time, smbclient
+user, password = sys.argv[1].split(":", 1)
+smbclient.register_session("127.0.0.1", username=user, password=password, encrypt=True)
+smbclient.listdir(r"\\127.0.0.1\NeroFS")
+time.sleep(60)' "$user" &
+    holder=$!
+    for _ in $(seq 20); do
+        sleep 1
+        if "$bridge" status | tee /dev/stderr | grep "^[0-9].*${user%%:*}.*SMB3_11"; then listed=1; break; fi
+    done
+    kill "$holder"
+    [[ "$listed" == 1 ]] || return 1
+    # The same steps as in the bridge, with a look at the capabilities in place of smbstatus.
+    rights="$(setpriv --reuid=nerosmb --regid=nerosmb --clear-groups --no-new-privs unshare --user --map-root-user \
+        setpriv --bounding-set=-all --inh-caps=-all grep -E '^Cap(Prm|Eff|Bnd)' /proc/self/status)" || return 0
+    echo "$rights"
+    ! grep -v '0000000000000000$' <<< "$rights"
+}
 login() { "$python" "$here/bridge_test.py" --server 127.0.0.1 --user "$1" --user "$1" --only free_space suite; }
 removed_user() {
     local name=phone-lost password
@@ -169,6 +191,7 @@ check 'the firewall rules come back' rules_survive
 check 'Samba cannot read or change the list of accounts' no_accounts
 check 'Samba cannot reach local services' no_local_services
 check 'the names of existing users are refused' existing_user
+check 'the connected users are listed' sessions_listed
 check 'a removed user is out' removed_user
 check 'a program that takes the port of NeroFS is not heard' impostor
 check 'links in place of the folders of the bridge lead nowhere' swapped_folders
