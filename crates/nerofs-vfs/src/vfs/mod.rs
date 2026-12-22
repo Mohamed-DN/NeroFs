@@ -35,6 +35,10 @@
 //! mutations return [`ErrorKind::ReadOnly`], metadata reads are served, and data reads return
 //! [`ErrorKind::Io`] unless only the journal failed. An unknown `ro_compat` feature bit opens the
 //! dataset read-only.
+//!
+//! Damage in the metadata file (WP-2.5b §4.1) is an engine failure: the engine writes nothing more,
+//! so the file keeps its bytes, and the next open checks it, falls back to an older commit if that
+//! one is intact, and replays the journal.
 
 mod acl;
 mod applier;
@@ -562,6 +566,28 @@ where
         self.control.lock().map_err(|_| poisoned("applier control"))
     }
 
+    /// The metadata snapshot of a call. An engine that found damage refuses every snapshot, and
+    /// that fails the dataset: health must not report it as writable.
+    fn snapshot(&self) -> Result<E::Read<'_>> {
+        self.engine.read().inspect_err(|e| {
+            if e.kind() == ErrorKind::Corrupt {
+                self.fail(FailureCause::Engine, e);
+            }
+        })
+    }
+
+    /// Passes on the result of reads from a snapshot. `Corrupt` may be one bad record, which fails
+    /// only this call, or damage that stopped the engine, which fails the dataset.
+    fn checked<T>(&self, result: Result<T>) -> Result<T> {
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::Corrupt)
+        {
+            let _ = self.snapshot();
+        }
+        result
+    }
+
     /// Wakes the applier thread.
     fn kick(&self) {
         if let Ok(mut c) = self.control.lock() {
@@ -572,6 +598,11 @@ where
 
     fn fail(&self, cause: FailureCause, err: &Error) {
         self.failures.set(cause, err);
+        // Damaged metadata: the file stays as it is. Closing it cleanly would overwrite the older
+        // commit, which may be the intact one.
+        if cause == FailureCause::Engine && err.kind() == ErrorKind::Corrupt {
+            self.engine.stop_writes();
+        }
         // Waiters for the overlay to drain must see the failure instead of waiting forever.
         self.drained.notify_all();
         self.served.notify_all();

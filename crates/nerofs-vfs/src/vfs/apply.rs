@@ -1025,7 +1025,9 @@ where
 }
 
 /// Step 2 of the checkpoint: atomically commits `K = c`, any object-plane manifest updates (`M`),
-/// and (when `data.uses_carve_cursor()`) `V = c` with [`Commit::Checkpoint`] (`INV-5`).
+/// and (when `data.uses_carve_cursor()`) `V = c` with [`Commit::Checkpoint`] (`INV-5`). The
+/// checkpoint is then protected: whatever the caller retires or deletes because of it, an engine
+/// that falls back to its older commit still holds `K = c`.
 ///
 /// # Errors
 ///
@@ -1049,5 +1051,6 @@ pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Siz
         w.put(&carved_key(), &encode_carved_lsn(c))?;
     }
     w.set_applied_lsn(c)?;
-    w.commit(Commit::Checkpoint)
+    w.commit(Commit::Checkpoint)?;
+    engine.protect_checkpoint()
 }
