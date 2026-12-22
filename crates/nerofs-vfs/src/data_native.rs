@@ -86,6 +86,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nerofs_core::id::{DatasetId, InodeId};
+use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_storage::backend::MAX_READ_BYTES;
 use nerofs_storage::{
@@ -492,6 +493,10 @@ impl DataStore for NativeData {
             free_files: s.free_files,
             avail_files: s.avail_files,
         })
+    }
+
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        self.plane.host_room().map(Some)
     }
 
     fn create_empty(&self, id: InodeId) -> Result<()> {

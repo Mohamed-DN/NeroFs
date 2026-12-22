@@ -498,20 +498,29 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
         Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
         Bound::Unbounded => Bound::Unbounded,
     };
+    let mut after = None::<Vec<u8>>;
     loop {
-        let rows = engine.read()?.range(s, e, 1024)?;
+        let from = after.as_deref().map_or(s, Bound::Excluded);
+        let rows = engine.read()?.range(from, e, 1024)?;
         if rows.is_empty() {
             break;
         }
         for (k, _) in rows {
+            after = Some(k.clone());
             let id = parse_orphan_key(&k)?;
             let rec = Record::ReclaimOrphan { id };
             let counted = quota::count(&engine.read()?, rec.clone(), crypto);
             let rec = match counted {
-                // Damaged counters must not keep the dataset closed: the open is the only way to
-                // the repair, and the counters can be rebuilt from the inodes.
-                // (A row version of a newer NeroFS cannot be here: the format flags refuse it.)
+                // With nothing left to replay, damaged counters do not keep the dataset closed:
+                // they are rebuilt from the inodes. (A row version of a newer NeroFS cannot be
+                // here: the format flags refuse it.)
                 Err(e) if matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::UnsupportedFormat) => {
+                    if let Err(e) = quota::recount(&engine.read()?, crypto) {
+                        // An inode or attribute row itself is damaged, maybe of this orphan. It
+                        // stays, still counted, and the dataset opens.
+                        tracing::error!(inode = id.get(), error = %e, "orphan left in place");
+                        continue;
+                    }
                     tracing::warn!(error = %e, "quota usage is damaged; recounting it");
                     let format = quota::stored_format(&engine.read()?)?;
                     let repair = Record::SetQuotaAccounting { on: true, format };
@@ -900,7 +909,7 @@ where
             options,
             profile: AtomicU8::new(active_profile.as_u8()),
             quota: AtomicBool::new(quota),
-            space_credit: Mutex::default(),
+            space: Mutex::default(),
             crypto,
             mutation: Mutex::new(Alloc { next: limit, limit }),
             boot,
@@ -1040,7 +1049,7 @@ where
             options,
             profile: AtomicU8::new(active_profile.as_u8()),
             quota: AtomicBool::new(quota),
-            space_credit: Mutex::default(),
+            space: Mutex::default(),
             crypto,
             mutation: Mutex::new(Alloc { next: 0, limit: 0 }),
             boot,

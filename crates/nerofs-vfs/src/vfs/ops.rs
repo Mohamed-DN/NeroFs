@@ -523,9 +523,7 @@ where
         let record = self.count_against_quota(record)?;
         let (kind, payload) = record::encode(&record, crypto)?;
         let bytes = charged(&record, payload.len());
-        if matches!(record.inner(), Record::Write(_)) {
-            self.admit_space(bytes)?;
-        }
+        self.admit_space(&record, bytes)?;
         let lsn = match self
             .inner
             .journal
@@ -609,7 +607,7 @@ where
         Ok(id)
     }
 
-    /// Logs the creation of the child [`Self::alloc_id`] just named. A refusal by a quota gives the
+    /// Logs the creation of the child [`Self::alloc_id`] just named. A refusal for a quota or for space gives the
     /// id back (nothing was logged and nobody saw it): a client that keeps trying at its limit
     /// must not use up ids, each block of which costs a synced ALLOC record.
     pub(super) fn log_creation(
@@ -620,7 +618,9 @@ where
     ) -> Result<Lsn> {
         let id = entry.child;
         let logged = self.log(lock, creation_record(entry, parent_acl)?);
-        if matches!(&logged, Err(e) if e.kind() == ErrorKind::QuotaExceeded) {
+        if matches!(&logged, Err(e) if matches!(e.kind(), ErrorKind::QuotaExceeded | ErrorKind::NoSpace))
+            && self.inner.failures.check_mutable().is_ok()
+        {
             lock.next = id.get();
         }
         logged

@@ -37,6 +37,7 @@
 //! dataset read-only.
 
 mod acl;
+mod admit;
 mod applier;
 mod apply;
 mod ext;
@@ -144,8 +145,9 @@ pub struct VfsOptions {
     pub xattr_bridge: XattrBridge,
     /// Dataset semantic profile (`WP-2.4b`, `ADR-0006`, `Q2-17`).
     pub profile: SemanticProfile,
-    /// Refuse a write with `NoSpace` before it is acknowledged when the data plane has no room for
-    /// it and for what is logged but not applied (OQ-5, `WP-2.5a`; default on).
+    /// Refuse a change with `NoSpace` before it is acknowledged when the stores have no room for it
+    /// and for what is logged but not applied (OQ-5, `WP-2.5a`; default on). Without it the
+    /// configured limit of a local object tier is not enforced at all.
     pub space_admission: bool,
     /// Bytes `space_admission` keeps free on the data plane (default 0).
     pub min_free_bytes: u64,
@@ -503,8 +505,8 @@ struct Inner<E, D: JournalDir, S> {
     profile: AtomicU8,
     /// Quota accounting is on (`INCOMPAT_QUOTA`, `WP-2.5a`); changes under the mutation lock.
     quota: AtomicBool,
-    /// What the last look at the data plane's free space still allows (leaf lock).
-    space_credit: Mutex<quota::SpaceCredit>,
+    /// Space admission (OQ-5).
+    space: Mutex<admit::SpaceBudget>,
     /// Schema v2 cryptographic context (`None` for unencrypted datasets, `WP-2.1b`).
     crypto: Option<Arc<DatasetCrypto>>,
     /// The mutation lock (§4.1); also guards id allocation.

@@ -13,10 +13,8 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use nerofs_core::id::{DomainId, InodeId, KeyEpoch};
-use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Entry, MetadataEngine, ReadTxn};
@@ -28,9 +26,9 @@ use nerofs_metadata::schema::{
     xattr_range, xattr_row_charge,
 };
 
+use super::Vfs;
 use super::ops::corrupt;
 use super::overlay::{Kv, engine_effects};
-use super::{Vfs, poisoned};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
 use crate::record::{EngineEffect, Record};
@@ -91,7 +89,7 @@ fn open_row(key: &[u8], raw: Vec<u8>, crypto: Option<&DatasetCrypto>) -> Result<
 
 /// The inode as stored. Unlike [`super::overlay::get_inode`] it leaves an encrypted symlink
 /// target sealed, so it works when the domain key is gone.
-fn load_inode<R: ReadTxn>(
+pub(super) fn load_inode<R: ReadTxn>(
     r: &R,
     id: InodeId,
     crypto: Option<&DatasetCrypto>,
@@ -623,18 +621,6 @@ pub struct QuotaStatus {
     pub limits: QuotaLimits,
 }
 
-/// How long one answer of the data plane about its free space is used.
-const SPACE_CREDIT_AGE: Duration = Duration::from_secs(1);
-
-/// Free space already promised to nobody, from the last look at the data plane.
-#[derive(Debug, Default)]
-pub(crate) struct SpaceCredit {
-    /// Bytes that may still be logged.
-    bytes: u64,
-    /// When the data plane was asked; `None` before the first time.
-    asked: Option<MonoInstant>,
-}
-
 impl<E, D, S> Vfs<E, D, S>
 where
     E: MetadataEngine + 'static,
@@ -681,6 +667,11 @@ where
                 ErrorKind::InvalidArgument,
                 "remove every quota limit before turning accounting off",
             ));
+        }
+        if on {
+            // Before the switch is logged: a row that cannot be counted must refuse the switch, not
+            // fail the applier now and at every open.
+            self.with_view(|v| recount(v, self.inner.crypto.as_deref()))?;
         }
         let format = format.with_quota(on);
         self.log(&lock, Record::SetQuotaAccounting { on, format })?;
@@ -777,14 +768,24 @@ where
     }
 
     /// Recounts the dataset and reports every subject whose stored counters differ. Changes
-    /// nothing; [`Self::set_quota_accounting`]`(true)` repairs. Mutations wait for the scan.
+    /// nothing; [`Self::set_quota_accounting`]`(true)` repairs. The scan works on a snapshot: other
+    /// operations wait only until what is logged is applied.
     ///
     /// # Errors
     ///
     /// As [`Self::quota`].
     pub fn verify_quotas(&self) -> Result<Vec<QuotaMismatch>> {
         self.require_quota_accounting()?;
-        self.with_view(|v| mismatches(v, self.inner.crypto.as_deref()))
+        let crypto = self.inner.crypto.as_deref();
+        let Ok(lock) = self.begin() else {
+            // Read-only: nothing changes, and what could not be applied is only in the overlay.
+            return self.with_view(|v| mismatches(v, crypto));
+        };
+        self.make_durable()?;
+        self.run_checkpoint(true)?;
+        let snapshot = self.inner.engine.read()?;
+        drop(lock);
+        mismatches(&snapshot, crypto)
     }
 
     /// The form `record` is logged in, or the refusal (`WP-2.5a` §3.1). The caller holds the
@@ -794,43 +795,5 @@ where
             return Ok(record);
         }
         self.with_view(|v| count(v, record, self.inner.crypto.as_deref()))
-    }
-
-    /// Refuses a write of `need` bytes that the data plane has no room for, counting what is
-    /// logged but not applied yet (OQ-5, `WP-2.5a` §3.5): acknowledging it would fail the dataset
-    /// when it is applied. The caller holds the mutation lock.
-    ///
-    /// Other writers on the same host file system can still take the space afterwards, so the
-    /// sticky failure of R-1.5-10 stays the last resort.
-    pub(super) fn admit_space(&self, need: u64) -> Result<()> {
-        if !self.inner.options.space_admission {
-            return Ok(());
-        }
-        let now = self.inner.clock.monotonic();
-        let mut credit = self
-            .inner
-            .space_credit
-            .lock()
-            .map_err(|_| poisoned("space credit"))?;
-        let fresh = credit
-            .asked
-            .is_some_and(|at| now.saturating_duration_since(at) < SPACE_CREDIT_AGE);
-        if !fresh || credit.bytes < need {
-            // Read the backlog first: a record applied in between is then counted twice, which
-            // refuses too early rather than too late.
-            let pending = self.inner.pending_bytes.load(Ordering::SeqCst);
-            let avail = self.inner.data.space()?.avail_bytes;
-            credit.bytes = avail
-                .saturating_sub(pending)
-                .saturating_sub(self.inner.options.min_free_bytes);
-            credit.asked = Some(now);
-        }
-        credit.bytes = credit.bytes.checked_sub(need).ok_or_else(|| {
-            Error::new(
-                ErrorKind::NoSpace,
-                "the data plane has no room for this write",
-            )
-        })?;
-        Ok(())
     }
 }

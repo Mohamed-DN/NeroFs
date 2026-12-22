@@ -38,7 +38,9 @@ use crate::state::{LockOwner, ProtocolKind, ShareAccess, ShareMode};
 use crate::vfs::apply::{apply_kvs, check_preconditions};
 use crate::vfs::overlay::Kv;
 use crate::vfs::quota::{all_stored_usage, stored_limits, usage_kv};
-use crate::vfs::{FailureCause, SemanticProfile, SetAttr, SetXattrFlags, VfsOptions};
+use crate::vfs::{
+    ApplierMode, FailureCause, SemanticProfile, SetAttr, SetXattrFlags, Vfs, VfsOptions,
+};
 use QuotaSubject::{Dataset, Group, User};
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -775,7 +777,17 @@ fn random_operations_under_limits_agree_with_the_model() {
 #[test]
 fn quota_recount_after_crash_t_c1() {
     let points = env_count("NEROFS_VFS_QUOTA_CRASH_POINTS", 300);
-    let mut inside = 0;
+    let (mut inside, mut charged) = (0, 0);
+    // Variants that always change a counter; more points hit a WRITE or SETATTR that did.
+    let counts = [
+        "create",
+        "create_excl",
+        "mkdir",
+        "symlink",
+        "rmdir",
+        "rename_over_file",
+        "rename_over_dir",
+    ];
     for seed in 0..points {
         let crypto = (seed % 4 == 3).then(|| make_crypto(seed));
         let fired = sweep_point_with(
@@ -792,8 +804,12 @@ fn quota_recount_after_crash_t_c1() {
             },
         );
         inside += u64::from(fired.is_some());
+        charged += u64::from(fired.is_some_and(|v| counts.contains(&v)));
     }
-    println!("quota crash sweep: {points} crash points, {inside} inside an operation");
+    println!(
+        "quota crash sweep: {points} crash points, {inside} inside an operation, {charged} of them inside a CHARGED record"
+    );
+    assert!(charged >= points / 10, "{charged} of {points}");
 }
 
 /// Every I/O call of the switch and of a limit change is a crash point: afterwards the dataset is
@@ -872,6 +888,7 @@ fn quota_admin_crash_points() {
         }
     }
     println!("quota admin crash points: {points:?}");
+    assert!(points.values().all(|n| *n >= rounds), "{points:?}");
     assert_eq!(points.len(), steps.len());
 }
 
@@ -947,11 +964,8 @@ fn space_admission_counts_the_backlog() {
     assert!(v.failures().is_empty());
     assert_eq!(v.getattr(f).unwrap().size, end);
 
-    // Applied, the bytes count once and without the bookkeeping, so there is some room again.
-    v.checkpoint().unwrap();
-    let applied = end;
-    fill(&mut end);
-    assert!(end > applied);
+    // The refusal came after the backlog was applied, so the disk is really full.
+    assert!(room - end < 4000 + 4096, "refused at {end} of {room}");
     v.checkpoint().unwrap();
     assert!(s.data.space().unwrap().avail_bytes >= (1 << 30) - room);
 
@@ -960,4 +974,268 @@ fn space_admission_counts_the_backlog() {
     let g = v.create(&root(), ROOT, b"g", 0o600).unwrap().ino;
     v.write(&root(), g, 0, &[1; 4000], VOLATILE).unwrap();
     v.close().unwrap();
+}
+
+/// Journal and data on one file system: every write takes its room twice until the journal is
+/// retired. The disk of the test panics if it is ever overrun.
+#[test]
+fn space_admission_with_one_disk_for_everything() {
+    for size in [1_000_000u64, 3_000_000] {
+        let mut s = Stack::new();
+        s.disk = Some(size);
+        let opts = || VfsOptions {
+            // One segment is more than the disk: only an ended segment gives room back.
+            journal: nerofs_journal::JournalOptions {
+                segment_bytes: 64 << 20,
+            },
+            ..manual_options()
+        };
+        let v = s.open(opts()).unwrap();
+        let mut full = 0;
+        for round in 0..6u32 {
+            let mut files = 0u32;
+            let name = |n: u32| format!("f{n}").into_bytes();
+            let err = loop {
+                let f = match v.create(&root(), ROOT, &name(files), 0o600) {
+                    Ok(a) => a.ino,
+                    Err(e) => break e,
+                };
+                files += 1;
+                let len = [3_000, 20_000, 700][(files % 3) as usize];
+                if let Err(e) = v.write(&root(), f, 0, &vec![1; len], Durability::LocalDurable) {
+                    break e;
+                }
+                assert!(files < 2_000, "the disk never fills");
+                s.room();
+            };
+            assert_eq!(err.kind(), ErrorKind::NoSpace);
+            assert!(v.failures().is_empty());
+            full += files;
+            assert!(files > 10, "round {round}: only {files} files");
+            for n in 0..files {
+                v.unlink(&root(), ROOT, &name(n)).unwrap();
+            }
+            s.room();
+        }
+        drop(v);
+        let v = s.open(opts()).unwrap();
+        v.create(&root(), ROOT, b"after", 0o600).unwrap();
+        v.close().unwrap();
+        println!("one disk of {size}: {full} files in 6 rounds");
+    }
+}
+
+/// A damaged attribute row refuses the switch, before anything is logged, and nothing else; an orphan
+/// that cannot be counted stays and does not keep the dataset closed.
+#[test]
+fn rows_that_cannot_be_counted_refuse_the_switch_only() {
+    let mut s = Stack::new();
+    let v = counting(&s, None);
+    v.set_quota_accounting(false).unwrap();
+    let ann = who(10, 20);
+    let f = v.create(&ann, ROOT, b"f", 0o600).unwrap().ino;
+    v.setxattr(
+        &ann,
+        f,
+        XattrNamespace::User,
+        b"n",
+        b"v",
+        SetXattrFlags::Default,
+    )
+    .unwrap();
+    v.checkpoint().unwrap();
+    let row = {
+        let r = s.engine.inner.read().unwrap();
+        let (start, end) = nerofs_metadata::schema::xattr_range(f);
+        let rows = r
+            .range(
+                start.as_ref().map(Vec::as_slice),
+                end.as_ref().map(Vec::as_slice),
+                9,
+            )
+            .unwrap();
+        rows[0].clone()
+    };
+    poke(&s.engine.inner, &[(row.0.clone(), Some(vec![1; 3]))]);
+    let lsn = v.last_lsn();
+    assert_eq!(kind(v.set_quota_accounting(true)), ErrorKind::Corrupt);
+    assert_eq!(v.last_lsn(), lsn);
+    assert!(!v.quota_accounting() && v.failures().is_empty());
+    v.create(&ann, ROOT, b"g", 0o600).unwrap();
+    drop(v);
+    s.crash(true, &mut SeededRng::new(8));
+    let v = s.open(manual_options()).unwrap();
+    assert!(v.lookup(&root(), ROOT, b"g").is_ok());
+
+    // The same with accounting on and the file an orphan.
+    poke(&s.engine.inner, &[(row.0.clone(), Some(row.1))]);
+    v.set_quota_accounting(true).unwrap();
+    let owner = LockOwner::new(ProtocolKind::Internal, *b"t");
+    v.open_handle(&ann, f, owner, ShareAccess::READ, ShareMode::ALL)
+        .unwrap();
+    v.unlink(&ann, ROOT, b"f").unwrap();
+    v.checkpoint().unwrap();
+    drop(v);
+    s.crash(true, &mut SeededRng::new(9));
+    poke(&s.engine.inner, &[(row.0, Some(vec![1; 3]))]);
+    let v = s.open(manual_options()).unwrap();
+    assert!(v.failures().is_empty());
+    assert_eq!(usage(&v, User(10)), used(2, 2), "still counted");
+    assert_eq!(kind(v.set_quota_accounting(true)), ErrorKind::Corrupt);
+    v.create(&ann, ROOT, b"h", 0o600).unwrap();
+    v.close().unwrap();
+}
+
+/// Every I/O call of an open that repairs the counters and reclaims an orphan is a crash point.
+#[test]
+fn recovery_repair_crash_points() {
+    let mut points = 0;
+    for n in 1u64.. {
+        let mut s = Stack::new();
+        let v = counting(&s, None);
+        let ann = who(10, 20);
+        let f = v.create(&ann, ROOT, b"f", 0o600).unwrap().ino;
+        v.write(&ann, f, 0, &[1; 50], VOLATILE).unwrap();
+        v.create(&ann, ROOT, b"g", 0o600).unwrap();
+        let owner = LockOwner::new(ProtocolKind::Internal, *b"t");
+        v.open_handle(&ann, f, owner, ShareAccess::READ, ShareMode::ALL)
+            .unwrap();
+        v.unlink(&ann, ROOT, b"f").unwrap();
+        v.checkpoint().unwrap();
+        drop(v);
+        let mut rng = SeededRng::new(n);
+        s.crash(true, &mut rng);
+        poke(
+            &s.engine.inner,
+            &[(User(10).usage_key(), Some(vec![9; 32]))],
+        );
+        s.cd.arm(n, None);
+        drop(s.open(manual_options()));
+        let fired = s.cd.fired();
+        s.crash(n % 2 == 0, &mut rng);
+        let v = s.open(manual_options()).unwrap();
+        assert_eq!(v.verify_quotas().unwrap(), [], "call {n}");
+        assert_eq!(usage(&v, User(10)), used(0, 1), "call {n}");
+        if !fired {
+            break;
+        }
+        points += 1;
+    }
+    println!("recovery repair crash points: {points}");
+    assert!(points >= 5);
+}
+
+/// Four clients at their limits, the background applier, and recounts and repairs in between.
+fn stress<E, D, S>(open: impl Fn() -> Vfs<E, D, S>)
+where
+    E: MetadataEngine + 'static,
+    D: JournalDir + 'static,
+    S: DataStore + 'static,
+{
+    let v = open();
+    let everyone = SetAttr {
+        mode: Some(0o777),
+        ..SetAttr::default()
+    };
+    v.setattr(&root(), ROOT, everyone).unwrap();
+    v.set_quota_accounting(true).unwrap();
+    v.switch_profile(SemanticProfile::Mixed).unwrap();
+    let limit = |uid: u32| 20_000 + u128::from(uid) * 1_000;
+    for uid in 1..=4 {
+        v.set_quota(User(uid), bytes(limit(uid))).unwrap();
+    }
+    let refusals = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|t| {
+        for uid in 1..=4u32 {
+            let (v, refusals) = (&v, &refusals);
+            t.spawn(move || {
+                let p = who(uid, 100);
+                let mut rng = SeededRng::new(u64::from(uid));
+                for _ in 0..400 {
+                    let r = rng.next_u64().unwrap();
+                    // Names differ in case only, and clients share them.
+                    let name = |r: u64| {
+                        let c = b"aAbBcC"[(r % 6) as usize];
+                        vec![c, b'0' + (r >> 4) as u8 % 4]
+                    };
+                    let (a, b) = (name(r >> 8), name(r >> 20));
+                    let found = v.lookup(&p, ROOT, &a).map(|x| x.ino);
+                    let done = match (r % 8, found) {
+                        (0, _) => v.create(&p, ROOT, &a, 0o666).map(drop),
+                        (1, _) => v.unlink(&p, ROOT, &a),
+                        (2, _) => v.rename(&p, ROOT, &a, ROOT, &b),
+                        (3, Ok(f)) => v.setattr(&p, f, size((r >> 32) % 9_000)).map(drop),
+                        (4, Ok(f)) => {
+                            let set = give(1 + (r >> 32) as u32 % 4, 100);
+                            v.setattr(&root(), f, set).map(drop)
+                        }
+                        (_, Ok(f)) => {
+                            let data = vec![7; 1 + (r >> 32) as usize % 4_000];
+                            v.write(&p, f, (r >> 48) % 9_000, &data, VOLATILE).map(drop)
+                        }
+                        _ => Ok(()),
+                    };
+                    match done.map_err(|e| e.kind()) {
+                        Err(ErrorKind::QuotaExceeded) => {
+                            refusals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Ok(())
+                        | Err(
+                            ErrorKind::NotFound
+                            | ErrorKind::AlreadyExists
+                            | ErrorKind::Stale
+                            | ErrorKind::PermissionDenied,
+                        ) => {}
+                        Err(e) => panic!("{e:?}"),
+                    }
+                }
+            });
+        }
+        for round in 0..8 {
+            assert_eq!(v.verify_quotas().unwrap(), [], "round {round}");
+            v.set_quota_accounting(true).unwrap();
+        }
+    });
+    let check = |v: &Vfs<E, D, S>| {
+        assert_eq!(v.verify_quotas().unwrap(), []);
+        for uid in 1..=4 {
+            let u = v.quota(User(uid)).unwrap().usage;
+            assert!(u.bytes <= limit(uid), "uid {uid}: {u:?}");
+        }
+        v.list_quotas(None, 100).unwrap()
+    };
+    let before = check(&v);
+    assert!(v.failures().is_empty());
+    let refusals = refusals.into_inner();
+    assert!(refusals > 0);
+    v.close().unwrap();
+    let v = open();
+    assert_eq!(check(&v), before);
+    v.close().unwrap();
+}
+
+#[test]
+fn concurrent_clients_at_their_limits_on_both_data_planes() {
+    for crypto in [None, Some(make_crypto(35))] {
+        let opts = |profile| VfsOptions {
+            applier: ApplierMode::Thread,
+            checkpoint_bytes: 100_000,
+            profile,
+            ..options(crypto.clone())
+        };
+        // The profile is given at the first open only by the switch itself.
+        let profile = |new: &std::cell::Cell<bool>| {
+            if new.replace(false) {
+                SemanticProfile::Posix
+            } else {
+                SemanticProfile::Mixed
+            }
+        };
+        let s = Stack::new();
+        let new = std::cell::Cell::new(true);
+        stress(|| s.open(opts(profile(&new))).unwrap());
+        let s = ObjStack::new(256 << 20, ChunkPolicy::TestSmallFastCdc);
+        let new = std::cell::Cell::new(true);
+        stress(|| s.open_with_options(256 << 20, opts(profile(&new))).unwrap());
+    }
 }

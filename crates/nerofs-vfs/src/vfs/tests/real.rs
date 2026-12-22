@@ -1115,6 +1115,64 @@ impl std::fmt::Display for Timing {
     }
 }
 
+/// OQ-5 on a real, small file system that holds journal, metadata and data: it fills up with
+/// `NoSpace`, never with a failed dataset, and removing files gives room for more, also after a
+/// reopen. Needs a file system of its own, for example a 24 MiB tmpfs or loop-mounted ext4, given in
+/// `NEROFS_VFS_SMALL_FS_DIR`; without it the test does nothing.
+#[test]
+fn a_full_file_system_never_fails_the_dataset() {
+    let Some(base) = std::env::var_os("NEROFS_VFS_SMALL_FS_DIR") else {
+        return;
+    };
+    for size in [700usize, 4 << 10, 64 << 10, 1 << 20] {
+        let tmp = tempfile::tempdir_in(&base).unwrap();
+        let at = |name: &str| tmp.path().join(name);
+        let layout = Layout {
+            journal: at("journal"),
+            meta: at("meta"),
+            data: at("data"),
+        };
+        prepare(&layout);
+        let su = Principal::root();
+        for round in 0..3 {
+            let clock = Arc::new(SystemClock::new());
+            let v = open_real(&layout, clock, ApplierMode::Thread);
+            v.set_quota_accounting(round > 0).unwrap();
+            let bytes = vec![round as u8 + 1; size];
+            let mut files = 0usize;
+            let err = loop {
+                let name = format!("f{files}").into_bytes();
+                let done = v
+                    .create(&su, InodeId::ROOT, &name, 0o600)
+                    .and_then(|f| v.write(&su, f.ino, 0, &bytes, Durability::LocalDurable));
+                match done {
+                    Ok(_) => files += 1,
+                    Err(e) => break e,
+                }
+            };
+            let ctx = format!("{size} bytes, round {round}, {files} files");
+            println!("small file system: {ctx}");
+            assert_eq!(err.kind(), nerofs_core::ErrorKind::NoSpace, "{ctx}: {err}");
+            assert!(v.failures().is_empty(), "{ctx}: {:?}", v.failures());
+            assert!(files > 1, "{ctx}");
+            v.close().unwrap();
+            let v = open_real(&layout, Arc::new(SystemClock::new()), ApplierMode::Thread);
+            for n in 0..=files {
+                let name = format!("f{n}").into_bytes();
+                match v.lookup(&su, InodeId::ROOT, &name) {
+                    Ok(a) if n < files => {
+                        assert_eq!(v.read(&su, a.ino, 0, 2 << 20).unwrap(), bytes, "{ctx}");
+                    }
+                    Ok(_) => {}
+                    Err(e) => assert!(n == files, "{ctx}: file {n}: {e}"),
+                }
+                let _ = v.unlink(&su, InodeId::ROOT, &name);
+            }
+            v.close().unwrap();
+        }
+    }
+}
+
 #[test]
 fn sigkill_then_recover_keeps_every_acknowledged_operation() {
     sigkill_loop(false);
