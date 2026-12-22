@@ -5,9 +5,11 @@
 //! The caller of a VFS operation (`plan/mini-beta/WP-MB3.md`, R-MB3-8, R-MB3-12).
 //!
 //! A [`Principal`] is what the VFS sees after the protocol adapter has authenticated and mapped
-//! the caller (root squash happens in the adapter, so uid 0 here means a real root). It is the
-//! argument that ACL evaluation (WP-2.4c) extends later. An [`AccessMask`] is the vocabulary of
-//! the VFS `access` query; its bit values are the ones of RFC 1813 `ACCESS3`, but the type is
+//! the caller (root squash happens in the adapter, so uid 0 here means a real root). It
+//! also carries the caller's Windows SIDs as opaque bytes ([`OpaqueSid`]), which ACL evaluation
+//! (WP-2.4c) compares with the SIDs of an ACL. A SID never gives uid 0 rights, whatever its value:
+//! only the uid decides [`Principal::is_root`]. An [`AccessMask`] is the vocabulary of the VFS
+//! `access` query; its bit values are the ones of RFC 1813 `ACCESS3`, but the type is
 //! protocol-neutral.
 
 use crate::error::{Error, ErrorKind, Result};
@@ -15,16 +17,52 @@ use crate::error::{Error, ErrorKind, Result};
 /// Most supplementary groups a [`Principal`] holds.
 pub const MAX_GROUPS: usize = 32;
 
-/// Who calls: effective uid, primary gid and supplementary gids.
+/// Longest [`OpaqueSid`] in bytes: the largest Windows SID (8 + 15 × 4).
+pub const MAX_SID_LEN: usize = 68;
+
+/// Most SIDs a [`Principal`] holds.
+pub const MAX_SIDS: usize = 64;
+
+/// A security identifier as bytes. They are only compared for equality, never interpreted here.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OpaqueSid(Vec<u8>);
+
+impl OpaqueSid {
+    /// A SID of 1 to [`MAX_SID_LEN`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidArgument`] for no bytes or more than [`MAX_SID_LEN`].
+    pub fn new(bytes: &[u8]) -> Result<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_SID_LEN {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "a SID has 1 to 68 bytes",
+            ));
+        }
+        Ok(Self(bytes.to_vec()))
+    }
+
+    /// The bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Who calls: effective uid, primary gid, supplementary gids and opaque SIDs.
+///
+/// A SID never gives uid 0 rights: [`Principal::is_root`] looks only at the uid.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Principal {
     uid: u32,
     gid: u32,
     groups: Vec<u32>,
+    sids: Vec<OpaqueSid>,
 }
 
 impl Principal {
-    /// A principal with at most [`MAX_GROUPS`] supplementary groups.
+    /// A principal with at most [`MAX_GROUPS`] supplementary groups and no SIDs.
     ///
     /// # Errors
     ///
@@ -40,17 +78,35 @@ impl Principal {
             uid,
             gid,
             groups: groups.to_vec(),
+            sids: Vec::new(),
         })
     }
 
-    /// Uid 0, gid 0, no supplementary groups.
+    /// Uid 0, gid 0, no supplementary groups, no SIDs.
     #[must_use]
     pub const fn root() -> Self {
         Self {
             uid: 0,
             gid: 0,
             groups: Vec::new(),
+            sids: Vec::new(),
         }
+    }
+
+    /// The same principal with `sids` in place of its SIDs.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidArgument`] for more than [`MAX_SIDS`] SIDs.
+    pub fn with_sids(mut self, sids: Vec<OpaqueSid>) -> Result<Self> {
+        if sids.len() > MAX_SIDS {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "a principal has at most 64 SIDs",
+            ));
+        }
+        self.sids = sids;
+        Ok(self)
     }
 
     /// The effective uid.
@@ -81,6 +137,18 @@ impl Principal {
     #[must_use]
     pub fn in_group(&self, gid: u32) -> bool {
         self.gid == gid || self.groups.contains(&gid)
+    }
+
+    /// The SIDs.
+    #[must_use]
+    pub fn sids(&self) -> &[OpaqueSid] {
+        &self.sids
+    }
+
+    /// Whether `sid` is one of the SIDs (byte equality).
+    #[must_use]
+    pub fn has_sid(&self, sid: &OpaqueSid) -> bool {
+        self.sids.contains(sid)
     }
 }
 
@@ -192,6 +260,52 @@ mod tests {
         assert!(!p.in_group(9));
         assert!(!p.is_root() && Principal::root().is_root());
         assert_eq!((p.uid(), p.gid(), p.groups()), (5, 6, &[7, 8][..]));
+    }
+
+    #[test]
+    fn sid_length_is_bounded() {
+        for len in [1, MAX_SID_LEN] {
+            let bytes = vec![7; len];
+            assert_eq!(OpaqueSid::new(&bytes).unwrap().as_bytes(), &bytes[..]);
+        }
+        for len in [0, MAX_SID_LEN + 1] {
+            assert_eq!(
+                OpaqueSid::new(&vec![7; len]).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+        assert_eq!(MAX_SID_LEN, 68);
+    }
+
+    #[test]
+    fn principal_sids_are_bounded() {
+        let sid = OpaqueSid::new(&[1]).unwrap();
+        let p = Principal::new(1, 2, &[]).unwrap();
+        let full = p.clone().with_sids(vec![sid.clone(); MAX_SIDS]).unwrap();
+        assert_eq!(full.sids().len(), 64);
+        assert_eq!(
+            p.with_sids(vec![sid; MAX_SIDS + 1]).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn principal_sid_membership() {
+        let a = OpaqueSid::new(&[1, 2]).unwrap();
+        let b = OpaqueSid::new(&[1, 2, 3]).unwrap();
+        let plain = Principal::new(5, 6, &[7]).unwrap();
+        assert!(plain.sids().is_empty() && !plain.has_sid(&a));
+        let p = plain.clone().with_sids(vec![a.clone()]).unwrap();
+        assert!(p.has_sid(&a) && !p.has_sid(&b));
+        assert!(!p.is_root());
+        // Only the SIDs differ.
+        assert_ne!(p, plain);
+        assert_ne!(p, plain.with_sids(vec![b]).unwrap());
+    }
+
+    #[test]
+    fn root_has_no_sids() {
+        assert!(Principal::root().sids().is_empty());
     }
 
     #[test]
