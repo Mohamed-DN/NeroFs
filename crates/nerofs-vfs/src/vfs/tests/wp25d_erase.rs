@@ -987,7 +987,20 @@ fn metadata_older_than_an_erase_is_rebuilt_with_the_usage() {
             drop(v);
 
             s.s.engine = Arc::new(if older { copy } else { MemEngine::new() });
-            let v = s.open();
+            // Opens that fail when they log something, after the replay, must not end the matter.
+            let mut failed = 0;
+            let v = loop {
+                s.s.dir.fail_write_in(failed).unwrap();
+                match s.try_open() {
+                    Ok(v) => break v,
+                    Err(_) => failed += 1,
+                }
+            };
+            s.s.dir.fail_write_in(u64::MAX).unwrap();
+            assert!(
+                failed > 0 || !(early || late),
+                "the recount was never interrupted"
+            );
             assert_out_of_reach(&v, &t);
             assert_eq!(v.read(&root(), open, 0, 100).unwrap(), b"public");
             assert_counted(&v, early || late);

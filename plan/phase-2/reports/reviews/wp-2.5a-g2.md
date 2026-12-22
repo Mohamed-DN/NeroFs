@@ -4,8 +4,8 @@
 - Reviewer: independent subagent, read only on the branch, with no part in writing the code. It wrote
   its own tests in a separate worktree. The same reviewer did all rounds.
 - Scope: the brief `plan/phase-2/WP-2.5a.md` and everything the branch changes in `crates/` and `fuzz/`.
-- Verdict of round 8 (`39491ca`, the merge with erase domains part B): **mergeable**, 0 Critical,
-  1 Important outside normal operation, 1 Minor. Both are fixed after it.
+- Final verdict (round 9, `236cb09`): **mergeable once W-1 is closed** with the line the reviewer tried,
+  and a test. Both are in the commit after it; the line is the reviewer's, the test is the author's.
 
 | Round | Commit | Critical | Important | Minor | Verdict |
 | --- | --- | --- | --- | --- | --- |
@@ -17,6 +17,7 @@
 | 6 | `0daf469` | 0 | 0 | 2 | mergeable |
 | 7 | `9ac5d34` (`cc4afcc` and two merges) | 0 | 0 | 2 | mergeable |
 | 8 | `39491ca` | 0 | 1 | 1 | mergeable |
+| 9 | `236cb09` | 0 | 1 | 0 | mergeable once W-1 is closed |
 
 `5b33cc8` and `e0ccaaf` carry the defect R-1 below and must not be used alone.
 
@@ -43,6 +44,7 @@
 | U-2 | Minor | The nightly workflow did not run the GC kill campaign with quotas. | Added. |
 | V-1 | Important | Metadata lost, or older than an erase, with attributes in the erased domain and a recount in the journal: the replay refused the next `CHARGED` record, so the dataset stayed closed. | From the first record of an erased domain on, the replay takes usage rows as logged and counts everything again at its end; live operations are always checked strictly. Test `metadata_older_than_an_erase_is_rebuilt_with_the_usage`. |
 | V-2 | Minor | The same rebuild without a recount in the journal opened with counters that were too high. | Same fix, same test. |
+| W-1 | Important | An open that failed after the replay but before that recount left the wrong counters for good, or a dataset that did not open. | The replay also looks at records that are already in the engine; the journal is kept until a recovery is complete. The same test now fails every journal write of the open once. |
 
 ## What the reviewer ran in the last rounds
 
@@ -56,6 +58,8 @@
   lost metadata, quotas on and off, whole journal and 23 cuts.
 - Round 8: random histories with 2 to 3 erase domains, 200 seeds, quotas on and off, 272 restored opens and
   128 normal erases: no failed open, counters equal a recount every time.
+- Round 9, with the line for W-1: 820 combinations of quotas, attributes, lost or older metadata and the
+  point where the open stopped, all right. In-memory engine only.
 
 ## Accepted limits
 

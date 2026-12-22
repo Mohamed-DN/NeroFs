@@ -454,7 +454,10 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             }
         };
         if lsn <= start.applied {
-            // Already in the engine: only the data plane is redone (from K + 1, R-1.5-5).
+            // Already in the engine: only the data plane is redone (from K + 1, R-1.5-5). An open that
+            // failed after this record left no trace that the usage has to be counted again; the
+            // journal is replayed from here until a recovery is complete.
+            usage_lost = usage_lost || is_erased(crypto, record_domain(&r))?;
             check_replay_limit(data, lsn, &r)?;
             replay_data(data, &r, mode, crypto)?;
         } else {
