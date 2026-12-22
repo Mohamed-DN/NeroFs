@@ -52,10 +52,21 @@ const REPORTED_FILE_SLOTS: u64 = 1 << 24;
 
 #[derive(Debug, Clone)]
 enum PendingEdit {
-    CreateEmpty,
-    Write { offset: u64, bytes: Vec<u8> },
-    Truncate { size: u64 },
-    PunchHole { offset: u64, len: u64 },
+    /// `None` if a replayed record touches a file that is not there (see `ensure_live`).
+    CreateEmpty {
+        domain: Option<DomainId>,
+    },
+    Write {
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    Truncate {
+        size: u64,
+    },
+    PunchHole {
+        offset: u64,
+        len: u64,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -220,10 +231,13 @@ impl<B: PackBackend> ObjectData<B> {
             .map_or_else(|| DomainId::from_bytes([0u8; 16]), |c| c.default_domain())
     }
 
-    fn default_epoch(&self) -> KeyEpoch {
+    /// The key epoch for new chunks of `domain`. Without a key the answer does not matter: sealing a
+    /// chunk then fails, while an edit that seals nothing still works.
+    fn write_epoch(&self, domain: DomainId) -> KeyEpoch {
         self.crypto
             .as_ref()
-            .map_or(KeyEpoch::INITIAL, |c| c.default_epoch())
+            .and_then(|c| c.write_epoch(domain).ok())
+            .unwrap_or(KeyEpoch::INITIAL)
     }
 
     fn is_live(st: &State, id: InodeId) -> bool {
@@ -247,7 +261,7 @@ impl<B: PackBackend> ObjectData<B> {
                 st.staged
                     .entry(id)
                     .or_default()
-                    .push(PendingEdit::CreateEmpty);
+                    .push(PendingEdit::CreateEmpty { domain: None });
                 Ok(())
             }
         }
@@ -266,7 +280,7 @@ impl<B: PackBackend> ObjectData<B> {
         if let Some(edits) = st.staged.get(&id) {
             for e in edits {
                 match e {
-                    PendingEdit::CreateEmpty => size = 0,
+                    PendingEdit::CreateEmpty { .. } => size = 0,
                     PendingEdit::Write { offset, bytes } => {
                         let end = offset.saturating_add(bytes.len() as u64);
                         size = size.max(end);
@@ -572,7 +586,7 @@ impl<B: PackBackend> ObjectData<B> {
         };
         let part = range()
             .ok_or_else(|| Error::new(ErrorKind::Corrupt, "kept range outside its extent"))?;
-        self.carve_and_stage(domain, self.default_epoch(), start, part, pin_guards)
+        self.carve_and_stage(domain, self.write_epoch(domain), start, part, pin_guards)
     }
 
     /// Applies one `PendingEdit` onto a working `Manifest`, keeping untouched sparse holes intact
@@ -584,9 +598,10 @@ impl<B: PackBackend> ObjectData<B> {
         pin_guards: &mut Vec<CarveHoldGuard>,
     ) -> Result<()> {
         let domain = m.domain_id;
-        let epoch = self.default_epoch();
+        let epoch = self.write_epoch(domain);
         match edit {
-            PendingEdit::CreateEmpty => {
+            PendingEdit::CreateEmpty { domain: new } => {
+                let domain = new.unwrap_or(domain);
                 *m = Manifest::empty(m.inode, m.generation, domain, self.policy.id());
                 Ok(())
             }
@@ -1038,7 +1053,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         if let Some(edits) = edits {
             for e in edits {
                 match e {
-                    PendingEdit::CreateEmpty => segs.clear(),
+                    PendingEdit::CreateEmpty { .. } => segs.clear(),
                     PendingEdit::Truncate { size } => {
                         segs.retain_mut(|(s, e)| {
                             if *s >= size {
@@ -1105,17 +1120,22 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         Ok(out)
     }
 
-    fn create_empty(&self, id: InodeId) -> Result<()> {
+    fn create_empty(&self, id: InodeId, domain: DomainId) -> Result<()> {
         let mut st = self.lock()?;
         Self::writable(&st)?;
         st.removed.remove(&id);
-        let old = st.staged.insert(id, vec![PendingEdit::CreateEmpty]);
+        let old = st.staged.insert(
+            id,
+            vec![PendingEdit::CreateEmpty {
+                domain: Some(domain),
+            }],
+        );
         if let Some(edits) = old {
             let freed: u64 = edits
                 .iter()
                 .map(|e| match e {
                     PendingEdit::Write { bytes, .. } => bytes.len() as u64,
-                    PendingEdit::CreateEmpty
+                    PendingEdit::CreateEmpty { .. }
                     | PendingEdit::Truncate { .. }
                     | PendingEdit::PunchHole { .. } => 0,
                 })
@@ -1193,7 +1213,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 .iter()
                 .map(|e| match e {
                     PendingEdit::Write { bytes, .. } => bytes.len() as u64,
-                    PendingEdit::CreateEmpty
+                    PendingEdit::CreateEmpty { .. }
                     | PendingEdit::Truncate { .. }
                     | PendingEdit::PunchHole { .. } => 0,
                 })
@@ -1236,7 +1256,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut base_reset = base_opt.is_none();
         for e in &edits {
             match e {
-                PendingEdit::CreateEmpty => {
+                PendingEdit::CreateEmpty { .. } => {
                     eff_size = 0;
                     base_valid_end = 0;
                     base_reset = true;
@@ -1275,7 +1295,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut cur_len = base_opt.as_ref().map_or(0, |m| m.file_size);
         for e in &edits {
             match e {
-                PendingEdit::CreateEmpty => {
+                PendingEdit::CreateEmpty { .. } => {
                     out.fill(0);
                     cur_len = 0;
                 }
@@ -1355,6 +1375,21 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut pin_guards: Vec<CarveHoldGuard> = Vec::new();
         let mut staged_res: Result<()> = Ok(());
         for (ino, edits) in &dirty_inodes {
+            if self.crypto.is_some()
+                && !base_manifests.contains_key(ino)
+                && matches!(
+                    edits.first(),
+                    Some(PendingEdit::CreateEmpty { domain: None })
+                )
+            {
+                // A replayed record found no file, and no later record created or removed it. The
+                // manifest is lost and so is the domain: no key may be guessed for these bytes.
+                staged_res = Err(Error::new(
+                    ErrorKind::Corrupt,
+                    format!("manifest missing for live file {ino} of an encrypted dataset"),
+                ));
+                break;
+            }
             let mut m = base_manifests.get(ino).cloned().unwrap_or_else(|| {
                 Manifest::empty(
                     *ino,

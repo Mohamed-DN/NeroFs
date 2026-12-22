@@ -159,6 +159,33 @@ impl<D: JournalDir> GroupCommit<D> {
     ///
     /// As [`Journal::append`].
     pub fn append(&self, kind: u16, payload: &[u8], durability: Durability) -> Result<Lsn> {
+        self.append_inner(None, kind, payload, durability)
+    }
+
+    /// As [`Journal::append_at`], batching the fsync with concurrent callers. The caller must be
+    /// the only appender between choosing `lsn` and this call; the check under the journal lock
+    /// refuses the record otherwise.
+    ///
+    /// # Errors
+    ///
+    /// As [`Journal::append_at`].
+    pub fn append_at(
+        &self,
+        lsn: Lsn,
+        kind: u16,
+        payload: &[u8],
+        durability: Durability,
+    ) -> Result<Lsn> {
+        self.append_inner(Some(lsn), kind, payload, durability)
+    }
+
+    fn append_inner(
+        &self,
+        expected: Option<Lsn>,
+        kind: u16,
+        payload: &[u8],
+        durability: Durability,
+    ) -> Result<Lsn> {
         let mut g = self.lock()?;
         // Never roll (which fsyncs and seals the active segment) while a leader is fsyncing that
         // segment outside the lock: the two fsyncs would race for the same writeback error
@@ -172,6 +199,9 @@ impl<D: JournalDir> GroupCommit<D> {
             g.exclusive_waiting -= 1;
             // Waiters held back for this caller may start the next fsync once we release.
             self.synced.notify_all();
+        }
+        if let Some(expected) = expected {
+            g.journal.check_next_lsn(expected)?;
         }
         let lsn = g.journal.append_unsynced(kind, payload, durability)?;
         // A segment roll inside the append can advance the durable LSN.
