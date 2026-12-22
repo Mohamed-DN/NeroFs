@@ -10,27 +10,22 @@ A failed check is explained by the first of these that holds:
 
   control   the same check fails with the same answer on the Linux kernel NFS server: a limit of
             NFSv3 or of the Linux client
-  refused   the check asks for a fifo, a device or a socket, and NeroFS answers "not supported"
+  refused   the check creates a fifo, a device or a socket, and NeroFS answers "not supported"
             (NFSv3 MKNOD, R-MB2-17)
-  cascade   the check does not find a node whose creation was refused earlier in the same file
-  indirect  after a refusal in the same file, a check finds no such node under another name (a hard
-            link, a rename or a symlink of the refused one) or compares two times that it could
-            not read
+  follows   the same check fails with the same answer on the Linux kernel NFS server when that one
+            refuses the same nodes too (refuse-mknod.c): what any server without them answers
   known     the check is listed in the known-failures file, with a reason
-  todo      the suite itself marks the check as a known failure (`# TODO`), and it fails on the
-            kernel server too; `prove` and the totals below count it as passed
 
-`refused`, `cascade` and `indirect` hold in the `full` variant only. They are a guess from the
-context, and the `supported` variant checks it: there every use of such a node in a test about
-something else is a regular file or left out, so nothing depends on a refusal and none explains
-anything. The tests about the types themselves (mkfifo/, mknod/, open/17, open/24) run in `full`
-only.
+A failure that the suite itself marks `# TODO` needs a cause as well (`todo`: it fails on one of the
+two control runs); `prove` and the totals below count it as passed.
+
+`refused` and `follows` hold in the `full` variant only. In `supported` every use of such a node is
+a regular file or left out, so a refusal explains nothing.
 
 The numbers of files, checks and `control` failures are pinned: a run in which the mount, the suite
-or the control is broken must not pass.
-
-Anything else is unexplained and makes the exit status 1. So does a test file that ran a different
-number of checks than on the control, and a known failure that no longer fails.
+or the control is broken must not pass. Anything else is unexplained and makes the exit status 1. So
+does a test file that ran a different number of checks than on the control, and a known failure that
+no longer fails.
 """
 
 import argparse
@@ -81,32 +76,41 @@ def makes_special_node(tried):
     return any(w in ("mkfifo", "mknod", "bind") for w in words)
 
 
-def explain(checks, control, known, refusals):
+def answer(c):
+    """What the check asked and got, without what differs from run to run: names, inode numbers."""
+    got = "refused" if c.got in REFUSED else c.got
+    fields = c.tried.split()[-1].split(",") if c.tried else []
+    if "inode" in fields and len(fields) == len(got.split(",")):
+        got = ",".join(
+            "#" if f == "inode" and v.isdigit() else v
+            for f, v in zip(fields, got.split(","), strict=True)
+        )
+    return NAME.sub("*", c.tried), got
+
+
+def explain(checks, control, refusing, known):
     """Yields (check, cause) for every failed check of one file.
 
-    `refusals`: whether refused node types may explain anything (the `full` variant).
+    `refusing` is the control run without special nodes, or None if a refusal explains nothing.
     """
-    control_failed = {c.number: c.got for c in control if not c.passed}
-    refused_names = set()
+    control_failed = {c.number: answer(c) for c in control if not c.passed}
+    refusing_failed = {c.number: answer(c) for c in refusing or [] if not c.passed}
     for c in checks:
         if c.passed:
             continue
-        names = set(NAME.findall(c.tried))
         if c.todo:
-            cause = "todo" if c.number in control_failed else "UNEXPLAINED"
+            known_there = c.number in control_failed or c.number in refusing_failed
+            cause = "todo" if known_there else "UNEXPLAINED"
         elif c.tried and not c.got:
             cause = "UNEXPLAINED"  # the test program itself did not run
-        elif c.number in control_failed and control_failed[c.number] == c.got:
+        elif control_failed.get(c.number) == answer(c):
             cause = "control"
-        elif refusals and makes_special_node(c.tried) and c.got in REFUSED:
+        elif refusing is not None and makes_special_node(c.tried) and c.got in REFUSED:
             cause = "refused"
-            refused_names |= names
-        elif names & refused_names and c.got == "ENOENT":
-            cause = "cascade"
+        elif refusing_failed.get(c.number) == answer(c):
+            cause = "follows"
         elif c.number in known:
             cause = "known"
-        elif refused_names and (c.got == "ENOENT" or not c.tried):
-            cause = "indirect"
         else:
             cause = "UNEXPLAINED"
         yield c, cause
@@ -141,14 +145,18 @@ def classify(tap, known, listing):
             name = str(rel)[: -len(".tap")]
             checks = parse(path.read_text(errors="replace"))
             control = parse((tap / f"control-{variant}" / rel).read_text(errors="replace"))
+            refusing = None
+            if variant == "full":
+                refusing = parse((tap / "refusing-full" / rel).read_text(errors="replace"))
             total += len(checks)
-            if len(checks) != len(control) or not checks:
-                print(f"{variant} {name}: {len(checks)} checks, {len(control)} on the control")
+            counts = {len(run) for run in (checks, control, refusing) if run is not None}
+            if len(counts) != 1 or not checks:
+                print(f"{variant} {name}: the runs have different numbers of checks: {counts}")
                 bad += 1
             expected = known.get((variant, name), set())
             seen = set()
-            for c, cause in explain(checks, control, expected, variant == "full"):
-                failed += cause != "todo"
+            for c, cause in explain(checks, control, refusing, expected):
+                failed += not c.todo
                 causes[cause] += 1
                 by_directory[(name.split("/")[0], cause)] += 1
                 if cause == "known":
@@ -182,38 +190,35 @@ def self_test():
         "ok 1\n"
         f"not ok 2 - tried 'mkfifo pjdfstest_{a} 0644', expected 0, got EOPNOTSUPP\n"
         f"not ok 3 - tried 'unlink pjdfstest_{a}', expected 0, got ENOENT\n"
-        f"not ok 4 - tried 'unlink pjdfstest_{b}', expected 0, got EIO\n"
+        f"not ok 4 - tried 'unlink pjdfstest_{a}', expected 0, got EIO\n"
         "not ok 5 # TODO known to the suite\n"
         "not ok 6\n"
-        f"not ok 7 - tried 'open pjdfstest_{b}', expected 0, got EPERM\n"
-        f"not ok 8 - tried 'mkfifo pjdfstest_{b} 0644', expected 0, got EIO\n"
-        f"not ok 9 - tried 'unlink pjdfstest_{b}', expected 0, got ENOENT\n"
-        f"not ok 10 - tried 'create pjdfstest_{a}', expected 0, got EIO\n"
-        f"not ok 11 - tried 'open pjdfstest_{b}', expected 0, got \n"
+        f"not ok 7 - tried 'open pjdfstest_{a}', expected 0, got EPERM\n"
+        f"not ok 8 - tried 'mkfifo pjdfstest_{a} 0644', expected 0, got EIO\n"
+        f"not ok 9 - tried 'lstat pjdfstest_{a} inode,uid', expected ENOENT,0, got 77,0\n"
+        f"not ok 10 - tried 'lstat pjdfstest_{a} inode,uid', expected ENOENT,0, got 77,1\n"
+        f"not ok 11 - tried 'open pjdfstest_{a}', expected 0, got \n"
         "not ok 12 # TODO only here\n"
     )
     control = parse(
         "not ok 5 # TODO known to the suite\n"
+        "not ok 6\n"
+        f"not ok 7 - tried 'open pjdfstest_{b}', expected 0, got EACCES\n"
         f"not ok 11 - tried 'open pjdfstest_{b}', expected 0, got \n"
-        "not ok 6\n" f"not ok 7 - tried 'open pjdfstest_{b}', expected 0, got EACCES\n"
     )
-    got = [(c.number, cause) for c, cause in explain(checks, control, {7}, True)]
-    want = [
-        (2, "refused"),
-        (3, "cascade"),
-        (4, "UNEXPLAINED"),
-        (5, "todo"),
-        (6, "control"),
-        (7, "known"),
-        (8, "UNEXPLAINED"),
-        (9, "indirect"),
-        (10, "UNEXPLAINED"),
-        (11, "UNEXPLAINED"),
-        (12, "UNEXPLAINED"),
-    ]
-    strict = [cause for _, cause in explain(checks, control, set(), False)]
-    if got != want or strict.count("UNEXPLAINED") != 9:
-        print(f"self-test failed: {got}")
+    refusing = parse(
+        f"not ok 3 - tried 'unlink pjdfstest_{b}', expected 0, got ENOENT\n"
+        f"not ok 4 - tried 'unlink pjdfstest_{b}', expected 0, got ENOENT\n"
+        f"not ok 8 - tried 'mkfifo pjdfstest_{b} 0644', expected 0, got EOPNOTSUPP\n"
+        f"not ok 9 - tried 'lstat pjdfstest_{b} inode,uid', expected ENOENT,0, got 12,0\n"
+        f"not ok 10 - tried 'lstat pjdfstest_{b} inode,uid', expected ENOENT,0, got 12,0\n"
+    )
+    got = [cause for _, cause in explain(checks, control, refusing, {7})]
+    bad = "UNEXPLAINED"
+    want = ["refused", "follows", bad, "todo", "control", "known", bad, "follows", bad, bad, bad]
+    strict = [cause for _, cause in explain(checks, control, None, set())]
+    if got != want or strict.count(bad) != 9:
+        print(f"self-test failed: {got} {strict}")
         return 1
     print("classify.py: self-test OK")
     return 0

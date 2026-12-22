@@ -41,6 +41,8 @@ for variant in full supported; do
     mkdir -p "$work/suite/$variant"
     cp -R "$suite/tests" "$suite/pjdfstest" "$work/suite/$variant/"
 done
+cc -Wall -Wextra -Werror -shared -fPIC -o "$work/suite/refuse-mknod.so" \
+    "$(dirname "$0")/refuse-mknod.c" -ldl
 tests="$work/suite/supported/tests"
 rm -r "$tests/mkfifo" "$tests/mknod" "$tests/open/17.t" "$tests/open/24.t"
 find "$tests" -name '*.t' -exec sed -i -E \
@@ -89,25 +91,29 @@ mount -t nfs -o "vers=3,proto=tcp,nolock,port=$port,mountport=$port,mountproto=t
 exportfs -o rw,no_root_squash,no_subtree_check,sync,insecure "127.0.0.1:$work/export"
 mount -t nfs -o vers=3,proto=tcp,nolock "127.0.0.1:$work/export" "$work/mnt/control"
 
+# The third target, `refusing`, is the control mount with a pjdfstest that cannot create fifos,
+# devices and sockets: it shows what the rest of the full suite answers after such a refusal.
 # One TAP file per test file; the checks of a file run in a directory of their own.
 run_suite() {
-    local target="$1" variant="$2" tests file rel
+    local target="$1" variant="$2" mount="$1" preload="" tests file rel
+    if [[ "$target" == refusing ]]; then
+        mount=control
+        preload="$work/suite/refuse-mknod.so"
+    fi
     tests="$work/suite/$variant/tests"
     while IFS= read -r file; do
         rel="${file#"$tests/"}"
-        mkdir -p "$work/mnt/$target/$variant/${rel%.t}" "$work/tap/$target-$variant/${rel%/*}"
-        (cd "$work/mnt/$target/$variant/${rel%.t}" && timeout 600 sh "$file") \
+        mkdir -p "$work/mnt/$mount/$target-$variant/${rel%.t}" "$work/tap/$target-$variant/${rel%/*}"
+        (cd "$work/mnt/$mount/$target-$variant/${rel%.t}" && LD_PRELOAD="$preload" timeout 600 sh "$file") \
             > "$work/tap/$target-$variant/$rel.tap" 2> "$work/tap/$target-$variant/$rel.err" ||
             echo "exit status $?" >> "$work/tap/$target-$variant/$rel.err"
     done < <(find "$tests" -name '*.t' | sort)
     echo "$target-$variant: done"
 }
 pids=()
-for target in nerofs control; do
-    for variant in full supported; do
-        run_suite "$target" "$variant" &
-        pids+=("$!")
-    done
+for run in "nerofs full" "nerofs supported" "control full" "control supported" "refusing full"; do
+    run_suite "${run% *}" "${run#* }" &
+    pids+=("$!")
 done
 for pid in "${pids[@]}"; do
     wait "$pid"
