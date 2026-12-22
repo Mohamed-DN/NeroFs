@@ -34,6 +34,7 @@ use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
     get_acl_for_removal, get_inode, has_entries, record_kvs, resolve_dirent,
 };
+use super::recovery::check_ids_unused;
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
     MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply, perm, poisoned,
@@ -604,6 +605,8 @@ where
                 .limit
                 .checked_add(ID_BLOCK)
                 .ok_or_else(|| Error::new(ErrorKind::NoSpace, "inode ids are exhausted"))?;
+            check_ids_unused(&*self.inner.data, lock.limit, limit)
+                .inspect_err(|e| tracing::error!(error = %e, "no new file can be created"))?;
             self.log(lock, Record::Alloc { limit })?;
             // Durable before any id of the block is used: a new inode is visible to readers
             // before its record is durable, so a lost ALLOC must not let an id be reissued.
