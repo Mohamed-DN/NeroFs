@@ -339,8 +339,15 @@ meta    = inode(8) | offset(8) | image_len(2) | image | BLAKE3-256(NFCE envelope
 **Refusal.** `NFDV` version 1 and encrypted payloads of version 3 fail with `UnsupportedFormat`. No
 encrypted dataset existed, so there is no migration and no new `incompat` bit.
 
-**Not covered.** Rows carry no version, so putting back an older row, or an older record with the
-same LSN, and deleting a row are not detected. The format record, the cursors, the allocation limit
+**Cost.** An encrypted lookup opens one more envelope (one key derivation and one AES-GCM pass over
+32 to 288 bytes), and a create under a casefold profile seals a second one. A WRITE computes one more
+hash of its envelope on replay. Unencrypted datasets do not pay for this.
+
+**Not covered.** Rows carry no version, so putting back an older row, and deleting a row, are not
+detected. A record is accepted at its LSN whenever it was sealed with the same keys: one from an older
+copy of the dataset, or one whose LSN was used again after a crash lost it, is not told apart.
+Removing records from the end of the journal looks like a crash, and putting back an older journal
+and metadata database together looks like that older state. The format record, the cursors, the allocation limit
 and the orphan markers are still stored without authentication. Of the journal record header, only
 the kind and the LSN are authenticated.
 
