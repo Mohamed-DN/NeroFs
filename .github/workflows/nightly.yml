@@ -20,7 +20,7 @@
 #
 # Job object-harnesses, measured on four cores (about 6 minutes of test time):
 #
-#   GC crash sweep              1000 seeds   ~0.13 s per seed (164 crashes inside run_gc each)
+#   GC crash sweep              1000 seeds   ~0.13 s per seed (148 crashes inside run_gc each)
 #   drain crash sweep           1000 seeds   ~0.07 s per seed (115 crashes inside drain_remote each)
 #   object model crash sweep  100000 x 40    ~3.3 s per 10 000 sequences
 #                              20000 x 300   ~27 s per 10 000 sequences
