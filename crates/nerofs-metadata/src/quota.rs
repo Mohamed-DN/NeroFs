@@ -774,7 +774,7 @@ mod tests {
             bad[reserved] = 1;
             assert_eq!(kind(QuotaLimits::decode(&bad)), ErrorKind::Corrupt);
         }
-        assert_eq!(kind(QuotaLimits::decode(&golden[1..])), ErrorKind::Corrupt);
+        assert_eq!(kind(QuotaLimits::decode(&golden[..31])), ErrorKind::Corrupt);
         let mut newer = golden;
         newer[0] = 0;
         assert_eq!(

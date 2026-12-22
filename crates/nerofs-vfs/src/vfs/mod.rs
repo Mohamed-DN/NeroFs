@@ -44,6 +44,14 @@ mod ops;
 mod overlay;
 mod perm;
 mod profile;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by the journal path in the next part of WP-2.5a"
+    )
+)]
+mod quota;
 mod recovery;
 #[cfg(test)]
 mod tests;

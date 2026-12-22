@@ -29,6 +29,7 @@ mod unit;
 mod v2;
 mod wp24a;
 mod wp24b;
+mod wp25a;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
