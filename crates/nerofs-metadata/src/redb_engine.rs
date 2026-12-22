@@ -133,11 +133,19 @@ fn map(e: impl Into<redb::Error>) -> Error {
             "metadata engine failed earlier; reopen it and replay the journal",
         ),
         redb::Error::DatabaseAlreadyOpen => io("the metadata file is already open (locked)"),
-        // A file that is not a redb database, or a block that failed its check.
-        redb::Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => Error::new(
-            ErrorKind::Corrupt,
-            format!("metadata file damaged ({e}); run integrity check"),
-        ),
+        // A file that is not a redb database, a block that failed its check, or a page number
+        // that points beyond the end of the file.
+        redb::Error::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Error::new(
+                ErrorKind::Corrupt,
+                format!("metadata file damaged ({e}); run integrity check"),
+            )
+        }
         other => io(other),
     }
 }
