@@ -281,12 +281,14 @@ impl SimObject {
         s.fail_write_in = None;
         s.fail_sync_in = None;
         s.data_dirty.clear();
-        s.data_synced.clear();
-        s.dir_dirty_packs.clear();
-        s.dir_dirty = false;
         if mode == SimObjectCrashMode::PowerLoss {
+            s.data_synced.clear();
+            s.dir_dirty_packs.clear();
+            s.dir_dirty = false;
             s.current = s.durable.clone();
         }
+        // After a kill the kernel still holds unsynced directory entries: a later `sync_dir`, by any
+        // process, makes them durable for packs whose contents were synced.
         Ok(())
     }
 
@@ -557,6 +559,10 @@ impl<B: PackBackend> LocalTier<B> {
         max_bytes: u64,
         target_pack_bytes: usize,
     ) -> Result<Self> {
+        // A kill between a pack's rename and its directory sync leaves a pack that reads fine but
+        // whose name a power loss can still drop. Everything indexed here can satisfy a later
+        // `stage_chunk` without being written again, so make the names durable first (INV-5).
+        backend.sync_dir()?;
         let ids = backend.list_packs()?;
         let mut chunks = BTreeMap::new();
         let mut pack_sizes = BTreeMap::new();
@@ -918,12 +924,14 @@ impl<B: PackBackend> LocalTier<B> {
     /// temporarily allowing `used_bytes > max_bytes` until [`Self::remove_packs`] deletes the
     /// superseded source packs.
     ///
+    /// A source pack listing a live chunk that cannot be read is left out, and so is missing from
+    /// [`CompactedLocalPack::source_pack_ids`]: damage in one pack must not stop reclamation.
+    ///
     /// Returns `Ok(None)` if zero live chunks remain or if the compacted pack would not save space.
     ///
     /// # Errors
     ///
-    /// `ReadOnly` if failed; `Corrupt` if a live chunk fails `BLAKE3` verification; backend I/O
-    /// errors (which trip the sticky latch).
+    /// `ReadOnly` if failed; backend I/O errors on write (which trip the sticky latch).
     pub fn stage_compacted_pack(
         &self,
         source_pack_ids: &[u64],
@@ -932,105 +940,145 @@ impl<B: PackBackend> LocalTier<B> {
         if source_pack_ids.is_empty() {
             return Ok(None);
         }
-        let (source_bytes, to_copy, new_pack_id, next_pack_id) = {
-            let mut st = self.lock()?;
-            if st.failed {
-                return Err(Error::new(
-                    ErrorKind::ReadOnly,
-                    "local tier has failed (INV-2)",
-                ));
-            }
-            let mut source_bytes = 0u64;
-            let mut unique: BTreeMap<ChunkAddress, u64> = BTreeMap::new();
-            for &pid in source_pack_ids {
-                if let Some(&sz) = st.pack_sizes.get(&pid) {
-                    source_bytes = source_bytes.saturating_add(sz);
+        let mut source_pack_ids = source_pack_ids.to_vec();
+        let (source_bytes, envelopes) = loop {
+            let (source_bytes, to_copy) = {
+                let st = self.lock()?;
+                if st.failed {
+                    return Err(Error::new(
+                        ErrorKind::ReadOnly,
+                        "local tier has failed (INV-2)",
+                    ));
                 }
-                if let Some(entries) = st.pack_chunks.get(&pid) {
-                    for &(addr, _off, _len) in entries {
-                        if live_chunks.contains(&addr) {
-                            unique.entry(addr).or_insert(pid);
+                let mut source_bytes = 0u64;
+                let mut to_copy: BTreeMap<ChunkAddress, LocatedChunk> = BTreeMap::new();
+                for pid in &source_pack_ids {
+                    source_bytes =
+                        source_bytes.saturating_add(st.pack_sizes.get(pid).copied().unwrap_or(0));
+                    for (addr, _off, _len) in st.pack_chunks.get(pid).into_iter().flatten() {
+                        if live_chunks.contains(addr) {
+                            let loc = st.chunks.get(addr).copied().ok_or_else(|| {
+                                Error::new(
+                                    ErrorKind::Corrupt,
+                                    "live chunk missing from local tier index during compaction (INV-6)",
+                                )
+                            })?;
+                            to_copy.insert(*addr, loc);
                         }
                     }
                 }
-            }
-            if unique.is_empty() {
+                (source_bytes, to_copy)
+            };
+            if to_copy.is_empty() {
                 return Ok(None);
             }
-            let new_pid = st.next_pack_id;
-            let next_pid = new_pid
-                .checked_add(1)
-                .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
-            let mut copy_list = Vec::with_capacity(unique.len());
-            for (addr, _src_pid) in unique {
-                let loc = st.chunks.get(&addr).copied().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::Corrupt,
-                        "live chunk missing from local tier index during compaction (INV-6)",
-                    )
-                })?;
-                copy_list.push((addr, loc));
+            let mut envelopes = Vec::with_capacity(to_copy.len());
+            let mut unreadable = BTreeSet::new();
+            for (addr, loc) in to_copy {
+                match self.read_located(loc, addr) {
+                    Ok(env) => envelopes.push(env),
+                    Err(_) => {
+                        unreadable.insert(addr);
+                    }
+                }
             }
-            // Reserve new_pid strictly before releasing `st` so concurrent flushes never collide.
-            st.next_pack_id = next_pid;
-            (source_bytes, copy_list, new_pid, next_pid)
+            if unreadable.is_empty() {
+                break (source_bytes, envelopes);
+            }
+            let st = self.lock()?;
+            source_pack_ids.retain(|pid| {
+                st.pack_chunks
+                    .get(pid)
+                    .is_none_or(|c| !c.iter().any(|(addr, _, _)| unreadable.contains(addr)))
+            });
         };
 
-        let mut builder = PackBuilder::new(self.dataset_id, new_pack_id);
-        for (addr, loc) in &to_copy {
-            let len = usize::try_from(loc.length)
-                .map_err(|_| Error::new(ErrorKind::Corrupt, "chunk length overflows usize"))?;
-            let env = self.backend.read_pack_range(loc.pack_id, loc.offset, len)?;
-            if !ct_eq(chunk_address(&env).as_bytes(), addr.as_bytes()) {
-                return Err(Error::new(
-                    ErrorKind::Corrupt,
-                    "live chunk failed BLAKE3 check during compaction (INV-6)",
-                ));
-            }
-            builder.push(&env)?;
-        }
-        let (bytes, idx) = builder.finish()?;
+        let new_pack_id = self.take_pack_id()?;
+        let (bytes, idx) = self.build_pack(new_pack_id, &envelopes)?;
         let new_len = bytes.len() as u64;
         if new_len >= source_bytes {
             return Ok(None);
         }
 
+        let live_count = idx.len();
+        self.write_and_index_pack(new_pack_id, &bytes, idx)?;
+        Ok(Some(CompactedLocalPack {
+            new_pack_id,
+            byte_len: new_len,
+            source_pack_ids,
+            live_chunks: live_count,
+        }))
+    }
+
+    /// Copies verified envelopes into a new durable pack, whether or not they are stored already,
+    /// and makes that pack their indexed location. Returns the pack id and its bytes.
+    ///
+    /// Like compaction, this may exceed `max_bytes` until superseded packs are removed.
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly` if failed; backend I/O errors (which trip the sticky latch).
+    pub fn stage_copies(&self, envelopes: &[Vec<u8>]) -> Result<(u64, Vec<u8>)> {
+        let pack_id = self.take_pack_id()?;
+        let (bytes, idx) = self.build_pack(pack_id, envelopes)?;
+        self.write_and_index_pack(pack_id, &bytes, idx)?;
+        Ok((pack_id, bytes))
+    }
+
+    /// Reserves the next pack id, so that concurrent flushes never collide with it.
+    fn take_pack_id(&self) -> Result<u64> {
+        let mut st = self.lock()?;
+        if st.failed {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "local tier has failed (INV-2)",
+            ));
+        }
+        let id = st.next_pack_id;
+        st.next_pack_id = id
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
+        Ok(id)
+    }
+
+    fn build_pack(&self, pack_id: u64, envelopes: &[Vec<u8>]) -> Result<(Vec<u8>, PackIndex)> {
+        let mut builder = PackBuilder::new(self.dataset_id, pack_id);
+        for env in envelopes {
+            builder.push(env)?;
+        }
+        builder.finish()
+    }
+
+    /// Makes a pack durable, then points the index at it.
+    fn write_and_index_pack(&self, pack_id: u64, bytes: &[u8], idx: PackIndex) -> Result<()> {
         if let Err(e) = self
             .backend
-            .write_pack(new_pack_id, &bytes)
-            .and_then(|()| self.backend.sync_pack(new_pack_id))
+            .write_pack(pack_id, bytes)
+            .and_then(|()| self.backend.sync_pack(pack_id))
             .and_then(|()| self.backend.sync_dir())
         {
-            let mut st = self.lock()?;
-            st.failed = true;
+            self.lock()?.failed = true;
             return Err(e);
         }
-
-        let live_count = idx.len();
+        let len = bytes.len() as u64;
         let mut st = self.lock()?;
-        st.sealed_bytes = st.sealed_bytes.saturating_add(new_len);
-        st.pack_ids.push(new_pack_id);
-        st.pack_sizes.insert(new_pack_id, new_len);
-        st.next_pack_id = st.next_pack_id.max(next_pack_id);
+        st.sealed_bytes = st.sealed_bytes.saturating_add(len);
+        st.pack_ids.push(pack_id);
+        st.pack_sizes.insert(pack_id, len);
         let mut summary = Vec::with_capacity(idx.len());
         for (addr, span) in idx {
             summary.push((addr, span.offset, span.length));
             st.chunks.insert(
                 addr,
                 LocatedChunk {
-                    pack_id: new_pack_id,
+                    pack_id,
                     offset: span.offset,
                     length: span.length,
                 },
             );
         }
-        st.pack_chunks.insert(new_pack_id, summary);
-        Ok(Some(CompactedLocalPack {
-            new_pack_id,
-            byte_len: new_len,
-            source_pack_ids: source_pack_ids.to_vec(),
-            live_chunks: live_count,
-        }))
+        st.pack_chunks.insert(pack_id, summary);
+        Ok(())
     }
 
     /// Removes sealed local packs and rebuilds `chunks` from surviving packs so shared chunk

@@ -39,7 +39,7 @@ use super::{
     MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply, perm, poisoned,
 };
 use crate::crypto::DatasetCrypto;
-use crate::data::{DataStore, MAX_IO};
+use crate::data::{DataStore, MAX_IO, RemoteDrain};
 use crate::record::{
     self, CreateAclKind, CreateWithAcl, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry,
     OrphanUnlink, Record, Removal, Rename, Replaced, Setattr, SetattrAcl, Unlink, Write,
@@ -2041,10 +2041,16 @@ where
         self.sync()?;
         self.run_checkpoint(true)?;
         let target = self.carved_lsn()?;
-        let packs = self.inner.data.drain_remote()?;
+        let RemoteDrain { packs, incomplete } = self.inner.data.drain_remote()?;
         let current_drained = self.drained_lsn()?;
+        // What was uploaded is recorded either way; `W` moves only if nothing is missing (INV-5).
+        let target = if incomplete.is_some() {
+            current_drained
+        } else {
+            target
+        };
         if packs.is_empty() && target <= current_drained {
-            return Ok(current_drained);
+            return incomplete.map_or(Ok(current_drained), Err);
         }
         {
             let lock = self.begin()?;
@@ -2058,6 +2064,9 @@ where
         }
         self.make_durable()?;
         self.run_checkpoint(true)?;
+        if let Some(e) = incomplete {
+            return Err(e);
+        }
         self.drained_lsn()
     }
 }
