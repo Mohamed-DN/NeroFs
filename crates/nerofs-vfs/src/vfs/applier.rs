@@ -23,6 +23,7 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::MetadataEngine;
 
 use super::apply::{apply_batch, checkpoint};
+use super::snapshot::cleanup_once;
 use super::{ApplierState, FailureCause, Inner, poisoned};
 use crate::data::DataStore;
 
@@ -155,6 +156,10 @@ where
         total += n;
     }
     maybe_checkpoint(inner, &mut st);
+    // One bounded step per round, so records never wait long behind the cleanup.
+    if !inner.failures.any() {
+        cleanup_once(inner, &mut st)?;
+    }
     Ok(total)
 }
 

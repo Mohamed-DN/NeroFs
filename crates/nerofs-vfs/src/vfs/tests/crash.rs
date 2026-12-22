@@ -67,7 +67,7 @@ fn crashed() -> Error {
 }
 
 impl Countdown {
-    fn tick(&self, io: Io) -> Result<()> {
+    pub(crate) fn tick(&self, io: Io) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         if s.fired {
             return Err(crashed());
@@ -115,8 +115,8 @@ impl Countdown {
 /// `SimDir` behind the countdown.
 #[derive(Debug, Clone)]
 pub(crate) struct CrashDir {
-    inner: SimDir,
-    cd: Arc<Countdown>,
+    pub(crate) inner: SimDir,
+    pub(crate) cd: Arc<Countdown>,
 }
 
 pub(crate) struct CrashFile {
@@ -209,6 +209,17 @@ pub(crate) struct CrashEngine {
     pub(crate) fail_next_commit: AtomicBool,
     /// One-shot panic inside the next commit (R-1.5-23 injection).
     pub(crate) panic_next_commit: AtomicBool,
+}
+
+impl CrashEngine {
+    pub(crate) fn new(inner: MemEngine, cd: Arc<Countdown>) -> Self {
+        Self {
+            inner,
+            cd,
+            fail_next_commit: AtomicBool::new(false),
+            panic_next_commit: AtomicBool::new(false),
+        }
+    }
 }
 
 pub(crate) struct CrashWrite<'a> {
@@ -349,12 +360,7 @@ impl Stack {
         Self {
             dir: SimDir::new(),
             data: SimData::new(),
-            engine: Arc::new(CrashEngine {
-                inner: MemEngine::new(),
-                cd: Arc::clone(&cd),
-                fail_next_commit: AtomicBool::new(false),
-                panic_next_commit: AtomicBool::new(false),
-            }),
+            engine: Arc::new(CrashEngine::new(MemEngine::new(), Arc::clone(&cd))),
             cd,
             clock: clock(),
         }
@@ -388,12 +394,7 @@ impl Stack {
     pub(crate) fn crash(&mut self, power: bool, rng: &mut SeededRng) {
         let engine = self.engine.inner.crash(rng).unwrap();
         self.crash_keep_engine(power, power, rng);
-        self.engine = Arc::new(CrashEngine {
-            inner: engine,
-            cd: Arc::clone(&self.cd),
-            fail_next_commit: AtomicBool::new(false),
-            panic_next_commit: AtomicBool::new(false),
-        });
+        self.engine = Arc::new(CrashEngine::new(engine, Arc::clone(&self.cd)));
     }
 
     /// Crashes the journal and the data plane; the engine keeps its newest commit (a kept lazy

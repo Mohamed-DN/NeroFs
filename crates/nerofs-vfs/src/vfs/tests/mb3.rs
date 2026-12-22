@@ -1417,6 +1417,7 @@ fn applying_every_record_twice_changes_nothing() {
     use std::ops::Bound;
 
     use nerofs_core::id::Lsn;
+    use nerofs_metadata::cow::{CowTxn, SnapshotSet};
     use nerofs_metadata::engine::ReadTxn;
     use nerofs_metadata::mem::MemEngine;
 
@@ -1461,7 +1462,7 @@ fn applying_every_record_twice_changes_nothing() {
         };
         let mut states = Vec::new();
         for _pass in 0..2 {
-            let mut w = engine.write().unwrap();
+            let mut w = CowTxn::new(engine.write().unwrap(), SnapshotSet::default());
             for r in &records {
                 apply_engine(&mut w, r, None).unwrap();
                 apply_data(&data, r, |_| ApplyMode::Recovery).unwrap();

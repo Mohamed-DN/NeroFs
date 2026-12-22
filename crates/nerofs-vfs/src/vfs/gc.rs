@@ -18,6 +18,7 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::cow::for_each_preserved;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{PREFIX_MANIFEST, parse_manifest_key};
+use nerofs_metadata::snapshot::HoldMode;
 use nerofs_storage::object::gc::{GcCandidate, GcHolds, GcPolicy, GcReport, PurgeReport};
 
 use super::{Vfs, poisoned};
@@ -58,6 +59,7 @@ where
         // Hold `mutation` across flush/checkpoint/mark/compact/sweep/log so concurrent writers
         // cannot allocate, re-reference, or seal chunks against a stale `mark_set` (G2 Critical #1).
         // Lock order: drain_lock -> remote_op_lock -> mutation -> overlay -> applier -> ObjectData -> LocalTier.
+        self.finish_snapshot_cleanup()?;
         let mut_guard = self.begin()?;
 
         self.inner.failures.check_mutable()?;
@@ -68,6 +70,8 @@ where
         // Flush and carve all durable writes into committed manifests before computing mark set.
         self.sync()?;
         self.run_checkpoint(true)?;
+        // Again, for snapshots deleted since; none can be deleted while the lock is held.
+        self.finish_snapshot_cleanup()?;
 
         let mut report = GcReport::default();
         let now = self.inner.clock.monotonic();
@@ -347,9 +351,20 @@ where
     ///
     /// # Errors
     ///
+    /// `NotPermitted` while a snapshot has a hold;
     /// `Unavailable` if the remote tier is offline (local state stays intact); I/O or engine
     /// errors from subsequent purge steps.
     pub fn purge(mut self) -> Result<PurgeReport> {
+        if self
+            .list_snapshots()?
+            .iter()
+            .any(|s| s.hold_mode != HoldMode::None)
+        {
+            return Err(Error::new(
+                ErrorKind::NotPermitted,
+                "a snapshot of this dataset has a hold; the dataset cannot be purged",
+            ));
+        }
         self.stop_thread();
         let remote_objects_deleted = {
             let remote = self.inner.data.remote_bridge();

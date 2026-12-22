@@ -13,19 +13,26 @@ use std::sync::atomic::Ordering;
 use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
+use nerofs_metadata::cow::{CowTxn, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
     FileType, FormatRecord, INCOMPAT_ACL, INCOMPAT_CASEFOLD_INDEX, InodeRecord, PREFIX_COOKIE,
     ProfileRecord, RemotePackMeta, UNICODE_CASEFOLD_VERSION, acl_key, all_casefold_range,
-    alloc_key, carved_key, casefold_key, checkpoint_key, cookie_key, decode_drained_lsn,
-    decode_limit, drained_key, encode_carved_lsn, encode_data_lsn, encrypted_casefold_key,
-    fold_name_bytes, format_key, manifest_key, open_meta_value, orphan_key, parse_cookie_key,
-    profile_key, remote_pack_key, seal_domain_name, xattr_range,
+    alloc_key, carved_key, casefold_key, checkpoint_key, cookie_key, decode_carved_lsn,
+    decode_data_lsn, decode_drained_lsn, decode_limit, drained_key, encode_carved_lsn,
+    encode_data_lsn, encrypted_casefold_key, fold_name_bytes, format_key, manifest_key,
+    open_meta_value, orphan_key, parse_cookie_key, profile_key, remote_pack_key, seal_domain_name,
+    xattr_range,
 };
+use nerofs_metadata::snapshot::{HoldMode, RO_COMPAT_SNAPSHOTS, SnapshotRecord, SnapshotState};
 
 use super::overlay::{
     DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_casefold_entry,
     get_dirent, get_inode,
+};
+use super::snapshot::{
+    MAX_LIVE_SNAPSHOTS, load_snapshot_records, load_snapshot_set, read_snapshot_global,
+    read_snapshot_record,
 };
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
@@ -121,6 +128,75 @@ fn require_links(stored: &InodeRecord, survivor: Option<&InodeRecord>, what: &st
     }
 }
 
+/// Every record before `lsn` is in the engine, on the data plane and in the manifests: the cursors
+/// `K` and `V` both are `lsn - 1`. A record with this condition is applied against the same state
+/// when it is logged and when it is replayed (`WP-2.5c` §3).
+fn require_checkpointed<R: ReadTxn>(r: &R, lsn: Lsn, what: &str) -> Result<()> {
+    let checkpoint = r
+        .get(&checkpoint_key())?
+        .map(|v| decode_data_lsn(&v))
+        .transpose()?;
+    let carved = r
+        .get(&carved_key())?
+        .map(|v| decode_carved_lsn(&v))
+        .transpose()?;
+    let before = lsn.get().checked_sub(1).map(Lsn::new);
+    require(
+        before.is_some() && checkpoint == before && carved == before,
+        what,
+    )
+}
+
+/// The record of a snapshot in state `Live`.
+fn require_live_snapshot<R: ReadTxn>(
+    r: &R,
+    id: u64,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<SnapshotRecord> {
+    read_snapshot_record(r, id, crypto)?
+        .filter(|s| s.state == SnapshotState::Live)
+        .ok_or_else(|| violated("snapshot is missing or being deleted"))
+}
+
+/// Looks at journaled state only. How far the cleanup of deleted snapshots got is not journaled, so
+/// a rule that counted those could pass when logged and fail at replay.
+fn check_snapshot_create<R: ReadTxn>(
+    r: &R,
+    s: &SnapshotRecord,
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    require(
+        s.snapshot_id == lsn.get(),
+        "SNAPSHOT_CREATE id is not its LSN",
+    )?;
+    require_checkpointed(r, lsn, "SNAPSHOT_CREATE is not right after a checkpoint")?;
+    let limit = r.get(&alloc_key())?.map(|v| decode_limit(&v)).transpose()?;
+    require(
+        limit.is_some_and(|l| s.alloc_next <= l),
+        "SNAPSHOT_CREATE allocator position above the reservation limit",
+    )?;
+    require(
+        read_snapshot_global(r, crypto)?.restoring_id.is_none(),
+        "SNAPSHOT_CREATE during a restore",
+    )?;
+    let mut live = 0usize;
+    for other in load_snapshot_records(r, crypto)? {
+        require(
+            other.snapshot_id < s.snapshot_id && other.alloc_next <= s.alloc_next,
+            "SNAPSHOT_CREATE is older than a stored snapshot",
+        )?;
+        if other.state == SnapshotState::Live {
+            live += 1;
+            require(
+                other.name != s.name && other.created.secs() != s.created.secs(),
+                "SNAPSHOT_CREATE name or time is already used",
+            )?;
+        }
+    }
+    require(live < MAX_LIVE_SNAPSHOTS, "SNAPSHOT_CREATE above the limit")
+}
+
 /// The inode of an ACL record exists with the type, domain and epoch of its post-image.
 fn require_same_inode<R: ReadTxn>(
     r: &R,
@@ -202,10 +278,56 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 "SET_PROFILE alters immutable format record fields",
             )?;
             require(
+                load_snapshot_set(r, crypto)?.live_count() == 0,
+                "SET_PROFILE while a snapshot exists",
+            )?;
+            require(
                 format.has_casefold() == profile.uses_casefold()
                     && *unicode_version == UNICODE_CASEFOLD_VERSION,
                 "SET_PROFILE format flag or Unicode version mismatch",
             )
+        }
+        Record::SnapshotCreate(s) => check_snapshot_create(r, s, lsn, crypto),
+        Record::SnapshotDelete(s) => {
+            let stored = require_live_snapshot(r, s.snapshot_id, crypto)?;
+            require(
+                stored.hold_mode == HoldMode::None
+                    && *s
+                        == SnapshotRecord {
+                            state: SnapshotState::Deleting,
+                            ..stored
+                        },
+                "SNAPSHOT_DELETE of a held snapshot or with other changes",
+            )?;
+            require(
+                read_snapshot_global(r, crypto)?.restoring_id.is_none(),
+                "SNAPSHOT_DELETE during a restore",
+            )
+        }
+        Record::SnapshotSeal(e) => {
+            let stored = require_live_snapshot(r, e.record.snapshot_id, crypto)?;
+            require(
+                stored.sealed.is_none()
+                    && e.record
+                        == SnapshotRecord {
+                            sealed: e.record.sealed,
+                            ..stored
+                        },
+                "SNAPSHOT_SEAL of a sealed snapshot or with other changes",
+            )
+        }
+        Record::SnapshotRestore {
+            snapshot_id,
+            new_restore_epoch,
+        } => {
+            require_live_snapshot(r, *snapshot_id, crypto)?;
+            let global = read_snapshot_global(r, crypto)?;
+            require(
+                global.restoring_id.is_none()
+                    && global.restore_epoch.checked_add(1) == Some(*new_restore_epoch),
+                "SNAPSHOT_RESTORE during a restore or with a wrong epoch",
+            )?;
+            require_checkpointed(r, lsn, "SNAPSHOT_RESTORE is not right after a checkpoint")
         }
         Record::Alloc { limit } => {
             let current = r
@@ -686,7 +808,7 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
 }
 
 /// Deletes every extended attribute row (`X ‖ ino ‖ *`) inside the current write transaction.
-fn apply_delete_all_xattrs<W: WriteTxn>(w: &mut W, ino: InodeId) -> Result<()> {
+fn apply_delete_all_xattrs<W: WriteTxn>(w: &mut CowTxn<W>, ino: InodeId) -> Result<()> {
     let (start, end) = xattr_range(ino);
     let s = match &start {
         Bound::Included(v) => Bound::Included(v.as_slice()),
@@ -713,7 +835,7 @@ fn apply_delete_all_xattrs<W: WriteTxn>(w: &mut W, ino: InodeId) -> Result<()> {
 /// Clears (and optionally rebuilds) the casefold index `C` inside the current write transaction
 /// using bounded 1024-row batches (`WP-2.4b`, `PC-14`).
 fn apply_rebuild_casefold_index<W: WriteTxn>(
-    w: &mut W,
+    w: &mut CowTxn<W>,
     enable: bool,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
@@ -790,7 +912,7 @@ fn apply_rebuild_casefold_index<W: WriteTxn>(
 }
 
 /// Applies precomputed KV mutations into `w`.
-pub(crate) fn apply_kvs<W: WriteTxn>(w: &mut W, kvs: &[super::overlay::Kv]) -> Result<()> {
+fn apply_kvs<W: WriteTxn>(w: &mut CowTxn<W>, kvs: &[super::overlay::Kv]) -> Result<()> {
     for (k, v) in kvs {
         match v {
             Some(v) => w.put(k, v)?,
@@ -802,7 +924,7 @@ pub(crate) fn apply_kvs<W: WriteTxn>(w: &mut W, kvs: &[super::overlay::Kv]) -> R
 
 /// Marks the dataset as one with ACLs, in the transaction that stores one: a binary that does not
 /// know [`INCOMPAT_ACL`] would enforce the mode instead (TM-PE-07). The bit is never cleared.
-fn mark_acl_feature<W: WriteTxn>(w: &mut W) -> Result<()> {
+fn mark_acl_feature<W: WriteTxn>(w: &mut CowTxn<W>) -> Result<()> {
     let raw = w
         .get(&format_key())?
         .ok_or_else(|| violated("ACL on an uninitialised dataset"))?;
@@ -814,13 +936,38 @@ fn mark_acl_feature<W: WriteTxn>(w: &mut W) -> Result<()> {
     Ok(())
 }
 
+/// After the rows of a snapshot record are in `w`: marks the dataset as one with snapshots, so that a
+/// binary that would not preserve rows opens it read-only (the bit is never cleared), and gives `w`
+/// the new snapshot list before anything else changes.
+fn after_snapshot_record<W: WriteTxn>(
+    w: &mut CowTxn<W>,
+    rec: &Record,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    if matches!(rec, Record::SnapshotCreate(_)) {
+        let raw = w
+            .get(&format_key())?
+            .ok_or_else(|| violated("snapshot of an uninitialised dataset"))?;
+        let mut format = FormatRecord::decode(&raw)?;
+        if format.stamp.ro_compat & RO_COMPAT_SNAPSHOTS == 0 {
+            format.stamp.ro_compat |= RO_COMPAT_SNAPSHOTS;
+            w.put(&format_key(), &format.encode())?;
+        }
+    }
+    if matches!(rec, Record::SnapshotCreate(_) | Record::SnapshotDelete(_)) {
+        let set = load_snapshot_set(w, crypto)?;
+        w.set_snapshots(set);
+    }
+    Ok(())
+}
+
 /// Puts and deletes the engine effects of `rec` in order.
 ///
 /// # Errors
 ///
 /// Engine errors.
 pub(crate) fn apply_engine<W: WriteTxn>(
-    w: &mut W,
+    w: &mut CowTxn<W>,
     rec: &Record,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
@@ -841,7 +988,7 @@ pub(crate) fn apply_engine<W: WriteTxn>(
             }
         }
     }
-    Ok(())
+    after_snapshot_record(w, rec, crypto)
 }
 
 /// Applies the data effects of `rec` in order; `mode` decides `Steady` or `Recovery` per id.
@@ -902,10 +1049,11 @@ where
             ));
         }
     }
-    let mut w = inner
+    let w = inner
         .engine
         .write()
         .map_err(|e| fail(FailureCause::Engine, e))?;
+    let mut w = CowTxn::new(w, st.snapshots.clone());
     for p in batch {
         check_preconditions(&w, &p.record, p.lsn, inner.crypto.as_deref()).map_err(|e| {
             let cause = if e.kind() == ErrorKind::Corrupt {
@@ -932,6 +1080,8 @@ where
             }
         }
         apply_kvs(&mut w, &p.kvs).map_err(|e| fail(FailureCause::Engine, e))?;
+        after_snapshot_record(&mut w, &p.record, inner.crypto.as_deref())
+            .map_err(|e| fail(FailureCause::Engine, e))?;
     }
     // PERF (1.7): data effects run one call at a time; writes to the same file could be
     // coalesced per batch.
@@ -941,8 +1091,10 @@ where
     }
     w.set_applied_lsn(last)
         .map_err(|e| fail(FailureCause::Engine, e))?;
+    let snapshots = w.snapshots().clone();
     w.commit(Commit::Lazy)
         .map_err(|e| fail(FailureCause::Engine, e))?;
+    st.snapshots = snapshots;
     st.applied = last;
     let mut committed_packs = Vec::new();
     for p in batch {
@@ -1007,7 +1159,7 @@ where
         .data
         .sync_dirty()
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
-    write_checkpoint_with_carve(&*inner.engine, &*inner.data, c)
+    write_checkpoint_with_carve(&*inner.engine, &*inner.data, c, st.snapshots.clone())
         .map_err(|e| fail(FailureCause::Engine, e))?;
     st.checkpoint = c;
     st.carved = c;
@@ -1029,7 +1181,8 @@ where
 }
 
 /// Step 2 of the checkpoint: atomically commits `K = c`, any object-plane manifest updates (`M`),
-/// and (when `data.uses_carve_cursor()`) `V = c` with [`Commit::Checkpoint`] (`INV-5`).
+/// and (when `data.uses_carve_cursor()`) `V = c` with [`Commit::Checkpoint`] (`INV-5`). `snapshots`
+/// are those stored in the engine: they keep the manifests this replaces.
 ///
 /// # Errors
 ///
@@ -1038,9 +1191,10 @@ pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Siz
     engine: &E,
     data: &S,
     c: Lsn,
+    snapshots: SnapshotSet,
 ) -> Result<()> {
     let manifest_updates = data.take_manifest_updates()?;
-    let mut w = engine.write()?;
+    let mut w = CowTxn::new(engine.write()?, snapshots);
     w.put(&checkpoint_key(), &encode_data_lsn(c))?;
     for (ino, val) in manifest_updates {
         let key = manifest_key(ino, 0);

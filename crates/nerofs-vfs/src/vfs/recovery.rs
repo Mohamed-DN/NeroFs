@@ -52,6 +52,7 @@ use nerofs_core::time::Clock;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
+use nerofs_metadata::cow::CowTxn;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
     FileType, FormatRecord, InodeRecord, Mode, PREFIX_COOKIE, PREFIX_MANIFEST, PREFIX_REMOTE_PACK,
@@ -68,6 +69,8 @@ use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
     record_kvs,
 };
+use super::restore::finish_restore;
+use super::snapshot::{load_snapshot_set, read_snapshot_global};
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
     VfsOptions, applier,
@@ -289,6 +292,23 @@ fn rebuild_casefold_kvs<R: ReadTxn>(
     Ok(out)
 }
 
+fn load_manifests_from_engine<E: MetadataEngine, S: DataStore>(engine: &E, data: &S) -> Result<()> {
+    let rows = engine.read()?.range(
+        Bound::Included(&[PREFIX_MANIFEST][..]),
+        Bound::Excluded(&[PREFIX_MANIFEST + 1][..]),
+        usize::MAX,
+    )?;
+    let mut manifests = Vec::with_capacity(rows.len());
+    for (k, v) in rows {
+        let (ino, offset) = crate::data_object::decode_manifest_kv_key(&k)?;
+        if offset != 0 {
+            return Err(corrupt("multi-segment manifests are not yet supported"));
+        }
+        manifests.push((ino, v));
+    }
+    data.load_manifests(manifests)
+}
+
 fn load_remote_packs_from_engine<E: MetadataEngine, S: DataStore>(
     engine: &E,
     data: &S,
@@ -391,6 +411,16 @@ fn next(lsn: Lsn) -> Lsn {
     Lsn::new(lsn.get().saturating_add(1))
 }
 
+/// A write transaction that preserves rows for the snapshots stored in it.
+fn cow_write<'a, E: MetadataEngine>(
+    engine: &'a E,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<CowTxn<E::Write<'a>>> {
+    let w = engine.write()?;
+    let snapshots = load_snapshot_set(&w, crypto)?;
+    Ok(CowTxn::new(w, snapshots))
+}
+
 /// Pass 2 (§5 step 6); returns whether the engine now holds a schema stamp.
 fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     engine: &E,
@@ -402,7 +432,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     crypto: Option<&DatasetCrypto>,
 ) -> Result<bool> {
     let mut initialised = start.access.is_some();
-    let mut txn: Option<E::Write<'_>> = None;
+    let mut txn: Option<CowTxn<E::Write<'_>>> = None;
     let mut in_txn = 0usize;
     let replay_floor = start.checkpoint.min(start.carved);
     for rec in journal.replay(next(replay_floor))? {
@@ -431,7 +461,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
         } else {
             let mut w = match txn.take() {
                 Some(w) => w,
-                None => engine.write()?,
+                None => cow_write(engine, crypto)?,
             };
             // As in the applier: a record that violates a precondition never reaches the host
             // (Minor-5).
@@ -508,7 +538,7 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
             let rec = Record::ReclaimOrphan { id };
             let (kind, payload) = record::encode(&rec, crypto)?;
             let lsn = journal.append(kind, &payload, Durability::LocalDurable)?;
-            let mut w = engine.write()?;
+            let mut w = cow_write(engine, crypto)?;
             check_preconditions(&w, &rec, lsn, crypto)?;
             apply_data(data, &rec, |_| ApplyMode::Recovery)?;
             apply_engine(&mut w, &rec, crypto)?;
@@ -572,7 +602,7 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
     };
     let (kind, payload) = record::encode(&init, crypto)?;
     let lsn = journal.append(kind, &payload, Durability::LocalDurable)?;
-    let mut w = engine.write()?;
+    let mut w = cow_write(engine, crypto)?;
     check_preconditions(&w, &init, Lsn::new(1), crypto)?;
     apply_engine(&mut w, &init, crypto)?;
     w.set_applied_lsn(lsn)?;
@@ -586,7 +616,7 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
         };
         let (sk, spayload) = record::encode(&sp, crypto)?;
         let slsn = journal.append(sk, &spayload, Durability::LocalDurable)?;
-        let mut sw = engine.write()?;
+        let mut sw = cow_write(engine, crypto)?;
         check_preconditions(&sw, &sp, slsn, crypto)?;
         apply_engine(&mut sw, &sp, crypto)?;
         sw.set_applied_lsn(slsn)?;
@@ -726,20 +756,7 @@ where
             )));
         }
         if data.uses_carve_cursor() {
-            let rows = engine.read()?.range(
-                Bound::Included(&[PREFIX_MANIFEST][..]),
-                Bound::Excluded(&[PREFIX_MANIFEST + 1][..]),
-                usize::MAX,
-            )?;
-            let mut manifests = Vec::with_capacity(rows.len());
-            for (k, v) in rows {
-                let (ino, offset) = crate::data_object::decode_manifest_kv_key(&k)?;
-                if offset != 0 {
-                    return Err(corrupt("multi-segment manifests are not yet supported"));
-                }
-                manifests.push((ino, v));
-            }
-            data.load_manifests(manifests)?;
+            load_manifests_from_engine(&*engine, &*data)?;
             load_remote_packs_from_engine(&*engine, &*data, crypto.as_deref())?;
         }
         if start.access == Some(Access::ReadOnly) {
@@ -815,6 +832,12 @@ where
                 "dataset root owner/mode already initialized; configured values ignored"
             );
         }
+        // A restore that was interrupted comes first: until it is done the rows are a mix of two
+        // states, and the manifests loaded above may be those from before it (WP-2.5c §7).
+        if finish_restore(&*engine, crypto.as_deref())? {
+            tracing::warn!("completed a snapshot restore that was interrupted");
+            load_manifests_from_engine(&*engine, &*data)?;
+        }
         // Reclaim any surviving open-unlinked orphans (`Z ‖ ino`, `PC-7`, `WP-2.4a`).
         reclaim_orphans(&*engine, &mut journal, &*data, crypto.as_deref())?;
         let last = journal.last_lsn();
@@ -837,9 +860,16 @@ where
                 "drained LSN {drained} is above journal end {last}"
             )));
         }
+        let (snapshots, restore_epoch) = {
+            let r = engine.read()?;
+            (
+                load_snapshot_set(&r, crypto.as_deref())?,
+                read_snapshot_global(&r, crypto.as_deref())?.restore_epoch,
+            )
+        };
         if start.checkpoint != last || start.carved != last {
             data.sync_dirty()?;
-            write_checkpoint_with_carve(&*engine, &*data, last)?;
+            write_checkpoint_with_carve(&*engine, &*data, last, snapshots.clone())?;
             let retire_floor = if options.retain_journal_until_drained {
                 last.min(drained)
             } else {
@@ -876,6 +906,7 @@ where
             crypto,
             mutation: Mutex::new(Alloc { next: limit, limit }),
             boot,
+            restore_epoch,
             overlay: RwLock::new(Overlay::default()),
             pending_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
@@ -887,6 +918,8 @@ where
                 drained,
                 bytes_since_checkpoint: 0,
                 last_checkpoint: clock.monotonic(),
+                snapshots,
+                cleanup_uncommitted: false,
             }),
             drain_lock: Mutex::new(()),
             gc_tracker: Mutex::new(GcTracker::new()),
@@ -938,6 +971,23 @@ where
         start_profile: SemanticProfile,
     ) -> Result<Self> {
         let crypto = options.crypto.clone();
+        let restore_pending = || {
+            Error::new(
+                ErrorKind::Unavailable,
+                "a snapshot restore was interrupted; open the dataset writable to complete it",
+            )
+        };
+        let (snapshots, restore_epoch) = {
+            let r = engine.read()?;
+            let global = read_snapshot_global(&r, crypto.as_deref())?;
+            if global.restoring_id.is_some() {
+                return Err(restore_pending());
+            }
+            (
+                load_snapshot_set(&r, crypto.as_deref())?,
+                global.restore_epoch,
+            )
+        };
         let mut overlay = Overlay::default();
         let replay_floor = start.checkpoint.min(start.carved);
         let mut active_profile = start_profile;
@@ -945,6 +995,9 @@ where
         for rec in journal.replay(next(replay_floor))? {
             let rec = rec?;
             let record = record::decode(rec.kind, &rec.payload, crypto.as_deref())?;
+            if rec.lsn > start.applied && matches!(record, Record::SnapshotRestore { .. }) {
+                return Err(restore_pending());
+            }
             let bytes = charged(&record, rec.payload.len());
             // Engine already holds all KV state up to `start.applied`; only keep data ops for
             // `(replay_floor, applied]` so earlier records (e.g. an older SetProfile) cannot
@@ -1004,6 +1057,7 @@ where
             crypto,
             mutation: Mutex::new(Alloc { next: 0, limit: 0 }),
             boot,
+            restore_epoch,
             overlay: RwLock::new(overlay),
             pending_bytes: AtomicU64::new(pending),
             last_lsn: AtomicU64::new(last.get()),
@@ -1015,6 +1069,8 @@ where
                 drained: start.drained,
                 bytes_since_checkpoint: 0,
                 last_checkpoint: clock.monotonic(),
+                snapshots,
+                cleanup_uncommitted: false,
             }),
             drain_lock: Mutex::new(()),
             gc_tracker: Mutex::new(GcTracker::new()),

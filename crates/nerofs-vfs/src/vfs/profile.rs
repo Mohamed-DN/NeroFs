@@ -94,17 +94,14 @@ where
             )?;
             validate_name(name, NameUse::Lookup)?;
             if name == b"." {
-                return Ok(Attr::new(dir, &d));
+                return Ok(self.attr(dir, &d));
             }
             if name == b".." {
                 let parent = d.parent.unwrap_or(dir);
-                return Ok(Attr::new(parent, &named_inode(v, parent, crypto)?));
+                return Ok(self.attr(parent, &named_inode(v, parent, crypto)?));
             }
             if let Some(dirent) = get_dirent(v, dir, d.domain_id, d.key_epoch, name, crypto)? {
-                return Ok(Attr::new(
-                    dirent.child,
-                    &named_inode(v, dirent.child, crypto)?,
-                ));
+                return Ok(self.attr(dirent.child, &named_inode(v, dirent.child, crypto)?));
             }
             // Non-UTF-8 cannot match any casefold entry -> NotFound (PC-10, PC-15).
             let Ok(target_fold) = fold_name_bytes(name) else {
@@ -150,7 +147,7 @@ where
                 }
             }
             let child = matched.ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
-            Ok(Attr::new(child, &named_inode(v, child, crypto)?))
+            Ok(self.attr(child, &named_inode(v, child, crypto)?))
         })
     }
 
@@ -294,12 +291,21 @@ where
     ///
     /// # Errors
     ///
-    /// `ReadOnly`, `AlreadyExists` (collisions), `InvalidArgument` (illegal names), or I/O errors.
+    /// `ReadOnly`, `AlreadyExists` (collisions), `InvalidArgument` (illegal names, or a snapshot
+    /// exists), or I/O errors.
     pub fn switch_profile(&self, target: SemanticProfile) -> Result<()> {
         let lock = self.begin()?;
         let from = self.profile();
         if from == target {
             return Ok(());
+        }
+        // A snapshot needs the casefold index as it was, so it would show wrong names.
+        if !self.list_snapshots()?.is_empty() {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "cannot switch profile while the dataset has snapshots, or deleted ones that are still \
+                 being cleaned up",
+            ));
         }
         // Flush and apply pending overlay records under the mutation lock before rebuilding
         // index C inside the write txn (I-2; lock order is acyclic: applier never locks mutation).

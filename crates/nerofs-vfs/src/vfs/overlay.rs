@@ -31,8 +31,9 @@ use nerofs_metadata::schema::{
     encrypted_dirent_key, encrypted_xattr_key, fold_name_bytes, format_key, inode_key,
     open_domain_name, open_domain_symlink, open_meta_value, orphan_key, profile_key,
     remote_pack_key, seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
-    xattr_key,
+    snapshot_key, xattr_key,
 };
+use nerofs_metadata::snapshot::{snapshot_domain_key, snapshot_global_key};
 
 use crate::crypto::DatasetCrypto;
 use crate::record::{self, CreateAclKind, EngineEffect, Record};
@@ -113,7 +114,11 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
         | Record::SetattrAcl(_)
         | Record::CreateWithAcl(_)
         | Record::RemoteCommit(_)
-        | Record::RemoteGc(_) => Vec::new(),
+        | Record::RemoteGc(_)
+        | Record::SnapshotCreate(_)
+        | Record::SnapshotDelete(_)
+        | Record::SnapshotRestore { .. }
+        | Record::SnapshotSeal(_) => Vec::new(),
     }
 }
 
@@ -125,6 +130,33 @@ pub(crate) fn engine_effects(r: &Record) -> Vec<EngineEffect> {
         _ => record::effects(r).engine,
     }
 }
+
+/// The stored form of a dataset-level metadata value: sealed for `key` on an encrypted dataset.
+pub(crate) fn seal_value(
+    crypto: Option<&DatasetCrypto>,
+    key: &[u8],
+    plain: Vec<u8>,
+) -> Result<Vec<u8>> {
+    match crypto {
+        Some(c) => {
+            c.with_rng(|rng| seal_meta_value(c.dataset_subkeys(), c.dataset_id(), key, &plain, rng))
+        }
+        None => Ok(plain),
+    }
+}
+
+/// The reverse of [`seal_value`].
+pub(crate) fn open_value(
+    crypto: Option<&DatasetCrypto>,
+    key: &[u8],
+    stored: Vec<u8>,
+) -> Result<Vec<u8>> {
+    match crypto {
+        Some(c) => open_meta_value(c.dataset_subkeys(), c.dataset_id(), key, &stored),
+        None => Ok(stored),
+    }
+}
+
 /// One engine key with its new value (`None` = delete).
 pub(crate) type Kv = (Vec<u8>, Option<Vec<u8>>);
 
@@ -180,6 +212,21 @@ pub(crate) fn effect_kvs(
             } else {
                 encoded
             };
+            vec![(key, Some(val))]
+        }
+        EngineEffect::PutSnapshot(rec) => {
+            let key = snapshot_key(rec.snapshot_id);
+            let val = seal_value(crypto, &key, rec.encode()?)?;
+            vec![(key, Some(val))]
+        }
+        EngineEffect::PutSnapshotGlobal(state) => {
+            let key = snapshot_global_key();
+            let val = seal_value(crypto, &key, state.encode().to_vec())?;
+            vec![(key, Some(val))]
+        }
+        EngineEffect::PutSnapshotDomain(id, domain, root) => {
+            let key = snapshot_domain_key(*id, *domain);
+            let val = seal_value(crypto, &key, root.encode().to_vec())?;
             vec![(key, Some(val))]
         }
         EngineEffect::DeleteRemotePack(pack_id) => vec![(remote_pack_key(*pack_id), None)],
