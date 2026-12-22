@@ -167,10 +167,13 @@ def classify(tap, known, listing):
                 if cause == "UNEXPLAINED":
                     bad += 1
                 if listing or cause == "UNEXPLAINED":
-                    print(
-                        f"{variant} {name} {c.number} [{cause}] {NAME.sub('*', c.tried)}"
-                        f" | expected {c.expected} | got {c.got}"
-                    )
+                    line = f"{variant} {name} {c.number} [{cause}] {NAME.sub('*', c.tried)}"
+                    line += f" | expected {c.expected} | got {c.got}"
+                    for label, run in (("kernel", control), ("refusing", refusing)):
+                        there = next((x for x in run or [] if x.number == c.number), None)
+                        if there:
+                            line += f" | {label} {'passed' if there.passed else 'got ' + there.got}"
+                    print(line)
             for number in sorted(expected - seen):
                 print(f"{variant} {name} {number}: listed as known, but it did not need the entry")
                 bad += 1
