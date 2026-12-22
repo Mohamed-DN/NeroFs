@@ -2514,6 +2514,29 @@ mod tests {
                 "{moved:?}"
             );
         }
+        // A name inside a journal record opens under its own parent only.
+        let record = |parent| NameBinding::Record { parent };
+        let logged = seal_domain_name(
+            &d_sub.name,
+            ds,
+            dom,
+            KeyEpoch::INITIAL,
+            record(id(1)),
+            b"hi",
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            open_domain_name(&d_sub.name, ds, dom, record(id(1)), &logged).unwrap(),
+            (KeyEpoch::INITIAL, b"hi".to_vec())
+        );
+        for moved in [record(id(2)), row] {
+            assert_eq!(
+                kind(open_domain_name(&d_sub.name, ds, dom, moved, &logged)),
+                ErrorKind::Corrupt,
+                "{moved:?}"
+            );
+        }
         // The documented layout: a 44-byte header, then AES-256-GCM over the padded name with
         // `header | dataset | domain | 'D' | parent | child | type | cookie` as associated data.
         let (header, ct) = short_name.split_at(NFDV_HEADER_LEN);
