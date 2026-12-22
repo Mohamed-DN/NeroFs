@@ -29,11 +29,11 @@ replaces it. No threshold was lowered.
 | `gc_crash_at_every_io_call` | the n-th mutating I/O call of a GC pass fails, for every n, then kill or power loss | GitHub, 148,000 crashes inside `run_gc` | PASS |
 | `drain_crash_at_every_io_call` | the same for `drain_remote` | GitHub, 115,584 crashes | PASS |
 | `object_model_crash_sweep` | random operations against the reference model, GC and drain included, one crash each, then the state served by the remote alone | GitHub, 100,000 x 40 and 20,000 x 300 operations | PASS |
-| `extended_ops_crash_at_every_io_call` | xattrs, holes, nodes, open-unlinked files, case folding | every `cargo test`, 564 crashes | PASS |
+| `extended_ops_crash_at_every_io_call` | xattrs, holes, nodes, open-unlinked files, case folding | every `cargo test`, 528 crashes | PASS |
 | `gc_sigkill` | real files, `SIGKILL` that counts only inside a pass, all 24 files checked after each | GitHub, 2,000 kills | PASS |
-| `remote_drain_faults_and_crashes_tc5` | every injected fault is seen, every acknowledged drain is readable without local packs | 10,000 iterations: 4,062 faults, 5,020 acknowledged drains, 1,718 crashes with all local packs lost | PASS |
+| `remote_drain_faults_and_crashes_tc5` | every injected fault is seen, every acknowledged drain is readable without local packs | 10,000 iterations: 4,062 faults, 5,539 acknowledged drains, 1,903 crashes with all local packs lost | PASS |
 | `s3_lab_sigkill_during_upload` | RustFS 1.1.0, 8 MiB uploads cut by `SIGKILL` | GitHub, 100 cut uploads (38 absent, 62 complete), 148 acknowledged objects | PASS |
-| `scripts/fuzz-all.sh` | all 20 targets (5 before) | GitHub, 60 s each | no crash |
+| `scripts/fuzz-all.sh` | all 22 targets (5 of 20 before) | GitHub, 60 s each | no crash |
 
 Three bugs planted in the GC (the old remote pack deleted before the commit; swept packs deleted
 before the commit; the directory of a compacted pack not synced) passed every old test. The new GC
@@ -50,8 +50,9 @@ passed, 3,595 failed.
 
 - **693** are the refusals themselves: NeroFS does not support NFSv3 `MKNOD` (R-MB2-17), so fifos,
   devices and sockets cannot be created.
-- **2,900** follow from a refusal. 2,892 of them fail with the same answer on the kernel server when
-  it is made to refuse the same nodes (`refuse-mknod.c`). The other 8 want the times of a directory
+- **2,900** follow from a refusal. 2,892 of them fail on the kernel server too when it is made to
+  refuse the same nodes (`refuse-mknod.c`), with the same answer wherever the check prints one (a few
+  only compare two times). The other 8 want the times of a directory
   to change because the node was created in it (`known-failures.txt`).
 - **2** fail in the same way on the unmodified kernel server: one in `unlink/`, one in `utimensat/`.
 

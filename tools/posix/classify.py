@@ -16,8 +16,11 @@ A failed check is explained by the first of these that holds:
             refuses the same nodes too (refuse-mknod.c): what any server without them answers
   known     the check is listed in the known-failures file, with a reason
 
-A failure that the suite itself marks `# TODO` needs a cause as well (`todo`: it fails on one of the
-two control runs); `prove` and the totals below count it as passed.
+A failure that the suite itself marks `# TODO` needs a cause as well (`todo`: it fails with the
+same answer on one of the two control runs); `prove` and the totals below count it as passed.
+
+A check that only compares two numbers (`test_check`) prints no answer. For those, "the same answer"
+means that the same check fails.
 
 `refused` and `follows` hold in the `full` variant only. In `supported` every use of such a node is
 a regular file or left out, so a refusal explains nothing.
@@ -62,10 +65,10 @@ def parse(text):
         m = LINE.match(line)
         if not m:
             continue
-        rest = m.group(3)
+        rest, todo_mark, _ = m.group(3).partition(" # TODO")
         t = TRIED.match(rest)
         tried, expected, got = t.groups() if t else ("", "", "")
-        todo = rest.lstrip().startswith("# TODO")
+        todo = bool(todo_mark)
         passed = m.group(1) == "ok"
         checks.append(Check(int(m.group(2)), passed, todo, tried, expected, got))
     return checks
@@ -99,8 +102,8 @@ def explain(checks, control, refusing, known):
         if c.passed:
             continue
         if c.todo:
-            known_there = c.number in control_failed or c.number in refusing_failed
-            cause = "todo" if known_there else "UNEXPLAINED"
+            there = (control_failed.get(c.number), refusing_failed.get(c.number))
+            cause = "todo" if answer(c) in there and (c.got or not c.tried) else "UNEXPLAINED"
         elif c.tried and not c.got:
             cause = "UNEXPLAINED"  # the test program itself did not run
         elif control_failed.get(c.number) == answer(c):
@@ -164,10 +167,13 @@ def classify(tap, known, listing):
                 if cause == "UNEXPLAINED":
                     bad += 1
                 if listing or cause == "UNEXPLAINED":
-                    print(
-                        f"{variant} {name} {c.number} [{cause}] {NAME.sub('*', c.tried)}"
-                        f" | expected {c.expected} | got {c.got}"
-                    )
+                    line = f"{variant} {name} {c.number} [{cause}] {NAME.sub('*', c.tried)}"
+                    line += f" | expected {c.expected} | got {c.got}"
+                    for label, run in (("kernel", control), ("refusing", refusing)):
+                        there = next((x for x in run or [] if x.number == c.number), None)
+                        if there:
+                            line += f" | {label} {'passed' if there.passed else 'got ' + there.got}"
+                    print(line)
             for number in sorted(expected - seen):
                 print(f"{variant} {name} {number}: listed as known, but it did not need the entry")
                 bad += 1
@@ -186,7 +192,7 @@ def classify(tap, known, listing):
 def self_test():
     a, b = "a" * 32, "b" * 32
     checks = parse(
-        "1..12\n"
+        "1..14\n"
         "ok 1\n"
         f"not ok 2 - tried 'mkfifo pjdfstest_{a} 0644', expected 0, got EOPNOTSUPP\n"
         f"not ok 3 - tried 'unlink pjdfstest_{a}', expected 0, got ENOENT\n"
@@ -199,12 +205,16 @@ def self_test():
         f"not ok 10 - tried 'lstat pjdfstest_{a} inode,uid', expected ENOENT,0, got 77,1\n"
         f"not ok 11 - tried 'open pjdfstest_{a}', expected 0, got \n"
         "not ok 12 # TODO only here\n"
+        f"not ok 13 - tried 'stat pjdfstest_{a} mode', expected 0, got 0644 # TODO same\n"
+        f"not ok 14 - tried 'stat pjdfstest_{a} mode', expected 0, got EIO # TODO other answer\n"
     )
     control = parse(
         "not ok 5 # TODO known to the suite\n"
         "not ok 6\n"
         f"not ok 7 - tried 'open pjdfstest_{b}', expected 0, got EACCES\n"
         f"not ok 11 - tried 'open pjdfstest_{b}', expected 0, got \n"
+        f"not ok 13 - tried 'stat pjdfstest_{b} mode', expected 0, got 0644 # TODO same\n"
+        f"not ok 14 - tried 'stat pjdfstest_{b} mode', expected 0, got 0644 # TODO other answer\n"
     )
     refusing = parse(
         f"not ok 3 - tried 'unlink pjdfstest_{b}', expected 0, got ENOENT\n"
@@ -216,8 +226,9 @@ def self_test():
     got = [cause for _, cause in explain(checks, control, refusing, {7})]
     bad = "UNEXPLAINED"
     want = ["refused", "follows", bad, "todo", "control", "known", bad, "follows", bad, bad, bad]
+    want += ["todo", bad]
     strict = [cause for _, cause in explain(checks, control, None, set())]
-    if got != want or strict.count(bad) != 9:
+    if got != want or strict.count(bad) != 10:
         print(f"self-test failed: {got} {strict}")
         return 1
     print("classify.py: self-test OK")
