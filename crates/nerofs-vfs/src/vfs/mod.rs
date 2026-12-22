@@ -223,6 +223,12 @@ impl Failures {
         let before = self.bits.fetch_or(cause.bit(), Ordering::SeqCst);
         if before & cause.bit() == 0 && cause != FailureCause::ReadOnlyFormat {
             self.events.fetch_add(1, Ordering::SeqCst);
+            // Once per cause: the operator must learn of it from the log, not from the clients.
+            tracing::error!(
+                ?cause,
+                error = %err,
+                "the dataset failed and refuses writes until the server restarts"
+            );
         }
         if let Ok(mut first) = self.first.lock()
             && first.is_none()

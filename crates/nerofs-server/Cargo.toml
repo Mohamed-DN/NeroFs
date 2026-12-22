@@ -32,6 +32,10 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 # ADR-0003: Tokio runs the protocol servers. Only the features the listeners use.
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros", "io-util"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Process limits, umask and core-dump settings at start. Same requirement as nerofs-storage.
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+
 [dev-dependencies]
 nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
 nerofs-journal = { path = "../nerofs-journal", features = ["test-util"] }
