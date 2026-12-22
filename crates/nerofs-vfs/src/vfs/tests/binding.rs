@@ -438,6 +438,59 @@ fn exchanged_journal_content_fails_replay() {
     }
 }
 
+/// The same for writes that carry usage rows: the rows, the wrapped write and the whole record are
+/// each bound to their place in the journal (WP-2.5a).
+#[test]
+fn exchanged_charged_content_fails_replay() {
+    let logged = || {
+        let s = Stack::new();
+        let o = options(SemanticProfile::Posix);
+        let v = s.open(o.clone()).unwrap();
+        let a = v.create(&root(), ROOT, b"a", 0o644).unwrap().ino;
+        let b = v.create(&root(), ROOT, b"b", 0o644).unwrap().ino;
+        v.set_quota_accounting(true).unwrap();
+        for (f, off, data) in [(a, 0, b"AAAA"), (b, 0, b"BBBB"), (a, 4, b"CCCC")] {
+            v.write(&root(), f, off, data, Durability::LocalDurable)
+                .unwrap();
+        }
+        drop(v);
+        (s, o)
+    };
+    // Control: the same journal, taken apart and stored again, replays completely.
+    let (s, o) = logged();
+    let (name, header, frames) = segment(&s);
+    store(&s, &name, &header, &frames);
+    let v = s.open(o).unwrap();
+    assert_eq!(v.verify_quotas().unwrap(), []);
+    drop(v);
+
+    let writes: Vec<usize> = (0..frames.len())
+        .filter(|&i| frames[i].2 == record::KIND_CHARGED)
+        .collect();
+    assert_eq!(writes.len(), 3);
+    for (x, y) in [(writes[0], writes[1]), (writes[0], writes[2])] {
+        for what in ["rows", "wrapped write", "whole payload", "replayed payload"] {
+            let (s, o) = logged();
+            let (name, header, mut frames) = segment(&s);
+            let (px, py) = (frames[x].3.clone(), frames[y].3.clone());
+            assert_eq!(px.len(), py.len());
+            // Outer header, kind of the wrapped record, length of the rows, rows, wrapped payload.
+            let rows_at = record::OUTER_HEADER_LEN + 2;
+            let len = u32::from_be_bytes(px[rows_at..rows_at + 4].try_into().unwrap());
+            let inner_at = rows_at + 4 + usize::try_from(len).unwrap();
+            let join = |a: &[u8], b: &[u8]| [&a[..inner_at], &b[inner_at..]].concat();
+            (frames[x].3, frames[y].3) = match what {
+                "rows" => (join(&py, &px), join(&px, &py)),
+                "wrapped write" => (join(&px, &py), py),
+                "whole payload" => (py, px),
+                _ => (px.clone(), px),
+            };
+            store(&s, &name, &header, &frames);
+            assert_eq!(kind(s.open(o)), ErrorKind::Corrupt, "{what} {x} {y}");
+        }
+    }
+}
+
 #[test]
 fn sealed_rows_and_records_survive_changes_and_crash_replay() {
     for profile in [SemanticProfile::Posix, SemanticProfile::Mixed] {

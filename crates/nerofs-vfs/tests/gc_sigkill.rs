@@ -234,8 +234,8 @@ fn parse(line: &str) -> Option<Said> {
     }
 }
 
-/// Kills children until `wanted` kills have landed inside `run_gc`.
-/// With `quotas`, usage is counted (`WP-2.5a`) and must equal a recount after every kill.
+/// Kills children until `wanted` kills have landed inside `run_gc`. With `quotas` the dataset counts
+/// usage, and after every kill the counters must equal a recount.
 fn campaign(wanted: u64, quotas: bool) {
     let base = std::env::var_os("NEROFS_GC_SIGKILL_BASE");
     let tmp = match &base {
@@ -392,7 +392,7 @@ fn campaign(wanted: u64, quotas: bool) {
         "GC had nothing to do: {compacted} compactions, {swept} packs swept"
     );
     println!(
-        "T-C2 PASS: {inside} SIGKILLs inside run_gc ({outside} more outside), all {FILES} files \
+        "T-C2 PASS (quotas {quotas}): {inside} SIGKILLs inside run_gc ({outside} more outside), all {FILES} files \
          verified after each; children: {acks} acknowledged writes, {passes} GC passes started, \
          {compacted} compactions, {swept} packs swept"
     );
@@ -401,11 +401,12 @@ fn campaign(wanted: u64, quotas: bool) {
 #[test]
 fn gc_sigkill_smoke() {
     campaign(10, false);
+    campaign(10, true);
 }
 
-#[test]
-fn quota_gc_sigkill_smoke() {
-    campaign(5, true);
+fn cycles() -> u64 {
+    std::env::var("NEROFS_GC_SIGKILL_CYCLES")
+        .map_or(1000, |s| s.parse().expect("NEROFS_GC_SIGKILL_CYCLES"))
 }
 
 #[test]
@@ -414,13 +415,9 @@ fn gc_sigkill_1000_cycles_on_ext4() {
     campaign(cycles(), false);
 }
 
+/// The same with quota accounting on (`WP-2.5a`).
 #[test]
-#[ignore = "SIGKILL campaign (1,000 kills inside GC); the lab VM's ext4 disks"]
+#[ignore = "SIGKILL campaign (1,000 kills inside GC); nightly CI and the lab VM's ext4 disks"]
 fn quota_gc_sigkill_1000_cycles_on_ext4() {
     campaign(cycles(), true);
-}
-
-fn cycles() -> u64 {
-    std::env::var("NEROFS_GC_SIGKILL_CYCLES")
-        .map_or(1000, |s| s.parse().expect("NEROFS_GC_SIGKILL_CYCLES"))
 }

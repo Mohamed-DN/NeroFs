@@ -8,6 +8,7 @@
 //!   or on reopen, and must lose only the bytes that chunk held (`INV-1`, `PC-63`);
 //! - a damaged chunk must never be uploaded or acknowledged as remote-durable (`INV-5`, `INV-6`).
 
+use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -20,7 +21,9 @@ use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::ManualClock;
 use nerofs_core::{Error, ErrorKind};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
+use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::MemEngine;
+use nerofs_metadata::schema::PREFIX_COOKIE;
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::GcPolicy;
 use nerofs_storage::object::pack::{PackBuilder, read_verified_chunk, verify_pack_bytes};
@@ -1022,4 +1025,234 @@ fn gc_leaves_no_copy_behind_while_the_remote_is_offline() {
     assert_eq!(s.packs.list_packs().unwrap().len(), 1);
     assert_eq!(v.read(&root(), a, 0, 3000).unwrap(), noise(1, 3000));
     v.close().unwrap();
+}
+
+/// Many small acknowledged edits of one large chunk used to seal it once each, fill the local tier
+/// at the checkpoint and fail every later open (WP-2.5a).
+#[test]
+fn many_small_edits_of_one_chunk_do_not_fill_the_tier() {
+    for encrypted in [false, true] {
+        let s = Stack::new(encrypted, false);
+        let v = s.open().unwrap();
+        let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+        let mut want = noise(3, 1 << 20);
+        v.write(&root(), f, 0, &want, Durability::LocalDurable)
+            .unwrap();
+        flush(&v).unwrap();
+        for i in 0..1000usize {
+            v.write(
+                &root(),
+                f,
+                i as u64 * 256,
+                &[1; 16],
+                Durability::LocalDurable,
+            )
+            .unwrap();
+            want[i * 256..i * 256 + 16].fill(1);
+        }
+        flush(&v).unwrap();
+        assert!(v.failures().is_empty());
+        drop(v);
+        for _ in 0..2 {
+            let v = s.open().unwrap();
+            assert_eq!(v.read(&root(), f, 0, 1 << 20).unwrap(), want);
+            v.close().unwrap();
+        }
+    }
+}
+
+/// The same beside an unreadable chunk, which cannot be merged: writes over the border, and inside a
+/// large write over the damaged part, must not make every write seal its chunk again (WP-2.5a).
+#[test]
+fn many_small_edits_beside_a_damaged_chunk_do_not_fill_the_tier() {
+    const LEN: usize = 256 << 10;
+    // Covers the end of the damaged first chunk and several healthy ones.
+    const BIG: std::ops::Range<usize> = 100..100 + (80 << 10);
+    for encrypted in [false, true] {
+        let s = Stack::new(encrypted, false);
+        let v = s.open().unwrap();
+        let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+        let mut want = noise(3, LEN);
+        let put = |v: &DamageVfs, want: &mut [u8], at: usize, data: &[u8]| {
+            v.write(&root(), f, at as u64, data, Durability::LocalDurable)
+                .unwrap();
+            want[at..at + data.len()].copy_from_slice(data);
+        };
+        // The first bytes are one chunk, alone in its pack.
+        for range in [0..VICTIM_LEN, VICTIM_LEN..LEN] {
+            put(&v, &mut want, range.start, &noise(3, LEN)[range]);
+            flush(&v).unwrap();
+        }
+        let first = s.packs.list_packs().unwrap()[0];
+        s.flip(first);
+        let stored = || -> u64 {
+            let packs = s.packs.list_packs().unwrap();
+            packs
+                .iter()
+                .map(|p| s.packs.read_pack(*p).unwrap().len() as u64)
+                .sum()
+        };
+        let before = stored();
+        put(&v, &mut want, BIG.start, &noise(4, BIG.len()));
+        for i in 0..4000 {
+            let at = (i * 37) % (LEN - 1000) + 500;
+            put(&v, &mut want, at, &[i as u8; 16]);
+        }
+        flush(&v).unwrap();
+        assert!(v.failures().is_empty());
+        let grown = stored() - before;
+        assert!(grown < 2 * LEN as u64, "{grown} bytes for {LEN}");
+        drop(v);
+        for _ in 0..2 {
+            let v = s.open().unwrap();
+            assert_eq!(
+                v.read(&root(), f, 0, 50).unwrap_err().kind(),
+                ErrorKind::Corrupt
+            );
+            let good = v.read(&root(), f, BIG.start as u64, LEN as u32).unwrap();
+            assert!(good == want[BIG.start..]);
+            v.close().unwrap();
+        }
+        // Nothing but the bytes the chunk held is lost.
+        s.flip(first);
+        let v = s.open().unwrap();
+        assert!(v.read(&root(), f, 0, LEN as u32).unwrap() == want);
+        v.close().unwrap();
+    }
+}
+
+/// Unreadable slices that the writes cover completely do not cut the merged write in pieces.
+#[test]
+fn a_large_write_over_many_damaged_slices_stays_whole() {
+    const LEN: usize = 64 << 10;
+    let s = Stack::new(true, false);
+    let v = s.open().unwrap();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+    let put = |at: usize, data: &[u8]| {
+        v.write(&root(), f, at as u64, data, Durability::LocalDurable)
+            .unwrap();
+    };
+    let packs = || s.packs.list_packs().unwrap();
+    let stored = || -> usize {
+        let len = |p: &u64| s.packs.read_pack(*p).unwrap().len();
+        packs().iter().map(len).sum()
+    };
+    // Every chunk is alone in its pack and damaged, then cut into slices.
+    for at in (0..LEN).step_by(4096) {
+        put(at, &noise(at as u64, 4096));
+        flush(&v).unwrap();
+    }
+    for pack in packs() {
+        s.flip(pack);
+    }
+    for at in (0..LEN).step_by(64) {
+        put(at, &[1; 8]);
+    }
+    flush(&v).unwrap();
+    let before = stored();
+    let mut want = noise(9, LEN);
+    put(0, &want);
+    put(5000, &[2; 8]);
+    want[5000..5008].fill(2);
+    flush(&v).unwrap();
+    let grown = stored() - before;
+    assert!(grown < LEN + LEN / 16, "{grown} bytes for {LEN}");
+    assert!(v.read(&root(), f, 0, LEN as u32).unwrap() == want);
+    v.close().unwrap();
+}
+
+/// A write is acknowledged only if the local tier has room for it, so a full tier neither fails the
+/// dataset nor keeps it closed, and removing files works (WP-2.5a).
+#[test]
+fn a_full_tier_refuses_the_write_and_opens_again() {
+    for encrypted in [false, true] {
+        let s = Stack::new(encrypted, false);
+        let v = s.open().unwrap();
+        let name = |n: u64| format!("f{n}").into_bytes();
+        let mut files = 0;
+        let refused = loop {
+            let f = v.create(&root(), ROOT, &name(files), 0o644).unwrap().ino;
+            let data = noise(files, 300_000);
+            // Nothing is carved before the refusal: the backlog must be counted.
+            match v.write(&root(), f, 0, &data, Durability::LocalDurable) {
+                Ok(_) => files += 1,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(refused.kind(), ErrorKind::NoSpace);
+        assert!(files > 20 && v.failures().is_empty(), "{files} files");
+        drop(v);
+        let v = s.open().unwrap();
+        for n in 0..files {
+            let f = v.lookup(&root(), ROOT, &name(n)).unwrap().ino;
+            assert_eq!(v.read(&root(), f, 0, 400_000).unwrap(), noise(n, 300_000));
+            v.unlink(&root(), ROOT, &name(n)).unwrap();
+        }
+        flush(&v).unwrap();
+        v.close().unwrap();
+        s.open().unwrap().close().unwrap();
+    }
+}
+
+/// An operation that relies on a damaged directory row is refused before it is logged. Once logged,
+/// it could never be applied, and the dataset would not open again.
+#[test]
+fn a_damaged_cookie_row_refuses_the_operation_and_not_the_dataset() {
+    type Op = fn(&DamageVfs) -> Result<(), Error>;
+    let ops: [(&str, Op); 5] = [
+        ("unlink", |v| v.unlink(&root(), ROOT, b"file")),
+        ("rmdir", |v| v.rmdir(&root(), ROOT, b"dir")),
+        ("rename", |v| {
+            v.rename(&root(), ROOT, b"file", ROOT, b"new").map(drop)
+        }),
+        ("rename a directory", |v| {
+            v.rename(&root(), ROOT, b"dir", ROOT, b"new").map(drop)
+        }),
+        ("rename over", |v| {
+            v.rename(&root(), ROOT, b"good", ROOT, b"file").map(drop)
+        }),
+    ];
+    for encrypted in [false, true] {
+        for (what, op) in ops {
+            for missing in [false, true] {
+                let ctx = format!("{what}, encrypted={encrypted}, missing={missing}");
+                let s = Stack::new(encrypted, false);
+                let v = s.open().unwrap();
+                add_file(&v, b"file", 1, 100);
+                v.mkdir(&root(), ROOT, b"dir", 0o755).unwrap();
+                flush(&v).unwrap();
+                let cookies = s
+                    .engine
+                    .read()
+                    .unwrap()
+                    .range(
+                        Bound::Included(&[PREFIX_COOKIE]),
+                        Bound::Excluded(&[PREFIX_COOKIE + 1]),
+                        usize::MAX,
+                    )
+                    .unwrap();
+                assert_eq!(cookies.len(), 2, "{ctx}");
+                let mut w = s.engine.write().unwrap();
+                for (key, mut value) in cookies {
+                    if missing {
+                        w.delete(&key).unwrap();
+                    } else {
+                        *value.last_mut().unwrap() ^= DAMAGE;
+                        w.put(&key, &value).unwrap();
+                    }
+                }
+                w.commit(Commit::Checkpoint).unwrap();
+                let good = add_file(&v, b"good", 2, 100);
+
+                assert_eq!(op(&v).unwrap_err().kind(), ErrorKind::Corrupt, "{ctx}");
+                assert!(v.failures().is_empty(), "{ctx}");
+                v.write(&root(), good, 100, &[3; 10], Durability::LocalDurable)
+                    .unwrap();
+                drop(v);
+                let v = s.open().unwrap();
+                assert_eq!(v.read(&root(), good, 100, 10).unwrap(), [3; 10], "{ctx}");
+                v.close().unwrap();
+            }
+        }
+    }
 }

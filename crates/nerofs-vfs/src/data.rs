@@ -74,6 +74,8 @@ use nerofs_storage::object::gc::GcHolds;
 use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, RemoteBridge};
 use nerofs_storage::object::tier::{Compaction, LocalPackSummary};
 
+use crate::crypto::DatasetCrypto;
+
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
 
@@ -189,6 +191,17 @@ pub trait DataStore: Send + Sync {
     /// The most file slots of the host a new file takes, with the directories it may need.
     fn files_per_create(&self) -> u64 {
         0
+    }
+
+    /// Calls `f` with the inode id of every data file, for the check of a dataset whose metadata was
+    /// rebuilt from the journal. A store that cannot list its files by inode (the default) calls it
+    /// for none, and the check finds nothing.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the host cannot answer, and any error of `f`, which ends the walk.
+    fn for_each_file(&self, _f: &mut dyn FnMut(InodeId) -> Result<()>) -> Result<()> {
+        Ok(())
     }
 
     /// Whether this store persists chunk manifests via the third recovery cursor `V` (`WP-2.1c`).
@@ -387,6 +400,13 @@ pub trait DataStore: Send + Sync {
 
     /// Borrows the attached [`RemoteBridge`], if any (`WP-2.2b`).
     fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {
+        None
+    }
+
+    /// The keys that seal its chunks, `None` if they are stored in plain. A store with a carve cursor
+    /// has to share them with its `Vfs`: a domain that is sealed or erased in one of two copies would
+    /// stay open in the other (`WP-2.5d`).
+    fn key_context(&self) -> Option<&Arc<DatasetCrypto>> {
         None
     }
 

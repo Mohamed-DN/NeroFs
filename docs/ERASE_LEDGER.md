@@ -43,7 +43,7 @@ planned. This table is about what the keys protect.
 | `T` | Domain table | Residual (row 3) | Domain ids, nesting, state |
 | `L` | Erase ledger | Residual (row 3) | Kept for ever by design: domain ids, times, key holder answer, root inode |
 | `S` | Snapshot | Not defined yet | Reserved; WP-2.5c fills this row |
-| `Q` | Quota | Residual (row 1) | Dataset, uid or gid in the key; limits and usage in bytes and inodes. A user's figures cover all domains |
+| `Q` | Quota usage and limits | Residual (row 1) | Per dataset, uid and gid: totals of bytes and inodes, under `K_ds`; the uid or gid itself is in the key, in clear |
 | `P` | Protocol state | Not defined yet | Reserved (Phase 3/5); names must be under `K_d` (ADR-0014 D6) |
 | `U` | Dedup index | Not defined yet | Reserved (Phase 5); layout is `domain_id`, keyed tag |
 
@@ -77,9 +77,14 @@ inside it are sealed again under `K_d`. "Attributes" below means inode images (r
 | `0x0131` | Delete ACL | Residual (row 1) | |
 | `0x0132` | Setattr with ACL | Erased + Residual (row 1) | As Setattr |
 | `0x0133` | Create with ACL | Erased + Residual (rows 1, 3, 4) | As Create and Mkdir |
-| `0x0140` | Set quota accounting | Residual (row 1) | Accounting mode, and the format record with the dataset id and the id of its default domain |
-| `0x0141` | Set quota | Residual (row 1) | Subject and limits |
-| `0x0142` | Charged | As the record it wraps + Residual (row 1) | New usage figures of the subjects, beside the wrapped record |
+| `0x0140` | Set quota accounting | None | On or off, and the format record |
+| `0x0141` | Set quota | Residual (row 1) | A uid or gid and its limits |
+| `0x0142` | Charged | As the wrapped record, plus Residual (row 1) | Usage totals of the uids and gids it changes |
+| `0x0160` | Set domain | Residual (rows 1, 3) | Attributes of the directory and the domain ids; no name |
+| `0x0161` | Erase request | Residual (row 3) | As `L` |
+| `0x0162` | Erase cancel | Residual (row 3) | As `L` |
+| `0x0163` | Erase | Erased + Residual (rows 1, 3) | The name of the root directory is sealed for the parent domain, so it goes with that one; the rest as `L` |
+| `0x0164` | Erase progress | Residual (row 3) | As `L` |
 | `0x0170` | Remote commit | Residual (row 2) | Chunk addresses and lengths |
 | `0x0171` | Remote GC | Residual (row 2) | Chunk addresses and lengths |
 

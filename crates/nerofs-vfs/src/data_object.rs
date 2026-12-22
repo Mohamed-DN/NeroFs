@@ -860,92 +860,61 @@ impl<B: PackBackend> ObjectData<B> {
         }
         let groups = group_writes(m, run)?;
         for group in groups.into_iter().flat_map(WriteGroup::windows) {
-            for merged in self.merge_writes(m, &group, lost)? {
-                self.apply_edit_to_manifest(m, &merged, pin_guards, lost)?;
+            for edit in self.merge_writes(m, &group, lost)? {
+                self.apply_edit_to_manifest(m, &edit, pin_guards, lost)?;
             }
         }
         Ok(())
     }
 
-    /// The fewest writes with the effect of the whole group. The bytes between its parts come from
-    /// the chunks they share, so each chunk is cut by one of them only and made again once. That is
-    /// what the admission of the writes counted on. Only bytes between two parts that cannot be read
-    /// now keep the parts separate.
+    /// Writes with the effect of the whole group, as few as possible; the bytes between its parts
+    /// come from the chunks they share.
+    ///
+    /// Between chunks that cannot be read now there is one write, so each readable chunk is made
+    /// again once. Over an unreadable chunk only the written bytes are joined, which needs no read;
+    /// the rest of that chunk is kept by reference.
     fn merge_writes(
         &self,
         m: &Manifest,
         group: &WriteGroup<'_>,
         lost: &mut Lost,
     ) -> Result<Vec<PendingEdit>> {
-        if let [(offset, bytes)] = group.writes.as_slice() {
+        if let [(offset, bytes)] = group.writes[..] {
             return Ok(vec![PendingEdit::Write {
-                offset: *offset,
+                offset,
                 bytes: bytes.to_vec(),
             }]);
         }
-        let ends = group.writes.iter().map(|(o, b)| o + b.len() as u64);
-        let start = group.writes.iter().map(|(o, _)| *o).min().unwrap_or(0);
-        let end = ends.max().unwrap_or(0);
-        let len = usize::try_from(end - start)
-            .map_err(|_| Error::new(ErrorKind::InvalidArgument, "merged writes too large"))?;
-        // What the writes cover, in file order.
-        let mut covered: Vec<(u64, u64)> = Vec::new();
-        let mut parts: Vec<(u64, u64)> = group
-            .writes
+        let written: Vec<(u64, u64)> = touching(&group.writes)
             .iter()
-            .map(|(o, b)| (*o, o + b.len() as u64))
+            .filter_map(|parts| range_of(parts))
             .collect();
-        parts.sort_unstable();
-        for (from, to) in parts {
-            match covered.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => covered.push((from, to)),
-            }
-        }
-        let mut merged = vec![0u8; len];
-        // Bytes between the writes that stay as they are, by reference.
-        let mut unread: Vec<(u64, u64)> = Vec::new();
+        let mut chunks = Vec::new();
         for ext in &m.extents {
-            let ext_end = ext
+            let end = ext
                 .end()
                 .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
-            let (from, to) = (ext.file_offset.max(start), ext_end.min(end));
-            let after = covered.partition_point(|c| c.0 <= from);
-            let whole = after
-                .checked_sub(1)
-                .and_then(|i| covered.get(i))
-                .is_some_and(|c| c.1 >= to);
-            if from >= to || whole || ext.chunk_ref().is_none() {
-                continue;
+            // Nothing is left of what the writes cover completely, so it is neither read nor a border.
+            if end > group.start
+                && ext.file_offset < group.end
+                && ext.chunk_ref().is_some()
+                && !group.covers(&written, ext.file_offset, end)
+            {
+                let plain = self.read_extent_for_carve(m.inode, m.domain_id, ext, lost)?;
+                chunks.push((ext.file_offset, end, plain));
             }
-            let Some(plain) = self.read_extent_for_carve(m.inode, m.domain_id, ext, lost)? else {
-                unread.push((from, to));
-                continue;
-            };
-            let range = |at: u64, base: u64| usize::try_from(at - base).unwrap_or(usize::MAX);
-            let src = plain.get(range(from, ext.file_offset)..range(to, ext.file_offset));
-            let dst = merged.get_mut(range(from, start)..range(to, start));
-            let (Some(src), Some(dst)) = (src, dst) else {
-                return Err(Error::new(ErrorKind::Corrupt, "chunk outside its group"));
-            };
-            dst.copy_from_slice(src);
         }
-        for (offset, bytes) in &group.writes {
-            let dst = usize::try_from(offset - start)
-                .ok()
-                .and_then(|at| merged.get_mut(at..at.checked_add(bytes.len())?))
-                .ok_or_else(|| Error::new(ErrorKind::Corrupt, "write outside its group"))?;
-            dst.copy_from_slice(bytes);
+        let mut edits = Vec::new();
+        let mut from = group.start;
+        for (start, end, _) in chunks.iter().filter(|c| c.2.is_none()) {
+            edits.extend(merge_parts(&group.within(from, *start), &chunks)?);
+            for joined in touching(&group.within(*start, *end)) {
+                edits.extend(merge_parts(&joined, &chunks)?);
+            }
+            from = *end;
         }
-        // Cut the merged bytes at the gaps that stay.
-        let mut out = Vec::new();
-        let mut from = start;
-        for gap in gaps(&covered, &unread) {
-            push_write(&mut out, &merged, start, (from, gap.0))?;
-            from = gap.1;
-        }
-        push_write(&mut out, &merged, start, (from, end))?;
-        Ok(out)
+        edits.extend(merge_parts(&group.within(from, group.end), &chunks)?);
+        Ok(edits)
     }
 
     /// The bytes of a file in the state `base` with `edits` on top.
@@ -1083,7 +1052,31 @@ struct WriteGroup<'a> {
     writes: Vec<(u64, &'a [u8])>,
 }
 
-impl WriteGroup<'_> {
+impl<'a> WriteGroup<'a> {
+    /// The parts of the writes inside `[from, to)`, in log order.
+    fn within(&self, from: u64, to: u64) -> Vec<Part<'a>> {
+        let cut = |&(offset, bytes): &Part<'a>| {
+            let end = offset.checked_add(bytes.len() as u64)?;
+            let start = offset.max(from);
+            let first = usize::try_from(start.checked_sub(offset)?).ok()?;
+            let after = usize::try_from(end.min(to).checked_sub(offset)?).ok()?;
+            let part = bytes.get(first..after).filter(|p| !p.is_empty())?;
+            Some((start, part))
+        };
+        self.writes.iter().filter_map(cut).collect()
+    }
+
+    /// Whether `written`, the sorted separate ranges of the writes, has all of `[from, to)` that
+    /// lies inside the group.
+    fn covers(&self, written: &[(u64, u64)], from: u64, to: u64) -> bool {
+        let (from, to) = (from.max(self.start), to.min(self.end));
+        let after = written.partition_point(|(start, _)| *start <= from);
+        after
+            .checked_sub(1)
+            .and_then(|i| written.get(i))
+            .is_some_and(|(_, end)| *end >= to)
+    }
+
     /// Cuts a group that is too long for one buffer at every [`MAX_MERGE`] bytes of the file. The
     /// parts write different bytes, so their order does not matter, and a chunk is made again at
     /// most once per part that touches it, however many writes there are.
@@ -1115,52 +1108,80 @@ impl WriteGroup<'_> {
     }
 }
 
+/// Written bytes and their offset in the file.
+type Part<'a> = (u64, &'a [u8]);
+
+/// What is known of a chunk under a group of writes: its range in the file and its bytes, if it
+/// can be read.
+type ChunkBytes = (u64, u64, Option<Vec<u8>>);
+
+/// Splits the parts into sets that cover one range each without a gap, keeping the log order.
+fn touching<'a>(parts: &[Part<'a>]) -> Vec<Vec<Part<'a>>> {
+    let mut sorted: Vec<(usize, Part<'a>)> = parts.iter().copied().enumerate().collect();
+    sorted.sort_by_key(|(_, (offset, _))| *offset);
+    let mut sets: Vec<Vec<(usize, Part<'a>)>> = Vec::new();
+    let mut covered = 0;
+    for part in sorted {
+        let (offset, bytes) = part.1;
+        match sets.last_mut() {
+            Some(set) if offset <= covered => set.push(part),
+            _ => sets.push(vec![part]),
+        }
+        covered = covered.max(offset + bytes.len() as u64);
+    }
+    for set in &mut sets {
+        set.sort_by_key(|(place, _)| *place);
+    }
+    sets.into_iter()
+        .map(|set| set.into_iter().map(|(_, part)| part).collect())
+        .collect()
+}
+
+/// The range from the first to the last byte of the parts.
+fn range_of(parts: &[Part<'_>]) -> Option<(u64, u64)> {
+    let start = parts.iter().map(|(o, _)| *o).min()?;
+    let end = parts.iter().map(|(o, b)| o + b.len() as u64).max()?;
+    Some((start, end))
+}
+
+/// One write with the effect of all `parts`, given in log order. Bytes between them come from
+/// `chunks`, which must all be readable there, and are zero in holes.
+fn merge_parts(parts: &[Part<'_>], chunks: &[ChunkBytes]) -> Result<Option<PendingEdit>> {
+    let outside = || Error::new(ErrorKind::Corrupt, "merged bytes outside their range");
+    let Some((start, end)) = range_of(parts) else {
+        return Ok(None);
+    };
+    let mut merged = vec![0u8; usize::try_from(end - start).map_err(|_| outside())?];
+    let mut put = |offset: u64, bytes: &[u8]| {
+        let at = usize::try_from(offset.checked_sub(start)?).ok()?;
+        merged
+            .get_mut(at..at.checked_add(bytes.len())?)?
+            .copy_from_slice(bytes);
+        Some(())
+    };
+    for (offset, _, plain) in chunks {
+        let Some(plain) = plain else { continue };
+        let first = usize::try_from(start.saturating_sub(*offset)).map_err(|_| outside())?;
+        let after = usize::try_from(end.saturating_sub(*offset)).map_err(|_| outside())?;
+        // Nothing for a chunk that lies outside.
+        if let Some(part) = plain
+            .get(first..after.min(plain.len()))
+            .filter(|p| !p.is_empty())
+        {
+            put(offset + first as u64, part).ok_or_else(outside)?;
+        }
+    }
+    for (offset, bytes) in parts {
+        put(*offset, bytes).ok_or_else(outside)?;
+    }
+    Ok(Some(PendingEdit::Write {
+        offset: start,
+        bytes: merged,
+    }))
+}
+
 /// A write as `(place in the log, offset, bytes)`.
 type SeqWrite<'a> = (usize, u64, &'a [u8]);
-
-/// The parts of `unread` that no range of `covered` holds, in file order. Both are sorted and
-/// without overlaps.
-fn gaps(covered: &[(u64, u64)], unread: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let mut out = Vec::new();
-    for &(mut from, to) in unread {
-        let first = covered.partition_point(|c| c.1 <= from);
-        for &(c_from, c_to) in covered.get(first..).unwrap_or(&[]) {
-            if c_from >= to {
-                break;
-            }
-            if c_from > from {
-                out.push((from, c_from));
-            }
-            from = from.max(c_to);
-        }
-        if from < to {
-            out.push((from, to));
-        }
-    }
-    out
-}
-
-/// Adds the write of the bytes `from..to` of the file; `bytes` begins at `base`.
-fn push_write(
-    out: &mut Vec<PendingEdit>,
-    bytes: &[u8],
-    base: u64,
-    (from, to): (u64, u64),
-) -> Result<()> {
-    if from >= to {
-        return Ok(());
-    }
-    let part = usize::try_from(from - base)
-        .ok()
-        .zip(usize::try_from(to - base).ok())
-        .and_then(|(a, b)| bytes.get(a..b))
-        .ok_or_else(|| Error::new(ErrorKind::Corrupt, "write outside its group"))?;
-    out.push(PendingEdit::Write {
-        offset: from,
-        bytes: part.to_vec(),
-    });
-    Ok(())
-}
 
 /// Splits a run of writes into groups; two groups never touch the same chunk, so their order does
 /// not matter.
@@ -1452,6 +1473,10 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {
         self.remote.clone()
+    }
+
+    fn key_context(&self) -> Option<&Arc<DatasetCrypto>> {
+        self.crypto.as_ref()
     }
 
     fn dataset_id(&self) -> Option<DatasetId> {

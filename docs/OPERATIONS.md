@@ -194,11 +194,19 @@ Paths below `/home` do not work: the service cannot see them.
 
 ### 5.3 Watch the free space
 
-There are no quotas yet, and any client that may write can fill a disk. When the data disk is full,
-the dataset stops serving, reads included, and the server may not start again until there is room:
-you cannot delete files through NFS to get out of it. Enlarge the file system, or free space that is
-not NeroFS's. Alert on free space for all three directories; `df` on a client shows the data disk
-only.
+Quotas cannot be set from the server yet, and any client that may write can fill a disk. NeroFS keeps
+a reserve on each file system it uses: 1/16 of its size, at most 64 MiB, and 1/16 of its inodes, at
+most 1,024. When only the reserve is left, changes that need room fail with "no space"; reading and
+removing files through NFS keep working and make room again.
+
+Other programs do not respect that reserve. If one takes the last space, the dataset can stop as with
+a failed disk, and may not start until there is room; free space that is not NeroFS's, or enlarge the
+file system. Give NeroFS file systems of its own, and alert on the free space of all three
+directories: `df` on a client shows the data disk only.
+
+A start may take minutes when the metadata file system is nearly full and much of `metadata.redb` is
+unused: the file is compacted first. The log says when that starts (`compacting the metadata file`),
+when it ends, and the sizes. It is safe to interrupt.
 
 ### 5.4 Port 111
 
@@ -232,6 +240,28 @@ zones = ["admin"]
 `curl http://127.0.0.1:9464/readyz` answers `200` while every dataset accepts writes, and `503` with the
 reason when one has become read-only. Watch that, and that it answers at all. It has no login:
 [what it shows and what it cannot see](CONFIGURATION.md).
+
+### 5.6 When the server refuses to start
+
+The server stops rather than guess when a dataset is damaged, incomplete or on the wrong disk.
+`journalctl -u nerofs -n 20` shows the reason. Then:
+
+1. Stop the service, or systemd keeps trying again: `sudo systemctl stop nerofs`.
+2. **Do not delete or move single files** in the journal, metadata or data directories. They belong together.
+3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
+   not, mount it and start the service.
+4. If the disks are fine, move the journal, metadata and data directories of the dataset away **together** and
+   restore a backup (section 7). Keep the old ones until you have what you need: files in the data directory
+   may still be whole, although their names are lost.
+
+"No new dataset was created", "incomplete", "cannot be rebuilt" and "older than it" mean that the data directory holds files that
+the metadata and the journal do not know: one of the three was lost, cut short, or comes from another date.
+The server does not go on, because it would empty or replace files. It cannot notice every such case: after the
+metadata was lost or directories of different dates were mixed, compare important files with a backup even if it starts.
+
+To start empty on purpose, stop the service, move all three directories away together, and start it again; it
+creates new ones. With separate disks, move the dataset directory of each (`.../journal/main` and so on), never the
+mount point. If the service was refused several times, run `sudo systemctl reset-failed nerofs` before the start.
 
 ## 6. Backup
 

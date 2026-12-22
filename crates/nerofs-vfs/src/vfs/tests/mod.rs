@@ -28,6 +28,7 @@ mod prop;
 #[cfg(target_os = "linux")]
 mod real;
 mod remote;
+mod sim_keys;
 mod tiers;
 mod unit;
 mod v2;
@@ -37,6 +38,8 @@ mod wp24c;
 mod wp25a;
 mod wp25a_limits;
 mod wp25d;
+mod wp25d_domains;
+mod wp25d_erase;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

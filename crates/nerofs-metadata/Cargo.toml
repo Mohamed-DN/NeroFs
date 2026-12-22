@@ -21,6 +21,7 @@ redb = "5.0.0"
 # Pinned Unicode 18.0 NFD normalization and simple case folding (ADR-0015, Q2-18).
 icu_casemap = "=2.4.0"
 icu_normalizer = "=2.4.0"
+tracing = "=0.1.44"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Free space of the host file system under the engine. Same requirement as nerofs-storage.
