@@ -71,7 +71,7 @@ use nerofs_core::crypto::{
     DatasetKey, DomainKey, KeyRecordHeader, KeyRecordKind, KeyStoreRecord, SecretKey, ct_eq,
     decode_key_record, derive_dataset_subkeys, encode_key_record, keyed_tag,
 };
-use nerofs_core::format::{FormatStamp, FormatSupport};
+use nerofs_core::format::{Access, FormatStamp, FormatSupport};
 use nerofs_core::id::{DatasetId, DomainId, KeyEpoch, Lsn, WekEpoch};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
@@ -277,13 +277,7 @@ impl FlatKeyStore {
         };
         let (wrapped, mac_key) = DatasetKey::random(rng)
             .and_then(|k_ds| {
-                let wrapped = holder.wrap(
-                    dataset_id,
-                    epoch,
-                    &header.aad_bytes(),
-                    k_ds.secret().as_bytes(),
-                    rng,
-                )?;
+                let wrapped = wrap_verified(holder, rng, &header, k_ds.secret())?;
                 Ok((wrapped, derive_dataset_subkeys(&k_ds, dataset_id)?.keystore))
             })
             .inspect_err(|_| {
@@ -481,13 +475,7 @@ impl FlatKeyStore {
             wek_epoch: self.state.current_epoch,
             key_epoch,
         };
-        let wrapped = holder.wrap(
-            self.state.dataset_id,
-            self.state.current_epoch,
-            &header.aad_bytes(),
-            k_d.secret().as_bytes(),
-            rng,
-        )?;
+        let wrapped = wrap_verified(holder, rng, &header, k_d.secret())?;
         let rec = KeyStoreRecord::domain_key(
             self.state.dataset_id,
             domain_id,
@@ -637,7 +625,15 @@ impl FlatKeyStore {
         let mut intent = self.state.clone();
         intent.interrupted.insert(new_epoch);
         self.commit(intent)?;
-        holder.create_wek(self.state.dataset_id, new_epoch, rng)?;
+        holder
+            .create_wek(self.state.dataset_id, new_epoch, rng)
+            .inspect_err(|e| {
+                // The key may exist although the request failed. `AlreadyExists` is the exception:
+                // somebody else created it.
+                if e.kind() != ErrorKind::AlreadyExists {
+                    let _ = holder.destroy_wek(self.state.dataset_id, new_epoch);
+                }
+            })?;
 
         // 3. Rewrap under the new epoch. Until the next commit nothing can depend on it, so a failure
         // here may destroy it at once. A failed commit may not.
@@ -684,7 +680,7 @@ impl FlatKeyStore {
             wek_epoch: new_epoch,
             key_epoch: KeyEpoch::INITIAL,
         };
-        let ds_wrapped = self.wrap_verified(holder, rng, &ds_header, k_ds.secret())?;
+        let ds_wrapped = wrap_verified(holder, rng, &ds_header, k_ds.secret())?;
         next.dataset_key =
             KeyStoreRecord::dataset_key(self.state.dataset_id, new_epoch, ds_wrapped);
         for (dom_id, key_epoch, k_d) in survivors {
@@ -695,7 +691,7 @@ impl FlatKeyStore {
                 wek_epoch: new_epoch,
                 key_epoch,
             };
-            let wrapped = self.wrap_verified(holder, rng, &header, k_d.secret())?;
+            let wrapped = wrap_verified(holder, rng, &header, k_d.secret())?;
             next.domains.insert(
                 dom_id,
                 KeyStoreRecord::domain_key(
@@ -708,27 +704,6 @@ impl FlatKeyStore {
             );
         }
         Ok(next)
-    }
-
-    /// Wraps `key` for `header` and checks that the holder gives it back: once the roll commits, the
-    /// old wrapped copy becomes useless.
-    fn wrap_verified(
-        &self,
-        holder: &dyn KeyHolder,
-        rng: &mut dyn Rng,
-        header: &KeyRecordHeader,
-        key: &SecretKey,
-    ) -> Result<Vec<u8>> {
-        let (ds, epoch, aad) = (self.state.dataset_id, header.wek_epoch, header.aad_bytes());
-        let wrapped = holder.wrap(ds, epoch, &aad, key.as_bytes(), rng)?;
-        let mut raw = holder.unwrap(ds, epoch, &aad, &wrapped)?;
-        if !ct_eq(secret_from_vec(&mut raw)?.as_bytes(), key.as_bytes()) {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "the key holder returned another key than it wrapped",
-            ));
-        }
-        Ok(wrapped)
     }
 
     /// Asks the holder to destroy every epoch before the current one and forgets those it confirms.
@@ -886,7 +861,13 @@ impl FlatKeyStore {
         }
         let bytes = &bytes[..bytes.len() - MAC_LEN];
         let stamp = FormatStamp::decode(&bytes[4..STAMP_END])?;
-        let _ = stamp.check(SNAPSHOT_STAMP_SUPPORT)?;
+        // Opening a store writes it again, so a file that this version may only read is refused too.
+        if stamp.check(SNAPSHOT_STAMP_SUPPORT)? != Access::ReadWrite {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFormat,
+                "the key store has a feature that this version cannot write",
+            ));
+        }
         let mut ds = [0u8; 16];
         ds.copy_from_slice(&bytes[STAMP_END..STAMP_END + 16]);
         let dataset_id = DatasetId::from_bytes(ds);
@@ -1080,6 +1061,26 @@ fn remove_store(dir: &Path) -> bool {
     }
 }
 
+/// Wraps `key` for `header` and checks that the holder gives it back, before anything depends on the
+/// wrapped copy.
+fn wrap_verified(
+    holder: &dyn KeyHolder,
+    rng: &mut dyn Rng,
+    header: &KeyRecordHeader,
+    key: &SecretKey,
+) -> Result<Vec<u8>> {
+    let (ds, epoch, aad) = (header.dataset_id, header.wek_epoch, header.aad_bytes());
+    let wrapped = holder.wrap(ds, epoch, &aad, key.as_bytes(), rng)?;
+    let mut raw = holder.unwrap(ds, epoch, &aad, &wrapped)?;
+    if !ct_eq(secret_from_vec(&mut raw)?.as_bytes(), key.as_bytes()) {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "the key holder returned another key than it wrapped",
+        ));
+    }
+    Ok(wrapped)
+}
+
 fn secret_from_vec(raw: &mut Vec<u8>) -> Result<SecretKey> {
     if raw.len() != 32 {
         raw.zeroize();
@@ -1114,6 +1115,10 @@ mod tests {
     struct FaultyHolder {
         inner: MemoryKeyHolder,
         fail_wrap: AtomicBool,
+        /// Reports an error of this kind although the epoch was created.
+        fail_create: Option<ErrorKind>,
+        /// Returns a wrapped key that does not open to the original.
+        wrong_wrap: AtomicBool,
         fail_destroy: AtomicBool,
         /// Epoch whose destruction is answered as "not confirmed" and not carried out.
         unconfirmed_epoch: AtomicU64,
@@ -1133,6 +1138,11 @@ mod tests {
             {
                 std::fs::remove_dir_all(dir)?;
             }
+            if epoch > WekEpoch::INITIAL
+                && let Some(kind) = self.fail_create
+            {
+                return Err(Error::new(kind, "injected create failure"));
+            }
             Ok(())
         }
 
@@ -1150,6 +1160,9 @@ mod tests {
         ) -> Result<Vec<u8>> {
             if self.fail_wrap.load(Ordering::SeqCst) {
                 return Err(Error::new(ErrorKind::Io, "injected wrap failure"));
+            }
+            if self.wrong_wrap.load(Ordering::SeqCst) {
+                return self.inner.wrap(ds, epoch, aad, &[0x5a; 32], rng);
             }
             self.inner.wrap(ds, epoch, aad, plaintext, rng)
         }
@@ -1440,6 +1453,43 @@ mod tests {
         assert_eq!(outcome.new_epoch, WekEpoch::new(3));
         assert!(outcome.all_destroyed);
         assert!(store.interrupted_epochs().is_empty());
+    }
+
+    #[test]
+    fn unclear_create_error_leaves_no_epoch_behind() {
+        for (kind, epoch_stays) in [(ErrorKind::Io, false), (ErrorKind::AlreadyExists, true)] {
+            let dir = private_tempdir();
+            let holder = FaultyHolder {
+                fail_create: Some(kind),
+                ..FaultyHolder::default()
+            };
+            let mut rng = SeededRng::new(422);
+            let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
+            assert_eq!(store.roll_wek(&holder, &mut rng).unwrap_err().kind(), kind);
+            // An epoch that somebody else created is not ours to destroy.
+            assert_eq!(holder.inner.has_wek(DS, WekEpoch::new(2)), epoch_stays);
+            assert!(store.unwrap_domain_key(DOM_A, &holder).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_key_that_does_not_come_back_is_never_committed() {
+        let dir = private_tempdir();
+        let holder = FaultyHolder::default();
+        let mut rng = SeededRng::new(423);
+        holder.wrong_wrap.store(true, Ordering::SeqCst);
+        assert!(FlatKeyStore::init(DS, &holder, dir.path(), &mut rng).is_err());
+        assert!(!dir.path().join(STORE_FILE).exists());
+        holder.wrong_wrap.store(false, Ordering::SeqCst);
+
+        let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
+        holder.wrong_wrap.store(true, Ordering::SeqCst);
+        let third = DomainId::from_bytes([0xc3; 16]);
+        assert!(store.create_domain(third, &holder, &mut rng).is_err());
+        assert!(!store.has_live_domain(third));
+        assert!(store.roll_wek(&holder, &mut rng).is_err());
+        assert_eq!(store.current_epoch(), WekEpoch::new(1));
+        assert!(store.unwrap_domain_key(DOM_A, &holder).is_ok());
     }
 
     #[test]

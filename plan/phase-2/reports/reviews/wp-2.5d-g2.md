@@ -60,7 +60,10 @@ A second independent reviewer (security thread, reading only) asked for changes:
 | L7 | No directory sync outside Linux | Done on all Unix systems; still nothing on others |
 | L5, L8 | Two `init` calls for one dataset in different directories; audit findings F10 and F12; confirmation over lab HTTP | Open. L8 belongs to the OpenBao transport work |
 
-These fixes still need the reviewer's second look.
+Second look at 38daf22: M1 to M5 confirmed fixed, no Critical, High or Medium finding, seven Low. A follow-up commit
+fixes three of them: an unclear `create_wek` error is cleaned up (N1), `init` and `create_domain` verify the wrapped
+key (N5), and a store with an unknown `ro_compat` flag is refused (N7). N2, N3, N4 and N6 are listed in the brief,
+§5.2, to be settled before automatic retries exist.
 
 ## Checks by the author
 

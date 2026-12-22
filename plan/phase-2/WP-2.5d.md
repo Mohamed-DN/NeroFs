@@ -58,8 +58,9 @@ directory domain can be created. F1 to F3 are the reason why part A does not wai
   create request may still arrive. In a *copy* taken during a roll it is the epoch the real store uses, and nothing in
   the file tells the two apart. So it is never destroyed automatically while the holder has it; once a later roll
   passed it, it keeps erases at `KeysDeleted` until `destroy_interrupted_weks`, by which the caller states that this is
-  the store in use. A roll that fails without a crash destroys its own epoch at once.
-- A roll unwraps every rewrapped key and compares it before it commits. `create_domain` first proves the holder.
+  the store in use. A roll that fails without a crash destroys its own epoch at once,
+  also after an unclear create error, but never after `AlreadyExists`.
+- Every newly wrapped key is unwrapped and compared before it is committed. `create_domain` first proves the holder.
 - A decoded copy (`decode_snapshot`) is read-only: it cannot roll or destroy.
 - `destroy_retired_weks` retries. It first unwraps the current `K_ds` with the same holder (F4), then writes
   the store again in full: a rename seen at open may not be durable, and a power loss could bring back the
@@ -175,6 +176,14 @@ that lists an interrupted epoch *above* its current one may have been taken insi
 **Interrupted rolls.** After a crash inside a roll, a job stays at `KeysDeleted` and the receipt names the reason. The
 administrator ends it with an explicit call, `Vfs::confirm_live_key_store(cap)`, after checking that the dataset is not
 running from a copy. It is not automatic, because a copy of the whole dataset would answer the same way.
+
+**Before automatic retries** (Low findings N2 to N4 and N6 of the second security review), step 6 of §8 settles:
+
+- a failed roll records one epoch each time, so retries back off and the number of recorded epochs gets a limit;
+- the size limit of the file is checked before a commit, with headroom for a roll, or tombstones could block it;
+- `destroy_interrupted_weks` before a later roll does nothing yet and must say so; "the holder has an epoch that this
+  store does not know" needs a documented way out;
+- a crash between creating an absent epoch again and deleting it leaves a key that waits for the administrator.
 
 **In-flight readers.** `erase_domain_keys` drops the context's keys, but a running read can hold its own reference.
 *Delete keys* therefore waits for the operations that began before the seal, and evicts plaintext caches (ADR-0014
