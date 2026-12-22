@@ -427,6 +427,7 @@ fn encode_gate(encoder: &mut DescriptorEncoder<'_>, gate: &GateStats) -> fmt::Re
     for (reason, value) in [
         ("unknown_zone", stats.denied_unknown),
         ("zone_not_allowed", stats.denied_unbound),
+        ("not_vouched", stats.denied_not_vouched),
         ("connection_limit", stats.limited),
     ] {
         sample(

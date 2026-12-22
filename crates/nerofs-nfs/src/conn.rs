@@ -190,6 +190,8 @@ pub enum CloseReason {
     WriteError,
     /// A read failed (including the pre-authentication idle timeout of the stream).
     ReadError(io::ErrorKind),
+    /// The network no longer vouches for the peer.
+    Withdrawn,
     /// A message that cannot be answered and leaves the stream suspect.
     Protocol,
     /// A request task failed (panicked).
@@ -302,6 +304,7 @@ where
                     Err(_) => break 'conn CloseReason::TaskFailed,
                 },
                 () = &mut shutdown => break 'conn CloseReason::Shutdown,
+                () = ctx.withdrawn() => break 'conn CloseReason::Withdrawn,
                 () = closing.notified() => break 'conn CloseReason::Protocol,
                 end = &mut writer => {
                     let end = end.unwrap_or(WriteEnd::Error);
@@ -360,6 +363,7 @@ where
         let read = tokio::select! {
             r = read_some(&mut reader, &mut chunk, limit.map(|(d, _)| d)) => r,
             () = &mut shutdown => break CloseReason::Shutdown,
+            () = ctx.withdrawn() => break CloseReason::Withdrawn,
             () = closing.notified() => break CloseReason::Protocol,
             // A request just authenticated the connection: the idle limit now applies.
             () = ctx.authenticated(), if !ctx.is_authenticated() => continue,
@@ -383,6 +387,7 @@ where
                     let fits = tokio::select! {
                         ok = hold.take(n, opts.record_timeout) => ok,
                         () = &mut shutdown => break CloseReason::Shutdown,
+                        () = ctx.withdrawn() => break CloseReason::Withdrawn,
                     };
                     if !fits {
                         service.protocol_error(&ctx, "pre-authentication budget exhausted");

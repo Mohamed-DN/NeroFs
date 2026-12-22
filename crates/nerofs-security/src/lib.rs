@@ -26,7 +26,9 @@ mod held_store;
 pub mod keyholder;
 pub mod keystore;
 
-pub use fabric::{Fabric, FabricError, PeerInfo, StaticFabric, ZoneInfo};
+pub use fabric::{
+    Caller, CallerRefusal, Fabric, FabricError, Identity, PeerInfo, StaticFabric, ZoneInfo,
+};
 pub use gate::{
     Admission, DENY_LOG_BURST, DENY_LOG_PER_SECOND, DenyReason, ListenerBinding, NetworkGate,
 };

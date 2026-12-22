@@ -1029,6 +1029,8 @@ dependencies = [
  "nerofs-vfs",
  "prometheus-client",
  "rustix",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

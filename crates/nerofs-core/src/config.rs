@@ -74,6 +74,15 @@ pub const MAX_EXPORTS: usize = 256;
 pub const MAX_EXPORT_PATH_BYTES: usize = 1024;
 /// Longest component of an export `path` in bytes.
 pub const MAX_EXPORT_COMPONENT_BYTES: usize = 255;
+/// Most `[[neronet.person]]` tables.
+pub const MAX_PEOPLE: usize = 4096;
+/// Most supplementary groups of a person: one fewer than `AUTH_SYS` holds, so that the list is known
+/// to be complete.
+pub const MAX_PERSON_GROUPS: usize = 15;
+/// Longest NeroNet person id in bytes.
+pub const MAX_PERSON_ID_BYTES: usize = 128;
+/// Longest network interface name in bytes (Linux `IFNAMSIZ` less the terminator).
+const MAX_INTERFACE_BYTES: usize = 15;
 /// Default `anon_uid` and `anon_gid` of an export (`nobody`).
 pub const DEFAULT_ANON_ID: u32 = 65534;
 
@@ -99,6 +108,9 @@ pub struct Config {
     /// NFS exports (`[[export]]`), schema 2 (WP-MB2, R-MB2-13).
     #[serde(default, rename = "export")]
     pub exports: Vec<ExportConfig>,
+    /// NeroNet as the source of who is calling (`[neronet]`), schema 2. Off when absent.
+    #[serde(default)]
+    pub neronet: Option<NeroNetConfig>,
 }
 
 impl Default for Config {
@@ -110,8 +122,44 @@ impl Default for Config {
             listeners: Vec::new(),
             datasets: Vec::new(),
             exports: Vec::new(),
+            neronet: None,
         }
     }
+}
+
+/// The `[neronet]` table: in one zone, the NeroNet node on this host says which person a device
+/// stands for, and that person's ids replace the ones the client claims.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct NeroNetConfig {
+    /// The zone whose peers must be vouched for. Its listeners serve no other zone.
+    pub zone: String,
+    /// The node's whois socket (absolute path).
+    pub socket: PathBuf,
+    /// The overlay's network interface. The listeners of the zone accept from it only: the node
+    /// vouches for packets that came through its tunnel, not for a source address on another
+    /// interface.
+    pub interface: String,
+    /// The people who may connect, with their ids here (`[[neronet.person]]`).
+    #[serde(default, rename = "person")]
+    pub people: Vec<PersonConfig>,
+}
+
+/// A `[[neronet.person]]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct PersonConfig {
+    /// The person's NeroNet id (such as `usr-7`).
+    pub id: String,
+    /// Their uid (not 0).
+    pub uid: u32,
+    /// Their gid (not 0).
+    pub gid: u32,
+    /// Their supplementary gids (at most [`MAX_PERSON_GROUPS`], none 0).
+    #[serde(default)]
+    pub groups: Vec<u32>,
 }
 
 /// A `[[zone]]` table: a named set of network prefixes (ADR-0008).
@@ -482,6 +530,7 @@ struct V2Tables {
     listener: Option<toml::Value>,
     dataset: Option<toml::Value>,
     export: Option<toml::Value>,
+    neronet: Option<toml::Value>,
 }
 
 /// Only `config_version`, read leniently so a newer file gets the upgrade message.
@@ -566,12 +615,13 @@ impl Config {
                     && (t.zone.is_some()
                         || t.listener.is_some()
                         || t.dataset.is_some()
-                        || t.export.is_some())
+                        || t.export.is_some()
+                        || t.neronet.is_some())
                 {
                     return Err(ConfigError::at(
                         text,
                         at,
-                        "[[zone]], [[listener]], [[dataset]] and [[export]] need config_version = 2",
+                        "[[zone]], [[listener]], [[dataset]], [[export]] and [neronet] need config_version = 2",
                     ));
                 }
                 Err(from_toml_error(text, &e))
@@ -590,12 +640,17 @@ impl Config {
     /// port; a metrics listener on a non-loopback address without `allow_remote` or on a wildcard
     /// address; a trusted zone containing a `/0` prefix; a limit of zero; dataset directories that
     /// are relative, shared or nested; an export with a bad name, path or unknown dataset or zone,
-    /// or in a zone that is not trusted.
+    /// or in a zone that is not trusted; a `[neronet]` zone that does not exist or shares a
+    /// listener with another zone, or a person with no id, an id used twice, or root's ids.
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_zones(&self.zones)?;
         validate_listeners(&self.listeners, &self.zones)?;
         validate_datasets(&self.datasets)?;
-        validate_exports(&self.exports, &self.zones, &self.datasets)
+        validate_exports(&self.exports, &self.zones, &self.datasets)?;
+        match &self.neronet {
+            Some(n) => validate_neronet(n, &self.zones, &self.listeners),
+            None => Ok(()),
+        }
     }
 }
 
@@ -943,6 +998,94 @@ fn validate_exports(
     Ok(())
 }
 
+fn validate_neronet(
+    n: &NeroNetConfig,
+    zones: &[ZoneConfig],
+    listeners: &[ListenerConfig],
+) -> Result<(), ConfigError> {
+    if !zones.iter().any(|z| z.name == n.zone) {
+        return Err(ConfigError::new(format!(
+            "[neronet] names unknown zone \"{}\" (define it with [[zone]])",
+            n.zone
+        )));
+    }
+    if !n.socket.is_absolute() {
+        return Err(ConfigError::new(
+            "[neronet] socket must be an absolute path",
+        ));
+    }
+    if n.interface.is_empty()
+        || n.interface.len() > MAX_INTERFACE_BYTES
+        || !n
+            .interface
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
+    {
+        return Err(ConfigError::new(format!(
+            "[neronet] interface {:?} is not a network interface name",
+            n.interface
+        )));
+    }
+    for l in listeners.iter().filter(|l| l.zones.contains(&n.zone)) {
+        if l.zones.iter().any(|z| *z != n.zone) {
+            return Err(ConfigError::new(format!(
+                "listener \"{}\": the [neronet] zone \"{}\" needs a listener of its own (it accepts from the overlay interface only)",
+                l.name, n.zone
+            )));
+        }
+        if !matches!(l.protocol, Protocol::Nfs | Protocol::Rpcbind) {
+            return Err(ConfigError::new(format!(
+                "listener \"{}\": {} is not served in the [neronet] zone",
+                l.name, l.protocol
+            )));
+        }
+    }
+    check_count("neronet.person", n.people.len(), MAX_PEOPLE)?;
+    let mut ids = BTreeSet::new();
+    let mut uids = BTreeSet::new();
+    for p in &n.people {
+        if p.id.is_empty()
+            || p.id.len() > MAX_PERSON_ID_BYTES
+            || !p.id.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(ConfigError::new(format!(
+                "[[neronet.person]] id {:?} is not valid (use 1 to {MAX_PERSON_ID_BYTES} visible ASCII characters)",
+                p.id
+            )));
+        }
+        if !ids.insert(p.id.as_str()) {
+            return Err(ConfigError::new(format!(
+                "[[neronet.person]] id \"{}\" is used twice",
+                p.id
+            )));
+        }
+        if !uids.insert(p.uid) {
+            return Err(ConfigError::new(format!(
+                "person \"{}\": uid {} already belongs to another person",
+                p.id, p.uid
+            )));
+        }
+        if p.groups.len() > MAX_PERSON_GROUPS {
+            return Err(ConfigError::new(format!(
+                "person \"{}\": {} groups; the limit is {MAX_PERSON_GROUPS}",
+                p.id,
+                p.groups.len()
+            )));
+        }
+        if [p.uid, p.gid]
+            .iter()
+            .chain(&p.groups)
+            .any(|id| *id == 0 || *id == u32::MAX)
+        {
+            return Err(ConfigError::new(format!(
+                "person \"{}\": uid, gid and groups must not be 0 (root) or 4294967295 (\"no id\")",
+                p.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -953,6 +1096,83 @@ mod tests {
     use crate::error::{Error, ErrorKind};
 
     const EXAMPLE: &str = include_str!("../../../config/nerofs.example.toml");
+
+    #[test]
+    fn neronet_rules() {
+        let base = "config_version = 2\n\
+            [[zone]]\nname = \"mesh\"\ntrusted = true\ncidrs = [\"100.64.0.0/10\"]\n\
+            [[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"192.0.2.0/24\"]\n\
+            [[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"100.64.0.1\"\nport = 2049\nzones = [\"mesh\"]\n\
+            [neronet]\nzone = \"mesh\"\nsocket = \"/run/neronet/whois.sock\"\ninterface = \"nero0\"\n\
+            [[neronet.person]]\nid = \"usr-7\"\nuid = 1000\ngid = 1000\ngroups = [100]\n";
+        let n = Config::from_toml_str(base).unwrap().neronet.unwrap();
+        assert_eq!((n.people.len(), n.people[0].uid), (1, 1000));
+
+        let person = |id: &str, uid: u32, gid: u32, groups: &str| {
+            format!(
+                "[[neronet.person]]\nid = \"{id}\"\nuid = {uid}\ngid = {gid}\ngroups = [{groups}]\n"
+            )
+        };
+        let sixteen = (1..=16)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        for (text, want) in [
+            (
+                base.replace("zone = \"mesh\"\nsocket", "zone = \"nowhere\"\nsocket"),
+                "unknown zone",
+            ),
+            (base.replace("/run/", "run/"), "absolute path"),
+            (base.replace("nero0", "a/b"), "interface name"),
+            (base.replace("nero0", "sixteen-letters-"), "interface name"),
+            (
+                base.replace("zones = [\"mesh\"]", "zones = [\"mesh\", \"lan\"]"),
+                "listener of its own",
+            ),
+            (
+                base.replace(
+                    "\"nfs\"\naddress = \"100.64.0.1\"",
+                    "\"metrics\"\nallow_remote = true\naddress = \"100.64.0.1\"",
+                ),
+                "not served in the [neronet] zone",
+            ),
+            (
+                format!("{base}{}", person("usr-7", 1001, 1, "")),
+                "used twice",
+            ),
+            (
+                format!("{base}{}", person("usr-8", 1000, 1, "")),
+                "already belongs",
+            ),
+            (format!("{base}{}", person("", 1001, 1, "")), "is not valid"),
+            (
+                format!("{base}{}", person("usr-8", 0, 1, "")),
+                "must not be 0",
+            ),
+            (
+                format!("{base}{}", person("usr-8", 1001, 0, "")),
+                "must not be 0",
+            ),
+            (
+                format!("{base}{}", person("usr-8", 1001, 1, "5, 0")),
+                "must not be 0",
+            ),
+            (
+                format!("{base}{}", person("usr-8", u32::MAX, 1, "")),
+                "must not be 0",
+            ),
+            (
+                format!("{base}{}", person("usr-8", 1001, 1, &sixteen)),
+                "16 groups",
+            ),
+        ] {
+            let e = Config::from_toml_str(&text).unwrap_err();
+            assert!(e.message().contains(want), "{want}: {e}");
+        }
+        let v1 =
+            Config::from_toml_str("config_version = 1\n[neronet]\nzone = \"x\"\n").unwrap_err();
+        assert!(v1.message().contains("need config_version = 2"), "{v1}");
+    }
 
     #[test]
     fn example_file_decodes_to_the_defaults() {

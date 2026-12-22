@@ -78,6 +78,7 @@ pub struct AcceptedConnection {
     /// Name of the listener that accepted the connection.
     pub listener: Arc<str>,
     pub(crate) shutdown: watch::Receiver<bool>,
+    pub(crate) withdrawn: watch::Receiver<bool>,
 }
 
 impl AcceptedConnection {
@@ -100,6 +101,19 @@ impl AcceptedConnection {
         let mut rx = self.shutdown.clone();
         async move {
             let _ = rx.wait_for(|stopping| *stopping).await;
+        }
+    }
+
+    /// A future that completes when the network stops vouching for the peer (its device was removed,
+    /// or now stands for somebody else): the handler then closes the connection at once. It never
+    /// completes in a zone that goes by address only.
+    pub fn withdrawn_signal(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut rx = self.withdrawn.clone();
+        async move {
+            if rx.wait_for(|gone| *gone).await.is_err() {
+                // The connection's own task is gone; there is nothing left to close.
+                std::future::pending::<()>().await;
+            }
         }
     }
 
