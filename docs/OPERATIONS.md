@@ -307,4 +307,15 @@ Neither deletes a dataset. When you are sure, delete `/var/lib/nerofs` yourself.
 
 ## 10. What was checked
 
-Not run yet on a systemd host; the CI result will be recorded here.
+`packaging/test/package-test.sh` runs in CI for every change, on clean Ubuntu 24.04 machines, x86_64
+and aarch64, with the package built on Debian 12. First full pass, 17 of 17 checks on both, on
+2026-12-22: [run 51053659077](https://github.com/Mohamed-DN/NeroFs/actions/runs/51053659077), commit
+`8f9250d`.
+
+| Checked there | Not checked |
+|---|---|
+| install, sandboxed service, sections 4 and 6 to 9 with server and client on one machine | Debian itself, other distributions, the archive of section 3.2 |
+| a killed server restarts and keeps acknowledged files; a crashed dataset can be backed up | loss of power |
+| restore gives back identical contents, names, owners, modes, times and links | datasets larger than about 70 MB, separate disks (5.2), port 111 (5.4), a full disk (5.3) |
+| the drill fails when one data file, or all of them, are missing | bytes that changed on disk before the backup |
+| installing a package over a running service, and removing it | an upgrade that changes the on-disk format, and going back to an older version |
