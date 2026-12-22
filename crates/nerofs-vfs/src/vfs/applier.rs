@@ -134,7 +134,7 @@ where
 }
 
 /// Applies records until nothing more is applied (`force_sync` makes everything durable first),
-/// then runs the checkpoint cadence. Returns the number of records applied.
+/// running the checkpoint cadence after every batch and once at the end. Returns the number of records applied.
 ///
 /// # Errors
 ///
@@ -153,6 +153,9 @@ where
             break;
         }
         total += n;
+        // Inside the loop: under steady durable writes there is always a next batch, and the
+        // journal would otherwise grow without ever being retired.
+        maybe_checkpoint(inner, &mut st);
     }
     maybe_checkpoint(inner, &mut st);
     Ok(total)
