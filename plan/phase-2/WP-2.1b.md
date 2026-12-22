@@ -70,6 +70,9 @@ No in-place upgrade from v1 / MB-3 datasets (`Q2-15`): older formats are refused
   - AAD: `header[44] || dataset_id[16] || domain_id[16] || context_bytes`.
   - Names use `pad_bucket = 32` (`u16` plaintext length + name + zero-padding to multiple of 32 bytes; zero-pad validated on open). Symlinks use `pad_bucket = 0` (exact bytes).
 
+> Replaced in part by addendum A1 of ADR-0014: `NFDV` is now version 2 and encrypted record payloads
+> are version 4, with more bound fields. Section 2 describes what this package delivered.
+
 ### 2.3 VFS record payload v3 (`crates/nerofs-vfs/src/record.rs`)
 - Outer 22-byte header: `version(1)=3 | flags(1) (bit 0 = encrypted) | domain_id[16] | key_epoch[4]`.
   - All 22 bytes are authenticated via `meta_aad_key(kind, domain_id, key_epoch)` and cross-checked on decode with `record_domain_and_epoch(&record) == (domain_id, key_epoch)`.

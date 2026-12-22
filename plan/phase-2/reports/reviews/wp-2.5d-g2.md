@@ -60,7 +60,10 @@ A second independent reviewer (security thread, reading only) asked for changes:
 | L7 | No directory sync outside Linux | Done on all Unix systems; still nothing on others |
 | L5, L8 | Two `init` calls for one dataset in different directories; audit findings F10 and F12; confirmation over lab HTTP | Open. L8 belongs to the OpenBao transport work |
 
-These fixes still need the reviewer's second look.
+Second look at 38daf22: M1 to M5 confirmed fixed, no Critical, High or Medium finding, seven Low. A follow-up commit
+fixes three of them: an unclear `create_wek` error is cleaned up (N1), `init` and `create_domain` verify the wrapped
+key (N5), and a store with an unknown `ro_compat` flag is refused (N7). N2, N3, N4 and N6 are listed in the brief,
+§5.2, to be settled before automatic retries exist.
 
 ## Checks by the author
 
@@ -74,3 +77,76 @@ Run in a cloud container, not on the lab VM, so this is **not** the G1/G3 gate:
 - Mutants by hand, first round: five, one of which survived until its test was strengthened. After the security review:
   eight (no MAC check, no rewrite at open, no rewrite before destroying, destroy or ignore an interrupted epoch, forget
   an unconfirmed one, no holder proof, absent counts as confirmed), all killed.
+
+## Part B, first slice (F5 and the key store interface)
+
+Reviewed: `717730d` and `30e1270`, as merged in `2fb3344`. Independent reviewer, own copy of the repository.
+Verdict: **approve**, no Critical or Important finding, seven Minor ones. All seven are fixed in the commit that
+adds this section; that commit itself was checked by its author only.
+
+| # | Finding | Fix |
+|---|---|---|
+| M1 | Chunks were sealed under the default key epoch, whatever epochs the domain had (not reachable yet) | `DatasetCrypto::write_epoch`: the newest registered epoch of the domain; tested with epoch 2 |
+| M2 | The limit of interrupted rolls was reported as a retryable error, and the trait did not show the state | `NotPermitted`; `DomainKeyStore::interrupted_epochs` |
+| M3 | One interrupted epoch that failed kept the retired ones from being tried | Both steps run, then the first error is returned |
+| M4 | Six mutants survived | Tests for each; all are killed, and so is one for M1 (seven run, cloud) |
+| M5 | Comments that claimed more than the code does; truncate, punch and the journal were not tested | Comments corrected, tests extended |
+| M6 | No way back from a failed commit through the trait | `reopen`, which keeps the directory lock |
+| M7 | The error for a lost manifest did not name the file | It names the inode |
+
+Open from M6: the hook between the commit of a roll and the destruction (brief §5.2) comes with the roll step.
+
+### Second look at the first slice
+
+The fixes above were reviewed again, up to `33c4618`. Verdict: **approve**, with four remarks, all fixed in `ccdd9d1`:
+`reopen` refuses an older copy of the store and another directory at the same path, `needs_reopen` shows a
+store that is blocked although its roll stands, and a test covers a failure after the rename.
+
+## Part B, steps 3 to 6 (records, domains, seal, key deletion, old backups)
+
+Reviewed: `ccdd9d1..5ec793a`. Independent reviewer, own copy of the repository, with tests of their own: random histories
+with an old backup, random crashes, four threads against running erases. Verdict: **changes required**: no Critical, two
+Important and nine Minor findings. No way was found to read or change sealed or erased data, or to bring a key back.
+
+| # | Finding | Fix |
+|---|---|---|
+| I1 | A directory of an erased domain that the replay removes left `R` rows behind. A profile switch, in the journal or later, then failed, or the backup did not open | The removal takes every `D`, `R` and `C` row of the directory along, also in a read-only open. `directories_removed_in_an_old_backup_leave_no_names` |
+| I2 | A live domain inside an erased one, which two backups of different age can produce, was refused after the open had written, and the backup could never be opened | It is erased with the domain around it (ADR-0014 D1). `a_domain_inside_an_erased_one_goes_with_it` |
+| M1 | Nothing checked that the data store and the `Vfs` share one key context | `DataStore::key_context`, compared at open |
+| M2 | A key context without a live key of the store was accepted | Compared at open |
+| M3 | Only the key deletion opened a blocked store again | One helper for every change of the store; the simulated store is as strict as the real one |
+| M4 | Unused keys fill the key store, with no way to see or delete them | `unused_keys`, `delete_unused_key` |
+| M5 | A read-only open listed the root of an erased domain and answered `Corrupt` for it | The entry is hidden |
+| M6 | A dataset whose first domain is only in the journal opened without its key store | The journal is checked too |
+| M7 | One job that could not be sealed stopped all others | Reported for that job; only a failed dataset ends the call |
+| M8 | Six guards had no test: the wait for running operations at the seal, the second check of the directory, a key that is back after `Destroyed`, the limit of domains, the open directory, the rename over a domain root | One test for each |
+| M9 | The status line of the brief was out of date | Corrected |
+
+For the next steps, noted in the brief (§5.4, §8): the purge must not lose the receipt, and a key that was deleted
+again needs a new roll.
+
+Checks by the author, in a cloud container and not on the lab VM: `cargo test --workspace` 1018 passed, 0 failed,
+1 ignored; `cargo fmt --check`, `cargo clippy -D warnings` and the four policy scripts clean. 22 mutants of the new
+code by hand, all killed. The reviewer's random tests, run again on the fixed code: no failure.
+
+### Second look
+
+The same reviewer checked `c65f27f`. Verdict: **approve**, no Critical or Important finding, six Minor ones, all fixed in
+the commit that adds this section. That commit was checked by its author only: five mutants, all killed.
+
+| # | Finding | Fix |
+|---|---|---|
+| N1 | A directory of an erased domain that becomes a live domain during the replay kept rows of old names, and an index rebuild over it failed. Needs an engine copy older than the journal | `SET_DOMAIN` takes them along too |
+| N2 | A read-only open still served, by inode, a live domain nested in an erased one | Barred with it |
+| N3 | No test for the lock that keeps `delete_unused_key` away from a domain under creation | Test added |
+| N4 | No test that a failed dataset ends `advance_erases` | Test added |
+| N5 | After a write in doubt, `unused_keys` could miss a key | It reopens the store first |
+| N6 | The rule that an erase is recursive is in ADR-0014 D1, not D6 | Corrected |
+
+Not reviewed or tested yet: the VFS on the real key store file and on OpenBao, and crashes inside
+`set_directory_domain` and `delete_unused_key`. They belong to step 9 of the brief.
+
+The merge of `main` = `79eba71` (damage fixes) needed no change by hand: `keep_part` there already uses the newest key of the
+file's own domain. Checked by the author in a cloud container: 1060 passed, 0 failed, 1 ignored. The reviewer has also
+looked at `c42e48d` and `7bad99f` and approved them; the one open remark, incomplete error documentation of
+`unused_keys`, is fixed with step 7.

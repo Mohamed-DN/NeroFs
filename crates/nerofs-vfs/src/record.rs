@@ -3,10 +3,11 @@
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
 //! VFS journal records (`plan/phase-2/WP-2.1b.md`, `ADR-0014` D3/D6/D10): payload version 3
-//! codec and the mapping from a record to its engine and data effects.
+//! (unencrypted) and 4 (encrypted) codec and the mapping from a record to its engine and data
+//! effects.
 //!
 //! Every payload begins with a 22-byte big-endian outer header:
-//! `version(1)=3 | flags(1) (bit 0 = encrypted) | domain_id[16] | key_epoch[4]`.
+//! `version(1)=3 or 4 | flags(1) (bit 0 = encrypted) | domain_id[16] | key_epoch[4]`.
 //!
 //! - When unencrypted (`flags == 0`), the body holds plaintext fields and `Write.data` is wrapped
 //!   in an unencrypted `NFCE` chunk envelope (`AeadAlg::None`).
@@ -14,31 +15,40 @@
 //!   parent's `K_d.name`), symlink targets are `NFDV`-sealed under `K_d.data`, metadata bodies are
 //!   `NFMV`-sealed under `K_ds.metadata`, and `Write.data` is sealed in an encrypted `NFCE` chunk
 //!   envelope (`AeadAlg::Aes256GcmHkdfSha256`) without double encryption.
+//! - Every encrypted record is sealed for one LSN: the associated data of its `NFMV` body holds the
+//!   kind, domain, epoch and LSN. The sealed metadata of a WRITE also holds the address of its data
+//!   envelope, which ties the data to the inode, offset, length and LSN (`ADR-0014` addendum A1).
+//!   The caller appends the payload with `append_at`, so the record gets that LSN or none.
 //!
-//! Payload versions 1 and 2 are refused with [`ErrorKind::UnsupportedFormat`] (`Q2-15`).
+//! Payload versions 1 and 2, and version 3 with the encrypted flag, are refused with
+//! [`ErrorKind::UnsupportedFormat`] (`Q2-15`).
 //!
 //! Kinds `0x0100..=0x01FF` belong to the VFS, with subranges reserved for later Phase 2 WPs
 //! (`PHASE-2-PLAN.md` Â§6 rule 1). An unknown kind in that range is
 //! [`ErrorKind::UnsupportedFormat`]; a kind outside it is [`ErrorKind::Corrupt`].
 
 use nerofs_core::crypto::{AeadAlg, SealChunkParams, open_chunk, seal_chunk};
-use nerofs_core::id::{DatasetId, DomainId, InodeId, KeyEpoch, Lsn};
+use nerofs_core::id::{ChunkAddress, DatasetId, DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::{Acl, MAX_ACL_BYTES};
+use nerofs_metadata::erase::{DomainRoot, EraseJob, EraseState, MAX_ERASE_DOMAINS};
 use nerofs_metadata::schema::{
-    DomainRecord, FORMAT_RECORD_LEN, FileType, FormatRecord, INCOMPAT_ENCRYPTED_META,
-    INCOMPAT_NAMES_ENCRYPTED, InodeRecord, MAX_SYMLINK_TARGET, MAX_XATTR_NAME_LEN,
-    MAX_XATTR_VALUE_LEN, ProfileRecord, RemotePackMeta, SCHEMA_FORMAT, SemanticProfile,
-    UNICODE_CASEFOLD_VERSION, XattrNamespace, XattrValue, canonical_xattr_name, fold_name_bytes,
-    open_domain_name, open_domain_symlink, open_domain_xattr, open_meta_value, seal_domain_name,
-    seal_domain_symlink, seal_domain_xattr, seal_meta_value,
+    DOMAIN_RECORD_LEN, DomainKind, DomainRecord, DomainState, FORMAT_RECORD_LEN, FileType,
+    FormatRecord, INCOMPAT_ENCRYPTED_META, INCOMPAT_NAMES_ENCRYPTED, InodeRecord,
+    MAX_SYMLINK_TARGET, MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN, NameBinding, ProfileRecord,
+    RemotePackMeta, SCHEMA_FORMAT, SemanticProfile, UNICODE_CASEFOLD_VERSION, XattrNamespace,
+    XattrValue, canonical_xattr_name, fold_name_bytes, open_domain_name, open_domain_symlink,
+    open_domain_xattr, open_meta_value, seal_domain_name, seal_domain_symlink, seal_domain_xattr,
+    seal_meta_value,
 };
 
 use crate::crypto::DatasetCrypto;
 
-/// Payload version written and accepted by this codec (`WP-2.1b`).
+/// Payload version of unencrypted records (`WP-2.1b`).
 pub const PAYLOAD_VERSION: u8 = 3;
+/// Payload version of encrypted records: bound to the LSN, WRITE data to its metadata.
+pub const PAYLOAD_VERSION_ENCRYPTED: u8 = 4;
 /// Outer header size in bytes: `version(1) + flags(1) + domain_id(16) + key_epoch(4)`.
 pub const OUTER_HEADER_LEN: usize = 22;
 /// Outer header flag bit 0: payload uses schema v2 encryption (`NFMV`/`NFDV`/`NFCE`).
@@ -120,6 +130,25 @@ pub const KIND_WP25C_END: u16 = 0x015F;
 pub const KIND_WP25D_START: u16 = 0x0160;
 /// End of WP-2.5d kind range.
 pub const KIND_WP25D_END: u16 = 0x016F;
+/// Put a directory in an erase domain of its own (`WP-2.5d`, ADR-0014 D1).
+pub const KIND_SET_DOMAIN: u16 = 0x0160;
+/// Request an erase; it can be cancelled until it is sealed (ADR-0014 D7).
+pub const KIND_ERASE_REQUEST: u16 = 0x0161;
+/// Cancel a request.
+pub const KIND_ERASE_CANCEL: u16 = 0x0162;
+/// Seal an erase: its domains leave the namespace for good.
+pub const KIND_ERASE: u16 = 0x0163;
+/// A later step of a sealed erase.
+pub const KIND_ERASE_PROGRESS: u16 = 0x0164;
+
+/// Whether a record of this kind can change the domain table.
+pub(crate) const fn changes_domains(kind: u16) -> bool {
+    kind == KIND_INIT || uses_erase_domains(kind)
+}
+/// Whether only a dataset with erase domains has records of this kind.
+pub(crate) const fn uses_erase_domains(kind: u16) -> bool {
+    kind >= KIND_SET_DOMAIN && kind <= KIND_ERASE_PROGRESS
+}
 /// Reserved kind range for WP-2.2a/2.2b (remote tier, GC).
 pub const KIND_WP22_START: u16 = 0x0170;
 /// End of WP-2.2a/2.2b kind range.
@@ -128,6 +157,9 @@ pub const KIND_WP22_END: u16 = 0x017F;
 pub const KIND_REMOTE_COMMIT: u16 = 0x0170;
 /// Maximum number of remote packs recorded in a single [`RemoteCommit`] record.
 pub const MAX_REMOTE_COMMIT_PACKS: usize = 4096;
+/// Most encoded pack metadata put into one [`RemoteCommit`] record, unless a single pack is larger.
+/// The journal refuses payloads above 16 MiB, and a refused record fails the dataset.
+pub const MAX_REMOTE_COMMIT_BYTES: usize = 8 * 1024 * 1024;
 /// Remote GC / compaction metadata transition (`WP-2.2b`, `INV-7`).
 pub const KIND_REMOTE_GC: u16 = 0x0171;
 /// Maximum number of remote pack ids removed in a single [`RemoteGc`] record.
@@ -442,6 +474,39 @@ pub struct CreateWithAcl {
     pub acl: Acl,
 }
 
+/// SET_DOMAIN payload (`WP-2.5d`): an empty directory becomes the root of a new erase domain.
+///
+/// The key of the new domain is in the key store before this record is logged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetDomain {
+    /// The directory (never the root of the dataset).
+    pub dir: InodeId,
+    /// Its post-image, which names the new domain and the epoch of its key.
+    pub inode: InodeRecord,
+    /// The new row of the domain table; its parent is the domain the directory was in.
+    pub row: DomainRecord,
+}
+
+/// ERASE_REQUEST, ERASE_CANCEL and ERASE_PROGRESS payload (`WP-2.5d`, ADR-0014 D7): a job after one
+/// more step, with the rows of the domain table that follow it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EraseStep {
+    /// The job after the step. Its state decides the kind of the record.
+    pub job: EraseJob,
+    /// Post-images of the rows of [`EraseJob::covered_domains`], in that order.
+    pub rows: Vec<DomainRecord>,
+}
+
+/// ERASE payload: the seal. From here on nothing brings the data back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EraseSeal {
+    /// The sealed job and the rows of all its domains.
+    pub step: EraseStep,
+    /// Removes the directory entry of the domain root, if it still has one. The inode rows of the
+    /// domain stay until the purge.
+    pub entry: Option<Removal>,
+}
+
 /// A decoded VFS journal record.
 #[allow(
     clippy::large_enum_variant,
@@ -525,6 +590,16 @@ pub enum Record {
     SetattrAcl(SetattrAcl),
     /// Create an inode with an inherited ACL (`WP-2.4c`, `PC-43`).
     CreateWithAcl(CreateWithAcl),
+    /// Make a directory the root of a new erase domain (`WP-2.5d`).
+    SetDomain(SetDomain),
+    /// Request an erase (`WP-2.5d`).
+    EraseRequest(EraseStep),
+    /// Cancel a requested erase (`WP-2.5d`).
+    EraseCancel(EraseStep),
+    /// Seal an erase (`WP-2.5d`).
+    Erase(EraseSeal),
+    /// Record a later step of a sealed erase (`WP-2.5d`).
+    EraseProgress(EraseStep),
 }
 
 /// One blind write to the metadata engine (schema v2 keys, `WP-2.1b`).
@@ -538,6 +613,10 @@ pub enum EngineEffect {
     RebuildCasefoldIndex(bool),
     /// Put key `T` + domain id: encoded [`DomainRecord`].
     PutDomain(DomainId, Vec<u8>),
+    /// Put key `L ‖ 2` + domain id: the directory a domain was set on (`WP-2.5d`).
+    PutDomainRoot(DomainId, DomainRoot),
+    /// Put key `L ‖ 1` + erase id: a job of the erase ledger (`WP-2.5d`).
+    PutEraseJob(Box<EraseJob>),
     /// Put key `N`: inode-id reservation limit.
     PutAllocLimit(u64),
     /// Put key `K`: data-synced LSN.
@@ -751,13 +830,28 @@ impl<'a> Reader<'a> {
 }
 
 /// AAD context key used when `NFMV`-wrapping a journal record metadata body.
-/// Binds `kind`, `domain_id`, and `key_epoch` from the 22-byte outer header.
-fn meta_aad_key(kind: u16, domain_id: DomainId, key_epoch: KeyEpoch) -> [u8; 22] {
-    let mut k = [0u8; 22];
+/// Binds `kind`, `domain_id`, and `key_epoch` from the outer header, and the record's `lsn`.
+fn meta_aad_key(kind: u16, domain_id: DomainId, key_epoch: KeyEpoch, lsn: Lsn) -> [u8; 30] {
+    let mut k = [0u8; 30];
     k[0..2].copy_from_slice(&kind.to_be_bytes());
     k[2..18].copy_from_slice(&domain_id.to_bytes());
     k[18..22].copy_from_slice(&key_epoch.to_be_bytes());
+    k[22..30].copy_from_slice(&lsn.get().to_be_bytes());
     k
+}
+
+/// The domain whose keys seal the names and data of `record`; the zero id if it holds none.
+pub(crate) fn record_domain(record: &Record) -> DomainId {
+    record_domain_and_epoch(record).0
+}
+
+/// What [`decode`] puts in place of a name whose key was erased. The effects and preconditions of
+/// such a record do not use it, see [`DatasetCrypto::is_domain_erased`]. It only has to be a valid
+/// name, and another one for every sealed name.
+fn erased_name(sealed: &[u8]) -> Vec<u8> {
+    let tag = sealed.iter().rev().take(16);
+    let hex: String = tag.map(|b| format!("{b:02x}")).collect();
+    format!("erased-{hex}").into_bytes()
 }
 
 fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
@@ -767,7 +861,18 @@ fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
         Record::Alloc { .. }
         | Record::RemoteCommit(_)
         | Record::RemoteGc(_)
-        | Record::ReclaimOrphan { .. } => (DomainId::from_bytes([0u8; 16]), KeyEpoch::INITIAL),
+        | Record::ReclaimOrphan { .. }
+        | Record::SetDomain(_)
+        | Record::EraseRequest(_)
+        | Record::EraseCancel(_)
+        | Record::EraseProgress(_) => (DomainId::ZERO, KeyEpoch::INITIAL),
+        // The name of the root entry is sealed for the domain that holds the entry.
+        Record::Erase(e) => e
+            .entry
+            .as_ref()
+            .map_or((DomainId::ZERO, KeyEpoch::INITIAL), |r| {
+                (r.parent_inode.domain_id, r.parent_inode.key_epoch)
+            }),
         Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) | Record::Mknod(e) => {
             (e.parent_inode.domain_id, e.parent_inode.key_epoch)
         }
@@ -847,6 +952,9 @@ fn open_inode_from_wire(
     let Some(sealed) = &inode.target else {
         return Err(corrupt("encrypted symlink inode missing target"));
     };
+    if c.is_domain_erased(inode.domain_id)? {
+        return Ok(inode);
+    }
     let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
     let (_ep, pt) = open_domain_symlink(&sub.data, c.dataset_id(), inode.domain_id, id, sealed)?;
     let mut out = inode;
@@ -867,8 +975,9 @@ fn put_name_wire(
         None => put_name(out, name),
         Some(c) => {
             let sub = c.domain_subkeys(domain, epoch)?;
+            let binding = NameBinding::Record { parent };
             let sealed = c.with_rng(|rng| {
-                seal_domain_name(&sub.name, c.dataset_id(), domain, epoch, parent, name, rng)
+                seal_domain_name(&sub.name, c.dataset_id(), domain, epoch, binding, name, rng)
             })?;
             let len =
                 u16::try_from(sealed.len()).map_err(|_| corrupt("encrypted name too long"))?;
@@ -895,8 +1004,12 @@ fn read_name_wire(
             } else {
                 return Err(corrupt("encrypted name blob truncated"));
             };
+            if c.is_domain_erased(domain)? {
+                return Ok(erased_name(sealed));
+            }
             let sub = c.domain_subkeys(domain, ep)?;
-            let (_ep, pt) = open_domain_name(&sub.name, c.dataset_id(), domain, parent, sealed)?;
+            let binding = NameBinding::Record { parent };
+            let (_ep, pt) = open_domain_name(&sub.name, c.dataset_id(), domain, binding, sealed)?;
             Ok(pt)
         }
     }
@@ -927,21 +1040,28 @@ fn read_acl(r: &mut Reader<'_>) -> Result<Acl> {
     )?)
 }
 
-/// Decodes the payload of a VFS record (payload version 3, `WP-2.1b`).
+/// Decodes the payload of the VFS record at `lsn` (payload version 3, or 4 when encrypted).
 ///
 /// # Errors
 ///
 /// [`ErrorKind::UnsupportedFormat`] for an unknown kind inside `0x0100..=0x01FF`, payload
-/// version other than 3, or unsupported INIT schema stamp.
+/// version other than the one of the record's encryption mode, or unsupported INIT schema stamp.
 /// [`ErrorKind::InvalidConfig`] when an encrypted payload is decoded without keys.
-/// [`ErrorKind::Corrupt`] for structural errors, downgrade attempts, or AEAD failures.
-pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Result<Record> {
+/// [`ErrorKind::Corrupt`] for structural errors, downgrade attempts, or AEAD failures,
+/// which include an encrypted record that was sealed for another LSN.
+pub fn decode(
+    kind: u16,
+    payload: &[u8],
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Record> {
     if !(KIND_RANGE_START..=KIND_RANGE_END).contains(&kind) {
         return Err(corrupt("record kind is not a VFS kind"));
     }
     if !(KIND_INIT..=KIND_LINK).contains(&kind)
         && !(KIND_MKNOD..=KIND_RECLAIM_ORPHAN).contains(&kind)
         && !(KIND_SET_ACL..=KIND_CREATE_WITH_ACL).contains(&kind)
+        && !(KIND_SET_DOMAIN..=KIND_ERASE_PROGRESS).contains(&kind)
         && kind != KIND_SET_PROFILE
         && kind != KIND_CASEFOLD_RENAME
         && kind != KIND_REMOTE_COMMIT
@@ -954,8 +1074,14 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
     }
     let mut outer = Reader { buf: payload };
     let version = outer.u8()?;
-    if version != PAYLOAD_VERSION {
-        let msg = if version < PAYLOAD_VERSION {
+    let encrypted_format = outer.buf.first().is_some_and(|f| f & FLAG_ENCRYPTED != 0);
+    let expected = if encrypted_format {
+        PAYLOAD_VERSION_ENCRYPTED
+    } else {
+        PAYLOAD_VERSION
+    };
+    if version != expected {
+        let msg = if version < expected {
             "VFS record payload version is no longer supported; copy data out and recreate the dataset"
         } else {
             "unsupported VFS record payload version"
@@ -985,12 +1111,18 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
         }
         _ => {}
     }
+    check(
+        encrypted || !(KIND_SET_DOMAIN..=KIND_ERASE_PROGRESS).contains(&kind),
+        "erase domain record in an unencrypted dataset",
+    )?;
 
     let record = if kind == KIND_WRITE {
-        Record::Write(decode_write_outer(outer.buf, domain_id, key_epoch, crypto)?)
+        Record::Write(decode_write_outer(
+            outer.buf, domain_id, key_epoch, lsn, crypto,
+        )?)
     } else {
         let body_bytes = if let Some(c) = crypto {
-            let aad_key = meta_aad_key(kind, domain_id, key_epoch);
+            let aad_key = meta_aad_key(kind, domain_id, key_epoch, lsn);
             open_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, outer.buf)?
         } else {
             outer.buf.to_vec()
@@ -1021,7 +1153,14 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
                     usize::try_from(r.u32()?).map_err(|_| corrupt("SETXATTR wire len overflow"))?;
                 let wire = r.take(wire_len)?;
                 let inode = open_inode_from_wire(id, r.inode()?, crypto)?;
-                let xv = if let Some(c) = crypto {
+                let xv = if let Some(c) = crypto
+                    && c.is_domain_erased(inode.domain_id)?
+                {
+                    XattrValue {
+                        name: canonical_xattr_name(ns, &erased_name(wire))?,
+                        value: Vec::new(),
+                    }
+                } else if let Some(c) = crypto {
                     let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
                     let (ep, plain) = open_domain_xattr(
                         &sub.data,
@@ -1054,7 +1193,11 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
                     .map_err(|_| corrupt("REMOVEXATTR wire len overflow"))?;
                 let wire = r.take(wire_len)?;
                 let inode = open_inode_from_wire(id, r.inode()?, crypto)?;
-                let name = if let Some(c) = crypto {
+                let name = if let Some(c) = crypto
+                    && c.is_domain_erased(inode.domain_id)?
+                {
+                    canonical_xattr_name(ns, &erased_name(wire))?
+                } else if let Some(c) = crypto {
                     let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
                     let (ep, plain) = open_domain_xattr(
                         &sub.data,
@@ -1122,7 +1265,13 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
                     .dst_dir_inode
                     .as_ref()
                     .map_or(rename.src_dir_inode.domain_id, |i| i.domain_id);
-                let replaced_name = read_name_wire(&mut r, rename.dst_dir, dst_dom, crypto)?;
+                let mut replaced_name = read_name_wire(&mut r, rename.dst_dir, dst_dom, crypto)?;
+                if let Some(c) = crypto
+                    && c.is_domain_erased(dst_dom)?
+                {
+                    // Two spellings of one name.
+                    replaced_name = rename.dst_name.to_ascii_uppercase();
+                }
                 Record::CasefoldRename {
                     rename,
                     replaced_name,
@@ -1152,6 +1301,22 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
                 entry: decode_new_entry(&mut r, domain_id, crypto)?,
                 acl: read_acl(&mut r)?,
             }),
+            KIND_SET_DOMAIN => Record::SetDomain(SetDomain {
+                dir: r.id()?,
+                inode: r.inode()?,
+                row: DomainRecord::decode(r.take(DOMAIN_RECORD_LEN)?)?,
+            }),
+            KIND_ERASE_REQUEST => Record::EraseRequest(decode_erase_step(&mut r)?),
+            KIND_ERASE_CANCEL => Record::EraseCancel(decode_erase_step(&mut r)?),
+            KIND_ERASE => {
+                let step = decode_erase_step(&mut r)?;
+                let entry = r
+                    .flag("ERASE entry flag is not 0 or 1")?
+                    .then(|| decode_removal(&mut r, domain_id, crypto))
+                    .transpose()?;
+                Record::Erase(EraseSeal { step, entry })
+            }
+            KIND_ERASE_PROGRESS => Record::EraseProgress(decode_erase_step(&mut r)?),
             KIND_LINK => Record::Link(decode_link(&mut r, domain_id, crypto)?),
             KIND_UNLINK => Record::Unlink(decode_unlink(&mut r, domain_id, crypto)?),
             KIND_RMDIR => Record::Rmdir(decode_removal(&mut r, domain_id, crypto)?),
@@ -1222,6 +1387,31 @@ fn decode_format(r: &mut Reader<'_>) -> Result<FormatRecord> {
     full.extend_from_slice(&dataset);
     full.extend_from_slice(&default_domain);
     FormatRecord::decode(&full)
+}
+
+/// Longest encoded [`EraseJob`]: every domain, both holder texts, and room for the fixed fields.
+const MAX_ERASE_JOB_BYTES: usize = 4096 + MAX_ERASE_DOMAINS * 16;
+
+fn decode_erase_step(r: &mut Reader<'_>) -> Result<EraseStep> {
+    let job = EraseJob::decode(read_bytes_u32(
+        r,
+        MAX_ERASE_JOB_BYTES,
+        "erase job in a VFS record is too long",
+    )?)?;
+    let rows = job
+        .covered_domains()
+        .iter()
+        .map(|_| DomainRecord::decode(r.take(DOMAIN_RECORD_LEN)?))
+        .collect::<Result<_>>()?;
+    Ok(EraseStep { job, rows })
+}
+
+fn encode_erase_step(out: &mut Vec<u8>, e: &EraseStep) -> Result<()> {
+    put_bytes_u32(out, &e.job.encode()?)?;
+    for row in &e.rows {
+        out.extend_from_slice(&row.encode());
+    }
+    Ok(())
 }
 
 fn decode_new_entry(
@@ -1391,38 +1581,50 @@ fn decode_write_outer(
     buf: &[u8],
     domain_id: DomainId,
     key_epoch: KeyEpoch,
+    lsn: Lsn,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<Write> {
     const MAX_WRITE_ENVELOPE: usize = MAX_IO + 256;
     let mut outer = Reader { buf };
-    let (id, offset, inode, env_bytes) = if let Some(c) = crypto {
+    let (id, offset, inode, address, env_bytes) = if let Some(c) = crypto {
         let sealed_meta = read_bytes_u32(&mut outer, 64 * 1024, "WRITE metadata blob too large")?;
-        let aad_key = meta_aad_key(KIND_WRITE, domain_id, key_epoch);
+        let aad_key = meta_aad_key(KIND_WRITE, domain_id, key_epoch, lsn);
         let plain_meta =
             open_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, sealed_meta)?;
         let mut mr = Reader { buf: &plain_meta };
         let id = mr.id()?;
         let offset = mr.u64()?;
         let inode = mr.inode()?;
+        let address = ChunkAddress::from_bytes(mr.array()?);
         mr.finish()?;
         let env = read_bytes_u32(&mut outer, MAX_WRITE_ENVELOPE, "WRITE envelope too large")?;
         outer.finish()?;
-        (id, offset, inode, env)
+        (id, offset, inode, Some(address), env)
     } else {
         let id = outer.id()?;
         let offset = outer.u64()?;
         let inode = outer.inode()?;
         let env = read_bytes_u32(&mut outer, MAX_WRITE_ENVELOPE, "WRITE envelope too large")?;
         outer.finish()?;
-        (id, offset, inode, env)
+        (id, offset, inode, None, env)
     };
+    if let Some(c) = crypto
+        && c.is_domain_erased(inode.domain_id)?
+    {
+        return Ok(Write {
+            id,
+            offset,
+            inode,
+            data: Vec::new(),
+        });
+    }
     let opened = if let Some(c) = crypto {
         let sub = c.domain_subkeys(inode.domain_id, inode.key_epoch)?;
         let o = open_chunk(
             env_bytes,
             c.dataset_id(),
             inode.domain_id,
-            None,
+            address,
             None,
             Some(&sub),
         )?;
@@ -1668,6 +1870,25 @@ fn validate(record: &Record) -> Result<()> {
                 "CASEFOLD_RENAME replaced_name and dst_name do not fold identically",
             )
         }
+        Record::SetDomain(e) => validate_set_domain(e),
+        Record::EraseRequest(e) => validate_erase_step(e, e.job.state == EraseState::Requested),
+        Record::EraseCancel(e) => validate_erase_step(e, e.job.state == EraseState::Cancelled),
+        Record::EraseProgress(e) => validate_erase_step(e, e.job.state >= EraseState::KeysDeleted),
+        Record::Erase(e) => {
+            validate_erase_step(&e.step, e.step.job.state == EraseState::Sealed)?;
+            let Some(entry) = &e.entry else {
+                return Ok(());
+            };
+            validate_rmdir(entry)?;
+            check(
+                e.step
+                    .job
+                    .domains
+                    .binary_search(&entry.parent_inode.domain_id)
+                    .is_err(),
+                "ERASE removes an entry of a directory that it erases",
+            )
+        }
         Record::Link(e) => validate_link(e),
         Record::Unlink(e) => validate_unlink(e),
         Record::Rmdir(e) => validate_rmdir(e),
@@ -1692,6 +1913,46 @@ fn validate(record: &Record) -> Result<()> {
             )
         }
     }
+}
+
+fn validate_set_domain(e: &SetDomain) -> Result<()> {
+    check_dir_image(&e.inode, "SET_DOMAIN image is not a directory")?;
+    check(
+        e.dir != InodeId::ROOT && e.inode.size == 0 && e.inode.nlink == 2,
+        "SET_DOMAIN of the root or of a directory with entries",
+    )?;
+    check(
+        e.row.kind == DomainKind::Directory
+            && e.row.state == DomainState::Active
+            && e.row.erase_lsn == Lsn::ZERO
+            && e.row.key_epoch == e.inode.key_epoch,
+        "SET_DOMAIN row is not that of a new directory domain",
+    )?;
+    check(
+        e.inode.domain_id != DomainId::ZERO
+            && e.row.parent_domain.is_some()
+            && e.row.parent_domain != Some(e.inode.domain_id),
+        "SET_DOMAIN has an invalid domain or parent domain",
+    )
+}
+
+/// The state of the job is one that the record kind may carry, and the rows follow the job.
+fn validate_erase_step(e: &EraseStep, kind_ok: bool) -> Result<()> {
+    check(
+        kind_ok,
+        "erase record kind contradicts the state of its job",
+    )?;
+    check(
+        e.rows.len() == e.job.covered_domains().len(),
+        "erase record does not have one row for each domain",
+    )?;
+    let state = e.job.domain_state();
+    check(
+        e.rows
+            .iter()
+            .all(|r| r.state == state && r.erase_lsn == e.job.seal_lsn),
+        "domain row in an erase record does not follow the job",
+    )
 }
 
 fn validate_setattr(e: &Setattr) -> Result<()> {
@@ -1725,6 +1986,8 @@ fn check_acl(acl: &Acl, inode: &InodeRecord) -> Result<()> {
 /// passes here encodes to bytes that decode.
 fn check_image(inode: &InodeRecord) -> Result<()> {
     match (&inode.target, inode.file_type) {
+        // Only the image of a symlink in an erased domain is still sealed after decoding.
+        (Some(_), FileType::Symlink) if inode.target_encrypted => {}
         (Some(t), FileType::Symlink) => {
             check(
                 !t.is_empty() && t.len() <= MAX_SYMLINK_TARGET,
@@ -1994,12 +2257,15 @@ fn put_inode(out: &mut Vec<u8>, inode: &InodeRecord) -> Result<()> {
     Ok(())
 }
 
-/// Encodes a record as `(kind, payload)` using payload version 3 (`WP-2.1b`).
+/// Encodes a record as `(kind, payload)` for the journal position `lsn`.
+///
+/// An encrypted payload decodes only at `lsn`, so it must be written with the journal's
+/// `append_at`. An unencrypted payload does not depend on `lsn`.
 ///
 /// # Errors
 ///
 /// Validation errors, RNG errors, or AEAD errors.
-pub fn encode(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(u16, Vec<u8>)> {
+pub fn encode(record: &Record, lsn: Lsn, crypto: Option<&DatasetCrypto>) -> Result<(u16, Vec<u8>)> {
     validate(record)?;
     match record {
         Record::Init { format, .. } if format.is_encrypted() != crypto.is_some() => {
@@ -2014,18 +2280,38 @@ pub fn encode(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(u16, V
                 "SET_PROFILE FormatRecord encryption mode contradicts encode crypto context",
             ));
         }
+        Record::SetDomain(_)
+        | Record::EraseRequest(_)
+        | Record::EraseCancel(_)
+        | Record::Erase(_)
+        | Record::EraseProgress(_)
+            if crypto.is_none() =>
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "erase domains need an encrypted dataset",
+            ));
+        }
         _ => {}
     }
-    encode_unchecked(record, crypto)
+    encode_unchecked(record, lsn, crypto)
 }
 
 /// The wire form without structural validation; tests use it to build payloads `decode` rejects.
 #[cfg_attr(not(test), allow(dead_code, reason = "used by record tests"))]
-fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(u16, Vec<u8>)> {
+fn encode_unchecked(
+    record: &Record,
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<(u16, Vec<u8>)> {
     let (domain_id, key_epoch) = record_domain_and_epoch(record);
-    let flags = if crypto.is_some() { FLAG_ENCRYPTED } else { 0 };
+    let (version, flags) = if crypto.is_some() {
+        (PAYLOAD_VERSION_ENCRYPTED, FLAG_ENCRYPTED)
+    } else {
+        (PAYLOAD_VERSION, 0)
+    };
     let mut outer = Vec::with_capacity(OUTER_HEADER_LEN + 128);
-    outer.push(PAYLOAD_VERSION);
+    outer.push(version);
     outer.push(flags);
     outer.extend_from_slice(&domain_id.to_bytes());
     outer.extend_from_slice(&key_epoch.to_be_bytes());
@@ -2036,14 +2322,9 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
         meta.extend_from_slice(&e.offset.to_be_bytes());
         put_inode(&mut meta, &e.inode)?;
         let env_bytes = if let Some(c) = crypto {
-            let aad_key = meta_aad_key(KIND_WRITE, domain_id, key_epoch);
-            let sealed_meta = c.with_rng(|rng| {
-                seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, &meta, rng)
-            })?;
-            put_bytes_u32(&mut outer, &sealed_meta)?;
             let sub = c.domain_subkeys(e.inode.domain_id, e.inode.key_epoch)?;
-            c.with_rng(|rng| {
-                let (env, _addr, _tag) = seal_chunk(
+            let (env, address, _tag) = c.with_rng(|rng| {
+                seal_chunk(
                     SealChunkParams {
                         dataset_id: c.dataset_id(),
                         domain_id: e.inode.domain_id,
@@ -2054,9 +2335,15 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
                     },
                     &e.data,
                     rng,
-                )?;
-                Ok(env)
-            })?
+                )
+            })?;
+            meta.extend_from_slice(address.as_bytes());
+            let aad_key = meta_aad_key(KIND_WRITE, domain_id, key_epoch, lsn);
+            let sealed_meta = c.with_rng(|rng| {
+                seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, &meta, rng)
+            })?;
+            put_bytes_u32(&mut outer, &sealed_meta)?;
+            env
         } else {
             outer.extend_from_slice(&meta);
             #[derive(Debug)]
@@ -2312,18 +2599,7 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
             KIND_UNLINK
         }
         Record::Rmdir(e) => {
-            put_id(&mut body, e.parent);
-            put_name_wire(
-                &mut body,
-                e.parent,
-                e.parent_inode.domain_id,
-                e.parent_inode.key_epoch,
-                &e.name,
-                crypto,
-            )?;
-            put_id(&mut body, e.victim);
-            body.extend_from_slice(&e.cookie.to_be_bytes());
-            put_inode(&mut body, &e.parent_inode)?;
+            encode_removal(&mut body, e, crypto)?;
             KIND_RMDIR
         }
         Record::Rename(e) => {
@@ -2356,13 +2632,39 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
             put_acl(&mut body, &e.acl)?;
             KIND_CREATE_WITH_ACL
         }
+        Record::SetDomain(e) => {
+            put_id(&mut body, e.dir);
+            put_inode(&mut body, &e.inode)?;
+            body.extend_from_slice(&e.row.encode());
+            KIND_SET_DOMAIN
+        }
+        Record::EraseRequest(e) => {
+            encode_erase_step(&mut body, e)?;
+            KIND_ERASE_REQUEST
+        }
+        Record::EraseCancel(e) => {
+            encode_erase_step(&mut body, e)?;
+            KIND_ERASE_CANCEL
+        }
+        Record::Erase(e) => {
+            encode_erase_step(&mut body, &e.step)?;
+            body.push(u8::from(e.entry.is_some()));
+            if let Some(entry) = &e.entry {
+                encode_removal(&mut body, entry, crypto)?;
+            }
+            KIND_ERASE
+        }
+        Record::EraseProgress(e) => {
+            encode_erase_step(&mut body, e)?;
+            KIND_ERASE_PROGRESS
+        }
         Record::Write(_) => {
             return Err(corrupt("unreachable Write variant"));
         }
     };
 
     if let Some(c) = crypto {
-        let aad_key = meta_aad_key(kind, domain_id, key_epoch);
+        let aad_key = meta_aad_key(kind, domain_id, key_epoch, lsn);
         let sealed = c.with_rng(|rng| {
             seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, &body, rng)
         })?;
@@ -2371,6 +2673,21 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
         outer.extend_from_slice(&body);
     }
     Ok((kind, outer))
+}
+
+fn encode_removal(out: &mut Vec<u8>, e: &Removal, crypto: Option<&DatasetCrypto>) -> Result<()> {
+    put_id(out, e.parent);
+    put_name_wire(
+        out,
+        e.parent,
+        e.parent_inode.domain_id,
+        e.parent_inode.key_epoch,
+        &e.name,
+        crypto,
+    )?;
+    put_id(out, e.victim);
+    out.extend_from_slice(&e.cookie.to_be_bytes());
+    put_inode(out, &e.parent_inode)
 }
 
 fn encode_setattr(out: &mut Vec<u8>, e: &Setattr, crypto: Option<&DatasetCrypto>) -> Result<()> {
@@ -2584,13 +2901,7 @@ pub fn effects(record: &Record) -> Effects {
             put_inode_effect(&mut fx, e.parent, &e.parent_inode);
         }
         Record::Rmdir(e) => {
-            fx.engine.push(EngineEffect::DeleteDirent {
-                parent: e.parent,
-                parent_domain: e.parent_inode.domain_id,
-                parent_key_epoch: e.parent_inode.key_epoch,
-                name: e.name.clone(),
-                cookie: e.cookie,
-            });
+            fx.engine.push(delete_removed_entry(e));
             fx.engine.push(EngineEffect::DeleteAllXattrs(e.victim));
             fx.engine.push(EngineEffect::DeleteAcl(e.victim));
             fx.engine.push(EngineEffect::DeleteInode(e.victim));
@@ -2619,6 +2930,25 @@ pub fn effects(record: &Record) -> Effects {
                 fx.data.push(DataEffect::CreateEmpty(e.entry.child));
             }
         }
+        Record::SetDomain(e) => {
+            let domain = e.inode.domain_id;
+            let row = e.row.encode().to_vec();
+            fx.engine.push(EngineEffect::PutDomain(domain, row));
+            fx.engine.push(EngineEffect::PutDomainRoot(
+                domain,
+                DomainRoot { inode: e.dir },
+            ));
+            put_inode_effect(&mut fx, e.dir, &e.inode);
+        }
+        Record::EraseRequest(e) | Record::EraseCancel(e) | Record::EraseProgress(e) => {
+            erase_step_effects(&mut fx, e);
+        }
+        Record::Erase(e) => {
+            erase_step_effects(&mut fx, &e.step);
+            if let Some(entry) = &e.entry {
+                fx.engine.extend(domain_entry_effects(entry));
+            }
+        }
         Record::Write(e) => {
             put_inode_effect(&mut fx, e.id, &e.inode);
             fx.data
@@ -2630,6 +2960,33 @@ pub fn effects(record: &Record) -> Effects {
 
 fn put_inode_effect(fx: &mut Effects, id: InodeId, inode: &InodeRecord) {
     fx.engine.push(EngineEffect::PutInode(id, inode.encode()));
+}
+
+fn delete_removed_entry(e: &Removal) -> EngineEffect {
+    EngineEffect::DeleteDirent {
+        parent: e.parent,
+        parent_domain: e.parent_inode.domain_id,
+        parent_key_epoch: e.parent_inode.key_epoch,
+        name: e.name.clone(),
+        cookie: e.cookie,
+    }
+}
+
+/// The root of an erased domain leaves its parent directory. Its inode stays for the purge.
+pub(crate) fn domain_entry_effects(entry: &Removal) -> [EngineEffect; 2] {
+    [
+        delete_removed_entry(entry),
+        EngineEffect::PutInode(entry.parent, entry.parent_inode.encode()),
+    ]
+}
+
+fn erase_step_effects(fx: &mut Effects, e: &EraseStep) {
+    fx.engine
+        .push(EngineEffect::PutEraseJob(Box::new(e.job.clone())));
+    for (domain, row) in e.job.covered_domains().iter().zip(&e.rows) {
+        fx.engine
+            .push(EngineEffect::PutDomain(*domain, row.encode().to_vec()));
+    }
 }
 
 fn setattr_effects(fx: &mut Effects, e: &Setattr) {
@@ -2769,6 +3126,16 @@ mod tests {
     const DOM: DomainId = DomainId::from_bytes([0x44; 16]);
     const DS: DatasetId = DatasetId::from_bytes([0x11; 16]);
 
+    const LSN: Lsn = Lsn::new(7);
+
+    fn encode(r: &Record, c: Option<&DatasetCrypto>) -> Result<(u16, Vec<u8>)> {
+        super::encode(r, LSN, c)
+    }
+
+    fn decode(kind: u16, payload: &[u8], c: Option<&DatasetCrypto>) -> Result<Record> {
+        super::decode(kind, payload, LSN, c)
+    }
+
     fn id(n: u64) -> InodeId {
         InodeId::new(n).unwrap()
     }
@@ -2835,7 +3202,7 @@ mod tests {
         } else {
             FormatRecord::current_unencrypted(DS, DOM)
         };
-        vec![
+        let mut all = vec![
             Record::Init {
                 format: fmt,
                 root_inode: dir(0, 1, 1),
@@ -2941,6 +3308,72 @@ mod tests {
             with_acl(CreateAclKind::Mkdir, dir(0, 1, 1)),
             with_acl(CreateAclKind::Symlink, symlink_ino(b"t")),
             with_acl(CreateAclKind::Mknod, base(FileType::Fifo, 0, 1, 1)),
+        ];
+        if encrypted {
+            all.extend(erase_variants());
+        }
+        all
+    }
+
+    const SECRET: DomainId = DomainId::from_bytes([0x55; 16]);
+    const INNER: DomainId = DomainId::from_bytes([0x22; 16]);
+
+    fn set_domain() -> SetDomain {
+        SetDomain {
+            dir: id(3),
+            inode: InodeRecord {
+                domain_id: SECRET,
+                ..dir(0, 2, 1)
+            },
+            row: domain_row(DomainState::Active, Lsn::ZERO),
+        }
+    }
+
+    fn domain_row(state: DomainState, erase_lsn: Lsn) -> DomainRecord {
+        DomainRecord {
+            kind: DomainKind::Directory,
+            state,
+            key_epoch: KeyEpoch::INITIAL,
+            parent_domain: Some(DOM),
+            create_lsn: LSN,
+            erase_lsn,
+        }
+    }
+
+    fn erase_step(job: EraseJob) -> EraseStep {
+        let row = domain_row(job.domain_state(), job.seal_lsn);
+        EraseStep {
+            rows: vec![row; job.covered_domains().len()],
+            job,
+        }
+    }
+
+    fn erase_seal(entry: bool) -> EraseSeal {
+        let job = EraseJob::request(Lsn::new(5), SECRET, 1_000, 100).unwrap();
+        let sealed = job.seal(LSN, 1_100, vec![SECRET, INNER]).unwrap();
+        EraseSeal {
+            step: erase_step(sealed),
+            entry: entry.then(|| Removal {
+                parent: id(1),
+                name: b"secret".to_vec(),
+                victim: id(3),
+                cookie: 4,
+                parent_inode: dir(2, 7, 1),
+            }),
+        }
+    }
+
+    fn erase_variants() -> Vec<Record> {
+        let request = EraseJob::request(LSN, SECRET, 1_000, 100).unwrap();
+        let deleted = erase_seal(false).step.job.keys_deleted(1_200).unwrap();
+        vec![
+            Record::SetDomain(set_domain()),
+            Record::EraseRequest(erase_step(request.clone())),
+            Record::EraseCancel(erase_step(request.cancel(1_050).unwrap())),
+            Record::Erase(erase_seal(true)),
+            Record::Erase(erase_seal(false)),
+            Record::EraseProgress(erase_step(deleted.clone())),
+            Record::EraseProgress(erase_step(deleted.purged(1_300).unwrap())),
         ]
     }
 
@@ -2964,7 +3397,7 @@ mod tests {
     fn acl_records_refuse_contradictions() {
         let refused = |rec: &Record| {
             assert_eq!(encode(rec, None).unwrap_err().kind(), ErrorKind::Corrupt);
-            let (k, p) = encode_unchecked(rec, None).unwrap();
+            let (k, p) = encode_unchecked(rec, LSN, None).unwrap();
             assert_eq!(decode(k, &p, None).unwrap_err().kind(), ErrorKind::Corrupt);
         };
         // The image mode is not the ACL's summary (PC-40).
@@ -3046,8 +3479,12 @@ mod tests {
             let crypto = encrypted.then(|| make_crypto(0x101));
             for rec in all_variants(encrypted) {
                 let (k, payload) = encode(&rec, crypto.as_ref()).unwrap();
-                assert_eq!(payload[0], PAYLOAD_VERSION);
-                assert_eq!(payload[1], if encrypted { FLAG_ENCRYPTED } else { 0 });
+                let (version, flags) = if encrypted {
+                    (PAYLOAD_VERSION_ENCRYPTED, FLAG_ENCRYPTED)
+                } else {
+                    (PAYLOAD_VERSION, 0)
+                };
+                assert_eq!(payload[..2], [version, flags]);
                 let decoded = decode(k, &payload, crypto.as_ref()).unwrap();
                 assert_eq!(decoded, rec, "encrypted={encrypted} kind={k:#x}");
             }
@@ -3070,7 +3507,8 @@ mod tests {
             KIND_WP24C_START + 4,
             KIND_WP25A_START,
             KIND_WP25C_START,
-            KIND_WP25D_START,
+            KIND_ERASE_PROGRESS + 1,
+            KIND_WP25D_END,
             KIND_WP22_START + 2,
             KIND_RANGE_END,
         ] {
@@ -3210,6 +3648,321 @@ mod tests {
             nerofs_journal::format::decode_record(nerofs_journal::format::SegmentTag::NONE, &frame),
             nerofs_journal::format::Decoded::Invalid(_)
         ));
+    }
+
+    #[test]
+    fn encrypted_records_open_only_at_their_lsn() {
+        let crypto = make_crypto(0x31);
+        let c = Some(&crypto);
+        for rec in all_variants(true) {
+            let (k, payload) = encode(&rec, c).unwrap();
+            for other in [LSN.get() - 1, LSN.get() + 1, 0] {
+                let err = super::decode(k, &payload, Lsn::new(other), c).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::Corrupt, "kind {k:#x} at {other}");
+            }
+        }
+        // Unencrypted payloads do not depend on the LSN.
+        for rec in all_variants(false) {
+            let (k, payload) = encode(&rec, None).unwrap();
+            let moved = super::encode(&rec, Lsn::new(99), None).unwrap();
+            assert_eq!(moved, (k, payload.clone()));
+            assert_eq!(super::decode(k, &payload, Lsn::new(99), None).unwrap(), rec);
+        }
+    }
+
+    #[test]
+    fn encrypted_write_layout_and_binding() {
+        let crypto = make_crypto(0x32);
+        let c = Some(&crypto);
+        let write = |ino, offset, data: &[u8]| {
+            let rec = Record::Write(Write {
+                id: id(ino),
+                offset,
+                inode: file(64, 1, 2),
+                data: data.to_vec(),
+            });
+            encode(&rec, c).unwrap().1
+        };
+        let split = |p: &[u8]| {
+            let len = u32::from_be_bytes(p[22..26].try_into().unwrap()) as usize;
+            (p[..26 + len].to_vec(), p[26 + len..].to_vec())
+        };
+        let (meta, data) = split(&write(2, 0, b"same length"));
+        // The documented layout: payload version 4, `NFMV` with kind, domain, epoch and LSN as the
+        // key, and `inode id | offset | image | BLAKE3(envelope)` inside.
+        assert_eq!(meta[..2], [4, 1]);
+        let mut aad_key = Vec::new();
+        aad_key.extend_from_slice(&KIND_WRITE.to_be_bytes());
+        aad_key.extend_from_slice(&DOM.to_bytes());
+        aad_key.extend_from_slice(&0u32.to_be_bytes());
+        aad_key.extend_from_slice(&LSN.get().to_be_bytes());
+        let plain = open_meta_value(crypto.dataset_subkeys(), DS, &aad_key, &meta[26..]).unwrap();
+        assert_eq!(plain[..8], 2u64.to_be_bytes());
+        assert_eq!(plain[8..16], 0u64.to_be_bytes());
+        let address = nerofs_core::crypto::chunk_address(&data[4..]);
+        assert_eq!(&plain[plain.len() - 32..], address.as_bytes());
+        assert_eq!(plain.len(), 16 + 2 + file(64, 1, 2).encode().len() + 32);
+        // At one LSN, only the data that was logged for this inode and offset is accepted.
+        assert!(decode(KIND_WRITE, &[meta.clone(), data].concat(), c).is_ok());
+        for other in [
+            write(2, 0, b"SAME LENGTH"),
+            write(3, 0, b"same length"),
+            write(2, 8, b"same length"),
+            write(2, 0, b"shorter"),
+        ] {
+            let mixed = [meta.clone(), split(&other).1].concat();
+            let err = decode(KIND_WRITE, &mixed, c).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corrupt);
+        }
+    }
+
+    #[test]
+    fn encrypted_payload_version_3_is_refused() {
+        let crypto = make_crypto(0x33);
+        for rec in all_variants(true) {
+            let (k, mut payload) = encode(&rec, Some(&crypto)).unwrap();
+            payload[0] = PAYLOAD_VERSION;
+            let err = decode(k, &payload, Some(&crypto)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::UnsupportedFormat);
+        }
+    }
+
+    /// The step of an erase record and, for ERASE, whether it removes an entry.
+    fn step_of(rec: &Record) -> Option<(&EraseStep, Option<bool>)> {
+        match rec {
+            Record::EraseRequest(s) | Record::EraseCancel(s) | Record::EraseProgress(s) => {
+                Some((s, None))
+            }
+            Record::Erase(s) => Some((&s.step, Some(s.entry.is_some()))),
+            _ => None,
+        }
+    }
+
+    /// The plain body of an encrypted record.
+    fn body(crypto: &DatasetCrypto, kind: u16, payload: &[u8]) -> Vec<u8> {
+        let outer = &payload[..OUTER_HEADER_LEN];
+        let mut aad_key = kind.to_be_bytes().to_vec();
+        aad_key.extend_from_slice(&outer[2..]);
+        aad_key.extend_from_slice(&LSN.get().to_be_bytes());
+        let sealed = &payload[OUTER_HEADER_LEN..];
+        open_meta_value(crypto.dataset_subkeys(), DS, &aad_key, sealed).unwrap()
+    }
+
+    /// The payload of `kind` with `body` sealed under the zero domain.
+    fn seal_body(crypto: &DatasetCrypto, kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut payload = vec![PAYLOAD_VERSION_ENCRYPTED, FLAG_ENCRYPTED];
+        payload.extend_from_slice(&[0; 20]);
+        let aad_key = meta_aad_key(kind, DomainId::ZERO, KeyEpoch::INITIAL, LSN);
+        let sealed = crypto
+            .with_rng(|rng| seal_meta_value(crypto.dataset_subkeys(), DS, &aad_key, body, rng))
+            .unwrap();
+        payload.extend_from_slice(&sealed);
+        payload
+    }
+
+    #[test]
+    fn erase_records_golden_bytes() {
+        let crypto = make_crypto(0x34);
+        let sized = |bytes: Vec<u8>| {
+            let mut out = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
+            out.extend_from_slice(&bytes);
+            out
+        };
+        let e = set_domain();
+        let (kind, payload) = encode(&Record::SetDomain(e.clone()), Some(&crypto)).unwrap();
+        assert_eq!(kind, 0x0160);
+        assert_eq!(payload[2..22], [0; 20], "zero domain, epoch 0");
+        let image = e.inode.encode();
+        let mut expected = 3u64.to_be_bytes().to_vec();
+        expected.extend_from_slice(&u16::try_from(image.len()).unwrap().to_be_bytes());
+        expected.extend_from_slice(&image);
+        // version, Directory, Active, reserved, epoch, parent domain, created at LSN 7, not erased.
+        expected.extend_from_slice(&[1, 2, 1, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0x44; 16]);
+        expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(body(&crypto, kind, &payload), expected);
+
+        let kinds = [0x0161, 0x0162, 0x0163, 0x0163, 0x0164, 0x0164];
+        for (rec, expected_kind) in erase_variants()[1..].iter().zip(kinds) {
+            let (step, tail) = step_of(rec).unwrap();
+            let (kind, payload) = encode(rec, Some(&crypto)).unwrap();
+            assert_eq!(kind, expected_kind);
+            let mut expected = sized(step.job.encode().unwrap());
+            for row in &step.rows {
+                expected.extend_from_slice(&row.encode());
+            }
+            expected.extend(tail.map(u8::from));
+            let plain = body(&crypto, kind, &payload);
+            if tail == Some(true) {
+                // The entry follows as in RMDIR; its name needs the key of the parent domain.
+                assert_eq!(payload[2..18], DOM.to_bytes());
+                assert!(plain.starts_with(&expected) && plain.len() > expected.len());
+                assert!(!plain.windows(6).any(|w| w == b"secret"));
+            } else {
+                assert_eq!(payload[2..18], [0; 16]);
+                assert_eq!(plain, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn erase_records_need_an_encrypted_dataset() {
+        let crypto = make_crypto(0x35);
+        for rec in erase_variants() {
+            let err = encode(&rec, None).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidConfig);
+            let (kind, payload) = encode(&rec, Some(&crypto)).unwrap();
+            let mut plain = vec![PAYLOAD_VERSION, 0];
+            plain.extend_from_slice(&payload[2..OUTER_HEADER_LEN]);
+            plain.extend_from_slice(&body(&crypto, kind, &payload));
+            let err = decode(kind, &plain, None).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corrupt);
+        }
+    }
+
+    #[test]
+    fn erase_records_refuse_what_contradicts_the_job() {
+        let crypto = make_crypto(0x36);
+        let refused = |rec: Record, what: &str| {
+            let err = encode(&rec, Some(&crypto)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corrupt, "{what}");
+            let (kind, payload) = encode_unchecked(&rec, LSN, Some(&crypto)).unwrap();
+            let err = decode(kind, &payload, Some(&crypto)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corrupt, "{what}");
+        };
+        type Edit<T> = (&'static str, fn(&mut T));
+        let edits: [Edit<SetDomain>; 9] = [
+            ("the dataset root", |e| e.dir = InodeId::ROOT),
+            ("entries", |e| e.inode.size = 1),
+            ("subdirectories", |e| e.inode.nlink = 3),
+            ("a file domain", |e| e.row.kind = DomainKind::File),
+            ("a sealed domain", |e| e.row.state = DomainState::Sealed),
+            ("an erased domain", |e| e.row.erase_lsn = LSN),
+            ("another epoch", |e| e.row.key_epoch = KeyEpoch::new(1)),
+            ("no parent domain", |e| e.row.parent_domain = None),
+            ("its own parent", |e| e.row.parent_domain = Some(SECRET)),
+        ];
+        for (what, edit) in edits {
+            let mut e = set_domain();
+            edit(&mut e);
+            refused(Record::SetDomain(e), what);
+        }
+        let mut file_image = set_domain();
+        file_image.inode = InodeRecord {
+            domain_id: SECRET,
+            ..file(0, 2, 1)
+        };
+        refused(Record::SetDomain(file_image), "a file");
+
+        for s in erase_variants()
+            .iter()
+            .filter_map(|r| step_of(r).map(|(s, _)| s))
+        {
+            let seal = |step| Record::Erase(EraseSeal { step, entry: None });
+            let state = s.job.state;
+            if state != EraseState::Requested {
+                refused(Record::EraseRequest(s.clone()), "request");
+            }
+            if state != EraseState::Cancelled {
+                refused(Record::EraseCancel(s.clone()), "cancel");
+            }
+            if state != EraseState::Sealed {
+                refused(seal(s.clone()), "seal");
+            }
+            if state < EraseState::KeysDeleted {
+                refused(Record::EraseProgress(s.clone()), "progress");
+            }
+        }
+        let edits: [Edit<EraseStep>; 3] = [
+            ("a missing row", |s| s.rows.truncate(1)),
+            ("a live domain", |s| s.rows[0].state = DomainState::Active),
+            ("another seal", |s| s.rows[1].erase_lsn = Lsn::new(8)),
+        ];
+        for (what, edit) in edits {
+            let mut e = erase_seal(false);
+            edit(&mut e.step);
+            refused(Record::Erase(e), what);
+        }
+        let mut inside = erase_seal(true);
+        crypto
+            .register_domain(
+                SECRET,
+                KeyEpoch::INITIAL,
+                &DomainKey::random(&mut SeededRng::new(1)).unwrap(),
+            )
+            .unwrap();
+        inside.entry.as_mut().unwrap().parent_inode.domain_id = SECRET;
+        refused(Record::Erase(inside), "an entry inside the erased domain");
+    }
+
+    /// The bodies are sealed, so random damage of a payload never reaches this parser.
+    #[test]
+    fn erase_record_bodies_never_panic() {
+        let crypto = make_crypto(0x37);
+        let mut rng = SeededRng::new(0x25D);
+        let mut accepted = 0u32;
+        for rec in erase_variants() {
+            let (kind, payload) = encode(&rec, Some(&crypto)).unwrap();
+            let plain = body(&crypto, kind, &payload);
+            for cut in 0..plain.len() {
+                let sealed = seal_body(&crypto, kind, &plain[..cut]);
+                assert!(
+                    decode(kind, &sealed, Some(&crypto)).is_err(),
+                    "cut at {cut}"
+                );
+            }
+            for _ in 0..2_000 {
+                let mut bad = plain.clone();
+                let at = (rng.next_u64().unwrap() as usize) % bad.len();
+                bad[at] ^= (rng.next_u64().unwrap() as u8).max(1);
+                let sealed = seal_body(&crypto, kind, &bad);
+                if let Ok(rec) = decode(kind, &sealed, Some(&crypto)) {
+                    // Whatever is accepted has one encoding: the one that was read.
+                    let (_, again) = encode(&rec, Some(&crypto)).unwrap();
+                    if !matches!(&rec, Record::Erase(e) if e.entry.is_some()) {
+                        assert_eq!(body(&crypto, kind, &again), bad);
+                    }
+                    accepted += 1;
+                }
+            }
+        }
+        assert!(accepted > 0, "some edits only change a time or an id");
+    }
+
+    #[test]
+    fn erase_record_effects() {
+        let fx = effects(&Record::SetDomain(set_domain()));
+        assert_eq!(
+            fx.engine,
+            [
+                EngineEffect::PutDomain(SECRET, set_domain().row.encode().to_vec()),
+                EngineEffect::PutDomainRoot(SECRET, DomainRoot { inode: id(3) }),
+                EngineEffect::PutInode(id(3), set_domain().inode.encode()),
+            ]
+        );
+        assert!(fx.data.is_empty());
+
+        let seal = erase_seal(true);
+        let row = |i: usize| seal.step.rows[i].encode().to_vec();
+        let fx = effects(&Record::Erase(seal.clone()));
+        let entry = seal.entry.clone().unwrap();
+        assert_eq!(
+            fx.engine,
+            [
+                EngineEffect::PutEraseJob(Box::new(seal.step.job.clone())),
+                EngineEffect::PutDomain(INNER, row(0)),
+                EngineEffect::PutDomain(SECRET, row(1)),
+                EngineEffect::DeleteDirent {
+                    parent: id(1),
+                    parent_domain: DOM,
+                    parent_key_epoch: KeyEpoch::INITIAL,
+                    name: b"secret".to_vec(),
+                    cookie: 4,
+                },
+                EngineEffect::PutInode(id(1), entry.parent_inode.encode()),
+            ]
+        );
+        assert!(fx.data.is_empty(), "the data goes with the purge");
     }
 
     #[test]

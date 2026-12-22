@@ -3,7 +3,8 @@
 Status: **Experimental**. Implements WP-1.7a (`plan/phase-1/WP-1.7a.md`) from
 `docs/BENCHMARK_STRATEGY.md`. It currently measures the **hardware ceiling** of a target
 directory with `fio` (`run.sh`) and compares the NeroFS I/O backends on one target directory
-(`io-backend.sh`, WP-1.7b). Neither script benchmarks the file service as a whole yet.
+(`io-backend.sh`, WP-1.7b). The Phase 2 baseline (`phase2.py`, WP-2.6) measures the VFS as a whole,
+in process and without a network protocol; it is prepared and **has not been run yet**.
 
 ## Rule: no number without its raw files
 
@@ -68,6 +69,29 @@ from `NEROFS_COMMIT` when set, otherwise from git (as `run.sh`). Scrub the direc
 `scrub.sh` before committing it, as for `run.sh` results. The target should be the disk under test
 and nothing else should run on the machine; `rand-write-4k` is buffered and never synced, so it
 measures the page-cache copy and not the disk.
+
+## Phase 2 baseline (`phase2.py`, `phase2_report.py`)
+
+Status: **Experimental** (WP-2.6, `plan/phase-2/WP-2.6.md`: what is measured, why, and how long it
+takes). The driver is `crates/nerofs-vfs/examples/vfs_bench.rs`; its module docs define every column.
+
+```sh
+cargo build --release --locked -p nerofs-vfs --features s3 --example vfs_bench
+cargo build --release --locked -p nerofs-security --example key_roll_bench
+python3 -I tools/bench/phase2.py plan                      # jobs, estimated time, lab windows
+python3 -I tools/bench/phase2.py run --profile smoke --out ./bench-results/smoke
+python3 -I tools/bench/phase2.py run --out ./bench-results/phase2   # repeat in every window
+python3 -I tools/bench/phase2_report.py ./bench-results/phase2 > report.md
+tools/bench/scrub.sh ./bench-results/phase2                # before committing results
+```
+
+`run` works only inside `nerofs-bench/` on the three store disks. It stops with exit code 10 before a
+job that would not fit in `--window-min` (default 130); the same command continues later. It
+refuses a busy machine (`--max-busy-cores`), a rebuilt binary, another commit or another profile in the same `--out`.
+The groups `drain` and `key-roll-openbao` need lab servers: `NEROFS_LAB_S3_ENDPOINT`, `_BUCKET`,
+`_ACCESS_KEY`, `_SECRET_KEY` and `NEROFS_LAB_BAO_ADDR`, `NEROFS_LAB_BAO_TOKEN`; use `--group` to run
+the others without them. The scheduler and the report have tests
+(`python3 -m unittest discover -s tools/bench -p 'test_*.py'`).
 
 ## Scenarios of `run.sh`
 

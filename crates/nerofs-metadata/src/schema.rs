@@ -39,19 +39,20 @@ pub use crate::profile::{
 };
 pub use crate::schema_crypto::{
     DEDUP_KEY_LEN, DOMAIN_KEY_LEN, DOMAIN_RECORD_LEN, DomainKind, DomainRecord, DomainState,
-    ENCRYPTED_DIRENT_KEY_LEN, EncryptedCookieEntry, EncryptedDirent, MAX_XATTR_NAME_LEN,
+    ENCRYPTED_DIRENT_KEY_LEN, EncryptedCookieEntry, EncryptedDirent, KeyRange, MAX_XATTR_NAME_LEN,
     MAX_XATTR_TOTAL_PER_INODE, MAX_XATTR_VALUE_LEN, META_AEAD_AES256_GCM, NAME_PAD_BUCKET,
     NFDV_HEADER_LEN, NFDV_MAGIC, NFDV_VERSION, NFMV_HEADER_LEN, NFMV_MAGIC, NFMV_VERSION,
-    PREFIX_ACL, PREFIX_CASEFOLD, PREFIX_DEDUP, PREFIX_DOMAIN, PREFIX_MANIFEST, PREFIX_PROTOCOL,
-    PREFIX_QUOTA, PREFIX_SNAPSHOT, PREFIX_XATTR, XattrNamespace, XattrValue, acl_key,
-    all_casefold_range, canonical_xattr_name, casefold_key, casefold_range, dedup_domain_range,
-    dedup_key, domain_key, domain_range, encrypted_casefold_key, encrypted_dirent_key,
-    encrypted_xattr_key, manifest_key, manifest_range, open_domain_name, open_domain_symlink,
-    open_domain_xattr, open_meta_value, parse_acl_key, parse_casefold_key, parse_dedup_key,
-    parse_domain_key, parse_encrypted_dirent_key, parse_manifest_key, parse_protocol_key,
-    parse_quota_key, parse_snapshot_key, parse_xattr_key, protocol_key, quota_key,
-    seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value, snapshot_key,
-    validate_nfdv_header, xattr_key, xattr_range,
+    NameBinding, PREFIX_ACL, PREFIX_CASEFOLD, PREFIX_DEDUP, PREFIX_DOMAIN, PREFIX_MANIFEST,
+    PREFIX_PROTOCOL, PREFIX_QUOTA, PREFIX_SNAPSHOT, PREFIX_XATTR, XattrNamespace, XattrValue,
+    acl_key, all_casefold_range, canonical_xattr_name, casefold_key, casefold_range,
+    dedup_domain_range, dedup_key, directory_ranges, domain_key, domain_range,
+    encrypted_casefold_key, encrypted_dirent_key, encrypted_xattr_key, manifest_key,
+    manifest_range, open_domain_name, open_domain_symlink, open_domain_xattr, open_meta_value,
+    parse_acl_key, parse_casefold_key, parse_dedup_key, parse_domain_key,
+    parse_encrypted_dirent_key, parse_manifest_key, parse_protocol_key, parse_quota_key,
+    parse_snapshot_key, parse_xattr_key, protocol_key, quota_key, seal_domain_name,
+    seal_domain_symlink, seal_domain_xattr, seal_meta_value, snapshot_key, validate_nfdv_header,
+    xattr_key, xattr_range,
 };
 
 /// Key prefix of the schema stamp.
@@ -86,6 +87,10 @@ pub const INCOMPAT_CASEFOLD_INDEX: u64 = 1 << 2;
 /// `incompat` bit 3: the dataset has or had ACL rows `A` (`WP-2.4c`, `TM-PE-07`). It is set in the
 /// transaction that stores the first one, so a binary that would ignore ACLs refuses the dataset.
 pub const INCOMPAT_ACL: u64 = 1 << 3;
+/// `incompat` bit 5: the dataset has or had erase ledger rows `L` (`WP-2.5d`, ADR-0014 D7). It is set
+/// in the transaction that stores the first one: a binary that does not know erase domains would
+/// show erased data as damage. Bit 4 is taken by the quotas of `WP-2.5a`.
+pub const INCOMPAT_ERASE_DOMAINS: u64 = 1 << 5;
 
 /// What this binary understands of the schema stamp (`F`).
 pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
@@ -95,7 +100,8 @@ pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
     known_incompat: INCOMPAT_ENCRYPTED_META
         | INCOMPAT_NAMES_ENCRYPTED
         | INCOMPAT_CASEFOLD_INDEX
-        | INCOMPAT_ACL,
+        | INCOMPAT_ACL
+        | INCOMPAT_ERASE_DOMAINS,
 };
 
 /// Longest entry name in bytes (PC-3).
@@ -1516,11 +1522,13 @@ mod tests {
                 | INCOMPAT_NAMES_ENCRYPTED
                 | INCOMPAT_CASEFOLD_INDEX
                 | INCOMPAT_ACL
+                | INCOMPAT_ERASE_DOMAINS
         );
         assert_eq!(INCOMPAT_ENCRYPTED_META, 1);
         assert_eq!(INCOMPAT_NAMES_ENCRYPTED, 2);
         assert_eq!(INCOMPAT_CASEFOLD_INDEX, 4);
         assert_eq!(INCOMPAT_ACL, 8);
+        assert_eq!(INCOMPAT_ERASE_DOMAINS, 32);
     }
 
     #[test]
@@ -2409,7 +2417,8 @@ mod tests {
     #[test]
     fn v2_nfmv_and_nfdv_round_trip_padding_and_aad_tamper() {
         use nerofs_core::crypto::{
-            DatasetKey, DomainKey, derive_dataset_subkeys, derive_domain_subkeys,
+            DatasetKey, DomainKey, aead_open, derive_dataset_subkeys, derive_domain_subkeys,
+            derive_labeled_aead,
         };
         use nerofs_core::rand::SeededRng;
 
@@ -2448,12 +2457,19 @@ mod tests {
         );
 
         // NFDV name sealing: 32-byte bucket padding + parent/domain/dataset binding.
+        let entry = |parent, child, file_type, cookie| NameBinding::Entry {
+            parent,
+            child,
+            file_type,
+            cookie,
+        };
+        let row = entry(id(1), id(9), FileType::Regular, 3);
         let short_name = seal_domain_name(
             &d_sub.name,
             ds,
             dom,
             KeyEpoch::INITIAL,
-            id(1),
+            row,
             b"hi",
             &mut rng,
         )
@@ -2463,7 +2479,7 @@ mod tests {
             ds,
             dom,
             KeyEpoch::INITIAL,
-            id(1),
+            row,
             &[b'a'; 30],
             &mut rng,
         )
@@ -2473,7 +2489,7 @@ mod tests {
             ds,
             dom,
             KeyEpoch::INITIAL,
-            id(1),
+            row,
             &[b'a'; 31],
             &mut rng,
         )
@@ -2489,19 +2505,77 @@ mod tests {
             "31 bytes spills to 64B bucket"
         );
         assert_eq!(
-            open_domain_name(&d_sub.name, ds, dom, id(1), &short_name).unwrap(),
+            open_domain_name(&d_sub.name, ds, dom, row, &short_name).unwrap(),
             (KeyEpoch::INITIAL, b"hi".to_vec())
         );
+        for moved in [
+            entry(id(2), id(9), FileType::Regular, 3),
+            entry(id(1), id(8), FileType::Regular, 3),
+            entry(id(1), id(9), FileType::Directory, 3),
+            entry(id(1), id(9), FileType::Regular, 4),
+            NameBinding::Record { parent: id(1) },
+            NameBinding::Casefold { row_key: b"C" },
+        ] {
+            assert_eq!(
+                kind(open_domain_name(&d_sub.name, ds, dom, moved, &short_name)),
+                ErrorKind::Corrupt,
+                "{moved:?}"
+            );
+        }
+        // A name inside a journal record opens under its own parent only.
+        let record = |parent| NameBinding::Record { parent };
+        let logged = seal_domain_name(
+            &d_sub.name,
+            ds,
+            dom,
+            KeyEpoch::INITIAL,
+            record(id(1)),
+            b"hi",
+            &mut rng,
+        )
+        .unwrap();
         assert_eq!(
-            kind(open_domain_name(&d_sub.name, ds, dom, id(2), &short_name)),
-            ErrorKind::Corrupt
+            open_domain_name(&d_sub.name, ds, dom, record(id(1)), &logged).unwrap(),
+            (KeyEpoch::INITIAL, b"hi".to_vec())
+        );
+        for moved in [record(id(2)), row] {
+            assert_eq!(
+                kind(open_domain_name(&d_sub.name, ds, dom, moved, &logged)),
+                ErrorKind::Corrupt,
+                "{moved:?}"
+            );
+        }
+        // The documented layout: a 44-byte header, then AES-256-GCM over the padded name with
+        // `header | dataset | domain | 'D' | parent | child | type | cookie` as associated data.
+        let (header, ct) = short_name.split_at(NFDV_HEADER_LEN);
+        assert_eq!(header[..8], *b"NFDV\x02\x01\x20\x00");
+        let salt = header[12..].try_into().unwrap();
+        let (key, nonce) =
+            derive_labeled_aead(&d_sub.name, &salt, b"nerofs-domain-name-env-v2").unwrap();
+        let mut aad = header.to_vec();
+        aad.extend_from_slice(&ds.to_bytes());
+        aad.extend_from_slice(&dom.to_bytes());
+        aad.push(b'D');
+        aad.extend_from_slice(&1u64.to_be_bytes());
+        aad.extend_from_slice(&9u64.to_be_bytes());
+        aad.push(FileType::Regular.as_u8());
+        aad.extend_from_slice(&3u64.to_be_bytes());
+        let padded = aead_open(&key, &nonce, &aad, ct).unwrap();
+        assert_eq!(padded[..4], [0, 2, b'h', b'i']);
+        assert_eq!(padded.len(), 32);
+        // The layout that bound a name to its parent only is refused, not misread.
+        let mut v1 = short_name.clone();
+        v1[4] = 1;
+        assert_eq!(
+            kind(open_domain_name(&d_sub.name, ds, dom, row, &v1)),
+            ErrorKind::UnsupportedFormat
         );
         assert_eq!(
             kind(open_domain_name(
                 &d_sub.name,
                 ds,
                 other_dom,
-                id(1),
+                row,
                 &short_name
             )),
             ErrorKind::Corrupt
@@ -2511,7 +2585,7 @@ mod tests {
                 &d_sub.name,
                 other_ds,
                 dom,
-                id(1),
+                row,
                 &short_name
             )),
             ErrorKind::Corrupt

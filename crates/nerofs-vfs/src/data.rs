@@ -66,12 +66,14 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use nerofs_core::id::{ChunkAddress, DatasetId, InodeId};
+use nerofs_core::id::{ChunkAddress, DatasetId, DomainId, InodeId};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::RemotePackMeta;
 use nerofs_storage::object::gc::GcHolds;
 use nerofs_storage::object::remote_tier::RemoteBridge;
 use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary};
+
+use crate::crypto::DatasetCrypto;
 
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
@@ -91,6 +93,16 @@ pub enum ApplyMode {
     Recovery,
 }
 
+/// Result of [`DataStore::drain_remote`].
+#[derive(Debug, Default)]
+pub struct RemoteDrain {
+    /// Packs uploaded and verified, ready for `Record::RemoteCommit`.
+    pub packs: Vec<RemotePackMeta>,
+    /// Why some live data could not be uploaded. `packs` may be committed even so, but cursor `W`
+    /// must not advance (`INV-5`).
+    pub incomplete: Option<Error>,
+}
+
 /// Host storage for file contents, keyed by inode id.
 ///
 /// `Corrupt` and `InvalidArgument` do not set the sticky failed flag; every other error from a
@@ -102,12 +114,14 @@ pub trait DataStore: Send + Sync {
     /// replay. It is a fixed property of the store, measured once when the store opens.
     fn max_file_size(&self) -> u64;
 
-    /// Creates the file, or truncates an existing one to 0.
+    /// Creates the file, or truncates an existing one to 0. `domain` is the erase domain of its
+    /// inode: a store that encrypts seals the file under the key of that domain and no other, or
+    /// erasing the domain would leave the file readable (ADR-0014 D1).
     ///
     /// # Errors
     ///
     /// `ReadOnly` if the store has failed; `Io` (and the store fails) if the host refuses.
-    fn create_empty(&self, id: InodeId) -> Result<()>;
+    fn create_empty(&self, id: InodeId, domain: DomainId) -> Result<()>;
 
     /// Writes `bytes` at `off`, extending the file (zero-filling any gap) as needed.
     ///
@@ -163,6 +177,17 @@ pub trait DataStore: Send + Sync {
     /// `Io` if the host cannot answer.
     fn space(&self) -> Result<DataSpace>;
 
+    /// Calls `f` with the inode id of every data file, for the check of a dataset whose metadata was
+    /// rebuilt from the journal. A store that cannot list its files by inode (the default) calls it
+    /// for none, and the check finds nothing.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the host cannot answer, and any error of `f`, which ends the walk.
+    fn for_each_file(&self, _f: &mut dyn FnMut(InodeId) -> Result<()>) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether this store persists chunk manifests via the third recovery cursor `V` (`WP-2.1c`).
     fn uses_carve_cursor(&self) -> bool {
         false
@@ -178,10 +203,20 @@ pub trait DataStore: Send + Sync {
         Ok(())
     }
 
+    /// Whether the store can take one more edit of `id`, whose size is `size`, asked before the edit
+    /// is logged.
+    ///
+    /// # Errors
+    ///
+    /// `FileTooLarge` if the file is in too many pieces already; lock errors.
+    fn check_edit(&self, _id: InodeId, _size: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns manifest updates produced by the most recent `sync_dirty` carve pass, to be
     /// committed atomically alongside cursor `V` during checkpoint (`WP-2.1c`, `INV-5`).
     ///
-    /// `Some(bytes)` puts `M ‖ ino ‖ 0`; `None` deletes it.
+    /// `Some(bytes)` replaces the manifest of the file, however long it is; `None` deletes it.
     ///
     /// # Errors
     ///
@@ -227,8 +262,8 @@ pub trait DataStore: Send + Sync {
     ///
     /// `Unavailable` if the remote tier is offline or suffers a transient failure (does not trip
     /// the local sticky failure latch); `Corrupt` if remote verification fails.
-    fn drain_remote(&self) -> Result<Vec<RemotePackMeta>> {
-        Ok(Vec::new())
+    fn drain_remote(&self) -> Result<RemoteDrain> {
+        Ok(RemoteDrain::default())
     }
 
     /// Applies GC/compaction updates to the in-memory remote catalog strictly AFTER
@@ -304,6 +339,13 @@ pub trait DataStore: Send + Sync {
 
     /// Borrows the attached [`RemoteBridge`], if any (`WP-2.2b`).
     fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {
+        None
+    }
+
+    /// The keys that seal its chunks, `None` if they are stored in plain. A store with a carve cursor
+    /// has to share them with its `Vfs`: a domain that is sealed or erased in one of two copies would
+    /// stay open in the other (`WP-2.5d`).
+    fn key_context(&self) -> Option<&Arc<DatasetCrypto>> {
         None
     }
 
@@ -428,7 +470,7 @@ mod sim {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex, MutexGuard};
 
-    use nerofs_core::id::InodeId;
+    use nerofs_core::id::{DomainId, InodeId};
     use nerofs_core::rand::{Rng, SeededRng};
     use nerofs_core::{Error, ErrorKind, Result};
 
@@ -863,7 +905,7 @@ mod sim {
             Ok((removed, reclaimed))
         }
 
-        fn create_empty(&self, id: InodeId) -> Result<()> {
+        fn create_empty(&self, id: InodeId, _domain: DomainId) -> Result<()> {
             let mut s = self.lock()?;
             s.writable()?;
             if s.write_fault() {
@@ -1030,10 +1072,13 @@ mod sim {
 mod tests {
     use super::{ApplyMode, CrashMode, DataStore, SimData};
     use nerofs_core::ErrorKind;
-    use nerofs_core::id::InodeId;
+    use nerofs_core::id::{DomainId, InodeId};
     use nerofs_core::rand::{Rng, SeededRng};
 
     use ApplyMode::{Recovery, Steady};
+
+    /// These stores keep plain files and ignore the domain.
+    const DOMAIN: DomainId = DomainId::from_bytes([0; 16]);
 
     fn id(n: u64) -> InodeId {
         InodeId::new(n).unwrap()
@@ -1048,7 +1093,7 @@ mod tests {
         let d = SimData::new();
         assert_eq!(d.size(id(2)).unwrap(), None);
         assert_eq!(kind(d.read_at(id(2), 0, 1)), ErrorKind::NotFound);
-        d.create_empty(id(2)).unwrap();
+        d.create_empty(id(2), DOMAIN).unwrap();
         assert_eq!(d.size(id(2)).unwrap(), Some(0));
         d.write_at(id(2), 2, b"abc", Steady).unwrap();
         assert_eq!(d.size(id(2)).unwrap(), Some(5));
@@ -1061,7 +1106,7 @@ mod tests {
         assert_eq!(d.read_at(id(2), 0, 10).unwrap(), b"\0\0a");
         d.truncate(id(2), 5, Steady).unwrap();
         assert_eq!(d.read_at(id(2), 0, 10).unwrap(), b"\0\0a\0\0");
-        d.create_empty(id(2)).unwrap();
+        d.create_empty(id(2), DOMAIN).unwrap();
         assert_eq!(d.size(id(2)).unwrap(), Some(0));
         d.write_at(id(2), 0, b"x", Steady).unwrap();
         assert_eq!(d.files().unwrap(), vec![id(2)]);
@@ -1093,7 +1138,7 @@ mod tests {
     #[test]
     fn oversized_arguments_are_rejected_without_failing_the_store() {
         let d = SimData::new();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         assert_eq!(
             kind(d.truncate(id(1), u64::MAX, Steady)),
             ErrorKind::InvalidArgument
@@ -1108,7 +1153,7 @@ mod tests {
     #[test]
     fn failed_write_leaves_a_prefix_and_the_store_sticky_failed() {
         let d = SimData::new();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         d.fail_write_in(1).unwrap();
         d.write_at(id(1), 0, b"ok", Steady).unwrap();
         assert_eq!(kind(d.write_at(id(1), 2, b"abcd", Steady)), ErrorKind::Io);
@@ -1118,7 +1163,7 @@ mod tests {
             ErrorKind::ReadOnly
         );
         assert_eq!(kind(d.truncate(id(1), 0, Steady)), ErrorKind::ReadOnly);
-        assert_eq!(kind(d.create_empty(id(2))), ErrorKind::ReadOnly);
+        assert_eq!(kind(d.create_empty(id(2), DOMAIN)), ErrorKind::ReadOnly);
         assert_eq!(kind(d.remove(id(1), Steady)), ErrorKind::ReadOnly);
         assert_eq!(kind(d.sync_dirty()), ErrorKind::ReadOnly);
         // Reads are still answered by the store.
@@ -1132,7 +1177,7 @@ mod tests {
     #[test]
     fn failed_truncate_create_and_sync_are_sticky() {
         let d = SimData::new();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         d.fail_write_in(0).unwrap();
         assert_eq!(kind(d.truncate(id(1), 5, Steady)), ErrorKind::Io);
         assert_eq!(d.size(id(1)).unwrap(), Some(0), "nothing applied");
@@ -1140,11 +1185,11 @@ mod tests {
 
         let d = SimData::new();
         d.fail_write_in(0).unwrap();
-        assert_eq!(kind(d.create_empty(id(1))), ErrorKind::Io);
-        assert_eq!(kind(d.create_empty(id(1))), ErrorKind::ReadOnly);
+        assert_eq!(kind(d.create_empty(id(1), DOMAIN)), ErrorKind::Io);
+        assert_eq!(kind(d.create_empty(id(1), DOMAIN)), ErrorKind::ReadOnly);
 
         let d = SimData::new();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         d.fail_sync_in(1).unwrap();
         d.sync_dirty().unwrap();
         d.write_at(id(1), 0, b"a", Steady).unwrap();
@@ -1160,7 +1205,7 @@ mod tests {
     #[test]
     fn sync_makes_data_and_existence_durable() {
         let d = SimData::new();
-        d.create_empty(id(3)).unwrap();
+        d.create_empty(id(3), DOMAIN).unwrap();
         d.write_at(id(3), 0, b"hello", Steady).unwrap();
         assert_eq!(d.durable_bytes(id(3)).unwrap(), None);
         d.sync_dirty().unwrap();
@@ -1181,7 +1226,7 @@ mod tests {
         let (mut kept, mut lost) = (false, false);
         for seed in 0..200 {
             let d = SimData::new();
-            d.create_empty(id(1)).unwrap();
+            d.create_empty(id(1), DOMAIN).unwrap();
             d.write_at(id(1), 0, &[1u8; 12_288], Steady).unwrap();
             d.sync_dirty().unwrap();
             d.write_at(id(1), 0, &[2u8; 12_288], Steady).unwrap();
@@ -1212,10 +1257,10 @@ mod tests {
         let (mut removed, mut not_removed) = (false, false);
         for seed in 0..80 {
             let d = SimData::new();
-            d.create_empty(id(1)).unwrap();
+            d.create_empty(id(1), DOMAIN).unwrap();
             d.write_at(id(1), 0, b"x", Steady).unwrap();
             d.sync_dirty().unwrap();
-            d.create_empty(id(2)).unwrap();
+            d.create_empty(id(2), DOMAIN).unwrap();
             d.remove(id(1), Steady).unwrap();
             d.crash(CrashMode::PowerLoss, &mut SeededRng::new(seed))
                 .unwrap();
@@ -1234,7 +1279,7 @@ mod tests {
     #[test]
     fn process_kill_keeps_the_page_cache_without_making_it_durable() {
         let d = SimData::new();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         d.write_at(id(1), 0, b"abc", Steady).unwrap();
         d.crash(CrashMode::ProcessKill, &mut SeededRng::new(1))
             .unwrap();
@@ -1257,7 +1302,7 @@ mod tests {
     #[test]
     fn lost_pages_stay_lost_unless_rewritten() {
         let d = SimData::new();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         d.write_at(id(1), 0, &[1u8; 10], Steady).unwrap();
         d.sync_dirty().unwrap();
         d.write_at(id(1), 0, &[2u8; 10], Steady).unwrap();
@@ -1288,7 +1333,7 @@ mod tests {
     #[test]
     fn pages_dropped_by_a_failed_sync_cannot_persist_at_power_loss() {
         let d = SimData::new();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         d.write_at(id(1), 0, &[1u8; 100], Steady).unwrap();
         d.sync_dirty().unwrap();
         d.write_at(id(1), 0, &[2u8; 100], Steady).unwrap();
@@ -1313,14 +1358,14 @@ mod tests {
         assert_eq!(d.size(id(7)).unwrap(), None);
         assert_eq!(d.durable_bytes(id(7)).unwrap(), None);
         // And the store is not failed by it.
-        d.create_empty(id(7)).unwrap();
+        d.create_empty(id(7), DOMAIN).unwrap();
         d.sync_dirty().unwrap();
     }
 
     #[test]
     fn remove_failure_is_io_and_sticky() {
         let d = SimData::new();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         d.sync_dirty().unwrap();
         d.fail_write_in(0).unwrap();
         assert_eq!(kind(d.remove(id(1), Steady)), ErrorKind::Io);
@@ -1337,7 +1382,7 @@ mod tests {
             let keep = usize::try_from(below(&mut rng, u64::try_from(len).unwrap() + 1)).unwrap();
             let bytes: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
             let d = SimData::new();
-            d.create_empty(id(1)).unwrap();
+            d.create_empty(id(1), DOMAIN).unwrap();
             d.fail_write_keeping(0, keep).unwrap();
             assert_eq!(kind(d.write_at(id(1), 0, &bytes, Steady)), ErrorKind::Io);
             assert_eq!(d.read_at(id(1), 0, 10_000).unwrap(), &bytes[..keep]);
@@ -1353,11 +1398,11 @@ mod tests {
         let (mut absent, mut old, mut new) = (false, false, false);
         for seed in 0..200 {
             let d = SimData::new();
-            d.create_empty(id(1)).unwrap();
+            d.create_empty(id(1), DOMAIN).unwrap();
             d.write_at(id(1), 0, &[0xAA; 8192], Steady).unwrap();
             d.sync_dirty().unwrap();
             d.remove(id(1), Steady).unwrap();
-            d.create_empty(id(1)).unwrap();
+            d.create_empty(id(1), DOMAIN).unwrap();
             d.write_at(id(1), 0, &[0xBB; 100], Steady).unwrap();
             assert_eq!(d.read_at(id(1), 0, 9_000).unwrap(), vec![0xBB; 100]);
             assert_eq!(
@@ -1385,11 +1430,11 @@ mod tests {
 
         // A sync makes the new inode the only one.
         let d = SimData::new();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         d.write_at(id(1), 0, &[0xAA; 10], Steady).unwrap();
         d.sync_dirty().unwrap();
         d.remove(id(1), Steady).unwrap();
-        d.create_empty(id(1)).unwrap();
+        d.create_empty(id(1), DOMAIN).unwrap();
         d.sync_dirty().unwrap();
         assert_eq!(d.durable_bytes(id(1)).unwrap().unwrap(), b"");
     }
@@ -1412,7 +1457,7 @@ mod tests {
 
     fn apply(d: &SimData, e: &Effect, mode: ApplyMode) {
         match e {
-            Effect::Create(i) => d.create_empty(id(*i)).unwrap(),
+            Effect::Create(i) => d.create_empty(id(*i), DOMAIN).unwrap(),
             Effect::Write(i, off, b) => d.write_at(id(*i), *off, b, mode).unwrap(),
             Effect::Truncate(i, sz) => d.truncate(id(*i), *sz, mode).unwrap(),
             Effect::Remove(i) => d.remove(id(*i), mode).unwrap(),
@@ -1581,8 +1626,8 @@ mod tests {
         let d = SimData::new();
         let f1 = id(1);
         let f2 = id(2);
-        d.create_empty(f1).unwrap();
-        d.create_empty(f2).unwrap();
+        d.create_empty(f1, DOMAIN).unwrap();
+        d.create_empty(f2, DOMAIN).unwrap();
         d.sync_dirty().unwrap();
 
         // Both files dirtied by process 1 without syncing.
@@ -1601,7 +1646,7 @@ mod tests {
             // f1 was never replayed in process 2, so it can lose its unsynced predecessor write.
             let mut r = SeededRng::new(seed);
             let test = SimData::new();
-            test.create_empty(f1).unwrap();
+            test.create_empty(f1, DOMAIN).unwrap();
             test.sync_dirty().unwrap();
             test.write_at(f1, 0, b"unsynced-one", Steady).unwrap();
             test.crash(CrashMode::ProcessKill, &mut r).unwrap();

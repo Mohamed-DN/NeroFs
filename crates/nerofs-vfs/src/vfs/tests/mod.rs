@@ -17,19 +17,26 @@
     reason = "test harness drives real OS files, env knobs, child processes, and wall-clock polling"
 )]
 
+mod binding;
 mod crash;
+mod damage;
 mod gc;
 mod mb3;
 mod object;
+mod object_crash;
 mod prop;
 #[cfg(target_os = "linux")]
 mod real;
 mod remote;
+mod sim_keys;
 mod unit;
 mod v2;
 mod wp24a;
 mod wp24b;
 mod wp24c;
+mod wp25d;
+mod wp25d_domains;
+mod wp25d_erase;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -372,12 +379,13 @@ pub(super) fn engine_counts<E: MetadataEngine>(e: &E) -> (usize, usize, usize) {
     (inodes, dirents, cookies)
 }
 
-/// Reads an environment variable as a count, with a default.
+/// Reads an environment variable as a count, with a default. A value that is not a number panics:
+/// a long run must not shrink to the default without a word.
 pub(super) fn env_count(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+    std::env::var(name).map_or(default, |v| {
+        v.parse()
+            .unwrap_or_else(|e| panic!("{name}={v}: not a count: {e}"))
+    })
 }
 
 #[test]

@@ -26,23 +26,27 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
-    CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, SmbNameCheck,
-    cookie_range, is_smb_representable, parse_cookie_key, validate_name,
+    CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, RemotePackMeta,
+    SmbNameCheck, cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
 
+use super::apply::check_preconditions;
+use super::erase::is_domain_root;
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
-    get_acl_for_removal, get_inode, has_entries, record_kvs, resolve_dirent,
+    get_acl_for_removal, has_entries, live_inode, record_kvs, resolve_dirent,
 };
+use super::recovery::check_ids_unused;
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
     MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply, perm, poisoned,
 };
 use crate::crypto::DatasetCrypto;
-use crate::data::{DataStore, MAX_IO};
+use crate::data::{DataStore, MAX_IO, RemoteDrain};
 use crate::record::{
-    self, CreateAclKind, CreateWithAcl, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry,
-    OrphanUnlink, Record, Removal, Rename, Replaced, Setattr, SetattrAcl, Unlink, Write,
+    self, CreateAclKind, CreateWithAcl, LINK_MAX, Link, MAX_FILE_SIZE, MAX_REMOTE_COMMIT_BYTES,
+    MAX_REMOTE_COMMIT_PACKS, MIN_COOKIE, NewEntry, OrphanUnlink, Record, Removal, Rename, Replaced,
+    Setattr, SetattrAcl, Unlink, Write,
 };
 use crate::state::{ByteRange, IoMode, ProtocolKind};
 
@@ -64,7 +68,7 @@ pub(super) fn dir_inode<R: ReadTxn>(
     dir: InodeId,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<InodeRecord> {
-    let inode = get_inode(r, dir, crypto)?.ok_or_else(|| stale(dir))?;
+    let inode = live_inode(r, dir, crypto)?.ok_or_else(|| stale(dir))?;
     if inode.file_type != FileType::Directory {
         return Err(Error::new(
             ErrorKind::NotADirectory,
@@ -80,7 +84,7 @@ pub(super) fn named_inode<R: ReadTxn>(
     id: InodeId,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<InodeRecord> {
-    get_inode(r, id, crypto)?.ok_or_else(|| corrupt(format!("inode {id} is named but missing")))
+    live_inode(r, id, crypto)?.ok_or_else(|| corrupt(format!("inode {id} is named but missing")))
 }
 
 /// Directory effect of §7.3: mtime = ctime = now, change + 1, size and nlink deltas.
@@ -325,7 +329,7 @@ impl Window {
 
     fn apply(&mut self, op: DataOp<'_>) -> Result<()> {
         match op {
-            DataOp::Create(_) => {
+            DataOp::Create(..) => {
                 self.len = 0;
                 self.known.fill(false);
             }
@@ -382,7 +386,8 @@ fn rebuild<S: DataStore>(
 ) -> Result<Vec<u8>> {
     let created = pending.is_some_and(|list| {
         list.iter()
-            .any(|(_, r)| data_ops(r).contains(&DataOp::Create(id)))
+            .flat_map(|(_, r)| data_ops(r))
+            .any(|op| matches!(op, DataOp::Create(new, _) if new == id))
     });
     let mut w = Window {
         off,
@@ -519,17 +524,31 @@ where
         MAX_FILE_SIZE.min(self.inner.data.max_file_size())
     }
 
+    /// The LSN of the next record, which only the holder of the mutation lock can append.
+    pub(super) fn next_lsn(&self, _lock: &MutexGuard<'_, Alloc>) -> Lsn {
+        Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1))
+    }
+
     /// Appends `record` (`volatile`) and inserts it into the overlay. The caller holds the
-    /// mutation lock (`_lock`), so LSN order and overlay order are the same.
-    pub(super) fn log(&self, _lock: &MutexGuard<'_, Alloc>, record: Record) -> Result<Lsn> {
+    /// mutation lock (`lock`), so LSN order and overlay order are the same.
+    pub(super) fn log(&self, lock: &MutexGuard<'_, Alloc>, record: Record) -> Result<Lsn> {
         // The dataset may have failed during validation (a poisoned overlay, C1-20).
         self.inner.failures.check_mutable()?;
         let crypto = self.inner.crypto.as_deref();
-        let (kind, payload) = record::encode(&record, crypto)?;
+        // The mutation lock makes this the only appender, so the next LSN is known before the
+        // payload is sealed for it; `append_at` refuses the record if that ever fails to hold.
+        let next = self.next_lsn(lock);
+        // A record that cannot be applied must never reach the journal: replay would refuse it on
+        // every open. Damaged metadata can get past the checks of an operation, which read only what
+        // they need. Data writes are left out, because all their checks read the same inode.
+        if !matches!(record, Record::Write { .. }) {
+            self.with_view(|v| check_preconditions(v, &record, next, crypto))?;
+        }
+        let (kind, payload) = record::encode(&record, next, crypto)?;
         let lsn = match self
             .inner
             .journal
-            .append(kind, &payload, Durability::Volatile)
+            .append_at(next, kind, &payload, Durability::Volatile)
         {
             Ok(lsn) => lsn,
             Err(e) => {
@@ -596,6 +615,8 @@ where
                 .limit
                 .checked_add(ID_BLOCK)
                 .ok_or_else(|| Error::new(ErrorKind::NoSpace, "inode ids are exhausted"))?;
+            check_ids_unused(&*self.inner.data, lock.limit, limit)
+                .inspect_err(|e| tracing::error!(error = %e, "no new file can be created"))?;
             self.log(lock, Record::Alloc { limit })?;
             // Durable before any id of the block is used: a new inode is visible to readers
             // before its record is durable, so a lost ALLOC must not let an id be reissued.
@@ -628,7 +649,7 @@ where
     pub(super) fn inode_and_acl(&self, ino: InodeId) -> Result<(InodeRecord, Option<Acl>)> {
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             Ok((inode, get_acl(v, ino, crypto)?))
         })
     }
@@ -681,7 +702,7 @@ where
         self.with_view(|v| {
             Ok(Attr::new(
                 ino,
-                &get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?,
+                &live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?,
             ))
         })
     }
@@ -710,7 +731,7 @@ where
     ) -> Result<AccessMask> {
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             let acl = get_acl(v, ino, crypto)?;
             Ok(perm::access_mask(p, &inode, acl.as_ref(), requested, flags))
         })
@@ -791,7 +812,7 @@ where
     pub fn readlink(&self, ino: InodeId) -> Result<Vec<u8>> {
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             if inode.file_type != FileType::Symlink {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
@@ -960,7 +981,7 @@ where
             let crypto = self.inner.crypto.as_deref();
             let (parent, target) = self.with_view(|v| {
                 let parent = dir_inode(v, dir, crypto)?;
-                let target = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+                let target = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
                 let parent_acl = get_acl(v, dir, crypto)?;
                 perm::require(
                     p,
@@ -1079,7 +1100,7 @@ where
             snap: self.inner.engine.read()?,
         };
         let crypto = self.inner.crypto.as_deref();
-        let inode = get_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+        let inode = live_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?;
         check_data_file(&inode, "read")?;
         let acl = get_acl(&v, ino, crypto)?;
         perm::require_read(p, &inode, acl.as_ref(), flags, "read permission denied")?;
@@ -1204,6 +1225,7 @@ where
             }
             let mut logged_lsn = self.last_lsn();
             if written > 0 {
+                self.inner.data.check_edit(ino, inode.size)?;
                 // PC-31/PC-32/PC-33: StateManager is a strict leaf lock below mutation/overlay.
                 self.inner
                     .state
@@ -1427,7 +1449,8 @@ where
     ///
     /// # Errors
     ///
-    /// As [`Vfs::unlink`], with `NotADirectory` (target) and `DirectoryNotEmpty`.
+    /// As [`Vfs::unlink`], with `NotADirectory` (target) and `DirectoryNotEmpty`. `NotPermitted` for
+    /// a directory with an erase domain of its own.
     pub fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
         self.remove_entry(p, dir, name, true)
     }
@@ -1486,6 +1509,14 @@ where
                         return Err(Error::new(
                             ErrorKind::DirectoryNotEmpty,
                             "directory has entries",
+                        ));
+                    }
+                    // Its key would live on with nothing left that names it, and a snapshot may
+                    // still need that key: only an erase ends a domain.
+                    (FileType::Directory, true) if is_domain_root(v, e.child, &victim, crypto)? => {
+                        return Err(Error::new(
+                            ErrorKind::NotPermitted,
+                            "the directory has an erase domain of its own; erase the domain",
                         ));
                     }
                     _ => {}
@@ -1603,7 +1634,8 @@ where
     /// R-MB3-9 order: `ReadOnly`, `Stale`, `NotADirectory`, `PermissionDenied` (x on both),
     /// name errors, `NotFound`, `InvalidArgument` (into itself or a descendant),
     /// `PermissionDenied` (w+x on both directories, w on a moved directory), `NotPermitted`
-    /// (sticky), `IsADirectory`, `NotADirectory`, `DirectoryNotEmpty`.
+    /// (sticky), `IsADirectory`, `NotADirectory`, `DirectoryNotEmpty`. `CrossDevice` between erase
+    /// domains; `NotPermitted` to replace a directory with an erase domain of its own.
     pub fn rename(
         &self,
         p: &Principal,
@@ -1684,7 +1716,11 @@ where
                 }
                 let dst_replace = if case_only_rename { None } else { dst };
                 let moved = named_inode(v, src.child, crypto)?;
-                if moved.domain_id != dst_dir.domain_id {
+                // The entry of a domain root belongs to the domain around it, so the directory can
+                // move within that domain although it has another one itself.
+                if moved.domain_id != dst_dir.domain_id
+                    && !is_domain_root(v, src.child, &moved, crypto)?
+                {
                     return Err(Error::new(
                         ErrorKind::CrossDevice,
                         "cannot rename across erase domains (ADR-0014 D1)",
@@ -1712,6 +1748,12 @@ where
                 let replaced = match dst_replace {
                     Some((dst_stored, d)) => {
                         let target = named_inode(v, d.child, crypto)?;
+                        if is_domain_root(v, d.child, &target, crypto)? {
+                            return Err(Error::new(
+                                ErrorKind::NotPermitted,
+                                "a directory with an erase domain of its own cannot be replaced",
+                            ));
+                        }
                         if target.domain_id != dst_dir.domain_id {
                             return Err(Error::new(
                                 ErrorKind::CrossDevice,
@@ -1934,7 +1976,7 @@ where
             let mut entries = Vec::new();
             for (k, val) in rows.into_iter().take(take) {
                 let (_, cookie) = parse_cookie_key(&k)?;
-                let e = decode_cookie_entry(&val, dir, d.domain_id, crypto)?;
+                let e = decode_cookie_entry(&val, dir, cookie, d.domain_id, crypto)?;
                 entries.push(DirEntry {
                     name: e.name,
                     ino: e.child,
@@ -2047,23 +2089,104 @@ where
         self.sync()?;
         self.run_checkpoint(true)?;
         let target = self.carved_lsn()?;
-        let packs = self.inner.data.drain_remote()?;
+        let RemoteDrain { packs, incomplete } = self.inner.data.drain_remote()?;
         let current_drained = self.drained_lsn()?;
+        // What was uploaded is recorded either way; `W` moves only if nothing is missing (INV-5).
+        let target = if incomplete.is_some() {
+            current_drained
+        } else {
+            target
+        };
         if packs.is_empty() && target <= current_drained {
-            return Ok(current_drained);
+            return incomplete.map_or(Ok(current_drained), Err);
         }
-        {
+        let mut batches = remote_commit_batches(packs)?.into_iter().peekable();
+        while let Some(packs) = batches.next() {
+            // Only the last record moves `W`: recovery may keep a prefix of them.
+            let drained_lsn = if batches.peek().is_none() {
+                target
+            } else {
+                current_drained
+            };
             let lock = self.begin()?;
             self.log(
                 &lock,
-                Record::RemoteCommit(crate::record::RemoteCommit {
-                    drained_lsn: target,
-                    packs,
-                }),
+                Record::RemoteCommit(crate::record::RemoteCommit { drained_lsn, packs }),
             )?;
         }
         self.make_durable()?;
         self.run_checkpoint(true)?;
+        if let Some(e) = incomplete {
+            return Err(e);
+        }
         self.drained_lsn()
+    }
+}
+
+/// Splits drained packs into groups that each fit one [`Record::RemoteCommit`]; always at least one
+/// group, so that `W` can move when there is nothing to upload.
+fn remote_commit_batches(packs: Vec<RemotePackMeta>) -> Result<Vec<Vec<RemotePackMeta>>> {
+    let mut batches = vec![Vec::new()];
+    let mut bytes = 0usize;
+    for pack in packs {
+        let len = pack.encode()?.len();
+        let last = batches.last().map_or(0, Vec::len);
+        if last == MAX_REMOTE_COMMIT_PACKS || (last > 0 && bytes + len > MAX_REMOTE_COMMIT_BYTES) {
+            batches.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += len;
+        if let Some(batch) = batches.last_mut() {
+            batch.push(pack);
+        }
+    }
+    Ok(batches)
+}
+
+#[cfg(test)]
+mod tests {
+    use nerofs_core::id::ChunkAddress;
+    use nerofs_metadata::schema::RemoteChunkSpan;
+
+    use super::*;
+
+    fn pack(pack_id: u64, chunks: usize) -> RemotePackMeta {
+        RemotePackMeta {
+            pack_id,
+            pack_len: 1 << 30,
+            pack_hash: [0; 32],
+            etag: "e".to_owned(),
+            chunks: vec![
+                RemoteChunkSpan {
+                    address: ChunkAddress::from_bytes([1; 32]),
+                    offset: 0,
+                    length: 1,
+                };
+                chunks
+            ],
+        }
+    }
+
+    #[test]
+    fn remote_commit_batches_fit_one_record_each() {
+        assert_eq!(remote_commit_batches(Vec::new()).unwrap().len(), 1);
+        for (packs, chunks) in [
+            (2 * MAX_REMOTE_COMMIT_PACKS + 1, 0),
+            (40, 10_000),
+            (3, 1 << 18),
+        ] {
+            let all: Vec<_> = (1..=packs as u64).map(|id| pack(id, chunks)).collect();
+            let batches = remote_commit_batches(all.clone()).unwrap();
+            assert!(batches.len() > 1);
+            for b in &batches {
+                let bytes: usize = b.iter().map(|p| p.encode().unwrap().len()).sum();
+                assert!(!b.is_empty() && b.len() <= MAX_REMOTE_COMMIT_PACKS);
+                assert!(b.len() == 1 || bytes <= MAX_REMOTE_COMMIT_BYTES);
+            }
+            assert!(
+                batches.into_iter().flatten().eq(all),
+                "nothing lost or reordered"
+            );
+        }
     }
 }

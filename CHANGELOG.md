@@ -386,6 +386,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - Added `fuzz/fuzz_targets/acl_decode.rs` (3,168,264 runs / 61 s, 0 crashes). All G2 findings resolved
     or documented (`plan/phase-2/reports/reviews/wp-2.4c-g2.md`). Verified on `nerofs-lab`: workspace
     876/876, `s3` 72/72, `io-uring` 89/89 + 7/7, release `wp24c` 16/16 with 98 crash points.
+- 2026-12-22 — Encrypted format hardening (ADR-0014 addendum A1, before any encrypted dataset exists):
+  directory entry names are bound to their child, type and cookie (`NFDV` 2), and every encrypted journal
+  record to its LSN, with WRITE data bound to its inode and offset (record payload 4, encrypted only).
+  Unencrypted formats are unchanged. Older encrypted values are refused as unsupported.
 - 2026-12-22 — Installable package and operations guide:
   - `packaging/`: Debian package and archive for amd64 and arm64 (built against glibc 2.36), sandboxed
     systemd unit, `nerofs` service user, license texts of all linked crates.
