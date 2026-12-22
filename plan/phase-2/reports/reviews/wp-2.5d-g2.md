@@ -208,3 +208,13 @@ The same reviewer checked `745d9d1`. Verdict: **approve**, N1 to N5 resolved. Tw
 section and checked by the author only (six mutants, all killed): a dataset that runs from the copy that a roll saved now has
 the old epoch destroyed and gets a new copy although no erase waits, and a new erase names an interrupted roll that an earlier
 one has already passed.
+
+## Crash matrix of the first four transitions
+
+**Not reviewed yet.** `erase_crash_matrix` lets the process die at a random access to the journal, the metadata engine, the
+packs, the key store or its holder while an erase is requested, sealed, loses its keys, or has its wrapping key rolled. Every
+other run dies again while it opens. The key store is simulated here. By the author, in a cloud container and not on the lab VM:
+5000 seeds for each transition in a release build without a failure (200 in the normal test run). Mutants that log the
+deletion before it happens, that do not make a request or a step durable, or that always claim `Destroyed` are killed by it;
+a deletion without the checkpoint before it is only caught by its own unit test, because recovery copes with that
+as well. `cargo test --workspace`: 1089 passed, 0 failed, 1 ignored.

@@ -358,7 +358,8 @@ Tests in `crates/nerofs-vfs/src/vfs/tests/wp25d.rs`, encrypted `ObjectData`, can
    again after a restore.** A control run without the roll must fail.
 2. `erase_crash_matrix` (T-C4): a crash at each of the five transitions × ≥ 200 seeds, and inside every step
    of the roll, with a journaled key store file. After recovery the job completes, survivors read back, and
-   nothing is readable after `KeysDeleted` was returned. Purge also crashes between batches, with snapshots.
+   nothing is readable after `KeysDeleted` was returned. Written for the first four transitions
+   (`wp25d_crash.rs`; the key store is simulated, its own file has crash tests in `nerofs-security`). Purge also crashes between batches, with snapshots.
 3. `prop_domain_binding`: after random operations every envelope, name, xattr and manifest opens with the
    domain of its inode and with no other (F5).
 4. Holds: compliance refuses at request and at seal; governance needs its capability; no hold does not block.

@@ -44,6 +44,7 @@ pub(crate) enum Io {
     Journal,
     Engine,
     Data,
+    Keys,
 }
 
 #[derive(Debug, Default)]
@@ -67,7 +68,7 @@ fn crashed() -> Error {
 }
 
 impl Countdown {
-    fn tick(&self, io: Io) -> Result<()> {
+    pub(super) fn tick(&self, io: Io) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         if s.fired {
             return Err(crashed());
@@ -117,6 +118,12 @@ impl Countdown {
 pub(crate) struct CrashDir {
     inner: SimDir,
     cd: Arc<Countdown>,
+}
+
+impl CrashDir {
+    pub(super) fn new(inner: SimDir, cd: Arc<Countdown>) -> Self {
+        Self { inner, cd }
+    }
 }
 
 pub(crate) struct CrashFile {
@@ -209,6 +216,17 @@ pub(crate) struct CrashEngine {
     pub(crate) fail_next_commit: AtomicBool,
     /// One-shot panic inside the next commit (R-1.5-23 injection).
     pub(crate) panic_next_commit: AtomicBool,
+}
+
+impl CrashEngine {
+    pub(super) fn new(inner: MemEngine, cd: Arc<Countdown>) -> Self {
+        Self {
+            inner,
+            cd,
+            fail_next_commit: AtomicBool::new(false),
+            panic_next_commit: AtomicBool::new(false),
+        }
+    }
 }
 
 pub(crate) struct CrashWrite<'a> {

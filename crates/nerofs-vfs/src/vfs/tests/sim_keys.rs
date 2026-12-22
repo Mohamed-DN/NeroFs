@@ -16,6 +16,7 @@ use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::{Error, ErrorKind, Result};
 
 use super::DATASET;
+use super::crash::{Countdown, Io};
 use crate::crypto::DatasetCrypto;
 use crate::vfs::KeyStoreHandle;
 
@@ -42,6 +43,7 @@ struct State {
     copy_fails: bool,
     unanswered: bool,
     copies_tried: u32,
+    power: Option<Arc<Countdown>>,
     hidden_epoch: Option<WekEpoch>,
     rng: SeededRng,
     fault: Option<Fault>,
@@ -103,6 +105,7 @@ impl SimKeys {
             copy_fails: false,
             unanswered: false,
             copies_tried: 0,
+            power: None,
             hidden_epoch: None,
             rng,
             fault: None,
@@ -207,6 +210,23 @@ impl SimKeys {
         s.live.insert(domain, (KeyEpoch::INITIAL, key));
     }
 
+    /// How many earlier epochs may still exist.
+    pub(super) fn outstanding(&self) -> usize {
+        let s = self.state();
+        s.outstanding.len() + s.interrupted.range(..s.current).count()
+    }
+
+    /// Counts every access to the store and its holder on `power`.
+    pub(super) fn set_power(&self, power: Arc<Countdown>) {
+        self.state().power = Some(power);
+    }
+
+    /// What a new process knows after the old one died.
+    pub(super) fn restart(&self) {
+        let mut s = self.state();
+        (s.needs_reopen, s.unanswered, s.saved) = (false, true, None);
+    }
+
     pub(super) fn handle(&self) -> KeyStoreHandle {
         KeyStoreHandle::new(self.clone())
     }
@@ -216,6 +236,20 @@ impl SimKeys {
         let rng = SeededRng::new(self.state().rng.next_u64().unwrap());
         let crypto = DatasetCrypto::from_key_store(self, DEFAULT, Box::new(rng)).unwrap();
         Arc::new(crypto)
+    }
+}
+
+impl State {
+    /// The next access to the disk or to the key holder, which the process may not live to see.
+    fn tick(&self) -> Result<()> {
+        self.power.as_ref().map_or(Ok(()), |cd| cd.tick(Io::Keys))
+    }
+
+    /// The end of a commit that is durable already.
+    fn committed(&mut self) -> Result<()> {
+        let end = self.tick();
+        self.needs_reopen |= end.is_err();
+        end
     }
 }
 
@@ -260,8 +294,11 @@ impl DomainKeyStore for SimKeys {
         if s.live.contains_key(&domain) || s.tombstones.contains_key(&domain) {
             return Err(Error::new(ErrorKind::AlreadyExists, "domain exists"));
         }
+        s.tick()?;
         let key = DomainKey::random(&mut s.rng)?;
         s.live.insert(domain, (KeyEpoch::INITIAL, key));
+        s.saved = None;
+        s.committed()?;
         Ok(KeyEpoch::INITIAL)
     }
 
@@ -283,6 +320,7 @@ impl DomainKeyStore for SimKeys {
         if !domains.iter().all(known) {
             return Err(Error::new(ErrorKind::NotFound, "no such domain key"));
         }
+        s.tick()?;
         let wek_epoch = s.current;
         let mut deleted = Vec::new();
         for &domain in domains {
@@ -301,6 +339,7 @@ impl DomainKeyStore for SimKeys {
             s.needs_reopen = true;
             return Err(Error::new(ErrorKind::Io, "commit in doubt"));
         }
+        s.committed()?;
         Ok(deleted)
     }
 
@@ -337,6 +376,7 @@ impl DomainKeyStore for SimKeys {
             return Ok(());
         }
         s.copies_tried += 1;
+        s.tick()?;
         if s.copy_fails {
             return Err(Error::new(ErrorKind::NoSpace, "no space for a copy"));
         }
@@ -360,13 +400,19 @@ impl DomainKeyStore for SimKeys {
             }
             s.rolls += 1;
             let (old_epoch, new_epoch) = (s.current, WekEpoch::new(s.last.get() + 1));
+            s.tick()?;
+            // The intent is recorded, then the holder creates the epoch.
             s.last = new_epoch;
+            s.interrupted.insert(new_epoch);
+            s.committed()?;
+            s.tick()?;
             if s.holder == Holder::Down {
-                s.interrupted.insert(new_epoch);
                 return Err(Error::new(ErrorKind::Unavailable, "holder is down"));
             }
             s.outstanding.insert(old_epoch);
             s.current = new_epoch;
+            s.interrupted.remove(&new_epoch);
+            s.committed()?;
             (old_epoch, new_epoch)
         };
         let answer = self.retry_destroy();
@@ -410,12 +456,16 @@ impl DomainKeyStore for SimKeys {
         }
         let mut s = self.state();
         s.asked += 1;
+        s.tick()?;
         if let Some(wait) = &s.on_ask {
             wait();
         }
         let detail = match s.holder {
             Holder::Confirms => {
+                // Destroyed, but not recorded yet.
+                s.tick()?;
                 s.outstanding.clear();
+                s.committed()?;
                 "destroyed"
             }
             Holder::CannotConfirm => "deleted, unconfirmed",
@@ -435,7 +485,9 @@ impl DomainKeyStore for SimKeys {
             return Err(Error::new(ErrorKind::Io, "key store refuses changes"));
         }
         let answer = self.retry_destroy()?;
-        self.state().interrupted.clear();
+        let mut s = self.state();
+        s.interrupted.clear();
+        s.committed()?;
         Ok(answer)
     }
 }
