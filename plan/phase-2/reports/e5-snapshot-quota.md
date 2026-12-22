@@ -30,11 +30,28 @@ Different from the brief (§8, items 3 and 5):
 - The brief asks for 10,000 model cases of 400 operations; 2,000 were run here. The lab run below does all.
 - The brief asks for 1,000 crash points for each new record kind. Setting and removing a limit had 480 together
   here. The lab run below gives 1,000 for each.
-- The brief asks for the model runs on each plane. The model and the crash sweep run on the native plane only,
-  on simulated storage, in part encrypted. On the object plane, `quota_gc_sigkill_1000_cycles_on_ext4` and
-  targeted tests check the counters. Usage is computed from metadata, which is the same on both planes.
+- The brief asks for the model runs on each plane. At that commit they ran on the native plane only; see the next
+  section.
 
 The results of the small file system tests and of the fuzz targets were read from the terminal; no log was kept.
+
+## Object plane
+
+Added after that commit, tests only, and run in the same container. The remote tier is simulated; garbage
+collection and draining run between the operations.
+
+| Check | Result |
+| --- | --- |
+| `random_operations_under_limits_agree_with_the_model_on_objects` | 10,000 cases of 400 operations, half of them encrypted; all agree |
+| `object_crashes_keep_the_quota_counters` | 115,000 crash points (110,000 in sequences of 40 operations, 5,000 of 300); counters equal a recount after each, also when all local packs are lost |
+
+Most crash points fall between the operations, in the applier, checkpoints, garbage collection or drains: in the
+largest run, 26,908 of 100,000 were inside an operation. The two tests use neither extended attributes nor files
+that stay open after their removal.
+
+Both fail when a replay leaves out the usage rows, and when a removed file stays counted. The counts are set with
+`NEROFS_VFS_QUOTA_OBJ_MODEL_CASES`, `NEROFS_VFS_QUOTA_OBJ_MODEL_OPS`, `NEROFS_OBJ_QUOTA_CRASH_POINTS` and
+`NEROFS_OBJ_QUOTA_CRASH_OPS`. The nightly workflow runs 20,000 crash points.
 
 ## Lab run
 
@@ -63,6 +80,10 @@ NEROFS_VFS_QUOTA_CRASH_POINTS=10000 $L -- --nocapture --exact $Q::quota_recount_
 NEROFS_VFS_QUOTA_ADMIN_ROUNDS=500 $L -- --nocapture --exact $Q::quota_admin_crash_points
 NEROFS_VFS_QUOTA_MODEL_CASES=10000 NEROFS_VFS_QUOTA_MODEL_OPS=400 \
   $L -- --nocapture --exact $Q::random_operations_under_limits_agree_with_the_model
+NEROFS_VFS_QUOTA_OBJ_MODEL_CASES=10000 NEROFS_VFS_QUOTA_OBJ_MODEL_OPS=400 \
+  $L -- --nocapture --exact $Q::random_operations_under_limits_agree_with_the_model_on_objects
+NEROFS_OBJ_QUOTA_CRASH_POINTS=100000 \
+  $L -- --nocapture --exact vfs::tests::object_crash::object_crashes_keep_the_quota_counters
 # On ext4: a directory on the disk to test.
 NEROFS_VFS_KILL_DIR="$HOME/kill" NEROFS_VFS_KILL_ITERS=1000 \
   $L -- --nocapture --exact vfs::tests::real::quota_sigkill
