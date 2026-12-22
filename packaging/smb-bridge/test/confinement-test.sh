@@ -113,11 +113,16 @@ time.sleep(60)' "$user" &
     done
     kill "$holder"
     [[ "$listed" == 1 ]] || return 1
-    # The same steps as in the bridge, with a look at the capabilities in place of smbstatus.
-    rights="$(setpriv --reuid=nerosmb --regid=nerosmb --clear-groups --no-new-privs unshare --user --map-root-user \
-        setpriv --bounding-set=-all --inh-caps=-all grep -E '^Cap(Prm|Eff|Bnd)' /proc/self/status)" || return 0
+    # The same way in, with a look at the rights in place of smbstatus.
+    mkdir -p /tmp/fake-bin
+    printf '%s\n' '#!/bin/sh' 'grep -E "^(Uid|Groups|Cap|NoNewPrivs)" /proc/self/status' \
+        'cat /etc/nerosmb/private/passdb.tdb > /dev/null && echo CAN READ THE ACCOUNTS' \
+        'touch /var/lib/nerosmb/x && echo CAN WRITE AS ROOT' 'exit 0' > /tmp/fake-bin/smbstatus
+    chmod 755 /tmp/fake-bin/smbstatus
+    rights="$(PATH="/tmp/fake-bin:$PATH" "$bridge" status)"
     echo "$rights"
-    ! grep -v '0000000000000000$' <<< "$rights"
+    [[ "$(grep -c '^Cap.*0000000000000000$' <<< "$rights")" == 5 ]] && grep -q '^NoNewPrivs:.*1$' <<< "$rights" \
+        && ! grep '^CAN ' <<< "$rights"
 }
 login() { "$python" "$here/bridge_test.py" --server 127.0.0.1 --user "$1" --user "$1" --only free_space suite; }
 removed_user() {

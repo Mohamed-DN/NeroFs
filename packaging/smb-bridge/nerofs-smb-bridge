@@ -235,12 +235,42 @@ cmd_remove_user() {
     echo "Removed $1. Its files stay in the share."
 }
 
-# Who is connected. Since about Samba 4.22 smbstatus insists on user id 0, but only nerosmb can ask this
-# Samba. In a user namespace nerosmb is called 0 and still has the rights of nerosmb; it gets no capability.
+# Who is connected. smbstatus insists on user id 0, but this Samba answers only nerosmb. So it runs in a user
+# namespace where nerosmb is called 0: outside, it has the rights of nerosmb, and it gets no capability. Root
+# prepares the namespace, because Ubuntu does not let other users make one.
 sessions() {
-    local list=(smbstatus --configfile="$conf/smb.conf" --processes)
-    as_bridge "${list[@]}" 2>/dev/null && return
-    as_bridge unshare --user --map-root-user setpriv --bounding-set=-all --inh-caps=-all "${list[@]}"
+    python3 - "$conf/smb.conf" <<'PY'
+import os, pwd, sys
+user = pwd.getpwnam("nerosmb")
+made_r, made_w = os.pipe()
+mapped_r, mapped_w = os.pipe()
+child = os.fork()
+if child == 0:
+    try:
+        os.close(mapped_w)
+        os.setsid()
+        os.chdir("/")
+        os.setgroups([])
+        os.unshare(os.CLONE_NEWUSER)
+        os.write(made_w, b"1")
+        if os.read(mapped_r, 1) != b"1":
+            os._exit(1)
+        os.setresgid(0, 0, 0)
+        os.setresuid(0, 0, 0)
+        os.execvp("setpriv", ["setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
+                              "smbstatus", "--configfile=" + sys.argv[1], "--processes"])
+    except Exception as error:
+        print(error, file=sys.stderr)
+    os._exit(1)
+os.close(made_w)
+if os.read(made_r, 1) == b"1":
+    for name, number in (("uid_map", user.pw_uid), ("gid_map", user.pw_gid)):
+        with open(f"/proc/{child}/{name}", "w") as f:
+            f.write(f"0 {number} 1")
+    os.write(mapped_w, b"1")
+os.close(mapped_w)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) != 0)
+PY
 }
 
 cmd_status() {
@@ -248,8 +278,8 @@ cmd_status() {
     echo; echo "Users:"
     passdb --list | cut -d: -f1 | sed 's/^/  /'
     echo; echo "Open sessions:"
-    # Its complaint about the missing root, if any, comes before the list.
-    sessions | grep -v 'only works as root' || echo "  cannot be listed; is nerosmb running?"
+    # cat -v: a taken-over Samba could put control codes for the terminal into the list.
+    sessions | cat -v || echo "  cannot be listed; is nerosmb running?"
 }
 
 cmd_uninstall() {
