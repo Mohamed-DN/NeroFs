@@ -1,0 +1,8 @@
+/build/
+/Spike.xcodeproj/
+/App/Info.plist
+/App/App.entitlements
+/Provider/Info.plist
+/Provider/Provider.entitlements
+*.log
+/screen.png

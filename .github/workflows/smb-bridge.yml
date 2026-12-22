@@ -101,21 +101,19 @@ jobs:
   macos:
     name: macOS client
     needs: image
-    runs-on: macos-15-intel
-    timeout-minutes: 45
+    # Apple silicon: Homebrew has a ready-made QEMU for it. There is no nested virtualisation, so QEMU emulates.
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bridge-vm
-      - run: brew install --quiet qemu
+      - run: brew install --quiet --force-bottle qemu
       - name: start the virtual machine
         run: |
           mkdir vm && tar -C vm -xzf image.tar.gz && chmod 600 vm/key
-          accel=tcg,thread=multi; cpu=max
-          if [[ "$(sysctl -n kern.hv_support)" == 1 ]]; then accel=hvf; cpu=host; fi
-          echo "accelerator: $accel"
-          nohup qemu-system-x86_64 -accel "$accel" -cpu "$cpu" -smp 3 -m 3072 -display none \
+          nohup qemu-system-x86_64 -accel tcg,thread=multi -cpu max -smp 3 -m 3072 -display none \
             -kernel vm/vmlinuz -append "root=/dev/vda rw console=ttyS0 net.ifnames=0" \
             -drive file=vm/disk.img,if=virtio,format=raw -serial file:vm/serial.log \
             -netdev user,id=n,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:4450-:445 \

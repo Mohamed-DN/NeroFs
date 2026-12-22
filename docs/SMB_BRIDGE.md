@@ -157,17 +157,19 @@ the dataset and in its backup.
 
 ## 9. What was checked
 
-On 2026-12-22, on Ubuntu 24.04 with Samba 4.19.5 in an emulated virtual machine, installed as above:
+On 2026-12-22, on Ubuntu 24.04 with Samba 4.19.5: in GitHub's CI
+([run 51109916391](https://github.com/Mohamed-DN/NeroFs/actions/runs/51109916391), commit `32133da`) and, where the
+table says VM, in an emulated virtual machine.
 
 | Checked there | Result |
 |---|---|
-| `packaging/smb-bridge/test/bridge_test.py`, two SMB clients: old dialects, unencrypted clients, guests and wrong passwords refused; names, tags, locks, rename and delete of open files, replace, folders, 300 files in one folder, a file beyond 4 GiB | 19 of 19 tests passed |
-| NeroFS killed twice during a copy | the client waited and carried on; 45 acknowledged files, none damaged |
-| Samba killed during a copy | the client had to connect again; 33 acknowledged files, none damaged |
-| The whole machine killed during a copy | 27 acknowledged files, none damaged; one unfinished file left behind |
-| A client outside the `--allow` networks | cannot connect; also refused by Samba alone with the firewall removed |
-| NeroFS's disk full | the write fails, and the dataset refuses writes until `nerofs` is restarted |
-| An NFS client writes to a file that an SMB client holds open for itself | **not stopped**, see section 1 |
+| `packaging/smb-bridge/test/bridge_test.py`, two SMB clients: old dialects, unencrypted clients, guests and wrong passwords refused; names, tags, locks, rename and delete of open files, replace, folders, 300 files in one folder, a file beyond 4 GiB | 19 of 19 tests passed, in CI and in the VM; a 1 GiB file was written at 149 and read at 340 MiB/s on the CI machine, with client and server on one machine |
+| NeroFS killed three times during a copy | the client waited and carried on; 1569 acknowledged files, none damaged |
+| Samba killed during a copy | the client had to connect again; 275 acknowledged files, none damaged |
+| The whole machine killed during a copy (VM) | 27 acknowledged files, none damaged; one unfinished file left behind |
+| A client outside the `--allow` networks (VM) | cannot connect; also refused by Samba alone with the firewall removed |
+| NeroFS's disk full (VM) | the write fails, and the dataset refuses writes until `nerofs` is restarted |
+| An NFS client writes to a file that an SMB client holds open for itself (VM) | **not stopped**, see section 1 |
 
 **Not checked: a real iPhone.** Also not checked: loss of power of real hardware, Debian, other Samba
 versions, speed on real hardware, and a phone that changes network during a copy.

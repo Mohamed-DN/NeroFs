@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# XcodeGen project of spike S-10 (plan/phase-3/IPHONE-PLAN.md, step 2). Not a product.
+name: Spike
+options:
+  bundleIdPrefix: org.nerofs.spike
+  deploymentTarget: {iOS: "17.0"}
+settings:
+  SWIFT_VERSION: "5.0"
+  CODE_SIGN_STYLE: Manual
+  CODE_SIGN_IDENTITY: "-"
+  GENERATE_INFOPLIST_FILE: NO
+targets:
+  Spike:
+    type: application
+    platform: iOS
+    sources: [App]
+    dependencies: [{target: Provider}]
+    info:
+      path: App/Info.plist
+      properties:
+        UILaunchScreen: {}
+        NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
+    entitlements:
+      path: App/App.entitlements
+      properties:
+        com.apple.security.application-groups: [group.org.nerofs.spike]
+    settings: {PRODUCT_BUNDLE_IDENTIFIER: org.nerofs.spike}
+  Provider:
+    type: app-extension
+    platform: iOS
+    sources: [Provider]
+    info:
+      path: Provider/Info.plist
+      properties:
+        CFBundleDisplayName: NeroFS
+        NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-nonui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).Extension
+          NSExtensionFileProviderDocumentGroup: group.org.nerofs.spike
+          NSExtensionFileProviderSupportsEnumeration: true
+    entitlements:
+      path: Provider/Provider.entitlements
+      properties:
+        com.apple.security.application-groups: [group.org.nerofs.spike]
+    settings: {PRODUCT_BUNDLE_IDENTIFIER: org.nerofs.spike.provider}
