@@ -331,7 +331,11 @@ class Stores:
 
 def capture_session(out, stores, jobs_left):
     """Environment of one window. No device names, host names or paths (scrub.sh checks)."""
-    d = os.path.join(out, "sessions", utc("%Y%m%dT%H%M%SZ"))
+    first = os.path.join(out, "sessions", utc("%Y%m%dT%H%M%SZ"))
+    d, n = first, 1
+    while os.path.exists(d):  # two windows may start within one second
+        n += 1
+        d = f"{first}-{n}"
     os.makedirs(d)
     for name, cmd in {
         "uname.txt": ["uname", "-srvm"],
