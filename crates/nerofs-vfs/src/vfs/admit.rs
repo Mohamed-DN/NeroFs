@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use nerofs_core::id::{InodeId, Lsn};
@@ -241,6 +242,9 @@ pub(crate) struct SpaceBudget {
     asked: Option<MonoInstant>,
     /// Admitted since the stores last held everything logged.
     unsettled: Need,
+    /// For copies that are being written ([`Vfs::hold_space`]). Until a copy is complete, what of
+    /// it is written already is counted twice.
+    held: Need,
     /// Bytes taken from the reserve since then.
     overdraft: u64,
     /// The last search for reusable space in the metadata engine.
@@ -274,6 +278,22 @@ struct Look {
     took: Duration,
     /// What was then counted on.
     found: u64,
+}
+
+/// Room set aside by [`Vfs::hold_space`].
+pub(super) struct SpaceHold<'a> {
+    space: &'a Mutex<SpaceBudget>,
+    need: Need,
+}
+
+impl Drop for SpaceHold<'_> {
+    fn drop(&mut self) {
+        let mut budget = self.space.lock().unwrap_or_else(PoisonError::into_inner);
+        budget.held.host = budget.held.host.saturating_sub(self.need.host);
+        budget.held.files = budget.held.files.saturating_sub(self.need.files);
+        // The stores know now what was written.
+        budget.asked = None;
+    }
 }
 
 /// How the data store sees a record.
@@ -399,6 +419,48 @@ where
         Ok(())
     }
 
+    /// Sets room for a new pack of about `bytes` aside until the guard is dropped, which has to
+    /// happen after the pack is written. Accepted writes keep the room they were promised.
+    ///
+    /// # Errors
+    ///
+    /// `NoSpace` if there is not enough; as a mutation otherwise.
+    pub(super) fn hold_space(&self, bytes: u64) -> Result<SpaceHold<'_>> {
+        let _mutation = self.begin()?;
+        let mut budget = self
+            .inner
+            .space
+            .lock()
+            .map_err(|_| poisoned("space budget"))?;
+        // The index, and whole blocks.
+        let need = Need {
+            host: bytes.saturating_add(bytes / 16).saturating_add(64 << 10),
+            files: 1,
+            ..Need::default()
+        };
+        budget.room = self.room(&budget, budget.unsettled)?;
+        if self.inner.options.space_admission && !budget.room.take(need) {
+            if !budget.room.exhausted() {
+                self.settle(budget.room.reserve())?;
+                budget.unsettled = Need::default();
+                budget.overdraft = 0;
+                budget.kept.clear();
+                budget.room = self.room(&budget, Need::default())?;
+            }
+            if !budget.room.take(need) {
+                return Err(Error::new(
+                    ErrorKind::NoSpace,
+                    "the host file system has no room for a compacted pack",
+                ));
+            }
+        }
+        budget.held = budget.held.and(need);
+        Ok(SpaceHold {
+            space: &self.inner.space,
+            need,
+        })
+    }
+
     /// What `rec` takes, and whether it may be refused.
     fn need(&self, rec: &Record, bytes: u64, budget: &mut SpaceBudget) -> Result<(Need, bool)> {
         let store = &*self.inner.data;
@@ -511,7 +573,7 @@ where
             meta: Side::new(meta),
             inside: if usable { budget.room.inside } else { 0 },
         };
-        Ok(room.without(unsettled))
+        Ok(room.without(unsettled.and(budget.held)))
     }
 
     /// Counts what the metadata engine can use again without taking more from its file system: its

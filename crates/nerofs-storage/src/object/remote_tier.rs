@@ -337,6 +337,8 @@ pub struct DrainBatch<P = DrainedPack> {
     /// The first failure. A damaged or refused pack is skipped and later packs still go up; when
     /// the store is unavailable the batch ends.
     pub error: Option<Error>,
+    /// Packs that were not uploaded because another object has their name. They need a new id.
+    pub name_taken: Vec<u64>,
 }
 impl<P> Default for DrainBatch<P> {
     fn default() -> Self {
@@ -344,6 +346,7 @@ impl<P> Default for DrainBatch<P> {
             packs: Vec::new(),
             more: false,
             error: None,
+            name_taken: Vec::new(),
         }
     }
 }
@@ -522,6 +525,18 @@ impl RemoteBridge {
         }
         let key = remote_object_key(dataset_id, pack_id);
 
+        let mut existed = false;
+        // What is under this name was there before and is something else.
+        let mismatch = |existed: bool, what: &str| {
+            if existed {
+                Error::new(
+                    ErrorKind::AlreadyExists,
+                    "another object has the name of this pack in the store",
+                )
+            } else {
+                Error::new(ErrorKind::Corrupt, what.to_owned())
+            }
+        };
         match self.store.put_object(
             &key,
             &nfro,
@@ -532,6 +547,7 @@ impl RemoteBridge {
             Ok(_receipt) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 // Retry after a lost acknowledgement: proceed directly to full verification.
+                existed = true;
             }
             Err(e) if e.kind() == ErrorKind::Unavailable => {
                 self.health.record_failure();
@@ -550,8 +566,8 @@ impl RemoteBridge {
             Err(e) => return Err(e),
         };
         if head.size != nfro.len() as u64 {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
+            return Err(mismatch(
+                existed,
                 "remote object size after upload disagrees with expected NFRO length (INV-5)",
             ));
         }
@@ -563,14 +579,15 @@ impl RemoteBridge {
             }
             Err(e) => return Err(e),
         };
-        let rf = parse_remote_footer(&footer_bytes)?;
+        let rf = parse_remote_footer(&footer_bytes)
+            .map_err(|e| if existed { mismatch(true, "") } else { e })?;
         if rf.dataset_id != dataset_id
             || rf.pack_id != pack_id
             || rf.pack_len != pack_len
             || !ct_eq(&rf.pack_hash, &pack_hash)
         {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
+            return Err(mismatch(
+                existed,
                 "remote object footer verification failed after upload (INV-5/TM-RP-02)",
             ));
         }
@@ -647,6 +664,10 @@ impl RemoteBridge {
                 .and_then(|bytes| self.upload_and_verify_pack(dataset_id, pid, &bytes));
             let rec = match uploaded {
                 Ok(rec) => rec,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    batch.name_taken.push(pid);
+                    continue;
+                }
                 Err(e) => {
                     let offline = e.kind() == ErrorKind::Unavailable;
                     batch.error.get_or_insert_with(|| {
@@ -914,10 +935,10 @@ impl RemoteBridge {
         let mut seen_committed = BTreeSet::new();
         let mut orphans = Vec::new();
         let mut unrecognized_keys = Vec::new();
-        let mut highest_pack_id = 0;
+        let mut listed_pack_ids = Vec::new();
         self.for_each_object(&prefix, committed.len(), |meta| {
             if let Some(pid) = parse_remote_object_key(dataset_id, &meta.key) {
-                highest_pack_id = highest_pack_id.max(pid);
+                listed_pack_ids.push(pid);
                 if committed.contains(&pid) {
                     seen_committed.insert(pid);
                 } else if !pinned_packs.contains(&pid) {
@@ -937,7 +958,7 @@ impl RemoteBridge {
             orphans,
             missing_committed_packs,
             unrecognized_keys,
-            highest_pack_id,
+            listed_pack_ids,
         })
     }
 

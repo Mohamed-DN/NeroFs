@@ -575,6 +575,9 @@ struct TierState {
     failed: bool,
 }
 
+/// How far above its own pack ids a tier goes to avoid ids that the store names.
+const MAX_SKIPPED_PACK_IDS: u64 = 1 << 32;
+
 /// Size-bounded local pack tier storing `NFCE` chunks inside immutable `NFPK` pack files.
 #[derive(Debug)]
 pub struct LocalTier<B: PackBackend> {
@@ -668,6 +671,24 @@ impl<B: PackBackend> LocalTier<B> {
             .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
         let mut st = self.lock()?;
         st.next_pack_id = st.next_pack_id.max(next);
+        Ok(())
+    }
+
+    /// Leaves out `used` ids, which objects in the store already have, when later packs are named.
+    ///
+    /// Object names are not authenticated, so an id far above those of this dataset is ignored: it
+    /// would use up the id space.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn skip_pack_ids(&self, used: &[u64]) -> Result<()> {
+        let mut st = self.lock()?;
+        let limit = st.next_pack_id.saturating_add(MAX_SKIPPED_PACK_IDS);
+        let highest = used.iter().copied().filter(|&id| id <= limit).max();
+        if let Some(next) = highest.and_then(|id| id.checked_add(1)) {
+            st.next_pack_id = st.next_pack_id.max(next);
+        }
         Ok(())
     }
 
@@ -1006,6 +1027,98 @@ impl<B: PackBackend> LocalTier<B> {
         source_pack_ids: &[u64],
         live_chunks: &BTreeSet<ChunkAddress>,
     ) -> Result<Option<CompactedLocalPack>> {
+        self.copy_packs(source_pack_ids, Some(live_chunks))
+    }
+
+    /// Gives the pack `pack_id` a new id, by copying it. For a pack whose name in the store is taken
+    /// by another object. Returns `None` if there is no such pack.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::stage_compacted_pack`] and [`Self::remove_packs`].
+    pub fn renumber_pack(&self, pack_id: u64) -> Result<Option<u64>> {
+        let Some(copy) = self.copy_packs(&[pack_id], None)? else {
+            return Ok(None);
+        };
+        self.remove_packs(&[pack_id])?;
+        Ok(Some(copy.new_pack_id))
+    }
+
+    /// Packs outside `keep` whose chunks in `live` all have a verified copy in a pack that stays,
+    /// each with its chunks that have none. A crash during compaction leaves such packs.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn spare_packs(
+        &self,
+        keep: &BTreeSet<u64>,
+        live: &BTreeSet<ChunkAddress>,
+    ) -> Result<Vec<(u64, BTreeSet<ChunkAddress>)>> {
+        let packs = {
+            let st = self.lock()?;
+            let entries: usize = st.pack_chunks.values().map(Vec::len).sum();
+            if entries <= st.chunks.len() {
+                return Ok(Vec::new());
+            }
+            st.pack_chunks.clone()
+        };
+        let mut copies: BTreeMap<ChunkAddress, Vec<LocatedChunk>> = BTreeMap::new();
+        for (&pack_id, entries) in &packs {
+            for &(addr, offset, length) in entries {
+                copies.entry(addr).or_default().push(LocatedChunk {
+                    pack_id,
+                    offset,
+                    length,
+                });
+            }
+        }
+        let mut spare = Vec::new();
+        for (&pid, entries) in packs.iter().rev() {
+            let has_other = |addr: &ChunkAddress| {
+                copies
+                    .get(addr)
+                    .is_some_and(|c| c.iter().any(|l| l.pack_id != pid))
+            };
+            // Whole dead packs are not the subject here.
+            let mut any_live = entries.iter().any(|(a, ..)| live.contains(a));
+            any_live &= entries
+                .iter()
+                .all(|(a, ..)| !live.contains(a) || has_other(a));
+            if !any_live || keep.contains(&pid) {
+                continue;
+            }
+            let verified = |addr: &ChunkAddress| {
+                copies.get(addr).is_some_and(|c| {
+                    c.iter()
+                        .any(|&l| l.pack_id != pid && self.read_located(l, *addr).is_ok())
+                })
+            };
+            if !entries
+                .iter()
+                .all(|(a, ..)| !live.contains(a) || verified(a))
+            {
+                continue;
+            }
+            let only_here = entries.iter().map(|&(a, ..)| a).filter(|a| !has_other(a));
+            spare.push((pid, only_here.collect()));
+            // It does not count as a copy for the packs that follow.
+            for (addr, ..) in entries {
+                if let Some(c) = copies.get_mut(addr) {
+                    c.retain(|l| l.pack_id != pid);
+                }
+            }
+        }
+        Ok(spare)
+    }
+
+    /// Copies the chunks of the sources that are in `live_chunks` into a new pack that is smaller
+    /// than them, or all their chunks if it is `None`.
+    fn copy_packs(
+        &self,
+        source_pack_ids: &[u64],
+        live_chunks: Option<&BTreeSet<ChunkAddress>>,
+    ) -> Result<Option<CompactedLocalPack>> {
         if source_pack_ids.is_empty() {
             return Ok(None);
         }
@@ -1025,7 +1138,7 @@ impl<B: PackBackend> LocalTier<B> {
                 }
                 if let Some(entries) = st.pack_chunks.get(&pid) {
                     for &(addr, _off, _len) in entries {
-                        if live_chunks.contains(&addr) {
+                        if live_chunks.is_none_or(|live| live.contains(&addr)) {
                             unique.entry(addr).or_insert(pid);
                         }
                     }
@@ -1068,7 +1181,7 @@ impl<B: PackBackend> LocalTier<B> {
         }
         let (bytes, idx) = builder.finish()?;
         let new_len = bytes.len() as u64;
-        if new_len >= source_bytes {
+        if live_chunks.is_some() && new_len >= source_bytes {
             return Ok(None);
         }
 

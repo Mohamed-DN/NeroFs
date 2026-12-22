@@ -12,9 +12,9 @@
 //! lock; for `local-durable`, `GroupCommit::sync()` outside the lock so concurrent operations
 //! share one fsync; wake the applier.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard, RwLockReadGuard};
+use std::sync::{Arc, MutexGuard, PoisonError, RwLockReadGuard};
 use std::time::Duration;
 
 use nerofs_core::durability::Durability;
@@ -29,6 +29,8 @@ use nerofs_metadata::schema::{
     CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, SmbNameCheck,
     cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
+
+use nerofs_storage::object::remote_tier::RemoteBridge;
 
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
@@ -45,6 +47,11 @@ use crate::record::{
     OrphanUnlink, Record, Removal, Rename, Replaced, Setattr, SetattrAcl, Unlink, Write,
 };
 use crate::state::{ByteRange, IoMode, ProtocolKind};
+
+/// Attempts of a read that changes of the file overtake, before it makes writers wait.
+const MAX_READ_ATTEMPTS: u32 = 8;
+/// How often one upload run gives packs new ids because their names are taken.
+const MAX_RENUMBERINGS: u32 = 3;
 
 pub(super) fn map_state_conflict(c: &crate::state::StateConflict) -> Error {
     Error::new(ErrorKind::PermissionDenied, c.to_string())
@@ -1139,41 +1146,73 @@ where
         if n == 0 {
             return Ok(Vec::new());
         }
-        if self.inner.data.supports_remote_durable() && ov.data_of(ino).is_none() {
-            // The data may have to come from the remote store, and writers must not wait for it.
-            // Everything acknowledged for this file is in the data store already, which answers
-            // from one state of the file. If that state is newer than `inode` and does not fit it
-            // (the file was cut or removed meanwhile), the read is done again under the lock.
-            drop(v);
-            drop(ov);
-            match self.inner.data.read_at(ino, offset, n) {
-                Ok(bytes) if bytes.len() == n => return Ok(bytes),
-                Err(e) if e.kind() == ErrorKind::Unavailable => return Err(e),
-                _ => {}
-            }
-            return self.read_locked(ino, offset, len);
+        if !self.inner.data.uses_carve_cursor() || ov.data_of(ino).is_some() {
+            return rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n);
         }
-        rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n)
+        // The data may have to come from the remote store, and writers must not wait for it.
+        // Everything acknowledged for this file is in the data store already, which answers from one
+        // state of the file.
+        drop(v);
+        drop(ov);
+        self.read_unlocked(ino, offset, len, inode.size)
     }
 
-    /// The bytes of a file whose access was checked, read while nothing can change.
-    fn read_locked(&self, ino: InodeId, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let ov = self.overlay_read()?;
-        let size = {
-            let v = View {
-                overlay: &ov,
-                snap: self.inner.engine.read()?,
+    /// The bytes of a file whose access was checked and which had `size` bytes. If the data store
+    /// has a newer state that does not fit `size` (the file was cut or removed meanwhile), the read
+    /// is done again.
+    fn read_unlocked(
+        &self,
+        ino: InodeId,
+        offset: u64,
+        len: usize,
+        mut size: u64,
+    ) -> Result<Vec<u8>> {
+        let mut attempts = 0;
+        loop {
+            let n = usize::try_from(size.saturating_sub(offset))
+                .unwrap_or(usize::MAX)
+                .min(len);
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            let got = self.inner.data.read_at(ino, offset, n);
+            if let Ok(bytes) = &got
+                && bytes.len() == n
+            {
+                return got;
+            }
+            let ov = self.overlay_read()?;
+            let now = {
+                let v = View {
+                    overlay: &ov,
+                    snap: self.inner.engine.read()?,
+                };
+                let crypto = self.inner.crypto.as_deref();
+                get_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?.size
             };
-            let crypto = self.inner.crypto.as_deref();
-            get_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?.size
-        };
-        let n = usize::try_from(size.saturating_sub(offset))
-            .unwrap_or(usize::MAX)
-            .min(len);
-        if n == 0 {
-            return Ok(Vec::new());
+            attempts += 1;
+            // Only a file that changes all the time, or has writes that the data store does not
+            // know yet, is read while writers wait.
+            if ov.data_of(ino).is_some() || (now != size && attempts >= MAX_READ_ATTEMPTS) {
+                let n = usize::try_from(now.saturating_sub(offset))
+                    .unwrap_or(usize::MAX)
+                    .min(len);
+                if n == 0 {
+                    return Ok(Vec::new());
+                }
+                return rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n);
+            }
+            if now == size && (got.is_err() || attempts >= MAX_READ_ATTEMPTS) {
+                // Nothing has changed: asking again would give the same answer.
+                return got.and_then(|_| {
+                    Err(Error::new(
+                        ErrorKind::Corrupt,
+                        "the data store has less of the file than its size",
+                    ))
+                });
+            }
+            size = now;
         }
-        rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n)
     }
 
     /// `write(p, ino, offset, data, class)` with `class` volatile (NFS UNSTABLE) or
@@ -2111,7 +2150,7 @@ where
             .inner
             .drain_lock
             .lock()
-            .map_err(|_| poisoned("drain"))?;
+            .unwrap_or_else(PoisonError::into_inner);
         let remote_bridge = self.inner.data.remote_bridge();
         self.inner.failures.check_mutable()?;
         if !self.inner.data.supports_remote_durable() {
@@ -2125,7 +2164,7 @@ where
         let target = self.carved_lsn()?;
         // Clients keep writing during a long upload. Only the packs that exist now matter for
         // `target`; without this bound W would never move under a constant load.
-        let newest = self
+        let mut newest = self
             .inner
             .data
             .local_pack_summaries()?
@@ -2135,14 +2174,37 @@ where
             .unwrap_or(0);
         let mut report = super::DrainReport::default();
         let mut error: Option<Error> = None;
+        let mut renames = 0;
         loop {
             // Taken for each batch: datasets that share the store take turns.
             let _remote_guard = remote_bridge.as_ref().map(|r| r.lock_remote_ops());
             let batch = self.inner.data.drain_remote()?;
             report.packs += batch.packs.len();
+            let renumbered = if batch.name_taken.is_empty() {
+                None
+            } else if renames < MAX_RENUMBERINGS {
+                renames += 1;
+                self.renumber(&batch.name_taken, remote_bridge.as_deref())
+                    .unwrap_or_else(|e| {
+                        error.get_or_insert(e);
+                        None
+                    })
+            } else {
+                error.get_or_insert(Error::new(
+                    ErrorKind::AlreadyExists,
+                    "other objects have the names of packs in the store",
+                ));
+                None
+            };
             let current_drained = self.drained_lsn()?;
             // Packs are uploaded in the order of their ids.
-            let last = !batch.more || batch.packs.iter().any(|p| p.pack_id >= newest);
+            let last = match renumbered {
+                Some(id) => {
+                    newest = newest.max(id);
+                    false
+                }
+                None => !batch.more || batch.packs.iter().any(|p| p.pack_id >= newest),
+            };
             if let Some(e) = batch.error {
                 error.get_or_insert(e);
             }
@@ -2181,5 +2243,26 @@ where
                 return error.map_or(Ok(report), Err);
             }
         }
+    }
+
+    /// Gives packs whose names are taken in the store new ids that no object there has. An upload
+    /// that was never committed can hold a name: the ids were given out again after a restart.
+    /// Returns the highest new id.
+    fn renumber(&self, packs: &[u64], remote: Option<&RemoteBridge>) -> Result<Option<u64>> {
+        let data = &self.inner.data;
+        if let (Some(rb), Some(ds)) = (remote, data.dataset_id()) {
+            data.skip_pack_ids(&rb.reconcile(ds, &BTreeSet::new())?.listed_pack_ids)?;
+        }
+        let sizes: BTreeMap<u64, u64> = data
+            .local_pack_summaries()?
+            .iter()
+            .map(|s| (s.pack_id, s.byte_len))
+            .collect();
+        let mut highest = None;
+        for &pid in packs {
+            let _room = self.hold_space(sizes.get(&pid).copied().unwrap_or(0))?;
+            highest = highest.max(data.renumber_local_pack(pid)?);
+        }
+        Ok(highest)
     }
 }

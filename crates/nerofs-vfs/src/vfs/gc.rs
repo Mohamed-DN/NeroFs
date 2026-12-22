@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::ops::Bound;
-use std::sync::{Arc, MutexGuard};
+use std::sync::{Arc, MutexGuard, PoisonError};
 
 use nerofs_core::id::{ChunkAddress, DatasetId};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -23,7 +23,7 @@ use nerofs_storage::object::remote_object::remote_object_key;
 
 use nerofs_storage::object::remote_tier::RemoteBridge;
 
-use super::{Alloc, Vfs, poisoned};
+use super::{Alloc, Vfs};
 use crate::data::DataStore;
 use crate::record::{Record, RemoteGc};
 
@@ -32,8 +32,6 @@ const MAX_COMPACTED_BYTES: u64 = 64 << 20;
 /// Live chunks that one compacted pack may hold: an uploaded pack is described chunk by chunk in
 /// one journal record (44 bytes each, at most 16 MiB).
 const MAX_COMPACTED_CHUNKS: usize = 64 * 1024;
-/// Room that compaction leaves free on the host file system (less on a small one).
-const HOST_MARGIN: u64 = 128 << 20;
 /// Packs that are checked and deleted while writers wait.
 const SWEEP_BATCH_PACKS: usize = 64;
 
@@ -85,7 +83,7 @@ where
             .inner
             .drain_lock
             .lock()
-            .map_err(|_| poisoned("drain"))?;
+            .unwrap_or_else(PoisonError::into_inner);
         let remote = self.inner.data.remote_bridge();
         let _remote_guard = remote.as_ref().map(|r| r.lock_remote_ops());
         self.inner.failures.check_mutable()?;
@@ -113,12 +111,12 @@ where
         if let Some((_, _, Ok(listed))) = &listed {
             // An abandoned upload must not share its id with a pack made later: the store never
             // replaces an object, so that pack could not be uploaded.
-            self.inner
-                .data
-                .reserve_pack_ids_through(listed.highest_pack_id)?;
+            self.inner.data.skip_pack_ids(&listed.listed_pack_ids)?;
         }
         // Whole dead packs first: that needs neither the store nor more space.
         let swept = self.sweep_local(policy, &mark_set, &mut report);
+        self.inner.failures.check_mutable()?;
+        let spared = self.remove_spare_packs(&mark_set, &mut report);
         self.inner.failures.check_mutable()?;
         let compacted = self.compact_local(policy, &mark_set, remote_down, &mut report);
         self.inner.failures.check_mutable()?;
@@ -129,7 +127,7 @@ where
             Some((_, _, Err(e))) => Err(e),
             None => Ok(()),
         };
-        swept.and(compacted).and(remote_swept)?;
+        swept.and(spared).and(compacted).and(remote_swept)?;
         Ok(report)
     }
 
@@ -163,11 +161,42 @@ where
         Ok(live)
     }
 
-    fn tracker(&self) -> Result<MutexGuard<'_, GcTracker>> {
+    /// A panic leaves the times in it as they are, so the next collection can go on.
+    fn tracker(&self) -> MutexGuard<'_, GcTracker> {
         self.inner
             .gc_tracker
             .lock()
-            .map_err(|_| poisoned("gc_tracker"))
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Packs in the store's catalog.
+    fn cataloged_packs(&self) -> Result<BTreeSet<u64>> {
+        Ok(match self.inner.data.remote_bridge() {
+            Some(rb) => rb.catalog().pack_ids()?.into_iter().collect(),
+            None => BTreeSet::new(),
+        })
+    }
+
+    /// Removes packs whose data is also in other packs: what a crash during compaction leaves. An
+    /// uploaded pack stays, its replacement was not committed.
+    fn remove_spare_packs(
+        &self,
+        mark_set: &BTreeSet<ChunkAddress>,
+        report: &mut GcReport,
+    ) -> Result<()> {
+        let mut keep = self.pinned_packs();
+        keep.extend(self.cataloged_packs()?);
+        let spare = self.inner.data.spare_local_packs(&keep, mark_set)?;
+        for batch in spare.chunks(SWEEP_BATCH_PACKS) {
+            let _mutation = self.quiesce()?;
+            // Those of their chunks that have no copy were dead.
+            let swept = self.still_dead(batch)?;
+            let ids: Vec<u64> = swept.iter().map(|(pid, _)| *pid).collect();
+            let reclaimed = self.inner.data.remove_local_packs(&ids)?;
+            report.local_packs_swept += ids.len();
+            report.local_bytes_reclaimed = report.local_bytes_reclaimed.saturating_add(reclaimed);
+        }
+        Ok(())
     }
 
     /// Phase 2: copy-before-delete compaction of fragmented non-pinned local packs. A group that
@@ -225,11 +254,9 @@ where
                 continue;
             };
             self.inner.failures.check_mutable()?;
-            // One damaged pack must not keep the others of its group, and a small copy may fit where
-            // a large one does not.
-            if matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::NoSpace)
-                && group.sources.len() > 1
-            {
+            // One damaged, unreadable or missing pack must not keep the others of its group, and a
+            // small copy may fit where a large one does not.
+            if e.kind() != ErrorKind::Unavailable && group.sources.len() > 1 {
                 groups.extend(group.sources.iter().zip(&group.live_of).map(
                     |(&pid, &live_bytes)| Group {
                         live_bytes,
@@ -253,21 +280,12 @@ where
     ) -> Result<()> {
         let data = &self.inner.data;
         // The copy exists beside its sources for a while. It must not take the room that accepted
-        // writes need.
-        if let Some(host) = data.host_room()?
-            && host.avail_bytes
-                < group
-                    .live_bytes
-                    .saturating_add(HOST_MARGIN.min(host.total_bytes / 16))
-        {
-            return Err(Error::new(
-                ErrorKind::NoSpace,
-                "the host file system has no room for a compacted pack",
-            ));
-        }
+        // writes need, so it is admitted like one.
+        let room = self.hold_space(group.live_bytes)?;
         let Some(compacted) = data.stage_compacted_local_pack(&group.sources, mark_set)? else {
             return Ok(());
         };
+        drop(room);
         let new_pack = compacted.new_pack_id;
         let remote = data.remote_bridge();
         let mut old_remote_ids: Vec<u64> = Vec::new();
@@ -325,7 +343,7 @@ where
         report.compacted_packs_created += 1;
         report.compacted_source_packs_removed += compacted.source_pack_ids.len();
         {
-            let mut tracker = self.tracker()?;
+            let mut tracker = self.tracker();
             for &pid in &compacted.source_pack_ids {
                 tracker.clear(&GcCandidate::LocalPack(pid));
                 tracker.clear(&GcCandidate::RemotePack(pid));
@@ -349,7 +367,7 @@ where
         let pinned = self.pinned_packs();
         let mut dead: Vec<(u64, BTreeSet<ChunkAddress>)> = Vec::new();
         {
-            let mut tracker = self.tracker()?;
+            let mut tracker = self.tracker();
             for s in &self.inner.data.local_pack_summaries()? {
                 let cand = GcCandidate::LocalPack(s.pack_id);
                 if pinned.contains(&s.pack_id)
@@ -382,7 +400,7 @@ where
                     }
                 }
             }
-            let mut tracker = self.tracker()?;
+            let mut tracker = self.tracker();
             for (pid, _) in batch {
                 tracker.clear(&GcCandidate::LocalPack(*pid));
             }
@@ -435,7 +453,7 @@ where
                 .map(|&pid| remote_object_key(ds, pid))
                 .collect();
             let mut seen = BTreeSet::new();
-            let mut tracker = self.tracker()?;
+            let mut tracker = self.tracker();
             for orphan in listed.orphans {
                 if pinned_keys.contains(&orphan.key) || committed.contains(&orphan.key) {
                     continue;
@@ -452,7 +470,7 @@ where
         }
         report.remote_orphans_reclaimed = rb.delete_orphan_keys(&orphans)?;
         {
-            let mut tracker = self.tracker()?;
+            let mut tracker = self.tracker();
             for key in orphans {
                 tracker.clear(&GcCandidate::RemoteOrphan(key));
             }
@@ -460,7 +478,7 @@ where
 
         let mut dead: Vec<(u64, BTreeSet<ChunkAddress>)> = Vec::new();
         {
-            let mut tracker = self.tracker()?;
+            let mut tracker = self.tracker();
             for p in &rb.catalog().all_packs()? {
                 let cand = GcCandidate::RemotePack(p.pack_id);
                 if pinned.contains(&p.pack_id)
@@ -501,7 +519,7 @@ where
             for addr in addrs {
                 rb.cache().evict(addr);
             }
-            let mut tracker = self.tracker()?;
+            let mut tracker = self.tracker();
             for (pid, _) in batch {
                 tracker.clear(&GcCandidate::RemotePack(*pid));
             }

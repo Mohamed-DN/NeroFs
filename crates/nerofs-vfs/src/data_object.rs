@@ -49,6 +49,8 @@ use crate::data::{ApplyMode, DataEdit, DataSpace, DataStore, MAX_IO};
 
 /// Default maximum logical file size for the object plane (16 TiB, matching ext4).
 pub const DEFAULT_OBJECT_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+/// Attempts of a read that changes of the file and collections overtake.
+const MAX_OVERTAKEN_READS: u32 = 16;
 /// Fixed file-slot count reported in `DataSpace`.
 const REPORTED_FILE_SLOTS: u64 = 1 << 24;
 
@@ -870,6 +872,118 @@ impl<B: PackBackend> ObjectData<B> {
         }))
     }
 
+    /// The bytes of a file in the state `base` with `edits` on top.
+    fn read_from(
+        &self,
+        base_opt: Option<&Manifest>,
+        edits: Option<&[PendingEdit]>,
+        off: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let Some(edits) = edits else {
+            let manifest = base_opt.ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    "live object inode has no manifest (INV-3)",
+                )
+            })?;
+            return self.read_manifest_slice(manifest, off, len);
+        };
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        // Compute effective logical size and apply staged edits over the requested read window.
+        let mut eff_size = base_opt.as_ref().map_or(0, |m| m.file_size);
+        let mut base_valid_end = eff_size;
+        let mut base_reset = base_opt.is_none();
+        for e in edits {
+            match e {
+                PendingEdit::CreateEmpty => {
+                    eff_size = 0;
+                    base_valid_end = 0;
+                    base_reset = true;
+                }
+                PendingEdit::Truncate { size } => {
+                    eff_size = *size;
+                    base_valid_end = base_valid_end.min(*size);
+                }
+                PendingEdit::Write { offset, bytes } => {
+                    eff_size = eff_size.max(offset.saturating_add(bytes.len() as u64));
+                }
+                PendingEdit::PunchHole { .. } => {}
+            }
+        }
+        if off >= eff_size {
+            return Ok(Vec::new());
+        }
+        let read_end = off.saturating_add(len as u64).min(eff_size);
+        let out_len = usize::try_from(read_end - off)
+            .map_err(|_| Error::new(ErrorKind::InvalidArgument, "read window overflows usize"))?;
+        let mut out = vec![0u8; out_len];
+
+        // Fill committed verified bytes for the portion still surviving before `base_valid_end`.
+        if !base_reset
+            && off < base_valid_end
+            && let Some(manifest) = base_opt
+        {
+            let take_end = read_end.min(base_valid_end);
+            let take_len = usize::try_from(take_end - off).unwrap_or(0);
+            let committed_slice = self.read_manifest_slice(manifest, off, take_len)?;
+            if let Some(dst) = out.get_mut(..committed_slice.len()) {
+                dst.copy_from_slice(&committed_slice);
+            }
+        }
+        // Replay staged edits onto `out` (handling truncate-then-extend zeroing accurately).
+        let mut cur_len = base_opt.as_ref().map_or(0, |m| m.file_size);
+        for e in edits {
+            match e {
+                PendingEdit::CreateEmpty => {
+                    out.fill(0);
+                    cur_len = 0;
+                }
+                PendingEdit::Truncate { size } => {
+                    if *size < cur_len && *size < read_end {
+                        let clear_from = usize::try_from(size.saturating_sub(off)).unwrap_or(0);
+                        if let Some(tail) = out.get_mut(clear_from..) {
+                            tail.fill(0);
+                        }
+                    }
+                    cur_len = *size;
+                }
+                PendingEdit::Write { offset, bytes } => {
+                    let w_end = offset.saturating_add(bytes.len() as u64);
+                    if w_end > off && *offset < read_end {
+                        let c_start = (*offset).max(off);
+                        let c_end = w_end.min(read_end);
+                        let src_off = usize::try_from(c_start - *offset).unwrap_or(0);
+                        let dst_off = usize::try_from(c_start - off).unwrap_or(0);
+                        let count = usize::try_from(c_end - c_start).unwrap_or(0);
+                        if let (Some(dst), Some(src)) = (
+                            out.get_mut(dst_off..dst_off + count),
+                            bytes.get(src_off..src_off + count),
+                        ) {
+                            dst.copy_from_slice(src);
+                        }
+                    }
+                    cur_len = cur_len.max(w_end);
+                }
+                PendingEdit::PunchHole { offset, len } => {
+                    let p_end = offset.saturating_add(*len).min(cur_len);
+                    if p_end > off && *offset < read_end && p_end > *offset {
+                        let c_start = (*offset).max(off);
+                        let c_end = p_end.min(read_end);
+                        let dst_off = usize::try_from(c_start - off).unwrap_or(0);
+                        let count = usize::try_from(c_end - c_start).unwrap_or(0);
+                        if let Some(dst) = out.get_mut(dst_off..dst_off + count) {
+                            dst.fill(0);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn encode_manifest_for_kv(&self, ino: InodeId, manifest: &Manifest) -> Result<Vec<u8>> {
         let plain = manifest.encode();
         if let Some(c) = &self.crypto {
@@ -1089,8 +1203,20 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         remote.commit_catalog(converted)
     }
 
-    fn reserve_pack_ids_through(&self, pack_id: u64) -> Result<()> {
-        self.tier.reserve_pack_ids_through(pack_id)
+    fn skip_pack_ids(&self, used: &[u64]) -> Result<()> {
+        self.tier.skip_pack_ids(used)
+    }
+
+    fn renumber_local_pack(&self, pack_id: u64) -> Result<Option<u64>> {
+        self.tier.renumber_pack(pack_id)
+    }
+
+    fn spare_local_packs(
+        &self,
+        keep: &BTreeSet<u64>,
+        live: &BTreeSet<nerofs_core::id::ChunkAddress>,
+    ) -> Result<Vec<(u64, BTreeSet<nerofs_core::id::ChunkAddress>)>> {
+        self.tier.spare_packs(keep, live)
     }
 
     fn drain_remote(&self) -> Result<DrainBatch<RemotePackMeta>> {
@@ -1107,6 +1233,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             packs: batch.packs.into_iter().map(drained_to_meta).collect(),
             more: batch.more,
             error: batch.error,
+            name_taken: batch.name_taken,
         })
     }
 
@@ -1416,115 +1543,26 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 "read length exceeds MAX_IO",
             ));
         }
-        let (base_opt, edits) = {
-            let st = self.lock()?;
-            if !Self::is_live(&st, id) {
-                return Err(Error::new(ErrorKind::NotFound, "object inode not found"));
-            }
-            (st.committed.get(&id).cloned(), st.staged.get(&id).cloned())
-        };
-        let Some(edits) = edits else {
-            let manifest = base_opt.ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Corrupt,
-                    "live object inode has no manifest (INV-3)",
-                )
-            })?;
-            return self.read_manifest_slice(&manifest, off, len);
-        };
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        // Compute effective logical size and apply staged edits over the requested read window.
-        let mut eff_size = base_opt.as_ref().map_or(0, |m| m.file_size);
-        let mut base_valid_end = eff_size;
-        let mut base_reset = base_opt.is_none();
-        for e in &edits {
-            match e {
-                PendingEdit::CreateEmpty => {
-                    eff_size = 0;
-                    base_valid_end = 0;
-                    base_reset = true;
+        // The chunks are read without the lock. If the file has changed since, a collection may have
+        // removed the ones it had: the new state is read then.
+        let mut attempts = 0;
+        loop {
+            let (base, edits) = {
+                let st = self.lock()?;
+                if !Self::is_live(&st, id) {
+                    return Err(Error::new(ErrorKind::NotFound, "object inode not found"));
                 }
-                PendingEdit::Truncate { size } => {
-                    eff_size = *size;
-                    base_valid_end = base_valid_end.min(*size);
-                }
-                PendingEdit::Write { offset, bytes } => {
-                    eff_size = eff_size.max(offset.saturating_add(bytes.len() as u64));
-                }
-                PendingEdit::PunchHole { .. } => {}
+                (st.committed.get(&id).cloned(), st.staged.get(&id).cloned())
+            };
+            attempts += 1;
+            match self.read_from(base.as_ref(), edits.as_deref(), off, len) {
+                Err(e)
+                    if attempts < MAX_OVERTAKEN_READS
+                        && matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::NotFound)
+                        && self.lock()?.committed.get(&id) != base.as_ref() => {}
+                other => return other,
             }
         }
-        if off >= eff_size {
-            return Ok(Vec::new());
-        }
-        let read_end = off.saturating_add(len as u64).min(eff_size);
-        let out_len = usize::try_from(read_end - off)
-            .map_err(|_| Error::new(ErrorKind::InvalidArgument, "read window overflows usize"))?;
-        let mut out = vec![0u8; out_len];
-
-        // Fill committed verified bytes for the portion still surviving before `base_valid_end`.
-        if !base_reset
-            && off < base_valid_end
-            && let Some(manifest) = &base_opt
-        {
-            let take_end = read_end.min(base_valid_end);
-            let take_len = usize::try_from(take_end - off).unwrap_or(0);
-            let committed_slice = self.read_manifest_slice(manifest, off, take_len)?;
-            if let Some(dst) = out.get_mut(..committed_slice.len()) {
-                dst.copy_from_slice(&committed_slice);
-            }
-        }
-        // Replay staged edits onto `out` (handling truncate-then-extend zeroing accurately).
-        let mut cur_len = base_opt.as_ref().map_or(0, |m| m.file_size);
-        for e in &edits {
-            match e {
-                PendingEdit::CreateEmpty => {
-                    out.fill(0);
-                    cur_len = 0;
-                }
-                PendingEdit::Truncate { size } => {
-                    if *size < cur_len && *size < read_end {
-                        let clear_from = usize::try_from(size.saturating_sub(off)).unwrap_or(0);
-                        if let Some(tail) = out.get_mut(clear_from..) {
-                            tail.fill(0);
-                        }
-                    }
-                    cur_len = *size;
-                }
-                PendingEdit::Write { offset, bytes } => {
-                    let w_end = offset.saturating_add(bytes.len() as u64);
-                    if w_end > off && *offset < read_end {
-                        let c_start = (*offset).max(off);
-                        let c_end = w_end.min(read_end);
-                        let src_off = usize::try_from(c_start - *offset).unwrap_or(0);
-                        let dst_off = usize::try_from(c_start - off).unwrap_or(0);
-                        let count = usize::try_from(c_end - c_start).unwrap_or(0);
-                        if let (Some(dst), Some(src)) = (
-                            out.get_mut(dst_off..dst_off + count),
-                            bytes.get(src_off..src_off + count),
-                        ) {
-                            dst.copy_from_slice(src);
-                        }
-                    }
-                    cur_len = cur_len.max(w_end);
-                }
-                PendingEdit::PunchHole { offset, len } => {
-                    let p_end = offset.saturating_add(*len).min(cur_len);
-                    if p_end > off && *offset < read_end && p_end > *offset {
-                        let c_start = (*offset).max(off);
-                        let c_end = p_end.min(read_end);
-                        let dst_off = usize::try_from(c_start - off).unwrap_or(0);
-                        let count = usize::try_from(c_end - c_start).unwrap_or(0);
-                        if let Some(dst) = out.get_mut(dst_off..dst_off + count) {
-                            dst.fill(0);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(out)
     }
 
     fn size(&self, id: InodeId) -> Result<Option<u64>> {

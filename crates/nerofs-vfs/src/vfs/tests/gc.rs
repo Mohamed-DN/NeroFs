@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -20,6 +21,7 @@ use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, DomainId, InodeId};
 use nerofs_core::principal::Principal;
 use nerofs_core::rand::SeededRng;
+use nerofs_core::space::HostRoom;
 use nerofs_core::time::ManualClock;
 use nerofs_journal::JournalOptions;
 use nerofs_journal::dir::JournalDir;
@@ -1019,7 +1021,7 @@ fn gc_beside_writers_never_deletes_a_chunk_that_came_back() {
         grace_period: Duration::ZERO,
         ..GcPolicy::default()
     };
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
     let deleted = std::thread::scope(|s| {
         let writers: Vec<_> = (0..3usize)
             .map(|w| {
@@ -1233,14 +1235,22 @@ fn a_damaged_pack_does_not_keep_later_packs_from_the_store() {
 }
 
 /// Packs whose range reads by the thread `reader` wait between the lookup and the read, and whose
-/// disk can be full.
+/// disk can be full, small or damaged.
 #[derive(Debug, Clone)]
 struct HeldPacks {
     inner: SimObject,
     /// The reader arrives here, and again to go on.
     gate: Arc<std::sync::Barrier>,
-    held: Arc<std::sync::atomic::AtomicBool>,
-    full: Arc<std::sync::atomic::AtomicBool>,
+    held: Arc<AtomicBool>,
+    full: Arc<AtomicBool>,
+    /// The next write of a pack waits like the reader.
+    hold_write: Arc<AtomicBool>,
+    /// Range reads of this pack fail.
+    unreadable: Arc<AtomicU64>,
+    /// Size of the disk; 0 for no limit.
+    disk: u64,
+    /// Bytes on it that others use.
+    others: Arc<AtomicU64>,
 }
 
 impl HeldPacks {
@@ -1250,7 +1260,19 @@ impl HeldPacks {
             gate: Arc::new(std::sync::Barrier::new(2)),
             held: Arc::default(),
             full: Arc::default(),
+            hold_write: Arc::default(),
+            unreadable: Arc::default(),
+            disk: 0,
+            others: Arc::default(),
         }
+    }
+
+    fn used(&self) -> u64 {
+        let packs = self.inner.list_packs().unwrap();
+        let sizes = packs
+            .iter()
+            .map(|&p| self.inner.read_pack(p).unwrap().len() as u64);
+        self.others.load(Ordering::SeqCst) + sizes.sum::<u64>()
     }
 
     fn open(&self, stack: &GcStack) -> Vfs<MemEngine, SimDir, ObjectData<Self>> {
@@ -1273,7 +1295,13 @@ impl PackBackend for HeldPacks {
         self.inner.list_packs()
     }
     fn write_pack(&self, id: u64, bytes: &[u8]) -> nerofs_core::Result<()> {
-        if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.hold_write.swap(false, Ordering::SeqCst) {
+            self.gate.wait();
+            self.gate.wait();
+        }
+        if self.full.load(Ordering::SeqCst)
+            || (self.disk > 0 && self.used() + bytes.len() as u64 > self.disk)
+        {
             return Err(nerofs_core::Error::new(ErrorKind::NoSpace, "disk full"));
         }
         self.inner.write_pack(id, bytes)
@@ -1282,11 +1310,12 @@ impl PackBackend for HeldPacks {
         self.inner.read_pack(id)
     }
     fn read_pack_range(&self, id: u64, at: u64, len: usize) -> nerofs_core::Result<Vec<u8>> {
-        if thread::current().name() == Some("reader")
-            && !self.held.swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        if thread::current().name() == Some("reader") && !self.held.swap(true, Ordering::SeqCst) {
             self.gate.wait();
             self.gate.wait();
+        }
+        if self.unreadable.load(Ordering::SeqCst) == id {
+            return Err(nerofs_core::Error::new(ErrorKind::Io, "bad sector"));
         }
         self.inner.read_pack_range(id, at, len)
     }
@@ -1295,6 +1324,16 @@ impl PackBackend for HeldPacks {
     }
     fn sync_pack(&self, id: u64) -> nerofs_core::Result<()> {
         self.inner.sync_pack(id)
+    }
+    fn host_room(&self) -> nerofs_core::Result<Option<HostRoom>> {
+        Ok((self.disk > 0).then(|| HostRoom {
+            total_bytes: self.disk,
+            avail_bytes: self.disk.saturating_sub(self.used()),
+            block_bytes: 1,
+            total_files: u64::MAX,
+            avail_files: u64::MAX,
+            device: 1,
+        }))
     }
     fn sync_dir(&self) -> nerofs_core::Result<()> {
         self.inner.sync_dir()
@@ -1334,12 +1373,12 @@ fn a_full_disk_during_compaction_does_not_stop_the_dataset() {
     vfs.checkpoint().unwrap();
     vfs.unlink(&root(), ROOT, b"drop").unwrap();
     vfs.checkpoint().unwrap();
-    packs.full.store(true, std::sync::atomic::Ordering::SeqCst);
+    packs.full.store(true, Ordering::SeqCst);
     assert_eq!(
         vfs.run_gc(&no_grace()).unwrap_err().kind(),
         ErrorKind::NoSpace
     );
-    packs.full.store(false, std::sync::atomic::Ordering::SeqCst);
+    packs.full.store(false, Ordering::SeqCst);
     assert!(vfs.failures().is_empty());
     let next = file(&vfs, "next", 3, 100);
     vfs.checkpoint().unwrap();
@@ -1370,11 +1409,13 @@ fn a_paused_upload_goes_on_later() {
     );
 }
 
-/// A store whose range reads wait until they are let go.
+/// A store whose range reads wait until they are let go, and may then be refused.
 #[derive(Debug)]
 struct SlowStore {
     inner: SimRemote,
     gate: std::sync::Barrier,
+    refuse: bool,
+    reads: AtomicU64,
 }
 
 impl RemoteStore for SlowStore {
@@ -1390,8 +1431,15 @@ impl RemoteStore for SlowStore {
         self.inner.put_object(key, body, opts)
     }
     fn get_range(&self, key: &str, start: u64, len: usize) -> nerofs_core::Result<Vec<u8>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.gate.wait();
         self.gate.wait();
+        if self.refuse {
+            return Err(nerofs_core::Error::new(
+                ErrorKind::PermissionDenied,
+                "access denied",
+            ));
+        }
         self.inner.get_range(key, start, len)
     }
     fn get_object(&self, key: &str) -> nerofs_core::Result<Vec<u8>> {
@@ -1418,8 +1466,9 @@ impl RemoteStore for SlowStore {
 
 #[test]
 fn writers_do_not_wait_for_a_read_from_the_store() {
-    // Without and with a change of the same file while its old content is on the way.
-    for cut in [false, true] {
+    // Without and with a change of the same file while its old content is on the way, and with a
+    // store that takes its time to refuse the request.
+    for (cut, refuse) in [(false, false), (true, false), (false, true)] {
         let stack = GcStack::new(DATASET);
         let (vfs, _, _) = stack.open(None).unwrap();
         let lost = file(&vfs, "lost", 1, 1024);
@@ -1431,6 +1480,8 @@ fn writers_do_not_wait_for_a_read_from_the_store() {
         let store = Arc::new(SlowStore {
             inner: stack.remote.clone(),
             gate: std::sync::Barrier::new(2),
+            refuse,
+            reads: AtomicU64::new(0),
         });
         let (vfs, _, _) = stack.open_with(store.clone(), None).unwrap();
         thread::scope(|s| {
@@ -1448,9 +1499,264 @@ fn writers_do_not_wait_for_a_read_from_the_store() {
             vfs.checkpoint().unwrap();
             assert_eq!(vfs.read(&root(), other, 0, 1).unwrap(), [2]);
             store.gate.wait();
-            assert_eq!(read.join().unwrap().unwrap(), vec![1; 1024]);
+            let got = read.join().unwrap();
+            if refuse {
+                assert_eq!(got.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            } else {
+                assert_eq!(got.unwrap(), vec![1; 1024]);
+            }
         });
+        // Not asked again while writers wait.
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+        if refuse {
+            continue;
+        }
         let now = vfs.read(&root(), lost, 0, 1024).unwrap();
         assert_eq!(now.len(), if cut { 0 } else { 1024 });
+    }
+}
+
+#[test]
+fn an_unreadable_or_missing_pack_keeps_only_itself_from_collection() {
+    for missing in [true, false] {
+        let stack = GcStack::new(DATASET);
+        let packs = HeldPacks::new(&stack);
+        let vfs = packs.open(&stack);
+        for i in 0..6 {
+            file(&vfs, &format!("keep{i}"), i, 1024);
+            file(&vfs, &format!("drop{i}"), 100 + i, 32 << 10);
+            vfs.checkpoint().unwrap();
+        }
+        for i in 0..6 {
+            vfs.unlink(&root(), ROOT, format!("drop{i}").as_bytes())
+                .unwrap();
+        }
+        let first = packs.inner.list_packs().unwrap()[0];
+        if missing {
+            packs.inner.delete_pack_raw(first).unwrap();
+        } else {
+            packs.unreadable.store(first, Ordering::SeqCst);
+        }
+        vfs.run_gc(&no_grace()).unwrap_err();
+        assert!(packs.used() < 50 << 10, "missing={missing}");
+        assert!(vfs.failures().is_empty());
+    }
+}
+
+#[test]
+fn a_read_of_a_replaced_chunk_that_compaction_overtakes_is_repeated() {
+    let stack = GcStack::new(DATASET);
+    let packs = HeldPacks::new(&stack);
+    let vfs = packs.open(&stack);
+    file(&vfs, "keep", 5, 1024);
+    let f = file(&vfs, "f", 7, 4096);
+    vfs.checkpoint().unwrap();
+    vfs.write(&root(), f, 0, &[8; 2048], Durability::LocalDurable)
+        .unwrap();
+    // Not checkpointed: the read starts from the old chunks.
+    vfs.apply_pending().unwrap();
+    thread::scope(|s| {
+        let read = thread::Builder::new()
+            .name("reader".to_owned())
+            .spawn_scoped(s, || vfs.read(&root(), f, 0, 4096))
+            .unwrap();
+        packs.gate.wait();
+        vfs.run_gc(&GcPolicy::default()).unwrap();
+        packs.gate.wait();
+        let got = read.join().unwrap().unwrap();
+        assert_eq!(got, [vec![8; 2048], vec![7; 2048]].concat());
+    });
+}
+
+#[test]
+fn compaction_leaves_the_room_of_acknowledged_writes() {
+    const DISK: u64 = 1_000_000;
+    let stack = GcStack::new(DATASET);
+    let packs = HeldPacks {
+        disk: DISK,
+        ..HeldPacks::new(&stack)
+    };
+    let vfs = packs.open(&stack);
+    for i in 0..12 {
+        file(&vfs, &format!("keep{i}"), i, 10_000);
+        file(&vfs, &format!("drop{i}"), 100 + i, 30_000);
+        vfs.checkpoint().unwrap();
+    }
+    for i in 0..12 {
+        vfs.unlink(&root(), ROOT, format!("drop{i}").as_bytes())
+            .unwrap();
+    }
+    vfs.checkpoint().unwrap();
+    // Little more is free than the copy and the reserve take.
+    let free = 125_000 + 125_000 / 16 + (64 << 10) + DISK / 16 + 20_000;
+    let others = DISK - packs.used() - free;
+    packs.others.store(others, Ordering::SeqCst);
+    packs.hold_write.store(true, Ordering::SeqCst);
+    let mut accepted = Vec::new();
+    thread::scope(|s| {
+        let gc = s.spawn(|| vfs.run_gc(&GcPolicy::default()));
+        // The copy is about to be written.
+        packs.gate.wait();
+        for i in 0..4 {
+            let name = format!("new{i}");
+            let Ok(f) = vfs.create(&root(), ROOT, name.as_bytes(), 0o644) else {
+                break;
+            };
+            let bytes = vec![200 + i; 31_000];
+            if vfs
+                .write(&root(), f.ino, 0, &bytes, Durability::LocalDurable)
+                .is_ok()
+            {
+                accepted.push((f.ino, bytes));
+            }
+        }
+        packs.gate.wait();
+        gc.join().unwrap().unwrap();
+    });
+    assert!(accepted.len() < 4, "the test needs a disk that gets full");
+    assert!(vfs.failures().is_empty(), "{:?}", vfs.failures());
+    drop(vfs);
+    let vfs = packs.open(&stack);
+    for (ino, bytes) in accepted {
+        assert_eq!(vfs.read(&root(), ino, 0, 31_000).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn a_copy_left_by_a_crash_during_compaction_is_removed() {
+    let mut stack = GcStack::new(DATASET);
+    let (vfs, _, data) = stack.open(None).unwrap();
+    let mut inos = Vec::new();
+    for i in 0..4 {
+        inos.push(file(&vfs, &format!("keep{i}"), i, 10 << 10));
+    }
+    file(&vfs, "drop", 99, 60 << 10);
+    vfs.drain_remote().unwrap();
+    vfs.unlink(&root(), ROOT, b"drop").unwrap();
+    vfs.checkpoint().unwrap();
+    // The server is killed while the compacted pack goes up to the store.
+    let packs = data.tier().pack_ids().unwrap();
+    let live = data.live_chunk_addresses().unwrap();
+    data.stage_compacted_local_pack(&packs, &live)
+        .unwrap()
+        .unwrap();
+    drop(vfs);
+    let (vfs, _, data) = stack.crash_and_reopen(1, None).unwrap();
+    for _ in 0..2 {
+        vfs.run_gc(&no_grace()).unwrap();
+        vfs.drain_remote().unwrap();
+    }
+    assert!(data.tier().used_bytes().unwrap() < 50 << 10);
+    for (i, ino) in (0..).zip(inos) {
+        assert_eq!(vfs.read(&root(), ino, 0, 1).unwrap(), [i]);
+    }
+}
+
+#[test]
+fn an_object_name_planted_in_the_store_stops_nothing() {
+    for id in [u64::MAX - 2, u64::MAX - 1, u64::MAX] {
+        let stack = GcStack::new(DATASET);
+        let crypto = make_crypto(DATASET, 5);
+        let (vfs, _, data) = stack.open(Some(Arc::clone(&crypto))).unwrap();
+        mostly_dead(&vfs);
+        let key = remote_object_key(DATASET, id);
+        stack
+            .remote
+            .put_object(&key, b"x", PutOpts::default())
+            .unwrap();
+        vfs.run_gc(&no_grace()).unwrap();
+        assert!(data.tier().used_bytes().unwrap() < 40 << 10);
+        for i in 0..3 {
+            file(&vfs, &format!("later{i}"), i, 1024);
+            vfs.checkpoint().unwrap();
+        }
+        file(&vfs, "last", 9, 1024);
+        drop(vfs);
+        let (vfs, _, data) = stack.open(Some(crypto)).unwrap();
+        assert!(vfs.failures().is_empty());
+        assert!(data.tier().pack_ids().unwrap().iter().all(|&p| p < 1 << 32));
+    }
+}
+
+#[test]
+fn a_pack_whose_name_is_taken_in_the_store_gets_another_one() {
+    let stack = GcStack::new(DATASET);
+    let (vfs, bridge, data) = stack.open(Some(make_crypto(DATASET, 6))).unwrap();
+    let mut inos = Vec::new();
+    for i in 0..3 {
+        inos.push(file(&vfs, &format!("f{i}"), i, 1024));
+        vfs.checkpoint().unwrap();
+    }
+    let ids = data.tier().pack_ids().unwrap();
+    // Left by uploads that were never committed, before the ids were given out again.
+    for id in [ids[1], ids[2] + 1] {
+        let key = remote_object_key(DATASET, id);
+        stack
+            .remote
+            .put_object(&key, b"other", PutOpts::default())
+            .unwrap();
+    }
+    let before = vfs.drained_lsn().unwrap();
+    vfs.drain_remote().unwrap();
+    assert!(vfs.drained_lsn().unwrap() > before);
+    let stored = bridge.catalog().pack_ids().unwrap();
+    assert_eq!(stored, vec![ids[0], ids[2], ids[2] + 2]);
+    for (i, ino) in (0..).zip(inos) {
+        assert_eq!(vfs.read(&root(), ino, 0, 1).unwrap(), [i]);
+    }
+}
+
+#[test]
+fn reads_without_the_lock_are_never_torn_or_stale() {
+    const LEN: usize = 8192;
+    let writes = if cfg!(debug_assertions) { 1500 } else { 20_000 };
+    for encrypted in [false, true] {
+        let stack = GcStack::new(DATASET);
+        let crypto = encrypted.then(|| make_crypto(DATASET, 9));
+        let (vfs, _, _) = stack.open(crypto).unwrap();
+        let f = file(&vfs, "f", 0, LEN);
+        file(&vfs, "other", 77, 2000);
+        let acknowledged = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        let least = acknowledged.load(Ordering::SeqCst);
+                        let got = vfs.read(&root(), f, 0, LEN as u32).unwrap();
+                        let Some((first, _)) = got.split_first_chunk::<8>() else {
+                            continue; // cut to nothing just now
+                        };
+                        assert_eq!(got.len(), LEN);
+                        assert!(got.chunks(8).all(|c| c == first), "torn");
+                        assert!(u64::from_le_bytes(*first) >= least, "stale");
+                    }
+                });
+            }
+            s.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    vfs.run_gc(&no_grace()).unwrap();
+                    vfs.drain_remote().unwrap();
+                }
+            });
+            for v in 1..=writes {
+                if v % 5 == 0 {
+                    let cut = SetAttr {
+                        size: Some(0),
+                        ..SetAttr::default()
+                    };
+                    vfs.setattr(&root(), f, cut).unwrap();
+                }
+                let bytes = u64::to_le_bytes(v).repeat(LEN / 8);
+                vfs.write(&root(), f, 0, &bytes, Durability::LocalDurable)
+                    .unwrap();
+                acknowledged.store(v, Ordering::SeqCst);
+                if v % 3 == 0 {
+                    vfs.apply_pending().unwrap();
+                }
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        assert!(vfs.failures().is_empty());
     }
 }

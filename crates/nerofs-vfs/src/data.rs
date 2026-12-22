@@ -264,13 +264,36 @@ pub trait DataStore: Send + Sync {
         Ok(DrainBatch::default())
     }
 
-    /// Makes every later local pack id greater than `pack_id`.
+    /// Leaves out `used` ids, which objects in the store already have, for later local packs.
     ///
     /// # Errors
     ///
-    /// `NoSpace` if the id space is exhausted; lock errors.
-    fn reserve_pack_ids_through(&self, _pack_id: u64) -> Result<()> {
+    /// Lock errors.
+    fn skip_pack_ids(&self, _used: &[u64]) -> Result<()> {
         Ok(())
+    }
+
+    /// Gives a local pack a new id; `None` if there is no such pack.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` if a chunk of it is damaged; I/O errors.
+    fn renumber_local_pack(&self, _pack_id: u64) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Local packs outside `keep` whose chunks in `live` all have a verified copy elsewhere, each
+    /// with its chunks that have none.
+    ///
+    /// # Errors
+    ///
+    /// Lock errors.
+    fn spare_local_packs(
+        &self,
+        _keep: &BTreeSet<u64>,
+        _live: &BTreeSet<ChunkAddress>,
+    ) -> Result<Vec<(u64, BTreeSet<ChunkAddress>)>> {
+        Ok(Vec::new())
     }
 
     /// Applies GC/compaction updates to the in-memory remote catalog strictly AFTER
