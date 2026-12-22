@@ -254,6 +254,13 @@ def test_streams(args, a, b, d):
     assert any("UserTags" in n for n in names), names
     assert b.listdir(d) == ["renamed.txt"], "streams are visible as files"
     assert not [n for n in b.listdir(b.root + "\\") if "stream" in n.lower()]
+    # Where Samba keeps them no client can go, neither by name nor with "..".
+    for path in ("\\.nerosmb-streams", "\\..\\.nerosmb-streams", "\\x\\..\\..\\.nerosmb-streams"):
+        try:
+            b.listdir(b.root + path)
+        except (OSError, SMBException):
+            continue
+        raise AssertionError(f"{path} can be opened")
     b.remove(f)
     a.write(f, b"new")
     assert not [s.name for s in a.liststreams(f) if "UserTags" in s.name], "stale stream"

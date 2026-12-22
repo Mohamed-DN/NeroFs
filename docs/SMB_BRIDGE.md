@@ -85,6 +85,10 @@ existing dataset instead, export it to the bridge and first give its files to `n
 client that may (`root_squash = false`): `sudo chown -R UID:GID /mnt/share`, with the numbers the install
 command printed. Your other NFS clients then need `all_squash` with the same numbers.
 
+The phone sees only the folder `files` of the dataset, which the bridge creates. Move into it, over NFS,
+what the phone should see. Beside it, `.nerosmb-streams` holds the tags and other extra data that Apple
+devices attach to files: leave it alone.
+
 ## 4. Add a user
 
 ```sh

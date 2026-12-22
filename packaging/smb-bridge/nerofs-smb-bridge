@@ -177,10 +177,11 @@ cmd_start() {
     systemctl enable --quiet nerosmb.service nerosmb-firewall-again.service
     # Also stops and mounts again whatever needs the rules, so that every changed file is used.
     systemctl restart nerosmb-firewall.service || die "no firewall rules; see: journalctl -u nerosmb-firewall -n 30"
-    systemctl restart nerosmb.service || die "it did not start; see: journalctl -u nerosmb -u $mount_unit -n 30"
+    systemctl start "$mount_unit" || die "NeroFS is not mounted; see: journalctl -u nerofs -u $mount_unit -n 30"
     local owner
     owner="$(as_bridge stat -c %U "$base/share")"
     [[ "$owner" == nerosmb ]] || die "the exported directory belongs to $owner, it must belong to nerosmb (docs/SMB_BRIDGE.md, step 3)"
+    systemctl restart nerosmb.service || die "it did not start; see: journalctl -u nerosmb -n 30"
     echo "The bridge is running."
 }
 

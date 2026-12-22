@@ -88,10 +88,10 @@ Apple key stored as a repository secret [J]. TestFlight builds last 90 days and 
 review [V][13]. The App Store is a later, separate decision.
 
 **Step 2 is done (2026-12-22).** `spikes/s10-ios-file-provider` ran on GitHub's `macos-26` machine in an iOS 26.2 simulator
-([run 51118584821](https://github.com/Mohamed-DN/NeroFs/actions/runs/51118584821), commit `21d59ac`): 8 of 8 checks passed. The system listed the provider's files, downloaded one
+([run 51118584821](https://github.com/Mohamed-DN/NeroFs/actions/runs/51118584821)): 8 of 8 checks passed. The system listed the provider's files, downloaded one
 on demand, uploaded a new and a changed one, fetched a change made on the server after a signal, and renamed and deleted.
-The same code passed again at `979111d` and failed once at `0f02ca4`: a new file was not uploaded within the 40 seconds the
-test allowed. The system chooses the moment of an upload, so the app must show what still waits. What else it taught:
+A later run failed: a new file was not uploaded within the 40 seconds the test allowed. With more time it
+passed again ([run 51126963634](https://github.com/Mohamed-DN/NeroFs/actions/runs/51126963634)). The system chooses the moment of an upload, so the app must show what still waits. What else it taught:
 
 - A new provider is off until the person switches it on in Files. The app must explain that step. In the simulator the
   entitlement `com.apple.developer.fileprovider.testing-mode` does it.
@@ -112,7 +112,7 @@ The cost is review and lab time taken from 3B.
 of the dataset that every restore renews, and reserved key prefixes (ADR-0018).
 
 **A permanent home for the bridge.** The bridge must run on the machine that runs NeroFS, and that machine must stay on.
-A new small virtual machine is the owner's choice. Suggested [J]: Ubuntu 24.04, 2 CPU cores, 2 GB of memory, 16 GB for the
+A new small virtual machine is the owner's choice. Suggested [J]: Debian 13 or Ubuntu 24.04, 2 CPU cores, 2 GB of memory, 16 GB for the
 system, a separate virtual disk for the files (sized for what will be stored, and backed up elsewhere), and one network
 card on the home network with a fixed address. No port is opened on the router.
 

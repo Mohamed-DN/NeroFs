@@ -26,6 +26,7 @@ LoadCredential=passdb.tdb:/etc/nerosmb/private/passdb.tdb
 ExecStartPre=/usr/bin/mkdir /run/nerosmb/state
 ExecStartPre=/usr/bin/cp ${CREDENTIALS_DIRECTORY}/passdb.tdb /run/nerosmb/state/passdb.tdb
 ExecStartPre=/usr/bin/chmod 0600 /run/nerosmb/state/passdb.tdb
+ExecStartPre=/usr/bin/mkdir -p /var/lib/nerosmb/share/files
 ExecStart=/usr/sbin/smbd --foreground --no-process-group --debug-stdout --configfile=/etc/nerosmb/smb.conf
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
