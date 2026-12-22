@@ -694,6 +694,47 @@ impl<D: JournalDir> Journal<D> {
         Ok(lsn)
     }
 
+    /// As [`Journal::append`], for a payload that was built for one position in the log: writes
+    /// nothing unless `lsn` is the LSN the record will get.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidArgument`] if `lsn` is not the next LSN; otherwise as
+    /// [`Journal::append`].
+    pub fn append_at(
+        &mut self,
+        lsn: Lsn,
+        kind: u16,
+        payload: &[u8],
+        durability: Durability,
+    ) -> Result<Lsn> {
+        self.check_next_lsn(lsn)?;
+        self.append(kind, payload, durability)
+    }
+
+    /// The LSN the next appended record gets.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::NoSpace`] when the LSN space is exhausted.
+    pub fn next_lsn(&self) -> Result<Lsn> {
+        self.last_lsn
+            .checked_next()
+            .ok_or_else(|| Error::new(ErrorKind::NoSpace, "LSN space exhausted"))
+    }
+
+    pub(crate) fn check_next_lsn(&self, expected: Lsn) -> Result<()> {
+        self.check_failed()?;
+        let next = self.next_lsn()?;
+        if next != expected {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!("record was built for LSN {expected} but the next LSN is {next}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Writes a record without syncing; the caller syncs (group commit).
     pub(crate) fn append_unsynced(
         &mut self,
@@ -722,10 +763,7 @@ impl<D: JournalDir> Journal<D> {
                 &mut scratch,
             )?;
         }
-        let lsn = self
-            .last_lsn
-            .checked_next()
-            .ok_or_else(|| Error::new(ErrorKind::NoSpace, "LSN space exhausted"))?;
+        let lsn = self.next_lsn()?;
         let len = to_u64(RECORD_HEADER_LEN + payload.len());
         if self.would_roll(payload.len()) {
             self.roll(lsn)?;

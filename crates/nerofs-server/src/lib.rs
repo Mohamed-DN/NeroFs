@@ -27,6 +27,7 @@ mod logging;
 mod metrics;
 mod nfs_stack;
 mod server;
+mod verify_copy;
 
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
@@ -39,3 +40,4 @@ pub use nfs_stack::{NfsHandler, NfsStack};
 pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,
 };
+pub use verify_copy::{VerifyReport, verify_copies};

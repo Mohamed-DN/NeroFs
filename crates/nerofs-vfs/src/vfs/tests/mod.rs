@@ -17,6 +17,7 @@
     reason = "test harness drives real OS files, env knobs, child processes, and wall-clock polling"
 )]
 
+mod binding;
 mod crash;
 mod gc;
 mod mb3;
@@ -32,6 +33,7 @@ mod wp24b;
 mod wp24c;
 mod wp25a;
 mod wp25a_limits;
+mod wp25d;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

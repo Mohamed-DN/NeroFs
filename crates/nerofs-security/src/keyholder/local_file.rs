@@ -40,7 +40,7 @@ const STAMP_SUPPORT: FormatSupport = FormatSupport {
 };
 
 /// Largest key file that is read, and therefore the largest that is written.
-const MAX_KEY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_KEY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// File-backed key holder sealing all `WEK_n` entries under a root `KEK`.
 ///

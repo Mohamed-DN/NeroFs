@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! `nerofs-server verify-copy` on a real dataset: intact, with one data file missing, one cut short, an
+//! empty data directory, without its metadata file, never created, and in a live configuration.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers; a failure is a failed test"
+)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::Arc;
+
+use nerofs_core::config::Config;
+use nerofs_core::durability::Durability;
+use nerofs_core::id::InodeId;
+use nerofs_core::principal::Principal;
+use nerofs_server::{OpenDataset, verify_copies};
+use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
+
+fn config_text(root: &Path) -> String {
+    let r = root.display();
+    format!(
+        "config_version = 2\n[[dataset]]\nname = \"main\"\njournal_dir = \"{r}/j\"\n\
+         metadata_dir = \"{r}/m\"\ndata_dir = \"{r}/d\"\n"
+    )
+}
+
+fn config(root: &Path) -> Config {
+    Config::from_toml_bytes(config_text(root).as_bytes()).expect("config")
+}
+
+/// A closed dataset with 600 small files in one directory (more than one page), an empty file and
+/// a symlink.
+fn dataset(root: &Path) -> Config {
+    let config = config(root);
+    let backend: Arc<dyn IoBackend> =
+        Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
+    let d = OpenDataset::open(&config.datasets[0], &backend, 64).unwrap();
+    let p = Principal::root();
+    let dir = d.vfs().mkdir(&p, InodeId::ROOT, b"dir", 0o755).unwrap().ino;
+    for i in 0..600 {
+        let name = format!("file{i}");
+        let f = d.vfs().create(&p, dir, name.as_bytes(), 0o644).unwrap();
+        d.vfs()
+            .write(&p, f.ino, 0, b"content", Durability::Volatile)
+            .unwrap();
+    }
+    d.vfs().create(&p, dir, b"empty", 0o644).unwrap();
+    d.vfs().symlink(&p, dir, b"link", b"nowhere").unwrap();
+    d.close().unwrap();
+    config
+}
+
+/// Every file with content below the data directory.
+fn data_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let meta = entry.metadata().unwrap();
+        if meta.is_dir() {
+            out.extend(data_files(&entry.path()));
+        } else if meta.len() == 7 {
+            out.push(entry.path());
+        }
+    }
+    out
+}
+
+fn run(root: &Path) -> Output {
+    let file = root.join("nerofs.toml");
+    std::fs::write(&file, config_text(root)).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_nerofs-server"))
+        .args(["verify-copy", "--config"])
+        .arg(file)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn an_intact_dataset_passes() {
+    let t = tempfile::tempdir().unwrap();
+    let reports = verify_copies(&dataset(t.path())).unwrap();
+    assert_eq!(reports[0].files, 601);
+    assert_eq!(reports[0].damaged, 0, "{:?}", reports[0].listed);
+    let out = run(t.path());
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn missing_and_short_data_files_are_named() {
+    let t = tempfile::tempdir().unwrap();
+    let config = dataset(t.path());
+    let files = data_files(&t.path().join("d"));
+    assert_eq!(files.len(), 600);
+    std::fs::remove_file(&files[0]).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&files[1])
+        .unwrap()
+        .set_len(3)
+        .unwrap();
+    let reports = verify_copies(&config).unwrap();
+    assert_eq!(reports[0].damaged, 2, "{:?}", reports[0].listed);
+    assert!(reports[0].listed.iter().all(|l| l.contains("/dir/file")));
+    let out = run(t.path());
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+#[test]
+fn an_empty_data_directory_is_all_damage() {
+    let t = tempfile::tempdir().unwrap();
+    let config = dataset(t.path());
+    let owner = t.path().join("d/.nerofs-dataset");
+    for entry in std::fs::read_dir(t.path().join("d")).unwrap() {
+        let path = entry.unwrap().path();
+        if path != owner {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+    let reports = verify_copies(&config).unwrap();
+    assert_eq!(reports[0].damaged, 600);
+    assert_eq!(reports[0].listed.len(), 20);
+    // Without its owner file it is not the data directory of this dataset at all.
+    std::fs::remove_file(owner).unwrap();
+    assert!(verify_copies(&config).is_err());
+}
+
+#[test]
+fn a_dataset_that_does_not_exist_is_not_created() {
+    let t = tempfile::tempdir().unwrap();
+    assert!(verify_copies(&config(t.path())).is_err());
+    assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_dataset_without_its_metadata_file_is_not_created_anew() {
+    let t = tempfile::tempdir().unwrap();
+    let config = dataset(t.path());
+    std::fs::remove_file(t.path().join("m/metadata.redb")).unwrap();
+    for segment in std::fs::read_dir(t.path().join("j")).unwrap() {
+        std::fs::remove_file(segment.unwrap().path()).unwrap();
+    }
+    assert!(verify_copies(&config).is_err());
+    assert!(!t.path().join("m/metadata.redb").exists());
+}
+
+#[test]
+fn a_live_configuration_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    dataset(t.path());
+    let text = format!(
+        "{}[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"127.0.0.0/8\"]\n\
+         [[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\n\
+         zones = [\"lan\"]\n",
+        config_text(t.path())
+    );
+    let live = Config::from_toml_bytes(text.as_bytes()).unwrap();
+    let e = verify_copies(&live).unwrap_err();
+    assert!(e.to_string().contains("only for restored copies"), "{e}");
+}

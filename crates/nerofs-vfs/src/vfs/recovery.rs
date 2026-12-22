@@ -59,14 +59,14 @@ use nerofs_metadata::schema::{
     alloc_key, carved_key, casefold_key, checkpoint_key, decode_carved_lsn, decode_data_lsn,
     decode_drained_lsn, decode_limit, drained_key, encode_limit, encrypted_casefold_key, epoch_key,
     fold_name_bytes, format_key, open_meta_value, orphan_range, parse_cookie_key, parse_orphan_key,
-    parse_remote_pack_key, profile_key, seal_domain_name,
+    parse_remote_pack_key, profile_key,
 };
 use nerofs_storage::object::gc::GcTracker;
 
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
-    record_kvs,
+    record_kvs, seal_casefold_name,
 };
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
@@ -256,26 +256,22 @@ fn rebuild_casefold_kvs<R: ReadTxn>(
         }
         r_cursor = rows.last().map(|(k, _)| k.clone());
         for (k, val) in rows {
-            let (parent, _cookie) = parse_cookie_key(&k)?;
+            let (parent, cookie) = parse_cookie_key(&k)?;
             let parent_inode = get_inode(view, parent, crypto)?
                 .ok_or_else(|| corrupt("cookie index references missing parent directory"))?;
-            let ce = decode_cookie_entry(&val, parent, parent_inode.domain_id, crypto)?;
+            let ce = decode_cookie_entry(&val, parent, cookie, parent_inode.domain_id, crypto)?;
             let folded = fold_name_bytes(&ce.name)
                 .map_err(|_| corrupt("non-UTF-8 entry name during casefold rebuild"))?;
             let (ckey, cval) = if let Some(c) = crypto {
                 let sub = c.domain_subkeys(parent_inode.domain_id, parent_inode.key_epoch)?;
                 let ckey = encrypted_casefold_key(parent, &sub.name, &folded);
-                let cval = c.with_rng(|rng| {
-                    seal_domain_name(
-                        &sub.name,
-                        c.dataset_id(),
-                        parent_inode.domain_id,
-                        parent_inode.key_epoch,
-                        parent,
-                        &ce.name,
-                        rng,
-                    )
-                })?;
+                let cval = seal_casefold_name(
+                    c,
+                    parent_inode.domain_id,
+                    parent_inode.key_epoch,
+                    &ckey,
+                    &ce.name,
+                )?;
                 (ckey, cval)
             } else {
                 (casefold_key(parent, &folded)?, ce.name)
@@ -347,7 +343,7 @@ fn scan<D: JournalDir>(
     let replay_floor = start.checkpoint.min(start.carved);
     for rec in journal.replay(next(replay_floor))? {
         let rec = rec?;
-        match record::decode(rec.kind, &rec.payload, crypto)?.inner() {
+        match record::decode(rec.kind, &rec.payload, rec.lsn, crypto)?.inner() {
             // Only a removal of the last name of a regular file removes its host file (R-MB3-23).
             Record::Unlink(e) if e.survivor.is_none() && e.victim_type == FileType::Regular => {
                 removed.insert(e.victim, rec.lsn);
@@ -408,7 +404,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
     for rec in journal.replay(next(replay_floor))? {
         let rec = rec?;
         let lsn = rec.lsn;
-        let r = record::decode(rec.kind, &rec.payload, crypto)?;
+        let r = record::decode(rec.kind, &rec.payload, rec.lsn, crypto)?;
         if lsn > start.applied {
             if !initialised && !matches!(r, Record::Init { .. }) {
                 return Err(corrupt(format!(
@@ -465,7 +461,7 @@ fn check_replay_limit<S: DataStore + ?Sized>(data: &S, lsn: Lsn, r: &Record) -> 
         let needed = match op {
             DataOp::Write(_, off, bytes) => off.saturating_add(bytes.len() as u64),
             DataOp::Truncate(_, size) => size,
-            DataOp::Create(_) | DataOp::Remove(_) | DataOp::PunchHole(..) => continue,
+            DataOp::Create(..) | DataOp::Remove(_) | DataOp::PunchHole(..) => continue,
         };
         if needed > limit {
             return Err(Error::new(
@@ -543,8 +539,9 @@ fn log_and_apply<E: MetadataEngine, D: JournalDir, S: DataStore>(
     rec: &Record,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
-    let (kind, payload) = record::encode(rec, crypto)?;
-    let lsn = journal.append(kind, &payload, Durability::LocalDurable)?;
+    let lsn = journal.next_lsn()?;
+    let (kind, payload) = record::encode(rec, lsn, crypto)?;
+    journal.append_at(lsn, kind, &payload, Durability::LocalDurable)?;
     let mut w = engine.write()?;
     check_preconditions(&w, rec, lsn, crypto)?;
     apply_data(data, rec, |_| ApplyMode::Recovery)?;
@@ -604,8 +601,9 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
         root_inode,
         limit: INIT_LIMIT,
     };
-    let (kind, payload) = record::encode(&init, crypto)?;
-    let lsn = journal.append(kind, &payload, Durability::LocalDurable)?;
+    let lsn = journal.next_lsn()?;
+    let (kind, payload) = record::encode(&init, lsn, crypto)?;
+    journal.append_at(lsn, kind, &payload, Durability::LocalDurable)?;
     let mut w = engine.write()?;
     check_preconditions(&w, &init, Lsn::new(1), crypto)?;
     apply_engine(&mut w, &init, crypto)?;
@@ -618,8 +616,9 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
             unicode_version: UNICODE_CASEFOLD_VERSION,
             format: format.with_casefold(profile.uses_casefold()),
         };
-        let (sk, spayload) = record::encode(&sp, crypto)?;
-        let slsn = journal.append(sk, &spayload, Durability::LocalDurable)?;
+        let slsn = journal.next_lsn()?;
+        let (sk, spayload) = record::encode(&sp, slsn, crypto)?;
+        journal.append_at(slsn, sk, &spayload, Durability::LocalDurable)?;
         let mut sw = engine.write()?;
         check_preconditions(&sw, &sp, slsn, crypto)?;
         apply_engine(&mut sw, &sp, crypto)?;
@@ -982,7 +981,7 @@ where
         let mut quota = start.format.as_ref().is_some_and(FormatRecord::has_quota);
         for rec in journal.replay(next(replay_floor))? {
             let rec = rec?;
-            let record = record::decode(rec.kind, &rec.payload, crypto.as_deref())?;
+            let record = record::decode(rec.kind, &rec.payload, rec.lsn, crypto.as_deref())?;
             let bytes = charged(&record, rec.payload.len());
             // Engine already holds all KV state up to `start.applied`; only keep data ops for
             // `(replay_floor, applied]` so earlier records (e.g. an older SetProfile) cannot

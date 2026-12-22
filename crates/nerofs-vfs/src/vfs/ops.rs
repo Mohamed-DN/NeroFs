@@ -325,7 +325,7 @@ impl Window {
 
     fn apply(&mut self, op: DataOp<'_>) -> Result<()> {
         match op {
-            DataOp::Create(_) => {
+            DataOp::Create(..) => {
                 self.len = 0;
                 self.known.fill(false);
             }
@@ -382,7 +382,8 @@ fn rebuild<S: DataStore>(
 ) -> Result<Vec<u8>> {
     let created = pending.is_some_and(|list| {
         list.iter()
-            .any(|(_, r)| data_ops(r).contains(&DataOp::Create(id)))
+            .flat_map(|(_, r)| data_ops(r))
+            .any(|op| matches!(op, DataOp::Create(new, _) if new == id))
     });
     let mut w = Window {
         off,
@@ -527,13 +528,16 @@ where
         let crypto = self.inner.crypto.as_deref();
         // Both refusals come before the append: nothing is logged and nothing changes.
         let record = self.count_against_quota(record)?;
-        let (kind, payload) = record::encode(&record, crypto)?;
+        // The mutation lock makes this the only appender, so the next LSN is known before the
+        // payload is sealed for it; `append_at` refuses the record if that ever fails to hold.
+        let next = Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1));
+        let (kind, payload) = record::encode(&record, next, crypto)?;
         let bytes = charged(&record, payload.len());
         self.admit_space(&record, bytes)?;
         let lsn = match self
             .inner
             .journal
-            .append(kind, &payload, Durability::Volatile)
+            .append_at(next, kind, &payload, Durability::Volatile)
         {
             Ok(lsn) => lsn,
             Err(e) => {
@@ -1956,7 +1960,7 @@ where
             let mut entries = Vec::new();
             for (k, val) in rows.into_iter().take(take) {
                 let (_, cookie) = parse_cookie_key(&k)?;
-                let e = decode_cookie_entry(&val, dir, d.domain_id, crypto)?;
+                let e = decode_cookie_entry(&val, dir, cookie, d.domain_id, crypto)?;
                 entries.push(DirEntry {
                     name: e.name,
                     ino: e.child,

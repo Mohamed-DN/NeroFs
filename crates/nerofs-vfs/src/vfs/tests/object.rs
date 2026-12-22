@@ -42,7 +42,7 @@ fn root() -> Principal {
     Principal::root()
 }
 
-fn make_crypto(seed: u64) -> Arc<DatasetCrypto> {
+pub(super) fn make_crypto(seed: u64) -> Arc<DatasetCrypto> {
     let mut rng = SeededRng::new(seed);
     let dk = DatasetKey::random(&mut rng).unwrap();
     let domk = DomainKey::random(&mut rng).unwrap();
@@ -59,9 +59,9 @@ fn make_crypto(seed: u64) -> Arc<DatasetCrypto> {
 }
 
 pub(super) struct ObjStack {
-    engine: Arc<MemEngine>,
-    dir: SimDir,
-    pack_backend: SimObject,
+    pub(super) engine: Arc<MemEngine>,
+    pub(super) dir: SimDir,
+    pub(super) pack_backend: SimObject,
     clock: Arc<ManualClock>,
     cap_bytes: u64,
     policy: ChunkPolicy,
@@ -134,7 +134,7 @@ impl ObjStack {
         )
     }
 
-    fn open_with_data(
+    pub(super) fn open_with_data(
         &self,
         crypto: Option<Arc<DatasetCrypto>>,
         checkpoint_bytes: u64,
@@ -163,7 +163,7 @@ impl ObjStack {
         Ok((v, data))
     }
 
-    fn crash(&mut self, power: bool, rng: &mut SeededRng) {
+    pub(super) fn crash(&mut self, power: bool, rng: &mut SeededRng) {
         self.engine = Arc::new(self.engine.crash(rng).unwrap());
         self.dir
             .crash(
