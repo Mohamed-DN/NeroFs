@@ -156,7 +156,12 @@ drives it to completion first and makes the result durable.
 
 Snapshots are never deleted automatically, not even on a full device. Deleting must work on a full
 device: `SnapshotDelete` carries no data and skips the space admission of WP-2.5a §3.5. If the journal
-itself cannot append, delete fails with `NoSpace`; test and document it.
+cannot append, delete returns `ReadOnly`, as every mutation does then, and nothing is half deleted.
+
+**Open.** Until that admission exists, a write that finds the local tier full fails when it is applied,
+which stops the dataset, and replay at the next open needs the same space. The delete that would free it
+is then refused. This is older than snapshots, but they make it easier to reach, because overwritten data
+stays in use. WP-2.5a must keep enough of the tier free for replay before snapshots are exposed.
 
 ## 5. Frozen wire layouts (all integers big-endian)
 
@@ -273,7 +278,8 @@ external anchor (later phase). State this in the documentation.
 ## 7. Restore
 
 Restore is an **offline, dataset-wide** operation: `Vfs::restore_snapshot(self, id, opts)` consumes the
-`Vfs`, as `purge` does, and the caller opens the dataset again. This settles the plan's risk on handles
+`Vfs`, as `purge` does, and the caller opens the dataset again. A refusal before anything is logged hands
+the `Vfs` back in `RestoreError::dataset`, with its handles and locks intact. This settles the plan's risk on handles
 and locks: none can survive. The caller unpublishes the export first. NFSv3 is stateless, so a client
 that keeps the mount may re-send uncommitted writes after the reopen; document that in the runbook.
 
@@ -283,7 +289,8 @@ manager has open handles; today it counts opens per inode, so add a total), `saf
 
 **Procedure**
 
-1. Preflight, changing nothing: the snapshot is `Live`; every row of the view decodes; every chunk of
+1. Preflight, changing nothing: the snapshot is `Live`; every `H` row of epochs `≥ s` has a usable key
+   and value; every row of the view decodes; every chunk of
    every visible manifest is present in the local tier or the remote index; with `deep_verify`, also
    the root and every chunk. A restore that would find damage halfway must fail here. A chunk that is
    only remote needs the index entry, not a download. Rows that do not decode always refuse the
@@ -433,7 +440,7 @@ Vfs::seal_snapshot(&self, id: SnapshotId) -> Result<SnapshotInfo>
 Vfs::verify_snapshot(&self, id: SnapshotId, deep: bool) -> Result<SnapshotVerifyReport>
 Vfs::snapshot_view(&self, id: SnapshotId) -> Result<SnapshotView<'_, E, D, S>>   // methods take &Principal
 Vfs::snapshot_space(&self) -> Result<SnapshotSpaceReport>
-Vfs::restore_snapshot(self, id: SnapshotId, opts: RestoreOptions) -> Result<RestoreReport>
+Vfs::restore_snapshot(self, id: SnapshotId, opts: RestoreOptions) -> Result<RestoreReport, RestoreError<E, D, S>>
 // nerofs-vfs::data
 DataStore::manifest_chunk_addresses(&self, id: InodeId, manifest: &[u8]) -> Result<BTreeSet<ChunkAddress>>
 DataStore::read_manifest(&self, id: InodeId, manifest: &[u8], off: u64, len: usize) -> Result<Vec<u8>>
@@ -541,6 +548,7 @@ resumed restore; `restore_epoch` missing from `change`; overlay consulted by the
 | Create stalls writers while the overlay is flushed | Bounded by `max_pending_bytes`; measured; a two-phase create would weaken §3 |
 | Large manifests are copied once per file and snapshot | Measured; chunked manifests are a separate format change |
 | A manifest above about 207 000 chunk extents exceeds `MAX_VALUE` although `MAX_MANIFEST_EXTENTS` is 2^20 | Existing defect, listed as a follow-up in `WP-2.5b.md` §14; not solved here |
+| The metadata device fills up during a restore, because newer snapshots keep what it replaces | The dataset opens again once space is freed; put it in the runbook |
 | Interrupted restore plus a damaged engine | Preflight before any change; the safety snapshot remains |
 | WP-2.4c adds prefixes or effects | Classify each new prefix as protected or not in §2.2; the codec test enumerates all prefixes |
 
