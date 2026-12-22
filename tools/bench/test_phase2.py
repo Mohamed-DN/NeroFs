@@ -151,6 +151,18 @@ class Run(unittest.TestCase):
             self.run_groups("small-native", profile="timed")
         self.assertEqual(e.exception.code, 2)
 
+    def test_store_directories_are_private_whatever_the_umask(self):
+        root = os.path.join(self.dir, "data", "nerofs-bench")
+        before = os.umask(0)
+        try:
+            self.assertEqual(self.run_groups("small-native"), 0)
+            self.assertEqual(os.stat(root).st_mode & 0o777, 0o700)
+            os.chmod(root, 0o775)
+            self.assertEqual(self.run_groups("small-native"), 0)
+        finally:
+            os.umask(before)
+        self.assertEqual(os.stat(root).st_mode & 0o777, 0o700)
+
     def test_never_wipes_a_directory_it_did_not_make(self):
         theirs = os.path.join(self.dir, "data", "nerofs-bench")
         os.mkdir(theirs)

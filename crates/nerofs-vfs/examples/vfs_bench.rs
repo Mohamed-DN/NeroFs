@@ -1185,9 +1185,22 @@ mod s3 {
     }
 }
 
+/// Creates a store directory for the owner alone, whatever the umask is: NeroFS refuses a data
+/// directory that others can write to.
+fn private_dir_all(dir: &std::path::Path) -> Res<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        b.mode(0o700);
+    }
+    Ok(b.create(dir)?)
+}
+
 fn dispatch(a: &Args) -> Res<()> {
     for dir in [&a.journal, &a.meta, &a.data] {
-        std::fs::create_dir_all(dir)?;
+        private_dir_all(dir)?;
     }
     match a.store.as_str() {
         #[cfg(target_os = "linux")]

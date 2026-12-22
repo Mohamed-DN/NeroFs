@@ -88,7 +88,7 @@ fn main() -> Res<()> {
     let holder = holder(kind, &dir)?;
     // A random dataset id, so an OpenBao server left with keys of an earlier run is no obstacle.
     let dataset = DatasetId::random(&mut OsRng)?;
-    let mut store = FlatKeyStore::init(dataset, &*holder, Some(store_dir), &mut OsRng)?;
+    let mut store = FlatKeyStore::init(dataset, &*holder, store_dir, &mut OsRng)?;
     for n in 0..domains {
         store.create_domain(domain(n), &*holder, &mut OsRng)?;
     }
@@ -103,9 +103,11 @@ fn main() -> Res<()> {
             &mut OsRng,
         )?;
         let seconds = start.elapsed().as_secs_f64();
+        // A roll commits even if a destruction failed; such a roll must not count as measured.
+        out.destruction?;
         println!(
             "{kind},{domains},{run},{seconds:.6},{},{}",
-            out.rewrapped_keys, out.destroy_receipt.confirmed
+            out.rewrapped_keys, out.all_destroyed
         );
         store.create_domain(domain(domains + run - 1), &*holder, &mut OsRng)?;
     }

@@ -311,11 +311,12 @@ class Stores:
             root = os.path.join(os.path.abspath(parent), "nerofs-bench")
             marker = os.path.join(root, MARKER)
             if not os.path.lexists(root):
-                os.mkdir(root)
+                os.mkdir(root, 0o700)
                 with open(marker, "w", encoding="utf-8"):
                     pass
             elif os.path.islink(root) or not os.path.isfile(marker):
                 refuse(f"{root} exists and was not made by this script; move it away")
+            os.chmod(root, 0o700)  # also one that an earlier version left group-writable
             self.roots[key] = root
         devices = {os.stat(r).st_dev for r in self.roots.values()}
         if len(devices) != 3 and not a.allow_shared_disk:

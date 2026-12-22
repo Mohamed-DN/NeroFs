@@ -7,7 +7,7 @@
 - Absorbs: `B-P2-03` (recovery time), `B-P2-14` (blocking pool size), the ADR-0014 name-hash trigger
 - Rules bound here: `T-B1` to `T-B7`, `Q2-26`, `R-1.3-10`, `R-1.7b-9`, `R-1.7b-13`, `R-1.7b-14`,
   `BENCHMARK_STRATEGY.md` §1
-- Status: harness prepared against `main` at `2b89d8f`. Trial-run in a cloud
+- Status: harness checked against `main` at `e2c09a2`; §6 was read at `2b89d8f`. Trial-run in a cloud
   container (§7); **nothing has been measured on the lab.** Times below
   marked "estimate" come from `phase2.py plan`; statements marked "by reading" come from the code.
 
@@ -134,7 +134,10 @@ That is a scheduling decision for the controller, not part of this package.
 Done: trial run in a cloud container (2026-12-22, commit `dbfeb5a`, shared disk), a check of function
 only. All 34 smoke jobs completed, among them six aborts each followed by a reopen, `drain` against
 RustFS and `key-roll` against OpenBao, both in throwaway containers. Its speeds say nothing about the lab.
-The `gc` group was added afterwards and tried in the same way.
+The `gc` group was added afterwards and tried in the same way. On 2026-12-22 all 36 smoke jobs also completed
+there on this branch merged with `main` at `e2c09a2`, with umask 000. A lab trial of `430c32e` had stopped after
+14 of 32 jobs, because NeroFS now refuses a data directory that its group can write to; the harness creates
+its directories with mode 0700 since then.
 
 1. **Trial run** (`--profile smoke`, about 36 minutes estimated) in a lab window that is open anyway,
    on any commit that has this branch. It checks the harness; its numbers are never published.
