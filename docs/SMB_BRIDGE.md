@@ -178,18 +178,21 @@ the dataset and in its backup.
 ## 9. What was checked
 
 On 2026-12-22, on Ubuntu 24.04 with Samba 4.19.5: in GitHub's CI
-([run 51109916391](https://github.com/Mohamed-DN/NeroFs/actions/runs/51109916391), commit `32133da`) and, where the
-table says VM, in an emulated virtual machine.
+([run 51118584731](https://github.com/Mohamed-DN/NeroFs/actions/runs/51118584731), commit `21d59ac`) and, where the table says VM,
+in an emulated virtual machine. Everything in `packaging/smb-bridge/test/`.
 
 | Checked there | Result |
 |---|---|
-| `packaging/smb-bridge/test/bridge_test.py`, two SMB clients: old dialects, unencrypted clients, guests and wrong passwords refused; names, tags, locks, rename and delete of open files, replace, folders, 300 files in one folder, a file beyond 4 GiB | 19 of 19 tests passed, in CI and in the VM; a 1 GiB file was written at 149 and read at 340 MiB/s on the CI machine, with client and server on one machine |
-| NeroFS killed three times during a copy | the client waited and carried on; 1569 acknowledged files, none damaged |
-| Samba killed during a copy | the client had to connect again; 275 acknowledged files, none damaged |
-| The whole machine killed during a copy (VM) | 27 acknowledged files, none damaged; one unfinished file left behind |
-| A client outside the `--allow` networks (VM) | cannot connect; also refused by Samba alone with the firewall removed |
-| NeroFS's disk full (VM) | the write fails, and the dataset refuses writes until `nerofs` is restarted |
-| An NFS client writes to a file that an SMB client holds open for itself (VM) | **not stopped**, see section 1 |
+| `bridge_test.py`, two SMB clients: old dialects, unencrypted clients, guests, wrong passwords and remote administration refused; names, tags, locks, rename and delete of open files, replace, folders, 300 files in one folder, a file beyond 4 GiB | 20 of 20 tests passed; a 1 GiB file was written at 77 and read at 298 MiB/s on the CI machine, with client and server on one machine |
+| `confinement-test.sh`: Samba without root, without a way out over the network and without access to the accounts; a removed user is out; a false NeroFS is not heard; one address cannot take every connection; the firewall rules come back | 10 of 10 passed |
+| `macos-client.sh`, the SMB client of macOS 26.7: mount, encryption, names, tags, a 200 MiB file, folders, a restart of the bridge during a copy | 13 of 13 passed |
+| NeroFS killed three times during a copy | the client waited and carried on; 1121 acknowledged files, none damaged |
+| Samba killed during a copy | the client had to connect again; 208 acknowledged files, none damaged |
+| The whole machine killed during a copy (VM, an earlier version of the bridge) | 27 acknowledged files, none damaged; one unfinished file left behind |
+| A client outside the `--allow` networks (VM, earlier version) | cannot connect; also refused by Samba alone with the firewall removed |
+| NeroFS's disk full (VM, earlier version) | the write fails, and the dataset refuses writes until `nerofs` is restarted |
+| An NFS client writes to a file that an SMB client holds open for itself (VM, earlier version) | **not stopped**, see section 1 |
 
-**Not checked: a real iPhone.** Also not checked: loss of power of real hardware, Debian, other Samba
-versions, speed on real hardware, and a phone that changes network during a copy.
+**Not checked: a real iPhone**, also whether it accepts a server that does not list its shares. Also not checked: loss
+of power of real hardware, Debian, other Samba versions, speed on real hardware, and a phone that changes network
+during a copy.

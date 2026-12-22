@@ -34,7 +34,8 @@ as_bridge() { setpriv --reuid=nerosmb --regid=nerosmb --clear-groups --no-new-pr
 # The accounts, in a directory that only root can read or write.
 passdb() { pdbedit --configfile="$conf/admin.conf" "$@"; }
 
-# Call accounts_readable first: an unreadable list looks like an empty one.
+# Call accounts_readable first: a missing list looks like an empty one. A damaged list still does; removing
+# the Unix user, which remove-user also does, shuts the name out in that case too.
 has_account() { passdb --list 2>/dev/null | cut -d: -f1 | grep -qxF -- "$1"; }
 
 accounts_readable() {
