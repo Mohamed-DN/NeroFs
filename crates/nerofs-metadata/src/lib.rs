@@ -9,11 +9,14 @@
 //! (1.3b, 1.3c), and the schema v2 key/value and AEAD codecs ([`schema`], WP-2.1b).
 
 pub mod batch;
+pub mod cow;
 pub mod engine;
 pub mod profile;
 pub mod redb_engine;
 pub mod schema;
 mod schema_crypto;
+pub mod snapshot;
+pub mod snapshot_root;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod conformance;

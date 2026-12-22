@@ -16,8 +16,8 @@ pub mod keystore;
 pub use envelope::{
     AEAD_TAG_LEN, AeadAlg, CompressionAlg, ENVELOPE_MAGIC, ENVELOPE_VERSION, EnvelopeHeader,
     HEADER_LEN, INCOMPAT_MASK, INNER_HEADER_LEN, MAX_ENVELOPE_PAYLOAD, OpenedChunk,
-    SealChunkParams, chunk_address, derive_gear_table, keyed_tag, open_chunk, parse_header,
-    seal_chunk, unkeyed_tag,
+    SealChunkParams, UnkeyedHasher, chunk_address, derive_gear_table, keyed_tag, open_chunk,
+    parse_header, seal_chunk, unkeyed_tag,
 };
 pub use keys::{
     DatasetKey, DatasetSubkeys, DomainKey, DomainSubkeys, SecretKey, Wek, aead_open, aead_seal,
