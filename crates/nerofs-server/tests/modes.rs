@@ -1411,7 +1411,7 @@ fn a_changed_mode_key_or_store_is_refused_and_changes_nothing() {
     // A second process with another dataset on the same key holder.
     let s = lab.start(&config);
     let second = lab.config("second-", &sealed, DISK);
-    lab.refused(&second, "in use by another process");
+    lab.refused(&second, "already in use");
     assert!(!lab.path("second-m").exists());
     verify(&mut s.client(), &tree);
     s.term();

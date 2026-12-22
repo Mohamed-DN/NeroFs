@@ -162,3 +162,17 @@ path = "fuzz_targets/name_rules.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "acl_decode"
+path = "fuzz_targets/acl_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "erase_record"
+path = "fuzz_targets/erase_record.rs"
+test = false
+doc = false
+bench = false

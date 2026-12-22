@@ -51,7 +51,6 @@ pub(crate) const REMOTE_TARGET_FILE: &str = "remote-target";
 pub(crate) const KEYSTORE_DIR: &str = "keystore";
 const KEYSTORE_FILE: &str = "keystore.nfks";
 const ROOT_DOMAIN_FILE: &str = "root-domain-id";
-const HOLDER_LOCK_FILE: &str = "lock";
 const OBJECT_MARK: &str = "object\n";
 
 const MAX_SECRET_BYTES: u64 = 16 * 1024;
@@ -237,9 +236,6 @@ pub(crate) struct SharedRemote {
 pub struct StorageServices {
     holders: HashMap<String, Arc<dyn KeyHolder>>,
     remotes: HashMap<String, SharedRemote>,
-    /// Exclusive locks on `local-file` holder directories. The holder rewrites its whole file, so
-    /// two processes would lose each other's keys.
-    _holder_locks: Vec<File>,
 }
 
 impl std::fmt::Debug for StorageServices {
@@ -265,8 +261,7 @@ impl StorageServices {
                 && !out.holders.contains_key(name)
                 && let Some(cfg) = config.key_holders.iter().find(|h| &h.name == name)
             {
-                let holder = out
-                    .open_holder(cfg)
+                let holder = Self::open_holder(cfg)
                     .map_err(|e| context(&format!("key_holder \"{name}\""), e))?;
                 out.holders.insert(name.clone(), holder);
             }
@@ -281,24 +276,11 @@ impl StorageServices {
         Ok(out)
     }
 
-    fn open_holder(&mut self, cfg: &KeyHolderConfig) -> Result<Arc<dyn KeyHolder>> {
+    fn open_holder(cfg: &KeyHolderConfig) -> Result<Arc<dyn KeyHolder>> {
         match cfg.backend()? {
             KeyHolderBackend::LocalFile { dir, kek_file } => {
                 let kek = parse_kek(kek_file)?;
                 private_dir(dir)?;
-                let lock_path = dir.join(HOLDER_LOCK_FILE);
-                let lock = File::options()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(&lock_path)
-                    .map_err(|e| io("cannot open", &lock_path, e))?;
-                lock.try_lock().map_err(|_| {
-                    Error::new(
-                        ErrorKind::Io,
-                        format!("{}: in use by another process", dir.display()),
-                    )
-                })?;
                 let holder = LocalSealedKeyHolder::open(dir, kek).map_err(|e| {
                     if e.kind() == ErrorKind::Corrupt {
                         context(
@@ -309,7 +291,6 @@ impl StorageServices {
                         e
                     }
                 })?;
-                self._holder_locks.push(lock);
                 Ok(Arc::new(holder))
             }
             KeyHolderBackend::OpenBao {
@@ -489,9 +470,9 @@ pub(crate) fn open_crypto(
     private_dir(&dir)?;
     let domain = root_domain(&dir, fresh)?;
     let mut store = if exists(&file)? {
-        FlatKeyStore::open(id, &dir)?
+        FlatKeyStore::open(id, &dir, holder)?
     } else {
-        let init = || FlatKeyStore::init(id, holder, Some(dir.clone()), &mut OsRng);
+        let init = || FlatKeyStore::init(id, holder, &dir, &mut OsRng);
         match init() {
             // A crash after the holder made the wrapping key and before the store was written.
             // The dataset is fresh, so that key protects nothing.

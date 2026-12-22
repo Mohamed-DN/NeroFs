@@ -8,8 +8,10 @@
 //! in-memory reference engine and the conformance suite (1.3a), the production engine on redb 5
 //! (1.3b, 1.3c), and the schema v2 key/value and AEAD codecs ([`schema`], WP-2.1b).
 
+pub mod acl;
 pub mod batch;
 pub mod engine;
+pub mod erase;
 pub mod profile;
 pub mod redb_engine;
 pub mod schema;

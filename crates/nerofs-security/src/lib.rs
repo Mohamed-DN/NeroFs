@@ -32,4 +32,6 @@ pub use keyholder::{
     DestroyReceipt, KeyHolder, KeyHolderCaps, LocalSealedKeyHolder, MemoryKeyHolder, OpenBaoConfig,
     OpenBaoTransitKeyHolder, OpenBaoTransport, TlsHttpTransport,
 };
-pub use keystore::{FlatKeyStore, RollOutcome};
+pub use keystore::{
+    DomainKeyStatus, FlatKeyStore, MAX_LIVE_DOMAINS, RetiredWekOutcome, RollOutcome,
+};
