@@ -114,6 +114,7 @@ jobs:
       - run: shellcheck tools/crash/*.sh
       - run: shellcheck tools/posix/*.sh
       - run: python3 tools/posix/classify.py --self-test
+      - run: python3 -m unittest discover -s tools/bench -p 'test_*.py'
 
   s3:
     # The S3 client (feature `s3`): its tests, then the live tests against a real S3 server.
