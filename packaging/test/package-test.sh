@@ -225,6 +225,14 @@ wait_ready
 same_tree first
 systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
 ok "the timer's backup passes its drill, and the check fails without one"
+# A slow tar keeps the copy running while it is interrupted.
+mkdir "$work/slow"
+printf '#!/bin/sh\nsleep 5\nexec /usr/bin/tar "$@"\n' > "$work/slow/tar"
+chmod +x "$work/slow/tar"
+dropin=/run/systemd/system/nerofs-backup.service.d
+mkdir -p "$dropin"
+printf '[Service]\nEnvironment=PATH=%s:%s\n' "$work/slow" "$PATH" > "$dropin/slow.conf"
+systemctl daemon-reload
 for how in "kill --signal=KILL" stop; do
     systemctl start --no-block nerofs-backup.service
     for (( i = 0; i < 200; i++ )); do
@@ -237,14 +245,12 @@ for how in "kill --signal=KILL" stop; do
     wait_ready
     while systemctl is-active --quiet nerofs-backup || [[ -e /run/nerofs-backup ]]; do sleep 0.2; done
 done
+rm -r "$dropin"
+systemctl daemon-reload
 umount "$work/disk"
 ok "the service comes back when the backup is killed or stopped"
 
 step "an interrupted backup"
-# A slow tar keeps the copy running while it is interrupted.
-mkdir "$work/slow"
-printf '#!/bin/sh\nsleep 5\nexec /usr/bin/tar "$@"\n' > "$work/slow/tar"
-chmod +x "$work/slow/tar"
 mkdir "$work/interrupted"
 PATH="$work/slow:$PATH" nerofs-backup create --to "$work/interrupted" --service nerofs &
 tool=$!
