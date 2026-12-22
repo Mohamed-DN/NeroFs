@@ -885,7 +885,8 @@ where
     }
 }
 
-/// Whether `inode` should have a manifest.
+/// Whether `inode` should have a manifest. An empty file has one too: the checkpoint before every
+/// create stores it, and it says which erase domain the file belongs to.
 pub(super) fn needs_manifest(inode: &InodeRecord) -> bool {
-    inode.file_type == FileType::Regular && inode.size > 0
+    inode.file_type == FileType::Regular
 }
