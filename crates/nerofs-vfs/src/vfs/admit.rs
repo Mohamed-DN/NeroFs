@@ -55,7 +55,7 @@ const MIN_ENDED_SEGMENT: u64 = 256 << 10;
 /// page in place, and keeps the old ones until the next checkpoint.
 const METADATA_PAGES: u64 = 8 * 4096;
 /// Looking for reusable space inside the metadata engine reads all of it, so it takes at most one
-/// part in this many of the time.
+/// part in this many of the time, unless half of a large find was used up since.
 const LOOK_INSIDE_PART: u32 = 20;
 
 /// What one record takes from the stores.
@@ -226,9 +226,10 @@ impl Room {
         self.sides().iter().map(|s| s.reserve).min().unwrap_or(0)
     }
 
-    /// Whether the file system of the metadata engine is what `need` does not fit in.
+    /// Whether `need` would fit if its rows found room inside the metadata engine.
     fn lacks_metadata(&self, need: Need) -> bool {
-        need.meta > 0 && self.taken(&self.meta, need).0 > self.meta.bytes
+        let others = Need { meta: 0, ..need };
+        self.meta.device.is_some() && need.meta > self.inside && self.minus(others).is_some()
     }
 }
 
@@ -242,8 +243,8 @@ pub(crate) struct SpaceBudget {
     unsettled: Need,
     /// Bytes taken from the reserve since then.
     overdraft: u64,
-    /// When the metadata engine was last searched for reusable space, and how long that took.
-    looked_inside: Option<(MonoInstant, Duration)>,
+    /// The last search for reusable space in the metadata engine.
+    looked_inside: Option<Look>,
     /// Per file, how much was counted for what writes keep of the chunks they cut. The writes
     /// of one checkpoint are merged, so together they keep at most the whole file once; twice
     /// is counted, because records logged before a checkpoint may be applied after it.
@@ -264,6 +265,15 @@ impl SpaceBudget {
         *counted = counted.saturating_add(new);
         new
     }
+}
+
+/// A search for reusable space in the metadata engine.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    at: MonoInstant,
+    took: Duration,
+    /// What was then counted on.
+    found: u64,
 }
 
 /// How the data store sees a record.
@@ -488,10 +498,12 @@ where
     fn room(&self, budget: &SpaceBudget, unsettled: Need) -> Result<Room> {
         let data = self.inner.data.space()?.avail_bytes;
         let meta = self.inner.engine.host_room()?;
-        // Large rows need pages in one piece, so what is free inside the engine is no help once
-        // it has made the file grow into the reserve.
-        let usable = meta
-            .is_some_and(|m| m.avail_bytes >= (m.total_bytes / RESERVE_PART).min(MAX_RESERVE) / 2);
+        // Large rows need pages in one piece: with little free inside the engine they make its file
+        // grow into the reserve, and what is free inside is then no help. With much free they do not.
+        let usable = meta.is_some_and(|m| {
+            let reserve = (m.total_bytes / RESERVE_PART).min(MAX_RESERVE);
+            m.avail_bytes >= reserve / 2 || budget.room.inside >= reserve
+        });
         let room = Room {
             data: data.saturating_sub(self.inner.options.min_free_bytes),
             host: Side::new(self.inner.data.host_room()?),
@@ -506,15 +518,22 @@ where
     /// file does not shrink when rows are removed. Half of it is counted on, because it is in
     /// pieces.
     fn look_inside(&self, budget: &mut SpaceBudget, now: MonoInstant) -> Result<()> {
-        if let Some((at, took)) = budget.looked_inside {
-            let pause = took.saturating_mul(LOOK_INSIDE_PART).max(ROOM_AGE);
-            if now.saturating_duration_since(at) < pause {
+        if let Some(look) = budget.looked_inside {
+            let paused =
+                now.saturating_duration_since(look.at) < look.took.saturating_mul(LOOK_INSIDE_PART);
+            let used_up =
+                look.found >= budget.room.meta.reserve && budget.room.inside < look.found / 2;
+            if paused && !used_up {
                 return Ok(());
             }
         }
         budget.room.inside = self.inner.engine.reusable_bytes()? / 2;
         let done = self.inner.clock.monotonic();
-        budget.looked_inside = Some((done, done.saturating_duration_since(now)));
+        budget.looked_inside = Some(Look {
+            at: done,
+            took: done.saturating_duration_since(now),
+            found: budget.room.inside,
+        });
         budget.room = self.room(budget, budget.unsettled)?;
         Ok(())
     }
