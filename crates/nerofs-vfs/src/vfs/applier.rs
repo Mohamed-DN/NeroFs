@@ -119,7 +119,7 @@ where
     D: JournalDir,
     S: DataStore,
 {
-    if inner.failures.any() || st.applied == st.checkpoint {
+    if inner.failures.any() || (st.applied == st.checkpoint && !inner.scrub.is_dirty()) {
         return;
     }
     let elapsed = inner

@@ -984,7 +984,8 @@ where
 /// The order is what makes it safe: `K = C` claims the host holds every data effect up to C
 /// durably, so the host sync comes first; the journal records up to C are the only other copy of
 /// that state, so they are retired only after both the host data and the engine state are
-/// durable. Nothing runs while the dataset is failed (§4.6). Skipped when `K` already is C.
+/// durable. Nothing runs while the dataset is failed (§4.6). Skipped when `K` already is C
+/// and scrub has nothing to store.
 ///
 /// # Errors
 ///
@@ -998,7 +999,7 @@ where
 {
     inner.failures.check_mutable()?;
     let c = st.applied;
-    if c == st.checkpoint && c == st.carved {
+    if c == st.checkpoint && c == st.carved && !inner.scrub.is_dirty() {
         return Ok(());
     }
     let fail = |cause: FailureCause, e: Error| {
@@ -1009,10 +1010,25 @@ where
         .data
         .sync_dirty()
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
-    write_checkpoint_with_carve(&*inner.engine, &*inner.data, c)
+    let scrub_rows = inner.scrub.take_rows(inner.crypto.as_deref());
+    write_checkpoint_with_carve(&*inner.engine, &*inner.data, c, scrub_rows)
         .map_err(|e| fail(FailureCause::Engine, e))?;
     st.checkpoint = c;
     st.carved = c;
+    retire_applied(inner, st)?;
+    inner.checkpoints.fetch_add(1, Ordering::SeqCst);
+    st.bytes_since_checkpoint = 0;
+    st.last_checkpoint = inner.clock.monotonic();
+    Ok(())
+}
+
+/// Step 3 of the checkpoint: retires the journal segments that nothing needs any more.
+pub(crate) fn retire_applied<E, D, S>(inner: &Inner<E, D, S>, st: &ApplierState) -> Result<()>
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
     let mut floor = st.checkpoint.min(st.carved);
     if inner.options.retain_journal_until_drained {
         floor = floor.min(st.drained);
@@ -1020,18 +1036,16 @@ where
     let retired = inner
         .journal
         .with_journal(|j| j.retire_before(Lsn::new(floor.get().saturating_add(1))))
-        .map_err(|e| fail(FailureCause::Journal, e))?;
-    inner.checkpoints.fetch_add(1, Ordering::SeqCst);
+        .inspect_err(|e| inner.fail(FailureCause::Journal, e))?;
     inner
         .retired_segments
         .fetch_add(retired as u64, Ordering::SeqCst);
-    st.bytes_since_checkpoint = 0;
-    st.last_checkpoint = inner.clock.monotonic();
     Ok(())
 }
 
 /// Step 2 of the checkpoint: atomically commits `K = c`, any object-plane manifest updates (`M`),
-/// and (when `data.uses_carve_cursor()`) `V = c` with [`Commit::Checkpoint`] (`INV-5`).
+/// (when `data.uses_carve_cursor()`) `V = c`, and the changed rows of scrub (`B`) with
+/// [`Commit::Checkpoint`] (`INV-5`).
 ///
 /// # Errors
 ///
@@ -1040,6 +1054,7 @@ pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Siz
     engine: &E,
     data: &S,
     c: Lsn,
+    scrub_rows: Vec<super::overlay::Kv>,
 ) -> Result<()> {
     let manifest_updates = data.take_manifest_updates()?;
     let mut w = engine.write()?;
@@ -1053,6 +1068,12 @@ pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Siz
     }
     if data.uses_carve_cursor() {
         w.put(&carved_key(), &encode_carved_lsn(c))?;
+    }
+    for (key, val) in scrub_rows {
+        match val {
+            Some(bytes) => w.put(&key, &bytes)?,
+            None => w.delete(&key)?,
+        }
     }
     w.set_applied_lsn(c)?;
     w.commit(Commit::Checkpoint)

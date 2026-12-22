@@ -68,6 +68,7 @@ use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
     record_kvs, seal_casefold_name,
 };
+use super::scrub::ScrubRuntime;
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
     VfsOptions, applier,
@@ -875,7 +876,7 @@ where
         }
         if start.checkpoint != last || start.carved != last {
             data.sync_dirty()?;
-            write_checkpoint_with_carve(&*engine, &*data, last)?;
+            write_checkpoint_with_carve(&*engine, &*data, last, Vec::new())?;
             let retire_floor = if options.retain_journal_until_drained {
                 last.min(drained)
             } else {
@@ -902,6 +903,7 @@ where
             }
         };
         let state = StateManager::new(Arc::clone(&clock), StateConfig::default());
+        let scrub = ScrubRuntime::load(&*engine, &*data, crypto.as_deref(), &report, &*clock)?;
         let inner = Inner {
             engine,
             journal: GroupCommit::new(journal),
@@ -933,6 +935,7 @@ where
             served: Condvar::new(),
             checkpoints: AtomicU64::new(0),
             retired_segments: AtomicU64::new(0),
+            scrub,
             state,
         };
         Self::start(inner)
@@ -1030,6 +1033,7 @@ where
         // sets an unknown `ro_compat` bit, so the case cannot arise today.
         let boot = read_boot(&engine.read()?)?;
         let state = StateManager::new(Arc::clone(&clock), StateConfig::default());
+        let scrub = ScrubRuntime::load(&*engine, &*data, crypto.as_deref(), &report, &*clock)?;
         let inner = Inner {
             engine,
             journal: GroupCommit::new(journal),
@@ -1061,6 +1065,7 @@ where
             served: Condvar::new(),
             checkpoints: AtomicU64::new(0),
             retired_segments: AtomicU64::new(0),
+            scrub,
             state,
         };
         let vfs = Self::start(inner)?;

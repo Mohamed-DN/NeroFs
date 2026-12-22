@@ -200,7 +200,7 @@ pub struct FindingId {
 }
 
 /// Any key under [`PREFIX_SCRUB`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ScrubKey {
     /// State of one target.
     State(ScrubTarget),
@@ -288,7 +288,7 @@ pub struct ScrubStateRow {
     pub completed: Option<Timestamp>,
     /// What the pass has seen so far, as the scrubber defines it.
     pub flags: u8,
-    /// Damaged items repaired since the pass started.
+    /// Repairs since the pass started.
     pub repairs: u32,
 }
 
@@ -532,14 +532,12 @@ mod tests {
                     .map(|item| ScrubKey::Finding(FindingId { target, item })),
             );
         }
-        let (Bound::Included(lo), Bound::Excluded(hi)) = scrub_range() else {
-            panic!("unexpected bounds");
-        };
+        let range = scrub_range();
         let mut seen = std::collections::BTreeSet::new();
         for key in keys {
             let raw = key.encode();
             assert_eq!(ScrubKey::decode(&raw).unwrap(), key);
-            assert!(raw >= lo && raw < hi);
+            assert!(std::ops::RangeBounds::contains(&range, &raw));
             strict(&raw, ScrubKey::decode);
             assert!(seen.insert(raw), "{key:?} shares its key");
         }
