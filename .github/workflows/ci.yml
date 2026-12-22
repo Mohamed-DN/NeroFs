@@ -150,7 +150,7 @@ jobs:
           exit 1
       - name: live tests, 100 uploads cut by SIGKILL
         run: |
-          cargo test --release -p nerofs-storage --features s3 --test s3_lab --locked -- \
+          bash scripts/run-tests.sh 2 --release -p nerofs-storage --features s3 --test s3_lab --locked -- \
             --ignored --nocapture --skip s3_lab_child_uploader
 
   fuzz:

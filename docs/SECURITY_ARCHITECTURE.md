@@ -91,7 +91,8 @@ Every future entry needs: justification, `// SAFETY:` comments, tests, fuzzing w
 
 ## 10. Vulnerability handling
 
-See `SECURITY.md`. Fuzzing runs continuously for every parser; a crash found by fuzzing is a
+See `SECURITY.md`. CI fuzzes every target of `fuzz/` for a minute on each
+push and for 12 minutes every night; a crash found by fuzzing is a
 security bug until triaged otherwise.
 
 ## 11. Certificate and secret lifecycle (Proposed; nothing implemented)

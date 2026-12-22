@@ -96,38 +96,38 @@ jobs:
       - name: journal crash points
         run: |
           echo "journal crash points: seeds 0.. (fixed by the harness), 100000 points"
-          NEROFS_CRASH_POINTS=100000 cargo test --release --locked -p nerofs-journal crash_points_never_lose_acknowledged_records -- --nocapture
+          NEROFS_CRASH_POINTS=100000 bash scripts/run-tests.sh 1 --release --locked -p nerofs-journal crash_points_never_lose_acknowledged_records -- --nocapture
       - name: journal SIGKILL loop
         if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         run: |
           echo "journal SIGKILL loop: seed fixed by the harness, 5000 kills"
-          NEROFS_KILL_ITERS=5000 cargo test --release --locked -p nerofs-journal sigkill_never_loses_acknowledged_records -- --nocapture
+          NEROFS_KILL_ITERS=5000 bash scripts/run-tests.sh 1 --release --locked -p nerofs-journal sigkill_never_loses_acknowledged_records -- --nocapture
       - name: metadata replay SIGKILL loop
         if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         run: |
           echo "metadata replay loop: seed fixed by the harness, 1000 kills"
-          NEROFS_REPLAY_ITERS=1000 cargo test --release --locked -p nerofs-metadata --test crash_replay sigkill_then_replay -- --nocapture
+          NEROFS_REPLAY_ITERS=1000 bash scripts/run-tests.sh 1 --release --locked -p nerofs-metadata --test crash_replay sigkill_then_replay -- --nocapture
       - name: VFS crash sweep
         if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         env:
           SEED: ${{ steps.seed.outputs.seed }}
         run: |
           echo "vfs crash sweep: seed $SEED, 100000 points, floor 1000 crash points per record variant"
-          NEROFS_VFS_CRASH_SEED="$SEED" NEROFS_VFS_CRASH_POINTS=100000 NEROFS_VFS_CRASH_MIN_PER_KIND=1000 cargo test --release --locked -p nerofs-vfs crash_random_workload -- --nocapture
+          NEROFS_VFS_CRASH_SEED="$SEED" NEROFS_VFS_CRASH_POINTS=100000 NEROFS_VFS_CRASH_MIN_PER_KIND=1000 bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs crash_random_workload -- --nocapture
       - name: VFS property test
         if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         env:
           SEED: ${{ steps.seed.outputs.seed }}
         run: |
           echo "vfs property test: seed $SEED, 100000 sequences"
-          NEROFS_VFS_PROPTEST_SEED="$SEED" NEROFS_VFS_PROPTEST_CASES=100000 cargo test --release --locked -p nerofs-vfs vfs_agrees_with_the_model -- --nocapture
+          NEROFS_VFS_PROPTEST_SEED="$SEED" NEROFS_VFS_PROPTEST_CASES=100000 bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs vfs_agrees_with_the_model -- --nocapture
       - name: VFS SIGKILL loop
         if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         env:
           SEED: ${{ steps.seed.outputs.seed }}
         run: |
           echo "vfs sigkill loop: seed $SEED, 1000 kills"
-          NEROFS_VFS_KILL_SEED="$SEED" NEROFS_VFS_KILL_ITERS=1000 cargo test --release --locked -p nerofs-vfs sigkill_then_recover -- --nocapture
+          NEROFS_VFS_KILL_SEED="$SEED" NEROFS_VFS_KILL_ITERS=1000 bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs sigkill_then_recover -- --nocapture
 
   object-harnesses:
     name: object data plane harnesses
@@ -164,41 +164,44 @@ jobs:
         env:
           NEROFS_GC_CRASH_SEED: ${{ steps.seed.outputs.seed }}
           NEROFS_GC_CRASH_SEEDS: 1000
-        run: cargo test --release --locked -p nerofs-vfs --lib gc_crash_at_every_io_call -- --nocapture
+        run: bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs --lib gc_crash_at_every_io_call -- --nocapture
       - name: drain crash sweep
         if: ${{ !cancelled() }}
         env:
           NEROFS_DRAIN_CRASH_SEED: ${{ steps.seed.outputs.seed }}
           NEROFS_DRAIN_CRASH_SEEDS: 1000
-        run: cargo test --release --locked -p nerofs-vfs --lib drain_crash_at_every_io_call -- --nocapture
+        run: bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs --lib drain_crash_at_every_io_call -- --nocapture
       - name: object model crash sweep, short sequences
         if: ${{ !cancelled() }}
         env:
           NEROFS_OBJ_MODEL_CRASH_SEED: ${{ steps.seed.outputs.seed }}
           NEROFS_OBJ_MODEL_CRASH_POINTS: 100000
-        run: cargo test --release --locked -p nerofs-vfs --lib object_model_crash_sweep -- --nocapture
+        run: bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs --lib object_model_crash_sweep -- --nocapture
       - name: object model crash sweep, long sequences
         if: ${{ !cancelled() }}
         env:
           NEROFS_OBJ_MODEL_CRASH_SEED: ${{ steps.seed.outputs.seed }}
           NEROFS_OBJ_MODEL_CRASH_POINTS: 20000
           NEROFS_OBJ_MODEL_CRASH_OPS: 300
-        run: cargo test --release --locked -p nerofs-vfs --lib object_model_crash_sweep -- --nocapture
-      - name: object and encrypted model sequences (seeds fixed by the harness)
+        run: bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs --lib object_model_crash_sweep -- --nocapture
+      - name: object and encrypted model sequences
         if: ${{ !cancelled() }}
         env:
+          NEROFS_OBJ_PROPTEST_SEED: ${{ steps.seed.outputs.seed }}
           NEROFS_OBJ_PROPTEST_CASES: 50000
+          NEROFS_VFS_ENC_PROPTEST_SEED: ${{ steps.seed.outputs.seed }}
+          NEROFS_VFS_ENC_CRASH_SEED: ${{ steps.seed.outputs.seed }}
           NEROFS_VFS_ENC_PROPTEST_CASES: 50000
           NEROFS_VFS_ENC_CRASH_SEEDS: 20000
-        run: cargo test --release --locked -p nerofs-vfs --lib v2_ -- --nocapture
+        run: bash scripts/run-tests.sh 5 --release --locked -p nerofs-vfs --lib v2_ -- --nocapture
       - name: remote faults and GC crash points (T-C5, T-C1, T-P5)
         if: ${{ !cancelled() }}
-        run: cargo test --release --locked -p nerofs-vfs --lib -- vfs::tests::gc vfs::tests::remote --nocapture
+        run: bash scripts/run-tests.sh 14 --release --locked -p nerofs-vfs --lib -- vfs::tests::gc vfs::tests::remote --nocapture
       - name: GC SIGKILL campaign
         if: ${{ !cancelled() }}
         env:
           NEROFS_GC_SIGKILL_CYCLES: 2000
-        run: cargo test --release --locked -p nerofs-vfs --test gc_sigkill -- --ignored --nocapture --exact gc_sigkill_1000_cycles_on_ext4
+        run: bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs --test gc_sigkill -- --ignored --nocapture --exact gc_sigkill_1000_cycles_on_ext4
 
   fuzz:
     name: fuzz (all targets)

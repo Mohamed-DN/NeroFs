@@ -62,7 +62,7 @@ the owner.
 | Dependencies | `cargo deny check` (licenses, bans, advisories, sources) | denied license (GPL-2.0-only, CDDL, SSPL, BUSL, unknown), banned crate, known vulnerability, unknown registry |
 | Headers | `scripts/check-headers` | a Rust, shell or Python source file, or a workflow, without the SPDX + copyright (+ Plugin Exception for AGPL files) header |
 | Unsafe inventory | `scripts/check-unsafe` | an `unsafe` block outside the modules listed in `SECURITY_ARCHITECTURE.md` or without `// SAFETY:` |
-| Secrets | gitleaks | any finding not in the reviewed allow-list |
+| Secrets | gitleaks, whole history | any finding not in `.gitleaksignore` |
 | DCO | sign-off check on pull requests | a commit without `Signed-off-by` |
 | Docs | Markdown link check | a broken relative link |
 

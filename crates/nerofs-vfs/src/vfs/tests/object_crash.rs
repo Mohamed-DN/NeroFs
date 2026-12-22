@@ -23,6 +23,7 @@
 //!
 //! Each sweep checks that its crashes really landed where it claims, and prints the histogram.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -293,6 +294,10 @@ impl ObjStack {
     fn crash_during_recovery(&mut self, death: Death, rng: &mut SeededRng) {
         self.cd.arm(1 + below(rng, 12), None);
         drop(self.open());
+        // A recovery with fewer calls than that ran to its end: count only the real interruptions.
+        if self.cd.fired_at().is_some() {
+            RECOVERY_CRASHES.set(RECOVERY_CRASHES.get() + 1);
+        }
         self.crash(death, rng);
     }
 
@@ -302,6 +307,17 @@ impl ObjStack {
             self.packs.delete_pack_raw(id).unwrap();
         }
     }
+}
+
+thread_local! {
+    /// Crashes that landed inside a recovery, for the test on this thread.
+    static RECOVERY_CRASHES: Cell<u64> = const { Cell::new(0) };
+}
+
+fn recovery_crashes() -> u64 {
+    let n = RECOVERY_CRASHES.get();
+    assert!(n > 0, "no crash landed inside a recovery");
+    n
 }
 
 fn below(rng: &mut SeededRng, n: u64) -> u64 {
@@ -561,9 +577,7 @@ fn gc_point(
     let mut rng = SeededRng::new(seed ^ (n << 20));
     s.crash(death, &mut rng);
     if lose_packs {
-        if gc_drains(seed) {
-            assert_remote_serves(&s, &files, &GC_REMOTE_ACKED, &ctx);
-        }
+        assert_remote_serves(&s, &files, &GC_REMOTE_ACKED, &ctx);
         return Some(at);
     }
     if n.is_multiple_of(3) {
@@ -580,11 +594,8 @@ fn gc_crash_at_every_io_call() {
     let mut landed = Landed::default();
     for seed in base..base + seeds {
         for encrypted in [false, true] {
-            for (death, lose_packs) in DEATHS
-                .map(|d| (d, false))
-                .into_iter()
-                .chain([(Death::Power, true)])
-            {
+            let lost = gc_drains(seed).then_some((Death::Power, true));
+            for (death, lose_packs) in DEATHS.map(|d| (d, false)).into_iter().chain(lost) {
                 let mut n = 1;
                 while let Some(at) = gc_point(seed, encrypted, n, death, lose_packs) {
                     landed.add(at);
@@ -605,8 +616,9 @@ fn gc_crash_at_every_io_call() {
         "remote_delete",
     ]);
     println!(
-        "gc crash sweep: {} crashes inside run_gc, {:?}",
+        "gc crash sweep: {} crashes inside run_gc, {} inside the recovery after one, {:?}",
         landed.total(),
+        recovery_crashes(),
         landed.0
     );
 }
@@ -700,8 +712,9 @@ fn drain_crash_at_every_io_call() {
         "remote_put",
     ]);
     println!(
-        "drain crash sweep: {} crashes inside drain_remote, {:?}",
+        "drain crash sweep: {} crashes inside drain_remote, {} inside the recovery after one, {:?}",
         landed.total(),
+        recovery_crashes(),
         landed.0
     );
 }
@@ -872,8 +885,9 @@ fn object_model_crash_sweep() {
         ]);
     }
     println!(
-        "object model crash sweep: {} crashes in {points} sequences of {ops} operations, {:?}",
+        "object model crash sweep: {} crashes in {points} sequences of {ops} operations, {} inside the recovery after one, {:?}",
         landed.total(),
+        recovery_crashes(),
         landed.0
     );
 }

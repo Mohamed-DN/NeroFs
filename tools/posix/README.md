@@ -14,8 +14,8 @@ client against `nerofs-server`, and gives **every** failed check a cause. Runs e
 - The **control** separates a limit of NFSv3 or of the Linux client from a fault of NeroFS: the same
   check, failing with the same answer on the kernel's own server, is not ours.
 - The **supported** variant exists because NeroFS refuses NFSv3 `MKNOD` (R-MB2-17). One refused
-  `mkfifo` makes the later checks on that name fail too, and a real bug could hide among them. In `supported` nothing depends on such a node, and a
-  refusal explains nothing.
+  `mkfifo` makes the later checks on that name fail too, and a real bug could hide among them. In `supported` nothing depends on such a node, and a refusal
+  explains nothing.
 
 `classify.py` names the cause of each failure (`control`, `refused`, `cascade`,
 `indirect`, `known`; see its header) and exits

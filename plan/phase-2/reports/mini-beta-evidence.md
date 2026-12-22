@@ -79,6 +79,8 @@ Run as `root` against a lab-only `root_squash = false` export (`Files=238, Tests
   2. RFC 1813 32-bit unsigned `nfstime3.seconds` cap (`4294967295` vs `4294967296` in `utimensat/09.t`).
   3. Linux NFSv3 client silly-rename keeping `nlink = 1` on open-unlinked files (`unlink/14.t`).
 
+**Update, 2026-12-22:** every failure, not a sample, now has a cause, with the kernel NFS server as a control: `test-evidence.md`.
+
 *(A preliminary non-root run under `root_squash = true` recorded 6,202 failures due to expected `EPERM` on multi-user `chown`/`chmod`/`rename` tests.)*
 
 ---

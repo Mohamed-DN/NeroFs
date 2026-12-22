@@ -399,8 +399,6 @@ fn gc_sigkill_smoke() {
 #[ignore = "SIGKILL campaign (1,000 kills inside GC); nightly CI and the lab VM's ext4 disks"]
 fn gc_sigkill_1000_cycles_on_ext4() {
     let cycles: u64 = std::env::var("NEROFS_GC_SIGKILL_CYCLES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1000);
+        .map_or(1000, |s| s.parse().expect("NEROFS_GC_SIGKILL_CYCLES"));
     campaign(cycles);
 }
