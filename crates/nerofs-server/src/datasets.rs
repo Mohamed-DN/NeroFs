@@ -80,6 +80,9 @@ pub const DATASET_ID_FILE: &str = "dataset-id";
 /// File in `data_dir` naming the dataset its files belong to.
 pub(crate) const DATA_OWNER_FILE: &str = ".nerofs-dataset";
 
+/// Second line of [`DATA_OWNER_FILE`] in the data directory of an object-mode dataset.
+const OBJECT_OWNER_LINE: &str = "object";
+
 /// File in `metadata_dir` that says [`DATA_OWNER_FILE`] was written: from then on a data directory
 /// without it is the wrong one, for example the empty mount point of a disk that is not mounted.
 pub(crate) const DATA_MARKED_FILE: &str = "data-dir-marked";
@@ -174,7 +177,9 @@ fn has_entry(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<bool> {
 ///
 /// A directory that holds data is refused while the dataset has neither metadata nor journal: a new
 /// dataset would write over that data.
-fn check_data_owner(cfg: &DatasetConfig, id: DatasetId) -> Result<()> {
+///
+/// `id` is `None` if the dataset has no id yet.
+fn check_data_owner(cfg: &DatasetConfig, id: Option<DatasetId>) -> Result<()> {
     let dir = &cfg.data_dir;
     if !exists(&cfg.metadata_dir.join(redb_engine::FILE_NAME))?
         && !has_entry(&cfg.journal_dir, |n| n.ends_with(SEGMENT_SUFFIX))?
@@ -204,7 +209,20 @@ fn check_data_owner(cfg: &DatasetConfig, id: DatasetId) -> Result<()> {
         return Ok(());
     }
     let owner = read_private_file(&path, 128)?;
-    if DatasetId::from_str(owner.trim()).ok() != Some(id) {
+    let mut lines = owner.lines();
+    let named = lines
+        .next()
+        .and_then(|l| DatasetId::from_str(l.trim()).ok());
+    if cfg.mode != DataMode::Object && lines.next() == Some(OBJECT_OWNER_LINE) {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!(
+                "{} holds the data of a dataset created with mode = \"object\"; the mode cannot be changed",
+                dir.display()
+            ),
+        ));
+    }
+    if named.is_none() || named != id {
         return Err(Error::new(
             ErrorKind::InvalidConfig,
             format!(
@@ -247,10 +265,33 @@ fn check_data_present(cfg: &DatasetConfig, engine: &RealEngine) -> Result<()> {
     }
 }
 
+/// As [`check_data_present`] for an object-mode dataset: its manifests name chunks, so there was a
+/// pack. After a loss of all local packs the administrator puts [`DATA_OWNER_FILE`] there.
+fn check_packs_present(cfg: &DatasetConfig, engine: &RealEngine) -> Result<()> {
+    if exists(&cfg.data_dir.join(DATA_OWNER_FILE))?
+        || has_entry(&cfg.data_dir, |n| n.ends_with(PACK_SUFFIX))?
+        || !has_manifest(engine)?
+    {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::InvalidConfig,
+        format!(
+            "{} is empty, but the dataset has files: is its disk mounted?",
+            cfg.data_dir.display()
+        ),
+    ))
+}
+
 /// Names dataset `id` as the owner of its data directory, then notes in the metadata directory that
 /// this was done. A full or read-only disk is only logged, so that a damaged dataset can still be
 /// inspected; the next start tries again.
 fn record_data_owner(cfg: &DatasetConfig, id: DatasetId) {
+    let text = if cfg.mode == DataMode::Object {
+        format!("{id}\n{OBJECT_OWNER_LINE}\n")
+    } else {
+        format!("{id}\n")
+    };
     for path in [
         cfg.data_dir.join(DATA_OWNER_FILE),
         cfg.metadata_dir.join(DATA_MARKED_FILE),
@@ -258,7 +299,7 @@ fn record_data_owner(cfg: &DatasetConfig, id: DatasetId) {
         let done = exists(&path).and_then(|there| {
             if !there {
                 remove_stale_temp_files(&path);
-                create_private_file(&path, format!("{id}\n").as_bytes())?;
+                create_private_file(&path, text.as_bytes())?;
             }
             Ok(())
         });
@@ -393,7 +434,7 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
                         )
                     })?;
                     if d.data_dir.is_dir() && d.journal_dir.is_dir() {
-                        check_data_owner(d, id).map_err(|e| with_dataset(&d.name, e))?;
+                        check_data_owner(d, Some(id)).map_err(|e| with_dataset(&d.name, e))?;
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -472,15 +513,20 @@ fn check_not_partial(cfg: &DatasetConfig) -> Result<()> {
     Ok(())
 }
 
-/// Refuses to open the data of an object-mode dataset as a native one when the file that names the
-/// data plane is lost.
-fn check_not_object(cfg: &DatasetConfig, engine: &RealEngine) -> Result<()> {
-    let manifests = engine.read()?.range(
+/// Whether the metadata describes files of the object data plane.
+fn has_manifest(engine: &RealEngine) -> Result<bool> {
+    let first = engine.read()?.range(
         Bound::Included(&[PREFIX_MANIFEST]),
         Bound::Excluded(&[PREFIX_MANIFEST + 1]),
         1,
     )?;
-    if manifests.is_empty() && !has_entry(&cfg.data_dir, |n| n.ends_with(PACK_SUFFIX))? {
+    Ok(!first.is_empty())
+}
+
+/// Refuses to open the data of an object-mode dataset as a native one when the file that names the
+/// data plane is lost.
+fn check_not_object(cfg: &DatasetConfig, engine: &RealEngine) -> Result<()> {
+    if !has_manifest(engine)? && !has_entry(&cfg.data_dir, |n| n.ends_with(PACK_SUFFIX))? {
         return Ok(());
     }
     Err(Error::new(
@@ -548,23 +594,43 @@ impl OpenDataset {
             private_dir(dir)?;
             check_private_dir(dir)?;
         }
-        let id = load_or_create_dataset_id(&cfg.metadata_dir.join(DATASET_ID_FILE))?;
+        let object = cfg.mode == DataMode::Object;
+        let id_path = cfg.metadata_dir.join(DATASET_ID_FILE);
+        let found = if object && !exists(&id_path)? {
+            None
+        } else {
+            Some(load_or_create_dataset_id(&id_path)?)
+        };
         let data_lock = lock_data_dir(&cfg.data_dir)?;
-        check_data_owner(cfg, id)?;
+        check_data_owner(cfg, found)?;
         let keys = Arc::new(load_or_create_keys(
             &cfg.metadata_dir.join(KEY_FILE_NAME),
             &mut OsRng,
         )?);
         let engine = Arc::new(redb_engine::open(&cfg.metadata_dir)?);
         let fresh = is_fresh(&engine, &cfg.journal_dir)?;
-        let object = cfg.mode == DataMode::Object;
-        if object && fresh {
+        if fresh {
             check_not_partial(cfg)?;
         }
+        if !object {
+            storage::refuse_object_files(&cfg.metadata_dir)?;
+        }
+        let id = match found {
+            Some(id) if !(object && fresh) => id,
+            _ if object && fresh => storage::begin_first_start(&cfg.metadata_dir, &id_path, found)?,
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::InvalidConfig,
+                    format!("{} is missing: restore metadata_dir", id_path.display()),
+                ));
+            }
+        };
         storage::pin_data_plane(&cfg.metadata_dir, object, fresh)?;
         if !object {
             check_not_object(cfg, &engine)?;
             check_data_present(cfg, &engine)?;
+        } else if !fresh {
+            check_packs_present(cfg, &engine)?;
         }
         let options = VfsOptions {
             root_uid: cfg.root_uid,
@@ -606,6 +672,9 @@ impl OpenDataset {
         };
         // Only now: the metadata and the journal have confirmed the id.
         record_data_owner(cfg, id);
+        if object {
+            storage::end_first_start(&cfg.metadata_dir)?;
+        }
         tracing::info!(
             dataset = %cfg.name,
             id = %id,

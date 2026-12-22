@@ -42,6 +42,8 @@ const LSN_KEY: &str = "applied_lsn";
 const FORMAT_KEY: &str = "format";
 /// File name of the database inside the metadata directory.
 pub const FILE_NAME: &str = "metadata.redb";
+/// The database while it is being created.
+const NEW_FILE_NAME: &str = "metadata.redb.new";
 
 /// Format of the redb engine layout (two tables, keys above).
 pub const REDB_FORMAT: FormatSupport = FormatSupport {
@@ -183,6 +185,7 @@ pub fn open_with_options(dir: &Path, options: &RedbOptions) -> Result<BatchEngin
 
 fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
     let path = dir.join(FILE_NAME);
+    create_whole(dir, &path)?;
     // A plain redb open trusts a cleanly closed file and may panic on one altered outside redb;
     // the workspace profiles unwind (no panic=abort), so a panic becomes a Corrupt error.
     let opened = catch_unwind(AssertUnwindSafe(|| {
@@ -216,6 +219,35 @@ fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
         #[cfg(test)]
         fail_next_commit: AtomicBool::new(false),
     })
+}
+
+/// Creates the database at `path` if there is none, under another name first: a crash in the middle
+/// must not leave a file that cannot be opened.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "this module is the I/O seam of the engine (B-P2-04)"
+)]
+fn create_whole(dir: &Path, path: &Path) -> Result<()> {
+    let io = |e: std::io::Error| {
+        Error::new(ErrorKind::Io, "cannot create the metadata file").with_source(e)
+    };
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Ok(());
+    }
+    let new = dir.join(NEW_FILE_NAME);
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+        _ => {}
+    }
+    check_or_init_format(&Database::create(&new).map_err(map)?)?;
+    std::fs::File::open(&new)
+        .and_then(|f| f.sync_all())
+        .map_err(io)?;
+    std::fs::rename(&new, path).map_err(io)?;
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(io)
 }
 
 fn check_or_init_format(db: &Database) -> Result<FormatStamp> {
@@ -616,5 +648,14 @@ mod tests {
         let e = open_with_options(d.path(), &strict).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
         let _ = open(d.path());
+    }
+
+    #[test]
+    fn a_creation_that_a_crash_interrupted_is_repeated() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(super::NEW_FILE_NAME), b"half a file").unwrap();
+        drop(open(dir.path()).unwrap());
+        assert!(!dir.path().join(super::NEW_FILE_NAME).exists());
+        drop(open(dir.path()).unwrap());
     }
 }

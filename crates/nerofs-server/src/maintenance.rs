@@ -137,15 +137,7 @@ impl Maintenance {
         let thread = std::thread::Builder::new()
             .name("nerofs-maint".to_owned())
             .spawn(move || {
-                // Say it when it happens, not at shutdown: without this thread nothing is uploaded
-                // or collected any more.
-                let work = AssertUnwindSafe(|| run(&name, &vfs, schedule, &theirs));
-                if std::panic::catch_unwind(work).is_err() {
-                    tracing::error!(
-                        dataset = %name,
-                        "background work has panicked and stopped; restart the server"
-                    );
-                }
+                run(&name, &vfs, schedule, &theirs);
             })
             .map_err(|e| {
                 Error::new(ErrorKind::Io, "cannot start the maintenance thread").with_source(e)
@@ -242,6 +234,17 @@ fn collect(dataset: &str, vfs: &ObjectVfs, grace: Duration) -> Result<()> {
     Ok(())
 }
 
+/// Runs one attempt of a task. A panic in it is a failure like others: the thread goes on. If a lock
+/// that writers need was held, the dataset fails at the next change and says so.
+fn attempt<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        Err(Error::new(
+            ErrorKind::Io,
+            "a defect in the server ended this attempt (panic, see above)",
+        ))
+    })
+}
+
 fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
     let start = Instant::now();
     let mut upload = schedule
@@ -292,7 +295,7 @@ fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
                 t.finish(dataset, Ok(()));
             } else {
                 let pause = || gc.as_ref().is_some_and(|gc| gc_wanted(gc, last_gc));
-                match drain(dataset, vfs, signal, &pause) {
+                match attempt(|| drain(dataset, vfs, signal, &pause)) {
                     // Still due: it goes on after the collection.
                     Ok(Drained::Paused) => {}
                     Ok(Drained::Complete(idle)) => {
@@ -306,7 +309,7 @@ fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
         if let Some(t) = &mut gc
             && gc_wanted(t, last_gc)
         {
-            let result = collect(dataset, vfs, schedule.gc_grace);
+            let result = attempt(|| collect(dataset, vfs, schedule.gc_grace));
             last_gc = Instant::now();
             t.finish(dataset, result);
         }
@@ -316,6 +319,14 @@ fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_is_a_failed_attempt() {
+        #[expect(clippy::panic, reason = "a defect")]
+        let e = attempt::<()>(|| panic!("defect")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert_eq!(attempt(|| Ok(1)).unwrap(), 1);
+    }
 
     #[test]
     fn a_failing_task_backs_off_and_recovers() {

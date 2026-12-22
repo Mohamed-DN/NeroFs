@@ -52,7 +52,8 @@ pub(crate) const KEYSTORE_DIR: &str = "keystore";
 const KEYSTORE_FILE: &str = "keystore.nfks";
 /// In `metadata_dir` while the first keys of the dataset it names are being created. Only then may a
 /// wrapping key be destroyed: it was made by that attempt and protects nothing.
-const CREATING_KEYS_FILE: &str = "creating-keys";
+/// Names the dataset id whose first start has begun and has not ended.
+const FIRST_START_FILE: &str = "first-start";
 const ROOT_DOMAIN_FILE: &str = "root-domain-id";
 const OBJECT_MARK: &str = "object\n";
 
@@ -80,22 +81,45 @@ fn context(who: &str, e: Error) -> Error {
     Error::new(e.kind(), format!("{who}: {}", e.message())).with_source(e)
 }
 
+/// Checks the directories above the secret `path`: whoever can write to one of them can put
+/// another file in its place. A directory such as `/tmp`, where only the owner of an entry can
+/// replace it (sticky bit), may be further up.
+fn check_secret_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let euid = rustix::process::geteuid().as_raw();
+    let dir = match path.parent() {
+        Some(p) if p.as_os_str().is_empty() => Path::new("."),
+        Some(p) => p,
+        None => Path::new("/"),
+    };
+    let real = dir
+        .canonicalize()
+        .map_err(|e| io("cannot inspect", dir, e))?;
+    for (i, d) in real.ancestors().enumerate() {
+        let md = std::fs::metadata(d).map_err(|e| io("cannot inspect", d, e))?;
+        let sticky = i > 0 && md.mode() & 0o1000 != 0;
+        if (md.uid() != 0 && md.uid() != euid) || (md.mode() & 0o022 != 0 && !sticky) {
+            return Err(invalid(format!(
+                "{}: the directory of a secret, here {}, must belong to root or the server's user and not be writable by group or others",
+                path.display(),
+                d.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Reads a secret file. It must be a regular file (not a symlink) that only the server's user or
 /// root can have written and that others cannot read: owned by the server's user with no group or
 /// other permissions, or owned by root and at most readable by a group (`root:nerofs 0640`). Its
-/// directory must not be writable by group or others.
+/// directories must pass [`check_secret_dir`].
 pub(crate) fn read_secret_file(path: &Path) -> Result<Zeroizing<String>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let refuse = |why: &str| Err(invalid(format!("{}: {why}", path.display())));
     let euid = rustix::process::geteuid().as_raw();
-    let dir = path.parent().unwrap_or_else(|| Path::new("/"));
-    let dir_md = std::fs::metadata(dir).map_err(|e| io("cannot inspect", dir, e))?;
-    if (dir_md.uid() != 0 && dir_md.uid() != euid) || dir_md.mode() & 0o022 != 0 {
-        return refuse(
-            "the directory of a secret must belong to root or the server's user and not be writable by group or others",
-        );
-    }
+    check_secret_dir(path)?;
     // NONBLOCK: opening a named pipe must fail the check below, not wait for a writer.
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = std::fs::OpenOptions::new()
@@ -106,6 +130,9 @@ pub(crate) fn read_secret_file(path: &Path) -> Result<Zeroizing<String>> {
     let md = file.metadata().map_err(|e| io("cannot inspect", path, e))?;
     if !md.is_file() {
         return refuse("a secret must be a regular file");
+    }
+    if md.nlink() > 1 {
+        return refuse("a secret must not have a second name (hard link): remove the other one");
     }
     let allowed = if md.uid() == 0 {
         0o740
@@ -136,8 +163,10 @@ pub(crate) fn read_secret_file(path: &Path) -> Result<Zeroizing<String>> {
 ///
 /// # Errors
 ///
-/// `AlreadyExists` if the file exists; `Io` if it cannot be written.
+/// `InvalidConfig` if others can write to its directory; `AlreadyExists` if the file exists; `Io`
+/// if it cannot be written.
 pub fn generate_kek_file(path: &Path) -> Result<()> {
+    check_secret_dir(path)?;
     let mut raw = Zeroizing::new([0u8; KEY_LEN]);
     OsRng.fill_bytes(&mut raw[..])?;
     let mut text = Zeroizing::new(String::with_capacity(2 * KEY_LEN + 1));
@@ -183,11 +212,26 @@ fn parse_kek(path: &Path) -> Result<SecretKey> {
     Ok(SecretKey::from_bytes(*raw))
 }
 
-/// Reads a file of CA certificates. It is not secret, so only its size is limited.
+/// Reads a file of CA certificates. It is not secret, so only its type and size are checked.
 fn read_ca(path: &Path) -> Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // NONBLOCK: as for a secret file.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)
+        .map_err(|e| io("cannot open", path, e))?;
+    let md = file.metadata().map_err(|e| io("cannot inspect", path, e))?;
+    if !md.is_file() || md.len() > MAX_CA_BYTES {
+        return Err(invalid(format!(
+            "{}: a CA file must be a regular file of at most 1 MiB",
+            path.display()
+        )));
+    }
     let mut pem = Vec::new();
-    File::open(path)
-        .and_then(|f| f.take(MAX_CA_BYTES).read_to_end(&mut pem))
+    file.take(MAX_CA_BYTES)
+        .read_to_end(&mut pem)
         .map_err(|e| io("cannot read", path, e))?;
     Ok(pem)
 }
@@ -527,29 +571,81 @@ fn lost_keys(path: &Path) -> Error {
     ))
 }
 
-/// Prepares the holder for the first keys of dataset `id`, and notes that they are being created.
-fn begin_keys(creating: &Path, id: DatasetId, holder: &dyn KeyHolder) -> Result<()> {
-    let mark = format!("{id}\n");
-    let ours = exists(creating)? && read_private_file(creating, 128)? == mark;
-    let there = holder.wek_exists(id, WekEpoch::INITIAL)?;
-    if ours {
-        if there {
-            holder.destroy_wek(id, WekEpoch::INITIAL)?;
+/// Gives a dataset that never held anything its id, and notes that its first start has begun.
+/// `found` is the id in `metadata_dir`, if there is one.
+///
+/// Keys, uploaded objects and backups belong to an id. Metadata that looks new may still be a copy
+/// or a part of a dataset in use, so an id that is already there is not used again:
+///
+/// - Without the note of a first start it belongs to a dataset whose metadata is lost or not
+///   restored yet. That is refused.
+/// - With the note, that start was interrupted, or this is a copy made during it and the dataset has
+///   gone on elsewhere. This one gets a new id, and what the old one had here is set aside.
+pub(crate) fn begin_first_start(
+    metadata_dir: &Path,
+    id_file: &Path,
+    found: Option<DatasetId>,
+) -> Result<DatasetId> {
+    let note = metadata_dir.join(FIRST_START_FILE);
+    let keystore = metadata_dir.join(KEYSTORE_DIR);
+    let in_use = |path: &Path| {
+        invalid(format!(
+            "the dataset has neither metadata nor a journal, but {} says that it was in use: restore \
+             metadata_dir, journal_dir and data_dir from one backup, or use new directories for a \
+             new dataset",
+            path.display()
+        ))
+    };
+    if let Some(old) = found {
+        if !exists(&note)? || read_private_file(&note, 128)?.trim() != old.to_string() {
+            return Err(in_use(id_file));
         }
-        return Ok(());
+        if exists(&keystore)? {
+            let aside = metadata_dir.join(format!("{KEYSTORE_DIR}.unused-{old}"));
+            std::fs::rename(&keystore, &aside).map_err(|e| io("cannot rename", &keystore, e))?;
+        }
+        remove_durably(id_file)?;
+        tracing::warn!(
+            old_id = %old,
+            "an interrupted first start is repeated with a new dataset id; keys made for the old one were not deleted"
+        );
+    } else if exists(&keystore)? {
+        return Err(in_use(&keystore));
     }
-    if there {
-        return Err(invalid(format!(
-            "the key holder already has a key for dataset {id}, but the dataset has no metadata and no keystore. If it is being restored, restore all of its directories first; the key was not touched. For a new, empty dataset delete the file dataset-id in metadata_dir"
-        )));
+    let id = DatasetId::random(&mut OsRng)?;
+    remove_durably(&note)?;
+    for path in [&note, id_file] {
+        if create_private_file(path, format!("{id}\n").as_bytes())? != Created::Yes {
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!("{}: created by someone else just now", path.display()),
+            ));
+        }
     }
-    remove_mark(creating)?;
-    create_private_file(creating, mark.as_bytes())?;
+    Ok(id)
+}
+
+/// The dataset is open: from now on its id is in use.
+pub(crate) fn end_first_start(metadata_dir: &Path) -> Result<()> {
+    remove_durably(&metadata_dir.join(FIRST_START_FILE))
+}
+
+/// Refuses `mode = "native"` when a file is there that only object-mode datasets have.
+pub(crate) fn refuse_object_files(metadata_dir: &Path) -> Result<()> {
+    for name in [KEYSTORE_DIR, REMOTE_TARGET_FILE, FIRST_START_FILE] {
+        let path = metadata_dir.join(name);
+        if exists(&path)? {
+            return Err(invalid(format!(
+                "{} shows that the dataset was created with mode = \"object\"; the mode cannot be changed",
+                path.display()
+            )));
+        }
+    }
     Ok(())
 }
 
-/// Removes a marker file durably.
-fn remove_mark(path: &Path) -> Result<()> {
+/// Removes a file, if it is there, durably.
+fn remove_durably(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -561,12 +657,11 @@ fn remove_mark(path: &Path) -> Result<()> {
         .map_err(|e| io("cannot sync", dir, e))
 }
 
-/// Loads the keys of an encrypted dataset; for a `fresh` one, creates them first.
+/// Loads the keys of an encrypted dataset; for a `fresh` one, creates them first. For a dataset that
+/// has data, a missing key is an error and nothing is created.
 ///
-/// Every step can be repeated after a crash, because nothing is encrypted before all of them are
-/// done. For a dataset that has data, a missing key is an error and nothing is created. A dataset
-/// can also look new because only part of it was restored; a wrapping key that this function did
-/// not make itself is therefore never replaced.
+/// A fresh dataset has an id that nothing used before ([`identify`]), so its keys cannot be in the
+/// way of others. No key is ever destroyed or replaced here.
 pub(crate) fn open_crypto(
     metadata_dir: &Path,
     id: DatasetId,
@@ -575,22 +670,23 @@ pub(crate) fn open_crypto(
 ) -> Result<Arc<DatasetCrypto>> {
     let dir = metadata_dir.join(KEYSTORE_DIR);
     let file = dir.join(KEYSTORE_FILE);
-    if !exists(&file)? && !fresh {
+    if !fresh && !exists(&file)? {
         return Err(lost_keys(&file));
     }
-    let creating = metadata_dir.join(CREATING_KEYS_FILE);
     private_dir(&dir)?;
     let domain = root_domain(&dir, fresh)?;
-    let mut store = if exists(&file)? {
-        FlatKeyStore::open(id, &dir, holder)?
-    } else {
-        begin_keys(&creating, id, holder)?;
-        FlatKeyStore::init(id, holder, &dir, &mut OsRng)?
-    };
-    if fresh && !store.has_live_domain(domain) {
+    let store = if fresh {
+        if holder.wek_exists(id, WekEpoch::INITIAL)? {
+            return Err(invalid(format!(
+                "the key holder already has a key for the new dataset {id}; the key was not touched"
+            )));
+        }
+        let mut store = FlatKeyStore::init(id, holder, &dir, &mut OsRng)?;
         store.create_domain(domain, holder, &mut OsRng)?;
-    }
-    remove_mark(&creating)?;
+        store
+    } else {
+        FlatKeyStore::open(id, &dir, holder)?
+    };
     let dataset_key = store.unwrap_dataset_key(holder)?;
     let domain_key = store.unwrap_domain_key(domain, holder)?;
     Ok(Arc::new(DatasetCrypto::new_single_domain(
@@ -764,8 +860,6 @@ mod s3 {
 mod tests {
     use super::*;
 
-    const ID: DatasetId = DatasetId::from_bytes([7; 16]);
-
     struct Dirs {
         root: tempfile::TempDir,
         holder: LocalSealedKeyHolder,
@@ -786,54 +880,75 @@ mod tests {
         fn metadata(&self) -> PathBuf {
             self.root.path().join("m")
         }
-
-        fn open(&self, fresh: bool) -> Result<Arc<DatasetCrypto>> {
-            open_crypto(&self.metadata(), ID, &self.holder, fresh)
-        }
     }
 
     #[test]
-    fn a_first_start_that_was_interrupted_is_repeated() {
-        let mark = format!("{ID}\n");
-        // Interrupted before and after the holder made the wrapping key.
-        for made in [false, true] {
-            let d = Dirs::new();
-            create_private_file(&d.metadata().join(CREATING_KEYS_FILE), mark.as_bytes()).unwrap();
-            if made {
-                d.holder
-                    .create_wek(ID, WekEpoch::INITIAL, &mut OsRng)
-                    .unwrap();
-            }
-            d.open(true).unwrap();
-            assert!(!exists(&d.metadata().join(CREATING_KEYS_FILE)).unwrap());
-            // Interrupted after the store was complete, and a normal start.
-            create_private_file(&d.metadata().join(CREATING_KEYS_FILE), mark.as_bytes()).unwrap();
-            d.open(true).unwrap();
-            d.open(false).unwrap();
-        }
-    }
-
-    #[test]
-    fn a_wrapping_key_of_another_attempt_is_never_replaced() {
+    fn an_interrupted_first_start_is_repeated_with_a_new_id() {
         let d = Dirs::new();
-        d.open(true).unwrap();
-        let keystore = d.metadata().join(KEYSTORE_DIR);
-        let saved = d.root.path().join("saved");
-        std::fs::rename(&keystore, &saved).unwrap();
-        // The marker of another dataset does not count either.
-        for foreign_mark in [false, true] {
-            if foreign_mark {
-                let other = format!("{}\n", DatasetId::from_bytes([8; 16]));
-                create_private_file(&d.metadata().join(CREATING_KEYS_FILE), other.as_bytes())
-                    .unwrap();
+        let id_file = d.metadata().join("dataset-id");
+        let begin = |found| begin_first_start(&d.metadata(), &id_file, found);
+        let mut ids = vec![begin(None).unwrap()];
+        for with_keys in [false, true, true] {
+            let old = *ids.last().unwrap();
+            if with_keys {
+                open_crypto(&d.metadata(), old, &d.holder, true).unwrap();
             }
-            for _ in 0..2 {
-                assert_eq!(d.open(true).unwrap_err().kind(), ErrorKind::InvalidConfig);
-            }
+            let new = begin(Some(old)).unwrap();
+            assert!(!ids.contains(&new));
+            assert!(!exists(&d.metadata().join(KEYSTORE_DIR)).unwrap());
+            // A copy of the interrupted attempt may be in use somewhere.
+            assert_eq!(
+                d.holder.wek_exists(old, WekEpoch::INITIAL).unwrap(),
+                with_keys
+            );
+            ids.push(new);
         }
-        std::fs::remove_dir_all(&keystore).unwrap();
-        std::fs::rename(&saved, &keystore).unwrap();
-        d.open(false).unwrap();
+        let last = *ids.last().unwrap();
+        assert_eq!(
+            read_private_file(&id_file, 128).unwrap().trim(),
+            last.to_string()
+        );
+        open_crypto(&d.metadata(), last, &d.holder, true).unwrap();
+        // Another id than the one that was started, a finished start, and keys without an id.
+        begin(Some(ids[0])).unwrap_err();
+        end_first_start(&d.metadata()).unwrap();
+        begin(Some(last)).unwrap_err();
+        begin(None).unwrap_err();
+        open_crypto(&d.metadata(), last, &d.holder, false).unwrap();
+    }
+
+    #[test]
+    fn only_a_plain_file_in_a_safe_directory_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        let p = |n: &str| root.path().join(n);
+        generate_kek_file(&p("kek")).unwrap();
+        parse_kek(&p("kek")).unwrap();
+        std::fs::hard_link(p("kek"), p("twin")).unwrap();
+        parse_kek(&p("kek")).unwrap_err();
+        std::fs::remove_file(p("twin")).unwrap();
+        // Others can replace the directory of the file.
+        private_dir(&p("open/closed")).unwrap();
+        generate_kek_file(&p("open/closed/kek")).unwrap();
+        let mode = |m| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p("open"), std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(0o777);
+        parse_kek(&p("open/closed/kek")).unwrap_err();
+        generate_kek_file(&p("open/kek")).unwrap_err();
+        mode(0o1777);
+        parse_kek(&p("open/closed/kek")).unwrap();
+        // A named pipe has no end.
+        let pipe = p("ca.pem");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &pipe,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR,
+            0,
+        )
+        .unwrap();
+        read_ca(&pipe).unwrap_err();
     }
 
     #[test]

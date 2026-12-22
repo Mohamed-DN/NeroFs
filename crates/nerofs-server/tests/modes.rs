@@ -1884,8 +1884,9 @@ fn refused(lab: &Lab, config: &Path) -> String {
 /// one: that would replace the key that opens the rest of the backup.
 #[test]
 fn a_partly_restored_encrypted_dataset_is_refused_and_keeps_its_key() {
-    let parts: [&[&str]; 3] = [
+    let parts: [&[&str]; 4] = [
         &["m/dataset-id"],
+        &["m/dataset-id", "m/keystore/keystore.nfks"],
         &["m/dataset-id", "m/data-dir-marked", "m/data-plane"],
         &["m/dataset-id", "d/.nerofs-dataset"],
     ];
@@ -1905,7 +1906,9 @@ fn a_partly_restored_encrypted_dataset_is_refused_and_keeps_its_key() {
             std::fs::set_permissions(lab.path(d), PermissionsExt::from_mode(0o700)).unwrap();
         }
         for file in part {
-            std::fs::copy(lab.path(&format!("backup-{file}")), lab.path(file)).unwrap();
+            let to = lab.path(file);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(lab.path(&format!("backup-{file}")), to).unwrap();
         }
         // Twice: the first attempt must not leave anything that the second one trusts.
         for _ in 0..2 {
@@ -1935,16 +1938,142 @@ fn an_object_dataset_never_opens_as_native_without_its_mark() {
     std::fs::create_dir_all(lab.path("j/lost+found")).unwrap();
     std::fs::set_permissions(lab.path("j"), PermissionsExt::from_mode(0o700)).unwrap();
     let mut tree = Tree::new();
+    let mark = lab.path("m/data-plane");
+    let saved = lab.path("saved-mark");
+    // Killed before the first checkpoint, all data is in the journal only.
+    for clean in [false, true] {
+        let s = lab.start(&config);
+        if clean {
+            s.term();
+        } else {
+            small_work(&mut s.client(), &mut tree);
+            s.kill();
+        }
+        std::fs::rename(&mark, &saved).unwrap();
+        let out = refused(&lab, &lab.config("", "", ""));
+        assert!(out.contains("mode = "), "{out}");
+        std::fs::rename(&saved, &mark).unwrap();
+    }
+    let s = lab.start(&lab.config("", &[OBJECT, PLAIN, NO_GC].concat(), ""));
+    verify(&mut s.client(), &tree);
+    s.term();
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    let status = Command::new("cp").arg("-a").arg(from).arg(to).status();
+    assert!(status.unwrap().success());
+}
+
+/// Puts new, empty directories in the place of those of the dataset.
+fn empty_dirs(lab: &Lab) {
+    for d in ["j", "m", "d"] {
+        let _ = std::fs::remove_dir_all(lab.path(d));
+        std::fs::create_dir(lab.path(d)).unwrap();
+        std::fs::set_permissions(lab.path(d), PermissionsExt::from_mode(0o700)).unwrap();
+    }
+}
+
+fn restore_backup(lab: &Lab) {
+    for d in ["j", "m", "d"] {
+        std::fs::remove_dir_all(lab.path(d)).unwrap();
+        copy_dir(&lab.path(&format!("backup-{d}")), &lab.path(d));
+    }
+}
+
+/// `metadata_dir` was copied during the first start. Starting from that copy looks like going on with
+/// an interrupted first start, but the dataset has been in use since.
+#[test]
+fn a_copy_made_during_the_first_start_harms_neither_the_key_nor_the_store() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let s3 = S3::start();
+    let dataset = [
+        OBJECT,
+        SEALED,
+        "s3 = \"far\"\ndrain_interval_secs = 1\ngc_interval_secs = 1\ngc_grace_secs = 0\n",
+    ]
+    .concat();
+    let tables = [DISK, &s3.table(&lab, "vault")].concat();
+    let config = lab.config("", &dataset, &tables);
+    let mut tree = Tree::new();
+    let mut s = lab.start(&config);
+    small_work(&mut s.client(), &mut tree);
+    s.wait_for("S3 copy is up to date");
+    s.term();
+    for d in ["j", "m", "d"] {
+        copy_dir(&lab.path(d), &lab.path(&format!("backup-{d}")));
+    }
+    let objects = s3.bucket.count();
+    assert!(objects > 0);
+    for with_keys in [false, true] {
+        empty_dirs(&lab);
+        for f in ["dataset-id", "nfs-handle-keys", "data-plane"] {
+            copy_dir(&lab.path("backup-m").join(f), &lab.path("m").join(f));
+        }
+        if with_keys {
+            copy_dir(&lab.path("backup-m/keystore"), &lab.path("m/keystore"));
+        }
+        copy_dir(&lab.path("m/dataset-id"), &lab.path("m/first-start"));
+        let mut s = lab.start(&config);
+        let mut c = s.client();
+        let root = c.root.clone();
+        assert!(c.list(&root).is_empty());
+        drop(c);
+        for _ in 0..2 {
+            s.wait_for("garbage collection finished");
+        }
+        s.term();
+        let id = |dir: &str| std::fs::read(lab.path(dir).join("dataset-id")).unwrap();
+        assert_ne!(id("m"), id("backup-m"));
+        assert!(s3.bucket.count() >= objects);
+        restore_backup(&lab);
+        // Only the store has the data now.
+        for entry in std::fs::read_dir(lab.path("d")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "nfpk") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let s = lab.start(&config);
+        verify(&mut s.client(), &tree);
+        s.term();
+    }
+}
+
+/// Without encryption nothing but the id ties a dataset to its objects in the store.
+#[test]
+fn a_dataset_of_which_only_the_id_is_left_does_not_start_as_a_new_one() {
+    let lab = Lab::new();
+    let config = lab.config("", &[OBJECT, PLAIN, NO_GC].concat(), "");
+    lab.start(&config).term();
+    copy_dir(&lab.path("m/dataset-id"), &lab.path("saved-id"));
+    empty_dirs(&lab);
+    copy_dir(&lab.path("saved-id"), &lab.path("m/dataset-id"));
+    for _ in 0..2 {
+        assert!(refused(&lab, &config).contains("restore"));
+    }
+}
+
+#[test]
+fn an_object_dataset_does_not_start_on_an_empty_mount_point() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let config = lab.config("", &[OBJECT, SEALED, NO_GC].concat(), DISK);
+    let mut tree = Tree::new();
     let s = lab.start(&config);
     small_work(&mut s.client(), &mut tree);
     s.term();
-    let mark = lab.path("m/data-plane");
-    let saved = lab.path("saved-mark");
-    std::fs::rename(&mark, &saved).unwrap();
-    let out = refused(&lab, &lab.config("", "", ""));
-    assert!(out.contains("mode = "), "{out}");
-    std::fs::rename(&saved, &mark).unwrap();
-    let s = lab.start(&lab.config("", &[OBJECT, PLAIN, NO_GC].concat(), ""));
+    // The mark is only written if the disk has room, and a restore can leave it out.
+    std::fs::remove_file(lab.path("m/data-dir-marked")).unwrap();
+    std::fs::rename(lab.path("d"), lab.path("disk")).unwrap();
+    std::fs::create_dir(lab.path("d")).unwrap();
+    std::fs::set_permissions(lab.path("d"), PermissionsExt::from_mode(0o700)).unwrap();
+    for _ in 0..2 {
+        assert!(refused(&lab, &config).contains("is its disk mounted?"));
+    }
+    std::fs::remove_dir(lab.path("d")).unwrap();
+    std::fs::rename(lab.path("disk"), lab.path("d")).unwrap();
+    let s = lab.start(&config);
     verify(&mut s.client(), &tree);
     s.term();
 }

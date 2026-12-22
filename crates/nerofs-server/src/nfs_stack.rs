@@ -271,6 +271,7 @@ impl NfsStack {
 }
 
 fn close_all(datasets: Vec<OpenDataset>) {
+    datasets.iter().for_each(OpenDataset::request_stop);
     for d in datasets {
         if let Err(e) = d.close() {
             tracing::error!(error = %e, "dataset not closed cleanly");
