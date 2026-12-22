@@ -131,6 +131,16 @@ its routes by itself. Turn Tailscale on and use the same `smb://` address as at 
   in your tailnet, limit port 445 of the server to your own devices in those rules.
 - Do not use Tailscale Funnel for this. It publishes to the Internet.
 
+With **NeroNet**, the phone uses the ordinary WireGuard app and a profile from the NeroNet console; no port is opened at home
+if NeroNet's gateway has a public address. Tried only in a simulation so far (section 9).
+
+- Run a NeroNet node on the machine of the bridge, and `install` again with `--allow 100.64.0.0/10` added, then `start`. Do not
+  run Tailscale on the same machine: both use that range.
+- The address on the phone is the machine's NeroNet address: `smb://100.64.x.y/NeroFS`.
+- Write one NeroNet rule: from the phone to that machine, TCP port 445. **Without any rule, NeroNet lets every device reach
+  every other one**, and with the first one it closes everything that no rule allows, also between your other devices.
+- If copies hardly move on mobile data, add `MTU = 1200` under `[Interface]` in the phone's profile.
+
 When the phone moves between Wi-Fi and mobile data, an open copy may stop. Start it again.
 
 ## 7. Security
@@ -204,6 +214,13 @@ read at 88 MiB/s; no acknowledged file was damaged when NeroFS and Samba were ki
 off while another one wrote (483 files).
 
 **A real iPhone** connected there over Wi-Fi, although the server does not list its shares, with SMB 3.1.1, AES-128-GCM and
-AES-128-CMAC, and created a folder. Not yet tried with it: photos and videos, tags, and the way through Tailscale.
+AES-128-CMAC, created a folder and saved a photo. Not yet tried with it: videos and tags. The way through Tailscale is **not confirmed**: the
+owner had trouble with the Tailscale app on the phone.
+
+**Through NeroNet, simulated** (NeroNet `54d8cb9`; the bridge with NeroFS in an emulated machine behind NAT; a plain WireGuard
+client with the profile the console issues, behind the NAT of two carriers): a photo-sized and a 30 MiB file came back identical;
+a copy went on after a change of carrier and after 20 seconds without network; a phone without permission did not reach the
+bridge, and a revoked one was cut off during a copy. With a carrier MTU below 1340 copies almost stopped until the
+profile said `MTU = 1200`. This shows nothing about the Files app, the WireGuard app or real mobile data.
 
 Not checked: other Samba versions, loss of power of the physical machine, and a phone that changes network during a copy.
