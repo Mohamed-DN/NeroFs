@@ -7,6 +7,8 @@
 //! `SimObject` implements the strict `B-P2-10` crash model (per-process `process_dirty` set cleared
 //! on both `ProcessKill` and `PowerLoss`) and `T-K1` raw corruption-injection hooks.
 
+#[cfg(any(test, feature = "test-util"))]
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -19,6 +21,8 @@ use nerofs_core::crypto::{chunk_address, ct_eq};
 use nerofs_core::id::{ChunkAddress, DatasetId};
 use nerofs_core::{Error, ErrorKind, Result};
 
+#[cfg(any(test, feature = "test-util"))]
+use super::damage::RawDamage;
 use super::pack::{
     PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN, PackBuilder, PackIndex, parse_pack_header,
     read_verified_chunk, verify_pack_bytes,
@@ -324,6 +328,21 @@ pub enum SimObjectCrashMode {
     PowerLoss,
 }
 
+/// Transient fault on one ranged [`SimObject`] read; the stored bytes stay as they are.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimReadFault {
+    /// The read fails with [`ErrorKind::Io`].
+    Io,
+    /// XORs one byte of the returned bytes.
+    FlipByte {
+        /// Offset inside the returned bytes.
+        offset: usize,
+        /// XOR mask.
+        xor: u8,
+    },
+}
+
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 struct SimPackState {
@@ -339,6 +358,49 @@ struct SimPackState {
     failed: bool,
     fail_write_in: Option<u64>,
     fail_sync_in: Option<u64>,
+    read_faults: VecDeque<SimReadFault>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl SimPackState {
+    fn range_of(data: &[u8], offset: u64, len: usize) -> Result<Vec<u8>> {
+        let start = usize::try_from(offset)
+            .map_err(|_| Error::new(ErrorKind::Corrupt, "offset overflow"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| Error::new(ErrorKind::Corrupt, "range overflow"))?;
+        data.get(start..end)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| Error::new(ErrorKind::Corrupt, "truncated pack read"))
+    }
+
+    fn cached(&self, pack_id: u64) -> Result<&Vec<u8>> {
+        self.current
+            .get(&pack_id)
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "simulated pack missing"))
+    }
+
+    /// The medium's image: dropping the page cache does not drop dirty pages.
+    fn medium(&self, pack_id: u64) -> Result<&Vec<u8>> {
+        let cached = self.cached(pack_id)?;
+        if self.data_dirty.contains(&pack_id) {
+            return Ok(cached);
+        }
+        Ok(self.durable.get(&pack_id).unwrap_or(cached))
+    }
+
+    fn apply_read_fault(&mut self, mut out: Vec<u8>) -> Result<Vec<u8>> {
+        match self.read_faults.pop_front() {
+            Some(SimReadFault::Io) => Err(Error::new(ErrorKind::Io, "injected pack read failure")),
+            Some(SimReadFault::FlipByte { offset, xor }) => {
+                if let Some(b) = out.get_mut(offset) {
+                    *b ^= xor;
+                }
+                Ok(out)
+            }
+            None => Ok(out),
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -388,6 +450,7 @@ impl SimObject {
         s.failed = false;
         s.fail_write_in = None;
         s.fail_sync_in = None;
+        s.read_faults.clear();
         s.data_dirty.clear();
         s.data_synced.clear();
         s.dir_dirty_packs.clear();
@@ -416,6 +479,50 @@ impl SimObject {
     pub fn fail_sync_in(&self, n: u64) -> Result<()> {
         self.lock()?.fail_sync_in = Some(n);
         Ok(())
+    }
+
+    /// Enqueues one fault for the next `read_pack_range` or `read_pack_range_uncached`.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn queue_read_fault(&self, fault: SimReadFault) -> Result<()> {
+        self.lock()?.read_faults.push_back(fault);
+        Ok(())
+    }
+
+    /// `T-K1` corruption hook: applies `damage` to the current and durable images of `pack_id` and
+    /// returns whether the current one changed.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` if pack is absent.
+    pub fn inject(&self, pack_id: u64, damage: &RawDamage) -> Result<bool> {
+        let mut s = self.lock()?;
+        let cur = s
+            .current
+            .get_mut(&pack_id)
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "pack not found"))?;
+        let changed = damage.apply(cur);
+        if let Some(dur) = s.durable.get_mut(&pack_id) {
+            damage.apply(dur);
+        }
+        Ok(changed)
+    }
+
+    /// `T-K1` corruption hook: like [`Self::inject`], but only on the medium. The page cache still
+    /// serves the good bytes, so only an uncached read can see the damage.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` if the pack is absent or not durable yet.
+    pub fn inject_medium(&self, pack_id: u64, damage: &RawDamage) -> Result<bool> {
+        let mut s = self.lock()?;
+        let dur = s
+            .durable
+            .get_mut(&pack_id)
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "pack not durable"))?;
+        Ok(damage.apply(dur))
     }
 
     /// `T-K1` corruption hook: XORs one byte in both current and durable images of `pack_id`.
@@ -511,19 +618,20 @@ impl PackBackend for SimObject {
     }
 
     fn read_pack_range(&self, pack_id: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let s = self.lock()?;
-        let data = s
-            .current
-            .get(&pack_id)
-            .ok_or_else(|| Error::new(ErrorKind::NotFound, "simulated pack missing"))?;
-        let start = usize::try_from(offset)
-            .map_err(|_| Error::new(ErrorKind::Corrupt, "offset overflow"))?;
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| Error::new(ErrorKind::Corrupt, "range overflow"))?;
-        data.get(start..end)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| Error::new(ErrorKind::Corrupt, "truncated pack read"))
+        let mut s = self.lock()?;
+        let out = SimPackState::range_of(s.cached(pack_id)?, offset, len)?;
+        s.apply_read_fault(out)
+    }
+
+    fn read_pack_range_uncached(
+        &self,
+        pack_id: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<(Vec<u8>, ReadPath)> {
+        let mut s = self.lock()?;
+        let out = SimPackState::range_of(s.medium(pack_id)?, offset, len)?;
+        Ok((s.apply_read_fault(out)?, ReadPath::CacheDropped))
     }
 
     fn remove_pack(&self, pack_id: u64) -> Result<()> {

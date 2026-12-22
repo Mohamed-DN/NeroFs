@@ -14,10 +14,13 @@
 //! - [`remote`]: `RemoteStore` trait, `S3Config`/`RemoteSecret`, and `SimRemote` (`T-C5`).
 //! - [`cache`]: bounded deterministic `ChunkReadCache` with sequential prefetch tracking.
 //! - [`remote_tier`]: `HealthGate` offline mode, `RemoteCatalog`, and `RemoteBridge` (`INV-5`).
+//! - `damage` (feature `test-util`): the `T-K1` damage kinds applied to simulated packs and objects.
 //! - [`gc`]: GC policy, monotonic grace-period tracker (`T-O6`), hold registry, and reports.
 
 pub mod cache;
 pub mod cdc;
+#[cfg(any(test, feature = "test-util"))]
+pub mod damage;
 pub mod gc;
 pub mod manifest;
 pub mod pack;
@@ -30,6 +33,8 @@ pub mod tier;
 
 pub use cache::{CacheStats, ChunkReadCache};
 pub use cdc::{ChunkPolicy, FastCdc};
+#[cfg(any(test, feature = "test-util"))]
+pub use damage::{DAMAGE_BLOCK, RawDamage};
 pub use gc::{
     CarveHoldGuard, DEFAULT_COMPACTION_DEAD_RATIO_PCT, DEFAULT_GC_GRACE,
     DEFAULT_MAX_ORPHAN_RECLAIM_PER_PASS, DrainHoldGuard, GcCandidate, GcHolds, GcPolicy, GcReport,
@@ -65,4 +70,4 @@ pub use tier::{
     QuarantinedPack, ReadPath, SkippedPack,
 };
 #[cfg(any(test, feature = "test-util"))]
-pub use tier::{SimObject, SimObjectCrashMode};
+pub use tier::{SimObject, SimObjectCrashMode, SimReadFault};
