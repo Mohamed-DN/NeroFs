@@ -155,6 +155,15 @@ impl SimKeys {
         s.outstanding.clear();
     }
 
+    /// Becomes the copy that the last roll saved: the epoch before is still to be destroyed, and nobody
+    /// knows whether there is another copy.
+    pub(super) fn restore_saved_copy(&self) {
+        let mut s = self.state();
+        let before = WekEpoch::new(s.current.get() - 1);
+        s.outstanding.insert(before);
+        (s.unanswered, s.saved) = (true, None);
+    }
+
     /// How many rolls were tried.
     pub(super) fn rolls(&self) -> u32 {
         self.state().rolls

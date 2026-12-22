@@ -201,3 +201,10 @@ first 13 resolved. All five are fixed in the commit that adds this section.
 
 Checks by the author, in a cloud container and not on the lab VM: `cargo test --workspace` 1086 passed, 0 failed,
 1 ignored, with `main` = `79eba71` merged in. 12 mutants of these fixes by hand, all killed.
+
+### Third look at step 7
+
+The same reviewer checked `745d9d1`. Verdict: **approve**, N1 to N5 resolved. Two Minor findings, fixed in the commit that adds this
+section and checked by the author only (six mutants, all killed): a dataset that runs from the copy that a roll saved now has
+the old epoch destroyed and gets a new copy although no erase waits, and a new erase names an interrupted roll that an earlier
+one has already passed.

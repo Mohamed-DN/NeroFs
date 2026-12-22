@@ -677,3 +677,54 @@ fn a_failed_copy_is_reported_once() {
     assert_eq!(gaps(&v, id)[0], EraseGap::NotConfirmed);
     v.close().unwrap();
 }
+
+/// A dataset that runs from the copy that a roll saved gets rid of the old epoch and gets a new copy,
+/// although every erase is over.
+#[test]
+fn a_restored_copy_is_brought_up_to_date() {
+    let s = setup(0x25D_0417, Duration::ZERO);
+    let v = s.open();
+    let (_, id) = erased(&v, b"a");
+    v.advance_erases().unwrap();
+    s.keys.restore_saved_copy();
+    s.keys.set_holder(Holder::KeepsOldKeys);
+    let asked = s.keys.asked();
+    let progress = v.advance_erases().unwrap();
+    assert_eq!((progress.failed.len(), progress.failed[0].id), (1, id));
+    assert_eq!(progress.next_at_ns, Some(s.now_ns() + 60_000_000_000));
+    assert!(v.advance_erases().unwrap().failed.is_empty());
+    assert_eq!(s.keys.asked(), asked + 1);
+
+    s.s.clock.advance(MINUTE);
+    s.keys.set_holder(Holder::Confirms);
+    assert_eq!(v.advance_erases().unwrap(), EraseProgress::default());
+    assert!(!s.keys.destruction_pending() && s.keys.copy_saved());
+    assert_eq!(v.advance_erases().unwrap(), EraseProgress::default());
+    assert_eq!((s.keys.asked(), s.keys.rolls()), (asked + 2, 1));
+    v.close().unwrap();
+}
+
+/// An erase that still waits for its roll already names what that roll cannot solve.
+#[test]
+fn a_new_erase_names_an_older_interrupted_roll() {
+    let s = setup(0x25D_0418, HOUR);
+    let v = s.open();
+    s.keys.set_holder(Holder::Down);
+    erased(&v, b"a");
+    v.advance_erases().unwrap();
+    s.s.clock.advance(HOUR);
+    v.advance_erases().unwrap();
+    s.keys.set_holder(Holder::Confirms);
+    s.s.clock.advance(MINUTE);
+    v.advance_erases().unwrap();
+    let (_, new) = erased(&v, b"b");
+    v.advance_erases().unwrap();
+    assert_eq!(
+        gaps(&v, new)[..2],
+        [
+            EraseGap::WrappingKeyInUse,
+            EraseGap::InterruptedRolls(vec![WekEpoch::new(2)])
+        ]
+    );
+    v.close().unwrap();
+}

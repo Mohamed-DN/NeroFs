@@ -212,6 +212,10 @@ fn tombstone_epochs(store: &dyn DomainKeyStore) -> BTreeMap<DomainId, WekEpoch> 
     tombstones.iter().map(|t| (t.domain, t.wek_epoch)).collect()
 }
 
+fn rolled(job: &&EraseJob) -> bool {
+    job.new_wek != WekEpoch::new(0)
+}
+
 /// Whether the roll that `job` records came after `last`, the epoch of its last key deletion. Then the
 /// key holder was asked to destroy every epoch that matters, and answered.
 fn answered(job: &EraseJob, last: WekEpoch) -> bool {
@@ -278,7 +282,6 @@ where
         // After a roll, a restart or a new domain leaves the dataset without a copy of the key store.
         // A destruction that is still to come saves one itself.
         let pending = self.domain_keys()?.1.lock()?.destruction_pending();
-        let rolled = |job: &&EraseJob| job.new_wek != WekEpoch::new(0);
         if let Some(job) = jobs.iter().rev().find(rolled)
             && !pending
         {
@@ -309,12 +312,16 @@ where
     ) -> Result<Vec<(Lsn, Result<EraseJob>)>> {
         let mut steps = Vec::new();
         let waits = |job: &&EraseJob| job.state == EraseState::KeysDeleted;
-        if !jobs.iter().any(|job| waits(&job)) {
-            return Ok(steps);
-        }
         let clock = &self.inner.clock;
         let (now_ns, mono) = (self.now_ns(), clock.monotonic());
         let mut store = self.domain_keys()?.1.lock()?;
+        // Without a job that waits, old epochs are left if the store is the copy that a roll saved.
+        let last_rolled = jobs.iter().rev().find(rolled);
+        if !jobs.iter().any(|job| waits(&job))
+            && (last_rolled.is_none() || !store.destruction_pending())
+        {
+            return Ok(steps);
+        }
         if store.needs_reopen() {
             // Before anything is read from it: a roll may be in doubt.
             if let Some(pause) = retry.roll.pause(mono) {
@@ -378,7 +385,7 @@ where
                 }
             }
         }
-        if asking.is_empty() {
+        if asking.is_empty() && (last_rolled.is_none() || !store.destruction_pending()) {
             return Ok(steps);
         }
         let answer = match (answer, retry.confirm.pause(mono)) {
@@ -390,9 +397,13 @@ where
             (None, None) => store.retry_destroy(),
         };
 
+        if let (true, Err(e), Some(job)) = (asking.is_empty(), &answer, last_rolled) {
+            progress.fail(job.id, e);
+        }
+
         // The holder can take its time, and this is when it was done.
         let now_ns = self.now_ns();
-        let mut complete = true;
+        let mut complete = answer.is_ok();
         for job in asking {
             let step = match &answer {
                 Ok(answer) => after_roll(job, &*store, answer, now_ns),
@@ -474,10 +485,10 @@ where
                     if !served {
                         gaps.push(EraseGap::WrappingKeyInUse);
                     }
-                    // While a roll is due, they need nobody unless they stop it.
+                    // Later ones need nobody unless they stop a roll that is due.
                     let mut interrupted = store.interrupted_epochs();
                     let refused = !served && store.refuses_rolls();
-                    interrupted.retain(|epoch| refused || (served && *epoch < current));
+                    interrupted.retain(|epoch| refused || *epoch < current);
                     if !interrupted.is_empty() {
                         gaps.push(EraseGap::InterruptedRolls(interrupted));
                     }
