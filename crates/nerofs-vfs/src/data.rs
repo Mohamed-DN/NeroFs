@@ -297,7 +297,9 @@ pub trait DataStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// `Unsupported` when no remote tier is attached; `Unavailable` or `Corrupt` on failure.
+    /// `Unsupported` when no remote tier is attached; `AlreadyExists` if a different object has the id
+    /// of this pack (the next compacted pack gets one that is free); `Unavailable` or `Corrupt` on
+    /// failure.
     fn upload_remote_pack(&self, _pack_id: u64) -> Result<RemotePackMeta> {
         Err(Error::new(
             ErrorKind::Unsupported,

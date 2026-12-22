@@ -164,6 +164,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "pack_salvage"
+path = "fuzz_targets/pack_salvage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "acl_decode"
 path = "fuzz_targets/acl_decode.rs"
 test = false
