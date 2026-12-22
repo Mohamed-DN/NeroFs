@@ -333,7 +333,8 @@ fn erase_log_redaction() {
 fn encrypted_v2_matches_reference_model_property() {
     let cases = super::env_count("NEROFS_VFS_ENC_PROPTEST_CASES", 40);
     let ops = super::env_count("NEROFS_VFS_ENC_PROPTEST_OPS", 60);
-    for seed in 0..cases {
+    let base = super::env_count("NEROFS_VFS_ENC_PROPTEST_SEED", 0);
+    for seed in base..base + cases {
         let crypto = make_crypto(seed.wrapping_add(100));
         let s = Stack::new();
         let v = s.open(encrypted_options(Arc::clone(&crypto))).unwrap();
@@ -367,7 +368,7 @@ fn encrypted_v2_matches_reference_model_property() {
 #[test]
 fn encrypted_v2_crash_recovery_sweep() {
     let points = super::env_count("NEROFS_VFS_ENC_CRASH_SEEDS", 24);
-    let base = 0x21B0_C000u64;
+    let base = super::env_count("NEROFS_VFS_ENC_CRASH_SEED", 0x21B0_C000);
     for p in 0..points {
         let seed = base.wrapping_add(p);
         let opts = VfsOptions {

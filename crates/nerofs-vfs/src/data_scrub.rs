@@ -96,6 +96,8 @@ pub trait ScrubData {
     fn note_damaged_manifest(&self, ino: InodeId) -> Result<()>;
     /// Replaces the set of damaged catalog rows.
     fn set_damaged_catalog_rows(&self, rows: BTreeSet<u64>) -> Result<()>;
+    /// Treats the manifest of `ino`, a file whose creation was applied, as damaged if it is missing.
+    fn note_missing_manifest(&self, ino: InodeId) -> Result<()>;
     /// `Corrupt` if a change to the bytes of `ino` could not be applied, because its manifest is
     /// unknown.
     fn check_edit(&self, ino: InodeId) -> Result<()>;

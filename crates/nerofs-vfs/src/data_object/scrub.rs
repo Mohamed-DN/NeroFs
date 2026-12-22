@@ -173,6 +173,16 @@ impl<B: PackBackend> ScrubData for ObjectData<B> {
         Ok(())
     }
 
+    fn note_missing_manifest(&self, ino: InodeId) -> Result<()> {
+        let mut st = self.lock()?;
+        if !Self::is_live(&st, ino) && !Self::is_unknown(&st, ino) {
+            tracing::error!(inode = ino.get(), "the chunk manifest of a file is missing");
+            st.unreadable.manifests.insert(ino);
+            self.publish_unreadable(&st);
+        }
+        Ok(())
+    }
+
     fn check_edit(&self, ino: InodeId) -> Result<()> {
         if self.any_unreadable.load(Ordering::SeqCst)
             && self.lock()?.unreadable.manifests.contains(&ino)

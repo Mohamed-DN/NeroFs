@@ -5,11 +5,15 @@
 all-features = true
 
 [advisories]
-# RustSec advisory database: any vulnerability or unmaintained/unsound notice fails the gate
-# unless it is listed in `ignore` with a reason and an expiry noted in the comment.
+# RustSec advisory database: any vulnerability or unmaintained/unsound notice, for a direct or a
+# transitive dependency, fails the gate unless it is listed in `ignore` with a reason and an expiry.
 version = 2
 yanked = "deny"
-ignore = []
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, no vulnerability; only through object_store in the opt-in `s3` feature. Review by 2027-03-31, or when object_store drops it." },
+]
 
 [licenses]
 version = 2

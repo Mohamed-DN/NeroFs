@@ -463,6 +463,38 @@ impl SimObject {
         Ok(())
     }
 
+    /// Power loss after the file system wrote back some of the pending directory changes on its
+    /// own: each pack created or removed since the last `sync_dir` keeps or loses its new state
+    /// independently. `PowerLoss` alone always loses all of them, which hides an order that relies
+    /// on a creation reaching the disk before a later removal.
+    ///
+    /// A created pack appears only if its contents were synced, as `FsPackBackend` syncs a file
+    /// before renaming it into place.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors; the random source's error.
+    pub fn crash_reordered(&self, rng: &mut dyn nerofs_core::rand::Rng) -> Result<()> {
+        {
+            let mut s = self.lock()?;
+            for id in std::mem::take(&mut s.dir_dirty_packs) {
+                if rng.next_u64()? % 2 == 0 {
+                    continue;
+                }
+                match s.current.get(&id).cloned() {
+                    Some(bytes) if s.data_synced.contains(&id) => {
+                        s.durable.insert(id, bytes);
+                    }
+                    Some(_) => {}
+                    None => {
+                        s.durable.remove(&id);
+                    }
+                }
+            }
+        }
+        self.crash(SimObjectCrashMode::PowerLoss)
+    }
+
     /// Fails the `n`-th subsequent write call (`0` = next).
     ///
     /// # Errors

@@ -27,7 +27,7 @@ use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
     CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, RemotePackMeta,
-    SmbNameCheck, cookie_range, is_smb_representable, parse_cookie_key, validate_name,
+    SmbNameCheck, cookie_range, inode_key, is_smb_representable, parse_cookie_key, validate_name,
 };
 
 use super::apply::check_preconditions;
@@ -533,19 +533,29 @@ where
         let next = Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1));
         // A record that cannot be applied must never reach the journal: replay would refuse it on
         // every open. Damaged metadata can get past the checks of an operation, which read only what
-        // they need. Data writes are left out, because all their checks read the same inode.
+        // they need. Data writes are left out: their only check on metadata reads the inode again.
         if !matches!(record, Record::Write { .. }) {
             self.with_view(|v| check_preconditions(v, &record, next, crypto))?;
         }
-        // The same for an edit of a file whose manifest is lost: only its removal can be applied.
+        // The same for the object data: a file whose manifest is lost can only be removed.
         if let Some(chunks) = self.inner.data.scrub_data() {
             for op in data_ops(&record) {
-                if !matches!(op, DataOp::Create(..) | DataOp::Remove(_)) {
-                    chunks.check_edit(op.id())?;
+                if matches!(op, DataOp::Create(..)) {
+                    continue;
+                }
+                let id = op.id();
+                // The applier creates the data before it commits the inode, so the order of these
+                // two reads tells a lost manifest from a file that is not applied yet.
+                if self.inner.engine.read()?.get(&inode_key(id))?.is_some() {
+                    chunks.note_missing_manifest(id)?;
+                }
+                if !matches!(op, DataOp::Remove(_)) {
+                    chunks.check_edit(id)?;
                 }
             }
         }
         let (kind, payload) = record::encode(&record, next, crypto)?;
+        let kvs = Arc::new(record_kvs(&record, crypto, self.profile().uses_casefold())?);
         let lsn = match self
             .inner
             .journal
@@ -562,14 +572,6 @@ where
         };
         self.inner.last_lsn.store(lsn.get(), Ordering::SeqCst);
         let bytes = charged(&record, payload.len());
-        let casefold = self.profile().uses_casefold();
-        let kvs = match record_kvs(&record, crypto, casefold) {
-            Ok(k) => Arc::new(k),
-            Err(e) => {
-                self.inner.fail(FailureCause::Precondition, &e);
-                return Err(e);
-            }
-        };
         let pending = Pending {
             lsn,
             record: Arc::new(record),
