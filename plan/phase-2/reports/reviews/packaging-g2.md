@@ -6,6 +6,11 @@
 - Method: code reading; the tool run with the server binary, a userspace NFSv3 client and a stub
   `systemctl`. Not a systemd host: that part is covered by the CI package test.
 - Verdict: round 1 (`4e5fff6`) and round 2 (`0608302`) changes required; round 3 (`2937ea3`) **approved**.
+- Second review, of the changes made while merging PR 8 (security hardening) and PR 7 (health and
+  metrics), at `27acad1`, by another independent review agent: **approved**, no findings. It ran create, drill and restore on datasets closed cleanly
+  and killed, before and after the owner files existed, and all 7 combinations of missing journal, metadata
+  and data directories. Not covered: systemd, real separate disks, power loss, large datasets.
+- Lab VM at `27acad1`: package test 17/17, workspace tests 953/953. Merged as `36126ec`.
 
 | ID | Severity | Finding | Resolution |
 |---|---|---|---|
