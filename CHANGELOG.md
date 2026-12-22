@@ -386,6 +386,18 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - Added `fuzz/fuzz_targets/acl_decode.rs` (3,168,264 runs / 61 s, 0 crashes). All G2 findings resolved
     or documented (`plan/phase-2/reports/reviews/wp-2.4c-g2.md`). Verified on `nerofs-lab`: workspace
     876/876, `s3` 72/72, `io-uring` 89/89 + 7/7, release `wp24c` 16/16 with 98 crash points.
+- 2026-12-22 — Installable package and operations guide:
+  - `packaging/`: Debian package and archive for amd64 and arm64 (built against glibc 2.36), sandboxed
+    systemd unit, `nerofs` service user, license texts of all linked crates.
+  - `nerofs-backup`: offline `create`, `verify`, `drill` and `restore` of whole datasets. It refuses a
+    dataset that a server has open, one with settings it does not know, and a target that is not empty.
+  - `nerofs-server verify-copy --config <path>`: opens a restored copy and names every file whose data
+    is missing or short. The drill uses it, so a backup of an empty data directory fails.
+  - `.github/workflows/package.yml`: builds the package and tests install, NFS service, crash,
+    backup, restore, upgrade and removal on a clean host; a version tag prepares a draft release.
+  - New `docs/OPERATIONS.md`. Corrected `README.md` (NFSv3 exists; files are stored under numbers and
+    need the metadata), `docs/USER_GUIDE.md` (no longer checks out an old branch) and `SECURITY.md`
+    (no longer says Phase 0). The sample configuration uses `/var/lib/nerofs`.
 - 2026-12-22 — Security hardening after an internal review of the whole code (no external audit yet):
   - **Changed, may need action:** an `[[export]]` accepts only clients that connect from a port below 1024
     (`require_reserved_port`, default `true`). Set it to `false` for clients that cannot.
