@@ -35,3 +35,23 @@ Inode and ACL are read from one view, and under the mutation lock for changes; a
 error, never a fallback to the mode; only uid 0 bypasses an ACL; ACL and inode travel in one record; every
 final removal deletes the row; rows and journal bodies are sealed on encrypted datasets with the key in the
 associated data; the codec is strict and canonical.
+
+## Audit follow-up (branch `wp-2.4c-audit-fixes`)
+
+A security audit of the merged change (read only, 0 Critical, 0 High, 3 Medium, 4 Low, 3 Info; nothing
+reachable, because no accepted configuration can create an ACL yet) led to R-2.4c-14..18. A second
+independent reviewer read the fixes: 0 Critical, 3 Important, 4 Minor.
+
+| ID | Severity | Finding | Resolution |
+| --- | --- | --- | --- |
+| A-1 | Medium | A DENY for a SID or group did not apply to a caller whose identity is only partly known. | Fixed, R-2.4c-14; test `deny_matches_an_unknown_identity`. |
+| A-2 | Medium | NFSv3 READ passes with `EXECUTE` although `READ_DATA` is denied. | Kept: RFC 7530 §6.3.1.1 describes this case; R-2.4c-16 and a test in `acl_owner_override_and_xattrs`. |
+| A-3 | Medium | An open for `DELETE` or without access checked no right; any handle could set delete-pending. | Fixed, R-2.4c-15; test `handles_need_the_rights_they_ask_for`. |
+| A-4 | Low | An unreadable ACL row could not be repaired or removed. | Fixed, R-2.4c-17; test `unreadable_acl_fails_closed_and_can_be_repaired`. |
+| A-5, A-6, A-7, A-8 | Low, Info | Lost row falls back to the mode; create mode widens an inherited ACL; a former owner keeps its named ACE; chmod leaves rights without a mode bit. | Documented, R-2.4c-18. |
+| A-9 | Info | Id `0xffff_ffff` was an ordinary identity. | The NFS squash maps it to the anonymous ids. |
+| A-10 | Info | `ADD_FILE` alone allows removal when `DELETE_CHILD` is undecided. | Kept, R-2.4c-7; the Windows profile is settled with the SMB adapter. |
+| F-1 | Important | A handle without access still blocks a replacing rename. | Wording narrowed in R-2.4c-15 and the doc comment; not a regression. |
+| F-2 | Important | The step from the squash to the VFS principal was untested. | One function, `rpc::Principal::for_vfs`, tested with 15 and 16 gids. |
+| F-3 | Important | Sources not formatted. | Formatted before the commit. |
+| F-4..F-7 | Minor | Gid 0 dropped by the squash, files without an ACL, symlink xattr wording, a file with lab addresses in the working tree. | Documented or corrected; that file is not committed. |

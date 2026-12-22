@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nerofs_core::id::ChunkAddress;
 use nerofs_core::{Error, ErrorKind, Result};
 
+use super::pack::PackIndex;
 use super::salvage::matches_address;
 use super::tier::{ChunkSpan, LocalTier, PackBackend, ReadPath};
 
@@ -25,6 +26,15 @@ use super::tier::{ChunkSpan, LocalTier, PackBackend, ReadPath};
 /// last of all just before a repair is published, so a repair cannot bring back a chunk that was
 /// collected or erased meanwhile.
 pub type LiveNow<'a> = dyn Fn(&BTreeSet<ChunkAddress>) -> Result<BTreeSet<ChunkAddress>> + 'a;
+
+/// Returns the local bytes that acknowledged writes still need: everything a write was acknowledged
+/// for, or admitted for, that is not in the tier yet, such as staged edits and journal records not
+/// applied yet, sized as the chunks and packs they will become.
+///
+/// Called without any tier lock held, after the repair pack is counted in [`LocalTier::used_bytes`].
+/// So every admission is seen by one side: an earlier one is in this number, and a later one finds
+/// the space taken, provided that admission checks `used_bytes` before it adds to the number.
+pub type ReservedBytes<'a> = dyn Fn() -> Result<u64> + 'a;
 
 /// Where a repair may get chunks that the local packs cannot provide.
 pub trait RepairSource {
@@ -145,19 +155,21 @@ pub(super) fn same_reading(a: &Result<Vec<u8>>, b: &Result<Vec<u8>>) -> bool {
 impl<B: PackBackend> LocalTier<B> {
     /// Writes verified envelopes into a new pack and makes it the preferred copy of their chunks.
     ///
-    /// Unlike [`Self::stage_chunk`] this never treats a chunk as already stored, and it may exceed
-    /// the capacity until the damaged pack is removed, as compaction does. Returns `None` if no
-    /// chunk is live any more; nothing is left behind then.
+    /// Unlike [`Self::stage_chunk`] this never treats a chunk as already stored. The new pack must
+    /// fit beside everything stored, the damaged pack included, and what `reserved` returns: a
+    /// repair can wait, but an acknowledged write that finds no room fails the dataset. Returns
+    /// `None` if no chunk is live any more; nothing is left behind then.
     ///
     /// # Errors
     ///
     /// `Corrupt` if an envelope does not match its address, or the new pack does not read back as
     /// written (it is removed again); `ReadOnly` if the tier failed; `NoSpace` if the pack does not
-    /// fit on the disk; errors of `live_now`; other backend errors (which trip the sticky latch).
+    /// fit in the tier or on the disk; errors of `live_now` and `reserved`; other backend errors (which trip the sticky latch).
     pub fn stage_repair(
         &self,
         mut envelopes: BTreeMap<ChunkAddress, Vec<u8>>,
         live_now: &LiveNow<'_>,
+        reserved: &ReservedBytes<'_>,
     ) -> Result<Option<RepairedPack>> {
         if envelopes.iter().any(|(&a, env)| !matches_address(env, a)) {
             return Err(Error::new(
@@ -170,32 +182,56 @@ impl<B: PackBackend> LocalTier<B> {
         while !envelopes.is_empty() {
             let pack_id = self.reserve_pack_id()?;
             let (bytes, idx) = self.build_pack(pack_id, &envelopes)?;
-            self.write_sealed(pack_id, &bytes)?;
-            let checked = self
-                .read_back(pack_id, &bytes)
-                .and_then(|path| Ok((path, retain_live(&mut envelopes, live_now)?)));
-            let (readback, shrunk) = match checked {
-                Ok(checked) => checked,
-                Err(e) => {
-                    self.discard_unindexed(pack_id)?;
-                    return Err(e);
-                }
-            };
-            if shrunk {
-                // Written for a chunk that died meanwhile: do not keep it on the medium.
-                self.discard_unindexed(pack_id)?;
-                continue;
-            }
             let byte_len = bytes.len() as u64;
-            self.index_sealed(pack_id, byte_len, idx)?;
-            return Ok(Some(RepairedPack {
-                pack_id,
-                byte_len,
-                chunks: envelopes.into_keys().collect(),
-                readback,
-            }));
+            self.hold_space(byte_len)?;
+            let res =
+                self.publish_repair((pack_id, &bytes, idx), &mut envelopes, live_now, reserved);
+            self.release_space(byte_len)?;
+            if let Some(readback) = res? {
+                return Ok(Some(RepairedPack {
+                    pack_id,
+                    byte_len,
+                    chunks: envelopes.into_keys().collect(),
+                    readback,
+                }));
+            }
         }
         Ok(None)
+    }
+
+    /// Writes, checks and indexes one repair pack whose space is already held. `None` if a chunk
+    /// died meanwhile: the pack is gone again, and `envelopes` holds the rest.
+    fn publish_repair(
+        &self,
+        (pack_id, bytes, idx): (u64, &[u8], PackIndex),
+        envelopes: &mut BTreeMap<ChunkAddress, Vec<u8>>,
+        live_now: &LiveNow<'_>,
+        reserved: &ReservedBytes<'_>,
+    ) -> Result<Option<ReadPath>> {
+        // `reserved` before `used_bytes`: a write that is applied in between counts twice, not never.
+        let wanted = reserved()?.saturating_add(self.used_bytes()?);
+        if wanted > self.capacity_bytes() {
+            return Err(Error::new(
+                ErrorKind::NoSpace,
+                "no room in the local tier for a repaired pack",
+            ));
+        }
+        self.write_sealed(pack_id, bytes)?;
+        let checked = self
+            .read_back(pack_id, bytes)
+            .and_then(|path| Ok((path, retain_live(envelopes, live_now)?)));
+        match checked {
+            Ok((path, false)) => {
+                self.index_sealed(pack_id, bytes.len() as u64, idx)?;
+                Ok(Some(path))
+            }
+            // Written for a chunk that died meanwhile: do not keep it on the medium.
+            Ok((_, true)) => self.discard_unindexed(pack_id).map(|()| None),
+            Err(e) => {
+                self.discard_unindexed(pack_id)?;
+                Err(e)
+            }
+        }
     }
 
     fn read_back(&self, pack_id: u64, written: &[u8]) -> Result<ReadPath> {
@@ -225,18 +261,7 @@ impl<B: PackBackend> LocalTier<B> {
         live: &BTreeSet<ChunkAddress>,
         source: &dyn RepairSource,
         live_now: &LiveNow<'_>,
-    ) -> Result<PackEvacuation> {
-        self.evacuate_beside(pack_id, &BTreeSet::new(), live, source, live_now)
-    }
-
-    /// Like [`Self::evacuate_pack`], but does not rely on the copies in the packs `distrusted`.
-    pub(super) fn evacuate_beside(
-        &self,
-        pack_id: u64,
-        distrusted: &BTreeSet<u64>,
-        live: &BTreeSet<ChunkAddress>,
-        source: &dyn RepairSource,
-        live_now: &LiveNow<'_>,
+        reserved: &ReservedBytes<'_>,
     ) -> Result<PackEvacuation> {
         let pack = self.sealed_pack(pack_id)?.ok_or_else(|| {
             Error::new(ErrorKind::NotFound, "pack is not indexed in the local tier")
@@ -254,11 +279,11 @@ impl<B: PackBackend> LocalTier<B> {
         };
         self.restage(
             PackEvacuation::new(pack_id),
-            distrusted,
             &members,
             &mut own,
             source,
             live_now,
+            reserved,
         )
     }
 
@@ -286,17 +311,18 @@ impl<B: PackBackend> LocalTier<B> {
     pub(super) fn restage(
         &self,
         mut out: PackEvacuation,
-        distrusted: &BTreeSet<u64>,
         members: &BTreeSet<ChunkAddress>,
         own: &mut dyn FnMut(ChunkAddress) -> OwnCopy,
         source: &dyn RepairSource,
         live_now: &LiveNow<'_>,
+        reserved: &ReservedBytes<'_>,
     ) -> Result<PackEvacuation> {
         let mut envelopes = BTreeMap::new();
-        let mut exclude = distrusted.clone();
-        exclude.insert(out.source_pack_id);
         for &address in members {
-            if matches!(self.read_sealed(address, &exclude, true), Ok(Some(_))) {
+            if matches!(
+                self.read_sealed(address, Some(out.source_pack_id), true),
+                Ok(Some(_))
+            ) {
                 continue;
             }
             match own(address) {
@@ -322,7 +348,7 @@ impl<B: PackBackend> LocalTier<B> {
             }
         }
         if out.unstable.is_empty() {
-            out.repaired = self.stage_repair(envelopes, live_now)?;
+            out.repaired = self.stage_repair(envelopes, live_now, reserved)?;
         }
         Ok(out)
     }

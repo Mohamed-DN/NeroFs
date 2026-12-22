@@ -686,6 +686,28 @@ fn checkpoint_cadence_by_bytes() {
     assert_eq!(engine_k(&s), v.last_lsn());
 }
 
+#[test]
+fn checkpoints_run_between_batches_not_only_when_the_queue_is_empty() {
+    let s = Stack::new();
+    let options = VfsOptions {
+        checkpoint_bytes: 5000,
+        ..manual_options()
+    };
+    let v = s.open(options).unwrap();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+    v.apply_pending().unwrap();
+    let before = s.data.syncs().unwrap();
+    // One call applies many batches (7 records each); each crosses the checkpoint threshold.
+    for i in 0..35u64 {
+        v.write(&root(), f, i * 1000, &[3u8; 1000], Durability::Volatile)
+            .unwrap();
+    }
+    v.sync().unwrap();
+    v.apply_pending().unwrap();
+    let checkpoints = s.data.syncs().unwrap() - before;
+    assert!(checkpoints >= 5, "{checkpoints} checkpoints for 5 batches");
+}
+
 /// Polls `cond` for up to five seconds of real time.
 fn eventually(mut cond: impl FnMut() -> bool) -> bool {
     for _ in 0..500 {
@@ -1246,6 +1268,27 @@ fn a_poisoned_overlay_fails_the_dataset_but_metadata_reads_are_served() {
     assert_eq!(v.last_lsn(), last);
 }
 
+#[test]
+fn a_poisoned_mutation_lock_fails_the_dataset() {
+    let (_s, v) = fresh();
+    std::thread::scope(|scope| {
+        let poisoner = scope.spawn(|| {
+            let _guard = v.inner.mutation.lock().unwrap();
+            panic!("injected panic while holding the mutation lock");
+        });
+        assert!(poisoner.join().is_err());
+    });
+    let last = v.last_lsn();
+    assert!(v.create(&root(), ROOT, b"f", 0o644).is_err());
+    assert!(v.failures().contains(&FailureCause::Engine));
+    assert_eq!(
+        kind(v.create(&root(), ROOT, b"f", 0o644)),
+        ErrorKind::ReadOnly
+    );
+    assert_eq!(v.last_lsn(), last);
+    assert_eq!(v.getattr(ROOT).unwrap().ino, ROOT);
+}
+
 // ---------------------------------------------------------------------------------------------
 // G6 fix wave: the data store's file size limit (R-1.8-6), the recovery report (R-1.8-4), the
 // overlay's per-record charge (VF-2)
@@ -1308,6 +1351,7 @@ fn recovery_keeps_the_journal_report_and_shows_a_cut_tail() {
     let mut bytes = s.dir.durable_bytes(&name).unwrap().unwrap();
     let mut rec = Vec::new();
     nerofs_journal::format::encode_record(
+        nerofs_journal::format::SegmentTag::NONE,
         Lsn::new(last.get() + 1),
         Lsn::ZERO,
         1,

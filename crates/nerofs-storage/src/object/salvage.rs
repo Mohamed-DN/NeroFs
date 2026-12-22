@@ -14,7 +14,7 @@ use nerofs_core::crypto::{ENVELOPE_MAGIC, HEADER_LEN, chunk_address, ct_eq, pars
 use nerofs_core::id::ChunkAddress;
 use nerofs_core::{Error, ErrorKind, Result};
 
-use super::repair::{LiveNow, OwnCopy, PackEvacuation, RepairSource};
+use super::repair::{LiveNow, OwnCopy, PackEvacuation, RepairSource, ReservedBytes};
 use super::tier::{LocalTier, PackBackend};
 
 /// Block size for reading around unreadable sectors.
@@ -170,6 +170,7 @@ impl<B: PackBackend> LocalTier<B> {
         live: &BTreeSet<ChunkAddress>,
         source: &dyn RepairSource,
         live_now: &LiveNow<'_>,
+        reserved: &ReservedBytes<'_>,
     ) -> Result<PackEvacuation> {
         if !self
             .quarantined_packs()?
@@ -199,7 +200,7 @@ impl<B: PackBackend> LocalTier<B> {
             Some(env) => OwnCopy::Good(env.to_vec()),
             None => OwnCopy::Bad,
         };
-        self.restage(out, &BTreeSet::new(), &members, &mut own, source, live_now)
+        self.restage(out, &members, &mut own, source, live_now, reserved)
     }
 
     /// Reads a pack for salvage, with zeros in place of what the medium cannot return.

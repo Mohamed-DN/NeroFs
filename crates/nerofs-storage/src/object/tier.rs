@@ -802,6 +802,8 @@ struct TierState {
     chunks: BTreeMap<ChunkAddress, LocatedChunk>,
     pending: BTreeMap<ChunkAddress, Vec<u8>>,
     pending_bytes: u64,
+    /// Space held for repair packs that are being written ([`LocalTier::hold_space`]).
+    repair_bytes: u64,
     failed: bool,
 }
 
@@ -916,6 +918,7 @@ impl<B: PackBackend> LocalTier<B> {
             chunks: BTreeMap::new(),
             pending: BTreeMap::new(),
             pending_bytes: 0,
+            repair_bytes: 0,
             failed: false,
         };
         // A kill between a pack's rename and its directory sync leaves a pack that reads fine but
@@ -1034,6 +1037,7 @@ impl<B: PackBackend> LocalTier<B> {
             .saturating_mul(PACK_ENTRY_LEN as u64);
         let projected = st
             .sealed_bytes
+            .saturating_add(st.repair_bytes)
             .saturating_add(framing)
             .saturating_add(next_entries)
             .saturating_add(st.pending_bytes)
@@ -1141,21 +1145,20 @@ impl<B: PackBackend> LocalTier<B> {
                 return Ok(Some(env.clone()));
             }
         }
-        self.read_sealed(address, &BTreeSet::new(), false)
+        self.read_sealed(address, None, false)
     }
 
-    /// Reads a verified envelope from any sealed pack that lists `address`, except those in
-    /// `exclude`.
+    /// Reads a verified envelope from any sealed pack that lists `address`, except `exclude`.
     /// `Ok(None)` if none lists it; the first error if none of the listed copies verifies.
     ///
     /// Later reads prefer the copy that verified.
     pub(super) fn read_sealed(
         &self,
         address: ChunkAddress,
-        exclude: &BTreeSet<u64>,
+        exclude: Option<u64>,
         uncached: bool,
     ) -> Result<Option<Vec<u8>>> {
-        let mut tried = exclude.clone();
+        let mut tried: BTreeSet<u64> = exclude.into_iter().collect();
         let mut first_err = None;
         loop {
             // Looked up again after each failure: compaction may have moved the chunk meanwhile.
@@ -1247,20 +1250,21 @@ impl<B: PackBackend> LocalTier<B> {
         read_verified_chunk(&bytes, &idx, address)
     }
 
-    /// Total sealed bytes plus projected bytes of the pending pack (including framing and index).
+    /// Total sealed bytes plus projected bytes of the pending pack (including framing and index) and
+    /// of repair packs being written.
     ///
     /// # Errors
     ///
     /// Lock poison errors.
     pub fn used_bytes(&self) -> Result<u64> {
         let st = self.lock()?;
+        let stored = st.sealed_bytes.saturating_add(st.repair_bytes);
         if st.pending.is_empty() {
-            return Ok(st.sealed_bytes);
+            return Ok(stored);
         }
         let framing = (PACK_HEADER_LEN + PACK_FOOTER_LEN + 4) as u64;
         let entries = (st.pending.len() as u64).saturating_mul(PACK_ENTRY_LEN as u64);
-        Ok(st
-            .sealed_bytes
+        Ok(stored
             .saturating_add(framing)
             .saturating_add(entries)
             .saturating_add(st.pending_bytes))
@@ -1386,7 +1390,7 @@ impl<B: PackBackend> LocalTier<B> {
                 if envelopes.contains_key(&addr) {
                     continue;
                 }
-                match self.read_sealed(addr, &BTreeSet::new(), false) {
+                match self.read_sealed(addr, None, false) {
                     Ok(Some(env)) => copied.push((addr, env)),
                     Ok(None) | Err(_) => unreadable.push(addr),
                 }
@@ -1487,6 +1491,20 @@ impl<B: PackBackend> LocalTier<B> {
             self.lock()?.failed = true;
         }
         res
+    }
+
+    /// Counts `bytes` as used until [`Self::release_space`], so that admission sees them.
+    pub(super) fn hold_space(&self, bytes: u64) -> Result<()> {
+        let mut st = self.lock()?;
+        st.check_writable()?;
+        st.repair_bytes = st.repair_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    pub(super) fn release_space(&self, bytes: u64) -> Result<()> {
+        let mut st = self.lock()?;
+        st.repair_bytes = st.repair_bytes.saturating_sub(bytes);
+        Ok(())
     }
 
     /// The indexed pack `pack_id`, or `None` if there is none.

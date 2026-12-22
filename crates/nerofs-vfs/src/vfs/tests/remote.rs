@@ -515,9 +515,7 @@ fn multi_pack_partial_drain_failure_never_drops_first_pack() {
     // Critical #1 direct proof: even after drain_sealed_packs uploads & verifies BOTH packs,
     // the in-memory catalog MUST stay empty until Record::RemoteCommit is durably applied!
     let live = d.live_chunk_addresses().unwrap();
-    let verified = bridge
-        .drain_sealed_packs(d.tier(), DATASET, &live, &|asked| Ok(asked.clone()))
-        .unwrap();
+    let verified = bridge.drain_sealed_packs(d.tier(), DATASET, &live).unwrap();
     assert_eq!(verified.packs.len(), 2);
     assert!(verified.blocked.is_empty());
     assert!(bridge.catalog().pack_ids().unwrap().is_empty());

@@ -16,7 +16,7 @@ use nerofs_core::crypto::{DatasetKey, DomainKey};
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DomainId, InodeId};
 use nerofs_core::principal::Principal;
-use nerofs_core::rand::SeededRng;
+use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::ManualClock;
 use nerofs_core::{Error, ErrorKind};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
@@ -27,6 +27,7 @@ use nerofs_storage::object::pack::{PackBuilder, read_verified_chunk, verify_pack
 use nerofs_storage::object::remote::{
     ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteHealth, RemoteStore, SimRemote,
 };
+use nerofs_storage::object::remote_object::remote_object_key;
 use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
@@ -90,15 +91,28 @@ impl Stack {
     }
 
     fn open(&self) -> Result<DamageVfs, Error> {
-        self.open_with(
+        self.open_capped(16 << 20)
+    }
+
+    fn open_capped(&self, max_bytes: u64) -> Result<DamageVfs, Error> {
+        self.open_full(
             self.remote
                 .clone()
                 .map(|r| Arc::new(r) as Arc<dyn RemoteStore>),
+            max_bytes,
         )
     }
 
     fn open_with(&self, remote: Option<Arc<dyn RemoteStore>>) -> Result<DamageVfs, Error> {
-        let tier = LocalTier::open(self.packs.clone(), DATASET, 16 << 20, 64 << 10)?;
+        self.open_full(remote, 16 << 20)
+    }
+
+    fn open_full(
+        &self,
+        remote: Option<Arc<dyn RemoteStore>>,
+        max_bytes: u64,
+    ) -> Result<DamageVfs, Error> {
+        let tier = LocalTier::open(self.packs.clone(), DATASET, max_bytes, 64 << 10)?;
         let mut data = ObjectData::new(
             tier,
             DATASET,
@@ -857,5 +871,150 @@ fn gc_reclaims_around_a_damaged_live_chunk() {
         v.read(&root(), f, 0, 10).unwrap_err().kind(),
         ErrorKind::Corrupt
     );
+    v.close().unwrap();
+}
+
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut data = vec![0u8; len];
+    SeededRng::new(seed).fill_bytes(&mut data).unwrap();
+    data
+}
+
+fn add_noise(v: &DamageVfs, name: &[u8], seed: u64, len: usize) -> InodeId {
+    let f = v.create(&root(), ROOT, name, 0o644).unwrap().ino;
+    v.write(&root(), f, 0, &noise(seed, len), Durability::LocalDurable)
+        .unwrap();
+    f
+}
+
+/// Uploading around damage must not take the local space that acknowledged writes count on, or they
+/// can no longer be applied and the dataset does not open again (`INV-1`).
+#[test]
+fn draining_damaged_packs_takes_no_local_capacity() {
+    const CAP: u64 = 200_000;
+    let s = Stack::new(true, true);
+    let v = s.open_capped(CAP).unwrap();
+    add_noise(&v, b"a", 1, 60_000);
+    add_noise(&v, b"b", 2, 60_000);
+    flush(&v).unwrap();
+    let packs = s.packs.list_packs().unwrap();
+    for &p in &packs {
+        s.flip(p);
+    }
+    for _ in 0..3 {
+        assert_eq!(v.drain_remote().unwrap_err().kind(), ErrorKind::Corrupt);
+    }
+    assert_eq!(s.packs.list_packs().unwrap(), packs, "no local copies");
+    let bridge = v.inner.data.remote().unwrap();
+    assert!(
+        !bridge.catalog().pack_ids().unwrap().is_empty(),
+        "the readable chunks are uploaded all the same"
+    );
+    let c = add_noise(&v, b"c", 3, 20_000);
+    flush(&v).unwrap();
+    drop(v);
+    let v = s.open_capped(CAP).unwrap();
+    assert_eq!(v.read(&root(), c, 0, 20_000).unwrap(), noise(3, 20_000));
+    v.close().unwrap();
+}
+
+/// A crash after the upload and before the commit leaves remote objects the catalog does not know,
+/// and their ids are handed out again.
+#[test]
+fn drain_gets_past_uncommitted_uploads_that_occupy_its_pack_ids() {
+    let mut s = Stack::new(true, true);
+    let v = s.open().unwrap();
+    let (f, pack) = s.victim(&v);
+    let good = v.create(&root(), ROOT, b"g", 0o644).unwrap().ino;
+    v.write(&root(), good, 0, &[1; 900], Durability::LocalDurable)
+        .unwrap();
+    flush(&v).unwrap();
+    let store = s.remote.clone().unwrap();
+    for id in pack..pack + 6 {
+        store
+            .put_object(
+                &remote_object_key(DATASET, id),
+                &noise(id, 700),
+                PutOpts {
+                    if_not_exists: true,
+                },
+            )
+            .unwrap();
+    }
+    v.write(&root(), good, 900, b"x", Durability::RemoteDurable)
+        .unwrap();
+    s.kill();
+    drop(v);
+    for id in s.packs.list_packs().unwrap() {
+        s.packs.delete_pack_raw(id).unwrap();
+    }
+    let v = s.open().unwrap();
+    assert_eq!(
+        v.read(&root(), f, 0, VICTIM_LEN as u32).unwrap(),
+        victim_payload()
+    );
+    assert_eq!(v.read(&root(), good, 0, 900).unwrap(), [1; 900]);
+    v.close().unwrap();
+}
+
+/// A long outage leaves more packs than one record may list.
+#[test]
+fn drain_commits_a_backlog_larger_than_one_record() {
+    let s = Stack::new(false, true);
+    let v = s.open().unwrap();
+    let packs = crate::record::MAX_REMOTE_COMMIT_PACKS as u64 + 1;
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+    for i in 0..packs {
+        v.write(&root(), f, 0, &i.to_be_bytes(), Durability::LocalDurable)
+            .unwrap();
+        // Keep every chunk live, one file per pack.
+        let name = format!("n{i}");
+        let n = v.create(&root(), ROOT, name.as_bytes(), 0o644).unwrap().ino;
+        v.write(&root(), n, 0, &i.to_le_bytes(), Durability::LocalDurable)
+            .unwrap();
+        flush(&v).unwrap();
+    }
+    v.drain_remote().unwrap();
+    let bridge = v.inner.data.remote().unwrap();
+    assert_eq!(bridge.catalog().pack_ids().unwrap().len() as u64, packs);
+    assert!(v.failures().is_empty());
+    v.close().unwrap();
+    let v = s.open().unwrap();
+    let bridge = v.inner.data.remote().unwrap();
+    assert_eq!(bridge.catalog().pack_ids().unwrap().len() as u64, packs);
+    v.close().unwrap();
+}
+
+#[test]
+fn gc_leaves_no_copy_behind_while_the_remote_is_offline() {
+    let s = Stack::new(true, true);
+    let v = s.open().unwrap();
+    let a = add_noise(&v, b"a", 1, 3000);
+    add_noise(&v, b"b", 2, 4000);
+    flush(&v).unwrap();
+    v.drain_remote().unwrap();
+    v.unlink(&root(), ROOT, b"b").unwrap();
+    flush(&v).unwrap();
+    let before = s.packs.list_packs().unwrap();
+    let remote = s.remote.as_ref().unwrap();
+    remote.set_offline(true).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            v.run_gc(&eager_gc()).unwrap_err().kind(),
+            ErrorKind::Unavailable
+        );
+        assert_eq!(s.packs.list_packs().unwrap(), before);
+        assert_eq!(v.read(&root(), a, 0, 3000).unwrap(), noise(1, 3000));
+    }
+    remote.set_offline(false).unwrap();
+    s.clock.advance(Duration::from_secs(2));
+    assert_eq!(
+        v.run_gc(&eager_gc())
+            .unwrap()
+            .compacted_source_packs_removed,
+        1
+    );
+    assert_eq!(s.packs.list_packs().unwrap().len(), 1);
+    assert_eq!(v.read(&root(), a, 0, 3000).unwrap(), noise(1, 3000));
     v.close().unwrap();
 }

@@ -34,3 +34,5 @@ dbg_macro = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+# An unexpected overflow stops the request instead of continuing with a wrong size or offset.
+overflow-checks = true

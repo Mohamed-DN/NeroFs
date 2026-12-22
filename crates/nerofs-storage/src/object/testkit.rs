@@ -16,7 +16,7 @@ use nerofs_core::id::{ChunkAddress, DatasetId, DomainId, KeyEpoch};
 use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::ManualClock;
 
-use super::remote::SimRemote;
+use super::remote::{RemoteStore, SimRemote};
 use super::remote_tier::{RemoteBridge, RemoteTierConfig};
 use super::scrub::{ScrubBudget, ScrubFinding, ScrubTier};
 use super::tier::{LocalTier, SimObject};
@@ -68,8 +68,12 @@ pub(super) fn seal_pack(tier: &LocalTier<SimObject>, envelopes: &[Vec<u8>]) -> u
 
 /// A bridge without cache, so that every read reaches the store.
 pub(super) fn bridge(remote: &SimRemote) -> RemoteBridge {
+    bridge_to(Arc::new(remote.clone()))
+}
+
+pub(super) fn bridge_to(store: Arc<dyn RemoteStore>) -> RemoteBridge {
     RemoteBridge::new(
-        Arc::new(remote.clone()),
+        store,
         Arc::new(ManualClock::new(1_700_000_000_000_000_000)),
         RemoteTierConfig {
             cache_bytes: 0,
@@ -86,6 +90,12 @@ pub(super) fn all_live(asked: &BTreeSet<ChunkAddress>) -> Result<BTreeSet<ChunkA
     Ok(asked.clone())
 }
 
+/// For a dataset without writes that are not in the tier yet.
+#[allow(clippy::unnecessary_wraps, reason = "has the type of ReservedBytes")]
+pub(super) fn nothing_reserved() -> Result<u64> {
+    Ok(0)
+}
+
 /// Drains everything indexed in `tier` and commits it to the catalog.
 pub(super) fn drain_all(bridge: &RemoteBridge, tier: &LocalTier<SimObject>) {
     let live = tier
@@ -95,10 +105,8 @@ pub(super) fn drain_all(bridge: &RemoteBridge, tier: &LocalTier<SimObject>) {
         .flat_map(|s| s.chunks)
         .map(|(address, _)| address)
         .collect();
-    let done = bridge
-        .drain_sealed_packs(tier, DS, &live, &all_live)
-        .unwrap();
-    assert!(done.blocked.is_empty() && done.restaged.is_empty());
+    let done = bridge.drain_sealed_packs(tier, DS, &live).unwrap();
+    assert!(done.blocked.is_empty() && done.interrupted.is_none());
     bridge.commit_catalog(done.packs).unwrap();
 }
 

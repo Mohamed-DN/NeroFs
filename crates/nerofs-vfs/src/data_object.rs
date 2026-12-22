@@ -895,15 +895,8 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let pinned: BTreeSet<u64> = self.tier.pack_ids()?.into_iter().collect();
         let _guard = self.holds.pin_drain_packs(pinned);
         let live = self.live_chunk_addresses()?;
-        let live_now = |asked: &BTreeSet<nerofs_core::id::ChunkAddress>| {
-            Ok(self
-                .live_chunk_addresses()?
-                .intersection(asked)
-                .copied()
-                .collect())
-        };
-        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id, &live, &live_now)?;
-        let incomplete = (!drained.blocked.is_empty()).then(|| {
+        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id, &live)?;
+        let lost = (!drained.blocked.is_empty()).then(|| {
             Error::new(
                 ErrorKind::Corrupt,
                 format!(
@@ -914,7 +907,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         });
         Ok(RemoteDrain {
             packs: drained.packs.into_iter().map(drained_to_meta).collect(),
-            incomplete,
+            incomplete: drained.interrupted.or(lost),
         })
     }
 
@@ -968,7 +961,14 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         };
         let _guard = self.holds.pin_drain_packs(BTreeSet::from([pack_id]));
         let bytes = self.tier.read_raw_pack(pack_id)?;
-        let drained = remote.upload_and_verify_pack(self.dataset_id, pack_id, &bytes)?;
+        let drained = remote
+            .upload_and_verify_pack(self.dataset_id, pack_id, &bytes)
+            .or_else(|e| {
+                if e.kind() == ErrorKind::AlreadyExists {
+                    remote.skip_taken_pack_ids(&self.tier, self.dataset_id)?;
+                }
+                Err(e)
+            })?;
         Ok(drained_to_meta(drained))
     }
 

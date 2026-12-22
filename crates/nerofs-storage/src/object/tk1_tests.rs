@@ -28,7 +28,8 @@ use super::remote_tier::RemoteBridge;
 use super::salvage::verified_span;
 use super::scrub::{ScrubFinding, ScrubVerdict};
 use super::testkit::{
-    DS, all_live, bridge, drain_all, envelope, open_tier, scrub_local, scrub_remote, seal_pack,
+    DS, all_live, bridge, drain_all, envelope, nothing_reserved, open_tier, scrub_local,
+    scrub_remote, seal_pack,
 };
 use super::tier::{ChunkSpan, LocalTier, PackBackend, SimObject};
 
@@ -367,7 +368,14 @@ impl World {
     fn repair_local(&self, lost: &BTreeSet<ChunkAddress>) {
         let done = self
             .bridge
-            .repair_local_pack(&self.tier, DS, TARGET, &self.live_set(), &all_live)
+            .repair_local_pack(
+                &self.tier,
+                DS,
+                TARGET,
+                &self.live_set(),
+                &all_live,
+                &nothing_reserved,
+            )
             .unwrap();
         assert!(done.unavailable.is_empty() && done.unstable.is_empty() && !done.incomplete);
         let mut reported: BTreeSet<_> = done.unrecoverable.iter().copied().collect();
