@@ -2,6 +2,7 @@
 
 > Document status: goal and order **Accepted** (owner, 2026-12-22, option A: Linux first, then Windows; ADR-0017).
 > Work package details and sizes stay **Proposed** until each has its own brief. Code facts are from `main` at `2b89d8f` (server wiring re-checked at `a3524e2`), read, not run.
+> Proposed amendments (2026-12-22, not accepted yet): `IMPROVEMENTS-2026-12.md`, marked "Proposed" below.
 > Source marks: **[V]** checked by the author of this plan, some through a page extraction tool · **[A]** read by
 > a research agent, not re-checked, so check it before relying on it · **[J]** judgement.
 
@@ -58,6 +59,7 @@ backup/restore and corrected docs are in PR 5). Sizes are relative (S, M, L), no
 | 3A.5 Multi-protocol seam | Move the `Dataset` trait out of `nerofs-nfs`; pass protocol, owner and open id through every VFS call; release-by-client; a distinct "locked" error | New | M | No `ProtocolKind::NfsV3` literal remains in `vfs/ops.rs` or `vfs/ext.rs`; NFSv3 behaves as before |
 | 3A.6 Evidence gaps | Fuzz NFS, RPC and MOUNT decoders and run the S3 tests in CI; prove that `gc_sigkill` kills during GC; finish the 24 h pre-auth fuzz run (T-L2) | Started | S | CI shows each; the GC test counts kills that landed inside a GC pass |
 | 3A.7 First beta | Package, guide, backup drill, private vulnerability reporting, a "how durability is tested" page, issue templates | Started | S | A person outside the project installs it, stores data, restarts, backs up and restores using the docs alone |
+| 3A.8 Way back after a failure | **Proposed.** Never start empty beside existing data; one bad dataset does not stop the others; a restore invalidates old file handles; a lost file costs one file; offline check | New | M | Tests of `IMPROVEMENTS-2026-12.md`, section 2, items 1, 2, 3, 5 and 6. Items 1 to 4 come before 3A.7 |
 
 Two reasons for 3A.5 now: the read path passes no lock owner and no open id to `check_io` (`vfs/ops.rs`)
 [V], so a stateful client could be blocked by its own lock; and `map_state_conflict` turns every conflict into
@@ -69,6 +71,8 @@ pause in WP-2.6 before 3A.1 exposes object mode.
 
 ## 5. Stage 3B: NFSv4.1 with locks
 
+0. **3B.0 Person from the network** (M; **Proposed**). NeroNet names the person behind a connection, and every request of
+   that connection acts as that person; no answer means refusal. For NFSv3 too. Needs 3A.5 and a lookup in NeroNet.
 1. **3B.1 Persisted client state** (M). Client records, opens and locks in the reserved `P` prefix, versioned;
    a grace period after restart. Replaces the in-memory rule Q2-19 and fulfils PC-34 for NFS.
 2. **3B.2 Sessions and compound engine** (L). Built in-house. `embednfs` is a reference only: its README
