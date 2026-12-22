@@ -136,6 +136,10 @@ pub struct VfsOptions {
     pub checkpoint_interval: Duration,
     /// Records per lazy engine commit during recovery replay (bounds the write transaction).
     pub recovery_commit_records: usize,
+    /// Whether `open` may create a dataset when neither the metadata nor the journal holds one
+    /// (default `true`). Set it to `false` when the data store already holds files: inode numbers
+    /// start again in a new dataset, so its files would replace them.
+    pub allow_create: bool,
     /// Owner uid applied once when creating a new dataset root inode (default 0, R-MB2-45).
     pub root_uid: u32,
     /// Owner gid applied once when creating a new dataset root inode (default 0, R-MB2-45).
@@ -175,6 +179,7 @@ impl Default for VfsOptions {
             checkpoint_bytes: 64 * 1024 * 1024,
             checkpoint_interval: Duration::from_secs(30),
             recovery_commit_records: 4096,
+            allow_create: true,
             root_uid: 0,
             root_gid: 0,
             root_mode: 0o755,

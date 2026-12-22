@@ -232,6 +232,28 @@ zones = ["admin"]
 reason when one has become read-only. Watch that, and that it answers at all. It has no login:
 [what it shows and what it cannot see](CONFIGURATION.md).
 
+### 5.6 When the server refuses to start
+
+The server stops rather than guess when a dataset is damaged, incomplete or on the wrong disk.
+`journalctl -u nerofs -n 20` shows the reason. Then:
+
+1. Stop the service, or systemd keeps trying again: `sudo systemctl stop nerofs`.
+2. **Do not delete or move single files** in the journal, metadata or data directories. They belong together.
+3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
+   not, mount it and start the service.
+4. If the disks are fine, move the journal, metadata and data directories of the dataset away **together** and
+   restore a backup (section 7). Keep the old ones until you have what you need: files in the data directory
+   may still be whole, although their names are lost.
+
+"No new dataset was created", "incomplete", "cannot be rebuilt" and "older than it" mean that the data directory holds files that
+the metadata and the journal do not know: one of the three was lost, cut short, or comes from another date.
+The server does not go on, because it would empty or replace files. It cannot notice every such case: after the
+metadata was lost or directories of different dates were mixed, compare important files with a backup even if it starts.
+
+To start empty on purpose, stop the service, move all three directories away together, and start it again; it
+creates new ones. With separate disks, move the dataset directory of each (`.../journal/main` and so on), never the
+mount point. If the service was refused several times, run `sudo systemctl reset-failed nerofs` before the start.
+
 ## 6. Backup
 
 A dataset is its journal, metadata and data **together**. File names, folders and permissions exist
