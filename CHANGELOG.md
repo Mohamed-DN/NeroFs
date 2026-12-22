@@ -408,3 +408,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     pack when the upload fails; private CA for S3; a data plane that does not encrypt as the
     dataset requires is refused, and so is a remote store on an unencrypted dataset without an opt-in.
   - Docs: `CONFIGURATION.md`, `USER_GUIDE.md` §13, `config/nerofs.example.toml`, `THREAT_MODEL.md`.
+- 2026-12-22 — WP-2.4c audit follow-up (`plan/phase-2/WP-2.4c.md` R-2.4c-14..18): a DENY for a SID or a
+  group fails closed for callers whose identity is only partly known; `open_handle` checks `DELETE`, a
+  handle without access blocks no read, write or delete of others, and `set_delete_pending` needs a `DELETE` handle; an
+  unreadable ACL can be replaced by the owner or uid 0 and cleared away by uid 0; the NFS squash maps
+  the invalid id `0xffff_ffff` to the anonymous user.
