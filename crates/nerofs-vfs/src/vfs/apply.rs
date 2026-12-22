@@ -27,7 +27,7 @@ use nerofs_metadata::schema::{
 use super::overlay::{
     DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_casefold_entry,
     get_dirent, get_domain, get_domain_root, get_domains, get_erase_job, get_inode, has_entries,
-    has_xattrs, seal_casefold_name,
+    has_xattrs, seal_casefold_name, sealed_domains,
 };
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
@@ -251,7 +251,7 @@ fn check_erase_seal<R: ReadTxn>(
     let erased = |d: &DomainId| job.domains.binary_search(d).is_ok();
     for (domain, row) in get_domains(r, crypto)? {
         let nested = row.parent_domain.as_ref().is_some_and(erased);
-        let live = matches!(row.state, DomainState::Active | DomainState::Requested);
+        let live = !row.state.is_sealed();
         require(
             if domain == job.root {
                 !nested
@@ -901,6 +901,7 @@ fn apply_rebuild_casefold_index<W: WriteTxn>(
     if !enable {
         return Ok(());
     }
+    let sealed = sealed_domains(w, crypto)?;
     let end_r = [PREFIX_COOKIE + 1];
     let mut cursor: Option<Vec<u8>> = None;
     loop {
@@ -917,6 +918,9 @@ fn apply_rebuild_casefold_index<W: WriteTxn>(
             let (parent, cookie) = parse_cookie_key(&k)?;
             let parent_inode = get_inode(w, parent, crypto)?
                 .ok_or_else(|| violated("cookie index references missing parent directory"))?;
+            if sealed.binary_search(&parent_inode.domain_id).is_ok() {
+                continue;
+            }
             let ce = decode_cookie_entry(&val, parent, cookie, parent_inode.domain_id, crypto)?;
             let folded = fold_name_bytes(&ce.name)
                 .map_err(|_| violated("non-UTF-8 entry name during casefold rebuild"))?;

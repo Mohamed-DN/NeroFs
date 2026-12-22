@@ -23,6 +23,7 @@ use nerofs_metadata::schema::{
 };
 use nerofs_storage::object::cdc::ChunkPolicy;
 
+use super::manual_options;
 use super::object::{ObjStack, ObjVfs};
 use super::sim_keys::{DEFAULT, SimKeys};
 use super::wp25d::{journal_keys, pack_keys};
@@ -32,56 +33,57 @@ use crate::record::{EraseSeal, EraseStep, Record, Removal, SetDomain};
 use crate::vfs::apply::{apply_engine, check_preconditions};
 use crate::vfs::ops::touch_dir;
 use crate::vfs::overlay::{get_dirent, get_domain, get_inode};
-use crate::vfs::{DomainInfo, EraseCapability, SetXattrFlags};
+use crate::vfs::{DomainInfo, EraseCapability, SetXattrFlags, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 
-fn root() -> Principal {
+pub(super) fn root() -> Principal {
     Principal::root()
 }
 
-fn admin() -> EraseCapability {
+pub(super) fn admin() -> EraseCapability {
     EraseCapability::for_administrator(&root()).unwrap()
 }
 
-fn kind<T: std::fmt::Debug>(r: Result<T>) -> ErrorKind {
+pub(super) fn kind<T: std::fmt::Debug>(r: Result<T>) -> ErrorKind {
     r.unwrap_err().kind()
 }
 
 /// A dataset with a key store, as an administrator would open it.
-struct Setup {
-    s: ObjStack,
-    keys: SimKeys,
+pub(super) struct Setup {
+    pub(super) s: ObjStack,
+    pub(super) keys: SimKeys,
 }
 
 impl Setup {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self {
             s: ObjStack::new(16 << 20, ChunkPolicy::TestSmallFastCdc),
             keys: SimKeys::new(seed),
         }
     }
 
-    fn open(&self) -> ObjVfs {
-        let crypto = Some(self.keys.crypto());
-        let (v, _) = self
-            .s
-            .open_with_keys(crypto, Some(self.keys.handle()), u64::MAX)
-            .unwrap();
-        v
+    pub(super) fn open(&self) -> ObjVfs {
+        let options = VfsOptions {
+            crypto: Some(self.keys.crypto()),
+            key_store: Some(self.keys.handle()),
+            checkpoint_bytes: u64::MAX,
+            ..manual_options()
+        };
+        self.s.open_with(options).unwrap().0
     }
 
-    fn format(&self) -> FormatRecord {
+    pub(super) fn format(&self) -> FormatRecord {
         let raw = self.s.engine.read().unwrap().get(&format_key()).unwrap();
         FormatRecord::decode(&raw.unwrap()).unwrap()
     }
 }
 
-fn mkdir(v: &ObjVfs, parent: InodeId, name: &[u8]) -> InodeId {
+pub(super) fn mkdir(v: &ObjVfs, parent: InodeId, name: &[u8]) -> InodeId {
     v.mkdir(&root(), parent, name, 0o700).unwrap().ino
 }
 
-fn put_file(v: &ObjVfs, dir: InodeId, name: &[u8], body: &[u8]) -> InodeId {
+pub(super) fn put_file(v: &ObjVfs, dir: InodeId, name: &[u8], body: &[u8]) -> InodeId {
     let f = v.create(&root(), dir, name, 0o600).unwrap().ino;
     v.write(&root(), f, 0, body, Durability::LocalDurable)
         .unwrap();
@@ -159,9 +161,11 @@ fn a_directory_gets_its_own_domain() {
                 v.lookup(&root(), sub, b"f").map(drop),
                 v.read(&root(), f, 0, 1).map(drop),
             ] {
-                assert_eq!(kind(gone), ErrorKind::PermissionDenied);
+                assert_eq!(kind(gone), ErrorKind::Stale);
             }
-            assert_eq!(v.lookup(&root(), ROOT, b"secret").unwrap().ino, dir);
+            // An erase removes this entry before the key goes: one that still names it is damage.
+            let named = v.lookup(&root(), ROOT, b"secret");
+            assert_eq!(kind(named), ErrorKind::Corrupt);
             assert_eq!(v.read(&root(), g, 0, 100).unwrap(), b"public");
         }
     }

@@ -66,7 +66,7 @@ use nerofs_storage::object::gc::GcTracker;
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
-    record_kvs, seal_casefold_name,
+    live_inode, record_kvs, seal_casefold_name, sealed_domains,
 };
 use super::{
     Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, INIT_LIMIT, Inner, Vfs,
@@ -242,6 +242,7 @@ fn rebuild_casefold_kvs<R: ReadTxn>(
     if !enable {
         return Ok(out);
     }
+    let sealed = sealed_domains(view, crypto)?;
     let mut seen = BTreeSet::new();
     let end_r = [PREFIX_COOKIE + 1];
     let mut r_cursor: Option<Vec<u8>> = None;
@@ -259,6 +260,9 @@ fn rebuild_casefold_kvs<R: ReadTxn>(
             let (parent, cookie) = parse_cookie_key(&k)?;
             let parent_inode = get_inode(view, parent, crypto)?
                 .ok_or_else(|| corrupt("cookie index references missing parent directory"))?;
+            if sealed.binary_search(&parent_inode.domain_id).is_ok() {
+                continue;
+            }
             let ce = decode_cookie_entry(&val, parent, cookie, parent_inode.domain_id, crypto)?;
             let folded = fold_name_bytes(&ce.name)
                 .map_err(|_| corrupt("non-UTF-8 entry name during casefold rebuild"))?;
@@ -476,6 +480,14 @@ fn check_replay_limit<S: DataStore + ?Sized>(data: &S, lsn: Lsn, r: &Record) -> 
     Ok(())
 }
 
+/// Bars every domain that the domain table shows as sealed from client operations.
+fn bar_sealed_domains<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<()> {
+    match crypto {
+        Some(c) => c.seal_domains(&sealed_domains(r, crypto)?),
+        None => Ok(()),
+    }
+}
+
 /// Reclaims all surviving orphan markers (`Z ‖ ino`) on a writable open (`PC-7`, `WP-2.4a`).
 fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
     engine: &E,
@@ -494,13 +506,21 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
         Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
         Bound::Unbounded => Bound::Unbounded,
     };
+    let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let rows = engine.read()?.range(s, e, 1024)?;
+        let snap = engine.read()?;
+        let from = cursor.as_deref().map_or(s, Bound::Excluded);
+        let rows = snap.range(from, e, 1024)?;
         if rows.is_empty() {
             break;
         }
+        cursor = rows.last().map(|(k, _)| k.clone());
         for (k, _) in rows {
             let id = parse_orphan_key(&k)?;
+            // An orphan of a sealed domain goes with the purge; no record may touch it any more.
+            if live_inode(&snap, id, crypto)?.is_none() {
+                continue;
+            }
             let rec = Record::ReclaimOrphan { id };
             let lsn = journal.next_lsn()?;
             let (kind, payload) = record::encode(&rec, lsn, crypto)?;
@@ -822,6 +842,8 @@ where
                 "dataset root owner/mode already initialized; configured values ignored"
             );
         }
+        // Before anything is served or logged: what an `ERASE` record sealed stays out of reach.
+        bar_sealed_domains(&engine.read()?, crypto.as_deref())?;
         // Reclaim any surviving open-unlinked orphans (`Z ‖ ino`, `PC-7`, `WP-2.4a`).
         reclaim_orphans(&*engine, &mut journal, &*data, crypto.as_deref())?;
         let last = journal.last_lsn();
@@ -896,6 +918,7 @@ where
                 last_checkpoint: clock.monotonic(),
             }),
             drain_lock: Mutex::new(()),
+            erase_lock: Mutex::new(()),
             gc_tracker: Mutex::new(GcTracker::new()),
             clock,
             control: Mutex::new(Control::default()),
@@ -986,6 +1009,12 @@ where
                 ));
             }
         }
+        let view = View {
+            overlay: &overlay,
+            snap: engine.read()?,
+        };
+        bar_sealed_domains(&view, crypto.as_deref())?;
+        drop(view);
         let last = journal.last_lsn();
         let failures = Failures::default();
         failures.set(
@@ -1024,6 +1053,7 @@ where
                 last_checkpoint: clock.monotonic(),
             }),
             drain_lock: Mutex::new(()),
+            erase_lock: Mutex::new(()),
             gc_tracker: Mutex::new(GcTracker::new()),
             clock,
             control: Mutex::new(Control::default()),

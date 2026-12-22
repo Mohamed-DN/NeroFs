@@ -65,7 +65,7 @@ use nerofs_metadata::engine::MetadataEngine;
 use nerofs_metadata::schema::InodeRecord;
 use nerofs_storage::object::gc::GcTracker;
 
-pub use erase::{DomainInfo, EraseCapability, KeyStoreHandle};
+pub use erase::{DomainInfo, EraseCapability, EraseOptions, EraseProgress, KeyStoreHandle};
 pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };
@@ -519,6 +519,8 @@ struct Inner<E, D: JournalDir, S> {
     /// Serializes concurrent `Vfs::drain_remote` and `Vfs::run_gc` calls so `W` advances
     /// monotonically and GC never races drain.
     drain_lock: Mutex<()>,
+    /// Serializes the steps of erase jobs (`WP-2.5d`); taken before the mutation lock.
+    erase_lock: Mutex<()>,
     /// In-memory monotonic grace-period tracker (`T-O6`, `WP-2.2b`). Resets conservatively on
     /// dataset reopen.
     gc_tracker: Mutex<GcTracker>,

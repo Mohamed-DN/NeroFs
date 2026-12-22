@@ -136,6 +136,15 @@ impl DomainState {
             _ => Err(corrupt("unknown domain state")),
         }
     }
+
+    /// Whether the domain left the namespace for good.
+    #[must_use]
+    pub const fn is_sealed(self) -> bool {
+        match self {
+            Self::Active | Self::Requested => false,
+            Self::Sealed | Self::KeysDeleted | Self::Destroyed | Self::Purged => true,
+        }
+    }
 }
 
 /// Value of prefix `T`: one erase domain table entry (40 bytes big-endian).

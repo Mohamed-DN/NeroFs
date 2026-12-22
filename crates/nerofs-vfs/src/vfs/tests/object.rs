@@ -130,20 +130,26 @@ impl ObjStack {
         key_store: Option<KeyStoreHandle>,
         checkpoint_bytes: u64,
     ) -> Result<(ObjVfs, Arc<ObjectData<SimObject>>), nerofs_core::Error> {
-        let tier = LocalTier::open(self.pack_backend.clone(), DATASET, self.cap_bytes, 64 << 10)?;
-        let data = Arc::new(ObjectData::new(
-            tier,
-            DATASET,
-            crypto.clone(),
-            self.policy,
-            1 << 30,
-        ));
-        let opts = VfsOptions {
+        self.open_with(VfsOptions {
             crypto,
             key_store,
             checkpoint_bytes,
             ..manual_options()
-        };
+        })
+    }
+
+    pub(super) fn open_with(
+        &self,
+        opts: VfsOptions,
+    ) -> Result<(ObjVfs, Arc<ObjectData<SimObject>>), nerofs_core::Error> {
+        let tier = LocalTier::open(self.pack_backend.clone(), DATASET, self.cap_bytes, 64 << 10)?;
+        let data = Arc::new(ObjectData::new(
+            tier,
+            DATASET,
+            opts.crypto.clone(),
+            self.policy,
+            1 << 30,
+        ));
         let v = Vfs::open(
             Arc::clone(&self.engine),
             self.dir.clone(),

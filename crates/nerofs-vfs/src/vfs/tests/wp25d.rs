@@ -170,7 +170,7 @@ fn file_is_sealed_under_its_domain(crash: Option<bool>, epoch: KeyEpoch) {
     crypto.erase_domain_keys(&[SECRET]).unwrap();
     for id in [f, h] {
         let gone = v.read(&root(), id, 0, 7).unwrap_err();
-        assert_eq!(gone.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(gone.kind(), ErrorKind::Stale);
     }
     assert_eq!(v.read(&root(), g, 0, 6).unwrap(), b"public");
 }

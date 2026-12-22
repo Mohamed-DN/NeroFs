@@ -25,16 +25,18 @@ use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
-use nerofs_metadata::erase::{DomainRoot, EraseJob, domain_root_key, erase_job_key};
+use nerofs_metadata::erase::{
+    DomainRoot, EraseJob, domain_root_key, erase_job_key, erase_job_range, parse_erase_job_key,
+};
 use nerofs_metadata::schema::{
     CookieEntry, Dirent, DomainRecord, EncryptedCookieEntry, EncryptedDirent, FileType,
     InodeRecord, NAME_PAD_BUCKET, NameBinding, XattrValue, acl_key, alloc_key, casefold_key,
-    checkpoint_key, cookie_key, dirent_key, domain_key, domain_range, drained_key, encode_data_lsn,
-    encode_drained_lsn, encode_limit, encrypted_casefold_key, encrypted_dirent_key,
-    encrypted_xattr_key, fold_name_bytes, format_key, inode_key, open_domain_name,
-    open_domain_symlink, open_meta_value, orphan_key, parse_domain_key, profile_key,
-    remote_pack_key, seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
-    validate_nfdv_header, xattr_key,
+    checkpoint_key, cookie_key, cookie_range, dirent_key, domain_key, domain_range, drained_key,
+    encode_data_lsn, encode_drained_lsn, encode_limit, encrypted_casefold_key,
+    encrypted_dirent_key, encrypted_xattr_key, fold_name_bytes, format_key, inode_key,
+    open_domain_name, open_domain_symlink, open_meta_value, orphan_key, parse_cookie_key,
+    parse_domain_key, profile_key, remote_pack_key, seal_domain_name, seal_domain_symlink,
+    seal_domain_xattr, seal_meta_value, validate_nfdv_header, xattr_key,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -644,7 +646,39 @@ impl<R: ReadTxn> ReadTxn for View<'_, R> {
 }
 
 /// The inode record of `id`, if it exists (decrypted when `crypto` is `Some`).
+///
+/// This also finds inodes of sealed domains: client operations use [`live_inode`].
 pub(crate) fn get_inode<R: ReadTxn>(
+    r: &R,
+    id: InodeId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<InodeRecord>> {
+    get_inode_row(r, id, crypto)?
+        .map(|inode| open_target(id, inode, crypto))
+        .transpose()
+}
+
+/// The inode record of `id` for a client operation: an inode whose erase domain is sealed does not
+/// exist any more (ADR-0014 D7), whatever still points to it (a file handle, an open, a lock).
+pub(crate) fn live_inode<R: ReadTxn>(
+    r: &R,
+    id: InodeId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<InodeRecord>> {
+    let Some(inode) = get_inode_row(r, id, crypto)? else {
+        return Ok(None);
+    };
+    // Checked before the symlink target is opened: its key may be gone.
+    if let Some(c) = crypto
+        && c.is_domain_sealed(inode.domain_id)?
+    {
+        return Ok(None);
+    }
+    open_target(id, inode, crypto).map(Some)
+}
+
+/// The stored inode record of `id`; a symlink target stays sealed under the key of its domain.
+pub(crate) fn get_inode_row<R: ReadTxn>(
     r: &R,
     id: InodeId,
     crypto: Option<&DatasetCrypto>,
@@ -658,7 +692,14 @@ pub(crate) fn get_inode<R: ReadTxn>(
     } else {
         raw
     };
-    let mut inode = InodeRecord::decode(&plain)?;
+    InodeRecord::decode(&plain).map(Some)
+}
+
+fn open_target(
+    id: InodeId,
+    mut inode: InodeRecord,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<InodeRecord> {
     if inode.target_encrypted {
         let Some(c) = crypto else {
             return Err(Error::new(
@@ -684,7 +725,7 @@ pub(crate) fn get_inode<R: ReadTxn>(
         inode.target = Some(pt);
         inode.target_encrypted = false;
     }
-    Ok(Some(inode))
+    Ok(inode)
 }
 
 /// The stored ACL of `id`, if it has one (decrypted when `crypto` is `Some`). `None` means the
@@ -766,6 +807,31 @@ pub(crate) fn get_domains<R: ReadTxn>(
                 None => raw,
             };
             Ok((parse_domain_key(&key)?, DomainRecord::decode(&plain)?))
+        })
+        .collect()
+}
+
+/// The domains that a durable or pending `ERASE` record has sealed.
+pub(crate) fn sealed_domains<R: ReadTxn>(
+    r: &R,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Vec<DomainId>> {
+    let mut domains = get_domains(r, crypto)?;
+    domains.retain(|(_, row)| row.state.is_sealed());
+    Ok(domains.into_iter().map(|(id, _)| id).collect())
+}
+
+/// Every erase job, oldest first.
+pub(crate) fn get_erase_jobs<R: ReadTxn>(
+    r: &R,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Vec<EraseJob>> {
+    let (start, end) = erase_job_range();
+    r.range(as_ref(&start), as_ref(&end), usize::MAX)?
+        .into_iter()
+        .map(|(key, _)| {
+            get_erase_job(r, parse_erase_job_key(&key)?, crypto)?
+                .ok_or_else(|| Error::new(ErrorKind::Corrupt, "erase job vanished during a scan"))
         })
         .collect()
 }
@@ -963,6 +1029,38 @@ pub(crate) fn decode_cookie_entry(
         })
     } else {
         CookieEntry::decode(raw)
+    }
+}
+
+/// The name and cookie of the entry of `child` in directory `parent`. There is no index by child, so
+/// this reads the entries of `parent` until it finds it.
+pub(crate) fn find_entry_of<R: ReadTxn>(
+    r: &R,
+    parent: InodeId,
+    parent_domain: DomainId,
+    child: InodeId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<(Vec<u8>, u64)>> {
+    let (start, end) = cookie_range(parent, 0);
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let from = cursor.as_deref().map_or(as_ref(&start), Bound::Excluded);
+        let rows = r.range(from, as_ref(&end), 1024)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        for (key, raw) in &rows {
+            let is_child = match crypto {
+                Some(_) => EncryptedCookieEntry::decode(raw)?.child == child,
+                None => CookieEntry::decode(raw)?.child == child,
+            };
+            if is_child {
+                let (_, cookie) = parse_cookie_key(key)?;
+                let entry = decode_cookie_entry(raw, parent, cookie, parent_domain, crypto)?;
+                return Ok(Some((entry.name, cookie)));
+            }
+        }
+        cursor = rows.last().map(|(key, _)| key.clone());
     }
 }
 

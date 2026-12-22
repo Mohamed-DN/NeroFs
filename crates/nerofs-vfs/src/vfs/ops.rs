@@ -33,7 +33,7 @@ use nerofs_metadata::schema::{
 use super::erase::is_domain_root;
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
-    get_acl_for_removal, get_inode, has_entries, record_kvs, resolve_dirent,
+    get_acl_for_removal, has_entries, live_inode, record_kvs, resolve_dirent,
 };
 use super::{
     Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
@@ -65,7 +65,7 @@ pub(super) fn dir_inode<R: ReadTxn>(
     dir: InodeId,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<InodeRecord> {
-    let inode = get_inode(r, dir, crypto)?.ok_or_else(|| stale(dir))?;
+    let inode = live_inode(r, dir, crypto)?.ok_or_else(|| stale(dir))?;
     if inode.file_type != FileType::Directory {
         return Err(Error::new(
             ErrorKind::NotADirectory,
@@ -81,7 +81,7 @@ pub(super) fn named_inode<R: ReadTxn>(
     id: InodeId,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<InodeRecord> {
-    get_inode(r, id, crypto)?.ok_or_else(|| corrupt(format!("inode {id} is named but missing")))
+    live_inode(r, id, crypto)?.ok_or_else(|| corrupt(format!("inode {id} is named but missing")))
 }
 
 /// Directory effect of §7.3: mtime = ctime = now, change + 1, size and nlink deltas.
@@ -632,7 +632,7 @@ where
     pub(super) fn inode_and_acl(&self, ino: InodeId) -> Result<(InodeRecord, Option<Acl>)> {
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             Ok((inode, get_acl(v, ino, crypto)?))
         })
     }
@@ -685,7 +685,7 @@ where
         self.with_view(|v| {
             Ok(Attr::new(
                 ino,
-                &get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?,
+                &live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?,
             ))
         })
     }
@@ -714,7 +714,7 @@ where
     ) -> Result<AccessMask> {
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             let acl = get_acl(v, ino, crypto)?;
             Ok(perm::access_mask(p, &inode, acl.as_ref(), requested, flags))
         })
@@ -795,7 +795,7 @@ where
     pub fn readlink(&self, ino: InodeId) -> Result<Vec<u8>> {
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
-            let inode = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
             if inode.file_type != FileType::Symlink {
                 return Err(Error::new(
                     ErrorKind::InvalidArgument,
@@ -964,7 +964,7 @@ where
             let crypto = self.inner.crypto.as_deref();
             let (parent, target) = self.with_view(|v| {
                 let parent = dir_inode(v, dir, crypto)?;
-                let target = get_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+                let target = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
                 let parent_acl = get_acl(v, dir, crypto)?;
                 perm::require(
                     p,
@@ -1083,7 +1083,7 @@ where
             snap: self.inner.engine.read()?,
         };
         let crypto = self.inner.crypto.as_deref();
-        let inode = get_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+        let inode = live_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?;
         check_data_file(&inode, "read")?;
         let acl = get_acl(&v, ino, crypto)?;
         perm::require_read(p, &inode, acl.as_ref(), flags, "read permission denied")?;
