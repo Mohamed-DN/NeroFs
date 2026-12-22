@@ -9,6 +9,7 @@
 //! (1.3b, 1.3c), and the schema v2 key/value and AEAD codecs ([`schema`], WP-2.1b).
 
 pub mod batch;
+mod checked_backend;
 pub mod engine;
 pub mod profile;
 pub mod redb_engine;

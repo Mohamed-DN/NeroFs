@@ -970,11 +970,13 @@ dependencies = [
 name = "nerofs-metadata"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "icu_casemap",
  "icu_normalizer",
  "nerofs-core",
  "nerofs-journal",
  "redb",
+ "rustix",
  "tempfile",
 ]
 
