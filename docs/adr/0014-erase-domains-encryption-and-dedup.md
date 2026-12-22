@@ -295,6 +295,55 @@ stays `0`). File domains need only policy and API work on the same format; `STOR
   name-hash dirents above the threshold set in the Phase 2 plan; the owner rules names out of the
   erase claim (D6 then falls back to K_ds and row 4 widens to every name).
 
+## Addendum A1 (2026-12-22): what directory rows and journal records are bound to
+
+D3 and D6 did not say which plaintext fields next to an envelope are authenticated. In an encrypted
+dataset they are now part of the associated data (AAD). Unencrypted datasets do not change. All
+integers are big-endian.
+
+**Entry names** (`NFDV`, format version 2, key from `K_d.name`):
+
+```
+AAD     = header[44] | dataset_id[16] | domain_id[16] | context
+context = 'D' | parent(8) | child(8) | file_type(1) | cookie(8)    D row and its R row (26 bytes)
+        | 'C' | parent(8) | keyed_hash(32)                         C row: its own key  (41 bytes)
+        | 'J' | parent(8)                                          name in a journal record (9 bytes)
+```
+
+- The row layouts are unchanged. A `D` lookup also compares the opened name with the requested one,
+  because the key is a hash of the name. The cookie of an `R` row comes from its key.
+- A `C` row holds only a spelling. It is bound to its own key, and the `D` row it leads to carries
+  the child, type and cookie.
+- Every change of an entry (rename, new cookie, index rebuild) seals the name again.
+- `NFDV` version 2 also covers symlink targets and xattrs, whose context did not change.
+
+**Journal records** (encrypted payload version 4; unencrypted records stay at version 3):
+
+```
+payload = 4 | flags=1 | domain_id[16] | key_epoch(4) | body
+AAD     = NFMV header[40] | dataset_id[16] | kind(2) | domain_id[16] | key_epoch(4) | lsn(8)
+body    = NFMV(record fields)                                       every kind except WRITE
+        | len(4) | NFMV(meta) | len(4) | NFCE(data)                 WRITE
+meta    = inode(8) | offset(8) | image_len(2) | image | BLAKE3-256(NFCE envelope)[32]
+```
+
+- The LSN is bound for every record kind, because the gap was general: two records of one kind,
+  domain and epoch could stand in for each other.
+- The data of a WRITE is bound through the address of its envelope in the sealed metadata. The
+  address fixes every byte of the envelope and so the length, and the metadata holds the inode and
+  the offset under the LSN. The `NFCE` format, shared with the chunks in packs, does not change.
+- The payload is sealed before the append, outside the journal lock. The VFS holds its mutation
+  lock, so it is the only appender and knows the next LSN. The journal's `append_at` checks that LSN
+  under its own lock and writes nothing on a mismatch.
+
+**Refusal.** `NFDV` version 1 and encrypted payloads of version 3 fail with `UnsupportedFormat`. No
+encrypted dataset existed, so there is no migration and no new `incompat` bit.
+
+**Not covered.** Rows carry no version, so putting back an older row, or an older record with the
+same LSN, and deleting a row are not detected. The format record, the cursors, the allocation limit
+and the orphan markers are still stored without authentication. Of the journal record header, only
+the kind and the LSN are authenticated.
+
 ## Acceptance criteria
 
 1. `spikes/s07-erase-domain` builds and its tests pass on the lab VM. `cargo run` exits 0: the

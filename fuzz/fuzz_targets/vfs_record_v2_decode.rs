@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! Fuzz target for VFS record v3 decoding in both unencrypted and encrypted (`DatasetCrypto`)
+//! Fuzz target for VFS record decoding in both unencrypted and encrypted (`DatasetCrypto`)
 //! modes (WP-2.1b gate G5).
 //!
 //! Any (kind, payload) must decode or be rejected cleanly without panicking; when decoding
@@ -13,13 +13,15 @@
 use libfuzzer_sys::fuzz_target;
 use nerofs_core::Result;
 use nerofs_core::crypto::{DatasetKey, DomainKey, SecretKey};
-use nerofs_core::id::{DatasetId, DomainId};
+use nerofs_core::id::{DatasetId, DomainId, Lsn};
 use nerofs_core::rand::Rng;
 use nerofs_vfs::crypto::DatasetCrypto;
 use nerofs_vfs::record::{
-    FLAG_ENCRYPTED, OUTER_HEADER_LEN, PAYLOAD_VERSION, decode, effects, encode,
+    FLAG_ENCRYPTED, OUTER_HEADER_LEN, PAYLOAD_VERSION, PAYLOAD_VERSION_ENCRYPTED, decode, effects,
+    encode,
 };
 
+const LSN: Lsn = Lsn::new(7);
 const DATASET: DatasetId = DatasetId::from_bytes([0x51; 16]);
 const DOMAIN: DomainId = DomainId::from_bytes([0x62; 16]);
 
@@ -60,8 +62,11 @@ fuzz_target!(|data: &[u8]| {
     let encrypted_hint = head[0] & 0x40 != 0;
     let payload: Vec<u8> = if head[0] & 0x20 != 0 {
         let mut p = Vec::with_capacity(OUTER_HEADER_LEN + tail.len());
-        p.push(PAYLOAD_VERSION);
-        p.push(if encrypted_hint { FLAG_ENCRYPTED } else { 0 });
+        p.extend_from_slice(&if encrypted_hint {
+            [PAYLOAD_VERSION_ENCRYPTED, FLAG_ENCRYPTED]
+        } else {
+            [PAYLOAD_VERSION, 0]
+        });
         p.extend_from_slice(&DOMAIN.to_bytes());
         p.extend_from_slice(&0u32.to_be_bytes());
         p.extend_from_slice(tail);
@@ -70,9 +75,9 @@ fuzz_target!(|data: &[u8]| {
         tail.to_vec()
     };
 
-    if let Ok(rec) = decode(kind, &payload, None) {
+    if let Ok(rec) = decode(kind, &payload, LSN, None) {
         let _ = effects(&rec);
-        let re = encode(&rec, None);
+        let re = encode(&rec, LSN, None);
         assert!(re.is_ok());
         if let Ok((rk, rbytes)) = re {
             assert_eq!(rk, kind);
@@ -80,14 +85,14 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     if let Some(crypto) = fixed_crypto()
-        && let Ok(rec) = decode(kind, &payload, Some(&crypto))
+        && let Ok(rec) = decode(kind, &payload, LSN, Some(&crypto))
     {
         let _ = effects(&rec);
-        let re = encode(&rec, Some(&crypto));
+        let re = encode(&rec, LSN, Some(&crypto));
         assert!(re.is_ok());
         if let Ok((rk, rbytes)) = re {
             assert_eq!(rk, kind);
-            assert_eq!(decode(rk, &rbytes, Some(&crypto)).ok(), Some(rec));
+            assert_eq!(decode(rk, &rbytes, LSN, Some(&crypto)).ok(), Some(rec));
         }
     }
 });

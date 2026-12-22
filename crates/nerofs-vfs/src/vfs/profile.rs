@@ -133,8 +133,9 @@ where
                     break;
                 }
                 last_key = rows.last().map(|(k, _)| k.clone());
-                for (_k, val) in rows {
-                    let ce = decode_cookie_entry(&val, dir, d.domain_id, crypto)?;
+                for (k, val) in rows {
+                    let (_, cookie) = parse_cookie_key(&k)?;
+                    let ce = decode_cookie_entry(&val, dir, cookie, d.domain_id, crypto)?;
                     if let Ok(folded) = fold_name_bytes(&ce.name)
                         && folded == target_fold
                     {
@@ -186,8 +187,9 @@ where
                     break;
                 }
                 cursor = rows.last().map(|(k, _)| k.clone());
-                for (_k, val) in rows {
-                    let ce = decode_cookie_entry(&val, dir, d.domain_id, crypto)?;
+                for (k, val) in rows {
+                    let (_, cookie) = parse_cookie_key(&k)?;
+                    let ce = decode_cookie_entry(&val, dir, cookie, d.domain_id, crypto)?;
                     if let Ok(folded) = fold_name_bytes(&ce.name) {
                         buckets.entry(folded).or_default().push(ce.name);
                     }
@@ -253,10 +255,10 @@ where
                 }
                 cursor = rows.last().map(|(k, _)| k.clone());
                 for (k, val) in rows {
-                    let (parent, _cookie) = parse_cookie_key(&k)?;
+                    let (parent, cookie) = parse_cookie_key(&k)?;
                     let p_ino = get_inode(v, parent, crypto)?
                         .ok_or_else(|| corrupt("cookie index references missing directory"))?;
-                    let ce = decode_cookie_entry(&val, parent, p_ino.domain_id, crypto)?;
+                    let ce = decode_cookie_entry(&val, parent, cookie, p_ino.domain_id, crypto)?;
                     match fold_name_bytes(&ce.name) {
                         Err(_) => report.non_utf8.push((parent, ce.name)),
                         Ok(folded) => {

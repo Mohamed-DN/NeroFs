@@ -16,7 +16,7 @@ use std::time::Duration;
 use nerofs_core::ErrorKind;
 use nerofs_core::crypto::{DatasetKey, DomainKey};
 use nerofs_core::durability::Durability;
-use nerofs_core::id::{DomainId, InodeId};
+use nerofs_core::id::{DomainId, InodeId, Lsn};
 use nerofs_core::rand::SeededRng;
 use nerofs_core::time::ManualClock;
 use nerofs_journal::dir::JournalDir;
@@ -810,7 +810,7 @@ fn xdev_across_domains_link_and_rename() {
         let mut w = s.engine.inner.write().unwrap();
         w.put(
             &domain_key(other_domain),
-            &DomainRecord::new_dataset_root(nerofs_core::id::Lsn::new(1)).encode(),
+            &DomainRecord::new_dataset_root(Lsn::new(1)).encode(),
         )
         .unwrap();
         let raw = w.get(&inode_key(d2.ino)).unwrap().unwrap();
@@ -917,8 +917,8 @@ fn wp24a_record_round_trip_and_corrupt_xattr_error() {
 
     for rec in &records {
         for c in [None, Some(crypto.as_ref())] {
-            let (k, bytes) = record::encode(rec, c).unwrap();
-            let dec = record::decode(k, &bytes, c).unwrap();
+            let (k, bytes) = record::encode(rec, Lsn::new(5), c).unwrap();
+            let dec = record::decode(k, &bytes, Lsn::new(5), c).unwrap();
             assert_eq!(&dec, rec);
             let _ = record::effects(&dec);
         }
@@ -937,7 +937,10 @@ fn wp24a_record_round_trip_and_corrupt_xattr_error() {
         s.ns = XattrNamespace::Ea;
         s.name = b"lower".to_vec();
     }
-    assert_eq!(kind(record::encode(&bad, None)), ErrorKind::Corrupt);
+    assert_eq!(
+        kind(record::encode(&bad, Lsn::new(5), None)),
+        ErrorKind::Corrupt
+    );
 }
 
 #[test]
