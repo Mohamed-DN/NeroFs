@@ -48,6 +48,12 @@ impl OpenTable {
             .by_id
             .get(&id)
             .ok_or_else(|| Error::new(ErrorKind::NotFound, "open handle not found"))?;
+        if !entry.access.contains(ShareAccess::DELETE) {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "the handle was not opened for DELETE",
+            ));
+        }
         let inode = entry.inode;
         if pending {
             self.delete_pending.insert(inode);

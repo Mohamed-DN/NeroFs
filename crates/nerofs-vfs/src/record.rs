@@ -25,6 +25,7 @@ use nerofs_core::crypto::{AeadAlg, SealChunkParams, open_chunk, seal_chunk};
 use nerofs_core::id::{DatasetId, DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_metadata::acl::{Acl, MAX_ACL_BYTES};
 use nerofs_metadata::schema::{
     DomainRecord, FORMAT_RECORD_LEN, FileType, FormatRecord, INCOMPAT_ENCRYPTED_META,
     INCOMPAT_NAMES_ENCRYPTED, InodeRecord, MAX_SYMLINK_TARGET, MAX_XATTR_NAME_LEN,
@@ -99,6 +100,14 @@ pub const KIND_CASEFOLD_RENAME: u16 = 0x0121;
 pub const KIND_WP24C_START: u16 = 0x0130;
 /// End of WP-2.4c kind range.
 pub const KIND_WP24C_END: u16 = 0x013F;
+/// Set or replace the ACL of an inode together with its derived mode (`WP-2.4c`, `PC-40`).
+pub const KIND_SET_ACL: u16 = 0x0130;
+/// Remove the ACL of an inode; its mode bits are authoritative again (`WP-2.4c`, `PC-40`).
+pub const KIND_DELETE_ACL: u16 = 0x0131;
+/// Attribute change that also rewrites an existing ACL (chmod, R-2.4c-4, R-2.4c-9).
+pub const KIND_SETATTR_ACL: u16 = 0x0132;
+/// Creation of an inode that inherits an ACL (`WP-2.4c`, `PC-43`).
+pub const KIND_CREATE_WITH_ACL: u16 = 0x0133;
 /// Reserved kind range for WP-2.5a (quotas).
 pub const KIND_WP25A_START: u16 = 0x0140;
 /// End of WP-2.5a kind range.
@@ -354,6 +363,85 @@ pub struct OrphanUnlink {
     pub victim_inode: InodeRecord,
 }
 
+/// SET_ACL payload (`WP-2.4c`, `PC-40`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetAcl {
+    /// Target inode.
+    pub id: InodeId,
+    /// Post-image of the target inode; its nine permission bits are the ACL's mode summary.
+    pub inode: InodeRecord,
+    /// The new ACL.
+    pub acl: Acl,
+}
+
+/// DELETE_ACL payload (`WP-2.4c`, `PC-40`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteAcl {
+    /// Target inode (it has an ACL).
+    pub id: InodeId,
+    /// Post-image of the target inode.
+    pub inode: InodeRecord,
+}
+
+/// SETATTR_ACL payload: a [`Setattr`] that also replaces the inode's existing ACL (R-2.4c-9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetattrAcl {
+    /// The attribute change.
+    pub attrs: Setattr,
+    /// The ACL after the change.
+    pub acl: Acl,
+}
+
+/// Which creation a [`CreateWithAcl`] record is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CreateAclKind {
+    /// Regular file.
+    Create = 1,
+    /// Directory.
+    Mkdir = 2,
+    /// Symbolic link.
+    Symlink = 3,
+    /// Special file.
+    Mknod = 4,
+}
+
+impl CreateAclKind {
+    /// The kind that creates an inode of type `t`.
+    #[must_use]
+    pub const fn for_type(t: FileType) -> Self {
+        match t {
+            FileType::Regular => Self::Create,
+            FileType::Directory => Self::Mkdir,
+            FileType::Symlink => Self::Symlink,
+            FileType::Fifo | FileType::Socket | FileType::CharDevice | FileType::BlockDevice => {
+                Self::Mknod
+            }
+        }
+    }
+
+    fn from_u8(raw: u8) -> Result<Self> {
+        match raw {
+            1 => Ok(Self::Create),
+            2 => Ok(Self::Mkdir),
+            3 => Ok(Self::Symlink),
+            4 => Ok(Self::Mknod),
+            _ => Err(corrupt("CREATE_WITH_ACL kind is not 1..=4")),
+        }
+    }
+}
+
+/// CREATE_WITH_ACL payload (`WP-2.4c`, `PC-43`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateWithAcl {
+    /// What is created; it matches the type of the child image.
+    pub kind: CreateAclKind,
+    /// The new entry, as in the plain creation records.
+    pub entry: NewEntry,
+    /// The inherited ACL of the child.
+    pub acl: Acl,
+}
+
 /// A decoded VFS journal record.
 #[allow(
     clippy::large_enum_variant,
@@ -429,6 +517,14 @@ pub enum Record {
         /// Exact stored spelling of the replaced entry in `rename.dst_dir`.
         replaced_name: Vec<u8>,
     },
+    /// Set or replace an ACL (`WP-2.4c`, `PC-40`).
+    SetAcl(SetAcl),
+    /// Remove an ACL (`WP-2.4c`, `PC-40`).
+    DeleteAcl(DeleteAcl),
+    /// Change attributes and rewrite the existing ACL in step (`WP-2.4c`, `PC-40`).
+    SetattrAcl(SetattrAcl),
+    /// Create an inode with an inherited ACL (`WP-2.4c`, `PC-43`).
+    CreateWithAcl(CreateWithAcl),
 }
 
 /// One blind write to the metadata engine (schema v2 keys, `WP-2.1b`).
@@ -482,6 +578,10 @@ pub enum EngineEffect {
     },
     /// Delete all extended attributes belonging to `ino` (`WP-2.4a`).
     DeleteAllXattrs(InodeId),
+    /// Put key `A ‖ ino`: the inode's ACL (`WP-2.4c`, `PC-40`).
+    PutAcl(InodeId, Acl),
+    /// Delete key `A ‖ ino`; every final removal of an inode has it (`WP-2.4c`).
+    DeleteAcl(InodeId),
     /// Put orphan marker `Z ‖ ino` (`WP-2.4a`, `PC-7`).
     PutOrphan(InodeId),
     /// Delete orphan marker `Z ‖ ino` (`WP-2.4a`, `PC-7`).
@@ -683,6 +783,13 @@ fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
         Record::SetXattr(e) => (e.inode.domain_id, e.inode.key_epoch),
         Record::RemoveXattr(e) => (e.inode.domain_id, e.inode.key_epoch),
         Record::PunchHole(e) => (e.inode.domain_id, e.inode.key_epoch),
+        Record::SetAcl(e) => (e.inode.domain_id, e.inode.key_epoch),
+        Record::DeleteAcl(e) => (e.inode.domain_id, e.inode.key_epoch),
+        Record::SetattrAcl(e) => (e.attrs.inode.domain_id, e.attrs.inode.key_epoch),
+        Record::CreateWithAcl(e) => (
+            e.entry.parent_inode.domain_id,
+            e.entry.parent_inode.key_epoch,
+        ),
         Record::Write(e) => (e.inode.domain_id, e.inode.key_epoch),
     }
 }
@@ -808,6 +915,18 @@ fn read_bytes_u32<'a>(r: &mut Reader<'a>, limit: usize, what: &'static str) -> R
     r.take(len)
 }
 
+fn put_acl(out: &mut Vec<u8>, acl: &Acl) -> Result<()> {
+    put_bytes_u32(out, &acl.encode()?)
+}
+
+fn read_acl(r: &mut Reader<'_>) -> Result<Acl> {
+    Acl::decode(read_bytes_u32(
+        r,
+        MAX_ACL_BYTES,
+        "ACL in a VFS record is too long",
+    )?)
+}
+
 /// Decodes the payload of a VFS record (payload version 3, `WP-2.1b`).
 ///
 /// # Errors
@@ -822,6 +941,7 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
     }
     if !(KIND_INIT..=KIND_LINK).contains(&kind)
         && !(KIND_MKNOD..=KIND_RECLAIM_ORPHAN).contains(&kind)
+        && !(KIND_SET_ACL..=KIND_CREATE_WITH_ACL).contains(&kind)
         && kind != KIND_SET_PROFILE
         && kind != KIND_CASEFOLD_RENAME
         && kind != KIND_REMOTE_COMMIT
@@ -1008,6 +1128,30 @@ pub fn decode(kind: u16, payload: &[u8], crypto: Option<&DatasetCrypto>) -> Resu
                     replaced_name,
                 }
             }
+            KIND_SET_ACL => {
+                let id = r.id()?;
+                Record::SetAcl(SetAcl {
+                    id,
+                    inode: open_inode_from_wire(id, r.inode()?, crypto)?,
+                    acl: read_acl(&mut r)?,
+                })
+            }
+            KIND_DELETE_ACL => {
+                let id = r.id()?;
+                Record::DeleteAcl(DeleteAcl {
+                    id,
+                    inode: open_inode_from_wire(id, r.inode()?, crypto)?,
+                })
+            }
+            KIND_SETATTR_ACL => Record::SetattrAcl(SetattrAcl {
+                attrs: decode_setattr(&mut r, crypto)?,
+                acl: read_acl(&mut r)?,
+            }),
+            KIND_CREATE_WITH_ACL => Record::CreateWithAcl(CreateWithAcl {
+                kind: CreateAclKind::from_u8(r.u8()?)?,
+                entry: decode_new_entry(&mut r, domain_id, crypto)?,
+                acl: read_acl(&mut r)?,
+            }),
             KIND_LINK => Record::Link(decode_link(&mut r, domain_id, crypto)?),
             KIND_UNLINK => Record::Unlink(decode_unlink(&mut r, domain_id, crypto)?),
             KIND_RMDIR => Record::Rmdir(decode_removal(&mut r, domain_id, crypto)?),
@@ -1404,16 +1548,28 @@ fn validate(record: &Record) -> Result<()> {
         Record::Symlink(e) => validate_new_entry(e, FileType::Symlink),
         Record::Mknod(e) => {
             check(
-                matches!(
-                    e.child_inode.file_type,
-                    FileType::Fifo
-                        | FileType::Socket
-                        | FileType::CharDevice
-                        | FileType::BlockDevice
-                ),
+                CreateAclKind::for_type(e.child_inode.file_type) == CreateAclKind::Mknod,
                 "MKNOD child image is not a special file",
             )?;
             validate_new_entry(e, e.child_inode.file_type)
+        }
+        Record::SetAcl(e) => {
+            check_image(&e.inode)?;
+            check_acl(&e.acl, &e.inode)
+        }
+        Record::DeleteAcl(e) => check_image(&e.inode),
+        Record::SetattrAcl(e) => {
+            validate_setattr(&e.attrs)?;
+            check_acl(&e.acl, &e.attrs.inode)
+        }
+        Record::CreateWithAcl(e) => {
+            let t = e.entry.child_inode.file_type;
+            check(
+                CreateAclKind::for_type(t) == e.kind,
+                "CREATE_WITH_ACL kind differs from the child image type",
+            )?;
+            validate_new_entry(&e.entry, t)?;
+            check_acl(&e.acl, &e.entry.child_inode)
         }
         Record::SetXattr(e) => {
             check_image(&e.inode)?;
@@ -1516,20 +1672,7 @@ fn validate(record: &Record) -> Result<()> {
         Record::Unlink(e) => validate_unlink(e),
         Record::Rmdir(e) => validate_rmdir(e),
         Record::Rename(e) => validate_rename(e),
-        Record::Setattr(e) => {
-            check_image(&e.inode)?;
-            if e.size_changed {
-                check(
-                    e.inode.file_type == FileType::Regular,
-                    "SETATTR changes the size of something that is not a file",
-                )?;
-                check(
-                    e.inode.size <= MAX_FILE_SIZE,
-                    "SETATTR size exceeds the maximum file size",
-                )?;
-            }
-            Ok(())
-        }
+        Record::Setattr(e) => validate_setattr(e),
         Record::Write(e) => {
             check(e.data.len() <= MAX_IO, "WRITE data exceeds MAX_IO")?;
             check_image(&e.inode)?;
@@ -1549,6 +1692,31 @@ fn validate(record: &Record) -> Result<()> {
             )
         }
     }
+}
+
+fn validate_setattr(e: &Setattr) -> Result<()> {
+    check_image(&e.inode)?;
+    if e.size_changed {
+        check(
+            e.inode.file_type == FileType::Regular,
+            "SETATTR changes the size of something that is not a file",
+        )?;
+        check(
+            e.inode.size <= MAX_FILE_SIZE,
+            "SETATTR size exceeds the maximum file size",
+        )?;
+    }
+    Ok(())
+}
+
+/// An ACL fits the inode it is stored with, and the image's permission bits are its summary.
+fn check_acl(acl: &Acl, inode: &InodeRecord) -> Result<()> {
+    acl.validate_for(inode.file_type == FileType::Directory)
+        .map_err(|_| corrupt("ACL in a VFS record is not valid for its inode"))?;
+    check(
+        inode.mode.get() & 0o777 == acl.to_mode(),
+        "mode of an inode image differs from the summary of its ACL",
+    )
 }
 
 /// Rules of one inode image that hold whatever record carries it: the symlink target is present
@@ -2163,11 +2331,30 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
             KIND_RENAME
         }
         Record::Setattr(e) => {
-            put_id(&mut body, e.id);
-            let wire_i = seal_inode_for_wire(e.id, &e.inode, crypto)?;
-            put_inode(&mut body, &wire_i)?;
-            body.push(if e.size_changed { SETATTR_SIZE_BIT } else { 0 });
+            encode_setattr(&mut body, e, crypto)?;
             KIND_SETATTR
+        }
+        Record::SetAcl(e) => {
+            put_id(&mut body, e.id);
+            put_inode(&mut body, &seal_inode_for_wire(e.id, &e.inode, crypto)?)?;
+            put_acl(&mut body, &e.acl)?;
+            KIND_SET_ACL
+        }
+        Record::DeleteAcl(e) => {
+            put_id(&mut body, e.id);
+            put_inode(&mut body, &seal_inode_for_wire(e.id, &e.inode, crypto)?)?;
+            KIND_DELETE_ACL
+        }
+        Record::SetattrAcl(e) => {
+            encode_setattr(&mut body, &e.attrs, crypto)?;
+            put_acl(&mut body, &e.acl)?;
+            KIND_SETATTR_ACL
+        }
+        Record::CreateWithAcl(e) => {
+            body.push(e.kind as u8);
+            encode_new_entry(&mut body, &e.entry, crypto)?;
+            put_acl(&mut body, &e.acl)?;
+            KIND_CREATE_WITH_ACL
         }
         Record::Write(_) => {
             return Err(corrupt("unreachable Write variant"));
@@ -2184,6 +2371,13 @@ fn encode_unchecked(record: &Record, crypto: Option<&DatasetCrypto>) -> Result<(
         outer.extend_from_slice(&body);
     }
     Ok((kind, outer))
+}
+
+fn encode_setattr(out: &mut Vec<u8>, e: &Setattr, crypto: Option<&DatasetCrypto>) -> Result<()> {
+    put_id(out, e.id);
+    put_inode(out, &seal_inode_for_wire(e.id, &e.inode, crypto)?)?;
+    out.push(if e.size_changed { SETATTR_SIZE_BIT } else { 0 });
+    Ok(())
 }
 
 fn encode_new_entry(out: &mut Vec<u8>, e: &NewEntry, crypto: Option<&DatasetCrypto>) -> Result<()> {
@@ -2341,6 +2535,7 @@ pub fn effects(record: &Record) -> Effects {
         Record::ReclaimOrphan { id } => {
             fx.engine.push(EngineEffect::DeleteOrphan(*id));
             fx.engine.push(EngineEffect::DeleteAllXattrs(*id));
+            fx.engine.push(EngineEffect::DeleteAcl(*id));
             fx.engine.push(EngineEffect::DeleteInode(*id));
             fx.data.push(DataEffect::Remove(*id));
         }
@@ -2397,14 +2592,31 @@ pub fn effects(record: &Record) -> Effects {
                 cookie: e.cookie,
             });
             fx.engine.push(EngineEffect::DeleteAllXattrs(e.victim));
+            fx.engine.push(EngineEffect::DeleteAcl(e.victim));
             fx.engine.push(EngineEffect::DeleteInode(e.victim));
             put_inode_effect(&mut fx, e.parent, &e.parent_inode);
         }
         Record::Rename(e) => rename_effects(&mut fx, e),
-        Record::Setattr(e) => {
+        Record::Setattr(e) => setattr_effects(&mut fx, e),
+        Record::SetAcl(e) => {
+            fx.engine.push(EngineEffect::PutAcl(e.id, e.acl.clone()));
             put_inode_effect(&mut fx, e.id, &e.inode);
-            if e.size_changed {
-                fx.data.push(DataEffect::Truncate(e.id, e.inode.size));
+        }
+        Record::DeleteAcl(e) => {
+            fx.engine.push(EngineEffect::DeleteAcl(e.id));
+            put_inode_effect(&mut fx, e.id, &e.inode);
+        }
+        Record::SetattrAcl(e) => {
+            fx.engine
+                .push(EngineEffect::PutAcl(e.attrs.id, e.acl.clone()));
+            setattr_effects(&mut fx, &e.attrs);
+        }
+        Record::CreateWithAcl(e) => {
+            fx.engine
+                .push(EngineEffect::PutAcl(e.entry.child, e.acl.clone()));
+            new_entry_effects(&mut fx, &e.entry);
+            if e.kind == CreateAclKind::Create {
+                fx.data.push(DataEffect::CreateEmpty(e.entry.child));
             }
         }
         Record::Write(e) => {
@@ -2420,6 +2632,13 @@ fn put_inode_effect(fx: &mut Effects, id: InodeId, inode: &InodeRecord) {
     fx.engine.push(EngineEffect::PutInode(id, inode.encode()));
 }
 
+fn setattr_effects(fx: &mut Effects, e: &Setattr) {
+    put_inode_effect(fx, e.id, &e.inode);
+    if e.size_changed {
+        fx.data.push(DataEffect::Truncate(e.id, e.inode.size));
+    }
+}
+
 /// A name of a file or symlink went: the inode stays as `survivor` or goes (with its host file
 /// when it is a regular file, R-MB3-23).
 fn victim_effects(
@@ -2432,6 +2651,7 @@ fn victim_effects(
         put_inode_effect(fx, id, s);
     } else {
         fx.engine.push(EngineEffect::DeleteAllXattrs(id));
+        fx.engine.push(EngineEffect::DeleteAcl(id));
         fx.engine.push(EngineEffect::DeleteInode(id));
         if file_type == FileType::Regular {
             fx.data.push(DataEffect::Remove(id));
@@ -2700,7 +2920,109 @@ mod tests {
                 inode: file(20, 1, 6),
                 data: b"secret-write-data".to_vec(),
             }),
+            Record::SetAcl(SetAcl {
+                id: id(4),
+                inode: symlink_ino(b"../target/path"),
+                acl: Acl::from_mode(0o644, false),
+            }),
+            Record::DeleteAcl(DeleteAcl {
+                id: id(4),
+                inode: symlink_ino(b"../target/path"),
+            }),
+            Record::SetattrAcl(SetattrAcl {
+                attrs: Setattr {
+                    id: id(2),
+                    inode: file(10, 1, 7),
+                    size_changed: true,
+                },
+                acl: Acl::from_mode(0o644, false),
+            }),
+            with_acl(CreateAclKind::Create, file(0, 1, 1)),
+            with_acl(CreateAclKind::Mkdir, dir(0, 1, 1)),
+            with_acl(CreateAclKind::Symlink, symlink_ino(b"t")),
+            with_acl(CreateAclKind::Mknod, base(FileType::Fifo, 0, 1, 1)),
         ]
+    }
+
+    fn with_acl(kind: CreateAclKind, child_inode: InodeRecord) -> Record {
+        let is_dir = child_inode.file_type == FileType::Directory;
+        Record::CreateWithAcl(CreateWithAcl {
+            kind,
+            entry: NewEntry {
+                parent: id(1),
+                name: b"inherits".to_vec(),
+                child: id(9),
+                child_inode,
+                parent_inode: dir(1, 2, 1),
+                cookie: 3,
+            },
+            acl: Acl::from_mode(0o644, is_dir),
+        })
+    }
+
+    #[test]
+    fn acl_records_refuse_contradictions() {
+        let refused = |rec: &Record| {
+            assert_eq!(encode(rec, None).unwrap_err().kind(), ErrorKind::Corrupt);
+            let (k, p) = encode_unchecked(rec, None).unwrap();
+            assert_eq!(decode(k, &p, None).unwrap_err().kind(), ErrorKind::Corrupt);
+        };
+        // The image mode is not the ACL's summary (PC-40).
+        refused(&Record::SetAcl(SetAcl {
+            id: id(2),
+            inode: file(0, 1, 2),
+            acl: Acl::from_mode(0o600, false),
+        }));
+        // The kind byte contradicts the image type.
+        refused(&with_acl(CreateAclKind::Mkdir, file(0, 1, 1)));
+        // An undefined kind byte.
+        let (k, mut p) = encode(&with_acl(CreateAclKind::Create, file(0, 1, 1)), None).unwrap();
+        p[OUTER_HEADER_LEN] = 5;
+        assert_eq!(decode(k, &p, None).unwrap_err().kind(), ErrorKind::Corrupt);
+        // An unknown SETATTR_ACL flag bit, just before the length-prefixed ACL.
+        let acl = Acl::from_mode(0o644, false);
+        let tail = acl.encode().unwrap().len() + 4;
+        let (k, mut p) = encode(
+            &Record::SetattrAcl(SetattrAcl {
+                attrs: Setattr {
+                    id: id(2),
+                    inode: file(1, 1, 2),
+                    size_changed: false,
+                },
+                acl,
+            }),
+            None,
+        )
+        .unwrap();
+        let at = p.len() - tail - 1;
+        p[at] = 2;
+        assert_eq!(decode(k, &p, None).unwrap_err().kind(), ErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn every_final_inode_removal_deletes_the_acl() {
+        let gone = |rec: &Record, ino: u64| {
+            let fx = effects(rec);
+            assert!(fx.engine.contains(&EngineEffect::DeleteInode(id(ino))));
+            assert!(fx.engine.contains(&EngineEffect::DeleteAcl(id(ino))));
+        };
+        for rec in all_variants(false) {
+            match &rec {
+                Record::Rmdir(e) => gone(&rec, e.victim.get()),
+                Record::Rename(_) => gone(&rec, 4),
+                Record::Unlink(e) => {
+                    let keep = effects(&rec);
+                    assert!(!keep.engine.contains(&EngineEffect::DeleteAcl(e.victim)));
+                    let last = Record::Unlink(Unlink {
+                        survivor: None,
+                        ..e.clone()
+                    });
+                    gone(&last, 2);
+                }
+                _ => {}
+            }
+        }
+        gone(&Record::ReclaimOrphan { id: id(2) }, 2);
     }
 
     #[test]
@@ -2745,7 +3067,7 @@ mod tests {
         for k in [
             KIND_WP24A_START + 6,
             KIND_WP24B_START + 2,
-            KIND_WP24C_START,
+            KIND_WP24C_START + 4,
             KIND_WP25A_START,
             KIND_WP25C_START,
             KIND_WP25D_START,
@@ -2874,6 +3196,7 @@ mod tests {
         let (wk, wp) = encode(&wr, None).unwrap();
         let mut frame = Vec::new();
         nerofs_journal::format::encode_record(
+            nerofs_journal::format::SegmentTag::NONE,
             nerofs_core::id::Lsn::new(1),
             nerofs_core::id::Lsn::ZERO,
             wk,
@@ -2884,7 +3207,7 @@ mod tests {
         // Flip a bit in the inode id field inside the journal payload (32B jrnl hdr + 22B v3 hdr).
         frame[32 + OUTER_HEADER_LEN + 7] ^= 0x01;
         assert!(matches!(
-            nerofs_journal::format::decode_record(&frame),
+            nerofs_journal::format::decode_record(nerofs_journal::format::SegmentTag::NONE, &frame),
             nerofs_journal::format::Decoded::Invalid(_)
         ));
     }

@@ -373,3 +373,41 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     Verified on `nerofs-lab`: workspace 832/832 (`nerofs-metadata` 45, `nerofs-vfs` 238 + 1
     `gc_sigkill`), `s3` 71/71, `io-uring` 88/88 + 7/7, release `wp24b` 9/9 (0.02 s), headers 204 /
     unsafe 194 (1 allow-listed) / crate-graph 10 ok, `cargo deny` root + fuzz ok.
+- 2026-12-22 — Phase 2 WP-2.4c (ACL model and evaluation, `PC-40`, `PC-41`, `PC-43`, `T-O3`,
+  `TM-PE-01`, `TM-PE-02`, `TM-PE-07`, `I-22`):
+  - `nerofs-metadata`: canonical NFSv4 ACL (`acl.rs`) with a strict v1 codec, first-match evaluation,
+    mode synchronization, inheritance and structural Windows ACE conversion; format flag
+    `INCOMPAT_ACL = 1 << 3`, set with the first stored ACL.
+  - `nerofs-core`: `Principal` carries up to 64 opaque SIDs. `nerofs-storage`: `IoContext` can carry the
+    principal (`I-22`).
+  - `nerofs-vfs`: records `KIND_SET_ACL`, `KIND_DELETE_ACL`, `KIND_SETATTR_ACL`, `KIND_CREATE_WITH_ACL`
+    (`0x0130..=0x0133`), ACL evaluation in every permission check, inheritance on create, mkdir, symlink
+    and mknod, `Vfs::{getacl, setacl, deleteacl, check_acl_access}`.
+  - Added `fuzz/fuzz_targets/acl_decode.rs` (3,168,264 runs / 61 s, 0 crashes). All G2 findings resolved
+    or documented (`plan/phase-2/reports/reviews/wp-2.4c-g2.md`). Verified on `nerofs-lab`: workspace
+    876/876, `s3` 72/72, `io-uring` 89/89 + 7/7, release `wp24c` 16/16 with 98 crash points.
+- 2026-12-22 — Security hardening after an internal review of the whole code (no external audit yet):
+  - **Changed, may need action:** an `[[export]]` accepts only clients that connect from a port below 1024
+    (`require_reserved_port`, default `true`). Set it to `false` for clients that cannot.
+  - **Changed, no downgrade:** journal segment format 3. Every record is bound to a random tag of its
+    segment. Older journals are read; an older server refuses the new ones.
+  - Added: export option `all_squash`; the uid and gid 4294967295 are always anonymous.
+  - Added: `data_dir` names its owner dataset in `.nerofs-dataset` and is locked while in use; a data disk
+    that is not mounted now stops the start instead of losing the last writes.
+  - Added: umask 077, no memory dumps of the process, open file limit raised and shared among datasets.
+  - Fixed: checkpoints run under steady load, so the journal is retired; a failed dataset is logged.
+  - Fixed: `..` never leads out of an export; `READDIRPLUS` returns attributes and handles only to callers
+    who could look the names up.
+  - Fixed: a connection holds at most `max_inflight` replies; a request that runs when its connection
+    breaks finishes and its reply is remembered for the retry.
+  - Release builds check integer overflow. `docs/THREAT_MODEL.md` §4.0 lists what is and is not built.
+- 2026-12-22 — WP-2.4c audit follow-up (`plan/phase-2/WP-2.4c.md` R-2.4c-14..18): a DENY for a SID or a
+  group fails closed for callers whose identity is only partly known; `open_handle` checks `DELETE`, a
+  handle without access blocks no read, write or delete of others, and `set_delete_pending` needs a `DELETE` handle; an
+  unreadable ACL can be replaced by the owner or uid 0 and cleared away by uid 0; the NFS squash maps
+  the invalid id `0xffff_ffff` to the anonymous user.
+- 2026-12-22 — Step 3.0 / plan 3A.3 (`nerofs-server`, `nerofs-core`): health and metrics endpoint. A
+  `[[listener]]` with `protocol = "metrics"` serves `/healthz`, `/readyz` (503 once a dataset is read-only)
+  and `/metrics` (OpenMetrics) over HTTP/1 on hyper. Off by default, behind the network gate, trusted zones
+  only, loopback unless the new listener key `allow_remote` is set; datasets appear by id only. New direct
+  dependencies of the server: `hyper`, `hyper-util`, `http-body-util`, `prometheus-client`.

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use nerofs_core::config::{Config, ListenerConfig};
 use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_nfs::audit::LogLimiter;
 use nerofs_security::{
     Admission, DenyReason, ListenerBinding, NetworkGate, PeerInfo, StaticFabric,
 };
@@ -278,6 +279,13 @@ async fn bind(
         pre_auth_idle_timeout_secs = l.pre_auth_idle_timeout_secs,
         "listening"
     );
+    if l.allow_remote && !nerofs_core::net::canonical(l.address).is_loopback() {
+        tracing::warn!(
+            listener = %l.name,
+            address = %local,
+            "this metrics listener accepts other hosts: it is unencrypted and has no login"
+        );
+    }
     Ok(ReadyListener {
         tcp,
         name: Arc::from(l.name.as_str()),
@@ -303,6 +311,8 @@ enum LimitKind {
 struct Limits {
     total: AtomicUsize,
     per_peer: Mutex<HashMap<IpAddr, usize>>,
+    /// Bounds the log lines about refused connections, which a peer can cause at line rate.
+    log: LogLimiter,
 }
 
 /// A slot in the limits; released on drop.
@@ -459,7 +469,8 @@ fn admit(
             Err(kind) => {
                 stats.limited.fetch_add(1, Ordering::Relaxed);
                 // The gate already logged this peer as allowed; the closure is its own audit event.
-                tracing::warn!(
+                if let Some(suppressed_before) = listener.limits.log.allow() {
+                    tracing::warn!(
                     target: "audit",
                     event = "connection_limited",
                     listener = %listener.name,
@@ -470,8 +481,10 @@ fn admit(
                         LimitKind::PerPeer => "per_peer_limit",
                         LimitKind::Listener => "listener_limit",
                     },
+                    suppressed_before,
                     "connection limit reached"
-                );
+                    );
+                }
                 drop(stream);
                 return;
             }
