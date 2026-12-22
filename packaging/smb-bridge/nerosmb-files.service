@@ -16,7 +16,9 @@ AssertPathIsMountPoint=/var/lib/nerosmb/share
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/setpriv --reuid=nerosmb --regid=nerosmb --clear-groups --inh-caps=-all /usr/bin/mkdir -p -m 0700 /var/lib/nerosmb/share/files
+# Only "nerofs-smb-bridge start" creates the folder. If it is missing later, this fails: an empty folder in
+# its place would look as if the files were lost.
 # --no-canonicalize leaves the path to the kernel, which refuses links on this mount (nosymfollow).
 ExecStart=/usr/bin/mount --no-canonicalize --bind /var/lib/nerosmb/share/files /var/lib/nerosmb/files
-ExecStop=/usr/bin/umount /var/lib/nerosmb/files
+# Lazy: with a program still inside, the next start would otherwise mount a second time on top.
+ExecStop=/usr/bin/umount --lazy /var/lib/nerosmb/files

@@ -91,7 +91,8 @@ review [V][13]. The App Store is a later, separate decision.
 ([run 51118584821](https://github.com/Mohamed-DN/NeroFs/actions/runs/51118584821)): 8 of 8 checks passed. The system listed the provider's files, downloaded one
 on demand, uploaded a new and a changed one, fetched a change made on the server after a signal, and renamed and deleted.
 A later run failed: a new file was not uploaded within the 40 seconds the test allowed. With more time it
-passed again ([run 51126963634](https://github.com/Mohamed-DN/NeroFs/actions/runs/51126963634)). The system chooses the moment of an upload, so the app must show what still waits. What else it taught:
+passed again ([run 51126963634](https://github.com/Mohamed-DN/NeroFs/actions/runs/51126963634)), but the first
+listing of the folder took almost four minutes in the simulator; a real phone must show whether that is normal. The system chooses the moment of an upload, so the app must show what still waits. What else it taught:
 
 - A new provider is off until the person switches it on in Files. The app must explain that step. In the simulator the
   entitlement `com.apple.developer.fileprovider.testing-mode` does it.

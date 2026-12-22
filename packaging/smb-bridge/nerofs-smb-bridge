@@ -188,6 +188,10 @@ cmd_start() {
     local owner
     owner="$(as_bridge stat -c %U "$base/share")"
     [[ "$owner" == nerosmb ]] || die "the exported directory belongs to $owner, it must belong to nerosmb (docs/SMB_BRIDGE.md, step 3)"
+    if [[ ! -e "$base/share/files" && ! -L "$base/share/files" ]]; then
+        as_bridge mkdir -m 0700 "$base/share/files" || die "the shared folder cannot be created"
+        echo "Created the empty folder \"files\" in the dataset: it is what clients see."
+    fi
     systemctl restart nerosmb.service || die "it did not start; see: journalctl -u nerosmb -u nerosmb-files -n 30"
     echo "The bridge is running."
 }

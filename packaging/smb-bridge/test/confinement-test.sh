@@ -139,7 +139,11 @@ else:
     systemctl stop nerosmb nerosmb-files
     ! systemctl start nerosmb || bad=1
     ! "$python" -c "$client" "$user" read || bad=1
-    as nerosmb rm "$share/files" "$share/.nerosmb-streams" "$share/files.real/passdb.tdb"
+    as nerosmb rm "$share/files"
+    # Without the folder the bridge must not offer an empty one.
+    ! systemctl start nerosmb || bad=1
+    [[ ! -e "$share/files" ]] || bad=1
+    as nerosmb rm "$share/.nerosmb-streams" "$share/files.real/passdb.tdb"
     as nerosmb mv "$share/files.real" "$share/files"
     as nerosmb mv "$share/streams.real" "$share/.nerosmb-streams"
     systemctl reset-failed
