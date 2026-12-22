@@ -22,7 +22,8 @@ use nerofs_nfs::{
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
 use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHandler};
-use crate::datasets::OpenDataset;
+use crate::datasets::{OpenDataset, check_datasets};
+use crate::hardening::dirty_files_per_dataset;
 use crate::metrics::HealthSource;
 
 /// Serves RPC on accepted connections (the adapter between the handler seam and the driver).
@@ -114,9 +115,16 @@ impl NfsStack {
     pub fn open(config: &Config) -> Result<Self> {
         let backend: Arc<dyn IoBackend> =
             Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
+        // The directories exist after this, so the checks that `check` makes on resolved paths (two
+        // names for one directory) hold for `serve` too.
+        for cfg in &config.datasets {
+            OpenDataset::create_dirs(cfg)?;
+        }
+        check_datasets(config)?;
+        let max_dirty_files = dirty_files_per_dataset(config);
         let mut datasets: Vec<OpenDataset> = Vec::new();
         for cfg in &config.datasets {
-            match OpenDataset::open(cfg, &backend) {
+            match OpenDataset::open(cfg, &backend, max_dirty_files) {
                 Ok(d) => datasets.push(d),
                 Err(e) => {
                     close_all(datasets);

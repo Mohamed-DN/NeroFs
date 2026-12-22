@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, Protocol};
 use nerofs_server::{
-    HandlerRegistry, MetricsHandler, NfsStack, Server, ServerOptions, check_datasets, log_filter,
+    HandlerRegistry, MetricsHandler, NfsStack, Server, ServerOptions, check_datasets,
+    harden_process, log_filter,
 };
 
 /// Exit status for an invalid config or a server that could not start.
@@ -200,6 +201,7 @@ fn serve(path: &Path) -> ExitCode {
         config = %path.display(),
         "nerofs-server starting"
     );
+    harden_process();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -69,6 +69,7 @@ pub struct MountProgram {
     blocking: BlockingGate,
     deny_log: LogLimiter,
     full_log: LogLimiter,
+    allow_log: LogLimiter,
 }
 
 impl std::fmt::Debug for MountProgram {
@@ -157,6 +158,7 @@ impl MountProgram {
             blocking,
             deny_log: LogLimiter::new(),
             full_log: LogLimiter::new(),
+            allow_log: LogLimiter::new(),
         }
     }
 
@@ -171,6 +173,10 @@ impl MountProgram {
         // The identity after the export's policy: what the call would act as (L-3).
         let (uid, gid) = (who.map(|p| p.uid), who.map(|p| p.gid));
         if allow {
+            // Limited like the denials: a peer can repeat MNT at line rate and fill the log's disk.
+            let Some(suppressed_before) = self.allow_log.allow() else {
+                return;
+            };
             tracing::info!(
                 target: "audit",
                 event = "mount",
@@ -181,6 +187,7 @@ impl MountProgram {
                 decision = "allow",
                 uid,
                 gid,
+                suppressed_before,
                 "mount"
             );
         } else if let Some(suppressed_before) = self.deny_log.allow() {
@@ -221,6 +228,10 @@ impl MountProgram {
             return status_only(stat::NOENT);
         };
         let who = Principal::squash(&ctx.credential, &export.policy);
+        if !export.accepts_port(ctx.conn.peer.port()) {
+            self.audit_mount(ctx, path, false, "unprivileged_source_port", Some(&who));
+            return status_only(stat::ACCES);
+        }
         let dataset = Arc::clone(&export.dataset);
         let components = export.components.clone();
         let resolved = self

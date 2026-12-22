@@ -1,0 +1,76 @@
+# WP-2.5d — Independent G2 Review (Integrity & Security), part A
+
+- Branch: `claude/project-thread-m8olbr`
+- Reviewer: independent subagent, three rounds (2026-12-22), read-only
+- Scope: key store, key holders, erase ledger codec, `DatasetCrypto` erase calls, fuzz target, ledger check,
+  and the brief `plan/phase-2/WP-2.5d.md`. **Part B (the VFS wiring) does not exist yet and needs its own review.**
+- Verdicts: round 1 **CHANGES REQUIRED** (1 Critical, 10 Important, 13 Minor); round 2 **CHANGES REQUIRED** (1 Critical,
+  4 Important, 9 Minor); round 3 no Critical, no blocking finding in the code, 2 Important in the brief, 6 Minor.
+- The fixes for round 3 changed the brief, one doc comment and one test. They were not reviewed again.
+
+## Critical and Important findings in the code
+
+| ID | Severity | Finding | Resolution |
+| --- | --- | --- | --- |
+| C1 | Critical | After a reopen, an old wrapping key was destroyed although the rename that replaced the store might not be durable. A power loss could bring back the file that needs it | The store is written again in full before any destruction. Test `nothing_is_destroyed_before_the_opened_store_is_written_again` |
+| N1 | Critical | The same gap one step earlier: a reopened store reported a tombstone that a power loss could undo, so an erased key could return | `open` makes what it read durable or fails. Test `open_refuses_a_store_that_it_cannot_make_durable` |
+| I1 | Important | Two instances, or a clone, could overwrite each other's store file | Exclusive directory lock, no `Clone`; the local sealed holder is locked too |
+| I2 | Important | One positive receipt could be read as "everything is destroyed" | `RollOutcome::all_destroyed`; test `one_confirmed_receipt_is_not_enough_for_destroyed` |
+| I3 | Important | A failed destruction after a committed roll was an error, so callers would roll again and record wrong epochs | Destruction result is part of the outcome; `deletion_epoch` tells which roll served a deletion |
+| N2 | Important | A job could never be confirmed after another erase had rolled further | `EraseJob::confirm_destroyed` keeps the epochs of its own roll |
+| N4 | Important | A rebuilt job took the lowest domain id as its root | The caller passes the root |
+
+## Important findings in the brief
+
+All are fixed in the text; the code belongs to part B.
+
+| ID | Finding | Section |
+| --- | --- | --- |
+| I4 | Access check missed operations by handle | 5.2 |
+| I5, N3 | Replay of records of an erased domain | 5.5 |
+| I6 | Rebuilding jobs after a metadata restore | 5.5 |
+| I7 | Dataset erase could not be finished after a restart | 5.2 |
+| I8 | Purge could not be resumed | 5.4 |
+| I9 | Erase after a restore could remove a directory outside the domain | 5.3 |
+| I10 | Exposure between a roll and the next key store backup | 5.2 |
+| N5 | Format flag collision with WP-2.4c and WP-2.5a | 4 |
+| R1 | The final sweep could remove a manifest that a snapshot still needs | 5.4 |
+| R2 | A key store from a copy of the dataset could seal live domains before any check | 5.5 |
+
+Minor findings were fixed, or documented as limits in the module documentation and the brief. One stays open: the
+ledger check accepts the "Not defined yet" rows of `S`, `Q`, `P` and `U`, so the packages that define them must edit them.
+
+## Security review of 19d6362
+
+A second independent reviewer (security thread, reading only) asked for changes: 5 Medium, 8 Low.
+
+| ID | Finding | Resolution |
+| --- | --- | --- |
+| M1 | Records that prove an erase were not authenticated | MAC over the whole `NFKB` file under a `K_ds` subkey (version 2); epoch 0 refused; test changes every byte |
+| M2 | OpenBao: a deletion that failed half way was confirmed on retry | An absent key is created again and deleted; only a deletion that succeeded in the call is confirmed |
+| M3 | Rolling a copy taken inside a roll destroyed the key in use | `InterruptedWek` record; destroyed only by `destroy_interrupted_weks` |
+| M4 | A store without a directory destroyed keys with nothing saved | A decoded copy is read-only; `init` requires a directory |
+| M5 | `create_domain` did not prove the holder | It unwraps `K_ds` first |
+| Test gap | Directory sync failing after the rename | Fault injection; `directory_sync_that_fails_after_the_rename_loses_no_key` |
+| L1 | Lock file opened without `O_NOFOLLOW`, and removable | `O_NOFOLLOW` added. Still a file: the store and the local holder may share a directory and need two locks |
+| L2 | Writer could exceed the size the reader accepts | Same limit for both |
+| L3 | Rewrapped keys not checked before the old epoch goes | Unwrapped and compared before the commit |
+| L4 | OpenBao answers 400 for a missing key | The key is looked up, and `NotFound` reported; the mock answers 400 too |
+| L6 | Removal of a failed store not synced | Synced before `WEK_1` is destroyed |
+| L7 | No directory sync outside Linux | Done on all Unix systems; still nothing on others |
+| L5, L8 | Two `init` calls for one dataset in different directories; audit findings F10 and F12; confirmation over lab HTTP | Open. L8 belongs to the OpenBao transport work |
+
+These fixes still need the reviewer's second look.
+
+## Checks by the author
+
+Run in a cloud container, not on the lab VM, so this is **not** the G1/G3 gate:
+
+- `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `cargo test --workspace`: 910 passed, 3 failed, 1 ignored. The 3 failures are in `nerofs-server/tests/process.rs`; they
+  read `/proc/net/tcp6`, which the container lacks, and fail the same way on `main` at `a3524e2`.
+- `cargo fuzz run`, 60 s each: `erase_record` 8,433,035 runs (before the security review; its code did not change since),
+  `key_store_record` 9,544,915 runs, no crash.
+- Mutants by hand, first round: five, one of which survived until its test was strengthened. After the security review:
+  eight (no MAC check, no rewrite at open, no rewrite before destroying, destroy or ignore an interrupted epoch, forget
+  an unconfirmed one, no holder proof, absent counts as confirmed), all killed.

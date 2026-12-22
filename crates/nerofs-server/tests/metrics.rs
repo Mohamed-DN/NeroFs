@@ -35,7 +35,7 @@ fn config_text(root: &Path) -> String {
         "config_version = 2\n\
          [[zone]]\nname = \"{zone}\"\ntrusted = true\ncidrs = [\"127.0.0.0/8\"]\n\
          [[dataset]]\nname = \"{dataset}\"\njournal_dir = \"{r}/j\"\nmetadata_dir = \"{r}/m\"\ndata_dir = \"{r}/d\"\nroot_mode = \"0777\"\n\
-         [[export]]\nname = \"{export}\"\ndataset = \"{dataset}\"\nzones = [\"{zone}\"]\n\
+         [[export]]\nname = \"{export}\"\ndataset = \"{dataset}\"\nzones = [\"{zone}\"]\nrequire_reserved_port = false\n\
          [[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"{zone}\"]\n\
          [[listener]]\nname = \"health\"\nprotocol = \"metrics\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"{zone}\"]\n"
     )

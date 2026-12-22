@@ -180,6 +180,8 @@ pub struct DatasetSubkeys {
     pub metadata: SecretKey,
     /// Encrypts/authenticates local pack footers.
     pub pack: SecretKey,
+    /// Authenticates the key store file (`WP-2.5d`).
+    pub keystore: SecretKey,
 }
 
 struct LenKeyType(usize);
@@ -250,6 +252,7 @@ pub fn derive_dataset_subkeys(
     Ok(DatasetSubkeys {
         metadata: derive_32(&salt, ikm, b"nerofs-dataset-meta-v1")?,
         pack: derive_32(&salt, ikm, b"nerofs-dataset-pack-v1")?,
+        keystore: derive_32(&salt, ikm, b"nerofs-dataset-keystore-v1")?,
     })
 }
 
