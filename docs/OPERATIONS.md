@@ -272,6 +272,9 @@ read all your data once. There is no backup without a stop yet.
 
 Without `--service` the tool never stops anything: it refuses a dataset that a server has open.
 
+Before it stops the service the tool checks that the copy fits on the backup disk. `--other-disk` also refuses a
+directory on the system disk or on the disk of a dataset, which is what you get when the backup disk is not mounted.
+
 Every backup is complete, not incremental, and the tool never deletes old ones. A backup contains
 all your files unencrypted and the keys that sign NFS handles; it is readable by root only. Keep it
 that way where you copy it.
@@ -283,12 +286,40 @@ sudo nerofs-backup drill --from /mnt/backup/nerofs-20260101T020000Z --workdir /m
 ```
 
 The drill checks all checksums, restores into a temporary directory below `--workdir` (which needs
-room for a full copy and must be reachable by the user `nerofs`), opens every dataset there, checks
+room for a full copy and must be reachable by the user `nerofs`; without the option it is `/var/tmp`), opens every dataset there, checks
 that every file still has its data to the end, and removes the copy. **Never delete older backups
 before the newest one has passed its drill:** `create` copies a dataset as it is, also one that has
 already lost files, for example because the data disk was not mounted. The drill cannot find bytes
 that changed on the disk before the backup; NeroFS does not checksum file contents in this mode.
 `nerofs-backup verify --from ...` checks only the checksums of the copy.
+
+A drill that passes is noted in the backup. `create --drill` runs it at once, after the service has started again.
+`nerofs-backup status --in /mnt/backup` lists the backups and fails when the newest one, or the newest one that passed its
+drill, is more than 26 hours old (`--max-age HOURS` changes that). It reads these notes and the sizes of the archives, not their
+contents: run `drill` again now and then, because a disk can damage a backup later.
+
+### Every night
+
+The package has two timers, both off until you turn them on:
+
+```sh
+sudoedit /etc/nerofs/backup.env                       # NEROFS_BACKUP_DIR=/mnt/backup, and the other settings
+sudo systemctl start nerofs-backup.service            # try it once now
+sudo systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
+```
+
+`nerofs-backup.timer` makes a backup at 02:00 and runs its drill. **The share is unavailable during the copy.** A machine that
+was off at 02:00 makes the backup when it starts again. The drill needs room for all your data in
+`NEROFS_BACKUP_WORKDIR`, a directory that only root can change or one like `/var/tmp`. A backup that takes longer than 12 hours is
+cut off; raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. `nerofs-backup-check.timer` runs `status`
+at 08:00, at 20:00 and an hour after a start (raise
+`NEROFS_BACKUP_MAX_AGE_HOURS` if a backup with its drill takes longer than six hours), so it also notices a backup that never started. A problem shows as a failed unit in `systemctl --failed` and in
+`journalctl -u nerofs-backup -u nerofs-backup-check`; NeroFS sends no message yet. For Prometheus, `status --metrics FILE`
+writes `nerofs_backup_newest_timestamp_seconds` and `nerofs_backup_newest_proven_timestamp_seconds` for the text file
+collector of node_exporter; alert on their age.
+
+Old backups are not deleted. When the disk is full, the next backup is refused and the check fails a day later: delete old
+ones yourself, never the newest that passed.
 
 The tool refuses a dataset with configuration keys it does not know, because part of such a dataset
 could be somewhere it does not look.

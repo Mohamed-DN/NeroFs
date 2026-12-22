@@ -6,5 +6,8 @@ set -e
 
 # On an upgrade the running server is left alone (see postinst).
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    # The backup first: it would start the server again when it ends.
+    systemctl --no-reload disable --now nerofs-backup.timer nerofs-backup-check.timer
+    systemctl stop nerofs-backup.service
     systemctl --no-reload disable --now nerofs.service
 fi
