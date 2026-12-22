@@ -50,7 +50,7 @@ copied, unmodified, to `H ‖ snapshot_id ‖ original_key`. The live rows keep 
 
 - **Protected prefixes:** `I`, `D`, `R`, `C`, `X`, `A`, `M`, `Z`. All of them start with
   `prefix ‖ inode_id`, where the id is the inode itself or the parent directory.
-- **Not protected:** `F`, `G`, `N`, `K`, `V`, `W`, `E`, `O`, `T`, `U`, `P`, `Q`, and `B` (scrub state,
+- **Not protected:** `F`, `G`, `N`, `K`, `V`, `W`, `E`, `L` (a restore must not undo an erase), `O`, `T`, `U`, `P`, `Q`, and `B` (scrub state,
   WP-2.5b). These are allocator and cursor state, keys, protocol state or current policy. For `Q` see
   §8. `switch_profile` changes the meaning of `C`, so it returns `InvalidArgument` while any snapshot
   row exists.
