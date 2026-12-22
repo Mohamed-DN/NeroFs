@@ -29,8 +29,8 @@ use nerofs_core::id::Lsn;
 use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use redb::{
-    Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    TableDefinition,
+    CompactionMode, Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, TableDefinition,
 };
 
 use crate::batch::{Backend, Batch, BatchEngine, Snapshot, lsn_conflict};
@@ -208,14 +208,25 @@ fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
         }
     };
     let stamp = check_or_init_format(&db)?;
-    Ok(RedbBackend {
+    let mut backend = RedbBackend {
         db,
         path,
         stamp,
         failed: AtomicBool::new(false),
         #[cfg(test)]
         fail_next_commit: AtomicBool::new(false),
-    })
+    };
+    if !backend.give_back_unused_space()? {
+        // The compaction stopped half way. Each of its steps is a commit of its own, so the file
+        // is intact, but redb refuses to go on with it until it is opened again.
+        let path = backend.path.clone();
+        drop(backend.db);
+        backend.db = Database::builder()
+            .set_cache_size(options.cache_bytes)
+            .create(&path)
+            .map_err(map)?;
+    }
+    Ok(backend)
 }
 
 fn check_or_init_format(db: &Database) -> Result<FormatStamp> {
@@ -311,6 +322,20 @@ impl RedbBackend {
                 "metadata write failed ({cause}); the batch may or may not be durable; reopen the engine and replay the journal"
             ),
         )
+    }
+
+    /// Compacts the file if its file system is nearly full and much of the file is unused: removed
+    /// rows leave room inside the file that large rows cannot always use, and the file shrinks by
+    /// itself only when its end is free. Returns `false` if the compaction failed.
+    fn give_back_unused_space(&mut self) -> Result<bool> {
+        let Some(room) = self.host_room()? else {
+            return Ok(true);
+        };
+        let reserve = room.reserve_bytes();
+        if room.avail_bytes >= reserve.saturating_mul(2) || self.reusable_bytes()? < reserve {
+            return Ok(true);
+        }
+        Ok(self.db.compact(CompactionMode::Balanced).is_ok())
     }
 
     /// Fail-stop on a redb error inside `apply` (commit or any mid-batch operation).

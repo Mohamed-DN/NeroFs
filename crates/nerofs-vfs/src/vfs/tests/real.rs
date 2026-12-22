@@ -1217,66 +1217,133 @@ fn each_store_may_be_the_full_one() {
     }
 }
 
-/// The file of the metadata engine does not shrink when rows are removed. With the metadata alone
-/// on the small file system of `NEROFS_VFS_SMALL_FS_DIR`, the room inside the file is used again,
-/// without a reopen and whatever the sizes of the rows.
-#[test]
-fn removed_metadata_makes_room_again() {
-    let Some(small) = std::env::var_os("NEROFS_VFS_SMALL_FS_DIR") else {
-        return;
-    };
-    let on_small = tempfile::tempdir_in(small).unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
+/// The metadata alone on the small file system of `NEROFS_VFS_SMALL_FS_DIR`, the other stores
+/// elsewhere.
+fn small_metadata() -> Option<(Layout, [tempfile::TempDir; 2])> {
+    let small = std::env::var_os("NEROFS_VFS_SMALL_FS_DIR")?;
+    let dirs = [
+        tempfile::tempdir_in(small).unwrap(),
+        tempfile::tempdir().unwrap(),
+    ];
     let layout = Layout {
-        journal: elsewhere.path().join("journal"),
-        meta: on_small.path().join("meta"),
-        data: elsewhere.path().join("data"),
+        journal: dirs[1].path().join("journal"),
+        meta: dirs[0].path().join("meta"),
+        data: dirs[1].path().join("data"),
     };
     prepare(&layout);
-    let clock = Arc::new(SystemClock::new());
-    let v = open_with(&layout, clock, VfsOptions::default()).0;
+    Some((layout, dirs))
+}
+
+fn open_default(layout: &Layout) -> RealVfs {
+    open_with(layout, Arc::new(SystemClock::new()), VfsOptions::default()).0
+}
+
+/// Creates files `<prefix>0`, `<prefix>1`, … with an extended attribute of `size(n)` bytes until
+/// one is refused, and returns how many there are.
+fn fill_with_xattrs(v: &RealVfs, prefix: &str, size: impl Fn(usize) -> usize) -> usize {
     let su = Principal::root();
-    let name = |n: usize| format!("f{n}").into_bytes();
-    let mut first = 0;
-    for round in 0..12 {
-        let mut files = 0;
-        let refused = loop {
-            let size = [100, 900, 5_000, 20_000, 60_000][(files * 7 + round) % 5];
-            let done = v
-                .create(&su, InodeId::ROOT, &name(files), 0o600)
-                .and_then(|f| {
-                    let flags = crate::vfs::SetXattrFlags::Default;
-                    let ns = nerofs_metadata::schema::XattrNamespace::User;
-                    v.setxattr(&su, f.ino, ns, b"x", &vec![7; size], flags)
-                });
-            match done {
-                Ok(_) => files += 1,
-                Err(e) => break e,
-            }
-        };
-        println!("metadata alone, mixed rows, round {round}: {files} files");
-        assert_eq!(refused.kind(), nerofs_core::ErrorKind::NoSpace, "{refused}");
-        assert!(v.failures().is_empty(), "{:?}", v.failures());
-        if round == 0 {
-            first = files;
-        }
-        assert!(
-            files >= first / 2,
-            "{files} files, {first} in the first round"
-        );
-        for n in 0..=files {
-            match v.unlink(&su, InodeId::ROOT, &name(n)) {
-                Ok(_) => {}
-                Err(e) => assert_eq!(e.kind(), nerofs_core::ErrorKind::NotFound, "{e}"),
-            }
+    for n in 0.. {
+        let done = v
+            .create(&su, InodeId::ROOT, format!("{prefix}{n}").as_bytes(), 0o600)
+            .and_then(|f| {
+                let flags = crate::vfs::SetXattrFlags::Default;
+                let ns = nerofs_metadata::schema::XattrNamespace::User;
+                v.setxattr(&su, f.ino, ns, b"x", &vec![7; size(n)], flags)
+            });
+        if let Err(e) = done {
+            assert_eq!(
+                e.kind(),
+                nerofs_core::ErrorKind::NoSpace,
+                "{prefix}{n}: {e}"
+            );
+            assert!(v.failures().is_empty(), "{prefix}{n}: {:?}", v.failures());
+            return n;
         }
     }
-    v.close().unwrap();
-    let clock = Arc::new(SystemClock::new());
-    open_with(&layout, clock, VfsOptions::default())
-        .0
-        .close()
-        .unwrap();
+    unreachable!()
+}
+
+fn remove_if_there(v: &RealVfs, name: &str) {
+    match v.unlink(&Principal::root(), InodeId::ROOT, name.as_bytes()) {
+        Ok(_) => {}
+        Err(e) => assert_eq!(e.kind(), nerofs_core::ErrorKind::NotFound, "{name}: {e}"),
+    }
+}
+
+/// The file of the metadata engine need not shrink when rows are removed, but the next open gives the
+/// room back, for rows of every size.
+#[test]
+fn removed_metadata_makes_room_again() {
+    let Some((layout, _dirs)) = small_metadata() else {
+        return;
+    };
+    let mixed =
+        |round: usize| move |n: usize| [100, 900, 5_000, 20_000, 60_000][(n * 7 + round) % 5];
+    let mut first = [0; 2];
+    for round in 0..16 {
+        let v = open_default(&layout);
+        let files = if round % 2 == 0 {
+            fill_with_xattrs(&v, "f", mixed(round / 2))
+        } else {
+            fill_with_xattrs(&v, "f", |_| 900)
+        };
+        for n in 0..=files {
+            remove_if_there(&v, &format!("f{n}"));
+        }
+        // Without a reopen there may be room or not; it must not fail.
+        let more = fill_with_xattrs(&v, "g", mixed(round));
+        println!("metadata alone, round {round}: {files} files, {more} without a reopen");
+        for n in 0..=more {
+            remove_if_there(&v, &format!("g{n}"));
+        }
+        if round < 2 {
+            first[round] = files;
+        }
+        assert!(
+            files >= first[round % 2] / 2,
+            "{files} files, first {first:?}"
+        );
+        v.close().unwrap();
+    }
+    open_default(&layout).close().unwrap();
+}
+
+/// What is free inside the metadata engine is in pieces: large rows that do not fit in them must not
+/// take the last space of the file system.
+#[test]
+fn large_rows_in_a_fragmented_engine_leave_room_to_reopen() {
+    for small in [1_200usize, 3_000, 7_000] {
+        for keep in [2usize, 3, 8] {
+            let Some((layout, _dirs)) = small_metadata() else {
+                return;
+            };
+            let v = open_default(&layout);
+            let files = fill_with_xattrs(&v, "s", |_| small);
+            for n in (0..=files).filter(|n| n % keep != 0) {
+                remove_if_there(&v, &format!("s{n}"));
+            }
+            v.checkpoint().unwrap();
+            let large = fill_with_xattrs(&v, "l", |_| 60_000);
+            // Small rows may go on in what the large ones cannot use.
+            let more = fill_with_xattrs(&v, "t", |n| [100, 2_000][n % 2]);
+            v.checkpoint().unwrap();
+            let left = nerofs_metadata::engine::MetadataEngine::host_room(&*v.inner.engine)
+                .unwrap()
+                .unwrap()
+                .avail_bytes;
+            println!(
+                "rows of {small}, one in {keep} of {files} kept: {large} large, {more} small, {left} bytes left"
+            );
+            assert!(left >= 256 << 10, "{left} bytes left");
+            assert!(v.failures().is_empty(), "{:?}", v.failures());
+            drop(v);
+            let v = open_default(&layout);
+            let su = Principal::root();
+            assert!(v.lookup(&su, InodeId::ROOT, b"s0").is_ok());
+            remove_if_there(&v, "s0");
+            v.close().unwrap();
+        }
+    }
 }
 
 /// Every round takes at least one part in `part` of the first one.

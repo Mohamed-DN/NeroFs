@@ -8,7 +8,8 @@
 > of §3 (`crates/nerofs-metadata/src/schema.rs` and `schema_crypto.rs`, with `NFMV`/`NFDV` AEAD
 > envelopes, keyed-hash `D` keys, domain table `T`, casefold index `C`, xattrs `X`, ACLs `A`, and reserved
 > prefixes `M`/`S`/`Q`/`P`/`U`).
-> **Not implemented:** the catalog, `backup_to`, snapshots, quotas, chunk locators.
+> **Implemented in WP-2.5a:** usage counters and limits (`Q`, §3.6).
+> **Not implemented:** the catalog, `backup_to`, snapshots, chunk locators.
 > The trait sketch in §2 is superseded by the implemented contract.
 
 ## 1. What metadata holds
@@ -78,7 +79,7 @@ there is no in-place upgrade (`Q2-15`).
 | `A` | `ino[8]` | ACL v1 (NFSv4 ACE list, ≤ 128 ACEs, `crates/nerofs-metadata/src/acl.rs`), sealed as `NFMV` on encrypted datasets; the first row sets `INCOMPAT_ACL = 1 << 3` in `F` | Active (WP-2.4c) |
 | `M` | `ino[8]` ‖ `offset[8]` | chunk locator list (Virtual Object Mode manifest segment) | Reserved (WP-2.1c) |
 | `S` | `snapshot_id[8]` | snapshot epoch and holds | Reserved (WP-2.5c) |
-| `Q` | `subject_kind[1]` ‖ `subject_id[8]` | quota limits and usage | Reserved (WP-2.5a) |
+| `Q` | `row_kind[1]` ‖ `subject_id[8]` | `QuotaUsage` or `QuotaLimits` (32 bytes each, `crates/nerofs-metadata/src/quota.rs`), sealed as `NFMV` on encrypted datasets; `INCOMPAT_QUOTA = 1 << 4` in `F` while accounting is on (§3.6) | Active (WP-2.5a) |
 | `P` | `protocol_kind[1]` ‖ `key` | persisted protocol state (durable handles, NFSv4 clients) | Reserved (Phase 3/5) |
 | `U` | `domain_id[16]` ‖ `tag[32]` | domain-scoped dedup index (`ADR-0014` D5, `Q2-07`) | Reserved (WP-2.1c/2.2) |
 
@@ -131,6 +132,19 @@ per `Q2-15`.)*
 Casefolding uses Unicode full case folding with a fixed Unicode version recorded in the dataset
 format (changing it is a format migration). Normalization (NFC vs NFD, macOS clients) policy is in
 `PROTOCOL_COMPATIBILITY.md`.
+
+### 3.6 Quota rows (`Q`, WP-2.5a)
+
+`row_kind` is 0 for the dataset, 1 for a uid and 2 for a gid; bit 7 marks the limits of the same
+subject. Usage and limits never share a row: usage follows the namespace, limits are policy.
+
+- Every inode counts as 1 inode and, for a regular file, its logical size, plus the names and values of
+  its extended attributes. It counts for the dataset, its uid and its gid, once whatever the link count.
+- A record that changes a counter is logged inside `CHARGED` (`0x0142`) with the new usage rows, so
+  rows and inode are committed together. Apply computes the rows again and refuses a difference as
+  `Corrupt`; it does not enforce limits, because an acknowledged record must always apply.
+- `SET_QUOTA_ACCOUNTING` (`0x0140`) switches the counting on or off and recounts; `SET_QUOTA`
+  (`0x0141`) stores or removes limits.
 
 ## 4. Candidate engines (spike plan)
 

@@ -20,3 +20,14 @@ pub struct HostRoom {
     /// Identifies the file system (`st_dev`): stores with the same value share the room.
     pub device: u64,
 }
+
+impl HostRoom {
+    /// What a dataset keeps free on every file system it uses, for the changes that are never
+    /// refused (removing files, checkpoints, opening again): 1/16 of its size, at most 64 MiB.
+    #[must_use]
+    pub fn reserve_bytes(&self) -> u64 {
+        const PART: u64 = 16;
+        const MOST: u64 = 64 << 20;
+        (self.total_bytes / PART).min(MOST)
+    }
+}
