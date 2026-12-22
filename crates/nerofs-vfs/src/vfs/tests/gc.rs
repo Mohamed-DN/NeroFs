@@ -24,8 +24,10 @@ use nerofs_core::time::ManualClock;
 use nerofs_journal::JournalOptions;
 use nerofs_journal::dir::JournalDir;
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
-use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
+use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::MemEngine;
+use nerofs_metadata::schema::manifest_key;
+use nerofs_metadata::snapshot::{decode_preserved, encode_preserved, preserved_key};
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::{DEFAULT_GC_GRACE, GcPolicy};
 use nerofs_storage::object::manifest::ExtentKind;
@@ -34,8 +36,9 @@ use nerofs_storage::object::remote_object::{remote_dataset_prefix, remote_object
 use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
-use super::{DATASET, dyn_clock, manual_options};
+use super::{DATASET, dyn_clock, kind, manual_options};
 use crate::crypto::DatasetCrypto;
+use crate::data::DataStore;
 use crate::data_object::ObjectData;
 use crate::record::{self, Record};
 use crate::vfs::{Vfs, VfsOptions};
@@ -62,6 +65,33 @@ fn make_crypto(ds: DatasetId, seed: u64) -> Arc<DatasetCrypto> {
         )
         .unwrap(),
     )
+}
+
+/// Preserves the stored manifest of `ino` for snapshot `sid`, as the copy-before-write rule does.
+fn preserve_manifest(engine: &MemEngine, sid: u64, ino: InodeId) {
+    let key = manifest_key(ino, 0);
+    let mut w = engine.write().unwrap();
+    let raw = w.get(&key).unwrap().expect("committed manifest");
+    w.put(&preserved_key(sid, &key), &encode_preserved(Some(&raw)))
+        .unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+}
+
+fn preserved_manifest(engine: &MemEngine, sid: u64, ino: InodeId) -> Vec<u8> {
+    let raw = engine
+        .read()
+        .unwrap()
+        .get(&preserved_key(sid, &manifest_key(ino, 0)))
+        .unwrap()
+        .unwrap();
+    decode_preserved(&raw).unwrap().unwrap().to_vec()
+}
+
+fn drop_preserved(engine: &MemEngine, sid: u64, ino: InodeId) {
+    let mut w = engine.write().unwrap();
+    w.delete(&preserved_key(sid, &manifest_key(ino, 0)))
+        .unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
 }
 
 struct GcStack {
@@ -283,7 +313,7 @@ fn gc_holds_protect_open_unlinked_snapshot_and_inflight() {
 
     // Register holds before unlinking both files.
     holds.add_open_unlinked(f1.ino, c1.clone());
-    holds.add_snapshot(1, c2.clone());
+    preserve_manifest(&stack.engine, 1, f2.ino);
     vfs.unlink(&root(), ROOT, b"open-unlinked").unwrap();
     vfs.unlink(&root(), ROOT, b"snap-file").unwrap();
 
@@ -318,9 +348,20 @@ fn gc_holds_protect_open_unlinked_snapshot_and_inflight() {
     for &addr in &c2 {
         assert!(data.tier().has_chunk(addr) || bridge.catalog().contains_chunk(addr).unwrap());
     }
+    assert_eq!(kind(vfs.getattr(f2.ino)), ErrorKind::Stale);
+    let old = preserved_manifest(&stack.engine, 1, f2.ino);
+    assert_eq!(
+        data.read_manifest(f2.ino, &old, 0, 4096).unwrap(),
+        vec![0x22; 2048]
+    );
+    // The manifest of one inode is not accepted for another.
+    assert_eq!(
+        kind(data.read_manifest(f1.ino, &old, 0, 1)),
+        ErrorKind::Corrupt
+    );
 
     // Release snapshot hold -> everything sweeps cleanly.
-    holds.remove_snapshot(1);
+    drop_preserved(&stack.engine, 1, f2.ino);
     let r3 = vfs.run_gc(&policy).unwrap();
     assert!(r3.local_packs_swept >= 1 || r3.remote_packs_swept >= 1);
     assert!(stack.pack_backend.list_packs().unwrap().is_empty());
@@ -576,11 +617,11 @@ fn gc_never_deletes_referenced_t_p5() {
 
     let stack = GcStack::new(DATASET);
     let (vfs, _bridge, data) = stack.open(None).unwrap();
-    let holds = vfs.gc_holds().unwrap();
     let mut model: BTreeMap<Vec<u8>, (InodeId, Vec<u8>)> = BTreeMap::new();
-    let mut held_files: Vec<(u64, InodeId, BTreeSet<_>)> = Vec::new();
+    let mut held_files: Vec<(u64, InodeId, Vec<u8>)> = Vec::new();
     let mut seq_id = 0u64;
     let mut ever_reclaimed = false;
+    let mut held_checks = 0usize;
 
     for i in 0..SEQUENCES {
         let op = next_u64() % 10;
@@ -629,23 +670,13 @@ fn gc_never_deletes_referenced_t_p5() {
             4..=5 => {
                 // Unlink a file (sometimes placing a snapshot hold first).
                 if let Some(name) = model.keys().next().cloned() {
-                    let (ino, _) = model.remove(&name).unwrap();
+                    let (ino, expected) = model.remove(&name).unwrap();
                     if next_u64() % 4 == 0 {
                         vfs.checkpoint().unwrap();
-                        if let Some(m) = data.committed_manifest(ino).unwrap() {
-                            let addrs: BTreeSet<_> = m
-                                .extents
-                                .iter()
-                                .filter_map(|e| match e.kind {
-                                    ExtentKind::Chunk { address, .. } => Some(address),
-                                    ExtentKind::Hole | ExtentKind::Slice { .. } => None,
-                                })
-                                .collect();
-                            if !addrs.is_empty() {
-                                seq_id += 1;
-                                holds.add_snapshot(seq_id, addrs.clone());
-                                held_files.push((seq_id, ino, addrs));
-                            }
+                        if data.committed_manifest(ino).unwrap().is_some() {
+                            seq_id += 1;
+                            preserve_manifest(&stack.engine, seq_id, ino);
+                            held_files.push((seq_id, ino, expected));
                         }
                     }
                     vfs.unlink(&root(), ROOT, &name).unwrap();
@@ -654,8 +685,8 @@ fn gc_never_deletes_referenced_t_p5() {
             6 => {
                 // Release an older hold.
                 if !held_files.is_empty() {
-                    let (sid, _, _) = held_files.remove(0);
-                    holds.remove_snapshot(sid);
+                    let (sid, ino, _) = held_files.remove(0);
+                    drop_preserved(&stack.engine, sid, ino);
                 }
             }
             7 => {
@@ -682,6 +713,17 @@ fn gc_never_deletes_referenced_t_p5() {
                         "data mismatch at seq {i}"
                     );
                 }
+                // Deleted files that a snapshot still holds read back too.
+                for (sid, ino, expected) in &held_files {
+                    let old = preserved_manifest(&stack.engine, *sid, *ino);
+                    assert_eq!(
+                        data.read_manifest(*ino, &old, 0, expected.len() + 1)
+                            .unwrap(),
+                        *expected,
+                        "snapshot {sid} at seq {i}"
+                    );
+                    held_checks += 1;
+                }
             }
             _ => {
                 vfs.checkpoint().unwrap();
@@ -696,6 +738,7 @@ fn gc_never_deletes_referenced_t_p5() {
         ever_reclaimed,
         "GC should reclaim at least one pack during T-P5"
     );
+    assert!(held_checks > 0, "no held file was ever checked");
     vfs.close().unwrap();
 }
 

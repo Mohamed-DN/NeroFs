@@ -215,6 +215,51 @@ pub fn preserved_range(id: u64, original_prefix: u8) -> (Bound<Vec<u8>>, Bound<V
     (Bound::Included(preserved_key(id, &[original_prefix])), end)
 }
 
+/// Calls `f` with the snapshot id, the original key and the preserved value (`None`: the key did
+/// not exist) of every preserved row whose original key starts with `original_prefix`.
+///
+/// It walks the rows themselves, not the `S` records, so it also covers snapshots being deleted.
+///
+/// # Errors
+///
+/// Engine errors, [`ErrorKind::Corrupt`] for a malformed row, and the errors of `f`.
+pub fn for_each_preserved<R, F>(r: &R, original_prefix: u8, mut f: F) -> Result<()>
+where
+    R: ReadTxn,
+    F: FnMut(u64, &[u8], Option<&[u8]>) -> Result<()>,
+{
+    let all_end = [PREFIX_PRESERVED + 1];
+    let mut next_epoch = vec![PREFIX_PRESERVED];
+    while let Some((first, _)) = r
+        .range(
+            Bound::Included(&next_epoch),
+            Bound::Excluded(&all_end[..]),
+            1,
+        )?
+        .into_iter()
+        .next()
+    {
+        let (id, _) = parse_preserved_key(&first)?;
+        let (mut from, end) = preserved_range(id, original_prefix);
+        loop {
+            let rows = r.range(as_slice(&from), as_slice(&end), FETCH_ROWS)?;
+            for (key, raw) in &rows {
+                let (_, original) = parse_preserved_key(key)?;
+                f(id, original, decode_preserved(raw)?)?;
+            }
+            let Some((last, _)) = rows.into_iter().next_back() else {
+                break;
+            };
+            from = Bound::Excluded(last);
+        }
+        let Some(next) = id.checked_add(1) else {
+            break;
+        };
+        next_epoch = preserved_key(next, &[]);
+    }
+    Ok(())
+}
+
 /// The value of `key` seen through `epochs` (all epochs from the snapshot on, oldest first).
 fn resolve<R: ReadTxn>(r: &R, epochs: &[SnapshotEpoch], key: &[u8]) -> Result<Option<Vec<u8>>> {
     for e in epochs {

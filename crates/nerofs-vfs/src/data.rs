@@ -391,6 +391,43 @@ pub trait DataStore: Send + Sync {
     fn inode_chunk_addresses(&self, _id: InodeId) -> Result<BTreeSet<ChunkAddress>> {
         Ok(BTreeSet::new())
     }
+
+    /// Chunk addresses referenced by `manifest`, the stored bytes of an `M` row of `id` that a
+    /// snapshot preserved (`WP-2.5c`). GC must keep them.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unsupported`] on stores without manifests; `Corrupt` if it does not decode.
+    fn manifest_chunk_addresses(
+        &self,
+        _id: InodeId,
+        _manifest: &[u8],
+    ) -> Result<BTreeSet<ChunkAddress>> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "this data store has no manifests",
+        ))
+    }
+
+    /// Reads up to `len` bytes at `off` of the file version described by `manifest` (see
+    /// [`DataStore::manifest_chunk_addresses`]), with the checks of [`DataStore::read_at`]. The
+    /// current version of the file and staged edits play no part.
+    ///
+    /// # Errors
+    ///
+    /// As [`DataStore::manifest_chunk_addresses`]; `Corrupt` for a missing or damaged chunk.
+    fn read_manifest(
+        &self,
+        _id: InodeId,
+        _manifest: &[u8],
+        _off: u64,
+        _len: usize,
+    ) -> Result<Vec<u8>> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "this data store has no manifests",
+        ))
+    }
 }
 
 /// Space of the file system under a data store, in bytes and file slots.

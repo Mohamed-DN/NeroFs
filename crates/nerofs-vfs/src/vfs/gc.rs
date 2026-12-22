@@ -12,9 +12,12 @@ use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use nerofs_core::id::ChunkAddress;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
+use nerofs_metadata::cow::for_each_preserved;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::schema::{PREFIX_MANIFEST, parse_manifest_key};
 use nerofs_storage::object::gc::{GcCandidate, GcHolds, GcPolicy, GcReport, PurgeReport};
 
 use super::{Vfs, poisoned};
@@ -27,8 +30,8 @@ where
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
-    /// Returns the dataset's shared [`GcHolds`] registry for open-unlinked (`WP-2.4a`) and
-    /// snapshot (`WP-2.5c`) hooks, or `None` on non-object data planes.
+    /// Returns the dataset's shared [`GcHolds`] registry for open-unlinked files
+    /// (`WP-2.4a`) and in-flight carves and drains, or `None` on non-object data planes.
     #[must_use]
     pub fn gc_holds(&self) -> Option<Arc<GcHolds>> {
         self.inner.data.gc_holds()
@@ -75,6 +78,7 @@ where
             None => (BTreeSet::new(), BTreeSet::new()),
         };
         mark_set.extend(held_chunks);
+        mark_set.extend(self.preserved_chunk_addresses()?);
 
         // Phase 1: Copy-before-delete compaction of fragmented non-pinned local packs.
         let summaries = self.inner.data.local_pack_summaries()?;
@@ -304,6 +308,22 @@ where
         }
 
         Ok(report)
+    }
+
+    /// Chunks of every manifest that a snapshot preserved (`WP-2.5c`), read from the engine at
+    /// each pass: an in-memory list would be empty after a restart, and one missed refill would
+    /// delete data. A row that cannot be read aborts the pass.
+    fn preserved_chunk_addresses(&self) -> Result<BTreeSet<ChunkAddress>> {
+        let mut out = BTreeSet::new();
+        let r = self.inner.engine.read()?;
+        for_each_preserved(&r, PREFIX_MANIFEST, |_, key, manifest| {
+            if let Some(manifest) = manifest {
+                let (ino, _) = parse_manifest_key(key)?;
+                out.extend(self.inner.data.manifest_chunk_addresses(ino, manifest)?);
+            }
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     fn commit_remote_gc(

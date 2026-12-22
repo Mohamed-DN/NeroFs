@@ -442,6 +442,43 @@ fn preserved_range_covers_one_prefix_of_one_snapshot() {
     assert!(!inside(preserved_key(8, &key(PREFIX_MANIFEST, 1, &[0; 8]))));
 }
 
+#[test]
+fn for_each_preserved_visits_every_epoch_and_only_the_prefix() {
+    let engine = MemEngine::new();
+    let mut w = engine.write().unwrap();
+    let m = |ino| key(PREFIX_MANIFEST, ino, &[0; 8]);
+    let mut want = Vec::new();
+    for id in [3, 9, u64::MAX] {
+        for ino in 1..=6 {
+            let v = (ino != 2).then(|| vec![u8::try_from(ino).unwrap(); 3]);
+            w.put(&preserved_key(id, &m(ino)), &encode_preserved(v.as_deref()))
+                .unwrap();
+            want.push((id, m(ino), v));
+        }
+        w.put(
+            &preserved_key(id, &key(b'I', 1, b"")),
+            &encode_preserved(None),
+        )
+        .unwrap();
+    }
+    // An epoch without manifests between the others.
+    w.put(
+        &preserved_key(5, &key(b'X', 1, b"a")),
+        &encode_preserved(None),
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    for_each_preserved(&w, PREFIX_MANIFEST, |id, k, v| {
+        got.push((id, k.to_vec(), v.map(<[u8]>::to_vec)));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got, want);
+    w.put(&preserved_key(9, &m(7)), &[9]).unwrap();
+    let err = for_each_preserved(&w, PREFIX_MANIFEST, |_, _, _| Ok(())).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+}
+
 /// One step stops near the byte limit even when the rows are large manifests.
 #[test]
 fn steps_are_bounded_by_bytes() {
