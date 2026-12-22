@@ -10,6 +10,7 @@
 
 pub mod acl;
 pub mod batch;
+mod checked_backend;
 pub mod engine;
 pub mod erase;
 pub mod profile;

@@ -20,7 +20,8 @@ use nerofs_core::id::Lsn;
 use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::engine::{
-    Commit, Entry, MetadataEngine, ReadTxn, WriteTxn, bounds_valid, check_kv, check_lsn,
+    Commit, Entry, MetaScrubStep, MetadataEngine, OpenReport, ReadTxn, WriteTxn, bounds_valid,
+    check_kv, check_lsn, scrub_unsupported,
 };
 
 /// Changes of one transaction: `Some(value)` to put, `None` to delete.
@@ -80,6 +81,21 @@ pub trait Backend: Send + Sync {
 
     /// The backend's format stamp.
     fn format(&self) -> FormatStamp;
+
+    /// As [`MetadataEngine::open_report`].
+    fn open_report(&self) -> OpenReport {
+        OpenReport::default()
+    }
+
+    /// As [`MetadataEngine::scrub_step`].
+    ///
+    /// # Errors
+    ///
+    /// As [`MetadataEngine::scrub_step`]; [`ErrorKind::Unsupported`] by default.
+    fn scrub_step(&self, from: u64, max_bytes: usize) -> Result<MetaScrubStep> {
+        let _ = (from, max_bytes);
+        Err(scrub_unsupported())
+    }
 }
 
 /// A [`MetadataEngine`] over a [`Backend`].
@@ -252,6 +268,14 @@ impl<B: Backend> MetadataEngine for BatchEngine<B> {
 
     fn format(&self) -> FormatStamp {
         self.backend.format()
+    }
+
+    fn open_report(&self) -> OpenReport {
+        self.backend.open_report()
+    }
+
+    fn scrub_step(&self, from: u64, max_bytes: usize) -> Result<MetaScrubStep> {
+        self.backend.scrub_step(from, max_bytes)
     }
 }
 

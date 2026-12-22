@@ -12,8 +12,15 @@
 //!
 //! A failed commit makes the engine fail-stop (R-1.3-8): redb may have made the batch durable
 //! anyway and refuses further writes until reopened, so the backend latches a flag, the failing
-//! call returns an I/O error and every later `apply` returns [`ErrorKind::ReadOnly`]. Reads keep
-//! working. The caller reopens the engine and replays the journal from the stored applied LSN.
+//! call returns an I/O error and every later `apply` returns [`ErrorKind::ReadOnly`]. Reads that
+//! redb can answer from memory still work after a real write or sync failure; one that needs the
+//! file returns `ReadOnly`. The caller reopens the engine and replays the journal from the stored
+//! applied LSN.
+//!
+//! Damage (WP-2.5b §7): redb works on a file that checks every block it reads
+//! (`checked_backend.rs`), and the file is checked completely on an in-memory view before it is
+//! opened for writing. Damage and redb panics latch the engine: every later call returns
+//! [`ErrorKind::Corrupt`] and nothing more is written, not even at close.
 //!
 //! Open refuses a newer format or unknown incompatible features (INV-9) and a file whose data has
 //! no format stamp. redb holds an exclusive file lock, so a second process cannot open the same
@@ -22,6 +29,7 @@
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nerofs_core::format::{FormatStamp, FormatSupport};
@@ -33,7 +41,10 @@ use redb::{
 };
 
 use crate::batch::{Backend, Batch, BatchEngine, Snapshot, lsn_conflict};
-use crate::engine::{Commit, Entry, bounds_valid};
+use crate::checked_backend::{
+    CheckedBackend, CheckedFile, CowView, Health, Medium, RawFile, Upkeep, ViewBackend,
+};
+use crate::engine::{Commit, Entry, MetaScrubStep, OpenReport, bounds_valid};
 
 const KV: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -57,21 +68,41 @@ pub const REDB_FORMAT: FormatSupport = FormatSupport {
 /// of a batch.
 pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
+/// Largest redb cache of a check view.
+const VIEW_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default memory for the pages that recovery changes while a file is checked (*tune*).
+pub const DEFAULT_CHECK_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Options of [`open_with_options`].
 #[derive(Debug, Clone, Copy)]
 pub struct RedbOptions {
     /// Size of redb's page cache in bytes (see [`DEFAULT_CACHE_BYTES`] for what it bounds).
     pub cache_bytes: usize,
-    /// Verify every page checksum and rebuild the allocator state at open. Reads the whole file,
-    /// so it is off by default; without it a file altered outside redb is trusted at open.
+    /// Check every page checksum on an in-memory view before the file is opened for writing; a
+    /// file that fails is refused with its bytes unchanged. Reads the whole file. On by default
+    /// (WP-2.5b D2); without it a file altered outside redb is trusted at open.
     pub check_integrity_on_open: bool,
+    /// Compare every block read from the file with a hash kept in memory (4 MiB per GiB of
+    /// metadata). On by default. Off is meant only for control runs of the corruption tests:
+    /// redb alone does not notice a page damaged while it runs.
+    pub check_blocks: bool,
+    /// Memory for the pages that recovery changes on the view. A file that needs more is
+    /// inconclusive.
+    pub check_memory_bytes: usize,
+    /// Open the file although the check was inconclusive. The operator's explicit decision; it
+    /// never overrides a check that failed.
+    pub open_if_inconclusive: bool,
 }
 
 impl Default for RedbOptions {
     fn default() -> Self {
         Self {
             cache_bytes: DEFAULT_CACHE_BYTES,
-            check_integrity_on_open: false,
+            check_integrity_on_open: true,
+            check_blocks: true,
+            check_memory_bytes: DEFAULT_CHECK_MEMORY_BYTES,
+            open_if_inconclusive: false,
         }
     }
 }
@@ -103,6 +134,19 @@ fn map(e: impl Into<redb::Error>) -> Error {
             "metadata engine failed earlier; reopen it and replay the journal",
         ),
         redb::Error::DatabaseAlreadyOpen => io("the metadata file is already open (locked)"),
+        // A file that is not a redb database, a block that failed its check, or a page number
+        // that points beyond the end of the file.
+        redb::Error::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Error::new(
+                ErrorKind::Corrupt,
+                format!("metadata file damaged ({e}); run integrity check"),
+            )
+        }
         other => io(other),
     }
 }
@@ -118,33 +162,45 @@ fn decode_lsn(raw: Option<&[u8]>) -> Result<Lsn> {
 
 /// The redb backend; use [`open`] to get a ready [`BatchEngine`].
 pub struct RedbBackend {
-    db: Database,
+    /// `None` only while the backend is being dropped.
+    db: Option<Database>,
     stamp: FormatStamp,
+    report: OpenReport,
+    health: Arc<Health>,
+    file: Arc<dyn Upkeep>,
     /// Latched by a failed commit: later applies are refused (R-1.3-8).
     failed: AtomicBool,
-    /// Test seam: the next commit is replaced by a failure.
-    #[cfg(test)]
-    fail_next_commit: AtomicBool,
 }
 
 impl std::fmt::Debug for RedbBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedbBackend")
             .field("stamp", &self.stamp)
+            .field("report", &self.report)
             .finish_non_exhaustive()
     }
 }
 
-/// Opens (or creates) the engine in directory `dir` with the default options.
+impl Drop for RedbBackend {
+    /// Closing commits and reads pages, so it can panic too. After damage it writes nothing.
+    fn drop(&mut self) {
+        let db = self.db.take();
+        let closed = catch_unwind(AssertUnwindSafe(|| drop(db)));
+        if closed.is_err() {
+            self.file.release();
+        }
+    }
+}
+
+/// Opens (or creates) the engine in directory `dir` with the default options: the file is checked
+/// first, and every block is checked when it is read.
 ///
 /// # Errors
 ///
 /// [`ErrorKind::UnsupportedFormat`] for a newer format; [`ErrorKind::Corrupt`] for data without a
-/// format stamp, malformed metadata or a damaged file; I/O errors (including another process
-/// holding the file).
-///
-/// `catch_unwind` guards only the redb open call; see [`open_with_options`] for what covers later
-/// panics on a corrupted file.
+/// format stamp, malformed metadata or a damaged file (its bytes are then unchanged);
+/// [`ErrorKind::InvalidConfig`] if the check needs more than
+/// [`RedbOptions::check_memory_bytes`]; I/O errors (including another process holding the file).
 pub fn open(dir: &Path) -> Result<BatchEngine<RedbBackend>> {
     open_with_options(dir, &RedbOptions::default())
 }
@@ -166,11 +222,6 @@ pub fn open_with_cache(dir: &Path, cache_bytes: usize) -> Result<BatchEngine<Red
 
 /// As [`open`], with explicit [`RedbOptions`].
 ///
-/// `catch_unwind` guards only the redb open call. A file altered after a successful open can still
-/// make later reads or writes panic. That is covered by `check_integrity_on_open`, which is off by
-/// default; the periodic scrub of the metadata file is deferred to Phase 2 step 2.5 (R-1.8-8, B-P2-02),
-/// so until then such a panic is not turned into `Corrupt` by this function.
-///
 /// # Errors
 ///
 /// As [`open`].
@@ -178,40 +229,226 @@ pub fn open_with_options(dir: &Path, options: &RedbOptions) -> Result<BatchEngin
     open_backend(dir, options).map(BatchEngine::new)
 }
 
+/// Checks the metadata file of a closed dataset without changing it. The file stays locked while
+/// this runs.
+///
+/// # Errors
+///
+/// As [`open`]; [`ErrorKind::Io`] if there is no metadata file.
+pub fn check_closed(dir: &Path, options: &RedbOptions) -> Result<OpenReport> {
+    let raw = RawFile::open(&dir.join(FILE_NAME), false).map_err(io)?;
+    let health = Arc::new(Health::default());
+    let file = CheckedFile::open(raw, Arc::clone(&health), true)?;
+    let checked = check_on_view(&file, &health, options);
+    file.release();
+    checked
+}
+
 fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
-    let path = dir.join(FILE_NAME);
-    // A plain redb open trusts a cleanly closed file and may panic on one altered outside redb;
-    // the workspace profiles unwind (no panic=abort), so a panic becomes a Corrupt error.
-    let opened = catch_unwind(AssertUnwindSafe(|| {
-        Database::builder()
+    open_on(
+        RawFile::open(&dir.join(FILE_NAME), true).map_err(io)?,
+        options,
+    )
+}
+
+fn open_on<M: Medium>(medium: M, options: &RedbOptions) -> Result<RedbBackend> {
+    let health = Arc::new(Health::default());
+    // Locks the file; the lock is kept from here until the engine closes.
+    let file = CheckedFile::open(medium, Arc::clone(&health), options.check_blocks)?;
+    let opened = open_locked(&file, &health, options);
+    match opened {
+        Ok((db, stamp, report)) => Ok(RedbBackend {
+            db: Some(db),
+            stamp,
+            report,
+            health,
+            file,
+            failed: AtomicBool::new(false),
+        }),
+        Err(e) => {
+            file.release();
+            Err(e)
+        }
+    }
+}
+
+fn open_locked<M: Medium>(
+    file: &Arc<CheckedFile<M>>,
+    health: &Health,
+    options: &RedbOptions,
+) -> Result<(Database, FormatStamp, OpenReport)> {
+    let report = if options.check_integrity_on_open {
+        check_on_view(file, health, options)?
+    } else {
+        OpenReport::default()
+    };
+    // redb recovers the real file as it did the view: every block it reads is the one it read
+    // there, or the engine stops.
+    let (db, stamp) = health.guarded(|| {
+        let db = Database::builder()
             .set_cache_size(options.cache_bytes)
-            .set_check_integrity_on_open(options.check_integrity_on_open)
-            .create(&path)
-    }));
-    let db = match opened {
-        Ok(result) => result.map_err(map)?,
-        Err(payload) => {
-            let detail = payload
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_owned())
-                .or_else(|| payload.downcast_ref::<String>().cloned());
+            .create_with_backend(CheckedBackend(Arc::clone(file)))
+            .map_err(map)?;
+        let stamp = check_or_init_format(&db)?;
+        Ok((db, stamp))
+    })?;
+    Ok((db, stamp, report))
+}
+
+/// Lets redb recover and check the file on an in-memory view (WP-2.5b §7.2). The file itself is
+/// only read, and every block read here is checked against the hashes taken when it was opened.
+///
+/// The first view verifies every page before redb trusts any of them. If redb would load the
+/// recorded allocator state at the real open, a second view loads it the same way and compares it
+/// with a rebuilt one; that order matters, because redb may abort the process on a damaged
+/// allocator state.
+fn check_on_view<M: Medium>(
+    file: &Arc<CheckedFile<M>>,
+    health: &Health,
+    options: &RedbOptions,
+) -> Result<OpenReport> {
+    if file.known_len() == 0 {
+        // A new file: there is nothing to check.
+        return Ok(OpenReport {
+            verified: true,
+            ..OpenReport::default()
+        });
+    }
+    let mut stored = Header::EMPTY;
+    if file.known_len() >= stored.0.len() as u64 {
+        health.guarded(|| file.read(0, &mut stored.0).map_err(map))?;
+    }
+    let inconclusive = |view: &CowView<M>| -> Result<bool> {
+        if !view.over_limit() || health.check().is_err() {
+            return Ok(false);
+        }
+        if options.open_if_inconclusive {
+            return Ok(true);
+        }
+        Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!(
+                "the check of the metadata file is inconclusive: it needs more than {} bytes of memory; raise the limit",
+                options.check_memory_bytes
+            ),
+        ))
+    };
+    let unverified = OpenReport {
+        unclean: stored.unclean(),
+        ..OpenReport::default()
+    };
+
+    let view = CowView::new(Arc::clone(file), options.check_memory_bytes);
+    let recovered = run_on_view(&view, health, options, true);
+    if inconclusive(view.as_ref())? {
+        return Ok(unverified);
+    }
+    let rolled_back = stored.rolled_back(&recovered?)?;
+    if stored.two_phase() {
+        let view = CowView::new(Arc::clone(file), options.check_memory_bytes);
+        let checked = run_on_view(&view, health, options, false);
+        if inconclusive(view.as_ref())? {
+            return Ok(unverified);
+        }
+        checked?;
+    }
+    Ok(OpenReport {
+        verified: true,
+        rolled_back,
+        ..unverified
+    })
+}
+
+/// Opens the view with redb, checks it and returns the recovered file header. With `verify_first`
+/// the open itself verifies all pages and ignores the recorded allocator state; otherwise it is a
+/// normal open followed by `check_integrity`, which must find nothing to repair.
+fn run_on_view<M: Medium>(
+    view: &Arc<CowView<M>>,
+    health: &Health,
+    options: &RedbOptions,
+    verify_first: bool,
+) -> Result<Header> {
+    // Damage in the file latches the health of the file. A panic here latches only this one, so
+    // that a check which ran out of memory stays inconclusive.
+    let trial = Health::default();
+    let checked = trial.guarded(|| {
+        let mut db = Database::builder()
+            .set_cache_size(options.cache_bytes.min(VIEW_CACHE_BYTES))
+            .set_check_integrity_on_open(verify_first)
+            .create_with_backend(ViewBackend(Arc::clone(view)))
+            .map_err(map)?;
+        if !verify_first && !db.check_integrity().map_err(map)? {
             return Err(Error::new(
                 ErrorKind::Corrupt,
-                match detail {
-                    Some(d) => format!("metadata file damaged ({d}); run integrity check"),
-                    None => "metadata file damaged; run integrity check".to_owned(),
-                },
+                "metadata file failed its integrity check; it was not changed",
             ));
         }
-    };
-    let stamp = check_or_init_format(&db)?;
-    Ok(RedbBackend {
-        db,
-        stamp,
-        failed: AtomicBool::new(false),
-        #[cfg(test)]
-        fail_next_commit: AtomicBool::new(false),
-    })
+        let mut header = Header::EMPTY;
+        view.read(0, &mut header.0).map_err(map)?;
+        Ok(header)
+    });
+    health.check()?;
+    checked
+}
+
+/// The first bytes of a redb file (format 3): magic number, flags and two commit slots. redb has
+/// no API for which slot it recovered from, so the fields are read here.
+struct Header([u8; 320]);
+
+impl Header {
+    const EMPTY: Self = Self([0; 320]);
+    const FLAGS: usize = 9;
+    const PRIMARY: u8 = 1;
+    const UNCLEAN: u8 = 2;
+    const TWO_PHASE: u8 = 4;
+    const SLOTS: usize = 64;
+    const SLOT_LEN: usize = 128;
+    /// Within a slot: whether there is a user root, its page and checksum, the transaction id.
+    const HAS_ROOT: usize = 1;
+    const ROOT: std::ops::Range<usize> = 8..32;
+    const TRANSACTION: std::ops::Range<usize> = 104..112;
+
+    /// The process that wrote the file did not close it.
+    const fn unclean(&self) -> bool {
+        self.0[Self::FLAGS] & Self::UNCLEAN != 0
+    }
+
+    /// redb trusts the primary slot and the recorded allocator state without a repair.
+    const fn two_phase(&self) -> bool {
+        self.0[Self::FLAGS] & Self::TWO_PHASE != 0
+    }
+
+    /// Transaction id and user root of the primary (`true`) or the other slot.
+    fn slot(&self, primary: bool) -> (u64, Option<&[u8]>) {
+        let second = (self.0[Self::FLAGS] & Self::PRIMARY != 0) == primary;
+        let at = Self::SLOTS + if second { Self::SLOT_LEN } else { 0 };
+        let slot = &self.0[at..at + Self::SLOT_LEN];
+        let mut id = [0u8; 8];
+        id.copy_from_slice(&slot[Self::TRANSACTION]);
+        let root = (slot[Self::HAS_ROOT] != 0).then_some(&slot[Self::ROOT]);
+        (u64::from_le_bytes(id), root)
+    }
+
+    /// Whether `recovered` holds other user data than the newest commit named in this header.
+    ///
+    /// redb falls back to the older slot without telling the caller, and its flag byte has no
+    /// checksum: one flipped bit in a cleanly closed file selects the older commit. Every commit
+    /// has a higher id than the one it replaces, so in such a file the primary is always newer.
+    fn rolled_back(&self, recovered: &Self) -> Result<bool> {
+        let (id, root) = self.slot(true);
+        let (other_id, other_root) = self.slot(false);
+        // Both ids are 0 in a file that never had a commit.
+        let in_order = id > other_id || (id == 0 && other_id == 0);
+        if !in_order && !self.unclean() {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "metadata file header names an older commit as the newest; the file was not changed",
+            ));
+        }
+        let (_, now) = recovered.slot(true);
+        let newest = in_order && root == now;
+        Ok(!newest && !(root == now && other_root == now))
+    }
 }
 
 fn check_or_init_format(db: &Database) -> Result<FormatStamp> {
@@ -260,6 +497,12 @@ fn check_or_init_format(db: &Database) -> Result<FormatStamp> {
 
 /// A redb read transaction.
 pub struct RedbSnap {
+    /// `None` only while the snapshot is being dropped.
+    tables: Option<Tables>,
+    health: Arc<Health>,
+}
+
+struct Tables {
     kv: ReadOnlyTable<&'static [u8], &'static [u8]>,
     meta: ReadOnlyTable<&'static str, &'static [u8]>,
 }
@@ -270,33 +513,64 @@ impl std::fmt::Debug for RedbSnap {
     }
 }
 
+impl Drop for RedbSnap {
+    /// Ending the transaction takes redb locks, which panic if an earlier panic poisoned them.
+    fn drop(&mut self) {
+        let tables = self.tables.take();
+        if catch_unwind(AssertUnwindSafe(|| drop(tables))).is_err() {
+            self.health
+                .latch("redb panicked while a snapshot ended".to_owned());
+        }
+    }
+}
+
+impl RedbSnap {
+    /// Runs one read, including every step of an iterator, under the panic guard.
+    fn with<T>(&self, f: impl FnOnce(&Tables) -> Result<T>) -> Result<T> {
+        self.health.guarded(|| match &self.tables {
+            Some(tables) => f(tables),
+            None => Err(io("the snapshot has ended")),
+        })
+    }
+}
+
 impl Snapshot for RedbSnap {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.kv.get(key).map_err(map)?.map(|v| v.value().to_vec()))
+        self.with(|t| Ok(t.kv.get(key).map_err(map)?.map(|v| v.value().to_vec())))
     }
 
     fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>, limit: usize) -> Result<Vec<Entry>> {
         if !bounds_valid(start, end) || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut out = Vec::new();
-        for item in self.kv.range((start, end)).map_err(map)? {
-            let (k, v) = item.map_err(map)?;
-            out.push((k.value().to_vec(), v.value().to_vec()));
-            if out.len() >= limit {
-                break;
+        self.with(|t| {
+            let mut out = Vec::new();
+            for item in t.kv.range((start, end)).map_err(map)? {
+                let (k, v) = item.map_err(map)?;
+                out.push((k.value().to_vec(), v.value().to_vec()));
+                if out.len() >= limit {
+                    break;
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     fn applied_lsn(&self) -> Result<Lsn> {
-        let raw = self.meta.get(LSN_KEY).map_err(map)?;
-        decode_lsn(raw.as_ref().map(|v| v.value()))
+        self.with(|t| {
+            let raw = t.meta.get(LSN_KEY).map_err(map)?;
+            decode_lsn(raw.as_ref().map(|v| v.value()))
+        })
     }
 }
 
 impl RedbBackend {
+    fn db(&self) -> Result<&Database> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| io("the engine is being closed"))
+    }
+
     /// Latches the fail-stop flag and returns the error the failing call reports, with the kind
     /// of `cause` (an error classified as Corrupt stays Corrupt; unclassified ones are Io).
     fn latch(&self, cause: Error) -> Error {
@@ -319,62 +593,74 @@ impl Backend for RedbBackend {
     type Snapshot<'a> = RedbSnap;
 
     fn snapshot(&self) -> Result<RedbSnap> {
-        let tx = self.db.begin_read().map_err(map)?;
+        let tables = self.health.guarded(|| {
+            let tx = self.db()?.begin_read().map_err(map)?;
+            Ok(Tables {
+                kv: tx.open_table(KV).map_err(map)?,
+                meta: tx.open_table(META).map_err(map)?,
+            })
+        })?;
         Ok(RedbSnap {
-            kv: tx.open_table(KV).map_err(map)?,
-            meta: tx.open_table(META).map_err(map)?,
+            tables: Some(tables),
+            health: Arc::clone(&self.health),
         })
     }
 
     fn apply(&self, batch: &Batch, expected: Lsn, lsn: Lsn, mode: Commit) -> Result<()> {
-        if self.failed.load(Ordering::Acquire) {
-            return Err(Error::new(
-                ErrorKind::ReadOnly,
-                "metadata engine stopped after a failed commit; reopen it and replay the journal",
-            ));
-        }
-        let mut tx = self.db.begin_write().map_err(|e| self.stop(e))?;
-        tx.set_durability(match mode {
-            Commit::Lazy => Durability::None,
-            Commit::Checkpoint => Durability::Immediate,
-        })
-        .map_err(|e| self.stop(e))?;
-        {
-            let mut meta = tx.open_table(META).map_err(|e| self.stop(e))?;
-            let stored = {
-                let raw = meta.get(LSN_KEY).map_err(|e| self.stop(e))?;
-                decode_lsn(raw.as_ref().map(|v| v.value()))?
-            };
-            if stored != expected {
-                return Err(lsn_conflict(expected, stored));
+        self.health.guarded(|| {
+            if self.failed.load(Ordering::Acquire) {
+                return Err(Error::new(
+                    ErrorKind::ReadOnly,
+                    "metadata engine stopped after a failed commit; reopen it and replay the journal",
+                ));
             }
-            meta.insert(LSN_KEY, lsn.get().to_be_bytes().as_slice())
-                .map_err(|e| self.stop(e))?;
-            let mut kv = tx.open_table(KV).map_err(|e| self.stop(e))?;
-            for (k, v) in batch {
-                match v {
-                    Some(v) => {
-                        kv.insert(k.as_slice(), v.as_slice())
-                            .map_err(|e| self.stop(e))?;
-                    }
-                    None => {
-                        kv.remove(k.as_slice()).map_err(|e| self.stop(e))?;
+            let mut tx = self.db()?.begin_write().map_err(|e| self.stop(e))?;
+            tx.set_durability(match mode {
+                Commit::Lazy => Durability::None,
+                Commit::Checkpoint => Durability::Immediate,
+            })
+            .map_err(|e| self.stop(e))?;
+            {
+                let mut meta = tx.open_table(META).map_err(|e| self.stop(e))?;
+                let stored = {
+                    let raw = meta.get(LSN_KEY).map_err(|e| self.stop(e))?;
+                    decode_lsn(raw.as_ref().map(|v| v.value()))?
+                };
+                if stored != expected {
+                    return Err(lsn_conflict(expected, stored));
+                }
+                meta.insert(LSN_KEY, lsn.get().to_be_bytes().as_slice())
+                    .map_err(|e| self.stop(e))?;
+                let mut kv = tx.open_table(KV).map_err(|e| self.stop(e))?;
+                for (k, v) in batch {
+                    match v {
+                        Some(v) => {
+                            kv.insert(k.as_slice(), v.as_slice())
+                                .map_err(|e| self.stop(e))?;
+                        }
+                        None => {
+                            kv.remove(k.as_slice()).map_err(|e| self.stop(e))?;
+                        }
                     }
                 }
             }
-        }
-        // Dropping an uncommitted transaction aborts it, so an error above leaves nothing. A
-        // failed commit may still have made the batch durable, so it stops the engine (R-1.3-8).
-        #[cfg(test)]
-        if self.fail_next_commit.swap(false, Ordering::AcqRel) {
-            drop(tx);
-            return Err(self.latch(io("injected commit failure")));
-        }
-        tx.commit().map_err(|e| self.stop(e))
+            // Dropping an uncommitted transaction aborts it, so an error above leaves nothing. A
+            // failed commit may still have made the batch durable, so it stops the engine
+            // (R-1.3-8).
+            tx.commit().map_err(|e| self.stop(e))
+        })
     }
 
     fn format(&self) -> FormatStamp {
         self.stamp
+    }
+
+    fn open_report(&self) -> OpenReport {
+        self.report
+    }
+
+    fn scrub_step(&self, from: u64, max_bytes: usize) -> Result<MetaScrubStep> {
+        self.file.scrub_step(from, max_bytes)
     }
 }
 
@@ -386,12 +672,19 @@ impl Backend for RedbBackend {
 )]
 mod tests {
     use super::{
-        FORMAT_KEY, META, RedbOptions, open, open_backend, open_with_cache, open_with_options,
+        FORMAT_KEY, Header, META, RedbOptions, check_closed, open, open_backend, open_with_cache,
+        open_with_options,
     };
+    use crate::batch::{Backend, Batch, Snapshot};
+    use crate::checked_backend::testing::{Faults, FaultyFile};
     use crate::conformance;
-    use crate::engine::{Commit, MetadataEngine, WriteTxn};
+    use crate::engine::{
+        Commit, MetaScrubFault, MetaScrubOutcome, MetadataEngine, OpenReport, ReadTxn, WriteTxn,
+    };
     use nerofs_core::ErrorKind;
     use nerofs_core::id::Lsn;
+    use std::ops::Bound;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn redb_engine_passes_the_conformance_suite() {
@@ -467,46 +760,326 @@ mod tests {
         w.commit(Commit::Checkpoint).unwrap();
     }
 
-    #[test]
-    fn failed_commit_stops_the_engine_but_reads_continue() {
-        use crate::batch::{Backend, Batch, Snapshot};
-        use std::sync::atomic::Ordering;
-        let d = tempfile::tempdir().unwrap();
-        let backend = open_backend(d.path(), &RedbOptions::default()).unwrap();
-        let mut batch = Batch::new();
-        batch.insert(b"a".to_vec(), Some(b"1".to_vec()));
-        backend
-            .apply(&batch, Lsn::ZERO, Lsn::new(1), Commit::Lazy)
-            .unwrap();
+    /// An engine on a file whose next writes, syncs or length changes can be made to fail.
+    fn faulty(
+        dir: &std::path::Path,
+        options: &RedbOptions,
+    ) -> (super::RedbBackend, std::sync::Arc<Faults>) {
+        let (file, faults) = FaultyFile::open(&dir.join(super::FILE_NAME));
+        (super::open_on(file, options).unwrap(), faults)
+    }
 
-        backend.fail_next_commit.store(true, Ordering::Release);
-        batch.insert(b"b".to_vec(), Some(b"2".to_vec()));
+    fn put(key: &[u8], value: &[u8]) -> Batch {
+        Batch::from([(key.to_vec(), Some(value.to_vec()))])
+    }
+
+    /// B-P2-11 / R-1.3-8 / R-1.8-5: a real failure under redb stops the engine for good, also when
+    /// the device works again, and the batch is afterwards there completely or not at all.
+    #[test]
+    fn a_real_storage_failure_stops_the_engine() {
+        type Pick = fn(&Faults) -> &AtomicBool;
+        let cases: [(&str, Pick); 3] = [
+            ("write", |f| &f.write),
+            ("sync", |f| &f.sync),
+            ("set_len", |f| &f.set_len),
+        ];
+        for (name, pick) in cases {
+            let d = tempfile::tempdir().unwrap();
+            let (backend, faults) = faulty(d.path(), &RedbOptions::default());
+            backend
+                .apply(&put(b"a", b"1"), Lsn::ZERO, Lsn::new(1), Commit::Checkpoint)
+                .unwrap();
+
+            pick(&faults).store(true, Ordering::SeqCst);
+            let syncs = faults.syncs.load(Ordering::SeqCst);
+            // The length only changes for a batch that does not fit into the file.
+            let size = if name == "set_len" {
+                8 * 1024 * 1024
+            } else {
+                100
+            };
+            let batch = put(b"b", &vec![2u8; size]);
+            let e = backend
+                .apply(&batch, Lsn::new(1), Lsn::new(2), Commit::Checkpoint)
+                .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Io, "{name}: {e}");
+            if name == "sync" {
+                // The injected error is EINTR: it is not retried.
+                assert_eq!(faults.syncs.load(Ordering::SeqCst), syncs + 1, "{name}");
+            }
+
+            pick(&faults).store(false, Ordering::SeqCst);
+            let changes = faults.changes();
+            for mode in [Commit::Lazy, Commit::Checkpoint] {
+                let e = backend
+                    .apply(&Batch::new(), Lsn::new(1), Lsn::new(2), mode)
+                    .unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::ReadOnly, "{name}: {e}");
+            }
+            // A read gives the last good state or an error, never something else.
+            match backend.snapshot().and_then(|s| s.get(b"a")) {
+                Ok(v) => assert_eq!(v, Some(b"1".to_vec()), "{name}"),
+                Err(e) => assert_eq!(e.kind(), ErrorKind::ReadOnly, "{name}: {e}"),
+            }
+            drop(backend);
+            assert_eq!(faults.changes(), changes, "{name}: written after a failure");
+
+            // Reopening clears the stop.
+            let e = open(d.path()).unwrap();
+            let r = e.read().unwrap();
+            assert_eq!(r.get(b"a").unwrap(), Some(b"1".to_vec()), "{name}");
+            let b = r.get(b"b").unwrap().map(|v| v.len());
+            let lsn = r.applied_lsn().unwrap().get();
+            let whole = (lsn == 1 && b.is_none()) || (lsn == 2 && b == Some(size));
+            assert!(whole, "{name}: applied LSN {lsn} with b = {b:?}");
+            drop(r);
+            let mut w = e.write().unwrap();
+            w.set_applied_lsn(Lsn::new(3)).unwrap();
+            w.commit(Commit::Checkpoint).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_panic_below_redb_becomes_corrupt_and_stops_the_engine() {
+        let d = tempfile::tempdir().unwrap();
+        fill(d.path(), 400);
+        let small = RedbOptions {
+            cache_bytes: 64 * 1024,
+            ..RedbOptions::default()
+        };
+        let (backend, faults) = faulty(d.path(), &small);
+        faults.panic_on_read.store(true, Ordering::SeqCst);
         let e = backend
-            .apply(&batch, Lsn::new(1), Lsn::new(2), Commit::Checkpoint)
+            .snapshot()
+            .and_then(|s| s.range(Bound::Unbounded, Bound::Unbounded, usize::MAX))
             .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Io, "{e}");
-        // every later apply is refused, even a valid one
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+        faults.panic_on_read.store(false, Ordering::SeqCst);
+        let e = backend.snapshot().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
         let e = backend
             .apply(&Batch::new(), Lsn::new(1), Lsn::new(2), Commit::Lazy)
             .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::ReadOnly, "{e}");
-        // reads still work and show the last good state
-        let snap = backend.snapshot().unwrap();
-        assert_eq!(snap.get(b"a").unwrap(), Some(b"1".to_vec()));
-        assert_eq!(snap.get(b"b").unwrap(), None);
-        assert_eq!(snap.applied_lsn().unwrap(), Lsn::new(1));
-        drop(snap);
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+        let changes = faults.changes();
         drop(backend);
-        // reopening clears the stop
+        assert_eq!(faults.changes(), changes, "written after damage");
+        // The file itself is fine.
         let e = open(d.path()).unwrap();
+        assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::new(1));
+    }
+
+    /// F10: a page damaged under a running engine.
+    #[test]
+    fn damage_under_a_running_engine_is_found_by_reads_and_by_scrub() {
+        let d = tempfile::tempdir().unwrap();
+        fill(d.path(), 400);
+        let e = open_with_cache(d.path(), 64 * 1024).unwrap();
+        let path = d.path().join(super::FILE_NAME);
+        let mut bytes = std::fs::read(&path).unwrap();
+        for b in bytes.iter_mut().skip(4096) {
+            *b ^= 0xA5;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+
+        // The scrub reports it and leaves the decision to the caller.
+        let step = e.scrub_step(0, usize::MAX).unwrap();
+        assert_eq!(step.outcome(), MetaScrubOutcome::Damaged);
+        assert_eq!(step.findings[0].offset, 4096);
+        assert_eq!(step.findings[0].fault, MetaScrubFault::Damaged);
+
+        let err = e
+            .read()
+            .and_then(|r| r.range(Bound::Unbounded, Bound::Unbounded, usize::MAX))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+        assert_eq!(e.read().unwrap_err().kind(), ErrorKind::Corrupt);
+        assert_eq!(e.write().unwrap_err().kind(), ErrorKind::Corrupt);
+        drop(e);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "damage was written over"
+        );
+    }
+
+    /// One engine with `keys` keys at LSN 1, closed cleanly.
+    fn fill(dir: &std::path::Path, keys: u32) {
+        let e = open(dir).unwrap();
         let mut w = e.write().unwrap();
-        w.set_applied_lsn(Lsn::new(2)).unwrap();
-        w.commit(Commit::Lazy).unwrap();
+        for i in 0..keys {
+            w.put(&i.to_be_bytes(), &[7u8; 512]).unwrap();
+        }
+        w.set_applied_lsn(Lsn::new(1)).unwrap();
+        w.commit(Commit::Checkpoint).unwrap();
+    }
+
+    #[test]
+    fn open_reports_a_verified_file_and_can_check_a_closed_one() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(
+            check_closed(d.path(), &RedbOptions::default())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Io
+        );
+        fill(d.path(), 10);
+        let clean = OpenReport {
+            verified: true,
+            unclean: false,
+            rolled_back: false,
+        };
+        let path = d.path().join(super::FILE_NAME);
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            check_closed(d.path(), &RedbOptions::default()).unwrap(),
+            clean
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(open(d.path()).unwrap().open_report(), clean);
+    }
+
+    /// The flag byte of the file header has no checksum: one flipped bit selects the older commit.
+    #[test]
+    fn a_flipped_primary_bit_in_a_clean_file_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let e = open(d.path()).unwrap();
+            for (lsn, mode) in [(1, Commit::Checkpoint), (2, Commit::Lazy)] {
+                let mut w = e.write().unwrap();
+                w.put(b"k", &[lsn]).unwrap();
+                w.set_applied_lsn(Lsn::new(lsn.into())).unwrap();
+                w.commit(mode).unwrap();
+            }
+        }
+        let path = d.path().join(super::FILE_NAME);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[Header::FLAGS] ^= Header::PRIMARY;
+        std::fs::write(&path, &bytes).unwrap();
+        let e = open(d.path()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    /// After a crash redb falls back to the older commit when the newest one is damaged. The state
+    /// is consistent, but the caller must hear about it.
+    #[test]
+    fn a_fallback_to_the_older_commit_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let crashed = tempfile::tempdir().unwrap();
+        let mut bytes = {
+            let e = open(d.path()).unwrap();
+            for lsn in 1..=2u8 {
+                let mut w = e.write().unwrap();
+                w.put(b"k", &[lsn]).unwrap();
+                w.set_applied_lsn(Lsn::new(lsn.into())).unwrap();
+                w.commit(Commit::Checkpoint).unwrap();
+            }
+            // The file as a killed process leaves it.
+            std::fs::read(d.path().join(super::FILE_NAME)).unwrap()
+        };
+        let path = crashed.path().join(super::FILE_NAME);
+        std::fs::write(&path, &bytes).unwrap();
+        {
+            let e = open(crashed.path()).unwrap();
+            assert!(e.open_report().unclean);
+            assert!(!e.open_report().rolled_back);
+            assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::new(2));
+        }
+        let slot = usize::from(bytes[Header::FLAGS] & Header::PRIMARY);
+        // In the checksum of the newest slot.
+        bytes[Header::SLOTS + slot * Header::SLOT_LEN + 120] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let e = open(crashed.path()).unwrap();
+        assert!(e.open_report().rolled_back);
+        let r = e.read().unwrap();
+        assert_eq!(r.applied_lsn().unwrap(), Lsn::new(1));
+        assert_eq!(r.get(b"k").unwrap(), Some(vec![1]));
+    }
+
+    #[test]
+    fn a_check_without_enough_memory_is_inconclusive() {
+        let d = tempfile::tempdir().unwrap();
+        fill(d.path(), 10);
+        let mut options = RedbOptions {
+            check_memory_bytes: 0,
+            ..RedbOptions::default()
+        };
+        let e = open_with_options(d.path(), &options).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidConfig, "{e}");
+        options.open_if_inconclusive = true;
+        let e = open_with_options(d.path(), &options).unwrap();
+        assert!(!e.open_report().verified);
+        assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::new(1));
+    }
+
+    #[test]
+    fn a_malformed_applied_lsn_is_corrupt() {
+        let d = tempfile::tempdir().unwrap();
+        drop(open(d.path()).unwrap());
+        {
+            let db = redb::Database::create(d.path().join(super::FILE_NAME)).unwrap();
+            let tx = db.begin_write().unwrap();
+            tx.open_table(META)
+                .unwrap()
+                .insert(super::LSN_KEY, &b"short"[..])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let e = open(d.path()).unwrap();
+        let err = e.read().unwrap().applied_lsn().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+        assert_eq!(e.write().unwrap_err().kind(), ErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn a_table_of_another_type_is_corrupt() {
+        const OTHER: redb::TableDefinition<u64, u64> = redb::TableDefinition::new("kv");
+        let d = tempfile::tempdir().unwrap();
+        {
+            let db = redb::Database::create(d.path().join(super::FILE_NAME)).unwrap();
+            let tx = db.begin_write().unwrap();
+            tx.open_table(OTHER).unwrap().insert(1u64, 1u64).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(open(d.path()).unwrap_err().kind(), ErrorKind::Corrupt);
+    }
+
+    /// A conflict changes nothing and does not stop the engine; a batch without keys still moves
+    /// the applied LSN; deleting an absent key is not an error.
+    #[test]
+    fn conflicts_and_empty_batches() {
+        let d = tempfile::tempdir().unwrap();
+        let backend = open_backend(d.path(), &RedbOptions::default()).unwrap();
+        let e = backend
+            .apply(
+                &put(b"x", b"1"),
+                Lsn::new(7),
+                Lsn::new(8),
+                Commit::Checkpoint,
+            )
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+        assert_eq!(backend.snapshot().unwrap().get(b"x").unwrap(), None);
+        backend
+            .apply(&Batch::new(), Lsn::ZERO, Lsn::new(8), Commit::Lazy)
+            .unwrap();
+        backend
+            .apply(
+                &Batch::from([(b"x".to_vec(), None)]),
+                Lsn::new(8),
+                Lsn::new(9),
+                Commit::Checkpoint,
+            )
+            .unwrap();
+        assert_eq!(
+            backend.snapshot().unwrap().applied_lsn().unwrap(),
+            Lsn::new(9)
+        );
     }
 
     #[test]
     fn reopening_an_initialized_file_does_not_commit() {
-        use crate::engine::ReadTxn;
         let d = tempfile::tempdir().unwrap();
         drop(open(d.path()).unwrap());
         let path = d.path().join(super::FILE_NAME);
@@ -522,15 +1095,7 @@ mod tests {
     #[test]
     fn damaged_file_is_reported_not_trusted() {
         let d = tempfile::tempdir().unwrap();
-        {
-            let e = open(d.path()).unwrap();
-            let mut w = e.write().unwrap();
-            for i in 0..200u32 {
-                w.put(&i.to_be_bytes(), &[7u8; 512]).unwrap();
-            }
-            w.set_applied_lsn(Lsn::new(1)).unwrap();
-            w.commit(Commit::Checkpoint).unwrap();
-        }
+        fill(d.path(), 200);
         let path = d.path().join(super::FILE_NAME);
         let mut bytes = std::fs::read(&path).unwrap();
         // damage the data pages (leave the first pages with the super-header)
@@ -538,14 +1103,16 @@ mod tests {
             *b ^= 0xA5;
         }
         std::fs::write(&path, &bytes).unwrap();
-        let strict = RedbOptions {
-            check_integrity_on_open: true,
+        // Never a panic: refused by default, with the file unchanged. Without the checks either
+        // outcome is a clean Result.
+        let e = open(d.path()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let trusting = RedbOptions {
+            check_integrity_on_open: false,
+            check_blocks: false,
             ..RedbOptions::default()
         };
-        // never a panic; with the check it is a Corrupt error, without it either outcome is a
-        // clean Result
-        let e = open_with_options(d.path(), &strict).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
-        let _ = open(d.path());
+        let _ = open_with_options(d.path(), &trusting);
     }
 }

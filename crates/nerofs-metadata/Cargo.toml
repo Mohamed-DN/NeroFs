@@ -18,9 +18,15 @@ test-util = ["nerofs-core/test-util"]
 nerofs-core = { path = "../nerofs-core" }
 # Production metadata engine chosen by the WP-1.3b spike (ADR-0004 amendment).
 redb = "5.0.0"
+# Block hashes of the checked redb backend (WP-2.5b §7). Same requirement as nerofs-core.
+blake3 = "1.8.3"
 # Pinned Unicode 18.0 NFD normalization and simple case folding (ADR-0015, Q2-18).
 icu_casemap = "=2.4.0"
 icu_normalizer = "=2.4.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# One-shot fdatasync without std's EINTR retry (R-1.8-5) and fadvise for uncached scrub reads.
+rustix = { version = "1.1.6", features = ["fs"] }
 
 [dev-dependencies]
 nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
