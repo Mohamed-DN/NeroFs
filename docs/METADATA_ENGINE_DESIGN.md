@@ -6,8 +6,9 @@
 > contract (ordered KV + applied LSN, `crates/nerofs-metadata/src/engine.rs`), `BatchEngine`, the
 > redb engine, the in-memory reference engine and the key-value conformance suite, and **schema v2**
 > of §3 (`crates/nerofs-metadata/src/schema.rs` and `schema_crypto.rs`, with `NFMV`/`NFDV` AEAD
-> envelopes, keyed-hash `D` keys, domain table `T`, and reserved prefixes `C`/`X`/`A`/`M`/`S`/`Q`/`P`/`U`).
-> **Not implemented:** the catalog, `backup_to`, snapshots, quotas, ACL and xattr records, chunk locators.
+> envelopes, keyed-hash `D` keys, domain table `T`, casefold index `C`, xattrs `X`, ACLs `A`, and reserved
+> prefixes `M`/`S`/`Q`/`P`/`U`).
+> **Not implemented:** the catalog, `backup_to`, snapshots, quotas, chunk locators.
 > The trait sketch in §2 is superseded by the implemented contract.
 
 ## 1. What metadata holds
@@ -72,9 +73,9 @@ there is no in-place upgrade (`Q2-15`).
 | `I` | `ino[8]` | `InodeRecord` v2 (121-byte fixed header + optional target / create verifier / label) | Active (v2) |
 | `D` | `parent[8]` ‖ `name` (plain) or `BLAKE3-keyed(K_d.name, name)[32]` (encrypted) | `Dirent` (17 bytes: `child[8]`, `type[1]`, `cookie[8]`) or `EncryptedDirent` (`child[8]`, `type[1]`, `cookie[8]`, `NFDV` name envelope) | Active (v2) |
 | `R` | `parent[8]` ‖ `cookie[8]` | `CookieEntry` (`child[8]`, `type[1]`, plain `name`) or `EncryptedCookieEntry` (`child[8]`, `type[1]`, `NFDV` name envelope); drives `readdir` in cookie order (`PC-4`) | Active (v2) |
-| `C` | `parent[8]` ‖ `casefold(name)` or keyed hash `[32]` | canonical name bytes / envelope (for case-insensitive lookup) | Reserved (WP-2.4b) |
-| `X` | `ino[8]` ‖ `ns[1]` ‖ `name` or keyed hash `[32]` | xattr value (bounded per inode) | Reserved (WP-2.4a) |
-| `A` | `ino[8]` | ACL (NFSv4-style ACE list) | Reserved (WP-2.4c) |
+| `C` | `parent[8]` ‖ `casefold(name)` or keyed hash `[32]` | canonical name bytes / envelope (for case-insensitive lookup) | Active (WP-2.4b) |
+| `X` | `ino[8]` ‖ `ns[1]` ‖ `name` or keyed hash `[32]` | xattr value (bounded per inode) | Active (WP-2.4a) |
+| `A` | `ino[8]` | ACL v1 (NFSv4 ACE list, ≤ 128 ACEs, `crates/nerofs-metadata/src/acl.rs`), sealed as `NFMV` on encrypted datasets; the first row sets `INCOMPAT_ACL = 1 << 3` in `F` | Active (WP-2.4c) |
 | `M` | `ino[8]` ‖ `offset[8]` | chunk locator list (Virtual Object Mode manifest segment) | Reserved (WP-2.1c) |
 | `S` | `snapshot_id[8]` | snapshot epoch and holds | Reserved (WP-2.5c) |
 | `Q` | `subject_kind[1]` ‖ `subject_id[8]` | quota limits and usage | Reserved (WP-2.5a) |

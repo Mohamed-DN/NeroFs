@@ -15,12 +15,12 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FileType, FormatRecord, INCOMPAT_CASEFOLD_INDEX, InodeRecord, PREFIX_COOKIE, ProfileRecord,
-    RemotePackMeta, UNICODE_CASEFOLD_VERSION, all_casefold_range, alloc_key, carved_key,
-    casefold_key, checkpoint_key, cookie_key, decode_drained_lsn, decode_limit, drained_key,
-    encode_carved_lsn, encode_data_lsn, encrypted_casefold_key, fold_name_bytes, format_key,
-    manifest_key, open_meta_value, orphan_key, parse_cookie_key, profile_key, remote_pack_key,
-    seal_domain_name, xattr_range,
+    FileType, FormatRecord, INCOMPAT_ACL, INCOMPAT_CASEFOLD_INDEX, InodeRecord, PREFIX_COOKIE,
+    ProfileRecord, RemotePackMeta, UNICODE_CASEFOLD_VERSION, acl_key, all_casefold_range,
+    alloc_key, carved_key, casefold_key, checkpoint_key, cookie_key, decode_drained_lsn,
+    decode_limit, drained_key, encode_carved_lsn, encode_data_lsn, encrypted_casefold_key,
+    fold_name_bytes, format_key, manifest_key, open_meta_value, orphan_key, parse_cookie_key,
+    profile_key, remote_pack_key, seal_domain_name, xattr_range,
 };
 
 use super::overlay::{
@@ -30,7 +30,7 @@ use super::overlay::{
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
-use crate::record::{EngineEffect, Record};
+use crate::record::{EngineEffect, Record, Setattr};
 
 fn violated(what: &str) -> Error {
     Error::new(
@@ -119,6 +119,33 @@ fn require_links(stored: &InodeRecord, survivor: Option<&InodeRecord>, what: &st
         None => require(stored.nlink == 1, what),
         Some(s) => require(stored.nlink.checked_sub(1) == Some(s.nlink), what),
     }
+}
+
+/// The inode of an ACL record exists with the type, domain and epoch of its post-image.
+fn require_same_inode<R: ReadTxn>(
+    r: &R,
+    id: InodeId,
+    image: &InodeRecord,
+    crypto: Option<&DatasetCrypto>,
+    what: &str,
+) -> Result<()> {
+    let stored = get_inode(r, id, crypto)?;
+    require(
+        stored.is_some_and(|i| {
+            i.file_type == image.file_type
+                && i.domain_id == image.domain_id
+                && i.key_epoch == image.key_epoch
+        }),
+        what,
+    )
+}
+
+/// A SETATTR that leaves an ACL alone must leave the ACL's mode summary alone too (R-2.4c-9).
+fn require_acl_in_step<R: ReadTxn>(r: &R, stored: &InodeRecord, e: &Setattr) -> Result<()> {
+    require(
+        stored.mode.get() & 0o777 == e.inode.mode.get() & 0o777 || r.get(&acl_key(e.id))?.is_none(),
+        "SETATTR changes the mode of an inode with an ACL but not the ACL",
+    )
 }
 
 fn is_casefold_active<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<bool> {
@@ -479,10 +506,70 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
             }
         }
         Record::Setattr(e) => {
-            let inode = get_inode(r, e.id, crypto)?;
+            let inode = get_inode(r, e.id, crypto)?
+                .filter(|i| i.file_type == e.inode.file_type)
+                .ok_or_else(|| violated("SETATTR of a missing inode or with another type"))?;
+            require_acl_in_step(r, &inode, e)
+        }
+        Record::SetAcl(e) => require_same_inode(
+            r,
+            e.id,
+            &e.inode,
+            crypto,
+            "SET_ACL of a missing inode or mismatched type/domain/epoch",
+        ),
+        Record::DeleteAcl(e) => {
+            require_same_inode(
+                r,
+                e.id,
+                &e.inode,
+                crypto,
+                "DELETE_ACL of a missing inode or mismatched type/domain/epoch",
+            )?;
             require(
-                inode.is_some_and(|i| i.file_type == e.inode.file_type),
-                "SETATTR of a missing inode or with another type",
+                r.get(&acl_key(e.id))?.is_some(),
+                "DELETE_ACL of an inode without an ACL",
+            )
+        }
+        Record::SetattrAcl(e) => {
+            require_same_inode(
+                r,
+                e.attrs.id,
+                &e.attrs.inode,
+                crypto,
+                "SETATTR_ACL of a missing inode or mismatched type/domain/epoch",
+            )?;
+            require(
+                r.get(&acl_key(e.attrs.id))?.is_some(),
+                "SETATTR_ACL of an inode without an ACL",
+            )
+        }
+        Record::CreateWithAcl(c) => {
+            let e = &c.entry;
+            let (dom, ep) = require_dir(
+                r,
+                e.parent,
+                crypto,
+                "parent of a new entry is not a directory",
+            )?;
+            require_free(r, e.parent, dom, ep, &e.name, e.cookie, crypto)?;
+            require(
+                e.child_inode.domain_id == dom && e.child_inode.key_epoch == ep,
+                "CREATE_WITH_ACL child domain/epoch does not match parent",
+            )?;
+            if is_casefold_active(r, crypto)? {
+                require(
+                    get_casefold_entry(r, e.parent, dom, ep, &e.name, crypto)?.is_none(),
+                    "new entry collides in casefold index",
+                )?;
+            }
+            require(
+                get_inode(r, e.child, crypto)?.is_none(),
+                "new inode already exists",
+            )?;
+            require(
+                r.get(&acl_key(e.child))?.is_none(),
+                "new inode already has an ACL",
             )
         }
         Record::Write(e) => {
@@ -713,6 +800,20 @@ pub(crate) fn apply_kvs<W: WriteTxn>(w: &mut W, kvs: &[super::overlay::Kv]) -> R
     Ok(())
 }
 
+/// Marks the dataset as one with ACLs, in the transaction that stores one: a binary that does not
+/// know [`INCOMPAT_ACL`] would enforce the mode instead (TM-PE-07). The bit is never cleared.
+fn mark_acl_feature<W: WriteTxn>(w: &mut W) -> Result<()> {
+    let raw = w
+        .get(&format_key())?
+        .ok_or_else(|| violated("ACL on an uninitialised dataset"))?;
+    let mut format = FormatRecord::decode(&raw)?;
+    if format.stamp.incompat & INCOMPAT_ACL == 0 {
+        format.stamp.incompat |= INCOMPAT_ACL;
+        w.put(&format_key(), &format.encode())?;
+    }
+    Ok(())
+}
+
 /// Puts and deletes the engine effects of `rec` in order.
 ///
 /// # Errors
@@ -725,6 +826,9 @@ pub(crate) fn apply_engine<W: WriteTxn>(
 ) -> Result<()> {
     let mut casefold = is_casefold_active(w, crypto)?;
     for eff in engine_effects(rec) {
+        if matches!(eff, EngineEffect::PutAcl(..)) {
+            mark_acl_feature(w)?;
+        }
         match eff {
             EngineEffect::DeleteAllXattrs(ino) => apply_delete_all_xattrs(w, ino)?,
             EngineEffect::RebuildCasefoldIndex(enable) => {
@@ -820,6 +924,9 @@ where
                 EngineEffect::RebuildCasefoldIndex(enable) => {
                     apply_rebuild_casefold_index(&mut w, enable, inner.crypto.as_deref())
                         .map_err(|e| fail(FailureCause::Engine, e))?;
+                }
+                EngineEffect::PutAcl(..) => {
+                    mark_acl_feature(&mut w).map_err(|e| fail(FailureCause::Engine, e))?;
                 }
                 _ => {}
             }
