@@ -22,6 +22,7 @@ mod crash;
 mod damage;
 mod gc;
 mod mb3;
+mod metadata_damage;
 mod object;
 mod prop;
 #[cfg(target_os = "linux")]
