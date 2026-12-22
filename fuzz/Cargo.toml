@@ -162,3 +162,10 @@ path = "fuzz_targets/name_rules.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pack_salvage"
+path = "fuzz_targets/pack_salvage.rs"
+test = false
+doc = false
+bench = false
