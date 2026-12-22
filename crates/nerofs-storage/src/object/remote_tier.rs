@@ -210,6 +210,26 @@ impl RemoteCatalog {
         Ok(s.packs.contains_key(&pack_id))
     }
 
+    /// Whether the record of `pack_id` lists exactly these chunks, given in address order as packs
+    /// and their records store them.
+    pub(super) fn is_same_pack(
+        &self,
+        pack_id: u64,
+        chunks: &[(ChunkAddress, u32)],
+    ) -> Result<bool> {
+        let s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        Ok(s.packs.get(&pack_id).is_some_and(|p| {
+            p.chunks.len() == chunks.len()
+                && p.chunks
+                    .iter()
+                    .zip(chunks)
+                    .all(|(r, l)| r.0 == l.0 && r.2 == l.1)
+        }))
+    }
+
     /// Looks up a committed remote chunk location.
     ///
     /// # Errors
@@ -645,7 +665,10 @@ impl RemoteBridge {
         let mut drained = Vec::new();
         for summary in summaries {
             let pid = summary.pack_id;
-            // Skip packs whose chunks are all already durably indexed remotely: drained or hydrated.
+            if self.catalog.is_same_pack(pid, &summary.chunks)? {
+                continue;
+            }
+            // Skip hydrated packs whose chunks are all already durably indexed remotely.
             let mut all_remote = !summary.chunks.is_empty();
             for &(addr, _len) in &summary.chunks {
                 if !self.catalog.contains_chunk(addr)? {
@@ -657,9 +680,6 @@ impl RemoteBridge {
                 continue;
             }
             if self.catalog.contains_pack(pid)? {
-                if summary.chunks.is_empty() {
-                    continue;
-                }
                 return Err(Error::new(
                     ErrorKind::Corrupt,
                     "local pack has the id of a different remote pack (INV-5)",
