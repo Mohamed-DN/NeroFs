@@ -166,6 +166,17 @@ impl Default for VfsOptions {
     }
 }
 
+/// What one [`Vfs::drain_remote_counted`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrainReport {
+    /// Cursor W after the drain.
+    pub drained: Lsn,
+    /// Records the drain itself logged, so that a caller can tell them from client work.
+    pub commits: u64,
+    /// Packs uploaded and verified.
+    pub packs: usize,
+}
+
 /// Why a dataset has failed (§4.6). Several causes can hold at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FailureCause {

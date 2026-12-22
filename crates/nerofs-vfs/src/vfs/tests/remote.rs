@@ -75,7 +75,8 @@ struct RemoteStack {
 }
 
 impl RemoteStack {
-    fn new(cap_bytes: u64, cfg: RemoteTierConfig) -> Self {
+    fn new(cap_bytes: u64, mut cfg: RemoteTierConfig) -> Self {
+        cfg.allow_plaintext = true;
         Self {
             engine: Arc::new(MemEngine::new()),
             dir: SimDir::new(),
@@ -246,6 +247,7 @@ fn remote_offline_mode_jukebox_backpressure_and_journal_truncation() {
         hydrate_local: false,
         offline_threshold: 1,
         offline_cooldown: Duration::from_secs(10),
+        allow_plaintext: true,
     };
     let mut s = RemoteStack::new(20 << 10, cfg);
     s.segment_bytes = 4096;
@@ -329,6 +331,7 @@ fn remote_read_cache_sequential_prefetch_hydration_and_rollback_detection() {
         hydrate_local: true,
         offline_threshold: 1,
         offline_cooldown: Duration::from_secs(5),
+        allow_plaintext: true,
     };
     let s = RemoteStack::new(16 << 20, cfg);
     let (v, _bridge, _d) = s.open_with_bridge(None).unwrap();
@@ -408,6 +411,7 @@ fn remote_drain_faults_and_crashes_tc5() {
         hydrate_local: false,
         offline_threshold: 1,
         offline_cooldown: Duration::from_secs(0),
+        allow_plaintext: true,
     };
     let mut s = RemoteStack::new(64 << 20, cfg);
     let (mut v, mut _bridge, mut _d) = s.open_with_bridge(None).unwrap();
@@ -489,6 +493,7 @@ fn remote_drain_faults_and_crashes_tc5() {
 fn multi_pack_partial_drain_failure_never_drops_first_pack() {
     let cfg = RemoteTierConfig {
         offline_cooldown: Duration::from_secs(0),
+        allow_plaintext: true,
         ..RemoteTierConfig::default()
     };
     let s = RemoteStack::new(16 << 20, cfg);

@@ -103,6 +103,7 @@ impl Stack {
                     hydrate_local: false,
                     offline_threshold: 1,
                     offline_cooldown: Duration::from_secs(1),
+                    allow_plaintext: true,
                 },
             )));
         }

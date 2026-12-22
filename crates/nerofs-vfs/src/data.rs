@@ -190,6 +190,13 @@ pub trait DataStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Whether this store protects file data exactly as a dataset with `crypto` promises: sealed
+    /// with those keys, or in clear for `None`. [`crate::Vfs::open`] refuses the store otherwise,
+    /// so a dataset stamped as encrypted never holds readable data.
+    fn matches_crypto(&self, crypto: Option<&Arc<crate::DatasetCrypto>>) -> bool {
+        crypto.is_none()
+    }
+
     /// Whether this store has an attached remote object tier supporting `Durability::RemoteDurable`
     /// (`WP-2.2a`).
     fn supports_remote_durable(&self) -> bool {
@@ -256,6 +263,16 @@ pub trait DataStore: Send + Sync {
     ///
     /// Lock poison errors.
     fn live_chunk_addresses(&self) -> Result<BTreeSet<ChunkAddress>> {
+        Ok(BTreeSet::new())
+    }
+
+    /// Those of `addrs` that committed manifests refer to. Unlike
+    /// [`DataStore::live_chunk_addresses`] it builds no set of all chunks.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    fn live_among(&self, _addrs: &BTreeSet<ChunkAddress>) -> Result<BTreeSet<ChunkAddress>> {
         Ok(BTreeSet::new())
     }
 
@@ -823,6 +840,11 @@ mod sim {
     }
 
     impl DataStore for SimData {
+        fn matches_crypto(&self, _crypto: Option<&Arc<crate::DatasetCrypto>>) -> bool {
+            // A model of the calls; nothing is stored.
+            true
+        }
+
         fn max_file_size(&self) -> u64 {
             MAX_FILE as u64
         }

@@ -830,6 +830,14 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             .collect())
     }
 
+    fn matches_crypto(&self, crypto: Option<&Arc<DatasetCrypto>>) -> bool {
+        match (&self.crypto, crypto) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     fn supports_remote_durable(&self) -> bool {
         self.remote.is_some()
     }
@@ -923,6 +931,23 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             }
         }
         Ok(live)
+    }
+
+    fn live_among(
+        &self,
+        addrs: &BTreeSet<nerofs_core::id::ChunkAddress>,
+    ) -> Result<BTreeSet<nerofs_core::id::ChunkAddress>> {
+        if addrs.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let st = self.lock()?;
+        Ok(st
+            .committed
+            .values()
+            .flat_map(|m| &m.extents)
+            .filter_map(|ext| ext.chunk_ref().map(|c| c.address))
+            .filter(|address| addrs.contains(address))
+            .collect())
     }
 
     fn local_pack_summaries(&self) -> Result<Vec<LocalPackSummary>> {

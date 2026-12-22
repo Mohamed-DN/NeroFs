@@ -90,7 +90,10 @@ impl GcStack {
             cap_bytes: 64 << 20,
             target_pack_bytes: 64 << 10,
             policy: ChunkPolicy::TestSmallFastCdc,
-            cfg: RemoteTierConfig::default(),
+            cfg: RemoteTierConfig {
+                allow_plaintext: true,
+                ..RemoteTierConfig::default()
+            },
             remote_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -831,4 +834,233 @@ fn gc_crash_during_mark_sweep_and_compaction_t_c1() {
         "expected >= 50 RemoteGc crash points in debug, got {remote_gc_in_flight}"
     );
     eprintln!("T-C1 PASS: {CRASH_POINTS} crash points, {remote_gc_in_flight} with RemoteGc");
+}
+
+#[test]
+fn an_unencrypted_dataset_needs_an_opt_in_for_a_remote_store() {
+    let mut stack = GcStack::new(DATASET);
+    stack.cfg.allow_plaintext = false;
+    let e = stack.open(None).map(drop).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidConfig, "{e}");
+    let (v, _, _) = stack.open(Some(make_crypto(DATASET, 901))).unwrap();
+    v.close().unwrap();
+}
+
+#[test]
+fn a_data_plane_without_the_dataset_keys_is_refused() {
+    let stack = GcStack::new(DATASET);
+    let open = |data_crypto: Option<Arc<DatasetCrypto>>, crypto: Option<Arc<DatasetCrypto>>| {
+        let tier = LocalTier::open(stack.pack_backend.clone(), DATASET, 1 << 20, 64 << 10).unwrap();
+        let data = Arc::new(ObjectData::new(
+            tier,
+            DATASET,
+            data_crypto,
+            stack.policy,
+            64 << 20,
+        ));
+        Vfs::open(
+            Arc::new(MemEngine::new()),
+            SimDir::new(),
+            data,
+            DATASET,
+            dyn_clock(&stack.clock),
+            VfsOptions {
+                crypto,
+                ..manual_options()
+            },
+        )
+        .map(drop)
+    };
+    let (a, b) = (make_crypto(DATASET, 902), make_crypto(DATASET, 903));
+    for (data, dataset) in [
+        (None, Some(Arc::clone(&a))),
+        (Some(Arc::clone(&a)), None),
+        (Some(b), Some(Arc::clone(&a))),
+    ] {
+        let e = open(data, dataset).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidConfig, "{e}");
+    }
+    open(Some(Arc::clone(&a)), Some(a)).unwrap();
+}
+
+#[test]
+fn a_long_backlog_drains_in_several_records() {
+    use nerofs_storage::object::remote_tier::DRAIN_BATCH_PACKS;
+    let stack = GcStack::new(DATASET);
+    let (v, bridge, _) = stack.open(None).unwrap();
+    let packs = DRAIN_BATCH_PACKS * 2 + 3;
+    for i in 0..packs {
+        let ino = v
+            .create(&root(), ROOT, format!("f{i}").as_bytes(), 0o644)
+            .unwrap()
+            .ino;
+        v.write(&root(), ino, 0, &i.to_le_bytes(), Durability::LocalDurable)
+            .unwrap();
+        // Seals one pack.
+        v.checkpoint().unwrap();
+    }
+    let before = v.last_lsn();
+    let r = v.drain_remote_counted().unwrap();
+    assert_eq!((r.packs, r.commits), (packs, 3));
+    assert!(r.drained >= before);
+    assert_eq!(v.last_lsn().get(), before.get() + r.commits);
+    assert_eq!(bridge.catalog().pack_ids().unwrap().len(), packs);
+
+    // An outage in the middle keeps what was committed and does not move W.
+    let drained = v.drained_lsn().unwrap();
+    for i in 0..packs {
+        let ino = v
+            .lookup(&root(), ROOT, format!("f{i}").as_bytes())
+            .unwrap()
+            .ino;
+        v.write(
+            &root(),
+            ino,
+            0,
+            &(i + packs).to_le_bytes(),
+            Durability::LocalDurable,
+        )
+        .unwrap();
+        v.checkpoint().unwrap();
+    }
+    stack.remote.set_offline(true).unwrap();
+    assert_eq!(v.drain_remote().unwrap_err().kind(), ErrorKind::Unavailable);
+    assert_eq!(v.drained_lsn().unwrap(), drained);
+    v.close().unwrap();
+}
+
+#[test]
+fn gc_during_an_outage_leaves_no_extra_copies() {
+    let stack = GcStack::new(DATASET);
+    let (v, _, _) = stack.open(None).unwrap();
+    let ino = v.create(&root(), ROOT, b"keep", 0o644).unwrap().ino;
+    let gone = v.create(&root(), ROOT, b"gone", 0o644).unwrap().ino;
+    let noise = |seed: usize, len: usize| -> Vec<u8> {
+        let mut x = seed as u32 | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect()
+    };
+    let keep = noise(7, 4096);
+    v.write(&root(), ino, 0, &keep, Durability::LocalDurable)
+        .unwrap();
+    v.write(
+        &root(),
+        gone,
+        0,
+        &noise(9, 40_000),
+        Durability::RemoteDurable,
+    )
+    .unwrap();
+    v.unlink(&root(), ROOT, b"gone").unwrap();
+    let policy = GcPolicy {
+        grace_period: Duration::ZERO,
+        ..GcPolicy::default()
+    };
+    let packs = stack.pack_backend.list_packs().unwrap();
+    // Down for the listing, and down only from the upload on.
+    stack.remote.set_offline(true).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            v.run_gc(&policy).unwrap_err().kind(),
+            ErrorKind::Unavailable
+        );
+        stack.clock.advance(Duration::from_secs(60));
+    }
+    stack.remote.set_offline(false).unwrap();
+    for _ in 0..3 {
+        stack.remote.queue_put_fault(RemoteFault::Timeout).unwrap();
+        assert_eq!(
+            v.run_gc(&policy).unwrap_err().kind(),
+            ErrorKind::Unavailable
+        );
+        stack.clock.advance(Duration::from_secs(60));
+    }
+    assert_eq!(stack.pack_backend.list_packs().unwrap(), packs);
+    let r = v.run_gc(&policy).unwrap();
+    assert_eq!(r.compacted_packs_created, 1);
+    assert_eq!(read_all(&v, ino, keep.len()), keep);
+    v.close().unwrap();
+}
+
+/// GC decides without stopping writers, so a chunk can come back into use between the decision
+/// and the delete. The writers here keep switching between a few contents, which makes that
+/// common.
+#[test]
+fn gc_beside_writers_never_deletes_a_chunk_that_came_back() {
+    let stack = GcStack::new(DATASET);
+    let tier = LocalTier::open(stack.pack_backend.clone(), DATASET, 256 << 20, 8 << 10).unwrap();
+    let data = Arc::new(ObjectData::new(tier, DATASET, None, stack.policy, 64 << 20));
+    let v = Vfs::open(
+        Arc::clone(&stack.engine),
+        stack.dir.clone(),
+        data,
+        DATASET,
+        dyn_clock(&stack.clock),
+        VfsOptions {
+            applier: crate::vfs::ApplierMode::Thread,
+            ..manual_options()
+        },
+    )
+    .unwrap();
+    let content =
+        |k: usize| -> Vec<u8> { (0..6000).map(|i| ((i * (k * 2 + 3)) % 251) as u8).collect() };
+    let policy = GcPolicy {
+        grace_period: Duration::ZERO,
+        ..GcPolicy::default()
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let deleted = std::thread::scope(|s| {
+        let writers: Vec<_> = (0..3usize)
+            .map(|w| {
+                let (v, content) = (&v, &content);
+                s.spawn(move || {
+                    let ino = v
+                        .create(&root(), ROOT, format!("w{w}").as_bytes(), 0o644)
+                        .unwrap()
+                        .ino;
+                    for round in 0..400usize {
+                        let want = content((round * 7 + w) % 5);
+                        v.write(&root(), ino, 0, &want, Durability::LocalDurable)
+                            .unwrap();
+                        assert_eq!(
+                            read_all(v, ino, want.len()),
+                            want,
+                            "writer {w} round {round}"
+                        );
+                    }
+                })
+            })
+            .collect();
+        let gc = s.spawn(|| {
+            let mut deleted = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let r = v.run_gc(&policy).unwrap();
+                deleted += r.local_packs_swept + r.compacted_source_packs_removed;
+            }
+            deleted
+        });
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        gc.join().unwrap()
+    });
+    assert!(deleted > 0, "GC never deleted anything beside the writers");
+    v.checkpoint().unwrap();
+    v.run_gc(&policy).unwrap();
+    for w in 0..3usize {
+        let ino = v
+            .lookup(&root(), ROOT, format!("w{w}").as_bytes())
+            .unwrap()
+            .ino;
+        let want = content((399 * 7 + w) % 5);
+        assert_eq!(read_all(&v, ino, want.len()), want);
+    }
+    v.close().unwrap();
 }

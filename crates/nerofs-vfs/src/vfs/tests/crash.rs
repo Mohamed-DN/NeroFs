@@ -285,6 +285,11 @@ pub(crate) struct CrashData {
 }
 
 impl DataStore for CrashData {
+    fn matches_crypto(&self, _crypto: Option<&Arc<crate::DatasetCrypto>>) -> bool {
+        // A model of the calls; nothing is stored.
+        true
+    }
+
     fn max_file_size(&self) -> u64 {
         self.limit.unwrap_or_else(|| self.inner.max_file_size())
     }

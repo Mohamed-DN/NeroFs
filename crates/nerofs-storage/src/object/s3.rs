@@ -8,7 +8,7 @@
 //! Uses `rustls` + `aws-lc-rs` (no OpenSSL) and exposes **no** TLS certificate-verification bypass
 //! flag (`TM-CR-08`).
 
-use std::collections::BTreeSet;
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -18,14 +18,15 @@ use std::time::Duration;
 use nerofs_core::{Error, ErrorKind, Result};
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjectPath;
-use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use object_store::{
+    Certificate, ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
+};
 
 use super::remote::{
     ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteHealth, RemoteStore, S3Config,
 };
 
 const MAX_IN_FLIGHT_REQUESTS: usize = 64;
-const MAX_LIST_PAGES: usize = 10_000;
 
 enum Cmd {
     Put {
@@ -179,10 +180,20 @@ impl S3RemoteStore {
     /// if the client builder or private runtime thread fails to start.
     pub fn open(config: &S3Config) -> Result<Self> {
         config.validate()?;
-        let client_opts = ClientOptions::new()
+        let mut client_opts = ClientOptions::new()
             .with_timeout(config.request_timeout)
             .with_connect_timeout(config.request_timeout.min(Duration::from_secs(10)))
             .with_allow_http(config.allow_insecure_http_lab);
+        if let Some(pem) = &config.ca_pem {
+            let bad = || Error::new(ErrorKind::InvalidConfig, "S3 CA file is not a PEM bundle");
+            let certs = Certificate::from_pem_bundle(pem).map_err(|_| bad())?;
+            if certs.is_empty() {
+                return Err(bad());
+            }
+            for c in certs {
+                client_opts = client_opts.with_root_certificate(c);
+            }
+        }
         let mut builder = AmazonS3Builder::new()
             .with_bucket_name(&config.bucket)
             .with_region(&config.region)
@@ -481,53 +492,42 @@ async fn handle_list(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let start_path = join_prefix(root_prefix, list_prefix)?;
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![start_path];
-    let mut collected: Vec<ObjectMeta> = Vec::new();
-    let mut pages = 0usize;
-    while let Some(cur) = stack.pop() {
-        let cur_key = cur.as_ref().to_owned();
-        if !visited.insert(cur_key) {
-            continue;
-        }
-        pages += 1;
-        if pages > MAX_LIST_PAGES {
-            return Err(Error::new(
-                ErrorKind::Io,
-                "S3 list exceeded maximum page traversal limit",
-            ));
-        }
-        let res = tokio::time::timeout(timeout, store.list_with_delimiter(Some(&cur)))
-            .await
-            .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 list timed out"))?
-            .map_err(|e| map_os_err("list", &e))?;
-        for obj in res.objects {
-            let logical = strip_prefix(root_prefix, obj.location.as_ref());
-            if !logical.starts_with(list_prefix) {
+    let start = join_prefix(root_prefix, list_prefix)?;
+    let mut objects = match after {
+        Some(a) => store.list_with_offset(Some(&start), &join_prefix(root_prefix, a)?),
+        None => store.list(Some(&start)),
+    };
+    // Keys arrive in order, so the first `limit` are the page. The timeout covers the whole call:
+    // a store that ignores the offset or never ends the listing cannot hold the caller.
+    let page = async {
+        let mut out: Vec<ObjectMeta> = Vec::new();
+        while out.len() < limit {
+            let Some(next) = poll_fn(|cx| objects.as_mut().poll_next(cx)).await else {
+                break;
+            };
+            let obj = next.map_err(|e| map_os_err("list", &e))?;
+            let key = strip_prefix(root_prefix, obj.location.as_ref());
+            if !key.starts_with(list_prefix) || after.is_some_and(|a| key.as_str() <= a) {
                 continue;
             }
-            if let Some(a) = after
-                && logical.as_str() <= a
-            {
-                continue;
+            if out.last().is_some_and(|last| last.key >= key) {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    "S3 list: the store returned keys out of order",
+                ));
             }
-            collected.push(ObjectMeta {
-                key: logical,
+            out.push(ObjectMeta {
+                key,
                 size: obj.size,
                 etag: obj.e_tag.unwrap_or_default(),
                 version_id: obj.version,
             });
         }
-        collected.sort_by(|a, b| a.key.cmp(&b.key));
-        collected.truncate(limit);
-        for sub in res.common_prefixes {
-            if !visited.contains(sub.as_ref()) {
-                stack.push(sub);
-            }
-        }
-    }
-    Ok(collected)
+        Ok(out)
+    };
+    tokio::time::timeout(timeout, page)
+        .await
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 list timed out"))?
 }
 
 impl RemoteStore for S3RemoteStore {

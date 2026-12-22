@@ -671,6 +671,22 @@ where
                 },
             ));
         }
+        if !data.matches_crypto(crypto.as_ref()) {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "the data plane does not encrypt as the dataset requires (ADR-0014 D1)",
+            ));
+        }
+        if crypto.is_none()
+            && data
+                .remote_bridge()
+                .is_some_and(|remote| !remote.allows_plaintext())
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "an unencrypted dataset must opt in to a remote store (TM-CX-02)",
+            ));
+        }
         if let Some(c) = &crypto {
             if c.dataset_id() != dataset {
                 return Err(Error::new(

@@ -83,6 +83,8 @@ pub struct S3Config {
     pub force_path_style: bool,
     /// Per-request timeout.
     pub request_timeout: Duration,
+    /// PEM certificates trusted in addition to the system's, for a store with a private CA.
+    pub ca_pem: Option<Vec<u8>>,
 }
 
 impl S3Config {
@@ -119,6 +121,13 @@ impl S3Config {
             ));
         }
         reject_ctl_or_ws(authority, "S3 endpoint host")?;
+        // `Debug` prints the endpoint, so credentials must not hide in it.
+        if authority.contains('@') || rest.contains(['?', '#']) {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "S3 endpoint must not contain user information, a query or a fragment",
+            ));
+        }
         if self.bucket.is_empty() || self.bucket.contains('/') {
             return Err(Error::new(
                 ErrorKind::InvalidConfig,
@@ -737,6 +746,7 @@ mod tests {
             allow_insecure_http_lab: allow_http,
             force_path_style: true,
             request_timeout: Duration::from_secs(10),
+            ca_pem: None,
         }
     }
 

@@ -29,6 +29,8 @@ use nerofs_metadata::schema::{
     cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
 
+use nerofs_storage::object::remote_tier::{DRAIN_BATCH_CHUNKS, DRAIN_BATCH_PACKS};
+
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_inode,
     has_entries, record_kvs, resolve_dirent,
@@ -1952,6 +1954,15 @@ where
     /// `Unsupported` if no remote tier is configured; `ReadOnly` if failed; `Unavailable` if the
     /// remote tier is offline or transient upload/verify failed; `Corrupt` on verification mismatch.
     pub fn drain_remote(&self) -> Result<Lsn> {
+        self.drain_remote_counted().map(|r| r.drained)
+    }
+
+    /// As [`Vfs::drain_remote`], with what the drain did.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::drain_remote`].
+    pub fn drain_remote_counted(&self) -> Result<super::DrainReport> {
         let _drain_guard = self
             .inner
             .drain_lock
@@ -1972,23 +1983,52 @@ where
         self.sync()?;
         self.run_checkpoint(true)?;
         let target = self.carved_lsn()?;
-        let packs = self.inner.data.drain_remote()?;
-        let current_drained = self.drained_lsn()?;
-        if packs.is_empty() && target <= current_drained {
-            return Ok(current_drained);
+        // Clients keep writing during a long upload. Only the packs that exist now matter for
+        // `target`; without this bound W would never move under a constant load.
+        let newest = self
+            .inner
+            .data
+            .local_pack_summaries()?
+            .iter()
+            .map(|s| s.pack_id)
+            .max()
+            .unwrap_or(0);
+        let mut report = super::DrainReport::default();
+        loop {
+            let packs = self.inner.data.drain_remote()?;
+            report.packs += packs.len();
+            let current_drained = self.drained_lsn()?;
+            let chunks: usize = packs.iter().map(|p| p.chunks.len()).sum();
+            // Packs are uploaded in the order of their ids.
+            let last = (packs.len() < DRAIN_BATCH_PACKS && chunks < DRAIN_BATCH_CHUNKS)
+                || packs.iter().any(|p| p.pack_id >= newest);
+            if packs.is_empty() && target <= current_drained {
+                report.drained = current_drained;
+                return Ok(report);
+            }
+            {
+                let lock = self.begin()?;
+                self.log(
+                    &lock,
+                    Record::RemoteCommit(crate::record::RemoteCommit {
+                        // Only the end of the backlog moves W: before it, data below `target` may
+                        // still be local only.
+                        drained_lsn: if last {
+                            target.max(current_drained)
+                        } else {
+                            current_drained
+                        },
+                        packs,
+                    }),
+                )?;
+            }
+            report.commits += 1;
+            self.make_durable()?;
+            self.run_checkpoint(true)?;
+            if last {
+                report.drained = self.drained_lsn()?;
+                return Ok(report);
+            }
         }
-        {
-            let lock = self.begin()?;
-            self.log(
-                &lock,
-                Record::RemoteCommit(crate::record::RemoteCommit {
-                    drained_lsn: target,
-                    packs,
-                }),
-            )?;
-        }
-        self.make_durable()?;
-        self.run_checkpoint(true)?;
-        self.drained_lsn()
     }
 }

@@ -18,7 +18,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use super::cache::{CacheStats, ChunkReadCache};
 use super::gc::{OrphanObject, ReconcileReport};
 use super::pack::read_verified_chunk;
-use super::remote::{PutOpts, RemoteHealth, RemoteStore};
+use super::remote::{ObjectMeta, PutOpts, RemoteHealth, RemoteStore};
 use super::remote_object::{
     REMOTE_FOOTER_LEN, encode_remote_object_with_index, parse_remote_footer,
     parse_remote_object_key, remote_dataset_prefix, remote_object_key,
@@ -318,6 +318,15 @@ impl RemoteCatalog {
     }
 }
 
+/// Most packs one [`RemoteBridge::drain_sealed_packs`] call returns. Each batch becomes one
+/// journal record, which has a limit on packs and on bytes.
+pub const DRAIN_BATCH_PACKS: usize = 64;
+/// Chunks after which a batch ends (44 bytes each in the record; the journal limit is 16 MiB).
+pub const DRAIN_BATCH_CHUNKS: usize = 64 * 1024;
+/// Keys a listing may return beyond the packs the catalog knows, before it is given up: a store
+/// must not be able to keep a pass running, or its memory growing, for ever.
+const MAX_UNKNOWN_KEYS: usize = 1 << 20;
+
 /// Configuration for the remote tier attachment.
 #[derive(Debug, Clone, Copy)]
 pub struct RemoteTierConfig {
@@ -331,6 +340,8 @@ pub struct RemoteTierConfig {
     pub offline_threshold: u32,
     /// Cooldown before probing again while offline.
     pub offline_cooldown: Duration,
+    /// Accept a dataset that is not encrypted: the store then holds readable data (`TM-CX-02`).
+    pub allow_plaintext: bool,
 }
 
 impl Default for RemoteTierConfig {
@@ -341,6 +352,7 @@ impl Default for RemoteTierConfig {
             hydrate_local: false,
             offline_threshold: 1,
             offline_cooldown: DEFAULT_OFFLINE_COOLDOWN,
+            allow_plaintext: false,
         }
     }
 }
@@ -352,6 +364,7 @@ pub struct RemoteBridge {
     catalog: RemoteCatalog,
     cache: ChunkReadCache,
     hydrate_local: bool,
+    allow_plaintext: bool,
     remote_op_lock: Arc<Mutex<()>>,
 }
 
@@ -375,8 +388,15 @@ impl RemoteBridge {
             catalog: RemoteCatalog::new(),
             cache: ChunkReadCache::new(cfg.cache_bytes, cfg.prefetch_chunks),
             hydrate_local: cfg.hydrate_local,
+            allow_plaintext: cfg.allow_plaintext,
             remote_op_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Whether a dataset that is not encrypted may use this store.
+    #[must_use]
+    pub const fn allows_plaintext(&self) -> bool {
+        self.allow_plaintext
     }
 
     /// Attaches a shared per-remote serialization mutex across datasets sharing one backend
@@ -547,7 +567,8 @@ impl RemoteBridge {
         })
     }
 
-    /// Drains all sealed local packs not yet committed in [`RemoteCatalog`].
+    /// Uploads the next batch of sealed local packs not yet committed in [`RemoteCatalog`], at
+    /// most [`DRAIN_BATCH_PACKS`]. An empty result means that nothing is left.
     ///
     /// Enforces `INV-5`: uploads `NFRO`, handles `AlreadyExists` (from an earlier lost ack), and
     /// verifies both `HEAD` size and `NFRO` footer hash/pack_hash/identity strictly before adding
@@ -564,9 +585,14 @@ impl RemoteBridge {
         local: &LocalTier<B>,
         dataset_id: DatasetId,
     ) -> Result<Vec<DrainedPack>> {
-        let summaries = local.pack_summaries()?;
+        let mut summaries = local.pack_summaries()?;
+        summaries.sort_unstable_by_key(|s| s.pack_id);
         let mut drained = Vec::new();
+        let mut chunks = 0usize;
         for summary in summaries {
+            if drained.len() >= DRAIN_BATCH_PACKS || chunks >= DRAIN_BATCH_CHUNKS {
+                break;
+            }
             let pid = summary.pack_id;
             if self.catalog.contains_pack(pid)? {
                 continue;
@@ -589,6 +615,7 @@ impl RemoteBridge {
             // INV-5: do NOT insert into `self.catalog` here — the caller MUST commit these packs
             // via `Record::RemoteCommit` and then call `commit_catalog` so a partial failure can
             // never skip an uncommitted pack on retry.
+            chunks = chunks.saturating_add(rec.chunks.len());
             drained.push(rec);
         }
         Ok(drained)
@@ -780,6 +807,43 @@ impl RemoteBridge {
         Ok(())
     }
 
+    /// Lists every object under `prefix`. Fails when the store does not advance or returns more
+    /// than [`MAX_UNKNOWN_KEYS`] keys above `known`.
+    fn for_each_object(
+        &self,
+        prefix: &str,
+        known: usize,
+        mut each: impl FnMut(ObjectMeta),
+    ) -> Result<()> {
+        const PAGE: usize = 1024;
+        let limit = known.saturating_add(MAX_UNKNOWN_KEYS);
+        let mut total = 0usize;
+        let mut after: Option<String> = None;
+        loop {
+            let page = match self.store.list_objects(prefix, after.as_deref(), PAGE) {
+                Ok(p) => p,
+                Err(e) => {
+                    if e.kind() == ErrorKind::Unavailable {
+                        self.health.record_failure();
+                    }
+                    return Err(e);
+                }
+            };
+            let Some(last) = page.last().map(|m| m.key.clone()) else {
+                return Ok(());
+            };
+            total = total.saturating_add(page.len());
+            if after.as_ref().is_some_and(|a| *a >= last) || total > limit {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    "the remote listing does not advance or has far more objects than expected",
+                ));
+            }
+            page.into_iter().for_each(&mut each);
+            after = Some(last);
+        }
+    }
+
     /// Reconciles remote objects under `packs/<ds_hex>/` against the committed [`RemoteCatalog`]
     /// (`WP-2.2b`). Unrecognized keys are reported and left untouched; missing committed packs are
     /// surfaced explicitly and never silently deleted.
@@ -803,38 +867,20 @@ impl RemoteBridge {
         let mut seen_committed = BTreeSet::new();
         let mut orphans = Vec::new();
         let mut unrecognized_keys = Vec::new();
-        let mut after: Option<String> = None;
-        const PAGE: usize = 1024;
-        loop {
-            let page = match self.store.list_objects(&prefix, after.as_deref(), PAGE) {
-                Ok(p) => p,
-                Err(e) if e.kind() == ErrorKind::Unavailable => {
-                    self.health.record_failure();
-                    return Err(e);
+        self.for_each_object(&prefix, committed.len(), |meta| {
+            if let Some(pid) = parse_remote_object_key(dataset_id, &meta.key) {
+                if committed.contains(&pid) {
+                    seen_committed.insert(pid);
+                } else if !pinned_packs.contains(&pid) {
+                    orphans.push(OrphanObject {
+                        key: meta.key,
+                        size: meta.size,
+                    });
                 }
-                Err(e) => return Err(e),
-            };
-            let page_len = page.len();
-            let last_key = page.last().map(|m| m.key.clone());
-            for meta in page {
-                if let Some(pid) = parse_remote_object_key(dataset_id, &meta.key) {
-                    if committed.contains(&pid) {
-                        seen_committed.insert(pid);
-                    } else if !pinned_packs.contains(&pid) {
-                        orphans.push(OrphanObject {
-                            key: meta.key,
-                            size: meta.size,
-                        });
-                    }
-                } else {
-                    unrecognized_keys.push(meta.key);
-                }
+            } else {
+                unrecognized_keys.push(meta.key);
             }
-            if page_len == 0 || last_key.is_none() || last_key == after {
-                break;
-            }
-            after = last_key;
-        }
+        })?;
         let missing_committed_packs: Vec<u64> =
             committed.difference(&seen_committed).copied().collect();
         self.health.record_success();
@@ -922,25 +968,8 @@ impl RemoteBridge {
         }
         let prefix = remote_dataset_prefix(dataset_id);
         let mut keys = Vec::new();
-        let mut after: Option<String> = None;
-        const PAGE: usize = 1024;
-        loop {
-            let page = match self.store.list_objects(&prefix, after.as_deref(), PAGE) {
-                Ok(p) => p,
-                Err(e) if e.kind() == ErrorKind::Unavailable => {
-                    self.health.record_failure();
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            };
-            let page_len = page.len();
-            let last_key = page.last().map(|m| m.key.clone());
-            keys.extend(page.into_iter().map(|m| m.key));
-            if page_len == 0 || last_key.is_none() || last_key == after {
-                break;
-            }
-            after = last_key;
-        }
+        let known = self.catalog.pack_ids()?.len();
+        self.for_each_object(&prefix, known, |meta| keys.push(meta.key))?;
         let mut deleted = 0usize;
         for key in &keys {
             match self.store.delete_object(key) {
