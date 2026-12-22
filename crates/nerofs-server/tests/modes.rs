@@ -1751,6 +1751,123 @@ fn a_full_dataset_refuses_writes_and_recovers_after_deletes() {
     s.term();
 }
 
+/// Small edits must not fill a dataset of the smallest size (1 GiB) with copies of the chunks they
+/// change and so stop it. After each workload the server is killed and must start and serve what it
+/// had accepted.
+fn small_edits_never_stop_the_dataset(
+    gc: &str,
+    work: impl FnOnce(&mut Client) -> (Vec<u8>, Vec<u8>),
+) {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let config = lab.config("", &[OBJECT, SEALED, gc].concat(), DISK);
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let (fh, want) = work(&mut c);
+    c.commit(&fh);
+    drop(c);
+    let out = s.output();
+    assert!(!out.contains("ERROR"), "{out}");
+    s.kill();
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let got = c.read_all(&fh);
+    assert_eq!(got.len(), want.len());
+    assert!(got == want, "the content differs");
+    // It still takes writes.
+    let other = c.create("other");
+    assert_eq!(c.try_write(&other, 0, &noise(3, 4096), true), OK);
+    drop(c);
+    s.term();
+}
+
+#[test]
+#[ignore = "logs about 100 MiB; run with --release"]
+fn one_block_overwritten_again_and_again_does_not_fill_the_dataset() {
+    for gc in ["", NO_GC] {
+        small_edits_never_stop_the_dataset(gc, |c| {
+            let fh = c.create("f");
+            let mut want = noise(1, MIB);
+            c.write(&fh, 0, &want, true);
+            for n in 0..25_000u64 {
+                let block = noise(n, 4096);
+                assert_eq!(c.try_write(&fh, 8192, &block, false), OK, "write {n}");
+                want[8192..8192 + 4096].copy_from_slice(&block);
+            }
+            (fh, want)
+        });
+    }
+}
+
+#[test]
+#[ignore = "writes about 1 GiB; run with --release"]
+fn scattered_small_overwrites_are_refused_before_they_stop_the_dataset() {
+    const NFS3ERR_NOSPC: u32 = 28;
+    small_edits_never_stop_the_dataset(NO_GC, |c| {
+        let fh = c.create("f");
+        let mut want = Vec::new();
+        for i in 0..600u64 {
+            let part = noise(i, MIB);
+            c.write(&fh, i * MIB as u64, &part, false);
+            want.extend_from_slice(&part);
+        }
+        c.commit(&fh);
+        let mut taken = 0;
+        for n in 0..4800u64 {
+            let at = (n * 7919 % 4800) * (128 << 10);
+            let block = noise(n, 4096);
+            match c.try_write(&fh, at, &block, false) {
+                OK => {
+                    let at = usize::try_from(at).unwrap();
+                    want[at..at + 4096].copy_from_slice(&block);
+                    taken += 1;
+                }
+                NFS3ERR_NOSPC => break,
+                other => panic!("write {n}: status {other}"),
+            }
+        }
+        eprintln!("{taken} of 4800 overwrites were accepted");
+        assert!(taken > 200, "{taken}");
+        (fh, want)
+    });
+}
+
+#[test]
+#[ignore = "writes about 1 GiB; run with --release"]
+fn truncating_a_file_of_a_full_dataset_does_not_stop_it() {
+    const NFS3ERR_NOSPC: u32 = 28;
+    small_edits_never_stop_the_dataset(NO_GC, |c| {
+        let fh = c.create("f");
+        let mut want = Vec::new();
+        loop {
+            let part = noise(want.len() as u64, MIB);
+            match c.try_write(&fh, want.len() as u64, &part, false) {
+                OK => want.extend_from_slice(&part),
+                NFS3ERR_NOSPC => break,
+                other => panic!("status {other}"),
+            }
+        }
+        eprintln!("full after {} MiB", want.len() / MIB);
+        let mut cut = 0;
+        for _ in 0..3000 {
+            let mut w = XdrWriter::new();
+            w.opaque(&fh).bool(false).bool(false).bool(false);
+            w.bool(true).u64(want.len() as u64 - 1);
+            w.u32(0).u32(0).bool(false);
+            match c.call(NFS, 2, &finish(&mut w)).0 {
+                OK => {
+                    want.pop();
+                    cut += 1;
+                }
+                NFS3ERR_NOSPC => break,
+                other => panic!("status {other}"),
+            }
+        }
+        eprintln!("{cut} of 3000 truncates were accepted");
+        (fh, want)
+    });
+}
+
 /// Starts the server and returns its output; it must refuse to start.
 fn refused(lab: &Lab, config: &Path) -> String {
     let mut s = lab.spawn(config);

@@ -70,10 +70,7 @@ pub type ObjectVfs = Vfs<RealEngine, FsDir, ObjectData<FsPackBackend>>;
 /// The two data planes a dataset can have.
 enum Plane {
     Native(Arc<RealVfs>),
-    Object {
-        vfs: Arc<ObjectVfs>,
-        space: SpaceGuard,
-    },
+    Object(Arc<ObjectVfs>),
 }
 
 /// File name of the dataset identity inside `metadata_dir`.
@@ -424,51 +421,14 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
     Ok(notes)
 }
 
-/// Keeps an object-mode dataset from filling up.
-///
-/// The object plane stores data after a write was acknowledged. If there is no room then, the
-/// dataset fails and stays closed until `local_capacity_gib` is raised, so new data is refused
-/// while there is still room for everything already accepted and for the chunks its small writes
-/// will rewrite.
-#[derive(Debug, Clone)]
-struct SpaceGuard {
-    data_dir: PathBuf,
-    reserve: u64,
+/// The configured limit of the local packs, in bytes.
+fn capacity(cfg: &DatasetConfig) -> u64 {
+    cfg.local_capacity_gib.unwrap_or(1).saturating_mul(1 << 30)
 }
 
-impl SpaceGuard {
-    const MIN_RESERVE: u64 = 128 << 20;
-    const MAX_RESERVE: u64 = 4 << 30;
-
-    fn new(data_dir: &Path, capacity: u64) -> Self {
-        Self {
-            data_dir: data_dir.to_owned(),
-            reserve: (capacity / 8).clamp(Self::MIN_RESERVE, Self::MAX_RESERVE),
-        }
-    }
-
-    /// `tier` limited to what the host file system can still take, less the reserve.
-    fn limit(&self, mut tier: StatFs) -> Result<StatFs> {
-        let host = rustix::fs::statvfs(&self.data_dir)
-            .map_err(|e| io_error("cannot get the free space of", &self.data_dir, e.into()))?;
-        let host_avail = host.f_bavail.saturating_mul(host.f_frsize);
-        tier.free_bytes = tier.free_bytes.min(host_avail);
-        tier.avail_bytes = tier
-            .avail_bytes
-            .min(host_avail)
-            .saturating_sub(self.reserve);
-        Ok(tier)
-    }
-
-    fn admit(&self, tier: StatFs, len: usize) -> Result<()> {
-        if self.limit(tier)?.avail_bytes < len as u64 {
-            return Err(Error::new(
-                ErrorKind::NoSpace,
-                "the dataset has reached its local capacity",
-            ));
-        }
-        Ok(())
-    }
+/// Less available space than this starts a garbage collection early.
+fn low_space(capacity: u64) -> u64 {
+    (capacity / 4).clamp(256 << 20, 8 << 30)
 }
 
 /// The VFS name of a configured profile.
@@ -614,8 +574,7 @@ impl OpenDataset {
         };
         let mut maintenance = None;
         let plane = if object {
-            let (vfs, space, stopping) =
-                Self::open_object(cfg, id, engine, services, options, fresh)?;
+            let (vfs, stopping) = Self::open_object(cfg, id, engine, services, options, fresh)?;
             if background {
                 let secs = |n: u32| Duration::from_secs(u64::from(n));
                 maintenance = Some(Maintenance::start(
@@ -625,12 +584,12 @@ impl OpenDataset {
                         drain: cfg.s3.as_ref().map(|_| secs(cfg.drain_interval())),
                         gc: (cfg.gc_interval() > 0).then(|| secs(cfg.gc_interval())),
                         gc_grace: secs(cfg.gc_grace()),
-                        low_space: space.reserve.saturating_mul(2),
+                        low_space: low_space(capacity(cfg)),
                     },
                     stopping,
                 )?);
             }
-            Plane::Object { vfs, space }
+            Plane::Object(vfs)
         } else {
             Plane::Native(Arc::new(RealVfs::open(
                 engine,
@@ -678,7 +637,7 @@ impl OpenDataset {
         services: &StorageServices,
         options: VfsOptions,
         fresh: bool,
-    ) -> Result<(Arc<ObjectVfs>, SpaceGuard, Arc<AtomicBool>)> {
+    ) -> Result<(Arc<ObjectVfs>, Arc<AtomicBool>)> {
         let crypto = if cfg.encrypted() {
             let holder = services.holder(cfg)?;
             Some(storage::open_crypto(
@@ -691,12 +650,10 @@ impl OpenDataset {
             storage::refuse_lost_encryption(&cfg.metadata_dir)?;
             None
         };
-        let capacity = cfg.local_capacity_gib.unwrap_or(1).saturating_mul(1 << 30);
-        let space = SpaceGuard::new(&cfg.data_dir, capacity);
         let tier = LocalTier::open(
             FsPackBackend::open(cfg.data_dir.clone())?,
             id,
-            capacity,
+            capacity(cfg),
             DEFAULT_TARGET_PACK_BYTES,
         )?;
         let policy = match cfg.chunking {
@@ -735,13 +692,7 @@ impl OpenDataset {
                 .with_remote_lock(remote.lock),
             ));
         }
-        // What is accepted but not yet stored has to fit in the reserve.
-        let options = VfsOptions {
-            crypto,
-            max_pending_bytes: options.max_pending_bytes.min(space.reserve / 2),
-            checkpoint_bytes: options.checkpoint_bytes.min(space.reserve / 4),
-            ..options
-        };
+        let options = VfsOptions { crypto, ..options };
         let vfs = ObjectVfs::open(
             engine,
             FsDir::create(cfg.journal_dir.clone())?,
@@ -750,7 +701,7 @@ impl OpenDataset {
             clock,
             options,
         )?;
-        Ok((Arc::new(vfs), space, stopping))
+        Ok((Arc::new(vfs), stopping))
     }
 
     /// The configured name.
@@ -776,7 +727,7 @@ impl OpenDataset {
     pub fn vfs(&self) -> Option<&Arc<RealVfs>> {
         match &self.plane {
             Plane::Native(vfs) => Some(vfs),
-            Plane::Object { .. } => None,
+            Plane::Object(_) => None,
         }
     }
 
@@ -785,7 +736,7 @@ impl OpenDataset {
     pub fn object_vfs(&self) -> Option<&Arc<ObjectVfs>> {
         match &self.plane {
             Plane::Native(_) => None,
-            Plane::Object { vfs, .. } => Some(vfs),
+            Plane::Object(vfs) => Some(vfs),
         }
     }
 
@@ -796,13 +747,11 @@ impl OpenDataset {
             Plane::Native(vfs) => Arc::new(RealDataset {
                 id: self.id,
                 vfs: Arc::clone(vfs),
-                space: None,
                 _data_lock: Arc::clone(&self.data_lock),
             }),
-            Plane::Object { vfs, space } => Arc::new(RealDataset {
+            Plane::Object(vfs) => Arc::new(RealDataset {
                 id: self.id,
                 vfs: Arc::clone(vfs),
-                space: Some(space.clone()),
                 _data_lock: Arc::clone(&self.data_lock),
             }),
         }
@@ -818,7 +767,7 @@ impl OpenDataset {
     pub fn switch_profile(&self, target: SemanticProfile) -> Result<()> {
         match &self.plane {
             Plane::Native(vfs) => switch(vfs, target),
-            Plane::Object { vfs, .. } => switch(vfs, target),
+            Plane::Object(vfs) => switch(vfs, target),
         }
         .map_err(|e| with_dataset(&self.name, e))
     }
@@ -843,7 +792,7 @@ impl OpenDataset {
         }
         match self.plane {
             Plane::Native(vfs) => close(&self.name, vfs),
-            Plane::Object { vfs, .. } => close(&self.name, vfs),
+            Plane::Object(vfs) => close(&self.name, vfs),
         }
     }
 }
@@ -890,7 +839,6 @@ fn switch<S: DataStore + 'static>(vfs: &AnyVfs<S>, target: SemanticProfile) -> R
 struct RealDataset<S: DataStore + 'static> {
     id: DatasetId,
     vfs: Arc<AnyVfs<S>>,
-    space: Option<SpaceGuard>,
     _data_lock: Arc<File>,
 }
 
@@ -984,9 +932,6 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
         class: Durability,
         flags: AccessFlags,
     ) -> Result<WriteReply> {
-        if let Some(space) = &self.space {
-            space.admit(self.vfs.statfs()?, data.len())?;
-        }
         self.vfs.write_with(p, ino, offset, data, class, flags)
     }
 
@@ -1031,8 +976,7 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
     }
 
     fn statfs(&self) -> Result<StatFs> {
-        let s = self.vfs.statfs()?;
-        self.space.as_ref().map_or(Ok(s), |space| space.limit(s))
+        self.vfs.statfs()
     }
 
     fn pathconf(&self) -> PathConf {

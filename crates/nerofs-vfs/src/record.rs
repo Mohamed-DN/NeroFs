@@ -35,10 +35,11 @@ use nerofs_metadata::acl::{Acl, MAX_ACL_BYTES};
 use nerofs_metadata::schema::{
     DomainRecord, FORMAT_RECORD_LEN, FileType, FormatRecord, INCOMPAT_ENCRYPTED_META,
     INCOMPAT_NAMES_ENCRYPTED, InodeRecord, MAX_SYMLINK_TARGET, MAX_XATTR_NAME_LEN,
-    MAX_XATTR_VALUE_LEN, NameBinding, ProfileRecord, RemotePackMeta, SCHEMA_FORMAT,
-    SemanticProfile, UNICODE_CASEFOLD_VERSION, XattrNamespace, XattrValue, canonical_xattr_name,
-    fold_name_bytes, open_domain_name, open_domain_symlink, open_domain_xattr, open_meta_value,
-    seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
+    MAX_XATTR_VALUE_LEN, NameBinding, ProfileRecord, QUOTA_LIMITS_LEN, QuotaLimits, QuotaSubject,
+    QuotaUsage, QuotaUsageRow, RemotePackMeta, SCHEMA_FORMAT, SemanticProfile,
+    UNICODE_CASEFOLD_VERSION, XattrNamespace, XattrValue, canonical_xattr_name, decode_usage_rows,
+    encode_usage_rows, fold_name_bytes, open_domain_name, open_domain_symlink, open_domain_xattr,
+    open_meta_value, seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -118,6 +119,12 @@ pub const KIND_SETATTR_ACL: u16 = 0x0132;
 pub const KIND_CREATE_WITH_ACL: u16 = 0x0133;
 /// Reserved kind range for WP-2.5a (quotas).
 pub const KIND_WP25A_START: u16 = 0x0140;
+/// Turn quota accounting on or off, or recount it (`WP-2.5a`).
+pub const KIND_SET_QUOTA_ACCOUNTING: u16 = 0x0140;
+/// Set or remove the quota limits of one subject (`WP-2.5a`).
+pub const KIND_SET_QUOTA: u16 = 0x0141;
+/// A record that changes quota counters, with their values after it (`WP-2.5a`).
+pub const KIND_CHARGED: u16 = 0x0142;
 /// End of WP-2.5a kind range.
 pub const KIND_WP25A_END: u16 = 0x014F;
 /// Reserved kind range for WP-2.5c (snapshots).
@@ -151,6 +158,8 @@ pub const LINK_MAX: u32 = 65_000;
 pub const MIN_COOKIE: u64 = 3;
 
 const NAME_MAX: usize = 255;
+/// Longest usage rows field of a CHARGED record: eight 42-byte rows, their count and sealing.
+const MAX_CHARGED_ROWS_WIRE: usize = 512;
 const SETATTR_SIZE_BIT: u8 = 1;
 
 /// CREATE, MKDIR and SYMLINK payload: a new child entry plus the post-images of the child and the
@@ -533,6 +542,28 @@ pub enum Record {
     SetattrAcl(SetattrAcl),
     /// Create an inode with an inherited ACL (`WP-2.4c`, `PC-43`).
     CreateWithAcl(CreateWithAcl),
+    /// Turn quota accounting on or off (`WP-2.5a`). `on` while it is on recounts the usage.
+    SetQuotaAccounting {
+        /// Whether usage is counted afterwards.
+        on: bool,
+        /// Post-image of key `F`; differs from the stored one only in `INCOMPAT_QUOTA`.
+        format: FormatRecord,
+    },
+    /// Set (`Some`) or remove (`None`) the limits of a subject (`WP-2.5a`, `PC-66`).
+    SetQuota {
+        /// Whom the limits apply to; never uid 0 or gid 0.
+        subject: QuotaSubject,
+        /// The new limits (at least one is set).
+        limits: Option<QuotaLimits>,
+    },
+    /// A record that changes quota counters (`WP-2.5a`). While accounting is on, a record that
+    /// changes a counter is always logged in this form, and any other record never is.
+    Charged {
+        /// Counters after the record, in canonical form (see `encode_usage_rows`).
+        rows: Vec<QuotaUsageRow>,
+        /// The wrapped record; it touches inodes and is not itself wrapped.
+        inner: Box<Record>,
+    },
 }
 
 /// One blind write to the metadata engine (schema v2 keys, `WP-2.1b`).
@@ -590,6 +621,16 @@ pub enum EngineEffect {
     PutAcl(InodeId, Acl),
     /// Delete key `A ‖ ino`; every final removal of an inode has it (`WP-2.4c`).
     DeleteAcl(InodeId),
+    /// Put the usage row of a subject under `Q` (`WP-2.5a`).
+    PutQuotaUsage(QuotaSubject, QuotaUsage),
+    /// Delete the usage row of a subject.
+    DeleteQuotaUsage(QuotaSubject),
+    /// Put the limits row of a subject under `Q`.
+    PutQuotaLimits(QuotaSubject, QuotaLimits),
+    /// Delete the limits row of a subject.
+    DeleteQuotaLimits(QuotaSubject),
+    /// Delete every usage row and, with `true`, recount them from the inodes (`WP-2.5a`).
+    RebuildQuota(bool),
     /// Put orphan marker `Z ‖ ino` (`WP-2.4a`, `PC-7`).
     PutOrphan(InodeId),
     /// Delete orphan marker `Z ‖ ino` (`WP-2.4a`, `PC-7`).
@@ -772,8 +813,12 @@ fn meta_aad_key(kind: u16, domain_id: DomainId, key_epoch: KeyEpoch, lsn: Lsn) -
 fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
     match record {
         Record::Init { format, .. } => (format.default_domain, KeyEpoch::INITIAL),
-        Record::SetProfile { format, .. } => (format.default_domain, KeyEpoch::INITIAL),
+        Record::SetProfile { format, .. } | Record::SetQuotaAccounting { format, .. } => {
+            (format.default_domain, KeyEpoch::INITIAL)
+        }
+        Record::Charged { inner, .. } => record_domain_and_epoch(inner),
         Record::Alloc { .. }
+        | Record::SetQuota { .. }
         | Record::RemoteCommit(_)
         | Record::RemoteGc(_)
         | Record::ReclaimOrphan { .. } => (DomainId::from_bytes([0u8; 16]), KeyEpoch::INITIAL),
@@ -959,6 +1004,7 @@ pub fn decode(
     if !(KIND_INIT..=KIND_LINK).contains(&kind)
         && !(KIND_MKNOD..=KIND_RECLAIM_ORPHAN).contains(&kind)
         && !(KIND_SET_ACL..=KIND_CREATE_WITH_ACL).contains(&kind)
+        && !(KIND_SET_QUOTA_ACCOUNTING..=KIND_CHARGED).contains(&kind)
         && kind != KIND_SET_PROFILE
         && kind != KIND_CASEFOLD_RENAME
         && kind != KIND_REMOTE_COMMIT
@@ -1013,6 +1059,8 @@ pub fn decode(
         Record::Write(decode_write_outer(
             outer.buf, domain_id, key_epoch, lsn, crypto,
         )?)
+    } else if kind == KIND_CHARGED {
+        decode_charged(outer.buf, domain_id, key_epoch, lsn, crypto)?
     } else {
         let body_bytes = if let Some(c) = crypto {
             let aad_key = meta_aad_key(kind, domain_id, key_epoch, lsn);
@@ -1177,6 +1225,24 @@ pub fn decode(
                 entry: decode_new_entry(&mut r, domain_id, crypto)?,
                 acl: read_acl(&mut r)?,
             }),
+            KIND_SET_QUOTA_ACCOUNTING => {
+                let on = r.flag("SET_QUOTA_ACCOUNTING on is not 0 or 1")?;
+                let format = decode_format(&mut r)?;
+                check(
+                    format.is_encrypted() == encrypted,
+                    "SET_QUOTA_ACCOUNTING FormatRecord encryption flag contradicts outer header",
+                )?;
+                Record::SetQuotaAccounting { on, format }
+            }
+            KIND_SET_QUOTA => {
+                let subject = QuotaSubject::decode_limits_row_id(r.array::<9>()?)?;
+                let limits = if r.flag("SET_QUOTA presence is not 0 or 1")? {
+                    Some(QuotaLimits::decode(r.take(QUOTA_LIMITS_LEN)?)?)
+                } else {
+                    None
+                };
+                Record::SetQuota { subject, limits }
+            }
             KIND_LINK => Record::Link(decode_link(&mut r, domain_id, crypto)?),
             KIND_UNLINK => Record::Unlink(decode_unlink(&mut r, domain_id, crypto)?),
             KIND_RMDIR => Record::Rmdir(decode_removal(&mut r, domain_id, crypto)?),
@@ -1238,6 +1304,55 @@ pub fn decode(
 }
 
 /// INIT carries the dataset id (16), schema stamp (26), and default domain id (16).
+/// Whether a record of `kind` may be wrapped in [`Record::Charged`]: it touches inodes.
+const fn is_chargeable_kind(kind: u16) -> bool {
+    matches!(
+        kind,
+        KIND_CREATE..=KIND_LINK
+            | KIND_MKNOD..=KIND_RECLAIM_ORPHAN
+            | KIND_CASEFOLD_RENAME
+            | KIND_SET_ACL..=KIND_CREATE_WITH_ACL
+    )
+}
+
+/// The part of a CHARGED payload after its outer header.
+fn decode_charged(
+    buf: &[u8],
+    domain_id: DomainId,
+    key_epoch: KeyEpoch,
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Record> {
+    let mut r = Reader { buf };
+    let inner_kind = r.u16()?;
+    // Before the recursive decode, so a wrapper cannot hold another one.
+    check(
+        is_chargeable_kind(inner_kind),
+        "CHARGED wraps a record that cannot change a quota counter",
+    )?;
+    let sealed = read_bytes_u32(&mut r, MAX_CHARGED_ROWS_WIRE, "CHARGED rows are too long")?;
+    let rows = match crypto {
+        Some(c) => decode_usage_rows(&open_meta_value(
+            c.dataset_subkeys(),
+            c.dataset_id(),
+            &meta_aad_key(KIND_CHARGED, domain_id, key_epoch, lsn),
+            sealed,
+        )?)?,
+        None => decode_usage_rows(sealed)?,
+    };
+    Ok(Record::Charged {
+        rows,
+        inner: Box::new(decode(inner_kind, r.buf, lsn, crypto)?),
+    })
+}
+
+/// A format record in journal payloads: the fields of key `F`, the dataset id first.
+fn put_format(body: &mut Vec<u8>, format: &FormatRecord) {
+    body.extend_from_slice(&format.dataset.to_bytes());
+    body.extend_from_slice(&format.stamp.encode());
+    body.extend_from_slice(&format.default_domain.to_bytes());
+}
+
 fn decode_format(r: &mut Reader<'_>) -> Result<FormatRecord> {
     let dataset = r.array::<16>()?;
     let stamp = r.array::<26>()?;
@@ -1585,6 +1700,47 @@ fn validate(record: &Record) -> Result<()> {
             check_acl(&e.acl, &e.inode)
         }
         Record::DeleteAcl(e) => check_image(&e.inode),
+        Record::SetQuotaAccounting { on, format } => {
+            format.stamp.check(SCHEMA_FORMAT)?;
+            check(
+                (format.stamp.incompat & INCOMPAT_ENCRYPTED_META != 0)
+                    == (format.stamp.incompat & INCOMPAT_NAMES_ENCRYPTED != 0),
+                "SET_QUOTA_ACCOUNTING stamp must set both encryption incompat bits together",
+            )?;
+            check(
+                format.has_quota() == *on,
+                "SET_QUOTA_ACCOUNTING format flag contradicts the switch",
+            )
+        }
+        Record::SetQuota { subject, limits } => {
+            check(
+                !matches!(subject, QuotaSubject::User(0) | QuotaSubject::Group(0)),
+                "SET_QUOTA limits uid 0 or gid 0",
+            )?;
+            check(
+                limits.is_none_or(|l| !l.is_unlimited()),
+                "SET_QUOTA carries limits that limit nothing",
+            )
+        }
+        Record::Charged { rows, inner } => {
+            encode_usage_rows(rows)
+                .map_err(|_| corrupt("CHARGED usage rows are not in canonical form"))?;
+            check(
+                !matches!(
+                    **inner,
+                    Record::Init { .. }
+                        | Record::Alloc { .. }
+                        | Record::SetProfile { .. }
+                        | Record::RemoteCommit(_)
+                        | Record::RemoteGc(_)
+                        | Record::SetQuotaAccounting { .. }
+                        | Record::SetQuota { .. }
+                        | Record::Charged { .. }
+                ),
+                "CHARGED wraps a record that cannot change a quota counter",
+            )?;
+            validate(inner)
+        }
         Record::SetattrAcl(e) => {
             validate_setattr(&e.attrs)?;
             check_acl(&e.acl, &e.attrs.inode)
@@ -2044,6 +2200,12 @@ pub fn encode(record: &Record, lsn: Lsn, crypto: Option<&DatasetCrypto>) -> Resu
                 "SET_PROFILE FormatRecord encryption mode contradicts encode crypto context",
             ));
         }
+        Record::SetQuotaAccounting { format, .. } if format.is_encrypted() != crypto.is_some() => {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "SET_QUOTA_ACCOUNTING FormatRecord encryption mode contradicts encode crypto context",
+            ));
+        }
         _ => {}
     }
     encode_unchecked(record, lsn, crypto)
@@ -2067,6 +2229,24 @@ fn encode_unchecked(
     outer.push(flags);
     outer.extend_from_slice(&domain_id.to_bytes());
     outer.extend_from_slice(&key_epoch.to_be_bytes());
+
+    if let Record::Charged { rows, inner } = record {
+        let (inner_kind, inner_payload) = encode_unchecked(inner, lsn, crypto)?;
+        outer.extend_from_slice(&inner_kind.to_be_bytes());
+        let plain = encode_usage_rows(rows)?;
+        match crypto {
+            Some(c) => {
+                let aad_key = meta_aad_key(KIND_CHARGED, domain_id, key_epoch, lsn);
+                let sealed = c.with_rng(|rng| {
+                    seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &aad_key, &plain, rng)
+                })?;
+                put_bytes_u32(&mut outer, &sealed)?;
+            }
+            None => put_bytes_u32(&mut outer, &plain)?,
+        }
+        outer.extend_from_slice(&inner_payload);
+        return Ok((KIND_CHARGED, outer));
+    }
 
     if let Record::Write(e) = record {
         let mut meta = Vec::with_capacity(16 + 160);
@@ -2138,9 +2318,7 @@ fn encode_unchecked(
             root_inode,
             limit,
         } => {
-            body.extend_from_slice(&format.dataset.to_bytes());
-            body.extend_from_slice(&format.stamp.encode());
-            body.extend_from_slice(&format.default_domain.to_bytes());
+            put_format(&mut body, format);
             put_inode(&mut body, root_inode)?;
             body.extend_from_slice(&limit.to_be_bytes());
             KIND_INIT
@@ -2281,9 +2459,7 @@ fn encode_unchecked(
         } => {
             body.push(profile.as_u8());
             body.extend_from_slice(&unicode_version.to_be_bytes());
-            body.extend_from_slice(&format.dataset.to_bytes());
-            body.extend_from_slice(&format.stamp.encode());
-            body.extend_from_slice(&format.default_domain.to_bytes());
+            put_format(&mut body, format);
             KIND_SET_PROFILE
         }
         Record::CasefoldRename {
@@ -2395,8 +2571,21 @@ fn encode_unchecked(
             put_acl(&mut body, &e.acl)?;
             KIND_CREATE_WITH_ACL
         }
-        Record::Write(_) => {
-            return Err(corrupt("unreachable Write variant"));
+        Record::SetQuotaAccounting { on, format } => {
+            body.push(u8::from(*on));
+            put_format(&mut body, format);
+            KIND_SET_QUOTA_ACCOUNTING
+        }
+        Record::SetQuota { subject, limits } => {
+            body.extend_from_slice(&subject.encode_limits_row_id());
+            body.push(u8::from(limits.is_some()));
+            if let Some(limits) = limits {
+                body.extend_from_slice(&limits.encode()?);
+            }
+            KIND_SET_QUOTA
+        }
+        Record::Write(_) | Record::Charged { .. } => {
+            return Err(corrupt("unreachable record variant"));
         }
     };
 
@@ -2658,6 +2847,19 @@ pub fn effects(record: &Record) -> Effects {
                 fx.data.push(DataEffect::CreateEmpty(e.entry.child));
             }
         }
+        Record::SetQuotaAccounting { on, format } => {
+            fx.engine
+                .push(EngineEffect::PutFormat(format.encode().to_vec()));
+            fx.engine.push(EngineEffect::RebuildQuota(*on));
+        }
+        Record::SetQuota { subject, limits } => fx.engine.push(match limits {
+            Some(limits) => EngineEffect::PutQuotaLimits(*subject, *limits),
+            None => EngineEffect::DeleteQuotaLimits(*subject),
+        }),
+        Record::Charged { rows, inner } => {
+            fx = effects(inner);
+            fx.engine.extend(usage_effects(rows));
+        }
         Record::Write(e) => {
             put_inode_effect(&mut fx, e.id, &e.inode);
             fx.data
@@ -2665,6 +2867,25 @@ pub fn effects(record: &Record) -> Effects {
         }
     }
     fx
+}
+
+/// The engine effects of the usage rows of a [`Record::Charged`].
+pub(crate) fn usage_effects(rows: &[QuotaUsageRow]) -> impl Iterator<Item = EngineEffect> {
+    rows.iter().map(|(subject, usage)| match usage {
+        Some(usage) => EngineEffect::PutQuotaUsage(*subject, *usage),
+        None => EngineEffect::DeleteQuotaUsage(*subject),
+    })
+}
+
+impl Record {
+    /// The operation itself: the wrapped record of a [`Record::Charged`], else `self`.
+    #[must_use]
+    pub fn inner(&self) -> &Self {
+        match self {
+            Self::Charged { inner, .. } => inner,
+            _ => self,
+        }
+    }
 }
 
 fn put_inode_effect(fx: &mut Effects, id: InodeId, inode: &InodeRecord) {
@@ -2990,7 +3211,161 @@ mod tests {
             with_acl(CreateAclKind::Mkdir, dir(0, 1, 1)),
             with_acl(CreateAclKind::Symlink, symlink_ino(b"t")),
             with_acl(CreateAclKind::Mknod, base(FileType::Fifo, 0, 1, 1)),
+            Record::SetQuotaAccounting {
+                on: true,
+                format: fmt.with_quota(true),
+            },
+            Record::SetQuotaAccounting {
+                on: false,
+                format: fmt,
+            },
+            Record::SetQuota {
+                subject: QuotaSubject::User(10),
+                limits: Some(some_limits()),
+            },
+            Record::SetQuota {
+                subject: QuotaSubject::Dataset,
+                limits: None,
+            },
+            charged_write(),
+            Record::Charged {
+                rows: vec![(QuotaSubject::Dataset, Some(QuotaUsage::default()))],
+                inner: Box::new(with_acl(CreateAclKind::Create, file(0, 1, 1))),
+            },
         ]
+    }
+
+    fn some_limits() -> QuotaLimits {
+        QuotaLimits {
+            bytes: Some(0x0102),
+            inodes: None,
+        }
+    }
+
+    fn charged_write() -> Record {
+        let usage = QuotaUsage {
+            bytes: 20,
+            inodes: 3,
+        };
+        Record::Charged {
+            rows: vec![
+                (QuotaSubject::Dataset, Some(usage)),
+                (QuotaSubject::User(10), None),
+            ],
+            inner: Box::new(Record::Write(Write {
+                id: id(2),
+                offset: 3,
+                inode: file(20, 1, 6),
+                data: b"secret-write-data".to_vec(),
+            })),
+        }
+    }
+
+    /// The wire bytes of the quota records, built by hand from `WP-2.5a` §4.2.
+    #[test]
+    fn quota_records_golden_bytes() {
+        let header = [&[PAYLOAD_VERSION, 0][..], &[0; 20]].concat();
+        let check = |rec: &Record, kind: u16, body: &[u8]| {
+            let (k, payload) = encode(rec, None).unwrap();
+            assert_eq!(k, kind);
+            assert_eq!(payload, [&header[..], body].concat(), "{rec:?}");
+            assert_eq!(decode(k, &payload, None).unwrap(), *rec);
+        };
+        check(
+            &Record::SetQuota {
+                subject: QuotaSubject::User(10),
+                limits: None,
+            },
+            0x0141,
+            &[0x81, 0, 0, 0, 0, 0, 0, 0, 10, 0],
+        );
+        let limits = some_limits().encode().unwrap();
+        check(
+            &Record::SetQuota {
+                subject: QuotaSubject::User(10),
+                limits: Some(some_limits()),
+            },
+            0x0141,
+            &[&[0x81, 0, 0, 0, 0, 0, 0, 0, 10, 1][..], &limits].concat(),
+        );
+        let zero = DomainId::from_bytes([0; 16]);
+        let format = FormatRecord::current_unencrypted(DS, zero).with_quota(true);
+        check(
+            &Record::SetQuotaAccounting { on: true, format },
+            0x0140,
+            &[&[1][..], &DS.to_bytes(), &format.stamp.encode(), &[0; 16]].concat(),
+        );
+        // CHARGED: the header of the wrapped record, its kind, the rows, its whole payload.
+        let rec = charged_write();
+        let Record::Charged { rows, inner } = &rec else {
+            unreachable!()
+        };
+        let (inner_kind, inner_payload) = encode(inner, None).unwrap();
+        let rows = encode_usage_rows(rows).unwrap();
+        let (kind, payload) = encode(&rec, None).unwrap();
+        assert_eq!(kind, 0x0142);
+        let expected = [
+            &inner_payload[..OUTER_HEADER_LEN],
+            &inner_kind.to_be_bytes(),
+            &u32::try_from(rows.len()).unwrap().to_be_bytes(),
+            &rows,
+            &inner_payload,
+        ]
+        .concat();
+        assert_eq!(payload, expected);
+    }
+
+    #[test]
+    fn quota_records_refuse_contradictions() {
+        let refused = |rec: &Record| {
+            assert_eq!(encode(rec, None).unwrap_err().kind(), ErrorKind::Corrupt);
+            let (k, p) = encode_unchecked(rec, LSN, None).unwrap();
+            assert!(decode(k, &p, None).is_err(), "{rec:?}");
+        };
+        let format = FormatRecord::current_unencrypted(DS, DOM);
+        refused(&Record::SetQuotaAccounting { on: true, format });
+        refused(&Record::SetQuotaAccounting {
+            on: false,
+            format: format.with_quota(true),
+        });
+        for subject in [QuotaSubject::User(0), QuotaSubject::Group(0)] {
+            refused(&Record::SetQuota {
+                subject,
+                limits: Some(some_limits()),
+            });
+        }
+        let rows = vec![(QuotaSubject::Dataset, Some(QuotaUsage::default()))];
+        for inner in [
+            Record::Alloc { limit: 1026 },
+            charged_write(),
+            Record::SetQuota {
+                subject: QuotaSubject::Dataset,
+                limits: None,
+            },
+            Record::SetQuotaAccounting { on: false, format },
+        ] {
+            refused(&Record::Charged {
+                rows: rows.clone(),
+                inner: Box::new(inner),
+            });
+        }
+
+        // The outer header of a wrapped record is the header of the record inside.
+        for encrypted in [false, true] {
+            let crypto = encrypted.then(|| make_crypto(0x103));
+            let (k, good) = encode(&charged_write(), crypto.as_ref()).unwrap();
+            for at in [1, 2, OUTER_HEADER_LEN - 1] {
+                let mut p = good.clone();
+                p[at] ^= 1;
+                assert!(decode(k, &p, crypto.as_ref()).is_err(), "byte {at}");
+            }
+        }
+        // Sealed rows are bound to the dataset and cannot be changed.
+        let crypto = make_crypto(0x104);
+        let (k, mut p) = encode(&charged_write(), Some(&crypto)).unwrap();
+        p[OUTER_HEADER_LEN + 2 + 4 + 30] ^= 1;
+        let err = decode(k, &p, Some(&crypto)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt);
     }
 
     fn with_acl(kind: CreateAclKind, child_inode: InodeRecord) -> Record {
@@ -3121,7 +3496,7 @@ mod tests {
             KIND_WP24A_START + 6,
             KIND_WP24B_START + 2,
             KIND_WP24C_START + 4,
-            KIND_WP25A_START,
+            KIND_WP25A_START + 3,
             KIND_WP25C_START,
             KIND_WP25D_START,
             KIND_WP22_START + 2,

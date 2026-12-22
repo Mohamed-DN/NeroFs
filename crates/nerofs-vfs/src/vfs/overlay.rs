@@ -27,14 +27,16 @@ use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
 use nerofs_metadata::schema::{
     CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord,
-    NAME_PAD_BUCKET, NameBinding, XattrValue, acl_key, alloc_key, casefold_key, checkpoint_key,
-    cookie_key, dirent_key, domain_key, drained_key, encode_data_lsn, encode_drained_lsn,
-    encode_limit, encrypted_casefold_key, encrypted_dirent_key, encrypted_xattr_key,
-    fold_name_bytes, format_key, inode_key, open_domain_name, open_domain_symlink, open_meta_value,
-    orphan_key, profile_key, remote_pack_key, seal_domain_name, seal_domain_symlink,
-    seal_domain_xattr, seal_meta_value, validate_nfdv_header, xattr_key,
+    NAME_PAD_BUCKET, NameBinding, QuotaLimits, XattrValue, acl_key, alloc_key, casefold_key,
+    checkpoint_key, cookie_key, dirent_key, domain_key, drained_key, encode_data_lsn,
+    encode_drained_lsn, encode_limit, encrypted_casefold_key, encrypted_dirent_key,
+    encrypted_xattr_key, fold_name_bytes, format_key, inode_key, open_domain_name,
+    open_domain_symlink, open_meta_value, orphan_key, profile_key, remote_pack_key,
+    seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
+    validate_nfdv_header, xattr_key,
 };
 
+use super::quota;
 use crate::crypto::DatasetCrypto;
 use crate::record::{self, CreateAclKind, EngineEffect, Record};
 
@@ -68,7 +70,7 @@ impl DataOp<'_> {
 
 /// The data effects of `r` in application order.
 pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
-    match r {
+    match r.inner() {
         Record::Create(e) => vec![DataOp::Create(e.child)],
         Record::CreateWithAcl(e) if e.kind == CreateAclKind::Create => {
             vec![DataOp::Create(e.entry.child)]
@@ -114,7 +116,11 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
         | Record::SetattrAcl(_)
         | Record::CreateWithAcl(_)
         | Record::RemoteCommit(_)
-        | Record::RemoteGc(_) => Vec::new(),
+        | Record::RemoteGc(_)
+        | Record::SetQuotaAccounting { .. }
+        | Record::SetQuota { .. }
+        // Never the inner record of anything.
+        | Record::Charged { .. } => Vec::new(),
     }
 }
 
@@ -123,6 +129,11 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
 pub(crate) fn engine_effects(r: &Record) -> Vec<EngineEffect> {
     match r {
         Record::Write(w) => vec![EngineEffect::PutInode(w.id, w.inode.encode())],
+        Record::Charged { rows, inner } => {
+            let mut effects = engine_effects(inner);
+            effects.extend(record::usage_effects(rows));
+            effects
+        }
         _ => record::effects(r).engine,
     }
 }
@@ -150,7 +161,19 @@ pub(crate) fn effect_kvs(
             vec![(key, Some(val))]
         }
         // Range rebuild/clear handled inside `apply.rs` on the write txn.
-        EngineEffect::RebuildCasefoldIndex(_) => Vec::new(),
+        EngineEffect::RebuildCasefoldIndex(_) | EngineEffect::RebuildQuota(_) => Vec::new(),
+        EngineEffect::PutQuotaUsage(subject, usage) => {
+            vec![quota::usage_kv(*subject, Some(usage), crypto)?]
+        }
+        EngineEffect::DeleteQuotaUsage(subject) => {
+            vec![quota::usage_kv(*subject, None, crypto)?]
+        }
+        EngineEffect::PutQuotaLimits(subject, limits) => {
+            vec![quota::limits_kv(*subject, limits, crypto)?]
+        }
+        EngineEffect::DeleteQuotaLimits(subject) => {
+            vec![quota::limits_kv(*subject, &QuotaLimits::default(), crypto)?]
+        }
         EngineEffect::PutDomain(dom, v) => {
             let key = domain_key(*dom);
             let val = if let Some(c) = crypto {

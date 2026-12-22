@@ -15,6 +15,7 @@
 //! - a created or removed name is durable only after [`JournalDir::sync_dir`].
 
 use nerofs_core::Result;
+use nerofs_core::space::HostRoom;
 
 /// A directory holding one journal's segment files.
 pub trait JournalDir: Send + Sync {
@@ -55,6 +56,15 @@ pub trait JournalDir: Send + Sync {
     ///
     /// I/O errors.
     fn sync_dir(&self) -> Result<()>;
+
+    /// Room on the host file system under the directory; `None` if there is no host.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        Ok(None)
+    }
 }
 
 /// An open segment file.
@@ -139,6 +149,8 @@ mod fs {
     use nerofs_core::{Error, ErrorKind, Result};
 
     use super::{JournalDir, JournalFile, SyncHandle};
+    #[cfg(target_os = "linux")]
+    use nerofs_core::space::HostRoom;
 
     fn io(context: &str, path: &Path, e: std::io::Error) -> Error {
         Error::new(ErrorKind::Io, format!("{context} {}", path.display())).with_source(e)
@@ -288,6 +300,31 @@ mod fs {
             File::open(&self.root)
                 .and_then(|d| sync_all_once(&d))
                 .map_err(|e| io("cannot sync directory", &self.root, e))
+        }
+
+        #[cfg(target_os = "linux")]
+        fn host_room(&self) -> Result<Option<HostRoom>> {
+            use std::os::unix::fs::MetadataExt;
+            let meta =
+                std::fs::metadata(&self.root).map_err(|e| io("cannot stat", &self.root, e))?;
+            let st = rustix::fs::statvfs(&self.root)
+                .map_err(|e| io("cannot statvfs", &self.root, e.into()))?;
+            Ok(Some(HostRoom {
+                total_bytes: st.f_blocks.saturating_mul(st.f_frsize),
+                avail_bytes: st.f_bavail.saturating_mul(st.f_frsize),
+                block_bytes: st.f_frsize,
+                total_files: if st.f_files == 0 {
+                    u64::MAX
+                } else {
+                    st.f_files
+                },
+                avail_files: if st.f_files == 0 {
+                    u64::MAX
+                } else {
+                    st.f_favail
+                },
+                device: meta.dev(),
+            }))
         }
     }
 

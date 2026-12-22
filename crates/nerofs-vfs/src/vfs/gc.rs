@@ -32,6 +32,8 @@ const MAX_COMPACTED_BYTES: u64 = 64 << 20;
 /// Live chunks that one compacted pack may hold: an uploaded pack is described chunk by chunk in
 /// one journal record (44 bytes each, at most 16 MiB).
 const MAX_COMPACTED_CHUNKS: usize = 64 * 1024;
+/// Room that compaction leaves free on the host file system (less on a small one).
+const HOST_MARGIN: u64 = 128 << 20;
 /// Packs that are checked and deleted while writers wait.
 const SWEEP_BATCH_PACKS: usize = 64;
 
@@ -41,6 +43,8 @@ struct Group {
     live_bytes: u64,
     live_chunks: usize,
     sources: Vec<u64>,
+    /// Live bytes of each source.
+    live_of: Vec<u64>,
     /// Chunks of the sources that are not copied.
     dead: BTreeSet<ChunkAddress>,
 }
@@ -99,7 +103,7 @@ where
 
         let mut report = GcReport::default();
         let mark_set = {
-            let _mutation = self.settle()?;
+            let _mutation = self.quiesce()?;
             let mut live = self.inner.data.live_chunk_addresses()?;
             if let Some(holds) = self.inner.data.gc_holds() {
                 live.extend(holds.snapshot_held_chunks());
@@ -131,7 +135,7 @@ where
 
     /// Commits every write into manifests and returns with `mutation` held, so nothing changes
     /// until the guard is dropped (G2 Critical #1). Most of the work happens before the lock.
-    fn settle(&self) -> Result<MutexGuard<'_, Alloc>> {
+    fn quiesce(&self) -> Result<MutexGuard<'_, Alloc>> {
         self.sync()?;
         self.run_checkpoint(true)?;
         let guard = self.begin()?;
@@ -150,7 +154,7 @@ where
     }
 
     /// Those of `addrs` that a manifest or a hold refers to now. Meaningful only after
-    /// [`Vfs::settle`], while its guard is held.
+    /// [`Vfs::quiesce`], while its guard is held.
     fn in_use(&self, addrs: &BTreeSet<ChunkAddress>) -> Result<BTreeSet<ChunkAddress>> {
         let mut live = self.inner.data.live_among(addrs)?;
         if let Some(holds) = self.inner.data.gc_holds() {
@@ -210,6 +214,7 @@ where
                 group.live_bytes += live_bytes;
                 group.live_chunks += live_chunks;
                 group.sources.push(s.pack_id);
+                group.live_of.push(live_bytes);
                 let dead = s.chunks.iter().map(|&(addr, _)| addr);
                 group.dead.extend(dead.filter(|a| !mark_set.contains(a)));
             }
@@ -220,13 +225,19 @@ where
                 continue;
             };
             self.inner.failures.check_mutable()?;
-            // One damaged pack must not keep the others of its group.
-            if e.kind() == ErrorKind::Corrupt && group.sources.len() > 1 {
-                groups.extend(group.sources.iter().map(|&pid| Group {
-                    sources: vec![pid],
-                    dead: group.dead.clone(),
-                    ..Group::default()
-                }));
+            // One damaged pack must not keep the others of its group, and a small copy may fit where
+            // a large one does not.
+            if matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::NoSpace)
+                && group.sources.len() > 1
+            {
+                groups.extend(group.sources.iter().zip(&group.live_of).map(
+                    |(&pid, &live_bytes)| Group {
+                        live_bytes,
+                        sources: vec![pid],
+                        dead: group.dead.clone(),
+                        ..Group::default()
+                    },
+                ));
             } else {
                 first = first.and(Err(e));
             }
@@ -241,6 +252,19 @@ where
         report: &mut GcReport,
     ) -> Result<()> {
         let data = &self.inner.data;
+        // The copy exists beside its sources for a while. It must not take the room that accepted
+        // writes need.
+        if let Some(host) = data.host_room()?
+            && host.avail_bytes
+                < group
+                    .live_bytes
+                    .saturating_add(HOST_MARGIN.min(host.total_bytes / 16))
+        {
+            return Err(Error::new(
+                ErrorKind::NoSpace,
+                "the host file system has no room for a compacted pack",
+            ));
+        }
         let Some(compacted) = data.stage_compacted_local_pack(&group.sources, mark_set)? else {
             return Ok(());
         };
@@ -272,7 +296,7 @@ where
             }
         };
         {
-            let mutation = self.settle()?;
+            let mutation = self.quiesce()?;
             let pinned = self.pinned_packs();
             if !self.in_use(&group.dead)?.is_empty()
                 || group.sources.iter().any(|pid| pinned.contains(pid))
@@ -342,7 +366,7 @@ where
         let remote = self.inner.data.remote_bridge();
         for batch in dead.chunks(SWEEP_BATCH_PACKS) {
             let swept = {
-                let _mutation = self.settle()?;
+                let _mutation = self.quiesce()?;
                 let swept = self.still_dead(batch)?;
                 let ids: Vec<u64> = swept.iter().map(|(pid, _)| *pid).collect();
                 let reclaimed = self.inner.data.remove_local_packs(&ids)?;
@@ -455,7 +479,7 @@ where
         }
         for batch in dead.chunks(SWEEP_BATCH_PACKS) {
             let (ids, addrs) = {
-                let mutation = self.settle()?;
+                let mutation = self.quiesce()?;
                 let swept = self.still_dead(batch)?;
                 let mut ids: Vec<u64> = swept.iter().map(|(pid, _)| *pid).collect();
                 ids.sort_unstable();

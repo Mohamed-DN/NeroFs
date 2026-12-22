@@ -296,16 +296,16 @@ fn remote_offline_mode_jukebox_backpressure_and_journal_truncation() {
     let segs_before = s.dir.list().unwrap().len();
     assert!(segs_before >= 2, "expected retained journal segments");
 
-    // Exhaust the 20 KiB local tier -> NoSpace (never drops).
-    v.write(
+    // Exhaust the 20 KiB local tier -> NoSpace before the write is acknowledged (never drops).
+    let refused = v.write(
         &root(),
         f_local,
         5000,
         &vec![0x77; 18_000],
         Durability::LocalDurable,
-    )
-    .unwrap();
-    assert_eq!(v.apply_pending().unwrap_err().kind(), ErrorKind::NoSpace);
+    );
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::NoSpace);
+    assert!(v.failures().is_empty());
     drop(v);
 
     // Recover remote, reopen with enough local cap to replay, drain, and verify journal truncates.
