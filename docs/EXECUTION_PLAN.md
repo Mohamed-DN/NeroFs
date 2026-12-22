@@ -160,10 +160,11 @@ ends with G6. Steps inside a phase run in the listed order unless marked *parall
 | Step | Content | Gates |
 |---|---|---|
 | 3.0 Network gate | Delivered in the mini-beta lane except the Prometheus HTTP endpoint on the management zone (moved from 1.1e) | G3, G5 |
-| 3.1 NFSv3 | NFSv3 and MOUNT delivered in the mini-beta lane; NLM/NSM, live DittoFS parity recording and conformance logs remain | G3, G5, parity diff |
+| 3A Usable server | Server options, operator commands, health, format promise, multi-protocol seam, first beta (`plan/phase-3/PHASE-3-PROPOSAL.md` §4) | G3, G5; **G4** for the format promise |
+| 3.1 NFSv3 | NFSv3 and MOUNT delivered in the mini-beta lane; NLM/NSM (after 3.3, ADR-0017), live DittoFS parity recording and conformance logs remain | G3, G5, parity diff |
 | 3.2 Auth | local + LDAP providers; GSS spike → ADR (Kerberos) | G3, G5 |
+| 3.4 NFSv4.1 | before 3.3 (ADR-0017): sessions, persisted state, RPCSEC_GSS, later delegations through the unified state manager | G3, **G4**, G5 |
 | 3.3 SMB 3.1.1 | negotiate/session/tree, signing, encryption, oplocks, leases V1/V2 | G3, G5, interop |
-| 3.4 NFSv4.1 | sessions, state, delegations through the unified state manager | G3, G5 |
 | 3.5 Cross-protocol | SMB lock/lease vs NFS I/O conflict tests, policy engine on every path | G3, **G4** |
 | 3.6 Exit | conformance logs, interop with real clients (owner lab), refusal list complete | **G6** |
 
