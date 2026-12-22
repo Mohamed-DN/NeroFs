@@ -20,13 +20,20 @@ Find damage before a user does, repair it only from a copy that has been proven 
 such copy exists lose exactly the damaged range and nothing else.
 
 In scope: scrub of local packs, remote objects, manifests, journal and metadata; repair; durable
-damage marks; degraded open; a library-level report; the `T-K1` to `T-K3` campaigns.
+slice extents; degraded open; a library-level report; the `T-K1` to `T-K3` campaigns.
 
 Out of scope: CLI and API for the report (Phase 4), parity or erasure coding, a second copy of
 metadata, snapshot-based manifest recovery (possible after WP-2.5c), and any checksum of file data in
 Native File Mode.
 
 ## 2. What the current code does with damage
+
+**Update 2026-12-22.** Fixes for F1, F2, F3, F4 and F9 were written ahead of
+this package, on the same branch as this brief, with tests in `nerofs-vfs/src/vfs/tests/damage.rs`. They
+are unmerged, and neither fixes nor tests have run yet. F9 was worse than first described: the drain
+skipped a new pack whose id matched a remote one and still acknowledged it as remote-durable. Known
+limit until step 2: one damaged chunk that was never uploaded blocks `RemoteDurable` and `W` for the
+whole dataset until its pack is compacted or swept.
 
 | # | Finding | Where | Consequence |
 |---|---|---|---|
@@ -58,7 +65,7 @@ Recheck it before closing `B-P2-12`.
 3. **Confirm before acting.** A mismatch is read again, uncached. If the two reads differ, report
    `UnstableRead` (suspect RAM, cable or controller) and write nothing.
 4. **Classify errors.** `Corrupt`, a media `Io` error and a missing object make a copy bad, so try
-   another. `Unavailable` and timeouts are never evidence of damage and never create a mark.
+   another. `Unavailable` and timeouts are never evidence of damage.
 5. **Repair only live addresses.** Liveness is rechecked at publication, so repair cannot
    resurrect garbage-collected or erased data.
 6. **Retire the old copy last.** A damaged pack is removed only when each of its live chunks has a
@@ -117,25 +124,28 @@ bad and the remote is unreachable, return `Unavailable`: the data may still be f
 `sync_dirty` first tries to repair the chunk. If no copy verifies:
 
 - A write that covers the whole chunk replaces it and the damage disappears.
-- A partial write keeps the newly acknowledged bytes and marks **only the remainder** as damaged.
-- `Unavailable` does not latch `failed`. The staged edits stay in memory, the journal is not
-  retired, and the carve is retried. When the overlay limit is reached writers get `NoSpace`.
+- A partial write keeps the newly acknowledged bytes and refers to **only the remainder** as a slice
+  of the old chunk (§5.3).
+- `Unavailable` is handled the same way, so an outage does not latch `failed`.
 - The open path follows the same rules, so F1 can no longer block recovery.
 - Failures to write or sync still latch `failed` exactly as today (`INV-2`).
 
-### 5.3 Frozen layout: `NFMF` damaged extent
+### 5.3 Frozen layout: `NFMF` slice extent
 
-- Header `flags` bit 0 = `HAS_DAMAGED`, set if and only if a kind-2 extent is present. The current
-  decoder rejects non-zero flags, so an older binary refuses the manifest rather than misread it.
-- Extent kind `2 = Damaged` (85 bytes):
+- Header `flags` bit 0 = `FLAG_HAS_SLICES`, set if and only if a kind-2 extent is present. The
+  earlier decoder rejects non-zero flags, so an older binary refuses the manifest, never misreads it.
+- Extent kind `2 = Slice` (85 bytes):
   `file_offset(8) | plain_len(4) | kind(1)=2 | address(32) | tag(32) | key_epoch(4) | chunk_offset(4)`.
-- The Merkle leaf also commits `chunk_offset`. Manifests without damage keep their current bytes.
-- Decoding rejects: flag and extents disagreeing, zero length, and `chunk_offset + plain_len`
-  overflowing or exceeding the maximum chunk size.
-- Reads always try the address first, so the mark reverses itself if a good copy appears. A
-  successful repair rewrites the extent to normal chunks. A mark never yields zeros.
-- `address` stays live for GC and must be returned by every "live chunks of a manifest" function.
-- A damaged chunk that nobody writes to needs no mark: its address already fails verification.
+- The Merkle leaf also commits `chunk_offset`. Manifests without slices keep their current bytes.
+- Decoding rejects a flag that disagrees with the extents, zero length, and `chunk_offset + plain_len`
+  above the maximum chunk size.
+- A slice is a reference, not a verdict. Reads verify the whole chunk as usual, so they fail while it
+  is unreadable and succeed as soon as a good copy exists. That also makes slices safe for
+  `Unavailable`: an edit over a remote-only chunk during an outage no longer fails the dataset.
+- The next edit that can read the chunk merges the slice back into normal chunks.
+- `address` stays live for GC. Enumerate live chunks with `Extent::chunk_ref`, never by matching
+  `ExtentKind::Chunk`.
+- A damaged chunk that nobody writes to needs no change: its address already fails verification.
 
 ### 5.4 Degraded open
 
@@ -248,7 +258,7 @@ after an unclean shutdown or when the last one is older than a set age.
   leaves a duplicate. Open must therefore prefer a **verified** duplicate over the highest pack id.
 - **Remote repair:** upload and full verify, commit `RemoteGc`, then delete. A crash before commit
   leaves an orphan for `reconcile`; a crash after it leaves only the old object to delete.
-- **Marks** commit with the manifest and cursor `V` in the checkpoint transaction.
+- **Slices** commit with the manifest and cursor `V` in the checkpoint transaction.
 - **No new journal record kind.** Repair does not change user-visible state, and repeating it is safe.
 - **Erase (WP-2.5d):** repair compares the domain state before publication and drops the result if
   the domain has been erased.
@@ -322,7 +332,7 @@ counters that an error was really injected; a run without one does not count. La
   redb (write, sync, `set_len`). In `single_writer`, use a handshake to prove that the second writer
   is waiting before the first commits. Add the small backend cases.
 - **Regression:** one test for each of F1 to F9 and F11 to F13, seen failing before its fix.
-- **Crash points:** at least 1 000 for each of: local repair, remote repair, damage mark, salvage,
+- **Crash points:** at least 1 000 for each of: local repair, remote repair, slice extent, salvage,
   journal rotate and retire; plus `T-C1` overall. Extend `gc_sigkill.rs` with repair running.
 - **Races:** repair against overwrite, unlink, GC sweep, compaction, drain and checkpoint.
 - **Safety:** a wrong remote candidate is never written; a differing second read writes nothing; an
@@ -389,11 +399,11 @@ before implementation starts, and record the answer in `DECISIONS.md` through th
 
 ## 14. Coordination and follow-ups
 
-- **WP-2.5c (snapshots):** snapshot manifests may contain kind 2, and their addresses must be held.
+- **WP-2.5c (snapshots):** snapshot manifests may contain kind-2 slices, and their addresses must be held.
   Share the "every manifest source" function. The fail-open of `GcHolds` on a poisoned mutex is
   fixed there; whichever package lands first carries the fix, since repair depends on it.
-- **WP-2.5a (quotas):** no effect. Marks keep logical size unchanged.
-- **WP-2.5d (erase):** a kind 2 extent refers to a chunk that must also become unreadable on erase.
+- **WP-2.5a (quotas):** no effect. Slices keep logical size unchanged.
+- **WP-2.5d (erase):** a kind-2 slice refers to a chunk that must also become unreadable on erase.
 - **Backlog, not fixed here:** `MAX_MANIFEST_EXTENTS` is 2^20, but `MAX_VALUE` is 16 MiB and a chunk
   extent takes 81 bytes. By arithmetic a manifest above about 207 000 extents cannot be stored, and the
   checkpoint would fail the dataset. The integrator should log this.
