@@ -22,6 +22,16 @@ const DATASET: DatasetId = DatasetId::from_bytes([0x22; 16]);
 
 const TAG: SegmentTag = SegmentTag::from_bytes([1, 2, 3, 4, 5, 6, 7, 8]);
 
+/// A segment header of version 3, or of version 2, which has no tag.
+fn header(first: Lsn, v2: bool) -> (Vec<u8>, SegmentTag) {
+    let tag = if v2 { SegmentTag::NONE } else { TAG };
+    let mut h = SegmentHeader::new(DATASET, first, tag);
+    if v2 {
+        h.stamp.version = 2;
+    }
+    (h.encode(), tag)
+}
+
 fuzz_target!(|data: &[u8]| {
     if data.len() < 2 {
         return;
@@ -40,7 +50,7 @@ fuzz_target!(|data: &[u8]| {
         let slice = body.get(start..end).unwrap_or(&[]);
         let mut seg_bytes = Vec::new();
         if (flags >> idx) & 1 == 1 {
-            seg_bytes.extend_from_slice(&SegmentHeader::new(DATASET, Lsn::new(first_lsn), TAG).encode());
+            seg_bytes.extend_from_slice(&header(Lsn::new(first_lsn), flags & 0x80 != 0).0);
         }
         seg_bytes.extend_from_slice(slice);
         if dir

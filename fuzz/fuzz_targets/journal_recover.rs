@@ -22,13 +22,23 @@ const DATASET: DatasetId = DatasetId::from_bytes([3; 16]);
 
 const TAG: SegmentTag = SegmentTag::from_bytes([1, 2, 3, 4, 5, 6, 7, 8]);
 
+/// A segment header of version 3, or of version 2, which has no tag.
+fn header(first: Lsn, v2: bool) -> (Vec<u8>, SegmentTag) {
+    let tag = if v2 { SegmentTag::NONE } else { TAG };
+    let mut h = SegmentHeader::new(DATASET, first, tag);
+    if v2 {
+        h.stamp.version = 2;
+    }
+    (h.encode(), tag)
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&mode, body)) = data.split_first() else {
         return;
     };
     let mut bytes = Vec::new();
     if mode & 1 == 1 {
-        bytes.extend_from_slice(&SegmentHeader::new(DATASET, Lsn::new(1), TAG).encode());
+        bytes.extend_from_slice(&header(Lsn::new(1), mode & 0x80 != 0).0);
     }
     bytes.extend_from_slice(body);
     let dir = SimDir::new();

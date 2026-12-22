@@ -237,7 +237,8 @@ const MAX_PARENT_WALK: usize = 4096;
 /// holds its handle (a rename through another export of the same dataset); `..` from there must not
 /// lead the client to directories its export does not contain.
 fn check_below_root(ds: &dyn Dataset, dir: &Attr, root: NodeRef) -> Result<()> {
-    if root.ino == InodeId::ROOT {
+    // Anything but a directory has no `..`: the VFS answers for it.
+    if root.ino == InodeId::ROOT || dir.file_type != FileType::Directory {
         return Ok(());
     }
     let mut at = *dir;

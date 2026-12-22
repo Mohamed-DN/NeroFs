@@ -5,7 +5,8 @@
 > `PRODUCT_VISION.md` (C1–C7), `UPSTREAM_CODE_ANALYSIS.md` (DittoFS v0.37.0 facts, `file:line` there).
 > Method: STRIDE per trust boundary, then one risk row per threat named in spec §11.
 > Ratings are qualitative judgements by the author, not measurements. Test IDs are **proposed names**
-> to be registered in `TESTING_STRATEGY.md`; none exists yet. External claims carry a URL or are
+> to be registered in `TESTING_STRATEGY.md`; most do not exist, and existing tests often have other names
+> (§4.0). External claims carry a URL or are
 > marked `UNVERIFIED`.
 
 ## 1. Scope, assets, attackers
@@ -127,6 +128,46 @@ E elevation of privilege. Threat IDs refer to §4.
 Likelihood and impact: L/M/H. "Design ref" points at the section that holds the mitigation;
 "proposed" means the doc is not written yet, so the reference is a promise, not a fact.
 Residual risk is what remains **after** the mitigation works as designed.
+
+### 4.0 What the code does today (2026-12-22)
+
+A code review compared every row with the code. **Where a row below reads as if a mitigation exists and
+this table says otherwise, this table is right.** The review was done by agents of this project; it is
+not an external audit and not a certification. "Library" means the code exists and is tested, but the
+server has no configuration that uses it.
+
+| State | Rows | What to know |
+|---|---|---|
+| Built and tested | TM-AC-03, TM-AC-05 (NFS), TM-CF-01, TM-CX-01, TM-DS-03 (explicit failure), TM-MC-01, 02, 05, 07, 08, TM-MP-01, 03, 04, 06, TM-PE-01, 07, TM-PT-01, 02, 03, 05, 07, TM-RP-01, 03, TM-SC-05, 08 | TM-MC-05: the journal header carries the dataset id, there is no instance id. TM-AC-05: `AUTH_NONE` is accepted as the anonymous user |
+| Partly built | TM-AC-01, 02, TM-CR-05, 07, 08, TM-CX-06, TM-DS-04, TM-JR-01, TM-MC-03, TM-MP-02, TM-NW-01, 02, 03, 04, TM-PA-01, 04, TM-PE-02, 04, 05, TM-PT-04, TM-SC-01, 07, TM-XT-01, 05 | See the notes below |
+| Library, not served | TM-CX-02, 03, TM-MC-04, TM-PA-03, TM-RP-02, TM-XT-02 | The server cannot turn on encryption, a remote tier or object mode, so **data, metadata and journal are plaintext on disk today** |
+| Not built | TM-AC-06, TM-CR-04, TM-DS-01, TM-MC-06, TM-NW-05, TM-PE-06, TM-RW-01 to 04, TM-SC-02, 03 | No Kerberos or TLS: **NFS traffic and identities are cleartext**. No audit trail of file operations and no hash chain. No quotas. No signed releases or SBOM |
+| Not applicable yet | TM-AC-04, 07, 08, 09, TM-CC-01 to 05, TM-CR-01, 02, 03, 06, TM-CX-04, 05, TM-DS-02, TM-MP-05, TM-NW-06, TM-PA-02, TM-PE-03, TM-PL-01 to 08, TM-PT-06, TM-RA-01 to 08, TM-SC-04, TM-XT-03, 04 | The component does not exist |
+
+Notes on the partly built rows:
+
+- **TM-AC-01:** there is no `decide()` step; access is the zone, the export and the permission check of the
+  VFS. `nerofs-nfs` does import the VFS.
+- **TM-AC-02:** only uid 0 and gid 0 are squashed by default; `all_squash` is an option. An export accepts
+  only reserved source ports by default (`require_reserved_port`), so an ordinary user of a trusted client
+  cannot forge a uid. Root on such a client still can.
+- **TM-CR-05, TM-CX-06:** the server process is not dumpable and secrets are redacted in debug output. Not every key
+  buffer is wiped and none is locked in memory.
+- **TM-CR-07:** handle keys are plaintext in `metadata_dir` (mode 0600), and so are backups of it.
+- **TM-CR-08:** there is no switch to skip verification; there is also no custom CA option and no lint.
+- **TM-DS-04:** a directory depth limit is not enforced on every path.
+- **TM-JR-01:** the segment tag of journal format 3 is what lets recovery trust a later record as proof.
+  Damage in the last acknowledged records with no later record after them still looks like a torn tail.
+- **TM-MC-03:** checksums exist in object mode only. In the served native mode damage by the disk is not
+  detected. There is no scrub.
+- **TM-MP-02:** memory after authentication is bounded per connection, not for the whole server.
+- **TM-NW-01, 03:** the zone comes from the peer address only, and `address` has no loopback default.
+- **TM-PA-01:** the write verifier changes at every start; the partition test named in the row does not exist.
+- **TM-PA-04:** the zone is checked when a connection opens.
+- **TM-PE-05, TM-PT-05:** rules exist in the VFS; the server configuration cannot select a profile yet.
+- **TM-SC-01:** no vendored registry.
+- **TM-SC-06, TM-SC-07:** processes, not code.
+- TM-BE-01, TM-BE-02 and TM-BE-03 appear in §3 and have no row yet.
 
 ### 4.1 Unauthorized access and authentication bypass
 

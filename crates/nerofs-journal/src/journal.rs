@@ -571,14 +571,29 @@ impl<D: JournalDir> Journal<D> {
         // The segment names may not be durable either (a kill during a roll, F3).
         dir.sync_dir()?;
         report.segments = segments.len();
+        let mut active_tag = (!header.is_untagged()).then_some(header.tag);
+        let mut active_len = to_u64(s.valid_len);
+        // An empty segment without a tag is created again with one. It holds no record, so a crash
+        // in between loses nothing: the journal then ends with the previous segment, or is new.
+        // Without a previous segment its first LSN would be lost; such a segment takes one record
+        // and is then left.
+        if active_tag.is_none() && s.records == 0 && (count > 1 || header.first_lsn == Lsn::new(1))
+        {
+            dir.remove(&segment_name(header.first_lsn))?;
+            dir.sync_dir()?;
+            let (file, tag) = Self::create_segment(&dir, dataset, header.first_lsn)?;
+            active = file;
+            active_tag = Some(tag);
+            active_len = to_u64(SEGMENT_HEADER_LEN);
+        }
         let journal = Self {
             dir,
             dataset,
             options,
             segments,
             active,
-            active_tag: (!header.is_untagged()).then_some(header.tag),
-            active_len: to_u64(s.valid_len),
+            active_tag,
+            active_len,
             active_records: s.records,
             last_lsn: s.last_lsn,
             durable_lsn: s.last_lsn,

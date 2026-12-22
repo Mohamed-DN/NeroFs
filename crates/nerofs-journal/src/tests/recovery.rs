@@ -100,11 +100,19 @@ fn half_created_last_segment_is_removed() {
     let (dir, names) = filled(4);
     let next = segment_name(Lsn::new(5));
     assert!(!names.contains(&next));
-    dir.put_durable(&next, vec![b'N'; 30]).unwrap();
-    let (j, report) = Journal::open(dir.clone(), DATASET, small(), Lsn::new(4)).unwrap();
-    assert_eq!(report.removed_segment.as_deref(), Some(next.as_str()));
-    assert_eq!(j.last_lsn(), Lsn::new(4));
-    assert!(!dir.list().unwrap().contains(&next));
+    let header = SegmentHeader::new(DATASET, Lsn::new(5), SegmentTag::from_bytes([7; 8])).encode();
+    // Any part of the header, or its full length with a part that never reached the disk.
+    let mut no_tag = header.clone();
+    no_tag[64..].fill(0);
+    let mut torn = vec![vec![b'N'; 30], no_tag];
+    torn.extend([0, 1, 63, 64, 65, 79].map(|n| header[..n].to_vec()));
+    for bytes in torn {
+        dir.put_durable(&next, bytes).unwrap();
+        let (j, report) = Journal::open(dir.clone(), DATASET, small(), Lsn::new(4)).unwrap();
+        assert_eq!(report.removed_segment.as_deref(), Some(next.as_str()));
+        assert_eq!(j.last_lsn(), Lsn::new(4));
+        assert!(!dir.list().unwrap().contains(&next));
+    }
 }
 
 #[test]
@@ -505,5 +513,45 @@ fn a_version_2_journal_opens_and_moves_to_a_tagged_segment_at_the_next_append() 
     assert_eq!(records.len(), 4);
     for r in records {
         assert_eq!((r.kind, r.payload), (kind(r.lsn), payload(r.lsn)));
+    }
+}
+
+#[test]
+fn an_empty_version_2_segment_is_replaced_before_it_takes_a_record() {
+    let v2_header = |first: u64| {
+        let mut h = SegmentHeader::new(DATASET, Lsn::new(first), SegmentTag::NONE);
+        h.stamp.version = 2;
+        h.encode()
+    };
+    // The only segment of a new journal, and one that follows a segment with records.
+    let mut one = v2_header(1);
+    let first = Lsn::new(1);
+    encode_record(
+        SegmentTag::NONE,
+        first,
+        Lsn::ZERO,
+        kind(first),
+        &payload(first),
+        &mut one,
+    )
+    .unwrap();
+    for (before, empty) in [(None, 1u64), (Some(one), 2)] {
+        let dir = SimDir::new();
+        if let Some(bytes) = before {
+            dir.put_durable(&segment_name(first), bytes).unwrap();
+        }
+        let name = segment_name(Lsn::new(empty));
+        dir.put_durable(&name, v2_header(empty)).unwrap();
+        let mut j = open_sim(&dir, Lsn::ZERO);
+        let lsn = Lsn::new(empty);
+        assert_eq!(
+            j.append(kind(lsn), &payload(lsn), Durability::LocalDurable)
+                .unwrap(),
+            lsn
+        );
+        drop(j);
+        let bytes = dir.durable_bytes(&name).unwrap().unwrap();
+        assert!(!SegmentHeader::decode(&bytes).unwrap().is_untagged());
+        assert_eq!(open_sim(&dir, lsn).last_lsn(), lsn);
     }
 }

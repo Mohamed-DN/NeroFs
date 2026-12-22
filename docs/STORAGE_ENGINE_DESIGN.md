@@ -39,10 +39,14 @@ flowchart LR
   CV --> TR[Truncate journal below<br/>min(checkpoint, drained) lsn]
 ```
 
-- Segments (format version 1, implemented in `nerofs-journal`, `plan/phase-1/WP-1.2.md` "On-disk format"):
-  each segment is a file with a 64-byte header (magic, format stamp, **dataset id**, first lsn,
-  checksum-algorithm id 1 = CRC32C, header CRC32C) followed by records of a 24-byte header (CRC32C,
-  payload length, kind, flags, lsn) and the payload. The dataset id lives only in the segment header,
+- Segments (format version 3, implemented in `nerofs-journal`, `plan/phase-1/WP-1.2.md` "On-disk format"):
+  each segment is a file with an 80-byte header (magic, format stamp, **dataset id**, first lsn,
+  checksum-algorithm id 1 = CRC32C, header CRC32C, then a random 8-byte **segment tag** with its own
+  CRC32C) followed by records of a 32-byte header (CRC32C, payload length, kind, tag mark, lsn, highest
+  durable lsn) and the payload. The CRC of every record starts from the tag, so recovery can tell the records of a segment
+  from any other bytes, including file data that clients wrote. Version 2 segments (64-byte header, no
+  tag) are still read, and the journal moves to a version 3 segment at its next append. After that an
+  older server refuses the journal: **there is no downgrade**. The dataset id lives only in the segment header,
   not in each record; the checksum-algorithm id is per segment, not per record (R-1.2-2). Segments
   grow by appending, roll at a size limit and have **no footer and no preallocation yet**: both are
   deferred (R-1.2-5; preallocation is a benchmark question). Planned and not yet implemented: fixed

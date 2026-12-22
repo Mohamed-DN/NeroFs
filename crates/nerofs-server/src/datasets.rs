@@ -23,6 +23,7 @@ use nerofs_core::rand::OsRng;
 use nerofs_core::time::SystemClock;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::FsDir;
+use nerofs_journal::journal::SEGMENT_SUFFIX;
 use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::redb_engine::{self, RedbBackend};
 use nerofs_nfs::export::CREATE_VERIFIER_LEN;
@@ -47,6 +48,10 @@ pub const DATASET_ID_FILE: &str = "dataset-id";
 
 /// File in `data_dir` naming the dataset its files belong to.
 pub(crate) const DATA_OWNER_FILE: &str = ".nerofs-dataset";
+
+/// File in `metadata_dir` that says [`DATA_OWNER_FILE`] was written: from then on a data directory
+/// without it is the wrong one, for example the empty mount point of a disk that is not mounted.
+pub(crate) const DATA_MARKED_FILE: &str = "data-dir-marked";
 
 /// A dataset opened on the real stack.
 pub struct OpenDataset {
@@ -85,15 +90,77 @@ fn private_dir(dir: &Path) -> Result<()> {
         .map_err(|e| io_error("cannot create directory", dir, e))
 }
 
-/// Records in `dir` that its files belong to dataset `id` and locks it for this process. File names
-/// in a data directory are inode numbers, so two datasets sharing one would overwrite each other's
-/// files. A data directory from before this file existed is claimed by the first dataset that
-/// opens it.
-fn claim_data_dir(dir: &Path, id: DatasetId) -> Result<File> {
+/// Locks data directory `dir` for this process until the returned file is dropped. The lock is on
+/// the directory itself, so it needs no write and no file that could be removed.
+fn lock_data_dir(dir: &Path) -> Result<File> {
+    let file = File::open(dir).map_err(|e| io_error("cannot open", dir, e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!("{} is in use by another server process", dir.display()),
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(io_error("cannot lock", dir, e)),
+    }
+}
+
+/// Whether `path` exists (a symlink counts, wherever it points).
+fn exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_error("cannot inspect", path, e)),
+    }
+}
+
+/// Whether an entry of `dir` satisfies `wanted`.
+fn has_entry(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<bool> {
+    for entry in std::fs::read_dir(dir).map_err(|e| io_error("cannot list", dir, e))? {
+        let entry = entry.map_err(|e| io_error("cannot list", dir, e))?;
+        if entry.file_name().to_str().is_some_and(&wanted) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Checks that the files in the data directory can belong to dataset `id`: file names there are
+/// inode numbers, so two datasets sharing a directory would overwrite each other's files. This runs
+/// before the journal is replayed, because a replay into the wrong directory counts as done and its
+/// records are then gone.
+///
+/// A directory without an owner file (older than that file) is refused when it holds data and the
+/// dataset has neither metadata nor journal yet: a new dataset would write over that data.
+fn check_data_owner(cfg: &DatasetConfig, id: DatasetId) -> Result<()> {
+    let dir = &cfg.data_dir;
     let path = dir.join(DATA_OWNER_FILE);
-    remove_stale_temp_files(&path);
-    // `No` means the file was already there: it is read and compared below.
-    create_private_file(&path, format!("{id}\n").as_bytes())?;
+    if !exists(&path)? {
+        if exists(&cfg.metadata_dir.join(DATA_MARKED_FILE))? {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                format!(
+                    "{} is not the data directory of this dataset ({DATA_OWNER_FILE} is missing): is \
+                     its disk mounted?",
+                    dir.display()
+                ),
+            ));
+        }
+        let is_shard = |n: &str| n.len() == 2 && n.bytes().all(|b| b.is_ascii_hexdigit());
+        if !exists(&cfg.metadata_dir.join(redb_engine::FILE_NAME))?
+            && !has_entry(&cfg.journal_dir, |n| n.ends_with(SEGMENT_SUFFIX))?
+            && has_entry(dir, is_shard)?
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                format!(
+                    "{} already holds data, but the dataset has no metadata: check data_dir and \
+                     metadata_dir",
+                    dir.display()
+                ),
+            ));
+        }
+        return Ok(());
+    }
     let owner = read_private_file(&path, 128)?;
     if DatasetId::from_str(owner.trim()).ok() != Some(id) {
         return Err(Error::new(
@@ -104,14 +171,30 @@ fn claim_data_dir(dir: &Path, id: DatasetId) -> Result<File> {
             ),
         ));
     }
-    let file = File::open(&path).map_err(|e| io_error("cannot open", &path, e))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
-            ErrorKind::InvalidConfig,
-            format!("{} is in use by another server process", dir.display()),
-        )),
-        Err(std::fs::TryLockError::Error(e)) => Err(io_error("cannot lock", &path, e)),
+    Ok(())
+}
+
+/// Names dataset `id` as the owner of its data directory, then notes in the metadata directory that
+/// this was done. A full or read-only disk is only logged, so that a damaged dataset can still be
+/// inspected; the next start tries again.
+fn record_data_owner(cfg: &DatasetConfig, id: DatasetId) {
+    for path in [
+        cfg.data_dir.join(DATA_OWNER_FILE),
+        cfg.metadata_dir.join(DATA_MARKED_FILE),
+    ] {
+        let done = exists(&path).and_then(|there| {
+            if !there {
+                remove_stale_temp_files(&path);
+                create_private_file(&path, format!("{id}\n").as_bytes())?;
+            }
+            Ok(())
+        });
+        if let Err(e) = done {
+            tracing::warn!(
+                dataset = %cfg.name, error = %e, "cannot record the owner of the data directory"
+            );
+            return;
+        }
     }
 }
 
@@ -283,7 +366,8 @@ impl OpenDataset {
             check_private_dir(dir)?;
         }
         let id = load_or_create_dataset_id(&cfg.metadata_dir.join(DATASET_ID_FILE))?;
-        let data_lock = claim_data_dir(&cfg.data_dir, id)?;
+        let data_lock = lock_data_dir(&cfg.data_dir)?;
+        check_data_owner(cfg, id)?;
         let keys = Arc::new(load_or_create_keys(
             &cfg.metadata_dir.join(KEY_FILE_NAME),
             &mut OsRng,
@@ -308,6 +392,8 @@ impl OpenDataset {
             Arc::new(SystemClock::new()),
             options,
         )?;
+        // Only now: the metadata and the journal have confirmed the id.
+        record_data_owner(cfg, id);
         tracing::info!(dataset = %cfg.name, id = %id, "dataset opened");
         Ok(Self {
             name: cfg.name.clone(),

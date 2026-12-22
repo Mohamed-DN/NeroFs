@@ -1101,7 +1101,11 @@ async fn a_request_that_runs_when_the_connection_breaks_still_finishes() {
     assert_eq!(settled(&started, 1).await, 1);
     // A record that is no RPC call ends the connection at once.
     c.client.write_all(&frame(b"abc").unwrap()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The peer sees the end at once, while the request still runs.
+    let mut byte = [0u8; 1];
+    let end = tokio::time::timeout(Duration::from_secs(5), c.client.read(&mut byte)).await;
+    assert_eq!(end.expect("closed at once").unwrap(), 0);
+    assert_eq!(finished.load(Ordering::SeqCst), 0);
     release.add_permits(1);
     let reason = tokio::time::timeout(Duration::from_secs(5), c.done)
         .await

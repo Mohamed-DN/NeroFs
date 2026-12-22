@@ -253,7 +253,7 @@ async fn read_some<R: AsyncRead + Unpin>(
 
 /// Serves one connection until it ends. Replies to the requests in flight are written (within
 /// the deadline) when the peer closes or `shutdown` completes; on every other reason the
-/// connection is dropped at once.
+/// connection is closed at once; the call then returns when the requests that still run have ended.
 pub async fn serve_connection<S, F>(
     stream: S,
     ctx: Arc<ConnContext>,
@@ -408,6 +408,9 @@ where
         // started cannot be stopped, and its request must still record the reply for a client that
         // reconnects and retransmits (the duplicate request cache forgets a cancelled request).
         writer.abort();
+        // With the reading half gone too the socket closes now, so the peer can reconnect while a
+        // slow request still runs.
+        drop(reader);
     }
     drop(tx);
     while tasks.join_next().await.is_some() {}

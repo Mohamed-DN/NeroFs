@@ -301,3 +301,15 @@ Source: `research/raw/T20-round3-ideas.md` (ideas), `research/raw/T21-round3-pri
 | R3-10 Risk-weighted self-healing scrub | `WP-PA1` + VFS scrub | Adopt-later |
 | R3-11 `io_uring` registered buffers & `Fallocate` | `io-uring 0.7.17` (`MIT OR Apache-2.0`, already in `Cargo.lock`) | **Adopt-now**: registered buffers + `opcode::Fallocate` fast-path (check `check-unsafe.sh`) |
 | R3-12 `IORING_OP_SEND_ZC` / `zcrx` bulk ingest | Linux 6.15+ `io_uring` (`UNVERIFIED` kernel details) | Deferred / research spike |
+
+## Security follow-ups (internal review, 2026-12-22)
+
+| Item | Why |
+|---|---|
+| One memory budget for replies across all connections | The bound today is per connection |
+| Reserve of free space, checked before a write is accepted | A full disk fails the dataset until a restart |
+| Checksums for the native data plane | Damage by the disk is not detected |
+| Audit trail of file operations, hash-chained | Only connections, mounts and refused handles are recorded |
+| One damaged dataset does not stop the others | Today the whole start is refused |
+| Fuzz target for the duplicate request cache and the connection loop | Not covered by fuzzing |
+| NFS over TLS (RFC 9289) or Kerberos | Identities and data are cleartext on the network |
