@@ -56,7 +56,7 @@ fn set_domain_offline(
 }
 
 /// The erase domain and key epoch in the header of every envelope in `raw`.
-fn envelope_keys(raw: &[u8]) -> BTreeSet<(DomainId, KeyEpoch)> {
+pub(super) fn envelope_keys(raw: &[u8]) -> BTreeSet<(DomainId, KeyEpoch)> {
     let mut out = BTreeSet::new();
     for (at, magic) in raw.windows(4).enumerate() {
         if magic == b"NFCE" {
@@ -70,7 +70,7 @@ fn envelope_keys(raw: &[u8]) -> BTreeSet<(DomainId, KeyEpoch)> {
     out
 }
 
-fn pack_keys(s: &ObjStack) -> BTreeSet<(DomainId, KeyEpoch)> {
+pub(super) fn pack_keys(s: &ObjStack) -> BTreeSet<(DomainId, KeyEpoch)> {
     let packs = s.pack_backend.list_packs().unwrap();
     packs
         .into_iter()
@@ -78,7 +78,7 @@ fn pack_keys(s: &ObjStack) -> BTreeSet<(DomainId, KeyEpoch)> {
         .collect()
 }
 
-fn journal_keys(s: &ObjStack) -> BTreeSet<(DomainId, KeyEpoch)> {
+pub(super) fn journal_keys(s: &ObjStack) -> BTreeSet<(DomainId, KeyEpoch)> {
     let segments = s.dir.list().unwrap();
     segments
         .iter()

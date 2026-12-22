@@ -6,8 +6,8 @@
 - Depends on: 2.2b (GC), 2.4c (ACLs), 2.5a (quotas), 2.5b (scrub), 2.5c (snapshots). Merges last of these
 - Rules bound here: `ADR-0014` D1, D2, D6 to D9 and acceptance criteria 2 and 3; `Q2-03` to `Q2-06`,
   `Q2-08`, `Q2-09`; `R2-01`; `INV-7`, `INV-8`; `T-O1`, `T-O7`, `T-C4`, `T-B7`
-- Status: part A (§3) is written, with unit tests that pass in a cloud container; the lab gate is still to
-  come. Part B (§4 to §8) is not started.
+- Status: part A (§3) is merged. Part B (§4 to §8) is in progress: steps 2 to 4 of §8 are written, with tests
+  that pass in a cloud container; their lab gate is still to come. Nothing can be erased yet.
   Findings F1 to F9 describe `main` = `2b89d8f`; part A is based on `a3524e2` (with WP-2.4c). `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal
@@ -122,19 +122,22 @@ adds a late confirmation and keeps the epochs, since other erases may have rolle
 
 Format flag `INCOMPAT_ERASE_DOMAINS = 1 << 5` in `F`. WP-2.4c took `1 << 3`, so WP-2.5a, which merges first, moves to
 `1 << 4`; two features on one bit would let a binary open what it does not know. Set by the first `SetDomain` or
-`Erase` record and never cleared: an older binary would show sealed data as damage. The `F` post-image is built
-after `run_checkpoint(true)`, as in `switch_profile`, so that it cannot clear a flag set by a pending record.
+`Erase` record and never cleared: an older binary would show sealed data as damage. As for ACLs, the flag is set in
+the transaction that applies the first `L` row. The records carry no `F` post-image, so none can clear a flag that a
+pending record sets, and no checkpoint is needed before them.
 
 | Kind | Name | Payload |
 |---|---|---|
-| `0x0160` | `SET_DOMAIN` | directory id and inode post-image, `T` row, `L ‖ 2` row, `F` post-image |
-| `0x0161` | `ERASE_REQUEST` | `L ‖ 1` row; the domain's `T` row becomes `Requested` |
-| `0x0162` | `ERASE_CANCEL` | `L ‖ 1` row; the `T` row becomes `Active` again |
-| `0x0163` | `ERASE` | `L ‖ 1` row with every domain; `F` post-image; if the root entry exists: parent id, name (sealed for the **parent** domain), cookie, parent post-image |
-| `0x0164` | `ERASE_PROGRESS` | `L ‖ 1` row; the `T` rows follow its state |
+| `0x0160` | `SET_DOMAIN` | directory id(8), inode post-image (its domain and epoch are the new ones), `T` row(40); the `L ‖ 2` row follows from them |
+| `0x0161` | `ERASE_REQUEST` | length(4) and `L ‖ 1` row; the domain's `T` row(40), now `Requested` |
+| `0x0162` | `ERASE_CANCEL` | the same; the `T` row is `Active` again |
+| `0x0163` | `ERASE` | `L ‖ 1` row with every domain, one `T` row for each, in the same order; flag(1); with 1, the root entry as in `RMDIR` (name sealed for the **parent** domain) |
+| `0x0164` | `ERASE_PROGRESS` | `L ‖ 1` row and the `T` rows, which follow its state |
 | `0x0165..=0x016F` | reserved | refused |
 
-All are post-images with preconditions on the stored rows. `T` becomes `Purged` only from `Destroyed`.
+All are post-images with preconditions on the stored rows. A record moves its job by exactly one step (`EraseJob::is_step_after`);
+`ERASE` must name the root domain and everything nested in it, nothing else. All five are refused in an unencrypted
+dataset. `T` becomes `Purged` only from `Destroyed`.
 The outer header carries the parent domain for `ERASE` and the zero domain otherwise. Match arms to extend:
 the list in `WP-2.5c.md` §5.3.
 

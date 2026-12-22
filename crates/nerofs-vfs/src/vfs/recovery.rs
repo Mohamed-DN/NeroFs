@@ -686,6 +686,14 @@ where
                 ));
             }
         }
+        if let Some(store) = &options.key_store
+            && (crypto.is_none() || store.lock()?.dataset_id() != dataset)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "key store belongs to a different dataset, or the dataset is not encrypted",
+            ));
+        }
         let (start_profile, unicode_version) = decode_start_profile(
             start.format.as_ref(),
             start.profile_bytes.as_deref(),

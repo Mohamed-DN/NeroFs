@@ -972,6 +972,12 @@ pub(crate) fn has_entries<R: ReadTxn>(r: &R, dir: InodeId) -> Result<bool> {
     Ok(!r.range(as_ref(&start), as_ref(&end), 1)?.is_empty())
 }
 
+/// Whether `ino` has at least one extended attribute.
+pub(crate) fn has_xattrs<R: ReadTxn>(r: &R, ino: InodeId) -> Result<bool> {
+    let (start, end) = nerofs_metadata::schema::xattr_range(ino);
+    Ok(!r.range(as_ref(&start), as_ref(&end), 1)?.is_empty())
+}
+
 /// `Bound<Vec<u8>>` as `Bound<&[u8]>`.
 pub(crate) fn as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
     match b {

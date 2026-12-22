@@ -25,9 +25,9 @@ use nerofs_metadata::schema::{
 };
 
 use super::overlay::{
-    DataOp, Pending, as_ref, data_ops, decode_cookie_entry, effect_kvs, engine_effects,
-    get_casefold_entry, get_dirent, get_domain, get_domain_root, get_domains, get_erase_job,
-    get_inode, has_entries, seal_casefold_name,
+    DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_casefold_entry,
+    get_dirent, get_domain, get_domain_root, get_domains, get_erase_job, get_inode, has_entries,
+    has_xattrs, seal_casefold_name,
 };
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
@@ -148,12 +148,6 @@ fn require_acl_in_step<R: ReadTxn>(r: &R, stored: &InodeRecord, e: &Setattr) -> 
         stored.mode.get() & 0o777 == e.inode.mode.get() & 0o777 || r.get(&acl_key(e.id))?.is_none(),
         "SETATTR changes the mode of an inode with an ACL but not the ACL",
     )
-}
-
-/// Whether `ino` has at least one extended attribute.
-fn has_xattrs<R: ReadTxn>(r: &R, ino: InodeId) -> Result<bool> {
-    let (start, end) = xattr_range(ino);
-    Ok(!r.range(as_ref(&start), as_ref(&end), 1)?.is_empty())
 }
 
 /// SET_DOMAIN turns an empty directory into the root of a domain that never existed before.
@@ -517,7 +511,7 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 crypto,
                 "parent of a removed entry is not a directory",
             )?;
-            require_entry(
+            let stored = require_entry(
                 r,
                 e.parent,
                 dom,
@@ -529,6 +523,7 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 crypto,
                 "removed entry",
             )?;
+            require(stored.domain_id == dom, "RMDIR of a domain root")?;
             require(!has_entries(r, e.victim)?, "removed directory has entries")
         }
         Record::Rename(e) => {
@@ -565,6 +560,7 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                         "rename replaced entry",
                     )?;
                     if rep.file_type == FileType::Directory {
+                        require(stored.domain_id == ddom, "rename replaces a domain root")?;
                         require(
                             !has_entries(r, rep.id)?,
                             "rename replaces a directory with entries",
@@ -649,6 +645,10 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 "casefold rename replaced entry",
             )?;
             if rep.file_type == FileType::Directory {
+                require(
+                    stored.domain_id == ddom,
+                    "casefold rename replaces a domain root",
+                )?;
                 require(
                     !has_entries(r, rep.id)?,
                     "casefold rename replaces a directory with entries",

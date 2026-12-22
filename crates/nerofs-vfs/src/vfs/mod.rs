@@ -39,6 +39,7 @@
 mod acl;
 mod applier;
 mod apply;
+mod erase;
 mod ext;
 mod gc;
 mod ops;
@@ -64,6 +65,7 @@ use nerofs_metadata::engine::MetadataEngine;
 use nerofs_metadata::schema::InodeRecord;
 use nerofs_storage::object::gc::GcTracker;
 
+pub use erase::{DomainInfo, EraseCapability, KeyStoreHandle};
 pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };
@@ -132,6 +134,8 @@ pub struct VfsOptions {
     pub root_mode: u32,
     /// Dataset encryption context (`Some` for encrypted schema v2 datasets, `None` for unencrypted).
     pub crypto: Option<Arc<DatasetCrypto>>,
+    /// The key store that [`Self::crypto`] was built from. Needed for erase domains (`WP-2.5d`).
+    pub key_store: Option<KeyStoreHandle>,
     /// Retain journal segments until they are drained to the remote tier (`WP-2.2a`).
     pub retain_journal_until_drained: bool,
     /// Allow creating character and block device nodes via `mknod` (root only, `PC-64`).
@@ -161,6 +165,7 @@ impl Default for VfsOptions {
             root_gid: 0,
             root_mode: 0o755,
             crypto: None,
+            key_store: None,
             retain_journal_until_drained: false,
             allow_device_nodes: false,
             prealloc_policy: PreallocPolicy::BestEffort,

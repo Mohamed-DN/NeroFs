@@ -30,6 +30,7 @@ use nerofs_metadata::schema::{
     cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
 
+use super::erase::is_domain_root;
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
     get_acl_for_removal, get_inode, has_entries, record_kvs, resolve_dirent,
@@ -514,15 +515,20 @@ where
         MAX_FILE_SIZE.min(self.inner.data.max_file_size())
     }
 
+    /// The LSN of the next record, which only the holder of the mutation lock can append.
+    pub(super) fn next_lsn(&self, _lock: &MutexGuard<'_, Alloc>) -> Lsn {
+        Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1))
+    }
+
     /// Appends `record` (`volatile`) and inserts it into the overlay. The caller holds the
-    /// mutation lock (`_lock`), so LSN order and overlay order are the same.
-    pub(super) fn log(&self, _lock: &MutexGuard<'_, Alloc>, record: Record) -> Result<Lsn> {
+    /// mutation lock (`lock`), so LSN order and overlay order are the same.
+    pub(super) fn log(&self, lock: &MutexGuard<'_, Alloc>, record: Record) -> Result<Lsn> {
         // The dataset may have failed during validation (a poisoned overlay, C1-20).
         self.inner.failures.check_mutable()?;
         let crypto = self.inner.crypto.as_deref();
         // The mutation lock makes this the only appender, so the next LSN is known before the
         // payload is sealed for it; `append_at` refuses the record if that ever fails to hold.
-        let next = Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1));
+        let next = self.next_lsn(lock);
         let (kind, payload) = record::encode(&record, next, crypto)?;
         let lsn = match self
             .inner
@@ -1425,7 +1431,8 @@ where
     ///
     /// # Errors
     ///
-    /// As [`Vfs::unlink`], with `NotADirectory` (target) and `DirectoryNotEmpty`.
+    /// As [`Vfs::unlink`], with `NotADirectory` (target) and `DirectoryNotEmpty`. `NotPermitted` for
+    /// a directory with an erase domain of its own.
     pub fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
         self.remove_entry(p, dir, name, true)
     }
@@ -1484,6 +1491,14 @@ where
                         return Err(Error::new(
                             ErrorKind::DirectoryNotEmpty,
                             "directory has entries",
+                        ));
+                    }
+                    // Its key would live on with nothing left that names it, and a snapshot may
+                    // still need that key: only an erase ends a domain.
+                    (FileType::Directory, true) if is_domain_root(v, e.child, &victim, crypto)? => {
+                        return Err(Error::new(
+                            ErrorKind::NotPermitted,
+                            "the directory has an erase domain of its own; erase the domain",
                         ));
                     }
                     _ => {}
@@ -1601,7 +1616,8 @@ where
     /// R-MB3-9 order: `ReadOnly`, `Stale`, `NotADirectory`, `PermissionDenied` (x on both),
     /// name errors, `NotFound`, `InvalidArgument` (into itself or a descendant),
     /// `PermissionDenied` (w+x on both directories, w on a moved directory), `NotPermitted`
-    /// (sticky), `IsADirectory`, `NotADirectory`, `DirectoryNotEmpty`.
+    /// (sticky), `IsADirectory`, `NotADirectory`, `DirectoryNotEmpty`. `CrossDevice` between erase
+    /// domains; `NotPermitted` to replace a directory with an erase domain of its own.
     pub fn rename(
         &self,
         p: &Principal,
@@ -1682,7 +1698,11 @@ where
                 }
                 let dst_replace = if case_only_rename { None } else { dst };
                 let moved = named_inode(v, src.child, crypto)?;
-                if moved.domain_id != dst_dir.domain_id {
+                // The entry of a domain root belongs to the domain around it, so the directory can
+                // move within that domain although it has another one itself.
+                if moved.domain_id != dst_dir.domain_id
+                    && !is_domain_root(v, src.child, &moved, crypto)?
+                {
                     return Err(Error::new(
                         ErrorKind::CrossDevice,
                         "cannot rename across erase domains (ADR-0014 D1)",
@@ -1710,6 +1730,12 @@ where
                 let replaced = match dst_replace {
                     Some((dst_stored, d)) => {
                         let target = named_inode(v, d.child, crypto)?;
+                        if is_domain_root(v, d.child, &target, crypto)? {
+                            return Err(Error::new(
+                                ErrorKind::NotPermitted,
+                                "a directory with an erase domain of its own cannot be replaced",
+                            ));
+                        }
                         if target.domain_id != dst_dir.domain_id {
                             return Err(Error::new(
                                 ErrorKind::CrossDevice,

@@ -3659,6 +3659,17 @@ mod tests {
         }
     }
 
+    /// The step of an erase record and, for ERASE, whether it removes an entry.
+    fn step_of(rec: &Record) -> Option<(&EraseStep, Option<bool>)> {
+        match rec {
+            Record::EraseRequest(s) | Record::EraseCancel(s) | Record::EraseProgress(s) => {
+                Some((s, None))
+            }
+            Record::Erase(s) => Some((&s.step, Some(s.entry.is_some()))),
+            _ => None,
+        }
+    }
+
     /// The plain body of an encrypted record.
     fn body(crypto: &DatasetCrypto, kind: u16, payload: &[u8]) -> Vec<u8> {
         let outer = &payload[..OUTER_HEADER_LEN];
@@ -3705,13 +3716,7 @@ mod tests {
 
         let kinds = [0x0161, 0x0162, 0x0163, 0x0163, 0x0164, 0x0164];
         for (rec, expected_kind) in erase_variants()[1..].iter().zip(kinds) {
-            let (step, tail) = match rec {
-                Record::EraseRequest(s) | Record::EraseCancel(s) | Record::EraseProgress(s) => {
-                    (s, None)
-                }
-                Record::Erase(s) => (&s.step, Some(s.entry.is_some())),
-                other => panic!("{other:?}"),
-            };
+            let (step, tail) = step_of(rec).unwrap();
             let (kind, payload) = encode(rec, Some(&crypto)).unwrap();
             assert_eq!(kind, expected_kind);
             let mut expected = sized(step.job.encode().unwrap());
@@ -3757,7 +3762,8 @@ mod tests {
             let err = decode(kind, &payload, Some(&crypto)).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Corrupt, "{what}");
         };
-        let edits: [(&str, fn(&mut SetDomain)); 9] = [
+        type Edit<T> = (&'static str, fn(&mut T));
+        let edits: [Edit<SetDomain>; 9] = [
             ("the dataset root", |e| e.dir = InodeId::ROOT),
             ("entries", |e| e.inode.size = 1),
             ("subdirectories", |e| e.inode.nlink = 3),
@@ -3780,17 +3786,10 @@ mod tests {
         };
         refused(Record::SetDomain(file_image), "a file");
 
-        let steps: Vec<EraseStep> = erase_variants()
-            .into_iter()
-            .filter_map(|r| match r {
-                Record::EraseRequest(s) | Record::EraseCancel(s) | Record::EraseProgress(s) => {
-                    Some(s)
-                }
-                Record::Erase(s) => Some(s.step),
-                _ => None,
-            })
-            .collect();
-        for s in &steps {
+        for s in erase_variants()
+            .iter()
+            .filter_map(|r| step_of(r).map(|(s, _)| s))
+        {
             let seal = |step| Record::Erase(EraseSeal { step, entry: None });
             let state = s.job.state;
             if state != EraseState::Requested {
@@ -3806,14 +3805,12 @@ mod tests {
                 refused(Record::EraseProgress(s.clone()), "progress");
             }
         }
-        for (what, edit) in [
-            (
-                "a missing row",
-                (|s| s.rows.truncate(1)) as fn(&mut EraseStep),
-            ),
+        let edits: [Edit<EraseStep>; 3] = [
+            ("a missing row", |s| s.rows.truncate(1)),
             ("a live domain", |s| s.rows[0].state = DomainState::Active),
             ("another seal", |s| s.rows[1].erase_lsn = Lsn::new(8)),
-        ] {
+        ];
+        for (what, edit) in edits {
             let mut e = erase_seal(false);
             edit(&mut e.step);
             refused(Record::Erase(e), what);
