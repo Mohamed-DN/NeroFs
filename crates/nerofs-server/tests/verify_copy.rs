@@ -173,7 +173,8 @@ fn a_live_configuration_is_refused() {
 #[test]
 fn an_object_dataset_is_read_whole() {
     let t = tempfile::tempdir().unwrap();
-    let text = config_text(t.path()) + "mode = \"object\"\nencryption = false\nlocal_capacity_gib = 1\n";
+    let text =
+        config_text(t.path()) + "mode = \"object\"\nencryption = false\nlocal_capacity_gib = 1\n";
     let config = Config::from_toml_bytes(text.as_bytes()).unwrap();
     let backend: Arc<dyn IoBackend> =
         Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
