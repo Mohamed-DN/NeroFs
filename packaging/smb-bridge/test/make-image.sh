@@ -5,6 +5,7 @@
 #
 # Builds a throwaway virtual machine (kernel and disk image) with NeroFS and the bridge, so that the
 # SMB client of a macOS machine can be tested against it with QEMU.
+# MIRROR names another Ubuntu mirror.
 # Usage (root): make-image.sh NEROFS_SERVER_BINARY NEROFS_SERVICE_FILE SSH_PUBLIC_KEY OUT_DIR
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -15,7 +16,7 @@ mkdir -p "$out"
 
 debootstrap --variant=minbase --components=main,universe \
     --include=systemd,systemd-sysv,udev,dbus,samba,samba-vfs-modules,nfs-common,iproute2,procps,python3,openssh-server,kmod,linux-image-virtual \
-    noble "$root" http://archive.ubuntu.com/ubuntu
+    noble "$root" "${MIRROR:-http://archive.ubuntu.com/ubuntu}"
 install -d -m 0700 "$root/root/.ssh"
 install -m 0600 "$key" "$root/root/.ssh/authorized_keys"
 install -m 0755 "$binary" "$root/root/nerofs-server"

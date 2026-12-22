@@ -26,38 +26,42 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  linux:
-    name: bridge on Ubuntu 24.04
+  build:
+    name: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: shellcheck packaging/smb-bridge/nerofs-smb-bridge packaging/smb-bridge/test/*.sh
       - run: rustup toolchain install
       - run: cargo build --release --locked -p nerofs-server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nerofs-server
+          path: target/release/nerofs-server
+          retention-days: 1
+
+  linux:
+    name: bridge on Ubuntu 24.04
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nerofs-server
+          path: bin
       - name: install Samba and the test client
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends samba samba-vfs-modules nfs-common debootstrap
+          sudo apt-get install -y --no-install-recommends samba samba-vfs-modules nfs-common
           sudo systemctl disable --now smbd nmbd
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet smbprotocol==1.17.0
-      - name: image for the macOS job
-        run: |
-          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/key"
-          sudo packaging/smb-bridge/test/make-image.sh target/release/nerofs-server \
-            packaging/systemd/nerofs.service "$RUNNER_TEMP/key.pub" "$RUNNER_TEMP/image"
-          # The key opens only this throwaway machine, on the loopback address of the next job.
-          cp "$RUNNER_TEMP/key" "$RUNNER_TEMP/image/key"
-          tar -C "$RUNNER_TEMP/image" -czf image.tar.gz .
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: bridge-vm
-          path: image.tar.gz
-          retention-days: 1
       - name: install the bridge
         run: |
-          sudo packaging/smb-bridge/test/server.sh target/release/nerofs-server \
+          sudo packaging/smb-bridge/test/server.sh bin/nerofs-server \
             packaging/systemd/nerofs.service /root/users 10.0.0.0/8
       - name: behaviour tests
         run: |
@@ -69,9 +73,34 @@ jobs:
         if: always()
         run: sudo journalctl -u nerosmb -u nerofs -u var-lib-nerosmb-share.mount --no-pager -n 200
 
+  image:
+    name: virtual machine for the macOS test
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nerofs-server
+          path: bin
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends debootstrap
+      - run: |
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/key"
+          sudo MIRROR=http://azure.archive.ubuntu.com/ubuntu packaging/smb-bridge/test/make-image.sh \
+            bin/nerofs-server packaging/systemd/nerofs.service "$RUNNER_TEMP/key.pub" "$RUNNER_TEMP/image"
+          # The key opens only this throwaway machine, on the loopback address of the next job.
+          sudo cp "$RUNNER_TEMP/key" "$RUNNER_TEMP/image/key"
+          sudo tar -C "$RUNNER_TEMP/image" -czSf image.tar.gz .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bridge-vm
+          path: image.tar.gz
+          retention-days: 1
+
   macos:
     name: macOS client
-    needs: linux
+    needs: image
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
