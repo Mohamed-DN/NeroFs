@@ -223,6 +223,9 @@ pub(crate) fn charge_delta<R: ReadTxn>(
             | EngineEffect::DeleteRemotePack(_)
             | EngineEffect::PutOrphan(_)
             | EngineEffect::DeleteOrphan(_)
+            // An ACL is bounded per inode and not counted (rule Q6).
+            | EngineEffect::PutAcl(..)
+            | EngineEffect::DeleteAcl(_)
             | EngineEffect::PutDirent { .. }
             | EngineEffect::DeleteDirent { .. }
             | EngineEffect::DeleteCookie { .. } => {}

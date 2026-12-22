@@ -139,8 +139,8 @@ measure in WP-2.6 (T-B1, T-B3 with accounting on and off) and report the cost.
 
 ### 3.4 Turning accounting on and off
 
-Off by default; format flag `INCOMPAT_QUOTA = 1 << 3` in `F` (the next free bit at `2b89d8f`;
-re-check at the branch point). It is `incompat` because an older binary would change inodes without
+Off by default; format flag `INCOMPAT_QUOTA = 1 << 4` in `F` (bit 3 went to
+`INCOMPAT_ACL` in WP-2.4c). It is `incompat` because an older binary would change inodes without
 changing counters.
 
 `Vfs::set_quota_accounting(on)` follows `switch_profile`: take the mutation lock, `make_durable`,

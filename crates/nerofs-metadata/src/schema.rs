@@ -29,6 +29,10 @@ use nerofs_core::format::{Access, FormatStamp, FormatSupport};
 use nerofs_core::id::{ChunkAddress, DatasetId, DomainId, Generation, InodeId, KeyEpoch, Lsn};
 use nerofs_core::time::Timestamp;
 
+pub use crate::acl::{
+    Ace, AceFlags, AceMask, AceType, AceWho, Acl, AclDecision, AclFidelity, AclFlags,
+    AclRefusalReason, MAX_ACL_ACES, MAX_ACL_BYTES, WindowsAce,
+};
 pub use crate::profile::{
     PREFIX_PROFILE, PROFILE_RECORD_LEN, ProfileRecord, SemanticProfile, SmbNameCheck,
     SmbNameReason, UNICODE_CASEFOLD_VERSION, fold_name_bytes, fold_name_key, is_smb_representable,
@@ -85,9 +89,12 @@ pub const INCOMPAT_ENCRYPTED_META: u64 = 1 << 0;
 pub const INCOMPAT_NAMES_ENCRYPTED: u64 = 1 << 1;
 /// `incompat` bit 2: dataset maintains the Unicode 18.0 casefold/NFD index `C` (`WP-2.4b`, `ADR-0015`).
 pub const INCOMPAT_CASEFOLD_INDEX: u64 = 1 << 2;
-/// `incompat` bit 3: every inode change also updates the usage rows under `Q` (`WP-2.5a`). An
+/// `incompat` bit 3: the dataset has or had ACL rows `A` (`WP-2.4c`, `TM-PE-07`). It is set in the
+/// transaction that stores the first one, so a binary that would ignore ACLs refuses the dataset.
+pub const INCOMPAT_ACL: u64 = 1 << 3;
+/// `incompat` bit 4: every inode change also updates the usage rows under `Q` (`WP-2.5a`). An
 /// older binary would change inodes without counting them.
-pub const INCOMPAT_QUOTA: u64 = 1 << 3;
+pub const INCOMPAT_QUOTA: u64 = 1 << 4;
 
 /// What this binary understands of the schema stamp (`F`).
 pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
@@ -97,6 +104,7 @@ pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
     known_incompat: INCOMPAT_ENCRYPTED_META
         | INCOMPAT_NAMES_ENCRYPTED
         | INCOMPAT_CASEFOLD_INDEX
+        | INCOMPAT_ACL
         | INCOMPAT_QUOTA,
 };
 
@@ -1534,12 +1542,14 @@ mod tests {
             INCOMPAT_ENCRYPTED_META
                 | INCOMPAT_NAMES_ENCRYPTED
                 | INCOMPAT_CASEFOLD_INDEX
+                | INCOMPAT_ACL
                 | INCOMPAT_QUOTA
         );
         assert_eq!(INCOMPAT_ENCRYPTED_META, 1);
         assert_eq!(INCOMPAT_NAMES_ENCRYPTED, 2);
         assert_eq!(INCOMPAT_CASEFOLD_INDEX, 4);
-        assert_eq!(INCOMPAT_QUOTA, 8);
+        assert_eq!(INCOMPAT_ACL, 8);
+        assert_eq!(INCOMPAT_QUOTA, 16);
     }
 
     #[test]
