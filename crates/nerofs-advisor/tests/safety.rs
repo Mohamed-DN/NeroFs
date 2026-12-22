@@ -8,7 +8,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic, missing_docs)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nerofs_advisor::probe::bench::fsync_bench;
 use nerofs_advisor::probe::{FioMode, StoreSpec};
@@ -258,13 +258,27 @@ fn the_workload_writes_less_than_the_cap_and_only_inside_the_scratch_directory()
     let ready = AtomicBool::new(false);
     let stats = std::thread::scope(|s| {
         let h = s.spawn(|| workload::run(&scratch, WorkloadKind::CachedMixed, 2, &ready, &stop));
+        // On a slow machine preparing the files alone can take longer than any fixed time: start
+        // counting when the load runs and its first writes have arrived.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let wait = |done: &dyn Fn() -> bool| {
+            while !done() && !h.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&|| ready.load(Ordering::Acquire));
+        let prepared = scratch[0].budget().used();
+        wait(&|| scratch[0].budget().used() > prepared);
         std::thread::sleep(Duration::from_millis(800));
+        let while_running = names(&mine);
+        // Before any assertion: a panic in here would wait for the workload for ever.
+        stop.store(true, Ordering::Release);
+        let stats = h.join().expect("join").expect("workload");
         assert!(
-            !names(&mine).is_empty(),
+            !while_running.is_empty(),
             "the workload files exist while it runs"
         );
-        stop.store(true, Ordering::Release);
-        h.join().expect("join").expect("workload")
+        stats
     });
     let st = &stats[0];
     assert!(st.bytes_written <= 32 << 20);
