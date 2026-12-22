@@ -116,7 +116,7 @@ are tracked in the roadmap phases. Phase = inventory phase column (inventory §2
 - NFS duplicate request cache; NFS grace period and reboot recovery (§3.1, §3.5)
 - AUTH_NULL, AUTH_UNIX; `AUTH_BADCRED` refusal on unusable credentials (§3.1, §3.15)
 - Network gate with `StaticFabric` and deny-by-default listener-zone binding (ADR-0008), before the first protocol listener; until krb5 or NFS-over-TLS exists, NFS listeners only in zones the admin marks trusted
-- NFSv4.1 COMPOUND with ~35 ops and sessions; NFSv4 ACLs (§3.1, scheduled after SMB per ADR-0007). NFSv4.0 is Phase 5 (below)
+- NFSv4.1 COMPOUND with ~35 ops and sessions; NFSv4 ACLs (§3.1, scheduled before SMB per ADR-0017). NFSv4.0 is Phase 5 (below)
 - SMB2 command set (19 commands); SMB 2.1 dialect (opt-in per share with a warning; 2.0.2 never); SMB 3.0/3.0.2 (opt-in per share) and 3.1.1 with preauth integrity, default minimum 3.1.1 (§3.1)
 - SMB signing and encryption; SMB oplocks and leases V1/V2; SMB byte-range locks; SMB LSARPC is Phase 5 (below)
 - LDAP identity, idmap_ad / idmap_rid style (§3.6)
@@ -232,6 +232,7 @@ so results cannot be fitted afterwards. All results go to `research/` or `docs/`
 | S-06 | Policy language (I-09) | Is Cedar (with Cedar Analysis) fast and expressive enough for per-operation decisions with a revocation epoch? | Encode share, zone, device and ACL-class rules; measure decisions/s per core; try conflict analysis; compare with an in-house rule table | Decision on the engine interface and language; hot-path cost recorded; Phase 2 |
 | S-07 | Encryption, dedup and erase-domain format (I-12, I-21, I-31) | What chunk/manifest layout lets key destruction erase a domain without breaking dedup or verification? | Paper design plus a small model: ciphertext-addressed chunks, plaintext hash inside, dedup scoped per domain; enumerate residual copies | One ADR before any manifest format is frozen; states what erase does and does not remove. Due before Phase 2 |
 | S-08 | Snapshot naming across protocols (I-25) | Which naming and enumeration scheme do Windows Previous Versions, smbclient, NFS clients and S3 clients all accept? | Test matrix on the lab VM against Samba `vfs_shadow_copy2` as reference behavior and a stub catalog | Canonical naming spec and a per-protocol test list; before the catalog design is accepted |
+| S-09 | NFSv4.1 session and restart recovery (ADR-0017) | Can NeroFS keep sessions, opens and locks correct for a Linux client across a server kill? | Sessions plus OPEN and LOCK over an in-memory file system; mount from Linux, take locks, kill the server, reclaim | Reclaim works in repeated kills with no conflicting lock granted, or the NFSv4.1 stage is re-planned. Due before the session engine is written |
 
 ## 6. Dependencies and risks of the backlog itself
 
