@@ -196,6 +196,8 @@ def stopped_service(unit):
         if restart:
             # Nothing may come before the start or interrupt it: not a hang-up, not a full pipe.
             handlers = {s: signal.signal(s, signal.SIG_IGN) for s in STOP_SIGNALS}
+            # Earlier starts count against the unit's start limit; this one must not be refused for it.
+            subprocess.run(["systemctl", "reset-failed", unit], check=False)
             started = subprocess.run(["systemctl", "start", unit], check=False).returncode == 0
             say(f"started {unit}")
             # The unit counts as started before the datasets are open; one that cannot open ends

@@ -156,7 +156,7 @@ them when one does.
 
 A restart is a clean stop: the server finishes open requests (up to 30 seconds), syncs the journal
 and exits. Clients with a normal (`hard`) mount wait and carry on. After a crash, systemd starts the
-server again after 5 seconds and the journal is replayed; after five failed starts in five minutes
+server again after 5 seconds and the journal is replayed; after five starts in one minute
 it stops trying, and `systemctl reset-failed nerofs` lets you start again.
 
 ### 5.2 Datasets on their own disks

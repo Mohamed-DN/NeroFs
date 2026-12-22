@@ -62,6 +62,11 @@ wait_ready() {
     done
     die "the service did not become ready"
 }
+# The test starts the service more often than its start limit allows a person to.
+start_service() {
+    systemctl reset-failed nerofs
+    systemctl start nerofs
+}
 mount_share() {
     mount -t nfs -o "vers=3,proto=tcp,nolock,port=$port,mountport=$port" 127.0.0.1:/share "$mnt"
 }
@@ -212,7 +217,7 @@ refused "DRILL FAILED" nerofs-backup drill --from "$work"/incomplete/nerofs-*
 rm -r /var/lib/nerofs
 mv "$work/complete" /var/lib/nerofs
 runuser -u nerofs -- nerofs-server verify --config /etc/nerofs/nerofs.toml
-systemctl start nerofs
+start_service
 wait_ready
 same_tree first
 ok "the drill fails when one data file, or all of them, are missing"
@@ -232,14 +237,14 @@ step "restore after losing the dataset"
 refused "is not empty" nerofs-backup restore --from "$crashed"
 mv /var/lib/nerofs "$work/lost"
 nerofs-backup restore --from "$crashed"
-systemctl start nerofs
+start_service
 wait_ready
 same_tree second
 ok "the restored tree is identical, contents and attributes"
 systemctl stop nerofs
 rm -r /var/lib/nerofs
 nerofs-backup restore --from "$backup" --dataset main
-systemctl start nerofs
+start_service
 wait_ready
 same_tree first
 ok "an older backup brings back the older tree"
@@ -264,6 +269,7 @@ old_pid="$(systemctl show --property=MainPID --value nerofs)"
 apt-get install -y "$newer"
 [[ "$(systemctl show --property=MainPID --value nerofs)" == "$old_pid" ]] || die "the upgrade restarted the server"
 grep -q '^name = "share"$' /etc/nerofs/nerofs.toml || die "the upgrade lost the configuration"
+systemctl reset-failed nerofs
 systemctl restart nerofs
 wait_ready
 same_tree first

@@ -12,8 +12,9 @@ Wants=network-online.target
 After=network-online.target
 # With journal, metadata or data on their own disks: never start on the empty mount point.
 RequiresMountsFor=/var/lib/nerofs/journal /var/lib/nerofs/metadata /var/lib/nerofs/data
-# Give up after five failed starts in five minutes instead of retrying a bad configuration forever.
-StartLimitIntervalSec=300
+# Give up after five starts in a minute (RestartSec is 5 s) instead of retrying a bad configuration
+# forever. systemd counts manual starts too, so the window is short.
+StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
