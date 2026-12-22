@@ -9,7 +9,7 @@ if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     # The SMB bridge is installed on request, not by this package, but cannot work without it.
     if [ -e /etc/systemd/system/nerosmb.service ]; then
         systemctl --no-reload disable --now nerosmb.service || true
-        systemctl stop var-lib-nerosmb-share.mount || true
+        systemctl stop nerosmb-files.service var-lib-nerosmb-share.mount || true
     fi
     systemctl --no-reload disable --now nerofs.service
 fi

@@ -113,6 +113,39 @@ removed_user() {
     "$bridge" remove-user "$name" || return 1
     ! getent passwd "$name" && ! login "$name:$password"
 }
+swapped_folders() { # an NFS client of the dataset puts links in place of the bridge's folders
+    local share=/var/lib/nerosmb/share state=/run/nerosmb/state user bad=0 client
+    user="$(sed -n 1p "$users")"
+    client='
+import sys, smbclient
+user, password = sys.argv[1].split(":", 1)
+smbclient.register_session("127.0.0.1", username=user, password=password, encrypt=True)
+name = r"\\127.0.0.1\NeroFS\passdb.tdb"
+if sys.argv[2] == "read":
+    print(len(smbclient.open_file(name, mode="rb").read()), "bytes")
+else:
+    smbclient.open_file(name + ":tag", mode="wb").write(b"x")'
+    as nerosmb sh -c "echo test > $share/files/passdb.tdb" || return 1
+    as nerosmb mv "$share/files" "$share/files.real"
+    as nerosmb ln -s "$state" "$share/files"
+    as nerosmb mv "$share/.nerosmb-streams" "$share/streams.real"
+    as nerosmb ln -s "$state" "$share/.nerosmb-streams"
+    find "$state" | sort > /tmp/state.before
+    sleep 2
+    # The real folder is still served, and not the one behind the link.
+    [[ "$("$python" -c "$client" "$user" read)" == '5 bytes' ]] || bad=1
+    ! "$python" -c "$client" "$user" write-stream || bad=1
+    find "$state" | sort | diff /tmp/state.before - || bad=1
+    systemctl stop nerosmb nerosmb-files
+    ! systemctl start nerosmb || bad=1
+    ! "$python" -c "$client" "$user" read || bad=1
+    as nerosmb rm "$share/files" "$share/.nerosmb-streams" "$share/files.real/passdb.tdb"
+    as nerosmb mv "$share/files.real" "$share/files"
+    as nerosmb mv "$share/streams.real" "$share/.nerosmb-streams"
+    systemctl reset-failed
+    systemctl start nerosmb || bad=1
+    [[ "$bad" == 0 ]]
+}
 crowd() { # one address cannot take every session
     python3 -c '
 import socket
@@ -134,6 +167,7 @@ check 'Samba cannot reach local services' no_local_services
 check 'the names of existing users are refused' existing_user
 check 'a removed user is out' removed_user
 check 'a program that takes the port of NeroFS is not heard' impostor
+check 'links in place of the folders of the bridge lead nowhere' swapped_folders
 check 'one address cannot take every session' crowd
 sleep 2
 check 'both users still get in' login "$(sed -n 1p "$users")"

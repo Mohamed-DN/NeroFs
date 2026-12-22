@@ -100,8 +100,11 @@ PY
     getent group nerosmb-users >/dev/null || groupadd --system nerosmb-users
     # Everything here belongs to root: Samba must not be able to swap a path that root uses later.
     install -d -o root -g nerosmb -m 0750 "$base"
-    # The mount point stays read-only for everybody: without the mount nothing can be stored here.
-    mountpoint -q "$base/share" || install -d -o root -g root -m 0555 "$base/share"
+    # The mount points stay read-only for everybody: without the mounts nothing can be stored here.
+    local dir
+    for dir in "$base/share" "$base/files"; do
+        mountpoint -q "$dir" || install -d -o root -g root -m 0555 "$dir"
+    done
 
     install -d -m 0755 "$conf"
     install -d -m 0700 "$conf/private"
@@ -111,12 +114,16 @@ PY
     elif ! cmp -s "$here/firewall.nft" "$conf/firewall.nft"; then
         echo "note: kept $conf/firewall.nft, which differs from $here/firewall.nft" >&2
     fi
-    [[ -e "$conf/share.conf" ]] || install -m 0644 "$here/share.conf" "$conf/share.conf"
+    if [[ ! -e "$conf/share.conf" ]]; then
+        install -m 0644 "$here/share.conf" "$conf/share.conf"
+    elif ! cmp -s "$here/share.conf" "$conf/share.conf"; then
+        echo "note: kept $conf/share.conf, which differs from $here/share.conf" >&2
+    fi
     printf '# Written by nerofs-smb-bridge install.\nhosts allow = 127.0.0.1 %s\nhosts deny = ALL\n' \
         "${allow[*]}" > "$conf/allow.conf"
     chmod 0644 "$conf/allow.conf"
 
-    install -m 0644 "$here/nerosmb.service" "$here/nerosmb-firewall.service" \
+    install -m 0644 "$here/nerosmb.service" "$here/nerosmb-files.service" "$here/nerosmb-firewall.service" \
         "$here/nerosmb-firewall-again.service" "$here/$mount_unit" "$units/"
     install -d -m 0755 "$units/nerosmb.service.d"
     {
@@ -181,7 +188,7 @@ cmd_start() {
     local owner
     owner="$(as_bridge stat -c %U "$base/share")"
     [[ "$owner" == nerosmb ]] || die "the exported directory belongs to $owner, it must belong to nerosmb (docs/SMB_BRIDGE.md, step 3)"
-    systemctl restart nerosmb.service || die "it did not start; see: journalctl -u nerosmb -n 30"
+    systemctl restart nerosmb.service || die "it did not start; see: journalctl -u nerosmb -u nerosmb-files -n 30"
     echo "The bridge is running."
 }
 
@@ -225,7 +232,7 @@ cmd_remove_user() {
 }
 
 cmd_status() {
-    systemctl --no-pager --lines=0 status nerofs.service "$mount_unit" nerosmb.service || true
+    systemctl --no-pager --lines=0 status nerofs.service "$mount_unit" nerosmb-files.service nerosmb.service || true
     echo; echo "Users:"
     passdb --list | cut -d: -f1 | sed 's/^/  /'
     echo; echo "Open sessions:"
@@ -234,7 +241,8 @@ cmd_status() {
 
 cmd_uninstall() {
     systemctl disable --now --quiet nerosmb.service nerosmb-firewall-again.service || true
-    systemctl stop "$mount_unit" || true
+    systemctl stop nerosmb-files.service "$mount_unit" || true
+    ! mountpoint -q "$base/files" || die "$base/files is still mounted; nothing was removed"
     ! mountpoint -q "$base/share" || die "$base/share is still mounted; nothing was removed"
     systemctl stop nerosmb-firewall.service || true
     local user
@@ -242,7 +250,7 @@ cmd_uninstall() {
         ! is_ours "$user" || userdel "$user"
     done
     # Only files that install wrote, by full name. The mount point and the share are not touched.
-    rm -f -- "${units:?}/nerosmb.service.d/10-allow.conf" "${units:?}/nerosmb.service" \
+    rm -f -- "${units:?}/nerosmb.service.d/10-allow.conf" "${units:?}/nerosmb.service" "${units:?}/nerosmb-files.service" \
         "${units:?}/nerosmb-firewall.service" "${units:?}/nerosmb-firewall-again.service" "${units:?}/${mount_unit:?}" "${conf:?}/smb.conf" \
         "${conf:?}/admin.conf" "${conf:?}/allow.conf" "${conf:?}/firewall.nft" \
         "${conf:?}/private/passdb.tdb" "${conf:?}/private/secrets.tdb"

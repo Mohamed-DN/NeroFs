@@ -54,8 +54,8 @@ sudo systemctl disable --now smbd nmbd          # the bridge has its own service
 sudo nerofs-smb-bridge install --allow 192.168.1.0/24
 ```
 
-The last command creates the user `nerosmb`, the services `nerosmb`, `nerosmb-firewall` and
-`var-lib-nerosmb-share.mount`, and `/etc/nerosmb/`. It starts nothing.
+The last command creates the user `nerosmb`, the services `nerosmb`, `nerosmb-files`, `nerosmb-firewall`
+and `var-lib-nerosmb-share.mount`, and `/etc/nerosmb/`. It starts nothing.
 
 After an upgrade of the `nerofs` package, run the same `install` command again and then
 `sudo nerofs-smb-bridge start`: the package does not touch an installed bridge. Users, `share.conf` and
@@ -86,7 +86,7 @@ client that may (`root_squash = false`): `sudo chown -R UID:GID /mnt/share`, wit
 command printed. Your other NFS clients then need `all_squash` with the same numbers.
 
 The phone sees only the folder `files` of the dataset, which the bridge creates. Move into it, over NFS,
-what the phone should see. Beside it, `.nerosmb-streams` holds the tags and other extra data that Apple
+what the phone should see; it must be a real folder, not a link. Beside it, `.nerosmb-streams` holds the tags and other extra data that Apple
 devices attach to files: leave it alone.
 
 ## 4. Add a user
@@ -143,6 +143,7 @@ When the phone moves between Wi-Fi and mobile data, an open copy may stop. Start
 | A user cannot administer the server | Samba's remote administration services are off, and the list of accounts can be changed only by root |
 | One address cannot use up all the connections | At most 32 of 256 from one address; dead ones are closed after about two minutes |
 | A hole in Samba does not give the machine away | Samba runs as `nerosmb`, not as root, with one capability (port 445) and a read-only system, cannot open network connections and does not see D-Bus or the name service |
+| A link planted in the dataset does not lead out of it | Samba follows no links, and the shared folder and the folder of the tags are attached so that the kernel follows none either |
 | ... nor the other NeroFS datasets | The NFS listener is on 127.0.0.1, takes root-only ports, and its export maps every request to one user in one dataset. Another program that took NeroFS's port while it is stopped would not be heard |
 | You can see who came in | `journalctl -u nerosmb --grep Auth`: every login, accepted or refused, with name and address |
 
@@ -173,7 +174,7 @@ the dataset and in its backup.
 | Wrong name or password | `sudo journalctl -u nerosmb --grep Auth -n 5` says why; `add-user` gives a new password |
 | The share is there, but read-only | Check `/etc/nerosmb/share.conf` against the original: Apple devices need the `vfs objects` line |
 | Copies fail after the disk was full | Free some space, then `sudo systemctl restart nerofs` |
-| `nerosmb` does not start | It never starts without the NeroFS mount: `systemctl status var-lib-nerosmb-share.mount nerofs` |
+| `nerosmb` does not start | It never starts without the NeroFS mount: `systemctl status var-lib-nerosmb-share.mount nerosmb-files nerofs` |
 | Names look strange on Linux | Apple devices send `:` and other characters that SMB forbids as substitutes; Apple and Windows clients show them correctly |
 
 `sudo nerofs-smb-bridge uninstall` removes the bridge and its users, and prints what to take out of

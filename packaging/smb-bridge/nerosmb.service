@@ -8,13 +8,14 @@
 [Unit]
 Description=NeroFS SMB bridge
 Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
-Requires=var-lib-nerosmb-share.mount nerosmb-firewall.service
-BindsTo=var-lib-nerosmb-share.mount
-After=var-lib-nerosmb-share.mount nerosmb-firewall.service network-online.target
+Requires=var-lib-nerosmb-share.mount nerosmb-files.service nerosmb-firewall.service
+BindsTo=var-lib-nerosmb-share.mount nerosmb-files.service
+After=var-lib-nerosmb-share.mount nerosmb-files.service nerosmb-firewall.service network-online.target
 Wants=network-online.target
 Conflicts=smbd.service
-# Never serve the empty directory under the mount point.
+# Never serve the empty directories under the mount points.
 AssertPathIsMountPoint=/var/lib/nerosmb/share
+AssertPathIsMountPoint=/var/lib/nerosmb/files
 
 [Service]
 Type=notify
@@ -26,7 +27,6 @@ LoadCredential=passdb.tdb:/etc/nerosmb/private/passdb.tdb
 ExecStartPre=/usr/bin/mkdir /run/nerosmb/state
 ExecStartPre=/usr/bin/cp ${CREDENTIALS_DIRECTORY}/passdb.tdb /run/nerosmb/state/passdb.tdb
 ExecStartPre=/usr/bin/chmod 0600 /run/nerosmb/state/passdb.tdb
-ExecStartPre=/usr/bin/mkdir -p /var/lib/nerosmb/share/files
 ExecStart=/usr/sbin/smbd --foreground --no-process-group --debug-stdout --configfile=/etc/nerosmb/smb.conf
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
@@ -36,7 +36,7 @@ LimitCORE=0
 UMask=0077
 RuntimeDirectory=nerosmb
 RuntimeDirectoryMode=0700
-ReadWritePaths=/var/lib/nerosmb/share
+ReadWritePaths=/var/lib/nerosmb/share /var/lib/nerosmb/files
 InaccessiblePaths=-/etc/nerofs -/var/lib/nerofs -/etc/nerosmb/private
 # The firewall does not see local sockets. Samba needs none of these services.
 # rpcbind comes back into view if its socket restarts; the guide says to switch it off.
