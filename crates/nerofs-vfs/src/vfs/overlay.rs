@@ -25,14 +25,16 @@ use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
+use nerofs_metadata::erase::{DomainRoot, EraseJob, domain_root_key, erase_job_key};
 use nerofs_metadata::schema::{
-    CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord,
-    NAME_PAD_BUCKET, NameBinding, XattrValue, acl_key, alloc_key, casefold_key, checkpoint_key,
-    cookie_key, dirent_key, domain_key, drained_key, encode_data_lsn, encode_drained_lsn,
-    encode_limit, encrypted_casefold_key, encrypted_dirent_key, encrypted_xattr_key,
-    fold_name_bytes, format_key, inode_key, open_domain_name, open_domain_symlink, open_meta_value,
-    orphan_key, profile_key, remote_pack_key, seal_domain_name, seal_domain_symlink,
-    seal_domain_xattr, seal_meta_value, validate_nfdv_header, xattr_key,
+    CookieEntry, Dirent, DomainRecord, EncryptedCookieEntry, EncryptedDirent, FileType,
+    InodeRecord, NAME_PAD_BUCKET, NameBinding, XattrValue, acl_key, alloc_key, casefold_key,
+    checkpoint_key, cookie_key, dirent_key, domain_key, domain_range, drained_key, encode_data_lsn,
+    encode_drained_lsn, encode_limit, encrypted_casefold_key, encrypted_dirent_key,
+    encrypted_xattr_key, fold_name_bytes, format_key, inode_key, open_domain_name,
+    open_domain_symlink, open_meta_value, orphan_key, parse_domain_key, profile_key,
+    remote_pack_key, seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
+    validate_nfdv_header, xattr_key,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -113,6 +115,11 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
         | Record::DeleteAcl(_)
         | Record::SetattrAcl(_)
         | Record::CreateWithAcl(_)
+        | Record::SetDomain(_)
+        | Record::EraseRequest(_)
+        | Record::EraseCancel(_)
+        | Record::Erase(_)
+        | Record::EraseProgress(_)
         | Record::RemoteCommit(_)
         | Record::RemoteGc(_) => Vec::new(),
     }
@@ -128,6 +135,17 @@ pub(crate) fn engine_effects(r: &Record) -> Vec<EngineEffect> {
 }
 /// One engine key with its new value (`None` = delete).
 pub(crate) type Kv = (Vec<u8>, Option<Vec<u8>>);
+
+/// The put of a row whose value is sealed under the dataset key, if there is one.
+fn sealed_row(key: Vec<u8>, plain: Vec<u8>, crypto: Option<&DatasetCrypto>) -> Result<Kv> {
+    let value = match crypto {
+        Some(c) => c.with_rng(|rng| {
+            seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &plain, rng)
+        })?,
+        None => plain,
+    };
+    Ok((key, Some(value)))
+}
 
 /// The keys and values (`None` = delete) of one engine effect: one, two for a directory entry
 /// (the `D` key and its `R` cookie-index key), or three when `casefold` maintains `C`.
@@ -152,15 +170,13 @@ pub(crate) fn effect_kvs(
         // Range rebuild/clear handled inside `apply.rs` on the write txn.
         EngineEffect::RebuildCasefoldIndex(_) => Vec::new(),
         EngineEffect::PutDomain(dom, v) => {
-            let key = domain_key(*dom);
-            let val = if let Some(c) = crypto {
-                c.with_rng(|rng| {
-                    seal_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, v, rng)
-                })?
-            } else {
-                v.clone()
-            };
-            vec![(key, Some(val))]
+            vec![sealed_row(domain_key(*dom), v.clone(), crypto)?]
+        }
+        EngineEffect::PutDomainRoot(domain, root) => {
+            vec![sealed_row(domain_root_key(*domain), root.encode(), crypto)?]
+        }
+        EngineEffect::PutEraseJob(job) => {
+            vec![sealed_row(erase_job_key(job.id), job.encode()?, crypto)?]
         }
         EngineEffect::PutAllocLimit(l) => vec![(alloc_key(), Some(encode_limit(*l).to_vec()))],
         EngineEffect::PutCheckpoint(k) => vec![(
@@ -418,6 +434,10 @@ pub(crate) fn record_kvs(
 /// stream of small records grow past the memory it names.
 pub(crate) const PER_RECORD_OVERHEAD: u64 = 2048;
 
+/// Estimated memory of one row of the domain table in the overlay (key, sealed value, B-tree entry).
+/// Counted apart because one ERASE record may put 4 096 of them.
+const PER_DOMAIN_ROW: u64 = 256;
+
 /// What a record with a payload of `payload_len` bytes counts against the pending bound: the
 /// payload, the encoded inode images the overlay copies into its key map, and the overhead.
 pub(crate) fn charged(record: &Record, payload_len: usize) -> u64 {
@@ -429,6 +449,8 @@ pub(crate) fn charged(record: &Record, payload_len: usize) -> u64 {
                 (name.len() as u64).saturating_add(value.len() as u64)
             }
             EngineEffect::PutAcl(_, acl) => acl.encode().map_or(0, |v| v.len() as u64),
+            EngineEffect::PutEraseJob(job) => job.encode().map_or(0, |v| v.len() as u64),
+            EngineEffect::PutDomain(..) => PER_DOMAIN_ROW,
             _ => 0,
         })
         .sum();
@@ -702,6 +724,79 @@ pub(crate) fn get_acl_for_removal<R: ReadTxn>(
         }
         other => other,
     }
+}
+
+/// The plain value of a row that is sealed under the dataset key, if the row exists.
+fn get_sealed_row<R: ReadTxn>(
+    r: &R,
+    key: &[u8],
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<Vec<u8>>> {
+    match (r.get(key)?, crypto) {
+        (Some(raw), Some(c)) => {
+            open_meta_value(c.dataset_subkeys(), c.dataset_id(), key, &raw).map(Some)
+        }
+        (raw, _) => Ok(raw),
+    }
+}
+
+/// The row of `domain` in the domain table `T`.
+pub(crate) fn get_domain<R: ReadTxn>(
+    r: &R,
+    domain: DomainId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<DomainRecord>> {
+    get_sealed_row(r, &domain_key(domain), crypto)?
+        .map(|v| DomainRecord::decode(&v))
+        .transpose()
+}
+
+/// Every row of the domain table, in ascending order of the domain ids. The table is small: a
+/// dataset has at most 4 096 domains (`T-O1`).
+pub(crate) fn get_domains<R: ReadTxn>(
+    r: &R,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Vec<(DomainId, DomainRecord)>> {
+    let (start, end) = domain_range();
+    r.range(as_ref(&start), as_ref(&end), usize::MAX)?
+        .into_iter()
+        .map(|(key, raw)| {
+            let plain = match crypto {
+                Some(c) => open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &raw)?,
+                None => raw,
+            };
+            Ok((parse_domain_key(&key)?, DomainRecord::decode(&plain)?))
+        })
+        .collect()
+}
+
+/// The directory that `domain` was set on (`None` for the domain of the dataset).
+pub(crate) fn get_domain_root<R: ReadTxn>(
+    r: &R,
+    domain: DomainId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<InodeId>> {
+    get_sealed_row(r, &domain_root_key(domain), crypto)?
+        .map(|v| DomainRoot::decode(&v).map(|root| root.inode))
+        .transpose()
+}
+
+/// The erase job `id`.
+pub(crate) fn get_erase_job<R: ReadTxn>(
+    r: &R,
+    id: Lsn,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<EraseJob>> {
+    let job = get_sealed_row(r, &erase_job_key(id), crypto)?
+        .map(|v| EraseJob::decode(&v))
+        .transpose()?;
+    if job.as_ref().is_some_and(|job| job.id != id) {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "erase job holds another id than its key",
+        ));
+    }
+    Ok(job)
 }
 
 /// Opens the sealed name of an engine row with the domain key of the epoch it was sealed in.

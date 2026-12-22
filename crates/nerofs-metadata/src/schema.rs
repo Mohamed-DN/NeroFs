@@ -86,6 +86,10 @@ pub const INCOMPAT_CASEFOLD_INDEX: u64 = 1 << 2;
 /// `incompat` bit 3: the dataset has or had ACL rows `A` (`WP-2.4c`, `TM-PE-07`). It is set in the
 /// transaction that stores the first one, so a binary that would ignore ACLs refuses the dataset.
 pub const INCOMPAT_ACL: u64 = 1 << 3;
+/// `incompat` bit 5: the dataset has or had erase ledger rows `L` (`WP-2.5d`, ADR-0014 D7). It is set
+/// in the transaction that stores the first one: a binary that does not know erase domains would
+/// show erased data as damage. Bit 4 is taken by the quotas of `WP-2.5a`.
+pub const INCOMPAT_ERASE_DOMAINS: u64 = 1 << 5;
 
 /// What this binary understands of the schema stamp (`F`).
 pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
@@ -95,7 +99,8 @@ pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
     known_incompat: INCOMPAT_ENCRYPTED_META
         | INCOMPAT_NAMES_ENCRYPTED
         | INCOMPAT_CASEFOLD_INDEX
-        | INCOMPAT_ACL,
+        | INCOMPAT_ACL
+        | INCOMPAT_ERASE_DOMAINS,
 };
 
 /// Longest entry name in bytes (PC-3).
@@ -1516,11 +1521,13 @@ mod tests {
                 | INCOMPAT_NAMES_ENCRYPTED
                 | INCOMPAT_CASEFOLD_INDEX
                 | INCOMPAT_ACL
+                | INCOMPAT_ERASE_DOMAINS
         );
         assert_eq!(INCOMPAT_ENCRYPTED_META, 1);
         assert_eq!(INCOMPAT_NAMES_ENCRYPTED, 2);
         assert_eq!(INCOMPAT_CASEFOLD_INDEX, 4);
         assert_eq!(INCOMPAT_ACL, 8);
+        assert_eq!(INCOMPAT_ERASE_DOMAINS, 32);
     }
 
     #[test]
