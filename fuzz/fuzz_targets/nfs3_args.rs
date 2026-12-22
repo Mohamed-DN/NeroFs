@@ -199,6 +199,7 @@ fn harness() -> Option<&'static Harness> {
             Vec::new(),
             vec!["z".to_owned()],
             SquashPolicy {
+                all_squash: false,
                 root_squash: true,
                 anon_uid: 65534,
                 anon_gid: 65534,
