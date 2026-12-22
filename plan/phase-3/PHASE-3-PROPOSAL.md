@@ -55,11 +55,11 @@ backup/restore and corrected docs are in PR 5). Sizes are relative (S, M, L), no
 | 3A.1 Dataset options | Config keys and server wiring for object mode, encryption with a key holder, S3 tier, profile | Started | M | Each option works over an NFS mount with restart and kill tests; an unsupported combination fails in `check` |
 | 3A.2 Operator commands | `status`, offline data check, scrub, snapshot, quota, GC, key roll. Local only, no network API | New | M | Every Phase 2 feature can be used without writing Rust; each command has a test on a real dataset |
 | 3A.3 Health and metrics | The Prometheus endpoint left over from step 3.0, on the management zone; a signal when a dataset turns read-only | New | S | A failed journal raises an alert without reading logs |
-| 3A.4 Format promise | Freeze formats after WP-2.5d; one golden dataset per release in CI; a written compatibility policy | New | M | CI opens every golden dataset; an unknown format is refused clearly and never damaged |
+| 3A.4 Format promise | Freeze formats after WP-2.5d; one golden dataset per release in CI; a written compatibility policy. For the iPhone app also a version counter for contents alone in the inode record, a random dataset epoch that every restore renews, and reserved key prefixes | New | M | CI opens every golden dataset; an unknown format is refused clearly and never damaged |
 | 3A.5 Multi-protocol seam | Move the `Dataset` trait out of `nerofs-nfs`; pass protocol, owner and open id through every VFS call; release-by-client; a distinct "locked" error | New | M | No `ProtocolKind::NfsV3` literal remains in `vfs/ops.rs` or `vfs/ext.rs`; NFSv3 behaves as before |
 | 3A.6 Evidence gaps | Fuzz NFS, RPC and MOUNT decoders and run the S3 tests in CI; prove that `gc_sigkill` kills during GC; finish the 24 h pre-auth fuzz run (T-L2) | Started | S | CI shows each; the GC test counts kills that landed inside a GC pass |
 | 3A.7 First beta | Package, guide, backup drill, private vulnerability reporting, a "how durability is tested" page, issue templates | Started | S | A person outside the project installs it, stores data, restarts, backs up and restores using the docs alone |
-| 3A.8 Way back after a failure | **Proposed.** Never start empty beside existing data; one bad dataset does not stop the others; a restore invalidates old file handles; a lost file costs one file; offline check | New | M | Tests of `IMPROVEMENTS-2026-12.md`, section 2, items 1, 2, 3, 5 and 6. Items 1 to 4 come before 3A.7 |
+| 3A.8 Way back after a failure | **Proposed**; item 1 is done (PR 17). Never start empty beside existing data; one bad dataset does not stop the others; a restore invalidates old file handles; a lost file costs one file; offline check | New | M | Tests of `IMPROVEMENTS-2026-12.md`, section 2, items 1, 2, 3, 5 and 6. Items 1 to 4 come before 3A.7 |
 
 Two reasons for 3A.5 now: the read path passes no lock owner and no open id to `check_io` (`vfs/ops.rs`)
 [V], so a stateful client could be blocked by its own lock; and `map_state_conflict` turns every conflict into
@@ -86,6 +86,10 @@ pause in WP-2.6 before 3A.1 exposes object mode.
 
 **Exit:** two Linux clients contend for locks with no lost update; locks survive 200 server kills or are refused
 explicitly; the pynfs result is published with its failures; NFSv3 results are unchanged.
+
+**Beside 3B: the iPhone app** (owner, 2026-12-22, R-3.0-2). After stage 3A, the HTTPS sync interface and the app are built
+beside NFSv4.1 instead of in Phase 6; `IPHONE-PLAN.md` holds the steps. Linux first, then Windows is unchanged. The
+interface has its own listener and shares no lock state with NFSv4.1; it costs 3B some review and lab time.
 
 ## 6. Stage 3C: SMB 3.1.1 on the same files
 
