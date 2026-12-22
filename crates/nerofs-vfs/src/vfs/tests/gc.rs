@@ -29,7 +29,7 @@ use nerofs_metadata::mem::MemEngine;
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::{DEFAULT_GC_GRACE, GcPolicy};
 use nerofs_storage::object::manifest::ExtentKind;
-use nerofs_storage::object::remote::{PutOpts, RemoteFault, RemoteStore, SimRemote};
+use nerofs_storage::object::remote::{self, PutOpts, RemoteFault, RemoteStore, SimRemote};
 use nerofs_storage::object::remote_object::{remote_dataset_prefix, remote_object_key};
 use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
@@ -39,7 +39,7 @@ use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
 use crate::data_object::ObjectData;
 use crate::record::{self, Record};
-use crate::vfs::{Vfs, VfsOptions};
+use crate::vfs::{SetAttr, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 type GcVfs = Vfs<MemEngine, SimDir, ObjectData<SimObject>>;
@@ -100,6 +100,14 @@ impl GcStack {
     }
 
     fn open(&self, crypto: Option<Arc<DatasetCrypto>>) -> Result<OpenedGc, nerofs_core::Error> {
+        self.open_with(Arc::new(self.remote.clone()), crypto)
+    }
+
+    fn open_with(
+        &self,
+        remote: Arc<dyn RemoteStore>,
+        crypto: Option<Arc<DatasetCrypto>>,
+    ) -> Result<OpenedGc, nerofs_core::Error> {
         let tier = LocalTier::open(
             self.pack_backend.clone(),
             self.ds,
@@ -107,12 +115,8 @@ impl GcStack {
             self.target_pack_bytes,
         )?;
         let bridge = Arc::new(
-            RemoteBridge::new(
-                Arc::new(self.remote.clone()),
-                dyn_clock(&self.clock),
-                self.cfg,
-            )
-            .with_remote_lock(Arc::clone(&self.remote_lock)),
+            RemoteBridge::new(remote, dyn_clock(&self.clock), self.cfg)
+                .with_remote_lock(Arc::clone(&self.remote_lock)),
         );
         let data = Arc::new(
             ObjectData::new(tier, self.ds, crypto.clone(), self.policy, 64 << 20)
@@ -1342,4 +1346,111 @@ fn a_full_disk_during_compaction_does_not_stop_the_dataset() {
     assert_eq!(vfs.run_gc(&no_grace()).unwrap().compacted_packs_created, 1);
     assert_eq!(vfs.read(&root(), keep, 0, 1024).unwrap(), vec![1; 1024]);
     assert_eq!(vfs.read(&root(), next, 0, 100).unwrap(), vec![3; 100]);
+}
+
+#[test]
+fn a_paused_upload_goes_on_later() {
+    use nerofs_storage::object::remote_tier::DRAIN_BATCH_PACKS;
+    let stack = GcStack::new(DATASET);
+    let (vfs, bridge, _) = stack.open(None).unwrap();
+    for i in 0..DRAIN_BATCH_PACKS + 3 {
+        file(&vfs, &format!("f{i}"), u8::try_from(i).unwrap(), 100);
+        vfs.checkpoint().unwrap();
+    }
+    let before = vfs.drained_lsn().unwrap();
+    let r = vfs.drain_remote_until(&|| true).unwrap();
+    assert!(!r.complete);
+    assert_eq!((r.packs, r.drained), (DRAIN_BATCH_PACKS, before));
+    let r = vfs.drain_remote_until(&|| true).unwrap();
+    assert!(r.complete && r.drained > before);
+    assert_eq!(r.packs, 3);
+    assert_eq!(
+        bridge.catalog().pack_ids().unwrap().len(),
+        DRAIN_BATCH_PACKS + 3
+    );
+}
+
+/// A store whose range reads wait until they are let go.
+#[derive(Debug)]
+struct SlowStore {
+    inner: SimRemote,
+    gate: std::sync::Barrier,
+}
+
+impl RemoteStore for SlowStore {
+    fn caps(&self) -> remote::RemoteCaps {
+        self.inner.caps()
+    }
+    fn put_object(
+        &self,
+        key: &str,
+        body: &[u8],
+        opts: PutOpts,
+    ) -> nerofs_core::Result<remote::PutReceipt> {
+        self.inner.put_object(key, body, opts)
+    }
+    fn get_range(&self, key: &str, start: u64, len: usize) -> nerofs_core::Result<Vec<u8>> {
+        self.gate.wait();
+        self.gate.wait();
+        self.inner.get_range(key, start, len)
+    }
+    fn get_object(&self, key: &str) -> nerofs_core::Result<Vec<u8>> {
+        self.inner.get_object(key)
+    }
+    fn head_object(&self, key: &str) -> nerofs_core::Result<remote::ObjectMeta> {
+        self.inner.head_object(key)
+    }
+    fn delete_object(&self, key: &str) -> nerofs_core::Result<()> {
+        self.inner.delete_object(key)
+    }
+    fn list_objects(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> nerofs_core::Result<Vec<remote::ObjectMeta>> {
+        self.inner.list_objects(prefix, after, limit)
+    }
+    fn health(&self) -> remote::RemoteHealth {
+        self.inner.health()
+    }
+}
+
+#[test]
+fn writers_do_not_wait_for_a_read_from_the_store() {
+    // Without and with a change of the same file while its old content is on the way.
+    for cut in [false, true] {
+        let stack = GcStack::new(DATASET);
+        let (vfs, _, _) = stack.open(None).unwrap();
+        let lost = file(&vfs, "lost", 1, 1024);
+        vfs.drain_remote().unwrap();
+        vfs.close().unwrap();
+        for pid in stack.pack_backend.list_packs().unwrap() {
+            stack.pack_backend.delete_pack_raw(pid).unwrap();
+        }
+        let store = Arc::new(SlowStore {
+            inner: stack.remote.clone(),
+            gate: std::sync::Barrier::new(2),
+        });
+        let (vfs, _, _) = stack.open_with(store.clone(), None).unwrap();
+        thread::scope(|s| {
+            let read = s.spawn(|| vfs.read(&root(), lost, 0, 1024));
+            store.gate.wait();
+            // This would hang for ever if the read held a lock that writers need.
+            let other = file(&vfs, "other", 2, 1024);
+            if cut {
+                let set = SetAttr {
+                    size: Some(0),
+                    ..SetAttr::default()
+                };
+                vfs.setattr(&root(), lost, set).unwrap();
+            }
+            vfs.checkpoint().unwrap();
+            assert_eq!(vfs.read(&root(), other, 0, 1).unwrap(), [2]);
+            store.gate.wait();
+            assert_eq!(read.join().unwrap().unwrap(), vec![1; 1024]);
+        });
+        let now = vfs.read(&root(), lost, 0, 1024).unwrap();
+        assert_eq!(now.len(), if cut { 0 } else { 1024 });
+    }
 }

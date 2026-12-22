@@ -10,7 +10,7 @@
 
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -21,6 +21,8 @@ use object_store::path::Path as ObjectPath;
 use object_store::{
     Certificate, ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
 };
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc::UnboundedSender;
 
 use super::remote::{
     ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteHealth, RemoteStore, S3Config,
@@ -157,7 +159,7 @@ fn strip_prefix(prefix: &str, full: &str) -> String {
 
 /// Production S3-compatible [`RemoteStore`] owning one private single-threaded tokio runtime.
 pub struct S3RemoteStore {
-    tx: Mutex<Option<SyncSender<Cmd>>>,
+    tx: Mutex<Option<UnboundedSender<Cmd>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     healthy: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
@@ -217,7 +219,7 @@ impl S3RemoteStore {
         let worker_healthy = Arc::clone(&healthy);
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
-        let (tx, rx) = mpsc::sync_channel::<Cmd>(MAX_IN_FLIGHT_REQUESTS);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
 
         let handle = std::thread::Builder::new()
             .name("nerofs-s3-rt".to_owned())
@@ -229,87 +231,27 @@ impl S3RemoteStore {
                     worker_healthy.store(false, Ordering::Release);
                     return;
                 };
+                let worker = Arc::new(Worker {
+                    store,
+                    prefix,
+                    timeout,
+                    healthy: worker_healthy,
+                });
+                // Requests run side by side: a read must not wait for an upload that hangs.
                 rt.block_on(async move {
-                    while let Ok(cmd) = rx.recv() {
+                    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
+                    while let Some(cmd) = rx.recv().await {
+                        let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
+                            break;
+                        };
                         if worker_cancelled.load(Ordering::Acquire) {
                             break;
                         }
-                        match cmd {
-                            Cmd::Put {
-                                key,
-                                body,
-                                opts,
-                                reply,
-                            } => {
-                                let res =
-                                    handle_put(&*store, &prefix, &key, body, opts, timeout).await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                            Cmd::GetRange {
-                                key,
-                                start,
-                                len,
-                                reply,
-                            } => {
-                                let res =
-                                    handle_get_range(&*store, &prefix, &key, start, len, timeout)
-                                        .await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                            Cmd::Get { key, reply } => {
-                                let res = handle_get(&*store, &prefix, &key, timeout).await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                            Cmd::Head { key, reply } => {
-                                let res = handle_head(&*store, &prefix, &key, timeout).await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                            Cmd::Delete { key, reply } => {
-                                let res = handle_delete(&*store, &prefix, &key, timeout).await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                            Cmd::List {
-                                prefix: list_prefix,
-                                after,
-                                limit,
-                                reply,
-                            } => {
-                                let res = handle_list(
-                                    &*store,
-                                    &prefix,
-                                    &list_prefix,
-                                    after.as_deref(),
-                                    limit,
-                                    timeout,
-                                )
-                                .await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                        }
+                        let worker = Arc::clone(&worker);
+                        tokio::spawn(async move {
+                            worker.run(cmd).await;
+                            drop(slot);
+                        });
                     }
                 });
             })
@@ -370,6 +312,73 @@ impl Drop for S3RemoteStore {
         {
             let _ = h.join();
         }
+    }
+}
+
+/// What every request needs.
+struct Worker {
+    store: Arc<dyn ObjectStore>,
+    prefix: String,
+    timeout: Duration,
+    healthy: Arc<AtomicBool>,
+}
+
+impl Worker {
+    async fn run(&self, cmd: Cmd) {
+        let (store, prefix, timeout) = (&*self.store, self.prefix.as_str(), self.timeout);
+        match cmd {
+            Cmd::Put {
+                key,
+                body,
+                opts,
+                reply,
+            } => self.answer(
+                &reply,
+                handle_put(store, prefix, &key, body, opts, timeout).await,
+            ),
+            Cmd::GetRange {
+                key,
+                start,
+                len,
+                reply,
+            } => self.answer(
+                &reply,
+                handle_get_range(store, prefix, &key, start, len, timeout).await,
+            ),
+            Cmd::Get { key, reply } => {
+                self.answer(&reply, handle_get(store, prefix, &key, timeout).await);
+            }
+            Cmd::Head { key, reply } => {
+                self.answer(&reply, handle_head(store, prefix, &key, timeout).await);
+            }
+            Cmd::Delete { key, reply } => {
+                self.answer(&reply, handle_delete(store, prefix, &key, timeout).await);
+            }
+            Cmd::List {
+                prefix: list_prefix,
+                after,
+                limit,
+                reply,
+            } => self.answer(
+                &reply,
+                handle_list(
+                    store,
+                    prefix,
+                    &list_prefix,
+                    after.as_deref(),
+                    limit,
+                    timeout,
+                )
+                .await,
+            ),
+        }
+    }
+
+    fn answer<T>(&self, reply: &mpsc::SyncSender<Result<T>>, res: Result<T>) {
+        let offline = matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable);
+        self.healthy.store(!offline, Ordering::Release);
+        // The caller may have given up.
+        let _ = reply.send(res);
     }
 }
 
@@ -603,5 +612,76 @@ impl RemoteStore for S3RemoteStore {
         } else {
             RemoteHealth::Unavailable
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    use super::super::remote::RemoteSecret;
+    use super::*;
+
+    /// A store that never answers an upload and answers every range read with four bytes.
+    fn store_with_hanging_uploads() -> (String, mpsc::Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, uploads) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (stream, seen) = (stream.unwrap(), seen.clone());
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(&stream);
+                    let mut request = String::new();
+                    lines.read_line(&mut request).unwrap();
+                    if request.starts_with("PUT") {
+                        seen.send(()).unwrap();
+                        // Keeps the connection open without an answer.
+                        std::io::copy(&mut lines, &mut std::io::sink()).ok();
+                        return;
+                    }
+                    let mut line = String::new();
+                    while lines.read_line(&mut line).unwrap() > 2 {
+                        line.clear();
+                    }
+                    (&stream)
+                        .write_all(
+                            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\
+                              Content-Range: bytes 0-3/8\r\nETag: \"e\"\r\n\
+                              Last-Modified: Tue, 22 Dec 2026 10:00:00 GMT\r\n\
+                              Connection: close\r\n\r\ndata",
+                        )
+                        .unwrap();
+                });
+            }
+        });
+        (url, uploads)
+    }
+
+    #[test]
+    fn a_read_does_not_wait_for_an_upload_that_hangs() {
+        let (endpoint, uploads) = store_with_hanging_uploads();
+        let store = S3RemoteStore::open(&S3Config {
+            endpoint,
+            bucket: "b".to_owned(),
+            region: "us-east-1".to_owned(),
+            prefix: String::new(),
+            access_key_id: RemoteSecret::new("id"),
+            secret_access_key: RemoteSecret::new("test"),
+            session_token: None,
+            allow_insecure_http_lab: true,
+            force_path_style: true,
+            request_timeout: Duration::from_secs(600),
+            ca_pem: None,
+        })
+        .unwrap();
+        let _upload = store
+            .put_object_async("k", b"12345678", PutOpts::default())
+            .unwrap();
+        uploads.recv().unwrap();
+        assert_eq!(store.get_range("k", 0, 4).unwrap(), b"data");
+        // Dropping the store does not wait for the upload either.
+        drop(store);
     }
 }

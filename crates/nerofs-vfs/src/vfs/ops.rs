@@ -1133,6 +1133,40 @@ where
         if n == 0 {
             return Ok(Vec::new());
         }
+        if self.inner.data.supports_remote_durable() && ov.data_of(ino).is_none() {
+            // The data may have to come from the remote store, and writers must not wait for it.
+            // Everything acknowledged for this file is in the data store already, which answers
+            // from one state of the file. If that state is newer than `inode` and does not fit it
+            // (the file was cut or removed meanwhile), the read is done again under the lock.
+            drop(v);
+            drop(ov);
+            match self.inner.data.read_at(ino, offset, n) {
+                Ok(bytes) if bytes.len() == n => return Ok(bytes),
+                Err(e) if e.kind() == ErrorKind::Unavailable => return Err(e),
+                _ => {}
+            }
+            return self.read_locked(ino, offset, len);
+        }
+        rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n)
+    }
+
+    /// The bytes of a file whose access was checked, read while nothing can change.
+    fn read_locked(&self, ino: InodeId, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let ov = self.overlay_read()?;
+        let size = {
+            let v = View {
+                overlay: &ov,
+                snap: self.inner.engine.read()?,
+            };
+            let crypto = self.inner.crypto.as_deref();
+            get_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?.size
+        };
+        let n = usize::try_from(size.saturating_sub(offset))
+            .unwrap_or(usize::MAX)
+            .min(len);
+        if n == 0 {
+            return Ok(Vec::new());
+        }
         rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n)
     }
 
