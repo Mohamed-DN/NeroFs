@@ -143,5 +143,20 @@ the commit that adds this section. That commit was checked by its author only: f
 | N5 | After a write in doubt, `unused_keys` could miss a key | It reopens the store first |
 | N6 | The rule that an erase is recursive is in ADR-0014 D1, not D6 | Corrected |
 
-Not reviewed or tested yet: the VFS on the real key store file and on OpenBao, and crashes inside
+### Third look
+
+The same reviewer checked `c42e48d` and the merge of `main`, `7bad99f`. Verdict: **approve**, N1 to N6 resolved, nothing of
+either side lost in the merge. Three Minor notes: the errors of `unused_keys` were not all documented (fixed); no test
+with the real key store for a key whose *creation* was in doubt (open, step 9); a caller that polls `unused_keys` without a
+pause slows down writers (to limit when the server offers that call).
+
+## Part B, step 7 (key roll, receipt)
+
+**Not reviewed yet.** It is planned together with step 8. Checks by the author, in a cloud container and not on the lab VM:
+`cargo test --workspace` 1051 passed, 0 failed, 1 ignored. 23 mutants by hand: 22 killed. The survivor asks whether *any*
+instead of *all* domains of an erase are destroyed; after a roll the key store gives the same answer for all of them.
+`crates/nerofs-server/tests/erase.rs` runs an erase on real files with the real key store: a full copy from
+before the erase opens the data until the roll and not after it.
+
+Not reviewed or tested yet: OpenBao, and crashes inside
 `set_directory_domain` and `delete_unused_key`. They belong to step 9 of the brief.

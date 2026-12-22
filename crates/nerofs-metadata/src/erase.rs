@@ -33,6 +33,37 @@ pub const DEFAULT_ERASE_DELAY_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
 pub const MAX_ROLL_WINDOW_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
 /// Version of the residual table (ADR-0014 D9) that receipts written by this binary refer to.
 pub const RESIDUAL_TABLE_VERSION: u8 = 1;
+
+/// What an erase never removes, as receipts of the given version state it (ADR-0014 D9).
+///
+/// # Errors
+///
+/// [`ErrorKind::UnsupportedFormat`] for a version that this binary does not know.
+pub fn residual_table(version: u8) -> Result<&'static str> {
+    match version {
+        RESIDUAL_TABLE_VERSION => Ok(RESIDUALS_1),
+        _ => Err(Error::new(
+            ErrorKind::UnsupportedFormat,
+            "the receipt refers to a residual table that this version does not know",
+        )),
+    }
+}
+
+const RESIDUALS_1: &str = "\
+1. Metadata remnants and backups: sizes, times, modes, owners, link counts and ACLs.
+2. Local and remote tiers: number, length and place of the encrypted chunks, domain id, key epoch, object times.
+3. Metadata: the shape of the tree, and name lengths rounded up to 32 bytes.
+4. Parent directory: the name of the erased directory itself.
+5. Flash, old object versions, locked objects, backups: the encrypted bytes, which no key opens any more.
+6. Clients: caches, offline files and copies that users made, in plain.
+7. Server: process memory, swap, hibernation images and core dumps may hold plain data and keys.
+8. Page cache of the operating system: encrypted data only.
+9. Logs, traces and records that were exported before the erase.
+10. Key holder: its own backups and its deletion delay. That it destroys what it confirms is assumed.
+11. Replicas: none exist in this version.
+12. Before the erase, physical space figures could hint at equal content inside the domain.
+";
+
 /// Longest key holder kind in a receipt, in bytes.
 pub const MAX_HOLDER_KIND_LEN: usize = 64;
 /// Longest key holder detail in a receipt, in bytes.

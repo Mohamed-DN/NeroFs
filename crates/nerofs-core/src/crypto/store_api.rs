@@ -152,11 +152,14 @@ pub trait DomainKeyStore: Send {
     /// [`crate::ErrorKind::Corrupt`] if the store was replaced meanwhile. Holder and I/O errors; the store then still refuses changes.
     fn reopen(&mut self) -> Result<()>;
 
+    /// Whether a copy of the store is saved elsewhere before a roll makes the older ones useless.
+    fn saves_copies(&self) -> bool;
+
     /// Asks the holder again for the confirmations that are missing.
     ///
     /// # Errors
     ///
-    /// Holder errors, after the confirmations that did arrive were recorded.
+    /// Errors while saving a copy (see [`Self::saves_copies`]), before anything is destroyed. Holder errors, after the confirmations that did arrive were recorded.
     fn retry_destroy(&mut self) -> Result<HolderAnswer>;
 
     /// Destroys the wrapping epochs of interrupted rolls. The caller states that this store is the

@@ -29,6 +29,14 @@ struct State {
     current: WekEpoch,
     /// Earlier wrapping epochs that the holder has not confirmed as destroyed.
     outstanding: BTreeSet<WekEpoch>,
+    /// Epochs of rolls that ended before the store had them as its current one.
+    interrupted: BTreeSet<WekEpoch>,
+    /// The highest epoch that was ever used.
+    last: WekEpoch,
+    rolls: u32,
+    asked: u32,
+    holder: Holder,
+    saves_copies: bool,
     rng: SeededRng,
     fault: Option<Fault>,
     needs_reopen: bool,
@@ -43,6 +51,19 @@ pub(super) enum Fault {
     Refused,
     /// The keys are gone, but the caller cannot know. The store refuses changes until it is reopened.
     InDoubt,
+}
+
+/// What the key holder can do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Holder {
+    /// Destroys and confirms.
+    Confirms,
+    /// Destroys, but can never confirm it.
+    CannotConfirm,
+    /// Creates keys, but does not destroy any at the moment.
+    KeepsOldKeys,
+    /// Fails before a roll takes effect.
+    Down,
 }
 
 /// Handle to the simulated store; clones share it.
@@ -60,6 +81,12 @@ impl SimKeys {
             tombstones: BTreeMap::new(),
             current: WekEpoch::new(1),
             outstanding: BTreeSet::new(),
+            interrupted: BTreeSet::new(),
+            last: WekEpoch::new(1),
+            rolls: 0,
+            asked: 0,
+            holder: Holder::Confirms,
+            saves_copies: true,
             rng,
             fault: None,
             needs_reopen: false,
@@ -74,6 +101,29 @@ impl SimKeys {
 
     pub(super) fn fail_next_delete(&self, fault: Fault) {
         self.state().fault = Some(fault);
+    }
+
+    pub(super) fn set_holder(&self, holder: Holder) {
+        self.state().holder = holder;
+    }
+
+    pub(super) fn save_no_copies(&self) {
+        self.state().saves_copies = false;
+    }
+
+    /// How many rolls were tried.
+    pub(super) fn rolls(&self) -> u32 {
+        self.state().rolls
+    }
+
+    /// How often the holder was asked to destroy old keys.
+    pub(super) fn asked(&self) -> u32 {
+        self.state().asked
+    }
+
+    /// Refuses changes until the store is reopened, as after a write in doubt.
+    pub(super) fn doubt(&self) {
+        self.state().needs_reopen = true;
     }
 
     /// Runs `check` whenever keys are about to be deleted.
@@ -201,7 +251,11 @@ impl DomainKeyStore for SimKeys {
         match s.tombstones.get(&domain) {
             _ if s.live.contains_key(&domain) => DomainKeyStatus::Live,
             None => DomainKeyStatus::Unknown,
-            Some(t) if t.wek_epoch < s.current && s.outstanding.is_empty() => {
+            Some(t)
+                if t.wek_epoch < s.current
+                    && s.outstanding.is_empty()
+                    && s.interrupted.is_empty() =>
+            {
                 DomainKeyStatus::Destroyed
             }
             Some(_) => DomainKeyStatus::KeysDeleted,
@@ -213,18 +267,35 @@ impl DomainKeyStore for SimKeys {
     }
 
     fn can_confirm_destroy(&self) -> bool {
-        true
+        self.state().holder != Holder::CannotConfirm
+    }
+
+    fn saves_copies(&self) -> bool {
+        self.state().saves_copies
     }
 
     fn roll(&mut self) -> Result<KeyRoll> {
-        let old_epoch = self.state().current;
-        let new_epoch = WekEpoch::new(old_epoch.get() + 1);
-        {
+        let (old_epoch, new_epoch) = {
             let mut s = self.state();
+            if s.needs_reopen {
+                return Err(Error::new(ErrorKind::Io, "key store refuses changes"));
+            }
+            s.rolls += 1;
+            let (old_epoch, new_epoch) = (s.current, WekEpoch::new(s.last.get() + 1));
+            s.last = new_epoch;
+            if s.holder == Holder::Down {
+                s.interrupted.insert(new_epoch);
+                return Err(Error::new(ErrorKind::Unavailable, "holder is down"));
+            }
             s.outstanding.insert(old_epoch);
             s.current = new_epoch;
-        }
-        let answer = self.retry_destroy()?;
+            (old_epoch, new_epoch)
+        };
+        // A failure here is not one of the roll.
+        let answer = self.retry_destroy().unwrap_or_else(|e| HolderAnswer {
+            holder_kind: "sim".to_owned(),
+            detail: e.message().to_owned(),
+        });
         Ok(KeyRoll {
             old_epoch,
             new_epoch,
@@ -233,7 +304,7 @@ impl DomainKeyStore for SimKeys {
     }
 
     fn interrupted_epochs(&self) -> Vec<WekEpoch> {
-        Vec::new()
+        self.state().interrupted.iter().copied().collect()
     }
 
     fn needs_reopen(&self) -> bool {
@@ -246,14 +317,27 @@ impl DomainKeyStore for SimKeys {
     }
 
     fn retry_destroy(&mut self) -> Result<HolderAnswer> {
-        self.state().outstanding.clear();
+        let mut s = self.state();
+        s.asked += 1;
+        let detail = match s.holder {
+            Holder::Confirms => {
+                s.outstanding.clear();
+                "destroyed"
+            }
+            Holder::CannotConfirm => "deleted, unconfirmed",
+            Holder::KeepsOldKeys | Holder::Down => {
+                return Err(Error::new(ErrorKind::Unavailable, "holder keeps old keys"));
+            }
+        };
         Ok(HolderAnswer {
             holder_kind: "sim".to_owned(),
-            detail: "destroyed".to_owned(),
+            detail: detail.to_owned(),
         })
     }
 
     fn confirm_live(&mut self) -> Result<HolderAnswer> {
-        self.retry_destroy()
+        let answer = self.retry_destroy()?;
+        self.state().interrupted.clear();
+        Ok(answer)
     }
 }

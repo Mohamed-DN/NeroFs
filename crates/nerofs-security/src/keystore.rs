@@ -502,7 +502,7 @@ impl FlatKeyStore {
     }
 
     /// Whether an epoch before the current one is not confirmed destroyed.
-    fn has_outstanding_epoch(&self) -> bool {
+    pub(crate) fn has_outstanding_epoch(&self) -> bool {
         !self.state.retired.is_empty() || self.passed_interrupted().next().is_some()
     }
 
@@ -677,6 +677,33 @@ impl FlatKeyStore {
     ///   the store must be reopened. A failure to destroy old epochs is not an error here; see
     ///   [`RollOutcome::destruction`].
     pub fn roll_wek(&mut self, holder: &dyn KeyHolder, rng: &mut dyn Rng) -> Result<RollOutcome> {
+        let (old_epoch, new_epoch) = self.replace_wek(holder, rng)?;
+        // The roll stands whatever happens here, so a failure is part of the outcome.
+        let destruction = self.destroy_retired_weks(holder);
+        Ok(RollOutcome {
+            old_epoch,
+            new_epoch,
+            rewrapped_keys: 1 + self.state.domains.len(),
+            erased_domains: Vec::new(),
+            all_destroyed: !self.has_outstanding_epoch(),
+            destruction,
+        })
+    }
+
+    /// The first half of [`Self::roll_wek`]: every key moves to a new epoch, and the old one is retired
+    /// but not destroyed. Returns the old and the new epoch.
+    ///
+    /// Until [`Self::destroy_retired_weks`], older copies of this store still work, so this is the time
+    /// to save a new one ([`Self::encode_snapshot`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::roll_wek`].
+    pub fn replace_wek(
+        &mut self,
+        holder: &dyn KeyHolder,
+        rng: &mut dyn Rng,
+    ) -> Result<(WekEpoch, WekEpoch)> {
         self.check_usable()?;
         // Without a holder that confirms, no call could ever bring the number down again.
         if holder.capabilities().can_confirm_destroy
@@ -743,20 +770,9 @@ impl FlatKeyStore {
         next.current_epoch = new_epoch;
         next.interrupted.remove(&new_epoch);
         next.retired.insert(old_epoch);
-        let rewrapped_keys = 1 + next.domains.len();
+        // Only after this may the old epoch go, with any left over from earlier interrupted rolls.
         self.commit(next)?;
-
-        // 5. Only now may the old epoch go, with any left over from earlier interrupted rolls. The
-        // roll stands whatever happens here, so a failure is part of the outcome.
-        let destruction = self.destroy_retired_weks(holder);
-        Ok(RollOutcome {
-            old_epoch,
-            new_epoch,
-            rewrapped_keys,
-            erased_domains: Vec::new(),
-            all_destroyed: !self.has_outstanding_epoch(),
-            destruction,
-        })
+        Ok((old_epoch, new_epoch))
     }
 
     /// The state with every key wrapped under `new_epoch`.

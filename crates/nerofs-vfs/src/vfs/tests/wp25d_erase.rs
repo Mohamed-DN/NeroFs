@@ -512,7 +512,12 @@ fn keys_are_deleted_after_a_checkpoint_past_the_seal() {
         assert!(dead.iter().all(|d| d.erase_lsn == job.seal_lsn));
         assert!(held.upgrade().is_none(), "the key is still in memory");
         assert_out_of_reach(&v, &t);
-        assert_eq!(v.advance_erases().unwrap(), EraseProgress::default());
+        // Only the roll is left, and it may wait for others.
+        let rest = EraseProgress {
+            next_at_ns: Some(job.keys_deleted_at_ns + 24 * 3_600_000_000_000),
+            ..EraseProgress::default()
+        };
+        assert_eq!(v.advance_erases().unwrap(), rest);
 
         match crash {
             None => v.close().unwrap(),

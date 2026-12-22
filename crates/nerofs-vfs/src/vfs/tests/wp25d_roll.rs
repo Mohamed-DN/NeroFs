@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! WP-2.5d tests: the roll of the wrapping key after an erase, its retries, and the receipt
+//! (brief §5.2, §5.6).
+
+use std::time::Duration;
+
+use nerofs_core::ErrorKind;
+use nerofs_core::crypto::DomainKeyStore;
+use nerofs_core::id::{DomainId, InodeId, Lsn, WekEpoch};
+use nerofs_core::rand::SeededRng;
+use nerofs_metadata::erase::{EraseJob, EraseState};
+use nerofs_metadata::schema::DomainState;
+
+use super::object::ObjVfs;
+use super::sim_keys::Holder;
+use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file};
+use crate::vfs::{EraseGap, EraseOptions};
+
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn setup(seed: u64, window: Duration) -> Setup {
+    Setup {
+        window,
+        ..Setup::new(seed)
+    }
+}
+
+/// A new protected directory whose erase is requested without delay.
+fn erased(v: &ObjVfs, name: &[u8]) -> (DomainId, Lsn) {
+    let dir = mkdir(v, InodeId::ROOT, name);
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    put_file(v, dir, b"f", b"secret");
+    let now = EraseOptions {
+        delay: Duration::ZERO,
+    };
+    (domain, v.request_erase(&admin(), domain, now).unwrap().id)
+}
+
+fn job(v: &ObjVfs, id: Lsn) -> EraseJob {
+    let all = v.list_erases().unwrap();
+    all.into_iter().find(|j| j.id == id).unwrap()
+}
+
+fn gaps(v: &ObjVfs, id: Lsn) -> Vec<EraseGap> {
+    v.erase_receipt(id).unwrap().gaps
+}
+
+fn epochs(job: &EraseJob) -> (u64, u64) {
+    (job.old_wek.get(), job.new_wek.get())
+}
+
+/// Without a window everything happens in one call, and the result survives a crash.
+#[test]
+fn an_erase_ends_with_the_old_wrapping_key() {
+    for power in [false, true] {
+        let mut s = setup(0x25D_0401, Duration::ZERO);
+        let v = s.open();
+        let (domain, id) = erased(&v, b"d");
+        let progress = v.advance_erases().unwrap();
+        assert_eq!((progress.failed.len(), progress.next_at_ns), (0, None));
+        assert_eq!(progress.moved, [job(&v, id)]);
+        let done = &progress.moved[0];
+        assert_eq!(done.state, EraseState::Destroyed);
+        assert_eq!(epochs(done), (1, 2));
+        assert_eq!(
+            (done.holder_kind.as_str(), done.holder_detail.as_str()),
+            ("sim", "destroyed")
+        );
+        assert!(done.destroyed_at_ns >= done.keys_deleted_at_ns);
+        assert_eq!(gaps(&v, id), [EraseGap::NotPurged]);
+        drop(v);
+        s.s.crash(power, &mut SeededRng::new(1));
+
+        let v = s.open();
+        assert_eq!(v.list_erases().unwrap(), progress.moved);
+        let info = v.list_domains().unwrap();
+        let info = info.iter().find(|d| d.id == domain).unwrap();
+        assert_eq!(info.state, DomainState::Destroyed);
+        // Nothing is left to do, and no roll is wasted.
+        assert!(v.advance_erases().unwrap().moved.is_empty());
+        assert_eq!(s.keys.rolls(), 1);
+        v.close().unwrap();
+    }
+}
+
+/// The first erase of a window decides when the roll is due, and it serves all of them.
+#[test]
+fn one_roll_serves_every_erase_of_the_window() {
+    let s = setup(0x25D_0402, 2 * HOUR);
+    let v = s.open();
+    let (_, first) = erased(&v, b"a");
+    let progress = v.advance_erases().unwrap();
+    let due = job(&v, first).keys_deleted_at_ns + 2 * 3_600_000_000_000;
+    assert_eq!(progress.next_at_ns, Some(due));
+    assert_eq!(progress.moved[0].state, EraseState::KeysDeleted);
+    assert_eq!(gaps(&v, first)[0], EraseGap::WrappingKeyInUse);
+
+    s.s.clock.advance(HOUR);
+    let (_, second) = erased(&v, b"b");
+    assert_eq!(v.advance_erases().unwrap().next_at_ns, Some(due));
+    assert_eq!(s.keys.rolls(), 0);
+
+    s.s.clock.advance(HOUR);
+    let progress = v.advance_erases().unwrap();
+    assert_eq!((progress.moved.len(), progress.next_at_ns), (2, None));
+    assert_eq!(s.keys.rolls(), 1);
+    for id in [first, second] {
+        assert_eq!(job(&v, id).state, EraseState::Destroyed);
+        assert_eq!(epochs(&job(&v, id)), (1, 2));
+    }
+    v.close().unwrap();
+}
+
+/// Longer windows than the format of the receipt promises are cut.
+#[test]
+fn the_window_is_a_day_at_most() {
+    let s = setup(0x25D_0403, 100 * HOUR);
+    let v = s.open();
+    let (_, id) = erased(&v, b"a");
+    let progress = v.advance_erases().unwrap();
+    let due = job(&v, id).keys_deleted_at_ns + 24 * 3_600_000_000_000;
+    assert_eq!(progress.next_at_ns, Some(due));
+    v.close().unwrap();
+}
+
+/// A crash after the roll and before its record: the next call records it and does not roll again.
+#[test]
+fn a_roll_without_a_record_is_found() {
+    let mut s = setup(0x25D_0404, 24 * HOUR);
+    let v = s.open();
+    let (_, id) = erased(&v, b"a");
+    v.advance_erases().unwrap();
+    s.keys.clone().roll().unwrap();
+    drop(v);
+    s.s.crash(true, &mut SeededRng::new(2));
+
+    let v = s.open();
+    assert_eq!(job(&v, id).state, EraseState::KeysDeleted);
+    let progress = v.advance_erases().unwrap();
+    assert_eq!(progress.moved.len(), 1);
+    assert_eq!(job(&v, id).state, EraseState::Destroyed);
+    assert_eq!(epochs(&job(&v, id)), (1, 2));
+    assert_eq!(s.keys.rolls(), 1);
+    v.close().unwrap();
+}
+
+/// The roll counts, but as long as the holder keeps the old key nothing is claimed. The question is
+/// asked again less and less often, without another roll.
+#[test]
+fn an_unconfirmed_destruction_is_asked_again() {
+    let s = setup(0x25D_0405, Duration::ZERO);
+    let v = s.open();
+    s.keys.set_holder(Holder::KeepsOldKeys);
+    let (_, id) = erased(&v, b"a");
+    let mut pause = MINUTE;
+    for round in 0..14 {
+        let progress = v.advance_erases().unwrap();
+        assert_eq!(progress.failed.len(), 1, "round {round}");
+        assert_eq!(progress.failed[0].id, id);
+        assert_eq!(progress.failed[0].kind, ErrorKind::Unavailable);
+        assert_eq!(progress.failed[0].message, "holder keeps old keys");
+        assert_eq!(progress.moved.len(), usize::from(round == 0));
+        assert_eq!(job(&v, id).state, EraseState::KeysDeleted);
+        assert_eq!(epochs(&job(&v, id)), (1, 2));
+        assert_eq!(
+            gaps(&v, id),
+            [EraseGap::NotConfirmed, EraseGap::NotPurged],
+            "round {round}"
+        );
+        let next = progress.next_at_ns.unwrap();
+        // Too early: nobody is asked, and the time of the next try stays.
+        s.s.clock
+            .advance(pause.checked_sub(Duration::from_nanos(1)).unwrap());
+        let early = v.advance_erases().unwrap();
+        assert_eq!((early.moved.len(), early.failed.len()), (0, 0));
+        assert_eq!(early.next_at_ns, Some(next), "round {round}");
+        s.s.clock.advance(Duration::from_nanos(1));
+        pause = (2 * pause).min(24 * HOUR);
+    }
+    assert_eq!(pause, 24 * HOUR);
+    assert_eq!(s.keys.rolls(), 1);
+
+    s.keys.set_holder(Holder::Confirms);
+    let progress = v.advance_erases().unwrap();
+    assert_eq!((progress.failed.len(), progress.next_at_ns), (0, None));
+    let done = job(&v, id);
+    assert_eq!(done.state, EraseState::Destroyed);
+    assert_eq!(done.holder_detail, "destroyed");
+    // A later failure starts with a short pause again.
+    s.keys.set_holder(Holder::KeepsOldKeys);
+    erased(&v, b"b");
+    let failed_at = v.advance_erases().unwrap().next_at_ns.unwrap();
+    s.s.clock.advance(MINUTE);
+    assert_eq!(failed_at, s.now_ns());
+    v.close().unwrap();
+}
+
+/// Rolls that ended half way leave epochs that only the administrator can clear.
+#[test]
+fn interrupted_rolls_wait_for_the_administrator() {
+    let s = setup(0x25D_0406, Duration::ZERO);
+    let v = s.open();
+    s.keys.set_holder(Holder::Down);
+    let (_, id) = erased(&v, b"a");
+    let progress = v.advance_erases().unwrap();
+    assert_eq!(progress.failed[0].message, "holder is down");
+    assert_eq!(progress.moved[0].state, EraseState::KeysDeleted);
+    assert_eq!(epochs(&job(&v, id)), (0, 0));
+    assert_eq!(gaps(&v, id)[0], EraseGap::WrappingKeyInUse);
+
+    // The holder is back, but its answer is not enough.
+    s.keys.set_holder(Holder::Confirms);
+    s.s.clock.advance(MINUTE);
+    let progress = v.advance_erases().unwrap();
+    assert_eq!(progress.failed.len(), 1);
+    assert_eq!(epochs(&job(&v, id)), (1, 3));
+    assert_eq!(job(&v, id).state, EraseState::KeysDeleted);
+    let open = EraseGap::InterruptedRolls(vec![WekEpoch::new(2)]);
+    assert_eq!(gaps(&v, id)[0], open);
+
+    // The administrator doesn't have to wait for the pause.
+    let progress = v.confirm_live_key_store(&admin()).unwrap();
+    assert_eq!((progress.moved.len(), progress.failed.len()), (1, 0));
+    assert_eq!(job(&v, id).state, EraseState::Destroyed);
+    assert_eq!(s.keys.rolls(), 2);
+    v.close().unwrap();
+}
+
+/// With a holder that can never confirm, the erase ends after the roll and says so.
+#[test]
+fn a_holder_that_cannot_confirm_ends_the_erase_unproven() {
+    let s = setup(0x25D_0407, Duration::ZERO);
+    let v = s.open();
+    s.keys.set_holder(Holder::CannotConfirm);
+    s.keys.save_no_copies();
+    let (_, id) = erased(&v, b"a");
+    let progress = v.advance_erases().unwrap();
+    assert_eq!((progress.failed.len(), progress.next_at_ns), (0, None));
+    assert_eq!(job(&v, id).state, EraseState::KeysDeleted);
+    assert_eq!(
+        gaps(&v, id),
+        [
+            EraseGap::HolderCannotConfirm,
+            EraseGap::NotPurged,
+            EraseGap::KeyStoreNotCopied
+        ]
+    );
+    let again = v.advance_erases().unwrap();
+    assert!(again.moved.is_empty() && again.failed.is_empty());
+    assert_eq!((s.keys.rolls(), s.keys.asked()), (1, 1));
+    v.close().unwrap();
+}
+
+/// Keys that came back with an older key store are deleted under the epoch of that store, so the roll
+/// of the first deletion proves nothing about them.
+#[test]
+fn a_key_deleted_again_needs_another_roll() {
+    for holder in [Holder::Confirms, Holder::CannotConfirm] {
+        let mut s = setup(0x25D_0408, Duration::ZERO);
+        let v = s.open();
+        s.keys.set_holder(Holder::KeepsOldKeys);
+        let (domain, id) = erased(&v, b"a");
+        let (_, other) = erased(&v, b"b");
+        v.advance_erases().unwrap();
+        v.close().unwrap();
+        s.keys.undo_delete(domain);
+        s.restored = true;
+        s.keys.set_holder(holder);
+
+        let v = s.open();
+        assert_eq!(gaps(&v, id)[0], EraseGap::WrappingKeyInUse);
+        assert_ne!(gaps(&v, other)[0], EraseGap::WrappingKeyInUse);
+        assert!(v.advance_erases().unwrap().failed.is_empty());
+        assert_eq!(s.keys.rolls(), 2);
+        assert_ne!(gaps(&v, id)[0], EraseGap::WrappingKeyInUse);
+        let end = match holder {
+            Holder::Confirms => EraseState::Destroyed,
+            _ => EraseState::KeysDeleted,
+        };
+        assert_eq!([job(&v, id).state, job(&v, other).state], [end; 2]);
+        v.close().unwrap();
+    }
+}
+
+/// If only a nested domain came back, the erase is served when the last of its keys is, and the record
+/// starts at the first.
+#[test]
+fn the_last_deleted_key_decides_whether_a_roll_is_due() {
+    let mut s = setup(0x25D_040A, 24 * HOUR);
+    let v = s.open();
+    let dir = mkdir(&v, InodeId::ROOT, b"d");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    let inner = mkdir(&v, dir, b"inner");
+    let nested = v.set_directory_domain(&admin(), inner).unwrap();
+    let now = EraseOptions {
+        delay: Duration::ZERO,
+    };
+    let id = v.request_erase(&admin(), domain, now).unwrap().id;
+    v.advance_erases().unwrap();
+    v.close().unwrap();
+    s.keys.clone().roll().unwrap();
+    s.keys.undo_delete(nested);
+    s.restored = true;
+
+    let v = s.open();
+    assert_eq!(gaps(&v, id)[0], EraseGap::WrappingKeyInUse);
+    s.s.clock.advance(24 * HOUR);
+    v.advance_erases().unwrap();
+    assert_eq!(s.keys.rolls(), 2);
+    assert_eq!(epochs(&job(&v, id)), (1, 3));
+    assert_eq!(job(&v, id).state, EraseState::Destroyed);
+    v.close().unwrap();
+}
+
+/// A key store in doubt is reopened before the roll.
+#[test]
+fn a_roll_reopens_a_key_store_in_doubt() {
+    let s = setup(0x25D_040B, HOUR);
+    let v = s.open();
+    let (_, id) = erased(&v, b"a");
+    v.advance_erases().unwrap();
+    s.keys.doubt();
+    s.s.clock.advance(HOUR);
+    assert_eq!(v.advance_erases().unwrap().failed, []);
+    assert_eq!(job(&v, id).state, EraseState::Destroyed);
+    v.close().unwrap();
+}
+
+/// The receipt leads with what is missing, at every step, and holds the whole table of what stays.
+#[test]
+fn the_receipt_never_claims_too_much() {
+    let s = setup(0x25D_0409, 24 * HOUR);
+    let v = s.open();
+    assert_eq!(kind(v.erase_receipt(Lsn::new(999))), ErrorKind::NotFound);
+    let (domain, id) = erased(&v, b"very private name");
+    assert_eq!(gaps(&v, id), [EraseGap::NotSealed]);
+    v.seal_erase(id).unwrap().unwrap();
+    assert_eq!(gaps(&v, id), [EraseGap::KeysNotDeleted]);
+    v.advance_erases().unwrap();
+    let use_ = [
+        EraseGap::WrappingKeyInUse,
+        EraseGap::NotConfirmed,
+        EraseGap::NotPurged,
+    ];
+    assert_eq!(gaps(&v, id), use_);
+    let text = v.erase_receipt(id).unwrap().to_string();
+    let at = |what: &str| text.find(what).unwrap();
+    assert!(at("KeysDeleted") < at("Open: older copies"));
+    assert!(at("Open: older copies") < at("Time requested"));
+    assert!(at("Time keys deleted") < at("Never removed (table 1)"));
+    assert!(text.contains(&domain.to_string()));
+    assert!((1..=12).all(|n| text.contains(&format!("\n{n}. "))));
+    assert!(!text.contains("Time destroyed") && !text.contains("private"));
+    s.s.clock.advance(24 * HOUR);
+    v.advance_erases().unwrap();
+    let text = v.erase_receipt(id).unwrap().to_string();
+    assert!(text.contains("Time destroyed") && text.contains("epoch 1 to 2"));
+
+    let (_, gone) = erased(&v, b"b");
+    v.cancel_erase(&admin(), gone).unwrap();
+    assert_eq!(gaps(&v, gone), []);
+    v.close().unwrap();
+}

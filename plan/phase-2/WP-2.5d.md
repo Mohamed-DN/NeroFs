@@ -6,9 +6,9 @@
 - Depends on: 2.2b (GC), 2.4c (ACLs), 2.5a (quotas), 2.5b (scrub), 2.5c (snapshots). Merges last of these
 - Rules bound here: `ADR-0014` D1, D2, D6 to D9 and acceptance criteria 2 and 3; `Q2-03` to `Q2-06`,
   `Q2-08`, `Q2-09`; `R2-01`; `INV-7`, `INV-8`; `T-O1`, `T-O7`, `T-C4`, `T-B7`
-- Status: part A (§3) is merged. Part B (§4 to §8) is in progress: steps 2 to 6 of §8 are written, with tests
-  that pass in a cloud container; their lab gate is still to come. An erase gets as far as `KeysDeleted`: no roll,
-  no receipt and no purge yet.
+- Status: part A (§3) is merged. Part B (§4 to §8) is in progress: steps 2 to 7 of §8 are written, with tests
+  that pass in a cloud container; their lab gate is still to come, and step 7 has had no G2 yet. An erase gets as far
+  as `Destroyed`, with a receipt. There is no purge yet.
   Findings F1 to F9 describe `main` = `2b89d8f`; part A is based on `a3524e2` (with WP-2.4c). `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal
@@ -175,8 +175,15 @@ runs anyway; it needs no key holder.
 
 **Key store backup.** A roll makes every older copy of the key store useless, on purpose. From then until the next
 backup, one file holds the only way to the dataset. `roll_wek` therefore gets a hook between its commit and the
-destruction, where the caller can store a copy; without one, the receipt and the runbook state the exposure. A copy
+destruction, where the caller can store a copy (`HeldKeyStore::with_copies`); as long as that fails, no epoch is
+destroyed. Without a hook, the receipt and the runbook state the exposure. A copy
 that lists an interrupted epoch *above* its current one may have been taken inside a roll; a restore check warns.
+
+**When the roll happens.** `VfsOptions::key_roll_window` lets erases wait for each other, up to the 24 h of `Q2-05`. The
+default is **zero**: until the roll, an older copy of the key store still opens the erased keys, so waiting is
+something an administrator chooses. A roll serves every erase whose keys are deleted by then. If the holder fails or does
+not confirm, it is asked again after 1 minute, then after twice as long each time, up to 24 h. A restart forgets the
+pause.
 
 **Interrupted rolls.** After a crash inside a roll, a job stays at `KeysDeleted` and the receipt names the reason. The
 administrator ends it with an explicit call, `Vfs::confirm_live_key_store(cap)`, after checking that the dataset is not
@@ -372,7 +379,7 @@ sweep every row without an `I` row; reconcile without the first pass.
 
 1. Part A: compile, test, G2. It can merge on its own once WP-2.4c is in.
 2. F5: domain in `DataStore` (written). 3. Flag, kinds, codecs, golden bytes. 4. `SET_DOMAIN`, rename and `rmdir` rules.
-5. Request, cancel, seal, access checks. 6. Key trait, key deletion, open reconciliation (3 to 6 written). 7. Roll. A key
+5. Request, cancel, seal, access checks. 6. Key trait, key deletion, open reconciliation. 7. Roll, receipt (3 to 7 written). A key
 that was deleted again after a restore has a new tombstone, whose epoch may be the current one: such a job needs a roll
 of its own before `Destroyed`, whatever it recorded earlier.
 8. Purge, GC, quotas, snapshots. 9. Crash matrix, reachability, mutants, OpenBao lab run. 10. Docs
