@@ -50,7 +50,7 @@ use nerofs_storage::object::tier::{
     DEFAULT_TARGET_PACK_BYTES, FsPackBackend, LocalTier, PACK_SUFFIX,
 };
 use nerofs_vfs::data::DataStore;
-use nerofs_vfs::data_native::{MAX_DIRTY_FILES, NativeData};
+use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
 use nerofs_vfs::{
     Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions, WriteReply,
@@ -566,8 +566,9 @@ impl OpenDataset {
         cfg: &DatasetConfig,
         backend: &Arc<dyn IoBackend>,
         services: &StorageServices,
+        max_dirty_files: usize,
     ) -> Result<Self> {
-        Self::open_inner(cfg, backend, services, MAX_DIRTY_FILES, false)
+        Self::open_inner(cfg, backend, services, max_dirty_files, false)
             .map_err(|e| with_dataset(&cfg.name, e))
     }
 

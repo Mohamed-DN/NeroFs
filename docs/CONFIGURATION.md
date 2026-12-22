@@ -40,6 +40,7 @@ listener.
 | `nerofs-server serve --config <path>` | Validates the file, starts logging, binds the configured listeners and serves until SIGTERM or SIGINT; then stops accepting, drains (up to 30 s, then aborts what is left) and exits 0 | 0 clean stop · 1 invalid config or the server could not start (a bind failed, or no handler exists for a listener's protocol) · 2 usage error |
 | `nerofs-server keygen --out <path>` | Creates the root key file of a `local-file` key holder: 64 random hex digits, mode 0600. Never overwrites. The directory must exist | 0 created · 1 the file exists or cannot be written · 2 usage error |
 | `nerofs-server switch-profile --config <path> --dataset <name> --to <profile>` | Changes the file name rules of a dataset to `posix`, `windows` or `mixed` ("Changing the profile" below). The server must be stopped | 0 switched · 1 refused, nothing changed · 2 usage error |
+| `nerofs-server verify-copy --config <path>` | For restored copies only, refused for a configuration with a `[[listener]]`: opens every dataset (replaying its journal, creating none), reads the last byte of every regular file (in object mode the whole file), lists the first 20 files per dataset whose data is missing or short, and closes them | 0 nothing missing · 1 damage found, invalid config, or a dataset that is missing, in use or does not open · 2 usage error |
 
 A bare `nerofs-server --config <path>` is a usage error: only `serve` starts a network service.
 With no `[[listener]]` the server opens nothing, logs "no listener configured; nothing is served"
@@ -214,11 +215,13 @@ data is noticed by one collection and removed by the first one after `gc_grace_s
 defaults space comes back after one to two hours. A pack that is at least half unused is rewritten without
 that wait. A collection also starts early, at most once a minute, when less than a
 quarter of `local_capacity_gib` (at least 256 MiB, at most 8 GiB) is left. A rewrite needs room for
-the new pack first. A pack that holds a damaged chunk is left as it is, and the rest is collected.
+the new pack first and never takes the room of data that was already accepted: on a full disk it waits.
+A pack that holds a damaged chunk is left as it is, the log names it, and the rest is collected.
 Writers wait for short steps of a collection (`USER_GUIDE.md` 13.7).
 
 **Uploads.** They run in batches of about a minute and make way for a collection that is due. A damaged
-pack is not uploaded: the log names it, and the others are still uploaded. A failed upload or
+pack is not uploaded as it is, but its readable data is. While some data has no readable copy, every
+run ends with an error in the log, and the copy does not count as up to date. A failed upload or
 collection is logged and tried again; it does not stop the dataset.
 
 **S3 target.** The first start with `s3` writes the endpoint, bucket and prefix to
@@ -231,11 +234,15 @@ new target. The name, region, credentials, CA and timeout of the table may chang
 An object-mode dataset has more files in `metadata_dir`, all created by the first start: `data-plane`
 (marks the mode) and, when encrypted, `keystore/` (the wrapped keys). Keys are created
 only for a dataset that has never held data. If a key is missing later, the start is refused and
-nothing is created in its place. While the first start creates keys, the file `creating-keys` marks
-that; if the server is stopped in between, the next start goes on from there.
+nothing is created in its place. The mode of a dataset never changes.
 
-A start is also refused if `metadata_dir` or `journal_dir` looks new but the other directories show
-that the dataset was in use: that is a restore that is not complete.
+While the first start runs, `metadata_dir/first-start` marks that. If the server is stopped in between, the
+next start begins again with a **new dataset id**. No key is ever destroyed: the first keys move to
+`keystore.unused-<old id>`, and the key made for the old id stays in the key holder. Both open
+nothing if no file was stored; delete them only if this was not a copy of a dataset in use.
+
+A start is also refused if one of the directories looks new but another shows that the dataset was in
+use: a disk is not mounted, or a restore is not complete. This applies to both modes.
 
 #### Changing the profile
 
@@ -335,8 +342,10 @@ symlink) of at most 16 KiB, in one of two forms:
 | the server's user | no group or other permissions (`0600`) | simplest |
 | `root`, server runs as another user | at most `0640`, with the server's group | the service cannot change its own secrets |
 
-The directory must belong to root or the server's user and must not be writable by group or others.
-Anything else stops the start, and the message names the rule, never the content. Replace a token or
+Every directory on the way to the file must belong to root or the server's user and must not be writable
+by group or others; above the last one, a directory with the sticky bit, such as `/tmp`, is accepted. The
+file must have only one name (no hard links). `keygen` follows the same rules. A CA file is not secret:
+it must be a regular file of at most 1 MiB. Anything else stops the start, and the message names the rule, never the content. Replace a token or
 credentials file and restart to use the new values.
 
 `keygen` creates the file for the user who runs it. If root runs it for a service user, hand it over:

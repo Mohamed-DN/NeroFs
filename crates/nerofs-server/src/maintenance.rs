@@ -224,6 +224,13 @@ fn collect(dataset: &str, vfs: &ObjectVfs, grace: Duration) -> Result<()> {
         millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "garbage collection finished"
     );
+    if !r.unreadable_local_packs.is_empty() {
+        tracing::error!(
+            dataset,
+            packs = ?r.unreadable_local_packs,
+            "files in the pack directory are damaged or missing; their space cannot be reclaimed"
+        );
+    }
     if !r.reconcile_missing_remote_packs.is_empty() {
         tracing::error!(
             dataset,

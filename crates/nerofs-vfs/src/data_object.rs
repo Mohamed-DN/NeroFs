@@ -41,8 +41,8 @@ use nerofs_storage::object::cdc::{ChunkPolicy, FastCdc};
 use nerofs_storage::object::gc::{CarveHoldGuard, GcHolds};
 use nerofs_storage::object::manifest::{ChunkRef, Extent, ExtentKind, Manifest, ReadSpan};
 use nerofs_storage::object::pack::{PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN};
-use nerofs_storage::object::remote_tier::{DrainBatch, DrainedPack, RemoteBridge};
-use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary, LocalTier, PackBackend};
+use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, DrainedPack, RemoteBridge};
+use nerofs_storage::object::tier::{Compaction, LocalPackSummary, LocalTier, PackBackend};
 
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataEdit, DataSpace, DataStore, MAX_IO};
@@ -1159,12 +1159,14 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     }
 
     fn load_remote_packs(&self, packs: Vec<RemotePackMeta>) -> Result<()> {
-        let Some(remote) = &self.remote else {
-            return Ok(());
-        };
+        // Also without a remote attached: packs written now must not reuse the ids of remote packs
+        // that a later open with the remote will see again.
         if let Some(max) = packs.iter().map(|p| p.pack_id).max() {
             self.tier.reserve_pack_ids_through(max)?;
         }
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
         let converted = packs
             .into_iter()
             .map(|p| DrainedPack {
@@ -1207,10 +1209,6 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         self.tier.skip_pack_ids(used)
     }
 
-    fn renumber_local_pack(&self, pack_id: u64) -> Result<Option<u64>> {
-        self.tier.renumber_pack(pack_id)
-    }
-
     fn spare_local_packs(
         &self,
         keep: &BTreeSet<u64>,
@@ -1219,7 +1217,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         self.tier.spare_packs(keep, live)
     }
 
-    fn drain_remote(&self) -> Result<DrainBatch<RemotePackMeta>> {
+    fn drain_remote(&self, backlog: &mut DrainBacklog) -> Result<DrainBatch<RemotePackMeta>> {
         let Some(remote) = &self.remote else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -1228,12 +1226,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         };
         let pinned: BTreeSet<u64> = self.tier.pack_ids()?.into_iter().collect();
         let _guard = self.holds.pin_drain_packs(pinned);
-        let batch = remote.drain_sealed_packs(&self.tier, self.dataset_id)?;
+        let batch = remote.drain_sealed_packs(&self.tier, self.dataset_id, backlog)?;
         Ok(DrainBatch {
             packs: batch.packs.into_iter().map(drained_to_meta).collect(),
             more: batch.more,
             error: batch.error,
-            name_taken: batch.name_taken,
         })
     }
 
@@ -1291,7 +1288,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         &self,
         source_pack_ids: &[u64],
         live_chunks: &BTreeSet<nerofs_core::id::ChunkAddress>,
-    ) -> Result<Option<CompactedLocalPack>> {
+    ) -> Result<Compaction> {
         self.tier.stage_compacted_pack(source_pack_ids, live_chunks)
     }
 

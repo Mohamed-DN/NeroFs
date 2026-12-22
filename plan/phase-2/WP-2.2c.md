@@ -6,7 +6,7 @@
 - Depends on: WP-2.1a, WP-2.1b, WP-2.1c, WP-2.2a, WP-2.2b, WP-2.4b
 - Rules bound here: `Q2-07`, `Q2-12`, `Q2-13`, `Q2-17`, `INV-5`, `INV-6`, `R-1.1-3`, `ADR-0014` D1/D2/D7, `TM-CR-05`, `TM-CR-08`,
   `TM-CX-02`, `TM-CX-03`
-- Status: **Experimental**. The first G2 review asked for changes, which are made; the second is open. Nothing has run
+- Status: **Experimental**. The first two G2 reviews asked for changes, which are made; the third is open. Nothing has run
   on the lab VM.
 
 ## 1. Goal
@@ -24,10 +24,12 @@ removal, quotas, scrub.
 1. **The configuration keys are additive to schema 2.** `[[key_holder]]`, `[[s3]]` and new `[[dataset]]`
    keys. A file without them means what it meant before. Object-mode keys on a native dataset are errors.
 2. **A marker file pins the mode.** The format record does not say which data plane wrote the data.
-   `metadata_dir/data-plane` exists only for object mode, and a dataset is never opened in the other mode.
+   `metadata_dir/data-plane` exists only for object mode, and `data_dir/.nerofs-dataset` names the mode too, so
+   either directory alone is enough to refuse the other mode.
 3. **Keys are created only for a dataset that never held data:** no format record and an empty
-   journal directory. Every step can be repeated after a crash, because nothing is encrypted before all are done.
-   For any other dataset a missing key stops the start and nothing is created.
+   journal directory. An interrupted first start is repeated with a new dataset id, because the directories may be a
+   copy of a dataset that went on elsewhere. Its first keys are set aside, never destroyed. For any other
+   dataset a missing key stops the start and nothing is created.
 4. **Secrets exist only as files.** The configuration names them. They are read after checks of owner, mode,
    type and directory, and no message repeats their content. The root key may not lie in a dataset or in
    the key holder directory.
@@ -38,8 +40,8 @@ removal, quotas, scrub.
 7. **Space is admitted before a write is acknowledged (WP-2.5a).** The object plane stores data after the
    acknowledgement, so the admission counts data, journal and metadata first, and the tier always takes what was
    acknowledged. This replaced the interim reserve of the server.
-8. **One maintenance thread per object dataset** uploads and collects. Failures, also a panic in one round, are
-   logged and retried. An S3 error never fails the dataset; a local I/O error in a step that changes
+8. **One maintenance thread per object dataset** uploads and collects. A failure, also a panic, ends one attempt; it is
+   logged and retried. If a panic leaves a lock of the write path poisoned, the next change fails the dataset. An S3 error never fails the dataset; a local I/O error in a step that changes
    the dataset still does. Uploads run in batches and make way for a due collection. Datasets that
    share a store share a lock.
 9. **Acknowledgements stay `local-durable`.** An S3 outage must not stop local service.
@@ -73,7 +75,9 @@ None is met until its evidence is linked here.
 - A small overwrite rewrites whole chunks. Truncating inside a chunk may be refused on a full dataset.
 - A checkpoint that needs a chunk which is only in the store may wait for the store, and writers with it. So may
   a read of a file that has unapplied writes and whose chunks are only in the store.
-- A damaged pack is neither uploaded nor compacted, and is not repaired (WP-2.5b).
+- A damaged pack is not compacted and not repaired (WP-2.5b). Its readable chunks are uploaded in new packs.
+- Failing background work is in the log only, not in the health check or the metrics.
+- `nerofs-backup` refuses these datasets.
 - Reconcile trusts the listing of the store to be complete and in key order; a store that lists out of order makes it
   fail, not delete.
 - The S3 client library keeps copies of the credentials in memory that are not wiped (`TM-CR-05`).

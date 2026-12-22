@@ -343,7 +343,7 @@ Notes on the partly built rows:
 
 | ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
 |---|---|---|---|---|---|---|---|---|
-| TM-DS-01 | A7 | X2 | Fill disk/inodes/quota to deny service to others | H | M | Per-user/group/share quotas, reserved space for journal and metadata, alarms | `sec_quota_enforce` | Quota gaps in Native File Mode (host quotas needed). **WP-2.2c (Experimental):** an object dataset refuses new writes while a reserve of `local_capacity_gib` is still free; there are no per-user quotas |
+| TM-DS-01 | A7 | X2 | Fill disk/inodes/quota to deny service to others | H | M | Per-user/group/share quotas, reserved space for journal and metadata, alarms | `sec_quota_enforce` | Quota gaps in Native File Mode (host quotas needed). **WP-2.2c (Experimental):** an object dataset admits a write only if its data, journal and metadata fit in `local_capacity_gib` and on each host file system, of which 1/16, at most 64 MiB, stays free; there are no per-user quotas |
 | TM-DS-02 | A7 | X3 | Lease/oplock break stalls or lock-table exhaustion by one client | M | M | Same as TM-CC-03; per-client state caps | `sec_lease_nonack`, `sec_lock_table_cap` | Slows other clients for the timeout |
 | TM-DS-03 | A7, A3 | none/X5 | Journal volume full or failed backend | M | H | See TM-MC-02, TM-PA-03; journal on its own volume (deployment doc) | `fault_journal_full` | Explicit failure instead of data loss |
 | TM-DS-04 | A7 | X2 | Algorithmic complexity (casefold lookups, huge directories, deep trees); DittoFS scans directory children on SMB case-insensitive miss (`file_modify.go:109-147`) | M | M | Casefold secondary index (ARCH §3 META); bounded rename-cycle checks; depth limit | `perf_big_dir_lookup` | Index rebuild cost on upgrade |

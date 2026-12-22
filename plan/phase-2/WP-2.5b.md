@@ -28,12 +28,13 @@ Native File Mode.
 
 ## 2. What the current code does with damage
 
-**Update 2026-12-22.** Fixes for F1, F2, F3, F4 and F9 were written ahead of
-this package, on the same branch as this brief, with tests in `nerofs-vfs/src/vfs/tests/damage.rs`. They
-are unmerged, and neither fixes nor tests have run yet. F9 was worse than first described: the drain
-skipped a new pack whose id matched a remote one and still acknowledged it as remote-durable. Known
-limit until step 2: one damaged chunk that was never uploaded blocks `RemoteDurable` and `W` for the
-whole dataset until its pack is compacted or swept.
+**Update 2026-12-22.** F1, F2, F3, F4, F8 and F9 are fixed ahead of this package, with tests in
+`nerofs-vfs/src/vfs/tests/damage.rs` that fail without the fixes. F9 was worse than first described: the
+drain skipped a new pack whose id matched a remote one and still acknowledged it as remote-durable. Drain
+and GC now judge remote coverage by chunk address, never by pack id. A live chunk with no verified copy
+holds `W`, and so `RemoteDurable`, for the whole dataset until its file is rewritten or deleted; other
+packs are still uploaded and recorded. The open points left to this package are listed in
+`reports/reviews/damage-fixes-g2.md`.
 
 | # | Finding | Where | Consequence |
 |---|---|---|---|

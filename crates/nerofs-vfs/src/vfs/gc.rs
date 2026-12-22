@@ -22,10 +22,11 @@ use nerofs_storage::object::gc::{
 use nerofs_storage::object::remote_object::remote_object_key;
 
 use nerofs_storage::object::remote_tier::RemoteBridge;
+use nerofs_storage::object::tier::LocalPackSummary;
 
 use super::{Alloc, Vfs};
 use crate::data::DataStore;
-use crate::record::{Record, RemoteGc};
+use crate::record::{MAX_REMOTE_GC_REMOVED, Record, RemoteGc};
 
 /// Live bytes that one compacted pack may hold. The pack is built in memory.
 const MAX_COMPACTED_BYTES: u64 = 64 << 20;
@@ -40,11 +41,8 @@ const SWEEP_BATCH_PACKS: usize = 64;
 struct Group {
     live_bytes: u64,
     live_chunks: usize,
-    sources: Vec<u64>,
-    /// Live bytes of each source.
-    live_of: Vec<u64>,
-    /// Chunks of the sources that are not copied.
-    dead: BTreeSet<ChunkAddress>,
+    /// The packs, each with its live bytes.
+    sources: Vec<(LocalPackSummary, u64)>,
 }
 
 impl<E, D, S> Vfs<E, D, S>
@@ -211,7 +209,7 @@ where
         let remote = self.inner.data.remote_bridge();
         let pinned = self.pinned_packs();
         let mut groups: Vec<Group> = Vec::new();
-        for s in &self.inner.data.local_pack_summaries()? {
+        for s in self.inner.data.local_pack_summaries()? {
             if pinned.contains(&s.pack_id) || s.byte_len == 0 {
                 continue;
             }
@@ -234,7 +232,8 @@ where
             }
             // Each group becomes one new pack, built in memory.
             if groups.last().is_none_or(|g| {
-                g.live_bytes + live_bytes > MAX_COMPACTED_BYTES
+                g.sources.len() >= MAX_REMOTE_GC_REMOVED
+                    || g.live_bytes + live_bytes > MAX_COMPACTED_BYTES
                     || g.live_chunks + live_chunks > MAX_COMPACTED_CHUNKS
             }) {
                 groups.push(Group::default());
@@ -242,10 +241,7 @@ where
             if let Some(group) = groups.last_mut() {
                 group.live_bytes += live_bytes;
                 group.live_chunks += live_chunks;
-                group.sources.push(s.pack_id);
-                group.live_of.push(live_bytes);
-                let dead = s.chunks.iter().map(|&(addr, _)| addr);
-                group.dead.extend(dead.filter(|a| !mark_set.contains(a)));
+                group.sources.push((s, live_bytes));
             }
         }
         let mut first: Result<()> = Ok(());
@@ -257,14 +253,11 @@ where
             // One damaged, unreadable or missing pack must not keep the others of its group, and a
             // small copy may fit where a large one does not.
             if e.kind() != ErrorKind::Unavailable && group.sources.len() > 1 {
-                groups.extend(group.sources.iter().zip(&group.live_of).map(
-                    |(&pid, &live_bytes)| Group {
-                        live_bytes,
-                        sources: vec![pid],
-                        dead: group.dead.clone(),
-                        ..Group::default()
-                    },
-                ));
+                groups.extend(group.sources.into_iter().map(|source| Group {
+                    live_bytes: source.1,
+                    sources: vec![source],
+                    ..Group::default()
+                }));
             } else {
                 first = first.and(Err(e));
             }
@@ -282,16 +275,32 @@ where
         // The copy exists beside its sources for a while. It must not take the room that accepted
         // writes need, so it is admitted like one.
         let room = self.hold_space(group.live_bytes)?;
-        let Some(compacted) = data.stage_compacted_local_pack(&group.sources, mark_set)? else {
+        let sources: Vec<u64> = group.sources.iter().map(|(s, _)| s.pack_id).collect();
+        let staged = data.stage_compacted_local_pack(&sources, mark_set)?;
+        report.unreadable_local_packs.extend(staged.unreadable);
+        let Some(compacted) = staged.copy else {
             return Ok(());
         };
         drop(room);
         let new_pack = compacted.new_pack_id;
+        // Packs with a damaged live chunk were left out.
+        let listed: BTreeSet<ChunkAddress> = group
+            .sources
+            .iter()
+            .filter(|(s, _)| compacted.source_pack_ids.contains(&s.pack_id))
+            .flat_map(|(s, _)| s.chunks.iter().map(|&(addr, _)| addr))
+            .collect();
+        // Chunks of the sources that are not in the copy.
+        let dead: BTreeSet<ChunkAddress> = listed.difference(mark_set).copied().collect();
         let remote = data.remote_bridge();
         let mut old_remote_ids: Vec<u64> = Vec::new();
         if let Some(rb) = &remote {
             for &pid in &compacted.source_pack_ids {
-                if rb.catalog().contains_pack(pid)? {
+                // An equal pack id does not prove equal contents: a pack in the store is retired only
+                // if the source lists all it holds (INV-7).
+                if let Some(p) = rb.catalog().get_pack(pid)?
+                    && p.chunks.iter().all(|(addr, _, _)| listed.contains(addr))
+                {
                     old_remote_ids.push(pid);
                 }
             }
@@ -316,8 +325,11 @@ where
         {
             let mutation = self.quiesce()?;
             let pinned = self.pinned_packs();
-            if !self.in_use(&group.dead)?.is_empty()
-                || group.sources.iter().any(|pid| pinned.contains(pid))
+            if !self.in_use(&dead)?.is_empty()
+                || compacted
+                    .source_pack_ids
+                    .iter()
+                    .any(|pid| pinned.contains(pid))
             {
                 // A chunk that was not copied came back into use. The sources stay.
                 data.remove_local_packs(&[new_pack])?;

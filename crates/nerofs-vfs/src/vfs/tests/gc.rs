@@ -1178,10 +1178,8 @@ fn a_damaged_chunk_keeps_only_its_own_pack_from_collection() {
     let first = stack.pack_backend.list_packs().unwrap()[0];
     damage(&stack, &data, first, keep);
 
-    assert_eq!(
-        vfs.run_gc(&no_grace()).unwrap_err().kind(),
-        ErrorKind::Corrupt
-    );
+    let report = vfs.run_gc(&no_grace()).unwrap();
+    assert_eq!(report.unreadable_local_packs, [first]);
     let left = stack.pack_backend.list_packs().unwrap();
     assert!(
         left.contains(&first),
@@ -1501,7 +1499,7 @@ fn writers_do_not_wait_for_a_read_from_the_store() {
             store.gate.wait();
             let got = read.join().unwrap();
             if refuse {
-                assert_eq!(got.unwrap_err().kind(), ErrorKind::PermissionDenied);
+                assert_eq!(got.unwrap_err().kind(), ErrorKind::Unavailable);
             } else {
                 assert_eq!(got.unwrap(), vec![1; 1024]);
             }
@@ -1537,7 +1535,8 @@ fn an_unreadable_or_missing_pack_keeps_only_itself_from_collection() {
         } else {
             packs.unreadable.store(first, Ordering::SeqCst);
         }
-        vfs.run_gc(&no_grace()).unwrap_err();
+        let report = vfs.run_gc(&no_grace()).unwrap();
+        assert_eq!(report.unreadable_local_packs, [first]);
         assert!(packs.used() < 50 << 10, "missing={missing}");
         assert!(vfs.failures().is_empty());
     }
@@ -1639,6 +1638,7 @@ fn a_copy_left_by_a_crash_during_compaction_is_removed() {
     let live = data.live_chunk_addresses().unwrap();
     data.stage_compacted_local_pack(&packs, &live)
         .unwrap()
+        .copy
         .unwrap();
     drop(vfs);
     let (vfs, _, data) = stack.crash_and_reopen(1, None).unwrap();

@@ -408,7 +408,24 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     pack when the upload fails; private CA for S3; a data plane that does not encrypt as the
     dataset requires is refused, and so is a remote store on an unencrypted dataset without an opt-in.
   - S3 requests run side by side, and readers of the store no longer hold up writers.
+  - Garbage collection goes on past leftover objects in the store, objects with a planted name and damaged
+    packs, never takes the room of accepted writes, and removes what a crash left. A read that a collection
+    overtakes is repeated.
+  - Uploads: what was uploaded before an outage counts; ids that are taken in the store are passed over.
+  - `verify-copy` also checks object datasets, and reads their files whole.
   - Docs: `CONFIGURATION.md`, `USER_GUIDE.md` §13, `config/nerofs.example.toml`, `THREAT_MODEL.md`.
+- 2026-12-22 — Installable package and operations guide:
+  - `packaging/`: Debian package and archive for amd64 and arm64 (built against glibc 2.36), sandboxed
+    systemd unit, `nerofs` service user, license texts of all linked crates.
+  - `nerofs-backup`: offline `create`, `verify`, `drill` and `restore` of whole datasets. It refuses a
+    dataset that a server has open, one with settings it does not know, and a target that is not empty.
+  - `nerofs-server verify-copy --config <path>`: opens a restored copy and names every file whose data
+    is missing or short. The drill uses it, so a backup of an empty data directory fails.
+  - `.github/workflows/package.yml`: builds the package and tests install, NFS service, crash,
+    backup, restore, upgrade and removal on a clean host; a version tag prepares a draft release.
+  - New `docs/OPERATIONS.md`. Corrected `README.md` (NFSv3 exists; files are stored under numbers and
+    need the metadata), `docs/USER_GUIDE.md` (no longer checks out an old branch) and `SECURITY.md`
+    (no longer says Phase 0). The sample configuration uses `/var/lib/nerofs`.
 - 2026-12-22 — Security hardening after an internal review of the whole code (no external audit yet):
   - **Changed, may need action:** an `[[export]]` accepts only clients that connect from a port below 1024
     (`require_reserved_port`, default `true`). Set it to `false` for clients that cannot.

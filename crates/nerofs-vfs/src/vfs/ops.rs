@@ -12,7 +12,7 @@
 //! lock; for `local-durable`, `GroupCommit::sync()` outside the lock so concurrent operations
 //! share one fsync; wake the applier.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError, RwLockReadGuard};
 use std::time::Duration;
@@ -26,11 +26,11 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
-    CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, SmbNameCheck,
-    cookie_range, is_smb_representable, parse_cookie_key, validate_name,
+    CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, RemotePackMeta,
+    SmbNameCheck, cookie_range, is_smb_representable, parse_cookie_key, validate_name,
 };
 
-use nerofs_storage::object::remote_tier::RemoteBridge;
+use nerofs_storage::object::remote_tier::DrainBacklog;
 
 use super::overlay::{
     DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
@@ -43,15 +43,14 @@ use super::{
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataStore, MAX_IO};
 use crate::record::{
-    self, CreateAclKind, CreateWithAcl, LINK_MAX, Link, MAX_FILE_SIZE, MIN_COOKIE, NewEntry,
-    OrphanUnlink, Record, Removal, Rename, Replaced, Setattr, SetattrAcl, Unlink, Write,
+    self, CreateAclKind, CreateWithAcl, LINK_MAX, Link, MAX_FILE_SIZE, MAX_REMOTE_COMMIT_BYTES,
+    MAX_REMOTE_COMMIT_PACKS, MIN_COOKIE, NewEntry, OrphanUnlink, Record, Removal, Rename, Replaced,
+    Setattr, SetattrAcl, Unlink, Write,
 };
 use crate::state::{ByteRange, IoMode, ProtocolKind};
 
 /// Attempts of a read that changes of the file overtake, before it makes writers wait.
 const MAX_READ_ATTEMPTS: u32 = 8;
-/// How often one upload run gives packs new ids because their names are taken.
-const MAX_RENUMBERINGS: u32 = 3;
 
 pub(super) fn map_state_conflict(c: &crate::state::StateConflict) -> Error {
     Error::new(ErrorKind::PermissionDenied, c.to_string())
@@ -2162,71 +2161,53 @@ where
         self.sync()?;
         self.run_checkpoint(true)?;
         let target = self.carved_lsn()?;
-        // Clients keep writing during a long upload. Only the packs that exist now matter for
-        // `target`; without this bound W would never move under a constant load.
-        let mut newest = self
-            .inner
-            .data
-            .local_pack_summaries()?
-            .iter()
-            .map(|s| s.pack_id)
-            .max()
-            .unwrap_or(0);
+        // Taken once: what clients write during a long upload is not needed for `target`, and without
+        // this bound W would never move under a constant load.
+        let mut backlog = DrainBacklog::new(self.inner.data.live_chunk_addresses()?);
         let mut report = super::DrainReport::default();
         let mut error: Option<Error> = None;
-        let mut renames = 0;
         loop {
             // Taken for each batch: datasets that share the store take turns.
             let _remote_guard = remote_bridge.as_ref().map(|r| r.lock_remote_ops());
-            let batch = self.inner.data.drain_remote()?;
+            let batch = self.inner.data.drain_remote(&mut backlog)?;
             report.packs += batch.packs.len();
-            let renumbered = if batch.name_taken.is_empty() {
-                None
-            } else if renames < MAX_RENUMBERINGS {
-                renames += 1;
-                self.renumber(&batch.name_taken, remote_bridge.as_deref())
-                    .unwrap_or_else(|e| {
-                        error.get_or_insert(e);
-                        None
-                    })
-            } else {
-                error.get_or_insert(Error::new(
-                    ErrorKind::AlreadyExists,
-                    "other objects have the names of packs in the store",
-                ));
-                None
-            };
-            let current_drained = self.drained_lsn()?;
-            // Packs are uploaded in the order of their ids.
-            let last = match renumbered {
-                Some(id) => {
-                    newest = newest.max(id);
-                    false
-                }
-                None => !batch.more || batch.packs.iter().any(|p| p.pack_id >= newest),
-            };
             if let Some(e) = batch.error {
                 error.get_or_insert(e);
             }
-            // Only the end of the backlog moves W: before it, or if a pack was left out, data below
-            // `target` may still be local only.
+            let last = !batch.more;
+            if last && error.is_none() && !backlog.missing().is_empty() {
+                error = Some(Error::new(
+                    ErrorKind::Corrupt,
+                    format!(
+                        "{} live chunks have no verified copy to upload; remote durability is on hold",
+                        backlog.missing().len()
+                    ),
+                ));
+            }
+            let current_drained = self.drained_lsn()?;
+            // What was uploaded is recorded either way. Only the end of the backlog moves W: before
+            // it, or if something was left out, data below `target` may still be local only (INV-5).
             let drained_lsn = if last && error.is_none() {
                 target.max(current_drained)
             } else {
                 current_drained
             };
             if !batch.packs.is_empty() || drained_lsn > current_drained {
-                {
+                let mut records = remote_commit_batches(batch.packs)?.into_iter().peekable();
+                while let Some(packs) = records.next() {
+                    // Only the last record moves `W`: recovery may keep a prefix of them.
+                    let drained_lsn = if records.peek().is_none() {
+                        drained_lsn
+                    } else {
+                        current_drained
+                    };
                     let lock = self.begin()?;
                     self.log(
                         &lock,
-                        Record::RemoteCommit(crate::record::RemoteCommit {
-                            drained_lsn,
-                            packs: batch.packs,
-                        }),
+                        Record::RemoteCommit(crate::record::RemoteCommit { drained_lsn, packs }),
                     )?;
+                    report.commits += 1;
                 }
-                report.commits += 1;
                 self.make_durable()?;
                 self.run_checkpoint(true)?;
             }
@@ -2244,25 +2225,72 @@ where
             }
         }
     }
+}
 
-    /// Gives packs whose names are taken in the store new ids that no object there has. An upload
-    /// that was never committed can hold a name: the ids were given out again after a restart.
-    /// Returns the highest new id.
-    fn renumber(&self, packs: &[u64], remote: Option<&RemoteBridge>) -> Result<Option<u64>> {
-        let data = &self.inner.data;
-        if let (Some(rb), Some(ds)) = (remote, data.dataset_id()) {
-            data.skip_pack_ids(&rb.reconcile(ds, &BTreeSet::new())?.listed_pack_ids)?;
+/// Splits drained packs into groups that each fit one [`Record::RemoteCommit`]; always at least one
+/// group, so that `W` can move when there is nothing to upload.
+fn remote_commit_batches(packs: Vec<RemotePackMeta>) -> Result<Vec<Vec<RemotePackMeta>>> {
+    let mut batches = vec![Vec::new()];
+    let mut bytes = 0usize;
+    for pack in packs {
+        let len = pack.encode()?.len();
+        let last = batches.last().map_or(0, Vec::len);
+        if last == MAX_REMOTE_COMMIT_PACKS || (last > 0 && bytes + len > MAX_REMOTE_COMMIT_BYTES) {
+            batches.push(Vec::new());
+            bytes = 0;
         }
-        let sizes: BTreeMap<u64, u64> = data
-            .local_pack_summaries()?
-            .iter()
-            .map(|s| (s.pack_id, s.byte_len))
-            .collect();
-        let mut highest = None;
-        for &pid in packs {
-            let _room = self.hold_space(sizes.get(&pid).copied().unwrap_or(0))?;
-            highest = highest.max(data.renumber_local_pack(pid)?);
+        bytes += len;
+        if let Some(batch) = batches.last_mut() {
+            batch.push(pack);
         }
-        Ok(highest)
+    }
+    Ok(batches)
+}
+
+#[cfg(test)]
+mod tests {
+    use nerofs_core::id::ChunkAddress;
+    use nerofs_metadata::schema::RemoteChunkSpan;
+
+    use super::*;
+
+    fn pack(pack_id: u64, chunks: usize) -> RemotePackMeta {
+        RemotePackMeta {
+            pack_id,
+            pack_len: 1 << 30,
+            pack_hash: [0; 32],
+            etag: "e".to_owned(),
+            chunks: vec![
+                RemoteChunkSpan {
+                    address: ChunkAddress::from_bytes([1; 32]),
+                    offset: 0,
+                    length: 1,
+                };
+                chunks
+            ],
+        }
+    }
+
+    #[test]
+    fn remote_commit_batches_fit_one_record_each() {
+        assert_eq!(remote_commit_batches(Vec::new()).unwrap().len(), 1);
+        for (packs, chunks) in [
+            (2 * MAX_REMOTE_COMMIT_PACKS + 1, 0),
+            (40, 10_000),
+            (3, 1 << 18),
+        ] {
+            let all: Vec<_> = (1..=packs as u64).map(|id| pack(id, chunks)).collect();
+            let batches = remote_commit_batches(all.clone()).unwrap();
+            assert!(batches.len() > 1);
+            for b in &batches {
+                let bytes: usize = b.iter().map(|p| p.encode().unwrap().len()).sum();
+                assert!(!b.is_empty() && b.len() <= MAX_REMOTE_COMMIT_PACKS);
+                assert!(b.len() == 1 || bytes <= MAX_REMOTE_COMMIT_BYTES);
+            }
+            assert!(
+                batches.into_iter().flatten().eq(all),
+                "nothing lost or reordered"
+            );
+        }
     }
 }

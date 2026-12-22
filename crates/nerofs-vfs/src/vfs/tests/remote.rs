@@ -25,11 +25,12 @@ use nerofs_metadata::mem::MemEngine;
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::remote::{PutOpts, RemoteFault, RemoteStore, SimRemote};
 use nerofs_storage::object::remote_object::remote_object_key;
-use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
+use nerofs_storage::object::remote_tier::{DrainBacklog, RemoteBridge, RemoteTierConfig};
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
 use super::{DATASET, dyn_clock, manual_options};
 use crate::crypto::DatasetCrypto;
+use crate::data::DataStore;
 use crate::data_object::ObjectData;
 use crate::vfs::{Vfs, VfsOptions};
 
@@ -518,8 +519,12 @@ fn multi_pack_partial_drain_failure_never_drops_first_pack() {
 
     // Critical #1 direct proof: even after drain_sealed_packs uploads & verifies BOTH packs,
     // the in-memory catalog MUST stay empty until Record::RemoteCommit is durably applied!
-    let verified = bridge.drain_sealed_packs(d.tier(), DATASET).unwrap();
+    let mut backlog = DrainBacklog::new(d.live_chunk_addresses().unwrap());
+    let verified = bridge
+        .drain_sealed_packs(d.tier(), DATASET, &mut backlog)
+        .unwrap();
     assert_eq!(verified.packs.len(), 2);
+    assert!(backlog.missing().is_empty());
     assert!(bridge.catalog().pack_ids().unwrap().is_empty());
 
     // Fail pack 1's HEAD after AlreadyExists -> drain_remote fails, catalog MUST remain empty.

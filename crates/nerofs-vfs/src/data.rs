@@ -71,8 +71,8 @@ use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::RemotePackMeta;
 use nerofs_storage::object::gc::GcHolds;
-use nerofs_storage::object::remote_tier::{DrainBatch, RemoteBridge};
-use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary};
+use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, RemoteBridge};
+use nerofs_storage::object::tier::{Compaction, LocalPackSummary};
 
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
@@ -253,14 +253,15 @@ pub trait DataStore: Send + Sync {
         Ok(())
     }
 
-    /// Uploads and verifies the next un-drained sealed local packs to the remote tier (`WP-2.2a`,
-    /// `INV-5`). Returns newly verified [`RemotePackMeta`] records ready for `Record::RemoteCommit`,
-    /// with the failure that kept others back.
+    /// Uploads and verifies the next chunks of `backlog` to the remote tier (`WP-2.2a`, `INV-5`).
+    /// Returns newly verified [`RemotePackMeta`] records ready for `Record::RemoteCommit`, with the
+    /// failure that kept others back. While chunks are missing after the last batch, cursor `W` must
+    /// not advance.
     ///
     /// # Errors
     ///
     /// Lock errors. A failed upload does not trip the local sticky failure latch.
-    fn drain_remote(&self) -> Result<DrainBatch<RemotePackMeta>> {
+    fn drain_remote(&self, _backlog: &mut DrainBacklog) -> Result<DrainBatch<RemotePackMeta>> {
         Ok(DrainBatch::default())
     }
 
@@ -271,15 +272,6 @@ pub trait DataStore: Send + Sync {
     /// Lock errors.
     fn skip_pack_ids(&self, _used: &[u64]) -> Result<()> {
         Ok(())
-    }
-
-    /// Gives a local pack a new id; `None` if there is no such pack.
-    ///
-    /// # Errors
-    ///
-    /// `Corrupt` if a chunk of it is damaged; I/O errors.
-    fn renumber_local_pack(&self, _pack_id: u64) -> Result<Option<u64>> {
-        Ok(None)
     }
 
     /// Local packs outside `keep` whose chunks in `live` all have a verified copy elsewhere, each
@@ -352,8 +344,8 @@ pub trait DataStore: Send + Sync {
         &self,
         _source_pack_ids: &[u64],
         _live_chunks: &BTreeSet<ChunkAddress>,
-    ) -> Result<Option<CompactedLocalPack>> {
-        Ok(None)
+    ) -> Result<Compaction> {
+        Ok(Compaction::default())
     }
 
     /// Uploads and `INV-5`-verifies a single sealed local pack to the remote tier (`WP-2.2b`).

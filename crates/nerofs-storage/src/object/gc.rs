@@ -318,6 +318,8 @@ pub struct GcReport {
     pub reconcile_missing_remote_packs: Vec<u64>,
     /// Unexpected keys observed under the dataset's remote prefix (left untouched).
     pub unrecognized_remote_keys: Vec<String>,
+    /// Local packs that were left as they are because a live chunk in them cannot be read.
+    pub unreadable_local_packs: Vec<u64>,
     /// Number of dead candidates retained because their grace period has not yet elapsed.
     pub retained_in_grace: usize,
 }

@@ -1,13 +1,17 @@
 # Security policy
 
-NeroFS is in **Phase 0 (research and architecture)**. There is no released software yet, so there
-is nothing to patch. This file defines the process that will apply from the first release.
+NeroFS is **beta software without a published release**. Fixes go to `main`; there are no older
+versions to patch. What the current code protects against, and what it does not, is in
+[`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md); the rules for running it safely are in
+[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md#9-security-notes).
 
 ## Reporting a vulnerability
 
-- Do not open a public issue for a suspected vulnerability.
-- Contact channel: **to be defined by the owner** (a dedicated security mailbox and a PGP key, or
-  the forge's private vulnerability reporting). Tracked in `docs/BACKLOG.md` as B-OWN-18.
+- Do not describe a suspected vulnerability in a public issue.
+- Report it privately on GitHub: [**Report a vulnerability**](https://github.com/Mohamed-DN/NeroFs/security/advisories/new)
+  (the button is on the repository's Security tab). Only the maintainers see it.
+- If GitHub does not offer that page, open an issue that says only that you have a security report
+  and need a private contact.
 - Include affected version, configuration, protocol, reproduction steps and impact.
 
 ## Our commitments (from the first public release)
@@ -25,6 +29,7 @@ None yet. A support matrix will be published with the first release.
 
 ## Supply chain
 
-Planned controls (see `docs/SECURITY_ARCHITECTURE.md`): `cargo deny` (licenses, advisories,
-bans, sources), `cargo audit` in CI, pinned CI actions by commit SHA, reproducible builds, signed
-release artifacts with an SBOM (CycloneDX or SPDX).
+In place: `cargo deny` in CI (licenses, advisories, bans, sources), CI actions pinned by commit SHA,
+a secret scan on every push to `main` and every pull request, `SHA256SUMS` and third-party license
+texts with every package. Planned (see `docs/SECURITY_ARCHITECTURE.md`): verified reproducible
+builds, signed release artifacts, and an SBOM (CycloneDX or SPDX).

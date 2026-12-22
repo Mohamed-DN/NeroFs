@@ -29,6 +29,7 @@ mod metrics;
 mod nfs_stack;
 mod server;
 mod storage;
+mod verify_copy;
 
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
@@ -44,3 +45,4 @@ pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,
 };
 pub use storage::{StorageServices, generate_kek_file};
+pub use verify_copy::{VerifyReport, verify_copies};
