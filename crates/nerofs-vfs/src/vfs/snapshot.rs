@@ -18,10 +18,10 @@ use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::acl::{Acl, AclFidelity};
-use nerofs_metadata::cow::{CowTxn, SnapRead, SnapshotSet, for_each_preserved};
+use nerofs_metadata::cow::{CowTxn, SnapRead, SnapshotSet, StepLimit, for_each_preserved};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    DomainRecord, DomainState, FileType, InodeRecord, PREFIX_DOMAIN, PREFIX_MANIFEST,
+    DomainRecord, DomainState, FileType, InodeRecord, PREFIX_DOMAIN, PREFIX_INODE, PREFIX_MANIFEST,
     XattrNamespace, inode_key, manifest_key, parse_manifest_key, snapshot_key,
 };
 use nerofs_metadata::snapshot::{
@@ -130,8 +130,28 @@ pub(super) fn require_active_domains<R: ReadTxn>(
     Ok(())
 }
 
-/// One step of the cleanup of the oldest deleted snapshot (`WP-2.5c` §4), committed lazily. Returns
-/// whether another step is needed.
+/// How large a step of a cleanup or a restore may be, and how to commit it.
+///
+/// The pages that lazy commits replace are free for reuse only after the next durable one. With
+/// little room on the file system the steps are therefore small and each is made durable.
+pub(super) fn step_limit<E: MetadataEngine>(engine: &E) -> Result<(StepLimit, Commit)> {
+    const PLENTY: u64 = 1 << 30;
+    let large = StepLimit::from(STEP_ROWS);
+    Ok(match engine.host_room()? {
+        Some(h) if h.avail_bytes < PLENTY => {
+            let bytes = usize::try_from(h.avail_bytes / 16).unwrap_or(large.bytes);
+            let limit = StepLimit {
+                rows: STEP_ROWS / 8,
+                bytes: bytes.clamp(1, large.bytes),
+            };
+            (limit, Commit::Checkpoint)
+        }
+        _ => (large, Commit::Lazy),
+    })
+}
+
+/// One step of the cleanup of the oldest deleted snapshot (`WP-2.5c` §4). Returns whether another
+/// step is needed.
 pub(super) fn cleanup_once<E, D, S>(inner: &Inner<E, D, S>, st: &mut ApplierState) -> Result<bool>
 where
     E: MetadataEngine,
@@ -148,16 +168,17 @@ where
         return Ok(false);
     };
     let step = || {
+        let (limit, mode) = step_limit(&*inner.engine)?;
         let mut w = CowTxn::new(inner.engine.write()?, st.snapshots.clone());
-        w.cleanup(id, STEP_ROWS)?;
+        w.cleanup(id, limit)?;
         let left = w.snapshots().clone();
         w.set_applied_lsn(st.applied)?;
-        w.commit(Commit::Lazy)?;
-        Ok(left)
+        w.commit(mode)?;
+        Ok((left, mode == Commit::Lazy))
     };
-    let left = step().inspect_err(|e| inner.fail(FailureCause::Engine, e))?;
-    st.snapshots = left;
-    st.cleanup_uncommitted = true;
+    let (left, lazy) = step().inspect_err(|e| inner.fail(FailureCause::Engine, e))?;
+    inner.set_snapshots(st, left)?;
+    st.cleanup_uncommitted = lazy;
     Ok(deleted(&st.snapshots).is_some())
 }
 
@@ -515,6 +536,19 @@ where
             }
             Ok(())
         })?;
+        // A file whose manifest is gone cannot be read either.
+        for_each_row(&view, PREFIX_INODE, |key, raw| {
+            let inode = InodeRecord::decode(&open_value(crypto, key, raw.to_vec())?)?;
+            if let Some(ino) = protected_inode(key).and_then(InodeId::new)
+                && needs_manifest(&inode)
+                && view.get(&manifest_key(ino, 0))?.is_none()
+            {
+                damaged_files.push(ino);
+            }
+            Ok(())
+        })?;
+        damaged_files.sort_unstable();
+        damaged_files.dedup();
         Ok(SnapshotVerifyReport {
             root_matches,
             computed: computed.root,

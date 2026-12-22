@@ -526,6 +526,8 @@ struct Inner<E, D: JournalDir, S> {
     profile: AtomicU8,
     /// Quota accounting is on (`INCOMPAT_QUOTA`, `WP-2.5a`); changes under the mutation lock.
     quota: AtomicBool,
+    /// The applier's [`ApplierState::snapshots`], for admission: it cannot wait for the applier.
+    snapshots: RwLock<SnapshotSet>,
     /// Space admission (OQ-5).
     space: Mutex<admit::SpaceBudget>,
     /// Schema v2 cryptographic context (`None` for unencrypted datasets, `WP-2.1b`).
@@ -589,6 +591,15 @@ where
 {
     fn lock_applier(&self) -> Result<MutexGuard<'_, ApplierState>> {
         self.applier.lock().map_err(|_| poisoned("applier"))
+    }
+
+    /// Records the snapshots that a commit left in the engine.
+    fn set_snapshots(&self, st: &mut ApplierState, set: SnapshotSet) -> Result<()> {
+        if st.snapshots != set {
+            *self.snapshots.write().map_err(|_| poisoned("snapshots"))? = set.clone();
+            st.snapshots = set;
+        }
+        Ok(())
     }
 
     fn lock_control(&self) -> Result<MutexGuard<'_, Control>> {

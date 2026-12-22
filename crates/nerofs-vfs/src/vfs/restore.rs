@@ -16,7 +16,9 @@ use nerofs_core::id::InodeId;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::acl::Acl;
-use nerofs_metadata::cow::{CowTxn, RestoreCursor, SnapRead, check_preserved_since, restore_step};
+use nerofs_metadata::cow::{
+    CowTxn, RestoreCursor, SnapRead, check_preserved_since, restore_growth, restore_step,
+};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
     CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord, PREFIX_ACL,
@@ -28,12 +30,13 @@ use nerofs_metadata::snapshot::{
 };
 
 use super::Vfs;
+use super::admit::check_restore_room;
 use super::ops::corrupt;
 use super::overlay::{open_value, seal_value};
 use super::quota;
 use super::snapshot::{
-    ChunkIndex, STEP_ROWS, for_each_row, live_snapshot, load_snapshot_set, needs_manifest,
-    read_snapshot_global, require_active_domains,
+    ChunkIndex, for_each_row, live_snapshot, load_snapshot_set, needs_manifest,
+    read_snapshot_global, require_active_domains, step_limit,
 };
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
@@ -120,7 +123,8 @@ where
     /// # Errors
     ///
     /// Before anything changed: `ReadOnly`; `NotFound`, `Stale`; `Unavailable` while files are open;
-    /// `Corrupt` if the snapshot is damaged (see [`RestoreOptions::allow_damaged`]);
+    /// `Corrupt` if the snapshot is damaged (see [`RestoreOptions::allow_damaged`]); `NoSpace` if
+    /// the file system of the metadata has no room for the rows it copies;
     /// `InvalidArgument` if there is no room for the safety snapshot or after 65 535 restores;
     /// `Unsupported` while a domain is being erased. Later: journal and engine errors.
     pub fn restore_snapshot(
@@ -223,6 +227,7 @@ where
             let r = self.inner.engine.read()?;
             let set = load_snapshot_set(&r, crypto)?;
             check_preserved_since(&r, id)?;
+            check_restore_room(&*self.inner.engine, restore_growth(&r, &set, id)?)?;
             let view = SnapRead::new(&r, &set, id)?;
             check_rows(&view, crypto)?;
             if quota::is_counting(&r)? {
@@ -348,10 +353,11 @@ pub(super) fn finish_restore<E: MetadataEngine>(
     };
     let mut cursor = RestoreCursor::default();
     while cursor != RestoreCursor::Done {
+        let (limit, mode) = step_limit(engine)?;
         let mut w = CowTxn::new(engine.write()?, set.clone());
-        let next = restore_step(&mut w, id, &cursor, STEP_ROWS)?;
+        let next = restore_step(&mut w, id, &cursor, limit)?;
         w.set_applied_lsn(applied)?;
-        w.commit(Commit::Lazy)?;
+        w.commit(mode)?;
         cursor = next;
     }
     let key = snapshot_global_key();

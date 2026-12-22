@@ -768,8 +768,16 @@ where
                     let is_orphan =
                         self.with_view(|v| Ok(v.get(&orphan_key(outcome.inode))?.is_some()))?;
                     if is_orphan {
-                        self.log(&lock, Record::ReclaimOrphan { id: outcome.inode })?;
-                        reclaimed = true;
+                        match self.log(&lock, Record::ReclaimOrphan { id: outcome.inode }) {
+                            Ok(_) => reclaimed = true,
+                            // A snapshot keeps rows of the file and there is no room to copy them.
+                            // The close stands; the next open of the dataset tries again.
+                            Err(e) if e.kind() == ErrorKind::NoSpace => {
+                                tracing::warn!(inode = outcome.inode.get(), error = %e,
+                                    "removed file left in place");
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
             }

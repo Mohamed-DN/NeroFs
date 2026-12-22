@@ -1152,7 +1152,7 @@ where
     let snapshots = w.snapshots().clone();
     w.commit(Commit::Lazy)
         .map_err(|e| fail(FailureCause::Engine, e))?;
-    st.snapshots = snapshots;
+    inner.set_snapshots(st, snapshots)?;
     st.applied = last;
     let mut committed_packs = Vec::new();
     for p in batch {

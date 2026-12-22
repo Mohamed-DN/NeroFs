@@ -559,7 +559,8 @@ where
         let next = Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1));
         let (kind, payload) = record::encode(&record, next, crypto)?;
         let bytes = charged(&record, payload.len());
-        self.admit_space(&record, bytes)?;
+        let kvs = record_kvs(&record, crypto, self.profile().uses_casefold())?;
+        self.admit_space(&record, bytes, &kvs)?;
         let lsn = match self
             .inner
             .journal
@@ -575,18 +576,10 @@ where
             }
         };
         self.inner.last_lsn.store(lsn.get(), Ordering::SeqCst);
-        let casefold = self.profile().uses_casefold();
-        let kvs = match record_kvs(&record, crypto, casefold) {
-            Ok(k) => Arc::new(k),
-            Err(e) => {
-                self.inner.fail(FailureCause::Precondition, &e);
-                return Err(e);
-            }
-        };
         let pending = Pending {
             lsn,
             record: Arc::new(record),
-            kvs,
+            kvs: Arc::new(kvs),
             bytes,
             logged: self.inner.clock.monotonic(),
         };
@@ -2057,7 +2050,8 @@ where
         };
         match self.add_preserved_chunks(&r, &mut in_use) {
             Err(e) if e.kind() != ErrorKind::Corrupt => Err(e),
-            res => Ok((in_use, res.err())),
+            Err(e) => Ok((in_use, Some(e))),
+            Ok(unread) => Ok((in_use, unread)),
         }
     }
 }

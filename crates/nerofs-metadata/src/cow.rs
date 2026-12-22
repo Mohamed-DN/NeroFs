@@ -44,9 +44,28 @@ pub const MAX_PROTECTED_KEY: usize = MAX_KEY - PRESERVED_KEY_OVERHEAD;
 const PRESERVED_KEY_OVERHEAD: usize = 9;
 /// Rows fetched at once where values may be manifests of up to 16 MiB.
 const FETCH_ROWS: usize = 4;
-/// Bytes one [`cleanup_step`] or [`restore_step`] handles before it returns; the row that crosses
-/// the limit is still completed.
+/// Bytes one [`cleanup_step`] or [`restore_step`] handles unless the caller sets less.
 const STEP_BYTES: usize = 64 * 1024 * 1024;
+
+/// How much one [`cleanup_step`] or [`restore_step`] handles before it returns. The row that crosses
+/// the limit is still completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepLimit {
+    /// Rows.
+    pub rows: usize,
+    /// Bytes of values.
+    pub bytes: usize,
+}
+
+impl From<usize> for StepLimit {
+    /// `rows` rows of at most 64 MiB together.
+    fn from(rows: usize) -> Self {
+        Self {
+            rows,
+            bytes: STEP_BYTES,
+        }
+    }
+}
 
 fn invalid(what: &'static str) -> Error {
     Error::new(ErrorKind::InvalidArgument, what)
@@ -179,6 +198,35 @@ impl SnapshotSet {
         self.epochs.iter().rev().find(|e| e.id < id)
     }
 
+    /// The snapshot for which `key` must be copied before it changes, if any (the writer rule).
+    fn copy_target<R: ReadTxn>(&self, r: &R, key: &[u8]) -> Result<Option<u64>> {
+        let Some(ino) = check_protected_key(key)? else {
+            return Ok(None);
+        };
+        let Some(target) = self.newest_live().filter(|t| ino < t.alloc_next) else {
+            return Ok(None);
+        };
+        for e in self.since(target.id) {
+            if r.get(&preserved_key(e.id, key))?.is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(target.id))
+    }
+
+    /// Bytes of the row that the next change of `key` adds to the preserved rows; 0 if it adds none.
+    ///
+    /// # Errors
+    ///
+    /// Engine errors, [`ErrorKind::InvalidArgument`] for a malformed protected key.
+    pub fn copy_bytes<R: ReadTxn>(&self, r: &R, key: &[u8]) -> Result<u64> {
+        if self.copy_target(r, key)?.is_none() {
+            return Ok(0);
+        }
+        let old = r.get(key)?.map_or(0, |v| v.len());
+        Ok(row_bytes(key, old))
+    }
+
     fn live(&self, id: u64) -> Result<SnapshotEpoch> {
         match self.get(id) {
             Some(e) if e.state == SnapshotState::Live => Ok(*e),
@@ -186,6 +234,11 @@ impl SnapshotSet {
             None => Err(Error::new(ErrorKind::NotFound, "no such snapshot")),
         }
     }
+}
+
+/// Size of the preserved row of `key` with an old value of `value` bytes.
+fn row_bytes(key: &[u8], value: usize) -> u64 {
+    (key.len() + PRESERVED_KEY_OVERHEAD + 1 + value) as u64
 }
 
 fn as_slice(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
@@ -228,6 +281,20 @@ where
     R: ReadTxn,
     F: FnMut(u64, &[u8], Option<&[u8]>) -> Result<()>,
 {
+    for_each_preserved_or_damaged(r, original_prefix, |id, key, value| f(id, key, value?))
+}
+
+/// As [`for_each_preserved`], but a value that cannot be decoded is handed to `f` as the error, so
+/// that `f` can go on to the rows after it.
+///
+/// # Errors
+///
+/// Engine errors, [`ErrorKind::Corrupt`] for a malformed key, and the errors of `f`.
+pub fn for_each_preserved_or_damaged<R, F>(r: &R, original_prefix: u8, mut f: F) -> Result<()>
+where
+    R: ReadTxn,
+    F: FnMut(u64, &[u8], Result<Option<&[u8]>>) -> Result<()>,
+{
     let all_end = [PREFIX_PRESERVED + 1];
     let mut next_epoch = vec![PREFIX_PRESERVED];
     while let Some((first, _)) = r
@@ -245,7 +312,7 @@ where
             let rows = r.range(as_slice(&from), as_slice(&end), FETCH_ROWS)?;
             for (key, raw) in &rows {
                 let (_, original) = parse_preserved_key(key)?;
-                f(id, original, decode_preserved(raw)?)?;
+                f(id, original, decode_preserved(raw))?;
             }
             let Some((last, _)) = rows.into_iter().next_back() else {
                 break;
@@ -300,8 +367,8 @@ impl<W: WriteTxn> CowTxn<W> {
     /// # Errors
     ///
     /// As [`cleanup_step`].
-    pub fn cleanup(&mut self, id: u64, max_rows: usize) -> Result<CleanupStep> {
-        let step = cleanup_step(&mut self.inner, &self.set, id, max_rows)?;
+    pub fn cleanup(&mut self, id: u64, limit: impl Into<StepLimit>) -> Result<CleanupStep> {
+        let step = cleanup_step(&mut self.inner, &self.set, id, limit)?;
         if step.finished {
             self.set.epochs.retain(|e| e.id != id);
         }
@@ -310,29 +377,17 @@ impl<W: WriteTxn> CowTxn<W> {
 
     /// Applies the writer rule to `key`, which is about to change.
     fn preserve(&mut self, key: &[u8]) -> Result<()> {
-        let Some(ino) = check_protected_key(key)? else {
+        let Some(target) = self.set.copy_target(&self.inner, key)? else {
             return Ok(());
         };
-        let Some(target) = self.set.newest_live().copied() else {
-            return Ok(());
-        };
-        if ino >= target.alloc_next {
-            return Ok(());
-        }
-        for e in self.set.since(target.id) {
-            if self.inner.get(&preserved_key(e.id, key))?.is_some() {
-                return Ok(());
-            }
-        }
         let old = self.inner.get(key)?;
         self.inner.put(
-            &preserved_key(target.id, key),
+            &preserved_key(target, key),
             &encode_preserved(old.as_deref()),
         )
     }
 }
 
-/// The inode id of a protected key, `None` for other keys.
 /// Checks every preserved row a restore to `id` reads, visible in that snapshot or not. A row that
 /// [`restore_step`] cannot use must be found before the restore starts.
 ///
@@ -358,6 +413,58 @@ pub fn check_preserved_since<R: ReadTxn>(r: &R, id: u64) -> Result<()> {
     }
 }
 
+/// Upper bound of what a restore to `id` adds to the metadata: every row it changes is copied for the
+/// newest snapshot and written back.
+///
+/// # Errors
+///
+/// Engine errors; [`ErrorKind::NotFound`] or [`ErrorKind::Stale`] if the snapshot is not live;
+/// [`ErrorKind::Corrupt`] for a malformed row.
+pub fn restore_growth<R: ReadTxn>(r: &R, set: &SnapshotSet, id: u64) -> Result<u64> {
+    let snapshot = set.live(id)?;
+    let mut total = 0u64;
+    let mut add = |key: &[u8], value: usize| total = total.saturating_add(row_bytes(key, value));
+    // Rows of inodes that did not exist yet are copied and deleted.
+    for prefix in PROTECTED_PREFIXES {
+        let mut start = vec![prefix];
+        start.extend_from_slice(&snapshot.alloc_next.to_be_bytes());
+        let end = [prefix + 1];
+        let mut from = Bound::Included(start);
+        loop {
+            let rows = r.range(as_slice(&from), Bound::Excluded(&end[..]), FETCH_ROWS)?;
+            for (key, value) in &rows {
+                add(key, value.len());
+            }
+            let Some((last, _)) = rows.into_iter().next_back() else {
+                break;
+            };
+            from = Bound::Excluded(last);
+        }
+    }
+    let end = [PREFIX_PRESERVED + 1];
+    let mut from = Bound::Included(preserved_key(id, &[]));
+    loop {
+        let rows = r.range(as_slice(&from), Bound::Excluded(&end[..]), FETCH_ROWS)?;
+        for (key, raw) in &rows {
+            let (epoch, original) = parse_preserved_key(key)?;
+            // The oldest row of a key is the one that is written back.
+            let mut older = set.since(id).iter().take_while(|e| e.id < epoch);
+            let seen = older.try_fold(false, |seen, e| {
+                Ok::<_, Error>(seen || r.get(&preserved_key(e.id, original))?.is_some())
+            })?;
+            if !seen {
+                add(original, raw.len());
+                add(original, r.get(original)?.map_or(0, |v| v.len()));
+            }
+        }
+        let Some((last, _)) = rows.into_iter().next_back() else {
+            return Ok(total);
+        };
+        from = Bound::Excluded(last);
+    }
+}
+
+/// The inode id of a protected key, `None` for other keys.
 fn check_protected_key(key: &[u8]) -> Result<Option<u64>> {
     if !key.first().is_some_and(|p| is_protected_prefix(*p)) {
         return Ok(None);
@@ -547,22 +654,23 @@ pub struct CleanupStep {
     pub finished: bool,
 }
 
-/// Applies the delete rule to at most `max_rows` rows of the deleted snapshot `id`. Not journaled:
-/// any prefix of steps leaves a valid state, so a step lost in a crash is simply repeated.
+/// Applies the delete rule to rows of the deleted snapshot `id`, up to `limit`. Not journaled: any
+/// prefix of steps leaves a valid state, so a step lost in a crash is simply repeated.
 ///
 /// `set` must be the snapshots stored in `w`; when the step is `finished`, `id` has left them.
 ///
 /// # Errors
 ///
 /// [`ErrorKind::InvalidArgument`] if the snapshot is not in state [`SnapshotState::Deleting`] or
-/// `max_rows` is 0; [`ErrorKind::Corrupt`] for a malformed row; engine errors.
+/// `limit` has no rows; [`ErrorKind::Corrupt`] for a malformed row; engine errors.
 pub fn cleanup_step<W: WriteTxn>(
     w: &mut W,
     set: &SnapshotSet,
     id: u64,
-    max_rows: usize,
+    limit: impl Into<StepLimit>,
 ) -> Result<CleanupStep> {
-    if max_rows == 0
+    let limit = limit.into();
+    if limit.rows == 0
         || set
             .get(id)
             .is_none_or(|e| e.state != SnapshotState::Deleting)
@@ -583,7 +691,7 @@ pub fn cleanup_step<W: WriteTxn>(
             break;
         }
         for (key, raw) in rows {
-            if step.moved + step.dropped == max_rows || bytes >= STEP_BYTES {
+            if step.moved + step.dropped == limit.rows || bytes >= limit.bytes {
                 break 'step;
             }
             let (_, original) = parse_preserved_key(&key)?;
@@ -650,7 +758,7 @@ impl Default for RestoreCursor {
     }
 }
 
-/// Makes at most `max_rows` live rows equal to live snapshot `id`, starting at `cursor`, and
+/// Makes live rows, up to `limit`, equal to live snapshot `id`, starting at `cursor`, and
 /// returns the next cursor. Use the returned cursor only after `w` is committed. Newer snapshots
 /// stay intact, because the changes go through [`CowTxn`].
 ///
@@ -660,15 +768,16 @@ impl Default for RestoreCursor {
 /// # Errors
 ///
 /// [`ErrorKind::NotFound`] or [`ErrorKind::Stale`] if the snapshot is not live;
-/// [`ErrorKind::InvalidArgument`] if `max_rows` is 0; [`ErrorKind::Corrupt`] for a malformed row;
+/// [`ErrorKind::InvalidArgument`] if `limit` has no rows; [`ErrorKind::Corrupt`] for a malformed row;
 /// engine errors.
 pub fn restore_step<W: WriteTxn>(
     w: &mut CowTxn<W>,
     id: u64,
     cursor: &RestoreCursor,
-    max_rows: usize,
+    limit: impl Into<StepLimit>,
 ) -> Result<RestoreCursor> {
-    if max_rows == 0 {
+    let limit = limit.into();
+    if limit.rows == 0 {
         return Err(invalid("restore needs a row budget"));
     }
     let snapshot = w.set.live(id)?;
@@ -699,7 +808,7 @@ pub fn restore_step<W: WriteTxn>(
                     continue;
                 }
                 for (key, value) in rows {
-                    if rows_done == max_rows || bytes >= STEP_BYTES {
+                    if rows_done == limit.rows || bytes >= limit.bytes {
                         return Ok(RestoreCursor::Trim(index));
                     }
                     w.delete(&key)?;
@@ -732,7 +841,7 @@ pub fn restore_step<W: WriteTxn>(
                     _ => None,
                 };
                 for (key, raw) in rows {
-                    if rows_done == max_rows || bytes >= STEP_BYTES {
+                    if rows_done == limit.rows || bytes >= limit.bytes {
                         return Ok(RestoreCursor::Put {
                             epoch: current.id,
                             after: last,

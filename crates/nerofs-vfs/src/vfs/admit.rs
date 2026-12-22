@@ -12,11 +12,15 @@
 //! and checkpointed and the exact figures decide. So the estimate never refuses anything by itself,
 //! and only a nearly full store pays for the checkpoint.
 //!
+//! While a snapshot is live, the first change of a row also copies the old one, for good. A change that
+//! copies something can therefore be refused, whatever it is, so that the reserve lasts until snapshots
+//! are deleted; deleting one copies nothing.
+//!
 //! Journal, metadata and data may be on one file system or on several; each has a reserve for the
 //! changes that are never refused. Other datasets and programs on the same file systems are seen
 //! only through what they have already written: `min_free_bytes` keeps more room for them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -25,12 +29,15 @@ use nerofs_core::space::HostRoom;
 use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
-use nerofs_metadata::engine::MetadataEngine;
-use nerofs_metadata::schema::InodeRecord;
+use nerofs_metadata::cow::SnapshotSet;
+use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
+use nerofs_metadata::schema::{InodeRecord, manifest_key, xattr_range};
 
+use super::overlay::{DataOp, Kv, as_ref, data_ops, engine_effects, record_kvs};
 use super::{Vfs, poisoned, quota};
+use crate::crypto::DatasetCrypto;
 use crate::data::{DataEdit, DataStore};
-use crate::record::Record;
+use crate::record::{EngineEffect, Record};
 
 /// How long an answer of the stores about their free space is used: others may write to the same
 /// file systems.
@@ -248,22 +255,120 @@ pub(crate) struct SpaceBudget {
     /// of one checkpoint are merged, so together they keep at most the whole file once; twice
     /// is counted, because records logged before a checkpoint may be applied after it.
     kept: HashMap<InodeId, u64>,
-    /// The checkpoint count `kept` belongs to.
+    /// Files whose manifest was counted as a copy for a snapshot since then: it can be large, and
+    /// every write to the file would count it again.
+    copied: HashSet<InodeId>,
+    /// The checkpoint count `kept` and `copied` belong to.
     checkpoints: u64,
 }
 
 impl SpaceBudget {
-    /// The part of `cost` for kept bytes that was not counted since the last checkpoint.
-    fn new_kept(&mut self, id: InodeId, cost: u64, file: u64, checkpoints: u64) -> u64 {
+    /// Forgets what was counted before the last checkpoint.
+    fn start_checkpoint(&mut self, checkpoints: u64) {
         if self.checkpoints != checkpoints {
             self.checkpoints = checkpoints;
             self.kept.clear();
+            self.copied.clear();
         }
+    }
+
+    /// The part of `cost` for kept bytes that was not counted since the last checkpoint.
+    fn new_kept(&mut self, id: InodeId, cost: u64, file: u64, checkpoints: u64) -> u64 {
+        self.start_checkpoint(checkpoints);
         let counted = self.kept.entry(id).or_default();
         let new = cost.min(file.saturating_sub(*counted));
         *counted = counted.saturating_add(new);
         new
     }
+}
+
+/// Rows that a record makes the engine copy for the newest snapshot (`WP-2.5c` §2.2).
+#[derive(Debug, Default)]
+struct Copies {
+    bytes: u64,
+    /// Files whose manifest is among them, or was copied before.
+    manifests: Vec<InodeId>,
+}
+
+impl Copies {
+    /// `counted` says for which files the manifest needs no look.
+    fn of<R: ReadTxn>(
+        r: &R,
+        set: &SnapshotSet,
+        rec: &Record,
+        kvs: &[Kv],
+        counted: impl Fn(InodeId) -> bool,
+    ) -> Result<Self> {
+        let mut copies = Self::default();
+        let mut add = |key: &[u8]| -> Result<()> {
+            copies.bytes = copies.bytes.saturating_add(set.copy_bytes(r, key)?);
+            Ok(())
+        };
+        for (key, _) in kvs {
+            add(key)?;
+        }
+        for effect in engine_effects(rec) {
+            if let EngineEffect::DeleteAllXattrs(id) = effect {
+                let (start, end) = xattr_range(id);
+                for (key, _) in r.range(as_ref(&start), as_ref(&end), usize::MAX)? {
+                    add(&key)?;
+                }
+            }
+        }
+        // The manifest changes with the next checkpoint.
+        for op in data_ops(rec) {
+            let (DataOp::Write(id, ..)
+            | DataOp::Truncate(id, _)
+            | DataOp::Remove(id)
+            | DataOp::PunchHole(id, ..)) = op
+            else {
+                continue;
+            };
+            if !counted(id) {
+                add(&manifest_key(id, 0))?;
+                copies.manifests.push(id);
+            }
+        }
+        Ok(copies)
+    }
+
+    /// Room to ask for: rows fill their pages in part.
+    const fn need(&self) -> u64 {
+        self.bytes.saturating_mul(2).saturating_add(METADATA_PAGES)
+    }
+}
+
+/// Whether removing an open-unlinked file for good leaves the reserve alone. Recovery asks, which has
+/// no admission: what a snapshot keeps of the file is copied.
+pub(super) fn reclaim_fits<E: MetadataEngine>(
+    engine: &E,
+    set: &SnapshotSet,
+    rec: &Record,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<bool> {
+    if set.newest_live().is_none() {
+        return Ok(true);
+    }
+    let kvs = record_kvs(rec, crypto, false)?;
+    let copies = Copies::of(&engine.read()?, set, rec, &kvs, |_| false)?;
+    Ok(copies.bytes == 0 || Side::new(engine.host_room()?).bytes >= copies.need())
+}
+
+/// Refuses a restore that adds up to `growth` bytes of rows if they do not fit beside the reserve.
+/// Half of what is free inside the engine counts, as in [`Vfs::look_inside`].
+pub(super) fn check_restore_room<E: MetadataEngine>(engine: &E, growth: u64) -> Result<()> {
+    let need = growth.saturating_mul(2).saturating_add(METADATA_PAGES);
+    let mut room = Side::new(engine.host_room()?).bytes;
+    if room < need {
+        room = room.saturating_add(engine.reusable_bytes()? / 2);
+    }
+    if room < need {
+        return Err(Error::new(
+            ErrorKind::NoSpace,
+            format!("the restore may add {need} bytes to the metadata and {room} are free"),
+        ));
+    }
+    Ok(())
 }
 
 /// How the data store sees a record.
@@ -332,12 +437,12 @@ where
     S: DataStore + 'static,
 {
     /// Refuses `record` with `NoSpace` if the stores have no room for it. `bytes` is its size with
-    /// everything it stores (`overlay::charged`). The caller holds the mutation lock and has not
+    /// everything it stores (`overlay::charged`), `kvs` are its rows. The caller holds the mutation lock and has not
     /// logged the record yet.
     ///
     /// The figures can be overtaken by other writers on the same file systems, so the sticky
     /// failure of R-1.5-10 stays the last resort.
-    pub(super) fn admit_space(&self, record: &Record, bytes: u64) -> Result<()> {
+    pub(super) fn admit_space(&self, record: &Record, bytes: u64, kvs: &[Kv]) -> Result<()> {
         if !self.inner.options.space_admission {
             return Ok(());
         }
@@ -355,7 +460,12 @@ where
             budget.room = self.room(&budget, budget.unsettled)?;
             budget.asked = Some(now);
         }
-        let (need, refusable) = self.need(record.inner(), bytes, &mut budget)?;
+        let (mut need, mut refusable) = self.need(record.inner(), bytes, &mut budget)?;
+        let copies = self.copies(record, kvs, &mut budget)?;
+        if copies.bytes > 0 {
+            need.meta = need.meta.saturating_add(copies.need());
+            refusable = true;
+        }
         let mut admitted = budget.room.take(need);
         if !admitted && fresh {
             budget.room = self.room(&budget, budget.unsettled)?;
@@ -374,6 +484,7 @@ where
             budget.unsettled = Need::default();
             budget.overdraft = 0;
             budget.kept.clear();
+            budget.copied.clear();
             budget.room = self.room(&budget, Need::default())?;
             admitted = budget.room.take(need);
         }
@@ -388,7 +499,21 @@ where
             ));
         }
         budget.unsettled = budget.unsettled.and(need);
+        budget.copied.extend(copies.manifests);
         Ok(())
+    }
+
+    /// What `record` makes the engine copy for the newest snapshot. Rows of changes that are not
+    /// applied yet are counted again, which the checkpoint in [`Self::admit_space`] puts right.
+    fn copies(&self, record: &Record, kvs: &[Kv], budget: &mut SpaceBudget) -> Result<Copies> {
+        let set = self.inner.snapshots.read();
+        let set = set.map_err(|_| poisoned("snapshots"))?;
+        if set.newest_live().is_none() {
+            return Ok(Copies::default());
+        }
+        budget.start_checkpoint(self.inner.checkpoints.load(Ordering::SeqCst));
+        let r = self.inner.engine.read()?;
+        Copies::of(&r, &set, record, kvs, |id| budget.copied.contains(&id))
     }
 
     /// What `rec` takes, and whether it may be refused.

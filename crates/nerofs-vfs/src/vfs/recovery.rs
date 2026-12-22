@@ -64,6 +64,7 @@ use nerofs_metadata::schema::{
 };
 use nerofs_storage::object::gc::GcTracker;
 
+use super::admit::reclaim_fits;
 use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
@@ -524,6 +525,7 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
         Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
         Bound::Unbounded => Bound::Unbounded,
     };
+    let snapshots = load_snapshot_set(&engine.read()?, crypto)?;
     let mut after = None::<Vec<u8>>;
     loop {
         let from = after.as_deref().map_or(s, Bound::Excluded);
@@ -535,6 +537,13 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
             after = Some(k.clone());
             let id = parse_orphan_key(&k)?;
             let rec = Record::ReclaimOrphan { id };
+            if !reclaim_fits(engine, &snapshots, &rec, crypto)? {
+                tracing::warn!(
+                    inode = id.get(),
+                    "no room to remove an unlinked file; left in place"
+                );
+                continue;
+            }
             let counted = quota::count(&engine.read()?, rec.clone(), crypto);
             let rec = match counted {
                 // With nothing left to replay, damaged counters do not keep the dataset closed:
@@ -938,6 +947,7 @@ where
             options,
             profile: AtomicU8::new(active_profile.as_u8()),
             quota: AtomicBool::new(quota),
+            snapshots: RwLock::new(snapshots.clone()),
             space: Mutex::default(),
             crypto,
             mutation: Mutex::new(Alloc { next: limit, limit }),
@@ -1101,6 +1111,7 @@ where
             options,
             profile: AtomicU8::new(active_profile.as_u8()),
             quota: AtomicBool::new(quota),
+            snapshots: RwLock::new(snapshots.clone()),
             space: Mutex::default(),
             crypto,
             mutation: Mutex::new(Alloc { next: 0, limit: 0 }),

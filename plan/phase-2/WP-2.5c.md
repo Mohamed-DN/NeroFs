@@ -161,6 +161,14 @@ cannot append, delete returns `ReadOnly`, as every mutation does then, and nothi
 exceed the configured limit, so a full dataset opens and its snapshots can be deleted
 (`deleting_a_snapshot_frees_a_full_tier`). A create needs room; a delete is never refused for space.
 
+**Full metadata device.** While a snapshot is live, the first change of an old row also copies it, so
+even `unlink` and `chmod` take room, and WP-2.5a never refuses those. Such a change can now return
+`NoSpace`: admission counts the bytes that `SnapshotSet::copy_bytes` finds for its rows. A change that
+copies nothing keeps the rule of WP-2.5a. The way out is to delete a snapshot. Cleanup and restore use
+small durable steps when less than 1 GiB is free, because redb reuses replaced pages only after a
+durable commit. A restore that may not fit is refused before it starts. An unlinked file whose rows
+cannot be copied stays as an orphan until a later open (`tests/wp25c_space.rs`).
+
 ## 5. Frozen wire layouts (all integers big-endian)
 
 On encrypted datasets every `S` value is NFMV-sealed like other metadata values. `H` values are never
@@ -548,7 +556,8 @@ resumed restore; `restore_epoch` missing from `change`; overlay consulted by the
 | Create stalls writers while the overlay is flushed | Bounded by `max_pending_bytes`; measured; a two-phase create would weaken §3 |
 | Large manifests are copied once per file and snapshot | Measured; chunked manifests are a separate format change |
 | A manifest above about 207 000 chunk extents exceeds `MAX_VALUE` although `MAX_MANIFEST_EXTENTS` is 2^20 | Existing defect, listed as a follow-up in `WP-2.5b.md` §14; not solved here |
-| The metadata device fills up during a restore, because newer snapshots keep what it replaces | The dataset opens again once space is freed; put it in the runbook |
+| The metadata device fills up | Changes that copy a row and restores that may not fit return `NoSpace`, see §4. Near full, a client can therefore fail to delete a file while a snapshot exists; the user guide must say so when a protocol or the server offers snapshots. Other programs filling the same device can still stop the dataset, as in WP-2.5a |
+| Looking for copies costs one engine read per changed row while a snapshot is live | Not measured; add it to WP-2.6 |
 | A damaged chunk that only a snapshot holds keeps remote durability on hold | Intended: `W` promises everything up to its LSN. Repairing the chunk or deleting the snapshot releases it |
 | `nerofs-server verify-copy` reads the live files only | It does not check snapshots in a restored backup; `verify_snapshot` in deep mode does. Follow-up when snapshots get a CLI |
 | Interrupted restore plus a damaged engine | Preflight before any change; the safety snapshot remains |

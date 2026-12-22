@@ -15,7 +15,7 @@ use std::sync::Arc;
 use nerofs_core::id::ChunkAddress;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
-use nerofs_metadata::cow::for_each_preserved;
+use nerofs_metadata::cow::for_each_preserved_or_damaged;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{PREFIX_MANIFEST, parse_manifest_key};
 use nerofs_metadata::snapshot::HoldMode;
@@ -83,7 +83,9 @@ where
             None => (BTreeSet::new(), BTreeSet::new()),
         };
         mark_set.extend(held_chunks);
-        self.add_preserved_chunks(&self.inner.engine.read()?, &mut mark_set)?;
+        if let Some(e) = self.add_preserved_chunks(&self.inner.engine.read()?, &mut mark_set)? {
+            return Err(e);
+        }
 
         // Phase 1: Copy-before-delete compaction of fragmented non-pinned local packs.
         let summaries = self.inner.data.local_pack_summaries()?;
@@ -346,19 +348,31 @@ where
 
     /// Adds the chunks of every manifest that a snapshot preserved (`WP-2.5c`), read from the engine
     /// each time: an in-memory list would be empty after a restart, and one missed refill would
-    /// delete data. On an error `out` is incomplete, and nothing may be deleted by it.
+    /// delete data. A damaged row is left out and the first such error returned as the value; then,
+    /// and on an error, `out` is incomplete and nothing may be deleted by it.
     pub(super) fn add_preserved_chunks(
         &self,
         r: &impl ReadTxn,
         out: &mut BTreeSet<ChunkAddress>,
-    ) -> Result<()> {
-        for_each_preserved(r, PREFIX_MANIFEST, |_, key, manifest| {
-            if let Some(manifest) = manifest {
-                let (ino, _) = parse_manifest_key(key)?;
-                out.extend(self.inner.data.manifest_chunk_addresses(ino, manifest)?);
+    ) -> Result<Option<Error>> {
+        let mut damaged = None;
+        for_each_preserved_or_damaged(r, PREFIX_MANIFEST, |_, key, manifest| {
+            let add = || -> Result<()> {
+                if let Some(manifest) = manifest? {
+                    let (ino, _) = parse_manifest_key(key)?;
+                    out.extend(self.inner.data.manifest_chunk_addresses(ino, manifest)?);
+                }
+                Ok(())
+            };
+            match add() {
+                Err(e) if e.kind() == ErrorKind::Corrupt => {
+                    damaged.get_or_insert(e);
+                    Ok(())
+                }
+                res => res,
             }
-            Ok(())
-        })
+        })?;
+        Ok(damaged)
     }
 
     fn commit_remote_gc(
