@@ -242,6 +242,8 @@ impl Call<'_> {
 pub struct SquashPolicy {
     /// Map uid 0 and gid 0 to the anonymous ids.
     pub root_squash: bool,
+    /// Map every caller to the anonymous ids.
+    pub all_squash: bool,
     /// Anonymous uid.
     pub anon_uid: u32,
     /// Anonymous gid.
@@ -262,33 +264,33 @@ pub struct Principal {
 impl Principal {
     /// Applies `policy` to a credential (R-MB2-8): anonymous callers get the anonymous ids; with
     /// root squash, uid 0 and gid 0 become the anonymous ids and gid 0 leaves the supplementary
-    /// list.
+    /// list; with all squash every caller is anonymous. The id `u32::MAX` is `(uid_t)-1`, which
+    /// means "no id" on every client, so it is never an identity: it is treated as anonymous.
     #[must_use]
     pub fn squash(cred: &Credential, policy: &SquashPolicy) -> Self {
-        match cred {
-            Credential::Anonymous => Self {
-                uid: policy.anon_uid,
-                gid: policy.anon_gid,
-                gids: Vec::new(),
+        let sys = match cred {
+            Credential::Sys(sys) if !policy.all_squash => sys,
+            Credential::Sys(_) | Credential::Anonymous => {
+                return Self {
+                    uid: policy.anon_uid,
+                    gid: policy.anon_gid,
+                    gids: Vec::new(),
+                };
+            }
+        };
+        let squashed = |id: u32| id == u32::MAX || (policy.root_squash && id == 0);
+        Self {
+            uid: if squashed(sys.uid) {
+                policy.anon_uid
+            } else {
+                sys.uid
             },
-            Credential::Sys(sys) if policy.root_squash => Self {
-                uid: if sys.uid == 0 {
-                    policy.anon_uid
-                } else {
-                    sys.uid
-                },
-                gid: if sys.gid == 0 {
-                    policy.anon_gid
-                } else {
-                    sys.gid
-                },
-                gids: sys.gids.iter().copied().filter(|g| *g != 0).collect(),
+            gid: if squashed(sys.gid) {
+                policy.anon_gid
+            } else {
+                sys.gid
             },
-            Credential::Sys(sys) => Self {
-                uid: sys.uid,
-                gid: sys.gid,
-                gids: sys.gids.clone(),
-            },
+            gids: sys.gids.iter().copied().filter(|g| !squashed(*g)).collect(),
         }
     }
 }
@@ -588,9 +590,41 @@ mod tests {
     }
 
     #[test]
+    fn all_squash_and_the_reserved_id_are_anonymous() {
+        let cred = |uid, gid, gids: &[u32]| {
+            let body = encode_auth_sys(0, b"h", uid, gid, gids);
+            Credential::Sys(parse_auth_sys(&body).unwrap())
+        };
+        let policy = |all_squash| SquashPolicy {
+            root_squash: false,
+            all_squash,
+            anon_uid: 65534,
+            anon_gid: 65533,
+        };
+        let anonymous = Principal {
+            uid: 65534,
+            gid: 65533,
+            gids: Vec::new(),
+        };
+        for c in [cred(1000, 1000, &[4]), cred(0, 0, &[0])] {
+            assert_eq!(Principal::squash(&c, &policy(true)), anonymous);
+        }
+        // (uid_t)-1 is never an identity, with any policy.
+        let c = cred(u32::MAX, u32::MAX, &[u32::MAX, 7]);
+        assert_eq!(
+            Principal::squash(&c, &policy(false)),
+            Principal {
+                gids: vec![7],
+                ..anonymous
+            }
+        );
+    }
+
+    #[test]
     fn root_squash_maps_root_and_leaves_others() {
         let policy = SquashPolicy {
             root_squash: true,
+            all_squash: false,
             anon_uid: 65534,
             anon_gid: 65533,
         };

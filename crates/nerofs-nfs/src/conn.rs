@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -203,15 +203,19 @@ enum WriteEnd {
     Error,
 }
 
+/// A reply and the in-flight permit of its request: the permit is free again only when the reply
+/// is written, so a peer that does not read holds at most `max_inflight` replies.
+type QueuedReply = (Vec<u8>, OwnedSemaphorePermit);
+
 async fn write_loop<W>(
     mut out: W,
-    mut replies: mpsc::Receiver<Vec<u8>>,
+    mut replies: mpsc::Receiver<QueuedReply>,
     deadline: Duration,
 ) -> WriteEnd
 where
     W: AsyncWrite + Unpin,
 {
-    while let Some(reply) = replies.recv().await {
+    while let Some((reply, _permit)) = replies.recv().await {
         // The whole reply, not "progress": a peer that reads a byte a second is closed too.
         let sent = tokio::time::timeout(deadline, async {
             out.write_all(&reply).await?;
@@ -263,7 +267,7 @@ where
 {
     let inflight = opts.max_inflight.max(1);
     let (mut reader, out) = tokio::io::split(stream);
-    let (tx, rx) = mpsc::channel::<Vec<u8>>(inflight);
+    let (tx, rx) = mpsc::channel::<QueuedReply>(inflight);
     let mut writer = tokio::spawn(write_loop(out, rx, opts.write_timeout));
     let mut writer_end: Option<WriteEnd> = None;
     let permits = Arc::new(Semaphore::new(inflight));
@@ -313,7 +317,6 @@ where
                 Arc::clone(&hold),
             );
             tasks.spawn(async move {
-                let _permit = permit;
                 let handling = service.handle_record(&ctx, &record).await;
                 // The request is done with its bytes: return the exact wire length (payload plus
                 // every fragment header) so multi-fragment records cannot leak budget (M-1).
@@ -322,7 +325,7 @@ where
                 match handling {
                     Handling::Reply(bytes) => {
                         // A closed queue means the writer is gone; the connection is ending.
-                        let _ = tx.send(bytes).await;
+                        let _ = tx.send((bytes, permit)).await;
                     }
                     Handling::Drop => {}
                     Handling::Close => closing.notify_one(),
@@ -401,17 +404,17 @@ where
 
     let graceful = matches!(reason, CloseReason::PeerClosed | CloseReason::Shutdown);
     if !graceful {
-        tasks.abort_all();
+        // Nobody reads the replies any more, but the requests are not cancelled: a VFS call that
+        // started cannot be stopped, and its request must still record the reply for a client that
+        // reconnects and retransmits (the duplicate request cache forgets a cancelled request).
+        writer.abort();
     }
     drop(tx);
     while tasks.join_next().await.is_some() {}
     let end = match writer_end {
         Some(end) => end,
         None if graceful => (&mut writer).await.unwrap_or(WriteEnd::Error),
-        None => {
-            writer.abort();
-            WriteEnd::Done
-        }
+        None => WriteEnd::Done,
     };
     if graceful && end != WriteEnd::Done {
         return write_reason(end);

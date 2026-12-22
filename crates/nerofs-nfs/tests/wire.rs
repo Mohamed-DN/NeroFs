@@ -256,6 +256,7 @@ fn export(dataset: &Arc<FakeDataset>, name: &str, path: &str, zones: &[&str]) ->
         zones.iter().map(|z| (*z).to_owned()).collect(),
         SquashPolicy {
             root_squash: true,
+            all_squash: false,
             anon_uid: 65534,
             anon_gid: 65534,
         },
@@ -392,7 +393,7 @@ fn string_arg(s: &[u8]) -> Vec<u8> {
 }
 
 /// One whole record from the server, record mark included.
-async fn read_record(c: &mut DuplexStream) -> Vec<u8> {
+async fn read_record<R: tokio::io::AsyncRead + Unpin>(c: &mut R) -> Vec<u8> {
     let mut mark = [0u8; 4];
     c.read_exact(&mut mark).await.unwrap();
     let len = usize::try_from(u32::from_be_bytes(mark) & 0x7fff_ffff).unwrap();
@@ -1010,6 +1011,104 @@ fn gated() -> (Arc<RpcService>, Arc<AtomicUsize>, Arc<Semaphore>) {
         release: Arc::clone(&release),
     })]));
     (service, started, release)
+}
+
+/// Waits up to a second for `started` to reach `want`, then lets any extra request start too.
+async fn settled(started: &AtomicUsize, want: usize) -> usize {
+    for _ in 0..100 {
+        if started.load(Ordering::SeqCst) >= want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    started.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn a_peer_that_does_not_read_holds_at_most_max_inflight_replies() {
+    let (service, started, release) = gated();
+    // Every request finishes at once; the 16-byte pipe cannot take even one reply.
+    release.add_permits(100);
+    let slow = ConnOptions {
+        max_inflight: 4,
+        ..ConnOptions::default()
+    };
+    let c = connect(&service, "lan", slow, 16);
+    let mut stream = Vec::new();
+    for xid in 1..=12 {
+        stream.extend(call(xid, 400_000, 1, 0, &[]));
+    }
+    let (mut from_server, mut to_server) = tokio::io::split(c.client);
+    let sender = tokio::spawn(async move {
+        to_server.write_all(&stream).await.unwrap();
+        to_server
+    });
+    assert_eq!(
+        settled(&started, 4).await,
+        4,
+        "a waiting reply keeps its slot"
+    );
+    for _ in 0..12 {
+        read_record(&mut from_server).await;
+    }
+    assert_eq!(started.load(Ordering::SeqCst), 12);
+    drop((sender.await.unwrap(), from_server));
+    c.done.await.unwrap();
+}
+
+/// A program that records that its call ran to the end.
+struct Finishes {
+    gate: Gated,
+    finished: Arc<AtomicUsize>,
+}
+
+impl Program for Finishes {
+    fn number(&self) -> u32 {
+        self.gate.number()
+    }
+
+    fn versions(&self) -> (u32, u32) {
+        self.gate.versions()
+    }
+
+    fn call<'a>(&'a self, ctx: &'a CallCtx, procedure: u32, args: &'a [u8]) -> ProgramFuture<'a> {
+        Box::pin(async move {
+            let outcome = self.gate.call(ctx, procedure, args).await;
+            self.finished.fetch_add(1, Ordering::SeqCst);
+            outcome
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_runs_when_the_connection_breaks_still_finishes() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let service = Arc::new(RpcService::new(vec![Arc::new(Finishes {
+        gate: Gated {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        },
+        finished: Arc::clone(&finished),
+    })]));
+    let mut c = connect(&service, "lan", ConnOptions::default(), 4096);
+    c.client
+        .write_all(&call(1, 400_000, 1, 0, &[]))
+        .await
+        .unwrap();
+    assert_eq!(settled(&started, 1).await, 1);
+    // A record that is no RPC call ends the connection at once.
+    c.client.write_all(&frame(b"abc").unwrap()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release.add_permits(1);
+    let reason = tokio::time::timeout(Duration::from_secs(5), c.done)
+        .await
+        .expect("the connection must end")
+        .unwrap();
+    assert_eq!(reason, CloseReason::Protocol);
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
