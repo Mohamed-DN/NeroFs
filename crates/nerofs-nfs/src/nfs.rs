@@ -230,7 +230,7 @@ fn export_root(ds: &dyn Dataset, components: &[String]) -> Result<NodeRef> {
     ds.resolve(components).map(|r| r.node)
 }
 
-/// Most parent links followed by [`check_below_root`], above the depth the VFS creates.
+/// Most parent links followed by [`check_below_root`]; `..` of a deeper directory answers STALE.
 const MAX_PARENT_WALK: usize = 4096;
 
 /// Checks that `dir` is `root` or lies below it. A directory can leave an export while a client

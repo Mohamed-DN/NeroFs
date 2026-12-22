@@ -1011,6 +1011,36 @@ fn a_lost_dataset_id_does_not_change_the_owner_of_the_data() {
     assert!(owner.exists());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn data_without_its_metadata_and_metadata_without_its_data_are_refused() {
+    let (dir, config) = tempconfig();
+    let running = start(&config).await;
+    let mut c = lan(&running, 1000).await;
+    let root = c.mount("proj").await;
+    assert_eq!(c.create(&root, "f", 0o644).await.0, OK);
+    drop(c);
+    running.stop().await;
+    let at = |p: &str| dir.path().join(p);
+
+    // A dataset older than the owner file starts while its data disk is not mounted.
+    std::fs::remove_file(at("d/.nerofs-dataset")).unwrap();
+    std::fs::remove_file(at("m/data-dir-marked")).unwrap();
+    std::fs::rename(at("d"), at("away")).unwrap();
+    let e = NfsStack::open(&config).unwrap_err().to_string();
+    assert!(e.contains("is empty, but the dataset has files"), "{e}");
+    assert!(!at("d/.nerofs-dataset").exists() && !at("m/data-dir-marked").exists());
+    std::fs::remove_dir(at("d")).unwrap();
+    std::fs::rename(at("away"), at("d")).unwrap();
+    let stack = NfsStack::open(&config).expect("reopen");
+    stack.close().expect("close");
+
+    // The metadata is lost, but the identity of the dataset is not.
+    std::fs::remove_file(at("m/metadata.redb")).unwrap();
+    std::fs::remove_dir_all(at("j")).unwrap();
+    let e = NfsStack::open(&config).unwrap_err().to_string();
+    assert!(e.contains("already holds data"), "{e}");
+}
+
 #[test]
 fn an_empty_mount_point_is_refused_before_the_journal_is_replayed_into_it() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1021,6 +1051,8 @@ fn an_empty_mount_point_is_refused_before_the_journal_is_replayed_into_it() {
     std::fs::rename(&data, &away).unwrap();
     let e = open().unwrap_err().to_string();
     assert!(e.contains("is its disk mounted?"), "{e}");
+    let e = nerofs_server::check_datasets(&config).unwrap_err();
+    assert!(e.to_string().contains("is its disk mounted?"), "{e}");
     let left: Vec<_> = std::fs::read_dir(&data).unwrap().collect();
     assert!(left.is_empty(), "nothing was written: {left:?}");
     std::fs::remove_dir(&data).unwrap();

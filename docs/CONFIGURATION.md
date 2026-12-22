@@ -157,7 +157,11 @@ Back both files up with the metadata directory: handles signed with a lost key a
 it names another dataset, when another server process uses the directory, or when a new dataset would be
 created over existing data. It is also refused when the file is missing although it was written before
 (`data-dir-marked` in `metadata_dir` records that): the usual cause is a data disk that is not mounted. A
-directory from an older version gets the file at its first successful start. A backup must include it.
+directory from an older version gets the file at its first successful start. A backup must include it. If only this file was lost (for example a
+copy that skipped hidden files), first make sure that the directory is the right one, then create it again with the content of
+`dataset-id` and mode 600; do not delete `data-dir-marked`. The file systems of both directories must support
+hard links and, for `data_dir`, file locks; use a local file system. If all three directories are on one disk that is not
+mounted, the server cannot notice: let the service wait for the mount (`RequiresMountsFor=` in systemd).
 
 At start the server sets its umask to 077, disables memory dumps of its process, and raises its limit of
 open files to the hard limit. If the log warns that the limit is too low, raise it (`LimitNOFILE` in a

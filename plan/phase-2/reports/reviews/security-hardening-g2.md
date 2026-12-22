@@ -23,3 +23,20 @@
 Found by another reviewer of the project and closed with M2: a start while the data disk was not mounted
 replayed the journal into the empty mount point. `data-dir-marked` in `metadata_dir` now refuses that before
 the replay; test `an_empty_mount_point_is_refused_before_the_journal_is_replayed_into_it`.
+
+## Second pass (commit 7b72364)
+
+0 Critical, 0 High, 2 Medium, 5 Low, all in or around the ownership of the data directory; the journal and
+the applier were found correct at every crash point.
+
+| ID | Severity | Finding | Resolution |
+| --- | --- | --- | --- |
+| N1 | Medium | With a matching owner file, a dataset that lost its metadata was created again over its old data. | The check runs with or without the owner file; test `data_without_its_metadata_and_metadata_without_its_data_are_refused`. |
+| N2 | Medium | The first start after an upgrade could claim an empty mount point and then refuse the real disk. | An empty data directory is refused before the replay when the metadata knows files; same test. |
+| N3 | Low | No way out when only the owner file is lost. | Documented in `CONFIGURATION.md`. |
+| N4 | Low | Documents and `check` differed from `serve`. | `check` runs the owner check; documents corrected. |
+| N5 | Low | The directory lock could go before the last user of the VFS. | Every user of the dataset holds the lock. |
+| N6 | Low | All three directories on one unmounted disk cannot be noticed. | Documented. |
+| N7 | Low | `..` answers STALE below 4096 levels in the export of a sub-directory. | Comment corrected; a depth limit stays open. |
+
+The two Medium fixes of the second pass were checked by tests, not by a third review.

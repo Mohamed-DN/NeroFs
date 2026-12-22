@@ -11,6 +11,7 @@
 //! mode 0600 and read on every later start.
 
 use std::fs::File;
+use std::ops::Bound;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -25,7 +26,9 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::FsDir;
 use nerofs_journal::journal::SEGMENT_SUFFIX;
 use nerofs_metadata::batch::BatchEngine;
+use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::redb_engine::{self, RedbBackend};
+use nerofs_metadata::schema::{InodeRecord, PREFIX_INODE};
 use nerofs_nfs::export::CREATE_VERIFIER_LEN;
 use nerofs_nfs::handle::{HandleKeys, KEY_FILE_NAME, load_keys, load_or_create_keys};
 use nerofs_nfs::secure_file::{
@@ -59,8 +62,8 @@ pub struct OpenDataset {
     id: DatasetId,
     keys: Arc<HandleKeys>,
     vfs: Arc<RealVfs>,
-    /// Keeps other processes out of the data directory while the dataset is open.
-    _data_lock: File,
+    /// Keeps other processes out of the data directory while anything uses the dataset.
+    data_lock: Arc<File>,
 }
 
 impl std::fmt::Debug for OpenDataset {
@@ -113,6 +116,11 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 
+/// Whether `name` is a first-level directory of the native data plane.
+fn is_shard(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Whether an entry of `dir` satisfies `wanted`.
 fn has_entry(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<bool> {
     for entry in std::fs::read_dir(dir).map_err(|e| io_error("cannot list", dir, e))? {
@@ -129,10 +137,23 @@ fn has_entry(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<bool> {
 /// before the journal is replayed, because a replay into the wrong directory counts as done and its
 /// records are then gone.
 ///
-/// A directory without an owner file (older than that file) is refused when it holds data and the
-/// dataset has neither metadata nor journal yet: a new dataset would write over that data.
+/// A directory that holds data is refused while the dataset has neither metadata nor journal: a new
+/// dataset would write over that data.
 fn check_data_owner(cfg: &DatasetConfig, id: DatasetId) -> Result<()> {
     let dir = &cfg.data_dir;
+    if !exists(&cfg.metadata_dir.join(redb_engine::FILE_NAME))?
+        && !has_entry(&cfg.journal_dir, |n| n.ends_with(SEGMENT_SUFFIX))?
+        && has_entry(dir, is_shard)?
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!(
+                "{} already holds data, but the dataset has no metadata: check data_dir and \
+                 metadata_dir, or restore the metadata",
+                dir.display()
+            ),
+        ));
+    }
     let path = dir.join(DATA_OWNER_FILE);
     if !exists(&path)? {
         if exists(&cfg.metadata_dir.join(DATA_MARKED_FILE))? {
@@ -141,20 +162,6 @@ fn check_data_owner(cfg: &DatasetConfig, id: DatasetId) -> Result<()> {
                 format!(
                     "{} is not the data directory of this dataset ({DATA_OWNER_FILE} is missing): is \
                      its disk mounted?",
-                    dir.display()
-                ),
-            ));
-        }
-        let is_shard = |n: &str| n.len() == 2 && n.bytes().all(|b| b.is_ascii_hexdigit());
-        if !exists(&cfg.metadata_dir.join(redb_engine::FILE_NAME))?
-            && !has_entry(&cfg.journal_dir, |n| n.ends_with(SEGMENT_SUFFIX))?
-            && has_entry(dir, is_shard)?
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidConfig,
-                format!(
-                    "{} already holds data, but the dataset has no metadata: check data_dir and \
-                     metadata_dir",
                     dir.display()
                 ),
             ));
@@ -172,6 +179,37 @@ fn check_data_owner(cfg: &DatasetConfig, id: DatasetId) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Refuses a data directory without any data when the metadata knows files. A dataset older than
+/// [`DATA_OWNER_FILE`] has nothing else that tells an empty mount point from its data directory.
+fn check_data_present(cfg: &DatasetConfig, engine: &RealEngine) -> Result<()> {
+    if exists(&cfg.data_dir.join(DATA_OWNER_FILE))? || has_entry(&cfg.data_dir, is_shard)? {
+        return Ok(());
+    }
+    let view = engine.read()?;
+    let end = [PREFIX_INODE + 1];
+    let mut from = vec![PREFIX_INODE];
+    loop {
+        let rows = view.range(Bound::Excluded(&from), Bound::Excluded(&end), 1024)?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(());
+        };
+        from.clone_from(last);
+        // The checkpoint syncs the data of a file before its metadata row, and shard directories are
+        // never removed, so one such row proves that the data directory had one.
+        if rows.iter().any(|(_, row)| {
+            InodeRecord::decode(row).is_ok_and(|inode| inode.file_type == FileType::Regular)
+        }) {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                format!(
+                    "{} is empty, but the dataset has files: is its disk mounted?",
+                    cfg.data_dir.display()
+                ),
+            ));
+        }
+    }
 }
 
 /// Names dataset `id` as the owner of its data directory, then notes in the metadata directory that
@@ -292,7 +330,7 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
                 Ok(_) => {
                     let text =
                         read_private_file(&id_path, 128).map_err(|e| with_dataset(&d.name, e))?;
-                    DatasetId::from_str(text.trim()).map_err(|e| {
+                    let id = DatasetId::from_str(text.trim()).map_err(|e| {
                         with_dataset(
                             &d.name,
                             Error::new(
@@ -302,6 +340,9 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
                             .with_source(e),
                         )
                     })?;
+                    if d.data_dir.is_dir() && d.journal_dir.is_dir() {
+                        check_data_owner(d, id).map_err(|e| with_dataset(&d.name, e))?;
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -373,6 +414,7 @@ impl OpenDataset {
             &mut OsRng,
         )?);
         let engine = Arc::new(redb_engine::open(&cfg.metadata_dir)?);
+        check_data_present(cfg, &engine)?;
         let journal = FsDir::create(cfg.journal_dir.clone())?;
         let data = Arc::new(
             NativeData::open(&cfg.data_dir, id, Arc::clone(backend))?
@@ -400,7 +442,7 @@ impl OpenDataset {
             id,
             keys,
             vfs: Arc::new(vfs),
-            _data_lock: data_lock,
+            data_lock: Arc::new(data_lock),
         })
     }
 
@@ -434,6 +476,7 @@ impl OpenDataset {
         Arc::new(RealDataset {
             id: self.id,
             vfs: Arc::clone(&self.vfs),
+            _data_lock: Arc::clone(&self.data_lock),
         })
     }
 
@@ -462,6 +505,7 @@ impl OpenDataset {
 struct RealDataset {
     id: DatasetId,
     vfs: Arc<RealVfs>,
+    _data_lock: Arc<File>,
 }
 
 impl Dataset for RealDataset {

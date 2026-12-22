@@ -45,7 +45,8 @@ flowchart LR
   CRC32C) followed by records of a 32-byte header (CRC32C, payload length, kind, tag mark, lsn, highest
   durable lsn) and the payload. The CRC of every record starts from the tag, so recovery can tell the records of a segment
   from any other bytes, including file data that clients wrote. Version 2 segments (64-byte header, no
-  tag) are still read, and the journal moves to a version 3 segment at its next append. After that an
+  tag) are still read, and the journal moves to a version 3 segment when it is opened (empty segment)
+  or at its next append; an empty last segment with no segment before it takes one record first. After that an
   older server refuses the journal: **there is no downgrade**. The dataset id lives only in the segment header,
   not in each record; the checksum-algorithm id is per segment, not per record (R-1.2-2). Segments
   grow by appending, roll at a size limit and have **no footer and no preallocation yet**: both are
