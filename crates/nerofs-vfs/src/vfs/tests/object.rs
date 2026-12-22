@@ -18,14 +18,14 @@ use nerofs_core::rand::SeededRng;
 use nerofs_core::time::ManualClock;
 use nerofs_journal::dir::{JournalDir, JournalFile};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
-use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::engine::{Commit, MAX_VALUE, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::schema::{
     PREFIX_MANIFEST, carved_key, checkpoint_key, decode_carved_lsn, decode_data_lsn,
-    encode_carved_lsn, encode_data_lsn, manifest_key,
+    encode_carved_lsn, encode_data_lsn, manifest_key, manifest_range, seal_meta_value,
 };
 use nerofs_storage::object::cdc::ChunkPolicy;
-use nerofs_storage::object::manifest::{ExtentKind, Manifest};
+use nerofs_storage::object::manifest::{Extent, ExtentKind, Manifest};
 use nerofs_storage::object::pack::{PACK_FOOTER_LEN, parse_pack_footer};
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
@@ -665,5 +665,177 @@ fn object_encrypted_zero_plaintext_and_q230_fresh_salts() {
         assert!(!contains_subslice(val, &canary_hash));
     }
     assert_eq!(v.read(&root(), f, 0, 128).unwrap(), canary_data);
+    v.close().unwrap();
+}
+
+/// A manifest larger than one metadata value: the write that takes it over the limit was
+/// acknowledged, so the checkpoint must work, and a dataset that crashed before it must open.
+#[test]
+fn object_manifest_larger_than_one_metadata_value() {
+    for encrypted in [false, true] {
+        let crypto = encrypted.then(|| make_crypto(0x16));
+        let mut s = ObjStack::new(64 << 20, ChunkPolicy::TestSmallFastCdc);
+        let open = |s: &ObjStack| s.open_with_data(crypto.clone(), u64::MAX).unwrap();
+        let (v, data) = open(&s);
+        let f = v.create(&root(), ROOT, b"many", 0o644).unwrap().ino;
+        v.write(&root(), f, 0, &[7; 4096], Durability::LocalDurable)
+            .unwrap();
+        v.checkpoint().unwrap();
+
+        // The state just below the limit, as many small writes would leave it: the same chunk over
+        // and over, one byte of hole between two copies.
+        let mut m = data.committed_manifest(f).unwrap().unwrap();
+        let chunk = m.extents[0];
+        let step = 4097;
+        let mut end = 4096;
+        for i in 1..=(MAX_VALUE as u64 - 500) / 94 {
+            m.extents.push(Extent {
+                file_offset: end,
+                plain_len: 1,
+                kind: ExtentKind::Hole,
+            });
+            m.extents.push(Extent {
+                file_offset: i * step,
+                ..chunk
+            });
+            end = i * step + 4096;
+        }
+        m.file_size = end;
+        m.recompute_merkle();
+        let attr = SetAttr {
+            size: Some(end),
+            ..SetAttr::default()
+        };
+        v.setattr(&root(), f, attr).unwrap();
+        v.checkpoint().unwrap();
+        v.close().unwrap();
+        let key = manifest_key(f, 0);
+        let mut raw = m.encode();
+        if let Some(c) = &crypto {
+            let (sub, ds) = (c.dataset_subkeys(), c.dataset_id());
+            raw = c
+                .with_rng(|rng| seal_meta_value(sub, ds, &key, &raw, rng))
+                .unwrap();
+        }
+        assert!(raw.len() <= MAX_VALUE && raw.len() > MAX_VALUE - 600);
+        let mut w = s.engine.write().unwrap();
+        w.put(&key, &raw).unwrap();
+        w.commit(Commit::Checkpoint).unwrap();
+
+        // Each write turns a hole into a chunk.
+        let fill = |v: &ObjVfs, holes: std::ops::Range<u64>| {
+            for i in holes {
+                v.write(&root(), f, i * step - 1, b"x", Durability::LocalDurable)
+                    .unwrap();
+            }
+        };
+        let check = |v: &ObjVfs, filled: u64| {
+            for i in [1, filled, filled + 1] {
+                let want = [7, if i <= filled { b'x' } else { 0 }, 7];
+                assert_eq!(v.read(&root(), f, i * step - 2, 3).unwrap(), want, "{i}");
+            }
+            assert_eq!(v.getattr(f).unwrap().size, end);
+        };
+        let rows = |s: &ObjStack| {
+            let (from, to) = manifest_range(f);
+            let (from, to) = (from.as_ref(), to.as_ref());
+            let rows = s.engine.read().unwrap();
+            let rows = rows
+                .range(from.map(Vec::as_slice), to.map(Vec::as_slice), 9)
+                .unwrap();
+            rows.iter().map(|(_, v)| v.len()).collect::<Vec<_>>()
+        };
+        let (v, _) = open(&s);
+        fill(&v, 1..13);
+        drop(v);
+        s.crash(true, &mut SeededRng::new(1));
+        let (v, _) = open(&s);
+        check(&v, 12);
+        let sizes = rows(&s);
+        assert!(sizes.len() == 2 && sizes[0] == MAX_VALUE, "{sizes:?}");
+        fill(&v, 13..15);
+        v.checkpoint().unwrap();
+        v.close().unwrap();
+        let (v, _) = open(&s);
+        check(&v, 14);
+
+        // A lost piece is damage, never a shorter file.
+        v.close().unwrap();
+        let second = manifest_key(f, MAX_VALUE as u64);
+        let put = |value: Option<&[u8]>| {
+            let mut w = s.engine.write().unwrap();
+            match value {
+                Some(b) => w.put(&second, b).unwrap(),
+                None => w.delete(&second).unwrap(),
+            }
+            w.commit(Commit::Checkpoint).unwrap();
+        };
+        let tail = s.engine.read().unwrap().get(&second).unwrap().unwrap();
+        put(None);
+        let lost = s.open(crypto.clone(), u64::MAX).unwrap_err();
+        assert_eq!(lost.kind(), ErrorKind::Corrupt);
+        put(Some(&tail));
+
+        // The second piece goes when the manifest shrinks, and all of it with the file.
+        let (v, _) = open(&s);
+        let attr = SetAttr {
+            size: Some(step),
+            ..SetAttr::default()
+        };
+        v.setattr(&root(), f, attr).unwrap();
+        v.checkpoint().unwrap();
+        assert_eq!(rows(&s).len(), 1);
+        v.unlink(&root(), ROOT, b"many").unwrap();
+        v.checkpoint().unwrap();
+        assert!(rows(&s).is_empty());
+        v.close().unwrap();
+        open(&s).0.close().unwrap();
+    }
+}
+
+/// A file in too many pieces refuses edits before they are acknowledged, and nothing else.
+#[test]
+fn object_file_in_too_many_pieces_refuses_edits_and_stays_usable() {
+    let s = ObjStack::new(16 << 20, ChunkPolicy::TestSmallFastCdc);
+    let open = || {
+        let tier = LocalTier::open(s.pack_backend.clone(), DATASET, 16 << 20, 64 << 10).unwrap();
+        let data = ObjectData::new(tier, DATASET, None, s.policy, 1 << 30).with_max_extents(20);
+        let opts = VfsOptions {
+            checkpoint_bytes: u64::MAX,
+            ..manual_options()
+        };
+        let (engine, clock) = (Arc::clone(&s.engine), dyn_clock(&s.clock));
+        Vfs::open(engine, s.dir.clone(), Arc::new(data), DATASET, clock, opts).unwrap()
+    };
+    let v = open();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+    let write = |v: &ObjVfs, i: u64| {
+        v.write(&root(), f, i * 10 + 5, b"x", Durability::LocalDurable)
+            .map(|_| ())
+            .map_err(|e| e.kind())
+    };
+    for i in 0..10 {
+        write(&v, i).unwrap();
+    }
+    // Refused as soon as the pieces are committed, and after a reopen.
+    v.checkpoint().unwrap();
+    assert_eq!(write(&v, 10), Err(ErrorKind::FileTooLarge));
+    let punched = v.punch_hole(&root(), f, 5, 1).unwrap_err();
+    assert_eq!(punched.kind(), ErrorKind::FileTooLarge);
+    v.close().unwrap();
+    let v = open();
+    assert_eq!(write(&v, 10), Err(ErrorKind::FileTooLarge));
+    assert_eq!(v.read(&root(), f, 90, 20).unwrap(), b"\0\0\0\0\0x");
+
+    let other = v.create(&root(), ROOT, b"g", 0o644).unwrap().ino;
+    v.write(&root(), other, 0, b"fine", Durability::LocalDurable)
+        .unwrap();
+    let attr = SetAttr {
+        size: Some(30),
+        ..SetAttr::default()
+    };
+    v.setattr(&root(), f, attr).unwrap();
+    // Counted at once, before any checkpoint.
+    write(&v, 10).unwrap();
     v.close().unwrap();
 }

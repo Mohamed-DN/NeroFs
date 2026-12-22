@@ -30,8 +30,6 @@ pub const MANIFEST_HEADER_LEN: usize = 84;
 pub const HASH_ALG_BLAKE3: u8 = 1;
 /// Tag algorithm id: BLAKE3-keyed-256.
 pub const TAG_ALG_BLAKE3_KEYED: u8 = 1;
-/// Hard ceiling on extents per single-segment manifest (bounds decode allocations).
-pub const MAX_MANIFEST_EXTENTS: usize = 1 << 20;
 /// Header flag: at least one extent is an [`ExtentKind::Slice`]. Set if and only if that is true.
 pub const FLAG_HAS_SLICES: u16 = 1 << 0;
 
@@ -350,6 +348,27 @@ impl Manifest {
     /// [`ErrorKind::InvalidArgument`] if `new_chunks` do not exactly cover `[start, end)` or a
     /// non-hole chunk is partially overlapped.
     pub fn replace_range(&mut self, start: u64, end: u64, new_chunks: Vec<Extent>) -> Result<()> {
+        self.splice_range(start, end, new_chunks)?;
+        self.finish()
+    }
+
+    /// Completes a series of [`Self::splice_range`] and [`Self::splice_truncate`]: sets the Merkle
+    /// root and checks the extents.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::validate`].
+    pub fn finish(&mut self) -> Result<()> {
+        self.recompute_merkle();
+        self.validate()
+    }
+
+    /// [`Self::replace_range`] without [`Self::finish`], which costs more than the edit itself.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::replace_range`].
+    pub fn splice_range(&mut self, start: u64, end: u64, new_chunks: Vec<Extent>) -> Result<()> {
         if end < start {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
@@ -433,8 +452,7 @@ impl Manifest {
         }
         self.extents = Self::coalesce_holes(next);
         self.file_size = self.file_size.max(end);
-        self.recompute_merkle();
-        self.validate()
+        Ok(())
     }
 
     /// Truncates the manifest to `new_size`, extending with explicit holes when growing.
@@ -445,6 +463,16 @@ impl Manifest {
     ///
     /// [`ErrorKind::InvalidArgument`] if shrinking cuts inside an existing chunk.
     pub fn truncate(&mut self, new_size: u64) -> Result<()> {
+        self.splice_truncate(new_size)?;
+        self.finish()
+    }
+
+    /// [`Self::truncate`] without [`Self::finish`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::truncate`].
+    pub fn splice_truncate(&mut self, new_size: u64) -> Result<()> {
         if new_size == self.file_size {
             return Ok(());
         }
@@ -453,8 +481,7 @@ impl Manifest {
             Self::push_hole_span(&mut next, self.file_size, new_size);
             self.extents = Self::coalesce_holes(next);
             self.file_size = new_size;
-            self.recompute_merkle();
-            return self.validate();
+            return Ok(());
         }
         let mut next = Vec::with_capacity(self.extents.len());
         for ext in &self.extents {
@@ -480,8 +507,7 @@ impl Manifest {
         }
         self.extents = Self::coalesce_holes(next);
         self.file_size = new_size;
-        self.recompute_merkle();
-        self.validate()
+        Ok(())
     }
 
     /// Plans a read over `[off, min(off + len, file_size))`, failing closed on any missing or
@@ -650,11 +676,10 @@ impl Manifest {
         let file_size = u64::from_be_bytes(take_arr(hdr, 40)?);
         let count = usize::try_from(u32::from_be_bytes(take_arr(hdr, 48)?))
             .map_err(|_| corrupt("manifest extent_count overflows usize"))?;
-        if count > MAX_MANIFEST_EXTENTS {
-            return Err(corrupt("manifest extent_count exceeds maximum"));
-        }
         let merkle_root = take_arr::<32>(hdr, 52)?;
 
+        // The bytes at hand bound the allocation. There is no other limit: a manifest that was
+        // written must open.
         let mut extents = Vec::with_capacity(count.min(rest.len() / 13));
         for _ in 0..count {
             let (base, next) = rest
