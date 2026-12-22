@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use nerofs_core::id::{ChunkAddress, InodeId};
+use nerofs_core::id::{ChunkAddress, DomainId, InodeId};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{RemotePackMeta, manifest_key, open_meta_value};
 use nerofs_storage::object::manifest::Manifest;
@@ -20,20 +20,33 @@ use nerofs_storage::object::tier::{PackBackend, QuarantinedPack};
 use super::{ObjectData, State, drained_to_meta};
 use crate::data_scrub::{ChunkUse, RemoteReplacement, ScrubData, Unreadable};
 
+fn uses_in<'a>((&ino, m): (&'a InodeId, &'a Manifest)) -> impl Iterator<Item = ChunkUse> + 'a {
+    m.extents.iter().filter_map(move |ext| {
+        ext.chunk_ref().map(|c| ChunkUse {
+            address: c.address,
+            ino,
+            offset: ext.file_offset,
+            len: u64::from(ext.plain_len),
+        })
+    })
+}
+
 impl State {
     /// Every reference of a known manifest to a chunk. Each manifest source belongs here, or what it
     /// refers to looks dead (WP-2.5c adds snapshots).
     pub(super) fn chunk_uses(&self) -> impl Iterator<Item = ChunkUse> {
-        self.committed.iter().flat_map(|(&ino, m)| {
-            m.extents.iter().filter_map(move |ext| {
-                ext.chunk_ref().map(|c| ChunkUse {
-                    address: c.address,
-                    ino,
-                    offset: ext.file_offset,
-                    len: u64::from(ext.plain_len),
-                })
-            })
-        })
+        self.committed.iter().flat_map(uses_in)
+    }
+
+    /// [`Self::chunk_uses`] without the files of the domains in `barred`.
+    pub(super) fn uses_outside<'a>(
+        &'a self,
+        barred: &'a BTreeSet<DomainId>,
+    ) -> impl Iterator<Item = ChunkUse> + 'a {
+        self.committed
+            .iter()
+            .filter(|(_, m)| !barred.contains(&m.domain_id))
+            .flat_map(uses_in)
     }
 
     /// Refuses while anything is unreadable: what it refers to would look dead (rule 8).
@@ -86,6 +99,13 @@ impl<B: PackBackend> ObjectData<B> {
     pub(super) fn publish_unreadable(&self, st: &State) {
         self.any_unreadable
             .store(!st.unreadable.manifests.is_empty(), Ordering::SeqCst);
+    }
+
+    /// The domains whose data nobody may read any more.
+    pub(super) fn barred_domains(&self) -> Result<BTreeSet<DomainId>> {
+        self.crypto
+            .as_ref()
+            .map_or_else(|| Ok(BTreeSet::new()), |c| c.barred_domains())
     }
 
     fn need_remote(&self) -> Result<&Arc<RemoteBridge>> {
@@ -141,6 +161,9 @@ impl<B: PackBackend> ScrubData for ObjectData<B> {
     fn check_manifest(&self, ino: InodeId, raw: &[u8]) -> Result<Vec<ChunkAddress>> {
         let m = self.decode_manifest(ino, raw)?;
         let mut missing = Vec::new();
+        if self.barred_domains()?.contains(&m.domain_id) {
+            return Ok(missing);
+        }
         for ext in &m.extents {
             if let Some(c) = ext.chunk_ref()
                 && !self.tier.has_chunk(c.address)
@@ -173,6 +196,19 @@ impl<B: PackBackend> ScrubData for ObjectData<B> {
         Ok(())
     }
 
+    fn has_file(&self, ino: InodeId) -> Result<bool> {
+        let st = self.lock()?;
+        Ok(Self::is_live(&st, ino) || Self::is_unknown(&st, ino))
+    }
+
+    fn drop_unknown_manifest(&self, ino: InodeId) -> Result<()> {
+        let mut st = self.lock()?;
+        if Self::is_unknown(&st, ino) {
+            st.manifest_updates.insert(ino, None);
+        }
+        Ok(())
+    }
+
     fn note_missing_manifest(&self, ino: InodeId) -> Result<()> {
         let mut st = self.lock()?;
         if !Self::is_live(&st, ino) && !Self::is_unknown(&st, ino) {
@@ -193,15 +229,21 @@ impl<B: PackBackend> ScrubData for ObjectData<B> {
     }
 
     fn uses_of(&self, addresses: &BTreeSet<ChunkAddress>) -> Result<Vec<ChunkUse>> {
+        let barred = self.barred_domains()?;
         Ok(self
             .lock()?
-            .chunk_uses()
+            .uses_outside(&barred)
             .filter(|u| addresses.contains(&u.address))
             .collect())
     }
 
     fn known_live(&self) -> Result<BTreeSet<ChunkAddress>> {
-        Ok(self.lock()?.chunk_uses().map(|u| u.address).collect())
+        let barred = self.barred_domains()?;
+        Ok(self
+            .lock()?
+            .uses_outside(&barred)
+            .map(|u| u.address)
+            .collect())
     }
 
     fn pack_addresses(&self, pack_id: u64, remote: bool) -> Result<BTreeSet<ChunkAddress>> {

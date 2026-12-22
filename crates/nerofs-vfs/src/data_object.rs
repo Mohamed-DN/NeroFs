@@ -969,9 +969,10 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let _guard = self.holds.pin_drain_packs(pinned);
         // Draining deletes nothing, so what is known can be uploaded; `W` stays where it is while
         // something is unreadable.
+        let barred = self.barred_domains()?;
         let (live, known) = {
             let st = self.lock()?;
-            let live = st.chunk_uses().map(|u| u.address).collect();
+            let live = st.uses_outside(&barred).map(|u| u.address).collect();
             (live, st.check_references_known())
         };
         let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id, &live)?;

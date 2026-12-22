@@ -68,21 +68,24 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
-    FileType, FormatRecord, InodeRecord, KeyRange, Mode, PREFIX_COOKIE, PREFIX_MANIFEST,
-    PREFIX_REMOTE_PACK, ProfileRecord, RemotePackMeta, SemanticProfile, UNICODE_CASEFOLD_VERSION,
-    all_casefold_range, alloc_key, carved_key, casefold_key, checkpoint_key, decode_carved_lsn,
-    decode_data_lsn, decode_drained_lsn, decode_limit, drained_key, encode_limit,
-    encrypted_casefold_key, epoch_key, fold_name_bytes, format_key, open_meta_value, orphan_range,
-    parse_cookie_key, parse_orphan_key, parse_remote_pack_key, profile_key,
+    FileType, FormatRecord, InodeRecord, KeyRange, Mode, PREFIX_COOKIE, PREFIX_INODE,
+    PREFIX_MANIFEST, PREFIX_REMOTE_PACK, ProfileRecord, RemotePackMeta, SemanticProfile,
+    UNICODE_CASEFOLD_VERSION, all_casefold_range, alloc_key, carved_key, casefold_key,
+    checkpoint_key, decode_carved_lsn, decode_data_lsn, decode_drained_lsn, decode_limit,
+    drained_key, encode_limit, encrypted_casefold_key, epoch_key, fold_name_bytes, format_key,
+    open_meta_value, orphan_range, parse_cookie_key, parse_inode_key, parse_orphan_key,
+    parse_remote_pack_key, profile_key,
 };
 use nerofs_storage::object::gc::GcTracker;
 
 use super::apply::{
-    apply_data, apply_engine, check_preconditions, join_manifests, write_checkpoint_with_carve,
+    apply_data, apply_engine, check_preconditions, join_manifests, stored_manifest,
+    write_checkpoint_with_carve,
 };
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
-    is_erased, live_inode, record_kvs, seal_casefold_name, sealed_domains, unreadable_leftovers,
+    get_inode_row, is_erased, live_inode, record_kvs, seal_casefold_name, sealed_domains,
+    unreadable_leftovers,
 };
 use super::scrub::ScrubRuntime;
 use super::{
@@ -493,7 +496,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
         if lsn <= start.applied {
             // Already in the engine: only the data plane is redone (from K + 1, R-1.5-5).
             check_replay_limit(data, lsn, &r)?;
-            replay_data(data, &r, mode, crypto)?;
+            replay_data(engine, data, lsn, &r, mode, crypto)?;
         } else {
             let mut w = match txn.take() {
                 Some(w) => w,
@@ -503,7 +506,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             // (Minor-5).
             check_preconditions(&w, &r, lsn, crypto)?;
             check_replay_limit(data, lsn, &r)?;
-            replay_data(data, &r, mode, crypto)?;
+            replay_data(engine, data, lsn, &r, mode, crypto)?;
             apply_engine(&mut w, &r, crypto)?;
             w.set_applied_lsn(lsn)?;
             in_txn += 1;
@@ -523,8 +526,14 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
 
 /// [`apply_data`], but of a file in an erased domain only its creation and removal: every other
 /// change needs the key, and the content is out of reach anyway.
-fn replay_data<S: DataStore + ?Sized>(
+///
+/// The same for a file whose manifest is lost, if the store contains such damage (WP-2.5b §5.4): there is
+/// nothing to apply the change to, and one file must not keep the dataset closed. Reading the file
+/// fails before and after, scrub reports it, and it can only be removed.
+fn replay_data<E: MetadataEngine, S: DataStore + ?Sized>(
+    engine: &E,
     data: &S,
+    lsn: Lsn,
     r: &Record,
     mode: impl Fn(InodeId) -> ApplyMode,
     crypto: Option<&DatasetCrypto>,
@@ -535,7 +544,80 @@ fn replay_data<S: DataStore + ?Sized>(
     if changes_content && is_erased(crypto, record_domain(r))? {
         return Ok(());
     }
+    if changes_content && let Some(chunks) = data.scrub_data().filter(|d| d.is_degraded_open()) {
+        for id in data_ops(r).iter().map(DataOp::id) {
+            if chunks.check_edit(id).is_ok() {
+                continue;
+            }
+            // The change is given up for good, so be sure that the manifest is.
+            if let Some(raw) = stored_manifest(&engine.read()?, id)?
+                && chunks.check_manifest(id, &raw).is_ok()
+            {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!("two reads of the chunk manifest of file {id} differ; open again"),
+                ));
+            }
+            tracing::error!(
+                inode = id.get(),
+                lsn = lsn.get(),
+                "a change to a file with a lost chunk manifest cannot be applied and is lost too"
+            );
+            chunks.drop_unknown_manifest(id)?;
+            return Ok(());
+        }
+    }
     apply_data(data, r, mode)
+}
+
+/// Whether the engine has `ino` as a regular file, which needs a manifest in a data store that keeps
+/// them. A row that does not decode is the damage of that row, and does not count here.
+pub(super) fn needs_manifest<R: ReadTxn>(
+    r: &R,
+    ino: InodeId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<bool> {
+    match get_inode_row(r, ino, crypto) {
+        Ok(row) => Ok(row.is_some_and(|i| i.file_type == FileType::Regular)),
+        Err(e) if e.kind() == ErrorKind::Corrupt => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Finds the files that lost their manifest without a trace, before anything can take their chunks
+/// for garbage. A file in `created` has none yet: the replay creates it.
+fn note_missing_manifests<E: MetadataEngine, S: DataStore>(
+    engine: &E,
+    data: &S,
+    created: &BTreeMap<InodeId, u64>,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let Some(chunks) = data.scrub_data() else {
+        return Ok(());
+    };
+    let snap = engine.read()?;
+    let mut from = vec![PREFIX_INODE];
+    loop {
+        let rows = snap.range(
+            Bound::Included(&from),
+            Bound::Excluded(&[PREFIX_INODE + 1]),
+            1024,
+        )?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(());
+        };
+        from.clone_from(last);
+        from.push(0);
+        for (key, _) in rows {
+            let ino = parse_inode_key(&key)?;
+            if !created.contains_key(&ino)
+                && !chunks.has_file(ino)?
+                && needs_manifest(&snap, ino, crypto)?
+            {
+                chunks.note_missing_manifest(ino)?;
+            }
+        }
+    }
 }
 
 /// Refuses a record whose write end or size is above the data store's maximum file size before
@@ -1033,6 +1115,7 @@ where
         if !(metadata_lost && journal.last_lsn() == Lsn::ZERO) {
             check_data_accounted_for(&*engine, &*data, &pass1, metadata_lost)?;
         }
+        note_missing_manifests(&*engine, &*data, &pass1.created, crypto.as_deref())?;
         let initialised = replay(
             &*engine,
             &journal,

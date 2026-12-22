@@ -275,6 +275,8 @@ pub enum StoredCursor {
     Offset(u64),
     /// The catalog rows, which follow the manifests in one pass.
     CatalogRow(u64),
+    /// The inodes, which come last in that pass: a file without a manifest has no row to check.
+    Inode(u64),
 }
 
 /// State of one target.
@@ -393,6 +395,10 @@ impl ScrubStateRow {
                 out.push(3);
                 out.extend_from_slice(&v.to_be_bytes());
             }
+            Some(StoredCursor::Inode(v)) => {
+                out.push(4);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
         }
         out
     }
@@ -418,6 +424,7 @@ impl ScrubStateRow {
             }),
             2 => Some(StoredCursor::Offset(r.u64()?)),
             3 => Some(StoredCursor::CatalogRow(r.u64()?)),
+            4 => Some(StoredCursor::Inode(r.u64()?)),
             _ => return Err(corrupt("unknown scrub cursor")),
         };
         end(&r)?;
@@ -587,6 +594,7 @@ mod tests {
             }),
             Some(StoredCursor::Offset(4096)),
             Some(StoredCursor::CatalogRow(6)),
+            Some(StoredCursor::Inode(7)),
         ] {
             for started in [None, Some(t)] {
                 let row = ScrubStateRow {

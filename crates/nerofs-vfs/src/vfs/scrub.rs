@@ -22,7 +22,7 @@
 mod repair;
 mod state;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -37,9 +37,10 @@ use nerofs_journal::{ScrubOutcome as JournalOutcome, ScrubProgress as JournalPro
 use nerofs_metadata::engine::{MetaScrubFault, MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::NameBinding;
 use nerofs_metadata::schema::{
-    PREFIX_CASEFOLD, PREFIX_COOKIE, PREFIX_MANIFEST, PREFIX_REMOTE_PACK, casefold_key,
-    encrypted_casefold_key, fold_name_bytes, manifest_key, parse_casefold_key, parse_cookie_key,
-    parse_manifest_key, parse_remote_pack_key, remote_pack_key,
+    PREFIX_CASEFOLD, PREFIX_COOKIE, PREFIX_INODE, PREFIX_MANIFEST, PREFIX_REMOTE_PACK,
+    casefold_key, encrypted_casefold_key, fold_name_bytes, inode_key, manifest_key,
+    parse_casefold_key, parse_cookie_key, parse_inode_key, parse_manifest_key,
+    parse_remote_pack_key, remote_pack_key,
 };
 use nerofs_metadata::scrub_rows::StoredCursor;
 use nerofs_storage::object::scrub::{ScrubCursor, ScrubFinding, ScrubItem, ScrubVerdict};
@@ -55,7 +56,7 @@ use super::apply::stored_manifest;
 use super::overlay::{
     decode_cookie_entry, get_casefold_entry, get_dirent, get_inode, open_row_name,
 };
-use super::recovery::decode_remote_pack_row;
+use super::recovery::{decode_remote_pack_row, needs_manifest};
 use super::{FailureCause, Vfs};
 use crate::data::DataStore;
 use crate::data_scrub::ScrubData;
@@ -372,7 +373,7 @@ const fn from_stored(c: StoredCursor) -> Option<ScrubCursor> {
             next_item,
             last_pack_id,
         }),
-        StoredCursor::Offset(_) | StoredCursor::CatalogRow(_) => None,
+        StoredCursor::Offset(_) | StoredCursor::CatalogRow(_) | StoredCursor::Inode(_) => None,
     }
 }
 
@@ -537,22 +538,22 @@ where
                 .map(|(&id, &row)| (id, row))
                 .collect()
         })?;
-        rows.into_iter()
-            .map(|(id, row)| {
-                let (affected, affected_truncated) = self.affected(id)?;
-                Ok(Finding {
-                    id,
-                    class: row.class,
-                    state: row.state,
-                    action: row.action,
-                    attempts: row.attempts,
-                    first_seen: row.first_seen,
-                    last_seen: row.last_seen,
-                    affected,
-                    affected_truncated,
-                })
+        let affected = self.affected(rows.iter().map(|&(id, _)| id))?;
+        Ok(rows
+            .into_iter()
+            .zip(affected)
+            .map(|((id, row), (affected, affected_truncated))| Finding {
+                id,
+                class: row.class,
+                state: row.state,
+                action: row.action,
+                attempts: row.attempts,
+                first_seen: row.first_seen,
+                last_seen: row.last_seen,
+                affected,
+                affected_truncated,
             })
-            .collect()
+            .collect())
     }
 
     /// Counters for monitoring. Alert when `unrepairable` is above 0, when repair is paused, or when
@@ -794,43 +795,62 @@ where
         Ok(live)
     }
 
-    /// The file ranges behind a finding, resolved now.
-    fn affected(&self, id: FindingId) -> Result<(Vec<AffectedRange>, bool)> {
-        if let FindingItem::Manifest(ino) = id.item {
-            let whole = AffectedRange {
-                ino,
-                offset: 0,
-                len: u64::MAX,
-            };
-            return Ok((vec![whole], false));
-        }
-        let Some(data) = self.inner.data.scrub_data() else {
-            return Ok((Vec::new(), false));
-        };
-        let remote = matches!(
-            id.target,
-            ScrubTarget::RemoteShallow | ScrubTarget::RemoteDeep | ScrubTarget::Manifests
-        );
-        let addresses = match id.item {
-            FindingItem::Chunk(_, address) => BTreeSet::from([address]),
-            FindingItem::Pack(pack_id) | FindingItem::CatalogRow(pack_id) => {
-                data.pack_addresses(pack_id, remote)?
+    /// The file ranges behind each finding, resolved now in one pass over the manifests, and whether
+    /// there are more than listed.
+    fn affected(
+        &self,
+        ids: impl Iterator<Item = FindingId>,
+    ) -> Result<Vec<(Vec<AffectedRange>, bool)>> {
+        let mut out = Vec::new();
+        let mut wanted: BTreeMap<ChunkAddress, Vec<usize>> = BTreeMap::new();
+        for (at, id) in ids.enumerate() {
+            out.push((Vec::new(), false));
+            if let (FindingItem::Manifest(ino), Some((ranges, _))) = (id.item, out.last_mut()) {
+                ranges.push(AffectedRange {
+                    ino,
+                    offset: 0,
+                    len: u64::MAX,
+                });
+                continue;
             }
-            _ => return Ok((Vec::new(), false)),
+            let Some(data) = self.inner.data.scrub_data() else {
+                continue;
+            };
+            let remote = matches!(
+                id.target,
+                ScrubTarget::RemoteShallow | ScrubTarget::RemoteDeep | ScrubTarget::Manifests
+            );
+            let addresses = match id.item {
+                FindingItem::Chunk(_, address) => BTreeSet::from([address]),
+                FindingItem::Pack(pack_id) | FindingItem::CatalogRow(pack_id) => {
+                    data.pack_addresses(pack_id, remote)?
+                }
+                _ => continue,
+            };
+            for address in addresses {
+                wanted.entry(address).or_default().push(at);
+            }
+        }
+        let Some(data) = self.inner.data.scrub_data().filter(|_| !wanted.is_empty()) else {
+            return Ok(out);
         };
-        let mut out: Vec<AffectedRange> = data
-            .uses_of(&addresses)?
-            .into_iter()
-            .map(|u| AffectedRange {
-                ino: u.ino,
-                offset: u.offset,
-                len: u.len,
-            })
-            .collect();
-        out.sort_unstable();
-        let truncated = out.len() > MAX_AFFECTED;
-        out.truncate(MAX_AFFECTED);
-        Ok((out, truncated))
+        for u in data.uses_of(&wanted.keys().copied().collect())? {
+            for &at in wanted.get(&u.address).into_iter().flatten() {
+                if let Some((ranges, _)) = out.get_mut(at) {
+                    ranges.push(AffectedRange {
+                        ino: u.ino,
+                        offset: u.offset,
+                        len: u.len,
+                    });
+                }
+            }
+        }
+        for (ranges, truncated) in &mut out {
+            ranges.sort_unstable();
+            *truncated = ranges.len() > MAX_AFFECTED;
+            ranges.truncate(MAX_AFFECTED);
+        }
+        Ok(out)
     }
 
     fn row_now(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -846,13 +866,18 @@ where
         out: &mut StepResult,
     ) -> Result<()> {
         const ROWS: usize = 8;
+        if let StoredCursor::Inode(from) = at {
+            return self.missing_manifest_step(data, from, budget, out);
+        }
         let (mut from, prefix) = match at {
             StoredCursor::CatalogRow(id) => (remote_pack_key(id), PREFIX_REMOTE_PACK),
             StoredCursor::Offset(ino) => (
                 InodeId::new(ino).map_or_else(|| vec![PREFIX_MANIFEST], |i| manifest_key(i, 0)),
                 PREFIX_MANIFEST,
             ),
-            StoredCursor::Packs { .. } => (vec![PREFIX_MANIFEST], PREFIX_MANIFEST),
+            StoredCursor::Packs { .. } | StoredCursor::Inode(_) => {
+                (vec![PREFIX_MANIFEST], PREFIX_MANIFEST)
+            }
         };
         while out.bytes < budget.max_bytes.max(1) {
             let rows = self.inner.engine.read()?.range(
@@ -861,7 +886,11 @@ where
                 if prefix == PREFIX_MANIFEST { 1 } else { ROWS },
             )?;
             let Some((last, _)) = rows.last() else {
-                out.next = (prefix == PREFIX_MANIFEST).then_some(StoredCursor::CatalogRow(0));
+                out.next = Some(if prefix == PREFIX_MANIFEST {
+                    StoredCursor::CatalogRow(0)
+                } else {
+                    StoredCursor::Inode(0)
+                });
                 return Ok(());
             };
             if prefix == PREFIX_MANIFEST {
@@ -880,6 +909,67 @@ where
                 let pack_id = parse_remote_pack_key(&key)?;
                 self.check_catalog_row(data, pack_id, &key, &value, out)?;
                 out.next = pack_id.checked_add(1).map(StoredCursor::CatalogRow);
+            }
+        }
+        Ok(())
+    }
+
+    /// The last part of the pass: files that have no manifest at all.
+    fn missing_manifest_step(
+        &self,
+        data: &dyn ScrubData,
+        from: u64,
+        budget: ScrubBudget,
+        out: &mut StepResult,
+    ) -> Result<()> {
+        if from == 0 {
+            // Also those found at the open or by an edit.
+            for ino in data.unreadable()?.manifests {
+                out.find(FindingItem::Manifest(ino), FindingClass::Damaged);
+            }
+        }
+        let crypto = self.inner.crypto.as_deref();
+        let mut from = InodeId::new(from).map_or_else(|| vec![PREFIX_INODE], inode_key);
+        while out.bytes < budget.max_bytes.max(1) {
+            let rows = self.inner.engine.read()?.range(
+                Bound::Included(&from),
+                Bound::Excluded(&[PREFIX_INODE + 1]),
+                256,
+            )?;
+            let Some((last, _)) = rows.last() else {
+                out.next = None;
+                return Ok(());
+            };
+            let next = parse_inode_key(last)?.get().checked_add(1);
+            from.clone_from(last);
+            from.push(0);
+            for (key, value) in &rows {
+                out.bytes = out.bytes.saturating_add(value.len() as u64);
+                let ino = parse_inode_key(key)?;
+                if data.has_file(ino)? || !needs_manifest(&self.inner.engine.read()?, ino, crypto)?
+                {
+                    continue;
+                }
+                if self.inner.failures.any() {
+                    // Not everything logged can be applied, so the file may just be new.
+                    out.flags |= UNDECIDED;
+                    continue;
+                }
+                // It may have been removed right now: look again with everything applied.
+                let lock = self.begin()?;
+                self.sync()?;
+                self.run_checkpoint(true)?;
+                let missing = !data.has_file(ino)?
+                    && needs_manifest(&self.inner.engine.read()?, ino, crypto)?;
+                if missing {
+                    data.note_missing_manifest(ino)?;
+                    out.find(FindingItem::Manifest(ino), FindingClass::Damaged);
+                }
+                drop(lock);
+            }
+            out.next = next.map(StoredCursor::Inode);
+            if next.is_none() {
+                return Ok(());
             }
         }
         Ok(())
@@ -1028,7 +1118,7 @@ where
     ) -> Result<()> {
         let from = match at {
             StoredCursor::Offset(o) => o,
-            StoredCursor::Packs { .. } | StoredCursor::CatalogRow(_) => 0,
+            StoredCursor::Packs { .. } | StoredCursor::CatalogRow(_) | StoredCursor::Inode(_) => 0,
         };
         let max = usize::try_from(budget.max_bytes).unwrap_or(usize::MAX);
         let step = match self.inner.engine.scrub_step(from, max) {

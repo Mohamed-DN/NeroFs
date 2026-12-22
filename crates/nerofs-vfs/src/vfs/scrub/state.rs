@@ -137,6 +137,9 @@ impl ScrubState {
     /// Records that `id` was seen. Returns whether it is new.
     pub(super) fn see(&mut self, id: FindingId, class: FindingClass, now: Timestamp) -> bool {
         let pass_start = self.targets.get(&id.target).and_then(|t| t.started);
+        // The wall clock can step back during a pass; `prune` must not take that for a finding that
+        // the pass did not see.
+        let now = pass_start.map_or(now, |start| now.max(start));
         let new = if let Some(row) = self.findings.get_mut(&id) {
             if row.state == FindingState::Unrepairable
                 && pass_start.is_some_and(|start| row.last_seen < start)

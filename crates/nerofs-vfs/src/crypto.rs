@@ -190,6 +190,19 @@ impl DatasetCrypto {
         Ok(())
     }
 
+    /// Every domain that was sealed for an erase or whose key was erased.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn barred_domains(&self) -> Result<BTreeSet<DomainId>> {
+        let map = self
+            .domains
+            .read()
+            .map_err(|_| Error::new(ErrorKind::Io, "domain key map lock poisoned"))?;
+        Ok(map.sealed.iter().chain(&map.erased).copied().collect())
+    }
+
     /// Whether `domain_id` was sealed for an erase or its key was erased.
     ///
     /// # Errors

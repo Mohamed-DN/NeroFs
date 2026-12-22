@@ -96,13 +96,21 @@ pub trait ScrubData {
     fn note_damaged_manifest(&self, ino: InodeId) -> Result<()>;
     /// Replaces the set of damaged catalog rows.
     fn set_damaged_catalog_rows(&self, rows: BTreeSet<u64>) -> Result<()>;
+    /// Whether `ino` has data, or is known to have lost its manifest.
+    fn has_file(&self, ino: InodeId) -> Result<bool>;
     /// Treats the manifest of `ino`, a file whose creation was applied, as damaged if it is missing.
     fn note_missing_manifest(&self, ino: InodeId) -> Result<()>;
+    /// Deletes the stored manifest of `ino`, which is damaged or missing, with the next checkpoint.
+    /// For a change to the file that cannot be applied: should the old manifest ever decode again, it
+    /// would show the content from before that change.
+    fn drop_unknown_manifest(&self, ino: InodeId) -> Result<()>;
     /// `Corrupt` if a change to the bytes of `ino` could not be applied, because its manifest is
     /// unknown.
     fn check_edit(&self, ino: InodeId) -> Result<()>;
 
-    /// Every reference of the known manifests to one of `addresses`.
+    /// Every reference of the known manifests to one of `addresses`. Files of sealed and erased domains
+    /// are left out, here and in [`Self::known_live`]: nobody may read them any more, so a damaged chunk
+    /// of theirs is no loss and must not be copied.
     fn uses_of(&self, addresses: &BTreeSet<ChunkAddress>) -> Result<Vec<ChunkUse>>;
     /// Every chunk that a known manifest refers to. Unlike
     /// [`DataStore::live_chunk_addresses`](crate::data::DataStore::live_chunk_addresses) it does not

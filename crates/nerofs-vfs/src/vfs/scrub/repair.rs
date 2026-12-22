@@ -614,7 +614,7 @@ where
             return Ok(Verdict::Unrepairable);
         };
         let intact = match stored_manifest(&self.inner.engine.read()?, ino)? {
-            None => true,
+            None => !data.unreadable()?.manifests.contains(&ino),
             Some(raw) => {
                 matches!(data.check_manifest(ino, &raw), Ok(missing) if missing.is_empty())
             }

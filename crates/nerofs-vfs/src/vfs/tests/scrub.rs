@@ -25,7 +25,7 @@ use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::redb_engine;
 use nerofs_metadata::schema::{
     PREFIX_CASEFOLD, PREFIX_MANIFEST, PREFIX_REMOTE_PACK, SemanticProfile, inode_key, manifest_key,
-    seal_meta_value,
+    parse_manifest_key, seal_meta_value,
 };
 use nerofs_metadata::scrub_rows::{FindingRow, PREFIX_SCRUB, ScrubStateRow};
 use nerofs_storage::object::cdc::ChunkPolicy;
@@ -42,6 +42,9 @@ use nerofs_storage::object::tier::{
     LocalTier, PackBackend, SimObject, SimObjectCrashMode, SimReadFault,
 };
 
+use super::sim_keys::SimKeys;
+use super::wp25d::envelope_keys;
+use super::wp25d_domains::{admin, mkdir, put_file};
 use super::{DATASET, dyn_clock, kind, manual_options, root};
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataStore, SimData};
@@ -50,7 +53,7 @@ use crate::vfs::scrub::{
     FindingClass, FindingItem, FindingState, RepairAction, RepairPolicy, RepairReport, ScrubBudget,
     ScrubOutcome, ScrubPolicy, ScrubRates, ScrubReport, ScrubSchedule, ScrubTarget,
 };
-use crate::vfs::{ApplierMode, FailureCause, SetAttr, Vfs, VfsOptions};
+use crate::vfs::{ApplierMode, EraseOptions, FailureCause, SetAttr, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 /// A byte of the first envelope of a pack.
@@ -82,6 +85,8 @@ struct Env {
     remote: Option<SimRemote>,
     clock: Arc<ManualClock>,
     crypto: Option<Arc<DatasetCrypto>>,
+    /// Set for a dataset with erase domains, in place of `crypto`.
+    keys: Option<SimKeys>,
     profile: SemanticProfile,
     retain: bool,
     capacity: u64,
@@ -97,6 +102,7 @@ impl Env {
             remote: remote.then(SimRemote::new),
             clock: Arc::new(ManualClock::new(1_700_000_000_000_000_000)),
             crypto: encrypted.then(|| make_crypto(0x5C0B)),
+            keys: None,
             profile: SemanticProfile::Posix,
             retain: false,
             capacity: 64 << 20,
@@ -119,10 +125,14 @@ impl Env {
         remote: Option<Arc<dyn RemoteStore>>,
     ) -> Result<ObjVfs> {
         let tier = LocalTier::open_degraded(self.packs.clone(), DATASET, self.capacity, 64 << 10)?;
+        let crypto = match &self.keys {
+            Some(keys) => Some(keys.crypto()),
+            None => self.crypto.clone(),
+        };
         let mut data = ObjectData::new(
             tier,
             DATASET,
-            self.crypto.clone(),
+            crypto.clone(),
             ChunkPolicy::TestSmallFastCdc,
             1 << 30,
         );
@@ -146,7 +156,8 @@ impl Env {
             DATASET,
             dyn_clock(&self.clock),
             VfsOptions {
-                crypto: self.crypto.clone(),
+                crypto,
+                key_store: self.keys.as_ref().map(SimKeys::handle),
                 profile: self.profile,
                 retain_journal_until_drained: self.retain,
                 applier,
@@ -1915,4 +1926,231 @@ fn a_lost_piece_of_a_large_manifest_costs_one_file() {
         v.close().unwrap();
         env.check_files(&env.open().unwrap(), "after the removal");
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    Nothing,
+    Write,
+    Truncate,
+    WriteAndUnlink,
+}
+
+/// A manifest that is gone leaves no row that a check could stumble over. It must cost one file all the
+/// same: other files stay readable and writable, whatever the journal still holds for the lost one,
+/// scrub reports it, and nothing is collected until the file is removed.
+#[test]
+fn a_lost_or_damaged_manifest_costs_one_file_and_is_never_silent() {
+    for (encrypted, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+        for after in [
+            After::Nothing,
+            After::Write,
+            After::Truncate,
+            After::WriteAndUnlink,
+        ] {
+            let ctx = format!("encrypted={encrypted} lost={lost} {after:?}");
+            let mut env = Env::new(encrypted, false);
+            let v = env.open().unwrap();
+            let (victim, _) = env.add(&v, "victim", 9000);
+            let (other, _) = env.add(&v, "other", 9000);
+            env.files.remove(&victim);
+            if matches!(after, After::Write | After::WriteAndUnlink) {
+                v.write(&root(), victim, 100, b"new", Durability::LocalDurable)
+                    .unwrap();
+            }
+            if after == After::Truncate {
+                let size = SetAttr {
+                    size: Some(10),
+                    ..SetAttr::default()
+                };
+                v.setattr(&root(), victim, size).unwrap();
+            }
+            if after == After::WriteAndUnlink {
+                v.unlink(&root(), ROOT, b"victim").unwrap();
+            }
+            // Created after the checkpoint: it has no manifest yet and is not damaged.
+            let fresh = v.create(&root(), ROOT, b"fresh", 0o644).unwrap().ino;
+            v.write(&root(), fresh, 0, &[8; 700], Durability::LocalDurable)
+                .unwrap();
+            env.files.insert(fresh, vec![8; 700]);
+            v.sync().unwrap();
+            drop(v);
+            env.crash(false, 3);
+            env.edit_rows(PREFIX_MANIFEST, |k, mut row| {
+                if k == manifest_key(victim, 0) {
+                    if lost {
+                        return None;
+                    }
+                    row[60] ^= 4;
+                }
+                Some(row)
+            });
+
+            let v = env.open().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            env.check_files(&v, &ctx);
+            if after == After::WriteAndUnlink {
+                assert_eq!(
+                    env.scrub(&v, ScrubTarget::Manifests).outcome,
+                    ScrubOutcome::Clean
+                );
+                v.run_gc(&eager()).unwrap();
+                env.check_files(&v, &ctx);
+                continue;
+            }
+            for _ in 0..2 {
+                assert_eq!(read_all(&v, victim, 10), Err(ErrorKind::Corrupt), "{ctx}");
+                let report = env.scrub(&v, ScrubTarget::Manifests);
+                assert_eq!(report.outcome, ScrubOutcome::Damaged, "{ctx}");
+                assert_eq!(repair(&v).unrepairable, 1, "{ctx}");
+                let listed = found(&v);
+                assert_eq!(listed.len(), 1, "{ctx}: {listed:?}");
+                assert_eq!(listed[0].0, FindingItem::Manifest(victim), "{ctx}");
+                assert_eq!(kind(v.run_gc(&eager())), ErrorKind::Corrupt, "{ctx}");
+            }
+            v.write(&root(), other, 0, b"still works", Durability::LocalDurable)
+                .unwrap();
+            env.files.get_mut(&other).unwrap()[..11].copy_from_slice(b"still works");
+            flush(&v);
+            drop(v);
+
+            // A change was given up, so the content from before it must not come back.
+            if !lost && after != After::Nothing {
+                let left = rows(&env.engine, PREFIX_MANIFEST);
+                let left = left.iter().any(|(k, _)| *k == manifest_key(victim, 0));
+                assert!(!left, "{ctx}");
+            }
+            let v = env.open().unwrap();
+            assert_eq!(read_all(&v, victim, 10), Err(ErrorKind::Corrupt), "{ctx}");
+            env.check_files(&v, &ctx);
+            v.unlink(&root(), ROOT, b"victim").unwrap();
+            flush(&v);
+            v.run_gc(&eager()).unwrap();
+            assert_eq!(
+                env.scrub(&v, ScrubTarget::Manifests).outcome,
+                ScrubOutcome::Clean,
+                "{ctx}"
+            );
+            assert_eq!(found(&v), [], "{ctx}");
+            env.check_files(&v, &ctx);
+        }
+    }
+}
+
+/// A manifest that disappears while the dataset is open is found by the pass itself.
+#[test]
+fn a_manifest_lost_while_running_is_found_by_the_pass() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let (victim, _) = env.add(&v, "victim", 9000);
+    env.add(&v, "other", 9000);
+    env.files.remove(&victim);
+    // As if the data store had forgotten the file.
+    v.inner.data.load_manifests(Vec::new()).unwrap();
+    let keep: Vec<_> = rows(&env.engine, PREFIX_MANIFEST)
+        .into_iter()
+        .filter(|(k, _)| *k != manifest_key(victim, 0))
+        .map(|(k, raw)| (parse_manifest_key(&k).unwrap().0, raw))
+        .collect();
+    v.inner.data.load_manifests(keep).unwrap();
+    env.edit_rows(PREFIX_MANIFEST, |k, row| {
+        (k != manifest_key(victim, 0)).then_some(row)
+    });
+    let report = env.scrub(&v, ScrubTarget::Manifests);
+    assert_eq!(report.outcome, ScrubOutcome::Damaged);
+    assert_eq!(found(&v)[0].0, FindingItem::Manifest(victim));
+    assert_eq!(kind(v.run_gc(&eager())), ErrorKind::Corrupt);
+    env.check_files(&v, "after the pass");
+}
+
+/// Repair and drain make no new copy of what an erase has sealed, on either tier.
+#[test]
+fn erased_data_is_not_copied_again() {
+    for lose_local in [true, false] {
+        for destroyed in [false, true] {
+            let ctx = format!("local={lose_local} keys deleted={destroyed}");
+            let mut env = Env::new(true, true);
+            env.keys = Some(SimKeys::new(0x33));
+            let v = env.open().unwrap();
+            let dir = mkdir(&v, ROOT, b"secret");
+            let domain = v.set_directory_domain(&admin(), dir).unwrap();
+            let mut body = vec![0; 9000];
+            SeededRng::new(5).fill_bytes(&mut body).unwrap();
+            put_file(&v, dir, b"f", &body);
+            flush(&v);
+            v.drain_remote().unwrap();
+            let pack = env.packs.list_packs().unwrap()[0];
+            // Never drained: it must not be uploaded once it is sealed.
+            put_file(&v, dir, b"late", &body[..5000]);
+            flush(&v);
+            let options = EraseOptions {
+                delay: Duration::ZERO,
+            };
+            let job = v.request_erase(&admin(), domain, options).unwrap();
+            if destroyed {
+                assert_eq!(v.advance_erases().unwrap().moved.len(), 1, "{ctx}");
+            } else {
+                v.seal_erase(job.id).unwrap().unwrap();
+            }
+            flush(&v);
+
+            let remote = env.remote.clone().unwrap();
+            let target = if lose_local {
+                env.damage(pack, FIRST_CHUNK);
+                ScrubTarget::LocalPacks
+            } else {
+                remote
+                    .delete_object(&remote_object_key(DATASET, pack))
+                    .unwrap();
+                ScrubTarget::RemoteShallow
+            };
+            let objects = || {
+                remote
+                    .list_objects(&remote_dataset_prefix(DATASET), None, 100)
+                    .unwrap()
+                    .len()
+            };
+            let (before, packs) = (objects(), env.packs.list_packs().unwrap());
+            env.scrub(&v, target);
+            assert_eq!(repair(&v).unrepairable, 0, "{ctx}");
+            v.drain_remote().unwrap();
+            assert_eq!(objects(), before, "{ctx}");
+            for p in env.packs.list_packs().unwrap() {
+                if !packs.contains(&p) {
+                    let held = envelope_keys(&env.packs.read_pack(p).unwrap());
+                    let copied = held.iter().any(|(d, _)| *d == domain);
+                    assert!(!copied, "{ctx}: new copy in {p}");
+                }
+            }
+            // The missing copies are no damage.
+            let report = env.scrub(&v, ScrubTarget::Manifests);
+            assert_eq!(report.outcome, ScrubOutcome::Clean, "{ctx}");
+        }
+    }
+}
+
+/// A wall clock that steps back during a pass must not cost the pass its findings.
+#[test]
+fn findings_survive_a_clock_that_steps_back() {
+    let mut env = Env::new(false, true);
+    let v = env.open().unwrap();
+    let (_, pack) = env.add(&v, "a", 9000);
+    v.drain_remote().unwrap();
+    env.damage(pack, FIRST_CHUNK);
+    let budget = |max_bytes| ScrubBudget {
+        max_bytes,
+        ..ScrubBudget::default()
+    };
+    let first = v.scrub_step(ScrubTarget::LocalPacks, budget(1)).unwrap();
+    assert!(first.complete.is_none());
+    env.clock.set_wall(1_600_000_000_000_000_000);
+    let report = loop {
+        env.clock.advance(Duration::from_secs(60));
+        let step = v.scrub_step(ScrubTarget::LocalPacks, budget(4096));
+        if let Some(report) = step.unwrap().complete {
+            break report;
+        }
+    };
+    assert_eq!(report.outcome, ScrubOutcome::Damaged);
+    assert_eq!(report.open_findings, 1);
+    assert_eq!(repair(&v).repaired, 1);
 }
