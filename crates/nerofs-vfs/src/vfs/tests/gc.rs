@@ -786,7 +786,7 @@ fn gc_crash_during_mark_sweep_and_compaction_t_c1() {
         for rec in j.replay(start_lsn).unwrap() {
             let rec = rec.unwrap();
             if let Ok(Record::RemoteGc(_)) =
-                record::decode(rec.kind, &rec.payload, crypto.as_deref())
+                record::decode(rec.kind, &rec.payload, rec.lsn, crypto.as_deref())
             {
                 saw_remote_gc = true;
                 break;

@@ -25,13 +25,13 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
 use nerofs_metadata::schema::{
-    CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord, XattrValue,
-    acl_key, alloc_key, casefold_key, checkpoint_key, cookie_key, dirent_key, domain_key,
-    drained_key, encode_data_lsn, encode_drained_lsn, encode_limit, encrypted_casefold_key,
-    encrypted_dirent_key, encrypted_xattr_key, fold_name_bytes, format_key, inode_key,
-    open_domain_name, open_domain_symlink, open_meta_value, orphan_key, profile_key,
-    remote_pack_key, seal_domain_name, seal_domain_symlink, seal_domain_xattr, seal_meta_value,
-    xattr_key,
+    CookieEntry, Dirent, EncryptedCookieEntry, EncryptedDirent, FileType, InodeRecord,
+    NAME_PAD_BUCKET, NameBinding, XattrValue, acl_key, alloc_key, casefold_key, checkpoint_key,
+    cookie_key, dirent_key, domain_key, drained_key, encode_data_lsn, encode_drained_lsn,
+    encode_limit, encrypted_casefold_key, encrypted_dirent_key, encrypted_xattr_key,
+    fold_name_bytes, format_key, inode_key, open_domain_name, open_domain_symlink, open_meta_value,
+    orphan_key, profile_key, remote_pack_key, seal_domain_name, seal_domain_symlink,
+    seal_domain_xattr, seal_meta_value, validate_nfdv_header, xattr_key,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -301,7 +301,12 @@ pub(crate) fn effect_kvs(
                         c.dataset_id(),
                         *parent_domain,
                         *parent_key_epoch,
-                        *parent,
+                        NameBinding::Entry {
+                            parent: *parent,
+                            child: *child,
+                            file_type,
+                            cookie: *cookie,
+                        },
                         name,
                         rng,
                     )
@@ -325,7 +330,9 @@ pub(crate) fn effect_kvs(
                 if casefold {
                     let folded = fold_name_bytes(name)?;
                     let ckey = encrypted_casefold_key(*parent, &sub.name, &folded);
-                    out.push((ckey, Some(entry.enc_name)));
+                    let cval =
+                        seal_casefold_name(c, *parent_domain, *parent_key_epoch, &ckey, name)?;
+                    out.push((ckey, Some(cval)));
                 }
                 out
             } else {
@@ -676,6 +683,32 @@ pub(crate) fn get_acl<R: ReadTxn>(
     Acl::decode(&plain).map(Some)
 }
 
+/// Opens the sealed name of an engine row with the domain key of the epoch it was sealed in.
+fn open_row_name(
+    c: &DatasetCrypto,
+    domain: DomainId,
+    binding: NameBinding<'_>,
+    sealed: &[u8],
+) -> Result<Vec<u8>> {
+    let epoch = validate_nfdv_header(sealed, NAME_PAD_BUCKET)?;
+    let sub = c.domain_subkeys(domain, epoch)?;
+    let (_ep, name) = open_domain_name(&sub.name, c.dataset_id(), domain, binding, sealed)?;
+    Ok(name)
+}
+
+/// The value of the casefold index row `row_key`: the entry's stored spelling, sealed for that row.
+pub(crate) fn seal_casefold_name(
+    c: &DatasetCrypto,
+    domain: DomainId,
+    epoch: KeyEpoch,
+    row_key: &[u8],
+    name: &[u8],
+) -> Result<Vec<u8>> {
+    let sub = c.domain_subkeys(domain, epoch)?;
+    let binding = NameBinding::Casefold { row_key };
+    c.with_rng(|rng| seal_domain_name(&sub.name, c.dataset_id(), domain, epoch, binding, name, rng))
+}
+
 /// The entry `name` of directory `parent`, if it exists.
 pub(crate) fn get_dirent<R: ReadTxn>(
     r: &R,
@@ -692,6 +725,20 @@ pub(crate) fn get_dirent<R: ReadTxn>(
             return Ok(None);
         };
         let ed = EncryptedDirent::decode(&raw)?;
+        let binding = NameBinding::Entry {
+            parent,
+            child: ed.child,
+            file_type: ed.file_type,
+            cookie: ed.cookie,
+        };
+        // The key is a hash of the name, so a row that sits under another name's key opens but
+        // holds that other name.
+        if open_row_name(c, parent_domain, binding, &ed.enc_name)? != name {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "directory entry holds another name than its key",
+            ));
+        }
         Ok(Some(Dirent {
             child: ed.child,
             file_type: ed.file_type,
@@ -723,18 +770,13 @@ pub(crate) fn get_casefold_entry<R: ReadTxn>(
         let Some(raw) = r.get(&key)? else {
             return Ok(None);
         };
-        let ep = if raw.len() >= 12 {
-            KeyEpoch::from_be_bytes([raw[8], raw[9], raw[10], raw[11]])
-        } else {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "encrypted casefold value truncated",
-            ));
-        };
-        let vsub = c.domain_subkeys(parent_domain, ep)?;
-        let (_ep, stored_name) =
-            open_domain_name(&vsub.name, c.dataset_id(), parent_domain, parent, &raw)?;
-        Ok(Some(stored_name))
+        open_row_name(
+            c,
+            parent_domain,
+            NameBinding::Casefold { row_key: &key },
+            &raw,
+        )
+        .map(Some)
     } else {
         r.get(&casefold_key(parent, &folded)?)
     }
@@ -780,36 +822,24 @@ pub(crate) fn resolve_dirent<R: ReadTxn>(
     Ok(Some((stored_name, d)))
 }
 
-/// Decodes a cookie-index value (`R` prefix), decrypting the name when `crypto` is `Some`.
+/// Decodes the cookie-index value (`R` prefix) stored under `(parent, cookie)`, decrypting the
+/// name when `crypto` is `Some`.
 pub(crate) fn decode_cookie_entry(
     raw: &[u8],
     parent: InodeId,
+    cookie: u64,
     parent_domain: DomainId,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<CookieEntry> {
     if let Some(c) = crypto {
         let ec = EncryptedCookieEntry::decode(raw)?;
-        let ep = if ec.enc_name.len() >= 12 {
-            KeyEpoch::from_be_bytes([
-                ec.enc_name[8],
-                ec.enc_name[9],
-                ec.enc_name[10],
-                ec.enc_name[11],
-            ])
-        } else {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "encrypted cookie entry name truncated",
-            ));
-        };
-        let sub = c.domain_subkeys(parent_domain, ep)?;
-        let (_ep, name) = open_domain_name(
-            &sub.name,
-            c.dataset_id(),
-            parent_domain,
+        let binding = NameBinding::Entry {
             parent,
-            &ec.enc_name,
-        )?;
+            child: ec.child,
+            file_type: ec.file_type,
+            cookie,
+        };
+        let name = open_row_name(c, parent_domain, binding, &ec.enc_name)?;
         Ok(CookieEntry {
             child: ec.child,
             file_type: ec.file_type,

@@ -521,11 +521,14 @@ where
         // The dataset may have failed during validation (a poisoned overlay, C1-20).
         self.inner.failures.check_mutable()?;
         let crypto = self.inner.crypto.as_deref();
-        let (kind, payload) = record::encode(&record, crypto)?;
+        // The mutation lock makes this the only appender, so the next LSN is known before the
+        // payload is sealed for it; `append_at` refuses the record if that ever fails to hold.
+        let next = Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1));
+        let (kind, payload) = record::encode(&record, next, crypto)?;
         let lsn = match self
             .inner
             .journal
-            .append(kind, &payload, Durability::Volatile)
+            .append_at(next, kind, &payload, Durability::Volatile)
         {
             Ok(lsn) => lsn,
             Err(e) => {
@@ -1930,7 +1933,7 @@ where
             let mut entries = Vec::new();
             for (k, val) in rows.into_iter().take(take) {
                 let (_, cookie) = parse_cookie_key(&k)?;
-                let e = decode_cookie_entry(&val, dir, d.domain_id, crypto)?;
+                let e = decode_cookie_entry(&val, dir, cookie, d.domain_id, crypto)?;
                 entries.push(DirEntry {
                     name: e.name,
                     ino: e.child,
