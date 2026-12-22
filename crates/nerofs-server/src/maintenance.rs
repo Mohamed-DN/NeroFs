@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! Background work of an object-mode dataset, one thread each: uploads to the S3 store and
-//! garbage collection, at the configured intervals. Failures are logged and retried. While a store is unreachable the retries slow down and the log has one
-//! warning per outage.
+//! Background work of an object-mode dataset: uploads to the S3 store and garbage collection, at the
+//! configured intervals, in one thread for each dataset. Failures are logged and retried. While a
+//! store is unreachable the retries slow down and the log has one warning per outage.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -253,6 +253,17 @@ fn attempt<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     })
 }
 
+/// Whether space is so low that a collection should not wait for its time. Not after one that failed:
+/// that one has its own, slower retries.
+fn collect_early(
+    t: &Task,
+    since_last: Duration,
+    low_space: u64,
+    available: impl FnOnce() -> Option<u64>,
+) -> bool {
+    since_last >= LOW_SPACE_GC && t.failures == 0 && available().is_some_and(|a| a < low_space)
+}
+
 fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
     let start = Instant::now();
     let mut upload = schedule
@@ -292,11 +303,9 @@ fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
         // Asked again while an upload runs: a long backlog must not keep space from being freed.
         let gc_wanted = |t: &Task, last_gc: Instant| {
             t.due <= Instant::now()
-                || (last_gc.elapsed() >= LOW_SPACE_GC
-                    && t.failures == 0
-                    && vfs
-                        .statfs()
-                        .is_ok_and(|s| s.avail_bytes < schedule.low_space))
+                || collect_early(t, last_gc.elapsed(), schedule.low_space, || {
+                    vfs.statfs().ok().map(|s| s.avail_bytes)
+                })
         };
         if let Some(t) = upload.as_mut().filter(|t| t.due <= Instant::now()) {
             if idle_at == Some(vfs.last_lsn().get()) {
@@ -334,6 +343,18 @@ mod tests {
         let e = attempt::<()>(|| panic!("defect")).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Io);
         assert_eq!(attempt(|| Ok(1)).unwrap(), 1);
+    }
+
+    #[test]
+    fn low_space_starts_a_collection_early() {
+        let mut t = Task::new("test", Duration::from_secs(3600), Instant::now());
+        let early = |t: &Task, since, avail| collect_early(t, since, 100, || avail);
+        assert!(early(&t, LOW_SPACE_GC, Some(99)));
+        assert!(!early(&t, LOW_SPACE_GC, Some(100)));
+        assert!(!early(&t, LOW_SPACE_GC, None));
+        assert!(!early(&t, LOW_SPACE_GC / 2, Some(0)));
+        t.finish("d", Err(Error::new(ErrorKind::NoSpace, "full")));
+        assert!(!early(&t, LOW_SPACE_GC, Some(0)));
     }
 
     #[test]

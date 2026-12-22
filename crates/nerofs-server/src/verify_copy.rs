@@ -11,6 +11,10 @@
 //! missing or shorter than the metadata says. In object mode the pieces of one file can be in many
 //! packs, so every file is read whole; that also checks every byte.
 //!
+//! The S3 store of a dataset is not used, not even its credentials: a copy must not reach the bucket of
+//! the original, and `data_dir` alone has to hold everything. Data that only the store has is
+//! reported.
+//!
 //! In native mode it is not a scrub: it does not detect changed bytes. An empty file has nothing to
 //! read.
 //!
@@ -72,7 +76,7 @@ pub fn verify_copies(config: &Config) -> Result<Vec<VerifyReport>> {
         ));
     }
     let backend: Arc<dyn IoBackend> = Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
-    let services = StorageServices::open(config)?;
+    let services = StorageServices::open_without_stores(config)?;
     let mut reports = Vec::new();
     for cfg in &config.datasets {
         require_existing(cfg)?;

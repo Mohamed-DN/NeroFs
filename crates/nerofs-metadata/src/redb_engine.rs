@@ -232,19 +232,22 @@ fn create_whole(dir: &Path, path: &Path) -> Result<()> {
     let io = |e: std::io::Error| {
         Error::new(ErrorKind::Io, "cannot create the metadata file").with_source(e)
     };
-    if std::fs::symlink_metadata(path).is_ok() {
-        return Ok(());
-    }
     let new = dir.join(NEW_FILE_NAME);
+    // Of an attempt that was interrupted: a half-made file, or a second name of the database.
     match std::fs::remove_file(&new) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
         _ => {}
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Ok(());
     }
     check_or_init_format(&Database::create(&new).map_err(map)?)?;
     std::fs::File::open(&new)
         .and_then(|f| f.sync_all())
         .map_err(io)?;
-    std::fs::rename(&new, path).map_err(io)?;
+    // Not `rename`: that would replace a database that another process created meanwhile.
+    std::fs::hard_link(&new, path).map_err(io)?;
+    std::fs::remove_file(&new).map_err(io)?;
     std::fs::File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(io)
@@ -656,6 +659,14 @@ mod tests {
         std::fs::write(dir.path().join(super::NEW_FILE_NAME), b"half a file").unwrap();
         drop(open(dir.path()).unwrap());
         assert!(!dir.path().join(super::NEW_FILE_NAME).exists());
+        drop(open(dir.path()).unwrap());
+        // Interrupted later: the finished database has both names.
+        let new = dir.path().join(super::NEW_FILE_NAME);
+        std::fs::hard_link(dir.path().join(super::FILE_NAME), &new).unwrap();
+        drop(open(dir.path()).unwrap());
+        assert!(!new.exists());
+        // A database that is there is never replaced.
+        super::create_whole(dir.path(), &dir.path().join(super::FILE_NAME)).unwrap();
         drop(open(dir.path()).unwrap());
     }
 }

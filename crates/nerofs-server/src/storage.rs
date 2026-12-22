@@ -22,7 +22,9 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nerofs_core::config::{Config, DatasetConfig, KeyHolderBackend, KeyHolderConfig};
+use nerofs_core::config::{
+    Config, DatasetConfig, KeyHolderBackend, KeyHolderConfig, S3RemoteConfig,
+};
 use nerofs_core::crypto::SecretKey;
 use nerofs_core::crypto::keys::KEY_LEN;
 use nerofs_core::id::{DatasetId, DomainId, WekEpoch};
@@ -50,9 +52,8 @@ pub(crate) const REMOTE_TARGET_FILE: &str = "remote-target";
 /// Directory of the wrapped keys inside `metadata_dir`.
 pub(crate) const KEYSTORE_DIR: &str = "keystore";
 const KEYSTORE_FILE: &str = "keystore.nfks";
-/// In `metadata_dir` while the first keys of the dataset it names are being created. Only then may a
-/// wrapping key be destroyed: it was made by that attempt and protects nothing.
-/// Names the dataset id whose first start has begun and has not ended.
+/// In `metadata_dir`: names the dataset id whose first start has begun and has not ended (see
+/// [`begin_first_start`]).
 const FIRST_START_FILE: &str = "first-start";
 const ROOT_DOMAIN_FILE: &str = "root-domain-id";
 const OBJECT_MARK: &str = "object\n";
@@ -372,6 +373,30 @@ impl StorageServices {
     ///
     /// A secret file, holder or store that is refused, with its table named.
     pub fn open(config: &Config) -> Result<Self> {
+        Self::open_with(config, s3::open)
+    }
+
+    /// As [`StorageServices::open`] for work on a copy of the datasets: every S3 store is
+    /// unreachable. Its credentials are not read and nothing is sent, so the copy cannot change what
+    /// belongs to the original, and data that only the store has is missed.
+    ///
+    /// # Errors
+    ///
+    /// As [`StorageServices::open`].
+    pub fn open_without_stores(config: &Config) -> Result<Self> {
+        Self::open_with(config, |cfg| {
+            Ok(SharedRemote {
+                store: Arc::new(NoStore),
+                lock: Arc::default(),
+                target: remote_target(cfg),
+            })
+        })
+    }
+
+    fn open_with(
+        config: &Config,
+        open_store: impl Fn(&S3RemoteConfig) -> Result<SharedRemote>,
+    ) -> Result<Self> {
         check_secret_places(config)?;
         let mut out = Self::default();
         for d in &config.datasets {
@@ -387,7 +412,7 @@ impl StorageServices {
                 && !out.remotes.contains_key(name)
                 && let Some(cfg) = config.s3.iter().find(|r| &r.name == name)
             {
-                let remote = s3::open(cfg).map_err(|e| context(&format!("s3 \"{name}\""), e))?;
+                let remote = open_store(cfg).map_err(|e| context(&format!("s3 \"{name}\""), e))?;
                 out.remotes.insert(name.clone(), remote);
             }
         }
@@ -512,10 +537,11 @@ pub(crate) fn pin_data_plane(metadata_dir: &Path, object: bool, fresh: bool) -> 
             create_private_file(&path, OBJECT_MARK.as_bytes())?;
             Ok(())
         }
-        (true, false) => Err(invalid(
-            "the dataset was created with mode = \"native\"; the mode cannot be changed, create a new dataset and copy the files"
-                .to_owned(),
-        )),
+        (true, false) => Err(invalid(format!(
+            "the dataset was created with mode = \"native\"; the mode cannot be changed, create a new dataset \
+                 and copy the files. If it was an object-mode dataset, {} is lost: restore metadata_dir",
+            path.display()
+        ))),
     }
 }
 
@@ -600,6 +626,12 @@ pub(crate) fn begin_first_start(
         if !exists(&note)? || read_private_file(&note, 128)?.trim() != old.to_string() {
             return Err(in_use(id_file));
         }
+        if exists(&keystore)? && !exists(&keystore.join(KEYSTORE_FILE))? {
+            // The attempt ended before it had a key, as when the key holder does not answer.
+            remove_durably(&keystore.join(ROOT_DOMAIN_FILE))?;
+            let empty = std::fs::remove_dir(&keystore);
+            tracing::debug!(removed = empty.is_ok(), "keystore without a key");
+        }
         if exists(&keystore)? {
             let aside = metadata_dir.join(format!("{KEYSTORE_DIR}.unused-{old}"));
             std::fs::rename(&keystore, &aside).map_err(|e| io("cannot rename", &keystore, e))?;
@@ -660,7 +692,7 @@ fn remove_durably(path: &Path) -> Result<()> {
 /// Loads the keys of an encrypted dataset; for a `fresh` one, creates them first. For a dataset that
 /// has data, a missing key is an error and nothing is created.
 ///
-/// A fresh dataset has an id that nothing used before ([`identify`]), so its keys cannot be in the
+/// A fresh dataset has an id that nothing used before ([`begin_first_start`]), so its keys cannot be in the
 /// way of others. No key is ever destroyed or replaced here.
 pub(crate) fn open_crypto(
     metadata_dir: &Path,
@@ -756,6 +788,64 @@ impl RemoteStore for StoppableRemote {
     }
 }
 
+/// Content of [`REMOTE_TARGET_FILE`] for a store.
+fn remote_target(cfg: &S3RemoteConfig) -> String {
+    format!(
+        "endpoint = {}\nbucket = {}\nprefix = {}\n",
+        cfg.endpoint.trim_end_matches('/'),
+        cfg.bucket,
+        cfg.prefix.trim_matches('/')
+    )
+}
+
+/// The store of [`StorageServices::open_without_stores`].
+struct NoStore;
+
+fn no_store<T>() -> Result<T> {
+    Err(Error::new(
+        ErrorKind::Unavailable,
+        "data_dir has no readable copy of this data, and the S3 store is not used here",
+    ))
+}
+
+impl RemoteStore for NoStore {
+    fn caps(&self) -> RemoteCaps {
+        RemoteCaps {
+            ranged_reads: true,
+            conditional_put: true,
+            versioning: false,
+        }
+    }
+
+    fn put_object(&self, _: &str, _: &[u8], _: PutOpts) -> Result<PutReceipt> {
+        no_store()
+    }
+
+    fn get_range(&self, _: &str, _: u64, _: usize) -> Result<Vec<u8>> {
+        no_store()
+    }
+
+    fn get_object(&self, _: &str) -> Result<Vec<u8>> {
+        no_store()
+    }
+
+    fn head_object(&self, _: &str) -> Result<ObjectMeta> {
+        no_store()
+    }
+
+    fn delete_object(&self, _: &str) -> Result<()> {
+        no_store()
+    }
+
+    fn list_objects(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<ObjectMeta>> {
+        no_store()
+    }
+
+    fn health(&self) -> RemoteHealth {
+        RemoteHealth::Unavailable
+    }
+}
+
 #[cfg(feature = "s3")]
 mod s3 {
     use std::sync::{Arc, Mutex};
@@ -766,7 +856,7 @@ mod s3 {
     use nerofs_storage::object::remote::{RemoteSecret, S3Config};
     use nerofs_storage::object::s3::S3RemoteStore;
 
-    use super::{SharedRemote, invalid, read_ca, read_secret_file};
+    use super::{SharedRemote, invalid, read_ca, read_secret_file, remote_target};
 
     /// Reads `name = value` lines; `#` starts a comment line.
     fn load(cfg: &S3RemoteConfig) -> Result<S3Config> {
@@ -826,12 +916,7 @@ mod s3 {
         Ok(SharedRemote {
             store: Arc::new(S3RemoteStore::open(&load(cfg)?)?),
             lock: Arc::new(Mutex::new(())),
-            target: format!(
-                "endpoint = {}\nbucket = {}\nprefix = {}\n",
-                cfg.endpoint.trim_end_matches('/'),
-                cfg.bucket,
-                cfg.prefix.trim_matches('/')
-            ),
+            target: remote_target(cfg),
         })
     }
 }
@@ -917,6 +1002,69 @@ mod tests {
         open_crypto(&d.metadata(), last, &d.holder, false).unwrap();
     }
 
+    /// A key holder that is down must not leave another directory with each attempt.
+    #[test]
+    fn an_attempt_that_got_no_key_leaves_nothing() {
+        let d = Dirs::new();
+        let id_file = d.metadata().join("dataset-id");
+        let mut id = begin_first_start(&d.metadata(), &id_file, None).unwrap();
+        for _ in 0..3 {
+            let keystore = d.metadata().join(KEYSTORE_DIR);
+            private_dir(&keystore).unwrap();
+            root_domain(&keystore, true).unwrap();
+            id = begin_first_start(&d.metadata(), &id_file, Some(id)).unwrap();
+        }
+        let mut names: Vec<_> = std::fs::read_dir(d.metadata())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["dataset-id", FIRST_START_FILE]);
+    }
+
+    /// A key that is already there may protect something, whatever this directory looks like.
+    #[test]
+    fn a_new_dataset_does_not_take_a_key_that_exists() {
+        let d = Dirs::new();
+        let id = DatasetId::random(&mut OsRng).unwrap();
+        let other = d.root.path().join("other");
+        private_dir(&other).unwrap();
+        open_crypto(&other, id, &d.holder, true).unwrap();
+        open_crypto(&d.metadata(), id, &d.holder, true).unwrap_err();
+        assert!(!exists(&d.metadata().join(KEYSTORE_DIR).join(KEYSTORE_FILE)).unwrap());
+        open_crypto(&other, id, &d.holder, false).unwrap();
+    }
+
+    #[test]
+    fn a_keystore_without_an_id_is_not_taken_for_a_new_dataset() {
+        let d = Dirs::new();
+        let id_file = d.metadata().join("dataset-id");
+        let id = begin_first_start(&d.metadata(), &id_file, None).unwrap();
+        open_crypto(&d.metadata(), id, &d.holder, true).unwrap();
+        for file in [id_file.clone(), d.metadata().join(FIRST_START_FILE)] {
+            std::fs::remove_file(file).unwrap();
+        }
+        let e = begin_first_start(&d.metadata(), &id_file, None).unwrap_err();
+        assert!(e.message().contains("restore"), "{e}");
+        assert!(!exists(&id_file).unwrap());
+        open_crypto(&d.metadata(), id, &d.holder, false).unwrap();
+    }
+
+    #[test]
+    fn a_secret_of_another_user_is_refused() {
+        if !rustix::process::geteuid().is_root() {
+            // Only root can give a file away.
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let kek = root.path().join("kek");
+        generate_kek_file(&kek).unwrap();
+        parse_kek(&kek).unwrap();
+        std::os::unix::fs::chown(&kek, Some(12_345), None).unwrap();
+        let e = parse_kek(&kek).unwrap_err();
+        assert!(e.message().contains("belong"), "{e}");
+    }
+
     #[test]
     fn only_a_plain_file_in_a_safe_directory_is_read() {
         let root = tempfile::tempdir().unwrap();
@@ -967,12 +1115,53 @@ mod tests {
                 p("m"),
                 p("d"),
             );
-            check_secret_places(&Config::from_toml_str(&text).unwrap())
+            let config = Config::from_toml_str(&text).unwrap();
+            // Both users of the check ask before they read a secret or create anything.
+            for refused in [
+                StorageServices::open(&config).map(|_| ()),
+                check_services(&config),
+            ] {
+                let e = refused.unwrap_err();
+                assert_eq!(
+                    e.message().contains("after following symlinks"),
+                    check_secret_places(&config).is_err(),
+                    "{e}"
+                );
+            }
+            check_secret_places(&config)
         };
         check(p("elsewhere/kek"), p("keys")).unwrap();
         check(p("link/kek"), p("keys")).unwrap_err();
         check(p("elsewhere/kek"), p("link/keys")).unwrap_err();
         std::os::unix::fs::symlink(p("elsewhere"), p("keys2")).unwrap();
         check(p("elsewhere/kek"), p("keys2")).unwrap_err();
+    }
+
+    /// Datasets with one store must take turns: a collection lists what an upload adds.
+    #[test]
+    fn datasets_with_the_same_store_share_its_lock() {
+        let mut text = String::from("config_version = 2\n");
+        for (name, store) in [("a", "one"), ("b", "one"), ("c", "two")] {
+            text += &format!(
+                "[[dataset]]\nname = \"{name}\"\nmode = \"object\"\nencryption = false\n\
+                 allow_unencrypted_s3 = true\ns3 = \"{store}\"\nlocal_capacity_gib = 1\n\
+                 journal_dir = \"/x/{name}j\"\nmetadata_dir = \"/x/{name}m\"\ndata_dir = \"/x/{name}d\"\n"
+            );
+        }
+        for store in ["one", "two"] {
+            text += &format!(
+                "[[s3]]\nname = \"{store}\"\nendpoint = \"https://s3.example\"\nbucket = \"{store}\"\n\
+                 credentials_file = \"/x/cred\"\n"
+            );
+        }
+        let config = Config::from_toml_str(&text).unwrap();
+        let services = StorageServices::open_without_stores(&config).unwrap();
+        let locks: Vec<_> = config
+            .datasets
+            .iter()
+            .map(|d| services.remote(d).unwrap().unwrap().lock)
+            .collect();
+        assert!(Arc::ptr_eq(&locks[0], &locks[1]));
+        assert!(!Arc::ptr_eq(&locks[0], &locks[2]));
     }
 }

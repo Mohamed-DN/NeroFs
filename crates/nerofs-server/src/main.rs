@@ -277,6 +277,8 @@ fn check(path: &Path) -> ExitCode {
             return ExitCode::from(EXIT_FAILURE);
         }
     };
+    // It reads the secret files.
+    harden_process();
     match check_datasets(&config) {
         Ok(notes) => {
             for note in notes {
@@ -293,6 +295,7 @@ fn check(path: &Path) -> ExitCode {
 }
 
 fn keygen(path: &Path) -> ExitCode {
+    harden_process();
     match generate_kek_file(path) {
         Ok(()) => {
             println!(

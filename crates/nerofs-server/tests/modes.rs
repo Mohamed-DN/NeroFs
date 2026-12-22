@@ -2077,3 +2077,109 @@ fn an_object_dataset_does_not_start_on_an_empty_mount_point() {
     verify(&mut s.client(), &tree);
     s.term();
 }
+
+/// A backup is checked beside its original, with the same configuration: that must neither ask for the
+/// bucket nor count what only the bucket has.
+#[test]
+fn verify_copy_does_without_the_store() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let s3 = S3::start();
+    let dataset = [
+        OBJECT,
+        SEALED,
+        "s3 = \"far\"\ndrain_interval_secs = 1\n",
+        NO_GC,
+    ]
+    .concat();
+    let config = lab.config("", &dataset, &[DISK, &s3.table(&lab, "vault")].concat());
+    let mut tree = Tree::new();
+    let mut s = lab.start(&config);
+    small_work(&mut s.client(), &mut tree);
+    s.wait_for("S3 copy is up to date");
+    s.term();
+
+    // For a copy the configuration has nothing that serves.
+    let text = std::fs::read_to_string(&config).unwrap();
+    let from = text.find("[[export]]").unwrap();
+    let to = from + text[from..].find("[[key_holder]]").unwrap();
+    let offline = lab.path("offline.toml");
+    std::fs::write(&offline, [&text[..from], &text[to..]].concat()).unwrap();
+    let verify_copy = || lab.run(&["verify-copy", "--config", offline.to_str().unwrap()]);
+
+    std::fs::remove_file(lab.path("s3.cred")).unwrap();
+    let before = lock(&s3.bucket.objects).clone();
+    let requests = lock(&s3.bucket.answers).clone();
+    let (code, out) = verify_copy();
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains(" 0 damaged"), "{out}");
+
+    for entry in std::fs::read_dir(lab.path("d")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "nfpk") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let (code, out) = verify_copy();
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("damaged: "), "{out}");
+    assert!(*lock(&s3.bucket.objects) == before);
+    assert_eq!(*lock(&s3.bucket.answers), requests);
+}
+
+/// Only the journal and the metadata are missing: a new, empty dataset would hide the files.
+#[test]
+fn a_partly_restored_native_dataset_is_refused() {
+    let lab = Lab::new();
+    let config = lab.config("", "", "");
+    let mut tree = Tree::new();
+    let s = lab.start(&config);
+    small_work(&mut s.client(), &mut tree);
+    s.term();
+    for d in ["j", "m", "d"] {
+        copy_dir(&lab.path(d), &lab.path(&format!("backup-{d}")));
+    }
+    for keep in ["d", "m/dataset-id"] {
+        empty_dirs(&lab);
+        let _ = std::fs::remove_dir_all(lab.path(keep));
+        copy_dir(&lab.path(&format!("backup-{keep}")), &lab.path(keep));
+        if keep != "d" {
+            // The mark of the data directory says that the dataset was in use.
+            let mark = "m/data-dir-marked";
+            copy_dir(&lab.path(&format!("backup-{mark}")), &lab.path(mark));
+        }
+        for _ in 0..2 {
+            let out = refused(&lab, &config);
+            eprintln!("{keep}: {}", out.lines().last().unwrap());
+        }
+    }
+    restore_backup(&lab);
+    let s = lab.start(&config);
+    verify(&mut s.client(), &tree);
+    s.term();
+}
+
+/// Uploading readable data needs a word of its own in the configuration, and works with it.
+#[test]
+fn readable_data_is_uploaded_only_with_the_opt_in() {
+    let lab = Lab::new();
+    let s3 = S3::start();
+    let dataset = [
+        OBJECT,
+        PLAIN,
+        "s3 = \"far\"\ndrain_interval_secs = 1\n",
+        NO_GC,
+    ]
+    .concat();
+    let table = s3.table(&lab, "vault");
+    lab.refused(&lab.config("", &dataset, &table), "allow_unencrypted_s3");
+    assert_eq!(s3.bucket.count(), 0);
+    let allowed = [&dataset, "allow_unencrypted_s3 = true\n"].concat();
+    let mut tree = Tree::new();
+    let mut s = lab.start(&lab.config("", &allowed, &table));
+    small_work(&mut s.client(), &mut tree);
+    s.wait_for("S3 copy is up to date");
+    verify(&mut s.client(), &tree);
+    s.term();
+    assert!(s3.bucket.count() > 0);
+}
