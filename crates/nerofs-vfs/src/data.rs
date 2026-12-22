@@ -73,6 +73,8 @@ use nerofs_storage::object::gc::GcHolds;
 use nerofs_storage::object::remote_tier::RemoteBridge;
 use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary};
 
+use crate::crypto::DatasetCrypto;
+
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
 
@@ -327,6 +329,13 @@ pub trait DataStore: Send + Sync {
 
     /// Borrows the attached [`RemoteBridge`], if any (`WP-2.2b`).
     fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {
+        None
+    }
+
+    /// The keys that seal its chunks, `None` if they are stored in plain. A store with a carve cursor
+    /// has to share them with its `Vfs`: a domain that is sealed or erased in one of two copies would
+    /// stay open in the other (`WP-2.5d`).
+    fn key_context(&self) -> Option<&Arc<DatasetCrypto>> {
         None
     }
 

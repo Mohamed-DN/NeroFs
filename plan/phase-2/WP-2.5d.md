@@ -6,8 +6,9 @@
 - Depends on: 2.2b (GC), 2.4c (ACLs), 2.5a (quotas), 2.5b (scrub), 2.5c (snapshots). Merges last of these
 - Rules bound here: `ADR-0014` D1, D2, D6 to D9 and acceptance criteria 2 and 3; `Q2-03` to `Q2-06`,
   `Q2-08`, `Q2-09`; `R2-01`; `INV-7`, `INV-8`; `T-O1`, `T-O7`, `T-C4`, `T-B7`
-- Status: part A (§3) is written, with unit tests that pass in a cloud container; the lab gate is still to
-  come. Part B (§4 to §8) is not started.
+- Status: part A (§3) is merged. Part B (§4 to §8) is in progress: steps 2 to 6 of §8 are written, with tests
+  that pass in a cloud container; their lab gate is still to come. An erase gets as far as `KeysDeleted`: no roll,
+  no receipt and no purge yet.
   Findings F1 to F9 describe `main` = `2b89d8f`; part A is based on `a3524e2` (with WP-2.4c). `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal
@@ -122,19 +123,22 @@ adds a late confirmation and keeps the epochs, since other erases may have rolle
 
 Format flag `INCOMPAT_ERASE_DOMAINS = 1 << 5` in `F`. WP-2.4c took `1 << 3`, so WP-2.5a, which merges first, moves to
 `1 << 4`; two features on one bit would let a binary open what it does not know. Set by the first `SetDomain` or
-`Erase` record and never cleared: an older binary would show sealed data as damage. The `F` post-image is built
-after `run_checkpoint(true)`, as in `switch_profile`, so that it cannot clear a flag set by a pending record.
+`Erase` record and never cleared: an older binary would show sealed data as damage. As for ACLs, the flag is set in
+the transaction that applies the first `L` row. The records carry no `F` post-image, so none can clear a flag that a
+pending record sets, and no checkpoint is needed before them.
 
 | Kind | Name | Payload |
 |---|---|---|
-| `0x0160` | `SET_DOMAIN` | directory id and inode post-image, `T` row, `L ‖ 2` row, `F` post-image |
-| `0x0161` | `ERASE_REQUEST` | `L ‖ 1` row; the domain's `T` row becomes `Requested` |
-| `0x0162` | `ERASE_CANCEL` | `L ‖ 1` row; the `T` row becomes `Active` again |
-| `0x0163` | `ERASE` | `L ‖ 1` row with every domain; `F` post-image; if the root entry exists: parent id, name (sealed for the **parent** domain), cookie, parent post-image |
-| `0x0164` | `ERASE_PROGRESS` | `L ‖ 1` row; the `T` rows follow its state |
+| `0x0160` | `SET_DOMAIN` | directory id(8), inode post-image (its domain and epoch are the new ones), `T` row(40); the `L ‖ 2` row follows from them |
+| `0x0161` | `ERASE_REQUEST` | length(4) and `L ‖ 1` row; the domain's `T` row(40), now `Requested` |
+| `0x0162` | `ERASE_CANCEL` | the same; the `T` row is `Active` again |
+| `0x0163` | `ERASE` | `L ‖ 1` row with every domain, one `T` row for each, in the same order; flag(1); with 1, the root entry as in `RMDIR` (name sealed for the **parent** domain) |
+| `0x0164` | `ERASE_PROGRESS` | `L ‖ 1` row and the `T` rows, which follow its state |
 | `0x0165..=0x016F` | reserved | refused |
 
-All are post-images with preconditions on the stored rows. `T` becomes `Purged` only from `Destroyed`.
+All are post-images with preconditions on the stored rows. A record moves its job by exactly one step (`EraseJob::is_step_after`);
+`ERASE` must name the root domain and everything nested in it, nothing else. All five are refused in an unencrypted
+dataset. `T` becomes `Purged` only from `Destroyed`.
 The outer header carries the parent domain for `ERASE` and the zero domain otherwise. Match arms to extend:
 the list in `WP-2.5c.md` §5.3.
 
@@ -145,7 +149,8 @@ the list in `WP-2.5c.md` §5.3.
 `set_directory_domain(dir)`: encrypted object plane only; `dir` is an empty directory, not a domain root,
 without xattrs or open handles, in an `Active` domain; at most 4 096 domains (T-O1). Create the key in the
 key store **first**, then log `SET_DOMAIN`. A crash between the two leaves an unused key. It is reported, not
-deleted: after a metadata restore it may belong to a domain in a newer backup.
+deleted: after a metadata restore it may belong to a domain in a newer backup. `Vfs::unused_keys` lists such keys, which
+count against the limit of the key store, and `Vfs::delete_unused_key` deletes one when the administrator asks.
 
 - New children take the domain of their parent, as now. `DataStore::create_empty` gains the domain, through
   `DataOp::Create` (F5); chunks are sealed under the newest registered key epoch of that domain. This comes first, with a test that opens the envelopes.
@@ -228,6 +233,7 @@ holder that cannot confirm. For a dataset erase it replaces the *Purge* step.
 
 - GC leaves out manifests, live and in `H` rows, whose domain is `KeysDeleted` or later. The `T` state must be
   in a **durable** commit before the first chunk is deleted. The grace period applies.
+- `Vfs::purge` refuses while an erase has no final receipt, or hands it to the caller first (§5.2).
 - Purge deletes the domain's `I`, `D`, `R`, `C`, `X`, `A`, `M`, `Z` and `U` rows in batches of 1 024, and the
   matching `H` rows in every snapshot. It **bypasses `CowTxn`**, or each deletion would be copied into the
   newest snapshot. It is not journaled: no later record can touch a sealed domain.
@@ -271,6 +277,9 @@ holder that cannot confirm. For a dataset erase it replaces the *Purge* step.
    | `I`, `A` and `Z` rows; usage rows as stated, without recomputing the delta; creation and removal of the file's data object | `D`, `R`, `C`, `X` rows and every precondition on them (their keys contain a hash keyed with `K_d.name`); write, truncate and punch (a cut chunk must be read first) |
 
    The decoder returns the sealed parts as opaque bytes. What stays behind is unreadable and removed by the purge.
+   One exception: a record that removes a directory takes all its `D`, `R` and `C` rows along, by their prefix, and
+   so does `SET_DOMAIN` of a directory in an erased domain. An `R` row
+   without its directory would stop every later rebuild of the casefold index.
    One test per case, and one for a tree that was built and removed entirely inside the replayed range.
 2. **Reconcile.** Group the tombstones whose `T` row is not at least `KeysDeleted` by erase LSN **and** time (a restored
    backup uses LSNs again). If a sealed job
@@ -278,12 +287,17 @@ holder that cannot confirm. For a dataset erase it replaces the *Purge* step.
    with `EraseJob::recovered` for each group, then continue normally. Its receipt says that it was rebuilt and that
    the original request is unknown; the first receipt is only in newer metadata or with whoever saved it. An open
    request for one of these domains is replaced. The root of a group is the domain whose parent in `T` is outside it; a
-   group with several gets one job each. There is no entry part if that parent is erased itself. A tombstone **without** a `T` row belongs to a domain created after
+   group with several gets one job each. There is no entry part if that parent is erased itself. A
+   domain nested in the root that still has its key came from another backup. ADR-0014 D1 makes an erase recursive, so it
+   joins the job and loses its key too. A tombstone **without** a `T` row belongs to a domain created after
    the backup; nothing of it is in the metadata, so it is only reported.
 3. The reverse, a live key whose `T` row says `KeysDeleted` or later, means an older key store. The key is deleted
    again before anything is served, under the same explicit option, and never reaches `DatasetCrypto`. If the job
    says `Destroyed` and the key still opens, the receipt was wrong: report it as an error, do not repair it silently.
+   A read-only open can log nothing, so it bars these domains, with all nested ones, and hides their directory entries, in memory.
 4. A `T` row of any state with neither key nor tombstone refuses the open with `InvalidConfig`: wrong key store.
+5. The data store and the `Vfs` must share one `DatasetCrypto`, and it must have every live key of the key store. Two copies,
+   or an old one, would keep a sealed domain open in one place.
 
 Only the latest key store may be used with a metadata backup. The runbook must say so, and also
 that opening needs a writable key store directory with free space.
@@ -358,7 +372,9 @@ sweep every row without an `I` row; reconcile without the first pass.
 
 1. Part A: compile, test, G2. It can merge on its own once WP-2.4c is in.
 2. F5: domain in `DataStore` (written). 3. Flag, kinds, codecs, golden bytes. 4. `SET_DOMAIN`, rename and `rmdir` rules.
-5. Request, cancel, seal, access checks. 6. Key trait (written), key deletion, open reconciliation. 7. Roll.
+5. Request, cancel, seal, access checks. 6. Key trait, key deletion, open reconciliation (3 to 6 written). 7. Roll. A key
+that was deleted again after a restore has a new tombstone, whose epoch may be the current one: such a job needs a roll
+of its own before `Destroyed`, whatever it recorded earlier.
 8. Purge, GC, quotas, snapshots. 9. Crash matrix, reachability, mutants, OpenBao lab run. 10. Docs
 (`ADR-0014` D9, `THREAT_MODEL.md`, `METADATA_ENGINE_DESIGN.md` §3, `USER_GUIDE.md`), wrap-up.
 

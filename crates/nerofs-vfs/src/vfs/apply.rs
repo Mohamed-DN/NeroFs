@@ -14,23 +14,27 @@ use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::erase::{EraseOrigin, EraseState};
 use nerofs_metadata::schema::{
-    FileType, FormatRecord, INCOMPAT_ACL, INCOMPAT_CASEFOLD_INDEX, InodeRecord, PREFIX_COOKIE,
-    ProfileRecord, RemotePackMeta, UNICODE_CASEFOLD_VERSION, acl_key, all_casefold_range,
-    alloc_key, carved_key, casefold_key, checkpoint_key, cookie_key, decode_drained_lsn,
-    decode_limit, drained_key, encode_carved_lsn, encode_data_lsn, encrypted_casefold_key,
-    fold_name_bytes, format_key, manifest_key, open_meta_value, orphan_key, parse_cookie_key,
-    profile_key, remote_pack_key, xattr_range,
+    DomainRecord, DomainState, FileType, FormatRecord, INCOMPAT_ACL, INCOMPAT_CASEFOLD_INDEX,
+    INCOMPAT_ERASE_DOMAINS, InodeRecord, KeyRange, PREFIX_COOKIE, ProfileRecord, RemotePackMeta,
+    UNICODE_CASEFOLD_VERSION, acl_key, all_casefold_range, alloc_key, carved_key, casefold_key,
+    checkpoint_key, cookie_key, decode_drained_lsn, decode_limit, drained_key, encode_carved_lsn,
+    encode_data_lsn, encrypted_casefold_key, fold_name_bytes, format_key, manifest_key,
+    open_meta_value, orphan_key, parse_cookie_key, profile_key, remote_pack_key, xattr_range,
 };
 
 use super::overlay::{
     DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_casefold_entry,
-    get_dirent, get_inode, seal_casefold_name,
+    get_dirent, get_domain, get_domain_root, get_domains, get_erase_job, get_inode, has_entries,
+    has_xattrs, is_erased, seal_casefold_name, sealed_domains, unreadable_leftovers,
 };
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
-use crate::record::{EngineEffect, Record, Setattr};
+use crate::record::{
+    EngineEffect, EraseSeal, EraseStep, NewEntry, Record, SetDomain, Setattr, record_domain,
+};
 
 fn violated(what: &str) -> Error {
     Error::new(
@@ -148,6 +152,221 @@ fn require_acl_in_step<R: ReadTxn>(r: &R, stored: &InodeRecord, e: &Setattr) -> 
     )
 }
 
+/// SET_DOMAIN turns an empty directory into the root of a domain that never existed before.
+fn check_set_domain<R: ReadTxn>(
+    r: &R,
+    e: &SetDomain,
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let stored = get_inode(r, e.dir, crypto)?
+        .filter(|i| i.file_type == FileType::Directory && i.parent == e.inode.parent)
+        .ok_or_else(|| violated("SET_DOMAIN of a missing directory or with another parent"))?;
+    require(
+        e.row.parent_domain == Some(stored.domain_id) && e.row.create_lsn == lsn,
+        "SET_DOMAIN row names another parent domain or LSN",
+    )?;
+    let outer = get_domain(r, stored.domain_id, crypto)?;
+    require(
+        outer.is_some_and(|t| t.state == DomainState::Active),
+        "SET_DOMAIN inside a domain that is not active",
+    )?;
+    require(
+        get_domain_root(r, stored.domain_id, crypto)? != Some(e.dir),
+        "SET_DOMAIN of a directory that already is a domain root",
+    )?;
+    // Replay does not remove the entries of an erased domain, so there may be some left.
+    require(
+        is_erased(crypto, stored.domain_id)? || (!has_entries(r, e.dir)? && !has_xattrs(r, e.dir)?),
+        "SET_DOMAIN of a directory with entries or xattrs",
+    )?;
+    let domain = e.inode.domain_id;
+    require(
+        get_domain(r, domain, crypto)?.is_none() && get_domain_root(r, domain, crypto)?.is_none(),
+        "SET_DOMAIN with a domain id that is already used",
+    )
+}
+
+/// An erase record moves its job by exactly one step, and the domain table agrees before and after.
+fn check_erase_step<R: ReadTxn>(
+    r: &R,
+    e: &EraseStep,
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let job = &e.job;
+    let sealing = job.state == EraseState::Sealed;
+    let before = match get_erase_job(r, job.id, crypto)? {
+        Some(prev) => {
+            require(
+                job.is_step_after(&prev),
+                "erase record does not follow the stored job",
+            )?;
+            Some(prev.domain_state())
+        }
+        None => {
+            let first = match job.origin {
+                EraseOrigin::Request => job.state == EraseState::Requested,
+                EraseOrigin::KeyStore => sealing,
+            };
+            require(first && job.id == lsn, "erase record without its job")?;
+            None
+        }
+    };
+    require(
+        !sealing || job.seal_lsn == lsn,
+        "ERASE names another LSN as its seal",
+    )?;
+    for (domain, row) in job.covered_domains().iter().zip(&e.rows) {
+        let stored = get_domain(r, *domain, crypto)?
+            .ok_or_else(|| violated("erase record names an unknown domain"))?;
+        // Nested domains have no request of their own when the seal takes them along.
+        let expected = match before {
+            Some(state) if !sealing || *domain == job.root => state,
+            _ => DomainState::Active,
+        };
+        require(
+            stored.state == expected,
+            "domain is not in the state that the erase record continues",
+        )?;
+        require(
+            *row == DomainRecord {
+                state: row.state,
+                erase_lsn: row.erase_lsn,
+                ..stored
+            },
+            "erase record changes more of a domain than its state",
+        )?;
+    }
+    Ok(())
+}
+
+/// ERASE takes the root domain with everything nested in it, nothing else, and removes the entry
+/// of the root directory when there is one.
+fn check_erase_seal<R: ReadTxn>(
+    r: &R,
+    e: &EraseSeal,
+    lsn: Lsn,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    check_erase_step(r, &e.step, lsn, crypto)?;
+    let job = &e.step.job;
+    let erased = |d: &DomainId| job.domains.binary_search(d).is_ok();
+    for (domain, row) in get_domains(r, crypto)? {
+        let nested = row.parent_domain.as_ref().is_some_and(erased);
+        let live = !row.state.is_sealed();
+        require(
+            if domain == job.root {
+                !nested
+            } else if erased(&domain) {
+                nested
+            } else {
+                !(nested && live)
+            },
+            "ERASE does not cover exactly one domain and those nested in it",
+        )?;
+    }
+    let root = match get_domain_root(r, job.root, crypto)? {
+        Some(dir) => get_inode(r, dir, crypto)?
+            .filter(|i| i.domain_id == job.root)
+            .map(|_| dir),
+        None => None,
+    };
+    let Some(entry) = &e.entry else {
+        // After the restore of a backup the parent directory may be erased itself.
+        return require(
+            root.is_none() || job.origin == EraseOrigin::KeyStore,
+            "ERASE leaves the entry of the domain root behind",
+        );
+    };
+    require(
+        root == Some(entry.victim),
+        "ERASE removes an entry that is not the domain root",
+    )?;
+    let (dom, ep) = require_dir(
+        r,
+        entry.parent,
+        crypto,
+        "parent of an erased domain root is not a directory",
+    )?;
+    if is_erased(crypto, dom)? {
+        return Ok(());
+    }
+    require_entry(
+        r,
+        entry.parent,
+        dom,
+        ep,
+        &entry.name,
+        entry.victim,
+        FileType::Directory,
+        entry.cookie,
+        crypto,
+        "entry of an erased domain root",
+    )?;
+    Ok(())
+}
+
+/// The preconditions of a record that changes entries of an erased domain, met only when the journal
+/// of an old backup is replayed: those on inodes, without those on names. `None` for any other
+/// record, whose normal preconditions need no name.
+fn check_without_names<R: ReadTxn>(
+    r: &R,
+    rec: &Record,
+    crypto: Option<&DatasetCrypto>,
+) -> Option<Result<()>> {
+    let stored = |id, t, what| {
+        get_inode(r, id, crypto)?
+            .filter(|i: &InodeRecord| i.file_type == t)
+            .ok_or_else(|| violated(what))
+    };
+    let new_entry = |e: &NewEntry| {
+        require_dir(
+            r,
+            e.parent,
+            crypto,
+            "parent of a new entry is not a directory",
+        )?;
+        require(
+            get_inode(r, e.child, crypto)?.is_none(),
+            "new inode already exists",
+        )
+    };
+    let removal = |id, t, survivor: Option<&InodeRecord>| {
+        let inode = stored(id, t, "removed inode is missing or of another type")?;
+        if t == FileType::Directory {
+            return Ok(());
+        }
+        require_links(
+            &inode,
+            survivor,
+            "link count of a removed name differs from the stored one",
+        )
+    };
+    Some(match rec {
+        Record::Create(e) | Record::Mkdir(e) | Record::Symlink(e) | Record::Mknod(e) => {
+            new_entry(e)
+        }
+        Record::CreateWithAcl(e) => new_entry(&e.entry),
+        Record::Link(e) => {
+            let what = "LINK target is missing, of another type, or its link count differs";
+            stored(e.target, e.target_inode.file_type, what)
+                .and_then(|s| require(s.nlink.checked_add(1) == Some(e.target_inode.nlink), what))
+        }
+        Record::Unlink(e) => removal(e.victim, e.victim_type, e.survivor.as_ref()),
+        Record::OrphanUnlink(e) => removal(e.victim, FileType::Regular, None),
+        Record::Rmdir(e) => removal(e.victim, FileType::Directory, None),
+        Record::Rename(e) | Record::CasefoldRename { rename: e, .. } => {
+            stored(e.moved, e.entry_type, "renamed inode is missing").and_then(|_| {
+                e.replaced.as_ref().map_or(Ok(()), |rep| {
+                    removal(rep.id, rep.file_type, rep.survivor.as_ref())
+                })
+            })
+        }
+        _ => return None,
+    })
+}
+
 fn is_casefold_active<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<bool> {
     let key = profile_key();
     let Some(raw) = r.get(&key)? else {
@@ -172,6 +391,11 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
     lsn: Lsn,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
+    if is_erased(crypto, record_domain(rec))?
+        && let Some(checked) = check_without_names(r, rec, crypto)
+    {
+        return checked;
+    }
     match rec {
         Record::Init { .. } => {
             require(
@@ -358,7 +582,7 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 crypto,
                 "parent of a removed entry is not a directory",
             )?;
-            require_entry(
+            let stored = require_entry(
                 r,
                 e.parent,
                 dom,
@@ -370,10 +594,8 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 crypto,
                 "removed entry",
             )?;
-            require(
-                !super::overlay::has_entries(r, e.victim)?,
-                "removed directory has entries",
-            )
+            require(stored.domain_id == dom, "RMDIR of a domain root")?;
+            require(!has_entries(r, e.victim)?, "removed directory has entries")
         }
         Record::Rename(e) => {
             let (sdom, sep) = require_dir(r, e.src_dir, crypto, "rename source directory")?;
@@ -409,8 +631,9 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                         "rename replaced entry",
                     )?;
                     if rep.file_type == FileType::Directory {
+                        require(stored.domain_id == ddom, "rename replaces a domain root")?;
                         require(
-                            !super::overlay::has_entries(r, rep.id)?,
+                            !has_entries(r, rep.id)?,
                             "rename replaces a directory with entries",
                         )
                     } else {
@@ -494,7 +717,11 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
             )?;
             if rep.file_type == FileType::Directory {
                 require(
-                    !super::overlay::has_entries(r, rep.id)?,
+                    stored.domain_id == ddom,
+                    "casefold rename replaces a domain root",
+                )?;
+                require(
+                    !has_entries(r, rep.id)?,
                     "casefold rename replaces a directory with entries",
                 )
             } else {
@@ -678,6 +905,11 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
                 "ORPHAN_UNLINK marker already exists",
             )
         }
+        Record::SetDomain(e) => check_set_domain(r, e, lsn, crypto),
+        Record::EraseRequest(e) | Record::EraseCancel(e) | Record::EraseProgress(e) => {
+            check_erase_step(r, e, lsn, crypto)
+        }
+        Record::Erase(e) => check_erase_seal(r, e, lsn, crypto),
         Record::ReclaimOrphan { id } => require(
             r.get(&orphan_key(*id))?.is_some(),
             "RECLAIM_ORPHAN without orphan marker",
@@ -685,29 +917,19 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
     }
 }
 
-/// Deletes every extended attribute row (`X ‖ ino ‖ *`) inside the current write transaction.
-fn apply_delete_all_xattrs<W: WriteTxn>(w: &mut W, ino: InodeId) -> Result<()> {
-    let (start, end) = xattr_range(ino);
-    let s = match &start {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    let e = match &end {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
+/// Deletes every row of `range` inside the current write transaction, in batches of 1024.
+fn delete_range<W: WriteTxn>(w: &mut W, range: &KeyRange) -> Result<()> {
+    let start = range.0.as_ref().map(Vec::as_slice);
+    let end = range.1.as_ref().map(Vec::as_slice);
     loop {
-        let rows = w.range(s, e, 1024)?;
+        let rows = w.range(start, end, 1024)?;
         if rows.is_empty() {
-            break;
+            return Ok(());
         }
         for (k, _) in rows {
             w.delete(&k)?;
         }
     }
-    Ok(())
 }
 
 /// Clears (and optionally rebuilds) the casefold index `C` inside the current write transaction
@@ -717,29 +939,11 @@ fn apply_rebuild_casefold_index<W: WriteTxn>(
     enable: bool,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
-    let (start, end) = all_casefold_range();
-    let s = match &start {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    let e = match &end {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    loop {
-        let rows = w.range(s, e, 1024)?;
-        if rows.is_empty() {
-            break;
-        }
-        for (k, _) in rows {
-            w.delete(&k)?;
-        }
-    }
+    delete_range(w, &all_casefold_range())?;
     if !enable {
         return Ok(());
     }
+    let sealed = sealed_domains(w, crypto)?;
     let end_r = [PREFIX_COOKIE + 1];
     let mut cursor: Option<Vec<u8>> = None;
     loop {
@@ -756,6 +960,9 @@ fn apply_rebuild_casefold_index<W: WriteTxn>(
             let (parent, cookie) = parse_cookie_key(&k)?;
             let parent_inode = get_inode(w, parent, crypto)?
                 .ok_or_else(|| violated("cookie index references missing parent directory"))?;
+            if sealed.binary_search(&parent_inode.domain_id).is_ok() {
+                continue;
+            }
             let ce = decode_cookie_entry(&val, parent, cookie, parent_inode.domain_id, crypto)?;
             let folded = fold_name_bytes(&ce.name)
                 .map_err(|_| violated("non-UTF-8 entry name during casefold rebuild"))?;
@@ -796,15 +1003,32 @@ pub(crate) fn apply_kvs<W: WriteTxn>(w: &mut W, kvs: &[super::overlay::Kv]) -> R
     Ok(())
 }
 
-/// Marks the dataset as one with ACLs, in the transaction that stores one: a binary that does not
-/// know [`INCOMPAT_ACL`] would enforce the mode instead (TM-PE-07). The bit is never cleared.
-fn mark_acl_feature<W: WriteTxn>(w: &mut W) -> Result<()> {
+/// The format flag of the feature that `effect` puts to use, if it has one.
+///
+/// A binary that does not know [`INCOMPAT_ACL`] would enforce the mode instead (TM-PE-07); one that
+/// does not know [`INCOMPAT_ERASE_DOMAINS`] would take erased data for damage.
+const fn feature_of(effect: &EngineEffect) -> Option<u64> {
+    match effect {
+        EngineEffect::PutAcl(..) => Some(INCOMPAT_ACL),
+        EngineEffect::PutDomainRoot(..) | EngineEffect::PutEraseJob(_) => {
+            Some(INCOMPAT_ERASE_DOMAINS)
+        }
+        _ => None,
+    }
+}
+
+/// Sets the format flag of the feature that `effect` uses, in the transaction that stores it. The
+/// flag is never cleared.
+fn mark_feature<W: WriteTxn>(w: &mut W, effect: &EngineEffect) -> Result<()> {
+    let Some(flag) = feature_of(effect) else {
+        return Ok(());
+    };
     let raw = w
         .get(&format_key())?
-        .ok_or_else(|| violated("ACL on an uninitialised dataset"))?;
+        .ok_or_else(|| violated("feature used on an uninitialised dataset"))?;
     let mut format = FormatRecord::decode(&raw)?;
-    if format.stamp.incompat & INCOMPAT_ACL == 0 {
-        format.stamp.incompat |= INCOMPAT_ACL;
+    if format.stamp.incompat & flag == 0 {
+        format.stamp.incompat |= flag;
         w.put(&format_key(), &format.encode())?;
     }
     Ok(())
@@ -822,11 +1046,9 @@ pub(crate) fn apply_engine<W: WriteTxn>(
 ) -> Result<()> {
     let mut casefold = is_casefold_active(w, crypto)?;
     for eff in engine_effects(rec) {
-        if matches!(eff, EngineEffect::PutAcl(..)) {
-            mark_acl_feature(w)?;
-        }
+        mark_feature(w, &eff)?;
         match eff {
-            EngineEffect::DeleteAllXattrs(ino) => apply_delete_all_xattrs(w, ino)?,
+            EngineEffect::DeleteAllXattrs(ino) => delete_range(w, &xattr_range(ino))?,
             EngineEffect::RebuildCasefoldIndex(enable) => {
                 apply_rebuild_casefold_index(w, enable, crypto)?;
                 casefold = enable;
@@ -836,6 +1058,9 @@ pub(crate) fn apply_engine<W: WriteTxn>(
                 apply_kvs(w, &kvs)?;
             }
         }
+    }
+    for range in unreadable_leftovers(rec, crypto)? {
+        delete_range(w, &range)?;
     }
     Ok(())
 }
@@ -912,17 +1137,15 @@ where
             fail(cause, e)
         })?;
         for eff in engine_effects(&p.record) {
+            mark_feature(&mut w, &eff).map_err(|e| fail(FailureCause::Engine, e))?;
             match eff {
                 EngineEffect::DeleteAllXattrs(ino) => {
-                    apply_delete_all_xattrs(&mut w, ino)
+                    delete_range(&mut w, &xattr_range(ino))
                         .map_err(|e| fail(FailureCause::Engine, e))?;
                 }
                 EngineEffect::RebuildCasefoldIndex(enable) => {
                     apply_rebuild_casefold_index(&mut w, enable, inner.crypto.as_deref())
                         .map_err(|e| fail(FailureCause::Engine, e))?;
-                }
-                EngineEffect::PutAcl(..) => {
-                    mark_acl_feature(&mut w).map_err(|e| fail(FailureCause::Engine, e))?;
                 }
                 _ => {}
             }

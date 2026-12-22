@@ -33,7 +33,7 @@ use super::{DATASET, dyn_clock, manual_options, model_state, run_vfs, vfs_state}
 use crate::crypto::DatasetCrypto;
 use crate::data_object::ObjectData;
 use crate::model::{self, Model, Outcome};
-use crate::vfs::{SetAttr, Vfs, VfsOptions};
+use crate::vfs::{KeyStoreHandle, SetAttr, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 pub(super) type ObjVfs = Vfs<MemEngine, SimDir, ObjectData<SimObject>>;
@@ -62,7 +62,7 @@ pub(super) struct ObjStack {
     pub(super) engine: Arc<MemEngine>,
     pub(super) dir: SimDir,
     pub(super) pack_backend: SimObject,
-    clock: Arc<ManualClock>,
+    pub(super) clock: Arc<ManualClock>,
     cap_bytes: u64,
     policy: ChunkPolicy,
 }
@@ -121,28 +121,53 @@ impl ObjStack {
         crypto: Option<Arc<DatasetCrypto>>,
         checkpoint_bytes: u64,
     ) -> Result<(ObjVfs, Arc<ObjectData<SimObject>>), nerofs_core::Error> {
-        let tier = LocalTier::open(self.pack_backend.clone(), DATASET, self.cap_bytes, 64 << 10)?;
-        let data = Arc::new(ObjectData::new(
-            tier,
-            DATASET,
-            crypto.clone(),
-            self.policy,
-            1 << 30,
-        ));
-        let opts = VfsOptions {
+        self.open_with_keys(crypto, None, checkpoint_bytes)
+    }
+
+    pub(super) fn open_with_keys(
+        &self,
+        crypto: Option<Arc<DatasetCrypto>>,
+        key_store: Option<KeyStoreHandle>,
+        checkpoint_bytes: u64,
+    ) -> Result<(ObjVfs, Arc<ObjectData<SimObject>>), nerofs_core::Error> {
+        self.open_with(VfsOptions {
             crypto,
+            key_store,
             checkpoint_bytes,
             ..manual_options()
-        };
-        let v = Vfs::open(
+        })
+    }
+
+    pub(super) fn open_with(
+        &self,
+        opts: VfsOptions,
+    ) -> Result<(ObjVfs, Arc<ObjectData<SimObject>>), nerofs_core::Error> {
+        let data = Arc::new(self.data(opts.crypto.clone())?);
+        Ok((self.open_on(Arc::clone(&data), opts)?, data))
+    }
+
+    /// The object store of the dataset with these keys.
+    pub(super) fn data(
+        &self,
+        crypto: Option<Arc<DatasetCrypto>>,
+    ) -> Result<ObjectData<SimObject>, nerofs_core::Error> {
+        let tier = LocalTier::open(self.pack_backend.clone(), DATASET, self.cap_bytes, 64 << 10)?;
+        Ok(ObjectData::new(tier, DATASET, crypto, self.policy, 1 << 30))
+    }
+
+    pub(super) fn open_on(
+        &self,
+        data: Arc<ObjectData<SimObject>>,
+        opts: VfsOptions,
+    ) -> Result<ObjVfs, nerofs_core::Error> {
+        Vfs::open(
             Arc::clone(&self.engine),
             self.dir.clone(),
-            Arc::clone(&data),
+            data,
             DATASET,
             dyn_clock(&self.clock),
             opts,
-        )?;
-        Ok((v, data))
+        )
     }
 
     pub(super) fn crash(&mut self, power: bool, rng: &mut SeededRng) {

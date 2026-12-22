@@ -21,7 +21,7 @@ use std::ops::Bound;
 use nerofs_core::error::{Error, ErrorKind, Result};
 use nerofs_core::id::{DomainId, InodeId, Lsn, WekEpoch};
 
-use crate::schema::{Reader, corrupt};
+use crate::schema::{DomainState, Reader, corrupt};
 
 /// Key prefix of the erase ledger.
 pub const PREFIX_ERASE_LEDGER: u8 = b'L';
@@ -391,6 +391,9 @@ impl EraseJob {
         if self.new_wek != NO_WEK {
             return Err(invalid("this erase was already served by a roll"));
         }
+        if new_wek == NO_WEK {
+            return Err(invalid("a roll has a new wrapping epoch"));
+        }
         let mut next = self.clone();
         next.old_wek = old_wek;
         next.new_wek = new_wek;
@@ -434,6 +437,59 @@ impl EraseJob {
         let mut next = self.clone();
         next.purged_at_ns = now_ns.max(self.keys_deleted_at_ns);
         next.checked()
+    }
+
+    /// The state that this job gives its domains in the domain table. For a cancelled job that is
+    /// [`DomainState::Active`] again.
+    ///
+    /// [`DomainState::Purged`] needs a confirmed destruction: with a key holder that cannot confirm,
+    /// the domains stay [`DomainState::KeysDeleted`] after the purge.
+    #[must_use]
+    pub const fn domain_state(&self) -> DomainState {
+        match self.state {
+            EraseState::Requested => DomainState::Requested,
+            EraseState::Cancelled => DomainState::Active,
+            EraseState::Sealed => DomainState::Sealed,
+            EraseState::KeysDeleted => DomainState::KeysDeleted,
+            EraseState::Destroyed if self.purged_at_ns == 0 => DomainState::Destroyed,
+            EraseState::Destroyed => DomainState::Purged,
+        }
+    }
+
+    /// The domains whose rows in the domain table follow this job: only the root until the seal.
+    #[must_use]
+    pub fn covered_domains(&self) -> &[DomainId] {
+        if self.domains.is_empty() {
+            std::slice::from_ref(&self.root)
+        } else {
+            &self.domains
+        }
+    }
+
+    /// Whether this job is `prev` after exactly one of the steps above, with nothing else changed.
+    #[must_use]
+    pub fn is_step_after(&self, prev: &Self) -> bool {
+        let destroyed = self.state == EraseState::Destroyed;
+        let (kind, detail) = (&self.holder_kind, &self.holder_detail);
+        // For an unconfirmed roll the time is not recorded, so any value gives the same job.
+        let rolled_at = self.destroyed_at_ns;
+        [
+            prev.cancel(self.cancelled_at_ns),
+            prev.seal(self.seal_lsn, self.sealed_at_ns, self.domains.clone()),
+            prev.keys_deleted(self.keys_deleted_at_ns),
+            prev.rolled(
+                rolled_at,
+                self.old_wek,
+                self.new_wek,
+                destroyed,
+                kind,
+                detail,
+            ),
+            prev.confirm_destroyed(self.destroyed_at_ns, detail),
+            prev.purged(self.purged_at_ns),
+        ]
+        .into_iter()
+        .any(|next| next.is_ok_and(|next| next == *self))
     }
 
     /// What to do next at `now_ns`.
@@ -949,6 +1005,82 @@ mod tests {
         );
         let purged = deleted().purged(1_250).unwrap();
         assert_eq!(kind(purged.purged(1_260)), ErrorKind::InvalidArgument);
+    }
+
+    #[test]
+    fn a_job_follows_another_by_exactly_one_step() {
+        let rolled = |sure| {
+            deleted()
+                .rolled(1_300, W1, W2, sure, "transit", "ok")
+                .unwrap()
+        };
+        let chains = [
+            vec![requested(), requested().cancel(1_050).unwrap()],
+            vec![requested(), sealed(), deleted(), rolled(true)],
+            vec![rolled(true), rolled(true).purged(1_400).unwrap()],
+            vec![
+                deleted(),
+                rolled(false),
+                rolled(false).purged(1_400).unwrap(),
+                rolled(false)
+                    .purged(1_400)
+                    .unwrap()
+                    .confirm_destroyed(1_500, "late")
+                    .unwrap(),
+            ],
+            vec![recovered(), recovered().keys_deleted(6_000).unwrap()],
+        ];
+        for chain in &chains {
+            for (i, prev) in chain.iter().enumerate() {
+                for (j, next) in chain.iter().enumerate() {
+                    assert_eq!(next.is_step_after(prev), j == i + 1, "{prev:?} -> {next:?}");
+                }
+            }
+        }
+        // A step may change only its own fields.
+        let mut other_request = deleted();
+        other_request.requested_at_ns += 1;
+        let mut other_list = deleted();
+        other_list.domains = vec![ROOT];
+        for edited in [other_request, other_list, recovered()] {
+            assert!(!edited.is_step_after(&sealed()), "{edited:?}");
+        }
+    }
+
+    #[test]
+    fn the_domain_table_follows_the_job() {
+        let rolled = |sure| {
+            deleted()
+                .rolled(1_300, W1, W2, sure, "transit", "ok")
+                .unwrap()
+        };
+        let both = [NESTED, ROOT];
+        let table: [(EraseJob, DomainState, &[DomainId]); 8] = [
+            (requested(), DomainState::Requested, &[ROOT]),
+            (
+                requested().cancel(1_050).unwrap(),
+                DomainState::Active,
+                &[ROOT],
+            ),
+            (sealed(), DomainState::Sealed, &both),
+            (deleted(), DomainState::KeysDeleted, &both),
+            (rolled(false), DomainState::KeysDeleted, &both),
+            (
+                rolled(false).purged(1_400).unwrap(),
+                DomainState::KeysDeleted,
+                &both,
+            ),
+            (rolled(true), DomainState::Destroyed, &both),
+            (
+                rolled(true).purged(1_400).unwrap(),
+                DomainState::Purged,
+                &both,
+            ),
+        ];
+        for (job, state, domains) in table {
+            assert_eq!(job.domain_state(), state, "{job:?}");
+            assert_eq!(job.covered_domains(), domains, "{job:?}");
+        }
     }
 
     #[test]
