@@ -75,7 +75,7 @@ jobs:
       - run: cargo test -p nerofs-storage --features io-uring --locked
         env:
           NEROFS_TEST_BACKEND: uring
-      - run: cargo test -p nerofs-vfs --features io-uring --locked vfs::tests::real
+      - run: bash scripts/run-tests.sh 7 -p nerofs-vfs --features io-uring --locked vfs::tests::real
         env:
           NEROFS_VFS_IO_BACKEND: uring
 
