@@ -2095,7 +2095,12 @@ fn erased_data_is_not_copied_again() {
 
             let remote = env.remote.clone().unwrap();
             let target = if lose_local {
-                env.damage(pack, FIRST_CHUNK);
+                // Also the pack that no other tier has.
+                for p in env.packs.list_packs().unwrap() {
+                    let len = usize::try_from(env.packs.pack_len(p).unwrap()).unwrap();
+                    env.damage(p, FIRST_CHUNK);
+                    env.damage(p, len - PACK_FOOTER_LEN);
+                }
                 ScrubTarget::LocalPacks
             } else {
                 remote
@@ -2120,6 +2125,9 @@ fn erased_data_is_not_copied_again() {
                     let copied = held.iter().any(|(d, _)| *d == domain);
                     assert!(!copied, "{ctx}: new copy in {p}");
                 }
+            }
+            if lose_local {
+                assert_eq!(env.packs.list_packs().unwrap(), [], "{ctx}");
             }
             // The missing copies are no damage.
             let report = env.scrub(&v, ScrubTarget::Manifests);

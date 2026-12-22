@@ -1,0 +1,94 @@
+# E2 — Corruption, scrub and repair (WP-2.5b)
+
+**Where these ran:** a cloud container with 4 cores, not the lab. They are early checks. The gate is the
+run on the lab VM, which is still pending; `T-K3` has not run anywhere.
+
+**Commit:** `ffd1d9c`, before the quotas (WP-2.5a) were joined, unless a row says otherwise. Seeds start at
+20816000000. Each harness prints the seed of a failure.
+
+## Campaigns
+
+| Threshold | Run | Result |
+|---|---|---|
+| `T-K1` local packs | 10,000 corruptions | All detected; every one with a good second copy healed. 3,228 draws without effect on live data were redrawn |
+| `T-K1` remote objects | 10,000 corruptions | The same; 3,242 redrawn |
+| `T-K1` journal, running | 5,000 corruptions | 5,000 detected, 134 of them by the digest alone; 152 redrawn |
+| `T-K1` journal, at rest | 5,000 corruptions | 5,000 detected, **not counting the cases below**; 547 redrawn |
+| `T-K2` engine | 5,000 at rest, 5,000 running | 0 wrong reads, missing keys included. At rest: 2,162 refused at open, 620 rolled back and reported, 2,218 intact |
+| `T-K2` through the VFS | 2,500 at rest, 2,500 running | 0 wrong answers. 1,573 running cases stopped the dataset, which reopened with everything acknowledged |
+| `T-K3` write errors | — | **Not run.** Needs dm-flakey and root on the lab |
+| Journal rotate and retire | 100,000 crash points | 82,170 inside an operation; no record lost |
+
+The controls of `T-K2`, with the checks turned off, see wrong reads (10 of 10 wanted, at rest and running),
+so the harness can notice them.
+
+### At-rest journal cases outside the percentage (decision D1, provisional)
+
+After an unclean stop these cannot be told apart from a normal torn tail, or have no segment tag. The owner
+has not confirmed leaving them out. In the at-rest run:
+
+| Case | Count |
+|---|---|
+| Unwitnessed tail: damage to, or a cut in, the last batch | 1,218 |
+| Unwitnessed tail: a record of another segment or dataset there | 85 |
+| Format 2 segment, unencrypted: a record of another dataset with the same LSN | 67 |
+
+The test prints all their seeds. With them the at-rest figure is 5,000 of 6,370; the running journal has no
+such case.
+
+## Tests
+
+| Check | Result |
+|---|---|
+| `cargo test --release --workspace --all-features` | 1,243 passed, 0 failed, 1 ignored |
+| Random campaign of the reviewer | 4,000 seeds: 18,657 crashes, 21,282 damages on one tier at a time, 12,572 repairs, 0 wrong or failed reads, 0 unrepairable |
+| The same with manifests lost or damaged at crashes | 4,000 seeds, 5,976 manifests: exactly those files answered `Corrupt`, every other file read right |
+| Manifest passes beside writers, erases, GC, drain and repair | 11,136 passes, no false finding, no deadlock |
+| Fuzz `manifest_extents`, 601 s (`915f142`) | 49,822,493 runs, no crash |
+| Fuzz `pack_salvage`, 601 s (`915f142`) | 11,005,386 runs, no crash |
+| Fuzz `scrub_record`, 601 s (`915f142`) | 67,826,231 runs, no crash |
+
+After the quotas were joined: @AFTER@
+
+## What is not proved
+
+- Real devices: `T-K3`, a real page cache under scrub, real S3.
+- `scrub` and `repair` are a library only. Nothing in the server starts them, and there is no configuration
+  or metric yet. The degraded open is not the default.
+- In an unencrypted dataset, damage to the plaintext tag or key epoch of a manifest extent passes the
+  manifest check, because the root hash does not cover them. Reading the range gives `Corrupt`, never
+  wrong bytes, and the page checksums of the metadata file catch it first.
+- Foreground latency with scrub on (WP-2.6). One checkpoint and one open cost an extra sync each: 121 µs on
+  average on the disk of the container.
+
+## Behaviour an operator should know
+
+- A file whose manifest is lost reads as `Corrupt` and can only be removed. Until then nothing is collected.
+- If the journal still held acknowledged changes to that file, a degraded open gives them up and says so in
+  the log, once for each. The finding itself names only the manifest. The alternative was a dataset that
+  never opens again.
+- Data of a sealed erase domain is not repaired and not uploaded. A damaged copy of it is no finding.
+
+## Lab run
+
+On a clean build directory, as root for the last part:
+
+```bash
+export NEROFS_TK1_JOURNAL_SEED=1 NEROFS_TK1_SEED=1 NEROFS_TK2_SEED=1 NEROFS_VFS_TK2_SEED=1
+T="cargo test --release --locked"
+NEROFS_TK1_JOURNAL_CASES=50000 $T -p nerofs-journal tk1_ -- --nocapture --test-threads=1
+NEROFS_ROTATE_CRASH_POINTS=100000 $T -p nerofs-journal rotate_and_retire_crash_points -- --nocapture
+NEROFS_TK1_CASES=300000 $T -p nerofs-storage object_tk1_ -- --nocapture --test-threads=1
+NEROFS_TK2_CASES=50000 $T -p nerofs-metadata --test page_corruption -- --nocapture --test-threads=1
+NEROFS_VFS_TK2_CASES=50000 $T -p nerofs-vfs damaged_metadata_never_gives_a_wrong_answer -- --nocapture
+
+# T-K3: 100 write errors on each device. See tools/crash/README.md.
+bin=$(cargo test --release -p nerofs-vfs --lib --locked --no-run 2>&1 |
+    sed -n 's/.*Executable unittests src\/lib.rs (\(.*\))$/\1/p')
+for d in journal meta data; do
+    sudo NEROFS_VFS_TEST_BIN="$bin" tools/crash/power-cut.sh --error-writes $d /var/tmp/nerofs-pc 100
+done
+```
+
+The small file system tests of `e5-snapshot-quota.md` matter here too: the metadata file is now compacted
+through the checked backend. Keep every output in a log that starts with the commit.

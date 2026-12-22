@@ -8,7 +8,9 @@
 - Absorbs: `B-P2-02`, `B-P2-06`, `B-P2-11`, `B-P2-12`, `I-02` (first part)
 - Rules bound here: `INV-1`, `INV-2`, `INV-3`, `INV-5`, `INV-6`, `INV-8`, `PC-63`, `R-1.3-9`,
   `R-1.8-5`, `TM-RP-02`; thresholds `T-K1`, `T-K2`, `T-K3` (`T-C1`, `T-F1`, `T-B5` also apply)
-- Status: planning brief. Code references are to `main` at `2b89d8f`.
+- Status: implemented as a library, reviewed (`reports/reviews/wp-2.5b-g2.md`), measured in the cloud
+  (`reports/e2-corruption.md`). Open: the lab run with `T-K3`, D1, and starting scrub from the server.
+  The brief below is as planned; code references are to `main` at `2b89d8f`.
 
 Statements about current behaviour in §2 come from **reading the code**. Nothing was built or run
 for this brief. Each finding gets a failing regression test before its fix (§11, step 0).
@@ -151,7 +153,9 @@ bad and the remote is unreachable, return `Unavailable`: the data may still be f
 ### 5.4 Degraded open
 
 - A bad pack is quarantined and salvaged in the background, and its chunks are served from the remote.
-- A bad manifest or `O` row affects only its own file or pack.
+- A bad or missing manifest or `O` row affects only its own file or pack. Journal records that change such
+  a file are given up with an error in the log, and its stored manifest is dropped, so that content from
+  before those changes cannot come back. The file reads as `Corrupt` until it is removed.
 - Sweeping and compaction remain suspended while an undecodable manifest exists.
 - `object_tk1_corruption_injection_smoke` asserts today's fail-on-open behaviour and must be
   updated to assert the new outcome, not removed.
@@ -176,7 +180,7 @@ bad and the remote is unreachable, return `Unavailable`: the data may still be f
 | Local pack | Header, index, footer, then BLAKE3 of every envelope | No |
 | Remote object, shallow | Listing against catalog, HEAD, size, ETag, footer | No |
 | Remote object, deep | Full GET, `verify_remote_object_bytes`, BLAKE3 of every envelope | No |
-| Manifest | Decode, coverage, Merkle root, every address present in some tier | No on plain datasets; the `NFMV` wrapper needs the metadata key |
+| Manifest | Decode, coverage, Merkle root, every address present in some tier; every regular file has one | No on plain datasets; the `NFMV` wrapper needs the metadata key |
 | Journal | Length, LSN sequence, CRC, and a running digest kept in memory since append | No |
 | Metadata | §7 | No |
 
@@ -261,8 +265,9 @@ after an unclean shutdown or when the last one is older than a set age.
   leaves an orphan for `reconcile`; a crash after it leaves only the old object to delete.
 - **Slices** commit with the manifest and cursor `V` in the checkpoint transaction.
 - **No new journal record kind.** Repair does not change user-visible state, and repeating it is safe.
-- **Erase (WP-2.5d):** repair compares the domain state before publication and drops the result if
-  the domain has been erased.
+- **Erase (WP-2.5d):** chunks of sealed and erased domains are not live for repair and drain, so no new
+  copy is made. A domain sealed while a repair runs may keep one more copy; the purge must take
+  `drain_lock`, enumerate packs itself, and delete manifests by the domain of the inode.
 
 ## 9. Library API
 
@@ -410,7 +415,8 @@ before implementation starts, and record the answer in `DECISIONS.md` through th
 - **WP-2.5c (snapshots):** snapshot manifests may contain kind-2 slices, and their addresses must be held.
   Share the "every manifest source" function. The fail-open of `GcHolds` on a poisoned mutex is
   fixed there; whichever package lands first carries the fix, since repair depends on it.
-- **WP-2.5a (quotas):** no effect. Slices keep logical size unchanged.
+- **WP-2.5a (quotas):** slices keep logical size unchanged. The metadata file is compacted through the
+  checked backend. Chunks of acknowledged writes ignore the tier limit; those of a repair do not.
 - **WP-2.5d (erase):** a kind-2 slice refers to a chunk that must also become unreadable on erase.
 - **Fixed elsewhere:** a manifest above `MAX_VALUE` (16 MiB, about 207 000 chunk extents) could not be
   stored, and the checkpoint failed the dataset. It is now stored in pieces, `M ‖ ino ‖ offset`: see
