@@ -1177,7 +1177,9 @@ impl<B: PackBackend> LocalTier<B> {
                 }
                 Err(e) => {
                     tried.insert(loc.pack_id);
-                    if first_err.is_none() {
+                    // A pack removed meanwhile says nothing about the data: the chunk is in another
+                    // pack, or only remote now.
+                    if first_err.is_none() && self.lock()?.pack_chunks.contains_key(&loc.pack_id) {
                         first_err = Some(e);
                     }
                 }

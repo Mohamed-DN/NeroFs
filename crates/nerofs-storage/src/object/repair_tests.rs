@@ -6,7 +6,8 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 
 use nerofs_core::id::ChunkAddress;
 use nerofs_core::rand::SeededRng;
@@ -23,8 +24,8 @@ use super::repair::{NoRepairSource, ReservedBytes};
 use super::salvage::salvage_scan;
 use super::scrub::{ScrubBudget, ScrubItem, ScrubVerdict};
 use super::testkit::{
-    DS, all_live, bridge, bridge_to, drain_all, envelope, nothing_reserved, open_tier, scrub_local,
-    scrub_remote, seal_pack,
+    CAPACITY, DS, all_live, bridge, bridge_to, drain_all, envelope, nothing_reserved, open_tier,
+    scrub_local, scrub_remote, seal_pack,
 };
 use super::tier::{ChunkSpan, LocalTier, PackBackend, SimObject, SimReadFault};
 
@@ -588,6 +589,71 @@ fn repair_leaves_the_space_of_acknowledged_writes_alone() {
     assert_eq!(tier.used_bytes().unwrap(), seen.get());
     tier.remove_packs(&[id]).unwrap();
     tier.stage_chunk(all[0].1.clone()).unwrap();
+}
+
+/// Holds up one read until the test has removed the pack under it.
+#[derive(Debug, Clone)]
+struct SlowRead {
+    inner: SimObject,
+    gate: Arc<Barrier>,
+    armed: Arc<AtomicBool>,
+}
+
+impl PackBackend for SlowRead {
+    fn list_packs(&self) -> Result<Vec<u64>> {
+        self.inner.list_packs()
+    }
+    fn read_pack(&self, pack_id: u64) -> Result<Vec<u8>> {
+        self.inner.read_pack(pack_id)
+    }
+    fn read_pack_range(&self, pack_id: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.gate.wait();
+            self.gate.wait();
+        }
+        self.inner.read_pack_range(pack_id, offset, len)
+    }
+    fn write_pack(&self, pack_id: u64, bytes: &[u8]) -> Result<()> {
+        self.inner.write_pack(pack_id, bytes)
+    }
+    fn remove_pack(&self, pack_id: u64) -> Result<()> {
+        self.inner.remove_pack(pack_id)
+    }
+    fn sync_pack(&self, pack_id: u64) -> Result<()> {
+        self.inner.sync_pack(pack_id)
+    }
+    fn sync_dir(&self) -> Result<()> {
+        self.inner.sync_dir()
+    }
+}
+
+#[test]
+fn read_that_races_with_pack_removal_finds_the_chunk() {
+    let item = items(22, 1).remove(0);
+    for copied in [true, false] {
+        let backend = SlowRead {
+            inner: SimObject::new(),
+            gate: Arc::new(Barrier::new(2)),
+            armed: Arc::default(),
+        };
+        let tier = LocalTier::open(backend.clone(), DS, CAPACITY, 8 << 20).unwrap();
+        tier.stage_chunk(item.1.clone()).unwrap();
+        tier.sync().unwrap();
+        backend.armed.store(true, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| tier.get_chunk_if_present(item.0));
+            backend.gate.wait();
+            if copied {
+                tier.stage_repair(BTreeMap::from([item.clone()]), &all_live, &nothing_reserved)
+                    .unwrap();
+            }
+            tier.remove_packs(&[1]).unwrap();
+            backend.gate.wait();
+            // Without another copy it is absent, so that the remote can serve it; never `Corrupt`.
+            let want = copied.then(|| item.1.clone());
+            assert_eq!(reader.join().unwrap().unwrap(), want);
+        });
+    }
 }
 
 #[test]
