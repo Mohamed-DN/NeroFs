@@ -42,6 +42,8 @@ pub mod tier;
 mod repair_tests;
 #[cfg(test)]
 mod testkit;
+#[cfg(test)]
+mod tk1_tests;
 
 pub use cache::{CacheStats, ChunkReadCache};
 pub use cdc::{ChunkPolicy, FastCdc};
