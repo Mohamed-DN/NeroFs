@@ -5,7 +5,8 @@
   does not replace the lab gate.
 - **Code:** the crash sweeps ran on 6b7c9f2 (`main` 2b89d8f plus the damage fixes of
   `claude/project-thread-pry134`, 8045b0e); pjdfstest on 25f68d5, which also has `main` 7cb874c. The
-  new T-C5 fails without the damage fixes.
+  new T-C5 fails without the damage fixes. With their final version (f8302cd) a drain stores the
+  data under another pack id when a partial object is in the way; T-C5 checks that behaviour now.
 
 Some Phase 2 tests proved less than their report said. This lists what each one did, and what
 replaces it. No threshold was lowered.

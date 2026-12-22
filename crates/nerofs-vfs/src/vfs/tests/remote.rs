@@ -402,8 +402,8 @@ const TC5_ITERS: usize = 10_000;
 const TC5_ITERS: usize = 500;
 
 /// `T-C5`: remote faults, crashes and total loss of the local packs, with the drain working in
-/// between. An upload that stopped half way leaves an object under the pack's key; every later
-/// drain must refuse to acknowledge it until GC has reclaimed it, and must then succeed.
+/// between. An upload that stopped half way leaves an object under the pack's key; the next drain
+/// must store the data somewhere else before it acknowledges, and GC must reclaim the remains.
 #[test]
 fn remote_drain_faults_and_crashes_tc5() {
     let mut rng = SeededRng::new(0x7C5_22A0);
@@ -454,18 +454,21 @@ fn remote_drain_faults_and_crashes_tc5() {
                 let e = v.drain_remote().unwrap_err();
                 assert_eq!(e.kind(), ErrorKind::Unavailable, "iter {iter}: {e}");
                 faults += 1;
+                acked = false;
                 if choice == 2 {
-                    let e = v.drain_remote().unwrap_err();
-                    assert_eq!(e.kind(), ErrorKind::Corrupt, "iter {iter}: {e}");
+                    // The retry may not trust the damaged object: it uploads under another id.
+                    v.drain_remote()
+                        .unwrap_or_else(|e| panic!("iter {iter}: drain past the partial: {e}"));
+                    acks += 1;
+                    acked = true;
                     let report = v.run_gc(&reclaim).unwrap();
                     assert!(
                         report.remote_orphans_reclaimed >= 1,
                         "iter {iter}: the partial object was not reclaimed: {report:?}"
                     );
                 }
-                acked = false;
                 // Half of the time the retry follows, otherwise the crash or the next write.
-                if r[0] >= 128 {
+                if !acked && r[0] >= 128 {
                     v.drain_remote()
                         .unwrap_or_else(|e| panic!("iter {iter}: drain after {fault:?}: {e}"));
                     acks += 1;
