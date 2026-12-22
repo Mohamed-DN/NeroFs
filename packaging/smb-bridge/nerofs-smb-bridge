@@ -279,7 +279,7 @@ cmd_status() {
     passdb --list | cut -d: -f1 | sed 's/^/  /'
     echo; echo "Open sessions:"
     # cat -v: a taken-over Samba could put control codes for the terminal into the list.
-    sessions | cat -v || echo "  cannot be listed; is nerosmb running?"
+    sessions 2>&1 | cat -v || echo "  cannot be listed; is nerosmb running?"
 }
 
 cmd_uninstall() {
