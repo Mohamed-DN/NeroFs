@@ -20,6 +20,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::dir::JournalDir;
 use crate::journal::Journal;
+use crate::scrub::{JournalScrub, ScrubProgress, ScrubReport};
 
 struct State<D: JournalDir> {
     journal: Journal<D>,
@@ -262,6 +263,52 @@ impl<D: JournalDir> GroupCommit<D> {
         // Waiters held back for this call may now start the next fsync.
         self.synced.notify_all();
         result
+    }
+
+    /// As [`Journal::rotate`], once no group fsync is in flight.
+    ///
+    /// # Errors
+    ///
+    /// As [`Journal::rotate`].
+    pub fn rotate(&self) -> Result<bool> {
+        self.with_journal(Journal::rotate)
+    }
+
+    /// As [`Journal::begin_scrub`]. Holds the lock only to copy names, lengths and digests, and
+    /// does not wait for a group fsync in flight.
+    ///
+    /// # Errors
+    ///
+    /// As [`Journal::begin_scrub`], or [`ErrorKind::ReadOnly`] if the lock was poisoned.
+    pub fn begin_scrub(&self) -> Result<JournalScrub<D>> {
+        self.lock()?.journal.begin_scrub()
+    }
+
+    /// As [`Journal::scrub_step`]. It reads outside the append lock, so appends, syncs, rolls and
+    /// retirement go on during the I/O.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ReadOnly`] if the lock was poisoned.
+    pub fn scrub_step(
+        &self,
+        scrub: &mut JournalScrub<D>,
+        max_bytes: usize,
+    ) -> Result<ScrubProgress> {
+        scrub.step(max_bytes, |first_lsn| {
+            Ok(self.lock()?.journal.is_live(first_lsn))
+        })
+    }
+
+    /// A whole scrub in one call.
+    ///
+    /// # Errors
+    ///
+    /// As [`GroupCommit::begin_scrub`].
+    pub fn scrub(&self) -> Result<ScrubReport> {
+        let mut scrub = self.begin_scrub()?;
+        while self.scrub_step(&mut scrub, usize::MAX)? == ScrubProgress::More {}
+        Ok(scrub.into_report())
     }
 
     /// Callers of `with_journal` currently waiting for an fsync (tests).

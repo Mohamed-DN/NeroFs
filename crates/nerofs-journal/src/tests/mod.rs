@@ -17,6 +17,8 @@ mod failure;
 #[cfg(unix)]
 mod kill;
 mod recovery;
+mod rotate;
+mod scrub;
 
 use nerofs_core::id::{DatasetId, Lsn};
 

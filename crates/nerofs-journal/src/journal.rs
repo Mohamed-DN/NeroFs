@@ -14,6 +14,8 @@
 //!   and the new file's header and directory entry are fsynced. So only the last segment can have a
 //!   torn tail.
 
+use std::sync::Arc;
+
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, Lsn};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -23,6 +25,7 @@ use crate::format::{
     Decoded, MAX_PAYLOAD, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, decode_record,
     encode_record, witness_candidate,
 };
+use crate::scrub::{JournalScrub, Mark, ScrubProgress, ScrubReport, Target};
 
 /// File-name suffix of journal segments.
 pub const SEGMENT_SUFFIX: &str = ".nerojrnl";
@@ -79,6 +82,27 @@ pub struct RecoveryReport {
 struct Segment {
     first_lsn: Lsn,
     name: String,
+    /// The durable part of the file: all of it once sealed, up to the durable LSN while active.
+    durable: Mark,
+}
+
+impl Segment {
+    /// The segment that starts at `first_lsn` right after its creation (header only), and the
+    /// running digest to continue it with.
+    fn created(dataset: DatasetId, first_lsn: Lsn) -> (Self, blake3::Hasher) {
+        let mut running = blake3::Hasher::new();
+        running.update(&SegmentHeader::new(dataset, first_lsn).encode());
+        let segment = Self {
+            first_lsn,
+            name: segment_name(first_lsn),
+            durable: Mark {
+                last_lsn: Lsn::new(first_lsn.get().saturating_sub(1)),
+                len: to_u64(SEGMENT_HEADER_LEN),
+                digest: *running.finalize().as_bytes(),
+            },
+        };
+        (segment, running)
+    }
 }
 
 /// Segment file name for a first LSN: 20 digits, so names sort in LSN order.
@@ -125,13 +149,17 @@ fn read_segment<F: JournalFile>(file: &F, name: &str) -> Result<Vec<u8>> {
 
 /// A dataset's journal over a [`JournalDir`].
 pub struct Journal<D: JournalDir> {
-    dir: D,
+    dir: Arc<D>,
     dataset: DatasetId,
     options: JournalOptions,
     segments: Vec<Segment>,
     active: D::File,
     active_len: u64,
     active_records: u64,
+    /// Digest of the first `active_len` bytes of the active segment, as written.
+    running: blake3::Hasher,
+    /// What the sync in flight will make durable.
+    syncing: Option<Mark>,
     last_lsn: Lsn,
     durable_lsn: Lsn,
     failed: Option<String>,
@@ -423,7 +451,16 @@ impl<D: JournalDir> Journal<D> {
         let mut segments = Vec::new();
         for name in dir.list()? {
             match parse_segment_name(&name) {
-                Some(first_lsn) => segments.push(Segment { first_lsn, name }),
+                // The mark is filled in below, from the bytes that recovery verified.
+                Some(first_lsn) => segments.push(Segment {
+                    first_lsn,
+                    name,
+                    durable: Mark {
+                        last_lsn: Lsn::ZERO,
+                        len: 0,
+                        digest: [0; 32],
+                    },
+                }),
                 None => report.ignored_entries.push(name),
             }
         }
@@ -437,6 +474,16 @@ impl<D: JournalDir> Journal<D> {
                 && SegmentHeader::decode(&file.read_all()?)
                     .is_err_and(|e| e.kind() == ErrorKind::Corrupt)
             {
+                // A new segment is durable before older ones are retired, so a lone segment that
+                // starts above LSN 1 (left by a rotation and retirement) was complete once.
+                if segments.len() == 1
+                    && (last.first_lsn > Lsn::new(1) || known_durable > Lsn::ZERO)
+                {
+                    return Err(corrupt(format!(
+                        "{}: the header of the only segment is damaged",
+                        last.name
+                    )));
+                }
                 dir.remove(&last.name)?;
                 dir.sync_dir()?;
                 report.removed_segment = Some(last.name.clone());
@@ -454,17 +501,17 @@ impl<D: JournalDir> Journal<D> {
             let active = Self::create_segment(&dir, dataset, first)?;
             report.initialized = true;
             report.segments = 1;
+            let (segment, running) = Segment::created(dataset, first);
             let journal = Self {
-                dir,
+                dir: Arc::new(dir),
                 dataset,
                 options,
-                segments: vec![Segment {
-                    first_lsn: first,
-                    name: segment_name(first),
-                }],
+                segments: vec![segment],
                 active,
                 active_len: to_u64(SEGMENT_HEADER_LEN),
                 active_records: 0,
+                running,
+                syncing: None,
                 last_lsn: Lsn::ZERO,
                 durable_lsn: Lsn::ZERO,
                 failed: None,
@@ -477,7 +524,8 @@ impl<D: JournalDir> Journal<D> {
         let mut prev_last: Option<Lsn> = None;
         let mut prev_known_durable = Lsn::ZERO;
         let mut tail = None;
-        for (i, seg) in segments.iter().enumerate() {
+        let mut running = blake3::Hasher::new();
+        for (i, seg) in segments.iter_mut().enumerate() {
             let is_last = i + 1 == count;
             let file = dir.open(&seg.name)?;
             let bytes = read_segment(&file, &seg.name)?;
@@ -513,6 +561,13 @@ impl<D: JournalDir> Journal<D> {
             report.records += s.records;
             prev_last = Some(s.last_lsn);
             prev_known_durable = s.last_known_durable;
+            running.reset();
+            running.update(bytes.get(..s.valid_len).unwrap_or_default());
+            seg.durable = Mark {
+                last_lsn: s.last_lsn,
+                len: to_u64(s.valid_len),
+                digest: *running.finalize().as_bytes(),
+            };
             if is_last {
                 tail = Some((file, bytes, s));
             }
@@ -559,13 +614,15 @@ impl<D: JournalDir> Journal<D> {
         dir.sync_dir()?;
         report.segments = segments.len();
         let journal = Self {
-            dir,
+            dir: Arc::new(dir),
             dataset,
             options,
             segments,
             active,
             active_len: to_u64(s.valid_len),
             active_records: s.records,
+            running,
+            syncing: None,
             last_lsn: s.last_lsn,
             durable_lsn: s.last_lsn,
             failed: None,
@@ -696,6 +753,7 @@ impl<D: JournalDir> Journal<D> {
         if let Err(e) = written {
             return Err(self.fail(e));
         }
+        self.running.update(&self.buf);
         self.active_len += len;
         self.active_records += 1;
         self.last_lsn = lsn;
@@ -708,21 +766,60 @@ impl<D: JournalDir> Journal<D> {
         self.active_records > 0 && self.active_len.saturating_add(len) > self.options.segment_bytes
     }
 
+    /// Length and digest of everything written to the active segment.
+    fn written_mark(&self) -> Mark {
+        Mark {
+            last_lsn: self.last_lsn,
+            len: self.active_len,
+            digest: *self.running.finalize().as_bytes(),
+        }
+    }
+
+    /// Seals the active segment and starts a new one, without records, so that
+    /// [`Journal::retire_before`] can remove the old one once a checkpoint covers it. Returns
+    /// `false`, doing nothing, when the active segment holds no record.
+    ///
+    /// Crash safe at every point by the rules of a roll: the old segment is synced before the new
+    /// name exists, and recovery either removes a new segment whose header is not complete or
+    /// continues in it. A segment without records is a valid journal that ends at the LSN before
+    /// the segment's first one. Every record is durable when this returns `Ok(true)`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ReadOnly`] after this or an earlier failure (INV-2); [`ErrorKind::NoSpace`]
+    /// when the LSN space is exhausted.
+    pub fn rotate(&mut self) -> Result<bool> {
+        self.check_failed()?;
+        if self.active_records == 0 {
+            return Ok(false);
+        }
+        let first = self
+            .last_lsn
+            .checked_next()
+            .ok_or_else(|| Error::new(ErrorKind::NoSpace, "LSN space exhausted"))?;
+        self.roll(first)?;
+        Ok(true)
+    }
+
     /// Seals the active segment and starts a new one whose first record is `first`.
     fn roll(&mut self, first: Lsn) -> Result<()> {
         if let Err(e) = self.active.sync_data() {
             return Err(self.fail(e));
         }
         self.durable_lsn = self.last_lsn;
+        self.syncing = None;
+        let sealed = self.written_mark();
+        if let Some(active) = self.segments.last_mut() {
+            active.durable = sealed;
+        }
         match Self::create_segment(&self.dir, self.dataset, first) {
             Ok(file) => {
                 self.active = file;
                 self.active_len = to_u64(SEGMENT_HEADER_LEN);
                 self.active_records = 0;
-                self.segments.push(Segment {
-                    first_lsn: first,
-                    name: segment_name(first),
-                });
+                let (segment, running) = Segment::created(self.dataset, first);
+                self.running = running;
+                self.segments.push(segment);
                 Ok(())
             }
             Err(e) => Err(self.fail(e)),
@@ -750,23 +847,91 @@ impl<D: JournalDir> Journal<D> {
             return Ok(None);
         }
         match self.active.sync_handle() {
-            Ok(h) => Ok(Some((self.last_lsn, h))),
+            Ok(h) => {
+                self.syncing = Some(self.written_mark());
+                Ok(Some((self.last_lsn, h)))
+            }
             Err(e) => Err(self.fail(e)),
         }
     }
 
     /// Completes a sync started with [`Journal::begin_sync`].
     pub(crate) fn finish_sync(&mut self, target: Lsn, result: Result<()>) -> Result<()> {
+        let mark = self.syncing.take();
         match result {
             Ok(()) => {
                 self.check_failed()?;
                 if target > self.durable_lsn {
                     self.durable_lsn = target;
+                    if let (Some(mark), Some(active)) = (mark, self.segments.last_mut()) {
+                        active.durable = mark;
+                    }
                 }
                 Ok(())
             }
             Err(e) => Err(self.fail(e)),
         }
+    }
+
+    /// Starts a scrub of every live segment up to the durable LSN. It captures names, lengths and
+    /// digests and does no I/O; [`Journal::scrub_step`] does the reading. It also works on a
+    /// failed journal, whose recorded state still ends at the last successful sync.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ReadOnly`] after a purge: there is nothing to scrub.
+    pub fn begin_scrub(&self) -> Result<JournalScrub<D>> {
+        if self.segments.is_empty() {
+            self.check_failed()?;
+        }
+        let active = self.segments.len().saturating_sub(1);
+        let targets = self
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Target {
+                name: s.name.clone(),
+                first_lsn: s.first_lsn,
+                sealed: i < active,
+                mark: s.durable.clone(),
+            })
+            .collect();
+        Ok(JournalScrub::new(
+            Arc::clone(&self.dir),
+            self.dataset,
+            self.durable_lsn,
+            targets,
+        ))
+    }
+
+    /// Whether the segment that starts at `first_lsn` is still part of the journal.
+    pub(crate) fn is_live(&self, first_lsn: Lsn) -> bool {
+        self.segments.iter().any(|s| s.first_lsn == first_lsn)
+    }
+
+    /// Reads and checks at most `max_bytes` more of a scrub of this journal (at most
+    /// [`crate::scrub::MAX_STEP_BYTES`]).
+    ///
+    /// # Errors
+    ///
+    /// None today; what is found, unreadable segments included, goes into the report.
+    pub fn scrub_step(
+        &self,
+        scrub: &mut JournalScrub<D>,
+        max_bytes: usize,
+    ) -> Result<ScrubProgress> {
+        scrub.step(max_bytes, |first_lsn| Ok(self.is_live(first_lsn)))
+    }
+
+    /// A whole scrub in one call.
+    ///
+    /// # Errors
+    ///
+    /// As [`Journal::begin_scrub`].
+    pub fn scrub(&self) -> Result<ScrubReport> {
+        let mut scrub = self.begin_scrub()?;
+        while self.scrub_step(&mut scrub, usize::MAX)? == ScrubProgress::More {}
+        Ok(scrub.into_report())
     }
 
     /// Streams the records from `from` (inclusive) to the last appended record, in LSN order,
@@ -818,7 +983,8 @@ impl<D: JournalDir> Journal<D> {
     }
 
     /// Deletes whole segments whose records are all below `lsn` (exclusive bound). The active
-    /// segment is never deleted. Returns how many segments were removed (WP-1.2e).
+    /// segment is never deleted ([`Journal::rotate`] makes it non-active). Returns how many
+    /// segments were removed (WP-1.2e).
     ///
     /// Checkpoint convention: a checkpoint `C` means every record up to and including `C` is
     /// applied to the metadata engine. After persisting `C`, call `retire_before(C + 1)`; on the
