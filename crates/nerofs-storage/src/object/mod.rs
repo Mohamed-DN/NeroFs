@@ -17,6 +17,7 @@
 //! - `damage` (feature `test-util`): the `T-K1` damage kinds applied to simulated packs and objects.
 //! - [`repair`], [`salvage`], [`remote_repair`]: restaging verified chunks out of damaged packs, on
 //!   either tier, into new ones (WP-2.5b).
+//! - [`scrub`]: resumable scrub steps over both tiers (WP-2.5b).
 //! - [`gc`]: GC policy, monotonic grace-period tracker (`T-O6`), hold registry, and reports.
 
 pub mod cache;
@@ -34,7 +35,13 @@ pub mod repair;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod salvage;
+pub mod scrub;
 pub mod tier;
+
+#[cfg(test)]
+mod repair_tests;
+#[cfg(test)]
+mod testkit;
 
 pub use cache::{CacheStats, ChunkReadCache};
 pub use cdc::{ChunkPolicy, FastCdc};
@@ -73,6 +80,10 @@ pub use repair::{LiveNow, NoRepairSource, PackEvacuation, RepairSource, Repaired
 #[cfg(feature = "s3")]
 pub use s3::S3RemoteStore;
 pub use salvage::{SalvageScan, salvage_scan};
+pub use scrub::{
+    DEFAULT_SCRUB_STEP_BYTES, DEFAULT_SCRUB_STEP_OBJECTS, ScrubBudget, ScrubCursor, ScrubFinding,
+    ScrubItem, ScrubStep, ScrubTier, ScrubVerdict,
+};
 pub use tier::{
     CompactedLocalPack, CompactionOutcome, FsPackBackend, LocalPackSummary, LocalTier, PackBackend,
     QuarantinedPack, ReadPath, SkippedPack,

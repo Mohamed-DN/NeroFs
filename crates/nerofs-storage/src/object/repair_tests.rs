@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Scrub, salvage, repair and drain-around-damage tests (WP-2.5b §3 to §6, storage half).
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use nerofs_core::id::ChunkAddress;
+use nerofs_core::rand::SeededRng;
+use nerofs_core::{ErrorKind, Result};
+
+use super::damage::RawDamage;
+use super::pack::PACK_HEADER_LEN;
+use super::remote::{RemoteStore, SimRemote};
+use super::remote_object::remote_object_key;
+use super::repair::NoRepairSource;
+use super::salvage::salvage_scan;
+use super::scrub::{ScrubBudget, ScrubItem, ScrubVerdict};
+use super::testkit::{
+    DS, all_live, bridge, envelope, open_tier, scrub_local, scrub_remote, seal_pack,
+};
+use super::tier::{ChunkSpan, LocalTier, PackBackend, SimObject, SimReadFault};
+
+type Item = (ChunkAddress, Vec<u8>);
+
+fn items(seed: u64, count: usize) -> Vec<Item> {
+    let mut rng = SeededRng::new(seed);
+    (0..count)
+        .map(|i| envelope(&mut rng, i % 2 == 0, 1, 700 + i * 37))
+        .collect()
+}
+
+fn addresses(items: &[Item]) -> BTreeSet<ChunkAddress> {
+    items.iter().map(|i| i.0).collect()
+}
+
+fn envelopes(items: &[Item]) -> Vec<Vec<u8>> {
+    items.iter().map(|i| i.1.clone()).collect()
+}
+
+fn span_of(tier: &LocalTier<SimObject>, pack: u64, address: ChunkAddress) -> ChunkSpan {
+    let sealed = tier.sealed_pack(pack).unwrap().unwrap();
+    *sealed.spans.iter().find(|s| s.0 == address).unwrap()
+}
+
+/// Flips one bit inside the envelope of `address` in local pack `pack`.
+fn damage_local(packs: &SimObject, tier: &LocalTier<SimObject>, pack: u64, address: ChunkAddress) {
+    let (_, offset, _) = span_of(tier, pack, address);
+    let flip = RawDamage::BitFlip {
+        offset: offset as usize + 90,
+        mask: 0x10,
+    };
+    assert!(packs.inject(pack, &flip).unwrap());
+}
+
+#[test]
+fn salvage_scan_finds_every_undamaged_live_chunk() {
+    let all = items(1, 5);
+    let packs = SimObject::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+    let spans = tier.sealed_pack(id).unwrap().unwrap().spans;
+    let good = packs.read_pack(id).unwrap();
+    // The first and the last chunk in the file are dead; damage each part of the second.
+    let live: BTreeSet<_> = spans[1..4].iter().map(|s| s.0).collect();
+    let second = spans[1].1 as usize;
+    for hit in [second, second + 5, second + 80, second + 83, second + 200] {
+        let mut bytes = good.clone();
+        bytes[3] ^= 0xFF; // unusable pack header
+        bytes[hit] ^= 0x01;
+        for known in [None, Some(spans.as_slice())] {
+            let scan = salvage_scan(&bytes, known, &live);
+            assert!(scan.complete);
+            let want: BTreeSet<_> = spans[2..4].iter().map(|s| s.0).collect();
+            let got: BTreeSet<_> = scan.chunks.keys().copied().collect();
+            assert_eq!(got, want, "hit={hit} catalog={}", known.is_some());
+        }
+    }
+    // Wrong offsets are not believed, and the walk still finds the chunks.
+    let wrong: Vec<_> = spans.iter().map(|s| (s.0, u64::MAX, s.2)).collect();
+    assert_eq!(salvage_scan(&good, Some(&wrong), &live).chunks.len(), 3);
+    assert!(
+        salvage_scan(&good, None, &BTreeSet::new())
+            .chunks
+            .is_empty()
+    );
+    assert!(salvage_scan(&[], None, &live).chunks.is_empty());
+}
+
+#[test]
+fn quarantined_pack_is_salvaged_without_a_catalog() {
+    let all = items(2, 4);
+    let live = addresses(&all);
+    let packs = SimObject::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+    drop(tier);
+    packs.corrupt_pack_byte(id, 10, 0x01).unwrap();
+
+    let tier = open_tier(&packs);
+    assert_eq!(tier.quarantined_packs().unwrap().len(), 1);
+    let found = scrub_local(&tier, 1);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].pack_id, found[0].item, found[0].verdict),
+        (id, ScrubItem::Pack, ScrubVerdict::Damaged)
+    );
+    let done = tier
+        .salvage_pack(id, None, &live, &NoRepairSource, &all_live)
+        .unwrap();
+    assert!(done.source_removable());
+    assert_eq!(done.repaired.unwrap().chunks.len(), all.len());
+    tier.remove_packs(&[id]).unwrap();
+    assert!(scrub_local(&tier, 1).is_empty());
+    for (address, env) in &all {
+        assert_eq!(&tier.get_chunk(*address).unwrap(), env);
+    }
+}
+
+#[test]
+fn quarantined_pack_reads_around_bad_sectors() {
+    let all = items(3, 3);
+    let live = addresses(&all);
+    let packs = SimObject::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+    drop(tier);
+    packs.corrupt_pack_byte(id, 10, 0x01).unwrap();
+    let tier = open_tier(&packs);
+    // The read of the whole file fails; the reads of single blocks work.
+    packs.queue_read_fault(SimReadFault::Io).unwrap();
+    let done = tier
+        .salvage_pack(id, None, &live, &NoRepairSource, &all_live)
+        .unwrap();
+    assert!(done.source_removable());
+    assert_eq!(done.repaired.unwrap().chunks.len(), all.len());
+}
+
+#[test]
+fn local_chunk_is_repaired_from_the_remote_and_not_twice() {
+    let all = items(4, 4);
+    let live = addresses(&all);
+    let packs = SimObject::new();
+    let remote = SimRemote::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+    let br = bridge(&remote);
+    br.commit_catalog(br.drain_sealed_packs(&tier, DS).unwrap())
+        .unwrap();
+    damage_local(&packs, &tier, id, all[1].0);
+
+    let found = scrub_local(&tier, 1500);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].item, ScrubItem::Chunk(all[1].0));
+    let done = br
+        .repair_local_pack(&tier, DS, id, &live, &all_live)
+        .unwrap();
+    assert!(done.source_removable());
+    let new = done.repaired.unwrap();
+    assert_ne!(new.pack_id, id);
+    // The preferred copy is the new one, and a second repair has nothing left to do.
+    assert_eq!(tier.get_chunk(all[1].0).unwrap(), all[1].1);
+    let again = br
+        .repair_local_pack(&tier, DS, id, &live, &all_live)
+        .unwrap();
+    assert!(again.repaired.is_none() && again.source_removable());
+    tier.remove_packs(&[id]).unwrap();
+    assert!(scrub_local(&tier, 1).is_empty());
+    assert_eq!(br.check_local_catalog(&tier).unwrap(), vec![]);
+}
+
+#[test]
+fn damage_without_another_copy_keeps_the_pack() {
+    let all = items(5, 3);
+    let live = addresses(&all);
+    let packs = SimObject::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+    damage_local(&packs, &tier, id, all[0].0);
+    let done = tier
+        .evacuate_pack(id, &live, &NoRepairSource, &all_live)
+        .unwrap();
+    assert_eq!(done.unrecoverable, vec![all[0].0]);
+    assert!(!done.source_removable());
+    assert_eq!(done.repaired.unwrap().chunks.len(), 2);
+    // An offline remote is not evidence that the chunk is lost.
+    let remote = SimRemote::new();
+    let br = bridge(&remote);
+    let other = open_tier(&SimObject::new());
+    seal_pack(&other, &envelopes(&all));
+    br.commit_catalog(br.drain_sealed_packs(&other, DS).unwrap())
+        .unwrap();
+    remote.set_offline(true).unwrap();
+    let done = br
+        .repair_local_pack(&tier, DS, id, &live, &all_live)
+        .unwrap();
+    assert!(done.unrecoverable.is_empty());
+    assert_eq!(done.unavailable, vec![all[0].0]);
+    assert!(!done.source_removable());
+}
+
+#[test]
+fn repair_does_not_resurrect_a_chunk_that_died() {
+    let all = items(6, 2);
+    let packs = SimObject::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+    let both: BTreeMap<_, _> = all.iter().cloned().collect();
+    let keep = all[0].0;
+
+    // Alive before the write, dead at publication.
+    let calls = Cell::new(0);
+    let dies_late = |asked: &BTreeSet<ChunkAddress>| -> Result<BTreeSet<ChunkAddress>> {
+        calls.set(calls.get() + 1);
+        Ok(asked
+            .iter()
+            .copied()
+            .filter(|&a| calls.get() == 1 || a == keep)
+            .collect())
+    };
+    let new = tier
+        .stage_repair(both.clone(), &dies_late)
+        .unwrap()
+        .unwrap();
+    assert_eq!(new.chunks, vec![keep]);
+    assert_eq!(packs.list_packs().unwrap(), vec![id, new.pack_id]);
+
+    let nothing_lives =
+        |_: &BTreeSet<ChunkAddress>| -> Result<BTreeSet<ChunkAddress>> { Ok(BTreeSet::new()) };
+    assert!(tier.stage_repair(both, &nothing_lives).unwrap().is_none());
+    assert_eq!(packs.list_packs().unwrap(), vec![id, new.pack_id]);
+}
+
+#[test]
+fn repair_refuses_bad_candidates_readbacks_and_unstable_reads() {
+    let all = items(7, 2);
+    let live = addresses(&all);
+    let packs = SimObject::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+
+    let wrong = BTreeMap::from([(all[0].0, all[1].1.clone())]);
+    let err = tier.stage_repair(wrong, &all_live).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+
+    // The new pack does not read back: it is removed and the old copies stay in use.
+    let flip = SimReadFault::FlipByte {
+        offset: 200,
+        xor: 4,
+    };
+    packs.queue_read_fault(flip).unwrap();
+    let err = tier
+        .stage_repair(all.iter().cloned().collect(), &all_live)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert_eq!(packs.list_packs().unwrap(), vec![id]);
+
+    // Two reads differ: scrub says so, and repair writes nothing.
+    let flip = SimReadFault::FlipByte { offset: 9, xor: 4 };
+    packs.queue_read_fault(flip).unwrap();
+    let found = scrub_local(&tier, 1 << 20);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].verdict, ScrubVerdict::Unstable);
+    packs.queue_read_fault(flip).unwrap();
+    let done = tier
+        .evacuate_pack(id, &live, &NoRepairSource, &all_live)
+        .unwrap();
+    assert_eq!(done.unstable.len(), 1);
+    assert!(done.repaired.is_none() && !done.source_removable());
+    assert_eq!(packs.list_packs().unwrap(), vec![id]);
+}
+
+#[test]
+fn scrub_reads_the_medium_and_resumes_anywhere() {
+    let all = items(8, 6);
+    let packs = SimObject::new();
+    let tier = open_tier(&packs);
+    let first = seal_pack(&tier, &envelopes(&all[..3]));
+    let second = seal_pack(&tier, &envelopes(&all[3..]));
+    let (_, offset, _) = span_of(&tier, second, all[4].0);
+    let flip = RawDamage::BitFlip {
+        offset: offset as usize + 1,
+        mask: 1,
+    };
+    assert!(packs.inject_medium(second, &flip).unwrap());
+    // The page cache still has the good bytes, so a normal read sees nothing.
+    assert_eq!(tier.get_chunk(all[4].0).unwrap(), all[4].1);
+    let want = scrub_local(&tier, u64::MAX);
+    assert_eq!(want.len(), 1);
+    assert_eq!(want[0].item, ScrubItem::Chunk(all[4].0));
+    for max_bytes in [0, 1, 900, 2000] {
+        assert_eq!(scrub_local(&tier, max_bytes), want, "max_bytes={max_bytes}");
+    }
+
+    // Framing damage in a running process, and a pack that disappeared.
+    assert!(
+        packs
+            .inject(first, &RawDamage::Truncate { len: 0 })
+            .unwrap()
+    );
+    packs.delete_pack_raw(second).unwrap();
+    let found = scrub_local(&tier, u64::MAX);
+    assert_eq!(found.iter().filter(|f| f.pack_id == first).count(), 4);
+    let gone: Vec<_> = found.iter().filter(|f| f.pack_id == second).collect();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].cause, ErrorKind::NotFound);
+}
+
+#[test]
+fn drain_gets_past_damage_only_if_nothing_live_is_lost() {
+    let all = items(9, 6);
+    let packs = SimObject::new();
+    let remote = SimRemote::new();
+    let tier = open_tier(&packs);
+    let br = bridge(&remote);
+    let bad = seal_pack(&tier, &envelopes(&all[..3]));
+    let good = seal_pack(&tier, &envelopes(&all[3..]));
+    damage_local(&packs, &tier, bad, all[0].0);
+
+    // The damaged chunk is live and has no other copy.
+    let live = addresses(&all);
+    for _ in 0..2 {
+        let err = br
+            .drain_live_packs(&tier, DS, &live, &all_live)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt);
+    }
+    let partial = br
+        .drain_live_packs_partial(&tier, DS, &live, &all_live)
+        .unwrap();
+    assert_eq!(partial.blocked, vec![all[0].0]);
+    assert!(partial.drained.iter().any(|p| p.pack_id == good));
+    assert!(partial.drained.iter().all(|p| p.pack_id != bad));
+
+    // The damaged chunk is dead: its pack no longer blocks the rest, and is never uploaded.
+    let live = addresses(&all[1..]);
+    let out = br.drain_live_packs(&tier, DS, &live, &all_live).unwrap();
+    assert!(out.drained.iter().all(|p| p.pack_id != bad));
+    br.commit_catalog(out.drained).unwrap();
+    for address in &live {
+        assert!(br.catalog().contains_chunk(*address).unwrap());
+    }
+    assert!(!br.catalog().contains_chunk(all[0].0).unwrap());
+    assert!(scrub_remote(&br, true).is_empty());
+    let again = br.drain_live_packs(&tier, DS, &live, &all_live).unwrap();
+    assert!(again.drained.is_empty() && again.restaged.is_empty());
+}
+
+#[test]
+fn drain_never_acknowledges_a_quarantined_pack() {
+    let all = items(10, 2);
+    let live = addresses(&all);
+    let packs = SimObject::new();
+    let remote = SimRemote::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+    drop(tier);
+    packs.corrupt_pack_byte(id, 0, 0x01).unwrap();
+    let tier = open_tier(&packs);
+    let br = bridge(&remote);
+    assert_eq!(
+        br.drain_sealed_packs(&tier, DS).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(
+        br.drain_live_packs(&tier, DS, &live, &all_live)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+    assert!(remote.all_object_versions().unwrap().is_empty());
+    let done = br
+        .repair_local_pack(&tier, DS, id, &live, &all_live)
+        .unwrap();
+    assert!(done.source_removable());
+    let out = br.drain_live_packs(&tier, DS, &live, &all_live).unwrap();
+    assert_eq!(out.drained.len(), 1);
+}
+
+#[test]
+fn drain_takes_another_id_when_the_object_is_foreign() {
+    let all = items(11, 4);
+    let remote = SimRemote::new();
+    let br = bridge(&remote);
+    let old = open_tier(&SimObject::new());
+    seal_pack(&old, &envelopes(&all[..2]));
+    br.drain_sealed_packs(&old, DS).unwrap();
+    let foreign = remote.get_object(&remote_object_key(DS, 1)).unwrap();
+    assert_eq!(br.max_listed_pack_id(DS).unwrap(), Some(1));
+
+    let tier = open_tier(&SimObject::new());
+    seal_pack(&tier, &envelopes(&all[2..]));
+    assert_eq!(
+        br.drain_sealed_packs(&tier, DS).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+    let live = addresses(&all[2..]);
+    let out = br.drain_live_packs(&tier, DS, &live, &all_live).unwrap();
+    assert_eq!(out.drained.len(), 1);
+    assert_eq!(out.drained[0].pack_id, 2);
+    assert_eq!(out.retirable, vec![1]);
+    assert_eq!(
+        remote.get_object(&remote_object_key(DS, 1)).unwrap(),
+        foreign,
+        "the other object is left alone"
+    );
+}
+
+#[test]
+fn both_tiers_damaged_in_different_chunks_are_merged() {
+    let all = items(12, 4);
+    let live = addresses(&all);
+    let packs = SimObject::new();
+    let remote = SimRemote::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+    let br = bridge(&remote);
+    br.commit_catalog(br.drain_sealed_packs(&tier, DS).unwrap())
+        .unwrap();
+    damage_local(&packs, &tier, id, all[0].0);
+    let (_, offset, _) = span_of(&tier, id, all[1].0);
+    let key = remote_object_key(DS, id);
+    remote
+        .corrupt_current_byte(&key, offset as usize + 50, 0x08)
+        .unwrap();
+
+    // Shallow cannot see damage in a body; deep names the chunk.
+    assert!(scrub_remote(&br, false).is_empty());
+    let found = scrub_remote(&br, true);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.item == ScrubItem::Chunk(all[1].0) && f.verdict == ScrubVerdict::Damaged)
+    );
+
+    let fixed = br
+        .repair_remote_pack(&tier, DS, id, &live, &all_live)
+        .unwrap();
+    assert_eq!(fixed.removed, vec![id]);
+    assert!(fixed.unrecoverable.is_empty());
+    // Nothing is deleted before the caller has committed the replacement.
+    assert!(remote.head_object(&key).is_ok());
+    br.catalog()
+        .apply_gc(fixed.added.into_iter().collect(), &fixed.removed)
+        .unwrap();
+    br.delete_packs(DS, &fixed.removed).unwrap();
+    let done = br
+        .repair_local_pack(&tier, DS, id, &live, &all_live)
+        .unwrap();
+    assert!(done.source_removable());
+    tier.remove_packs(&[id]).unwrap();
+    assert!(scrub_remote(&br, true).is_empty());
+    assert!(scrub_remote(&br, false).is_empty());
+    assert!(scrub_local(&tier, 1).is_empty());
+    // A healthy object is left as it is.
+    let new_id = br.catalog().pack_ids().unwrap()[0];
+    let none = br
+        .repair_remote_pack(&tier, DS, new_id, &live, &all_live)
+        .unwrap();
+    assert!(none.added.is_none() && none.removed.is_empty());
+}
+
+#[test]
+fn unrecoverable_remote_chunk_keeps_the_object() {
+    let all = items(13, 3);
+    let live = addresses(&all);
+    let remote = SimRemote::new();
+    let br = bridge(&remote);
+    let source = open_tier(&SimObject::new());
+    let id = seal_pack(&source, &envelopes(&all));
+    br.commit_catalog(br.drain_sealed_packs(&source, DS).unwrap())
+        .unwrap();
+    let (_, offset, _) = span_of(&source, id, all[2].0);
+    let key = remote_object_key(DS, id);
+    remote
+        .corrupt_current_byte(&key, offset as usize, 1)
+        .unwrap();
+    let empty = open_tier(&SimObject::new());
+    empty.reserve_pack_ids_through(id).unwrap();
+    let res = br
+        .repair_remote_pack(&empty, DS, id, &live, &all_live)
+        .unwrap();
+    assert_eq!(res.unrecoverable, vec![all[2].0]);
+    assert!(res.added.is_none() && res.removed.is_empty());
+    assert_eq!(remote.all_object_versions().unwrap().len(), 1);
+}
+
+#[test]
+fn remote_outage_pauses_scrub_without_findings() {
+    let all = items(14, 2);
+    let remote = SimRemote::new();
+    let br = bridge(&remote);
+    let tier = open_tier(&SimObject::new());
+    let id = seal_pack(&tier, &envelopes(&all));
+    br.commit_catalog(br.drain_sealed_packs(&tier, DS).unwrap())
+        .unwrap();
+    let start = br.begin_remote_scrub().unwrap();
+    remote.set_offline(true).unwrap();
+    for deep in [false, true] {
+        let step = if deep {
+            br.scrub_deep_step(DS, start, ScrubBudget::default())
+        } else {
+            br.scrub_shallow_step(DS, start, ScrubBudget::default())
+        }
+        .unwrap();
+        assert!(step.paused && step.findings.is_empty());
+        assert_eq!(step.cursor, Some(start));
+    }
+    remote.set_offline(false).unwrap();
+    assert!(scrub_remote(&br, false).is_empty());
+    // A missing object and a truncated one are both visible to a shallow pass.
+    let key = remote_object_key(DS, id);
+    remote.truncate_current(&key, PACK_HEADER_LEN).unwrap();
+    assert_eq!(scrub_remote(&br, false).len(), 1);
+    remote.delete_raw(&key).unwrap();
+    for deep in [false, true] {
+        let found = scrub_remote(&br, deep);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].verdict, ScrubVerdict::Damaged);
+    }
+}
