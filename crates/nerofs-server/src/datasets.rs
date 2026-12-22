@@ -12,7 +12,7 @@
 
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use nerofs_core::config::{Config, DatasetConfig};
 use nerofs_core::durability::Durability;
@@ -35,6 +35,8 @@ use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::{
     Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions, WriteReply,
 };
+
+use crate::metrics::{DatasetSample, HealthSource};
 
 /// The metadata engine of the real stack.
 pub type RealEngine = BatchEngine<RedbBackend>;
@@ -290,6 +292,15 @@ impl OpenDataset {
         })
     }
 
+    /// The health view of the dataset (the metrics endpoint).
+    #[must_use]
+    pub fn health(&self) -> Arc<dyn HealthSource> {
+        Arc::new(RealHealth {
+            id: self.id,
+            vfs: Arc::downgrade(&self.vfs),
+        })
+    }
+
     /// Clean shutdown: journal sync, apply, checkpoint (`Vfs::close`). Every other holder of
     /// the VFS (handlers, connection tasks) must be gone.
     ///
@@ -308,6 +319,33 @@ impl OpenDataset {
                 ),
             )),
         }
+    }
+}
+
+/// Reads the health of a dataset without keeping it open: `OpenDataset::close` needs to be the last
+/// holder of the VFS.
+struct RealHealth {
+    id: DatasetId,
+    vfs: Weak<RealVfs>,
+}
+
+impl HealthSource for RealHealth {
+    fn id(&self) -> DatasetId {
+        self.id
+    }
+
+    fn sample(&self) -> Option<DatasetSample> {
+        // Atomics only: a scrape never waits for a lock the data path holds, nor for the disk.
+        let vfs = self.vfs.upgrade()?;
+        let stats = vfs.stats();
+        Some(DatasetSample {
+            failures: vfs.failures(),
+            last_lsn: vfs.last_lsn().get(),
+            durable_lsn: vfs.durable_lsn().get(),
+            checkpoints: stats.checkpoints,
+            retired_segments: stats.retired_segments,
+            recovery_truncated_bytes: vfs.recovery_report().truncated_bytes,
+        })
     }
 }
 

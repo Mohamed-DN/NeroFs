@@ -386,3 +386,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - Added `fuzz/fuzz_targets/acl_decode.rs` (3,168,264 runs / 61 s, 0 crashes). All G2 findings resolved
     or documented (`plan/phase-2/reports/reviews/wp-2.4c-g2.md`). Verified on `nerofs-lab`: workspace
     876/876, `s3` 72/72, `io-uring` 89/89 + 7/7, release `wp24c` 16/16 with 98 crash points.
+- 2026-12-22 — Step 3.0 / plan 3A.3 (`nerofs-server`, `nerofs-core`): health and metrics endpoint. A
+  `[[listener]]` with `protocol = "metrics"` serves `/healthz`, `/readyz` (503 once a dataset is read-only)
+  and `/metrics` (OpenMetrics) over HTTP/1 on hyper. Off by default, behind the network gate, trusted zones
+  only, loopback unless the new listener key `allow_remote` is set; datasets appear by id only. New direct
+  dependencies of the server: `hyper`, `hyper-util`, `http-body-util`, `prometheus-client`.

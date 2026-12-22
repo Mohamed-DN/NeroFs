@@ -23,6 +23,7 @@ use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
 use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHandler};
 use crate::datasets::OpenDataset;
+use crate::metrics::HealthSource;
 
 /// Serves RPC on accepted connections (the adapter between the handler seam and the driver).
 pub struct NfsHandler {
@@ -212,6 +213,12 @@ impl NfsStack {
             })
             .collect();
         self.ports.set(endpoints);
+    }
+
+    /// The health view of every dataset, for the metrics endpoint. It does not keep a dataset open.
+    #[must_use]
+    pub fn health_sources(&self) -> Vec<Arc<dyn HealthSource>> {
+        self.datasets.iter().map(OpenDataset::health).collect()
     }
 
     /// An opened dataset by name.

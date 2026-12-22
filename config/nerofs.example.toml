@@ -58,3 +58,16 @@ format = "text"
 # address = "192.0.2.10"
 # port = 111
 # zones = ["lan"]
+#
+# [[zone]]                              # optional: health and metrics for this machine only
+# name = "admin"
+# trusted = true
+# cidrs = ["127.0.0.1/32"]
+#
+# [[listener]]                          # http://127.0.0.1:9464/healthz, /readyz and /metrics
+# name = "health"
+# protocol = "metrics"                  # plain HTTP, read-only, no login
+# address = "127.0.0.1"                 # loopback unless allow_remote = true
+# port = 9464
+# zones = ["admin"]
+# allow_remote = false                  # default
