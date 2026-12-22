@@ -277,14 +277,14 @@ fn open_locked<M: Medium>(
     health: &Health,
     options: &RedbOptions,
 ) -> Result<(Database, FormatStamp, OpenReport)> {
-    let report = if options.check_integrity_on_open {
+    let mut report = if options.check_integrity_on_open {
         check_on_view(file, health, options)?
     } else {
         OpenReport::default()
     };
     // redb recovers the real file as it did the view: every block it reads is the one it read
     // there, or the engine stops.
-    let (db, stamp) = health.guarded(|| {
+    let (db, (stamp, new)) = health.guarded(|| {
         let db = Database::builder()
             .set_cache_size(options.cache_bytes)
             .create_with_backend(CheckedBackend(Arc::clone(file)))
@@ -292,6 +292,9 @@ fn open_locked<M: Medium>(
         let stamp = check_or_init_format(&db)?;
         Ok((db, stamp))
     })?;
+    // The stamp is the first commit of a file and every later one comes after it. If it was the
+    // commit that got lost, there was no state yet: the process stopped while creating the file.
+    report.rolled_back &= !new;
     Ok((db, stamp, report))
 }
 
@@ -451,7 +454,8 @@ impl Header {
     }
 }
 
-fn check_or_init_format(db: &Database) -> Result<FormatStamp> {
+/// Returns the format stamp and whether it was written just now.
+fn check_or_init_format(db: &Database) -> Result<(FormatStamp, bool)> {
     let mut tx = db.begin_write().map_err(map)?;
     tx.set_durability(Durability::Immediate).map_err(map)?;
     let (stamp, init) = {
@@ -492,7 +496,7 @@ fn check_or_init_format(db: &Database) -> Result<FormatStamp> {
     if init {
         tx.commit().map_err(map)?;
     }
-    Ok(stamp)
+    Ok((stamp, init))
 }
 
 /// A redb read transaction.
@@ -1000,6 +1004,30 @@ mod tests {
         let r = e.read().unwrap();
         assert_eq!(r.applied_lsn().unwrap(), Lsn::new(1));
         assert_eq!(r.get(b"k").unwrap(), Some(vec![1]));
+    }
+
+    /// A crash while the file is created loses no state, so it is not a rollback.
+    #[test]
+    fn losing_the_first_commit_of_a_new_file_is_not_a_rollback() {
+        let d = tempfile::tempdir().unwrap();
+        let crashed = tempfile::tempdir().unwrap();
+        let mut bytes = {
+            let _e = open(d.path()).unwrap();
+            std::fs::read(d.path().join(super::FILE_NAME)).unwrap()
+        };
+        let slot = usize::from(bytes[Header::FLAGS] & Header::PRIMARY);
+        bytes[Header::SLOTS + slot * Header::SLOT_LEN + 120] ^= 1;
+        std::fs::write(crashed.path().join(super::FILE_NAME), &bytes).unwrap();
+        let e = open(crashed.path()).unwrap();
+        assert_eq!(
+            e.open_report(),
+            OpenReport {
+                verified: true,
+                unclean: true,
+                rolled_back: false,
+            }
+        );
+        assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::ZERO);
     }
 
     /// After `stop_writes` the engine still reads, and not even closing it changes the file.
