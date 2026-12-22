@@ -336,7 +336,7 @@ fn object_tk1_corruption_injection_smoke() {
         let m = data.committed_manifest(f).unwrap().unwrap();
         let addr = match m.extents[0].kind {
             ExtentKind::Chunk { address, .. } => address,
-            ExtentKind::Hole => panic!("expected chunk extent"),
+            ExtentKind::Hole | ExtentKind::Slice { .. } => panic!("expected chunk extent"),
         };
         (s, f, pids[0], addr, m)
     };
