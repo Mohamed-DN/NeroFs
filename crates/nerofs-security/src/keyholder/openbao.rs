@@ -505,6 +505,12 @@ impl OpenBaoTransport for TlsHttpTransport {
         if conn.is_handshaking() {
             return Err(protocol_error("OpenBao TLS handshake did not complete"));
         }
+        // Anything but `X25519MLKEM768` can be read later from a recording, given a quantum computer.
+        tracing::debug!(
+            key_exchange = ?conn.negotiated_key_exchange_group().map(|g| g.name()),
+            version = ?conn.protocol_version(),
+            "connected to OpenBao over TLS"
+        );
         let req = build_request(method, path, &self.endpoint.host_header, token, json_body);
         let mut stream = rustls::Stream::new(&mut conn, &mut sock);
         let raw = exchange(&mut stream, &req).map_err(|e| tls_error("exchange", &e))?;
@@ -1638,6 +1644,29 @@ mod tests {
             assert!(request.contains(&format!("\r\nHost: {host}:{port}\r\n")));
             assert!(request.contains("\r\nX-Vault-Token: tls-tok\r\n"));
         }
+    }
+
+    /// Data keys pass through this connection, so a recording of it must stay unreadable: the client
+    /// offers the hybrid post-quantum exchange first, and a server that knows it uses it.
+    #[test]
+    fn tls_uses_the_post_quantum_key_exchange() {
+        let Some(pki) = TestPki::generate("IP:127.0.0.1") else {
+            return;
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let config = Arc::clone(&pki.server);
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+            let mut conn = rustls::ServerConnection::new(config).unwrap();
+            conn.complete_io(&mut sock).unwrap();
+            conn.negotiated_key_exchange_group().unwrap().name()
+        });
+        let transport = TlsHttpTransport::new(&url, Some(&pki.ca_pem)).unwrap();
+        // The server ends after the handshake.
+        let _ = transport.request("GET", "/v1/transit/keys/k", "tls-tok", None);
+        assert_eq!(server.join().unwrap(), rustls::NamedGroup::X25519MLKEM768);
     }
 
     /// Asserts that the certificate is refused and that the server never saw the request.

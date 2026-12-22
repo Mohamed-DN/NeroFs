@@ -295,6 +295,10 @@ that no dataset names is not opened.
 | `ca_file` | absolute path | the system's CAs | PEM file. When set, these are the **only** CAs trusted for this server |
 | `allow_insecure_http_lab` | boolean | `false` | Accepts an `http://` URL. For a lab only: keys and token cross the network in clear |
 
+The server offers the post-quantum key exchange `X25519MLKEM768` first. An OpenBao server that does not know it
+is still used, with a classical exchange: someone who records that traffic could read the data keys in it
+if quantum computers become able to break it. The debug log names the exchange that was used.
+
 OpenBao must be reachable at every start; after it, the keys stay in memory. The key of a dataset is
 `nerofs-wek-<dataset id>-1`. The first start of a dataset reads, creates and configures it
 (`<mount>/keys/<key>`, `<mount>/keys/<key>/config`) and uses `<mount>/encrypt/<key>` and
