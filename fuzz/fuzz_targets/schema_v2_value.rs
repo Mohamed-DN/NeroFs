@@ -16,11 +16,11 @@ use nerofs_core::crypto::{
 };
 use nerofs_core::id::{DatasetId, DomainId, InodeId, KeyEpoch};
 use nerofs_metadata::schema::{
-    CookieEntry, Dirent, DomainRecord, EncryptedCookieEntry, EncryptedDirent, FormatRecord,
-    InodeRecord, open_domain_name, open_domain_symlink, open_meta_value, parse_acl_key,
-    parse_casefold_key, parse_cookie_key, parse_dedup_key, parse_dirent_key, parse_domain_key,
-    parse_encrypted_dirent_key, parse_inode_key, parse_manifest_key, parse_protocol_key,
-    parse_quota_key, parse_snapshot_key, parse_xattr_key, validate_nfdv_header,
+    CookieEntry, Dirent, DomainRecord, EncryptedCookieEntry, EncryptedDirent, FileType,
+    FormatRecord, InodeRecord, NameBinding, open_domain_name, open_domain_symlink, open_meta_value,
+    parse_acl_key, parse_casefold_key, parse_cookie_key, parse_dedup_key, parse_dirent_key,
+    parse_domain_key, parse_encrypted_dirent_key, parse_inode_key, parse_manifest_key,
+    parse_protocol_key, parse_quota_key, parse_snapshot_key, parse_xattr_key, validate_nfdv_header,
 };
 
 const DATASET: DatasetId = DatasetId::from_bytes([0x11; 16]);
@@ -75,7 +75,19 @@ fuzz_target!(|data: &[u8]| {
         8 => {
             let domk = DomainKey::from_secret(SecretKey::from_bytes([0x44; 32]));
             if let Ok(sub) = derive_domain_subkeys(&domk, DOMAIN, KeyEpoch::INITIAL) {
-                let _ = open_domain_name(&sub.name, DATASET, DOMAIN, InodeId::ROOT, rest);
+                let parent = InodeId::ROOT;
+                for binding in [
+                    NameBinding::Entry {
+                        parent,
+                        child: parent,
+                        file_type: FileType::Regular,
+                        cookie: 3,
+                    },
+                    NameBinding::Casefold { row_key: rest },
+                    NameBinding::Record { parent },
+                ] {
+                    let _ = open_domain_name(&sub.name, DATASET, DOMAIN, binding, rest);
+                }
             }
         }
         9 => {
