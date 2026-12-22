@@ -63,7 +63,9 @@ use nerofs_metadata::schema::{
 };
 use nerofs_storage::object::gc::GcTracker;
 
-use super::apply::{apply_data, apply_engine, check_preconditions, write_checkpoint_with_carve};
+use super::apply::{
+    apply_data, apply_engine, check_preconditions, join_manifests, write_checkpoint_with_carve,
+};
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
     is_erased, live_inode, record_kvs, seal_casefold_name, sealed_domains, unreadable_leftovers,
@@ -912,15 +914,7 @@ where
                 Bound::Excluded(&[PREFIX_MANIFEST + 1][..]),
                 usize::MAX,
             )?;
-            let mut manifests = Vec::with_capacity(rows.len());
-            for (k, v) in rows {
-                let (ino, offset) = crate::data_object::decode_manifest_kv_key(&k)?;
-                if offset != 0 {
-                    return Err(corrupt("multi-segment manifests are not yet supported"));
-                }
-                manifests.push((ino, v));
-            }
-            data.load_manifests(manifests)?;
+            data.load_manifests(join_manifests(rows)?)?;
             load_remote_packs_from_engine(&*engine, &*data, crypto.as_deref())?;
         }
         if start.access == Some(Access::ReadOnly) {

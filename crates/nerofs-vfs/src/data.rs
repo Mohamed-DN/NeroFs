@@ -203,10 +203,20 @@ pub trait DataStore: Send + Sync {
         Ok(())
     }
 
+    /// Whether the store can take one more edit of `id`, whose size is `size`, asked before the edit
+    /// is logged.
+    ///
+    /// # Errors
+    ///
+    /// `FileTooLarge` if the file is in too many pieces already; lock errors.
+    fn check_edit(&self, _id: InodeId, _size: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns manifest updates produced by the most recent `sync_dirty` carve pass, to be
     /// committed atomically alongside cursor `V` during checkpoint (`WP-2.1c`, `INV-5`).
     ///
-    /// `Some(bytes)` puts `M ‖ ino ‖ 0`; `None` deletes it.
+    /// `Some(bytes)` replaces the manifest of the file, however long it is; `None` deletes it.
     ///
     /// # Errors
     ///

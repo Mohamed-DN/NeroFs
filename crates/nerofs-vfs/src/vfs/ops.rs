@@ -1225,6 +1225,7 @@ where
             }
             let mut logged_lsn = self.last_lsn();
             if written > 0 {
+                self.inner.data.check_edit(ino, inode.size)?;
                 // PC-31/PC-32/PC-33: StateManager is a strict leaf lock below mutation/overlay.
                 self.inner
                     .state

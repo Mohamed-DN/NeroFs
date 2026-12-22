@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
-use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::engine::{Commit, Entry, MAX_VALUE, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::{EraseOrigin, EraseState};
 use nerofs_metadata::schema::{
     DomainRecord, DomainState, FileType, FormatRecord, INCOMPAT_ACL, INCOMPAT_CASEFOLD_INDEX,
@@ -1247,8 +1247,8 @@ where
     Ok(())
 }
 
-/// Step 2 of the checkpoint: atomically commits `K = c`, any object-plane manifest updates (`M`),
-/// and (when `data.uses_carve_cursor()`) `V = c` with [`Commit::Checkpoint`] (`INV-5`).
+/// Step 2 of the checkpoint: atomically commits `K = c`, any object-plane manifest updates (`M`,
+/// in as many pieces as they need; [`join_manifests`] reads them back), and (when `data.uses_carve_cursor()`) `V = c` with [`Commit::Checkpoint`] (`INV-5`).
 ///
 /// # Errors
 ///
@@ -1262,10 +1262,16 @@ pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Siz
     let mut w = engine.write()?;
     w.put(&checkpoint_key(), &encode_data_lsn(c))?;
     for (ino, val) in manifest_updates {
-        let key = manifest_key(ino, 0);
-        match val {
-            Some(bytes) => w.put(&key, &bytes)?,
-            None => w.delete(&key)?,
+        // Pieces of `MAX_VALUE` bytes, keyed by their offset in the encoded manifest.
+        let mut at = 0u64;
+        for piece in val.iter().flat_map(|bytes| bytes.chunks(MAX_VALUE)) {
+            w.put(&manifest_key(ino, at), piece)?;
+            at += MAX_VALUE as u64;
+        }
+        // What is left of a longer one.
+        while w.get(&manifest_key(ino, at))?.is_some() {
+            w.delete(&manifest_key(ino, at))?;
+            at += MAX_VALUE as u64;
         }
     }
     if data.uses_carve_cursor() {
@@ -1273,4 +1279,28 @@ pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Siz
     }
     w.set_applied_lsn(c)?;
     w.commit(Commit::Checkpoint)
+}
+
+/// Puts the pieces of each manifest, in key order, together again. A missing last piece is found
+/// when the manifest is opened or decoded.
+///
+/// # Errors
+///
+/// `Corrupt` for a bad key or a missing piece before another one.
+pub(crate) fn join_manifests(rows: Vec<Entry>) -> Result<Vec<(InodeId, Vec<u8>)>> {
+    let mut out: Vec<(InodeId, Vec<u8>)> = Vec::with_capacity(rows.len());
+    for (key, value) in rows {
+        let (ino, at) = crate::data_object::decode_manifest_kv_key(&key)?;
+        match out.last_mut() {
+            _ if at == 0 => out.push((ino, value)),
+            Some((last, bytes)) if *last == ino && bytes.len() as u64 == at => bytes.extend(value),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    format!("a piece of the manifest of file {ino} is missing before offset {at}"),
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
