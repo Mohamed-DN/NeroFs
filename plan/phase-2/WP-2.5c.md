@@ -259,7 +259,7 @@ external anchor (later phase). State this in the documentation.
   ([community thread](https://community.netapp.com/t5/ONTAP-Discussions/Permissions-on-snapshots-previous-versions/td-p/34773)).
   Consequence: a file made private later is still readable, through a snapshot, by whoever could read
   it then. Until Phase 5 decides how users reach snapshots, the view is an administrative library call.
-  Owner decision O-2, §13.
+  Provisional choice O-2, §13.
 
 ## 7. Restore
 
@@ -528,10 +528,11 @@ resumed restore; `restore_epoch` missing from `change`; overlay consulted by the
 | Interrupted restore plus a damaged engine | Preflight before any change; the safety snapshot remains |
 | WP-2.4c adds prefixes or effects | Classify each new prefix as protected or not in §2.2; the codec test enumerates all prefixes |
 
-**Owner decisions** (recommendation first; the work can start on the recommendation, none changes the
-stored format):
+**Provisional choices** (2026-12-22). The project coordinator picked the recommendation for all three so
+that planning can go on. The owner has **not** decided them and can still change any of them before
+implementation; none changes the stored format.
 
-| # | Question | Recommendation | Alternative and cost |
+| # | Question | Provisional choice | Alternative and cost |
 |---|---|---|---|
 | O-1 | Protection against a wrong restore | Take a safety snapshot first; refuse while files are open unless forced | No safety snapshot: less space, but a wrong restore is final |
 | O-2 | Whose permissions apply to old versions | Those stored in the snapshot; administrators only until Phase 5 | Today's permissions: safer after a later restriction, but deleted files have none, so a second rule is needed |
