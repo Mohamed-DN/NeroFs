@@ -87,7 +87,8 @@ struct Segment {
     durable: Mark,
 }
 
-/// A segment that was just created: its open file, its tag, its entry, and the running digest to continue.
+/// A segment that was just created: its open file, its tag, its entry, and the running digest to
+/// continue.
 struct Created<F> {
     file: F,
     tag: SegmentTag,
