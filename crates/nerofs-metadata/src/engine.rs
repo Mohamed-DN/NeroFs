@@ -251,6 +251,11 @@ pub trait MetadataEngine: Send + Sync {
         let _ = (from, max_bytes);
         Err(scrub_unsupported())
     }
+
+    /// Refuses every later change of the storage, also the one that closing it would make, so the
+    /// file keeps its bytes. Reads go on. The VFS calls it when it must not trust the medium any
+    /// more; only a new open lifts it. The default does nothing, for engines without a file.
+    fn stop_writes(&self) {}
 }
 
 /// Checks key and value sizes; engines call it in `put`.

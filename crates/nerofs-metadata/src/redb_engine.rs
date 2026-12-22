@@ -611,7 +611,7 @@ impl Backend for RedbBackend {
             if self.failed.load(Ordering::Acquire) {
                 return Err(Error::new(
                     ErrorKind::ReadOnly,
-                    "metadata engine stopped after a failed commit; reopen it and replay the journal",
+                    "metadata engine stopped after a failed commit or damage; reopen it and replay the journal",
                 ));
             }
             let mut tx = self.db()?.begin_write().map_err(|e| self.stop(e))?;
@@ -661,6 +661,11 @@ impl Backend for RedbBackend {
 
     fn scrub_step(&self, from: u64, max_bytes: usize) -> Result<MetaScrubStep> {
         self.file.scrub_step(from, max_bytes)
+    }
+
+    fn stop_writes(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.file.stop_writes();
     }
 }
 
@@ -995,6 +1000,38 @@ mod tests {
         let r = e.read().unwrap();
         assert_eq!(r.applied_lsn().unwrap(), Lsn::new(1));
         assert_eq!(r.get(b"k").unwrap(), Some(vec![1]));
+    }
+
+    /// After `stop_writes` the engine still reads, and not even closing it changes the file.
+    #[test]
+    fn stopped_writes_keep_the_file_and_the_reads() {
+        let d = tempfile::tempdir().unwrap();
+        fill(d.path(), 400);
+        let path = d.path().join(super::FILE_NAME);
+        let e = open_with_cache(d.path(), 64 * 1024).unwrap();
+        let commit = |lsn, mode| {
+            let mut w = e.write().unwrap();
+            w.put(b"k", b"v").unwrap();
+            w.set_applied_lsn(Lsn::new(lsn)).unwrap();
+            w.commit(mode)
+        };
+        commit(2, Commit::Checkpoint).unwrap();
+        commit(3, Commit::Lazy).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        e.stop_writes();
+        for mode in [Commit::Lazy, Commit::Checkpoint] {
+            assert_eq!(commit(4, mode).unwrap_err().kind(), ErrorKind::ReadOnly);
+        }
+        let all = e
+            .read()
+            .unwrap()
+            .range(Bound::Unbounded, Bound::Unbounded, usize::MAX)
+            .unwrap();
+        assert_eq!(all.len(), 401);
+        drop(e);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let e = open(d.path()).unwrap();
+        assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::new(2));
     }
 
     #[test]

@@ -609,6 +609,9 @@ pub(crate) trait Upkeep: Send + Sync {
 
     /// Releases the file lock if redb could not.
     fn release(&self);
+
+    /// See [`crate::engine::MetadataEngine::stop_writes`].
+    fn stop_writes(&self);
 }
 
 impl<M: Medium> Upkeep for CheckedFile<M> {
@@ -678,6 +681,10 @@ impl<M: Medium> Upkeep for CheckedFile<M> {
 
     fn release(&self) {
         Self::release(self);
+    }
+
+    fn stop_writes(&self) {
+        self.io_failed.store(true, Ordering::Release);
     }
 }
 
