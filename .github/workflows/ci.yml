@@ -102,6 +102,7 @@ jobs:
       - run: shellcheck scripts/*.sh
       - run: shellcheck tools/bench/*.sh
       - run: shellcheck tools/crash/*.sh
+      - run: python3 -m unittest discover -s tools/bench -p 'test_*.py'
 
   fuzz:
     # G5 smoke run of every fuzz target; long runs happen on the lab VM (WP-1.6c).

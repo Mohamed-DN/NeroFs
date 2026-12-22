@@ -336,7 +336,8 @@ Neither deletes a dataset. When you are sure, delete `/var/lib/nerofs` yourself.
 
 `packaging/test/package-test.sh` runs in CI for every change, on clean Ubuntu 24.04 machines, x86_64
 and aarch64, with the package built on Debian 12. 17 of 17 checks passed on both on 2026-12-22:
-[run 51055418537](https://github.com/Mohamed-DN/NeroFs/actions/runs/51055418537), commit `2937ea3`.
+[run 51060160533](https://github.com/Mohamed-DN/NeroFs/actions/runs/51060160533), commit `27acad1`. The
+same 17 checks passed on the project's lab VM on the same commit.
 
 | Checked there | Not checked |
 |---|---|

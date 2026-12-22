@@ -58,8 +58,9 @@ directory domain can be created. F1 to F3 are the reason why part A does not wai
   create request may still arrive. In a *copy* taken during a roll it is the epoch the real store uses, and nothing in
   the file tells the two apart. So it is never destroyed automatically while the holder has it; once a later roll
   passed it, it keeps erases at `KeysDeleted` until `destroy_interrupted_weks`, by which the caller states that this is
-  the store in use. A roll that fails without a crash destroys its own epoch at once.
-- A roll unwraps every rewrapped key and compares it before it commits. `create_domain` first proves the holder.
+  the store in use. A roll that fails without a crash destroys its own epoch at once,
+  also after an unclear create error, but never after `AlreadyExists`.
+- Every newly wrapped key is unwrapped and compared before it is committed. `create_domain` first proves the holder.
 - A decoded copy (`decode_snapshot`) is read-only: it cannot roll or destroy.
 - `destroy_retired_weks` retries. It first unwraps the current `K_ds` with the same holder (F4), then writes
   the store again in full: a rename seen at open may not be durable, and a power loss could bring back the
@@ -146,8 +147,8 @@ without xattrs or open handles, in an `Active` domain; at most 4 096 domains (T-
 key store **first**, then log `SET_DOMAIN`. A crash between the two leaves an unused key. It is reported, not
 deleted: after a metadata restore it may belong to a domain in a newer backup.
 
-- New children take the domain of their parent, as now. `DataStore::create_empty` gains the domain and its
-  key epoch, through `DataOp::Create` (F5). This comes first, with a test that opens the envelopes.
+- New children take the domain of their parent, as now. `DataStore::create_empty` gains the domain, through
+  `DataOp::Create` (F5); chunks are sealed under the newest registered key epoch of that domain. This comes first, with a test that opens the envelopes.
 - Renaming a domain root is allowed when source and target directory are in the domain that holds its
   entry (F8). Everything else stays `CrossDevice`.
 - `rmdir` of a domain root is refused with `NotPermitted`. Removing a directory must neither destroy a key
@@ -175,6 +176,18 @@ that lists an interrupted epoch *above* its current one may have been taken insi
 **Interrupted rolls.** After a crash inside a roll, a job stays at `KeysDeleted` and the receipt names the reason. The
 administrator ends it with an explicit call, `Vfs::confirm_live_key_store(cap)`, after checking that the dataset is not
 running from a copy. It is not automatic, because a copy of the whole dataset would answer the same way.
+
+**Automatic retries** (Low findings N2 to N4 and N6 of the second security review). In the key store:
+
+- every failed roll records one epoch. A holder that can confirm gets at most 64 (`MAX_INTERRUPTED_ROLLS`);
+  then a roll is refused until the administrator's call. Retries still back off (step 7 of §8);
+- a store larger than the reader accepts is refused before it is written, and new domains leave 1 MiB free, so
+  that tombstones never block a deletion or a roll;
+- `destroy_interrupted_weks` works at once, without a later roll. It keeps the highest number recorded, because
+  a number is never used twice;
+- "the holder has an epoch that this store does not know" means an old copy of the store. The way out is the
+  newest copy, and the runbook must say so. A crash between creating an absent epoch again and deleting it
+  leaves a key that waits for the administrator's call.
 
 **In-flight readers.** `erase_domain_keys` drops the context's keys, but a running read can hold its own reference.
 *Delete keys* therefore waits for the operations that began before the seal, and evicts plaintext caches (ADR-0014
@@ -282,8 +295,9 @@ confirms.
 
 ### 5.6 Interfaces
 
-`nerofs-vfs` must not depend on `nerofs-security` (`ARCHITECTURE.md` §6), so a trait in `nerofs-core` covers
-create, delete, roll, retry and status; `nerofs-security` implements it over `FlatKeyStore` and a `KeyHolder`.
+`nerofs-vfs` must not depend on `nerofs-security` (`ARCHITECTURE.md` §6), so the trait `DomainKeyStore` in
+`nerofs-core` covers create, delete, roll, retry and status; `HeldKeyStore` in `nerofs-security` implements it over
+`FlatKeyStore` and a `KeyHolder` (written).
 
 ```rust
 Vfs::set_directory_domain(&self, cap: &EraseCapability, dir: InodeId) -> Result<DomainId>
@@ -343,8 +357,8 @@ sweep every row without an `I` row; reconcile without the first pass.
 ## 8. Work order
 
 1. Part A: compile, test, G2. It can merge on its own once WP-2.4c is in.
-2. F5: domain in `DataStore`. 3. Flag, kinds, codecs, golden bytes. 4. `SET_DOMAIN`, rename and `rmdir` rules.
-5. Request, cancel, seal, access checks. 6. Key trait, key deletion, open reconciliation. 7. Roll.
+2. F5: domain in `DataStore` (written). 3. Flag, kinds, codecs, golden bytes. 4. `SET_DOMAIN`, rename and `rmdir` rules.
+5. Request, cancel, seal, access checks. 6. Key trait (written), key deletion, open reconciliation. 7. Roll.
 8. Purge, GC, quotas, snapshots. 9. Crash matrix, reachability, mutants, OpenBao lab run. 10. Docs
 (`ADR-0014` D9, `THREAT_MODEL.md`, `METADATA_ENGINE_DESIGN.md` §3, `USER_GUIDE.md`), wrap-up.
 
