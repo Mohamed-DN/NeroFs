@@ -30,6 +30,7 @@ use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectC
 
 use super::{DATASET, dyn_clock, manual_options};
 use crate::crypto::DatasetCrypto;
+use crate::data::DataStore;
 use crate::data_object::ObjectData;
 use crate::vfs::{Vfs, VfsOptions};
 
@@ -513,8 +514,10 @@ fn multi_pack_partial_drain_failure_never_drops_first_pack() {
 
     // Critical #1 direct proof: even after drain_sealed_packs uploads & verifies BOTH packs,
     // the in-memory catalog MUST stay empty until Record::RemoteCommit is durably applied!
-    let verified = bridge.drain_sealed_packs(d.tier(), DATASET).unwrap();
-    assert_eq!(verified.len(), 2);
+    let live = d.live_chunk_addresses().unwrap();
+    let verified = bridge.drain_sealed_packs(d.tier(), DATASET, &live).unwrap();
+    assert_eq!(verified.packs.len(), 2);
+    assert!(verified.blocked.is_empty());
     assert!(bridge.catalog().pack_ids().unwrap().is_empty());
 
     // Fail pack 1's HEAD after AlreadyExists -> drain_remote fails, catalog MUST remain empty.

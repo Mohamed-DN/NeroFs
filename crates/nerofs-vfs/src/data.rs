@@ -92,6 +92,16 @@ pub enum ApplyMode {
     Recovery,
 }
 
+/// Result of [`DataStore::drain_remote`].
+#[derive(Debug, Default)]
+pub struct RemoteDrain {
+    /// Packs uploaded and verified, ready for `Record::RemoteCommit`.
+    pub packs: Vec<RemotePackMeta>,
+    /// Why some live data could not be uploaded. `packs` may be committed even so, but cursor `W`
+    /// must not advance (`INV-5`).
+    pub incomplete: Option<Error>,
+}
+
 /// Host storage for file contents, keyed by inode id.
 ///
 /// `Corrupt` and `InvalidArgument` do not set the sticky failed flag; every other error from a
@@ -253,8 +263,8 @@ pub trait DataStore: Send + Sync {
     ///
     /// `Unavailable` if the remote tier is offline or suffers a transient failure (does not trip
     /// the local sticky failure latch); `Corrupt` if remote verification fails.
-    fn drain_remote(&self) -> Result<Vec<RemotePackMeta>> {
-        Ok(Vec::new())
+    fn drain_remote(&self) -> Result<RemoteDrain> {
+        Ok(RemoteDrain::default())
     }
 
     /// Applies GC/compaction updates to the in-memory remote catalog strictly AFTER

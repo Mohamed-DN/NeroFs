@@ -20,10 +20,11 @@ use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{PREFIX_MANIFEST, parse_manifest_key};
 use nerofs_metadata::snapshot::HoldMode;
 use nerofs_storage::object::gc::{GcCandidate, GcHolds, GcPolicy, GcReport, PurgeReport};
+use nerofs_storage::object::remote_tier::MAX_PACK_CHUNKS;
 
 use super::{Vfs, poisoned};
 use crate::data::DataStore;
-use crate::record::{Record, RemoteGc};
+use crate::record::{MAX_REMOTE_GC_REMOVED, Record, RemoteGc};
 
 impl<E, D, S> Vfs<E, D, S>
 where
@@ -87,6 +88,7 @@ where
         // Phase 1: Copy-before-delete compaction of fragmented non-pinned local packs.
         let summaries = self.inner.data.local_pack_summaries()?;
         let mut compacted_sources = Vec::new();
+        let mut compacted_chunks = 0usize;
         for s in &summaries {
             if pinned_packs.contains(&s.pack_id) || s.byte_len == 0 {
                 continue;
@@ -104,7 +106,12 @@ where
             }
             let dead_bytes = s.byte_len.saturating_sub(live_bytes);
             let dead_pct = dead_bytes.saturating_mul(100) / s.byte_len;
-            if dead_pct >= u64::from(policy.compaction_dead_ratio_pct) {
+            // The rest waits for the next pass, or the new pack's catalog entry could outgrow a record.
+            if dead_pct >= u64::from(policy.compaction_dead_ratio_pct)
+                && compacted_chunks + live_count <= MAX_PACK_CHUNKS
+                && compacted_sources.len() < MAX_REMOTE_GC_REMOVED
+            {
+                compacted_chunks += live_count;
                 compacted_sources.push(s.pack_id);
             }
         }
@@ -117,8 +124,19 @@ where
             report.compacted_packs_created = 1;
             let mut old_remote_ids: Vec<u64> = Vec::new();
             if let Some(ref rb) = remote {
+                // An equal pack id does not prove equal contents: retire a remote pack only if every
+                // live chunk it holds was in the compacted sources, and so is in the new pack (INV-7).
+                let copied: BTreeSet<_> = summaries
+                    .iter()
+                    .filter(|s| compacted.source_pack_ids.contains(&s.pack_id))
+                    .flat_map(|s| s.chunks.iter().map(|&(addr, _)| addr))
+                    .collect();
                 for &pid in &compacted.source_pack_ids {
-                    if rb.catalog().contains_pack(pid)? {
+                    if let Some(p) = rb.catalog().get_pack(pid)?
+                        && p.chunks
+                            .iter()
+                            .all(|(addr, _, _)| copied.contains(addr) || !mark_set.contains(addr))
+                    {
                         old_remote_ids.push(pid);
                     }
                 }
@@ -127,7 +145,17 @@ where
                 if !old_remote_ids.is_empty() {
                     // INV-5 / INV-7: upload + verify replacement pack BEFORE committing RemoteGc,
                     // and commit RemoteGc + checkpoint BEFORE deleting superseded remote packs.
-                    let new_meta = self.inner.data.upload_remote_pack(compacted.new_pack_id)?;
+                    let new_meta = match self.inner.data.upload_remote_pack(compacted.new_pack_id) {
+                        Ok(meta) => meta,
+                        Err(e) => {
+                            // The sources stay, so the copy must go: every pass of an outage would
+                            // otherwise leave one more behind until the tier is full.
+                            self.inner
+                                .data
+                                .remove_local_packs(&[compacted.new_pack_id])?;
+                            return Err(e);
+                        }
+                    };
                     self.commit_remote_gc(
                         &mut_guard,
                         RemoteGc {
@@ -284,6 +312,8 @@ where
             }
             remote_sweep_ids.sort_unstable();
             remote_sweep_ids.dedup();
+            // The rest stays observed as dead and goes in the next pass.
+            remote_sweep_ids.truncate(MAX_REMOTE_GC_REMOVED);
             if !remote_sweep_ids.is_empty() {
                 // INV-7: commit Record::RemoteGc + checkpoint BEFORE deleting remote objects.
                 self.commit_remote_gc(
