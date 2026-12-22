@@ -27,6 +27,7 @@ use super::overlay::{
     DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_casefold_entry,
     get_dirent, get_inode, seal_casefold_name,
 };
+use super::recovery::decode_remote_pack_row;
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
@@ -161,6 +162,23 @@ fn is_casefold_active<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Resu
     Ok(ProfileRecord::decode(&plain)?.profile.uses_casefold())
 }
 
+/// The catalog row at `key`. A damaged one counts as absent: the record that names the same pack
+/// replaces it, which is how it is repaired (WP-2.5b §4.1).
+fn existing_remote_pack<R: ReadTxn>(
+    r: &R,
+    key: &[u8],
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<RemotePackMeta>> {
+    let Some(raw) = r.get(key)? else {
+        return Ok(None);
+    };
+    match decode_remote_pack_row(key, &raw, crypto) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == ErrorKind::Corrupt => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Checks the state-dependent preconditions of `rec` against the state before it (R-1.5-12).
 ///
 /// # Errors
@@ -236,13 +254,7 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
             )?;
             for p in &rc.packs {
                 let key = remote_pack_key(p.pack_id);
-                if let Some(existing_raw) = r.get(&key)? {
-                    let plain = if let Some(c) = crypto {
-                        open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &existing_raw)?
-                    } else {
-                        existing_raw
-                    };
-                    let existing = RemotePackMeta::decode(&plain)?;
+                if let Some(existing) = existing_remote_pack(r, &key, crypto)? {
                     require(
                         existing.pack_hash == p.pack_hash
                             && existing.pack_len == p.pack_len
@@ -260,13 +272,7 @@ pub(crate) fn check_preconditions<R: ReadTxn>(
             )?;
             for p in &gc.added_packs {
                 let key = remote_pack_key(p.pack_id);
-                if let Some(existing_raw) = r.get(&key)? {
-                    let plain = if let Some(c) = crypto {
-                        open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &existing_raw)?
-                    } else {
-                        existing_raw
-                    };
-                    let existing = RemotePackMeta::decode(&plain)?;
+                if let Some(existing) = existing_remote_pack(r, &key, crypto)? {
                     require(
                         existing.pack_hash == p.pack_hash
                             && existing.pack_len == p.pack_len

@@ -90,6 +90,13 @@ fn log_recovery(report: &RecoveryReport, applied: Lsn, journal_last: Lsn) {
              records in the cut part that were acknowledged local-durable are lost"
         );
     }
+    for name in &report.retired_damaged {
+        tracing::error!(
+            segment = name.as_str(),
+            "journal recovery removed a segment that is damaged or older than a damaged one; \
+             the last checkpoint already holds everything in it"
+        );
+    }
     if let Some(name) = &report.removed_segment {
         tracing::warn!(
             segment = name.as_str(),
@@ -285,6 +292,30 @@ fn rebuild_casefold_kvs<R: ReadTxn>(
     Ok(out)
 }
 
+/// Decodes one row of the remote catalog and checks it against its key.
+pub(super) fn decode_remote_pack_row(
+    key: &[u8],
+    value: &[u8],
+    crypto: Option<&DatasetCrypto>,
+) -> Result<RemotePackMeta> {
+    let meta = if let Some(c) = crypto {
+        RemotePackMeta::decode(&open_meta_value(
+            c.dataset_subkeys(),
+            c.dataset_id(),
+            key,
+            value,
+        )?)?
+    } else {
+        RemotePackMeta::decode(value)?
+    };
+    if meta.pack_id != parse_remote_pack_key(key)? {
+        return Err(corrupt(
+            "remote pack metadata pack_id disagrees with catalog key",
+        ));
+    }
+    Ok(meta)
+}
+
 fn load_remote_packs_from_engine<E: MetadataEngine, S: DataStore>(
     engine: &E,
     data: &S,
@@ -299,22 +330,23 @@ fn load_remote_packs_from_engine<E: MetadataEngine, S: DataStore>(
         usize::MAX,
     )?;
     let mut packs = Vec::with_capacity(rows.len());
+    let mut damaged = BTreeSet::new();
+    let contained = data.scrub_data().is_some_and(|d| d.is_degraded_open());
     for (k, v) in rows {
-        let pack_id = parse_remote_pack_key(&k)?;
-        let plain = if let Some(c) = crypto {
-            open_meta_value(c.dataset_subkeys(), c.dataset_id(), &k, &v)?
-        } else {
-            v
-        };
-        let meta = RemotePackMeta::decode(&plain)?;
-        if meta.pack_id != pack_id {
-            return Err(corrupt(
-                "remote pack metadata pack_id disagrees with catalog key",
-            ));
+        match decode_remote_pack_row(&k, &v, crypto) {
+            Ok(meta) => packs.push(meta),
+            // Only this pack is out of reach (WP-2.5b §5.4). A newer format is no damage.
+            Err(e) if e.kind() == ErrorKind::Corrupt && contained => {
+                let pack_id = parse_remote_pack_key(&k)?;
+                tracing::error!(pack_id, error = %e, "a remote catalog row is damaged");
+                damaged.insert(pack_id);
+            }
+            Err(e) => return Err(e),
         }
-        packs.push(meta);
     }
-    data.load_remote_packs(packs)
+    data.load_remote_packs(packs)?;
+    data.scrub_data()
+        .map_or(Ok(()), |d| d.set_damaged_catalog_rows(damaged))
 }
 
 /// What pass 1 learns before anything is written.
@@ -713,10 +745,15 @@ where
             .map(|f| f.default_domain)
             .or_else(|| crypto.as_ref().map(|c| c.default_domain()))
             .unwrap_or_else(|| DomainId::from_bytes([0u8; 16]));
-        let (mut journal, report) =
-            Journal::open(journal_dir, dataset, options.journal, start.applied)?;
-        log_recovery(&report, start.applied, journal.last_lsn());
         let replay_floor = start.checkpoint.min(start.carved);
+        let (mut journal, report) = Journal::open_covered(
+            journal_dir,
+            dataset,
+            options.journal,
+            start.applied,
+            replay_floor,
+        )?;
+        log_recovery(&report, start.applied, journal.last_lsn());
         if next(replay_floor) < journal.first_lsn() {
             return Err(corrupt(format!(
                 "journal starts at {} but replay must start at {}",

@@ -73,6 +73,8 @@ use nerofs_storage::object::gc::GcHolds;
 use nerofs_storage::object::remote_tier::RemoteBridge;
 use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary};
 
+use crate::data_scrub::ScrubData;
+
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
 
@@ -266,9 +268,15 @@ pub trait DataStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Lock poison errors.
+    /// `Corrupt` while a manifest or a remote catalog row cannot be decoded, because what it refers
+    /// to would look dead (WP-2.5b rule 8); lock poison errors.
     fn live_chunk_addresses(&self) -> Result<BTreeSet<ChunkAddress>> {
         Ok(BTreeSet::new())
+    }
+
+    /// Scrub and repair, or `None` for a store that keeps no checksums to compare (WP-2.5b).
+    fn scrub_data(&self) -> Option<&dyn ScrubData> {
+        None
     }
 
     /// Returns sealed local pack summaries for GC mark-and-sweep and compaction (`WP-2.2b`).

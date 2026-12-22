@@ -537,6 +537,14 @@ where
         if !matches!(record, Record::Write { .. }) {
             self.with_view(|v| check_preconditions(v, &record, next, crypto))?;
         }
+        // The same for an edit of a file whose manifest is lost: only its removal can be applied.
+        if let Some(chunks) = self.inner.data.scrub_data() {
+            for op in data_ops(&record) {
+                if !matches!(op, DataOp::Create(..) | DataOp::Remove(_)) {
+                    chunks.check_edit(op.id())?;
+                }
+            }
+        }
         let (kind, payload) = record::encode(&record, next, crypto)?;
         let lsn = match self
             .inner

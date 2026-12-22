@@ -23,6 +23,7 @@
 //!   ranges always return `ErrorKind::Corrupt` (never silent zero-fill).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nerofs_core::crypto::{
@@ -32,8 +33,7 @@ use nerofs_core::id::{DatasetId, DomainId, Generation, InodeId, KeyEpoch};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{
-    RemoteChunkSpan, RemotePackMeta, manifest_key, open_meta_value, parse_manifest_key,
-    seal_meta_value,
+    RemoteChunkSpan, RemotePackMeta, manifest_key, parse_manifest_key, seal_meta_value,
 };
 use nerofs_storage::object::cdc::{ChunkPolicy, FastCdc};
 use nerofs_storage::object::gc::{CarveHoldGuard, GcHolds};
@@ -44,6 +44,9 @@ use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary, LocalTi
 
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataSpace, DataStore, MAX_IO, RemoteDrain};
+use crate::data_scrub::{ScrubData, Unreadable};
+
+mod scrub;
 
 /// Default maximum logical file size for the object plane (16 TiB, matching ext4).
 pub const DEFAULT_OBJECT_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024 * 1024;
@@ -81,6 +84,8 @@ struct State {
     manifest_updates: BTreeMap<InodeId, Option<Vec<u8>>>,
     /// Approximate bytes held in `staged` (checked against `tier.capacity_bytes()`).
     staged_bytes: u64,
+    /// Manifests and catalog rows that could not be decoded.
+    unreadable: Unreadable,
     /// Sticky failure flag (`INV-2`).
     failed: bool,
 }
@@ -113,6 +118,8 @@ pub struct ObjectData<B: PackBackend> {
     remote: Option<Arc<RemoteBridge>>,
     holds: Arc<GcHolds>,
     state: Mutex<State>,
+    /// Whether some manifest is unknown, readable without the lock.
+    any_unreadable: AtomicBool,
 }
 
 impl<B: PackBackend> ObjectData<B> {
@@ -134,6 +141,7 @@ impl<B: PackBackend> ObjectData<B> {
             remote: None,
             holds: Arc::new(GcHolds::new()),
             state: Mutex::new(State::default()),
+            any_unreadable: AtomicBool::new(false),
         }
     }
 
@@ -245,6 +253,13 @@ impl<B: PackBackend> ObjectData<B> {
             return false;
         }
         st.staged.contains_key(&id) || st.committed.contains_key(&id)
+    }
+
+    /// Whether nothing but a damaged manifest says what the file holds.
+    fn is_unknown(st: &State, id: InodeId) -> bool {
+        !st.removed.contains(&id)
+            && !st.staged.contains_key(&id)
+            && st.unreadable.manifests.contains(&id)
     }
 
     fn ensure_live(st: &mut State, id: InodeId, mode: ApplyMode) -> Result<()> {
@@ -794,6 +809,15 @@ impl<B: PackBackend> ObjectData<B> {
         }
     }
 
+    /// The catalog rows of these packs were just written or deleted.
+    fn forget_damaged_rows(&self, pack_ids: &[u64]) -> Result<()> {
+        let mut st = self.lock()?;
+        for id in pack_ids {
+            st.unreadable.catalog_rows.remove(id);
+        }
+        Ok(())
+    }
+
     fn encode_manifest_for_kv(&self, ino: InodeId, manifest: &Manifest) -> Result<Vec<u8>> {
         let plain = manifest.encode();
         if let Some(c) = &self.crypto {
@@ -819,22 +843,22 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     fn load_manifests(&self, manifests: Vec<(InodeId, Vec<u8>)>) -> Result<()> {
         let mut st = self.lock()?;
         st.committed.clear();
+        st.unreadable.manifests.clear();
         for (ino, raw) in manifests {
-            let plain = if let Some(c) = &self.crypto {
-                let kv_key = manifest_key(ino, 0);
-                open_meta_value(c.dataset_subkeys(), c.dataset_id(), &kv_key, &raw)?
-            } else {
-                raw
-            };
-            let m = Manifest::decode(&plain)?;
-            if m.inode != ino {
-                return Err(Error::new(
-                    ErrorKind::Corrupt,
-                    "manifest inode id disagrees with metadata key",
-                ));
+            match self.decode_manifest(ino, &raw) {
+                Ok(m) => {
+                    st.committed.insert(ino, m);
+                }
+                // Damage in one manifest keeps one file unreadable, not the dataset closed (WP-2.5b
+                // §5.4). A newer format is no damage and still refuses the open.
+                Err(e) if e.kind() == ErrorKind::Corrupt && self.tier.is_degraded() => {
+                    tracing::error!(inode = ino.get(), error = %e, "a chunk manifest is damaged");
+                    st.unreadable.manifests.insert(ino);
+                }
+                Err(e) => return Err(e),
             }
-            st.committed.insert(ino, m);
         }
+        self.publish_unreadable(&st);
         Ok(())
     }
 
@@ -883,6 +907,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let Some(remote) = &self.remote else {
             return Ok(());
         };
+        let ids: Vec<u64> = packs.iter().map(|p| p.pack_id).collect();
         let converted = packs
             .into_iter()
             .map(|p| DrainedPack {
@@ -897,6 +922,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                     .collect(),
             })
             .collect();
+        self.forget_damaged_rows(&ids)?;
         remote.commit_catalog(converted)
     }
 
@@ -909,7 +935,13 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         };
         let pinned: BTreeSet<u64> = self.tier.pack_ids()?.into_iter().collect();
         let _guard = self.holds.pin_drain_packs(pinned);
-        let live = self.live_chunk_addresses()?;
+        // Draining deletes nothing, so what is known can be uploaded; `W` stays where it is while
+        // something is unreadable.
+        let (live, known) = {
+            let st = self.lock()?;
+            let live = st.chunk_uses().map(|u| u.address).collect();
+            (live, st.check_references_known())
+        };
         let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id, &live)?;
         let lost = (!drained.blocked.is_empty()).then(|| {
             Error::new(
@@ -922,7 +954,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         });
         Ok(RemoteDrain {
             packs: drained.packs.into_iter().map(drained_to_meta).collect(),
-            incomplete: drained.interrupted.or(lost),
+            incomplete: drained.interrupted.or(lost).or(known.err()),
         })
     }
 
@@ -934,6 +966,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let Some(remote) = &self.remote else {
             return Ok(());
         };
+        let mut ids: Vec<u64> = added.iter().map(|p| p.pack_id).collect();
+        ids.extend_from_slice(&removed_pack_ids);
+        self.forget_damaged_rows(&ids)?;
         let converted = added.into_iter().map(meta_to_drained).collect();
         remote.catalog().apply_gc(converted, &removed_pack_ids)
     }
@@ -944,15 +979,12 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn live_chunk_addresses(&self) -> Result<BTreeSet<nerofs_core::id::ChunkAddress>> {
         let st = self.lock()?;
-        let mut live = BTreeSet::new();
-        for m in st.committed.values() {
-            for ext in &m.extents {
-                if let Some(ChunkRef { address, .. }) = ext.chunk_ref() {
-                    live.insert(address);
-                }
-            }
-        }
-        Ok(live)
+        st.check_references_known()?;
+        Ok(st.chunk_uses().map(|u| u.address).collect())
+    }
+
+    fn scrub_data(&self) -> Option<&dyn ScrubData> {
+        Some(self)
     }
 
     fn local_pack_summaries(&self) -> Result<Vec<LocalPackSummary>> {
@@ -1014,6 +1046,8 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         st.removed.clear();
         st.manifest_updates.clear();
         st.staged_bytes = 0;
+        st.unreadable = Unreadable::default();
+        self.publish_unreadable(&st);
         Ok(res)
     }
 
@@ -1040,6 +1074,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     fn allocated_ranges(&self, id: InodeId) -> Result<Vec<(u64, u64)>> {
         let (base_opt, edits) = {
             let st = self.lock()?;
+            if Self::is_unknown(&st, id) {
+                return Err(Self::unknown_manifest());
+            }
             if !Self::is_live(&st, id) {
                 return Err(Error::new(ErrorKind::NotFound, "object inode not found"));
             }
@@ -1206,7 +1243,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     fn remove(&self, id: InodeId, mode: ApplyMode) -> Result<()> {
         let mut st = self.lock()?;
         Self::writable(&st)?;
-        if !Self::is_live(&st, id) {
+        if !Self::is_live(&st, id) && !Self::is_unknown(&st, id) {
             return match mode {
                 ApplyMode::Steady => Err(Error::new(
                     ErrorKind::Corrupt,
@@ -1240,6 +1277,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         }
         let (base_opt, edits) = {
             let st = self.lock()?;
+            if Self::is_unknown(&st, id) {
+                return Err(Self::unknown_manifest());
+            }
             if !Self::is_live(&st, id) {
                 return Err(Error::new(ErrorKind::NotFound, "object inode not found"));
             }
@@ -1351,6 +1391,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn size(&self, id: InodeId) -> Result<Option<u64>> {
         let st = self.lock()?;
+        if Self::is_unknown(&st, id) {
+            return Err(Self::unknown_manifest());
+        }
         Ok(Self::logical_size(&st, id))
     }
 
@@ -1449,14 +1492,19 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         for ino in removed_inodes {
             st.committed.remove(&ino);
             st.removed.remove(&ino);
+            st.unreadable.manifests.remove(&ino);
+            st.unreadable.stored_manifests.remove(&ino);
             st.manifest_updates.insert(ino, None);
         }
         for (ino, m, encoded) in new_manifests {
             st.committed.insert(ino, m);
+            st.unreadable.manifests.remove(&ino);
+            st.unreadable.stored_manifests.remove(&ino);
             st.manifest_updates.insert(ino, Some(encoded));
         }
         st.staged.clear();
         st.staged_bytes = 0;
+        self.publish_unreadable(&st);
         Ok(())
     }
 
