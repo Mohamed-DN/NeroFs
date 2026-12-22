@@ -5,10 +5,12 @@
 //! Black-box tests of `nerofs-server serve`: default configuration, signals, refusals
 //! (WP-MB1 acceptance criteria 3 and 7, ADR-0008 test 3).
 
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use tempfile::NamedTempFile;
@@ -97,40 +99,65 @@ impl Serving {
     }
 }
 
-/// Listening TCP sockets owned by `pid` (Linux: match socket inodes of the fd table against
-/// `/proc/net/tcp{,6}` entries in state LISTEN, `0A`).
+/// Held by every test that opens a TCP listener, so that [`NewListeners`] sees one test at a time.
+static LISTENERS: Mutex<()> = Mutex::new(());
+
+fn listeners_lock() -> MutexGuard<'static, ()> {
+    LISTENERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Counts the listening TCP sockets this user opened since `start`. The server does not let other
+/// processes read its descriptors, so its sockets are found in the system tables by comparison.
 #[cfg(target_os = "linux")]
-fn listening_sockets(pid: u32) -> io::Result<usize> {
-    let mut inodes = std::collections::HashSet::new();
-    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
-        // A descriptor closed by another thread between listing and reading is simply gone.
-        let Ok(target) = entry.and_then(|e| std::fs::read_link(e.path())) else {
-            continue;
-        };
-        if let Some(inode) = target
-            .to_string_lossy()
-            .strip_prefix("socket:[")
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            inodes.insert(inode.to_owned());
-        }
+struct NewListeners {
+    before: HashSet<String>,
+    _one_at_a_time: MutexGuard<'static, ()>,
+}
+
+#[cfg(target_os = "linux")]
+impl NewListeners {
+    fn start() -> io::Result<Self> {
+        let guard = listeners_lock();
+        Ok(Self {
+            before: Self::inodes()?,
+            _one_at_a_time: guard,
+        })
     }
-    let mut listening = 0;
-    for table in ["tcp", "tcp6"] {
-        let text = std::fs::read_to_string(format!("/proc/{pid}/net/{table}"))?;
-        for line in text.lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.get(3) == Some(&"0A") && cols.get(9).is_some_and(|i| inodes.contains(*i)) {
-                listening += 1;
+
+    fn count(&self) -> io::Result<usize> {
+        Ok(Self::inodes()?.difference(&self.before).count())
+    }
+
+    /// Inodes of this user's sockets in state LISTEN (`0A`).
+    fn inodes() -> io::Result<HashSet<String>> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata("/proc/self")?.uid().to_string();
+        let mut inodes = HashSet::new();
+        for table in ["tcp", "tcp6"] {
+            let text = match std::fs::read_to_string(format!("/proc/net/{table}")) {
+                Ok(text) => text,
+                // A kernel without IPv6 has no such sockets either.
+                Err(e) if table == "tcp6" && e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if let [_, _, _, "0A", _, _, _, owner, _, inode, ..] = cols[..]
+                    && owner == uid
+                {
+                    inodes.insert(inode.to_owned());
+                }
             }
         }
+        Ok(inodes)
     }
-    Ok(listening)
 }
 
 #[test]
 fn the_default_configuration_serves_nothing_and_exits_zero_on_sigterm() -> io::Result<()> {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/nerofs.example.toml");
+    #[cfg(target_os = "linux")]
+    let listeners = NewListeners::start()?;
     let mut s = spawn_serve(&example)?;
     let seen = s.wait_for("nerofs-server ready")?;
     assert!(
@@ -138,11 +165,7 @@ fn the_default_configuration_serves_nothing_and_exits_zero_on_sigterm() -> io::R
         "{seen:?}"
     );
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        listening_sockets(s.child.id())?,
-        0,
-        "the default config opened a socket"
-    );
+    assert_eq!(listeners.count()?, 0, "the default config opened a socket");
     s.signal("TERM")?;
     let rest = s.wait_for("nerofs-server stopped")?;
     assert!(
@@ -170,7 +193,7 @@ fn nfs_config(root: &Path) -> String {
         "config_version = 2\n\
          [[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"127.0.0.0/8\"]\n\
          [[dataset]]\nname = \"tank\"\njournal_dir = \"{r}/j\"\nmetadata_dir = \"{r}/m\"\ndata_dir = \"{r}/d\"\n\
-         [[export]]\nname = \"tank\"\ndataset = \"tank\"\nzones = [\"lan\"]\n\
+         [[export]]\nrequire_reserved_port = false\nname = \"tank\"\ndataset = \"tank\"\nzones = [\"lan\"]\n\
          [[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n\
          [[listener]]\nname = \"portmap\"\nprotocol = \"rpcbind\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n"
     )
@@ -181,10 +204,14 @@ fn nfs_listeners_open_the_datasets_and_close_them_on_sigterm() -> io::Result<()>
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir()?;
     let file = config_file(&nfs_config(dir.path()))?;
+    #[cfg(target_os = "linux")]
+    let listeners = NewListeners::start()?;
+    #[cfg(not(target_os = "linux"))]
+    let _one_at_a_time = listeners_lock();
     let mut s = spawn_serve(file.path())?;
     s.wait_for("nerofs-server ready")?;
     #[cfg(target_os = "linux")]
-    assert_eq!(listening_sockets(s.child.id())?, 2);
+    assert_eq!(listeners.count()?, 2);
     s.signal("TERM")?;
     s.wait_for("nerofs-server stopped")?;
     assert_eq!(s.wait_exit()?, Some(0));
@@ -210,6 +237,7 @@ fn nfs_listeners_open_the_datasets_and_close_them_on_sigterm() -> io::Result<()>
 #[test]
 fn a_handle_key_file_that_others_can_read_stops_startup() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    let _one_at_a_time = listeners_lock();
     let dir = tempfile::tempdir()?;
     let file = config_file(&nfs_config(dir.path()))?;
     let mut s = spawn_serve(file.path())?;
@@ -266,13 +294,45 @@ fn log_level_filters_messages() -> io::Result<()> {
     Ok(())
 }
 
-/// Positive control for `listening_sockets`: it must see a socket this test process listens on,
-/// or the "default config opens nothing" test could pass on a parsing bug.
+/// Positive control for [`NewListeners`]: it must see a socket this test process listens on, or the
+/// "default config opens nothing" test could pass on a parsing bug.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_listening_socket_counter_sees_a_real_listener() -> io::Result<()> {
+    let listeners = NewListeners::start()?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    assert!(listening_sockets(std::process::id())? >= 1);
+    assert_eq!(listeners.count()?, 1);
     drop(listener);
+    assert_eq!(listeners.count()?, 0);
+    Ok(())
+}
+
+/// The server is not dumpable: the kernel then hides its memory and descriptors from other processes
+/// of the same user. Root sees everything, so there is nothing to check as root.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_process_of_the_same_user_cannot_look_into_the_server() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata("/proc/self")?.uid() == 0 {
+        return Ok(());
+    }
+    let file = config_file("config_version = 2\n")?;
+    let mut s = spawn_serve(file.path())?;
+    s.wait_for("nerofs-server ready")?;
+    for path in ["fd", "mem"] {
+        let path = format!("/proc/{}/{path}", s.child.id());
+        let e = if path.ends_with("fd") {
+            std::fs::read_dir(&path).map(drop)
+        } else {
+            std::fs::File::open(&path).map(drop)
+        };
+        assert_eq!(
+            e.map_err(|e| e.kind()),
+            Err(io::ErrorKind::PermissionDenied),
+            "{path}"
+        );
+    }
+    s.signal("TERM")?;
+    assert_eq!(s.wait_exit()?, Some(0));
     Ok(())
 }

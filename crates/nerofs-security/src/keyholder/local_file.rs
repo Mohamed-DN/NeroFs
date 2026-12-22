@@ -10,7 +10,7 @@
 //! Erase receipts using this holder are therefore capped at `KeysDeleted`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -30,6 +30,7 @@ const FILE_MAGIC: [u8; 4] = *b"NFKH";
 const FILE_VERSION: u16 = 1;
 const FILE_NAME: &str = "weks.sealed";
 const TMP_NAME: &str = "weks.sealed.tmp";
+const LOCK_NAME: &str = "weks.lock";
 
 const STAMP_SUPPORT: FormatSupport = FormatSupport {
     min_version: FILE_VERSION,
@@ -38,12 +39,19 @@ const STAMP_SUPPORT: FormatSupport = FormatSupport {
     known_incompat: 0,
 };
 
+/// Largest key file that is read, and therefore the largest that is written.
+const MAX_KEY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// File-backed key holder sealing all `WEK_n` entries under a root `KEK`.
+///
+/// Every change rewrites the whole file from memory, so an open holder locks its directory: a second
+/// instance could drop keys that the first one created, or bring destroyed ones back.
 #[derive(Debug)]
 pub struct LocalSealedKeyHolder {
     dir: PathBuf,
     kek: SecretKey,
     state: Mutex<BTreeMap<(DatasetId, WekEpoch), Wek>>,
+    _lock: File,
 }
 
 impl LocalSealedKeyHolder {
@@ -56,10 +64,12 @@ impl LocalSealedKeyHolder {
     ///
     /// Returns [`ErrorKind::PermissionDenied`] on unsafe directory permissions/owner,
     /// [`ErrorKind::UnsupportedFormat`] on unknown file version, [`ErrorKind::Corrupt`] on
-    /// authentication failure, or [`ErrorKind::Io`] on filesystem error.
+    /// authentication failure, [`ErrorKind::Unavailable`] if another instance has it open, or
+    /// [`ErrorKind::Io`] on filesystem error.
     pub fn open(dir: impl Into<PathBuf>, kek: SecretKey) -> Result<Self> {
         let dir = dir.into();
         check_private_dir(&dir)?;
+        let lock = lock_private_dir(&dir, LOCK_NAME)?;
         let path = dir.join(FILE_NAME);
         let state = match fs::symlink_metadata(&path) {
             Ok(_) => {
@@ -73,6 +83,7 @@ impl LocalSealedKeyHolder {
             dir,
             kek,
             state: Mutex::new(state),
+            _lock: lock,
         })
     }
 
@@ -115,6 +126,14 @@ impl KeyHolder for LocalSealedKeyHolder {
             return Err(e);
         }
         Ok(())
+    }
+
+    fn wek_exists(&self, dataset_id: DatasetId, epoch: WekEpoch) -> Result<bool> {
+        let map = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "local key holder lock poisoned"))?;
+        Ok(map.contains_key(&(dataset_id, epoch)))
     }
 
     fn wrap(
@@ -372,7 +391,6 @@ pub(crate) fn read_regular_private(path: &Path) -> Result<Vec<u8>> {
             format!("key file {} must be private to uid {euid}", path.display()),
         ));
     }
-    const MAX_KEY_FILE_BYTES: u64 = 16 * 1024 * 1024;
     if meta.len() > MAX_KEY_FILE_BYTES {
         return Err(Error::new(
             ErrorKind::Corrupt,
@@ -395,12 +413,45 @@ pub(crate) fn read_regular_private(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).map_err(Error::from)
 }
 
+/// Takes an exclusive lock on `dir` through the file `lock_name`, held until the result is dropped.
+///
+/// The lock file stays behind: removing it would let two owners lock different files.
+pub(crate) fn lock_private_dir(dir: &Path, lock_name: &str) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+    }
+    let file = opts.open(dir.join(lock_name))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::new(
+            ErrorKind::Unavailable,
+            format!("key directory {} is already in use", dir.display()),
+        )),
+        Err(TryLockError::Error(e)) => Err(Error::from(e)),
+    }
+}
+
 pub(crate) fn atomic_write_private(
     dir: &Path,
     file_name: &str,
     tmp_name: &str,
     bytes: &[u8],
 ) -> Result<()> {
+    if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "key file would exceed the size that can be read back",
+        ));
+    }
     let tmp_path = dir.join(tmp_name);
     let final_path = dir.join(file_name);
     let _ = fs::remove_file(&tmp_path);
@@ -420,21 +471,46 @@ pub(crate) fn atomic_write_private(
     sync_dir(dir)
 }
 
-#[cfg(target_os = "linux")]
-fn sync_dir(dir: &Path) -> Result<()> {
-    let fd = rustix::fs::open(
-        dir,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(|e| Error::new(ErrorKind::Io, format!("open dir for fsync failed: {e}")))?;
-    let f = File::from(fd);
-    f.sync_all().map_err(Error::from)
+/// Makes the names in `dir` durable. On systems other than Unix a directory cannot be synced this way,
+/// and the call does nothing.
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    fault::check_dir_sync()?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn sync_dir(_dir: &Path) -> Result<()> {
-    Ok(())
+/// Injects a failure of a directory sync, after the rename that it should make durable.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+
+    use nerofs_core::{Error, ErrorKind, Result};
+
+    thread_local! {
+        static SYNCS_UNTIL_FAILURE: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Lets `ok` directory syncs of this thread succeed and fails the next one.
+    pub(crate) fn fail_dir_sync_after(ok: u32) {
+        SYNCS_UNTIL_FAILURE.set(Some(ok));
+    }
+
+    pub(super) fn check_dir_sync() -> Result<()> {
+        match SYNCS_UNTIL_FAILURE.get() {
+            Some(0) => {
+                SYNCS_UNTIL_FAILURE.set(None);
+                Err(Error::new(ErrorKind::Io, "injected directory sync failure"))
+            }
+            left => {
+                SYNCS_UNTIL_FAILURE.set(left.map(|n| n - 1));
+                Ok(())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -450,6 +526,21 @@ mod tests {
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn a_holder_has_one_owner_at_a_time() {
+        let dir = private_tempdir();
+        let kek = || SecretKey::from_bytes([0x11; 32]);
+        let first = LocalSealedKeyHolder::open(dir.path(), kek()).unwrap();
+        assert_eq!(
+            LocalSealedKeyHolder::open(dir.path(), kek())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unavailable
+        );
+        drop(first);
+        assert!(LocalSealedKeyHolder::open(dir.path(), kek()).is_ok());
     }
 
     #[test]

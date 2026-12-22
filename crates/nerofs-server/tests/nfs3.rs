@@ -86,10 +86,10 @@ fn config_text(root: &Path) -> String {
          [[zone]]\nname = \"lab\"\ntrusted = true\ncidrs = [\"127.0.0.3/32\"]\n\
          [[dataset]]\nname = \"tank\"\njournal_dir = \"{r}/j\"\nmetadata_dir = \"{r}/m\"\ndata_dir = \"{r}/d\"\n\
          [[dataset]]\nname = \"scratch\"\njournal_dir = \"{r}/j2\"\nmetadata_dir = \"{r}/m2\"\ndata_dir = \"{r}/d2\"\n\
-         [[export]]\nname = \"proj\"\ndataset = \"tank\"\npath = \"/proj\"\nzones = [\"lan\"]\n\
-         [[export]]\nname = \"other\"\ndataset = \"tank\"\npath = \"/other\"\nzones = [\"lan\"]\n\
-         [[export]]\nname = \"two\"\ndataset = \"scratch\"\npath = \"/\"\nzones = [\"lan\"]\n\
-         [[export]]\nname = \"labonly\"\ndataset = \"tank\"\npath = \"/proj\"\nzones = [\"lab\"]\n\
+         [[export]]\nrequire_reserved_port = false\nname = \"proj\"\ndataset = \"tank\"\npath = \"/proj\"\nzones = [\"lan\"]\n\
+         [[export]]\nrequire_reserved_port = false\nname = \"other\"\ndataset = \"tank\"\npath = \"/other\"\nzones = [\"lan\"]\n\
+         [[export]]\nrequire_reserved_port = false\nname = \"two\"\ndataset = \"scratch\"\npath = \"/\"\nzones = [\"lan\"]\n\
+         [[export]]\nrequire_reserved_port = false\nname = \"labonly\"\ndataset = \"tank\"\npath = \"/proj\"\nzones = [\"lab\"]\n\
          [[listener]]\nname = \"nfs-lan\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n\
          [[listener]]\nname = \"nfs-lab\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lab\"]\n"
     )
@@ -822,6 +822,258 @@ async fn lookup_dotdot_stops_at_the_export_root() {
     running.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn dotdot_from_a_directory_that_left_the_export_is_stale() {
+    let (_dir, config) = tempconfig();
+    let running = start(&config).await;
+    let mut c = lan(&running, 1000).await;
+    let root = c.mount("proj").await;
+    let sub = c.mkdir(&root, "sub", 0o755).await.1.unwrap();
+    let deep = c.mkdir(&sub, "deep", 0o755).await.1.unwrap();
+    // Moved out of /proj on the server, as another export of the dataset could do.
+    let tank = running.stack.dataset("tank").unwrap().vfs().clone();
+    let admin = Principal::root();
+    let ino = |name: &[u8]| tank.lookup(&admin, InodeId::ROOT, name).unwrap().ino;
+    let (proj, other) = (ino(b"proj"), ino(b"other"));
+    tank.rename(&admin, proj, b"sub", other, b"sub").unwrap();
+    drop(tank);
+    for dir in [&sub, &deep] {
+        assert_eq!(c.lookup(dir, "..").await.0, STALE);
+        let mut w = XdrWriter::new();
+        w.opaque(dir).u64(0).fixed_opaque(&[0; 8]).u32(4096);
+        assert_eq!(c.nfs(READDIR, &finish(w)).await.0, STALE);
+    }
+    // The handle of a file is not stale: it is just no directory.
+    let file = c.create(&root, "file", 0o644).await.1.unwrap();
+    const NOTDIR: u32 = 20;
+    assert_eq!(c.lookup(&file, "..").await.0, NOTDIR);
+    drop(c);
+    running.stop().await;
+}
+
+/// The entries of one READDIRPLUS page: name, whether it has attributes, whether it has a handle.
+async fn plus_entries(c: &mut Client, dir: &[u8]) -> Vec<(String, bool, bool)> {
+    let mut w = XdrWriter::new();
+    w.opaque(dir)
+        .u64(0)
+        .fixed_opaque(&[0; 8])
+        .u32(4096)
+        .u32(8192);
+    let (st, rest) = c.nfs(READDIRPLUS, &finish(w)).await;
+    assert_eq!(st, OK);
+    let mut r = XdrReader::new(&rest);
+    post_op(&mut r);
+    r.fixed_opaque(8).unwrap();
+    let mut out = Vec::new();
+    while r.bool().unwrap() {
+        r.u64().unwrap();
+        let name = String::from_utf8(r.string(255).unwrap().to_vec()).unwrap();
+        r.u64().unwrap();
+        out.push((
+            name,
+            post_op(&mut r).is_some(),
+            post_op_fh(&mut r).is_some(),
+        ));
+    }
+    assert!(r.bool().unwrap(), "one page is enough");
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readdirplus_gives_no_more_than_lookup_would() {
+    let (_dir, config) = tempconfig();
+    let running = start(&config).await;
+    let mut owner = lan(&running, 1000).await;
+    let root = owner.mount("proj").await;
+    // Others may list the directory (r) but not enter it (no x).
+    let dir = owner.mkdir(&root, "d", 0o704).await.1.unwrap();
+    assert_eq!(owner.create(&dir, "f", 0o666).await.0, OK);
+    let mut other = connect("127.0.0.2", running.nfs_lan, 2000, 2000).await;
+    assert_ne!(other.lookup(&dir, "f").await.0, OK);
+    let entry = |name: &str, full| (name.to_owned(), full, full);
+    assert_eq!(
+        plus_entries(&mut other, &dir).await,
+        [entry(".", true), entry("..", false), entry("f", false)]
+    );
+    assert_eq!(
+        plus_entries(&mut owner, &dir).await,
+        [entry(".", true), entry("..", true), entry("f", true)]
+    );
+    drop((owner, other));
+    running.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_can_require_reserved_ports_and_squash_everyone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = config_text(dir.path());
+    // The default is to require one: the key is left out.
+    let strict = base.replace("require_reserved_port = false\n", "");
+    assert_ne!(strict, base);
+    let running = start(&Config::from_toml_bytes(strict.as_bytes()).unwrap()).await;
+    let mut c = lan(&running, 1000).await;
+    let mut w = XdrWriter::new();
+    w.string(b"/proj");
+    const MNT_ACCES: u32 = 13;
+    assert_eq!(c.call(MOUNT, 1, &finish(w)).await.0, MNT_ACCES);
+    drop(c);
+    running.stop().await;
+
+    // A handle from a mount does not help either once the export asks for reserved ports.
+    let running = start(&Config::from_toml_bytes(base.as_bytes()).unwrap()).await;
+    let mut c = lan(&running, 1000).await;
+    let root = c.mount("proj").await;
+    drop(c);
+    running.stop().await;
+    let running = start(&Config::from_toml_bytes(strict.as_bytes()).unwrap()).await;
+    let mut c = lan(&running, 1000).await;
+    const PERM: u32 = 1;
+    assert_eq!(c.getattr(&root).await.0, PERM);
+    drop(c);
+    running.stop().await;
+
+    let squash = base.replace("name = \"proj\"\n", "name = \"proj\"\nall_squash = true\n");
+    let running = start(&Config::from_toml_bytes(squash.as_bytes()).unwrap()).await;
+    let mut c = lan(&running, 1000).await;
+    let root = c.mount("proj").await;
+    let f = c.create(&root, "f", 0o600).await.1.unwrap();
+    let attr = c.getattr(&f).await.1.unwrap();
+    assert_eq!((attr.uid, attr.gid), (65534, 65534));
+    drop(c);
+    running.stop().await;
+}
+
+#[test]
+fn a_data_directory_serves_one_dataset_and_one_server() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = load(dir.path());
+    let stack = NfsStack::open(&config).expect("open");
+    // Another configuration with a new dataset that points at the data of the first.
+    let text = config_text(dir.path());
+    let shared = |t: &str| {
+        t.replace("/d2\"", "/d\"")
+            .replace("/j2\"", "/j9\"")
+            .replace("/m2\"", "/m9\"")
+    };
+    let only_scratch = shared(&text);
+    let start = only_scratch.find("[[dataset]]\nname = \"tank\"").unwrap();
+    let end = only_scratch
+        .find("[[dataset]]\nname = \"scratch\"")
+        .unwrap();
+    let mut one = only_scratch.clone();
+    one.replace_range(start..end, "");
+    let one = one.replace("dataset = \"tank\"", "dataset = \"scratch\"");
+    let one = Config::from_toml_bytes(one.as_bytes()).expect("config");
+    // While the first server runs, the lock refuses it whatever the files say.
+    let e = NfsStack::open(&one).unwrap_err().to_string();
+    assert!(e.contains("in use by another server process"), "{e}");
+    stack.close().expect("close");
+    let e = NfsStack::open(&one).unwrap_err().to_string();
+    assert!(e.contains("belongs to another dataset"), "{e}");
+    let reopen = || {
+        let stack = NfsStack::open(&config).expect("reopen");
+        stack.close().expect("close");
+    };
+    // The directory still opens for its own dataset.
+    reopen();
+    // A data directory from before the owner file: a new dataset does not take it, its own
+    // dataset does. The refused starts above left no metadata behind.
+    let owner = dir.path().join("d/.nerofs-dataset");
+    std::fs::remove_file(&owner).unwrap();
+    std::fs::remove_file(dir.path().join("m/data-dir-marked")).unwrap();
+    std::fs::create_dir_all(dir.path().join("d/ef")).unwrap();
+    let e = NfsStack::open(&one).unwrap_err().to_string();
+    assert!(e.contains("already holds data"), "{e}");
+    assert!(!owner.exists());
+    reopen();
+    assert!(owner.exists());
+}
+
+#[test]
+fn a_lost_dataset_id_does_not_change_the_owner_of_the_data() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = load(dir.path());
+    let open = || {
+        let stack = NfsStack::open(&config).expect("open");
+        stack.close().expect("close");
+    };
+    open();
+    let owner = dir.path().join("d/.nerofs-dataset");
+    let id = dir.path().join("m/dataset-id");
+    std::fs::remove_file(&owner).unwrap();
+    std::fs::remove_file(dir.path().join("m/data-dir-marked")).unwrap();
+    let saved = std::fs::read(&id).unwrap();
+    std::fs::remove_file(&id).unwrap();
+    NfsStack::open(&config).unwrap_err();
+    assert!(!owner.exists(), "a refused start must not claim the data");
+    // With the right identity back, the dataset opens again.
+    std::fs::write(&id, saved).unwrap();
+    open();
+    assert!(owner.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_without_its_metadata_and_metadata_without_its_data_are_refused() {
+    let (dir, config) = tempconfig();
+    let running = start(&config).await;
+    let mut c = lan(&running, 1000).await;
+    let root = c.mount("proj").await;
+    assert_eq!(c.create(&root, "f", 0o644).await.0, OK);
+    drop(c);
+    running.stop().await;
+    let at = |p: &str| dir.path().join(p);
+
+    // A dataset older than the owner file starts while its data disk is not mounted.
+    std::fs::remove_file(at("d/.nerofs-dataset")).unwrap();
+    std::fs::remove_file(at("m/data-dir-marked")).unwrap();
+    std::fs::rename(at("d"), at("away")).unwrap();
+    let e = NfsStack::open(&config).unwrap_err().to_string();
+    assert!(e.contains("is empty, but the dataset has files"), "{e}");
+    assert!(!at("d/.nerofs-dataset").exists() && !at("m/data-dir-marked").exists());
+    std::fs::remove_dir(at("d")).unwrap();
+    std::fs::rename(at("away"), at("d")).unwrap();
+    let stack = NfsStack::open(&config).expect("reopen");
+    stack.close().expect("close");
+
+    // The metadata is lost, but the identity of the dataset is not.
+    std::fs::remove_file(at("m/metadata.redb")).unwrap();
+    std::fs::remove_dir_all(at("j")).unwrap();
+    let e = NfsStack::open(&config).unwrap_err().to_string();
+    assert!(e.contains("already holds data"), "{e}");
+}
+
+#[test]
+fn an_empty_mount_point_is_refused_before_the_journal_is_replayed_into_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = load(dir.path());
+    let open = || NfsStack::open(&config);
+    open().expect("open").close().expect("close");
+    let (data, away) = (dir.path().join("d"), dir.path().join("away"));
+    std::fs::rename(&data, &away).unwrap();
+    let e = open().unwrap_err().to_string();
+    assert!(e.contains("is its disk mounted?"), "{e}");
+    let e = nerofs_server::check_datasets(&config).unwrap_err();
+    assert!(e.to_string().contains("is its disk mounted?"), "{e}");
+    let left: Vec<_> = std::fs::read_dir(&data).unwrap().collect();
+    assert!(left.is_empty(), "nothing was written: {left:?}");
+    std::fs::remove_dir(&data).unwrap();
+    std::fs::rename(&away, &data).unwrap();
+    open().expect("reopen").close().expect("close");
+}
+
+#[test]
+fn two_names_for_one_directory_are_refused_by_serve() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("alias")).unwrap();
+    let text = config_text(dir.path())
+        .replace("/d\"", "/real/x\"")
+        .replace("/d2\"", "/alias/x\"");
+    let config = Config::from_toml_bytes(text.as_bytes()).expect("config");
+    let e = NfsStack::open(&config).unwrap_err().to_string();
+    assert!(e.contains("resolves to the same path"), "{e}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Handles: forged, garbled and foreign ones are refused (R-MB2-11, R-MB2-20, R-MB2-33)
 // ---------------------------------------------------------------------------------------------
@@ -1454,6 +1706,7 @@ async fn journal_sync_failure_returns_rofs_and_keeps_reads_serving() {
         vec!["lan".to_owned()],
         SquashPolicy {
             root_squash: true,
+            all_squash: false,
             anon_uid: 65534,
             anon_gid: 65534,
         },

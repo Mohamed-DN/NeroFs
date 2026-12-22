@@ -255,7 +255,12 @@ pub struct Export {
     pub zones: Vec<String>,
     /// Identity mapping.
     pub policy: SquashPolicy,
+    /// Serve only callers whose source port is below 1024 ([`Export::with_reserved_port`]).
+    pub require_reserved_port: bool,
 }
+
+/// First port an unprivileged process may bind on common client systems.
+const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
 
 impl Export {
     /// An export; its id is derived from `name` with [`export_id`].
@@ -274,7 +279,24 @@ impl Export {
             components,
             zones,
             policy,
+            require_reserved_port: false,
         }
+    }
+
+    /// Sets whether callers must use a source port below 1024. On a multi-user client only the
+    /// system (normally the kernel's NFS client) can bind one, so an ordinary user there cannot
+    /// talk to the server directly and claim another user's id. It does not protect against
+    /// whoever controls the client machine.
+    #[must_use]
+    pub fn with_reserved_port(mut self, required: bool) -> Self {
+        self.require_reserved_port = required;
+        self
+    }
+
+    /// Whether the export serves a caller from this source port.
+    #[must_use]
+    pub const fn accepts_port(&self, port: u16) -> bool {
+        !self.require_reserved_port || port < FIRST_UNPRIVILEGED_PORT
     }
 }
 
@@ -298,6 +320,9 @@ pub enum HandleRejection {
     /// A genuine handle whose export is gone, hidden from the caller's zone, or no longer in the
     /// handle's dataset: `NFS3ERR_STALE`. The reason is for the audit log only.
     Stale(&'static str),
+    /// A genuine handle of a visible export that does not serve the caller's source port:
+    /// `NFS3ERR_PERM`.
+    Port,
 }
 
 /// Every export of the server and the handle keys of their datasets.
@@ -357,7 +382,7 @@ impl ExportTable {
                     ),
                 )
             })?;
-            exports.push(Export::new(
+            let export = Export::new(
                 c.name.clone(),
                 Arc::clone(dataset),
                 c.path
@@ -368,10 +393,12 @@ impl ExportTable {
                 c.zones.clone(),
                 SquashPolicy {
                     root_squash: c.root_squash,
+                    all_squash: c.all_squash,
                     anon_uid: c.anon_uid,
                     anon_gid: c.anon_gid,
                 },
-            ));
+            );
+            exports.push(export.with_reserved_port(c.require_reserved_port));
         }
         Self::new(exports, handles)
     }
@@ -428,14 +455,15 @@ impl ExportTable {
     ///
     /// # Errors
     ///
-    /// [`HandleRejection::Bad`] (`BADHANDLE`) or [`HandleRejection::Stale`] (`STALE`).
+    /// [`HandleRejection::Bad`] (`BADHANDLE`), [`HandleRejection::Stale`] (`STALE`) or
+    /// [`HandleRejection::Port`] (`PERM`).
     pub fn decode_handle(
         &self,
         ctx: &ConnContext,
         bytes: &[u8],
     ) -> std::result::Result<(FileHandle, &Export), HandleRejection> {
         let handle = self.handles.decode(bytes).map_err(HandleRejection::Bad)?;
-        let stale = |reason: &'static str| {
+        let refuse = |reason: &'static str, answer: HandleRejection| {
             if let Some(suppressed_before) = self.stale_log.allow() {
                 tracing::warn!(
                     target: "audit",
@@ -446,11 +474,12 @@ impl ExportTable {
                     decision = "deny",
                     reason,
                     suppressed_before,
-                    "stale file handle"
+                    "file handle refused"
                 );
             }
-            HandleRejection::Stale(reason)
+            answer
         };
+        let stale = |reason| refuse(reason, HandleRejection::Stale(reason));
         let Some(export) = self.exports.iter().find(|e| e.id == handle.export) else {
             return Err(stale("export_unknown"));
         };
@@ -459,6 +488,9 @@ impl ExportTable {
         }
         if export.dataset.id() != handle.dataset {
             return Err(stale("export_dataset_mismatch"));
+        }
+        if !export.accepts_port(ctx.peer.port()) {
+            return Err(refuse("unprivileged_source_port", HandleRejection::Port));
         }
         Ok((handle, export))
     }

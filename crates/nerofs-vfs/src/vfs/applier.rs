@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use nerofs_core::id::Lsn;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::MetadataEngine;
@@ -133,8 +134,23 @@ where
     }
 }
 
-/// Applies records until nothing more is applied (`force_sync` makes everything durable first),
-/// then runs the checkpoint cadence. Returns the number of records applied.
+/// LSN of the newest record waiting to be applied, or what is applied when none waits.
+///
+/// The loops below stop there: under steady writes there is always a newer record, and a loop that
+/// chased it would never return to serve a requested checkpoint or to stop.
+fn newest_pending<E, D, S>(inner: &Inner<E, D, S>, st: &ApplierState) -> Result<Lsn>
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
+    let ov = inner.overlay.read().map_err(|_| poisoned("overlay"))?;
+    Ok(ov.newest().map_or(st.applied, |p| p.lsn))
+}
+
+/// Applies the records that wait at the time of the call, as far as they are durable (`force_sync`
+/// makes them durable first), running the checkpoint cadence after every batch. Returns the number
+/// of records applied.
 ///
 /// # Errors
 ///
@@ -146,16 +162,17 @@ where
     S: DataStore,
 {
     let mut st = inner.lock_applier()?;
+    let target = newest_pending(inner, &st)?;
     let mut total = 0usize;
     loop {
         let n = step(inner, &mut st, force_sync)?;
-        if n == 0 {
-            break;
-        }
         total += n;
+        // After every batch: the journal cannot be retired before a checkpoint.
+        maybe_checkpoint(inner, &mut st);
+        if n == 0 || st.applied >= target {
+            return Ok(total);
+        }
     }
-    maybe_checkpoint(inner, &mut st);
-    Ok(total)
 }
 
 /// Applies what is durable (with `force_sync`: everything, after a journal sync) and runs a
@@ -171,7 +188,8 @@ where
     S: DataStore,
 {
     let mut st = inner.lock_applier()?;
-    while step(inner, &mut st, force_sync)? > 0 {}
+    let target = newest_pending(inner, &st)?;
+    while step(inner, &mut st, force_sync)? > 0 && st.applied < target {}
     checkpoint(inner, &mut st)
 }
 

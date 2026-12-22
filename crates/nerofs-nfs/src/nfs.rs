@@ -230,6 +230,31 @@ fn export_root(ds: &dyn Dataset, components: &[String]) -> Result<NodeRef> {
     ds.resolve(components).map(|r| r.node)
 }
 
+/// Most parent links followed by [`check_below_root`]; `..` of a deeper directory answers STALE.
+const MAX_PARENT_WALK: usize = 4096;
+
+/// Checks that `dir` is `root` or lies below it. A directory can leave an export while a client
+/// holds its handle (a rename through another export of the same dataset); `..` from there must not
+/// lead the client to directories its export does not contain.
+fn check_below_root(ds: &dyn Dataset, dir: &Attr, root: NodeRef) -> Result<()> {
+    // Anything but a directory has no `..`: the VFS answers for it.
+    if root.ino == InodeId::ROOT || dir.file_type != FileType::Directory {
+        return Ok(());
+    }
+    let mut at = *dir;
+    for _ in 0..MAX_PARENT_WALK {
+        if at.ino == root.ino {
+            return Ok(());
+        }
+        let Some(parent) = at.parent else { break };
+        at = ds.getattr(parent)?;
+    }
+    Err(Error::new(
+        ErrorKind::Stale,
+        "the directory is no longer inside the export",
+    ))
+}
+
 impl NfsProgram {
     /// The program: `exports` decode and authorise handles, `gate` runs VFS calls, `boot_nonce`
     /// is random per process start and goes into the write verifier.
@@ -286,11 +311,12 @@ impl NfsProgram {
                 return fail_body(procedure, stat::BADHANDLE);
             }
             Err(HandleRejection::Stale(_)) => return fail_body(procedure, stat::STALE),
+            Err(HandleRejection::Port) => return fail_body(procedure, stat::PERM),
         };
         // A handle only this server could have issued: the peer is a real client (R-MB2-27).
         ctx.conn.authenticate();
         let squashed = rpc::Principal::squash(&ctx.credential, &export.policy);
-        let Ok(who) = Principal::new(squashed.uid, squashed.gid, &squashed.gids) else {
+        let Ok(who) = squashed.for_vfs() else {
             return ProcOutcome::SystemErr;
         };
         let ticket = if is_cached(procedure) {
@@ -439,7 +465,11 @@ impl NfsProgram {
             if name == b".." {
                 match export_root(&*ds, &components) {
                     Ok(root) if root.ino == dir.ino => return (Some(dir), Ok(dir)),
-                    Ok(_) => {}
+                    Ok(root) => {
+                        if let Err(e) = check_below_root(&*ds, &dir, root) {
+                            return (Some(dir), Err(st(&e)));
+                        }
+                    }
                     Err(e) => return (Some(dir), Err(st(&e))),
                 }
             }
@@ -783,6 +813,7 @@ impl NfsProgram {
                 return Err(stat::BADHANDLE);
             }
             Err(HandleRejection::Stale(_)) => return Err(stat::STALE),
+            Err(HandleRejection::Port) => return Err(stat::PERM),
         };
         // Another dataset or another export: the two names cannot be one atomic change, and an
         // export is its own namespace with its own policy. Decided before any VFS call.
@@ -1173,6 +1204,7 @@ fn read_dir(
         if root.ino == dir.ino {
             dir
         } else {
+            check_below_root(ds, &dir, root).map_err(|e| fail(&e))?;
             match dir.parent {
                 Some(p) => ds.getattr(p).map_err(|e| fail(&e))?,
                 None => dir,
@@ -1193,6 +1225,13 @@ fn read_dir(
     let page = ds
         .readdir(who, dir.ino, vfs_cookie, ask.verifier, limit)
         .map_err(|e| fail(&e))?;
+    // Names need `r` on the directory; attributes and handles are a LOOKUP, which needs `x`.
+    // Without it READDIRPLUS answers names only (both fields are optional, RFC 1813 §3.3.17).
+    let may_lookup = ask.plus
+        && ds
+            .access(who, dir.ino, AccessMask::LOOKUP)
+            .map_err(|e| fail(&e))?
+            .contains(AccessMask::LOOKUP);
 
     let mut entries: Vec<OutEntry> = Vec::new();
     let mut total = DIR_REPLY_FIXED;
@@ -1224,13 +1263,13 @@ fn read_dir(
             ino: parent.ino.get(),
             name: b"..".to_vec(),
             cookie: COOKIE_DOTDOT,
-            attr: ask.plus.then_some(parent),
+            attr: may_lookup.then_some(parent),
         };
         full = !push(e, &mut entries);
     }
     if !full {
         for e in page.entries {
-            let attr = if ask.plus {
+            let attr = if may_lookup {
                 ds.getattr(e.ino).ok()
             } else {
                 None
@@ -1525,6 +1564,7 @@ mod tests {
             vec!["lan".to_owned()],
             SquashPolicy {
                 root_squash: true,
+                all_squash: false,
                 anon_uid: 65534,
                 anon_gid: 65534,
             },

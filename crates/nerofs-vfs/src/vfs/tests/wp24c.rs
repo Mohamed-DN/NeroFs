@@ -161,7 +161,8 @@ fn sec_acl_matrix() {
     let by_uid = who(3000, 3000);
     let by_group = Principal::new(3001, 1, &[4000]).unwrap();
     let by_sid = who(3002, 1).with_sids(vec![sid(b"S-alice")]).unwrap();
-    let nobody = who(3003, 1);
+    // Another SID: a caller without any is denied by every DENY for a SID (R-2.4c-14).
+    let nobody = who(3003, 1).with_sids(vec![sid(b"S-bob")]).unwrap();
     let kinds: [(&Principal, AceWho); 3] = [
         (&by_uid, AceWho::Uid(3000)),
         (&by_group, AceWho::Gid(4000)),
@@ -189,6 +190,8 @@ fn sec_acl_matrix() {
         set(vec![deny(w.clone(), rw), allow(AceWho::Everyone, rw)]);
         assert_eq!(can(&v, p, f), (false, false), "{w:?}");
         assert_eq!(can(&v, &nobody, f), (true, true));
+        let unmapped = !matches!(w, AceWho::Sid(_));
+        assert_eq!(can(&v, &who(3003, 1), f), (unmapped, unmapped), "{w:?}");
         // What is not decided is denied; append alone does not write.
         set(vec![allow(w.clone(), AceMask::APPEND_DATA)]);
         assert_eq!(can(&v, p, f), (false, false), "{w:?}");
@@ -437,6 +440,19 @@ fn acl_owner_override_and_xattrs() {
         .unwrap();
 
     let p = who(3000, 3000);
+    // R-2.4c-16: execute is enough for an NFSv3 READ, an explicit DENY of READ_DATA included, but
+    // `access` does not report the right.
+    let run_only = acl(vec![
+        deny(AceWho::Uid(3000), AceMask::READ_DATA),
+        allow(AceWho::Everyone, AceMask::EXECUTE),
+    ]);
+    v.setacl(&root(), f, &run_only).unwrap();
+    assert_eq!(kind(v.read(&p, f, 0, 1)), ErrorKind::PermissionDenied);
+    v.read_with(&p, f, 0, 1, AccessFlags::OWNER_OVERRIDE)
+        .unwrap();
+    let mask = v.access(&p, f, AccessMask::ALL).unwrap();
+    assert_eq!(mask, AccessMask::EXECUTE);
+
     let yes = |m| allow(AceWho::Uid(3000), m);
     let put = || {
         let ns = XattrNamespace::User;
@@ -1006,6 +1022,91 @@ fn read_only_open_enforces_unapplied_acls() {
     assert_eq!(kind(v.read(&p, f, 0, 1)), ErrorKind::PermissionDenied);
     assert_eq!(v.getacl(&root(), f).unwrap().0, Acl::empty());
     assert_eq!(v.getacl(&root(), c).unwrap().1, AclFidelity::Exact);
+}
+
+/// R-2.4c-15: every access of a handle needs its right, a handle without access blocks nobody, and
+/// only a handle with DELETE can mark a file for deletion.
+#[test]
+fn handles_need_the_rights_they_ask_for() {
+    const DENIED: ErrorKind = ErrorKind::PermissionDenied;
+    let s = Stack::new();
+    let v = s.open(manual_options()).unwrap();
+    let f = owned_file(&v, b"f", 0o666);
+    let owner = who(OWNER, GROUP);
+    let stranger = who(3000, 3000);
+    let open = |p: &Principal, access, share| {
+        let key = LockOwner::new(ProtocolKind::Smb, b"h".to_vec());
+        v.open_handle(p, f, key, access, share)
+    };
+    let close = |h| {
+        v.close_handle(h).unwrap();
+    };
+
+    let all = ShareMode::ALL;
+    assert_eq!(kind(open(&stranger, ShareAccess::DELETE, all)), DENIED);
+    close(open(&owner, ShareAccess::DELETE, all).unwrap());
+    let h = open(&stranger, ShareAccess::NONE, ShareMode::NONE).unwrap();
+    v.read(&owner, f, 0, 1).unwrap();
+    close(open(&owner, ShareAccess::ALL, all).unwrap());
+    assert_eq!(kind(v.set_delete_pending(h, true)), DENIED);
+    close(h);
+
+    let grant = acl(vec![
+        deny(AceWho::Owner, AceMask::DELETE),
+        allow(AceWho::Uid(3000), AceMask::DELETE),
+    ]);
+    v.setacl(&root(), f, &grant).unwrap();
+    assert_eq!(kind(open(&owner, ShareAccess::DELETE, all)), DENIED);
+    let h = open(&stranger, ShareAccess::DELETE, all).unwrap();
+    assert_eq!(v.set_delete_pending(h, true).unwrap(), f);
+    close(h);
+    v.close().unwrap();
+}
+
+/// R-2.4c-17: an ACL row that cannot be read denies everyone who needs it, but the owner can
+/// replace it and uid 0 can replace it or clear the object away.
+#[test]
+fn unreadable_acl_fails_closed_and_can_be_repaired() {
+    let s = Stack::new();
+    let v = s.open(manual_options()).unwrap();
+    let r = root();
+    let d = owned_dir(&v, b"d", 0o777);
+    let f = give(&v, v.create(&r, d, b"f", 0o644).unwrap().ino, 0o666);
+    let g = give(&v, v.create(&r, d, b"g", 0o644).unwrap().ino, 0o666);
+    let full = acl(vec![allow(AceWho::Everyone, AceMask::ALL)]);
+    for ino in [d, f, g] {
+        v.setacl(&r, ino, &full).unwrap();
+    }
+    v.checkpoint().unwrap();
+    // A row cut short on `d` and `f`, a later version on `g`.
+    let good = full.encode().unwrap();
+    let cut = &good[..good.len() - 1];
+    let mut newer = good.clone();
+    newer[0] = 0xEE;
+    let mut w = s.engine.inner.write().unwrap();
+    w.put(&acl_key(d), cut).unwrap();
+    w.put(&acl_key(f), cut).unwrap();
+    w.put(&acl_key(g), &newer).unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+
+    let p = who(3000, 3000);
+    let owner = who(OWNER, GROUP);
+    for ino in [f, g] {
+        assert!(v.read(&p, ino, 0, 1).is_err());
+        assert!(v.read(&r, ino, 0, 1).is_err());
+        assert!(v.setacl(&p, ino, &full).is_err());
+    }
+    assert!(v.unlink(&p, d, b"f").is_err());
+    v.setacl(&owner, f, &full).unwrap();
+    v.read(&p, f, 0, 1).unwrap();
+    v.rename(&r, d, b"g", d, b"h").unwrap();
+    v.unlink(&r, d, b"h").unwrap();
+    v.deleteacl(&r, d).unwrap();
+    v.unlink(&p, d, b"f").unwrap();
+    v.rmdir(&r, ROOT, b"d").unwrap();
+    v.checkpoint().unwrap();
+    assert_eq!(count_prefix(&s.engine.inner, PREFIX_ACL), 0);
+    v.close().unwrap();
 }
 
 /// The applier refuses records that would separate an inode from its ACL.

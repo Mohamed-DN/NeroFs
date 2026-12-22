@@ -117,7 +117,7 @@ Procedures 0-21 are served over TCP. Refusals and known gaps, one line each:
 | WCC data | `pre_op_attr` is sent as `FALSE` rather than a non-atomic pre-operation `getattr`, while `post_op_attr` is returned (PC-60, R-MB2-50). | RFC 1813 section 2.6 permits omitting `pre_op_attr`. |
 | `WRITE` stability | `UNSTABLE` is acknowledged as `UNSTABLE` with the write verifier; `DATA_SYNC` and `FILE_SYNC` are made durable and answered `FILE_SYNC`. `COMMIT` syncs the dataset. The verifier is the boot nonce XOR the VFS epoch, so it changes on restart and after a failed sync. | R-MB2-35. |
 | `CREATE` | `UNCHECKED` truncates an existing file when a size is given and keeps it otherwise; `GUARDED` refuses an existing name; `EXCLUSIVE` is durable and survives a restart with the same verifier. | R-MB2-36. |
-| `READDIR`, `READDIRPLUS` | 64-bit cookies and a cookie verifier. `.` is cookie 1 and `..` cookie 2 (at the export root `..` is the root itself); VFS cookies start at 3. Only a cookie verifier belonging to another directory gives `NFS3ERR_BAD_COOKIE`; removed entries are skipped and iteration continues. | R-MB2-37. |
+| `READDIR`, `READDIRPLUS` | 64-bit cookies and a cookie verifier. `.` is cookie 1 and `..` cookie 2 (at the export root `..` is the root itself); VFS cookies start at 3. Only a cookie verifier belonging to another directory gives `NFS3ERR_BAD_COOKIE`; removed entries are skipped and iteration continues. `READDIRPLUS` leaves out attributes and handles when the caller may not search the directory (both are optional in RFC 1813). | R-MB2-37. |
 | `FSINFO` maxima | `rtmax`, `wtmax` = 1 MiB or the VFS maximum if smaller; `dtpref` 32 KiB. | T-L6. |
 | Duplicate request cache | Retransmitted `SETATTR`, `CREATE`, `MKDIR`, `SYMLINK`, `MKNOD`, `REMOVE`, `RMDIR`, `RENAME`, `LINK` get the first reply; see `THREAT_MODEL.md` TM-RP-01. Other procedures are idempotent and re-executed. | R-MB2-12. |
 | Handles | 50 bytes (version 2). An export renamed in the configuration makes its old handles stale; reusing the old name revives them under the new export's policy (R-MB2-20 residual, N-5). | Export id derives from the name. |
@@ -600,14 +600,17 @@ matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases
 - **ACLs (WP-2.4c, `PC-40`, `PC-41`, `PC-43`, `T-O3`).** The canonical NFSv4 ACL (`nerofs_metadata::acl`)
   is stored under key `A ‖ ino`, in the same journal record as the inode (`KIND_SET_ACL = 0x0130`,
   `KIND_DELETE_ACL = 0x0131`, `KIND_SETATTR_ACL = 0x0132`, `KIND_CREATE_WITH_ACL = 0x0133`), and sets
-  format flag `INCOMPAT_ACL = 1 << 3`. With an ACL every permission check of the VFS evaluates it in
+  format flag `INCOMPAT_ACL = 1 << 3`. With an ACL the permission checks of the VFS evaluate it (`readlink`
+  checks nothing, changing xattrs of a symlink needs ownership) in
   stored order (first match per right, undecided is denied) and the mode is only its summary. `chmod`
   rewrites the special ACEs, never revokes a named grant and never revives one that a special DENY
   overrides. New files, directories, symlinks and special files inherit, with the mode of the call on
   top. `Vfs::{getacl, setacl, deleteacl, check_acl_access}` are the API for the adapters; `getacl`
   marks a stored ACL `Exact` and the one derived from a mode `Approximated`. Refused, never dropped:
   more than 128 ACEs, inheritance flags on a non-directory, object, callback and label ACEs, and
-  `S-1-3-2..4`. Not yet: recursive propagation of a changed parent ACL and SID mapping (`PC-42`), both
+  `S-1-3-2..4`. An unknown SID is stored, not refused as `PC-42` will ask: no ALLOW for it matches, and
+  a DENY for it applies to every caller without SIDs. A DENY for a group applies to an AUTH_SYS caller
+  that lists all 16 groups. Not yet: recursive propagation of a changed parent ACL and SID mapping (`PC-42`), both
   Phase 3. Rulings: `plan/phase-2/WP-2.4c.md` §4.
 - **Other MB-3 behaviour.** `create_exclusive` stores the client verifier durably in the inode; a
   retransmission with the same verifier returns the file and `created = false` without a record and
@@ -646,10 +649,11 @@ in `crates/nerofs-nfs/tests/wire.rs` follow RFC 5531, RFC 1813 appendix I and RF
 | Replies | `PROG_UNAVAIL`, `PROG_MISMATCH` (with the supported range), `PROC_UNAVAIL`, `GARBAGE_ARGS`, `RPC_MISMATCH` (2..2), `AUTH_ERROR` | `wire.rs` golden replies |
 | Credentials (PC-80, PC-81) | AUTH_NULL gives the anonymous principal, AUTH_SYS is parsed strictly, root and gid 0 are squashed by default per export; every other flavour (RPCSEC_GSS included) gets `AUTH_BADCRED`, with no fallback | `wire.rs`, `rpc.rs` |
 | MOUNT v3 | NULL, MNT, UMNT, UMNTALL, EXPORT, DUMP. MNT of a missing or a zone-hidden export both answer `MNT3ERR_NOENT` (PC-1 family: no probing of hidden names); the real reason is audited. Only `/<name>` mounts (one trailing slash tolerated); a sub-directory mount is refused | `wire.rs`, `nerofs-server/tests/nfs.rs` |
+| Source port | An export with `require_reserved_port` (the default) answers a client port of 1024 or above with `MNT3ERR_ACCES` or `NFS3ERR_PERM` | `nerofs-server/tests/nfs3.rs` |
 | MOUNT v1, v2 | Refused: `PROG_MISMATCH` | `wire.rs` |
 | rpcbind v2 | NULL, GETPORT. v3 and v4: NULL, GETADDR. Only NFS v3 and MOUNT v3 over TCP are known; the answer is the port of the `nfs` listener bound to the caller's zone, else 0 | `wire.rs`, `nerofs-server/tests/nfs.rs` |
 | rpcbind SET, UNSET, DUMP, CALLIT, GETVERSADDR, GETSTAT | Refused: `PROC_UNAVAIL` (no registration by clients, no reflection or amplification) | `wire.rs` |
-| File handle | 50 bytes (layout v2): version, key id, dataset id, export id, inode, generation, 16-byte HMAC-SHA-256 tag; per-dataset keys. The export id is covered by the MAC; a handle is only accepted on a connection whose zone sees its export and for the export's dataset (R-MB2-20). **Residual:** an inode moved out of the export's subtree by a client of another export stays reachable through the first export's handle; a subtree check is deferred | `handle.rs`, `wire.rs` |
+| File handle | 50 bytes (layout v2): version, key id, dataset id, export id, inode, generation, 16-byte HMAC-SHA-256 tag; per-dataset keys. The export id is covered by the MAC; a handle is only accepted on a connection whose zone sees its export and for the export's dataset (R-MB2-20). **Residual:** an inode moved out of the export's subtree by a client of another export stays reachable through the first export's handle; a subtree check is deferred. `..` from such a directory answers `NFS3ERR_STALE`, so nothing above it is reachable | `handle.rs`, `wire.rs` |
 
 ## 8. Non-guarantees (inherent to the protocols)
 
