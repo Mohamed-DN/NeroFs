@@ -13,8 +13,9 @@ use nerofs_core::{ErrorKind, Result};
 
 use super::damage::RawDamage;
 use super::pack::PACK_HEADER_LEN;
-use super::remote::{RemoteStore, SimRemote};
-use super::remote_object::remote_object_key;
+use super::remote::{PutOpts, RemoteStore, SimRemote};
+use super::remote_object::{encode_remote_object, remote_object_key};
+use super::remote_tier::DrainedPack;
 use super::repair::NoRepairSource;
 use super::salvage::salvage_scan;
 use super::scrub::{ScrubBudget, ScrubItem, ScrubVerdict};
@@ -515,6 +516,45 @@ fn both_tiers_damaged_in_different_chunks_are_merged() {
         .repair_remote_pack(&tier, DS, new_id, &live, &all_live)
         .unwrap();
     assert!(none.added.is_none() && none.removed.is_empty());
+}
+
+#[test]
+fn damage_that_was_uploaded_with_a_matching_pack_hash_is_repaired() {
+    let all = items(18, 3);
+    let live = addresses(&all);
+    let packs = SimObject::new();
+    let remote = SimRemote::new();
+    let tier = open_tier(&packs);
+    let id = seal_pack(&tier, &envelopes(&all));
+    // What an upload without per-chunk verification would have left behind.
+    let spans = tier.sealed_pack(id).unwrap().unwrap().spans;
+    let mut bytes = tier.read_raw_pack(id).unwrap();
+    bytes[spans[1].1 as usize + 50] ^= 0x10;
+    let (object, pack_hash) = encode_remote_object(DS, id, &bytes).unwrap();
+    let key = remote_object_key(DS, id);
+    let put = PutOpts {
+        if_not_exists: true,
+    };
+    remote.put_object(&key, &object, put).unwrap();
+    let br = bridge(&remote);
+    br.commit_catalog(vec![DrainedPack {
+        pack_id: id,
+        pack_len: bytes.len() as u64,
+        pack_hash,
+        etag: remote.head_object(&key).unwrap().etag,
+        chunks: spans.clone(),
+    }])
+    .unwrap();
+
+    assert!(scrub_remote(&br, false).is_empty());
+    let found = scrub_remote(&br, true);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].item, ScrubItem::Chunk(spans[1].0));
+    let fixed = br
+        .repair_remote_pack(&tier, DS, id, &live, &all_live)
+        .unwrap();
+    assert_eq!(fixed.removed, vec![id]);
+    assert_eq!(fixed.added.unwrap().chunks.len(), 3);
 }
 
 #[test]
