@@ -96,8 +96,7 @@ mount -t nfs -o "vers=3,proto=tcp,nolock,port=$port,mountport=$port,mountproto=t
     127.0.0.1:/tank "$work/mnt/nerofs"
 
 exportfs -o rw,no_root_squash,no_subtree_check,sync,insecure "127.0.0.1:$work/export"
-# noac: with cached attributes, a stat just after a chown can still show the old group here.
-mount -t nfs -o vers=3,proto=tcp,nolock,noac "127.0.0.1:$work/export" "$work/mnt/control"
+mount -t nfs -o vers=3,proto=tcp,nolock "127.0.0.1:$work/export" "$work/mnt/control"
 
 # The third target, `refusing`, is the control mount with a pjdfstest that cannot create fifos,
 # devices and sockets: it shows what the rest of the full suite answers after such a refusal.

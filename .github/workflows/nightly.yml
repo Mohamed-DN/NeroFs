@@ -255,6 +255,14 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -qy nfs-common nfs-kernel-server autoconf automake
+          # Ubuntu's mountd ignores the supplementary groups that a client sends (manage-gids) and
+          # looks the uid up itself; the suite changes files to such a group. Honour them, as
+          # NeroFS does, or the control refuses those chowns.
+          grep -n manage-gids /etc/nfs.conf
+          sudo mkdir -p /etc/nfs.conf.d
+          printf '[mountd]\nmanage-gids=n\n' | sudo tee /etc/nfs.conf.d/zz-pjdfstest.conf
+          sudo systemctl restart nfs-server nfs-mountd
+          nfsconf --get mountd manage-gids
       - name: pjdfstest at a pinned commit
         run: |
           git init -q "$RUNNER_TEMP/pjdfstest"
