@@ -20,12 +20,12 @@ use nerofs_metadata::schema::{
     alloc_key, carved_key, casefold_key, checkpoint_key, cookie_key, decode_drained_lsn,
     decode_limit, drained_key, encode_carved_lsn, encode_data_lsn, encrypted_casefold_key,
     fold_name_bytes, format_key, manifest_key, open_meta_value, orphan_key, parse_cookie_key,
-    profile_key, remote_pack_key, seal_domain_name, xattr_range,
+    profile_key, remote_pack_key, xattr_range,
 };
 
 use super::overlay::{
     DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_casefold_entry,
-    get_dirent, get_inode,
+    get_dirent, get_inode, seal_casefold_name,
 };
 use super::{ApplierState, FailureCause, Inner};
 use crate::crypto::DatasetCrypto;
@@ -82,7 +82,7 @@ fn require_entry<R: ReadTxn>(
     )?;
     let indexed = r
         .get(&cookie_key(parent, cookie))?
-        .map(|v| decode_cookie_entry(&v, parent, parent_domain, crypto))
+        .map(|v| decode_cookie_entry(&v, parent, cookie, parent_domain, crypto))
         .transpose()?;
     require(
         indexed.is_some_and(|c| c.child == child && c.file_type == t && c.name == name),
@@ -753,10 +753,10 @@ fn apply_rebuild_casefold_index<W: WriteTxn>(
         }
         cursor = rows.last().map(|(k, _)| k.clone());
         for (k, val) in rows {
-            let (parent, _cookie) = parse_cookie_key(&k)?;
+            let (parent, cookie) = parse_cookie_key(&k)?;
             let parent_inode = get_inode(w, parent, crypto)?
                 .ok_or_else(|| violated("cookie index references missing parent directory"))?;
-            let ce = decode_cookie_entry(&val, parent, parent_inode.domain_id, crypto)?;
+            let ce = decode_cookie_entry(&val, parent, cookie, parent_inode.domain_id, crypto)?;
             let folded = fold_name_bytes(&ce.name)
                 .map_err(|_| violated("non-UTF-8 entry name during casefold rebuild"))?;
             if let Some(c) = crypto {
@@ -765,17 +765,13 @@ fn apply_rebuild_casefold_index<W: WriteTxn>(
                 if w.get(&ckey)?.is_some() {
                     return Err(violated("duplicate casefold key during index rebuild"));
                 }
-                let cval = c.with_rng(|rng| {
-                    seal_domain_name(
-                        &sub.name,
-                        c.dataset_id(),
-                        parent_inode.domain_id,
-                        parent_inode.key_epoch,
-                        parent,
-                        &ce.name,
-                        rng,
-                    )
-                })?;
+                let cval = seal_casefold_name(
+                    c,
+                    parent_inode.domain_id,
+                    parent_inode.key_epoch,
+                    &ckey,
+                    &ce.name,
+                )?;
                 w.put(&ckey, &cval)?;
             } else {
                 let ckey = casefold_key(parent, &folded)?;
