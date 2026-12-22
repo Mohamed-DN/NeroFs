@@ -234,7 +234,7 @@ fn appends_rolls_and_rotation_during_a_scrub_are_not_damage() {
     loop {
         append(&mut j, 3);
         j.sync().unwrap();
-        if j.last_lsn().get() % 5 == 0 {
+        if j.last_lsn().get().is_multiple_of(5) {
             j.rotate().unwrap();
         }
         if j.scrub_step(&mut s, 50).unwrap() == ScrubProgress::Done {
@@ -334,7 +334,7 @@ fn scrub_runs_beside_concurrent_appends_and_retirement() {
                 while !stop.load(Ordering::SeqCst) && n < 20_000 {
                     let lsn = gc.append(1, &[t; 50], Durability::LocalDurable).unwrap();
                     n += 1;
-                    if t == 0 && n % 50 == 0 {
+                    if t == 0 && n.is_multiple_of(50) {
                         gc.rotate().unwrap();
                         gc.with_journal(|j| j.retire_before(lsn)).unwrap();
                     }

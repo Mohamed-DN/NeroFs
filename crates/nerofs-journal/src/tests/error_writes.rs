@@ -94,7 +94,7 @@ fn error_writes_latch_the_journal_and_lose_nothing_acknowledged() {
 
         helper("NEROFS_TK3_INJECT_CMD", attempts);
         // Half of the runs meet the error in a rotation, the others in a commit.
-        let first = if rng.next_u64().unwrap() % 2 == 0 {
+        let first = if rng.next_u64().unwrap().is_multiple_of(2) {
             append(&mut j, Durability::LocalDurable).map(|_| ())
         } else {
             append(&mut j, Durability::Volatile)
