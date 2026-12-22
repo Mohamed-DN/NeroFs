@@ -176,22 +176,33 @@ impl Client {
         fh
     }
 
-    /// WRITE; `stable` is `FILE_SYNC`, otherwise `UNSTABLE`.
-    fn write(&mut self, fh: &[u8], mut offset: u64, data: &[u8], stable: bool) {
-        for part in data.chunks(MIB) {
-            let len = u32::try_from(part.len()).unwrap();
-            let mut w = XdrWriter::new();
-            w.opaque(fh).u64(offset).u32(len);
-            w.u32(if stable { 2 } else { 0 }).opaque(part);
-            let (st, rest) = self.call(NFS, 7, &finish(&mut w));
-            assert_eq!(st, OK, "WRITE at {offset}");
+    /// One WRITE of at most 1 MiB; returns the status.
+    fn try_write(&mut self, fh: &[u8], offset: u64, data: &[u8], stable: bool) -> u32 {
+        let len = u32::try_from(data.len()).unwrap();
+        let mut w = XdrWriter::new();
+        w.opaque(fh).u64(offset).u32(len);
+        w.u32(if stable { 2 } else { 0 }).opaque(data);
+        let (st, rest) = self.call(NFS, 7, &finish(&mut w));
+        if st == OK {
             let mut r = XdrReader::new(&rest);
             if r.bool().unwrap() {
                 r.fixed_opaque(24).unwrap();
             }
             post_op(&mut r);
             assert_eq!(r.u32().unwrap(), len, "a short write");
-            offset += u64::from(len);
+        }
+        st
+    }
+
+    /// WRITE; `stable` is `FILE_SYNC`, otherwise `UNSTABLE`.
+    fn write(&mut self, fh: &[u8], mut offset: u64, data: &[u8], stable: bool) {
+        for part in data.chunks(MIB) {
+            assert_eq!(
+                self.try_write(fh, offset, part, stable),
+                OK,
+                "WRITE at {offset}"
+            );
+            offset += part.len() as u64;
         }
     }
 
@@ -1303,7 +1314,11 @@ fn an_s3_copy_is_uploaded_catches_up_after_an_outage_and_is_garbage_collected() 
     let config = lab.config("", &[&dataset, NO_GC].concat(), &tables);
     // An empty directory may as well be a disk that is not mounted, so this needs a decision.
     lab.refused(&config, "is its disk mounted?");
-    std::fs::remove_file(lab.path("m").join("data-dir-marked")).unwrap();
+    std::fs::copy(
+        lab.path("m").join("dataset-id"),
+        lab.path("d").join(".nerofs-dataset"),
+    )
+    .unwrap();
     let s = lab.start(&config);
     verify(&mut s.client(), &tree);
     s.term();
@@ -1665,4 +1680,73 @@ fn writers_wait_only_briefly_for_garbage_collection() {
         passes.iter().max().unwrap()
     );
     assert!(longest < Duration::from_secs(10), "{longest:?}");
+}
+
+/// Fills a dataset of the smallest size (1 GiB) to its limit: about 900 MiB of writes, so it runs only
+/// on request, best with `--release`.
+#[test]
+#[ignore = "writes about 2 GiB"]
+fn a_full_dataset_refuses_writes_and_recovers_after_deletes() {
+    const NFS3ERR_NOSPC: u32 = 28;
+    const FILE: usize = 16 * MIB;
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let gc = "gc_interval_secs = 1\ngc_grace_secs = 0\n";
+    let config = lab.config("", &[OBJECT, SEALED, gc].concat(), DISK);
+    let fill = |c: &mut Client, round: u64| -> usize {
+        let mut files = 0;
+        loop {
+            let (status, fh) = c.make(&format!("r{round}-{files}"), false);
+            if status == NFS3ERR_NOSPC {
+                return files;
+            }
+            assert_eq!(status, OK);
+            for (i, part) in noise(round * 1000 + files as u64, FILE)
+                .chunks(MIB / 2)
+                .enumerate()
+            {
+                match c.try_write(&fh, (i * MIB / 2) as u64, part, false) {
+                    OK => {}
+                    NFS3ERR_NOSPC => return files,
+                    other => panic!("status {other}"),
+                }
+            }
+            files += 1;
+            assert!(files < 100, "the limit is never reached");
+        }
+    };
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let first = fill(&mut c, 1);
+    eprintln!("full after {first} files of 16 MiB");
+    assert!(first >= 40, "{first}");
+    // Reads and deletes work, also after a crash in this state.
+    let check = |c: &mut Client, i: usize| {
+        let fh = c.find(&format!("r1-{i}")).unwrap();
+        assert!(c.read_all(&fh) == noise(1000 + i as u64, FILE), "file {i}");
+    };
+    check(&mut c, first - 1);
+    drop(c);
+    s.kill();
+    let s = lab.start(&config);
+    let mut c = s.client();
+    check(&mut c, 0);
+    check(&mut c, first - 1);
+    for i in 0..first / 2 {
+        c.remove(&format!("r1-{i}"));
+    }
+    // The space comes back without a restart.
+    let mut round = 1;
+    let mut second = 0;
+    wait_until("room for new files", || {
+        round += 1;
+        second += fill(&mut c, round);
+        second >= first / 3
+    });
+    eprintln!("then {second} more files");
+    for i in first / 2..first {
+        check(&mut c, i);
+    }
+    assert!(!s.output().contains("read-only"), "the dataset failed");
+    s.term();
 }

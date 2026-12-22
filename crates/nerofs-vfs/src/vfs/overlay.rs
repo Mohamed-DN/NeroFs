@@ -684,6 +684,26 @@ pub(crate) fn get_acl<R: ReadTxn>(
     Acl::decode(&plain).map(Some)
 }
 
+/// [`get_acl`] for removing or moving an entry: an ACL that cannot be read does not stop uid 0,
+/// whom no ACL stops, so a damaged object can always be cleared away (R-2.4c-17). Everyone else
+/// gets the error.
+pub(crate) fn get_acl_for_removal<R: ReadTxn>(
+    r: &R,
+    p: &Principal,
+    id: InodeId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<Acl>> {
+    match get_acl(r, id, crypto) {
+        Err(e)
+            if p.is_root()
+                && matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::UnsupportedFormat) =>
+        {
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
 /// Opens the sealed name of an engine row with the domain key of the epoch it was sealed in.
 fn open_row_name(
     c: &DatasetCrypto,
@@ -708,26 +728,6 @@ pub(crate) fn seal_casefold_name(
     let sub = c.domain_subkeys(domain, epoch)?;
     let binding = NameBinding::Casefold { row_key };
     c.with_rng(|rng| seal_domain_name(&sub.name, c.dataset_id(), domain, epoch, binding, name, rng))
-}
-
-/// [`get_acl`] for removing or moving an entry: an ACL that cannot be read does not stop uid 0,
-/// whom no ACL stops, so a damaged object can always be cleared away (R-2.4c-17). Everyone else
-/// gets the error.
-pub(crate) fn get_acl_for_removal<R: ReadTxn>(
-    r: &R,
-    p: &Principal,
-    id: InodeId,
-    crypto: Option<&DatasetCrypto>,
-) -> Result<Option<Acl>> {
-    match get_acl(r, id, crypto) {
-        Err(e)
-            if p.is_root()
-                && matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::UnsupportedFormat) =>
-        {
-            Ok(None)
-        }
-        other => other,
-    }
 }
 
 /// The entry `name` of directory `parent`, if it exists.

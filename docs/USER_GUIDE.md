@@ -667,8 +667,11 @@ All rows that apply, together:
 | `data_dir`; or, in object mode, the bucket of the current `metadata_dir` with valid credentials | every dataset | File contents are lost. With the bucket only, what was written since the last upload is lost |
 | `nerofs.toml` | every dataset | Can be written again; `mode`, `encryption`, `profile` and the `s3` target must be the same as before |
 
-Reading from the bucket after the loss of `data_dir` is covered by library tests only (`crates/nerofs-vfs`). Do
-not rely on it.
+If `data_dir` is lost and the bucket is complete, the server can read the files from the bucket. It refuses an
+empty `data_dir` first, because the disk may only not be mounted. To confirm that the data is really gone, copy
+`dataset-id` from `metadata_dir` to `.nerofs-dataset` in the new `data_dir` (same owner, mode 600) and start again.
+Files stay in the bucket and are read from there; copy them to a new dataset. An automatic test covers this with a
+simulated store, not with a real one.
 
 ### 13.6 Out of space
 
