@@ -615,6 +615,8 @@ impl<B: PackBackend> LocalTier<B> {
     /// Stages one `NFCE` envelope into the pending pack buffer, enforcing `max_bytes`.
     ///
     /// Returns [`ErrorKind::NoSpace`] when the bounded local tier is full (never drops).
+    /// An envelope already sealed here is stored once, but only after the sealed copy verified: a
+    /// damaged copy is superseded by the new one instead of standing in for it (`INV-6`).
     ///
     /// # Errors
     ///
@@ -634,7 +636,12 @@ impl<B: PackBackend> LocalTier<B> {
                 "local tier has failed (INV-2)",
             ));
         }
-        if st.pending.contains_key(&addr) || st.chunks.contains_key(&addr) {
+        if st.pending.contains_key(&addr) {
+            return Ok(addr);
+        }
+        if let Some(&loc) = st.chunks.get(&addr)
+            && self.read_located(loc, addr).is_ok()
+        {
             return Ok(addr);
         }
         let framing = (PACK_HEADER_LEN + PACK_FOOTER_LEN + 4) as u64;
@@ -774,6 +781,11 @@ impl<B: PackBackend> LocalTier<B> {
             };
             loc
         };
+        self.read_located(loc, address).map(Some)
+    }
+
+    /// Reads one sealed envelope and verifies `BLAKE3(envelope) == address` (`INV-6`).
+    fn read_located(&self, loc: LocatedChunk, address: ChunkAddress) -> Result<Vec<u8>> {
         let len = usize::try_from(loc.length)
             .map_err(|_| Error::new(ErrorKind::Corrupt, "chunk length overflows usize"))?;
         let env = self
@@ -796,7 +808,7 @@ impl<B: PackBackend> LocalTier<B> {
                 "chunk envelope BLAKE3 digest mismatch on read (INV-6)",
             ));
         }
-        Ok(Some(env))
+        Ok(env)
     }
 
     /// Returns whether `address` is indexed in this local tier (pending or sealed).
