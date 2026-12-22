@@ -10,7 +10,8 @@
 //!   `audit` event.
 //! - **Key holders** and the **flat key store** are **Implemented** (WP-2.1a, ADR-0014):
 //!   [`KeyHolder`], [`MemoryKeyHolder`], [`LocalSealedKeyHolder`], [`OpenBaoTransitKeyHolder`],
-//!   and [`FlatKeyStore`].
+//!   and [`FlatKeyStore`]. [`HeldKeyStore`] offers the last two to the file system as a
+//!   [`nerofs_core::crypto::DomainKeyStore`] (WP-2.5d).
 //! - Authentication providers, the policy engine and the hash-chained audit log are **Planned**
 //!   (Phase 3-4, `docs/EXECUTION_PLAN.md`); this crate contains no placeholder logic for them.
 //!
@@ -21,6 +22,7 @@
 
 mod fabric;
 mod gate;
+mod held_store;
 pub mod keyholder;
 pub mod keystore;
 
@@ -28,10 +30,12 @@ pub use fabric::{Fabric, FabricError, PeerInfo, StaticFabric, ZoneInfo};
 pub use gate::{
     Admission, DENY_LOG_BURST, DENY_LOG_PER_SECOND, DenyReason, ListenerBinding, NetworkGate,
 };
+pub use held_store::HeldKeyStore;
 pub use keyholder::{
     DestroyReceipt, KeyHolder, KeyHolderCaps, LocalSealedKeyHolder, MemoryKeyHolder, OpenBaoConfig,
     OpenBaoTransitKeyHolder, OpenBaoTransport,
 };
 pub use keystore::{
-    DomainKeyStatus, FlatKeyStore, MAX_LIVE_DOMAINS, RetiredWekOutcome, RollOutcome,
+    DomainKeyStatus, FlatKeyStore, MAX_INTERRUPTED_ROLLS, MAX_LIVE_DOMAINS, RetiredWekOutcome,
+    RollOutcome,
 };

@@ -56,6 +56,28 @@ fn durable_append_syncs_and_volatile_does_not() {
 }
 
 #[test]
+fn append_at_writes_only_at_the_next_lsn() {
+    let dir = SimDir::new();
+    let mut j = open_sim(&dir, Lsn::ZERO);
+    let v = Durability::Volatile;
+    let first = j.next_lsn().unwrap();
+    assert_eq!(j.append_at(first, 1, b"a", v).unwrap(), first);
+    let gc = GroupCommit::new(j);
+    for wrong in [first, Lsn::ZERO, Lsn::new(3)] {
+        assert_eq!(
+            gc.append_at(wrong, 1, b"x", v).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
+    let next = Lsn::new(2);
+    let durable = Durability::LocalDurable;
+    assert_eq!(gc.append_at(next, 1, b"b", durable).unwrap(), next);
+    let mut j = gc.into_inner().unwrap();
+    assert!(j.append_at(next, 1, b"x", v).is_err());
+    assert_eq!(j.replay_all(Lsn::ZERO).unwrap().len(), 2);
+}
+
+#[test]
 fn stronger_classes_are_refused_until_they_exist() {
     let dir = SimDir::new();
     let mut j = open_sim(&dir, Lsn::ZERO);

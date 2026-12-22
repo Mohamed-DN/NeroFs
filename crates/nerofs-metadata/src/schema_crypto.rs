@@ -54,8 +54,8 @@ pub const NFMV_HEADER_LEN: usize = 40;
 
 /// Magic bytes for domain-keyed encrypted name/symlink envelopes (`NFDV`).
 pub const NFDV_MAGIC: [u8; 4] = *b"NFDV";
-/// Current `NFDV` format version.
-pub const NFDV_VERSION: u8 = 1;
+/// Current `NFDV` format version. Version 1 bound a name to its parent only and is refused.
+pub const NFDV_VERSION: u8 = 2;
 /// Header length of `NFDV`: `magic(4) + ver(1) + alg(1) + pad_bucket(1) + reserved(1) + epoch(4) + salt(32)`.
 pub const NFDV_HEADER_LEN: usize = 44;
 
@@ -857,6 +857,63 @@ pub fn validate_nfdv_header(sealed: &[u8], expected_pad_bucket: u8) -> Result<Ke
     Ok(KeyEpoch::from_be_bytes(ep_bytes))
 }
 
+/// Where a sealed entry name lives. Every field is part of the envelope's associated data, so the
+/// name opens only in the row (or record) it was sealed for (ADR-0014 addendum A1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameBinding<'a> {
+    /// A `D` row and its `R` row, which share one envelope:
+    /// `'D' | parent(8) | child(8) | file_type(1) | cookie(8)`.
+    Entry {
+        /// Directory that holds the entry.
+        parent: InodeId,
+        /// Child inode of the entry.
+        child: InodeId,
+        /// Type of the child.
+        file_type: FileType,
+        /// Cookie of the entry.
+        cookie: u64,
+    },
+    /// A casefold index row: the whole `C` key (it starts with `'C'`).
+    Casefold {
+        /// The row's key, from [`encrypted_casefold_key`].
+        row_key: &'a [u8],
+    },
+    /// A name inside a sealed journal record: `'J' | parent(8)`. The record's own envelope binds
+    /// everything else.
+    Record {
+        /// Directory the name belongs to.
+        parent: InodeId,
+    },
+}
+
+impl NameBinding<'_> {
+    fn context(&self) -> Vec<u8> {
+        match self {
+            Self::Entry {
+                parent,
+                child,
+                file_type,
+                cookie,
+            } => {
+                let mut ctx = Vec::with_capacity(26);
+                ctx.push(b'D');
+                ctx.extend_from_slice(&parent.to_be_bytes());
+                ctx.extend_from_slice(&child.to_be_bytes());
+                ctx.push(file_type.as_u8());
+                ctx.extend_from_slice(&cookie.to_be_bytes());
+                ctx
+            }
+            Self::Casefold { row_key } => row_key.to_vec(),
+            Self::Record { parent } => {
+                let mut ctx = Vec::with_capacity(9);
+                ctx.push(b'J');
+                ctx.extend_from_slice(&parent.to_be_bytes());
+                ctx
+            }
+        }
+    }
+}
+
 /// Seals a directory entry name under `name_key` (`NFDV`, padded to 32-byte buckets per ADR-0014 D6).
 ///
 /// Inner plaintext = `len(u16 BE) || name || zeros` rounded up to a multiple of 32 bytes.
@@ -869,7 +926,7 @@ pub fn seal_domain_name(
     dataset_id: DatasetId,
     domain_id: DomainId,
     key_epoch: KeyEpoch,
-    parent: InodeId,
+    binding: NameBinding<'_>,
     name: &[u8],
     rng: &mut dyn Rng,
 ) -> Result<Vec<u8>> {
@@ -899,7 +956,7 @@ pub fn seal_domain_name(
             domain_id,
             key_epoch,
             pad_bucket: NAME_PAD_BUCKET,
-            context: &parent.to_be_bytes(),
+            context: &binding.context(),
         },
         &inner,
         rng,
@@ -915,7 +972,7 @@ pub fn open_domain_name(
     name_key: &SecretKey,
     dataset_id: DatasetId,
     domain_id: DomainId,
-    parent: InodeId,
+    binding: NameBinding<'_>,
     sealed: &[u8],
 ) -> Result<(KeyEpoch, Vec<u8>)> {
     let (epoch, inner) = open_domain_value(
@@ -924,7 +981,7 @@ pub fn open_domain_name(
         dataset_id,
         domain_id,
         NAME_PAD_BUCKET,
-        &parent.to_be_bytes(),
+        &binding.context(),
         sealed,
     )?;
     let bucket = usize::from(NAME_PAD_BUCKET);
@@ -1252,7 +1309,8 @@ pub struct EncryptedDirent {
     pub file_type: FileType,
     /// Directory entry cookie.
     pub cookie: u64,
-    /// `NFDV`-encrypted, 32-byte-padded entry name.
+    /// `NFDV`-encrypted, 32-byte-padded entry name, sealed with [`NameBinding::Entry`] over the
+    /// other fields. They are trusted only after it was opened.
     pub enc_name: Vec<u8>,
 }
 
@@ -1303,7 +1361,8 @@ pub struct EncryptedCookieEntry {
     pub child: InodeId,
     /// Child file type.
     pub file_type: FileType,
-    /// `NFDV`-encrypted, 32-byte-padded entry name.
+    /// `NFDV`-encrypted, 32-byte-padded entry name, sealed with [`NameBinding::Entry`] over the
+    /// other fields. They are trusted only after it was opened.
     pub enc_name: Vec<u8>,
 }
 
