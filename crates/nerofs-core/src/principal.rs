@@ -58,6 +58,7 @@ pub struct Principal {
     uid: u32,
     gid: u32,
     groups: Vec<u32>,
+    groups_complete: bool,
     sids: Vec<OpaqueSid>,
 }
 
@@ -78,6 +79,7 @@ impl Principal {
             uid,
             gid,
             groups: groups.to_vec(),
+            groups_complete: true,
             sids: Vec::new(),
         })
     }
@@ -89,6 +91,7 @@ impl Principal {
             uid: 0,
             gid: 0,
             groups: Vec::new(),
+            groups_complete: true,
             sids: Vec::new(),
         }
     }
@@ -107,6 +110,20 @@ impl Principal {
         }
         self.sids = sids;
         Ok(self)
+    }
+
+    /// The same principal, marked as possibly a member of groups it does not list: AUTH_SYS cuts the
+    /// list at 16. An ACL that denies a group then denies this principal too.
+    #[must_use]
+    pub const fn with_incomplete_groups(mut self) -> Self {
+        self.groups_complete = false;
+        self
+    }
+
+    /// Whether the listed groups are all the groups of the caller.
+    #[must_use]
+    pub const fn groups_complete(&self) -> bool {
+        self.groups_complete
     }
 
     /// The effective uid.
