@@ -128,6 +128,9 @@ pub const KIND_WP22_END: u16 = 0x017F;
 pub const KIND_REMOTE_COMMIT: u16 = 0x0170;
 /// Maximum number of remote packs recorded in a single [`RemoteCommit`] record.
 pub const MAX_REMOTE_COMMIT_PACKS: usize = 4096;
+/// Most encoded pack metadata put into one [`RemoteCommit`] record, unless a single pack is larger.
+/// The journal refuses payloads above 16 MiB, and a refused record fails the dataset.
+pub const MAX_REMOTE_COMMIT_BYTES: usize = 8 * 1024 * 1024;
 /// Remote GC / compaction metadata transition (`WP-2.2b`, `INV-7`).
 pub const KIND_REMOTE_GC: u16 = 0x0171;
 /// Maximum number of remote pack ids removed in a single [`RemoteGc`] record.
