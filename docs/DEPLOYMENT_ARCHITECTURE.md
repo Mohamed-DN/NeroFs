@@ -1,5 +1,8 @@
 # NeroFS — Deployment Architecture
 
+> **To install NeroFS today, read [`OPERATIONS.md`](OPERATIONS.md).** This document is the design,
+> most of it not built yet; where the two differ, `OPERATIONS.md` describes what exists.
+>
 > Status: **Proposed** (Phase 0, 2026-11-29). Targets marked Implemented in §1 are verified; the others
 > are Planned. Example unit and Compose files are marked "illustrative, untested".
 > Binding inputs: `ARCHITECTURE.md` §3 (trust boundaries), §4.2 (durability classes), §4.6 (runtime and
@@ -24,7 +27,7 @@
 | Target | Status | Intended use | Minimum shape | Notes |
 |---|---|---|---|---|
 | Standalone binary (`nerofs-server`) | Planned | Reference path; all other targets wrap it | Static binary, config file, 4 state directories | Minimal runtime dependencies (spec §12) |
-| systemd service | Planned | Debian/Ubuntu/RHEL-family servers, Proxmox lab VM | Unit file + dedicated user | Primary lab target (section 4) |
+| systemd service | Implemented (`packaging/`, `OPERATIONS.md`) | Debian/Ubuntu/RHEL-family servers, Proxmox lab VM | Unit file + dedicated user | Primary lab target (section 4) |
 | Docker (rootless) | Planned | Single host, CI and test | One container, 4 volumes | No privileged mode (section 5) |
 | Podman (rootless) | Planned | Same as Docker, RHEL-family hosts | Same as Docker | Same image and unit semantics; verify separately |
 | Docker Compose | Planned | Small multi-service stacks (NeroFS + optional object store) | One service, optional MinIO/RustFS-type backend | Illustrative file in section 5.3 |
@@ -355,8 +358,8 @@ Port numbers for well-known services follow the IANA registry (https://www.iana.
 Rules:
 - A **sticky fsync failure** (UPSTREAM §4; kept from DittoFS) makes readiness fail and must not be cleared without a restart and recovery. Whether liveness should also fail (causing a restart and recovery) is an open decision (section 14).
 - Remote-tier outage does not fail readiness for local-durable service. It sets a degraded flag and back-pressures writes when the journal fills (ARCHITECTURE §4.2; UPSTREAM §9.1 item 2).
-- Endpoints live on the management interface, not on protocol ports. Their format (HTTP path, or CLI subcommand for container probes) is to be designed (Planned).
-- Metrics: Prometheus format (spec §13, PRODUCT_VISION point 6). Metric names are not decided.
+- Endpoints live on the management interface, not on protocol ports: a listener with `protocol = "metrics"` (`CONFIGURATION.md`, **Implemented**) serves `/healthz` (liveness: the event loop responds; it does not check the journal writer), `/readyz` (readiness: any sticky dataset failure fails it, and new probes are refused once shutdown starts) and `/metrics`. Listeners bind only after recovery, so startup is "`/readyz` answers". The remote tier is not part of it yet, and systemd notification stays Planned.
+- Metrics: Prometheus format (spec §13, PRODUCT_VISION point 6); names are listed in `CONFIGURATION.md` and may change before the first release.
 
 ## 11. Graceful shutdown order
 
