@@ -48,6 +48,7 @@ struct State {
     rng: SeededRng,
     fault: Option<Fault>,
     needs_reopen: bool,
+    reopen_fails: bool,
     on_delete: Option<Box<dyn Fn() + Send>>,
     on_ask: Option<Box<dyn Fn() + Send>>,
     on_create: Option<Box<dyn FnOnce() + Send>>,
@@ -110,6 +111,7 @@ impl SimKeys {
             rng,
             fault: None,
             needs_reopen: false,
+            reopen_fails: false,
             on_delete: None,
             on_ask: None,
             on_create: None,
@@ -182,6 +184,11 @@ impl SimKeys {
         self.state().needs_reopen = true;
     }
 
+    /// Whether a reopen fails from now on.
+    pub(super) fn fail_reopen(&self, fails: bool) {
+        self.state().reopen_fails = fails;
+    }
+
     /// Runs `check` whenever keys are about to be deleted.
     pub(super) fn on_delete(&self, check: impl Fn() + Send + 'static) {
         self.state().on_delete = Some(Box::new(check));
@@ -212,8 +219,7 @@ impl SimKeys {
 
     /// How many earlier epochs may still exist.
     pub(super) fn outstanding(&self) -> usize {
-        let s = self.state();
-        s.outstanding.len() + s.interrupted.range(..s.current).count()
+        self.state().left()
     }
 
     /// Counts every access to the store and its holder on `power`.
@@ -240,6 +246,11 @@ impl SimKeys {
 }
 
 impl State {
+    /// How many earlier epochs may still exist.
+    fn left(&self) -> usize {
+        self.outstanding.len() + self.interrupted.range(..self.current).count()
+    }
+
     /// The next access to the disk or to the key holder, which the process may not live to see.
     fn tick(&self) -> Result<()> {
         self.power.as_ref().map_or(Ok(()), |cd| cd.tick(Io::Keys))
@@ -348,13 +359,7 @@ impl DomainKeyStore for SimKeys {
         match s.tombstones.get(&domain) {
             _ if s.live.contains_key(&domain) => DomainKeyStatus::Live,
             None => DomainKeyStatus::Unknown,
-            Some(t)
-                if t.wek_epoch < s.current
-                    && s.outstanding.is_empty()
-                    && s.interrupted.is_empty() =>
-            {
-                DomainKeyStatus::Destroyed
-            }
+            Some(t) if t.wek_epoch < s.current && s.left() == 0 => DomainKeyStatus::Destroyed,
             Some(_) => DomainKeyStatus::KeysDeleted,
         }
     }
@@ -392,6 +397,7 @@ impl DomainKeyStore for SimKeys {
     fn roll(&mut self) -> Result<KeyRoll> {
         let (old_epoch, new_epoch) = {
             let mut s = self.state();
+            s.unanswered = true;
             if s.needs_reopen {
                 return Err(Error::new(ErrorKind::Io, "key store refuses changes"));
             }
@@ -433,7 +439,7 @@ impl DomainKeyStore for SimKeys {
 
     fn destruction_pending(&self) -> bool {
         let s = self.state();
-        s.unanswered && !s.outstanding.is_empty()
+        s.unanswered && s.left() > 0
     }
 
     fn needs_reopen(&self) -> bool {
@@ -442,6 +448,9 @@ impl DomainKeyStore for SimKeys {
 
     fn reopen(&mut self) -> Result<()> {
         let mut s = self.state();
+        if s.reopen_fails {
+            return Err(Error::new(ErrorKind::Io, "key store cannot be read"));
+        }
         s.needs_reopen = false;
         if let Some(epoch) = s.hidden_epoch.take() {
             s.current = epoch;

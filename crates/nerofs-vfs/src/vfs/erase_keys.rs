@@ -329,8 +329,11 @@ where
                 return Ok(steps);
             }
             if let Err(e) = store.reopen() {
-                jobs.iter()
-                    .filter(waits)
+                let waiting: Vec<_> = jobs.iter().filter(waits).collect();
+                let alone = last_rolled.filter(|_| waiting.is_empty());
+                waiting
+                    .into_iter()
+                    .chain(alone)
                     .for_each(|job| progress.fail(job.id, &e));
                 self.back_off(&mut retry.roll, progress);
                 return Ok(steps);

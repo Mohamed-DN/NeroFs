@@ -3,9 +3,10 @@
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
 //! `T-C4`, `erase_crash_matrix`: the process dies inside each step of an erase, at any access to the
-//! journal, the metadata engine, the packs, the key store or its holder. The purge joins with step 8
-//! of the brief.
+//! journal, the metadata engine, the packs, the key store or its holder. Once each step is a call of its
+//! own, and once a single call takes them all, as in production. The purge joins with step 8 of the brief.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,18 +89,27 @@ struct Matrix {
     clock: Arc<ManualClock>,
     keys: SimKeys,
     cd: Arc<Countdown>,
+    /// From the deletion of the keys to the roll.
+    window: Duration,
 }
 
 /// A dataset with a protected tree, something nested in it, and files that must survive.
 struct Tree {
     domain: DomainId,
     nested: DomainId,
-    secret: Vec<(InodeId, Vec<u8>)>,
-    public: Vec<(InodeId, Vec<u8>)>,
+    secret: Vec<Planted>,
+    public: Vec<Planted>,
+}
+
+struct Planted {
+    dir: InodeId,
+    name: String,
+    ino: InodeId,
+    body: Vec<u8>,
 }
 
 impl Matrix {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, window: Duration) -> Self {
         let cd = Arc::new(Countdown::default());
         let keys = SimKeys::new(seed);
         keys.set_power(Arc::clone(&cd));
@@ -110,6 +120,7 @@ impl Matrix {
             clock: clock(),
             keys,
             cd,
+            window,
         }
     }
 
@@ -125,8 +136,7 @@ impl Matrix {
         let options = VfsOptions {
             crypto: Some(crypto),
             key_store: Some(self.keys.handle()),
-            // The roll is a step of its own.
-            key_roll_window: DELAY,
+            key_roll_window: self.window,
             ..manual_options()
         };
         Vfs::open(
@@ -172,7 +182,12 @@ fn plant(v: &CrashVfs, rng: &mut SeededRng) -> Tree {
         let ino = v.create(&p, dir, name.as_bytes(), 0o600).unwrap().ino;
         v.write(&p, ino, 0, &body, Durability::LocalDurable)
             .unwrap();
-        (ino, body)
+        Planted {
+            dir,
+            name: name.to_owned(),
+            ino,
+            body,
+        }
     };
     let dir = mkdir(ROOT, b"secret");
     let domain = v.set_directory_domain(&admin(), dir).unwrap();
@@ -231,15 +246,17 @@ fn step(m: &Matrix, v: &CrashVfs, t: &Tree, target: EraseState) -> Result<()> {
 /// What must hold in every state, at any time.
 fn check(m: &Matrix, v: &CrashVfs, t: &Tree) -> Option<EraseState> {
     let p = root();
-    for (ino, body) in &t.public {
-        assert_eq!(&v.read(&p, *ino, 0, 1 << 20).unwrap(), body);
+    for f in &t.public {
+        assert_eq!(v.read(&p, f.ino, 0, 1 << 20).unwrap(), f.body);
+        let found = v.lookup(&p, f.dir, f.name.as_bytes()).unwrap();
+        assert_eq!(found.ino, f.ino);
     }
     let job = v.list_erases().unwrap().pop();
     let state = job.as_ref().map(|job| job.state);
     let sealed = state.is_some_and(|s| s >= EraseState::Sealed);
-    for (ino, body) in &t.secret {
-        match v.read(&p, *ino, 0, 1 << 20) {
-            Ok(read) => assert!(!sealed && &read == body),
+    for f in &t.secret {
+        match v.read(&p, f.ino, 0, 1 << 20) {
+            Ok(read) => assert!(!sealed && read == f.body),
             Err(e) => assert!(sealed && e.kind() == ErrorKind::Stale, "{e}"),
         }
     }
@@ -292,10 +309,14 @@ fn finish(m: &Matrix, v: &CrashVfs, t: &Tree) {
     assert!(progress.moved.is_empty() && progress.failed.is_empty());
 }
 
+/// Where a crash landed. `None` is one after the last access.
+type Hits = BTreeMap<Option<Io>, u64>;
+
 /// One run: everything before `target` succeeds, then the process dies at the `n`-th access of that
 /// step, or right after it if there are fewer. Without `n` it only counts the accesses.
-fn run(seed: u64, target: EraseState, n: Option<u64>) -> u64 {
-    let mut m = Matrix::new(seed);
+fn run(seed: u64, target: EraseState, n: Option<u64>, hits: &mut Hits) -> u64 {
+    // The roll is a step of its own.
+    let mut m = Matrix::new(seed, DELAY);
     let mut rng = SeededRng::new(seed);
     let v = m.open().unwrap();
     let t = plant(&v, &mut rng);
@@ -313,6 +334,7 @@ fn run(seed: u64, target: EraseState, n: Option<u64>) -> u64 {
     m.cd.arm(n, None);
     let done = step(&m, &v, &t, target);
     assert!(done.is_ok() || m.cd.fired(), "{done:?}");
+    *hits.entry(m.cd.fired_io()).or_default() += 1;
     drop(v);
     let mut rng = SeededRng::new(seed ^ n);
     m.crash(&mut rng);
@@ -329,24 +351,111 @@ fn run(seed: u64, target: EraseState, n: Option<u64>) -> u64 {
     assert!(allowed.contains(&after), "{before:?} -> {after:?}");
     assert!(done.is_err() || after == Some(target), "forgot {target:?}");
     finish(&m, &v, &t);
+    end(&m, v, &t);
+    n
+}
+
+/// The finished erase is still there after a restart.
+fn end(m: &Matrix, v: CrashVfs, t: &Tree) {
     v.close().unwrap();
     let v = m.open().unwrap();
-    assert_eq!(check(&m, &v, &t), Some(EraseState::Destroyed));
+    assert_eq!(check(m, &v, t), Some(EraseState::Destroyed));
     v.close().unwrap();
+}
+
+/// One run in which a single call takes the requested erase to its end, as with the default options.
+/// The process dies at the `n`-th access, and then up to three times more while it opens and goes on.
+/// Without `n` it only counts the accesses.
+fn run_whole(seed: u64, n: Option<u64>, hits: &mut Hits, later: &mut Hits) -> u64 {
+    let mut m = Matrix::new(seed, Duration::ZERO);
+    let mut rng = SeededRng::new(seed);
+    let v = m.open().unwrap();
+    let t = plant(&v, &mut rng);
+    step(&m, &v, &t, EraseState::Requested).unwrap();
+    m.clock.advance(DELAY);
+    let calls = m.cd.calls();
+    let Some(n) = n else {
+        v.advance_erases().unwrap();
+        assert_eq!(check(&m, &v, &t), Some(EraseState::Destroyed));
+        return m.cd.calls() - calls;
+    };
+    m.cd.arm(n, None);
+    let done = v.advance_erases();
+    *hits.entry(m.cd.fired_io()).or_default() += 1;
+    let mut reached = Some(EraseState::Requested);
+    let reported = done.iter().flat_map(|p| &p.moved).map(|job| job.state);
+    reached = reached.max(reported.max());
+    assert!(m.cd.fired() || reached == Some(EraseState::Destroyed));
+    drop(v);
+    let mut rng = SeededRng::new(seed ^ n);
+    m.crash(&mut rng);
+
+    for _ in 0..rng.next_u64().unwrap() % 4 {
+        m.cd.arm(1 + rng.next_u64().unwrap() % 40, None);
+        if let Ok(v) = m.open() {
+            m.clock.advance(DELAY);
+            let done = v.advance_erases();
+            let reported = done.iter().flat_map(|p| &p.moved).map(|job| job.state);
+            reached = reached.max(reported.max());
+            if !m.keys.interrupted_epochs().is_empty() {
+                let _ = v.confirm_live_key_store(&admin());
+            }
+        }
+        *later.entry(m.cd.fired_io()).or_default() += 1;
+        m.crash(&mut rng);
+    }
+    let v = m.open().unwrap();
+    let after = check(&m, &v, &t);
+    assert!(after >= reached, "forgot {reached:?}, is at {after:?}");
+    finish(&m, &v, &t);
+    end(&m, v, &t);
     n
+}
+
+/// Every kind of access in `kinds` was the last one often enough, so the runs crashed where they claim.
+fn covered(what: &str, seeds: u64, hits: &Hits, kinds: &[Io]) {
+    println!("{what}: {seeds} seeds, last access {hits:?}");
+    for io in kinds {
+        let count = hits.get(&Some(*io)).copied().unwrap_or(0);
+        assert!(seeds < 200 || count >= seeds / 50, "{what}: {io:?} {count}");
+    }
+}
+
+fn crash_point(seed: u64, calls: u64) -> u64 {
+    1 + SeededRng::new(!seed).next_u64().unwrap() % (calls + 1)
 }
 
 #[test]
 fn erase_crash_matrix() {
     let seeds = env_count("NEROFS_ERASE_CRASH_SEEDS", 200);
+    let all = [Io::Journal, Io::Engine, Io::Data, Io::Keys];
     for (i, target) in STEPS.into_iter().enumerate() {
-        let mut points = std::collections::BTreeSet::new();
+        let mut hits = Hits::new();
         for case in 0..seeds {
             let seed = 0x25D_C400_0000 + ((i as u64) << 20) + case;
-            let calls = run(seed, target, None);
-            let n = 1 + SeededRng::new(!seed).next_u64().unwrap() % (calls + 1);
-            points.insert(run(seed, target, Some(n)));
+            let calls = run(seed, target, None, &mut hits);
+            run(seed, target, Some(crash_point(seed, calls)), &mut hits);
         }
-        println!("{target:?}: {seeds} seeds, {} crash points", points.len());
+        // With the manual applier only the checkpoint before a deletion touches the engine and the packs.
+        let kinds = match target {
+            EraseState::KeysDeleted => &all[..],
+            EraseState::Destroyed => &[Io::Journal, Io::Keys],
+            _ => &[Io::Journal],
+        };
+        covered(&format!("{target:?}"), seeds, &hits, kinds);
     }
+}
+
+#[test]
+fn erase_crash_matrix_in_one_call() {
+    let seeds = env_count("NEROFS_ERASE_CRASH_SEEDS", 200);
+    let all = [Io::Journal, Io::Engine, Io::Data, Io::Keys];
+    let (mut hits, mut later) = (Hits::new(), Hits::new());
+    for case in 0..seeds {
+        let seed = 0x25D_C480_0000 + case;
+        let calls = run_whole(seed, None, &mut hits, &mut later);
+        run_whole(seed, Some(crash_point(seed, calls)), &mut hits, &mut later);
+    }
+    covered("one call", seeds, &hits, &all);
+    covered("after the first crash", seeds, &later, &all);
 }

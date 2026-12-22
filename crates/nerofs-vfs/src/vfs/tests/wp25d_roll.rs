@@ -704,6 +704,29 @@ fn a_restored_copy_is_brought_up_to_date() {
     v.close().unwrap();
 }
 
+/// The same when the store cannot be read either: the caller hears of it.
+#[test]
+fn a_failed_reopen_is_reported_without_a_waiting_erase() {
+    let s = setup(0x25D_0419, Duration::ZERO);
+    let v = s.open();
+    let (_, id) = erased(&v, b"a");
+    v.advance_erases().unwrap();
+    s.keys.restore_saved_copy();
+    s.keys.doubt();
+    s.keys.fail_reopen(true);
+    let progress = v.advance_erases().unwrap();
+    let failed: Vec<_> = progress.failed.iter().map(|f| (f.id, f.kind)).collect();
+    assert_eq!(failed, [(id, ErrorKind::Io)]);
+    assert_eq!(progress.next_at_ns, Some(s.now_ns() + 60_000_000_000));
+
+    s.s.clock.advance(MINUTE);
+    s.keys.fail_reopen(false);
+    assert_eq!(v.advance_erases().unwrap(), EraseProgress::default());
+    assert!(!s.keys.destruction_pending());
+    assert_eq!(gaps(&v, id), [EraseGap::NotPurged]);
+    v.close().unwrap();
+}
+
 /// An erase that still waits for its roll already names what that roll cannot solve.
 #[test]
 fn a_new_erase_names_an_older_interrupted_roll() {
