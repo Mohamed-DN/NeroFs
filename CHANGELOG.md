@@ -439,6 +439,11 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   days. Each user finds only their own, in the share `NAME-deleted`; the oldest go earlier when the disk is nearly
   full. New commands `keep-deleted DAYS|off` and `empty-deleted NAME`. On by default, also after an upgrade once
   `install` and `start` are run again. Tags of deleted files are not kept.
+- 2026-12-23 — SMB bridge: `status` says when an update of Samba is installed but not in use yet, and the guide names
+  the Samba versions with the December security fixes. The tests on Debian 13 now run with the security updates.
+- 2026-12-23 — SMB bridge: the share `NAME-deleted` is for looking and copying out only, because a photo that was put
+  and deleted there was gone for good. A file that an Apple device still had open when it was deleted no longer hides
+  there under a name such as `.smbdelete...`.
 - 2026-12-22 — NeroNet identity (`nerofs-server`, `nerofs-security`, `nerofs-nfs`, `nerofs-core`): with the new
   `[neronet]` table, the NeroNet node on the host says which person a connecting device stands for, and that
   person's configured uid, gid and groups replace whatever the client claims. Unknown, unassigned and

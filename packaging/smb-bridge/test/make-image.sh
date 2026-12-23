@@ -29,6 +29,13 @@ case "$suite" in
     *) echo "unknown SUITE $suite" >&2; exit 2 ;;
 esac
 debootstrap --variant=minbase "${options[@]}" "$suite" "$root" "$mirror"
+if [[ "$suite" == trixie ]]; then
+    # debootstrap knows one archive only. A real machine has the security updates too, so test that Samba. The
+    # kernel stays as it is: two of them would not fit below.
+    echo 'deb http://security.debian.org/debian-security trixie-security main' > "$root/etc/apt/sources.list.d/security.list"
+    chroot "$root" apt-get update
+    DEBIAN_FRONTEND=noninteractive chroot "$root" apt-get install -y --no-install-recommends samba samba-vfs-modules
+fi
 install -d -m 0700 "$root/root/.ssh"
 install -m 0600 "$key" "$root/root/.ssh/authorized_keys"
 install -m 0755 "$binary" "$root/root/nerofs-server"
