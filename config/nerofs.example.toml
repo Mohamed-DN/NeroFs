@@ -1,6 +1,6 @@
 # NeroFS server configuration (docs/CONFIGURATION.md).
-# Every key is shown with its default value; the zone, listener and dataset examples are commented
-# out, so this file as written opens NO network listener. Unknown keys are rejected.
+# Every key is shown with its default value, except that [admin] is on; the zone, listener and dataset
+# examples are commented out, so this file as written opens NO network listener. Unknown keys are rejected.
 # Validate with: nerofs-server check --config <path>
 # Run with:      nerofs-server serve --config <path>
 
@@ -12,6 +12,12 @@ config_version = 2
 level = "info"
 # Output on standard error: text | json (one JSON object per line)
 format = "text"
+
+# The local socket for the command `nerofs` (docs/OPERATIONS.md section 5.7). It is a file on this
+# machine, never a network port, and answers only root and the user the server runs as. Without this
+# table there is no socket.
+[admin]
+socket = "/run/nerofs/admin.sock"
 
 # --- Network gate (ADR-0008): deny by default -------------------------------------------------
 # A connection is accepted only from a zone that is bound to the listener it reached. The peer is

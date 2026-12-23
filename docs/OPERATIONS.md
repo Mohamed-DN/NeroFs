@@ -71,6 +71,7 @@ This installs the server, the backup tool, the service and a user called `nerofs
 | Path | What it is |
 |---|---|
 | `/usr/bin/nerofs-server` | the server |
+| `/usr/bin/nerofs` | shows and changes the running server (section 5.7) |
 | `/usr/sbin/nerofs-backup` | backup and restore |
 | `/etc/nerofs/nerofs.toml` | the configuration; an upgrade never overwrites your changes silently |
 | `/var/lib/nerofs/` | datasets, created on the first start, readable by `nerofs` only |
@@ -82,7 +83,7 @@ Not tested. The archive has the same files:
 
 ```sh
 tar -xzf nerofs-*-linux-amd64.tar.gz && cd nerofs-*-linux-amd64
-sudo install -m 0755 usr/bin/nerofs-server /usr/bin/
+sudo install -m 0755 usr/bin/nerofs-server usr/bin/nerofs /usr/bin/
 sudo install -m 0755 usr/sbin/nerofs-backup /usr/sbin/
 sudo install -m 0644 usr/lib/systemd/system/nerofs.service /etc/systemd/system/
 sudo install -D -m 0644 etc/nerofs/nerofs.toml /etc/nerofs/nerofs.toml
@@ -154,6 +155,8 @@ them when one does.
 | To | Run |
 |---|---|
 | see whether it runs | `systemctl status nerofs` |
+| see whether each dataset works, and its free space | `sudo nerofs status` |
+| limit a user, a group or a dataset | `sudo nerofs quota --help`, section 5.7 |
 | read the log | `journalctl -u nerofs` |
 | see who connected or was refused | `journalctl -u nerofs --grep audit` |
 | apply a changed configuration | `sudo systemctl restart nerofs` |
@@ -193,7 +196,7 @@ Paths below `/home` do not work: the service cannot see them.
 
 ### 5.3 Watch the free space
 
-Quotas cannot be set from the server yet, and any client that may write can fill a disk. NeroFS keeps
+Without a quota (section 5.7), any client that may write can fill a disk. NeroFS keeps
 a reserve on each file system it uses: 1/16 of its size, at most 64 MiB, and 1/16 of its inodes, at
 most 1,024. When only the reserve is left, changes that need room fail with "no space"; reading and
 removing files through NFS keep working and make room again.
@@ -244,7 +247,7 @@ reason when one has become read-only or did not open at the start. Watch that, a
 
 The server does not guess when a dataset is damaged, incomplete or on the wrong disk: it leaves that
 dataset closed and serves the others. **The service then looks healthy to systemd**, so watch `/readyz`
-(section 5.5) or the log: `journalctl -u nerofs | grep 'dataset not opened'` shows which one and why. With
+(section 5.5) or the log. `sudo nerofs status`, or `journalctl -u nerofs | grep 'dataset not opened'`, shows which one and why. With
 no dataset left to serve, the server does not start. Datasets are opened one after the other, before anything is
 served, so a disk that hangs without an error still holds up all of them.
 
@@ -292,6 +295,48 @@ other dataset the metadata file is damaged, and step 4 applies.
 To start empty on purpose, stop the service, move all three directories away together, and start it again; it
 creates new ones. With separate disks, move the dataset directory of each (`.../journal/main` and so on), never the
 mount point. If the service was refused several times, run `sudo systemctl reset-failed nerofs` before the start.
+
+### 5.7 The command `nerofs`
+
+`nerofs` shows and changes a running server. It works on the server machine only, through a local socket that
+answers `root` and the user `nerofs`, never through the network. Nothing needs a restart.
+
+```sh
+sudo nerofs status                  # does each dataset work, and what to do if not
+sudo nerofs quota on main           # count what everybody uses
+sudo nerofs quota list main         # who uses how much, and the limits
+sudo nerofs quota set main --user 1000 --space 500GB
+sudo nerofs quota set main --group 100 --files 200000
+sudo nerofs quota set main --total --space 2TB
+sudo nerofs quota set main --user 1000 --space none    # remove the limit
+sudo nerofs quota check main        # count again and compare; changes nothing
+```
+
+- **`quota on` and `quota repair` count every file, and everybody who writes to the dataset waits until the count is
+  done.** With many clients writing, reading and other datasets can wait too. The command asks first; do it at a
+  quiet time. `quota check` makes nobody wait.
+- **Over a limit** the client gets "disk quota exceeded". Nothing is deleted, reading works, and removing files makes room.
+  A limit below what is in use already is allowed: it only refuses growing.
+- **What counts** is the size of the files as clients see it, so a sparse file counts in full. Files, folders and links each count as one in `--files`.
+- Users and groups are numbers (`id NAME` on the client), because NFS clients send numbers. `root` has no limit of its own,
+  but its files count in the total.
+- Sizes need a unit: `500GB` is 500 x 1000^3 bytes and `500GiB` is 500 x 1024^3. Listings show GiB, so `500GB` appears as `465.6 GiB`.
+- `quota set` prints the command that puts the old limits back. `quota off` needs all limits removed first.
+- Every change is in the log, with the number of the user who asked: `journalctl -u nerofs --grep admin_`.
+
+For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,
+1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable, `quota check`
+when numbers are wrong).
+
+*"no NeroFS server answers"* although the service runs: either the service was not restarted since an upgrade, or
+the configuration comes from an older package and does not have the socket. Add this and restart:
+
+```toml
+[admin]
+socket = "/run/nerofs/admin.sock"
+```
+
+Snapshots, secure erase and checking the stored data have no command yet, because the server cannot offer them yet.
 
 ## 6. Backup
 
@@ -418,9 +463,11 @@ sudo systemctl restart nerofs                                    # 3. switch ove
 journalctl -u nerofs -n 20                                       # 4. look for "nerofs-server ready"
 ```
 
-Anything written between steps 1 and 3 is not in the backup.
+Anything written between steps 1 and 3 is not in the backup. If `apt` says that `/etc/nerofs/nerofs.toml` was changed by you and
+by the new package, keep yours (the default); new settings are in `/usr/share/doc/nerofs/nerofs.example.toml`. A script
+does the same with `apt-get -o Dpkg::Options::=--force-confold install`.
 
-To go back: stop the service, move `/var/lib/nerofs` away, install the old package
+To go back: stop the service, remove settings the old version does not know from `/etc/nerofs/nerofs.toml` (such as `[admin]`), move `/var/lib/nerofs` away, install the old package
 (`sudo apt install --allow-downgrades ./nerofs_OLD_amd64.deb`), then restore (section 7).
 
 ## 9. Remove

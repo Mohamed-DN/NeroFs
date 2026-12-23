@@ -2,7 +2,449 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! REST/OpenAPI management API and control-plane services.
+//! The management interface: the JSON that travels over the local admin channel (ADR-0020,
+//! `plan/phase-3/WP-3A.2.md`). The server, the `nerofs` command and later a page for the owner share
+//! these types.
 //!
-//! Status: **Planned**. This crate holds documentation only until its work packages land
-//! (Phase 4 step 4.1, see `docs/EXECUTION_PLAN.md`). It contains no placeholder logic.
+//! Status: **Experimental** for the local channel (status and quotas). The REST API with logins and
+//! roles is **Planned** (Phase 4 step 4.1, `docs/MANAGEMENT_PLANE.md`).
+//!
+//! Rules: a field is added, never renamed or removed, below `/v1/`. Requests with a field the server
+//! does not know are refused; a client ignores what it does not know in an answer. Sizes in bytes are
+//! strings of digits ([`Bytes`]), because browsers round large JSON numbers.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Where the packaged configuration puts the socket.
+pub const DEFAULT_SOCKET: &str = "/run/nerofs/admin.sock";
+
+/// Most lines in one [`QuotaPage`] and differences in one [`JobResult`].
+pub const MAX_PAGE: usize = 1000;
+
+/// A number of bytes, written as a string of decimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct Bytes(pub u128);
+
+impl Serialize for Bytes {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Bytes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        // `parse` also takes a plus sign.
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(serde::de::Error::custom(
+                "bytes must be a string of decimal digits",
+            ));
+        }
+        text.parse().map(Self).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Whose usage and limits: written `dataset`, `user-1000` or `group-1000`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Subject {
+    /// The whole dataset.
+    Dataset,
+    /// Everything one uid owns.
+    User(u32),
+    /// Everything one gid owns.
+    Group(u32),
+}
+
+impl fmt::Display for Subject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dataset => f.write_str("dataset"),
+            Self::User(id) => write!(f, "user-{id}"),
+            Self::Group(id) => write!(f, "group-{id}"),
+        }
+    }
+}
+
+/// A text that is not a [`Subject`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadSubject;
+
+impl fmt::Display for BadSubject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("expected dataset, user-<uid> or group-<gid>")
+    }
+}
+
+impl std::error::Error for BadSubject {}
+
+impl FromStr for Subject {
+    type Err = BadSubject;
+
+    fn from_str(s: &str) -> Result<Self, BadSubject> {
+        let id = |digits: &str| {
+            let id: u32 = digits.parse().map_err(|_| BadSubject)?;
+            // One spelling for each subject: no sign, no leading zeros.
+            (id.to_string() == digits).then_some(id).ok_or(BadSubject)
+        };
+        match s.split_once('-') {
+            None if s == "dataset" => Ok(Self::Dataset),
+            Some(("user", digits)) => id(digits).map(Self::User),
+            Some(("group", digits)) => id(digits).map(Self::Group),
+            _ => Err(BadSubject),
+        }
+    }
+}
+
+impl Serialize for Subject {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Subject {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// The body of every answer that is not a success.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorReply {
+    /// What went wrong.
+    pub error: ApiError,
+}
+
+/// Why a request was refused or failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    /// Stable, for programs.
+    pub code: String,
+    /// One sentence for a person.
+    pub message: String,
+    /// What to do about it.
+    pub next_step: String,
+    /// The request, as the server's log names it. Empty if no server answered.
+    pub request_id: String,
+}
+
+/// `GET /v1/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    /// Version of the server.
+    pub version: String,
+    /// Seconds since the admin channel opened, which is when the server was ready.
+    pub uptime_seconds: u64,
+    /// The configured datasets: those that are open, then those that did not open.
+    pub datasets: Vec<DatasetStatus>,
+}
+
+/// Whether a dataset works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatasetState {
+    /// Reads and writes.
+    Writable,
+    /// Refuses changes until the server restarts; `problems` says why.
+    ReadOnly,
+    /// Did not open when the server started, and is not served; `problems` says why.
+    NotOpen,
+    /// Being closed, because the server stops.
+    Closed,
+    /// Something a newer server knows. A server never sends it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One dataset in [`Status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetStatus {
+    /// Its name in the configuration.
+    pub name: String,
+    /// Its identity, as metrics show it; `None` if it did not open and the identity cannot be read.
+    pub id: Option<String>,
+    /// Whether it works.
+    pub state: DatasetState,
+    /// Why it does not accept changes; empty while it does.
+    pub problems: Vec<Problem>,
+    /// Room on the file system of the data directory; `None` if the disk did not answer in time.
+    pub space: Option<Space>,
+    /// Whether usage is counted and limits apply.
+    pub quota_accounting: bool,
+    /// The last piece of longer work since the server started, for example a count.
+    pub last_job: Option<Job>,
+}
+
+/// One reason why a dataset does not accept changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    /// Stable: `journal`, `data_plane`, `engine`, `precondition`, `read_only_format` or `not_open`.
+    pub code: String,
+    /// One sentence for a person.
+    pub message: String,
+    /// What to do about it.
+    pub next_step: String,
+}
+
+/// Room for data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Space {
+    /// Size of the file system.
+    pub total_bytes: Bytes,
+    /// What NeroFS may still use.
+    pub available_bytes: Bytes,
+}
+
+/// Usage and limits of one subject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quota {
+    /// Whose.
+    pub subject: Subject,
+    /// Logical size of what it owns.
+    pub space_used: Bytes,
+    /// `None` without a limit.
+    pub space_limit: Option<Bytes>,
+    /// Files, folders and links it owns.
+    pub files_used: u64,
+    /// `None` without a limit.
+    pub files_limit: Option<u64>,
+}
+
+/// `GET /v1/datasets/{name}/quotas`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaPage {
+    /// The dataset, then users, then groups, each by ascending number.
+    pub quotas: Vec<Quota>,
+    /// Pass it as `after` to get the next page; `None` on the last one.
+    pub next: Option<Subject>,
+}
+
+/// `PATCH /v1/datasets/{name}/quotas/{subject}`: an absent field keeps its limit, `null` removes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsPatch {
+    /// The most bytes the subject may use.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub space_limit: Option<Option<Bytes>>,
+    /// The most files, folders and links it may own.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub files_limit: Option<Option<u64>>,
+}
+
+/// Tells `null` (`Some(None)`) from an absent field, which gets the default.
+fn present<'de, T, D>(d: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+/// The answer to a [`LimitsPatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaChange {
+    /// As it was.
+    pub before: Quota,
+    /// As it is now.
+    pub after: Quota,
+}
+
+/// `PUT /v1/datasets/{name}/quota-accounting`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaAccounting {
+    /// Whether usage is counted.
+    pub enabled: bool,
+}
+
+/// The body of a `POST` that has nothing to say: `{}`, or no body at all. An option that this server
+/// does not know is an error instead of being ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoOptions {}
+
+/// What a [`Job`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobAction {
+    /// Counts the dataset and turns accounting on.
+    QuotaOn,
+    /// Turns accounting off.
+    QuotaOff,
+    /// Counts again and replaces the counters.
+    QuotaRepair,
+    /// Counts again and compares.
+    QuotaCheck,
+    /// Something a newer server knows. A server never sends it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl JobAction {
+    /// The name in JSON and in the log.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QuotaOn => "quota_on",
+            Self::QuotaOff => "quota_off",
+            Self::QuotaRepair => "quota_repair",
+            Self::QuotaCheck => "quota_check",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// How far a [`Job`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    /// Not finished. It goes on when nobody asks.
+    Running,
+    /// Finished; `result` says how.
+    Done,
+    /// Failed; `error` says why.
+    Failed,
+    /// Something a newer server knows. A server never sends it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Work that may take long. The server remembers the last few of each dataset until it stops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Job {
+    /// Its id: the request that started it.
+    pub id: String,
+    /// What it does.
+    pub action: JobAction,
+    /// How far it is.
+    pub state: JobState,
+    /// Only for [`JobState::Done`].
+    pub result: Option<JobResult>,
+    /// Only for [`JobState::Failed`].
+    pub error: Option<ApiError>,
+}
+
+/// What a [`Job`] did or found.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct JobResult {
+    /// Whether something was changed. `false` when accounting already was as asked.
+    pub changed: bool,
+    /// The first [`MAX_PAGE`] counters that are wrong ([`JobAction::QuotaCheck`]).
+    pub differences: Vec<Difference>,
+    /// How many are wrong.
+    pub differences_total: u64,
+}
+
+/// A counter that does not match the files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Difference {
+    /// Whose counter.
+    pub subject: Subject,
+    /// The counter; `None` if there is none.
+    pub stored: Option<Usage>,
+    /// What the files add up to; `None` if it owns nothing.
+    pub counted: Option<Usage>,
+}
+
+/// Space and number of files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Logical size.
+    pub space: Bytes,
+    /// Files, folders and links.
+    pub files: u64,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
+mod tests {
+    use super::{Bytes, DatasetState, JobAction, JobState, LimitsPatch, Subject};
+
+    #[test]
+    fn a_newer_server_is_still_understood() {
+        let new = "\"from_the_future\"";
+        assert_eq!(
+            serde_json::from_str::<DatasetState>(new).unwrap(),
+            DatasetState::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<JobAction>(new).unwrap(),
+            JobAction::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<JobState>(new).unwrap(),
+            JobState::Unknown
+        );
+    }
+
+    #[test]
+    fn a_patch_tells_absent_from_null() {
+        let patch = |s: &str| serde_json::from_str::<LimitsPatch>(s);
+        assert_eq!(patch("{}").unwrap(), LimitsPatch::default());
+        let p = patch(r#"{"space_limit": null}"#).unwrap();
+        assert_eq!((p.space_limit, p.files_limit), (Some(None), None));
+        let p = patch(r#"{"space_limit": "7", "files_limit": 3}"#).unwrap();
+        assert_eq!(p.space_limit, Some(Some(Bytes(7))));
+        assert_eq!(p.files_limit, Some(Some(3)));
+        for text in ["{}", r#"{"space_limit":null}"#, r#"{"files_limit":3}"#] {
+            assert_eq!(serde_json::to_string(&patch(text).unwrap()).unwrap(), text);
+        }
+        for bad in [
+            r#"{"space": "7"}"#,
+            r#"{"space_limit": 7}"#,
+            r#"{"space_limit": "+7"}"#,
+            r#"{"space_limit": ""}"#,
+            r#"{"space_limit": "340282366920938463463374607431768211456"}"#,
+            r#"{"files_limit": -1}"#,
+            r#"{"files_limit": "3"}"#,
+        ] {
+            assert!(patch(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bytes_keep_every_digit() {
+        let text = format!("\"{}\"", u128::MAX);
+        let bytes: Bytes = serde_json::from_str(&text).unwrap();
+        assert_eq!(bytes, Bytes(u128::MAX));
+        assert_eq!(serde_json::to_string(&bytes).unwrap(), text);
+    }
+
+    #[test]
+    fn a_subject_has_one_spelling() {
+        for (text, subject) in [
+            ("dataset", Subject::Dataset),
+            ("user-0", Subject::User(0)),
+            ("group-4294967295", Subject::Group(u32::MAX)),
+        ] {
+            assert_eq!(text.parse(), Ok(subject));
+            assert_eq!(subject.to_string(), text);
+        }
+        for bad in [
+            "",
+            "user",
+            "user-",
+            "user-+1",
+            "user-01",
+            "user--1",
+            "user-4294967296",
+            "User-1",
+            "dataset-1",
+            "dataset ",
+        ] {
+            assert!(bad.parse::<Subject>().is_err(), "{bad:?}");
+        }
+    }
+}

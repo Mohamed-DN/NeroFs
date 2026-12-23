@@ -949,6 +949,10 @@ dependencies = [
 [[package]]
 name = "nerofs-api"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nerofs-core"
@@ -1022,6 +1026,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nerofs-api",
  "nerofs-core",
  "nerofs-journal",
  "nerofs-metadata",

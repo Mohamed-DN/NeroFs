@@ -1,0 +1,1222 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! `nerofs`: shows and changes a running server over its local admin socket (ADR-0020). It has no
+//! rights of its own; the server checks everything.
+
+use std::fmt::Write as _;
+use std::io::{self, IsTerminal, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes as Body;
+use hyper::{Method, Request, header};
+use hyper_util::rt::TokioIo;
+use nerofs_api::{
+    ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, Job, JobAction,
+    JobState, LimitsPatch, Quota, QuotaAccounting, QuotaChange, QuotaPage, Status, Subject, Usage,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+/// Refused or failed.
+const EXIT_FAILURE: u8 = 1;
+/// Wrong usage.
+const EXIT_USAGE: u8 = 2;
+/// No server answers, or it does not let this user in.
+const EXIT_UNREACHABLE: u8 = 3;
+/// The command worked and found something wrong.
+const EXIT_PROBLEM: u8 = 4;
+
+/// Longest wait for one answer; the server closes a connection after 60 seconds.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(70);
+/// Longest pause between two questions about a job.
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+/// How often a question about a job may get lost before `nerofs` gives up.
+const MAX_LOST_QUESTIONS: u32 = 5;
+/// Largest answer that is read. A page of quotas is far smaller.
+const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
+
+const USAGE: &str = "\
+Shows and changes a running NeroFS server on this machine. Run it with sudo.
+
+Usage: nerofs status [DATASET]
+       nerofs quota list DATASET
+       nerofs quota show DATASET (--total | --user UID | --group GID)
+       nerofs quota on | off | check | repair DATASET
+       nerofs quota set DATASET (--total | --user UID | --group GID)
+                        [--space SIZE|none] [--files NUMBER|none]
+       nerofs --version | --help
+
+Commands:
+  status        Whether each dataset works, what to do if not, and its free space
+  quota list    What each user and group uses, and the limits
+  quota show    The same for one user, one group or the whole dataset
+  quota on      Count what everybody uses, which limits need. Writing to the dataset
+                waits until the count is done
+  quota off     Stop counting; the limits must be removed first
+  quota check   Count again and compare. Changes nothing, and nobody waits
+  quota repair  Count again and correct the numbers. Writing waits, as for `on`
+  quota set     Limit space, or the number of files, folders and links. What you leave
+                out stays as it is; `none` removes a limit
+
+Options:
+  --total | --user UID | --group GID   The whole dataset, or a user or group by number
+  --space SIZE     A number and a unit: 500GB (1000s) or 500GiB (1024s)
+  --yes            Do not ask before `quota on` and `quota repair`
+  --output json    Print the server's answer as JSON
+  --socket PATH    The admin socket (default /run/nerofs/admin.sock)
+
+Exit status: 0 done, 1 refused or failed, 2 wrong usage, 3 no server answers or it does
+not let you in, 4 the command worked and found a problem.";
+
+/// Commands that people will look for and that cannot work yet, with the reason.
+const NOT_YET: [(&str, &str); 4] = [
+    (
+        "snapshot",
+        "Snapshots are not available yet: they need object mode, and this server keeps plain files. \
+         To be able to go back, make backups: nerofs-backup --help",
+    ),
+    (
+        "erase",
+        "Secure erase is not available yet: it needs encryption, and this server keeps plain files.",
+    ),
+    ("scrub", "Checking the stored data is not available yet."),
+    (
+        "gc",
+        "There is nothing to collect: this server keeps plain files, and a deleted file is gone at once.",
+    ),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Action {
+    Status(Option<String>),
+    QuotaList(String),
+    QuotaShow(String, Subject),
+    QuotaSet(String, Subject, LimitsPatch),
+    QuotaJob(String, JobAction),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Invocation {
+    action: Action,
+    socket: PathBuf,
+    json: bool,
+    yes: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Parsed {
+    Run(Invocation),
+    Help,
+    Version,
+    /// A command that does not exist yet, with the reason.
+    NotYet(&'static str),
+    Invalid(String),
+}
+
+/// Everything on the command line that is not a plain word.
+#[derive(Default)]
+struct Options {
+    subject: Option<Subject>,
+    patch: LimitsPatch,
+    socket: Option<PathBuf>,
+    json: bool,
+    yes: bool,
+}
+
+fn parse(args: &[String]) -> Parsed {
+    // First: these take no options yet, and "unknown option" would hide the reason.
+    if let Some(first) = args.first()
+        && let Some((_, why)) = NOT_YET.iter().find(|(name, _)| name == first)
+    {
+        return Parsed::NotYet(why);
+    }
+    let mut words: Vec<&str> = Vec::new();
+    let mut options = Options::default();
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        if !arg.starts_with('-') {
+            words.push(arg);
+            continue;
+        }
+        if matches!(arg, "-h" | "--help") {
+            return Parsed::Help;
+        }
+        if matches!(arg, "-V" | "--version") {
+            return Parsed::Version;
+        }
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg, None),
+        };
+        if let Err(message) = option(name, value, &mut rest, &mut options) {
+            return Parsed::Invalid(message);
+        }
+    }
+    if let Some(first) = words.first()
+        && let Some((_, why)) = NOT_YET.iter().find(|(name, _)| name == first)
+    {
+        return Parsed::NotYet(why);
+    }
+    match command(&words, &options) {
+        Ok(action) => Parsed::Run(Invocation {
+            action,
+            socket: options.socket.unwrap_or_else(|| DEFAULT_SOCKET.into()),
+            json: options.json,
+            yes: options.yes,
+        }),
+        Err(message) => Parsed::Invalid(message),
+    }
+}
+
+fn option<'a>(
+    name: &str,
+    inline: Option<&'a str>,
+    rest: &mut impl Iterator<Item = &'a str>,
+    options: &mut Options,
+) -> Result<(), String> {
+    if matches!(name, "--total" | "--yes") {
+        if inline.is_some() {
+            return Err(format!("{name} takes no value"));
+        }
+        if name == "--yes" {
+            options.yes = true;
+            return Ok(());
+        }
+        return set_subject(options, Subject::Dataset);
+    }
+    if !matches!(
+        name,
+        "--user" | "--group" | "--space" | "--files" | "--output" | "--socket"
+    ) {
+        return Err(format!("unknown option: {}", clean(name)));
+    }
+    let value = inline
+        .or_else(|| rest.next())
+        .ok_or_else(|| format!("{name} needs a value"))?;
+    let twice = || Err(format!("{name} is given twice"));
+    match name {
+        "--user" => set_subject(options, Subject::User(id(name, value)?)),
+        "--group" => set_subject(options, Subject::Group(id(name, value)?)),
+        "--space" => {
+            let limit = if value == "none" {
+                None
+            } else {
+                Some(size(value)?)
+            };
+            if options.patch.space_limit.replace(limit).is_some() {
+                return twice();
+            }
+            Ok(())
+        }
+        "--files" => {
+            let limit = if value == "none" {
+                None
+            } else {
+                Some(value.parse().map_err(|_| {
+                    "--files needs a whole number, or `none` to remove the limit".to_owned()
+                })?)
+            };
+            if options.patch.files_limit.replace(limit).is_some() {
+                return twice();
+            }
+            Ok(())
+        }
+        "--output" => match value {
+            "json" => {
+                options.json = true;
+                Ok(())
+            }
+            "text" => {
+                options.json = false;
+                Ok(())
+            }
+            _ => Err("--output is `text` or `json`".to_owned()),
+        },
+        _ => {
+            if options.socket.replace(value.into()).is_some() {
+                return twice();
+            }
+            Ok(())
+        }
+    }
+}
+
+fn set_subject(options: &mut Options, subject: Subject) -> Result<(), String> {
+    match options.subject.replace(subject) {
+        None => Ok(()),
+        Some(_) => Err("give one of --total, --user and --group, once".to_owned()),
+    }
+}
+
+fn id(option: &str, value: &str) -> Result<u32, String> {
+    value.parse().map_err(|_| {
+        format!("{option} needs a number; `id NAME` on the client shows the numbers of a user")
+    })
+}
+
+/// A size with a unit. A bare `G` is refused, because it means two different sizes.
+fn size(text: &str) -> Result<Bytes, String> {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (digits, unit) = text.split_at(end);
+    let number: u128 = digits.parse().map_err(|_| {
+        "--space needs a whole number and a unit, for example 500GB, or `none`".to_owned()
+    })?;
+    let upper = unit.to_ascii_uppercase();
+    let factor: u128 = match upper.as_str() {
+        "B" => 1,
+        "KB" => 1000,
+        "MB" => 1000_u128.pow(2),
+        "GB" => 1000_u128.pow(3),
+        "TB" => 1000_u128.pow(4),
+        "PB" => 1000_u128.pow(5),
+        "KIB" => 1 << 10,
+        "MIB" => 1 << 20,
+        "GIB" => 1 << 30,
+        "TIB" => 1 << 40,
+        "PIB" => 1 << 50,
+        "K" | "M" | "G" | "T" | "P" => {
+            return Err(format!(
+                "write {digits}{upper}B (counted in thousands) or {digits}{upper}iB (counted in 1024s)"
+            ));
+        }
+        "" => {
+            return Err(format!(
+                "which unit? For example {digits}GB, or {digits}B for bytes"
+            ));
+        }
+        _ => {
+            return Err(
+                "units are B, KB, MB, GB, TB, PB and KiB, MiB, GiB, TiB, PiB, with a whole number"
+                    .to_owned(),
+            );
+        }
+    };
+    number
+        .checked_mul(factor)
+        .map(Bytes)
+        .ok_or_else(|| "--space is too large".to_owned())
+}
+
+fn command(words: &[&str], options: &Options) -> Result<Action, String> {
+    let has_subject = options.subject.is_some();
+    let has_limits = options.patch != LimitsPatch::default();
+    let subject = || {
+        options
+            .subject
+            .ok_or_else(|| "say whose: --total, --user UID or --group GID".to_owned())
+    };
+    let action = match words {
+        [] => return Err("no command given".to_owned()),
+        ["status"] => Action::Status(None),
+        ["status", dataset] => Action::Status(Some(name(dataset)?)),
+        ["quota", verb, dataset] => {
+            let dataset = name(dataset)?;
+            match *verb {
+                "list" => Action::QuotaList(dataset),
+                "show" => Action::QuotaShow(dataset, subject()?),
+                "set" => {
+                    let subject = subject()?;
+                    if !has_limits {
+                        return Err("nothing to set: give --space, --files or both".to_owned());
+                    }
+                    Action::QuotaSet(dataset, subject, options.patch)
+                }
+                "on" => Action::QuotaJob(dataset, JobAction::QuotaOn),
+                "off" => Action::QuotaJob(dataset, JobAction::QuotaOff),
+                "check" => Action::QuotaJob(dataset, JobAction::QuotaCheck),
+                "repair" => Action::QuotaJob(dataset, JobAction::QuotaRepair),
+                _ => return Err(format!("unknown command: quota {}", clean(verb))),
+            }
+        }
+        ["quota"] => {
+            return Err("quota needs list, show, set, on, off, check or repair".to_owned());
+        }
+        ["quota", verb] => {
+            return Err(format!(
+                "quota {} needs the name of a dataset; `nerofs status` lists them",
+                clean(verb)
+            ));
+        }
+        ["status" | "quota", ..] => return Err("too many words".to_owned()),
+        [other, ..] => return Err(format!("unknown command: {}", clean(other))),
+    };
+    // An option without effect is a misunderstanding, so it is an error.
+    let asks = matches!(
+        action,
+        Action::QuotaJob(_, JobAction::QuotaOn | JobAction::QuotaRepair)
+    );
+    if options.yes && !asks {
+        return Err("--yes belongs to `quota on` and `quota repair`".to_owned());
+    }
+    if has_limits && !matches!(action, Action::QuotaSet(..)) {
+        return Err("--space and --files belong to `quota set`".to_owned());
+    }
+    if has_subject && !matches!(action, Action::QuotaSet(..) | Action::QuotaShow(..)) {
+        return Err(
+            "--total, --user and --group belong to `quota show` and `quota set`".to_owned(),
+        );
+    }
+    Ok(action)
+}
+
+/// A dataset name goes into a request path, so it has to be one.
+fn name(text: &str) -> Result<String, String> {
+    let valid = text
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if valid && !text.is_empty() {
+        Ok(text.to_owned())
+    } else {
+        Err(format!(
+            "{} is not the name of a dataset; `nerofs status` lists them",
+            clean(text)
+        ))
+    }
+}
+
+/// How a command ends when it does not work.
+struct Failure {
+    exit: u8,
+    error: ApiError,
+}
+
+impl Failure {
+    fn new(exit: u8, code: &str, message: impl Into<String>, next_step: impl Into<String>) -> Self {
+        Self {
+            exit,
+            error: ApiError {
+                code: code.to_owned(),
+                message: message.into(),
+                next_step: next_step.into(),
+                request_id: String::new(),
+            },
+        }
+    }
+
+    /// Whether the same question can be answered in a moment.
+    fn may_pass(&self) -> bool {
+        matches!(
+            self.error.code.as_str(),
+            "connection_lost" | "too_many_requests"
+        )
+    }
+
+    /// The connection broke after the request was sent.
+    fn lost(what: &str) -> Self {
+        Self::new(
+            EXIT_UNREACHABLE,
+            "connection_lost",
+            format!("the server did not answer ({what})"),
+            "If this was a change, it may have been made: look before you repeat it. \
+             Then: systemctl status nerofs",
+        )
+    }
+}
+
+/// An answer: what this program understands of it, and all of it.
+struct Reply<T> {
+    known: T,
+    all: Value,
+}
+
+struct Client {
+    socket: PathBuf,
+}
+
+impl Client {
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> Result<Reply<T>, Failure> {
+        let stream = tokio::net::UnixStream::connect(&self.socket)
+            .await
+            .map_err(|e| unreachable(&self.socket, &e))?;
+        let bad = |e: &dyn std::fmt::Display| {
+            Failure::new(
+                EXIT_FAILURE,
+                "internal",
+                e.to_string(),
+                "Report this as a bug.",
+            )
+        };
+        let body = match body {
+            Some(b) => serde_json::to_vec(b).map_err(|e| bad(&e))?,
+            None => Vec::new(),
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Body::from(body)))
+            .map_err(|e| bad(&e))?;
+        let exchange = async {
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|e| Failure::lost(&e.to_string()))?;
+            tokio::spawn(connection);
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|e| Failure::lost(&e.to_string()))?;
+            let status = response.status();
+            let bytes = Limited::new(response.into_body(), MAX_ANSWER_BYTES)
+                .collect()
+                .await
+                .map_err(|e| Failure::lost(&e.to_string()))?
+                .to_bytes();
+            Ok((status, bytes))
+        };
+        let (status, bytes) = tokio::time::timeout(ANSWER_TIMEOUT, exchange)
+            .await
+            .map_err(|_| Failure::lost("no answer in time"))??;
+        let not_understood = |e: serde_json::Error| {
+            Failure::new(
+                EXIT_FAILURE,
+                "not_understood",
+                format!("the answer of the server is not understood: {e}"),
+                "Is this command as new as the server? Compare `nerofs --version` and `nerofs-server \
+                 --version`, and restart the server after an upgrade.",
+            )
+        };
+        if status.is_success() {
+            let all: Value = serde_json::from_slice(&bytes).map_err(not_understood)?;
+            let known = T::deserialize(&all).map_err(not_understood)?;
+            return Ok(Reply { known, all });
+        }
+        let reply: ErrorReply = serde_json::from_slice(&bytes).map_err(not_understood)?;
+        Err(Failure {
+            exit: if reply.error.code == "forbidden" {
+                EXIT_UNREACHABLE
+            } else {
+                EXIT_FAILURE
+            },
+            error: reply.error,
+        })
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<Reply<T>, Failure> {
+        self.call(Method::GET, path, None::<&()>).await
+    }
+
+    async fn wait(
+        &self,
+        dataset: &str,
+        mut job: Reply<Job>,
+        quiet: bool,
+    ) -> Result<Reply<Job>, Failure> {
+        let mut pause = Duration::from_millis(50);
+        let mut told = quiet;
+        let mut failures = 0;
+        while job.known.state == JobState::Running {
+            if !told && pause == LONGEST_PAUSE {
+                told = true;
+                eprintln!(
+                    "Working on dataset {dataset}. Ctrl-C stops waiting here, not the work; \
+                     `sudo nerofs status` shows it."
+                );
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(LONGEST_PAUSE);
+            let path = format!("/v1/datasets/{dataset}/jobs/{}", job.known.id);
+            match self.get(&path).await {
+                Ok(newer) => {
+                    job = newer;
+                    failures = 0;
+                }
+                // The work goes on, so a question that got lost is asked again.
+                Err(e) if failures < MAX_LOST_QUESTIONS && e.may_pass() => {
+                    failures += 1;
+                    pause = LONGEST_PAUSE;
+                }
+                // Not there any more, or started again and without memory of this work.
+                Err(e)
+                    if matches!(
+                        e.error.code.as_str(),
+                        "unreachable" | "stopping" | "not_found"
+                    ) =>
+                {
+                    return Err(Failure::new(
+                        EXIT_UNREACHABLE,
+                        "server_stopped",
+                        "the server stopped before it said that this work was done",
+                        format!(
+                            "Your files are not affected. When the server runs again, look with \
+                             `sudo nerofs status {dataset}` and run this command again."
+                        ),
+                    ));
+                }
+                // What the last answer says about its own request must not sound like the work ended.
+                Err(e) if e.may_pass() => {
+                    return Err(Failure::new(
+                        EXIT_UNREACHABLE,
+                        "lost_sight",
+                        "the work was started, but the server no longer says how it goes",
+                        format!(
+                            "It goes on as long as the server runs. Look with: sudo nerofs status {dataset}"
+                        ),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if job.known.state == JobState::Unknown {
+            return Err(Failure::new(
+                EXIT_FAILURE,
+                "not_understood",
+                "the server says something about this work that this command does not know",
+                "Use the `nerofs` of the same version as the server.",
+            ));
+        }
+        Ok(job)
+    }
+}
+
+fn unreachable(socket: &Path, e: &io::Error) -> Failure {
+    let path = clean(&socket.display().to_string());
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => Failure::new(
+            EXIT_UNREACHABLE,
+            "forbidden",
+            "only root may manage this server",
+            "Run the command with sudo.",
+        ),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Failure::new(
+            EXIT_UNREACHABLE,
+            "unreachable",
+            format!("no NeroFS server answers at {path}"),
+            format!(
+                "Run `systemctl status nerofs`. If the server runs, it may still be starting, or \
+                 still be the old one after an upgrade (restart it), or /etc/nerofs/nerofs.toml lacks \
+                 these two lines (add them and restart the server):\n  \
+                 [admin]\n  socket = \"{path}\""
+            ),
+        ),
+        _ => Failure::new(
+            EXIT_UNREACHABLE,
+            "unreachable",
+            format!("cannot connect to {path}: {e}"),
+            "Run `systemctl status nerofs`.",
+        ),
+    }
+}
+
+/// Text that cannot move the cursor or change colors of the terminal.
+fn clean(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && c != '\n' {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `12.3 GiB`, rounded down.
+fn human(bytes: Bytes) -> String {
+    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let n = bytes.0;
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut unit = 1024_u128;
+    let mut label = UNITS[0];
+    for next in &UNITS[1..] {
+        if n / unit < 1024 {
+            break;
+        }
+        unit *= 1024;
+        label = next;
+    }
+    let tenths = (n % unit) * 10 / unit;
+    format!("{}.{tenths} {label}", n / unit)
+}
+
+fn whose(subject: Subject) -> String {
+    match subject {
+        Subject::Dataset => "whole dataset".to_owned(),
+        Subject::User(id) => format!("user {id}"),
+        Subject::Group(id) => format!("group {id}"),
+    }
+}
+
+fn duration(seconds: u64) -> String {
+    let (days, hours, minutes) = (seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60);
+    match (days, hours, minutes) {
+        (0, 0, 0) => format!("{seconds} s"),
+        (0, 0, m) => format!("{m} min"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (d, h, _) => format!("{d} d {h} h"),
+    }
+}
+
+fn status_text(status: &Status) -> String {
+    let mut out = format!(
+        "NeroFS {}, running for {}\n",
+        status.version,
+        duration(status.uptime_seconds)
+    );
+    if status.datasets.is_empty() {
+        out.push_str("\nNo dataset is configured yet: docs/OPERATIONS.md, section 4.\n");
+    }
+    for d in &status.datasets {
+        dataset_text(&mut out, d);
+    }
+    out
+}
+
+fn dataset_text(out: &mut String, d: &DatasetStatus) {
+    let state = match d.state {
+        DatasetState::Writable => "works",
+        DatasetState::ReadOnly => "READ-ONLY: changes are refused",
+        DatasetState::NotOpen => "NOT OPEN: it is not served, the other datasets are",
+        DatasetState::Closed => "closed, the server is stopping",
+        DatasetState::Unknown => "not known to this command; use the one of the server's version",
+    };
+    let space = d.space.map_or_else(
+        || "not known right now; if this stays, the disk may not answer".to_owned(),
+        |s| {
+            format!(
+                "{} free of {}",
+                human(s.available_bytes),
+                human(s.total_bytes)
+            )
+        },
+    );
+    let quotas = if d.quota_accounting { "on" } else { "off" };
+    // Writing to a String cannot fail.
+    let _ = write!(out, "\nDataset {}\n  State   {state}\n", d.name);
+    if d.state != DatasetState::NotOpen {
+        let _ = write!(out, "  Space   {space}\n  Quotas  {quotas}\n");
+    }
+    for p in &d.problems {
+        let _ = writeln!(
+            out,
+            "  Problem: {}.\n  What to do: {}",
+            p.message, p.next_step
+        );
+    }
+    if let Some(job) = &d.last_job {
+        last_job_text(out, &d.name, job);
+    }
+}
+
+fn last_job_text(out: &mut String, dataset: &str, job: &Job) {
+    let what = doing(job.action);
+    let wrong = job.result.as_ref().map_or(0, |r| r.differences_total);
+    let _ = match (job.state, &job.error) {
+        (JobState::Running, _) => writeln!(out, "  Running now: {what}"),
+        (JobState::Failed, Some(e)) => writeln!(
+            out,
+            "  Last work: {what}. It failed: {}\n  What to do: {}",
+            e.message, e.next_step
+        ),
+        (JobState::Done, _) if wrong > 0 => writeln!(
+            out,
+            "  Last work: {what}. {wrong} numbers are wrong.\n  \
+             What to do: sudo nerofs quota repair {dataset}"
+        ),
+        (JobState::Done, _) => writeln!(out, "  Last work: {what}. Done."),
+        _ => writeln!(out, "  Last work: {what}"),
+    };
+}
+
+const fn doing(action: JobAction) -> &'static str {
+    match action {
+        JobAction::QuotaOn => "turning quotas on (writing waits meanwhile)",
+        JobAction::QuotaRepair => "correcting the quota numbers (writing waits meanwhile)",
+        JobAction::QuotaCheck => "checking the quota numbers",
+        JobAction::QuotaOff => "turning quotas off",
+        JobAction::Unknown => "something this command does not know",
+    }
+}
+
+fn quota_table(quotas: &[Quota]) -> String {
+    let mut out = format!(
+        "{:<17} {:>11} {:>11} {:>13} {:>13}\n",
+        "", "space used", "limit", "files used", "limit"
+    );
+    for q in quotas {
+        let _ = writeln!(
+            out,
+            "{:<17} {:>11} {:>11} {:>13} {:>13}",
+            whose(q.subject),
+            human(q.space_used),
+            q.space_limit.map_or_else(|| "none".to_owned(), human),
+            q.files_used,
+            q.files_limit
+                .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+        );
+    }
+    out
+}
+
+/// The options of `quota set` that give the limits of `q`, exact to the byte.
+fn as_options(q: &Quota, patch: &LimitsPatch) -> String {
+    let mut out = match q.subject {
+        Subject::Dataset => "--total".to_owned(),
+        Subject::User(id) => format!("--user {id}"),
+        Subject::Group(id) => format!("--group {id}"),
+    };
+    if patch.space_limit.is_some() {
+        let limit = q
+            .space_limit
+            .map_or_else(|| "none".to_owned(), |b| format!("{}B", b.0));
+        let _ = write!(out, " --space {limit}");
+    }
+    if patch.files_limit.is_some() {
+        let limit = q
+            .files_limit
+            .map_or_else(|| "none".to_owned(), |n| n.to_string());
+        let _ = write!(out, " --files {limit}");
+    }
+    out
+}
+
+fn change_text(dataset: &str, change: &QuotaChange, patch: &LimitsPatch) -> String {
+    let mut out = String::from("Done. The limits are now:\n");
+    out.push_str(&quota_table(&[change.after]));
+    let q = &change.after;
+    if q.space_limit.is_some_and(|l| q.space_used > l)
+        || q.files_limit.is_some_and(|l| q.files_used > l)
+    {
+        out.push_str(
+            "More than the limit is in use already. Nothing is deleted; only growing is refused.\n",
+        );
+    }
+    let _ = writeln!(
+        out,
+        "To undo: sudo nerofs quota set {dataset} {}",
+        as_options(&change.before, patch)
+    );
+    out
+}
+
+fn job_text(dataset: &str, job: &Job) -> String {
+    let result = job.result.clone().unwrap_or_default();
+    match job.action {
+        JobAction::QuotaOn if result.changed => format!(
+            "Quotas are on for dataset {dataset}. Nothing is limited yet.\n\
+             See who uses what: sudo nerofs quota list {dataset}\n"
+        ),
+        JobAction::QuotaOn => format!("Quotas are already on for dataset {dataset}.\n"),
+        JobAction::QuotaOff if result.changed => {
+            format!("Quotas are off for dataset {dataset}. Nothing is counted any more.\n")
+        }
+        JobAction::QuotaOff => format!("Quotas are already off for dataset {dataset}.\n"),
+        JobAction::QuotaRepair => format!("Counted again. The numbers of {dataset} are correct.\n"),
+        JobAction::Unknown => "Done.\n".to_owned(),
+        JobAction::QuotaCheck if result.differences_total == 0 => {
+            format!("The numbers of dataset {dataset} are correct.\n")
+        }
+        JobAction::QuotaCheck => {
+            let mut out = format!(
+                "{} numbers of dataset {dataset} are wrong:\n",
+                result.differences_total
+            );
+            let text = |u: Option<Usage>| {
+                u.map_or_else(
+                    || "nothing".to_owned(),
+                    |u| format!("{} bytes in {} files", u.space.0, u.files),
+                )
+            };
+            for d in &result.differences {
+                let _ = writeln!(
+                    out,
+                    "  {}: noted {}, counted {}",
+                    whose(d.subject),
+                    text(d.stored),
+                    text(d.counted)
+                );
+            }
+            let _ = writeln!(out, "To correct them: sudo nerofs quota repair {dataset}");
+            out
+        }
+    }
+}
+
+/// Asks before writers have to wait. `Err` if nobody can be asked.
+fn agreed(dataset: &str) -> Result<bool, Failure> {
+    if !io::stdin().is_terminal() {
+        return Err(Failure::new(
+            EXIT_USAGE,
+            "not_confirmed",
+            "this counts every file, and writing to the dataset waits until it is done",
+            "Add --yes if that is fine.",
+        ));
+    }
+    eprint!(
+        "This counts every file of dataset {dataset}. Until it is done, everybody who writes to it \
+         waits; with many clients writing, reading and other datasets can wait too.\n\
+         No data changes. Start now? [y/N] "
+    );
+    let _ = io::stderr().flush();
+    let mut answer = String::new();
+    let read = io::stdin().read_line(&mut answer);
+    Ok(read.is_ok() && matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
+/// What to print, and the exit status.
+struct Output {
+    text: String,
+    json: Value,
+    exit: u8,
+}
+
+impl Output {
+    fn new(json: Value, text: String, problem: bool) -> Self {
+        Self {
+            text,
+            json,
+            exit: if problem { EXIT_PROBLEM } else { 0 },
+        }
+    }
+}
+
+async fn run(invocation: &Invocation) -> Result<Output, Failure> {
+    let client = Client {
+        socket: invocation.socket.clone(),
+    };
+    match &invocation.action {
+        Action::Status(only) => {
+            let Reply {
+                known: mut status,
+                mut all,
+            } = client.get::<Status>("/v1/status").await?;
+            if let Some(name) = only {
+                status.datasets.retain(|d| d.name == *name);
+                if let Some(datasets) = all["datasets"].as_array_mut() {
+                    datasets.retain(|d| d["name"] == name.as_str());
+                }
+                if status.datasets.is_empty() {
+                    return Err(Failure::new(
+                        EXIT_FAILURE,
+                        "no_such_dataset",
+                        "this server has no dataset with that name",
+                        "`nerofs status` lists them.",
+                    ));
+                }
+            }
+            let bad = status
+                .datasets
+                .iter()
+                .any(|d| d.state != DatasetState::Writable);
+            Ok(Output::new(all, status_text(&status), bad))
+        }
+        Action::QuotaList(dataset) => {
+            let (mut known, mut all, mut next) = (Vec::new(), Vec::new(), None::<Subject>);
+            loop {
+                let after = next.map_or_else(String::new, |s| format!("?after={s}"));
+                let mut page: Reply<QuotaPage> = client
+                    .get(&format!("/v1/datasets/{dataset}/quotas{after}"))
+                    .await?;
+                known.extend(page.known.quotas);
+                if let Some(quotas) = page.all["quotas"].as_array_mut() {
+                    all.append(quotas);
+                }
+                next = page.known.next;
+                if next.is_none() {
+                    break;
+                }
+            }
+            let all = json!({"quotas": all, "next": null});
+            Ok(Output::new(all, quota_table(&known), false))
+        }
+        Action::QuotaShow(dataset, subject) => {
+            let quota: Reply<Quota> = client
+                .get(&format!("/v1/datasets/{dataset}/quotas/{subject}"))
+                .await?;
+            Ok(Output::new(quota.all, quota_table(&[quota.known]), false))
+        }
+        Action::QuotaSet(dataset, subject, patch) => {
+            let path = format!("/v1/datasets/{dataset}/quotas/{subject}");
+            let change: Reply<QuotaChange> = client.call(Method::PATCH, &path, Some(patch)).await?;
+            let text = change_text(dataset, &change.known, patch);
+            Ok(Output::new(change.all, text, false))
+        }
+        Action::QuotaJob(dataset, action) => quota_job(&client, dataset, *action, invocation).await,
+    }
+}
+
+async fn quota_job(
+    client: &Client,
+    dataset: &str,
+    action: JobAction,
+    invocation: &Invocation,
+) -> Result<Output, Failure> {
+    let waits = matches!(action, JobAction::QuotaOn | JobAction::QuotaRepair);
+    if waits && !invocation.yes {
+        // Do not ask for something that would do nothing or be refused.
+        let status = client.get::<Status>("/v1/status").await?.known;
+        let now = status.datasets.iter().find(|d| d.name == dataset);
+        let useful = now.is_some_and(|d| d.quota_accounting == (action == JobAction::QuotaRepair));
+        if useful && !agreed(dataset)? {
+            return Err(Failure::new(
+                EXIT_FAILURE,
+                "not_confirmed",
+                "nothing was changed",
+                "Run the command again when it suits you.",
+            ));
+        }
+    }
+    let base = format!("/v1/datasets/{dataset}");
+    let on = matches!(action, JobAction::QuotaOn);
+    let job: Reply<Job> = match action {
+        JobAction::Unknown => {
+            return Err(Failure::new(
+                EXIT_FAILURE,
+                "internal",
+                "there is no such command",
+                "Report this as a bug.",
+            ));
+        }
+        JobAction::QuotaOn | JobAction::QuotaOff => {
+            let body = QuotaAccounting { enabled: on };
+            let path = format!("{base}/quota-accounting");
+            client.call(Method::PUT, &path, Some(&body)).await?
+        }
+        JobAction::QuotaRepair => {
+            let path = format!("{base}/quota-repair");
+            client.call(Method::POST, &path, None::<&()>).await?
+        }
+        JobAction::QuotaCheck => {
+            let path = format!("{base}/quota-check");
+            client.call(Method::POST, &path, None::<&()>).await?
+        }
+    };
+    let Reply { known: job, all } = client.wait(dataset, job, invocation.json).await?;
+    if let Some(error) = job.error.clone() {
+        return Err(Failure {
+            exit: EXIT_FAILURE,
+            error,
+        });
+    }
+    let wrong = job.result.as_ref().is_some_and(|r| r.differences_total > 0);
+    Ok(Output::new(all, job_text(dataset, &job), wrong))
+}
+
+/// Prints to standard output. A reader that has seen enough is fine; an answer that is lost is not.
+fn print(text: &str, exit: u8) -> ExitCode {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+            eprintln!("nerofs: the command ended, but its answer cannot be written: {e}");
+            ExitCode::from(EXIT_FAILURE)
+        }
+        _ => ExitCode::from(exit),
+    }
+}
+
+fn finish(invocation: &Invocation, result: Result<Output, Failure>) -> ExitCode {
+    match result {
+        Ok(output) => {
+            if invocation.json {
+                print(&format!("{}\n", output.json), output.exit)
+            } else {
+                print(&clean(&output.text), output.exit)
+            }
+        }
+        Err(Failure { exit, error }) => {
+            if invocation.json {
+                let reply = ErrorReply { error };
+                let text = serde_json::to_string(&reply).unwrap_or_default();
+                print(&format!("{text}\n"), exit)
+            } else {
+                eprintln!("nerofs: {}", clean(&error.message));
+                eprintln!("{}", clean(&error.next_step));
+                ExitCode::from(exit)
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Result<Vec<String>, _> = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
+        .collect();
+    let parsed = match args {
+        Ok(args) => parse(&args),
+        Err(_) => Parsed::Invalid("an argument is not valid UTF-8".to_owned()),
+    };
+    let invocation = match parsed {
+        Parsed::Run(invocation) => invocation,
+        Parsed::Help => {
+            return print(&format!("{USAGE}\n"), 0);
+        }
+        Parsed::Version => {
+            return print(&format!("nerofs {}\n", env!("CARGO_PKG_VERSION")), 0);
+        }
+        Parsed::NotYet(why) => {
+            eprintln!("nerofs: {why}");
+            return ExitCode::from(EXIT_FAILURE);
+        }
+        Parsed::Invalid(message) => {
+            eprintln!("nerofs: {message}\nSee: nerofs --help");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let result = match runtime {
+        Ok(runtime) => runtime.block_on(run(&invocation)),
+        Err(e) => Err(Failure::new(
+            EXIT_FAILURE,
+            "internal",
+            format!("cannot start: {e}"),
+            "Try again; the machine may be out of memory or processes.",
+        )),
+    };
+    finish(&invocation, result)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
+mod tests {
+    use super::{
+        Action, Bytes, JobAction, LimitsPatch, Parsed, Subject, clean, human, parse, size,
+    };
+
+    fn args(line: &str) -> Parsed {
+        let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        parse(&words)
+    }
+
+    fn action(line: &str) -> Action {
+        match args(line) {
+            Parsed::Run(i) => i.action,
+            other => panic_with(line, &other),
+        }
+    }
+
+    #[allow(clippy::panic, reason = "a failure is a failed test")]
+    fn panic_with(line: &str, got: &Parsed) -> ! {
+        panic!("{line}: {got:?}")
+    }
+
+    #[test]
+    fn commands_and_options_in_any_order() {
+        assert_eq!(action("status"), Action::Status(None));
+        assert_eq!(action("status main"), Action::Status(Some("main".into())));
+        let set = Action::QuotaSet(
+            "main".into(),
+            Subject::User(1000),
+            LimitsPatch {
+                space_limit: Some(Some(Bytes(500_000_000_000))),
+                files_limit: Some(None),
+            },
+        );
+        assert_eq!(
+            action("quota set main --user 1000 --space 500GB --files none"),
+            set
+        );
+        assert_eq!(
+            action("--files=none quota --space=500gb set --user=1000 main"),
+            set
+        );
+        assert_eq!(
+            action("quota check main"),
+            Action::QuotaJob("main".into(), JobAction::QuotaCheck)
+        );
+        match args("status --socket /x --output json") {
+            Parsed::Run(i) => assert!(i.json && i.socket.as_os_str() == "/x"),
+            other => panic_with("status", &other),
+        }
+        assert_eq!(args("quota set --help"), Parsed::Help);
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        for (line, why) in [
+            ("", "no command"),
+            ("frob", "unknown command: frob"),
+            ("quota", "quota needs"),
+            ("quota list", "name of a dataset"),
+            ("quota frob main", "unknown command: quota frob"),
+            ("quota list main extra", "too many words"),
+            ("quota list ../x", "not the name of a dataset"),
+            ("quota show main", "say whose"),
+            ("quota set main --total", "nothing to set"),
+            ("quota set main --space 5GB", "say whose"),
+            ("quota set main --total --user 5 --space 5GB", "once"),
+            ("quota set main --total --space 5GB --space 6GB", "twice"),
+            ("quota set main --user anna --space 5GB", "needs a number"),
+            ("quota set main --total --files many", "whole number"),
+            ("quota set main --total --space", "needs a value"),
+            ("quota list main --user 5", "belong to"),
+            ("status --space 5GB", "belong to"),
+            ("quota off main --yes", "belongs to"),
+            ("status --yes=1", "takes no value"),
+            ("status --frob", "unknown option: --frob"),
+            ("status --output xml", "text"),
+        ] {
+            match args(line) {
+                Parsed::Invalid(m) => assert!(m.contains(why), "{line}: {m}"),
+                other => panic_with(line, &other),
+            }
+        }
+    }
+
+    #[test]
+    fn what_cannot_work_yet_says_why() {
+        for line in [
+            "snapshot create main --name x",
+            "erase main",
+            "scrub",
+            "gc main",
+        ] {
+            assert!(matches!(args(line), Parsed::NotYet(_)), "{line}");
+        }
+    }
+
+    #[test]
+    fn sizes_need_an_exact_unit() {
+        assert_eq!(size("0B"), Ok(Bytes(0)));
+        assert_eq!(size("500GB"), Ok(Bytes(500_000_000_000)));
+        assert_eq!(size("500GiB"), Ok(Bytes(536_870_912_000)));
+        assert_eq!(size("2tib"), Ok(Bytes(2_199_023_255_552)));
+        let e = size("500G").unwrap_err();
+        assert!(e.contains("500GB") && e.contains("500GiB"), "{e}");
+        for bad in ["", "GB", "500", "-5GB", "1.5GB", "5 GB", "5XB"] {
+            assert!(size(bad).is_err(), "{bad:?}");
+        }
+        assert!(size(&format!("{}PB", u128::MAX)).is_err());
+    }
+
+    #[test]
+    fn numbers_are_readable_and_never_too_large() {
+        for (n, text) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KiB"),
+            (1_048_575, "1023.9 KiB"),
+            (1_048_576, "1.0 MiB"),
+            (1_610_612_736, "1.5 GiB"),
+        ] {
+            assert_eq!(human(Bytes(n)), text);
+        }
+        assert!(human(Bytes(u128::MAX)).ends_with(" EiB"));
+    }
+
+    #[test]
+    fn text_cannot_control_the_terminal() {
+        assert_eq!(
+            clean("a\u{1b}[31m\r\u{9b}b\nc"),
+            "a\\u{1b}[31m\\u{d}\\u{9b}b\nc"
+        );
+    }
+}

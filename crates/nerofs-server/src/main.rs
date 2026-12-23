@@ -15,15 +15,18 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, Protocol};
 use nerofs_server::{
-    HandlerRegistry, MetricsHandler, NfsStack, Server, ServerOptions, check_datasets,
-    harden_process, log_filter, verify_copies,
+    AdminChannel, DRAIN_TIMEOUT, HandlerRegistry, MetricsHandler, NfsStack, Server, ServerOptions,
+    check_datasets, harden_process, log_filter, verify_copies,
 };
 
 /// Exit status for an invalid config or a server that could not start.
 const EXIT_FAILURE: u8 = 1;
+/// Time for calls that still wait for a disk once everything else has ended.
+const BLOCKING_GRACE: Duration = Duration::from_secs(5);
 /// Exit status for invalid command-line usage.
 const EXIT_USAGE: u8 = 2;
 
@@ -162,11 +165,18 @@ async fn serve_async(config: Config) -> Result<(), String> {
         stack.failed().iter().map(|f| f.id).collect(),
     );
     handlers.register(Protocol::Metrics, Arc::new(metrics.clone()));
-    let started = Server::start(&config, &handlers, ServerOptions::default())
-        .await
-        .map_err(|e| e.to_string());
-    let server = match started {
-        Ok(server) => server,
+    let started = async {
+        let server = Server::start(&config, &handlers, ServerOptions::default()).await?;
+        let admin = config
+            .admin
+            .as_ref()
+            .map(|a| AdminChannel::start(&a.socket, stack.admin_datasets(), stack.failed()))
+            .transpose()?;
+        Ok((server, admin))
+    };
+    let started = started.await.map_err(|e: nerofs_core::Error| e.to_string());
+    let (server, admin) = match started {
+        Ok(both) => both,
         Err(message) => {
             drop(handlers);
             if let Err(e) = stack.close() {
@@ -181,12 +191,15 @@ async fn serve_async(config: Config) -> Result<(), String> {
     stack.publish_ports(&server.local_addrs());
     metrics.publish_gate_stats(server.stats());
     let handle = server.shutdown_handle();
-    tokio::spawn(async move {
+    let stop = async move {
         signal.await;
         handle.shutdown();
-    });
+        if let Some(admin) = admin {
+            admin.stop(DRAIN_TIMEOUT).await;
+        }
+    };
     tracing::info!(listeners = config.listeners.len(), "nerofs-server ready");
-    let report = server.run().await;
+    let (report, ()) = tokio::join!(server.run(), stop);
     // The handlers hold the datasets: release them, then close (journal sync, apply, checkpoint).
     drop(handlers);
     let closed = stack.close();
@@ -222,7 +235,11 @@ fn serve(path: &Path) -> ExitCode {
             return ExitCode::from(EXIT_FAILURE);
         }
     };
-    match runtime.block_on(serve_async(config)) {
+    let served = runtime.block_on(serve_async(config));
+    // A count of a large dataset, or a disk that hangs, must not keep the process: what was
+    // acknowledged is in the journal.
+    runtime.shutdown_timeout(BLOCKING_GRACE);
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             tracing::error!("{message}");

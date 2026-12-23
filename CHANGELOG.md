@@ -451,6 +451,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   running in this case, so watch `/readyz` or the log. With no dataset open the server still does not start, and
   two datasets that share a directory still stop it. `nerofs-backup create` leaves out a dataset it cannot read,
   saves the others and then fails; `status` fails while the newest backup lacks one.
+- 2026-12-23 — Step A of 3A.2 (`nerofs-server`, `nerofs-api`, `nerofs-core`): the command `nerofs` shows each dataset's state and free
+  space, turns quotas on and off, sets limits for a user, a group or a dataset, and checks or repairs the counters, on a running server. It uses a
+  Unix socket that answers only root and the server's own account (ADR-0020). New table `[admin]`: off without it, on in the packaged
+  configuration. The service creates `/run/nerofs`. Changes are written to the audit log.
 - 2026-12-23 — A dataset with a missing directory is refused before anything is created (`nerofs-server`): no new
   `dataset-id` and no empty directory in place of a disk that is not mounted. `/readyz` names such a dataset by the id
   in its data directory, and `nerofs-server check` finds the case too.
