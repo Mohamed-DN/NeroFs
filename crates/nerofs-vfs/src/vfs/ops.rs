@@ -27,7 +27,7 @@ use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
     CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, RemotePackMeta,
-    SmbNameCheck, is_smb_representable, validate_name,
+    SmbNameCheck, inode_key, is_smb_representable, validate_name,
 };
 
 use super::apply::check_operation;
@@ -661,16 +661,33 @@ where
         let next = self.next_lsn(lock);
         // A record that cannot be applied must never reach the journal: replay would refuse it on
         // every open. Damaged metadata can get past the checks of an operation, which read only what
-        // they need. Data writes are left out, because all their checks read the same inode.
+        // they need. Data writes are left out: their only check on metadata reads the inode again.
         if !matches!(record, Record::Write { .. }) {
             self.with_view(|v| check_operation(v, &record, next, crypto))?;
+        }
+        // The same for the object data: a file whose manifest is lost can only be removed.
+        if let Some(chunks) = self.inner.data.scrub_data() {
+            for op in data_ops(&record) {
+                if matches!(op, DataOp::Create(..)) {
+                    continue;
+                }
+                let id = op.id();
+                // The applier creates the data before it commits the inode, so the order of these
+                // two reads tells a lost manifest from a file that is not applied yet.
+                if self.inner.engine.read()?.get(&inode_key(id))?.is_some() {
+                    chunks.note_missing_manifest(id)?;
+                }
+                if !matches!(op, DataOp::Remove(_)) {
+                    chunks.check_edit(id)?;
+                }
+            }
         }
         // The refusals for a quota and for space come before the append: nothing is logged and nothing
         // changes.
         let record = self.count_against_quota(record)?;
         let (kind, payload) = record::encode(&record, next, crypto)?;
+        let kvs = Arc::new(record_kvs(&record, crypto, self.profile().uses_casefold())?);
         let bytes = charged(&record, payload.len());
-        let kvs = record_kvs(&record, crypto, self.profile().uses_casefold())?;
         self.admit_space(&record, bytes, &kvs)?;
         let appending = self.inner.appending.begin();
         let appended = self
@@ -695,7 +712,7 @@ where
         let pending = Pending {
             lsn,
             record: Arc::new(record),
-            kvs: Arc::new(kvs),
+            kvs,
             bytes,
             logged: self.inner.clock.monotonic(),
         };
@@ -789,11 +806,10 @@ where
         let ov = self.overlay_read()?;
         let result = self
             .inner
-            .engine
-            .read()
+            .snapshot()
             .and_then(|snap| f(&View { overlay: &ov, snap }));
         self.inner.note_metadata(&result);
-        result
+        self.inner.checked(result)
     }
 
     /// The inode `ino` and its ACL from one view; `Stale` when it does not exist.
@@ -1212,12 +1228,15 @@ where
         let ov = self.overlay_read()?;
         let v = View {
             overlay: &ov,
-            snap: self.inner.engine.read()?,
+            snap: self.inner.snapshot()?,
         };
         let crypto = self.inner.crypto.as_deref();
-        let inode = live_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+        let inode = self
+            .inner
+            .checked(live_inode(&v, ino, crypto))?
+            .ok_or_else(|| stale(ino))?;
         check_data_file(&inode, "read")?;
-        let acl = get_acl(&v, ino, crypto)?;
+        let acl = self.inner.checked(get_acl(&v, ino, crypto))?;
         perm::require_read(p, &inode, acl.as_ref(), flags, "read permission denied")?;
         let len = usize::try_from(len).unwrap_or(usize::MAX);
         if len > MAX_IO {
@@ -2208,24 +2227,20 @@ where
         self.drained_lsn()
     }
 
-    /// Chunks of the live files and of everything snapshots preserved. `W` covers both.
+    /// Chunks of the live files and of everything snapshots preserved. `W` covers both. Those of sealed
+    /// and erased domains are left out: nobody may read them, so they are not copied again.
     ///
-    /// An unreadable preserved row leaves the set incomplete and is returned next to it: it holds
-    /// `W` back, not the uploads.
+    /// A damaged manifest leaves the set incomplete and is returned next to it: it holds `W` back, not
+    /// the uploads.
     pub(super) fn chunks_in_use(&self) -> Result<(BTreeSet<ChunkAddress>, Option<Error>)> {
-        let (mut in_use, r) = {
-            // A checkpoint takes a chunk out of the live set first and adds the `H` row that keeps it
-            // for a snapshot later. None runs while the applier is locked, so no chunk is missed.
-            let _applier = self.inner.lock_applier()?;
-            (
-                self.inner.data.live_chunk_addresses()?,
-                self.inner.engine.read()?,
-            )
-        };
-        match self.add_preserved_chunks(&r, &mut in_use) {
-            Err(e) if e.kind() != ErrorKind::Corrupt => Err(e),
-            Err(e) => Ok((in_use, Some(e))),
-            Ok(unread) => Ok((in_use, unread)),
+        match self.inner.data.scrub_data() {
+            Some(data) => {
+                // First: what is read again meanwhile is in the set.
+                let unread = data.check_references_known().err();
+                let (in_use, unknown) = self.named_chunks(data, None)?;
+                Ok((in_use, unread.or(unknown)))
+            }
+            None => Ok((self.inner.data.live_chunk_addresses()?, None)),
         }
     }
 }

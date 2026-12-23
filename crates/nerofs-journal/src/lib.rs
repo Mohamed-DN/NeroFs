@@ -9,15 +9,17 @@
 //! Status: **Implemented** in WP-1.2. Record payloads are opaque here; the VFS (step 1.5) defines
 //! record kinds.
 //!
-//! - [`format`]: on-disk segment and record format (version 1).
+//! - [`mod@format`]: on-disk segment and record format.
 //! - [`dir`]: the file seam; [`dir::FsDir`] on POSIX, `sim::SimDir` for crash tests.
 //! - [`journal`]: [`Journal`] (single owner).
 //! - [`group`]: [`GroupCommit`] (shared, one fsync per batch).
+//! - [`scrub`]: re-reads live segments and compares them with what was written (WP-2.5b).
 
 pub mod dir;
 pub mod format;
 pub mod group;
 pub mod journal;
+pub mod scrub;
 #[cfg(any(test, feature = "test-util"))]
 pub mod sim;
 #[cfg(test)]
@@ -25,3 +27,4 @@ mod tests;
 
 pub use group::GroupCommit;
 pub use journal::{Journal, JournalOptions, Record, RecoveryReport};
+pub use scrub::{JournalScrub, ScrubOutcome, ScrubProgress, ScrubReport};

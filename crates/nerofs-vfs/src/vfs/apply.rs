@@ -16,14 +16,15 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::cow::{CowTxn, MAX_PROTECTED_VALUE, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::{EraseOrigin, EraseState};
+use nerofs_metadata::manifest::join_readable_pieces;
 use nerofs_metadata::schema::{
     DomainRecord, DomainState, FileType, FormatRecord, INCOMPAT_ACL, INCOMPAT_CASEFOLD_INDEX,
     INCOMPAT_ERASE_DOMAINS, InodeRecord, KeyRange, PREFIX_COOKIE, ProfileRecord, RemotePackMeta,
     UNICODE_CASEFOLD_VERSION, acl_key, all_casefold_range, alloc_key, carved_key, casefold_key,
     checkpoint_key, cookie_key, decode_carved_lsn, decode_data_lsn, decode_drained_lsn,
     decode_limit, drained_key, encode_carved_lsn, encode_data_lsn, encrypted_casefold_key,
-    fold_name_bytes, format_key, manifest_key, open_meta_value, orphan_key, parse_cookie_key,
-    profile_key, remote_pack_key, xattr_range,
+    fold_name_bytes, format_key, manifest_key, manifest_range, open_meta_value, orphan_key,
+    parse_cookie_key, profile_key, remote_pack_key, xattr_range,
 };
 use nerofs_metadata::snapshot::{HoldMode, RO_COMPAT_SNAPSHOTS, SnapshotRecord, SnapshotState};
 
@@ -32,6 +33,7 @@ use super::overlay::{
     get_dirent, get_domain, get_domain_root, get_domains, get_erase_job, get_inode, has_entries,
     has_xattrs, is_erased, seal_casefold_name, sealed_domains, unreadable_leftovers,
 };
+use super::recovery::decode_remote_pack_row;
 use super::snapshot::{
     MAX_LIVE_SNAPSHOTS, load_snapshot_records, load_snapshot_set, read_snapshot_global,
     read_snapshot_record,
@@ -459,6 +461,23 @@ pub(super) fn is_casefold_active<R: ReadTxn>(
     Ok(ProfileRecord::decode(&plain)?.profile.uses_casefold())
 }
 
+/// The catalog row at `key`. A damaged one counts as absent: the record that names the same pack
+/// replaces it, which is how it is repaired (WP-2.5b §4.1).
+fn existing_remote_pack<R: ReadTxn>(
+    r: &R,
+    key: &[u8],
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Option<RemotePackMeta>> {
+    let Some(raw) = r.get(key)? else {
+        return Ok(None);
+    };
+    match decode_remote_pack_row(key, &raw, crypto) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == ErrorKind::Corrupt => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Checks the state-dependent preconditions of `rec` against the state before it (R-1.5-12).
 ///
 /// # Errors
@@ -666,13 +685,7 @@ pub(crate) fn check_operation<R: ReadTxn>(
             )?;
             for p in &rc.packs {
                 let key = remote_pack_key(p.pack_id);
-                if let Some(existing_raw) = r.get(&key)? {
-                    let plain = if let Some(c) = crypto {
-                        open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &existing_raw)?
-                    } else {
-                        existing_raw
-                    };
-                    let existing = RemotePackMeta::decode(&plain)?;
+                if let Some(existing) = existing_remote_pack(r, &key, crypto)? {
                     require(
                         existing.pack_hash == p.pack_hash
                             && existing.pack_len == p.pack_len
@@ -690,13 +703,7 @@ pub(crate) fn check_operation<R: ReadTxn>(
             )?;
             for p in &gc.added_packs {
                 let key = remote_pack_key(p.pack_id);
-                if let Some(existing_raw) = r.get(&key)? {
-                    let plain = if let Some(c) = crypto {
-                        open_meta_value(c.dataset_subkeys(), c.dataset_id(), &key, &existing_raw)?
-                    } else {
-                        existing_raw
-                    };
-                    let existing = RemotePackMeta::decode(&plain)?;
+                if let Some(existing) = existing_remote_pack(r, &key, crypto)? {
                     require(
                         existing.pack_hash == p.pack_hash
                             && existing.pack_len == p.pack_len
@@ -1461,7 +1468,8 @@ where
 /// The order is what makes it safe: `K = C` claims the host holds every data effect up to C
 /// durably, so the host sync comes first; the journal records up to C are the only other copy of
 /// that state, so they are retired only after both the host data and the engine state are
-/// durable. Nothing runs while the dataset is failed (§4.6). Skipped when `K` already is C.
+/// durable. Nothing runs while the dataset is failed (§4.6). Skipped when `K` already is C
+/// and scrub has nothing to store.
 ///
 /// # Errors
 ///
@@ -1475,7 +1483,7 @@ where
 {
     inner.failures.check_mutable()?;
     let c = st.applied;
-    if c == st.checkpoint && c == st.carved {
+    if c == st.checkpoint && c == st.carved && !inner.scrub.is_dirty() {
         return Ok(());
     }
     let fail = |cause: FailureCause, e: Error| {
@@ -1486,10 +1494,26 @@ where
         .data
         .sync_dirty()
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
-    write_checkpoint_with_carve(&*inner.engine, &*inner.data, c, st.snapshots.clone())
+    let scrub_rows = inner.scrub.take_rows(inner.crypto.as_deref());
+    let snapshots = st.snapshots.clone();
+    write_checkpoint_with_carve(&*inner.engine, &*inner.data, c, scrub_rows, snapshots)
         .map_err(|e| fail(FailureCause::Engine, e))?;
     st.checkpoint = c;
     st.carved = c;
+    retire_applied(inner, st)?;
+    inner.checkpoints.fetch_add(1, Ordering::SeqCst);
+    st.bytes_since_checkpoint = 0;
+    st.last_checkpoint = inner.clock.monotonic();
+    Ok(())
+}
+
+/// Step 3 of the checkpoint: retires the journal segments that nothing needs any more.
+pub(crate) fn retire_applied<E, D, S>(inner: &Inner<E, D, S>, st: &ApplierState) -> Result<()>
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
     let mut floor = st.checkpoint.min(st.carved);
     if inner.options.retain_journal_until_drained {
         floor = floor.min(st.drained);
@@ -1497,20 +1521,19 @@ where
     let retired = inner
         .journal
         .with_journal(|j| j.retire_before(Lsn::new(floor.get().saturating_add(1))))
-        .map_err(|e| fail(FailureCause::Journal, e))?;
-    inner.checkpoints.fetch_add(1, Ordering::SeqCst);
+        .inspect_err(|e| inner.fail(FailureCause::Journal, e))?;
     inner
         .retired_segments
         .fetch_add(retired as u64, Ordering::SeqCst);
-    st.bytes_since_checkpoint = 0;
-    st.last_checkpoint = inner.clock.monotonic();
     Ok(())
 }
 
-/// Step 2 of the checkpoint: atomically commits `K = c`, any object-plane manifest updates (`M`,
-/// in as many pieces as they need; [`join_manifests`](nerofs_metadata::manifest::join_manifests) reads them back), and (when
-/// `data.uses_carve_cursor()`) `V = c` with [`Commit::Checkpoint`] (`INV-5`). `snapshots` are those
-/// stored in the engine: they keep the manifests this replaces.
+/// Step 2 of the checkpoint: atomically commits `K = c`, any object-plane manifest updates (`M`, in
+/// as many pieces as they need; [`join_readable_pieces`] reads them back), (when
+/// `data.uses_carve_cursor()`) `V = c`, and the changed rows of scrub (`B`) with
+/// [`Commit::Checkpoint`] (`INV-5`). `snapshots` are those stored in the engine: they keep the
+/// manifests this replaces. The checkpoint is then protected: whatever the caller retires or deletes
+/// because of it, an engine that falls back to its older commit still holds `K = c`.
 ///
 /// # Errors
 ///
@@ -1519,6 +1542,7 @@ pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Siz
     engine: &E,
     data: &S,
     c: Lsn,
+    scrub_rows: Vec<super::overlay::Kv>,
     snapshots: SnapshotSet,
 ) -> Result<()> {
     let manifest_updates = data.take_manifest_updates()?;
@@ -1535,14 +1559,34 @@ pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Siz
             at += MAX_PROTECTED_VALUE as u64;
         }
         // What is left of a longer one.
-        while w.get(&manifest_key(ino, at))?.is_some() {
-            w.delete(&manifest_key(ino, at))?;
-            at += MAX_PROTECTED_VALUE as u64;
-        }
+        let rest = Bound::Included(manifest_key(ino, at));
+        delete_range(&mut w, &(rest, manifest_range(ino).1))?;
     }
     if data.uses_carve_cursor() {
         w.put(&carved_key(), &encode_carved_lsn(c))?;
     }
+    for (key, val) in scrub_rows {
+        match val {
+            Some(bytes) => w.put(&key, &bytes)?,
+            None => w.delete(&key)?,
+        }
+    }
     w.set_applied_lsn(c)?;
-    w.commit(Commit::Checkpoint)
+    w.commit(Commit::Checkpoint)?;
+    engine.protect_checkpoint()
+}
+
+/// The stored manifest of `ino`, its pieces put together; `None` if there is none.
+///
+/// # Errors
+///
+/// Engine read errors.
+pub(crate) fn stored_manifest<R: ReadTxn>(r: &R, ino: InodeId) -> Result<Option<Vec<u8>>> {
+    let (start, end) = manifest_range(ino);
+    let rows = r.range(
+        start.as_ref().map(Vec::as_slice),
+        end.as_ref().map(Vec::as_slice),
+        usize::MAX,
+    )?;
+    Ok(join_readable_pieces(rows)?.pop().map(|(_, bytes)| bytes))
 }

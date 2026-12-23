@@ -50,6 +50,28 @@ pub fn join_manifests(rows: Vec<Entry>) -> Result<Vec<(InodeId, Vec<u8>)>> {
     Ok(out)
 }
 
+/// As [`join_manifests`], but what follows a missing piece is left out: that manifest then fails to
+/// decode, and only its own file is affected.
+///
+/// # Errors
+///
+/// `Corrupt` for a bad key.
+pub fn join_readable_pieces(rows: Vec<Entry>) -> Result<Vec<(InodeId, Vec<u8>)>> {
+    let mut out: Vec<(InodeId, Vec<u8>)> = Vec::with_capacity(rows.len());
+    for (key, value) in rows {
+        let (ino, at) = parse_manifest_key(&key)?;
+        if out.last().is_none_or(|(last, _)| *last != ino) {
+            out.push((ino, Vec::new()));
+        }
+        if let Some((_, bytes)) = out.last_mut()
+            && bytes.len() as u64 == at
+        {
+            bytes.extend(value);
+        }
+    }
+    Ok(out)
+}
+
 /// The encoded manifest of `ino` in `r`, `None` if it has none.
 ///
 /// # Errors
@@ -119,7 +141,7 @@ enum Pieces {
 /// it also covers snapshots being deleted.
 ///
 /// What cannot be read of a manifest is handed to `f` as the error, so that `f` can go on to the rows
-/// after it.
+/// after it. The file is `None` if not even the key of the row can be read.
 ///
 /// # Errors
 ///
@@ -127,19 +149,19 @@ enum Pieces {
 pub fn for_each_preserved_manifest<R, F>(r: &R, mut f: F) -> Result<()>
 where
     R: ReadTxn,
-    F: FnMut(u64, Result<(InodeId, Option<&[u8]>)>) -> Result<()>,
+    F: FnMut(u64, Option<InodeId>, Result<Option<&[u8]>>) -> Result<()>,
 {
     let mut current: Option<(u64, InodeId, Pieces)> = None;
     for_each_preserved_or_damaged(r, PREFIX_MANIFEST, |epoch, key, value| {
         let (ino, offset) = match parse_manifest_key(key) {
             Ok(parsed) => parsed,
-            Err(e) => return f(epoch, Err(e)),
+            Err(e) => return f(epoch, None, Err(e)),
         };
         let pieces = match current.take() {
             Some((e, i, pieces)) if (e, i) == (epoch, ino) => Some(pieces),
             other => {
                 if let Some((epoch, ino, Pieces::Open(bytes))) = other {
-                    f(epoch, Ok((ino, Some(&bytes))))?;
+                    f(epoch, Some(ino), Ok(Some(&bytes)))?;
                 }
                 None
             }
@@ -147,14 +169,14 @@ where
         let next = match (pieces, value) {
             (Some(Pieces::Damaged), _) => Pieces::Damaged,
             (_, Err(e)) => {
-                f(epoch, Err(e))?;
+                f(epoch, Some(ino), Err(e))?;
                 Pieces::Damaged
             }
             (None, Ok(Some(piece))) if offset == 0 && piece.len() == MAX_PROTECTED_VALUE => {
                 Pieces::Open(piece.to_vec())
             }
             (None, Ok(manifest)) if offset == 0 => {
-                f(epoch, Ok((ino, manifest)))?;
+                f(epoch, Some(ino), Ok(manifest))?;
                 Pieces::Done
             }
             (Some(Pieces::Open(mut bytes)), Ok(Some(piece))) if bytes.len() as u64 == offset => {
@@ -166,7 +188,7 @@ where
             // The manifest had no such piece then.
             (Some(pieces), Ok(None)) => pieces,
             _ => {
-                f(epoch, Err(missing_piece(ino, offset)))?;
+                f(epoch, Some(ino), Err(missing_piece(ino, offset)))?;
                 Pieces::Damaged
             }
         };
@@ -174,7 +196,7 @@ where
         Ok(())
     })?;
     if let Some((epoch, ino, Pieces::Open(bytes))) = current {
-        f(epoch, Ok((ino, Some(&bytes))))?;
+        f(epoch, Some(ino), Ok(Some(&bytes)))?;
     }
     Ok(())
 }
@@ -217,8 +239,8 @@ mod tests {
 
     fn preserved<R: ReadTxn>(r: &R) -> Seen {
         let mut seen = Vec::new();
-        for_each_preserved_manifest(r, |epoch, manifest| {
-            let (ino, bytes) = manifest?;
+        for_each_preserved_manifest(r, |epoch, ino, manifest| {
+            let (ino, bytes) = (ino.unwrap(), manifest?);
             let ends = |b: &[u8]| (b[0], *b.last().unwrap(), b.len());
             seen.push((epoch, ino.get(), bytes.map(ends)));
             Ok(())
@@ -338,8 +360,8 @@ mod tests {
                 cursor = restore_step(&mut w, 1, &cursor, 1).unwrap();
             }
             let mut seen = Vec::new();
-            for_each_preserved_manifest(&w, |epoch, manifest| {
-                let (ino, bytes) = manifest?;
+            for_each_preserved_manifest(&w, |epoch, ino, manifest| {
+                let (ino, bytes) = (ino.unwrap(), manifest?);
                 seen.push((
                     epoch,
                     ino.get(),
@@ -402,8 +424,8 @@ mod tests {
         w.delete(&preserved_key(1, &manifest_key(ino(5), 0)))
             .unwrap();
         let mut seen = Vec::new();
-        for_each_preserved_manifest(&w, |_, manifest| {
-            seen.push(manifest.map(|(ino, _)| ino).map_err(|e| e.kind()));
+        for_each_preserved_manifest(&w, |_, ino, manifest| {
+            seen.push(manifest.map(|_| ino.unwrap()).map_err(|e| e.kind()));
             Ok(())
         })
         .unwrap();

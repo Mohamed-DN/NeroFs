@@ -75,6 +75,7 @@ use nerofs_storage::object::remote_tier::RemoteBridge;
 use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary};
 
 use crate::crypto::DatasetCrypto;
+use crate::data_scrub::ScrubData;
 
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
@@ -352,9 +353,15 @@ pub trait DataStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Lock poison errors.
+    /// `Corrupt` while a manifest or a remote catalog row cannot be decoded, because what it refers
+    /// to would look dead (WP-2.5b rule 8); lock poison errors.
     fn live_chunk_addresses(&self) -> Result<BTreeSet<ChunkAddress>> {
         Ok(BTreeSet::new())
+    }
+
+    /// Scrub and repair, or `None` for a store that keeps no checksums to compare (WP-2.5b).
+    fn scrub_data(&self) -> Option<&dyn ScrubData> {
+        None
     }
 
     /// Returns sealed local pack summaries for GC mark-and-sweep and compaction (`WP-2.2b`).
@@ -383,7 +390,9 @@ pub trait DataStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// `Unsupported` when no remote tier is attached; `Unavailable` or `Corrupt` on failure.
+    /// `Unsupported` when no remote tier is attached; `AlreadyExists` if a different object has the id
+    /// of this pack (the next compacted pack gets one that is free); `Unavailable` or `Corrupt` on
+    /// failure.
     fn upload_remote_pack(&self, _pack_id: u64) -> Result<RemotePackMeta> {
         Err(Error::new(
             ErrorKind::Unsupported,

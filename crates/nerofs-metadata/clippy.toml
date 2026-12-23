@@ -5,7 +5,8 @@ allow-expect-in-tests = true
 
 # Determinism bans (B-P2-04, plan/phase-2/PHASE-2-PLAN.md §2.2 / WP-2.1b):
 # schema, schema_crypto, batch, and mem engines never read OS clocks, randomness, filesystem, or env
-# directly. OS I/O lives solely behind `redb_engine.rs` (with targeted `#[allow]`).
+# directly. OS I/O lives solely behind `redb_engine.rs` and the file layer of `checked_backend.rs`
+# (with targeted `#[allow]`).
 disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "use nerofs_core::time::Clock (B-P2-04)" },
     { path = "std::time::Instant::now", reason = "use nerofs_core::time::Clock (B-P2-04)" },
