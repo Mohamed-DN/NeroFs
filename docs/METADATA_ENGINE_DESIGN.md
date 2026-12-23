@@ -115,11 +115,10 @@ set), 8-byte create verifier (`FLAG_VERIFIER`), and optional I-29 label (`FLAG_L
 ### 3.4 Cryptographic value envelopes (`NFMV` and `NFDV`)
 
 - **`NFMV` (dataset metadata value AEAD envelope, `Q2-14`)**:
-  `magic "NFMV"(4) | ver=1(1) | alg=1(1) | reserved=0(2) | salt[32] | ciphertext || tag[16]`.
-  Key and nonce are derived via `derive_labeled_aead(&K_ds.metadata, &salt, b"nerofs-meta-val-v2")`
-  (AES-256-GCM / HKDF-SHA256). AAD = `header[40] || dataset_id[16] || kv_key`.
+  `magic "NFMV"(4) | ver=1(1) | alg(1) | reserved=0(2) | salt[32] | ciphertext || tag[16]`.
+  AAD = `header[40] || dataset_id[16] || kv_key`.
 - **`NFDV` (domain name and symlink AEAD envelope, `Q2-02`, `ADR-0014` D6 and addendum A1)**:
-  `magic "NFDV"(4) | ver=2(1) | alg=1(1) | pad_bucket(1) | reserved=0(1) | key_epoch(4) | salt[32] | ciphertext || tag[16]`.
+  `magic "NFDV"(4) | ver=2(1) | alg(1) | pad_bucket(1) | reserved=0(1) | key_epoch(4) | salt[32] | ciphertext || tag[16]`.
   AAD = `header[44] || dataset_id[16] || domain_id[16] || context_bytes`.
   - Directory names use `K_d.name`, `pad_bucket = 32` (`u16` length prefix + name + zero-padding to
     a multiple of 32 bytes; non-zero or non-minimal padding is rejected as `Corrupt`). Their
@@ -133,6 +132,13 @@ set), 8-byte create verifier (`FLAG_VERIFIER`), and optional I-29 label (`FLAG_L
     child, type, cookie or key changed is `Corrupt`.
   - Symlink targets use `K_d.data`, `pad_bucket = 0` (exact bytes), and `context = ino_be[8]`.
   - Version 1 bound a directory name to its parent only. It is refused with `UnsupportedFormat`.
+- `alg` selects how the 32 `salt` bytes give the AES-256-GCM key and nonce (`ADR-0014` addendum A3):
+  - `2`, written for `NFMV` and directory names: XAES-256-GCM. The salt is a random 24-byte nonce
+    followed by 8 zero bytes (anything else there is `Corrupt`). The keys are `K_ds.rows` (HKDF
+    label `nerofs-dataset-meta-xaes-v1`) and `K_d.name_rows` (`nerofs-domain-name-xaes-v1`).
+  - `1`, written for symlink targets and xattrs and still read everywhere: HKDF-SHA256 over a random
+    32-byte salt, `derive_labeled_aead(&K_ds.metadata, &salt, b"nerofs-meta-val-v2")` for `NFMV`.
+  - Any other value is `UnsupportedFormat`. `alg` is authenticated, and the two use separate keys.
 - Encrypted `D` keys store `BLAKE3-keyed(K_d.name, name)[32]`. Readdir scans `R‖parent` in cookie
   order (the post-image `change` of the parent plus one, minimum 3), so cursors remain stable under
   concurrent mutation even when directory keys are keyed hashes (`PC-4`).

@@ -7,6 +7,7 @@
 use std::fmt;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::cipher::{AES_256, EncryptingKey, UnboundCipherKey};
 use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
 use zeroize::Zeroize;
 
@@ -160,6 +161,75 @@ impl Wek {
     }
 }
 
+/// Length of the random nonce of a [`RowKey`].
+pub const ROW_NONCE_LEN: usize = 24;
+
+/// A key for many small values: gives each its own AES-256-GCM key and nonce from a random 192-bit
+/// nonce, by the key derivation of XAES-256-GCM (<https://c2sp.org/XAES-256-GCM>): NIST SP
+/// 800-108r1 in counter mode with AES-256-CMAC. This takes two AES blocks instead of an HKDF.
+pub struct RowKey {
+    /// Raw AES-256; used for the CMAC below only.
+    aes: EncryptingKey,
+    /// The CMAC subkey for whole blocks.
+    k1: [u8; 16],
+}
+
+impl RowKey {
+    /// Prepares `key`, which must have no other use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Io`] only if `aws-lc-rs` fails.
+    pub fn new(key: &SecretKey) -> Result<Self> {
+        let failed = |_| Error::new(ErrorKind::Io, "AES-256 key setup failed");
+        let unbound = UnboundCipherKey::new(&AES_256, key.as_bytes()).map_err(failed)?;
+        let aes = EncryptingKey::ecb(unbound).map_err(failed)?;
+        let mut k1 = [0u8; 16];
+        aes.encrypt(&mut k1).map_err(failed)?;
+        // Doubling in GF(2^128), without a branch on key bits.
+        let l = u128::from_be_bytes(k1);
+        k1 = ((l << 1) ^ (0x87 * (l >> 127))).to_be_bytes();
+        Ok(Self { aes, k1 })
+    }
+
+    /// The AES-256-GCM key and nonce for the value with this nonce.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Io`] only if `aws-lc-rs` fails.
+    pub fn derive(&self, nonce: &[u8; ROW_NONCE_LEN]) -> Result<(SecretKey, [u8; NONCE_LEN])> {
+        let (context, rest) = nonce.split_at(NONCE_LEN);
+        let mut key = [0u8; KEY_LEN];
+        for (counter, block) in (1u8..).zip(key.as_chunks_mut::<16>().0) {
+            let (label, tail) = block.split_at_mut(4);
+            label.copy_from_slice(&[0, counter, b'X', 0]);
+            tail.copy_from_slice(context);
+            for (b, k) in block.iter_mut().zip(&self.k1) {
+                *b ^= k;
+            }
+        }
+        let done = self.aes.encrypt(&mut key);
+        let secret = SecretKey::from_bytes(key);
+        key.zeroize();
+        done.map_err(|_| Error::new(ErrorKind::Io, "AES-256 failed"))?;
+        let mut iv = [0u8; NONCE_LEN];
+        iv.copy_from_slice(rest);
+        Ok((secret, iv))
+    }
+}
+
+impl Drop for RowKey {
+    fn drop(&mut self) {
+        self.k1.zeroize();
+    }
+}
+
+impl fmt::Debug for RowKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RowKey([REDACTED])")
+    }
+}
+
 /// HKDF-derived subkeys for one erase domain at one `key_epoch` (ADR-0014 D2).
 #[derive(Debug)]
 pub struct DomainSubkeys {
@@ -167,8 +237,10 @@ pub struct DomainSubkeys {
     pub data: SecretKey,
     /// Computes keyed plaintext tags (`BLAKE3-keyed(tag, plaintext)`).
     pub tag: SecretKey,
-    /// Encrypts/hashes directory entry names and audit names.
+    /// Hashes directory entry names; encrypts audit names and the names sealed before `name_rows`.
     pub name: SecretKey,
+    /// Encrypts directory entry names.
+    pub name_rows: RowKey,
     /// Seeds FastCDC gear tables for content-defined chunking.
     pub cdc: SecretKey,
 }
@@ -176,8 +248,10 @@ pub struct DomainSubkeys {
 /// HKDF-derived subkeys for dataset-level metadata and pack footers.
 #[derive(Debug)]
 pub struct DatasetSubkeys {
-    /// Encrypts metadata values (inode attrs, manifests, ACLs).
+    /// Opens the metadata values sealed before `rows`.
     pub metadata: SecretKey,
+    /// Encrypts metadata values (inode attrs, manifests, ACLs).
+    pub rows: RowKey,
     /// Encrypts/authenticates local pack footers.
     pub pack: SecretKey,
     /// Authenticates the key store file (`WP-2.5d`).
@@ -234,6 +308,7 @@ pub fn derive_domain_subkeys(
         data: derive_32(&epoch_salt, ikm, b"nerofs-domain-data-v1")?,
         tag: derive_32(&id_salt, ikm, b"nerofs-domain-tag-v1")?,
         name: derive_32(&epoch_salt, ikm, b"nerofs-domain-name-v1")?,
+        name_rows: RowKey::new(&derive_32(&epoch_salt, ikm, b"nerofs-domain-name-xaes-v1")?)?,
         cdc: derive_32(&id_salt, ikm, b"nerofs-domain-cdc-v1")?,
     })
 }
@@ -251,6 +326,7 @@ pub fn derive_dataset_subkeys(
     let ikm = dataset_key.secret();
     Ok(DatasetSubkeys {
         metadata: derive_32(&salt, ikm, b"nerofs-dataset-meta-v1")?,
+        rows: RowKey::new(&derive_32(&salt, ikm, b"nerofs-dataset-meta-xaes-v1")?)?,
         pack: derive_32(&salt, ikm, b"nerofs-dataset-pack-v1")?,
         keystore: derive_32(&salt, ikm, b"nerofs-dataset-keystore-v1")?,
     })
@@ -364,6 +440,34 @@ pub fn aead_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both test vectors of the specification; they differ in the carry of the CMAC subkey.
+    #[test]
+    fn row_keys_follow_xaes_256_gcm() {
+        let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        for (key, aad, derived, sealed) in [
+            (
+                1,
+                "",
+                "c8612c9ed53fe43e8e005b828a1631a0bbcb6ab2f46514ec4f439fcfd0fa969b",
+                "ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271",
+            ),
+            (
+                3,
+                "c2sp.org/XAES-256-GCM",
+                "e9c621d4cdd9b11b00a6427ad7e559aeedd66b3857646677748f8ca796cb3fd8",
+                "986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d",
+            ),
+        ] {
+            let row = RowKey::new(&SecretKey::from_bytes([key; 32])).unwrap();
+            let (k, n) = row.derive(b"ABCDEFGHIJKLMNOPQRSTUVWX").unwrap();
+            assert_eq!(hex(k.as_bytes()), derived);
+            assert_eq!(&n, b"MNOPQRSTUVWX");
+            let ct = aead_seal(&k, &n, aad.as_bytes(), b"XAES-256-GCM").unwrap();
+            assert_eq!(hex(&ct), sealed);
+            assert_eq!(format!("{row:?}"), "RowKey([REDACTED])");
+        }
+    }
     use crate::rand::SeededRng;
 
     #[test]

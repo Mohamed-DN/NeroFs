@@ -86,7 +86,7 @@ fuzz_target!(|data: &[u8]| {
                     NameBinding::Casefold { row_key: rest },
                     NameBinding::Record { parent },
                 ] {
-                    let _ = open_domain_name(&sub.name, DATASET, DOMAIN, binding, rest);
+                    let _ = open_domain_name(&sub, DATASET, DOMAIN, binding, rest);
                 }
             }
         }

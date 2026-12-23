@@ -9,7 +9,8 @@
 use std::ops::Bound;
 
 use nerofs_core::crypto::{
-    AEAD_TAG_LEN, DatasetSubkeys, SecretKey, aead_open, aead_seal, derive_labeled_aead, keyed_tag,
+    AEAD_TAG_LEN, DatasetSubkeys, DomainSubkeys, NONCE_LEN, ROW_NONCE_LEN, RowKey, SecretKey,
+    aead_open, aead_seal, derive_labeled_aead, keyed_tag,
 };
 use nerofs_core::error::{Error, ErrorKind, Result};
 use nerofs_core::id::{DatasetId, DomainId, InodeId, KeyEpoch, KeyedTag, Lsn};
@@ -63,6 +64,9 @@ pub const NFDV_HEADER_LEN: usize = 44;
 
 /// AEAD algorithm byte used in `NFMV` and `NFDV` (AES-256-GCM / HKDF-SHA256).
 pub const META_AEAD_AES256_GCM: u8 = 1;
+/// AEAD algorithm byte of XAES-256-GCM ([`RowKey`]), which `NFMV` values and names are sealed with.
+/// Its nonce is in the first 24 bytes of the salt field, the others are 0.
+pub const META_AEAD_XAES256_GCM: u8 = 2;
 
 /// Padding bucket size for encrypted directory entry names (ADR-0014 D6).
 pub const NAME_PAD_BUCKET: u8 = 32;
@@ -652,7 +656,63 @@ fn prefix_u64_range(prefix: u8, id: u64) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
 // Value-level AEAD (`NFMV`) and Domain-encrypted name/symlink envelopes (`NFDV`)
 // ---------------------------------------------------------------------------------------------
 
-/// Seals a dataset-level metadata value under `dataset_subkeys.metadata` (`NFMV`).
+/// The keys that open one kind of envelope.
+#[derive(Clone, Copy)]
+struct EnvelopeKeys<'a> {
+    /// For [`META_AEAD_AES256_GCM`], with the HKDF label.
+    hkdf: (&'a SecretKey, &'a [u8]),
+    /// For [`META_AEAD_XAES256_GCM`]. If there is one, new values are sealed with it.
+    rows: Option<&'a RowKey>,
+}
+
+impl EnvelopeKeys<'_> {
+    /// The algorithm byte and the salt field of a new envelope.
+    fn fresh(&self, rng: &mut dyn Rng) -> Result<(u8, [u8; KEY_LEN])> {
+        let mut salt = [0u8; KEY_LEN];
+        if self.rows.is_none() {
+            rng.fill_bytes(&mut salt)?;
+            return Ok((META_AEAD_AES256_GCM, salt));
+        }
+        let mut nonce = [0u8; ROW_NONCE_LEN];
+        rng.fill_bytes(&mut nonce)?;
+        if let Some(start) = salt.first_chunk_mut() {
+            *start = nonce;
+        }
+        Ok((META_AEAD_XAES256_GCM, salt))
+    }
+
+    fn derive(&self, alg: u8, salt: &[u8; KEY_LEN]) -> Result<(SecretKey, [u8; NONCE_LEN])> {
+        match (alg, self.rows, salt.split_first_chunk()) {
+            (META_AEAD_AES256_GCM, ..) => derive_labeled_aead(self.hkdf.0, salt, self.hkdf.1),
+            (META_AEAD_XAES256_GCM, Some(rows), Some((nonce, rest))) => {
+                if rest.iter().any(|b| *b != 0) {
+                    return Err(corrupt("envelope nonce is not padded with 0"));
+                }
+                rows.derive(nonce)
+            }
+            _ => Err(Error::new(
+                ErrorKind::UnsupportedFormat,
+                format!("unsupported metadata envelope algorithm {alg}"),
+            )),
+        }
+    }
+}
+
+const fn meta_keys(dataset_subkeys: &DatasetSubkeys) -> EnvelopeKeys<'_> {
+    EnvelopeKeys {
+        hkdf: (&dataset_subkeys.metadata, b"nerofs-meta-val-v2"),
+        rows: Some(&dataset_subkeys.rows),
+    }
+}
+
+const fn name_keys(domain_subkeys: &DomainSubkeys) -> EnvelopeKeys<'_> {
+    EnvelopeKeys {
+        hkdf: (&domain_subkeys.name, b"nerofs-domain-name-env-v2"),
+        rows: Some(&domain_subkeys.name_rows),
+    }
+}
+
+/// Seals a dataset-level metadata value under `dataset_subkeys.rows` (`NFMV`).
 ///
 /// AAD = `header[40] || dataset_id[16] || kv_key`.
 ///
@@ -666,14 +726,13 @@ pub fn seal_meta_value(
     plaintext: &[u8],
     rng: &mut dyn Rng,
 ) -> Result<Vec<u8>> {
-    let mut salt = [0u8; KEY_LEN];
-    rng.fill_bytes(&mut salt)?;
-    let (key, nonce) =
-        derive_labeled_aead(&dataset_subkeys.metadata, &salt, b"nerofs-meta-val-v2")?;
+    let keys = meta_keys(dataset_subkeys);
+    let (alg, salt) = keys.fresh(rng)?;
+    let (key, nonce) = keys.derive(alg, &salt)?;
     let mut header = [0u8; NFMV_HEADER_LEN];
     header[0..4].copy_from_slice(&NFMV_MAGIC);
     header[4] = NFMV_VERSION;
-    header[5] = META_AEAD_AES256_GCM;
+    header[5] = alg;
     header[6..8].copy_from_slice(&[0, 0]);
     header[8..40].copy_from_slice(&salt);
 
@@ -715,12 +774,6 @@ pub fn open_meta_value(
         ));
     }
     let alg = header.get(5).copied().unwrap_or(0);
-    if alg != META_AEAD_AES256_GCM {
-        return Err(Error::new(
-            ErrorKind::UnsupportedFormat,
-            format!("unsupported NFMV algorithm {alg}"),
-        ));
-    }
     if header.get(6..8) != Some(&[0, 0][..]) {
         return Err(corrupt("NFMV reserved bytes are not 0"));
     }
@@ -733,8 +786,7 @@ pub fn open_meta_value(
             .get(8..40)
             .ok_or_else(|| corrupt("NFMV salt missing"))?,
     );
-    let (key, nonce) =
-        derive_labeled_aead(&dataset_subkeys.metadata, &salt, b"nerofs-meta-val-v2")?;
+    let (key, nonce) = meta_keys(dataset_subkeys).derive(alg, &salt)?;
     let mut aad = Vec::with_capacity(NFMV_HEADER_LEN + 16 + kv_key.len());
     aad.extend_from_slice(header);
     aad.extend_from_slice(&dataset_id.to_bytes());
@@ -743,7 +795,6 @@ pub fn open_meta_value(
 }
 
 struct DomainSealCtx<'a> {
-    label: &'a [u8],
     dataset_id: DatasetId,
     domain_id: DomainId,
     key_epoch: KeyEpoch,
@@ -752,18 +803,17 @@ struct DomainSealCtx<'a> {
 }
 
 fn seal_domain_value(
-    subkey: &SecretKey,
+    keys: EnvelopeKeys<'_>,
     ctx: &DomainSealCtx<'_>,
     plaintext: &[u8],
     rng: &mut dyn Rng,
 ) -> Result<Vec<u8>> {
-    let mut salt = [0u8; KEY_LEN];
-    rng.fill_bytes(&mut salt)?;
-    let (key, nonce) = derive_labeled_aead(subkey, &salt, ctx.label)?;
+    let (alg, salt) = keys.fresh(rng)?;
+    let (key, nonce) = keys.derive(alg, &salt)?;
     let mut header = [0u8; NFDV_HEADER_LEN];
     header[0..4].copy_from_slice(&NFDV_MAGIC);
     header[4] = NFDV_VERSION;
-    header[5] = META_AEAD_AES256_GCM;
+    header[5] = alg;
     header[6] = ctx.pad_bucket;
     header[7] = 0;
     header[8..12].copy_from_slice(&ctx.key_epoch.to_be_bytes());
@@ -783,8 +833,7 @@ fn seal_domain_value(
 }
 
 fn open_domain_value(
-    subkey: &SecretKey,
-    label: &[u8],
+    keys: EnvelopeKeys<'_>,
     dataset_id: DatasetId,
     domain_id: DomainId,
     expected_pad_bucket: u8,
@@ -805,12 +854,6 @@ fn open_domain_value(
         ));
     }
     let alg = header.get(5).copied().unwrap_or(0);
-    if alg != META_AEAD_AES256_GCM {
-        return Err(Error::new(
-            ErrorKind::UnsupportedFormat,
-            format!("unsupported NFDV algorithm {alg}"),
-        ));
-    }
     let pad_bucket = header.get(6).copied().unwrap_or(0);
     if pad_bucket != expected_pad_bucket {
         return Err(corrupt("NFDV pad_bucket mismatch"));
@@ -832,7 +875,7 @@ fn open_domain_value(
             .get(12..44)
             .ok_or_else(|| corrupt("NFDV salt missing"))?,
     );
-    let (key, nonce) = derive_labeled_aead(subkey, &salt, label)?;
+    let (key, nonce) = keys.derive(alg, &salt)?;
     let mut aad = Vec::with_capacity(NFDV_HEADER_LEN + 32 + context.len());
     aad.extend_from_slice(header);
     aad.extend_from_slice(&dataset_id.to_bytes());
@@ -863,7 +906,7 @@ pub fn validate_nfdv_header(sealed: &[u8], expected_pad_bucket: u8) -> Result<Ke
         ));
     }
     let alg = header.get(5).copied().unwrap_or(0);
-    if alg != META_AEAD_AES256_GCM {
+    if !matches!(alg, META_AEAD_AES256_GCM | META_AEAD_XAES256_GCM) {
         return Err(Error::new(
             ErrorKind::UnsupportedFormat,
             format!("unsupported NFDV algorithm {alg}"),
@@ -942,7 +985,7 @@ impl NameBinding<'_> {
     }
 }
 
-/// Seals a directory entry name under `name_key` (`NFDV`, padded to 32-byte buckets per ADR-0014 D6).
+/// Seals a directory entry name under `domain_subkeys.name_rows` (`NFDV`, padded to 32-byte buckets per ADR-0014 D6).
 ///
 /// Inner plaintext = `len(u16 BE) || name || zeros` rounded up to a multiple of 32 bytes.
 ///
@@ -950,7 +993,7 @@ impl NameBinding<'_> {
 ///
 /// [`ErrorKind::NameTooLong`] if `name` is empty or exceeds [`MAX_NAME`]; RNG/AEAD errors.
 pub fn seal_domain_name(
-    name_key: &SecretKey,
+    domain_subkeys: &DomainSubkeys,
     dataset_id: DatasetId,
     domain_id: DomainId,
     key_epoch: KeyEpoch,
@@ -977,9 +1020,8 @@ pub fn seal_domain_name(
         slot.copy_from_slice(name);
     }
     seal_domain_value(
-        name_key,
+        name_keys(domain_subkeys),
         &DomainSealCtx {
-            label: b"nerofs-domain-name-env-v2",
             dataset_id,
             domain_id,
             key_epoch,
@@ -997,15 +1039,14 @@ pub fn seal_domain_name(
 ///
 /// [`ErrorKind::Corrupt`] for bad envelope, invalid length, non-zero padding bytes, or illegal name.
 pub fn open_domain_name(
-    name_key: &SecretKey,
+    domain_subkeys: &DomainSubkeys,
     dataset_id: DatasetId,
     domain_id: DomainId,
     binding: NameBinding<'_>,
     sealed: &[u8],
 ) -> Result<(KeyEpoch, Vec<u8>)> {
     let (epoch, inner) = open_domain_value(
-        name_key,
-        b"nerofs-domain-name-env-v2",
+        name_keys(domain_subkeys),
         dataset_id,
         domain_id,
         NAME_PAD_BUCKET,
@@ -1064,9 +1105,11 @@ pub fn seal_domain_symlink(
         ));
     }
     seal_domain_value(
-        data_key,
+        EnvelopeKeys {
+            hkdf: (data_key, b"nerofs-domain-symlink-v2"),
+            rows: None,
+        },
         &DomainSealCtx {
-            label: b"nerofs-domain-symlink-v2",
             dataset_id,
             domain_id,
             key_epoch,
@@ -1091,8 +1134,10 @@ pub fn open_domain_symlink(
     sealed: &[u8],
 ) -> Result<(KeyEpoch, Vec<u8>)> {
     let (epoch, target) = open_domain_value(
-        data_key,
-        b"nerofs-domain-symlink-v2",
+        EnvelopeKeys {
+            hkdf: (data_key, b"nerofs-domain-symlink-v2"),
+            rows: None,
+        },
         dataset_id,
         domain_id,
         0,
@@ -1309,9 +1354,11 @@ pub fn seal_domain_xattr(
 ) -> Result<Vec<u8>> {
     let ctx = xattr_aad_context(ino, ns);
     seal_domain_value(
-        data_key,
+        EnvelopeKeys {
+            hkdf: (data_key, b"nerofs-domain-xattr-v2"),
+            rows: None,
+        },
         &DomainSealCtx {
-            label: b"nerofs-domain-xattr-v2",
             dataset_id,
             domain_id,
             key_epoch,
@@ -1338,8 +1385,10 @@ pub fn open_domain_xattr(
 ) -> Result<(KeyEpoch, Vec<u8>)> {
     let ctx = xattr_aad_context(ino, ns);
     open_domain_value(
-        data_key,
-        b"nerofs-domain-xattr-v2",
+        EnvelopeKeys {
+            hkdf: (data_key, b"nerofs-domain-xattr-v2"),
+            rows: None,
+        },
         dataset_id,
         domain_id,
         0,
