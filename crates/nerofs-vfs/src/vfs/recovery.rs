@@ -65,7 +65,7 @@ use nerofs_core::id::{DatasetId, DomainId, Generation, InodeId, KeyEpoch, Lsn};
 use nerofs_core::time::Clock;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
-use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
+use nerofs_journal::{GroupCommit, Journal, MarkState, RecoveryReport};
 use nerofs_metadata::cow::{CowTxn, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::manifest::join_readable_pieces;
@@ -126,6 +126,20 @@ fn log_recovery(report: &RecoveryReport, applied: Lsn, journal_last: Lsn) {
         tracing::warn!(
             segment = name.as_str(),
             "journal recovery removed a segment whose creation did not finish"
+        );
+    }
+    if let MarkState::Unusable(why) = &report.mark {
+        tracing::warn!(
+            reason = why.as_str(),
+            "the durable mark of the journal could not be used and was written anew; damage to the \
+             last confirmed changes could not be told from a normal crash this time"
+        );
+    }
+    if let Some(why) = &report.mark_error {
+        tracing::warn!(
+            reason = why.as_str(),
+            "the journal runs without its durable mark; until the next start, damage to the last \
+             confirmed changes may go unnoticed"
         );
     }
 }

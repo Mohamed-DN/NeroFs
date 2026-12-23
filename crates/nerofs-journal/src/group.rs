@@ -266,6 +266,22 @@ impl<D: JournalDir> GroupCommit<D> {
         }
     }
 
+    /// Makes the durable mark durable, if there is one and it is behind. Appends and their syncs go
+    /// on meanwhile. Call it once the journal is quiet: under load the next record proves that the
+    /// one before was durable, and every call may cost a sync.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::ReadOnly`] after a failure of the journal. After an I/O error of the mark itself
+    /// the journal goes on without one, and later calls do nothing.
+    pub fn sync_mark(&self) -> Result<()> {
+        let Some((lsn, handle)) = self.lock()?.journal.begin_mark_sync()? else {
+            return Ok(());
+        };
+        let result = handle.sync_data();
+        self.lock()?.journal.finish_mark_sync(lsn, result)
+    }
+
     /// Runs `f` with exclusive access to the journal (replay, retirement, inspection). Waits until
     /// no group fsync is in flight, so `f` may also append or sync directly.
     ///

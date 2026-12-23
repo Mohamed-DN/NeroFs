@@ -28,6 +28,7 @@ use crate::format::{
     decode_record, encode_record, witness_candidate,
 };
 use crate::scrub::{JournalScrub, Mark, ScrubProgress, ScrubReport, Target};
+use crate::watermark::{self, MARK_NAME, MarkState, Watermark};
 
 /// File-name suffix of journal segments.
 pub const SEGMENT_SUFFIX: &str = ".nerojrnl";
@@ -81,6 +82,10 @@ pub struct RecoveryReport {
     /// Damaged segments, and those before them, that were retired because the caller had every
     /// record in them ([`Journal::open_covered`]).
     pub retired_damaged: Vec<String>,
+    /// The durable mark as it was found.
+    pub mark: MarkState,
+    /// Why this journal runs without a durable mark, if it does.
+    pub mark_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +179,8 @@ pub struct Journal<D: JournalDir> {
     durable_lsn: Lsn,
     failed: Option<String>,
     buf: Vec<u8>,
+    /// `None` when it could not be written: the journal then works as without one.
+    watermark: Option<Watermark<D::File>>,
 }
 
 impl<D: JournalDir> std::fmt::Debug for Journal<D> {
@@ -498,13 +505,25 @@ impl<D: JournalDir> Journal<D> {
                         digest: [0; 32],
                     },
                 }),
+                None if name == MARK_NAME => report.mark = watermark::read(&dir, dataset),
                 None => report.ignored_entries.push(name),
             }
         }
         segments.sort_by_key(|s| s.first_lsn);
+        // Only a refusal because of the mark has a way out for the owner.
+        let mut way_out = "";
+        let known_durable = match report.mark {
+            MarkState::Read(mark) if mark > known_durable => {
+                way_out = "; the disk lost or damaged changes that were confirmed: restore a \
+                           backup, or see \"The journal ends too early\" in docs/OPERATIONS.md";
+                mark
+            }
+            _ => known_durable,
+        };
 
         // A last segment whose header never became durable was being created: remove it. Only a
-        // damaged header counts; a valid header of a newer format is refused below (INV-9).
+        // damaged header counts; a valid header of a newer format is refused below (INV-9). The file
+        // itself goes only once nothing below can refuse, so that a refusal changes nothing.
         if let Some(last) = segments.last() {
             let file = dir.open(&last.name)?;
             if file.len()? <= to_u64(SEGMENT_HEADER_LEN)
@@ -517,12 +536,10 @@ impl<D: JournalDir> Journal<D> {
                     && (last.first_lsn > Lsn::new(1) || known_durable > Lsn::ZERO)
                 {
                     return Err(corrupt(format!(
-                        "{}: the header of the only segment is damaged",
+                        "{}: the header of the only segment is damaged{way_out}",
                         last.name
                     )));
                 }
-                dir.remove(&last.name)?;
-                dir.sync_dir()?;
                 report.removed_segment = Some(last.name.clone());
                 segments.pop();
             }
@@ -531,13 +548,18 @@ impl<D: JournalDir> Journal<D> {
         if segments.is_empty() {
             if known_durable > Lsn::ZERO {
                 return Err(corrupt(format!(
-                    "journal is empty but LSN {known_durable} was durable"
+                    "journal is empty but LSN {known_durable} was durable{way_out}"
                 )));
+            }
+            if let Some(name) = &report.removed_segment {
+                dir.remove(name)?;
+                dir.sync_dir()?;
             }
             let first = Lsn::new(1);
             let created = Self::create_segment(&dir, dataset, first)?;
             report.initialized = true;
             report.segments = 1;
+            let watermark = Self::start_mark(&dir, dataset, Lsn::ZERO, &mut report);
             let journal = Self {
                 dir: Arc::new(dir),
                 dataset,
@@ -553,6 +575,7 @@ impl<D: JournalDir> Journal<D> {
                 durable_lsn: Lsn::ZERO,
                 failed: None,
                 buf: Vec::new(),
+                watermark,
             };
             return Ok((journal, report));
         }
@@ -630,7 +653,7 @@ impl<D: JournalDir> Journal<D> {
         // Refuse before repairing anything: the bytes past the cut stay for investigation.
         if s.last_lsn < known_durable {
             return Err(corrupt(format!(
-                "journal ends at LSN {} but LSN {known_durable} was durable{}",
+                "journal ends at LSN {} but LSN {known_durable} was durable{}{way_out}",
                 s.last_lsn,
                 s.stop
                     .map(|why| format!(" ({why} at offset {})", s.valid_len))
@@ -649,6 +672,10 @@ impl<D: JournalDir> Journal<D> {
                  later record {witness} proves it was durable (B-P2-01); refusing to truncate",
                 s.valid_len
             )));
+        }
+        if let Some(name) = &report.removed_segment {
+            dir.remove(name)?;
+            dir.sync_dir()?;
         }
         // Oldest first, so that a crash in between leaves no gap (see `retire_before`).
         for seg in segments.drain(..skip) {
@@ -693,6 +720,8 @@ impl<D: JournalDir> Journal<D> {
                 *last = created.segment;
             }
         }
+        // Only now is everything up to the last LSN durable again.
+        let watermark = Self::start_mark(&dir, dataset, s.last_lsn, &mut report);
         let journal = Self {
             dir: Arc::new(dir),
             dataset,
@@ -708,8 +737,68 @@ impl<D: JournalDir> Journal<D> {
             durable_lsn: s.last_lsn,
             failed: None,
             buf: Vec::new(),
+            watermark,
         };
         Ok((journal, report))
+    }
+
+    /// Starts the durable mark at `lsn`. The journal is as safe as before without one, so a failure
+    /// is only reported.
+    fn start_mark(
+        dir: &D,
+        dataset: DatasetId,
+        lsn: Lsn,
+        report: &mut RecoveryReport,
+    ) -> Option<Watermark<D::File>> {
+        Watermark::start(dir, dataset, lsn)
+            .map_err(|e| report.mark_error = Some(e.to_string()))
+            .ok()
+    }
+
+    /// Writes the durable LSN to the mark. After a failure the mark keeps an older LSN, which is
+    /// still true, and is not written any more.
+    fn raise_mark(&mut self) {
+        let lsn = self.durable_lsn;
+        if self
+            .watermark
+            .as_mut()
+            .is_some_and(|w| w.raise(lsn).is_err())
+        {
+            self.watermark = None;
+        }
+    }
+
+    /// Whether the journal keeps a durable mark.
+    #[must_use]
+    pub const fn has_mark(&self) -> bool {
+        self.watermark.is_some()
+    }
+
+    /// The mark's LSN and what to sync, outside the caller's lock, to make it durable; `None` when
+    /// it is durable already or there is no mark.
+    pub(crate) fn begin_mark_sync(&mut self) -> Result<Option<(Lsn, Box<dyn SyncHandle>)>> {
+        self.check_failed()?;
+        let Some(w) = &self.watermark else {
+            return Ok(None);
+        };
+        w.begin_sync().inspect_err(|_| self.watermark = None)
+    }
+
+    /// Completes a sync started with [`Journal::begin_mark_sync`]. A failed one ends the mark: the
+    /// kernel may have dropped the write, and a later sync would not say so.
+    pub(crate) fn finish_mark_sync(&mut self, lsn: Lsn, result: Result<()>) -> Result<()> {
+        match result {
+            Ok(()) => {
+                if let Some(w) = &mut self.watermark {
+                    w.finish_sync(lsn);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.watermark = None;
+                Err(e)
+            }
+        }
     }
 
     /// Reads a segment and checks its header and records on their own.
@@ -1002,6 +1091,7 @@ impl<D: JournalDir> Journal<D> {
                 self.active_records = 0;
                 self.running = created.running;
                 self.segments.push(created.segment);
+                self.raise_mark();
                 Ok(())
             }
             Err(e) => Err(self.fail(e)),
@@ -1082,6 +1172,7 @@ impl<D: JournalDir> Journal<D> {
                     if let (Some(mark), Some(active)) = (mark, self.segments.last_mut()) {
                         active.durable = mark;
                     }
+                    self.raise_mark();
                 }
                 Ok(())
             }
@@ -1249,17 +1340,28 @@ impl<D: JournalDir> Journal<D> {
         Ok(removed)
     }
 
-    /// Removes every file in this journal directory and fsyncs the directory (`WP-2.2b` dataset
-    /// purge). Fails the journal handle so no further appends can happen afterwards.
+    /// Removes the durable mark, then every segment, and fsyncs the directory (`WP-2.2b` dataset
+    /// purge). Other files stay. Fails the journal handle so no further appends can happen
+    /// afterwards. Returns how many segments were removed.
     ///
     /// # Errors
     ///
     /// I/O errors removing entries or syncing the directory.
     pub fn purge_all_segments(&mut self) -> Result<usize> {
         let names = self.dir.list()?;
+        // The mark first and durably: left alone it would claim records that are gone.
+        self.watermark = None;
+        if names.iter().any(|n| n == MARK_NAME)
+            && let Err(e) = self
+                .dir
+                .remove(MARK_NAME)
+                .and_then(|()| self.dir.sync_dir())
+        {
+            return Err(self.fail(e));
+        }
         let mut removed = 0usize;
-        for name in names {
-            if let Err(e) = self.dir.remove(&name) {
+        for name in names.iter().filter(|n| parse_segment_name(n).is_some()) {
+            if let Err(e) = self.dir.remove(name) {
                 return Err(self.fail(e));
             }
             removed += 1;
@@ -1288,9 +1390,9 @@ mod purge_tests {
             .unwrap()
             .0;
         j.append(1, b"hello", Durability::LocalDurable).unwrap();
-        let removed = j.purge_all_segments().unwrap();
-        assert!(removed >= 1);
-        assert!(dir.list().unwrap().is_empty());
+        dir.put_durable("notes.txt", b"not ours".to_vec()).unwrap();
+        assert_eq!(j.purge_all_segments().unwrap(), 1);
+        assert_eq!(dir.list().unwrap(), ["notes.txt"]);
         assert_eq!(
             j.append(1, b"after", Durability::Volatile)
                 .unwrap_err()

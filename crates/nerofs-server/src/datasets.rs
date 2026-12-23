@@ -68,8 +68,8 @@ pub struct OpenDataset {
     id: DatasetId,
     keys: Arc<HandleKeys>,
     vfs: Arc<RealVfs>,
-    /// Keeps other processes out of the data directory while anything uses the dataset.
-    data_lock: Arc<File>,
+    /// Keeps other processes out of the directories while anything uses the dataset.
+    locks: Arc<DirLocks>,
 }
 
 impl std::fmt::Debug for OpenDataset {
@@ -99,9 +99,15 @@ fn private_dir(dir: &Path) -> Result<()> {
         .map_err(|e| io_error("cannot create directory", dir, e))
 }
 
-/// Locks data directory `dir` for this process until the returned file is dropped. The lock is on
+/// The locks on the data and journal directories. The metadata file has its own.
+struct DirLocks {
+    _data: File,
+    _journal: File,
+}
+
+/// Locks directory `dir` for this process until the returned file is dropped. The lock is on
 /// the directory itself, so it needs no write and no file that could be removed.
-fn lock_data_dir(dir: &Path) -> Result<File> {
+fn lock_dir(dir: &Path) -> Result<File> {
     let file = File::open(dir).map_err(|e| io_error("cannot open", dir, e))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
@@ -558,7 +564,7 @@ impl OpenDataset {
             }
         }
         let locked = exists(&cfg.data_dir)?
-            .then(|| lock_data_dir(&cfg.data_dir))
+            .then(|| lock_dir(&cfg.data_dir))
             .transpose()?;
         // Before anything is created: a refused start leaves the mount point of a missing disk as it was.
         let id_path = cfg.metadata_dir.join(DATASET_ID_FILE);
@@ -573,12 +579,14 @@ impl OpenDataset {
         let data_lock = match locked {
             Some(lock) => lock,
             None => {
-                let lock = lock_data_dir(&cfg.data_dir)?;
+                let lock = lock_dir(&cfg.data_dir)?;
                 // Something may have been mounted there, or another server begun, in between.
                 check_data_owner(cfg, read_dataset_id(&id_path)?)?;
                 lock
             }
         };
+        // Two configurations may name the same journal with different data directories.
+        let journal_lock = lock_dir(&cfg.journal_dir)?;
         let id = load_or_create_dataset_id(&id_path)?;
         let keys = Arc::new(load_or_create_keys(
             &cfg.metadata_dir.join(KEY_FILE_NAME),
@@ -616,7 +624,10 @@ impl OpenDataset {
             id,
             keys,
             vfs: Arc::new(vfs),
-            data_lock: Arc::new(data_lock),
+            locks: Arc::new(DirLocks {
+                _data: data_lock,
+                _journal: journal_lock,
+            }),
         })
     }
 
@@ -650,7 +661,7 @@ impl OpenDataset {
         Arc::new(RealDataset {
             id: self.id,
             vfs: Arc::clone(&self.vfs),
-            _data_lock: Arc::clone(&self.data_lock),
+            _locks: Arc::clone(&self.locks),
         })
     }
 
@@ -670,7 +681,7 @@ impl OpenDataset {
             name: self.name.clone(),
             id: self.id,
             vfs: Arc::downgrade(&self.vfs),
-            data_lock: Arc::downgrade(&self.data_lock),
+            locks: Arc::downgrade(&self.locks),
         })
     }
 
@@ -782,14 +793,14 @@ struct VfsAdmin<S: DataStore + 'static> {
     name: String,
     id: DatasetId,
     vfs: Weak<Vfs<RealEngine, FsDir, S>>,
-    data_lock: Weak<File>,
+    locks: Weak<DirLocks>,
 }
 
 impl<S: DataStore + 'static> VfsAdmin<S> {
-    /// Runs `f` on the open dataset. While it runs, the data directory stays locked for other
+    /// Runs `f` on the open dataset. While it runs, the directories stay locked for other
     /// processes, also when the rest of the server has given the dataset up.
     fn with<T>(&self, f: impl FnOnce(&Vfs<RealEngine, FsDir, S>) -> Result<T>) -> Result<T> {
-        let (Some(_lock), Some(vfs)) = (self.data_lock.upgrade(), self.vfs.upgrade()) else {
+        let (Some(_lock), Some(vfs)) = (self.locks.upgrade(), self.vfs.upgrade()) else {
             return Err(Error::new(
                 ErrorKind::Unavailable,
                 "the dataset is closed because the server stops",
@@ -845,7 +856,7 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
 struct RealDataset {
     id: DatasetId,
     vfs: Arc<RealVfs>,
-    _data_lock: Arc<File>,
+    _locks: Arc<DirLocks>,
 }
 
 impl Dataset for RealDataset {

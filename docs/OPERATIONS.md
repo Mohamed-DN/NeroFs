@@ -267,7 +267,7 @@ To repair it:
 1. If no dataset opened, stop the service, or systemd keeps trying again: `sudo systemctl stop nerofs`. Otherwise
    the others stay in service until step 5.
 2. **Do not delete or move single files** in the journal, metadata or data directories. They belong together (the only
-   exception is `nfs-handle-keys`, section 7).
+   exceptions are `nfs-handle-keys`, section 7, and `durable-mark`, see "The journal ends too early" below).
 3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
    not, mount it and go on with step 5.
    If a disk had write errors and works again, check its file system before it is mounted again, or let the start of the
@@ -299,6 +299,22 @@ metadata was lost or directories of different dates were mixed, compare importan
 "Not a redb database: magic number mismatch" on a dataset that never started before means that its very first start
 was interrupted, in a version older than this guide. Nothing was stored yet: start empty as described next. On any
 other dataset the metadata file is damaged, and step 4 applies.
+
+**The journal ends too early.** "journal ends at LSN 41 but LSN 45 was durable" means that the server had confirmed changes that
+the journal no longer holds: the disk lost or damaged them. Here they are the last ones before the stop, in the example up to
+four changes. Nothing was altered by the refused start. First do steps 1 to 3 above, because the disk may be failing. Then choose:
+
+- Restore a backup (step 4). That is right if the backup is recent or the disk is bad.
+- Go on without the lost changes. Everything before them is kept. Only if the message names `docs/OPERATIONS.md`, and only with
+  the service stopped, copy the three directories somewhere else, then move the mark away and start. For a dataset `photos`:
+
+  ```sh
+  sudo mv /var/lib/nerofs/journal/photos/durable-mark /root/photos-durable-mark
+  sudo systemctl start nerofs
+  ```
+
+  The log then says "journal recovery cut bytes". Files written in the last minute before the stop may be missing or
+  incomplete: check them. If the start is still refused, the damage is elsewhere too, and only the backup helps.
 
 To start empty on purpose, stop the service, move all three directories away together, and start it again; it
 creates new ones. With separate disks, move the dataset directory of each (`.../journal/main` and so on), never the
