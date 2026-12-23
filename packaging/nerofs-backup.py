@@ -83,7 +83,10 @@ PARTS = ("journal", "data", "metadata")
 # holder, for example) may keep part of its state elsewhere, so it is refused, not half saved.
 DATASET_KEYS = {
     "name", "journal_dir", "metadata_dir", "data_dir", "root_uid", "root_gid", "root_mode",
+    "profile", "mode", "encryption",
 }
+# Any other value of these keys keeps a part of the dataset in another place.
+ONLY_VALUE = {"mode": "native", "encryption": False}
 
 
 class Failure(Exception):
@@ -151,7 +154,8 @@ def load_config(path, checksum=None):
 
 def check_supported(path, dataset):
     """A dataset with other settings may keep a part of itself where this tool does not look."""
-    unknown = sorted(set(dataset) - DATASET_KEYS)
+    changed = {key for key, value in ONLY_VALUE.items() if dataset.get(key, value) != value}
+    unknown = sorted(set(dataset) - DATASET_KEYS | changed)
     if unknown:
         raise Failure(
             f"{path}: dataset \"{dataset['name']}\" uses {', '.join(unknown)}, which this tool "

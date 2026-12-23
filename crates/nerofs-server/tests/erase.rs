@@ -727,7 +727,13 @@ fn erase_key_holder_destroy_confirmed() {
     assert_eq!(progress.failed.len(), 1, "{progress:?}");
     let old_epoch = WekEpoch::INITIAL;
     assert!(!site.holder.wek_exists(DATASET, old_epoch).unwrap());
-    assert_eq!(stored(1), before[..1], "only the key bytes are left");
+    // The server encrypts what it stores anew at each write, so the hash says nothing here.
+    let kinds = || stored(1).into_iter().map(|(kind, _)| kind);
+    assert_eq!(before[0].0, "archive");
+    assert!(
+        kinds().eq(["archive".to_owned()]),
+        "only the key bytes are left"
+    );
     let unproven = |v: &FileVfs| {
         let receipt = v.erase_receipt(id).unwrap();
         assert_eq!(receipt.job.state, EraseState::KeysDeleted);
@@ -741,9 +747,7 @@ fn erase_key_holder_destroy_confirmed() {
     unproven(&v);
     assert_eq!(v.advance_erases().unwrap().failed.len(), 1);
     unproven(&v);
-    let after = stored(1);
-    assert_eq!(after.len(), 1);
-    assert_ne!(after[0].1, before[0].1, "the old key bytes were replaced");
+    assert!(kinds().eq(["archive".to_owned()]));
 
     // Once the server works again nothing of the key is left, and only then is it confirmed.
     sql("drop trigger fail on openbao_kv_store");

@@ -504,6 +504,11 @@ class BackupTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_settings_that_change_no_place_are_supported(self):
+        self.write_config("main", extra='mode = "native"\nencryption = false\nprofile = "windows"\n')
+        backup = self.create()
+        self.assertEqual(self.drill(backup).returncode, 0)
+
     def test_the_drill_fails_on_a_subset(self):
         self.make_dataset("extra")
         self.write_config("main", "extra")

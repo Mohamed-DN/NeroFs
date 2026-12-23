@@ -495,6 +495,10 @@ On a new machine, install the package first and copy `nerofs.toml` from the back
 backup; the directories may be elsewhere. `--dataset NAME` restores one dataset, and `--owner USER`
 is for a server that does not run as `nerofs`.
 
+If one of your datasets is encrypted, in object mode or copied to S3, the backup does not hold it and the command above is refused. Do
+not move the whole `/var/lib/nerofs` away then: move only the directories of the datasets that you restore, and restore
+them one by one with `--dataset NAME`. A dataset whose directories are missing at the start of the server begins again as an empty one.
+
 Everything written after the backup is gone. Clients must mount the share again: `nerofs-backup restore` leaves
 out the file `nfs-handle-keys`, so the server refuses every file handle from before the restore, and a client that stayed
 mounted gets errors until it mounts again. This matters because file numbers given out after the backup are given

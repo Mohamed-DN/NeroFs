@@ -56,14 +56,26 @@ fn set_domain_offline(
 }
 
 /// Every envelope in `raw`.
-pub(super) fn envelopes(raw: &[u8]) -> Vec<Vec<u8>> {
-    let starts = raw.windows(4).enumerate().filter(|(_, w)| w == b"NFCE");
-    let envelope = |at: usize| {
+pub(super) fn envelopes(mut raw: &[u8]) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    while let Some(at) = raw.windows(4).position(|w| w == b"NFCE") {
         let len = raw.get(at + HEADER_LEN - 4..at + HEADER_LEN).unwrap();
-        let len = u32::from_be_bytes(len.try_into().unwrap()) as usize;
-        raw.get(at..at + HEADER_LEN + len).unwrap().to_vec()
-    };
-    starts.map(|(at, _)| envelope(at)).collect()
+        let end = at + HEADER_LEN + u32::from_be_bytes(len.try_into().unwrap()) as usize;
+        found.push(raw.get(at..end).unwrap().to_vec());
+        // Not into the content: the four letters also come up in it by chance.
+        raw = &raw[end..];
+    }
+    found
+}
+
+#[test]
+fn an_envelope_ends_where_its_header_says() {
+    let mut one = vec![0; HEADER_LEN];
+    one[..4].copy_from_slice(b"NFCE");
+    one[HEADER_LEN - 4..].copy_from_slice(&8_u32.to_be_bytes());
+    one.extend(b"xNFCExyz");
+    let raw = [b"index", &one[..], b"..", &one[..], b"end"].concat();
+    assert_eq!(envelopes(&raw), [one.clone(), one]);
 }
 
 /// The erase domain and key epoch in the header of every envelope in `raw`.
