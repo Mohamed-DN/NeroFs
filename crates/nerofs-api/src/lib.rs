@@ -221,10 +221,11 @@ pub struct NeroNetAlerts {
     /// Which dataset each other id stands for. NeroNet never gets the names.
     pub datasets: Vec<NeroNetSubject>,
     /// When the node last took the list, in seconds since 1970; absent if it has not since it was turned
-    /// on or the server started.
+    /// on or the server started. If it is off: when the node was told so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_at: Option<i64>,
-    /// Why the last attempt failed. `code`: `no_node`, `forbidden`, `slow`, `refused` or `failed`.
+    /// Why the last attempt failed; if it is off, why the node could not be told. `code`: `no_node`,
+    /// `forbidden`, `slow`, `refused`, `failed`, `nobody_looks`, or `unread` if the setting is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<Problem>,
 }

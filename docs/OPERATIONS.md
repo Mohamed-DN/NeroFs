@@ -369,11 +369,14 @@ sudo nerofs alerts neronet          # how it goes, and which id stands for which
 sudo nerofs alerts neronet off
 ```
 
-- The node needs `-storage-socket /run/neronet/storage.sock` and `-whois-group nerofs`, and that group must be able to enter the directory of
-  the socket. For another path add `--node-socket PATH`.
+- Allow alerts from NeroFS in NeroNet: its node needs `-storage-socket /run/neronet/storage.sock` and `-whois-group nerofs`, and that group must
+  be able to enter the directory of the socket. For another path add `--node-socket PATH`, not below `/tmp` or `/home`, which the server cannot see.
+- Only the node's account may write to that directory. Whoever puts a socket there gets the lists and can say "taken", so you would hear nothing.
 - Only what is wrong, how much it matters and since when goes there, with made-up ids. Names, paths and addresses do not.
-- If NeroNet hears nothing for 5 minutes, it says that this server does not answer. That is wanted when the machine died, and it also
-  happens when you stop NeroFS for longer. Turn it off first if that disturbs.
+- If NeroNet hears nothing for 5 minutes, it says that this server does not answer: the machine died, or the server did.
+- When the server is stopped in order, by you or by the nightly backup, it tells NeroNet, which then waits 2 hours. A backup that copies for
+  longer raises that alert although all is well; it ends when the server is back.
+- `off` tells NeroNet too, so it does not wait for this server any more.
 - The setting is kept in `/var/lib/nerofs/state/alerts-neronet.json` and survives restarts.
 
 For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,
@@ -473,7 +476,7 @@ was off at 02:00 makes the backup when it starts again. The drill needs room for
 cut off; raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. `nerofs-backup-check.timer` runs `status`
 at 08:00, at 20:00 and an hour after a start (raise
 `NEROFS_BACKUP_MAX_AGE_HOURS` if a backup with its drill takes longer than six hours), so it also notices a backup that never started. A problem shows as a failed unit in `systemctl --failed` and in
-`journalctl -u nerofs-backup -u nerofs-backup-check`, and `sudo nerofs status` says for each dataset when its backup is late or could not save it; NeroFS sends no message yet. For Prometheus, `status --metrics FILE`
+`journalctl -u nerofs-backup -u nerofs-backup-check`, and `sudo nerofs status` says for each dataset when its backup is late or could not save it. To hear of it on a phone, see "Alerts on your phone through NeroNet" above. For Prometheus, `status --metrics FILE`
 writes `nerofs_backup_newest_timestamp_seconds` and `nerofs_backup_newest_proven_timestamp_seconds` for the text file
 collector of node_exporter; alert on their age.
 

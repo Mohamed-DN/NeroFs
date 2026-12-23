@@ -226,7 +226,7 @@ async fn serve_async(config: Config) -> Result<(), String> {
     let (report, ()) = tokio::join!(server.run(), stop);
     // The handlers hold the datasets: release them, then close (journal sync, apply, checkpoint).
     drop(handlers);
-    drop(sending);
+    sending.stop().await;
     drop(alerts);
     let closed = stack.close();
     tracing::info!(aborted = report.aborted, "nerofs-server stopped");

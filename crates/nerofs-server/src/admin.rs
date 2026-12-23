@@ -27,10 +27,9 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use nerofs_api::{
-    ApiError, Bytes, DEFAULT_NERONET_SOCKET, DatasetState, DatasetStatus, Difference, ErrorReply,
-    Job, JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
-    NoOptions, Problem, Quota, QuotaAccounting, QuotaChange, QuotaPage, Space, Status, Subject,
-    Usage,
+    ApiError, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job, JobAction,
+    JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject, NoOptions, Problem,
+    Quota, QuotaAccounting, QuotaChange, QuotaPage, Space, Status, Subject, Usage,
 };
 use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -69,8 +68,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `status` waits for the disks to say how much room they have.
 const SPACE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long turning on the alerts to NeroNet waits for the first attempt, which takes 5 s at most.
-const FIRST_ATTEMPT: Duration = Duration::from_secs(7);
+/// How long a change of the alerts to NeroNet waits for what comes of it. Telling the old node takes 2 s at
+/// most, and the first list for the new one 5 s.
+const FIRST_ATTEMPT: Duration = Duration::from_secs(8);
 /// Time a connection gets to finish at shutdown, when no work is left.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// More pieces of work than can ever run at one time.
@@ -582,16 +582,14 @@ impl State {
         if !wanted.enabled && wanted.socket.is_some() {
             return Err(caller.bad_request("socket belongs to enabled = true"));
         }
-        let socket = wanted
-            .socket
-            .map(PathBuf::from)
-            .or_else(|| neronet.state().socket)
-            .unwrap_or_else(|| DEFAULT_NERONET_SOCKET.into());
+        let socket = wanted.socket.map(PathBuf::from);
         let change = Change {
             action: "alerts_neronet",
             subject: String::new(),
             values: if wanted.enabled {
-                format!("on socket={socket:?}")
+                socket
+                    .as_ref()
+                    .map_or_else(|| "on".to_owned(), |s| format!("on socket={s:?}"))
             } else {
                 "off".to_owned()
             },
@@ -602,7 +600,7 @@ impl State {
             let _permit = permit;
             audited(&who, "", &change, || {
                 let done = if wanted.enabled {
-                    theirs.turn_on(&socket)
+                    theirs.turn_on(socket.as_deref())
                 } else {
                     theirs.turn_off()
                 };
@@ -633,11 +631,7 @@ impl State {
                 "Look at the disk of /var/lib/nerofs and at the server's log: journalctl -u nerofs",
             ),
         })?;
-        Ok(if wanted.enabled {
-            neronet.tried(FIRST_ATTEMPT).await
-        } else {
-            neronet.state()
-        })
+        Ok(neronet.tried(FIRST_ATTEMPT).await)
     }
 
     fn slot(&self, caller: &Caller, name: &str) -> Answer<Arc<Slot>> {
@@ -983,21 +977,27 @@ fn run_job(who: &Caller, dataset: &dyn AdminDataset, action: JobAction) -> Resul
 }
 
 fn neronet_answer(state: NeroNetState) -> nerofs_api::NeroNetAlerts {
+    let socket = state.socket.as_deref().unwrap_or(Path::new("?")).display();
     let problem = state.problem.map(|p| {
         let (code, next_step) = match &p {
             NotTaken::NoNode => (
                 "no_node",
-                "Is NeroNet running on this machine, and is its node told to take alerts \
-                 (-storage-socket)? Give the same path here with --node-socket. The server keeps trying.",
+                format!(
+                    "Is NeroNet running on this machine, and are alerts from NeroFS allowed there? Its node needs \
+                     -storage-socket {socket}. If it uses another path, give that one with --node-socket; the \
+                     server cannot see sockets below /tmp and /home. It keeps trying."
+                ),
             ),
             NotTaken::Forbidden => (
                 "forbidden",
-                "Start the NeroNet node with -whois-group nerofs, and let that group enter the \
-                 directory of the socket. The server keeps trying.",
+                format!(
+                    "NeroNet must let NeroFS in: its node needs -whois-group nerofs, and that group must be \
+                     able to enter the directory of {socket}. The server keeps trying."
+                ),
             ),
             NotTaken::Slow => (
                 "slow",
-                "Look at the NeroNet node. The server keeps trying.",
+                "Is the NeroNet node all right? Restarting it may help. The server keeps trying.".to_owned(),
             ),
             NotTaken::Refused(_) | NotTaken::Failed(_) => (
                 if matches!(p, NotTaken::Refused(_)) {
@@ -1006,13 +1006,25 @@ fn neronet_answer(state: NeroNetState) -> nerofs_api::NeroNetAlerts {
                     "failed"
                 },
                 "Are both programs up to date? The log of the NeroNet node may say more. The server keeps \
-                 trying.",
+                 trying."
+                    .to_owned(),
+            ),
+            NotTaken::NobodyLooks => (
+                "nobody_looks",
+                "Look at the server's log for the reason: journalctl -u nerofs. A backup first, then a restart \
+                 of the server, makes it look again."
+                    .to_owned(),
+            ),
+            NotTaken::Unread(_) => (
+                "unread",
+                "Try again in a minute. If it stays so, choose again: sudo nerofs alerts neronet on, or off."
+                    .to_owned(),
             ),
         };
         Problem {
             code: code.to_owned(),
             message: p.to_string(),
-            next_step: next_step.to_owned(),
+            next_step,
         }
     });
     nerofs_api::NeroNetAlerts {

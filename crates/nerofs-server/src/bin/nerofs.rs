@@ -935,28 +935,59 @@ fn job_text(dataset: &str, job: &Job) -> String {
     }
 }
 
+/// The setting is not known.
+const UNREAD: &str = "unread";
+
 fn neronet_text(state: &NeroNetAlerts, now: i64) -> String {
-    if !state.enabled {
-        return "Alerts do not go to NeroNet. To turn it on: sudo nerofs alerts neronet on\n"
-            .to_owned();
-    }
+    let ago = |at: i64| duration(now.saturating_sub(at).max(0).unsigned_abs());
     let mut out = String::new();
+    if !state.enabled {
+        let _ = match (&state.problem, state.taken_at) {
+            (Some(p), _) if p.code == UNREAD => writeln!(
+                out,
+                "Alerts do not go to NeroNet now: {}.\n  What to do: {}",
+                p.message, p.next_step
+            ),
+            (Some(p), _) => writeln!(
+                out,
+                "Alerts do not go to NeroNet. It could not be told: {}.\nIf it runs, it will say that this server \
+                 does not answer. Then turn the alerts on and off again.",
+                p.message
+            ),
+            (None, Some(_)) => writeln!(
+                out,
+                "Alerts do not go to NeroNet, and it was told that no more come."
+            ),
+            (None, None) => writeln!(out, "Alerts do not go to NeroNet."),
+        };
+        let _ = writeln!(out, "To turn it on: sudo nerofs alerts neronet on");
+        return out;
+    }
     let _ = match (&state.problem, state.taken_at) {
-        (Some(p), _) => writeln!(
-            out,
-            "Alerts are to go to NeroNet, but they do not arrive: {}.\n  What to do: {}",
-            p.message, p.next_step
-        ),
+        (Some(p), at) => {
+            let last = at.map_or_else(
+                || "It has not taken a list yet.".to_owned(),
+                |at| format!("It took the last list {} ago.", ago(at)),
+            );
+            writeln!(
+                out,
+                "Alerts are to go to NeroNet, but the last try failed: {}. {last}\n  What to do: {}",
+                p.message, p.next_step
+            )
+        }
         (None, Some(at)) => writeln!(
             out,
             "Alerts go to NeroNet. It took the last list {} ago.",
-            duration(now.saturating_sub(at).max(0).unsigned_abs())
+            ago(at)
         ),
         (None, None) => writeln!(
             out,
             "Alerts are to go to NeroNet. Nothing was sent yet; look again in a minute."
         ),
     };
+    if let Some(socket) = &state.socket {
+        let _ = writeln!(out, "Its socket: {socket}");
+    }
     let _ = writeln!(
         out,
         "NeroNet gets no names. This is what it shows instead:\n  {}  this server",
@@ -967,8 +998,8 @@ fn neronet_text(state: &NeroNetAlerts, now: i64) -> String {
     }
     let _ = writeln!(
         out,
-        "If NeroNet hears nothing for 5 minutes, it says that this server does not answer, also when you \
-         stop it on purpose.\nTo turn it off: sudo nerofs alerts neronet off"
+        "If NeroNet hears nothing for 5 minutes, it says that this server does not answer. After you or the \
+         backup stopped the server in order, it waits 2 hours.\nTo turn it off: sudo nerofs alerts neronet off"
     );
     out
 }
@@ -1086,7 +1117,11 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
                 Some(setting) => client.call(Method::PUT, path, Some(setting)).await?,
             };
             let text = neronet_text(&state.known, now());
-            let problem = state.known.enabled && state.known.problem.is_some();
+            let problem = state
+                .known
+                .problem
+                .as_ref()
+                .is_some_and(|p| state.known.enabled || p.code == UNREAD);
             Ok(Output::new(state.all, text, problem))
         }
         Action::QuotaJob(dataset, action) => quota_job(&client, dataset, *action, invocation).await,

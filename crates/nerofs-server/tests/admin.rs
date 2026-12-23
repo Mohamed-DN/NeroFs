@@ -389,7 +389,13 @@ fn alerts_go_to_neronet_when_somebody_turns_it_on() {
     assert_eq!(server.audit("alerts_neronet").len(), 6);
 
     let text = server.run("alerts neronet off", 0);
-    assert!(text.contains("do not go to NeroNet"), "{text}");
+    assert!(text.contains("was told that no more come"), "{text}");
+    let end = received
+        .iter()
+        .take_while(|l| !l.contains("\"ends\""))
+        .count();
+    assert!(end < 100);
+    server.run("alerts neronet on", 0);
     let (status, _) = call(
         &server.socket,
         "PUT",
@@ -398,6 +404,8 @@ fn alerts_go_to_neronet_when_somebody_turns_it_on() {
     );
     assert_eq!(status, 400);
     assert_eq!(server.stop(), 0);
+    let last = received.try_iter().last().unwrap();
+    assert!(last.contains("\"ends\":\"stopped\""), "{last}");
 }
 
 #[test]

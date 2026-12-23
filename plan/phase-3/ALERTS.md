@@ -1,7 +1,7 @@
 # Alerts to the owner (roadmap review, item 6)
 
-> Status: steps 1, 1b and 2 **Implemented**, the rest **Proposed** (2026-12-23). Decision record: `docs/adr/0021-alerts-to-the-owner.md`. Code facts are from `main` at `653fd9e`.
-> The way through NeroNet was discussed with the people who build its alerts; the details of the socket are not agreed yet.
+> Status: steps 1, 1b, 2, 3 and 4 **Implemented**, the rest **Proposed** (2026-12-23). Decision record: `docs/adr/0021-alerts-to-the-owner.md`. Code facts are from `main` at `653fd9e`.
+> The socket to NeroNet is agreed with the people who build its alerts.
 
 ## 1. What an owner should experience
 
@@ -13,7 +13,7 @@
 ## 2. The codes
 
 Severity: **urgent** = files cannot be written or may be lost, tell now. **warning** = it becomes urgent if nobody acts. **notice** = only on the page and
-in the command, never on the phone.
+in the command; it goes to NeroNet with the others, which agreed never to ring for it.
 
 | Code | Severity | Begins | Ends | Source |
 |---|---|---|---|---|
@@ -86,8 +86,13 @@ Message to NeroNet, agreed with that side (`docs/STORAGE_ALERTS.md` there): one 
 - `server` and `subject` are made for this list. The dataset id is part of file handles, so it does not leave the server.
 - Unknown fields are ignored, an unknown code is shown in general words. A list that is older than the last one is refused, until none was taken
   for 2 minutes. Within one run `at` never goes back, whatever the clock does.
+- `"ends": "off"` says that the owner turned it off or chose another node: the node forgets this server. `"ends": "stopped"` says that the server
+  stops in order, as for its nightly backup: the node keeps the problems and waits 2 hours instead of 5 minutes. A server that died says neither. Both
+  are sent once and wait 2 s at most. A list without the field cancels them.
+- The first list after a start waits until every disk and the note of the backups was asked once, 60 s at most. Otherwise it would report as over
+  what was only not looked at yet.
 - At most 256 problems, the urgent ones first. A refused list counts as silence there, so the ids and codes stay within its limits (a test checks that).
-- If the server no longer looks at its datasets for 2 minutes, it sends nothing. An old list would say that all is well.
+- If the server no longer looks at its datasets for 2 minutes, it sends nothing, and the command says so. An old list would say that all is well.
 - The setting and the ids are in `state/alerts-neronet.json` in the server's own directory. It is not in the configuration, because people turn it
   on with a button or a command and not with an editor.
 - When both ways are on in the same browser, the page switches its own off, so nobody gets everything twice.
@@ -109,6 +114,7 @@ Message to NeroNet, agreed with that side (`docs/STORAGE_ALERTS.md` there): one 
 | A flood of alerts hides the important one, or empties a battery | One per code and dataset, one message in 10 minutes, urgent first |
 | Somebody with access to the page mutes an attack | Muting is written to the audit log; an urgent one is muted for at most 7 days |
 | A tampered state or backup file | Small, strict decoders; the fuzz target `backup_note` reads the backup file. A backup file that cannot be read is an alert by itself (`backup-late`), a state file only a line in the log; neither stops anything |
+| Another program puts its socket where NeroNet's should be, gets the codes and says "taken" | Only the node's account may write to that directory; the guide says so. No name goes there. Its answer can change nothing else |
 | The alert thread fails | It is outside the data path. `/readyz` and the metrics do not depend on it |
 
 ## 8. Steps

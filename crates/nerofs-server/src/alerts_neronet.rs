@@ -8,17 +8,21 @@
 //! One task connects to the node's socket, sends the whole list as one line and reads one line back.
 //! Codes, times and ids made for this purpose leave the server; names, paths and the ids of datasets do
 //! not. The answer can only say "taken" or "not taken". Nothing here waits for a dataset.
+//!
+//! The node takes silence for a server that is dead. So it is told when the owner turns this off and when
+//! the server is stopped in order.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, SystemTime};
 
+use nerofs_api::DEFAULT_NERONET_SOCKET;
 use nerofs_core::rand::{OsRng, Rng};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -34,6 +38,8 @@ const MAX_ANSWER_BYTES: u64 = 4096;
 const MAX_REASON_CHARS: usize = 200;
 /// Largest file with the setting.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// How long a change of the setting waits for one before it.
+const CHANGE_WAIT: Duration = Duration::from_secs(5);
 /// Longest path that fits in a socket address.
 const MAX_SOCKET_PATH_BYTES: usize = 107;
 
@@ -47,6 +53,10 @@ struct Timing {
     retry: Duration,
     /// For one exchange. The node allows as long.
     exchange: Duration,
+    /// For telling the node that nothing more comes. The stop of the server waits for it.
+    goodbye: Duration,
+    /// A failure of another kind than the last one in the log is logged after this long.
+    log_again: Duration,
     /// If nobody has looked at the datasets for this long, the list is worth nothing and is not sent.
     stale: Duration,
 }
@@ -56,6 +66,8 @@ const TIMING: Timing = Timing {
     every: Duration::from_secs(60),
     retry: Duration::from_secs(15),
     exchange: Duration::from_secs(5),
+    goodbye: Duration::from_secs(2),
+    log_again: Duration::from_secs(600),
     stale: Duration::from_secs(120),
 };
 
@@ -127,6 +139,10 @@ pub enum NotTaken {
     Refused(String),
     /// Anything else.
     Failed(String),
+    /// Nobody looks at the datasets any more, so there is no list worth sending.
+    NobodyLooks,
+    /// The setting is not known: it is still being read, or cannot be.
+    Unread(String),
 }
 
 impl std::fmt::Display for NotTaken {
@@ -137,6 +153,8 @@ impl std::fmt::Display for NotTaken {
             Self::Slow => f.write_str("the NeroNet node did not answer in time"),
             Self::Refused(why) => write!(f, "the NeroNet node refused the list: {why}"),
             Self::Failed(why) => write!(f, "the exchange with the NeroNet node failed: {why}"),
+            Self::NobodyLooks => f.write_str("the server no longer looks for problems"),
+            Self::Unread(why) => write!(f, "the setting is not known: {why}"),
         }
     }
 }
@@ -146,7 +164,8 @@ impl From<io::Error> for NotTaken {
         match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Self::NoNode,
             io::ErrorKind::PermissionDenied => Self::Forbidden,
-            io::ErrorKind::TimedOut => Self::Slow,
+            // A node whose queue is full.
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Self::Slow,
             _ => Self::Failed(e.to_string()),
         }
     }
@@ -157,7 +176,10 @@ impl From<io::Error> for NotTaken {
 struct Progress {
     /// Changes with every setting, so that an old attempt is not taken for a new one.
     round: u64,
-    /// When a list was last taken, by the wall clock.
+    /// The setting was acted on: a list was tried, or the node was told that no more come, or there was
+    /// nobody to tell.
+    tried: bool,
+    /// When a list was last taken, by the wall clock. After turning it off: when the node was told.
     taken_at: Option<i64>,
     /// Why the last attempt failed; `None` if it did not, or before the first.
     problem: Option<NotTaken>,
@@ -174,10 +196,19 @@ pub struct NeroNetState {
     pub server: Option<String>,
     /// The configured name of each dataset, and the id that stands for it.
     pub subjects: Vec<(String, String)>,
-    /// When a list was last taken, in seconds since 1970.
+    /// When a list was last taken, in seconds since 1970. If it was turned off: when the node was told.
     pub taken_at: Option<i64>,
-    /// Why the last attempt failed.
+    /// Why the last attempt failed. If it was turned off: why the node could not be told.
     pub problem: Option<NotTaken>,
+}
+
+/// What is known of the setting.
+#[derive(Debug, Clone)]
+enum Held {
+    /// Not read yet, or why it could not be.
+    Unread(Option<String>),
+    /// `None` if it was never turned on.
+    Known(Option<Setting>),
 }
 
 struct Shared {
@@ -185,16 +216,83 @@ struct Shared {
     file: Option<PathBuf>,
     datasets: Vec<String>,
     open: OpenAlerts,
-    /// `None` if it was never turned on.
-    setting: Mutex<Option<Setting>>,
+    setting: Mutex<Held>,
     /// One change of the setting at a time.
     changing: Mutex<()>,
     progress: watch::Sender<Progress>,
 }
 
 impl Shared {
-    fn setting(&self) -> MutexGuard<'_, Option<Setting>> {
+    fn held(&self) -> MutexGuard<'_, Held> {
         self.setting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn setting(&self) -> Option<Setting> {
+        match &*self.held() {
+            Held::Known(setting) => setting.clone(),
+            Held::Unread(_) => None,
+        }
+    }
+
+    /// Reads the file if that has not succeeded yet. Only for the holder of `changing`.
+    fn read(&self) {
+        if matches!(*self.held(), Held::Known(_)) {
+            return;
+        }
+        let held = match self.file.as_deref().map(Setting::load) {
+            None => Held::Known(None),
+            Some(Ok(setting)) => Held::Known(Some(setting)),
+            Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => Held::Known(None),
+            Some(Err(e)) => Held::Unread(Some(e.to_string())),
+        };
+        *self.held() = held;
+    }
+
+    /// At the start.
+    fn read_first(&self) {
+        let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.read();
+        if let Held::Unread(Some(why)) = &*self.held() {
+            tracing::error!(
+                error = %why,
+                "cannot read whether alerts go to NeroNet, so they do not; turn it on again: sudo nerofs \
+                 alerts neronet on"
+            );
+        }
+        // A dataset that is new since then.
+        let Some(mut setting) = self.setting() else {
+            return;
+        };
+        let saved = setting
+            .name_all(&self.datasets)
+            .and_then(|new| match &self.file {
+                Some(file) if new => store(file, &setting),
+                _ => Ok(()),
+            });
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, "cannot save the ids for NeroNet; they change with a restart");
+        }
+        *self.held() = Held::Known(Some(setting));
+    }
+
+    /// Notes how it went, unless the owner has changed the setting meanwhile.
+    fn note(&self, round: u64, result: Option<&Result<(), NotTaken>>) {
+        self.progress.send_if_modified(|p| {
+            if p.round != round {
+                return false;
+            }
+            let before = p.clone();
+            p.tried = true;
+            match result {
+                Some(Ok(())) => {
+                    p.taken_at = Some(unix_time(SystemTime::now()));
+                    p.problem = None;
+                }
+                Some(Err(e)) => p.problem = Some(e.clone()),
+                None => {}
+            }
+            *p != before
+        });
     }
 }
 
@@ -210,11 +308,26 @@ impl std::fmt::Debug for NeroNetAlerts {
 
 /// The running task.
 #[derive(Debug)]
-pub struct NeroNetTask(JoinHandle<()>);
+pub struct NeroNetTask {
+    task: JoinHandle<()>,
+    stop: Option<oneshot::Sender<()>>,
+    /// Longest wait for the end of the task.
+    most: Duration,
+}
+
+impl NeroNetTask {
+    /// Tells the node that this server stops in order, and ends the task. Takes a few seconds at most.
+    pub async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let _ = tokio::time::timeout(self.most, &mut self.task).await;
+    }
+}
 
 impl Drop for NeroNetTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -237,47 +350,33 @@ impl NeroNetAlerts {
         timing: Timing,
     ) -> (Self, NeroNetTask) {
         let file = state_dir.map(|d| d.join("state").join("alerts-neronet.json"));
-        let loaded = file.as_deref().map(Setting::load);
-        let mut setting = match loaded {
-            Some(Ok(setting)) => Some(setting),
-            Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => {
-                tracing::error!(
-                    error = %e,
-                    "cannot read whether alerts go to NeroNet, so they do not; turn it on again: \
-                     sudo nerofs alerts neronet on"
-                );
-                None
-            }
-            _ => None,
-        };
-        // A dataset that is new since then.
-        if let (Some(setting), Some(file)) = (&mut setting, &file)
-            && let Err(e) = setting
-                .name_all(&datasets)
-                .and_then(|new| if new { store(file, setting) } else { Ok(()) })
-        {
-            tracing::warn!(error = %e, "cannot save the ids for NeroNet; they change with a restart");
-        }
         let shared = Arc::new(Shared {
             file,
             datasets,
             open,
-            setting: Mutex::new(setting),
+            setting: Mutex::new(Held::Unread(None)),
             changing: Mutex::new(()),
             progress: watch::channel(Progress::default()).0,
         });
-        let task = tokio::spawn(run(Arc::clone(&shared), timing));
-        (Self(shared), NeroNetTask(task))
+        let (stop, stopped) = oneshot::channel();
+        let task = NeroNetTask {
+            task: tokio::spawn(run(Arc::clone(&shared), timing, stopped)),
+            stop: Some(stop),
+            most: timing.goodbye * 2,
+        };
+        (Self(shared), task)
     }
 
-    /// Turns it on, with the node's `socket`. Waits for the disk of the server's own directory.
+    /// Turns it on, with the node's `socket`, or else the one of before or the usual one. Waits for the
+    /// disk of the server's own directory.
     ///
     /// # Errors
     ///
     /// `InvalidInput` for a path that no socket can have; `Unsupported` if the server has no directory of
-    /// its own; errors of the disk. Then everything is as before.
-    pub fn turn_on(&self, socket: &Path) -> io::Result<()> {
-        if let Some(problem) = socket_problem(socket) {
+    /// its own; `WouldBlock` while another change waits for the disk; errors of the disk. Then it is as
+    /// before.
+    pub fn turn_on(&self, socket: Option<&Path>) -> io::Result<()> {
+        if let Some(problem) = socket.and_then(socket_problem) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
         }
         self.change(|old| {
@@ -285,13 +384,15 @@ impl NeroNetAlerts {
                 Some(old) => old,
                 None => Setting {
                     on: true,
-                    socket: PathBuf::new(),
+                    socket: DEFAULT_NERONET_SOCKET.into(),
                     server: new_id()?,
                     subjects: BTreeMap::new(),
                 },
             };
             setting.on = true;
-            socket.clone_into(&mut setting.socket);
+            if let Some(socket) = socket {
+                socket.clone_into(&mut setting.socket);
+            }
             setting.name_all(&self.0.datasets)?;
             Ok(Some(setting))
         })
@@ -301,7 +402,7 @@ impl NeroNetAlerts {
     ///
     /// # Errors
     ///
-    /// Errors of the disk; then it is still on.
+    /// `WouldBlock` while another change waits for the disk; errors of the disk. Then it is as before.
     pub fn turn_off(&self) -> io::Result<()> {
         self.change(|old| Ok(old.map(|old| Setting { on: false, ..old })))
     }
@@ -311,11 +412,34 @@ impl NeroNetAlerts {
         f: impl FnOnce(Option<Setting>) -> io::Result<Option<Setting>>,
     ) -> io::Result<()> {
         let shared = &*self.0;
-        let _one = shared
-            .changing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let old = shared.setting().clone();
+        let end = Instant::now() + CHANGE_WAIT;
+        // On a disk that hangs, each further request would keep a thread for ever.
+        let _one = loop {
+            match shared.changing.try_lock() {
+                Ok(one) => break one,
+                Err(TryLockError::Poisoned(one)) => break one.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "another change still waits for the disk",
+                    ));
+                }
+            }
+        };
+        shared.read();
+        let held = shared.held().clone();
+        let old = match (held, &shared.file) {
+            (Held::Known(old), _) => old,
+            // What cannot be read must not turn it on again later. It is kept beside, for whoever looks.
+            (Held::Unread(_), Some(file)) => {
+                std::fs::rename(file, file.with_extension("unreadable"))?;
+                None
+            }
+            (Held::Unread(_), None) => None,
+        };
         let new = f(old)?;
         if let Some(setting) = &new {
             let file = shared.file.as_deref().ok_or_else(|| {
@@ -326,7 +450,7 @@ impl NeroNetAlerts {
             })?;
             store(file, setting)?;
         }
-        *shared.setting() = new;
+        *shared.held() = Held::Known(new);
         shared.progress.send_modify(|p| {
             *p = Progress {
                 round: p.round + 1,
@@ -339,8 +463,15 @@ impl NeroNetAlerts {
     /// What the owner sees now.
     #[must_use]
     pub fn state(&self) -> NeroNetState {
-        let setting = self.0.setting().clone();
+        let held = self.0.held().clone();
         let progress = self.0.progress.borrow().clone();
+        let (setting, unread) = match held {
+            Held::Known(setting) => (setting, None),
+            Held::Unread(why) => {
+                let why = why.unwrap_or_else(|| "it is still being read".to_owned());
+                (None, Some(NotTaken::Unread(why)))
+            }
+        };
         NeroNetState {
             on: setting.as_ref().is_some_and(|s| s.on),
             socket: setting.as_ref().map(|s| s.socket.clone()),
@@ -355,21 +486,27 @@ impl NeroNetAlerts {
                 })
                 .collect(),
             taken_at: progress.taken_at,
-            problem: progress.problem,
+            problem: unread.or(progress.problem),
         }
     }
 
     /// As [`Self::state`], after the first attempt with the present setting or after `most`.
     pub async fn tried(&self, most: Duration) -> NeroNetState {
         let mut progress = self.0.progress.subscribe();
-        let tried = progress.wait_for(|p| p.taken_at.is_some() || p.problem.is_some());
+        let tried = progress.wait_for(|p| p.tried);
         let _ = tokio::time::timeout(most, tried).await;
         self.state()
     }
 }
 
 fn store(file: &Path, setting: &Setting) -> io::Result<()> {
-    save(file, &serde_json::to_vec(setting)?)
+    save(file, &serde_json::to_vec(setting)?)?;
+    // "Off" must still be off after a power cut.
+    #[cfg(unix)]
+    if let Some(dir) = file.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -378,6 +515,18 @@ struct Message<'a> {
     server: &'a str,
     at: i64,
     open: Vec<Item<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ends: Option<Ends>,
+}
+
+/// Why no more lists come. A node that does not know the field ignores it.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Ends {
+    /// The owner turned it off, or chose another node. The node forgets this server.
+    Off,
+    /// The server stops in order, for example for its backup. The node waits longer than usual.
+    Stopped,
 }
 
 #[derive(Serialize)]
@@ -397,7 +546,12 @@ struct AnswerLine {
 }
 
 /// One line with everything that is open, the most important first.
-fn message(setting: &Setting, alerts: &[Alert], at: i64) -> io::Result<Vec<u8>> {
+fn message(
+    setting: &Setting,
+    alerts: &[Alert],
+    at: i64,
+    ends: Option<Ends>,
+) -> io::Result<Vec<u8>> {
     let mut open: Vec<_> = alerts
         .iter()
         // Every configured dataset has an id.
@@ -418,6 +572,7 @@ fn message(setting: &Setting, alerts: &[Alert], at: i64) -> io::Result<Vec<u8>> 
                 subject,
             })
             .collect(),
+        ends,
     })?;
     line.push(b'\n');
     Ok(line)
@@ -470,71 +625,153 @@ struct Sent {
     ok: bool,
 }
 
-async fn run(shared: Arc<Shared>, timing: Timing) {
-    let mut changed = shared.progress.subscribe();
-    let mut last: Option<Sent> = None;
-    // The node refuses a list that is older than the one before, and the wall clock may be set back.
-    let mut newest = 0;
-    let mut seen = (0, Instant::now());
-    loop {
-        // A new setting is tried at once.
-        let _ = tokio::time::timeout(timing.look, changed.changed()).await;
-        let round = changed.borrow_and_update().round;
-        let Some(setting) = shared.setting().clone().filter(|s| s.on) else {
-            last = None;
-            continue;
-        };
-        let (alerts, at) = shared.open.look_at();
-        if at != seen.0 {
-            seen = (at, Instant::now());
+/// What the task remembers.
+#[derive(Default)]
+struct Delivery {
+    last: Option<Sent>,
+    /// The node that expects lists, by the setting it got the last one with.
+    told: Option<Setting>,
+    /// The latest `at` that was sent to it. The node refuses a list that is older than the one before, and the
+    /// wall clock may be set back.
+    newest: i64,
+    /// The last failure in the log, and when.
+    logged: Option<(std::mem::Discriminant<NotTaken>, Instant)>,
+}
+
+async fn run(shared: Arc<Shared>, timing: Timing, stopped: oneshot::Receiver<()>) {
+    let mut delivery = Delivery::default();
+    tokio::select! {
+        () = delivery.go_on(&shared, timing) => {}
+        _ = stopped => {}
+    }
+    // Without a list of its own, this run has nothing to say.
+    if let (Some(told), Some(_)) = (&delivery.told, &delivery.last) {
+        let (alerts, _) = shared.open.look_at();
+        let result = delivery.goodbye(told, &alerts, Ends::Stopped, timing).await;
+        if let Err(e) = result {
+            tracing::info!(reason = %e, "NeroNet could not be told that this server stops");
         }
-        // Silence is right then: the node says that this server no longer answers.
-        if at == 0 || seen.1.elapsed() > timing.stale {
-            continue;
-        }
-        let due = last.as_ref().is_none_or(|s| {
-            let pause = if s.ok { timing.every } else { timing.retry };
-            s.round != round || (s.ok && s.alerts != alerts) || s.when.elapsed() >= pause
-        });
-        if !due {
-            continue;
-        }
-        newest = at.max(newest);
-        let result = match message(&setting, &alerts, newest) {
-            Ok(line) => send(&setting.socket, &line, timing.exchange).await,
-            Err(e) => Err(NotTaken::Failed(e.to_string())),
-        };
-        let before = last.replace(Sent {
-            round,
-            alerts,
-            when: Instant::now(),
-            ok: result.is_ok(),
-        });
-        shared.progress.send_if_modified(|p| {
-            // The owner changed something meanwhile; this attempt says nothing about that.
-            if p.round != round {
-                return false;
+    }
+}
+
+impl Delivery {
+    async fn goodbye(
+        &self,
+        told: &Setting,
+        alerts: &[Alert],
+        ends: Ends,
+        timing: Timing,
+    ) -> Result<(), NotTaken> {
+        // The clock may be all there is after a restart.
+        let at = self.newest.max(unix_time(SystemTime::now()));
+        let line = message(told, alerts, at, Some(ends))?;
+        send(&told.socket, &line, timing.goodbye).await
+    }
+
+    /// Never returns.
+    async fn go_on(&mut self, shared: &Arc<Shared>, timing: Timing) {
+        let mut changed = shared.progress.subscribe();
+        // The disk may hang; the server does not wait for it.
+        let reader = Arc::clone(shared);
+        let _ = tokio::task::spawn_blocking(move || reader.read_first()).await;
+        // An earlier run has sent lists.
+        self.told = shared.setting().filter(|s| s.on);
+        let mut seen = (0, Instant::now());
+        loop {
+            // A new setting is tried at once.
+            let _ = tokio::time::timeout(timing.look, changed.changed()).await;
+            let round = changed.borrow_and_update().round;
+            let setting = shared.setting().filter(|s| s.on);
+            let look = shared.open.look_at();
+            if look.1 != seen.0 {
+                seen = (look.1, Instant::now());
             }
-            match &result {
-                Ok(()) => {
-                    p.taken_at = Some(unix_time(SystemTime::now()));
-                    p.problem = None;
+            let socket = setting.as_ref().map(|s| &s.socket);
+            if let Some(told) = self.told.take_if(|t| Some(&t.socket) != socket) {
+                let result = self.goodbye(&told, &[], Ends::Off, timing).await;
+                self.newest = 0;
+                if let Err(e) = &result {
+                    tracing::warn!(error = %e, "NeroNet could not be told that no more alerts come");
                 }
-                Err(e) => p.problem = Some(e.clone()),
+                if setting.is_none() {
+                    shared.note(round, Some(&result));
+                }
             }
-            true
-        });
-        let was_ok = before.filter(|s| s.round == round).map(|s| s.ok);
-        match result {
-            // A node that is not set up yet, or is starting.
-            Err(NotTaken::NoNode) if was_ok != Some(false) => {
-                tracing::info!("no NeroNet node takes the alerts now; trying again");
+            let Some(setting) = setting else {
+                shared.note(round, None);
+                self.last = None;
+                continue;
+            };
+            // Silence is right then: the node says that this server no longer answers.
+            if seen.1.elapsed() > timing.stale {
+                shared.note(round, Some(&Err(NotTaken::NobodyLooks)));
+                self.last = None;
+                continue;
             }
-            Err(e) if was_ok != Some(false) => {
-                tracing::warn!(error = %e, "the alerts do not reach NeroNet; trying again");
+            let (alerts, at) = look;
+            if at == 0 {
+                continue;
             }
-            Ok(()) if was_ok != Some(true) => tracing::info!("the alerts reach NeroNet"),
-            _ => {}
+            let due = self.last.as_ref().is_none_or(|s| {
+                let pause = if s.ok { timing.every } else { timing.retry };
+                s.round != round || (s.ok && s.alerts != alerts) || s.when.elapsed() >= pause
+            });
+            if !due {
+                continue;
+            }
+            self.newest = at.max(self.newest);
+            // The owner does not wait for an attempt with the setting of before.
+            let mut other = changed.clone();
+            let result = match message(&setting, &alerts, self.newest, None) {
+                Ok(line) => tokio::select! {
+                    result = send(&setting.socket, &line, timing.exchange) => Some(result),
+                    _ = other.changed() => None,
+                },
+                Err(e) => Some(Err(NotTaken::Failed(e.to_string()))),
+            };
+            // It may have got the list without a word.
+            if matches!(result, None | Some(Ok(()) | Err(NotTaken::Slow))) {
+                self.told = Some(setting);
+            }
+            let Some(result) = result else {
+                self.last = None;
+                continue;
+            };
+            shared.note(round, Some(&result));
+            self.log(round, &result, timing);
+            self.last = Some(Sent {
+                round,
+                alerts,
+                when: Instant::now(),
+                ok: result.is_ok(),
+            });
+        }
+    }
+
+    /// The beginning and the end of a failure, and another reason now and then.
+    fn log(&mut self, round: u64, result: &Result<(), NotTaken>, timing: Timing) {
+        let same_round = self.last.as_ref().is_some_and(|s| s.round == round);
+        let was_ok = same_round && self.last.as_ref().is_some_and(|s| s.ok);
+        let Err(e) = result else {
+            if !was_ok {
+                tracing::info!("the alerts reach NeroNet");
+            }
+            return;
+        };
+        let kind = std::mem::discriminant(e);
+        let first = !same_round || was_ok;
+        let other = self
+            .logged
+            .is_none_or(|(k, when)| k != kind && when.elapsed() >= timing.log_again);
+        if !first && !other {
+            return;
+        }
+        self.logged = Some((kind, Instant::now()));
+        if *e == NotTaken::NoNode {
+            // It is not set up yet, or is starting.
+            tracing::info!("no NeroNet node takes the alerts now; trying again");
+        } else {
+            tracing::warn!(error = %e, "the alerts do not reach NeroNet; trying again");
         }
     }
 }
@@ -552,11 +789,17 @@ mod tests {
     use super::*;
     use crate::alerts::AlertCode;
 
+    fn kind<T>(r: io::Result<T>) -> Option<io::ErrorKind> {
+        r.err().map(|e| e.kind())
+    }
+
     const FAST: Timing = Timing {
         look: Duration::from_millis(5),
         every: Duration::from_millis(300),
         retry: Duration::from_millis(40),
         exchange: Duration::from_millis(400),
+        goodbye: Duration::from_millis(400),
+        log_again: Duration::ZERO,
         stale: Duration::from_secs(30),
     };
     const LONG: Duration = Duration::from_secs(10);
@@ -652,7 +895,7 @@ mod tests {
         nothing_comes(&node, Duration::from_millis(100)).await;
         assert!(!rig.alerts.state().on, "off until somebody turns it on");
 
-        rig.alerts.turn_on(&rig.socket()).unwrap();
+        rig.alerts.turn_on(Some(&rig.socket())).unwrap();
         let first = take(&node).await;
         let state = until(&rig.alerts, |s| s.taken_at.is_some()).await;
         let id = |name: &str| {
@@ -687,16 +930,71 @@ mod tests {
         rig.open.set(Vec::new(), 1045);
         assert_eq!(take(&node).await["open"], json!([]));
 
+        rig.open
+            .set(vec![alert(AlertCode::DiskFull, "work", 9)], 1060);
+        take(&node).await;
         rig.alerts.turn_off().unwrap();
+        let list = take(&node).await;
+        assert_eq!((&list["ends"], &list["open"]), (&json!("off"), &json!([])));
+        assert!(list["at"].as_i64() > Some(1060));
+        let state = rig.alerts.tried(LONG).await;
+        assert!(!state.on && state.taken_at.is_some() && state.problem.is_none());
         nothing_comes(&node, FAST.every * 2).await;
+        // Nobody is left to be told.
+        rig.alerts.turn_off().unwrap();
+        assert_eq!(rig.alerts.tried(LONG).await.taken_at, None);
+        nothing_comes(&node, FAST.look * 10).await;
+    }
+
+    /// The nightly backup stops the server.
+    #[tokio::test]
+    async fn the_node_hears_of_an_orderly_stop_and_of_a_move() {
+        let Rig {
+            dir,
+            open,
+            alerts,
+            _task: task,
+        } = rig(FAST);
+        let bind = |name: &str| UnixListener::bind(dir.path().join(name)).unwrap();
+        let (old, new) = (bind("old"), bind("new"));
+        alerts.turn_on(Some(&dir.path().join("old"))).unwrap();
+        take(&old).await;
+        alerts.turn_on(Some(&dir.path().join("new"))).unwrap();
+        assert_eq!(take(&old).await["ends"], "off");
+        assert_eq!(take(&new).await.get("ends"), None);
+        nothing_comes(&old, FAST.every).await;
+        open.set(vec![alert(AlertCode::DiskLow, "work", 7)], 1015);
+        while take(&new).await["open"] == json!([]) {}
+        let (list, ()) = tokio::join!(
+            async {
+                loop {
+                    let list = take(&new).await;
+                    if list.get("ends").is_some() {
+                        return list;
+                    }
+                }
+            },
+            task.stop()
+        );
+        assert_eq!(list["ends"], "stopped");
+        assert_eq!(list["open"][0]["code"], "disk-low");
+        nothing_comes(&new, FAST.every * 2).await;
+
+        // A node that hangs does not hold up the stop.
+        let (_alerts, task) = start(dir.path(), &open, FAST);
+        take(&new).await;
+        let begin = Instant::now();
+        task.stop().await;
+        assert!(begin.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
     async fn the_choice_and_the_ids_survive_a_restart() {
         let first = rig(FAST);
         let node = first.node();
-        first.alerts.turn_on(&first.socket()).unwrap();
+        first.alerts.turn_on(Some(&first.socket())).unwrap();
         let before = take(&node).await;
+        until(&first.alerts, |s| s.taken_at.is_some()).await;
         let state = first.alerts.state();
         let Rig { dir, open, .. } = first;
 
@@ -704,13 +1002,14 @@ mod tests {
         assert_eq!(take(&node).await["server"], before["server"]);
         assert_eq!(alerts.state().subjects, state.subjects);
         alerts.turn_off().unwrap();
+        assert_eq!(take(&node).await["ends"], "off");
         drop(task);
 
         let (alerts, _task) = start(dir.path(), &open, FAST);
         assert!(!alerts.state().on);
         nothing_comes(&node, Duration::from_millis(100)).await;
         // The same server for NeroNet, not a second one.
-        alerts.turn_on(&dir.path().join("node.sock")).unwrap();
+        alerts.turn_on(None).unwrap();
         assert_eq!(take(&node).await["server"], before["server"]);
         use std::os::unix::fs::PermissionsExt;
         let file = dir.path().join("state/alerts-neronet.json");
@@ -721,7 +1020,7 @@ mod tests {
     #[tokio::test]
     async fn a_bad_answer_is_a_failure_and_is_tried_again() {
         let rig = rig(FAST);
-        rig.alerts.turn_on(&rig.socket()).unwrap();
+        rig.alerts.turn_on(Some(&rig.socket())).unwrap();
         let state = rig.alerts.tried(LONG).await;
         assert_eq!(state.problem, Some(NotTaken::NoNode));
 
@@ -781,7 +1080,7 @@ mod tests {
     async fn a_clock_that_is_set_back_sends_no_older_list() {
         let rig = rig(FAST);
         let node = rig.node();
-        rig.alerts.turn_on(&rig.socket()).unwrap();
+        rig.alerts.turn_on(Some(&rig.socket())).unwrap();
         assert_eq!(take(&node).await["at"], 1000);
         rig.open
             .set(vec![alert(AlertCode::DiskHangs, "work", -5)], 400);
@@ -801,8 +1100,9 @@ mod tests {
         let rig = rig(timing);
         rig.open.set(Vec::new(), 0);
         let node = rig.node();
-        rig.alerts.turn_on(&rig.socket()).unwrap();
-        nothing_comes(&node, timing.stale * 2).await;
+        rig.alerts.turn_on(Some(&rig.socket())).unwrap();
+        until(&rig.alerts, |s| s.problem == Some(NotTaken::NobodyLooks)).await;
+        nothing_comes(&node, timing.stale).await;
         rig.open.set(Vec::new(), 50);
         take(&node).await;
         // It goes on for a while with the same look, then it stops.
@@ -810,6 +1110,12 @@ mod tests {
             let (mut stream, _) = accepted.unwrap();
             let _ = stream.write_all(TAKEN.as_bytes()).await;
         }
+        assert_eq!(rig.alerts.state().problem, Some(NotTaken::NobodyLooks));
+        // Turning it on again does not make the old list a new one. Only the goodbye may come.
+        rig.alerts.turn_off().unwrap();
+        assert_eq!(take(&node).await["ends"], "off");
+        rig.alerts.turn_on(None).unwrap();
+        nothing_comes(&node, timing.stale * 2).await;
         rig.open.set(Vec::new(), 65);
         assert_eq!(take(&node).await["at"], 65);
     }
@@ -821,10 +1127,10 @@ mod tests {
         timing.exchange = LONG;
         let rig = rig(timing);
         let node = rig.node();
-        rig.alerts.turn_on(&rig.socket()).unwrap();
+        rig.alerts.turn_on(Some(&rig.socket())).unwrap();
         let (_, mut slow) = next(&node).await;
         let gone = rig.dir.path().join("elsewhere.sock");
-        rig.alerts.turn_on(&gone).unwrap();
+        rig.alerts.turn_on(Some(&gone)).unwrap();
         slow.write_all(TAKEN.as_bytes()).await.unwrap();
         let state = rig.alerts.tried(LONG).await;
         assert_eq!(state.problem, Some(NotTaken::NoNode));
@@ -833,11 +1139,10 @@ mod tests {
 
     #[tokio::test]
     async fn what_cannot_be_kept_is_not_turned_on() {
-        let kind = |r: io::Result<()>| r.unwrap_err().kind();
         let (alerts, _task) = NeroNetAlerts::start(None, Vec::new(), OpenAlerts::default());
         assert_eq!(
-            kind(alerts.turn_on(Path::new("/run/x"))),
-            io::ErrorKind::Unsupported
+            kind(alerts.turn_on(Some(Path::new("/run/x")))),
+            Some(io::ErrorKind::Unsupported)
         );
         assert!(alerts.turn_off().is_ok() && !alerts.state().on);
 
@@ -845,12 +1150,12 @@ mod tests {
         let long = format!("/{}", "a".repeat(MAX_SOCKET_PATH_BYTES));
         for bad in ["run/x", "", &long] {
             assert_eq!(
-                kind(rig.alerts.turn_on(Path::new(bad))),
-                io::ErrorKind::InvalidInput
+                kind(rig.alerts.turn_on(Some(Path::new(bad)))),
+                Some(io::ErrorKind::InvalidInput)
             );
         }
         let node = rig.node();
-        rig.alerts.turn_on(&rig.socket()).unwrap();
+        rig.alerts.turn_on(Some(&rig.socket())).unwrap();
         take(&node).await;
         // Something in the way of the file: it stays on.
         let blocked = rig.dir.path().join("state/alerts-neronet.new");
@@ -874,8 +1179,19 @@ mod tests {
             std::fs::create_dir(other.path().join("state")).unwrap();
             std::fs::write(other.path().join("state/alerts-neronet.json"), bad).unwrap();
             let (alerts, _task) = start(other.path(), &rig.open, FAST);
-            assert_eq!(alerts.state().socket, None, "{bad}");
-            alerts.turn_on(&rig.socket()).unwrap();
+            let unread = |s: &NeroNetState| match &s.problem {
+                Some(NotTaken::Unread(why)) => !why.contains("being read"),
+                _ => false,
+            };
+            assert_eq!(until(&alerts, unread).await.socket, None, "{bad}");
+            // "Off" is kept too: what could not be read does not turn it on again.
+            alerts.turn_off().unwrap();
+            assert_eq!(alerts.state().problem, None);
+            let state = other.path().join("state");
+            assert!(!state.join("alerts-neronet.json").exists());
+            let kept = std::fs::read_to_string(state.join("alerts-neronet.unreadable"));
+            assert_eq!(kept.unwrap(), bad);
+            alerts.turn_on(Some(&rig.socket())).unwrap();
             assert!(alerts.state().on);
         }
     }
@@ -909,7 +1225,7 @@ mod tests {
             .iter()
             .flat_map(|n| codes.map(|c| alert(c, n, i64::MAX)))
             .collect();
-        let line = message(&setting, &all, i64::MAX).unwrap();
+        let line = message(&setting, &all, i64::MAX, Some(Ends::Stopped)).unwrap();
         assert!(line.len() <= 64 * 1024, "{}", line.len());
         assert_eq!(line.iter().filter(|b| **b == b'\n').count(), 1);
         let list: Value = serde_json::from_slice(&line).unwrap();

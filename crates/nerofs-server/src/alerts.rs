@@ -43,6 +43,8 @@ const MANY_ERRORS: u64 = 10;
 const UNASKED: Duration = Duration::from_secs(3600);
 /// How long a look waits for the disks to say how much is free. One that hangs is not asked again.
 const SPACE_WAIT: Duration = Duration::from_millis(100);
+/// After this long the list counts as whole, even if a disk has never answered.
+const SETTLE: Duration = Duration::from_secs(60);
 /// How long the start and the stop of the thread wait for the state file.
 const FILE_WAIT: Duration = Duration::from_secs(1);
 /// Largest state file that is read.
@@ -66,7 +68,7 @@ const GIB: u64 = 1 << 30;
 /// How much an alert matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Severity {
-    /// Good to know. Never sent to a phone.
+    /// Good to know. Whoever delivers it must not ring for it.
     Notice,
     /// Becomes urgent if nobody acts.
     Warning,
@@ -815,6 +817,8 @@ struct Look {
     alerts: Arc<[Alert]>,
     /// By the wall clock; 0 before the first look.
     at: i64,
+    /// Not everything has been asked yet: what an earlier run knew may be missing.
+    early: bool,
 }
 
 impl fmt::Debug for OpenAlerts {
@@ -837,10 +841,11 @@ impl OpenAlerts {
         self.look().at
     }
 
-    /// Both of the above, from the same look.
+    /// Both of the above, from the same look, for whoever tells others what is over. The time is 0 until
+    /// everything was asked once.
     pub(crate) fn look_at(&self) -> (Arc<[Alert]>, i64) {
         let look = self.look();
-        (look.alerts, look.at)
+        (look.alerts, if look.early { 0 } else { look.at })
     }
 
     fn look(&self) -> Look {
@@ -850,9 +855,14 @@ impl OpenAlerts {
             .clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn set(&self, alerts: Vec<Alert>, at: i64) {
+        self.publish(alerts, at, false);
+    }
+
+    fn publish(&self, alerts: Vec<Alert>, at: i64, early: bool) {
         let alerts = alerts.into();
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Look { alerts, at };
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Look { alerts, at, early };
     }
 }
 
@@ -983,7 +993,7 @@ impl Watcher {
                 self.unsaved = true;
             }
         }
-        self.publish(wall);
+        self.publish(now, wall);
         self.save(now);
     }
 
@@ -994,7 +1004,16 @@ impl Watcher {
         self.backups = backups;
     }
 
-    fn publish(&self, wall: i64) {
+    /// Whether something was not asked yet. A disk that does not answer is waited for only so long.
+    fn early(&self, now: Duration) -> bool {
+        let mut dirs = self.datasets.iter().flat_map(|d| &d.dirs);
+        now < SETTLE
+            && (self.earlier.running.is_some()
+                || self.backups == Backups::NotYet
+                || dirs.any(|d| d.last.is_none() && d.errors.0 == 0))
+    }
+
+    fn publish(&self, now: Duration, wall: i64) {
         let ids: HashMap<_, _> = self.datasets.iter().map(|d| (&d.name, d.id)).collect();
         let full = |dataset: &Arc<str>| {
             let key = (Arc::clone(dataset), AlertCode::DiskFull);
@@ -1013,7 +1032,7 @@ impl Watcher {
                 since: entry.since,
             })
             .collect();
-        self.open.set(alerts, wall);
+        self.open.publish(alerts, wall, self.early(now));
     }
 
     fn save(&mut self, now: Duration) {
@@ -1530,7 +1549,7 @@ mod tests {
         let name: Arc<str> = "d".into();
         for code in [AlertCode::DiskLow, AlertCode::DiskFull] {
             w.list.apply(&name, code, Sign::On, S(0), 5);
-            w.publish(9);
+            w.publish(Duration::ZERO, 9);
             assert_eq!(codes(&open), [code]);
         }
     }
@@ -1832,5 +1851,20 @@ mod tests {
             d.listen(S(1), Instant::now() + S(1));
         }
         assert!(space_of(Path::new("/does/not/exist")).is_err());
+    }
+
+    /// A list that goes to others must not leave out what an earlier run knew.
+    #[test]
+    fn the_first_list_for_others_waits_until_everything_was_asked() {
+        let open = OpenAlerts::default();
+        let mut w = Watcher::new(Vec::new(), None, open.clone());
+        w.backups = Backups::NotYet;
+        w.publish(S(15), 9);
+        assert_eq!((open.last_look(), open.look_at().1), (9, 0));
+        w.publish(SETTLE, 10);
+        assert_eq!(open.look_at().1, 10);
+        w.backups = Backups::NoNote;
+        w.publish(S(15), 11);
+        assert_eq!(open.look_at().1, 11);
     }
 }
