@@ -156,6 +156,13 @@ impl NewListeners {
 #[test]
 fn the_default_configuration_serves_nothing_and_exits_zero_on_sigterm() -> io::Result<()> {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/nerofs.example.toml");
+    // Only systemd creates /run/nerofs.
+    let dir = tempfile::tempdir()?;
+    let text = std::fs::read_to_string(example)?;
+    assert!(text.contains("/run/nerofs/"));
+    let own = text.replace("/run/nerofs/", &format!("{}/", dir.path().display()));
+    let example = dir.path().join("nerofs.toml");
+    std::fs::write(&example, own)?;
     #[cfg(target_os = "linux")]
     let listeners = NewListeners::start()?;
     let mut s = spawn_serve(&example)?;

@@ -93,7 +93,7 @@ const ALL_CAUSES: [FailureCause; 5] = [
 ];
 
 /// The label of a cause. A new cause also goes into [`ALL_CAUSES`].
-const fn cause_label(cause: FailureCause) -> &'static str {
+pub(crate) const fn cause_label(cause: FailureCause) -> &'static str {
     match cause {
         FailureCause::Journal => "journal",
         FailureCause::DataPlane => "data_plane",

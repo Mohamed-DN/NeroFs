@@ -23,7 +23,7 @@ use nerofs_security::Identity;
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
 use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHandler};
-use crate::datasets::{OpenDataset, check_datasets};
+use crate::datasets::{AdminDataset, OpenDataset, check_datasets};
 use crate::hardening::dirty_files_per_dataset;
 use crate::metrics::HealthSource;
 
@@ -242,6 +242,12 @@ impl NfsStack {
     #[must_use]
     pub fn health_sources(&self) -> Vec<Arc<dyn HealthSource>> {
         self.datasets.iter().map(OpenDataset::health).collect()
+    }
+
+    /// The view of every dataset for the admin channel. It does not keep a dataset open.
+    #[must_use]
+    pub fn admin_datasets(&self) -> Vec<Arc<dyn AdminDataset>> {
+        self.datasets.iter().map(OpenDataset::admin).collect()
     }
 
     /// An opened dataset by name.

@@ -6,6 +6,7 @@
 # Builds the installable files from a compiled server: a Debian package and a tar archive, each
 # for the architecture of the binary's build host, plus SHA256SUMS.
 # Usage: packaging/build-package.sh --binary PATH --licenses PATH --out DIR [--version VERSION]
+# PATH is the server; the command `nerofs` must lie beside it, as cargo builds it.
 # Without --version the version is the workspace version plus the commit, which sorts before the
 # release of the same number. The compile step is in .github/workflows/package.yml.
 set -euo pipefail
@@ -35,9 +36,11 @@ if [[ -z "$version" ]]; then
 fi
 version="${version/-/\~}" # 0.1.0-beta.1 must sort before 0.1.0
 arch="$(dpkg --print-architecture)"
+command="$(dirname "$binary")/nerofs"
+[[ -x "$command" ]] || { echo "$command is missing: build the whole nerofs-server package" >&2; exit 1; }
 
-# The oldest glibc that has every symbol the binary needs.
-glibc="$(objdump -T "$binary" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)"
+# The oldest glibc that has every symbol the two programs need.
+glibc="$(objdump -T "$binary" "$command" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)"
 [[ -n "$glibc" ]] || { echo "cannot read the glibc version of $binary" >&2; exit 1; }
 
 work="$(mktemp -d)"
@@ -45,6 +48,7 @@ trap 'rm -rf "$work"' EXIT
 tree="$work/tree"
 
 install -D -m 0755 "$binary" "$tree/usr/bin/nerofs-server"
+install -D -m 0755 "$command" "$tree/usr/bin/nerofs"
 install -D -m 0755 "$root/packaging/nerofs-backup.py" "$tree/usr/sbin/nerofs-backup"
 for unit in nerofs.service nerofs-backup.service nerofs-backup.timer nerofs-backup-check.service nerofs-backup-check.timer; do
     install -D -m 0644 "$root/packaging/systemd/$unit" "$tree/usr/lib/systemd/system/$unit"

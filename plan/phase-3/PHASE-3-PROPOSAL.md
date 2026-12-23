@@ -53,7 +53,7 @@ backup/restore and corrected docs are in PR 5). Sizes are relative (S, M, L), no
 | WP | Content | State | Size | Done when |
 |---|---|---|---|---|
 | 3A.1 Dataset options | Config keys and server wiring for object mode, encryption with a key holder, S3 tier, profile | Started | M | Each option works over an NFS mount with restart and kill tests; an unsupported combination fails in `check` |
-| 3A.2 Operator commands | `status`, offline data check, scrub, snapshot, quota, GC, key roll. Local only, no network API | New | M | Every Phase 2 feature can be used without writing Rust; each command has a test on a real dataset |
+| 3A.2 Operator commands | `status`, offline data check, scrub, snapshot, quota, GC, key roll. Local only, no network API (`WP-3A.2.md`, ADR-0020) | Started: `status` and `quota` | M | Every Phase 2 feature can be used without writing Rust; each command has a test on a real dataset |
 | 3A.3 Health and metrics | The Prometheus endpoint left over from step 3.0, on the management zone; a signal when a dataset turns read-only | New | S | A failed journal raises an alert without reading logs |
 | 3A.4 Format promise | Freeze formats after WP-2.5d; one golden dataset per release in CI; a written compatibility policy; the fields of `../ROADMAP-REVIEW-2026-12.md`, section 4 | New | M | CI opens every golden dataset; an unknown format is refused clearly and never damaged |
 | 3A.5 Multi-protocol seam | Move the `Dataset` trait out of `nerofs-nfs`; pass protocol, owner and open id through every VFS call; release-by-client; a distinct "locked" error | New | M | No `ProtocolKind::NfsV3` literal remains in `vfs/ops.rs` or `vfs/ext.rs`; NFSv3 behaves as before |

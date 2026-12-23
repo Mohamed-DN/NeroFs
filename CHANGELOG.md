@@ -432,3 +432,7 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   person's configured uid, gid and groups replace whatever the client claims. Unknown, unassigned and
   forwarding devices are refused, and so is everybody while the node does not answer. Open connections end when
   their device is removed. The zone's listeners accept from the tunnel's interface only (Linux). Off by default.
+- 2026-12-23 — Step A of 3A.2 (`nerofs-server`, `nerofs-api`, `nerofs-core`): the command `nerofs` shows each dataset's state and free
+  space, turns quotas on and off, sets limits for a user, a group or a dataset, and checks or repairs the counters, on a running server. It uses a
+  Unix socket that answers only root and the server's own account (ADR-0020). New table `[admin]`: off without it, on in the packaged
+  configuration. The service creates `/run/nerofs`. Changes are written to the audit log.
