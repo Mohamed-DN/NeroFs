@@ -174,17 +174,17 @@ impl Space {
             total_files: self.total_files,
             avail_files: self.free_files,
             device: 0,
-        }
-        .reserve_bytes();
-        let begin = self.limit(2, GIB).max(kept / 4 * 5);
-        let end = self.limit(3, GIB + GIB / 2).max(kept / 2 * 3);
+        };
+        let (bytes, slots) = (kept.reserve_bytes(), kept.reserve_files());
+        let begin = self.limit(2, GIB).max(bytes / 4 * 5);
+        let end = self.limit(3, GIB + GIB / 2).max(bytes / 2 * 3);
         let files = if self.total_files == 0 {
             Sign::Off
         } else {
             between(
                 self.free_files,
-                self.total_files / 100,
-                self.total_files / 50,
+                (self.total_files / 100).max(slots * 5 / 4),
+                (self.total_files / 50).max(slots * 3 / 2),
             )
         };
         between(self.free, begin, end).max(files)
@@ -489,17 +489,17 @@ struct Watched {
     health: Option<Arc<dyn HealthSource>>,
     dirs: Vec<Dir>,
     /// For each kind of disk work: the piece that runs, and since when it is the same one.
-    work: [Option<(u64, Duration)>; 3],
+    work: [Option<(u64, Duration)>; 4],
 }
 
 impl Watched {
     fn look(&mut self, now: Duration) -> [(AlertCode, Sign); 7] {
         let health = self.health.as_ref().and_then(|h| h.sample());
-        let pieces = health.as_ref().map_or([None; 3], |h| {
-            let [applying, appending] = h.disk_work;
+        let pieces = health.as_ref().map_or([None; 4], |h| {
+            let [applying, changing, appending] = h.disk_work;
             // Records that wait for the journal's disk count as one more piece.
             let syncing = (h.last_lsn > h.durable_lsn).then_some(h.durable_lsn);
-            [applying, appending, syncing]
+            [applying, changing, appending, syncing]
         });
         for (work, piece) in self.work.iter_mut().zip(pieces) {
             *work = piece.map(|p| match *work {
@@ -757,7 +757,7 @@ impl Alerts {
                             })
                             .into()
                     }),
-                    work: [None; 3],
+                    work: [None; 4],
                 }
             })
             .collect();
@@ -855,7 +855,7 @@ mod tests {
             id: Some(id),
             health: Some(Arc::clone(&fake) as Arc<dyn HealthSource>),
             dirs: Vec::new(),
-            work: [None; 3],
+            work: [None; 4],
         };
         (watched, fake)
     }
@@ -947,7 +947,10 @@ mod tests {
             }
             .full()
         };
-        assert_eq!([9, 15, 21].map(files), [Sign::On, Sign::Between, Sign::Off]);
+        assert_eq!(
+            [70, 85, 94].map(files),
+            [Sign::On, Sign::Between, Sign::Off]
+        );
 
         let known = |free| {
             SpaceAnswer::Known(Space {
@@ -1008,8 +1011,8 @@ mod tests {
         }
         assert_eq!(codes(&open), [AlertCode::DiskHangs]);
         assert_eq!(open.get()[0].since, 77);
-        // The applier, or an append to the journal, does the same piece for minutes.
-        for piece in 0..2 {
+        // The applier, a change or an append to the journal does the same piece for minutes.
+        for piece in 0..3 {
             let (d, fake) = watched("d");
             let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
             let work = |done| {

@@ -17,13 +17,13 @@ in the command, never on the phone.
 
 | Code | Severity | Begins | Ends | Source |
 |---|---|---|---|---|
-| `dataset-closed` | urgent | The dataset did not open at the start | Restart that opens it | `NfsStack::failed()` |
+| `dataset-closed` | urgent | The dataset did not open at the start, while another one did. With none open the server does not run and cannot tell | Restart that opens it | `NfsStack::failed()` |
 | `dataset-read-only` | urgent | Journal, data or metadata failed | Restart | `Vfs::failures()` |
 | `dataset-newer-format` | urgent | The dataset needs a newer server | Restart with that version | `FailureCause::ReadOnlyFormat` |
 | `new-files-refused` | urgent | Data files that the metadata does not know | Restore | `Vfs::refuses_new_files()` |
-| `disk-hangs` | urgent | A disk hangs or is extremely slow: a write to the journal, or a batch or checkpoint to the metadata and data, has made no progress for 120 s, or a question about free space has had no answer for as long | Progress | `Vfs::disk_work()`, `last_lsn`, `durable_lsn`, free space |
+| `disk-hangs` | urgent | A disk hangs or is extremely slow: a change, a write to the journal, or a batch or checkpoint to the metadata and data, has made no progress for 120 s (not counted: work that takes long by its nature, such as a recount of the quotas), or a question about free space has had no answer for as long | Progress | `Vfs::disk_work()`, `last_lsn`, `durable_lsn`, free space |
 | `disk-errors` | urgent | A disk keeps answering reads or the question about free space with an error. Today the client gets the error and the server only notices when it writes | No error for 5 minutes and one good answer | To be built (step 1b), also for `/readyz` |
-| `disk-full` | urgent | Below 2 % or 1 GiB free, whichever is less, but never later than shortly before the server refuses writes; or below 1 % of the places for files | Above 3 % or 1.5 GiB, whichever is less, and well above the refusal; and above 2 % of the places for files | Free space of the three directories |
+| `disk-full` | urgent | Below 2 % or 1 GiB free, whichever is less, but never later than shortly before the server refuses writes; or the same for the places for files, with 1 % | Above 3 % or 1.5 GiB, whichever is less, and well above the refusal; and the same for the places for files, with 2 % | Free space of the three directories |
 | `disk-low` | warning | Below 10 % or 20 GiB, whichever is less | Above 12 % or 24 GiB, the same rule | Same |
 | `damage-found` | urgent | Scrub found damage that it could not repair | Repaired, or the file is gone | Scrub findings (WP-2.5b) |
 | `damage-repaired` | notice | Scrub repaired something | After 30 days | Same |

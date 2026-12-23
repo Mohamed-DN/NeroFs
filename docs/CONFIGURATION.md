@@ -145,8 +145,8 @@ machine prefer a tunnel or a local agent to `allow_remote = true`.
 A dataset turns read-only when its journal, data directory or metadata engine fails or an internal check does,
 and stays so until the server restarts (`read_only_format` is different: the dataset needs a newer
 server). The failure shows here as soon as the server itself has noticed it. The endpoint does no disk I/O of its
-own, so it cannot report a disk that broke while nothing uses it, nor one that hangs without returning an
-error; a sign of the latter is `last_lsn` staying above a `durable_lsn` that no longer moves. While
+own, so it cannot report a disk that broke while nothing uses it. A disk that hangs without returning an error
+does not make the dataset read-only; `nerofs_alert_open` shows it as `disk-hangs` once something has waited for two minutes. While
 the server stops, new connections are refused. A dataset that
 does not open at the start is not served, while the others are ([what to do](OPERATIONS.md)): it shows here as `not open`
 until a restart opens it, and the log gives its name and the reason. If no dataset opens the server does not start,
@@ -184,6 +184,7 @@ release. A Prometheus rule for the cases that matter (use your own job name):
   expr: nerofs_alert_open > 0
 - alert: NeroFSNobodyLooks
   expr: time() - nerofs_alert_last_look_timestamp_seconds > 300
+  for: 1m
 - alert: NeroFSDown
   expr: up{job="nerofs"} == 0
 ```
@@ -192,12 +193,12 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 
 | Code | Meaning |
 |---|---|
-| `dataset-closed` | It did not open at the start ([what to do](OPERATIONS.md)) |
+| `dataset-closed` | It did not open at the start while another one did; if none opens, the server does not start ([what to do](OPERATIONS.md)) |
 | `dataset-read-only` | Its journal, data or metadata failed; `nerofs_dataset_failure` says which |
 | `dataset-newer-format` | Only a newer server can change it |
 | `new-files-refused` | As `nerofs_dataset_refuses_new_files` |
-| `disk-hangs` | A disk has given no answer for two minutes, or is extremely slow |
-| `disk-full` | A disk of the dataset has less than 2 % or 1 GiB free, whichever is less, or room for less than 1 % of its files, or so little that the server is about to refuse writes |
+| `disk-hangs` | Writing or a question about free space has waited two minutes for a disk, which hangs or is extremely slow. A hanging read alone is not noticed |
+| `disk-full` | A disk of the dataset has less than 2 % or 1 GiB free, whichever is less, or room for less than 1 % of its files, or so little of either that the server is about to refuse writes |
 | `disk-low` | Less than 10 % or 20 GiB, whichever is less; not shown while `disk-full` is |
 
 The list is looked at every 15 seconds. The space alerts and `disk-hangs` stay for 5 minutes after the trouble is over, so that a disk

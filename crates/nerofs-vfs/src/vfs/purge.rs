@@ -150,7 +150,7 @@ where
                 self.remove_found(purge, domains, crypto)?;
             }
             // What an earlier call has removed before it failed counts too.
-            let _lock = self.begin()?;
+            let _lock = self.begin_long()?;
             let files = std::mem::take(&mut self.inner.lock_applier()?.purged_files);
             self.inner.data.forget(&files)?;
             if let Some(holds) = self.inner.data.gc_holds() {
@@ -230,7 +230,7 @@ where
             return Ok(purge);
         }
         // Rows without an inode row: only in this state are they sure to be left over.
-        let _lock = self.begin()?;
+        let _lock = self.begin_long()?;
         self.make_durable()?;
         self.run_checkpoint(true)?;
         find(true)?.ok_or_else(|| corrupt("the purge did not look for stray rows"))
@@ -249,7 +249,7 @@ where
         loop {
             // With the mutation lock, garbage collection never sees rows that a crash brings back as
             // gone. It is free again after each step.
-            let _lock = self.begin()?;
+            let _lock = self.begin_long()?;
             let mut st = self.inner.lock_applier()?;
             debug_assert!(
                 st.purging,

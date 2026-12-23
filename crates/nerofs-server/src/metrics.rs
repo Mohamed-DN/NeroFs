@@ -69,7 +69,7 @@ pub struct DatasetSample {
     /// Nothing new can be created, although existing files can be changed.
     pub refuses_new_files: bool,
     /// Work on the disks that runs now, see `Vfs::disk_work`.
-    pub disk_work: [Option<u64>; 2],
+    pub disk_work: [Option<u64>; 3],
     /// LSN of the last record appended to the journal.
     pub last_lsn: u64,
     /// Highest LSN known to be durable.
