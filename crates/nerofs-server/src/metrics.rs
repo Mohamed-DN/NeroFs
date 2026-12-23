@@ -47,7 +47,7 @@ use prometheus_client::metrics::MetricType;
 use prometheus_client::metrics::counter::ConstCounter;
 use prometheus_client::metrics::gauge::ConstGauge;
 
-use crate::alerts::OpenAlerts;
+use crate::alerts::{AlertCode, OpenAlerts};
 use crate::conn::{AcceptedConnection, HandlerFuture, ProtocolHandler};
 use crate::server::GateStats;
 
@@ -70,6 +70,8 @@ pub struct DatasetSample {
     pub refuses_new_files: bool,
     /// Work on the disks that runs now, see `Vfs::disk_work`.
     pub disk_work: [Option<u64>; 3],
+    /// Reads of file data that ended with an I/O error, and whether none has succeeded since.
+    pub read_errors: (u64, bool),
     /// LSN of the last record appended to the journal.
     pub last_lsn: u64,
     /// Highest LSN known to be durable.
@@ -238,6 +240,13 @@ impl MetricsHandler {
                 Some(_) => {}
             }
         }
+        // The other alerts either have a line above or do not keep the clients from working.
+        let alerts = self.state.alerts.get().map(OpenAlerts::get);
+        for alert in alerts.iter().flat_map(|a| a.iter()) {
+            if let (AlertCode::DiskErrors, Some(id)) = (alert.code, alert.dataset_id) {
+                problems.push_str(&format!("dataset {id}: a disk gives errors\n"));
+            }
+        }
         if problems.is_empty() {
             reply(StatusCode::OK, TEXT, "ready\n".to_owned())
         } else {
@@ -357,7 +366,12 @@ const DATASET_GAUGES: [(&str, &str, Field); 4] = [
     ),
 ];
 
-const DATASET_COUNTERS: [(&str, &str, Field); 2] = [
+const DATASET_COUNTERS: [(&str, &str, Field); 3] = [
+    (
+        "dataset_read_errors",
+        "Reads of file data that the disk answered with an error since the dataset was opened",
+        |s| s.read_errors.0,
+    ),
     (
         "dataset_checkpoints",
         "Checkpoints completed since the dataset was opened",
@@ -606,6 +620,24 @@ mod tests {
         assert!(text.contains("code=\"dataset-closed\",severity=\"urgent\"} 1"));
         assert!(text.contains("nerofs_alert_last_look_timestamp_seconds 1234"));
         assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn a_disk_that_gives_errors_makes_the_server_not_ready() {
+        let h = handler(vec![Some(DatasetSample::default())]);
+        let open = OpenAlerts::default();
+        h.publish_alerts(open.clone());
+        let mut alert = Alert {
+            code: AlertCode::DiskLow,
+            dataset: "secret".into(),
+            dataset_id: Some(DatasetId::from_bytes([7; 16])),
+            since: 5,
+        };
+        open.set(vec![alert.clone()], 1);
+        assert_eq!(h.ready(false).status(), StatusCode::OK);
+        alert.code = AlertCode::DiskErrors;
+        open.set(vec![alert], 1);
+        assert_eq!(h.ready(false).status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

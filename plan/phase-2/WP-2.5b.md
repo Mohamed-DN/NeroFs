@@ -8,8 +8,8 @@
 - Absorbs: `B-P2-02`, `B-P2-06`, `B-P2-11`, `B-P2-12`, `I-02` (first part)
 - Rules bound here: `INV-1`, `INV-2`, `INV-3`, `INV-5`, `INV-6`, `INV-8`, `PC-63`, `R-1.3-9`,
   `R-1.8-5`, `TM-RP-02`; thresholds `T-K1`, `T-K2`, `T-K3` (`T-C1`, `T-F1`, `T-B5` also apply)
-- Status: implemented as a library, reviewed (`reports/reviews/wp-2.5b-g2.md`), measured in the cloud
-  (`reports/e2-corruption.md`). Open: the lab run (`T-K3` is done for the data device), D1, and starting scrub from the server.
+- Status: on `main` as a library (`ac593a0`), reviewed (`reports/reviews/wp-2.5b-g2.md`), lab run passed
+  (`reports/e2-corruption.md`). Open: D1, and starting scrub from the server (`../phase-3/WP-3-SCRUB.md`).
   The brief below is as planned; code references are to `main` at `2b89d8f`.
 
 Statements about current behaviour in §2 come from **reading the code**. Nothing was built or run

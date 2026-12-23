@@ -997,14 +997,20 @@ fn check_data_accounted_for<E: MetadataEngine, S: DataStore>(
         }
     }
     let limit = stored.max(reserved);
-    check_ids_unused(data, limit, limit.saturating_add(ID_BLOCK))
+    check_ids_unused(data, limit, limit.saturating_add(ID_BLOCK), || {})
 }
 
 /// Refuses to hand out inode ids whose data files exist already: a new file would replace the old
 /// one. An id block is durable before its first use, so such a file means that the metadata and the
 /// journal are older than the data.
-pub(super) fn check_ids_unused<S: DataStore>(data: &S, from: u64, to: u64) -> Result<()> {
+pub(super) fn check_ids_unused<S: DataStore>(
+    data: &S,
+    from: u64,
+    to: u64,
+    looked: impl Fn(),
+) -> Result<()> {
     for id in (from..to).filter_map(InodeId::new) {
+        looked();
         if data.size(id)?.is_some() {
             return Err(foreign_data(format_args!(
                 "data file {id} exists, but the metadata and the journal are older than it"
@@ -1483,6 +1489,8 @@ where
             applying: DiskWork::default(),
             changing: DiskWork::default(),
             appending: DiskWork::default(),
+            read_errors: AtomicU64::new(0),
+            no_good_read: AtomicBool::new(true),
             schedule_lock: Mutex::new(()),
             failures: Failures::default(),
             applier: Mutex::new(ApplierState {
@@ -1671,6 +1679,8 @@ where
             applying: DiskWork::default(),
             changing: DiskWork::default(),
             appending: DiskWork::default(),
+            read_errors: AtomicU64::new(0),
+            no_good_read: AtomicBool::new(true),
             schedule_lock: Mutex::new(()),
             failures,
             applier: Mutex::new(ApplierState {
