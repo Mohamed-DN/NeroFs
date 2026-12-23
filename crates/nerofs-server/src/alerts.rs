@@ -189,8 +189,8 @@ impl AlertCode {
             ),
             Self::BackupLate => (
                 "it has no recent backup that is known to work, or the backups are no longer checked",
-                "Keep the newest backup that passed its drill, also when you need room. See whether the backup \
-                 disk is connected and has room, and read why: \
+                "Keep the newest backup that passed its drill and holds this dataset, also when you need room. \
+                 See whether the backup disk is connected and has room, and read why: \
                  journalctl -u nerofs-backup -u nerofs-backup-check. After the repair run: \
                  sudo systemctl start nerofs-backup (the share is unavailable during the copy)",
             ),
@@ -418,7 +418,11 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 11] {
         });
         signs.max().unwrap_or(Sign::Between)
     };
-    let [late, incomplete, unknown] = seen.backup;
+    let [mut late, incomplete, unknown] = seen.backup;
+    // A backup restarts the server, which such a dataset does not survive: first its own advice.
+    if seen.health.is_some_and(|h| h.refuses_new_files) {
+        late.1 = Sign::Off;
+    }
     let failures = seen.health.map_or(&[][..], |h| h.failures.as_slice());
     let newer = failures.contains(&FailureCause::ReadOnlyFormat);
     let failed = failures.iter().any(|c| *c != FailureCause::ReadOnlyFormat);
@@ -1253,6 +1257,11 @@ mod tests {
             ..healthy()
         };
         assert_eq!(on(judge(&seen(&h, &[]))), [NewFilesRefused]);
+        let and_no_backup = Seen {
+            backup: Backups::BadNote.judge("d", None, S(900_000), 0),
+            ..seen(&h, &[])
+        };
+        assert_eq!(on(judge(&and_no_backup)), [NewFilesRefused]);
         let closed = Seen {
             opened: false,
             health: None,

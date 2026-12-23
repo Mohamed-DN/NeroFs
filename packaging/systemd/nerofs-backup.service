@@ -21,5 +21,5 @@ ExecStart=/usr/sbin/nerofs-backup create --to ${NEROFS_BACKUP_DIR} --service ner
 # Only when the tool was killed before it could start the server again.
 ExecStopPost=/bin/sh -c 'if [ -e /run/nerofs-backup/stopped ]; then systemctl reset-failed nerofs.service; systemctl start --no-block nerofs.service; fi'
 # Whatever came out of it, the server hears it now and not only at the next check. A server that was
-# stopped with this unit starts only after this, so a backup disk that hangs must not hold it up.
+# stopped with this unit starts only after this, so a slow backup disk must not hold it up for long.
 ExecStopPost=-/usr/bin/timeout --kill-after=5 30 /usr/sbin/nerofs-backup status --in ${NEROFS_BACKUP_DIR} --max-age ${NEROFS_BACKUP_MAX_AGE_HOURS} --note /var/lib/nerofs-backup/status.json

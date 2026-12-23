@@ -445,7 +445,7 @@ sudo rm -f /var/lib/nerofs-backup/status.json
 ```
 
 Old backups are not deleted. When the disk is full, the next backup is refused and the check fails a day later: delete old
-ones yourself, never the newest that passed.
+ones yourself, never the newest that passed. If one of your datasets was left out of that one, keep the newest that passed and holds it too.
 
 The tool refuses a dataset with configuration keys it does not know, because part of such a dataset
 could be somewhere it does not look.

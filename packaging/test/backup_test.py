@@ -426,7 +426,7 @@ class BackupTest(unittest.TestCase):
             self.assertLess(abs(found["checked"] - time.time()), 60)
             return found["left_out"], found["datasets"]
 
-        self.assertEqual(check(1), ([], {}))
+        self.assertEqual(check(1), (None, {}))
         backup = self.create()
         self.assertEqual(check(1), ([], {"main": {"proven": 0}}))
         self.assertEqual(self.drill(backup).returncode, 0)
@@ -435,8 +435,24 @@ class BackupTest(unittest.TestCase):
         self.assertLess(abs(datasets["main"]["proven"] - time.time()), 600)
         self.change_manifest(backup, lambda m: m.update(left_out=["extra"]))
         self.assertEqual(check(1), (["extra"], {"main": {"proven": 0}}), "a changed backup proves nothing")
-        # The backup disk is not there: said at once, and not with the note of yesterday.
+        # The backup disk is not there, with or without its mount point: what was known stays.
+        self.assertEqual(self.drill(backup).returncode, 1)
+        known = check(1)[1]
+        self.assertGreater(known["main"]["proven"], 0)
         (self.work / "backups").rename(self.work / "away")
+        self.assertEqual(check(1), (None, known))
+        (self.work / "backups").mkdir()
+        self.assertEqual(check(1), (None, known))
+        # A backup from the future hides nothing.
+        (self.work / "backups").rmdir()
+        (self.work / "away").rename(self.work / "backups")
+        future = self.work / "backups" / "nerofs-20990101T000000Z"
+        shutil.copytree(backup, future)
+        self.change_manifest(future, lambda m: m.update(created="2099-01-01T00:00:00+00:00", left_out=["other"]))
+        self.assertEqual(check(1), (["extra"], known))
+        note.write_text("[]")
+        future.rename(self.work / "future")
+        backup.rename(self.work / "gone")
         self.assertEqual(check(1), (None, {}))
 
     def test_a_dataset_name_cannot_leave_the_backup(self):

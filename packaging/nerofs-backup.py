@@ -565,18 +565,27 @@ def proven(backup):
 def write_note(args, now, backups):
     """Tells the server what the check found: times and names of datasets, for its alerts."""
     datasets = {}
-    for made, passed, _, held, _ in backups or ():
+    # One with a date in the future would hide every later one.
+    backups = [b for b in backups if b[0] <= now + datetime.timedelta(minutes=5)]
+    if not backups:
+        # Usually the disk is not there: then what was known before is still the best answer.
+        try:
+            for name, known in json.loads(args.note.read_text(encoding="utf-8"))["datasets"].items():
+                datasets[name] = {"proven": int(known["proven"])}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            datasets = {}
+    for made, passed, _, held, _ in backups:
         for name in held:
             proven_at = int(made.timestamp()) if passed else 0
             datasets[name] = {"proven": max(proven_at, datasets.get(name, {"proven": 0})["proven"])}
-    newest = max(backups or (), key=lambda b: b[0], default=None)
+    newest = max(backups, key=lambda b: b[0], default=None)
     note = {
         "version": 1,
         "checked": int(now.timestamp()),
         # The server takes no more than ten years.
         "max_age": int(min(args.max_age, 10 * 365 * 24) * 3600),
-        # Without the disk nobody knows.
-        "left_out": None if backups is None else newest[4] if newest else [],
+        # Without any backup in sight nobody knows.
+        "left_out": newest[4] if newest else None,
         "datasets": datasets,
     }
     owner = owner_ids(args.owner)
@@ -586,7 +595,7 @@ def write_note(args, now, backups):
 def status(args):
     if not args.directory.is_dir():
         if args.note is not None:
-            write_note(args, datetime.datetime.now(datetime.UTC), None)
+            write_note(args, datetime.datetime.now(datetime.UTC), [])
         raise Failure(f"{args.directory}: not a directory; is the backup disk mounted?")
     now = datetime.datetime.now(datetime.UTC)
     # (when it was made, when it passed its drill, where it is, the datasets it holds, those it does not)

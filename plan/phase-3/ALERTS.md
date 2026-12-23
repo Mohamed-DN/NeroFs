@@ -27,7 +27,7 @@ in the command, never on the phone.
 | `disk-low` | warning | Below 10 % or 20 GiB, whichever is less | Above 12 % or 24 GiB, the same rule | Same |
 | `damage-found` | urgent | Scrub found damage that it could not repair | Repaired, or the file is gone | Scrub findings (WP-2.5b) |
 | `damage-repaired` | notice | Scrub repaired something | After 30 days | Same |
-| `backup-late` | warning | The dataset has no proven backup within the set age and 6 hours more (the check runs that long after the backup), the check itself has not run for 48 h, a time is in the future, or the note cannot be read. In the first 6 hours after the server started or the machine woke up only if the backup is older than a week: a machine that was off makes the missed one first, with its drill. A new dataset counts from its creation | A newer proven backup | Section 4 |
+| `backup-late` | warning | Not while `new-files-refused` is open, whose advice forbids a restart. The dataset has no proven backup within the set age and 6 hours more (the check runs that long after the backup), the check itself has not run for 48 h, a time is in the future, or the note cannot be read. In the first 6 hours after the server started or the machine woke up only if the backup is older than a week: a machine that was off makes the missed one first, with its drill. A new dataset counts from its creation | A newer proven backup | Section 4 |
 | `backup-incomplete` | warning | The newest backup had to leave the dataset out | One that holds it | Section 4 |
 | `backup-unknown` | notice | There is no note: nobody has set up the check of the backups | The first check, or muted for good | Section 4 |
 | `snapshots-stopped` | warning | The last scheduled snapshot failed for 24 h, also because the list of 256 is full | One succeeds | `run_snapshot_schedule` |
@@ -64,7 +64,8 @@ server can read and not write it. The unit of the server names it in `NEROFS_BAC
 The server takes the numbers, checks them (size, type, plausible time), looks up its own names of datasets in the file, and never shows text from it.
 
 The dataset is known by its name in the configuration. A backup of another dataset with the same name in the same directory would count, and one
-that is renamed has no backup until the next night. If the check cannot find the backup disk it says so, and an open `backup-incomplete` stays.
+that is renamed has no backup until the next night. If the check sees no backup at all, usually because the disk is not there,
+the times it knew before stay in the note, and so does an open `backup-incomplete`.
 
 ## 5. Delivery
 
