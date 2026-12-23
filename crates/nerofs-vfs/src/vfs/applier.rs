@@ -19,6 +19,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use nerofs_core::id::Lsn;
+use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::MetadataEngine;
@@ -31,6 +32,56 @@ use crate::data::DataStore;
 /// How long the thread sleeps when there is nothing to do; it also re-checks the flush
 /// interval and the checkpoint cadence this often.
 const TICK: Duration = Duration::from_millis(10);
+
+/// How long the journal must be quiet before its durable mark is synced. Under load that is never
+/// needed, because the next record proves that the one before was durable.
+const MARK_QUIET: Duration = Duration::from_millis(50);
+
+/// When the durable mark of the journal is due for a sync.
+struct MarkWatch {
+    /// The durable LSN when it last moved, and when that was seen.
+    durable: Lsn,
+    since: MonoInstant,
+    settled: bool,
+}
+
+impl MarkWatch {
+    /// Notes the durable LSN at `now`; returns whether it has been still for [`MARK_QUIET`] and
+    /// its mark was not synced yet.
+    fn is_due(&mut self, durable: Lsn, now: MonoInstant) -> bool {
+        if durable != self.durable {
+            *self = Self {
+                durable,
+                since: now,
+                settled: false,
+            };
+        }
+        !self.settled && now.saturating_duration_since(self.since) >= MARK_QUIET
+    }
+}
+
+/// Syncs the durable mark once the journal is quiet. The mark only helps after damage, so a failure
+/// is logged and the dataset goes on.
+fn settle_mark<E, D, S>(inner: &Inner<E, D, S>, watch: &mut MarkWatch)
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
+    if !watch.is_due(inner.journal.durable_lsn(), inner.clock.monotonic())
+        || inner.failures.has(FailureCause::Journal)
+    {
+        return;
+    }
+    watch.settled = true;
+    if let Err(e) = inner.journal.sync_mark() {
+        tracing::warn!(
+            error = %e,
+            "cannot keep the durable mark of the journal; until the next start, damage to the last \
+             confirmed changes may go unnoticed"
+        );
+    }
+}
 
 /// One applier step. `force_sync` syncs the journal first whenever anything is unapplied (a
 /// mutator is waiting for room). Returns the number of records applied.
@@ -298,7 +349,14 @@ where
     D: JournalDir,
     S: DataStore,
 {
+    let mut watch = MarkWatch {
+        durable: inner.journal.durable_lsn(),
+        since: inner.clock.monotonic(),
+        // Records may have been logged before this thread ran.
+        settled: false,
+    };
     loop {
+        settle_mark(inner, &mut watch);
         match next_work(inner)? {
             Work::Stop => return Ok(()),
             Work::Apply { force_sync } => {

@@ -270,6 +270,7 @@ write in Phase 1; each has the step that owns it. "Finding" is the G6 finding id
 | B-P3-01 | A "file too large" error kind (NFS3ERR_FBIG); until then the VFS answers `InvalidArgument` for a write end or size above the data plane's limit (R-1.8-6) | the NFS protocol layer is Phase 3 | VF-1 | 3.1 |
 | B-P3-02 | VFS-level write epoch ("unstable data may have been lost") for PC-72 | needs the NFS write verifier of Phase 3 | VF-6 | 3.1 |
 | B-P3-03 | Subtree check for NFS handles: a handle works only while its inode is below the root of its export. Today a directory moved out of an export stays usable for clients that hold a handle (R-MB2-20, `THREAT_MODEL.md` TM-AC-03) | A walk to the export root on every call costs reads, and a file with several hard links has no single parent; needs a design and a measurement | review 2026-12-23, N3 | 3.1 |
+| B-P3-04 | Compare the data directory with the end of the journal before a damaged tail is cut, so that a start that this check refuses leaves the journal as it was | Today the journal is repaired first; the owner needs a copy to go back (`OPERATIONS.md` section 5.6) | review 2026-12-23, durable mark | 3.1 |
 
 ## Round 2 ideas (R2-01…R2-12) — verification results
 

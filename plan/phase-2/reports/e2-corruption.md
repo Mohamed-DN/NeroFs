@@ -66,6 +66,22 @@ has not confirmed leaving them out. In the at-rest run of 5,000:
 The test prints all their seeds. With them the at-rest figure is 5,000 of 6,370; the running journal has no
 such case.
 
+**With the durable mark (ADR-0005, amendment of 2026-12-23).** The test now gives each journal one of three histories: the mark was
+synced before the stop, it is lost, or a power cut left whatever it left of the unsynced writes. In a run of 5,000 detected cases in a
+cloud container (first seed 1):
+
+| Case | Count |
+|---|---|
+| Damaged journals with a synced mark | 1,981 |
+| Unwitnessed tails among those | **0** |
+| Unwitnessed tail without such a mark: damage or a cut | 455 |
+| Unwitnessed tail without such a mark: a record of another segment or dataset | 31 |
+| Format 2 segment, unencrypted: a record of another dataset with the same LSN | 52 |
+
+The mark does nothing for the last row. The share of the three histories is a choice of the test, not a measure of how often they happen.
+`T-K3` on the journal device was repeated with the mark (`eb4a4d2`, lab, 2026-12-23): seeds 1 to 3, data on ext4 and on XFS, the journal always
+on ext4. All 600 runs passed, nothing acknowledged was lost.
+
 ### Tests
 
 | Check | Result |
