@@ -6,9 +6,9 @@
 - Depends on: 2.2b (GC), 2.4c (ACLs), 2.5a (quotas), 2.5b (scrub), 2.5c (snapshots). Merges last of these
 - Rules bound here: `ADR-0014` D1, D2, D6 to D9 and acceptance criteria 2 and 3; `Q2-03` to `Q2-06`,
   `Q2-08`, `Q2-09`; `R2-01`; `INV-7`, `INV-8`; `T-O1`, `T-O7`, `T-C4`, `T-B7`
-- Status: part A (§3) and steps 2 to 6 of part B (§8) are merged, with their lab gate. Step 7 is written and
-  reviewed, and T-C4 covers the first four transitions. Both passed the lab at `db5a2a4`; later changes are tested in a cloud container only.
-  An erase gets as far as `Destroyed`, with a receipt. There is no purge yet.
+- Status: part A (§3) and steps 2 to 7 of part B (§8) are merged, with their lab gate. Steps 8 and 9 (the purge,
+  restores after an erase, T-C4 for all of it, the search with every old copy and every key that is left) are written and
+  tested in a cloud container; their review and the lab come next.
   Findings F1 to F9 describe `main` = `2b89d8f`; part A is based on `a3524e2` (with WP-2.4c). `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal
@@ -232,7 +232,10 @@ holder that cannot confirm. For a dataset erase it replaces the *Purge* step.
   hold needs its own capability. A snapshot **without** a hold never blocks an erase and does not save the
   data: after the seal, no snapshot brings it back, the automatic safety snapshot included.
 - The other five points of `WP-2.5c.md` §9 are implemented as written there.
-- Create and restore are refused while an erase is between `Sealed` and `KeysDeleted`.
+- A snapshot is refused while a domain is `Sealed`. A restore is refused until every sealed domain is purged: before
+  that it would put rows back that the purge has to remove. Afterwards it leaves out the entries of the erased
+  directories, corrects the directories around them, and names them in `RestoreReport::erased`.
+- There is no way to lift a hold yet, so every hold refuses the request and the seal, governance included.
 - A restore can leave a domain without a directory (it was set after the snapshot). Its key is kept, because
   the safety snapshot may need it. It stays listed and can be erased by id.
 - After such a restore the old directory is a plain directory of the *parent* domain, with live data, while
@@ -241,11 +244,14 @@ holder that cannot confirm. For a dataset erase it replaces the *Purge* step.
 
 ### 5.4 Purge, GC and quotas
 
-- GC leaves out manifests, live and in `H` rows, whose domain is `KeysDeleted` or later. The `T` state must be
-  in a **durable** commit before the first chunk is deleted. The grace period applies.
-- `Vfs::purge` refuses while an erase has no final receipt, or hands it to the caller first (§5.2).
+- GC needs no rule for erased domains: the purge removes their manifests, live and in `H` rows, in durable commits, and
+  the data store forgets the files. After that their chunks are dead like any others. The grace period applies.
+- `Vfs::purge` refuses while an erase has no final receipt (§5.2). An erase of the whole dataset is not purged row by
+  row; `Vfs::purge` removes that dataset.
+- The purge runs in the call of `advance_erases` that deletes the keys. It needs no key holder and does not wait for
+  the roll. It can fail and be tried again without touching what the receipt says about the keys.
 - Purge deletes the domain's `I`, `D`, `R`, `C`, `X`, `A`, `M`, `Z` and `U` rows in batches of 1 024, and the
-  matching `H` rows in every snapshot. It **bypasses `CowTxn`**, or each deletion would be copied into the
+  matching `H` rows in every snapshot (as many as the step limit of the snapshot cleanup allows). It **bypasses `CowTxn`**, or each deletion would be copied into the
   newest snapshot. It is not journaled: no later record can touch a sealed domain.
 - The domain root needs care: the directory existed in the parent domain before `SET_DOMAIN`. In each
   snapshot epoch, delete its rows only if the `I` row visible there names the erased domain.
@@ -253,15 +259,18 @@ holder that cannot confirm. For a dataset erase it replaces the *Purge* step.
 - **Order**, so that an interrupted purge can find the rest: oldest snapshot epoch first, live rows last (an older
   view falls through to newer rows), and within each epoch the `I` row of an inode after all rows that depend on it.
   Purge and snapshot cleanup exclude each other, because cleanup moves `H` rows between epochs.
-- Replay (§5.5) can leave `D`, `R`, `C`, `X`, `A` and `M` rows whose inode has no `I` row. Replay records those inode ids,
-  and a sweep right after `run_checkpoint(true)`, under the mutation lock, removes the rows of exactly these ids. It
-  must not look for "rows without an `I` row" in general: the `M` row of a live file that was just reclaimed stays
-  until the next checkpoint, and a snapshot may still need it. Test: snapshot, unlink, reclaim, sweep before the
-  checkpoint, then read the file from the snapshot.
+- A snapshot that is being deleted can hold `D`, `R`, `C`, `X`, `A` and `M` rows whose inode has no `I` row. No replay (§5.5)
+  is known to leave any, but after one they are looked for too, as a precaution. That happens only after an erase that was rebuilt from the key store, or while an epoch is being
+  deleted, and only right after `run_checkpoint(true)` under the mutation lock, for as long as reading all keys takes. At any other moment the `M` row of a
+  file that was just reclaimed looks the same, although the data store is about to remove it itself.
+- A damaged `I` row does not stop the purge: one readable row of the inode, live or in a snapshot, tells its domain. If there
+  is none, everything else is removed, the purge is not recorded, and the error names the inode. A restore is then
+  allowed all the same, because it may be the repair. While quotas are counted, any damaged live `I` row delays the
+  record of the purge, because usage cannot be counted again; until the repair the erased bytes stay charged.
+- A step is limited in the rows that it deletes and in those that it only looks at, because writers wait for it.
 - Quota usage: purge must not change usage rows outside the journal, because later `Charged` records state
-  absolute values. `ERASE` gets its own arm, like a restore, and runs the recount of WP-2.5a without the sealed
-  domains. The filter sits in the shared recount, so that `verify_quotas`, restore and switching accounting on agree
-  between seal and purge. `reclaim_orphans` skips their orphans.
+  absolute values. A sealed domain stays counted until the purge, which then switches accounting on once more: that
+  record recounts everything. Only after it is the purge recorded. `reclaim_orphans` skips the orphans of a sealed domain.
 - Repair drops results for erased domains (WP-2.5b §8). Keyless scrub keeps working on unpurged chunks.
 - Name-opening scans skip domains that are sealed or later (F9).
 
@@ -351,15 +360,19 @@ Proposed text for the controller; the table version becomes 2 when it is accepte
 
 Tests in `crates/nerofs-vfs/src/vfs/tests/wp25d.rs`, encrypted `ObjectData`, canary content and names.
 
-1. The ADR-0014 tests: `erase_key_reachability`, `erase_marker_scan`, `erase_survivors_verify`,
+1. The ADR-0014 tests (two are part of others: `erase_marker_scan` and `erase_survivors_verify` of `erase_key_reachability`,
+   `erase_restore_old_backup` is `an_old_backup_does_not_bring_erased_data_back`): `erase_key_reachability`, `erase_marker_scan`, `erase_survivors_verify`,
    `erase_restore_old_backup`, `erase_scrub_without_key`, `xdev_across_domains`, and the D9 row tests that are
    not marked Phase 3 or 6. `erase_key_reachability` tries every reachable key on every envelope and name in
    journal, metadata, packs, all object versions and all backups. **It runs with a snapshot of the domain and
-   again after a restore.** A control run without the roll must fail.
+   again after a restore.** A control run without the roll must fail. (`crates/nerofs-server/tests/erase.rs`, with the real
+   key store and real files. "All object versions" are the copies of the packs after every step: a remote object is a
+   whole pack, so the remote tier adds no other bytes.)
 2. `erase_crash_matrix` (T-C4): a crash at each of the five transitions × ≥ 200 seeds, and inside every step
    of the roll, with a journaled key store file. After recovery the job completes, survivors read back, and
-   nothing is readable after `KeysDeleted` was returned. Written for the first four transitions
-   (`wp25d_crash.rs`; the key store is simulated, its own file has crash tests in `nerofs-security`). Purge also crashes between batches, with snapshots.
+   nothing is readable after `KeysDeleted` was returned (`wp25d_crash.rs`; the key store is simulated, its own file has
+   crash tests in `nerofs-security`). The purge also crashes between batches, with snapshots, and so do a restore after
+   it, the creation of a domain and the deletion of an unused key.
 3. `prop_domain_binding`: after random operations every envelope, name, xattr and manifest opens with the
    domain of its inode and with no other (F5).
 4. Holds: compliance refuses at request and at seal; governance needs its capability; no hold does not block.

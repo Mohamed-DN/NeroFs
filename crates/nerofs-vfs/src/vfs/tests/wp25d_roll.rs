@@ -71,7 +71,7 @@ fn an_erase_ends_with_the_old_wrapping_key() {
             ("sim", "destroyed")
         );
         assert!(done.destroyed_at_ns >= done.keys_deleted_at_ns);
-        assert_eq!(gaps(&v, id), [EraseGap::NotPurged]);
+        assert_eq!(gaps(&v, id), []);
         drop(v);
         s.s.crash(power, &mut SeededRng::new(1));
 
@@ -79,7 +79,7 @@ fn an_erase_ends_with_the_old_wrapping_key() {
         assert_eq!(v.list_erases().unwrap(), progress.moved);
         let info = v.list_domains().unwrap();
         let info = info.iter().find(|d| d.id == domain).unwrap();
-        assert_eq!(info.state, DomainState::Destroyed);
+        assert_eq!(info.state, DomainState::Purged);
         // Nothing is left to do, and no roll is wasted.
         assert!(v.advance_erases().unwrap().moved.is_empty());
         assert_eq!(s.keys.rolls(), 1);
@@ -167,11 +167,7 @@ fn an_unconfirmed_destruction_is_asked_again() {
         assert_eq!(job(&v, id).state, EraseState::KeysDeleted);
         // Nothing the holder did not say is on record.
         assert_eq!(epochs(&job(&v, id)), (0, 0));
-        assert_eq!(
-            gaps(&v, id),
-            [EraseGap::NotConfirmed, EraseGap::NotPurged],
-            "round {round}"
-        );
+        assert_eq!(gaps(&v, id), [EraseGap::NotConfirmed], "round {round}");
         let next = progress.next_at_ns.unwrap();
         // Too early: nobody is asked, and the time of the next try stays.
         s.s.clock
@@ -255,11 +251,7 @@ fn a_holder_that_cannot_confirm_ends_the_erase_unproven() {
     assert_eq!(job(&v, id).state, EraseState::KeysDeleted);
     assert_eq!(
         gaps(&v, id),
-        [
-            EraseGap::HolderCannotConfirm,
-            EraseGap::NotPurged,
-            EraseGap::KeyStoreNotCopied
-        ]
+        [EraseGap::HolderCannotConfirm, EraseGap::KeyStoreNotCopied]
     );
     let again = v.advance_erases().unwrap();
     assert!(again.moved.is_empty() && again.failed.is_empty());
@@ -285,7 +277,7 @@ fn a_key_deleted_again_needs_another_roll() {
 
         let v = s.open();
         assert_eq!(gaps(&v, id)[0], EraseGap::WrappingKeyInUse);
-        assert_ne!(gaps(&v, other)[0], EraseGap::WrappingKeyInUse);
+        assert!(!gaps(&v, other).contains(&EraseGap::WrappingKeyInUse));
         let next = match holder {
             Holder::Confirms => EraseGap::NotConfirmed,
             _ => EraseGap::HolderCannotConfirm,
@@ -295,7 +287,7 @@ fn a_key_deleted_again_needs_another_roll() {
         assert_eq!(s.keys.rolls(), 2);
         assert_eq!(epochs(&job(&v, id)), (2, 3));
         assert_eq!(epochs(&job(&v, other)), (1, 2));
-        assert_ne!(gaps(&v, id)[0], EraseGap::WrappingKeyInUse);
+        assert!(!gaps(&v, id).contains(&EraseGap::WrappingKeyInUse));
         let end = match holder {
             Holder::Confirms => EraseState::Destroyed,
             _ => EraseState::KeysDeleted,
@@ -360,19 +352,15 @@ fn the_receipt_never_claims_too_much() {
     v.seal_erase(id).unwrap().unwrap();
     assert_eq!(gaps(&v, id), [EraseGap::KeysNotDeleted]);
     v.advance_erases().unwrap();
-    let use_ = [
-        EraseGap::WrappingKeyInUse,
-        EraseGap::NotConfirmed,
-        EraseGap::NotPurged,
-    ];
+    let use_ = [EraseGap::WrappingKeyInUse, EraseGap::NotConfirmed];
     assert_eq!(gaps(&v, id), use_);
     let text = v.erase_receipt(id).unwrap().to_string();
     let at = |what: &str| text.find(what).unwrap();
     assert!(at("KeysDeleted") < at("Open: older copies"));
     assert!(at("Open: older copies") < at("Time requested"));
-    assert!(at("Time keys deleted") < at("Never removed (table 1)"));
+    assert!(at("Time keys deleted") < at("Never removed (table 2)"));
     assert!(text.contains(&domain.to_string()));
-    assert!((1..=12).all(|n| text.contains(&format!("\n{n}. "))));
+    assert!((1..=14).all(|n| text.contains(&format!("\n{n}. "))));
     assert!(!text.contains("Time destroyed") && !text.contains("private"));
     s.s.clock.advance(24 * HOUR);
     v.advance_erases().unwrap();
@@ -547,7 +535,7 @@ fn a_missing_copy_is_made_up_for() {
     s.keys.forget_copy(false);
     s.s.clock.advance(2 * MINUTE);
     assert_eq!(v.advance_erases().unwrap(), EraseProgress::default());
-    assert_eq!(gaps(&v, id), [EraseGap::NotPurged]);
+    assert_eq!(gaps(&v, id), []);
     s.keys.forget_copy(true);
     let next = v.advance_erases().unwrap().next_at_ns;
     assert_eq!(next, Some(s.now_ns() + 60_000_000_000));
@@ -723,7 +711,7 @@ fn a_failed_reopen_is_reported_without_a_waiting_erase() {
     s.keys.fail_reopen(false);
     assert_eq!(v.advance_erases().unwrap(), EraseProgress::default());
     assert!(!s.keys.destruction_pending());
-    assert_eq!(gaps(&v, id), [EraseGap::NotPurged]);
+    assert_eq!(gaps(&v, id), []);
     v.close().unwrap();
 }
 

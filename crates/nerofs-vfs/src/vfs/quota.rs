@@ -331,7 +331,9 @@ pub(crate) fn recount<R: ReadTxn>(
     let mut pending = xattrs.next()?;
     while let Some((key, raw)) = inodes.next()? {
         let id = parse_inode_key(&key)?;
-        let inode = InodeRecord::decode(&open_row(&key, raw, crypto)?)?;
+        let inode = open_row(&key, raw, crypto)
+            .and_then(|plain| InodeRecord::decode(&plain))
+            .map_err(|e| Error::new(e.kind(), format!("inode {id}: {}", e.message())))?;
         let mut bytes = 0;
         while let Some((xattr, value)) = &pending {
             let owner = parse_xattr_key(xattr)?.0;

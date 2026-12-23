@@ -91,6 +91,19 @@ struct State {
     failed: bool,
 }
 
+impl State {
+    fn drop_staged(&mut self, id: InodeId) {
+        let edits = self.staged.remove(&id).unwrap_or_default();
+        let freed = edits.iter().map(|e| match e {
+            PendingEdit::Write { bytes, .. } => bytes.len() as u64,
+            PendingEdit::CreateEmpty { .. }
+            | PendingEdit::Truncate { .. }
+            | PendingEdit::PunchHole { .. } => 0,
+        });
+        self.staged_bytes = self.staged_bytes.saturating_sub(freed.sum());
+    }
+}
+
 /// Zero-RNG placeholder used only for `AeadAlg::None` unencrypted `NFCE` envelopes.
 #[derive(Debug)]
 struct NoRng;
@@ -1338,6 +1351,17 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         Ok(res)
     }
 
+    fn forget(&self, files: &BTreeSet<InodeId>) -> Result<()> {
+        let mut st = self.lock()?;
+        for id in files {
+            st.drop_staged(*id);
+            st.committed.remove(id);
+            st.removed.remove(id);
+            st.manifest_updates.remove(id);
+        }
+        Ok(())
+    }
+
     fn punch_hole(&self, id: InodeId, off: u64, len: u64, mode: ApplyMode) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -1534,18 +1558,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 ApplyMode::Recovery => Ok(()),
             };
         }
-        if let Some(edits) = st.staged.remove(&id) {
-            let freed: u64 = edits
-                .iter()
-                .map(|e| match e {
-                    PendingEdit::Write { bytes, .. } => bytes.len() as u64,
-                    PendingEdit::CreateEmpty { .. }
-                    | PendingEdit::Truncate { .. }
-                    | PendingEdit::PunchHole { .. } => 0,
-                })
-                .sum();
-            st.staged_bytes = st.staged_bytes.saturating_sub(freed);
-        }
+        st.drop_staged(id);
         st.removed.insert(id);
         Ok(())
     }
