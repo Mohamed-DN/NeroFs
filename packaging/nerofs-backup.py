@@ -1066,12 +1066,17 @@ def scratch_parent(workdir):
 
 
 def check_workdir(workdir, owner):
-    """Refuses a place for a drill where the user of the server could exchange the copy of root."""
+    """Refuses a place for a drill that the user of the server cannot open, or where it could exchange the copy."""
     if owner is None:
         return
     with tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=workdir) as scratch:
         if controls(owner, scratch):
             raise Failure(f"{workdir}: the user of the server can change it; name a --workdir that only root can change")
+        os.chmod(scratch, 0o711)
+        try:
+            as_owner(owner, lambda: os.chdir(scratch))
+        except Failure as e:
+            raise Failure(f"{workdir}: the user of the server cannot open it; name another --workdir") from e
 
 
 def prove(source, args):

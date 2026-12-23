@@ -531,6 +531,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   the choices. The file costs no sync while the server is busy, and one when writing stops. Older versions ignore it.
   - A start that refuses a journal no longer removes a half-made last segment first, and a purge removes only the files of the journal.
   - The journal directory is locked like the data directory, so two servers cannot open the same one.
+- 2026-12-23 — `nerofs-backup drill` and `create --drill` say at once, before they unpack anything, that the user of the server cannot open
+  the `--workdir`, for example below `/root`.
 - 2026-12-23 — Disks that give errors (`nerofs-vfs`, `nerofs-server`): when reads of file data keep failing, the alert `disk-errors`
   opens and `/readyz` answers 503 with `a disk gives errors`; `nerofs_dataset_read_errors_total` counts them. A metadata
   engine that stopped at a read error makes the dataset read-only at once, and no longer only at the next write.
