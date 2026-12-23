@@ -213,9 +213,19 @@ fn an_erase_needs_no_room() {
     healthy(&v, "erased");
     let e = v.lookup(&root(), ROOT, b"secret").unwrap_err();
     assert_eq!(e.kind(), ErrorKind::NotFound);
-    // Ordinary changes are still refused.
-    let again = Change::Chmod(0o640).until_refused(&v, stopped.unwrap()..files);
-    assert_eq!(again, stopped);
+    // Ordinary changes are still refused, and do not take the reserve that the erase used. How much
+    // can be used again inside the metadata file is counted only now and then, so after a while one
+    // or two find room there.
+    let mut stopped = stopped.unwrap();
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(100));
+        let again = Change::Chmod(0o640).until_refused(&v, stopped..files);
+        let again = again.unwrap();
+        assert!(again < stopped + 4, "{again} after {stopped}");
+        stopped = again;
+        let left = v.inner.engine.host_room().unwrap().unwrap();
+        assert!(left.avail_bytes > left.reserve_bytes() / 8 * 7, "{left:?}");
+    }
     drop(v);
     let v = disk.open();
     assert!(v.verify_snapshot(snap, true).unwrap().is_clean());
