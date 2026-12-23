@@ -22,6 +22,7 @@
 
 mod admin;
 mod admin_socket;
+mod alerts;
 mod conn;
 mod datasets;
 mod hardening;
@@ -34,6 +35,7 @@ mod server;
 mod verify_copy;
 
 pub use admin::AdminChannel;
+pub use alerts::{Alert, AlertCode, Alerts, OpenAlerts, Severity};
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };

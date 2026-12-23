@@ -391,7 +391,7 @@ where
                 // It may hold chunks of a file whose manifest is lost (rule 8).
                 return Ok(Verdict::Unrepairable);
             }
-            let lock = self.begin()?;
+            let lock = self.begin_long()?;
             if self.revived(data, &members, &live)? {
                 drop(lock);
                 continue;
@@ -432,7 +432,7 @@ where
                 });
             }
             let known = unknown.is_none();
-            let lock = self.begin()?;
+            let lock = self.begin_long()?;
             let mut again = false;
             if !known {
                 new.removed.clear();
@@ -487,7 +487,7 @@ where
         }
         let removed = match data.rebuild_catalog_row(pack_id) {
             Ok(meta) => {
-                let lock = self.begin()?;
+                let lock = self.begin_long()?;
                 self.commit_remote_gc(
                     &lock,
                     RemoteGc {
@@ -515,7 +515,7 @@ where
                     // row for this one would have to name the chunks that could not be read too.
                     let (saved, complete) = data.save_unlisted_chunks(pack_id, &live)?;
                     if let Some(meta) = saved {
-                        let lock = self.begin()?;
+                        let lock = self.begin_long()?;
                         self.commit_remote_gc(
                             &lock,
                             RemoteGc {
@@ -543,7 +543,7 @@ where
                         }
                     }
                 }
-                let lock = self.begin()?;
+                let lock = self.begin_long()?;
                 self.sync()?;
                 self.run_checkpoint(true)?;
                 self.finish_snapshot_cleanup()?;

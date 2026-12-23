@@ -1,12 +1,32 @@
 # E2 — Corruption, scrub and repair (WP-2.5b)
 
-**Where these ran:** a cloud container with 4 cores, not the lab. They are early checks. The gate is the
-run on the lab VM, which is still pending except for `T-K3` on the data device.
+## Lab run (the gate)
+
+On the lab VM, 2026-12-23, as reported by the lab. Commands: last section.
+
+| Threshold | Commit | Run | Result |
+|---|---|---|---|
+| Workspace, release build | `928f8f7` | full suite | 1,548 passed, 0 failed |
+| S3 and io_uring | `928f8f7` | 107 tests; 124 and 14 tests | All passed |
+| `T-K1` journal, running | `928f8f7` | 50,000 corruptions | All detected |
+| `T-K1` journal, at rest | `928f8f7` | 50,000 corruptions | All detected, **not counting** 13,303 cases of decision D1 (below) |
+| `T-K1` local packs, remote objects | `928f8f7` | 300,000 each | Passed |
+| `T-K2` engine, through the VFS | `928f8f7` | 50,000 each | 0 wrong answers |
+| `T-K3` data device | `928f8f7` | 100 runs on ext4, 100 on XFS | All passed, nothing acknowledged was lost |
+| `T-K3` journal device, metadata device | `fc2b07d` | seeds 1 to 3, 100 runs each on each device | All 600 passed, nothing acknowledged was lost |
+| Journal rotate and retire | `928f8f7` | 100,000 crash points | No record lost |
+
+In an earlier full run `the_listening_socket_counter_sees_a_real_listener` failed while other lab work was running;
+alone it passed 5 of 5. `T-K3` first stopped on two states that the test did not know; see below.
+
+## Early checks
+
+**Where these ran:** a cloud container with 4 cores, unless a row says otherwise.
 
 **Commit:** `ffd1d9c`, before the quotas (WP-2.5a) were joined, unless a row says otherwise. Seeds start at
 20816000000. Each harness prints the seed of a failure.
 
-## Campaigns
+### Campaigns
 
 | Threshold | Run | Result |
 |---|---|---|
@@ -17,7 +37,6 @@ run on the lab VM, which is still pending except for `T-K3` on the data device.
 | `T-K2` engine | 5,000 at rest, 5,000 running | 0 wrong reads, missing keys included. At rest: 2,162 refused at open, 620 rolled back and reported, 2,218 intact |
 | `T-K2` through the VFS | 2,500 at rest, 2,500 running | 0 wrong answers. 1,573 running cases stopped the dataset, which reopened with everything acknowledged |
 | `T-K3` write errors, data device | Lab VM, `c53ac16`: 5 seeds of 100 runs on ext4, 5 seeds of 100 on XFS | All passed. Every acknowledged operation was there after the reopen |
-| `T-K3` write errors, journal and metadata device | — | No result recorded here yet |
 | Journal rotate and retire | 100,000 crash points | 82,170 inside an operation; no record lost |
 
 The controls of `T-K2`, with the checks turned off, see wrong reads (10 of 10 wanted, at rest and running),
@@ -26,7 +45,7 @@ so the harness can notice them.
 ### At-rest journal cases outside the percentage (decision D1, provisional)
 
 After an unclean stop these cannot be told apart from a normal torn tail, or have no segment tag. The owner
-has not confirmed leaving them out. In the at-rest run:
+has not confirmed leaving them out. In the at-rest run of 5,000:
 
 | Case | Count |
 |---|---|
@@ -37,7 +56,7 @@ has not confirmed leaving them out. In the at-rest run:
 The test prints all their seeds. With them the at-rest figure is 5,000 of 6,370; the running journal has no
 such case.
 
-## Tests
+### Tests
 
 | Check | Result |
 |---|---|
@@ -75,9 +94,18 @@ the reservation of ids), and the dataset must stop within 60 s.
 If the disk fails while nothing is waiting to be written, no write reaches it. The dataset then answers such
 operations with I/O errors but does not mark itself as failed, so health checks stay green until the next write.
 
+On the journal and metadata device the first lab runs stopped on two states that are no fault of NeroFS; the test
+knows them since `fc2b07d`:
+
+- ext4 can give up its journal in the last step of an unmount and leave a state that `e2fsck -p` refuses. The
+  script replays the journal then, in this case only. `docs/OPERATIONS.md` section 5.6 tells the owner. The state did
+  not come back in the 600 runs, so the replay itself was tried only on a prepared image.
+- A read of the metadata file can be refused with `ReadOnly` a moment before the dataset stops. Accepted for the
+  metadata device under the same conditions as the I/O error above.
+
 ## What is not proved
 
-- Real devices: `T-K3` on the journal and metadata device, a real page cache under scrub, real S3.
+- On real devices: a page cache under scrub.
 - `scrub` and `repair` are a library only. Nothing in the server starts them, and there is no configuration
   or metric yet. The degraded open is not the default.
 - In an unencrypted dataset, damage to the plaintext tag or key epoch of a manifest extent passes the
@@ -94,7 +122,7 @@ operations with I/O errors but does not mark itself as failed, so health checks 
   never opens again.
 - Data of a sealed erase domain is not repaired and not uploaded. A damaged copy of it is no finding.
 
-## Lab run
+## Commands of the lab run
 
 On a clean build directory, as root for the last part:
 
@@ -113,6 +141,7 @@ bin=$(cargo test --release -p nerofs-vfs --lib --locked --no-run 2>&1 |
 for d in journal meta data; do
     sudo NEROFS_VFS_TEST_BIN="$bin" tools/crash/power-cut.sh --error-writes $d /var/tmp/nerofs-pc 100
 done
+sudo NEROFS_PC_DATA_FS=xfs NEROFS_VFS_TEST_BIN="$bin" tools/crash/power-cut.sh --error-writes data /var/tmp/nerofs-pc 100
 ```
 
 The small file system tests of `e5-snapshot-quota.md` matter here too: the metadata file is now compacted

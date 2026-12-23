@@ -1060,7 +1060,7 @@ where
                     continue;
                 }
                 // It may have been removed right now: look again with everything applied.
-                let lock = self.begin()?;
+                let lock = self.begin_long()?;
                 self.sync()?;
                 self.run_checkpoint(true)?;
                 let missing = !data.has_file(ino)?

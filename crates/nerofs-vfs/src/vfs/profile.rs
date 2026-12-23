@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::sync::MutexGuard;
 use std::sync::atomic::Ordering;
 
 use nerofs_core::id::InodeId;
@@ -23,7 +22,7 @@ use nerofs_metadata::schema::{
 
 use super::ops::{corrupt, dir_inode, named_inode};
 use super::overlay::{decode_cookie_entry, get_acl, get_dirent, get_inode};
-use super::{Alloc, Attr, Vfs, perm};
+use super::{Attr, Change, Vfs, perm};
 use crate::data::DataStore;
 use crate::record::Record;
 
@@ -303,7 +302,7 @@ where
     /// `ReadOnly`, `AlreadyExists` (collisions), `InvalidArgument` (illegal names, or a snapshot
     /// exists), or I/O errors.
     pub fn switch_profile(&self, target: SemanticProfile) -> Result<()> {
-        let lock = self.begin()?;
+        let lock = self.begin_long()?;
         let from = self.profile();
         if from == target {
             return Ok(());
@@ -332,7 +331,7 @@ where
     ///
     /// As [`Self::switch_profile`].
     pub(super) fn rebuild_casefold_index(&self) -> Result<()> {
-        let lock = self.begin()?;
+        let lock = self.begin_long()?;
         let profile = self.profile();
         self.make_durable()?;
         self.run_checkpoint(true)?;
@@ -343,7 +342,7 @@ where
     /// the casefold index from the directory entries.
     fn log_profile(
         &self,
-        lock: &MutexGuard<'_, Alloc>,
+        lock: &Change<'_>,
         from: SemanticProfile,
         target: SemanticProfile,
     ) -> Result<()> {

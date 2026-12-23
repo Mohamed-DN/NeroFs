@@ -479,3 +479,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   server does not start yet. Passes over packs, remote objects, manifests, the journal and the metadata find damage;
   repair replaces it from a good second copy and never deletes the last one. The metadata file is checked at
   every open and block by block while it runs. Tests damage every tier (`plan/phase-2/reports/e2-corruption.md`).
+- 2026-12-23 — Alerts, step 1 (`nerofs-server`, `plan/phase-3/ALERTS.md`, ADR-0021): the server keeps a list of what needs its
+  owner now: a dataset that is closed, read-only, of a newer format or cannot take new files, and a disk that is low,
+  full or does not answer. It is in the log and in the new metric `nerofs_alert_open`. Nothing is sent anywhere yet.

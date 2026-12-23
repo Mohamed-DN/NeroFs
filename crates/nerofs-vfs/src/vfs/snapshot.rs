@@ -448,7 +448,7 @@ where
         keep_until: Option<Timestamp>,
     ) -> Result<SnapshotRecord> {
         self.require_snapshots()?;
-        let lock = self.begin()?;
+        let lock = self.begin_long()?;
         // The create record must be the first one after a checkpoint, so that replay applies it to
         // exactly this state (§3).
         self.sync()?;
@@ -525,7 +525,7 @@ where
     /// `ReadOnly`; `NotFound`, `Stale` (already deleted); `NotPermitted` while it has a hold.
     pub fn delete_snapshot(&self, id: u64) -> Result<()> {
         self.require_snapshots()?;
-        let lock = self.begin()?;
+        let lock = self.begin_long()?;
         let crypto = self.inner.crypto.as_deref();
         let stored = live_snapshot(&self.inner.engine.read()?, id, crypto)?;
         if stored.hold_mode != HoldMode::None {
@@ -571,7 +571,7 @@ where
                 "the snapshot has too many erase domains to seal",
             ));
         }
-        let lock = self.begin()?;
+        let lock = self.begin_long()?;
         let mut rec = live_snapshot(&self.inner.engine.read()?, id, crypto)?;
         if rec.sealed.is_some() {
             return Ok(rec);

@@ -46,11 +46,6 @@ use crate::record::{EngineEffect, Record};
 const ROOM_AGE: Duration = Duration::from_secs(1);
 /// With less room than this the stores are asked every time.
 const NEARLY_FULL: u64 = 1 << 30;
-/// File slots kept free for what is never refused, beside [`HostRoom::reserve_bytes`]: this part of
-/// all, at most [`MAX_FILE_RESERVE`].
-const FILE_RESERVE_PART: u64 = 16;
-/// See [`FILE_RESERVE_PART`].
-const MAX_FILE_RESERVE: u64 = 1024;
 /// What is never refused may take this part of the reserve before the backlog is checkpointed.
 const OVERDRAFT_PART: u64 = 4;
 /// With less than this part of the reserve left, a checkpoint might itself run out of space.
@@ -140,7 +135,7 @@ impl Side {
             };
         };
         let reserve = h.reserve_bytes();
-        let slots = (h.total_files / FILE_RESERVE_PART).min(MAX_FILE_RESERVE);
+        let slots = h.reserve_files();
         Self {
             device: Some(h.device),
             bytes: h.avail_bytes.saturating_sub(reserve),
@@ -742,7 +737,12 @@ where
                 return Ok(());
             }
         }
-        budget.room.inside = self.inner.engine.reusable_bytes()? / 2;
+        // On a large dataset this takes minutes.
+        let reusable = self
+            .inner
+            .changing
+            .unwatched(|| self.inner.engine.reusable_bytes());
+        budget.room.inside = reusable? / 2;
         let done = self.inner.clock.monotonic();
         budget.removed = 0;
         budget.looked_inside = Some(Look {
@@ -756,10 +756,14 @@ where
 
     /// Applies and checkpoints everything logged, and frees the journal behind it.
     fn settle(&self, reserve: u64) -> Result<()> {
-        self.make_durable()?;
-        self.run_checkpoint(true)?;
+        // The sync and the applier are watched by themselves, and a checkpoint may take long.
+        let applier = self.inner.changing.unwatched(|| {
+            self.make_durable()?;
+            self.run_checkpoint(true)?;
+            self.inner.lock_applier()
+        });
         let floor = {
-            let st = self.inner.lock_applier()?;
+            let st = applier?;
             let floor = st.checkpoint.min(st.carved);
             if self.inner.options.retain_journal_until_drained {
                 floor.min(st.drained)

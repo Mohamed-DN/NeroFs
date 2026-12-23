@@ -70,8 +70,8 @@ from cut to cut.
 
 ## Write errors (`power-cut.sh --error-writes`)
 
-Status: run on the lab VM for the data device, on ext4 and XFS, with the fix of 2026-12-23 (`c53ac16`):
-100 counted runs for each of 5 seeds on each file system, all passed. Results are in
+Status: run on the lab VM on 2026-12-23. Data device: seeds 1 to 5 on ext4 and on XFS (`c53ac16`), and again at
+`928f8f7`. Journal and metadata device: seeds 1 to 3 (`fc2b07d`). 100 counted runs each, all passed. Results are in
 `plan/phase-2/reports/e2-corruption.md`. `NEROFS_PC_DATA_FS=xfs` puts XFS on the data device; the default is
 ext4, and the journal and metadata devices always have ext4.
 

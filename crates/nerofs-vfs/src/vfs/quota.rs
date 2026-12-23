@@ -661,7 +661,7 @@ where
     /// [`ErrorKind::InvalidArgument`] when turning it off while limits are set; `ReadOnly`; I/O
     /// errors.
     pub fn set_quota_accounting(&self, on: bool) -> Result<()> {
-        let lock = self.begin()?;
+        let lock = self.begin_long()?;
         if !on && !self.quota_accounting() {
             return Ok(());
         }
@@ -785,7 +785,7 @@ where
     pub fn verify_quotas(&self) -> Result<Vec<QuotaMismatch>> {
         self.require_quota_accounting()?;
         let crypto = self.inner.crypto.as_deref();
-        let Ok(lock) = self.begin() else {
+        let Ok(lock) = self.begin_long() else {
             // Read-only: nothing changes, and what could not be applied is only in the overlay.
             return self.with_view(|v| mismatches(v, crypto));
         };

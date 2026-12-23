@@ -800,7 +800,7 @@ fn a_precondition_violation_fails_the_dataset_and_reopen_refuses() {
         rdev: None,
     };
     {
-        let lock = v.lock_mutation().unwrap();
+        let lock = v.begin().unwrap();
         v.log(
             &lock,
             Record::Write(Write {
@@ -1510,4 +1510,81 @@ fn root_owner_and_mode_apply_only_on_initial_creation() {
         ..manual_options()
     };
     assert_eq!(s.open(bad).unwrap_err().kind(), ErrorKind::InvalidConfig);
+}
+
+#[test]
+fn work_on_a_disk_that_does_not_answer_can_be_seen() {
+    let s = Stack::new();
+    let v = s.open(manual_options()).unwrap();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap();
+    v.write(&root(), f.ino, 0, b"x", Durability::LocalDurable)
+        .unwrap();
+    assert_eq!(v.disk_work(), [None; 3]);
+    // `also` runs around the work that hangs.
+    let hangs = |which: usize, also: Option<usize>| {
+        while v.disk_work()[which].is_none() {
+            std::thread::yield_now();
+        }
+        // An earlier part may have to end first; then the count stands still.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let stuck = v.disk_work();
+        for (n, work) in stuck.iter().enumerate() {
+            let runs = n == which || Some(n) == also;
+            assert_eq!(work.is_some(), runs, "{stuck:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(v.disk_work(), stuck);
+    };
+    std::thread::scope(|threads| {
+        let disk = s.data.hang().unwrap();
+        let work = threads.spawn(|| v.checkpoint());
+        hangs(0, None);
+        drop(disk);
+        work.join().unwrap().unwrap();
+
+        let disk = s.dir.hang().unwrap();
+        let work = threads.spawn(|| v.create(&root(), ROOT, b"g", 0o644));
+        hangs(2, Some(1));
+        drop(disk);
+        work.join().unwrap().unwrap();
+
+        // The disk hangs before anything of the change is in the journal.
+        let last = v.last_lsn();
+        {
+            // The next new file needs a new block of ids, which looks at the data files.
+            let mut ids = v.inner.mutation.lock().unwrap();
+            ids.next = ids.limit;
+        }
+        let disk = s.data.hang().unwrap();
+        let work = threads.spawn(|| v.create(&root(), ROOT, b"h", 0o644));
+        hangs(1, None);
+        assert_eq!(v.last_lsn(), last);
+        drop(disk);
+        work.join().unwrap().unwrap();
+    });
+    assert_eq!(v.disk_work(), [None; 3]);
+}
+
+/// One step may remove a thousand files. Each of them shows that the disk answers.
+#[test]
+fn a_long_step_shows_progress() {
+    let s = Stack::new();
+    let v = s.open(manual_options()).unwrap();
+    for n in 0..50 {
+        v.create(&root(), ROOT, format!("f{n}").as_bytes(), 0o644)
+            .unwrap();
+    }
+    v.checkpoint().unwrap();
+    for n in 0..50 {
+        v.unlink(&root(), ROOT, format!("f{n}").as_bytes()).unwrap();
+    }
+    let done = || {
+        v.inner
+            .applying
+            .done
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = done();
+    v.checkpoint().unwrap();
+    assert!(done() >= before + 50);
 }

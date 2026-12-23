@@ -215,7 +215,7 @@ where
     /// Logs the restore and carries it out.
     fn run_restore(&mut self, report: &RestoreReport) -> Result<()> {
         {
-            let lock = self.begin()?;
+            let lock = self.begin_long()?;
             self.sync()?;
             self.run_checkpoint(true)?;
             self.log(
