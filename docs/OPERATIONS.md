@@ -270,7 +270,7 @@ To repair it:
    stays closed after the restart. If that is the dataset to repair, the server still uses its directories: once you
    have saved what is new, stop the service here as well.
 2. **Do not delete or move single files** in the journal, metadata or data directories. They belong together (the only
-   exception is `nfs-handle-keys`, section 7).
+   exceptions are `nfs-handle-keys`, section 7, and `durable-mark`, see "The journal ends too early" below).
 3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
    not, mount it and go on with step 5.
    If a disk had write errors and works again, check its file system before it is mounted again, or let the start of the
@@ -303,6 +303,31 @@ metadata was lost or directories of different dates were mixed, compare importan
 "Not a redb database: magic number mismatch" on a dataset that never started before means that its very first start
 was interrupted, in a version older than this guide. Nothing was stored yet: start empty as described next. On any
 other dataset the metadata file is damaged, and step 4 applies.
+
+**The journal ends too early.** "journal ends at LSN 41 but LSN 45 was durable" means that the server had confirmed changes that
+the journal no longer holds: the disk lost or damaged them. Here they are the last ones before the stop, in the example up to
+four changes. The refused start did not alter the journal or the data. First do steps 1 to 3 above, because the disk may be
+failing. Then restore a backup (step 4), or try to go on without the lost changes.
+
+Going on without them works when they were, for example, new folders, new names or new permissions. **It usually does not work when
+they created a file or made one longer:** the data directory then holds something that the journal does not explain, and the
+start is refused again. That second start has already cut the damaged end off the journal, so it cannot be undone without a copy.
+Try it only if the message names `docs/OPERATIONS.md`, and make the copy first. For a dataset `photos`, with room for a full copy
+in `/mnt/copy`:
+
+```sh
+sudo systemctl stop nerofs
+# The copy first; if any part of it fails, nothing after it runs.
+sudo cp -a /var/lib/nerofs/journal/photos /mnt/copy/photos-journal &&
+sudo cp -a /var/lib/nerofs/metadata/photos /mnt/copy/photos-metadata &&
+sudo cp -a /var/lib/nerofs/data/photos /mnt/copy/photos-data &&
+sudo mv /var/lib/nerofs/journal/photos/durable-mark /mnt/copy/photos-durable-mark &&
+sudo systemctl start nerofs
+```
+
+If the dataset opens, the log says "journal recovery cut bytes". Files written in the last minute before the stop may be missing or
+incomplete: check them. If it stays closed, restore a backup (step 4) and keep the copy: the files in its data directory
+may still be whole.
 
 To start empty on purpose, stop the service, move all three directories away together, and start it again; it
 creates new ones. With separate disks, move the dataset directory of each (`.../journal/main` and so on), never the

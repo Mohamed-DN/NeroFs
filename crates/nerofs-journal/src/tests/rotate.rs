@@ -13,7 +13,6 @@ use nerofs_core::id::Lsn;
 use nerofs_core::rand::{Rng, SeededRng};
 
 use super::{DATASET, kind, open_sim, payload, small};
-use crate::dir::JournalDir;
 use crate::group::GroupCommit;
 use crate::journal::{Journal, segment_name};
 use crate::scrub::ScrubOutcome;
@@ -47,7 +46,7 @@ fn rotate_makes_records_durable_and_the_whole_log_retirable() {
     assert_eq!(j.durable_lsn(), Lsn::new(30));
     let segments = j.segment_count();
     assert_eq!(j.retire_before(Lsn::new(31)).unwrap(), segments - 1);
-    assert_eq!(dir.list().unwrap(), vec![segment_name(Lsn::new(31))]);
+    assert_eq!(super::segment_names(&dir), vec![segment_name(Lsn::new(31))]);
     assert_eq!((j.first_lsn(), j.last_lsn()), (Lsn::new(31), Lsn::new(30)));
     assert_eq!(j.scrub().unwrap().outcome(), ScrubOutcome::Clean);
     drop(j);
@@ -82,7 +81,7 @@ fn a_damaged_lone_empty_segment_is_refused_and_kept() {
     for known in [Lsn::ZERO, Lsn::new(30)] {
         let e = Journal::open(dir.clone(), DATASET, small(), known).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
-        assert_eq!(dir.list().unwrap(), vec![name.clone()]);
+        assert_eq!(super::segment_names(&dir), vec![name.clone()]);
     }
 }
 
