@@ -21,12 +21,14 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::FsDir;
 use nerofs_metadata::engine::{Commit, MetaScrubOutcome, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::redb_engine::{self, RedbBackend, RedbOptions};
-use nerofs_metadata::schema::{decode_limit, encode_limit, epoch_key};
+use nerofs_metadata::schema::{decode_limit, encode_limit, epoch_key, inode_key};
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::GcPolicy;
 use nerofs_storage::object::tier::{FsPackBackend, LocalTier};
 
 use super::object::make_crypto;
+use super::sim_keys::SimKeys;
+use super::wp25d_domains::admin;
 use super::{
     DATASET, State, clock, dyn_clock, env_count, id, manual_options, model_state, root, run_vfs,
     vfs_state,
@@ -34,7 +36,7 @@ use super::{
 use crate::crypto::DatasetCrypto;
 use crate::data_object::ObjectData;
 use crate::model::{self, Call, Model, Op, Outcome};
-use crate::vfs::{FailureCause, Vfs, VfsOptions};
+use crate::vfs::{EraseOptions, FailureCause, Vfs, VfsOptions};
 
 type Engine = nerofs_metadata::batch::BatchEngine<RedbBackend>;
 type DiskVfs = Vfs<Engine, FsDir, ObjectData<FsPackBackend>>;
@@ -62,6 +64,15 @@ fn open_engine(dir: &Path, cache_bytes: usize) -> Result<Arc<Engine>> {
 }
 
 fn open_on(dir: &Path, crypto: &Crypto, engine: Arc<Engine>) -> Result<DiskVfs> {
+    open_with(dir, crypto, engine, manual_options())
+}
+
+fn open_with(
+    dir: &Path,
+    crypto: &Crypto,
+    engine: Arc<Engine>,
+    options: VfsOptions,
+) -> Result<DiskVfs> {
     let tier = LocalTier::open(
         FsPackBackend::open(dir.join("p"))?,
         DATASET,
@@ -77,7 +88,7 @@ fn open_on(dir: &Path, crypto: &Crypto, engine: Arc<Engine>) -> Result<DiskVfs> 
     ));
     let options = VfsOptions {
         crypto: crypto.clone(),
-        ..manual_options()
+        ..options
     };
     let journal = FsDir::create(dir.join("j"))?;
     Vfs::open(engine, journal, data, DATASET, dyn_clock(&clock()), options)
@@ -263,6 +274,58 @@ fn a_purged_dataset_does_not_come_back() {
 }
 
 /// Metadata that went back to before INIT, without a journal: a new dataset must not be created.
+/// The record of a purge is in the journal, the removed rows only in the engine. Losing the newest
+/// commit must not bring them back once the purge is recorded.
+#[test]
+fn a_purge_survives_the_loss_of_the_newest_commit() {
+    let open = |dir: &Path, keys: &SimKeys| {
+        let crypto = Some(keys.crypto());
+        let options = VfsOptions {
+            key_store: Some(keys.handle()),
+            ..manual_options()
+        };
+        open_with(dir, &crypto, open_engine(dir, 16 << 20)?, options)
+    };
+    let rows_of = |v: &DiskVfs, files: &[InodeId]| {
+        let r = v.inner.engine.read().unwrap();
+        let of = |ino: &&InodeId| r.get(&inode_key(**ino)).unwrap().is_some();
+        files.iter().filter(of).count()
+    };
+    for more in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = SimKeys::new(0x71);
+        let v = open(dir.path(), &keys).unwrap();
+        let mkdir = |name: &[u8]| v.mkdir(&root(), InodeId::ROOT, name, 0o755).unwrap().ino;
+        let secret = mkdir(b"secret");
+        let domain = v.set_directory_domain(&admin(), secret).unwrap();
+        let mut files = vec![secret];
+        for i in 0..3 {
+            let name = format!("f{i}");
+            let file = v.create(&root(), secret, name.as_bytes(), 0o644);
+            files.push(file.unwrap().ino);
+        }
+        v.checkpoint().unwrap();
+        let options = EraseOptions {
+            delay: std::time::Duration::ZERO,
+        };
+        v.request_erase(&admin(), domain, options).unwrap();
+        assert!(v.advance_erases().unwrap().failed.is_empty());
+        assert_ne!(v.list_erases().unwrap()[0].purged_at_ns, 0);
+        assert_eq!(rows_of(&v, &files), 0);
+        if more {
+            mkdir(b"later");
+            v.checkpoint().unwrap();
+        }
+
+        let lost = tempfile::tempdir().unwrap();
+        copy_dataset(dir.path(), lost.path());
+        lose_newest_commit(lost.path());
+        keys.restart();
+        let v = open(lost.path(), &keys).unwrap();
+        assert_eq!(rows_of(&v, &files), 0, "more={more}");
+    }
+}
+
 #[test]
 fn a_rollback_to_an_empty_engine_without_a_journal_is_refused() {
     let dir = tempfile::tempdir().unwrap();

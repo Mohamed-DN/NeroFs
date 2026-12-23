@@ -2144,10 +2144,56 @@ fn erased_files_are_no_damage_of_a_snapshot() {
     }
 }
 
+/// The remote store answers wrongly while the row is rebuilt and rightly afterwards. The intact object
+/// must stay: it may be the only copy.
+#[test]
+fn a_catalog_row_repair_never_deletes_an_object_in_use() {
+    for only_copy in [false, true] {
+        let ctx = format!("only copy: {only_copy}");
+        let mut env = Env::new(false, true);
+        let mut v = env.open().unwrap();
+        let (_, pack) = env.add(&v, "victim", 9000);
+        env.add(&v, "other", 9000);
+        v.drain_remote().unwrap();
+        if only_copy {
+            drop(v);
+            env.packs.delete_pack_raw(pack).unwrap();
+            v = env.open().unwrap();
+        }
+        let key = nerofs_metadata::schema::remote_pack_key(pack);
+        env.edit_rows(PREFIX_REMOTE_PACK, |k, mut row| {
+            if k == key {
+                row.truncate(row.len() - 3);
+            }
+            Some(row)
+        });
+        env.scrub(&v, ScrubTarget::Manifests);
+        let sim = env.remote.clone().unwrap();
+        for _ in 0..2 {
+            sim.queue_get_fault(RemoteFault::CorruptGetByte {
+                offset: FIRST_CHUNK,
+                xor: 4,
+            })
+            .unwrap();
+        }
+        let first = repair(&v);
+        assert_eq!((first.repaired, first.unrepairable), (0, 0), "{ctx}");
+        assert!(sim.get_object(&remote_object_key(DATASET, pack)).is_ok());
+        env.check_files(&v, &ctx);
+
+        env.clock.advance(Duration::from_secs(24 * 3600));
+        assert_eq!(repair(&v).repaired, 1, "{ctx}");
+        for target in [ScrubTarget::Manifests, ScrubTarget::RemoteDeep] {
+            assert_eq!(env.scrub(&v, target).outcome, ScrubOutcome::Clean, "{ctx}");
+        }
+        env.check_files(&v, &ctx);
+    }
+}
+
 /// Damaged and lost manifests of an erased domain go with its purge, and garbage collection goes on.
 #[test]
 fn a_purge_ends_the_damage_of_erased_files() {
-    for reopened in [false, true] {
+    for (while_running, reopened) in [(false, false), (false, true), (true, false)] {
         let mut env = Env::new(true, false);
         env.keys = Some(SimKeys::new(0x33));
         let mut v = env.open().unwrap();
@@ -2157,12 +2203,17 @@ fn a_purge_ends_the_damage_of_erased_files() {
         let lost = put_file(&v, dir, b"lost", &[7; 9000]);
         let damaged = put_file(&v, dir, b"damaged", &[8; 9000]);
         flush(&v);
-        drop(v);
         env.edit_rows(PREFIX_MANIFEST, |k, row| {
             (k != manifest_key(lost, 0)).then_some(row)
         });
         env.damage_row(&manifest_key(damaged, 0));
-        v = env.open().unwrap();
+        if while_running {
+            let report = env.scrub(&v, ScrubTarget::Manifests);
+            assert_eq!(report.outcome, ScrubOutcome::Damaged);
+        } else {
+            drop(v);
+            v = env.open().unwrap();
+        }
         assert_eq!(kind(v.run_gc(&eager())), ErrorKind::Corrupt);
         let options = EraseOptions {
             delay: Duration::ZERO,

@@ -1416,7 +1416,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             st.manifest_updates.remove(id);
             // Its rows are gone for good, so it no longer keeps garbage collection from its work.
             st.unreadable.manifests.remove(id);
+            st.unreadable.stored_manifests.remove(id);
         }
+        self.publish_unreadable(&st);
         Ok(())
     }
 

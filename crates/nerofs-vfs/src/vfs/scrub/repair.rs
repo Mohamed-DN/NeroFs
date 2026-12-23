@@ -505,9 +505,11 @@ where
                     Some(b) => b.catalog().get_pack(pack_id)?.is_some(),
                     None => false,
                 };
+                let mut members = None;
                 if listed {
+                    members = Some(data.pack_addresses(pack_id, true)?);
                     match self.repair_remote(data, pack_id)? {
-                        // Nothing in it is live, so its row can go like that of an unknown pack.
+                        // Intact after all, or nothing in it is live: told apart below.
                         Verdict::Gone => {}
                         done => {
                             if matches!(done, Verdict::Repaired(..)) {
@@ -521,7 +523,17 @@ where
                 self.sync()?;
                 self.run_checkpoint(true)?;
                 self.finish_snapshot_cleanup()?;
-                if !self.all_located(data)? {
+                if let Some(members) = members {
+                    // The catalog in memory still lists this pack, so it must not vouch for itself.
+                    let (live, unknown) = self.references(data, None)?;
+                    if unknown.is_some() {
+                        return Ok(Verdict::Unrepairable);
+                    }
+                    if !members.is_disjoint(&live) {
+                        // The object is good now and was not when its row was rebuilt: try that again.
+                        return Ok(Verdict::Deferred(ErrorKind::Io));
+                    }
+                } else if !self.all_located(data)? {
                     return Ok(Verdict::Unrepairable);
                 }
                 // Nothing needs the pack, so its row and object can go.
