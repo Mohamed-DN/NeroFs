@@ -461,6 +461,30 @@ where
         self.take_due_steps(&mut retry)
     }
 
+    /// Refuses as long as an erase can still get further. With the dataset would go the record of what is
+    /// left to do for it, and the wrapping key of the erased data would stay alive somewhere.
+    pub(super) fn require_final_receipts(&self) -> Result<()> {
+        for job in self.list_erases()? {
+            let receipt = self.erase_receipt(job.id)?;
+            let open = |gap: &&EraseGap| {
+                !matches!(
+                    gap,
+                    EraseGap::Cancelled
+                        | EraseGap::HolderCannotConfirm
+                        | EraseGap::NotPurged
+                        | EraseGap::KeyStoreNotCopied
+                )
+            };
+            if let Some(gap) = receipt.gaps.iter().find(open) {
+                return Err(Error::new(
+                    ErrorKind::NotPermitted,
+                    format!("the erase {} has not ended: {gap}", job.id),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// What is proven about the erase `id` now.
     ///
     /// # Errors

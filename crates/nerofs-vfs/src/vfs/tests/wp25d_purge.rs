@@ -1,0 +1,499 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! WP-2.5d tests: the purge of erased domains, live and in snapshots, and what has to work after it
+//! (brief §5.3, §5.4).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use nerofs_core::ErrorKind;
+use nerofs_core::durability::Durability;
+use nerofs_core::id::{DomainId, InodeId};
+use nerofs_core::rand::SeededRng;
+use nerofs_core::time::Timestamp;
+use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::erase::EraseState;
+use nerofs_metadata::schema::{DomainState, InodeRecord, SemanticProfile, inode_key, snapshot_key};
+use nerofs_metadata::snapshot::{
+    HoldMode, PREFIX_PRESERVED, SnapshotRecord, decode_preserved, parse_preserved_key,
+    protected_inode,
+};
+use nerofs_storage::object::gc::GcPolicy;
+
+use super::object::ObjVfs;
+use super::sim_keys::{DEFAULT, Holder};
+use super::wp25d::pack_keys;
+use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file, root};
+use super::wp25d_erase::{busy_history, open_handle, seal, state_of};
+use crate::vfs::overlay::{open_value, seal_value};
+use crate::vfs::{EraseGap, EraseOptions, SnapshotState};
+
+const ROOT: InodeId = InodeId::ROOT;
+
+/// Collects at once, and rewrites every pack with something dead in it.
+fn gc_everything() -> GcPolicy {
+    GcPolicy {
+        grace_period: Duration::ZERO,
+        compaction_dead_ratio_pct: 0,
+        ..GcPolicy::default()
+    }
+}
+
+/// Every stored row that belongs to an inode, live (epoch 0) or preserved in an epoch.
+fn inode_rows(s: &Setup) -> BTreeMap<(u64, Vec<u8>), Option<Vec<u8>>> {
+    let r = s.s.engine.read().unwrap();
+    let all = r
+        .range(
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            usize::MAX,
+        )
+        .unwrap();
+    all.into_iter()
+        .filter_map(|(key, raw)| {
+            if key.first() == Some(&PREFIX_PRESERVED) {
+                let (epoch, original) = parse_preserved_key(&key).unwrap();
+                let value = decode_preserved(&raw).unwrap().map(<[u8]>::to_vec);
+                Some(((epoch, original.to_vec()), value))
+            } else {
+                protected_inode(&key).map(|_| ((0, key), Some(raw)))
+            }
+        })
+        .collect()
+}
+
+fn ino_of(key: &[u8]) -> InodeId {
+    protected_inode(key).and_then(InodeId::new).unwrap()
+}
+
+/// The domain that each stored inode row names, by epoch and inode.
+fn domains_of(s: &Setup) -> BTreeMap<(u64, InodeId), DomainId> {
+    let crypto = s.keys.crypto();
+    let mut out = BTreeMap::new();
+    for ((epoch, key), value) in inode_rows(s) {
+        let ino = ino_of(&key);
+        if let (true, Some(raw)) = (key == inode_key(ino), value) {
+            let plain = open_value(Some(&crypto), &key, raw).unwrap();
+            let domain = InodeRecord::decode(&plain).unwrap().domain_id;
+            out.insert((epoch, ino), domain);
+        }
+    }
+    out
+}
+
+/// What the owner sees of the dataset, live or through a snapshot, from `dir` down.
+fn listing<F, G>(dir: InodeId, readdir: &F, content: &G) -> Vec<(Vec<u8>, InodeId, Vec<u8>)>
+where
+    F: Fn(InodeId) -> Vec<(Vec<u8>, InodeId, bool)>,
+    G: Fn(InodeId) -> Vec<u8>,
+{
+    let mut out = Vec::new();
+    for (name, ino, is_dir) in readdir(dir) {
+        if is_dir {
+            out.push((name, ino, Vec::new()));
+            out.extend(listing(ino, readdir, content));
+        } else {
+            out.push((name, ino, content(ino)));
+        }
+    }
+    out
+}
+
+type Listing = Vec<(Vec<u8>, InodeId, Vec<u8>)>;
+
+/// The live dataset and every snapshot, as the owner sees them.
+fn everything(v: &ObjVfs) -> Vec<Listing> {
+    let r = root();
+    let entries = |page: crate::vfs::DirPage| {
+        let is_dir = |e: &crate::vfs::DirEntry| e.file_type == crate::vfs::FileType::Directory;
+        let page = page.entries.into_iter();
+        page.map(|e| (e.name.clone(), e.ino, is_dir(&e))).collect()
+    };
+    let mut out = vec![listing(
+        ROOT,
+        &|dir| entries(v.readdir(&r, dir, 0, 0, 1000).unwrap()),
+        &|ino| v.read(&r, ino, 0, 100_000).unwrap_or_default(),
+    )];
+    for snap in v.list_snapshots().unwrap() {
+        if snap.state == SnapshotState::Live {
+            let view = v.snapshot_view(snap.snapshot_id).unwrap();
+            out.push(listing(
+                ROOT,
+                &|dir| entries(view.readdir(&r, dir, 0, 0, 1000).unwrap()),
+                &|ino| view.read(&r, ino, 0, 100_000).unwrap_or_default(),
+            ));
+        }
+    }
+    out
+}
+
+/// Nothing of `erased` is stored any more, in no row and in no chunk.
+fn assert_nothing_left(s: &Setup, v: &ObjVfs, erased: &[DomainId]) {
+    v.checkpoint().unwrap();
+    let domains = domains_of(s);
+    let left: Vec<_> = domains.iter().filter(|(_, d)| erased.contains(d)).collect();
+    assert!(left.is_empty(), "{left:?}");
+    let known: BTreeSet<InodeId> = domains.keys().map(|(_, ino)| *ino).collect();
+    for (epoch, key) in inode_rows(s).into_keys() {
+        let ino = ino_of(&key);
+        assert!(known.contains(&ino), "row {key:?} of epoch {epoch} is left");
+    }
+    v.run_gc(&gc_everything()).unwrap();
+    v.run_gc(&gc_everything()).unwrap();
+    let kept: Vec<_> = pack_keys(&s.s)
+        .into_iter()
+        .filter(|(d, _)| erased.contains(d))
+        .collect();
+    assert_eq!(kept, []);
+}
+
+/// The purge removes the erased tree from the dataset and from every snapshot, and touches nothing
+/// else: all other rows stay the same bytes. The space comes back, the usage is right again, and
+/// snapshots can be checked, taken and deleted.
+#[test]
+fn a_purge_removes_the_erased_tree_everywhere() {
+    for (snapshots, quotas, profile) in [
+        (0, true, SemanticProfile::Posix),
+        (1, false, SemanticProfile::Posix),
+        (4, true, SemanticProfile::Posix),
+        (4, true, SemanticProfile::Windows),
+    ] {
+        let mut s = Setup::new(0x25D_0500 + snapshots);
+        s.profile = profile;
+        s.window = Duration::ZERO;
+        let v = s.open();
+        if quotas {
+            v.set_quota_accounting(true).unwrap();
+        }
+        let r = root();
+        let public = mkdir(&v, ROOT, b"public");
+        let secret = mkdir(&v, ROOT, b"secret");
+        let shared = put_file(&v, public, b"shared", b"before");
+        // In the first of several snapshots the root of the domain is an ordinary directory.
+        let mut taken = Vec::new();
+        let mut snapshot = |v: &ObjVfs, at: u64| {
+            if at < snapshots {
+                let id = v.create_snapshot(&format!("s{at}")).unwrap().snapshot_id;
+                if at % 2 == 0 {
+                    v.seal_snapshot(id).unwrap();
+                }
+                taken.push(id);
+            }
+        };
+        if snapshots > 1 {
+            snapshot(&v, 0);
+        }
+        let domain = v.set_directory_domain(&admin(), secret).unwrap();
+        let held = put_file(&v, secret, b"held", &[3; 40_000]);
+        busy_history(&v, secret);
+        snapshot(&v, u64::from(snapshots > 1));
+        v.unlink(&r, secret, b"held").unwrap();
+        busy_history(&v, public);
+        let durable = Durability::LocalDurable;
+        v.write(&r, shared, 0, b"after!", durable).unwrap();
+        snapshot(&v, 2);
+        put_file(&v, secret, b"late", b"late secret");
+        v.unlink(&r, public, b"shared").unwrap();
+        snapshot(&v, 3);
+        assert_eq!(taken.len() as u64, snapshots);
+
+        let erased = seal(&v, domain).domains;
+        v.checkpoint().unwrap();
+        let mut before = inode_rows(&s);
+        let domains = domains_of(&s);
+        assert!(
+            snapshots == 0
+                || domains
+                    .keys()
+                    .any(|(epoch, ino)| *epoch > 0 && *ino == held)
+        );
+        let gone: BTreeSet<InodeId> = domains
+            .iter()
+            .filter(|(_, d)| erased.contains(d))
+            .map(|((_, ino), _)| *ino)
+            .collect();
+        assert!(gone.len() > 10, "{gone:?}");
+        let seen = everything(&v);
+        assert!(pack_keys(&s.s).iter().any(|(d, _)| erased.contains(d)));
+
+        let progress = v.advance_erases().unwrap();
+        assert_eq!((progress.failed.len(), progress.next_at_ns), (0, None));
+        let job = &progress.moved[0];
+        assert_eq!(job.state, EraseState::Destroyed);
+        assert!(job.purged_at_ns >= job.keys_deleted_at_ns && job.keys_deleted_at_ns > 0);
+        assert_eq!(state_of(&v, domain), DomainState::Purged);
+        v.checkpoint().unwrap();
+        let mut after = inode_rows(&s);
+        before.retain(|(_, key), _| !gone.contains(&ino_of(key)));
+        // Its rows in the plain view may have moved to another epoch; the view is compared below.
+        after.retain(|(_, key), _| ino_of(key) != secret);
+        assert_eq!(after, before);
+
+        let mut v = v;
+        for round in 0..2 {
+            assert_eq!(everything(&v), seen, "round {round}");
+            assert_eq!(v.erase_receipt(job.id).unwrap().gaps, []);
+            assert_nothing_left(&s, &v, &erased);
+            assert_eq!(everything(&v), seen, "round {round}");
+            if quotas {
+                assert_eq!(v.verify_quotas().unwrap(), []);
+            }
+            for id in &taken {
+                let report = v.verify_snapshot(*id, true).unwrap();
+                assert!(report.is_clean(), "snapshot {id}: {report:?}");
+            }
+            // Nothing is purged twice.
+            assert_eq!(v.advance_erases().unwrap().moved, []);
+            put_file(&v, ROOT, format!("n{round}").as_bytes(), b"new");
+            v.unlink(&r, ROOT, format!("n{round}").as_bytes()).unwrap();
+            v.close().unwrap();
+            v = s.open();
+        }
+        for id in &taken {
+            v.seal_snapshot(*id).unwrap();
+            assert!(v.verify_snapshot(*id, false).unwrap().is_clean());
+        }
+        if let Some(first) = taken.first().filter(|_| snapshots > 1) {
+            let view = v.snapshot_view(*first).unwrap();
+            assert_eq!(view.lookup(&r, ROOT, b"secret").unwrap().ino, secret);
+        }
+        let new = v.create_snapshot("new").unwrap().snapshot_id;
+        for id in taken.iter().chain([&new]) {
+            v.delete_snapshot(*id).unwrap();
+        }
+        v.finish_snapshot_cleanup().unwrap();
+        assert!(inode_rows(&s).keys().all(|(epoch, _)| *epoch == 0));
+        assert_eq!(everything(&v), seen[..1]);
+        v.close().unwrap();
+        s.open().close().unwrap();
+    }
+}
+
+/// The check of a snapshot accepts what an erase took, and still finds damage to the rest.
+#[test]
+fn a_purged_snapshot_is_still_checked() {
+    let mut s = Setup::new(0x25D_0510);
+    s.window = Duration::ZERO;
+    let v = s.open();
+    let dir = mkdir(&v, ROOT, b"d");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    put_file(&v, dir, b"f", b"secret");
+    let kept = put_file(&v, ROOT, b"kept", b"kept");
+    let snap = v.create_snapshot("s").unwrap().snapshot_id;
+    v.seal_snapshot(snap).unwrap();
+    seal(&v, domain);
+    v.advance_erases().unwrap();
+    v.checkpoint().unwrap();
+    let report = v.verify_snapshot(snap, true).unwrap();
+    assert!(report.is_clean(), "{report:?}");
+
+    let key = inode_key(kept);
+    let mut w = s.s.engine.write().unwrap();
+    let raw = w.get(&key).unwrap().unwrap();
+    let crypto = s.keys.crypto();
+    let mut inode = InodeRecord::decode(&open_value(Some(&crypto), &key, raw).unwrap()).unwrap();
+    inode.uid += 1;
+    let raw = seal_value(Some(&crypto), &key, inode.encode()).unwrap();
+    w.put(&key, &raw).unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+    let report = v.verify_snapshot(snap, true).unwrap();
+    assert_eq!(report.root_matches, Some(false));
+}
+
+/// A file that is open or was removed while open does not keep anything of the domain alive.
+#[test]
+fn a_purge_takes_open_files_too() {
+    let mut s = Setup::new(0x25D_0520);
+    s.window = Duration::ZERO;
+    let v = s.open();
+    v.set_quota_accounting(true).unwrap();
+    let dir = mkdir(&v, ROOT, b"d");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    let named = put_file(&v, dir, b"named", &[1; 9000]);
+    let unnamed = put_file(&v, dir, b"unnamed", &[2; 9000]);
+    let handles = [named, unnamed].map(|ino| open_handle(&v, ino).unwrap());
+    v.checkpoint().unwrap();
+    v.unlink(&root(), dir, b"unnamed").unwrap();
+    let erased = seal(&v, domain).domains;
+    v.advance_erases().unwrap();
+    assert_nothing_left(&s, &v, &erased);
+    assert_eq!(v.verify_quotas().unwrap(), []);
+    for handle in handles {
+        v.close_handle(handle).unwrap();
+    }
+    assert!(v.failures().is_empty());
+    v.close().unwrap();
+    s.open().close().unwrap();
+}
+
+/// A purge that fails is reported, tried again, and does not stop the rest of the erase. It needs no
+/// answer of the key holder either.
+#[test]
+fn a_purge_does_not_wait_for_the_key_holder() {
+    let mut s = Setup::new(0x25D_0530);
+    s.window = Duration::ZERO;
+    let v = s.open();
+    s.keys.set_holder(Holder::Down);
+    let dir = mkdir(&v, ROOT, b"d");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    put_file(&v, dir, b"f", b"secret");
+    let job = seal(&v, domain);
+    let progress = v.advance_erases().unwrap();
+    assert_eq!(progress.failed.len(), 1);
+    assert_eq!(progress.moved[0].state, EraseState::KeysDeleted);
+    assert_ne!(progress.moved[0].purged_at_ns, 0);
+    // The claim about the keys is not stronger for it.
+    assert_eq!(state_of(&v, domain), DomainState::KeysDeleted);
+    let gaps = v.erase_receipt(job.id).unwrap().gaps;
+    assert!(gaps.contains(&EraseGap::WrappingKeyInUse), "{gaps:?}");
+    assert_nothing_left(&s, &v, &job.domains);
+
+    s.keys.set_holder(Holder::Confirms);
+    v.close().unwrap();
+    let v = s.open();
+    v.confirm_live_key_store(&admin()).unwrap();
+    let progress = v.confirm_live_key_store(&admin()).unwrap();
+    assert_eq!(progress.failed, []);
+    assert_eq!(state_of(&v, domain), DomainState::Purged);
+    v.close().unwrap();
+}
+
+fn put_snapshot(s: &Setup, rec: &SnapshotRecord) {
+    let key = snapshot_key(rec.snapshot_id);
+    let raw = seal_value(Some(&s.keys.crypto()), &key, rec.encode().unwrap()).unwrap();
+    let mut w = s.s.engine.write().unwrap();
+    w.put(&key, &raw).unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+}
+
+/// A hold refuses the request, and one that is set later also the seal, which is then tried again.
+#[test]
+fn a_snapshot_with_a_hold_stops_an_erase() {
+    let s = Setup::new(0x25D_0540);
+    let v = s.open();
+    let dir = mkdir(&v, ROOT, b"d");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    let f = put_file(&v, dir, b"f", b"secret");
+    let free = v.create_snapshot("s").unwrap();
+    let now = EraseOptions {
+        delay: Duration::ZERO,
+    };
+    for hold_mode in [HoldMode::Governance, HoldMode::Compliance] {
+        let held = SnapshotRecord {
+            hold_mode,
+            hold_until: Some(Timestamp::from_unix_nanos(1)),
+            ..free.clone()
+        };
+        put_snapshot(&s, &held);
+        let refused = v.request_erase(&admin(), domain, now);
+        assert_eq!(kind(refused), ErrorKind::NotPermitted);
+
+        put_snapshot(&s, &free);
+        let id = v.request_erase(&admin(), domain, now).unwrap().id;
+        put_snapshot(&s, &held);
+        let progress = v.advance_erases().unwrap();
+        assert_eq!(progress.failed[0].kind, ErrorKind::NotPermitted);
+        assert!(progress.next_at_ns.is_some());
+        assert_eq!(v.read(&root(), f, 0, 9).unwrap(), b"secret");
+        v.cancel_erase(&admin(), id).unwrap();
+        put_snapshot(&s, &free);
+    }
+    v.request_erase(&admin(), domain, now).unwrap();
+    assert_eq!(v.advance_erases().unwrap().failed, []);
+    assert_eq!(kind(v.getattr(f)), ErrorKind::Stale);
+}
+
+/// A snapshot can be taken before the seal and once the keys are gone, but not in between.
+#[test]
+fn a_snapshot_waits_for_a_sealed_domain() {
+    let mut s = Setup::new(0x25D_0550);
+    s.window = Duration::ZERO;
+    let v = s.open();
+    let dir = mkdir(&v, ROOT, b"d");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    put_file(&v, dir, b"f", b"secret");
+    v.request_erase(&admin(), domain, EraseOptions::default())
+        .unwrap();
+    v.create_snapshot("requested").unwrap();
+    let id = v.list_erases().unwrap()[0].id;
+    v.cancel_erase(&admin(), id).unwrap();
+    let job = seal(&v, domain);
+    let refused = v.create_snapshot("sealed");
+    assert_eq!(kind(refused), ErrorKind::Unsupported);
+    v.advance_erases().unwrap();
+    v.create_snapshot("purged").unwrap();
+    assert_nothing_left(&s, &v, &job.domains);
+    v.close().unwrap();
+    s.open().close().unwrap();
+}
+
+/// The erase of a whole dataset leaves its rows to [`crate::vfs::Vfs::purge`], which waits for the final
+/// receipt of every erase.
+#[test]
+fn a_dataset_goes_only_with_its_final_receipts() {
+    for holder in [Holder::Confirms, Holder::CannotConfirm] {
+        let mut s = Setup::new(0x25D_0560);
+        s.window = Duration::ZERO;
+        let v = s.open();
+        let dir = mkdir(&v, ROOT, b"d");
+        let nested = v.set_directory_domain(&admin(), dir).unwrap();
+        put_file(&v, dir, b"f", b"secret");
+        let first = seal(&v, nested);
+        assert_eq!(kind(v.purge()), ErrorKind::NotPermitted);
+
+        let v = s.open();
+        s.keys.set_holder(Holder::Down);
+        let job = seal(&v, DEFAULT);
+        v.advance_erases().unwrap();
+        assert_eq!(kind(v.purge()), ErrorKind::NotPermitted);
+
+        s.keys.set_holder(holder);
+        let v = s.open();
+        v.confirm_live_key_store(&admin()).unwrap();
+        v.confirm_live_key_store(&admin()).unwrap();
+        // The nested domain is gone; what belongs to the dataset stays.
+        assert_nothing_left(&s, &v, &first.domains);
+        let receipt = v.erase_receipt(job.id).unwrap();
+        assert!(receipt.gaps.contains(&EraseGap::NotPurged));
+        assert!(domains_of(&s).values().any(|d| *d == DEFAULT));
+        v.close().unwrap();
+        let v = s.open();
+        let report = v.purge();
+        if holder == Holder::Confirms {
+            assert!(report.unwrap().metadata_keys_deleted > 0);
+        } else if let Err(e) = report {
+            // After a restart the holder has to be asked once more.
+            assert_eq!(e.kind(), ErrorKind::NotPermitted);
+            let v = s.open();
+            v.advance_erases().unwrap();
+            assert!(v.purge().unwrap().metadata_keys_deleted > 0);
+        }
+        assert_eq!(receipt.job.root, DEFAULT);
+    }
+}
+
+/// A crash at any time after the purge finds it done, or does it again.
+#[test]
+fn a_purge_survives_a_power_cut() {
+    for seed in 0..20 {
+        let mut s = Setup::new(0x25D_0570);
+        s.window = Duration::ZERO;
+        let v = s.open();
+        v.set_quota_accounting(true).unwrap();
+        let dir = mkdir(&v, ROOT, b"d");
+        let domain = v.set_directory_domain(&admin(), dir).unwrap();
+        busy_history(&v, dir);
+        v.create_snapshot("s").unwrap();
+        let job = seal(&v, domain);
+        v.advance_erases().unwrap();
+        drop(v);
+        s.s.crash(true, &mut SeededRng::new(seed));
+        let v = s.open();
+        assert_eq!(state_of(&v, domain), DomainState::Purged);
+        assert_nothing_left(&s, &v, &job.domains);
+        assert_eq!(v.verify_quotas().unwrap(), []);
+        v.close().unwrap();
+    }
+}

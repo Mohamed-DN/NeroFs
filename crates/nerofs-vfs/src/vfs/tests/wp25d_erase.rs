@@ -52,20 +52,20 @@ fn sorted<const N: usize>(mut domains: [DomainId; N]) -> [DomainId; N] {
     domains
 }
 
-fn open_handle(v: &ObjVfs, ino: InodeId) -> Result<OpenId> {
+pub(super) fn open_handle(v: &ObjVfs, ino: InodeId) -> Result<OpenId> {
     let owner = LockOwner::new(ProtocolKind::Smb, b"h".to_vec());
     v.open_handle(&root(), ino, owner, ShareAccess::READ, ShareMode::ALL)
 }
 
 /// Requests the erase of `domain` without delay and seals it.
-fn seal(v: &ObjVfs, domain: DomainId) -> EraseJob {
+pub(super) fn seal(v: &ObjVfs, domain: DomainId) -> EraseJob {
     let job = v.request_erase(&admin(), domain, now()).unwrap();
     let sealed = v.seal_erase(job.id).unwrap().unwrap();
     assert_eq!((sealed.id, sealed.state), (job.id, EraseState::Sealed));
     sealed
 }
 
-fn state_of(v: &ObjVfs, domain: DomainId) -> DomainState {
+pub(super) fn state_of(v: &ObjVfs, domain: DomainId) -> DomainState {
     let all = v.list_domains().unwrap();
     all.iter().find(|d| d.id == domain).unwrap().state
 }
@@ -790,7 +790,7 @@ fn an_outdated_key_context_loses_the_deleted_keys() {
 }
 
 /// Every kind of record that touches something inside `dir`, whose directories start with one entry.
-fn busy_history(v: &ObjVfs, dir: InodeId) {
+pub(super) fn busy_history(v: &ObjVfs, dir: InodeId) {
     let r = root();
     let durable = Durability::LocalDurable;
     let flags = SetXattrFlags::default();
@@ -1596,9 +1596,6 @@ fn a_snapshot_does_not_show_a_sealed_domain() {
             let want = [(b"a public one".to_vec(), public), (b"g".to_vec(), g)];
             assert_eq!(names, want, "{when}");
             assert_eq!(view.read(&r, g, 0, 99).unwrap(), b"for all", "{when}");
-            // Neither can start or end while the rows of the domain are still there.
-            let refused = v.create_snapshot("late").map(drop);
-            assert_eq!(kind(refused), ErrorKind::Unsupported, "{when}");
             let report = v.verify_snapshot(snap, true).unwrap();
             assert!(report.is_clean(), "{when}: {report:?}");
             v.snapshot_space().unwrap();

@@ -194,7 +194,7 @@ fn an_old_copy_of_everything_does_not_open_erased_data() {
     assert_eq!((progress.failed.len(), progress.next_at_ns), (0, None));
     let receipt = v.erase_receipt(id).unwrap();
     assert_eq!(receipt.job.state, EraseState::Destroyed);
-    assert_eq!(receipt.gaps, [EraseGap::NotPurged]);
+    assert_eq!(receipt.gaps, []);
     assert!(!receipt.job.holder_kind.is_empty());
     let refused = site.open("copy", true).map(drop).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::NotFound, "{refused}");
@@ -320,7 +320,7 @@ fn erase_key_holder_destroy_confirmed() {
     assert_eq!(v.advance_erases().unwrap().failed, []);
     let receipt = v.erase_receipt(id).unwrap();
     assert_eq!(receipt.job.state, EraseState::Destroyed);
-    assert_eq!(receipt.gaps, [EraseGap::NotPurged]);
+    assert_eq!(receipt.gaps, []);
     assert_eq!(receipt.job.holder_kind, "openbao-transit");
     assert_eq!(stored(1), []);
     assert_eq!(read(&v, &[b"open"]).unwrap(), b"public");

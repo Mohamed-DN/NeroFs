@@ -293,7 +293,7 @@ fn finish(m: &Matrix, v: &CrashVfs, t: &Tree) {
         check(m, v, t);
         id = v.list_erases().unwrap()[0].id;
         let gaps = v.erase_receipt(id).unwrap().gaps;
-        if gaps == [EraseGap::NotPurged] {
+        if gaps.is_empty() {
             break;
         }
         if gaps
@@ -303,7 +303,7 @@ fn finish(m: &Matrix, v: &CrashVfs, t: &Tree) {
             v.confirm_live_key_store(&admin()).unwrap();
         }
     }
-    assert_eq!(v.erase_receipt(id).unwrap().gaps, [EraseGap::NotPurged]);
+    assert_eq!(v.erase_receipt(id).unwrap().gaps, []);
     assert_eq!(check(m, v, t), Some(EraseState::Destroyed));
     let progress = v.advance_erases().unwrap();
     assert!(progress.moved.is_empty() && progress.failed.is_empty());
