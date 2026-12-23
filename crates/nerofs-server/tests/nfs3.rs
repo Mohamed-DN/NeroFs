@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use nerofs_core::config::Config;
+use nerofs_core::durability::Durability;
 use nerofs_core::id::InodeId;
 use nerofs_core::principal::Principal;
 use nerofs_nfs::record::frame;
@@ -2095,4 +2096,145 @@ async fn journal_sync_failure_returns_rofs_and_keeps_reads_serving() {
     drop(stream);
     let _ = task.await;
     drop(vfs);
+}
+
+/// COMMIT after the file was taken away from its writer: refusing it would make the client throw away
+/// data that it wrote legally.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_can_commit_after_the_file_changed_owner_and_mode() {
+    let (_dir, config) = tempconfig();
+    let running = start(&config).await;
+    let mut c = lan(&running, 1000).await;
+    let root = c.mount("proj").await;
+    let file = c.create(&root, "file", 0o644).await.1.unwrap();
+    assert_eq!(c.write(&file, 0, UNSTABLE, b"x").await.0, OK);
+    let vfs = running.stack.dataset("tank").unwrap().vfs().clone();
+    let admin = Principal::root();
+    let proj = vfs.lookup(&admin, InodeId::ROOT, b"proj").unwrap().ino;
+    let ino = vfs.lookup(&admin, proj, b"file").unwrap().ino;
+    let taken = nerofs_vfs::SetAttr {
+        uid: Some(0),
+        gid: Some(0),
+        mode: Some(0o600),
+        ..nerofs_vfs::SetAttr::default()
+    };
+    vfs.setattr(&admin, ino, taken).unwrap();
+    // The change was synced, and with it the write; this one is not.
+    vfs.write(&admin, ino, 1, b"y", Durability::Volatile)
+        .unwrap();
+    let written = vfs.last_lsn();
+    assert!(vfs.durable_lsn() < written);
+
+    assert_eq!(c.write(&file, 2, UNSTABLE, b"z").await.0, ACCES);
+    let mut w = XdrWriter::new();
+    w.opaque(&file).u64(0).u32(0);
+    assert_eq!(c.nfs(COMMIT, &finish(w)).await.0, OK);
+    assert!(vfs.durable_lsn() >= written);
+    drop((vfs, c));
+    running.stop().await;
+}
+
+/// What `docs/CONFIGURATION.md` tells administrators, until there is a subtree check (B-P3-03).
+#[tokio::test(flavor = "multi_thread")]
+async fn handles_keep_working_after_a_move_out_of_the_export() {
+    let (_dir, config) = tempconfig();
+    let running = start(&config).await;
+    let mut c = lan(&running, 1000).await;
+    let root = c.mount("proj").await;
+    let sub = c.mkdir(&root, "sub", 0o755).await.1.unwrap();
+    let file = c.create(&sub, "file", 0o644).await.1.unwrap();
+    let vfs = running.stack.dataset("tank").unwrap().vfs().clone();
+    let admin = Principal::root();
+    let ino = |name: &[u8]| vfs.lookup(&admin, InodeId::ROOT, name).unwrap().ino;
+    let (proj, other) = (ino(b"proj"), ino(b"other"));
+    // Nobody but root may enter the new place.
+    let closed = vfs.mkdir(&admin, other, b"closed", 0o700).unwrap().ino;
+    let moved = vfs.lookup(&admin, proj, b"sub").unwrap().ino;
+    vfs.rename(&admin, proj, b"sub", closed, b"sub").unwrap();
+    // Added after the move: the client never had a handle for it.
+    vfs.create(&admin, moved, b"later", 0o644).unwrap();
+
+    assert_eq!(c.write(&file, 0, FILE_SYNC, b"still").await.0, OK);
+    assert_eq!(c.read(&file, 0, 10).await.1, b"still");
+    assert_eq!(c.lookup(&sub, "later").await.0, OK);
+    assert_eq!(c.create(&sub, "new", 0o644).await.0, OK);
+    // A client that comes by name is kept out.
+    let other_root = c.mount("other").await;
+    let closed_fh = c.lookup(&other_root, "closed").await.1.unwrap();
+    assert_eq!(c.lookup(&closed_fh, "sub").await.0, ACCES);
+    drop((vfs, c));
+    running.stop().await;
+}
+
+/// The same as `a_hung_dataset_does_not_stop_the_same_client_on_a_healthy_one` in
+/// `nerofs-nfs/tests/wire.rs`, on a real file system that stops answering. Needs root:
+/// `NEROFS_FREEZE_DISK` is the mount point of a file system of its own that may be frozen (fsfreeze).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root and a file system to freeze"]
+async fn a_frozen_disk_of_one_dataset_does_not_stop_the_other_dataset() {
+    let disk = std::path::PathBuf::from(std::env::var("NEROFS_FREEZE_DISK").unwrap());
+    let freeze = |flag: &str| {
+        let s = std::process::Command::new("fsfreeze")
+            .arg(flag)
+            .arg(&disk)
+            .status();
+        assert!(s.unwrap().success());
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let on_disk = tempfile::tempdir_in(&disk).unwrap();
+    let mut text = config_text(dir.path());
+    for d in ["j", "m", "d"] {
+        text = text.replace(
+            &format!("\"{}/{d}\"", dir.path().display()),
+            &format!("\"{}/{d}\"", on_disk.path().display()),
+        );
+    }
+    let config = Config::from_toml_bytes(text.as_bytes()).unwrap();
+    let running = start(&config).await;
+    let mut c = lan(&running, 1000).await;
+    let tank = c.mount("proj").await;
+    let two = c.mount("two").await;
+    let file = c.create(&tank, "f", 0o644).await.1.unwrap();
+    assert_eq!(c.getattr(&two).await.0, OK);
+
+    freeze("-f");
+    let mut results = Vec::new();
+    for calls in [8u32, 16] {
+        let mut busy = lan(&running, 1000).await;
+        for xid in 0..calls {
+            let mut w = XdrWriter::new();
+            w.opaque(&file).u64(0).u32(1).u32(UNSTABLE).opaque(b"x");
+            let r = encode_call(5000 + xid, NFS, 3, WRITE, (1, &busy.cred), &finish(w));
+            busy.stream.write_all(&frame(&r).unwrap()).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // Sixteen take every slot of the connection until half of them are refused, after 5 s.
+        let wait = std::time::Duration::from_secs(9);
+        let mut w = XdrWriter::new();
+        w.opaque(&two);
+        let ask = encode_call(9999, NFS, 3, GETATTR, (1, &busy.cred), &finish(w));
+        busy.stream.write_all(&frame(&ask).unwrap()).await.unwrap();
+        // The refused writes are answered before it.
+        let mut refused = 0;
+        let answer = async {
+            loop {
+                let mut mark = [0u8; 4];
+                busy.stream.read_exact(&mut mark).await?;
+                let mut body = vec![0u8; (u32::from_be_bytes(mark) & 0x7fff_ffff) as usize];
+                busy.stream.read_exact(&mut body).await?;
+                if body[..4] == 9999u32.to_be_bytes() {
+                    break std::io::Result::Ok(());
+                }
+                refused += u32::from(body[24..28] == 10008u32.to_be_bytes());
+            }
+        };
+        let answered = matches!(tokio::time::timeout(wait, answer).await, Ok(Ok(())));
+        results.push((calls, answered, refused));
+    }
+    freeze("-u");
+    // Writes sent to the frozen dataset, whether the other one answered, writes refused by then.
+    eprintln!("{results:?}");
+    assert!(matches!(results[..], [(8, true, 0), (16, true, 1..=8)]));
+    drop(c);
+    running.stop().await;
 }

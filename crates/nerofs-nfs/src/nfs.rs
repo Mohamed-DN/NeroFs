@@ -114,12 +114,14 @@ macro_rules! args {
     };
 }
 
-/// Runs a closure on the blocking gate with the connection's share; a failed gate is
-/// `SYSTEM_ERR`.
+/// Runs a closure on the blocking gate with the connection's share of the dataset. A dataset that is
+/// full of calls that do not end is `Busy`, a failed gate is `SYSTEM_ERR`. At most one per procedure:
+/// `Busy` promises that nothing was done.
 macro_rules! blocking {
     ($self:expr, $req:expr, $f:expr) => {
-        match $self.gate.run_for(&$req.ctx.conn, $f).await {
+        match $self.gate.run_for(&$req.ctx.conn, &$req.ds, $f).await {
             Ok(v) => v,
+            Err(e) if e.kind() == ErrorKind::Unavailable => return ProcOutcome::Busy,
             Err(_) => return ProcOutcome::SystemErr,
         }
     };
@@ -356,6 +358,11 @@ impl NfsProgram {
             fsid: fsid_of(handle.dataset),
         };
         let out = self.execute(&req, procedure, r).await;
+        if out == ProcOutcome::Busy {
+            // Not executed, so not remembered either: the ticket is dropped and the client's next
+            // try, with the same transaction id or a new one, is a first try.
+            return fail_body(procedure, stat::JUKEBOX);
+        }
         if let (Some(ticket), ProcOutcome::Results(reply)) = (ticket, &out) {
             ticket.finish(reply);
         }
@@ -1050,6 +1057,10 @@ impl NfsProgram {
         done(w)
     }
 
+    /// COMMIT asks for no permission on the file, on purpose. RFC 1813 lists no `ACCES` for it, and a
+    /// client that wrote legally must be able to commit after the file changed owner or mode: a
+    /// refusal would make it drop data it still holds. The price is that whoever has a handle can
+    /// have the dataset synced, which changes no data.
     async fn commit(&self, req: &Req<'_>, mut r: XdrReader<'_>) -> ProcOutcome {
         let _offset = args!(r.u64());
         let _count = args!(r.u32());
@@ -1306,7 +1317,7 @@ fn read_dir(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use nerofs_core::durability::Durability;
@@ -1383,7 +1394,7 @@ mod tests {
         b
     }
 
-    struct StubDs(DatasetId);
+    pub(crate) struct StubDs(pub(crate) DatasetId);
     impl Dataset for StubDs {
         fn id(&self) -> DatasetId {
             self.0

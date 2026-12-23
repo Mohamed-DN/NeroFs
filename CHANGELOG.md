@@ -483,3 +483,15 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     backup show damage, not who made it.
   - **Changed:** `create` leaves out a dataset with such a foreign file in its directories, names the file and fails.
   - New tests: `packaging/test/backup_test.py`.
+- 2026-12-23 — A disk that hangs stops only its own dataset (`nerofs-nfs`, `nerofs-server`): each dataset has its own limit of calls that
+  run at once and its own I/O threads, and calls that wait for a disk no longer take the places of calls to other
+  datasets. When too many calls to one dataset hang, further ones get `NFS3ERR_JUKEBOX` without being started, so clients wait and try
+  again. A call that has started is still never given up. A server with many datasets has more threads (4 for each).
+- 2026-12-23 — `nerofs-server verify-copy`: a directory with two entries, or inside itself, is reported as damage and the check
+  ends; it also needs less memory on large trees.
+- 2026-12-23 — Stricter configuration (`nerofs-core`). **Changed:** `check` and `serve` now refuse two listeners of which one uses the wildcard address
+  of the same port and family, `max_connections` above 65536, `root_uid` or `root_gid` 4294967295, and trusted zones that together
+  contain half of all addresses or more. `check` prints a note for an export below `/` of a dataset that does not exist yet.
+- 2026-12-23 — Documents: `COMMIT` without a permission check is recorded as a choice; moving a directory out of an export
+  does not take it away from clients that have it open (`docs/CONFIGURATION.md`, B-P3-03); corrected statements on NFSv2, `AUTH_SYS`, handles
+  and the crate diagram.

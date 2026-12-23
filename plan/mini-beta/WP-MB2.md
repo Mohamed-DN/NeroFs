@@ -148,6 +148,9 @@ policy beyond owner/mode checks (the VFS owns those, MB-3).
     permits around `spawn_blocking`, because the VFS is synchronous (I-34) and the Tokio blocking
     pool is not bounded by the connection count. On server shutdown the reader stops, in-flight
     requests finish, their replies are flushed (within the write deadline) and the task ends.
+    *Amended 2026-12-23: the 64 permits are per dataset (at most 480 in all), a call that gets none in 5 s
+    answers `NFS3ERR_JUKEBOX` without having started, and a request that runs longer than 10 s gives its
+    place among the 16 back, so that a hanging disk stops its own dataset only.*
 
 ### Handles
 

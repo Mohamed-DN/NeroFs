@@ -238,6 +238,20 @@ fn check_validates_dataset_directories_and_existing_secret_files() -> io::Result
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("will be created"), "{stdout}");
     assert!(stdout.contains("configuration is valid"), "{stdout}");
+    assert!(!stdout.contains("export"), "{stdout}");
+
+    // So is an export below the root of a dataset that is not there yet.
+    let export = "[[export]]\nname = \"proj\"\ndataset = \"main\"\nzones = [\"lan\"]\npath = ";
+    for (path, noted) in [("/projects", true), ("/", false)] {
+        let out = run_with_file(
+            &["check", "--config"],
+            &format!("{cfg}{export}\"{path}\"\n"),
+        )?;
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let note = "/projects does not exist in the new dataset \"main\"";
+        assert_eq!(stdout.contains(note), noted, "{stdout}");
+    }
 
     // Group-writable directory is refused with the same message as serve.
     for dir in [&j, &m, &d] {

@@ -249,7 +249,9 @@ The server does not guess when a dataset is damaged, incomplete or on the wrong 
 dataset closed and serves the others. **The service then looks healthy to systemd**, so watch `/readyz`
 (section 5.5) or the log. `sudo nerofs status`, or `journalctl -u nerofs | grep 'dataset not opened'`, shows which one and why. With
 no dataset left to serve, the server does not start. Datasets are opened one after the other, before anything is
-served, so a disk that hangs without an error still holds up all of them.
+served, so a disk that hangs without an error at that moment still holds up all of them. One that hangs later stops only its own
+dataset: programs that use it wait, the others go on. Requests that have started on it are never given up, so once the disk
+answers again they finish and nothing needs a restart.
 
 While a dataset is closed, its exports cannot be mounted. Clients that had one mounted wait, as they do while the
 server is down, and keep what they have not written yet. They carry on by themselves once the dataset is

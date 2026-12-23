@@ -267,6 +267,7 @@ write in Phase 1; each has the step that owns it. "Finding" is the G6 finding id
 | B-P2-14 | Default size of the blocking I/O pool (4 threads): 16 threads doubled QD32 random reads but lost 26 % on QD1 buffered writes in the A8 run | a tuning value, measured on the Phase 2 workload rather than a micro-benchmark (ADR-0013) | A8 benchmark, ADR-0013 | 2.6 |
 | B-P3-01 | A "file too large" error kind (NFS3ERR_FBIG); until then the VFS answers `InvalidArgument` for a write end or size above the data plane's limit (R-1.8-6) | the NFS protocol layer is Phase 3 | VF-1 | 3.1 |
 | B-P3-02 | VFS-level write epoch ("unstable data may have been lost") for PC-72 | needs the NFS write verifier of Phase 3 | VF-6 | 3.1 |
+| B-P3-03 | Subtree check for NFS handles: a handle works only while its inode is below the root of its export. Today a directory moved out of an export stays usable for clients that hold a handle (R-MB2-20, `THREAT_MODEL.md` TM-AC-03) | A walk to the export root on every call costs reads, and a file with several hard links has no single parent; needs a design and a measurement | review 2026-12-23, N3 | 3.1 |
 
 ## Round 2 ideas (R2-01…R2-12) — verification results
 
