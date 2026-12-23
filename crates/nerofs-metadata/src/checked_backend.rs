@@ -133,6 +133,12 @@ pub(crate) trait Medium: StorageBackend {
     /// Asks the kernel to forget its cached copy of a synced range, so that the next read comes
     /// from the medium. Returns whether the request was accepted; it is advisory.
     fn uncache(&self, offset: u64, len: u64) -> bool;
+
+    /// Bytes before `end` that have no space on the host yet: writing them takes room, although the
+    /// file does not grow. All of them if that is not known.
+    fn unbacked_bytes(&self, end: u64) -> u64 {
+        end
+    }
 }
 
 /// The hashes and what is known about the blocks.
@@ -607,6 +613,9 @@ pub(crate) trait Upkeep: Send + Sync {
     /// See [`crate::engine::MetadataEngine::scrub_step`].
     fn scrub_step(&self, from: u64, max_bytes: usize) -> Result<MetaScrubStep>;
 
+    /// See [`Medium::unbacked_bytes`].
+    fn unbacked_bytes(&self, end: u64) -> u64;
+
     /// Releases the file lock if redb could not.
     fn release(&self);
 
@@ -677,6 +686,10 @@ impl<M: Medium> Upkeep for CheckedFile<M> {
         let end = start + buf.len() as u64;
         step.next = (end < after.len).then_some(end);
         Ok(step)
+    }
+
+    fn unbacked_bytes(&self, end: u64) -> u64 {
+        self.medium.unbacked_bytes(end)
     }
 
     fn release(&self) {
@@ -986,6 +999,31 @@ mod raw {
         fn uncache(&self, _offset: u64, _len: u64) -> bool {
             false
         }
+
+        // Every access of the backend names its offset, so moving the one of the file is no harm.
+        #[cfg(target_os = "linux")]
+        fn unbacked_bytes(&self, end: u64) -> u64 {
+            use rustix::fs::{SeekFrom, seek};
+            let mut unbacked = 0;
+            let mut at = 0;
+            while at < end {
+                let data = match seek(&self.file, SeekFrom::Data(at)) {
+                    Ok(data) => data.min(end),
+                    // Nothing but a hole follows.
+                    Err(rustix::io::Errno::NXIO) => end,
+                    Err(_) => return end,
+                };
+                unbacked += data.saturating_sub(at);
+                if data == end {
+                    break;
+                }
+                match seek(&self.file, SeekFrom::Hole(data)) {
+                    Ok(hole) if hole > data => at = hole,
+                    _ => return end,
+                }
+            }
+            unbacked
+        }
     }
 
     impl StorageBackend for RawFile {
@@ -1198,7 +1236,7 @@ mod tests {
     use redb::StorageBackend;
 
     use super::testing::{Faults, FaultyFile};
-    use super::{BLOCK, BLOCK_U64, CheckedBackend, CheckedFile, CowView, Health, Upkeep};
+    use super::{BLOCK, BLOCK_U64, CheckedBackend, CheckedFile, CowView, Health, Medium, Upkeep};
     use crate::engine::{MetaScrubFault, MetaScrubOutcome};
 
     type File = Arc<CheckedFile<FaultyFile>>;
@@ -1242,6 +1280,24 @@ mod tests {
 
     fn below(rng: &mut SeededRng, n: usize) -> usize {
         usize::try_from(rng.next_u64().unwrap() % (n as u64)).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gaps_that_were_never_written_are_found() {
+        const PART: u64 = 1 << 20;
+        let d = tempfile::tempdir().unwrap();
+        let file = super::RawFile::open(&d.path().join("f"), true).unwrap();
+        assert_eq!(file.unbacked_bytes(PART), PART);
+        let part = vec![1; usize::try_from(PART).unwrap()];
+        file.set_len(4 * PART).unwrap();
+        file.write(0, &part).unwrap();
+        file.write(2 * PART, &part).unwrap();
+        file.sync_data().unwrap();
+        for (end, unbacked) in [(1, 0), (2, 1), (3, 1), (4, 2), (5, 3)] {
+            assert_eq!(file.unbacked_bytes(end * PART), unbacked * PART, "{end}");
+        }
+        assert_eq!(file.unbacked_bytes(PART + PART / 2), PART / 2);
     }
 
     #[test]
