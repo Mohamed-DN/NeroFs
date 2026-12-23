@@ -403,7 +403,13 @@ where
         let missing: BTreeSet<u64> = listed.missing_committed_packs.iter().copied().collect();
         let swept = self.sweep_remote(policy, mark_set, rb, ds, listed, report);
         self.inner.failures.check_mutable()?;
-        swept.and(self.compact_remote(policy, mark_set, rb, ds, &missing, report))
+        let compacted = self.compact_remote(policy, mark_set, rb, ds, &missing, report);
+        for &pack in &missing {
+            if !rb.catalog().contains_pack(pack)? {
+                report.missing_remote_packs_replaced += 1;
+            }
+        }
+        swept.and(compacted)
     }
 
     /// Replaces fragmented remote packs, and those whose objects are `missing`, by new ones with their

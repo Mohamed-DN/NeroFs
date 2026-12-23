@@ -79,7 +79,6 @@ pub fn verify_copies(config: &Config) -> Result<Vec<VerifyReport>> {
     let services = StorageServices::open_without_stores(config)?;
     let mut reports = Vec::new();
     for cfg in &config.datasets {
-        require_existing(cfg)?;
         let dataset =
             OpenDataset::open_offline(cfg, &backend, &services, dirty_files_per_dataset(config))?;
         let mut report = VerifyReport {
@@ -100,7 +99,8 @@ pub fn verify_copies(config: &Config) -> Result<Vec<VerifyReport>> {
     Ok(reports)
 }
 
-fn require_existing(cfg: &DatasetConfig) -> Result<()> {
+/// Refuses to open what an offline command would have to create first.
+pub(crate) fn require_existing(cfg: &DatasetConfig) -> Result<()> {
     let id = cfg.metadata_dir.join(DATASET_ID_FILE);
     let engine = cfg.metadata_dir.join(redb_engine::FILE_NAME);
     for path in [&cfg.journal_dir, &cfg.data_dir, &id, &engine] {

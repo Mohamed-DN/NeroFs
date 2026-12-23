@@ -495,7 +495,13 @@ impl Lab {
     }
 
     fn spawn(&self, config: &Path) -> Serving<'_> {
-        let mut child = command(&["serve", "--config", config.to_str().unwrap()])
+        self.spawn_with(config, |_| {})
+    }
+
+    fn spawn_with(&self, config: &Path, change: impl FnOnce(&mut Command)) -> Serving<'_> {
+        let mut serve = command(&["serve", "--config", config.to_str().unwrap()]);
+        change(&mut serve);
+        let mut child = serve
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1871,13 +1877,10 @@ fn truncating_a_file_of_a_full_dataset_does_not_stop_it() {
 /// Starts the server and returns its output; it must refuse to start.
 fn refused(lab: &Lab, config: &Path) -> String {
     let mut s = lab.spawn(config);
-    let deadline = Instant::now() + SOON;
-    while s.child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "the server did not stop");
-        assert!(!s.output().contains("nerofs-server ready"), "it started");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    s.output()
+    s.wait_exit();
+    let out = s.output();
+    assert!(!out.contains("nerofs-server ready"), "it started:\n{out}");
+    out
 }
 
 /// The server starts while a restore is only partly done. It must not take the dataset for a new
@@ -2177,9 +2180,155 @@ fn readable_data_is_uploaded_only_with_the_opt_in() {
     let allowed = [&dataset, "allow_unencrypted_s3 = true\n"].concat();
     let mut tree = Tree::new();
     let mut s = lab.start(&lab.config("", &allowed, &table));
+    let warning = "whoever can read the bucket can read its files";
+    assert!(s.output().contains(warning), "{}", s.output());
     small_work(&mut s.client(), &mut tree);
     s.wait_for("S3 copy is up to date");
     verify(&mut s.client(), &tree);
     s.term();
     assert!(s3.bucket.count() > 0);
+}
+
+/// Someone emptied the bucket. The next collection notices it, uploads the data again and says so.
+#[test]
+fn objects_lost_in_the_store_are_uploaded_again() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let s3 = S3::start();
+    let tables = [DISK, &s3.table(&lab, "vault")].concat();
+    let far = "s3 = \"far\"\ndrain_interval_secs = 1\ngc_interval_secs = 1\ngc_grace_secs = 0\n";
+    let config = lab.config("", &[OBJECT, SEALED, far].concat(), &tables);
+    let mut tree = Tree::new();
+    let mut s = lab.start(&config);
+    small_work(&mut s.client(), &mut tree);
+    s.wait_for("S3 copy is up to date");
+    lock(&s3.bucket.objects).clear();
+    s.wait_for("what they held was uploaded again");
+    s.term();
+    // The bucket alone has everything.
+    for pack in std::fs::read_dir(lab.path("d")).unwrap() {
+        let pack = pack.unwrap().path();
+        if pack.is_dir() {
+            std::fs::remove_dir_all(&pack).unwrap();
+            std::fs::create_dir(&pack).unwrap();
+            std::fs::set_permissions(&pack, PermissionsExt::from_mode(0o700)).unwrap();
+        }
+    }
+    let s = lab.start(&config);
+    verify(&mut s.client(), &tree);
+    s.term();
+}
+
+/// Offline commands work on datasets that exist. A mistyped path must not become a new dataset with
+/// a new key.
+#[test]
+fn offline_commands_create_nothing() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    for (tag, dataset, tables) in [
+        ("n", String::new(), ""),
+        ("o", [OBJECT, SEALED].concat(), DISK),
+    ] {
+        let config = lab.config(tag, &dataset, tables);
+        let path = config.to_str().unwrap();
+        let switch = [
+            "switch-profile",
+            "--config",
+            path,
+            "--dataset",
+            "tank",
+            "--to",
+            "mixed",
+        ];
+        let (code, text) = lab.run(&switch);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(!lab.path(&format!("{tag}m")).exists(), "{text}");
+        // Its directories are there, but it never started.
+        lab.start(&config).term();
+        for file in ["dataset-id", "metadata.redb"] {
+            assert!(lab.path(&format!("{tag}m/{file}")).exists());
+        }
+        std::fs::remove_file(lab.path(&format!("{tag}m/metadata.redb"))).unwrap();
+        let before = lab.dataset_files(tag);
+        let (code, text) = lab.run(&switch);
+        assert_eq!(code, Some(1), "{text}");
+        assert_same_files(&before, &lab.dataset_files(tag));
+    }
+}
+
+/// A store with a certificate from another CA is not "down": waiting does not help, and the log must
+/// say what to do. With `ca_file`, only that CA counts, not those of the system.
+#[test]
+fn a_store_with_an_untrusted_certificate_is_named_as_such() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let openssl = |args: &str| {
+        let out = Command::new("openssl")
+            .args(args.split_whitespace())
+            .current_dir(lab.dir.path())
+            .output();
+        let out = out.expect("this test needs the openssl command");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let new = "-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes";
+    for name in ["good", "other"] {
+        openssl(&format!(
+            "req -x509 {new} -days 3650 -subj /CN={name} -keyout {name}.key -out {name}.pem"
+        ));
+    }
+    openssl(&format!(
+        "req -new {new} -subj /CN=store -keyout leaf.key -out leaf.csr"
+    ));
+    std::fs::write(lab.path("ext"), "subjectAltName = IP:127.0.0.1\n").unwrap();
+    openssl(
+        "x509 -req -in leaf.csr -CA good.pem -CAkey good.key -set_serial 2 -days 3650 -extfile ext -out leaf.pem",
+    );
+    lab.secret_file(
+        "s3.cred",
+        &format!("access_key_id = LABKEYID\nsecret_access_key = {S3_SECRET}\n"),
+        S3_SECRET,
+    );
+    const REFUSED: &str = "the certificate of the store is not accepted";
+    // The CA of the store is one of the system's.
+    for (tag, ca, trusted) in [("a", "", true), ("b", "good", true), ("c", "other", false)] {
+        // One each: it serves one connection at a time.
+        let mut store = Command::new("openssl")
+            .args(["s_server", "-www", "-cert", "leaf.pem", "-key"])
+            .args(["leaf.key", "-accept", "127.0.0.1:0"])
+            .current_dir(lab.dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // It names its port only then.
+        let mut said = BufReader::new(store.stdout.take().unwrap()).lines();
+        let address = said.find_map(|line| Some(line.unwrap().strip_prefix("ACCEPT ")?.to_owned()));
+        let address = address.expect("it listens");
+        let ca = match ca {
+            "" => String::new(),
+            name => format!("ca_file = \"@/{name}.pem\"\n"),
+        };
+        let table = format!(
+            "{DISK}[[s3]]\nname = \"far\"\nendpoint = \"https://{address}\"\nbucket = \"b\"\n\
+             credentials_file = \"@/s3.cred\"\nrequest_timeout_secs = 5\n{ca}"
+        );
+        let far = "s3 = \"far\"\ndrain_interval_secs = 1\n";
+        let config = lab.config(tag, &[OBJECT, SEALED, far, NO_GC].concat(), &table);
+        let mut s = lab.spawn_with(&config, |c| {
+            c.env("SSL_CERT_FILE", lab.path("good.pem"))
+                .env_remove("SSL_CERT_DIR");
+        });
+        s.wait_for("nerofs-server ready");
+        small_work(&mut s.client(), &mut Tree::new());
+        let line = s.wait_for("will retry");
+        assert_eq!(line.contains(REFUSED), !trusted, "{tag}: {line}");
+        s.term();
+        store.kill().unwrap();
+        store.wait().unwrap();
+    }
 }

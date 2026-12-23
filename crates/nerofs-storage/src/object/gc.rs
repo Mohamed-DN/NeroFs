@@ -314,6 +314,9 @@ pub struct GcReport {
     pub remote_packs_swept: usize,
     /// Fragmented remote packs whose live chunks were moved to new ones.
     pub remote_packs_compacted: usize,
+    /// Those of `reconcile_missing_remote_packs` that are not needed any more: their live chunks were
+    /// uploaded again, or there were none.
+    pub missing_remote_packs_replaced: usize,
     /// Number of orphan remote objects reclaimed after grace.
     pub remote_orphans_reclaimed: usize,
     /// Committed remote packs missing from the remote store (surfaced, never silently deleted).

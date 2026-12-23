@@ -52,6 +52,11 @@ use crate::record::{
 };
 use crate::state::{ByteRange, IoMode, ProtocolKind};
 
+// What the store may answer is what the metadata can hold.
+const _: () = assert!(
+    nerofs_storage::object::remote_tier::MAX_ETAG_LEN == nerofs_metadata::schema::MAX_ETAG_LEN
+);
+
 /// Attempts of a read that changes of the file overtake, before it makes writers wait.
 const MAX_READ_ATTEMPTS: u32 = 8;
 

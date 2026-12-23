@@ -19,7 +19,8 @@ use nerofs_core::{Error, ErrorKind, Result};
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    Certificate, ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
+    Certificate, ClientOptions, GetOptions, GetResult, ObjectStore, ObjectStoreExt, PutMode,
+    PutOptions, PutPayload, RetryConfig,
 };
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
@@ -102,33 +103,70 @@ fn map_os_err(op: &str, err: &object_store::Error) -> Error {
             ErrorKind::Unsupported,
             format!("S3 {op}: operation unsupported"),
         ),
-        object_store::Error::Generic { .. }
-        | object_store::Error::UnknownConfigurationKey { .. } => {
-            let msg = err.to_string();
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("timeout")
-                || lower.contains("timed out")
-                || lower.contains("connection")
-                || lower.contains("429")
-                || lower.contains("too many requests")
-                || lower.contains("500")
-                || lower.contains("502")
-                || lower.contains("503")
-                || lower.contains("504")
-                || lower.contains("service unavailable")
-                || lower.contains("slow down")
-                || lower.contains("network")
-            {
-                Error::new(
-                    ErrorKind::Unavailable,
-                    format!("S3 {op}: transient backend error"),
-                )
-            } else {
-                Error::new(ErrorKind::Io, format!("S3 {op}: backend error"))
-            }
+        _ => {
+            let (kind, why) = classify(err);
+            Error::new(kind, format!("S3 {op}: {why}"))
         }
-        _ => Error::new(ErrorKind::Io, format!("S3 {op}: backend error")),
     }
+}
+
+/// S3 error codes that mean the credentials do not work, whatever the HTTP status is.
+const CREDENTIAL_CODES: [&str; 7] = [
+    "ExpiredToken",
+    "InvalidToken",
+    "TokenRefreshRequired",
+    "InvalidAccessKeyId",
+    "SignatureDoesNotMatch",
+    "AuthorizationHeaderMalformed",
+    "RequestTimeTooSkewed",
+];
+
+/// Kind and description of an error that has no variant of its own. The text of the server is not
+/// repeated: it is data of the other side.
+fn classify(err: &object_store::Error) -> (ErrorKind, String) {
+    let chain = || std::iter::successors(Some(err as &dyn std::error::Error), |e| e.source());
+    let answer = chain().find_map(|e| e.downcast_ref::<object_store::RetryError>());
+    if let Some(status) = answer.and_then(object_store::RetryError::status) {
+        let body = answer.and_then(|a| a.body()).unwrap_or_default();
+        let code = CREDENTIAL_CODES
+            .iter()
+            .find(|c| body.contains(&format!("<Code>{c}</Code>")));
+        if let Some(code) = code {
+            return (
+                ErrorKind::PermissionDenied,
+                format!("credentials refused ({code})"),
+            );
+        }
+        let status = status.as_u16();
+        // 200: a server may answer so and report an error in the body.
+        let transient = matches!(status, 200 | 408 | 429 | 500..=599);
+        return if transient {
+            (
+                ErrorKind::Unavailable,
+                format!("transient backend error (HTTP {status})"),
+            )
+        } else {
+            (ErrorKind::Io, format!("backend error (HTTP {status})"))
+        };
+    }
+    let text = chain().map(|e| e.to_string().to_ascii_lowercase());
+    let text = text.collect::<Vec<_>>().join("\n");
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    if has(&["certificate"]) {
+        // Waiting does not help, so this must not look like a store that is down.
+        return (
+            ErrorKind::PermissionDenied,
+            "the certificate of the store is not accepted (check the endpoint and ca_file)"
+                .to_owned(),
+        );
+    }
+    if answer.is_some() || has(&["timeout", "timed out", "connection", "network"]) {
+        return (
+            ErrorKind::Unavailable,
+            "the store does not answer".to_owned(),
+        );
+    }
+    (ErrorKind::Io, "backend error".to_owned())
 }
 
 fn join_prefix(prefix: &str, key: &str) -> Result<ObjectPath> {
@@ -192,6 +230,8 @@ impl S3RemoteStore {
             if certs.is_empty() {
                 return Err(bad());
             }
+            // These and no others: a CA that the system trusts must not vouch for this store.
+            client_opts = client_opts.with_no_system_certificates(true);
             for c in certs {
                 client_opts = client_opts.with_root_certificate(c);
             }
@@ -204,7 +244,14 @@ impl S3RemoteStore {
             .with_secret_access_key(config.secret_access_key.expose_secret())
             .with_allow_http(config.allow_insecure_http_lab)
             .with_virtual_hosted_style_request(!config.force_path_style)
-            .with_client_options(client_opts);
+            .with_client_options(client_opts)
+            // Few, so that the reason of a failure comes back before the time of the request is over.
+            // The caller tries again later.
+            .with_retry(RetryConfig {
+                max_retries: 3,
+                retry_timeout: config.request_timeout / 2,
+                ..RetryConfig::default()
+            });
         if let Some(tok) = &config.session_token {
             builder = builder.with_token(tok.expose_secret());
         }
@@ -426,17 +473,38 @@ async fn handle_get_range(
     let end = start
         .checked_add(len as u64)
         .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "S3 range overflows u64"))?;
-    let bytes = tokio::time::timeout(timeout, store.get_range(&path, start..end))
-        .await
-        .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 get_range timed out"))?
-        .map_err(|e| map_os_err("get_range", &e))?;
+    let opts = GetOptions::new().with_range(Some(start..end));
+    let bytes = tokio::time::timeout(timeout, async {
+        let res = store.get_opts(&path, opts).await;
+        read_body(res.map_err(|e| map_os_err("get_range", &e))?, len).await
+    })
+    .await
+    .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 get_range timed out"))??;
     if bytes.len() != len {
         return Err(Error::new(
             ErrorKind::Corrupt,
             "S3 ranged GET returned fewer bytes than requested",
         ));
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
+}
+
+/// Reads an answer of at most `limit` bytes. It stops at the first byte too many: the length is up to
+/// the store, and must not decide how much memory this server uses.
+async fn read_body(res: GetResult, limit: usize) -> Result<Vec<u8>> {
+    let mut parts = res.into_stream();
+    let mut body = Vec::new();
+    while let Some(part) = poll_fn(|cx| parts.as_mut().poll_next(cx)).await {
+        let part = part.map_err(|e| map_os_err("get body", &e))?;
+        if part.len() > limit - body.len() {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "the S3 store returned more bytes than requested",
+            ));
+        }
+        body.extend_from_slice(&part);
+    }
+    Ok(body)
 }
 
 async fn handle_get(
@@ -446,13 +514,14 @@ async fn handle_get(
     timeout: Duration,
 ) -> Result<Vec<u8>> {
     let path = join_prefix(prefix, key)?;
-    let bytes = tokio::time::timeout(timeout, async {
+    tokio::time::timeout(timeout, async {
         let res = store.get(&path).await.map_err(|e| map_os_err("get", &e))?;
-        res.bytes().await.map_err(|e| map_os_err("get body", &e))
+        let size = usize::try_from(res.meta.size)
+            .map_err(|_| Error::new(ErrorKind::Corrupt, "S3 object size overflows usize"))?;
+        read_body(res, size).await
     })
     .await
-    .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 get timed out"))??;
-    Ok(bytes.to_vec())
+    .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 get timed out"))?
 }
 
 async fn handle_head(
@@ -623,6 +692,50 @@ mod tests {
     use super::super::remote::RemoteSecret;
     use super::*;
 
+    fn config(endpoint: String) -> S3Config {
+        S3Config {
+            endpoint,
+            bucket: "b".to_owned(),
+            region: "us-east-1".to_owned(),
+            prefix: String::new(),
+            access_key_id: RemoteSecret::new("id"),
+            secret_access_key: RemoteSecret::new("test"),
+            session_token: None,
+            allow_insecure_http_lab: true,
+            force_path_style: true,
+            request_timeout: Duration::from_secs(600),
+            ca_pem: None,
+        }
+    }
+
+    /// The store names the four bytes that were asked for, then sends without end.
+    #[test]
+    fn an_answer_longer_than_the_range_is_not_read_to_its_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while lines.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/8\r\n\
+                      ETag: \"e\"\r\nLast-Modified: Tue, 22 Dec 2026 10:00:00 GMT\r\n\
+                      Content-Length: 1000000000000\r\n\r\n",
+                )
+                .unwrap();
+            // Ends when the client closes the connection.
+            while stream.write_all(b"data").is_ok() {}
+        });
+        let store = S3RemoteStore::open(&config(endpoint)).unwrap();
+        let e = store.get_range("k", 0, 4).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+        server.join().unwrap();
+    }
+
     /// A store that never answers an upload and answers every range read with four bytes.
     fn store_with_hanging_uploads() -> (String, mpsc::Receiver<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -662,20 +775,7 @@ mod tests {
     #[test]
     fn a_read_does_not_wait_for_an_upload_that_hangs() {
         let (endpoint, uploads) = store_with_hanging_uploads();
-        let store = S3RemoteStore::open(&S3Config {
-            endpoint,
-            bucket: "b".to_owned(),
-            region: "us-east-1".to_owned(),
-            prefix: String::new(),
-            access_key_id: RemoteSecret::new("id"),
-            secret_access_key: RemoteSecret::new("test"),
-            session_token: None,
-            allow_insecure_http_lab: true,
-            force_path_style: true,
-            request_timeout: Duration::from_secs(600),
-            ca_pem: None,
-        })
-        .unwrap();
+        let store = S3RemoteStore::open(&config(endpoint)).unwrap();
         let _upload = store
             .put_object_async("k", b"12345678", PutOpts::default())
             .unwrap();

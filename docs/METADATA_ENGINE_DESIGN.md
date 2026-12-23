@@ -72,12 +72,12 @@ there is no in-place upgrade (`Q2-15`).
 | `E` | (none) | `u64` boot counter, bumped with a checkpoint commit at every writable open (R-MB3-14) | Active (v2) |
 | `T` | `domain_id[16]` | `DomainRecord` (40 bytes): version, kind (`Dataset`/`Directory`/`File`), state, reserved, `key_epoch`, `parent_domain`, `create_lsn`, `erase_lsn` | Active (v2) |
 | `I` | `ino[8]` | `InodeRecord` v2 (121-byte fixed header + optional target / create verifier / label) | Active (v2) |
-| `D` | `parent[8]` ‖ `name` (plain) or `BLAKE3-keyed(K_d.name, name)[32]` (encrypted) | `Dirent` (17 bytes: `child[8]`, `type[1]`, `cookie[8]`) or `EncryptedDirent` (`child[8]`, `type[1]`, `cookie[8]`, `NFDV` name envelope) | Active (v2) |
+| `D` | `parent[8]` ‖ `name` (plain) or `BLAKE3-keyed(K_d.name, "D" ‖ parent ‖ name)[32]` (encrypted) | `Dirent` (17 bytes: `child[8]`, `type[1]`, `cookie[8]`) or `EncryptedDirent` (`child[8]`, `type[1]`, `cookie[8]`, `NFDV` name envelope) | Active (v2) |
 | `R` | `parent[8]` ‖ `cookie[8]` | `CookieEntry` (`child[8]`, `type[1]`, plain `name`) or `EncryptedCookieEntry` (`child[8]`, `type[1]`, `NFDV` name envelope); drives `readdir` in cookie order (`PC-4`) | Active (v2) |
-| `C` | `parent[8]` ‖ `casefold(name)` or keyed hash `[32]` | canonical name bytes, or an `NFDV` name envelope sealed for this row (for case-insensitive lookup) | Active (WP-2.4b) |
-| `X` | `ino[8]` ‖ `ns[1]` ‖ `name` or keyed hash `[32]` | xattr value (bounded per inode) | Active (WP-2.4a) |
+| `C` | `parent[8]` ‖ `casefold(name)` or `BLAKE3-keyed(K_d.name, "C" ‖ parent ‖ casefold(name))[32]` | canonical name bytes, or an `NFDV` name envelope sealed for this row (for case-insensitive lookup) | Active (WP-2.4b) |
+| `X` | `ino[8]` ‖ `ns[1]` ‖ `name` or `BLAKE3-keyed(K_d.name, "X" ‖ ino ‖ ns ‖ name)[32]` | xattr value (bounded per inode) | Active (WP-2.4a) |
 | `A` | `ino[8]` | ACL v1 (NFSv4 ACE list, ≤ 128 ACEs, `crates/nerofs-metadata/src/acl.rs`), sealed as `NFMV` on encrypted datasets; the first row sets `INCOMPAT_ACL = 1 << 3` in `F` | Active (WP-2.4c) |
-| `M` | `ino[8]` ‖ `offset[8]` | chunk locator list (Virtual Object Mode manifest segment) | Reserved (WP-2.1c) |
+| `M` | `ino[8]` ‖ `offset[8]` | one piece of the manifest of the file, `offset` counted in the stored value (Virtual Object Mode) | Active (WP-2.1c) |
 | `S` | `snapshot_id[8]` | snapshot epoch and holds | Reserved (WP-2.5c) |
 | `Q` | `row_kind[1]` ‖ `subject_id[8]` | `QuotaUsage` or `QuotaLimits` (32 bytes each, `crates/nerofs-metadata/src/quota.rs`), sealed as `NFMV` on encrypted datasets; `INCOMPAT_QUOTA = 1 << 4` in `F` while accounting is on (§3.6) | Active (WP-2.5a) |
 | `P` | `protocol_kind[1]` ‖ `key` | persisted protocol state (durable handles, NFSv4 clients) | Reserved (Phase 3/5) |

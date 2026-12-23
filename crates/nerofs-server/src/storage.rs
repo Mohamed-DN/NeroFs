@@ -34,14 +34,15 @@ use nerofs_nfs::secure_file::{Created, create_private_file, read_private_file};
 use nerofs_security::keyholder::openbao::OpenBaoToken;
 use nerofs_security::keyholder::{LabHttpTransport, TlsHttpTransport};
 use nerofs_security::{
-    FlatKeyStore, KeyHolder, LocalSealedKeyHolder, OpenBaoConfig, OpenBaoTransitKeyHolder,
-    OpenBaoTransport,
+    FlatKeyStore, HeldKeyStore, KeyHolder, LocalSealedKeyHolder, OpenBaoConfig,
+    OpenBaoTransitKeyHolder, OpenBaoTransport,
 };
 use nerofs_storage::object::remote::{
     ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteHealth, RemoteStore,
 };
 use nerofs_storage::object::remote_tier::RemoteTurns;
 use nerofs_vfs::DatasetCrypto;
+use nerofs_vfs::vfs::KeyStoreHandle;
 use zeroize::Zeroizing;
 
 use crate::datasets::private_dir;
@@ -53,6 +54,9 @@ pub(crate) const REMOTE_TARGET_FILE: &str = "remote-target";
 /// Directory of the wrapped keys inside `metadata_dir`.
 pub(crate) const KEYSTORE_DIR: &str = "keystore";
 const KEYSTORE_FILE: &str = "keystore.nfks";
+/// The keys of a `local-file` holder, in its `dir`.
+const SEALED_KEYS_FILE: &str = "weks.sealed";
+const KEYSTORE_LOCK_FILE: &str = "keystore.lock";
 /// In `metadata_dir`: names the dataset id whose first start has begun and has not ended (see
 /// [`begin_first_start`]).
 const FIRST_START_FILE: &str = "first-start";
@@ -214,9 +218,10 @@ fn parse_kek(path: &Path) -> Result<SecretKey> {
     Ok(SecretKey::from_bytes(*raw))
 }
 
-/// Reads a file of CA certificates. It is not secret, so only its type and size are checked.
+/// Reads a file of CA certificates. It is not secret, but whoever can change it chooses which
+/// server is trusted with the token or the data.
 fn read_ca(path: &Path) -> Result<Vec<u8>> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     // NONBLOCK: as for a secret file.
     let file = std::fs::OpenOptions::new()
@@ -228,6 +233,13 @@ fn read_ca(path: &Path) -> Result<Vec<u8>> {
     if !md.is_file() || md.len() > MAX_CA_BYTES {
         return Err(invalid(format!(
             "{}: a CA file must be a regular file of at most 1 MiB",
+            path.display()
+        )));
+    }
+    let euid = rustix::process::geteuid().as_raw();
+    if md.mode() & 0o022 != 0 || (md.uid() != 0 && md.uid() != euid) {
+        return Err(invalid(format!(
+            "{}: a CA file must belong to root or the server's user, and nobody else may write to it (chmod go-w)",
             path.display()
         )));
     }
@@ -424,6 +436,12 @@ impl StorageServices {
         match cfg.backend()? {
             KeyHolderBackend::LocalFile { dir, kek_file } => {
                 let kek = parse_kek(kek_file)?;
+                if !exists(&dir.join(SEALED_KEYS_FILE))? {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        "no sealed keys here: a new key file is started. If the keys should be here already, for example on a disk that is not mounted, stop and check"
+                    );
+                }
                 private_dir(dir)?;
                 let holder = LocalSealedKeyHolder::open(dir, kek).map_err(|e| {
                     if e.kind() == ErrorKind::Corrupt {
@@ -629,7 +647,9 @@ pub(crate) fn begin_first_start(
         }
         if exists(&keystore)? && !exists(&keystore.join(KEYSTORE_FILE))? {
             // The attempt ended before it had a key, as when the key holder does not answer.
-            remove_durably(&keystore.join(ROOT_DOMAIN_FILE))?;
+            for name in [ROOT_DOMAIN_FILE, KEYSTORE_LOCK_FILE] {
+                remove_durably(&keystore.join(name))?;
+            }
             let empty = std::fs::remove_dir(&keystore);
             tracing::debug!(removed = empty.is_ok(), "keystore without a key");
         }
@@ -694,13 +714,16 @@ fn remove_durably(path: &Path) -> Result<()> {
 /// has data, a missing key is an error and nothing is created.
 ///
 /// A fresh dataset has an id that nothing used before ([`begin_first_start`]), so its keys cannot be in the
-/// way of others. No key is ever destroyed or replaced here.
+/// way of others. The only key that is ever deleted here is one made by this very call, if nothing
+/// could be stored with it.
+///
+/// The key store stays open, and locked against other processes, for as long as the handle lives.
 pub(crate) fn open_crypto(
     metadata_dir: &Path,
     id: DatasetId,
-    holder: &dyn KeyHolder,
+    holder: &Arc<dyn KeyHolder>,
     fresh: bool,
-) -> Result<Arc<DatasetCrypto>> {
+) -> Result<(Arc<DatasetCrypto>, KeyStoreHandle)> {
     let dir = metadata_dir.join(KEYSTORE_DIR);
     let file = dir.join(KEYSTORE_FILE);
     if !fresh && !exists(&file)? {
@@ -714,21 +737,15 @@ pub(crate) fn open_crypto(
                 "the key holder already has a key for the new dataset {id}; the key was not touched"
             )));
         }
-        let mut store = FlatKeyStore::init(id, holder, &dir, &mut OsRng)?;
-        store.create_domain(domain, holder, &mut OsRng)?;
+        let mut store = FlatKeyStore::init(id, &**holder, &dir, &mut OsRng)?;
+        store.create_domain(domain, &**holder, &mut OsRng)?;
         store
     } else {
-        FlatKeyStore::open(id, &dir, holder)?
+        FlatKeyStore::open(id, &dir, &**holder)?
     };
-    let dataset_key = store.unwrap_dataset_key(holder)?;
-    let domain_key = store.unwrap_domain_key(domain, holder)?;
-    Ok(Arc::new(DatasetCrypto::new_single_domain(
-        id,
-        domain,
-        &dataset_key,
-        &domain_key,
-        Box::new(OsRng),
-    )?))
+    let store = HeldKeyStore::new(store, Arc::clone(holder), Box::new(OsRng));
+    let crypto = DatasetCrypto::from_key_store(&store, domain, Box::new(OsRng))?;
+    Ok((Arc::new(crypto), KeyStoreHandle::new(store)))
 }
 
 /// A [`RemoteStore`] that refuses requests once `stopping` is set, so that a shutdown waits for
@@ -944,11 +961,13 @@ mod s3 {
 
 #[cfg(test)]
 mod tests {
+    use nerofs_security::{DestroyReceipt, KeyHolderCaps};
+
     use super::*;
 
     struct Dirs {
         root: tempfile::TempDir,
-        holder: LocalSealedKeyHolder,
+        holder: Arc<dyn KeyHolder>,
     }
 
     impl Dirs {
@@ -960,11 +979,52 @@ mod tests {
             }
             let holder =
                 LocalSealedKeyHolder::open(&keys, SecretKey::from_bytes([1; KEY_LEN])).unwrap();
-            Self { root, holder }
+            Self {
+                root,
+                holder: Arc::new(holder),
+            }
         }
 
         fn metadata(&self) -> PathBuf {
             self.root.path().join("m")
+        }
+    }
+
+    /// A key holder that answers and refuses to make keys.
+    struct NoKeys;
+
+    fn refused<T>() -> Result<T> {
+        Err(Error::new(ErrorKind::Unavailable, "sealed"))
+    }
+
+    impl KeyHolder for NoKeys {
+        fn capabilities(&self) -> KeyHolderCaps {
+            KeyHolderCaps {
+                kind: "test",
+                can_confirm_destroy: false,
+            }
+        }
+        fn create_wek(&self, _: DatasetId, _: WekEpoch, _: &mut dyn Rng) -> Result<()> {
+            refused()
+        }
+        fn wek_exists(&self, _: DatasetId, _: WekEpoch) -> Result<bool> {
+            Ok(false)
+        }
+        fn wrap(
+            &self,
+            _: DatasetId,
+            _: WekEpoch,
+            _: &[u8],
+            _: &[u8],
+            _: &mut dyn Rng,
+        ) -> Result<Vec<u8>> {
+            refused()
+        }
+        fn unwrap(&self, _: DatasetId, _: WekEpoch, _: &[u8], _: &[u8]) -> Result<Vec<u8>> {
+            refused()
+        }
+        fn destroy_wek(&self, _: DatasetId, _: WekEpoch) -> Result<DestroyReceipt> {
+            refused()
         }
     }
 
@@ -982,6 +1042,8 @@ mod tests {
             let new = begin(Some(old)).unwrap();
             assert!(!ids.contains(&new));
             assert!(!exists(&d.metadata().join(KEYSTORE_DIR)).unwrap());
+            let aside = d.metadata().join(format!("{KEYSTORE_DIR}.unused-{old}"));
+            assert_eq!(exists(&aside.join(KEYSTORE_FILE)).unwrap(), with_keys);
             // A copy of the interrupted attempt may be in use somewhere.
             assert_eq!(
                 d.holder.wek_exists(old, WekEpoch::INITIAL).unwrap(),
@@ -1011,8 +1073,11 @@ mod tests {
         let mut id = begin_first_start(&d.metadata(), &id_file, None).unwrap();
         for _ in 0..3 {
             let keystore = d.metadata().join(KEYSTORE_DIR);
-            private_dir(&keystore).unwrap();
-            root_domain(&keystore, true).unwrap();
+            // The holder refuses to make a key: the store has taken its lock by then.
+            let down: Arc<dyn KeyHolder> = Arc::new(NoKeys);
+            let e = open_crypto(&d.metadata(), id, &down, true).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Unavailable);
+            assert!(exists(&keystore).unwrap());
             id = begin_first_start(&d.metadata(), &id_file, Some(id)).unwrap();
         }
         let mut names: Vec<_> = std::fs::read_dir(d.metadata())
@@ -1098,6 +1163,52 @@ mod tests {
         )
         .unwrap();
         read_ca(&pipe).unwrap_err();
+        // Whoever can write to it chooses the server that gets the token.
+        let ca = p("open/ca.pem");
+        std::fs::write(&ca, "x").unwrap();
+        for (mode, good) in [(0o644, true), (0o664, false), (0o646, false)] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ca, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(read_ca(&ca).is_ok(), good, "{mode:o}");
+        }
+    }
+
+    /// Members of the group could put another file in the place of the secret.
+    #[test]
+    fn a_secret_in_a_directory_that_the_group_may_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let kek = root.path().join("kek");
+        generate_kek_file(&kek).unwrap();
+        for (mode, good) in [(0o750, true), (0o770, false), (0o700, true)] {
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(parse_kek(&kek).is_ok(), good, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_store_takes_no_more_requests_once_the_server_stops() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let store = StoppableRemote {
+            inner: Arc::new(NoStore),
+            stopping: Arc::clone(&stopping),
+        };
+        let e = store.get_object("k").unwrap_err();
+        assert!(!e.message().contains("shutting down"), "{e}");
+        stopping.store(true, Ordering::Release);
+        for refused in [
+            store.put_object("l", b"v", PutOpts::default()).map(drop),
+            store.get_object("k").map(drop),
+            store.get_range("k", 0, 1).map(drop),
+            store.head_object("k").map(drop),
+            store.delete_object("k"),
+            store.list_objects("", None, 1).map(drop),
+        ] {
+            let e = refused.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Unavailable);
+            assert!(e.message().contains("shutting down"), "{e}");
+        }
     }
 
     #[test]

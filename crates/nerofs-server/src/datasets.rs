@@ -573,17 +573,19 @@ impl OpenDataset {
             .map_err(|e| with_dataset(&cfg.name, e))
     }
 
-    /// As [`OpenDataset::open`], without background work (offline commands).
+    /// As [`OpenDataset::open`], without background work (offline commands). It never creates a
+    /// dataset, nor a key.
     ///
     /// # Errors
     ///
-    /// As [`OpenDataset::open`].
+    /// `NotFound` if there is no dataset yet; otherwise as [`OpenDataset::open`].
     pub fn open_offline(
         cfg: &DatasetConfig,
         backend: &Arc<dyn IoBackend>,
         services: &StorageServices,
         max_dirty_files: usize,
     ) -> Result<Self> {
+        crate::verify_copy::require_existing(cfg)?;
         Self::open_inner(cfg, backend, services, max_dirty_files, false)
             .map_err(|e| with_dataset(&cfg.name, e))
     }
@@ -628,6 +630,12 @@ impl OpenDataset {
         let fresh = is_fresh(&engine, &cfg.journal_dir)?;
         if fresh {
             check_not_partial(cfg)?;
+            if !background {
+                return Err(Error::new(
+                    ErrorKind::NotFound,
+                    "the dataset has never been started: there is nothing in it yet",
+                ));
+            }
         }
         if !object {
             storage::refuse_object_files(&cfg.metadata_dir)?;
@@ -710,6 +718,13 @@ impl OpenDataset {
                 "object mode is experimental; keep another copy of the data"
             );
         }
+        if let Some(s3) = cfg.s3.as_deref().filter(|_| !cfg.encrypted()) {
+            tracing::warn!(
+                dataset = %cfg.name,
+                s3,
+                "the dataset is not encrypted: whoever can read the bucket can read its files"
+            );
+        }
         Ok(Self {
             name: cfg.name.clone(),
             id,
@@ -728,17 +743,13 @@ impl OpenDataset {
         options: VfsOptions,
         fresh: bool,
     ) -> Result<(Arc<ObjectVfs>, Arc<AtomicBool>)> {
-        let crypto = if cfg.encrypted() {
+        let (crypto, key_store) = if cfg.encrypted() {
             let holder = services.holder(cfg)?;
-            Some(storage::open_crypto(
-                &cfg.metadata_dir,
-                id,
-                &*holder,
-                fresh,
-            )?)
+            let (crypto, store) = storage::open_crypto(&cfg.metadata_dir, id, &holder, fresh)?;
+            (Some(crypto), Some(store))
         } else {
             storage::refuse_lost_encryption(&cfg.metadata_dir)?;
-            None
+            (None, None)
         };
         let tier = LocalTier::open(
             FsPackBackend::open(cfg.data_dir.clone())?,
@@ -782,7 +793,11 @@ impl OpenDataset {
                 .with_turns(remote.turns),
             ));
         }
-        let options = VfsOptions { crypto, ..options };
+        let options = VfsOptions {
+            crypto,
+            key_store,
+            ..options
+        };
         let vfs = ObjectVfs::open(
             engine,
             FsDir::create(cfg.journal_dir.clone())?,

@@ -242,14 +242,22 @@ impl DomainRecord {
 // Keys for v2 encrypted dirents and reserved prefixes
 // ---------------------------------------------------------------------------------------------
 
-/// Computes the keyed directory entry key `D ‖ parent ‖ BLAKE3-keyed(name_key, name)` (41 bytes).
+/// Appends the keyed hash of what is in `key` and `name`. As the hash covers the kind of the row and
+/// the directory or file it belongs to, equal names in two places do not look equal in a copy of the
+/// metadata.
+fn push_name_hash(key: &mut Vec<u8>, name_key: &SecretKey, name: &[u8]) {
+    let bound = [key.as_slice(), name].concat();
+    key.extend_from_slice(&keyed_tag(name_key, &bound).to_bytes());
+}
+
+/// Computes the keyed directory entry key `D ‖ parent ‖ BLAKE3-keyed(name_key, D ‖ parent ‖ name)`
+/// (41 bytes).
 #[must_use]
 pub fn encrypted_dirent_key(parent: InodeId, name_key: &SecretKey, name: &[u8]) -> Vec<u8> {
-    let hash = keyed_tag(name_key, name).to_bytes();
     let mut key = Vec::with_capacity(ENCRYPTED_DIRENT_KEY_LEN);
     key.push(b'D');
     key.extend_from_slice(&parent.to_be_bytes());
-    key.extend_from_slice(&hash);
+    push_name_hash(&mut key, name_key, name);
     key
 }
 
@@ -322,14 +330,13 @@ pub fn casefold_key(parent: InodeId, folded: &[u8]) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-/// Casefold index key (encrypted): `C ‖ parent ‖ BLAKE3-keyed(name_key, folded)`.
+/// Casefold index key (encrypted): `C ‖ parent ‖ BLAKE3-keyed(name_key, C ‖ parent ‖ folded)`.
 #[must_use]
 pub fn encrypted_casefold_key(parent: InodeId, name_key: &SecretKey, folded: &[u8]) -> Vec<u8> {
-    let hash = keyed_tag(name_key, folded).to_bytes();
     let mut key = Vec::with_capacity(9 + KEYED_HASH_LEN);
     key.push(PREFIX_CASEFOLD);
     key.extend_from_slice(&parent.to_be_bytes());
-    key.extend_from_slice(&hash);
+    push_name_hash(&mut key, name_key, folded);
     key
 }
 
@@ -385,15 +392,14 @@ pub fn xattr_key(ino: InodeId, ns: u8, name: &[u8]) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-/// Extended attribute key (encrypted): `X ‖ ino ‖ ns ‖ BLAKE3-keyed(name_key, name)`.
+/// Extended attribute key (encrypted): `X ‖ ino ‖ ns ‖ BLAKE3-keyed(name_key, X ‖ ino ‖ ns ‖ name)`.
 #[must_use]
 pub fn encrypted_xattr_key(ino: InodeId, ns: u8, name_key: &SecretKey, name: &[u8]) -> Vec<u8> {
-    let hash = keyed_tag(name_key, name).to_bytes();
     let mut key = Vec::with_capacity(10 + KEYED_HASH_LEN);
     key.push(PREFIX_XATTR);
     key.extend_from_slice(&ino.to_be_bytes());
     key.push(ns);
-    key.extend_from_slice(&hash);
+    push_name_hash(&mut key, name_key, name);
     key
 }
 

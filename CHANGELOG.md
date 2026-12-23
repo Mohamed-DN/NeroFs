@@ -416,6 +416,16 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - A first start or a `switch-profile` that is interrupted leaves the dataset with the old or the new name
     rules, never with others than the server says.
   - `verify-copy` also checks object datasets, and reads their files whole, without using the store.
+  - **Changed format of encrypted datasets** (no released version wrote any): the hash of a name covers its
+    directory, or its inode for an extended attribute, so equal names in two places do not look equal on disk.
+  - The space admission also counts the chunk lists that a checkpoint writes, in pieces of 1 MiB; a nearly full
+    metadata disk refuses a write instead of failing the dataset later.
+  - The store holds each chunk once. Objects that are missing in the store are uploaded again. Datasets that share a
+    store take turns in order, and local space is freed without waiting for one.
+  - S3: `ca_file` is the only CA trusted for the store, as for OpenBao; credential and certificate errors are named; an
+    answer longer than what was asked for is cut off.
+  - `verify-copy` and `switch-profile` create nothing for a dataset that was never started.
+  - Older servers refuse an object dataset with a chunk list above 1 MiB as damaged.
   - Docs: `CONFIGURATION.md`, `USER_GUIDE.md` §13, `config/nerofs.example.toml`, `THREAT_MODEL.md`.
 - 2026-12-22 — Installable package and operations guide:
   - `packaging/`: Debian package and archive for amd64 and arm64 (built against glibc 2.36), sandboxed

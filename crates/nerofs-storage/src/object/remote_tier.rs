@@ -29,6 +29,9 @@ use super::tier::{LocalPackSummary, LocalTier, PackBackend};
 /// it is. Keeps the catalog entry of a pack (44 bytes per chunk) well inside one journal record.
 pub const MAX_PACK_CHUNKS: usize = 1 << 17;
 
+/// Longest ETag that can be recorded; `nerofs-metadata` has the same limit.
+pub const MAX_ETAG_LEN: usize = 256;
+
 /// Pack ids tried for one set of copies before the drain gives up. The ids are not given back, so the
 /// next drain goes on from there.
 const MAX_ID_ATTEMPTS: usize = 8;
@@ -682,6 +685,13 @@ impl RemoteBridge {
             }
             Err(e) => return Err(e),
         };
+        if head.etag.len() > MAX_ETAG_LEN {
+            // Recording it would fail the transaction for the whole batch.
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "the ETags of the store are longer than 256 bytes",
+            ));
+        }
         if head.size != nfro.len() as u64 {
             if existed {
                 return Ok(None);
@@ -906,7 +916,11 @@ impl RemoteBridge {
         if last_copies {
             // The caller deletes the objects these came from. An upload checks size and footer only.
             let key = remote_object_key(dataset_id, pack.pack_id);
-            let stored = self.store.get_object(&key).and_then(|bytes| {
+            let whole = usize::try_from(pack.pack_len)
+                .ok()
+                .and_then(|len| len.checked_add(REMOTE_FOOTER_LEN))
+                .ok_or_else(|| Error::new(ErrorKind::Corrupt, "NFRO size overflows usize"))?;
+            let stored = self.store.get_range(&key, 0, whole).and_then(|bytes| {
                 verify_remote_object_bytes(
                     &bytes,
                     Some(dataset_id),

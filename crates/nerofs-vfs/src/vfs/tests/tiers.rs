@@ -86,6 +86,8 @@ struct Packs {
     reads: Hook,
     /// Disk size, 0 = none.
     disk: u64,
+    /// Refuses larger packs, 0 = none.
+    largest: Arc<AtomicU64>,
 }
 impl Packs {
     fn used(&self) -> u64 {
@@ -105,6 +107,13 @@ impl PackBackend for Packs {
         self.hook.call();
         if self.disk > 0 && self.used() + b.len() as u64 > self.disk {
             return Err(Error::new(ErrorKind::NoSpace, "disk full"));
+        }
+        let largest = self.largest.load(Ordering::SeqCst);
+        if largest > 0 && b.len() as u64 > largest {
+            return Err(Error::new(
+                ErrorKind::NoSpace,
+                "no room for a pack of this size",
+            ));
         }
         // As `FsPackBackend`: the contents are synced before the pack gets its name.
         let r = self
@@ -177,9 +186,13 @@ struct Remote {
     puts: Arc<AtomicUsize>,
     /// Refuses uploads, each answer after this many seconds.
     refuse_after: Arc<AtomicU64>,
+    /// With a rejection of the object, not of the credentials.
+    refuse_object: Arc<AtomicBool>,
     list_down: Arc<AtomicBool>,
     /// Damages the body of each new object; its footer stays right.
     damage_puts: Arc<AtomicBool>,
+    /// Answers with ETags of 257 bytes.
+    long_etags: Arc<AtomicBool>,
     /// This object cannot be deleted.
     held: Arc<Mutex<Option<String>>>,
 }
@@ -198,7 +211,12 @@ impl RemoteStore for Remote {
         let wait = self.refuse_after.load(Ordering::SeqCst);
         if wait > 0 {
             self.clock.advance(Duration::from_secs(wait));
-            return Err(Error::new(ErrorKind::PermissionDenied, "denied"));
+            let kind = if self.refuse_object.load(Ordering::SeqCst) {
+                ErrorKind::Io
+            } else {
+                ErrorKind::PermissionDenied
+            };
+            return Err(Error::new(kind, "denied"));
         }
         if self.damage_puts.load(Ordering::SeqCst) {
             let mut body = body.to_vec();
@@ -216,7 +234,11 @@ impl RemoteStore for Remote {
     }
     fn head_object(&self, key: &str) -> Result<ObjectMeta> {
         self.hook.call();
-        self.inner.head_object(key)
+        let mut head = self.inner.head_object(key)?;
+        if self.long_etags.load(Ordering::SeqCst) {
+            head.etag = "e".repeat(257);
+        }
+        Ok(head)
     }
     fn delete_object(&self, key: &str) -> Result<()> {
         self.hook.call();
@@ -262,6 +284,7 @@ impl Stack {
                 hook: Hook::default(),
                 reads: Hook::default(),
                 disk: 0,
+                largest: Arc::default(),
             },
             remote: remote.then(|| Remote {
                 inner: SimRemote::new(),
@@ -269,8 +292,10 @@ impl Stack {
                 clock: Arc::clone(&clock),
                 puts: Arc::default(),
                 refuse_after: Arc::default(),
+                refuse_object: Arc::default(),
                 list_down: Arc::default(),
                 damage_puts: Arc::default(),
+                long_etags: Arc::default(),
                 held: Arc::default(),
             }),
             clock,
@@ -910,6 +935,103 @@ fn the_last_copy_goes_only_after_the_new_one_was_read_back() {
     remote.damage_puts.store(false, Ordering::SeqCst);
     assert_eq!(v.run_gc(&eager()).unwrap().remote_packs_compacted, 2);
     check_kept(&v, 2);
+}
+
+/// The journal write that records a replacement fails. The record may be in the journal all the same,
+/// so the object it names must stay.
+#[test]
+fn an_object_that_may_be_recorded_is_kept() {
+    let mut recorded = 0;
+    for nth in 0..4 {
+        for power in [false, true] {
+            let mut s = Stack::new(true, true);
+            let v = s.open().unwrap();
+            half_dead_objects(&v, 3);
+            let remote = s.remote.as_ref().unwrap();
+            let puts = remote.puts.load(Ordering::SeqCst);
+            let (seen, dir) = (Arc::clone(&remote.puts), s.dir.clone());
+            // The first look at the time after the upload.
+            let done = AtomicBool::new(false);
+            s.clock_hook.set(Some(Box::new(move || {
+                if seen.load(Ordering::SeqCst) > puts && !done.swap(true, Ordering::SeqCst) {
+                    if nth < 2 {
+                        dir.fail_write_in(nth).unwrap();
+                    } else {
+                        dir.fail_sync_in(nth - 2).unwrap();
+                    }
+                }
+            })));
+            let failed = v.run_gc(&eager()).is_err();
+            s.clock_hook.set(None);
+            let there = remote.inner.list_objects("", None, 99).unwrap().len();
+            if failed && !v.failures().is_empty() {
+                recorded += 1;
+                assert_eq!(there, 4, "write {nth}: the new object and the old ones");
+            }
+            drop(v);
+            s.crash(power, &mut SeededRng::new(nth));
+            lose_local_packs(&s);
+            check_kept(&s.open().unwrap(), 3);
+        }
+    }
+    assert!(recorded > 0, "no write failed at the right place");
+}
+
+/// Such an ETag does not fit in the record of the upload, which would fail for the whole batch.
+#[test]
+fn an_etag_that_cannot_be_recorded_is_refused_at_the_upload() {
+    let s = Stack::new(true, true);
+    let v = s.open().unwrap();
+    let f = put(&v, "f", &noise(1, 5000));
+    let remote = s.remote.as_ref().unwrap();
+    remote.long_etags.store(true, Ordering::SeqCst);
+    let e = v.drain_remote().unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+    assert!(v.failures().is_empty());
+    remote.long_etags.store(false, Ordering::SeqCst);
+    v.drain_remote().unwrap();
+    drop(v);
+    lose_local_packs(&s);
+    let v = s.open().unwrap();
+    assert_eq!(v.read(&root(), f, 0, 5000).unwrap(), noise(1, 5000));
+}
+
+/// A store that is slow to refuse each upload must not keep its turn for hours.
+#[test]
+fn refused_uploads_end_a_batch_after_a_while() {
+    let s = Stack::new(true, true);
+    let v = s.open().unwrap();
+    for i in 0..12 {
+        put(&v, &format!("f{i}"), &noise(i, 5_000));
+        v.checkpoint().unwrap();
+    }
+    let remote = s.remote.as_ref().unwrap();
+    remote.refuse_object.store(true, Ordering::SeqCst);
+    remote.refuse_after.store(25, Ordering::SeqCst);
+    let batches = AtomicUsize::new(0);
+    let stop = || batches.fetch_add(1, Ordering::SeqCst) == 0;
+    let _ = v.drain_remote_until(&stop);
+    let tried = remote.puts.load(Ordering::SeqCst);
+    assert!((1..=4).contains(&tried), "{tried} uploads in one turn");
+}
+
+/// A group of packs cannot be written as one. Each is tried alone before the collection gives up.
+#[test]
+fn packs_that_cannot_be_compacted_together_are_compacted_alone() {
+    let s = Stack::new(true, false);
+    let v = s.open().unwrap();
+    for i in 0..4 {
+        put(&v, &format!("keep{i}"), &noise(i, 3000));
+        put(&v, "drop", &noise(100 + i, 12_000));
+        v.checkpoint().unwrap();
+        v.unlink(&root(), ROOT, b"drop").unwrap();
+    }
+    v.checkpoint().unwrap();
+    s.packs.largest.store(6_000, Ordering::SeqCst);
+    let r = v.run_gc(&eager()).unwrap();
+    assert_eq!(r.compacted_source_packs_removed, 4, "{r:?}");
+    assert_eq!(r.compacted_packs_created, 4, "{r:?}");
+    check_kept(&v, 4);
 }
 
 /// Another dataset uploads to the same store for a long time. Local space is freed meanwhile.

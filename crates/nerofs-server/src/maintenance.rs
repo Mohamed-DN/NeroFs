@@ -232,11 +232,20 @@ fn collect(dataset: &str, vfs: &ObjectVfs, grace: Duration) -> Result<()> {
             "files in the pack directory are damaged or missing; their space cannot be reclaimed"
         );
     }
-    if !r.reconcile_missing_remote_packs.is_empty() {
+    let missing = r.reconcile_missing_remote_packs.len();
+    let replaced = r.missing_remote_packs_replaced;
+    if missing > replaced {
         tracing::error!(
             dataset,
-            missing = r.reconcile_missing_remote_packs.len(),
-            "objects are missing from the S3 store; the copy there is incomplete"
+            missing,
+            uploaded_again = replaced,
+            "objects are missing from the S3 store and not all of them could be uploaded again; the copy there is incomplete"
+        );
+    } else if missing > 0 {
+        tracing::warn!(
+            dataset,
+            missing,
+            "objects were missing from the S3 store; what they held was uploaded again or is no longer used"
         );
     }
     Ok(())

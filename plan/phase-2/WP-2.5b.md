@@ -251,7 +251,7 @@ after an unclean shutdown or when the last one is older than a set age.
 ## 8. Concurrency and crash safety
 
 - **Lock order** is unchanged:
-  `drain_lock → remote_op_lock → mutation/applier → ObjectData::state → LocalTier::state`.
+  `drain_lock → turn at the store (RemoteTurns) → mutation/applier → ObjectData::state → LocalTier::state`.
 - **Repair hold.** `GcHolds` gains `pin_repair(addresses, packs)`. Source and target are pinned
   before I/O, and the guard drops after commit. A hold that cannot be taken aborts the repair.
 - **Local repair:** pin, fetch and verify with no lock, write and sync the new pack, read back,

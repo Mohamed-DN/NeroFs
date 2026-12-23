@@ -533,11 +533,16 @@ of section 2 and use the same `NERO_DIR`.
 ### 13.1 Create the root key
 
 ```sh
-mkdir -p "$NERO_DIR/secrets" && chmod 700 "$NERO_DIR/secrets"
+mkdir -p "$NERO_DIR/secrets" && chmod 700 "$NERO_DIR" "$NERO_DIR/secrets"
 ./target/release/nerofs-server keygen --out "$NERO_DIR/secrets/vault.kek"
 ```
 
 Copy `vault.kek` now to a safe place away from this machine. The command never overwrites a file.
+
+This example keeps the root key on the same disk as the data, which is enough to try it out. Whoever takes that disk
+then has both, and the encryption protects only the copy in S3. For real use put `secrets` and the key holder
+directory on another device, or use an OpenBao server. If a device is not mounted, the start says that the key is
+missing; at the very first start it warns that it creates `weks.sealed`, so check that the path is the one you meant.
 
 ### 13.2 Create the encrypted dataset
 
@@ -663,6 +668,9 @@ tail --pid="$(cat "$NERO_DIR/server.pid")" -f /dev/null      # wait until it has
 - Test the backup: unpack it to the same paths on a machine without network access to the bucket,
   start the server and read some files. The original server must not see the test copy, and the test
   copy must not reach the bucket.
+- **After a restore, set `gc_interval_secs = 0`** for the dataset before the first start, and remove it only when you have
+  checked the files. If the metadata is older than `data_dir` or the bucket, newer data looks unused, and garbage
+  collection would delete it.
 - An old `metadata_dir` may name objects that garbage collection has since deleted from the bucket. The
   bucket does not replace the `data_dir` of an old backup.
 
@@ -714,6 +722,12 @@ free space to rewrite packs.
 - **Small random overwrites are slow.** A change of a few bytes rewrites whole chunks, about 256 KiB each,
   or about 4 MiB with `chunking = "large"`. The old chunks use space until they are collected. Do not
   put databases or virtual disks here.
+- **A file written in many small, scattered pieces gets expensive.** The server keeps the list of pieces of such a file in
+  memory, up to about 90 MB for one file, and reads it again at the next start. From 1,048,576 pieces on, the file takes no
+  more writes: that is 4 GiB in writes of 4 KiB. Copy the file to get a new one with few pieces. A change that is planned
+  joins small writes.
+- **Names are hidden, their lengths are not.** Someone who has the disk of an encrypted dataset sees the number of files,
+  their sizes, the lengths of names (rounded up to 32 bytes), of link targets and of extended attribute values.
 - **The start gets slower as data grows.** The server reads all pack files in `data_dir` at every start.
 - **Writes pause briefly during garbage collection.** Reads continue. Copying, uploads and deletions
   in the store run beside the writers; only the final check of each group of packs stops them. Measured once, in a

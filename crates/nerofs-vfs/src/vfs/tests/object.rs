@@ -33,7 +33,7 @@ use super::{DATASET, dyn_clock, manual_options, model_state, run_vfs, vfs_state}
 use crate::crypto::DatasetCrypto;
 use crate::data_object::ObjectData;
 use crate::model::{self, Model, Outcome};
-use crate::vfs::apply::MANIFEST_PIECE;
+use crate::vfs::apply::{MANIFEST_PIECE, join_manifests};
 use crate::vfs::{KeyStoreHandle, SetAttr, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -923,6 +923,16 @@ fn object_manifest_larger_than_one_metadata_value() {
         v.close().unwrap();
         let (v, _) = open(&s);
         check(&v, 14);
+
+        // A piece in the middle is missed too, though the first and the last are there.
+        let id = InodeId::new(5).unwrap();
+        let piece = |at: usize| (manifest_key(id, at as u64), vec![0; 10]);
+        let whole = join_manifests(vec![piece(0), piece(10), piece(20)]).unwrap();
+        assert_eq!(whole, [(id, vec![0; 30])]);
+        for rows in [vec![piece(0), piece(20)], vec![piece(10)]] {
+            let e = join_manifests(rows).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Corrupt);
+        }
 
         // A lost piece is damage, never a shorter file.
         v.close().unwrap();

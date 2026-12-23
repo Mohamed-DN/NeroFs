@@ -28,7 +28,8 @@ removal, quotas, scrub.
    either directory alone is enough to refuse the other mode.
 3. **Keys are created only for a dataset that never held data:** no format record and an empty
    journal directory. An interrupted first start is repeated with a new dataset id, because the directories may be a
-   copy of a dataset that went on elsewhere. Its first keys are set aside, never destroyed. For any other
+   copy of a dataset that went on elsewhere. Its first keys are set aside, not destroyed. Only a key that
+   was created and could not be used is deleted again in the same start. For any other
    dataset a missing key stops the start and nothing is created.
 4. **Secrets exist only as files.** The configuration names them. They are read after checks of owner, mode,
    type and directory, and no message repeats their content. The root key may not lie in a dataset or in
@@ -43,7 +44,7 @@ removal, quotas, scrub.
 8. **One maintenance thread per object dataset** uploads and collects. A failure, also a panic, ends one attempt; it is
    logged and retried. If a panic leaves a lock of the write path poisoned, the next change fails the dataset. An S3 error never fails the dataset; a local I/O error in a step that changes
    the dataset still does. Uploads run in batches and make way for a due collection. Datasets that
-   share a store share a lock.
+   share a store take turns, in the order they asked; local space is freed without waiting for a turn.
 9. **Acknowledgements stay `local-durable`.** An S3 outage must not stop local service.
 
 ## 3. Acceptance criteria
@@ -72,6 +73,14 @@ None is met until its evidence is linked here.
 - Writers wait while a collection checks and removes a group of packs. The check reads every manifest in memory,
   so it grows with the dataset. Copies and uploads no longer hold writers.
 - Every start reads all local packs.
+- A file may have 2^20 extents. Its list takes about 90 MB of memory at that size and is loaded again at the start. A
+  checkpoint writes the whole list of each changed file; the admission charges that before the write is
+  acknowledged, so a small metadata disk refuses writes to such files early. Joining small writes (WP-2.6 follow-up)
+  must land before object mode is offered to users.
+- Metadata restored over newer data makes the newer packs look unused. Documented (`gc_interval_secs = 0` after a restore), not
+  detected.
+- The support of the store for a conditional `PUT` is assumed, not tested at the start.
+- The lookup of the OpenBao host name has no time limit of its own, only the resolver's.
 - A small overwrite rewrites whole chunks. Truncating inside a chunk may be refused on a full dataset.
 - A checkpoint that needs a chunk which is only in the store may wait for the store, and writers with it. So may
   a read of a file that has unapplied writes and whose chunks are only in the store.

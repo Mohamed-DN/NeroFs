@@ -161,13 +161,23 @@ impl OpenBaoConfig {
     }
 }
 
-/// Raw HTTP response returned by an [`OpenBaoTransport`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Raw HTTP response returned by an [`OpenBaoTransport`]. `Debug` leaves the body out: it can hold a
+/// key.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     /// HTTP status code (e.g. `200`, `204`, `404`).
     pub status: u16,
     /// Response body bytes.
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 /// Transport seam for OpenBao HTTP requests.
@@ -184,6 +194,29 @@ pub trait OpenBaoTransport: Send + Sync {
         token: &str,
         json_body: Option<&str>,
     ) -> Result<HttpResponse>;
+}
+
+/// Connects to the first address of `host` that answers. `timeout` is for each address, and then for each
+/// read and write. The name lookup has the limits of the system's resolver.
+fn connect_any(host: impl ToSocketAddrs, timeout: Duration) -> Result<TcpStream> {
+    let addrs = host
+        .to_socket_addrs()
+        .map_err(|e| Error::new(ErrorKind::Io, format!("OpenBao host lookup failed: {e}")))?;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))?;
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(match last_err {
+        Some(e) => Error::new(ErrorKind::Io, format!("OpenBao connect failed: {e}")),
+        None => Error::new(ErrorKind::Io, "OpenBao host has no address"),
+    })
 }
 
 /// Minimal HTTP/1.1 transport for lab `http://` OpenBao servers only (`TM-CX-02`).
@@ -255,10 +288,7 @@ impl OpenBaoTransport for LabHttpTransport {
         reject_ctl_or_ws(method, "HTTP method")?;
         reject_ctl_or_ws(path, "HTTP path")?;
         reject_ctl_or_ws(token, "OpenBao token")?;
-        let mut stream = TcpStream::connect(&self.host_port)
-            .map_err(|e| Error::new(ErrorKind::Io, format!("OpenBao connect failed: {e}")))?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
+        let mut stream = connect_any(self.host_port.as_str(), self.timeout)?;
         let req = build_request(method, path, &self.host_header, token, json_body);
         let raw = exchange(&mut stream, &req)?;
         parse_response(&raw.bytes, Link::LabPlain)
@@ -460,26 +490,10 @@ impl TlsHttpTransport {
 
     /// Connects to the first resolved address that answers.
     fn connect(&self) -> Result<TimedStream> {
-        let addrs = (self.endpoint.host.as_str(), self.endpoint.port)
-            .to_socket_addrs()
-            .map_err(|e| Error::new(ErrorKind::Io, format!("OpenBao host lookup failed: {e}")))?;
-        let mut last_err = None;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, self.timeout) {
-                Ok(stream) => {
-                    stream.set_read_timeout(Some(self.timeout))?;
-                    stream.set_write_timeout(Some(self.timeout))?;
-                    return Ok(TimedStream {
-                        stream,
-                        deadline: Instant::now() + EXCHANGE_TIMEOUT,
-                    });
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(match last_err {
-            Some(e) => Error::new(ErrorKind::Io, format!("OpenBao connect failed: {e}")),
-            None => Error::new(ErrorKind::Io, "OpenBao host has no address"),
+        let host = (self.endpoint.host.as_str(), self.endpoint.port);
+        Ok(TimedStream {
+            stream: connect_any(host, self.timeout)?,
+            deadline: Instant::now() + EXCHANGE_TIMEOUT,
         })
     }
 }
@@ -999,8 +1013,8 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
             ));
         }
 
-        self.create_key(&name)?;
-        self.allow_deletion(&name)
+        // OpenBao goes on refusing to delete it until `destroy_wek` asks for that.
+        self.create_key(&name)
     }
 
     fn wek_exists(&self, dataset_id: DatasetId, epoch: WekEpoch) -> Result<bool> {
@@ -1102,8 +1116,7 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
         if !self.key_exists(&name)? {
             self.create_key(&name)?;
         }
-        // A crash between key creation and its config call leaves a key without `deletion_allowed`,
-        // which could never be deleted; set it again.
+        // No key has `deletion_allowed` before it is to be destroyed.
         self.allow_deletion(&name)?;
         let del = self.call("DELETE", &format!("/v1/{mount}/keys/{name}"), None)?;
         if del.status != 200 && del.status != 204 {
@@ -1562,6 +1575,7 @@ mod tests {
                     .current_dir(dir.path())
                     .output();
                 if matches!(&output, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                    assert!(std::env::var_os("CI").is_none(), "CI needs openssl");
                     eprintln!("SKIPPED: this test needs the openssl command");
                     return None;
                 }
@@ -1818,10 +1832,8 @@ mod tests {
             ErrorKind::Corrupt
         );
 
-        // As after a crash between key creation and its config call: deletion is not allowed yet.
-        for allowed in keys.lock().unwrap().policy.values_mut() {
-            *allowed = false;
-        }
+        // Until the key is to be destroyed, OpenBao itself refuses to delete it.
+        assert!(keys.lock().unwrap().policy.values().all(|allowed| !allowed));
         // The server fails half way: the key looks absent, but its bytes are still stored.
         keys.lock().unwrap().fail_archive_delete = true;
         assert!(holder.destroy_wek(ds, ep).is_err());

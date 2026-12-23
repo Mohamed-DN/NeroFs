@@ -240,10 +240,14 @@ only for a dataset that has never held data. If a key is missing later, the star
 nothing is created in its place. The mode of a dataset never changes.
 
 While the first start runs, `metadata_dir/first-start` marks that. If the server is stopped in between, the
-next start begins again with a **new dataset id**. No key is ever destroyed: the first keys move to
+next start begins again with a **new dataset id**. The first keys are not destroyed: they move to
 `keystore.unused-<old id>`, and the key made for the old id stays in the key holder. An attempt that
-ended before it had a key, for example because the key holder did not answer, leaves nothing. Both open
+ended before the keys were in use, for example because the key holder did not answer, leaves nothing. Both open
 nothing if no file was stored; delete them only if this was not a copy of a dataset in use.
+
+**After any restore, set `gc_interval_secs = 0`** before the first start, and keep it until the files are
+checked. If `metadata_dir` and `journal_dir` are older than `data_dir` or the bucket, the newer data looks unused, and a
+collection would delete it.
 
 A start is also refused if one of the directories looks new but another shows that the dataset was in
 use: a disk is not mounted, or a restore is not complete. This applies to both modes.
@@ -300,10 +304,13 @@ is still used, with a classical exchange: someone who records that traffic could
 if quantum computers become able to break it. The debug log names the exchange that was used.
 
 OpenBao must be reachable at every start; after it, the keys stay in memory. The key of a dataset is
-`nerofs-wek-<dataset id>-1`. The first start of a dataset reads, creates and configures it
-(`<mount>/keys/<key>`, `<mount>/keys/<key>/config`) and uses `<mount>/encrypt/<key>` and
-`<mount>/decrypt/<key>`; later starts use only `decrypt`. The server never deletes a
-key. If that key is deleted in OpenBao, the dataset is lost.
+`nerofs-wek-<dataset id>-1`. The first start of a dataset reads and creates it
+(`<mount>/keys/<key>`) and uses `<mount>/encrypt/<key>` and
+`<mount>/decrypt/<key>`; later starts use only `decrypt`. The server never deletes the key of a dataset that
+was opened once. If a first start creates a key and then cannot use it, it tries to delete that new key;
+without the right to do so the unused key stays. If the key of a dataset is deleted in OpenBao, the dataset is
+lost. The server does not set `deletion_allowed`, so OpenBao refuses a deletion until an administrator
+allows it.
 
 `dir`, `kek_file`, `token_file` and the `ca_file` of OpenBao must be outside every dataset directory
 and contain no `..`. With `local-file`, someone who takes the whole machine has both the data and the
@@ -322,7 +329,7 @@ one wait for the other.
 | `region` | string | `us-east-1` | Region |
 | `prefix` | string | empty | Key prefix inside the bucket, no empty or `..` part |
 | `credentials_file` | absolute path | required | Credentials file (format below). Outside every dataset directory, no `..` |
-| `ca_file` | absolute path | none | PEM file with the CA of a private store. Trusted **in addition** to the system's CAs |
+| `ca_file` | absolute path | none | PEM file with the CA of a private store. When set, these are the **only** CAs trusted for this store |
 | `path_style` | boolean | `true` | `true`: `endpoint/bucket/key`. `false`: `bucket.endpoint/key` |
 | `request_timeout_secs` | integer 1-3600 | `30` | Longest time for one request. A stop of the server may wait that long. Keep it well below the time after which systemd kills the server (120 s in the packaged unit) |
 | `allow_insecure_http_lab` | boolean | `false` | Accepts an `http://` endpoint. For a lab only |
@@ -335,6 +342,9 @@ Objects are named `<prefix>/packs/<dataset id>/<pack number>.nfro`. The credenti
 and delete objects under `<prefix>/packs/` and to list the bucket for that prefix. Do not set a
 lifecycle rule that expires these objects. If the bucket keeps old versions, objects that NeroFS
 deletes still use space there.
+
+The store must support a conditional `PUT` (`If-None-Match: *`) and return ETags of at most 256 bytes. Without the
+first, an upload could overwrite an object that has the same name; the server does not test for it.
 
 **Never run two servers with the same dataset id on one bucket**, for example a cloned VM or a
 restored backup next to the original. Each would delete the objects of the other. Nothing detects
@@ -352,8 +362,9 @@ symlink) of at most 16 KiB, in one of two forms:
 
 Every directory on the way to the file must belong to root or the server's user and must not be writable
 by group or others; above the last one, a directory with the sticky bit, such as `/tmp`, is accepted. The
-file must have only one name (no hard links). `keygen` follows the same rules. A CA file is not secret:
-it must be a regular file of at most 1 MiB. Anything else stops the start, and the message names the rule, never the content. Replace a token or
+file must have only one name (no hard links). `keygen` follows the same rules. A CA file is not secret,
+but it decides which server is trusted: it must be a regular file of at most 1 MiB that belongs to root or the
+server's user and is not writable by group or others. Anything else stops the start, and the message names the rule, never the content. Replace a token or
 credentials file and restart to use the new values.
 
 `keygen` creates the file for the user who runs it. If root runs it for a service user, hand it over:
