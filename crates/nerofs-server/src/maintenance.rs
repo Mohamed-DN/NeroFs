@@ -368,7 +368,12 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
                 match attempt(|| drain(dataset, vfs, signal, &pause)) {
                     // A pack that could not be uploaded must not make the rest wait after an interruption.
                     Err(e) if interrupted.get() => {
-                        tracing::warn!(dataset, error = %e, "S3 upload paused for other work; a part of it failed");
+                        let what = "S3 upload paused for other work; a part of it failed";
+                        if e.kind() == ErrorKind::Corrupt {
+                            tracing::error!(dataset, error = %e, "{what}");
+                        } else {
+                            tracing::warn!(dataset, error = %e, "{what}");
+                        }
                     }
                     // Still due: it goes on after the other work.
                     Ok(Drained::Paused) => {}

@@ -96,7 +96,7 @@ pub(crate) enum Ran {
     Obstacle,
 }
 
-/// If one is due and cannot be taken or is not needed, it is not worth interrupting anything for it again
+/// If one is due and cannot be taken, it is not worth interrupting anything for it again
 /// before this time.
 const NOT_NOW: Duration = Duration::from_secs(3600);
 
@@ -181,25 +181,34 @@ impl Snapshots {
 
     /// One run. An error is one that whoever repeats the runs reports.
     pub(crate) fn run(&mut self, dataset: &str, vfs: &ObjectVfs) -> Result<Ran> {
-        let done = self.run_once(dataset, vfs);
-        let clock = &self.shown.clock;
-        let now = clock.now();
-        let wait = vfs
-            .next_scheduled_snapshot(&self.schedule)
-            .ok()
-            .flatten()
-            .and_then(|next| u64::try_from(next.secs().saturating_sub(now.secs())).ok())
-            .filter(|secs| *secs > 0)
-            .map_or(NOT_NOW, Duration::from_secs);
-        self.next = clock.monotonic().checked_add(wait);
-        if done.is_err() {
-            // It is said again after an error, which may have hidden that it is still there.
-            self.obstacle = None;
-        }
-        done
+        // Set before the work, so that they are right after an error or a panic too: nothing is interrupted
+        // again soon, and an obstacle that is still there is logged again.
+        self.next = self.shown.clock.monotonic().checked_add(NOT_NOW);
+        let before = self.obstacle.take();
+        self.run_once(dataset, vfs, before)
     }
 
-    fn run_once(&mut self, dataset: &str, vfs: &ObjectVfs) -> Result<Ran> {
+    /// How long until the next one is due, seen after this run.
+    fn wait(&self, unchanged: bool, vfs: &ObjectVfs) -> Result<Duration> {
+        if unchanged {
+            // It is due as soon as somebody changes something.
+            return Ok(Duration::ZERO);
+        }
+        let now = self.shown.clock.now().secs();
+        let next = vfs.next_scheduled_snapshot(&self.schedule)?;
+        let secs = next.map_or(0, |next| next.secs().saturating_sub(now));
+        Ok(match u64::try_from(secs) {
+            Ok(secs) if secs > 0 => Duration::from_secs(secs),
+            _ => NOT_NOW,
+        })
+    }
+
+    fn run_once(
+        &mut self,
+        dataset: &str,
+        vfs: &ObjectVfs,
+        before: Option<&'static str>,
+    ) -> Result<Ran> {
         if !self.announced {
             self.announce(dataset, vfs)?;
             self.announced = true;
@@ -218,11 +227,13 @@ impl Snapshots {
         self.shown.lock().counts = count(vfs)?;
         let spare =
             matches!(taken, Taken::ListFull) && !vfs.expired_snapshots(&self.schedule)?.is_empty();
+        let wait = self.wait(matches!(taken, Taken::Unchanged), vfs)?;
+        self.next = self.shown.clock.monotonic().checked_add(wait);
         let wrong_date = matches!(expired, Expired::WrongClock);
         match judge(taken, expired, spare) {
             Verdict::Good => {
                 self.shown.lock().success = Some(self.shown.clock.monotonic());
-                if self.obstacle.take().is_some() {
+                if before.is_some() {
                     tracing::info!(
                         dataset,
                         "nothing is in the way of the snapshot schedule any more"
@@ -231,7 +242,7 @@ impl Snapshots {
                 Ok(Ran::Good)
             }
             Verdict::Obstacle(why) => {
-                if self.obstacle.replace(why) != Some(why) {
+                if before != Some(why) {
                     let newest = if wrong_date { latest_date(vfs)? } else { None };
                     tracing::warn!(
                         dataset,
@@ -240,6 +251,7 @@ impl Snapshots {
                         "the snapshot schedule cannot do its work"
                     );
                 }
+                self.obstacle = Some(why);
                 Ok(Ran::Obstacle)
             }
             Verdict::Failed(e) => Err(e),
@@ -442,6 +454,13 @@ mod tests {
         let sample = shown.get();
         assert_eq!(sample.counts, [1, 2, 0, 0, 0]);
         assert_eq!(sample.last_success, Some(START + 5 * 3600));
+
+        // Nothing changed. As soon as something does, one is due.
+        assert_eq!(snapshots.run("d", &vfs).unwrap(), Ran::Good);
+        clock.advance(HOUR);
+        assert_eq!(snapshots.run("d", &vfs).unwrap(), Ran::Good);
+        assert!(snapshots.overdue(Duration::ZERO));
+        assert_eq!(shown.get().counts, [1, 2, 0, 0, 0]);
 
         // Years ahead for one run, which takes one, and right again.
         let now = clock.now().secs();

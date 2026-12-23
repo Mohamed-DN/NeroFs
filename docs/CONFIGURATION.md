@@ -177,7 +177,7 @@ so then nothing answers: alert on that too.
 | `nerofs_dataset_journal_recovery_truncated_bytes` | `dataset` | Bytes cut from the end of the journal at the last start |
 | `nerofs_dataset_read_errors_total` | `dataset` | Reads of file data that a disk answered with an error, since the start |
 | `nerofs_dataset_snapshots` | `dataset`, `origin` | Snapshots by who took them: `manual`, `schedule`, `alarm`, `backup`, `before_restore`. Only for a dataset with a schedule |
-| `nerofs_dataset_snapshot_schedule_last_success_timestamp_seconds` | `dataset` | When the schedule last did all it had to, also when nothing was due; 0 if it has not since the start. **Alert when it is older than a day**, and wait a day before you believe a 0 |
+| `nerofs_dataset_snapshot_schedule_last_success_timestamp_seconds` | `dataset` | When the schedule last did all it had to, also when nothing was due; 0 if it has not since the start. **Alert when it is older than a day**, and wait a day before you believe a 0. Hours in which the machine sleeps do not count |
 | `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
 | `nerofs_connections_accepted_total`, `nerofs_connections_served_total` | | Connections of all listeners before and after the network gate and limits |
 | `nerofs_connections_refused_total` | `reason` | `unknown_zone`, `zone_not_allowed`, `not_vouched`, `connection_limit` |
@@ -307,7 +307,7 @@ expire = true      # optional; false: take new ones, remove none
 - **Only snapshots that the schedule took are ever removed**, the oldest first, at most two in an hour and none in the first hour after a
   start. The log says at the start how many the numbers do not need, so there is time to correct a wrong one.
 - None is removed while `expire = false` or `gc_interval_secs = 0`, or while one is dated more than an hour in the future.
-  That happens when the clock was wrong while one was taken. The log names that snapshot. Until it can be deleted by a command, removal then waits until
+  That happens when the clock was wrong while one was taken, or when it is wrong now. The log names that snapshot. Until it can be deleted by a command, removal then waits until
   that date has come, and new ones are taken until there are 256.
 - **A snapshot is not a backup.** It is on the same disk. A deleted file takes up space, and can be read again by an administrator, until the last
   snapshot that has it is gone.
