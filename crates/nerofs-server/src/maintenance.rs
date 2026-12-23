@@ -6,6 +6,7 @@
 //! garbage collection, at the configured intervals, in one thread for each dataset. Failures are logged and retried. While a
 //! store is unreachable the retries slow down and the log has one warning per outage.
 
+use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -16,7 +17,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_storage::object::gc::GcPolicy;
 
 use crate::datasets::ObjectVfs;
-use crate::snapshots::{Shown, Snapshots};
+use crate::snapshots::{Ran, Shown, Snapshots};
 
 /// Longest pause between two attempts while a task keeps failing.
 const MAX_RETRY: Duration = Duration::from_secs(600);
@@ -27,8 +28,9 @@ const LOW_SPACE_GC: Duration = Duration::from_secs(60);
 
 /// How often the snapshot schedule runs. It decides itself whether one is due.
 const SNAPSHOT_TICK: Duration = Duration::from_secs(60);
-/// How long the schedule waits for an upload before it interrupts it.
-const SNAPSHOT_PATIENCE: Duration = Duration::from_secs(300);
+/// How long a snapshot that is due waits for an upload before it interrupts it. An upload starts from the
+/// front each time, and a collection interrupts it too, so most snapshots are taken then.
+const SNAPSHOT_PATIENCE: Duration = Duration::from_secs(1800);
 
 /// When to do what.
 #[derive(Debug)]
@@ -92,6 +94,12 @@ impl Task {
         }
     }
 
+    /// The attempt did not fail, and something is still in the way, which is in the log already.
+    fn blocked(&mut self) {
+        self.failures = 0;
+        self.due = Instant::now() + self.every;
+    }
+
     fn finish(&mut self, dataset: &str, result: Result<()>) {
         let now = Instant::now();
         match result {
@@ -117,7 +125,7 @@ impl Task {
                         task = self.what,
                         error = %e,
                         retry_secs = retry.as_secs(),
-                        "found damaged data; the packs it is in are left alone, will retry"
+                        "found damaged data; what it is in is left alone, will retry"
                     );
                 } else {
                     tracing::warn!(
@@ -333,8 +341,10 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
         if let Some((t, s)) = &mut snapshots
             && t.due <= Instant::now()
         {
-            let result = attempt(|| s.run(dataset, vfs));
-            t.finish(dataset, result);
+            match attempt(|| s.run(dataset, vfs)) {
+                Ok(Ran::Obstacle) => t.blocked(),
+                result => t.finish(dataset, result.map(|_| ())),
+            }
         }
         // Asked again while an upload runs: a long backlog must not keep space from being freed.
         let gc_wanted = |t: &Task, last_gc: Instant| {
@@ -347,12 +357,19 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
             if idle_at == Some(vfs.last_lsn().get()) {
                 t.finish(dataset, Ok(()));
             } else {
+                let interrupted = Cell::new(false);
                 let pause = || {
-                    let late = |(t, _): &(Task, _)| t.due.elapsed() >= SNAPSHOT_PATIENCE;
-                    snapshots.as_ref().is_some_and(late)
-                        || gc.as_ref().is_some_and(|gc| gc_wanted(gc, last_gc))
+                    let wanted = snapshots.as_ref().is_some_and(|(t, s)| {
+                        t.due <= Instant::now() && s.overdue(SNAPSHOT_PATIENCE)
+                    }) || gc.as_ref().is_some_and(|gc| gc_wanted(gc, last_gc));
+                    interrupted.set(wanted);
+                    wanted
                 };
                 match attempt(|| drain(dataset, vfs, signal, &pause)) {
+                    // A pack that could not be uploaded must not make the rest wait after an interruption.
+                    Err(e) if interrupted.get() => {
+                        tracing::warn!(dataset, error = %e, "S3 upload paused for other work; a part of it failed");
+                    }
                     // Still due: it goes on after the other work.
                     Ok(Drained::Paused) => {}
                     Ok(Drained::Complete(idle)) => {

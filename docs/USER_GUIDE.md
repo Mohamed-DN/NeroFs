@@ -464,7 +464,7 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
   attributes are not reachable over NFSv3.
 - **With snapshots:** while one exists and the metadata disk
   is nearly full, any change can fail with "no space left on device", even deleting a file, because the
-  snapshot keeps what the change replaces. Delete a snapshot, the oldest first; that is never refused.
+  snapshot keeps what the change replaces. No command can delete one yet, so keep room on that disk.
 - **Secure erase is for developers so far.** An encrypted dataset in object mode can make a directory unreadable for
   good, in every snapshot and backup too, but only through the library. Whoever offers it must know that it does not
   reach copies outside that directory. A recycle bin, such as `.nerosmb-deleted` of the SMB bridge, must lie inside the

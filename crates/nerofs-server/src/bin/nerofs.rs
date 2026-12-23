@@ -86,8 +86,8 @@ not let you in, 4 the command worked and found a problem.";
 const NOT_YET: [(&str, &str); 4] = [
     (
         "snapshot",
-        "Snapshots are not available yet: they need object mode, and this server keeps plain files. \
-         To be able to go back, make backups: nerofs-backup --help",
+        "Snapshots have no command yet. A dataset in object mode can take them by schedule, but nothing can \
+         list, open or delete them so far. To be able to go back, make backups: nerofs-backup --help",
     ),
     (
         "erase",

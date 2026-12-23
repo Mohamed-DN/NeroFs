@@ -177,7 +177,7 @@ so then nothing answers: alert on that too.
 | `nerofs_dataset_journal_recovery_truncated_bytes` | `dataset` | Bytes cut from the end of the journal at the last start |
 | `nerofs_dataset_read_errors_total` | `dataset` | Reads of file data that a disk answered with an error, since the start |
 | `nerofs_dataset_snapshots` | `dataset`, `origin` | Snapshots by who took them: `manual`, `schedule`, `alarm`, `backup`, `before_restore`. Only for a dataset with a schedule |
-| `nerofs_dataset_snapshot_schedule_last_success_timestamp_seconds` | `dataset` | When the schedule last did all it had to, also when nothing was due; 0 if never. **Alert when it is older than a day** |
+| `nerofs_dataset_snapshot_schedule_last_success_timestamp_seconds` | `dataset` | When the schedule last did all it had to, also when nothing was due; 0 if it has not since the start. **Alert when it is older than a day**, and wait a day before you believe a 0 |
 | `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
 | `nerofs_connections_accepted_total`, `nerofs_connections_served_total` | | Connections of all listeners before and after the network gate and limits |
 | `nerofs_connections_refused_total` | `reason` | `unknown_zone`, `zone_not_allowed`, `not_vouched`, `connection_limit` |
@@ -263,7 +263,6 @@ These keys need `mode = "object"`; with `native` they are refused (`encryption =
 | `s3` | string | none | A `[[s3]]` name. The store receives a second copy of file data | It can be added at any time. It cannot be removed, or point to another store, once set ("S3 target" below) |
 | `drain_interval_secs` | integer 1-2592000 | `60` | Seconds between uploads. Needs `s3` | Yes |
 | `allow_unencrypted_s3` | boolean | `false` | Must be `true` to use `s3` with `encryption = false`: the store then holds readable data | Not back to `false` while `s3` is set |
-
 | `[dataset.snapshots]` | table | none | Snapshots by schedule ("Snapshots" below) | Yes |
 
 A change takes effect at the next start. A dataset that was created in one mode is never opened in
@@ -308,10 +307,14 @@ expire = true      # optional; false: take new ones, remove none
 - **Only snapshots that the schedule took are ever removed**, the oldest first, at most two in an hour and none in the first hour after a
   start. The log says at the start how many the numbers do not need, so there is time to correct a wrong one.
 - None is removed while `expire = false` or `gc_interval_secs = 0`, or while one is dated more than an hour in the future.
+  That happens when the clock was wrong while one was taken. The log names that snapshot. Until it can be deleted by a command, removal then waits until
+  that date has come, and new ones are taken until there are 256.
 - **A snapshot is not a backup.** It is on the same disk. A deleted file takes up space, and can be read again by an administrator, until the last
   snapshot that has it is gone.
-- With snapshots and a nearly full metadata disk, even deleting a file can be refused with "no space". Lower numbers make room, two snapshots an hour.
-- An upload to the S3 store is interrupted for a snapshot that waits for more than five minutes. A collection is not.
+- With snapshots and a nearly full metadata disk, even deleting a file can be refused with "no space". Lower
+  numbers make room, but slowly: they need a restart, an hour after it the first two go, and only if removal is allowed.
+- A snapshot can be late: it waits for a collection, and up to about half an hour for an upload to the S3 store before it interrupts it. If the
+  store hangs, or another dataset collects in the same store, it waits longer.
 
 **Uploads.** They run in batches of about a minute and make way for a collection that is due. A damaged
 pack is not uploaded as it is, but its readable data is. While some data has no readable copy, every

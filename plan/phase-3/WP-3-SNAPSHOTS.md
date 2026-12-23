@@ -105,7 +105,7 @@ Space comes back after the next garbage collection and its grace time, not at on
 
   All four numbers are required: a missing `daily` must not mean "remove the daily ones". Unknown keys, all zeros, a sum above 200 and `mode = "native"` are refused by `nerofs-server check`. `gc_interval_secs = 0` gives a warning.
 - **One more task in `maintenance.rs`**, once a minute, in the same thread as uploads and collection. An upload is interrupted when it has made
-  the schedule wait for five minutes; each minute would only slow a long upload down. A collection is not, so a snapshot can be late by one pass. A panic is a failed attempt.
+  a snapshot that is due wait for half an hour, because it starts from the front each time. A collection is not, so a snapshot can be late by one pass. A panic is a failed attempt.
   A machine that sleeps most of the time gets fewer: the limit per hour counts only hours awake.
 - **State to read**: last success, last snapshot, last error, next due time ("not before"), numbers by origin, how many will go. Log lines when one is
   taken or removed; metrics `nerofs_dataset_snapshots{origin}` and

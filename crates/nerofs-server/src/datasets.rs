@@ -28,7 +28,7 @@ use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, InodeId};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::rand::OsRng;
-use nerofs_core::time::SystemClock;
+use nerofs_core::time::{Clock, SystemClock};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::FsDir;
 use nerofs_journal::journal::SEGMENT_SUFFIX;
@@ -879,7 +879,16 @@ impl OpenDataset {
         };
         let mut maintenance = None;
         let plane = if object {
-            let (vfs, stopping) = Self::open_object(cfg, id, engine, services, options, fresh)?;
+            let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+            let (vfs, stopping) = Self::open_object(
+                cfg,
+                id,
+                engine,
+                services,
+                Arc::clone(&clock),
+                options,
+                fresh,
+            )?;
             if background {
                 let secs = |n: u32| Duration::from_secs(u64::from(n));
                 maintenance = Some(Maintenance::start(
@@ -893,7 +902,7 @@ impl OpenDataset {
                         snapshots: cfg
                             .snapshots
                             .as_ref()
-                            .map(|s| Snapshots::new(s, cfg.gc_interval() > 0)),
+                            .map(|s| Snapshots::new(s, cfg.gc_interval() > 0, clock)),
                     },
                     stopping,
                 )?);
@@ -957,6 +966,7 @@ impl OpenDataset {
         id: DatasetId,
         engine: Arc<RealEngine>,
         services: &StorageServices,
+        clock: Arc<dyn Clock>,
         options: VfsOptions,
         fresh: bool,
     ) -> Result<(Arc<ObjectVfs>, Arc<AtomicBool>)> {
@@ -978,7 +988,6 @@ impl OpenDataset {
             Some(ChunkingConfig::Large) => ChunkPolicy::DefaultFastCdc,
             _ => ChunkPolicy::SmallFileFastCdc,
         };
-        let clock = Arc::new(SystemClock::new());
         let mut data = ObjectData::new(
             tier,
             id,
