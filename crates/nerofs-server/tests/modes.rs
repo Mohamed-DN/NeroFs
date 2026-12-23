@@ -415,7 +415,11 @@ struct Lab {
 impl Lab {
     fn new() -> Self {
         Self {
-            dir: tempfile::tempdir().unwrap(),
+            // Whatever the umask: secrets in a directory that the group can write to are refused.
+            dir: tempfile::Builder::new()
+                .permissions(PermissionsExt::from_mode(0o700))
+                .tempdir()
+                .unwrap(),
             secrets: Mutex::default(),
         }
     }
@@ -2488,6 +2492,9 @@ fn a_store_with_an_untrusted_certificate_is_named_as_such() {
         openssl(&format!(
             "req -x509 {new} -days 3650 -subj /CN={name} -keyout {name}.key -out {name}.pem"
         ));
+        // Whatever the umask: a CA file that the group can write to is refused.
+        let pem = lab.path(&format!("{name}.pem"));
+        std::fs::set_permissions(pem, PermissionsExt::from_mode(0o644)).unwrap();
     }
     openssl(&format!(
         "req -new {new} -subj /CN=store -keyout leaf.key -out leaf.csr"
