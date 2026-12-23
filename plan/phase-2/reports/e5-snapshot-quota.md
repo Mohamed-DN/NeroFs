@@ -83,24 +83,26 @@ Unmount both at the end. Three server tests failed in an earlier container only,
 
 ## Snapshot half (WP-2.5c)
 
-> Status: **cloud container only, not the lab gate.** The rest of the quota half, the power cuts of T-C3 and the
-> lab run are still to be added.
+> Status: **cloud container only, not the lab gate.** The power cuts of T-C3 and the lab run are still to be
+> added.
 
 Environment: Linux container, rustc 1.100.1, 2026-12-22. Simulated journal, packs and engine unless a
-line says redb. The code is the branch commit that contains this file, after merging `main` at
-0fb3fcc, the security hardening branch at ae31add and the quota branch (WP-2.5a) at d2f86b5. Runs marked
-(a) were made before these merges.
+line says redb. Unmarked lines were run on the commit that contains this file, which has `main` at
+048ef04 merged (quotas, erase step 7). Runs marked (a) are older, from before the merges with the quotas; those
+marked (b) are from deb4f7d or the commit after it, before the last merge with `main`.
 
 | Check | Command or test | Result |
 |---|---|---|
-| Whole workspace, debug | `cargo test --workspace --no-fail-fast` | 1064 passed, 0 failed, 2 ignored |
-| Random histories against a model (a) | `NEROFS_SNAP_PROPTEST_CASES=300 NEROFS_SNAP_PROPTEST_OPS=300 cargo test --release -p nerofs-vfs --lib -- snapshots_keep` | 300 seeds × 300 operations passed |
+| Whole workspace, debug | `cargo test --workspace --locked --no-fail-fast` | 1265 passed, 0 failed, 3 ignored |
+| Random histories against a model (b) | `NEROFS_SNAP_PROPTEST_CASES=300 NEROFS_SNAP_PROPTEST_OPS=300 cargo test --release -p nerofs-vfs --lib -- snapshots_keep` | 300 seeds × 300 operations passed |
 | Applier thread, writers, drain, GC, create, seal, verify, delete, restore at once (a) | `snapshots_under_load_in_memory`, `snapshots_under_load_on_redb` (release and debug) | passed, plain and encrypted |
 | Crash at every I/O call and again during recovery | `crash_during_create_…`, `…delete_and_cleanup_and_gc`, `…seal`, `…restore_and_during_its_completion` | passed, process kill and power loss |
 | Usage equals a recount after restore, crash and switching accounting on and off | `snapshots_keep_…`, `crash_during_restore_…` | passed |
 | Full tier: refusal, reopen after a crash, delete, GC, write | `deleting_a_snapshot_frees_a_full_tier` | passed, plain and encrypted |
-| Fuzz `vfs_record_v2_decode` (a) | 121 s | 2 764 393 runs, no crash |
-| Fuzz `snapshot_record` (a) | 121 s | 13 231 164 runs, no crash |
+| Metadata on a file system of 16 MiB (b) | `wp25c_space`, one thread, release; see its header | 9 passed |
+| Restore stopped between any two rows, also inside a manifest | `a_restore_stopped_within_a_manifest_is_completed` | passed |
+| Fuzz `vfs_record_v2_decode` (b) | 121 s | 1 442 064 runs, no crash |
+| Fuzz `snapshot_record` | 121 s | 15 550 372 runs, no crash |
 
 ### Inserted faults
 
@@ -125,8 +127,5 @@ of move) are covered by an earlier run at 34120ff: 12 of 12 noticed.
 
 ### Independent review
 
-One reviewer that did not write the code, at 60f50d6. It found no lost chunk, no wrong view and no write
-past the copy step. Fixed since: the refused restore, the preflight, false damage during compaction, the
-answers on Native File Mode, missing tests, cleanup under constant load.
-
-Its last finding, a full local tier that could not be emptied, is closed by the space admission of WP-2.5a.
+Four readings by reviewers that did not write the code; findings, fixes and the faults inserted for them are
+in `reviews/wp-2.5c-g2.md`.

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nerofs_core::crypto::DomainKeyStore;
 use nerofs_core::durability::Durability;
@@ -14,6 +15,7 @@ use nerofs_core::format::FormatSupport;
 use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
 use nerofs_core::principal::Principal;
 use nerofs_core::rand::SeededRng;
+use nerofs_core::time::Clock;
 use nerofs_core::{ErrorKind, Result};
 use nerofs_metadata::cow::{CowTxn, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
@@ -60,6 +62,8 @@ pub(super) struct Setup {
     pub(super) profile: SemanticProfile,
     /// Opens with `accept_restored_backup`.
     pub(super) restored: bool,
+    /// How long a roll of the wrapping key may wait.
+    pub(super) window: Duration,
 }
 
 impl Setup {
@@ -69,6 +73,7 @@ impl Setup {
             keys: SimKeys::new(seed),
             profile: SemanticProfile::Posix,
             restored: false,
+            window: Duration::from_secs(24 * 3600),
         }
     }
 
@@ -83,9 +88,14 @@ impl Setup {
             checkpoint_bytes: u64::MAX,
             profile: self.profile,
             accept_restored_backup: self.restored,
+            key_roll_window: self.window,
             ..manual_options()
         };
         self.s.open_with(options).map(|(v, _)| v)
+    }
+
+    pub(super) fn now_ns(&self) -> u64 {
+        u64::try_from(self.s.clock.now().as_unix_nanos()).unwrap()
     }
 
     pub(super) fn format(&self) -> FormatRecord {

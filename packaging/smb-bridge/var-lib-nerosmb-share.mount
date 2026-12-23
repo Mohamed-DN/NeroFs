@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# The NeroFS export the bridge serves, mounted from this machine only. "hard": a write waits for a
+# restarting server instead of failing. "nolock": NeroFS has no NFS lock service.
+# "nosymfollow": whoever can write to the dataset over NFS could put a link in place of a directory that
+# Samba uses, and lead it out of the share.
+
+[Unit]
+Description=NeroFS export for the SMB bridge
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
+Wants=nerofs.service
+Requires=nerosmb-firewall.service
+After=nerofs.service nerosmb-firewall.service network.target
+
+[Mount]
+What=127.0.0.1:/bridge
+Where=/var/lib/nerosmb/share
+Type=nfs
+Options=vers=3,proto=tcp,nolock,hard,port=2049,mountport=2049,nosuid,nodev,noexec,nosymfollow,actimeo=1
+TimeoutSec=60
