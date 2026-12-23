@@ -241,7 +241,7 @@ zones = ["admin"]
 ```
 
 `curl http://127.0.0.1:9464/readyz` answers `200` while every dataset accepts writes, and `503` with the
-reason when one has become read-only, did not open at the start or cannot take new files. Watch that, and that it answers at all. It has no login:
+reason when one has become read-only, did not open at the start or cannot take new files, or when a disk keeps giving errors. Watch that, and that it answers at all. It has no login:
 [what it shows and what it cannot see](CONFIGURATION.md).
 
 ### 5.6 When a dataset does not open or the server refuses to start
@@ -267,8 +267,11 @@ To repair it:
 
 1. If no dataset opened, stop the service, or systemd keeps trying again: `sudo systemctl stop nerofs`. Otherwise
    the others stay in service until step 5.
+   If `sudo nerofs status` says that nothing new can be created in one of them, save what is new in that one first: it
+   stays closed after the restart. If that is the dataset to repair, the server still uses its directories: once you
+   have saved what is new, stop the service here as well.
 2. **Do not delete or move single files** in the journal, metadata or data directories. They belong together (the only
-   exception is `nfs-handle-keys`, section 7).
+   exceptions are `nfs-handle-keys`, section 7, and `durable-mark`, see "The journal ends too early" below).
 3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
    not, mount it and go on with step 5.
    If a disk had write errors and works again, check its file system before it is mounted again, or let the start of the
@@ -288,18 +291,44 @@ To repair it:
    done
    sudo nerofs-backup restore --from /mnt/backup/nerofs-20260101T020000Z --dataset photos
    ```
-5. `sudo systemctl restart nerofs`. This interrupts the other datasets for a moment; their clients wait and carry on.
+5. `sudo systemctl restart nerofs` (it also starts a service that you stopped). This interrupts the other datasets for a moment; their clients wait and carry on.
 
 "No new dataset was created", "incomplete", "cannot be rebuilt" and "older than it" mean that the data directory holds files that
 the metadata and the journal do not know: one of the three was lost, cut short, or comes from another date.
 The server does not go on, because it would empty or replace files. If it finds such files only later, it goes on with
-what it has but creates nothing new, and `/readyz` says `cannot create new files`. The next start then leaves the dataset closed, so save what is new in it
-before you restart, and restore a backup. It cannot notice every such case: after the
+what it has but creates nothing new, and `/readyz` says `cannot create new files`. The next start then leaves the dataset closed, so copy what is new in it
+to another computer, through the share, **before anything restarts the server**, and restore a backup. `nerofs-backup create --service nerofs` restarts it
+too, and so does its timer at night: `sudo systemctl disable --now nerofs-backup.timer`, and enable it again after the repair. It cannot notice every such case: after the
 metadata was lost or directories of different dates were mixed, compare important files with a backup even if it starts.
 
 "Not a redb database: magic number mismatch" on a dataset that never started before means that its very first start
 was interrupted, in a version older than this guide. Nothing was stored yet: start empty as described next. On any
 other dataset the metadata file is damaged, and step 4 applies.
+
+**The journal ends too early.** "journal ends at LSN 41 but LSN 45 was durable" means that the server had confirmed changes that
+the journal no longer holds: the disk lost or damaged them. Here they are the last ones before the stop, in the example up to
+four changes. The refused start did not alter the journal or the data. First do steps 1 to 3 above, because the disk may be
+failing. Then restore a backup (step 4), or try to go on without the lost changes.
+
+Going on without them works when they were, for example, new folders, new names or new permissions. **It usually does not work when
+they created a file or made one longer:** the data directory then holds something that the journal does not explain, and the
+start is refused again. That second start has already cut the damaged end off the journal, so it cannot be undone without a copy.
+Try it only if the message names `docs/OPERATIONS.md`, and make the copy first. For a dataset `photos`, with room for a full copy
+in `/mnt/copy`:
+
+```sh
+sudo systemctl stop nerofs
+# The copy first; if any part of it fails, nothing after it runs.
+sudo cp -a /var/lib/nerofs/journal/photos /mnt/copy/photos-journal &&
+sudo cp -a /var/lib/nerofs/metadata/photos /mnt/copy/photos-metadata &&
+sudo cp -a /var/lib/nerofs/data/photos /mnt/copy/photos-data &&
+sudo mv /var/lib/nerofs/journal/photos/durable-mark /mnt/copy/photos-durable-mark &&
+sudo systemctl start nerofs
+```
+
+If the dataset opens, the log says "journal recovery cut bytes". Files written in the last minute before the stop may be missing or
+incomplete: check them. If it stays closed, restore a backup (step 4) and keep the copy: the files in its data directory
+may still be whole.
 
 To start empty on purpose, stop the service, move all three directories away together, and start it again; it
 creates new ones. With separate disks, move the dataset directory of each (`.../journal/main` and so on), never the
@@ -311,7 +340,7 @@ mount point. If the service was refused several times, run `sudo systemctl reset
 answers `root` and the user `nerofs`, never through the network. Nothing needs a restart.
 
 ```sh
-sudo nerofs status                  # does each dataset work, and what to do if not
+sudo nerofs status                  # does each dataset work, what needs you, and what to do
 sudo nerofs quota on main           # count what everybody uses
 sudo nerofs quota list main         # who uses how much, and the limits
 sudo nerofs quota set main --user 1000 --space 500GB
@@ -334,7 +363,7 @@ sudo nerofs quota check main        # count again and compare; changes nothing
 - Every change is in the log, with the number of the user who asked: `journalctl -u nerofs --grep admin_`.
 
 For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,
-1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable, `quota check`
+1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable or has an urgent alert, or the server no longer looks for alerts, `quota check`
 when numbers are wrong).
 
 *"no NeroFS server answers"* although the service runs: either the service was not restarted since an upgrade, or

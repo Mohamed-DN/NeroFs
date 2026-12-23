@@ -119,8 +119,8 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
 
-    /// See [`MetadataEngine::has_readers`].
-    fn has_readers(&self) -> bool {
+    /// See [`MetadataEngine::has_older_readers`].
+    fn has_older_readers(&self) -> bool {
         false
     }
 
@@ -330,8 +330,8 @@ impl<B: Backend> MetadataEngine for BatchEngine<B> {
         self.backend.host_room()
     }
 
-    fn has_readers(&self) -> bool {
-        self.backend.has_readers()
+    fn has_older_readers(&self) -> bool {
+        self.backend.has_older_readers()
     }
 
     fn reusable_bytes(&self) -> Result<u64> {

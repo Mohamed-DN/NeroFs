@@ -70,9 +70,22 @@ fn old_content_is_there(dir: &Path) -> bool {
         .any(|f| std::fs::read(f).is_ok_and(|c| c == OLD))
 }
 
+/// The durable mark of the journal in `dir`. It is not a segment.
+fn mark(dir: &Path) -> PathBuf {
+    dir.join("durable-mark")
+}
+
+/// Every segment of the journal in `dir`, without its durable mark.
+fn segments(dir: &Path) -> Vec<PathBuf> {
+    let mut out = files(dir);
+    out.retain(|f| *f != mark(dir));
+    assert!(!out.is_empty(), "a journal has a segment");
+    out
+}
+
 /// Overwrites the first bytes of every journal segment.
 fn damage_journal(dir: &Path) {
-    for segment in files(dir) {
+    for segment in segments(dir) {
         let mut bytes = std::fs::read(&segment).unwrap();
         let n = bytes.len().min(64);
         bytes[..n].fill(0xA5);
@@ -189,8 +202,17 @@ fn a_complete_journal_still_rebuilds_a_lost_metadata_file() {
 }
 
 /// Keeps the first `n` bytes of every segment and cuts the rest, or fills it with zeros.
+///
+/// The durable mark goes away, as in a journal of an older version: it would refuse the start
+/// before the check of the data directory, which these tests are about.
 fn cut(journal: &Path, n: usize, zero: bool) {
-    for segment in files(journal) {
+    std::fs::remove_file(mark(journal)).unwrap();
+    cut_segments(journal, n, zero);
+}
+
+/// `cut` with the durable mark left in place.
+fn cut_segments(journal: &Path, n: usize, zero: bool) {
+    for segment in segments(journal) {
         let mut bytes = std::fs::read(&segment).unwrap();
         if zero {
             bytes[n..].fill(0);
@@ -258,8 +280,8 @@ fn a_journal_cut_anywhere_without_metadata_never_loses_an_old_file() {
     let source = tempfile::tempdir().expect("tempdir");
     fill(&config(source.path()));
     std::fs::remove_file(source.path().join("m/metadata.redb")).unwrap();
-    let segments = files(&source.path().join("j"));
-    let len = std::fs::read(&segments[0]).unwrap().len();
+    let segment = segments(&source.path().join("j")).remove(0);
+    let len = std::fs::read(segment).unwrap().len();
     let mut refused = 0;
     for zero in [false, true] {
         for n in (0..len).step_by(29) {
@@ -278,6 +300,26 @@ fn a_journal_cut_anywhere_without_metadata_never_loses_an_old_file() {
         }
     }
     assert!(refused > 0);
+}
+
+#[test]
+fn a_cut_journal_with_its_durable_mark_is_refused_without_metadata() {
+    let source = tempfile::tempdir().expect("tempdir");
+    fill(&config(source.path()));
+    std::fs::remove_file(source.path().join("m/metadata.redb")).unwrap();
+    let segment = segments(&source.path().join("j")).remove(0);
+    let len = std::fs::read(segment).unwrap().len();
+    for zero in [false, true] {
+        for n in (0..len).step_by(29) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            for part in ["j", "m", "d"] {
+                copy(&source.path().join(part), &dir.path().join(part));
+            }
+            cut_segments(&dir.path().join("j"), n, zero);
+            never_replaces(&config(dir.path()), &dir.path().join("d"))
+                .expect_err("the mark names records that are gone");
+        }
+    }
 }
 
 #[test]
@@ -313,7 +355,7 @@ fn a_cut_journal_does_not_empty_files_created_since_the_checkpoint() {
     while !old_content_is_there(&live.path().join("d")) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let segment = files(&live.path().join("j")).remove(0);
+    let segment = segments(&live.path().join("j")).remove(0);
     let len = std::fs::read(&segment).unwrap().len();
     // The metadata file stays, as old as its last durable commit.
     for n in (0..len).step_by(29) {

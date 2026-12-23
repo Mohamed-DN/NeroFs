@@ -316,7 +316,8 @@ second one remains in segments that an older version left behind:
   last batch that no later record witnesses, looks exactly like a torn tail. This includes a record
   from another segment or another dataset in that batch: the CRC covers the random tag of the
   segment, so the record is invalid there, like any damaged one. With a later witness, below the
-  LSN known to be durable, or in a sealed segment it is detected.
+  LSN known to be durable, or in a sealed segment it is detected. Since the durable mark (ADR-0005, amendment) this
+  is left only for a batch younger than about 50 ms at a power cut, or when the mark is lost too.
 - **Format 2 segments only** (no tag; they stay until retired): on an **unencrypted** journal, a
   record from another dataset with the same LSN and a valid CRC. No format 3 segment has this case.
   A lone empty format 2 segment above LSN 1 takes one record before new segments get a tag.
@@ -409,6 +410,9 @@ denominator, so "100 %" covers all other cases, and the 10 000 journal cases are
 them. `reports/e2-corruption.md` states this next to the percentage and lists the excluded cases by
 count and seed. The owner has not approved this reading and can change it. Confirm it with the owner
 before implementation starts, and record the answer in `DECISIONS.md` through the integrator.
+
+**2026-12-23:** the durable mark takes most unwitnessed tails out of D1. It needs no extra sync for each acknowledged
+batch, only one when the journal falls quiet (ADR-0005, amendment).
 
 ## 14. Coordination and follow-ups
 

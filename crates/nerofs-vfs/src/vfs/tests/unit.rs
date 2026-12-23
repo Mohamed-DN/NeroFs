@@ -14,7 +14,6 @@ use nerofs_core::id::{DatasetId, InodeId, Lsn};
 use nerofs_core::rand::SeededRng;
 use nerofs_core::time::{Clock, Timestamp};
 use nerofs_journal::Journal;
-use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::schema::{
     FORMAT_RECORD_LEN, FileType, FormatRecord, checkpoint_key, decode_data_lsn, encode_data_lsn,
@@ -641,14 +640,18 @@ fn checkpoint_syncs_data_first_then_commits_then_retires() {
             .unwrap();
     }
     v.apply_pending().unwrap();
-    let segments = s.dir.list().unwrap().len();
+    let segments = super::segment_files(&s.dir).len();
     assert!(segments > 1, "the workload should span segments");
     // A failed data sync stops the checkpoint before the engine commit: K is unchanged.
     let k0 = engine_k(&s);
     s.data.fail_sync_in(0).unwrap();
     assert!(v.checkpoint().is_err());
     assert_eq!(engine_k(&s), k0);
-    assert_eq!(s.dir.list().unwrap().len(), segments, "nothing retired");
+    assert_eq!(
+        super::segment_files(&s.dir).len(),
+        segments,
+        "nothing retired"
+    );
     drop(v);
     // A healthy checkpoint: one data sync, K = C, segments below C + 1 retired.
     let mut s = s;
@@ -664,7 +667,7 @@ fn checkpoint_syncs_data_first_then_commits_then_retires() {
     assert_eq!(s.data.syncs().unwrap(), syncs + 1);
     assert_eq!(engine_k(&s), v.last_lsn());
     assert_eq!(
-        s.dir.list().unwrap().len(),
+        super::segment_files(&s.dir).len(),
         1,
         "only the active segment is left"
     );
@@ -958,7 +961,7 @@ fn a_dataset_of_a_newer_server_is_refused_and_keeps_its_journal() {
         drop(v);
         append_raw(&s, kind_, payload);
         let segments = || {
-            let names = s.dir.list().unwrap();
+            let names = super::segment_files(&s.dir);
             names
                 .into_iter()
                 .map(|n| (s.dir.durable_bytes(&n).unwrap(), n))
@@ -1421,7 +1424,7 @@ fn recovery_keeps_the_journal_report_and_shows_a_cut_tail() {
     let last = v.last_lsn();
     drop(v);
     // A torn record after the last synced one: the journal cuts it and says so.
-    let name = s.dir.list().unwrap().into_iter().max().unwrap();
+    let name = super::segment_files(&s.dir).into_iter().max().unwrap();
     let mut bytes = s.dir.durable_bytes(&name).unwrap().unwrap();
     let mut rec = Vec::new();
     nerofs_journal::format::encode_record(
@@ -1620,4 +1623,45 @@ fn a_long_step_shows_progress() {
     let before = done();
     v.checkpoint().unwrap();
     assert!(done() >= before + 50);
+}
+
+#[test]
+fn a_disk_that_cannot_be_read_is_noticed_without_a_write() {
+    let s = Stack::new();
+    let v = s.open(manual_options()).unwrap();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap();
+    v.write(&root(), f.ino, 0, b"x", Durability::LocalDurable)
+        .unwrap();
+    v.checkpoint().unwrap();
+    let read = || v.read(&root(), f.ino, 0, 1);
+    assert_eq!(v.read_errors(), (0, true));
+    read().unwrap();
+    assert_eq!(v.read_errors(), (0, false));
+    s.data.fail_reads(true).unwrap();
+    for _ in 0..2 {
+        assert_eq!(kind(read()), ErrorKind::Io);
+    }
+    assert_eq!(v.read_errors(), (2, true));
+    // Other files may be readable, so the dataset goes on.
+    assert_eq!(v.failures(), []);
+    s.data.fail_reads(false).unwrap();
+    read().unwrap();
+    assert_eq!(v.read_errors(), (2, false));
+
+    // What the metadata engine answers after an I/O error, until it is opened again.
+    let stopped = || nerofs_core::Error::new(ErrorKind::ReadOnly, "metadata engine failed earlier");
+    v.with_view(|_| Err::<(), _>(stopped())).unwrap_err();
+    assert_eq!(v.failures(), [FailureCause::Engine]);
+}
+
+#[test]
+fn long_work_can_be_left_out() {
+    let work = crate::vfs::DiskWork::default();
+    let running = work.begin();
+    let before = work.piece().unwrap();
+    assert_eq!(work.unwatched(|| work.piece()), None);
+    assert_ne!(work.piece().unwrap(), before);
+    drop(running);
+    assert_eq!(work.unwatched(|| work.piece()), None);
+    assert_eq!(work.piece(), None);
 }

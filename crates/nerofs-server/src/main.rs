@@ -237,8 +237,12 @@ async fn serve_async(config: Config) -> Result<(), String> {
     let alerts = Alerts::start(&config, &stack, state_dir.as_deref())
         .inspect_err(|e| tracing::error!(error = %e, "cannot watch for alerts"))
         .ok();
-    // Without the thread the metrics say that nobody looks.
-    metrics.publish_alerts(alerts.as_ref().map(Alerts::open).unwrap_or_default());
+    // Without the thread the metrics and the status say that nobody looks.
+    let open_alerts = alerts.as_ref().map(Alerts::open).unwrap_or_default();
+    if let Some(admin) = &admin {
+        admin.publish_alerts(open_alerts.clone());
+    }
+    metrics.publish_alerts(open_alerts);
     let handle = server.shutdown_handle();
     let stop = async move {
         signal.await;

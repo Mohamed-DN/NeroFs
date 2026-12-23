@@ -565,3 +565,19 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-23 — Alerts, step 1 (`nerofs-server`, `plan/phase-3/ALERTS.md`, ADR-0021): the server keeps a list of what needs its
   owner now: a dataset that is closed, read-only, of a newer format or cannot take new files, and a disk that is low,
   full or does not answer. It is in the log and in the new metric `nerofs_alert_open`. Nothing is sent anywhere yet.
+- 2026-12-23 — Damage to the last confirmed changes is no longer taken for a normal crash (`nerofs-journal`, ADR-0005, amendment). The
+  journal directory has a new small file, `durable-mark`, that says how far the journal was safely on the disk. If the journal ends
+  before that, the dataset stays closed and says why, where it opened with a warning before; `docs/OPERATIONS.md` section 5.6 has
+  the choices. The file costs no sync while the server is busy, and one when writing stops. Older versions ignore it.
+  - A start that refuses a journal no longer removes a half-made last segment first, and a purge removes only the files of the journal.
+  - The journal directory is locked like the data directory, so two servers cannot open the same one.
+- 2026-12-23 — `nerofs-backup drill` and `create --drill` say at once, before they unpack anything, that the user of the server cannot open
+  the `--workdir`, for example below `/root`.
+- 2026-12-23 — Disks that give errors (`nerofs-vfs`, `nerofs-server`): when reads of file data keep failing, the alert `disk-errors`
+  opens and `/readyz` answers 503 with `a disk gives errors`; `nerofs_dataset_read_errors_total` counts them. A metadata
+  engine that stopped at a read error makes the dataset read-only at once, and no longer only at the next write.
+- 2026-12-23 — Alerts in `nerofs status` (`nerofs-server`, `nerofs-api`): each dataset shows what needs its owner, since when and
+  what to do. The exit status is 4 also when an urgent alert is open.
+- 2026-12-23 — **Fixed** (`nerofs-metadata`, `nerofs-vfs`): on a nearly full metadata disk, cleaning up deleted snapshots while
+  something reads, or opening the dataset, could use up the last free bytes, and the dataset then became read-only. The
+  cleanup now waits for the readers, and the metadata file is compacted only when the disk has the room for it.

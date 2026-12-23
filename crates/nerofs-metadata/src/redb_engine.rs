@@ -37,8 +37,8 @@ use std::io;
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use nerofs_core::format::{FormatStamp, FormatSupport};
 use nerofs_core::id::Lsn;
@@ -185,12 +185,48 @@ pub struct RedbBackend {
     report: OpenReport,
     health: Arc<Health>,
     file: Arc<dyn Upkeep>,
-    /// Shared with every open [`RedbSnap`].
-    readers: Arc<()>,
+    readers: Mutex<Generations>,
     /// Latched by a failed commit: later applies are refused (R-1.3-8).
     failed: AtomicBool,
     /// [`ROLLED_BACK_KEY`] is stored.
     rollback_open: AtomicBool,
+    shared: RwLock<Shared>,
+}
+
+/// The read transaction that the snapshots of one committed state share. Opening one takes a lock
+/// of redb that all readers have in common and looks both tables up, which costs a reader more than
+/// the rows it wants.
+#[derive(Default)]
+struct Shared {
+    /// Changes when a commit begins and when it ends; odd in between.
+    epoch: u64,
+    /// Never set while a commit runs, so it does not keep pages that the commit could free.
+    tables: Option<Arc<Tables>>,
+}
+
+/// Ends the sharing for a commit, and allows it again when dropped.
+struct Committing<'a>(&'a RwLock<Shared>);
+
+impl<'a> Committing<'a> {
+    fn begin(shared: &'a RwLock<Shared>) -> Self {
+        let this = Self(shared);
+        this.turn();
+        this
+    }
+
+    fn turn(&self) {
+        let mut shared = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        shared.epoch = shared.epoch.wrapping_add(1);
+        let tables = shared.tables.take();
+        drop(shared);
+        drop(tables);
+    }
+}
+
+impl Drop for Committing<'_> {
+    fn drop(&mut self) {
+        self.turn();
+    }
 }
 
 impl std::fmt::Debug for RedbBackend {
@@ -206,8 +242,11 @@ impl Drop for RedbBackend {
     /// Closing commits and reads pages, so it can panic too. After damage it writes nothing.
     fn drop(&mut self) {
         let db = self.db.take();
+        let shared = std::mem::take(&mut self.shared);
+        // One at a time: a second panic while the first unwinds would end the process.
+        let ended = catch_unwind(AssertUnwindSafe(|| drop(shared)));
         let closed = catch_unwind(AssertUnwindSafe(|| drop(db)));
-        if closed.is_err() {
+        if ended.is_err() || closed.is_err() {
             self.file.release();
         }
     }
@@ -377,16 +416,18 @@ fn sync_dir(dir: &Path) -> Result<()> {
 }
 
 /// About where a file with `used` bytes ends after a compaction, rather too far: pages that find no
-/// gap of their size stay where they are.
-const fn compacted_end(used: u64, reserve: u64) -> u64 {
-    used.saturating_add(used / 8).saturating_add(reserve / 2)
+/// gap of their size stay where they are. Never behind its end now: a compaction makes no file longer.
+fn compacted_end(used: u64, reserve: u64, file_bytes: u64) -> u64 {
+    let end = used.saturating_add(used / 8).saturating_add(reserve / 2);
+    end.min(file_bytes)
 }
 
 /// Whether a compaction can end. It moves pages to the lowest free places, and the file may have
 /// `unbacked` bytes there that were never written: they take room before the end of the file gives any
-/// back. A compaction that fails keeps that room, so the dataset would be left with none at all.
+/// back. A compaction that fails keeps that room, so the dataset would be left with none at all. Without
+/// such gaps it works on a full disk too, and is then the only way to get the room back.
 const fn compaction_fits(avail: u64, reserve: u64, unbacked: u64) -> bool {
-    avail >= unbacked.saturating_add(reserve / 8)
+    unbacked == 0 || avail >= unbacked.saturating_add(reserve / 8)
 }
 
 fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
@@ -430,9 +471,10 @@ fn open_on<M: Medium>(
             report,
             health,
             file,
-            readers: Arc::new(()),
+            readers: Mutex::default(),
             failed: AtomicBool::new(false),
             rollback_open: AtomicBool::new(report.rolled_back),
+            shared: RwLock::default(),
         }),
         Err(e) => {
             file.release();
@@ -703,15 +745,39 @@ fn remember_rollback(db: &Database, found: bool) -> Result<bool> {
 /// A redb read transaction.
 pub struct RedbSnap {
     /// `None` only while the snapshot is being dropped.
-    tables: Option<Tables>,
+    tables: Option<Arc<Tables>>,
     health: Arc<Health>,
-    /// Counts the open snapshots, see [`RedbBackend::readers`].
-    _reader: Arc<()>,
 }
 
 struct Tables {
     kv: ReadOnlyTable<&'static [u8], &'static [u8]>,
     meta: ReadOnlyTable<&'static str, &'static [u8]>,
+    /// The last field, so that the transaction has ended when it goes.
+    _generation: Arc<()>,
+}
+
+/// Which read transactions are from before the last commit.
+#[derive(Default)]
+struct Generations {
+    /// Held by every transaction that began since the last commit.
+    current: Arc<()>,
+    /// Those of earlier commits that were still held.
+    older: Vec<Weak<()>>,
+}
+
+impl Generations {
+    /// After a commit.
+    fn turn(&mut self) {
+        let last = std::mem::take(&mut self.current);
+        self.older.push(Arc::downgrade(&last));
+        drop(last);
+        self.has_older();
+    }
+
+    fn has_older(&mut self) -> bool {
+        self.older.retain(|g| g.strong_count() > 0);
+        !self.older.is_empty()
+    }
 }
 
 impl std::fmt::Debug for RedbSnap {
@@ -772,6 +838,10 @@ impl Snapshot for RedbSnap {
 }
 
 impl RedbBackend {
+    fn generations(&self) -> MutexGuard<'_, Generations> {
+        self.readers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn db(&self) -> Result<&Database> {
         self.db
             .as_ref()
@@ -827,7 +897,8 @@ impl RedbBackend {
             return Ok(true);
         }
         let file = path.display();
-        let unbacked = self.file.unbacked_bytes(compacted_end(used, reserve));
+        let end = compacted_end(used, reserve, file_bytes);
+        let unbacked = self.file.unbacked_bytes(end);
         if !compaction_fits(room.avail_bytes, reserve, unbacked) {
             tracing::warn!(
                 %file,
@@ -843,12 +914,7 @@ impl RedbBackend {
             reusable_bytes = reusable,
             "compacting the metadata file, its file system is nearly full; this may take minutes"
         );
-        let health = Arc::clone(&self.health);
-        let result = health.guarded(|| {
-            let db = self.db.as_mut();
-            let db = db.ok_or_else(|| io("the engine is being closed"))?;
-            db.compact(CompactionMode::Balanced).map_err(map)
-        });
+        let result = self.compact();
         let available_bytes = self.host_room()?.map_or(0, |r| r.avail_bytes);
         match &result {
             Ok(_) => tracing::info!(%file, available_bytes, "metadata file compacted"),
@@ -858,6 +924,17 @@ impl RedbBackend {
             ),
         }
         Ok(result.is_ok())
+    }
+
+    /// redb compacts only while no read transaction is open, so the sharing ends first.
+    fn compact(&mut self) -> Result<bool> {
+        let health = Arc::clone(&self.health);
+        health.guarded(|| {
+            let _committing = Committing::begin(&self.shared);
+            let db = self.db.as_mut();
+            let db = db.ok_or_else(|| io("the engine is being closed"))?;
+            db.compact(CompactionMode::Balanced).map_err(map)
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -902,23 +979,40 @@ impl Backend for RedbBackend {
     type Snapshot<'a> = RedbSnap;
 
     fn snapshot(&self) -> Result<RedbSnap> {
-        let tables = self.health.guarded(|| {
-            let tx = self.db()?.begin_read().map_err(map)?;
-            Ok(Tables {
-                kv: tx.open_table(KV).map_err(map)?,
-                meta: tx.open_table(META).map_err(map)?,
-            })
-        })?;
+        self.health.check()?;
+        let read = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+        let (epoch, kept) = (read.epoch, read.tables.clone());
+        drop(read);
+        let tables = if let Some(tables) = kept {
+            tables
+        } else {
+            let tables = self.health.guarded(|| {
+                // Before the transaction begins: a commit between the two makes it look older, no newer.
+                let generation = Arc::clone(&self.generations().current);
+                let tx = self.db()?.begin_read().map_err(map)?;
+                Ok(Arc::new(Tables {
+                    kv: tx.open_table(KV).map_err(map)?,
+                    meta: tx.open_table(META).map_err(map)?,
+                    _generation: generation,
+                }))
+            })?;
+            let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
+            // Between commits only, and only the state that was committed when this began.
+            if epoch.is_multiple_of(2) && shared.epoch == epoch && shared.tables.is_none() {
+                shared.tables = Some(Arc::clone(&tables));
+            }
+            tables
+        };
         Ok(RedbSnap {
             tables: Some(tables),
             health: Arc::clone(&self.health),
-            _reader: Arc::clone(&self.readers),
         })
     }
 
     fn apply(&self, batch: &Batch, expected: Lsn, lsn: Lsn, mode: Commit) -> Result<()> {
         self.health.guarded(|| {
             self.check_running()?;
+            let _committing = Committing::begin(&self.shared);
             let mut tx = self.db()?.begin_write().map_err(|e| self.stop(e))?;
             tx.set_durability(match mode {
                 Commit::Lazy => Durability::None,
@@ -952,7 +1046,9 @@ impl Backend for RedbBackend {
             // Dropping an uncommitted transaction aborts it, so an error above leaves nothing. A
             // failed commit may still have made the batch durable, so it stops the engine
             // (R-1.3-8).
-            tx.commit().map_err(|e| self.stop(e))
+            tx.commit().map_err(|e| self.stop(e))?;
+            self.generations().turn();
+            Ok(())
         })
     }
 
@@ -973,6 +1069,7 @@ impl Backend for RedbBackend {
     fn protect_checkpoint(&self) -> Result<()> {
         self.health.guarded(|| {
             self.check_running()?;
+            let _committing = Committing::begin(&self.shared);
             let begin = || -> Result<redb::WriteTransaction> {
                 let mut tx = self.db()?.begin_write().map_err(|e| self.stop(e))?;
                 tx.set_durability(Durability::Immediate)
@@ -988,7 +1085,9 @@ impl Backend for RedbBackend {
                 tx.commit().map_err(|e| self.stop(e))?;
                 self.rollback_open.store(false, Ordering::Release);
             }
-            begin()?.commit().map_err(|e| self.stop(e))
+            begin()?.commit().map_err(|e| self.stop(e))?;
+            self.generations().turn();
+            Ok(())
         })
     }
 
@@ -1015,8 +1114,8 @@ impl Backend for RedbBackend {
         }))
     }
 
-    fn has_readers(&self) -> bool {
-        Arc::strong_count(&self.readers) > 1
+    fn has_older_readers(&self) -> bool {
+        self.generations().has_older()
     }
 
     fn reusable_bytes(&self) -> Result<u64> {
@@ -1162,6 +1261,122 @@ mod tests {
         std::fs::write(&path, vec![0; 1 << 20]).unwrap();
         assert!(open(d.path()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), vec![0; 1 << 20]);
+    }
+
+    #[test]
+    fn snapshots_share_a_transaction_until_the_next_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_backend(dir.path(), &RedbOptions::default()).unwrap();
+        let shared = || engine.shared.read().unwrap().tables.clone();
+        let same = |a: &super::RedbSnap, b: &super::RedbSnap| {
+            std::sync::Arc::ptr_eq(a.tables.as_ref().unwrap(), b.tables.as_ref().unwrap())
+        };
+        let put = |v: &[u8], from: u64, mode| {
+            let batch = Batch::from([(b"k".to_vec(), Some(v.to_vec()))]);
+            engine.apply(&batch, Lsn::new(from), Lsn::new(from + 1), mode)
+        };
+        put(b"1", 0, Commit::Lazy).unwrap();
+        assert!(shared().is_none(), "a commit leaves no transaction open");
+        let (a, b) = (engine.snapshot().unwrap(), engine.snapshot().unwrap());
+        assert!(same(&a, &b));
+
+        // Each kind of commit ends the sharing; the snapshots taken before keep their state.
+        put(b"2", 1, Commit::Checkpoint).unwrap();
+        assert!(shared().is_none());
+        let c = engine.snapshot().unwrap();
+        assert!(!same(&a, &c));
+        assert_eq!(a.get(b"k").unwrap().unwrap(), b"1");
+        assert_eq!(a.applied_lsn().unwrap(), Lsn::new(1));
+        assert_eq!(c.get(b"k").unwrap().unwrap(), b"2");
+        engine.protect_checkpoint().unwrap();
+        assert!(shared().is_none());
+
+        // A refused batch too, and the next snapshot is shared again.
+        let d = engine.snapshot().unwrap();
+        assert!(put(b"3", 9, Commit::Lazy).is_err());
+        assert!(shared().is_none());
+        let e = engine.snapshot().unwrap();
+        assert!(!same(&d, &e));
+        assert_eq!(e.get(b"k").unwrap().unwrap(), b"2");
+
+        // One taken while a commit runs is not kept: it may be of the state before.
+        let committing = super::Committing::begin(&engine.shared);
+        let f = engine.snapshot().unwrap();
+        assert!(shared().is_none());
+        drop(committing);
+        assert!(!same(&f, &engine.snapshot().unwrap()));
+    }
+
+    #[test]
+    fn a_reader_sees_every_commit_that_ended_before_it_began() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_backend(dir.path(), &RedbOptions::default()).unwrap();
+        let done = std::sync::atomic::AtomicU64::new(0);
+        let commits = 400;
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let mut last = 0;
+                    while last < commits {
+                        let before = done.load(std::sync::atomic::Ordering::SeqCst);
+                        let snap = engine.snapshot().unwrap();
+                        let lsn = snap.applied_lsn().unwrap().get();
+                        assert!(lsn >= before && lsn >= last, "{lsn} after {before}, {last}");
+                        if lsn > 0 {
+                            let got = snap.get(b"k").unwrap().unwrap();
+                            assert_eq!(got, lsn.to_be_bytes(), "one state in one snapshot");
+                        }
+                        last = lsn;
+                    }
+                });
+            }
+            for n in 1..=commits {
+                let batch = Batch::from([(b"k".to_vec(), Some(n.to_be_bytes().to_vec()))]);
+                let mode = if n % 50 == 0 {
+                    Commit::Checkpoint
+                } else {
+                    Commit::Lazy
+                };
+                engine
+                    .apply(&batch, Lsn::new(n - 1), Lsn::new(n), mode)
+                    .unwrap();
+                done.store(n, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    }
+
+    #[test]
+    fn a_shared_transaction_does_not_stop_the_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = open_backend(dir.path(), &RedbOptions::default()).unwrap();
+        drop(engine.snapshot().unwrap());
+        assert!(engine.shared.read().unwrap().tables.is_some());
+        engine.compact().unwrap();
+    }
+
+    /// Pages of old states are used again although every state had a reader.
+    #[test]
+    fn the_shared_transaction_does_not_make_the_file_grow() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_backend(dir.path(), &RedbOptions::default()).unwrap();
+        let size = || {
+            std::fs::metadata(dir.path().join("metadata.redb"))
+                .unwrap()
+                .len()
+        };
+        let mut early = 0;
+        for n in 1..=600u64 {
+            let value = vec![u8::try_from(n % 251).unwrap(); 64 << 10];
+            let batch = Batch::from([(b"k".to_vec(), Some(value))]);
+            engine
+                .apply(&batch, Lsn::new(n - 1), Lsn::new(n), Commit::Checkpoint)
+                .unwrap();
+            assert!(engine.snapshot().unwrap().get(b"k").unwrap().is_some());
+            if n == 100 {
+                early = size();
+            }
+        }
+        assert_eq!(size(), early);
     }
 
     #[test]
@@ -1610,21 +1825,43 @@ mod tests {
         let reserve = 1024 * KIB;
         assert!(!super::compaction_fits(476 * KIB, reserve, 1372 * KIB));
         assert!(super::compaction_fits(428 * KIB, reserve, 0));
-        assert!(!super::compaction_fits(0, reserve, 0));
+        assert!(super::compaction_fits(0, reserve, 0));
+        assert!(!super::compaction_fits(100 * KIB, reserve, 4 * KIB));
         assert!(!super::compaction_fits(u64::MAX - 1, reserve, u64::MAX));
-        assert_eq!(super::compacted_end(8000, 0), 9000);
+        assert_eq!(super::compacted_end(8000, 0, u64::MAX), 9000);
+        // A large file without gaps: nothing behind its end counts as one.
+        let (used, file) = (2048 * 1024 * KIB, 2176 * 1024 * KIB);
+        assert_eq!(super::compacted_end(used, 64 * 1024 * KIB, file), file);
     }
 
+    /// Only a snapshot from before the last commit keeps pages from being used again.
     #[test]
-    fn open_snapshots_are_seen() {
+    fn snapshots_from_before_a_commit_are_seen() {
         let d = tempfile::tempdir().unwrap();
         let e = open(d.path()).unwrap();
-        assert!(!e.has_readers());
+        let commit = |n| {
+            let mut w = e.write().unwrap();
+            w.set_applied_lsn(Lsn::new(n)).unwrap();
+            w.commit(Commit::Lazy).unwrap();
+        };
+        // The transaction that the snapshots share is not held over a commit.
+        drop(e.read().unwrap());
+        commit(1);
+        assert!(!e.has_older_readers());
         let (a, b) = (e.read().unwrap(), e.read().unwrap());
+        assert!(!e.has_older_readers());
+        commit(2);
+        let c = e.read().unwrap();
         drop(a);
-        assert!(e.has_readers());
+        assert!(e.has_older_readers());
         drop(b);
-        assert!(!e.has_readers());
+        assert!(!e.has_older_readers(), "only the new one is open");
+        e.protect_checkpoint().unwrap();
+        assert!(e.has_older_readers());
+        commit(3);
+        assert!(e.has_older_readers(), "two commits ago");
+        drop(c);
+        assert!(!e.has_older_readers());
     }
 
     /// A protected checkpoint is in both commit slots: losing either one loses nothing.

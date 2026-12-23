@@ -173,7 +173,7 @@ pub trait DataStore: Send + Sync {
     /// `ReadOnly` if the store has failed; `Io` (and the store fails) if the sync fails.
     fn sync_dirty(&self) -> Result<()>;
 
-    /// How many files `sync_dirty` has synced since the start: a long call moves it. Must not wait.
+    /// How many files and directories `sync_dirty` has synced since the start: a long call moves it. Must not wait.
     fn files_synced(&self) -> u64 {
         0
     }
@@ -741,6 +741,7 @@ mod sim {
         failed: bool,
         syncs: u64,
         fail_sync_in: Option<u64>,
+        fail_reads: bool,
         fail_write_in: Option<u64>,
         /// Bytes of the next failing `write_at` that still reach the file.
         partial_len: Option<usize>,
@@ -1132,6 +1133,16 @@ mod sim {
             Ok(())
         }
 
+        /// While `on`, every read fails with an I/O error; nothing else does.
+        ///
+        /// # Errors
+        ///
+        /// Only if the simulator's lock is poisoned.
+        pub fn fail_reads(&self, on: bool) -> Result<()> {
+            self.lock()?.fail_reads = on;
+            Ok(())
+        }
+
         /// A disk that does not answer: every call waits until the returned guard is dropped.
         ///
         /// # Errors
@@ -1354,6 +1365,9 @@ mod sim {
                 ));
             }
             let s = self.lock()?;
+            if s.fail_reads {
+                return Err(io_err("injected read failure"));
+            }
             let f = s.live(id.get())?;
             let size = f.current.len();
             let Ok(start) = usize::try_from(off) else {

@@ -399,7 +399,7 @@ fn scrub_of_real_files() {
 
 /// How many live segments are still of format 2.
 fn untagged(dir: &SimDir) -> usize {
-    let names = dir.list().unwrap();
+    let names = super::segment_names(dir);
     let old = |n: &&String| {
         let bytes = dir.durable_bytes(n).unwrap().unwrap();
         SegmentHeader::decode(&bytes).unwrap().is_untagged()

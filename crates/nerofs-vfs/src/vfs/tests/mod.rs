@@ -63,6 +63,8 @@ use nerofs_core::time::{Clock, ManualClock};
 use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::JournalOptions;
 use nerofs_journal::dir::JournalDir;
+use nerofs_journal::journal::SEGMENT_SUFFIX;
+use nerofs_journal::sim::SimDir;
 use nerofs_metadata::engine::MetadataEngine;
 
 use super::{ApplierMode, Attr, DirPage, SetAttr, SetTime, Vfs, VfsOptions};
@@ -87,6 +89,14 @@ pub(super) fn manual_options() -> VfsOptions {
         applier: ApplierMode::Manual,
         ..VfsOptions::default()
     }
+}
+
+/// The journal segments in `dir`, in LSN order; the directory also holds the durable mark.
+pub(super) fn segment_files(dir: &SimDir) -> Vec<String> {
+    let mut names = dir.list().unwrap();
+    names.retain(|n| n.ends_with(SEGMENT_SUFFIX));
+    names.sort();
+    names
 }
 
 pub(super) fn clock() -> Arc<ManualClock> {

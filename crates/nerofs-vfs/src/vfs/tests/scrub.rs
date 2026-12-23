@@ -713,7 +713,7 @@ fn journal_damage_under_a_running_dataset_is_retired() {
             for i in 0..6 {
                 env.add(&v, &format!("f{i}"), 5000);
             }
-            let names = env.dir.list().unwrap();
+            let names = super::segment_files(&env.dir);
             assert!(names.len() > 2, "{ctx}: {names:?}");
             drop(v);
             env.retain = false;
@@ -723,7 +723,7 @@ fn journal_damage_under_a_running_dataset_is_retired() {
             v.write(&root(), ino, 0, &[7; 3000], Durability::LocalDurable)
                 .unwrap();
             env.files.insert(ino, vec![7; 3000]);
-            let names = env.dir.list().unwrap();
+            let names = super::segment_files(&env.dir);
             let name = if active {
                 names.last().unwrap()
             } else {
@@ -743,7 +743,7 @@ fn journal_damage_under_a_running_dataset_is_retired() {
             assert_eq!(f.len(), 1, "{ctx}");
             assert_eq!(f[0].2, FindingState::Repaired, "{ctx}");
             assert_eq!(f[0].3, RepairAction::SegmentRetired, "{ctx}");
-            assert!(!env.dir.list().unwrap().contains(name), "{ctx}");
+            assert!(!super::segment_files(&env.dir).contains(name), "{ctx}");
             assert_eq!(
                 env.scrub(&v, ScrubTarget::Journal).outcome,
                 ScrubOutcome::Clean,
@@ -772,14 +772,14 @@ fn journal_damage_is_kept_when_the_checkpoint_fails() {
         Durability::LocalDurable,
     )
     .unwrap();
-    let names = env.dir.list().unwrap();
+    let names = super::segment_files(&env.dir);
     let flip = Damage::BitFlip { offset: 60, bit: 1 };
     assert!(env.dir.damage_media(&names[0], &flip).unwrap());
     env.packs.fail_sync_in(0).unwrap();
     env.clock.advance(Duration::from_secs(1));
     let e = journal_pass(&v, &env.clock).unwrap_err();
     assert!(!v.failures().is_empty(), "{e}");
-    assert_eq!(env.dir.list().unwrap(), names);
+    assert_eq!(super::segment_files(&env.dir), names);
 }
 
 #[test]
@@ -791,7 +791,7 @@ fn journal_damage_at_rest_below_the_checkpoint_is_skipped() {
         env.add(&v, &format!("f{i}"), 5000);
     }
     drop(v);
-    let name = env.dir.list().unwrap().remove(0);
+    let name = super::segment_files(&env.dir).remove(0);
     let zero = Damage::Zero {
         offset: 100,
         len: 512,
@@ -1002,7 +1002,7 @@ fn journal_damage_above_the_checkpoint_refuses_the_open() {
         .unwrap();
     }
     drop(v);
-    let names = env.dir.list().unwrap();
+    let names = super::segment_files(&env.dir);
     assert!(names.len() > 2);
     let flip = Damage::BitFlip {
         offset: 3000,
@@ -1012,7 +1012,7 @@ fn journal_damage_above_the_checkpoint_refuses_the_open() {
     env.dir.drop_caches().unwrap();
     env.crash(false, 12);
     assert_eq!(kind(env.open()), ErrorKind::Corrupt);
-    assert_eq!(env.dir.list().unwrap(), names, "nothing was removed");
+    assert_eq!(super::segment_files(&env.dir), names, "nothing was removed");
 }
 
 #[test]
@@ -1726,7 +1726,7 @@ fn crash_while_a_journal_segment_is_retired() {
                 v.write(&root(), ino, 0, &[3; 3000], Durability::LocalDurable)
                     .unwrap();
                 env.files.insert(ino, vec![3; 3000]);
-                let name = env.dir.list().unwrap().pop().unwrap();
+                let name = super::segment_files(&env.dir).pop().unwrap();
                 let flip = Damage::BitFlip {
                     offset: 100,
                     bit: 3,
@@ -1742,7 +1742,7 @@ fn crash_while_a_journal_segment_is_retired() {
                 drop(v);
                 // The pages in memory are the good copy while the machine runs.
                 env.crash(false, n);
-                let retired = !env.dir.list().unwrap().contains(&name);
+                let retired = !super::segment_files(&env.dir).contains(&name);
                 if power && !retired {
                     // The only copy above the checkpoint is damaged on the medium: the open must
                     // refuse, not drop acknowledged records silently.

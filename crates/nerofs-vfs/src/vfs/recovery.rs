@@ -65,7 +65,7 @@ use nerofs_core::id::{DatasetId, DomainId, Generation, InodeId, KeyEpoch, Lsn};
 use nerofs_core::time::Clock;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
-use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
+use nerofs_journal::{GroupCommit, Journal, MarkState, RecoveryReport};
 use nerofs_metadata::cow::{CowTxn, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::manifest::join_readable_pieces;
@@ -126,6 +126,20 @@ fn log_recovery(report: &RecoveryReport, applied: Lsn, journal_last: Lsn) {
         tracing::warn!(
             segment = name.as_str(),
             "journal recovery removed a segment whose creation did not finish"
+        );
+    }
+    if let MarkState::Unusable(why) = &report.mark {
+        tracing::warn!(
+            reason = why.as_str(),
+            "the durable mark of the journal could not be used and was written anew; damage to the \
+             last confirmed changes could not be told from a normal crash this time"
+        );
+    }
+    if let Some(why) = &report.mark_error {
+        tracing::warn!(
+            reason = why.as_str(),
+            "the journal runs without its durable mark; until the next start, damage to the last \
+             confirmed changes may go unnoticed"
         );
     }
 }
@@ -990,14 +1004,20 @@ fn check_data_accounted_for<E: MetadataEngine, S: DataStore>(
         }
     }
     let limit = stored.max(reserved);
-    check_ids_unused(data, limit, limit.saturating_add(ID_BLOCK))
+    check_ids_unused(data, limit, limit.saturating_add(ID_BLOCK), || {})
 }
 
 /// Refuses to hand out inode ids whose data files exist already: a new file would replace the old
 /// one. An id block is durable before its first use, so such a file means that the metadata and the
 /// journal are older than the data.
-pub(super) fn check_ids_unused<S: DataStore>(data: &S, from: u64, to: u64) -> Result<()> {
+pub(super) fn check_ids_unused<S: DataStore>(
+    data: &S,
+    from: u64,
+    to: u64,
+    looked: impl Fn(),
+) -> Result<()> {
     for id in (from..to).filter_map(InodeId::new) {
+        looked();
         if data.size(id)?.is_some() {
             return Err(foreign_data(format_args!(
                 "data file {id} exists, but the metadata and the journal are older than it"
@@ -1533,6 +1553,8 @@ where
             applying: DiskWork::default(),
             changing: DiskWork::default(),
             appending: DiskWork::default(),
+            read_errors: AtomicU64::new(0),
+            no_good_read: AtomicBool::new(true),
             schedule_lock: Mutex::new(()),
             failures: Failures::default(),
             applier: Mutex::new(ApplierState {
@@ -1545,6 +1567,7 @@ where
                 snapshots,
                 cleanup_unprotected: false,
                 cleanup_waits: None,
+                cleanup_waits_for_readers: false,
                 purging: false,
                 purged_files: BTreeSet::new(),
             }),
@@ -1722,6 +1745,8 @@ where
             applying: DiskWork::default(),
             changing: DiskWork::default(),
             appending: DiskWork::default(),
+            read_errors: AtomicU64::new(0),
+            no_good_read: AtomicBool::new(true),
             schedule_lock: Mutex::new(()),
             failures,
             applier: Mutex::new(ApplierState {
@@ -1734,6 +1759,7 @@ where
                 snapshots,
                 cleanup_unprotected: false,
                 cleanup_waits: None,
+                cleanup_waits_for_readers: false,
                 purging: false,
                 purged_files: BTreeSet::new(),
             }),

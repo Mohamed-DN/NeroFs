@@ -150,14 +150,15 @@ pub(super) fn step_limit_beside_readers<E: MetadataEngine>(
 ) -> Result<Option<(StepLimit, Commit)>> {
     if let Some(h) = engine.host_room()?
         && h.avail_bytes < h.reserve_bytes() / 2
-        && engine.has_readers()
+        && engine.has_older_readers()
     {
         return Ok(None);
     }
     step_limit(engine).map(Some)
 }
 
-/// How large a step of a cleanup or a restore may be, and how to commit it.
+/// How large a step of a cleanup or a restore may be, and how to commit it. A restore owns the dataset, so
+/// nobody reads beside it.
 ///
 /// The pages that lazy commits replace are free for reuse only after the next durable one. With
 /// little room on the file system the steps are therefore small and each is made durable.
@@ -202,10 +203,16 @@ where
         .map(|e| e.id)
         .collect();
     if deleted.is_empty() {
+        st.cleanup_waits_for_readers = false;
         return Ok(false);
     }
     let Some((limit, mode)) = step_limit_beside_readers(&*inner.engine)? else {
         // Tried again with the next batch or tick.
+        if !std::mem::replace(&mut st.cleanup_waits_for_readers, true) {
+            tracing::warn!(
+                "little room for metadata: the cleanup of deleted snapshots waits until older reads end"
+            );
+        }
         return Ok(false);
     };
     let step = |id| {

@@ -1530,6 +1530,7 @@ fn crash_ids_never_reused() {
         v.create(&root(), InodeId::ROOT, b"b", 0o644).unwrap();
         s.cd.calls() - start
     };
+    let mut unnoticed = 0;
     for point in 1..=total {
         for power in [false, true] {
             let mut s = Stack::new();
@@ -1537,7 +1538,8 @@ fn crash_ids_never_reused() {
             let a = v.create(&root(), InodeId::ROOT, b"a", 0o644).unwrap().ino;
             s.cd.arm(point, None);
             let b = v.create(&root(), InodeId::ROOT, b"b", 0o644);
-            assert!(b.is_err(), "point {point}");
+            // Only the durable mark can fail without failing the create.
+            unnoticed += u32::from(b.is_ok());
             // The id the lost create took (readers could have seen it).
             let seen = v.next_inode_id().unwrap() - 1;
             drop(v);
@@ -1548,6 +1550,7 @@ fn crash_ids_never_reused() {
             match v.lookup(&root(), InodeId::ROOT, b"b") {
                 Ok(attr) => assert_eq!(attr.ino.get(), seen),
                 Err(e) => {
+                    assert!(b.is_err(), "point {point}");
                     assert_eq!(e.kind(), ErrorKind::NotFound);
                     assert_eq!(kind_of(v.getattr(id(seen))), ErrorKind::Stale);
                 }
@@ -1557,6 +1560,7 @@ fn crash_ids_never_reused() {
             assert!(c.get() >= crate::vfs::INIT_LIMIT + crate::vfs::ID_BLOCK);
         }
     }
+    assert_eq!(unnoticed, 2, "one write, with and without a power loss");
 }
 
 fn kind_of<T: std::fmt::Debug>(r: Result<T>) -> ErrorKind {
@@ -1962,7 +1966,7 @@ fn a_damaged_applied_record_is_corrupt_not_truncated() {
     v.apply_pending().unwrap();
     assert_eq!(v.applied_lsn().unwrap(), v.last_lsn());
     drop(v);
-    let last = s.dir.list().unwrap().into_iter().max().unwrap();
+    let last = super::segment_files(&s.dir).into_iter().max().unwrap();
     let mut bytes = s.dir.durable_bytes(&last).unwrap().unwrap();
     let n = bytes.len();
     bytes[n - 1] ^= 0xff;
@@ -2059,6 +2063,40 @@ fn thread_mode_checkpoint_and_close_run_on_the_applier_thread() {
     drop(r);
     let v = s.open(manual_options()).unwrap();
     assert_eq!(v.read(&root(), f, 0, 10).unwrap(), b"onetwo");
+}
+
+/// The applier thread syncs the durable mark once the journal is quiet. What the mark is for is
+/// tested in `nerofs-journal`.
+#[test]
+fn a_quiet_journal_gets_a_durable_mark() {
+    use std::time::Duration;
+
+    let s = Stack::new();
+    let options = VfsOptions {
+        applier: crate::vfs::ApplierMode::Thread,
+        ..manual_options()
+    };
+    let v = s.open(options).unwrap();
+    v.create(&root(), InodeId::ROOT, b"f", 0o644).unwrap();
+    let last = v.inner.journal.durable_lsn().get().to_be_bytes();
+    let marked = |s: &Stack| {
+        let mark = s.dir.durable_bytes("durable-mark").unwrap().unwrap();
+        [0, 4096].iter().any(|at| mark[at + 28..at + 36] == last)
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !marked(&s),
+        "this clock stands still, so the journal is not quiet yet"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !marked(&s) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the mark was never synced"
+        );
+        s.clock.advance(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

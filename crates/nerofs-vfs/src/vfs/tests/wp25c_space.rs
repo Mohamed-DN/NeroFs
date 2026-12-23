@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nerofs_core::durability::Durability;
@@ -91,6 +92,14 @@ impl Disk {
             }
             v.checkpoint().unwrap();
         }
+    }
+
+    /// Something else on the file system leaves a little less than half of the reserve.
+    fn short_of_room(&self, v: &SmallVfs) {
+        let room = v.inner.engine.host_room().unwrap().unwrap();
+        let left = room.reserve_bytes() / 16 * 7;
+        let other = vec![1; usize::try_from(room.avail_bytes - left).unwrap()];
+        std::fs::write(self.tmp.path().join("other"), other).unwrap();
     }
 }
 
@@ -213,6 +222,41 @@ fn an_erase_needs_no_room() {
     healthy(&v, "opened again");
 }
 
+/// The rows of an erase go only while the pages they free can be used again.
+#[test]
+fn a_purge_waits_for_readers_when_room_is_short() {
+    let Some(base) = small_dir() else { return };
+    let mut disk = Disk::new(&base);
+    disk.keys = Some(SimKeys::new(0x25C_5002));
+    let v = disk.open();
+    let secret = v.mkdir(&root(), ROOT, b"secret", 0o700).unwrap().ino;
+    let domain = v.set_directory_domain(&admin(), secret).unwrap();
+    for n in 0..500 {
+        v.create(&root(), secret, &name(n), 0o600).unwrap();
+    }
+    v.checkpoint().unwrap();
+    let delay = Duration::ZERO;
+    let job = v.request_erase(&admin(), domain, EraseOptions { delay });
+    v.seal_erase(job.unwrap().id).unwrap().unwrap();
+    v.checkpoint().unwrap();
+    disk.short_of_room(&v);
+
+    let reader = v.inner.engine.read().unwrap();
+    let purged = |v: &SmallVfs| v.list_erases().unwrap()[0].purged_at_ns != 0;
+    for _ in 0..3 {
+        v.advance_erases().unwrap();
+    }
+    assert!(!purged(&v), "it did not wait");
+    let left = v.inner.engine.host_room().unwrap().unwrap();
+    assert!(left.avail_bytes > left.reserve_bytes() / 4, "{left:?}");
+    drop(reader);
+    for _ in 0..3 {
+        v.advance_erases().unwrap();
+    }
+    assert!(purged(&v));
+    healthy(&v, "erased");
+}
+
 /// Deleting the newer of two snapshots hands its copies to the older one. That is done on a full
 /// file system too, and the older one keeps what it showed.
 #[test]
@@ -271,6 +315,48 @@ fn a_cleanup_waits_for_readers_when_room_is_short() {
     let v = disk.open();
     assert!(v.verify_snapshot(old, true).unwrap().is_clean());
     healthy(&v, "opened again");
+}
+
+/// Reads that come and go keep nothing for long, so the cleanup goes on beside them however little
+/// room there is.
+#[test]
+fn a_cleanup_goes_on_beside_short_reads() {
+    let Some(base) = small_dir() else { return };
+    let disk = Disk::new(&base);
+    let (v, files) = disk.filled(20);
+    let old = v.create_snapshot("old").unwrap().snapshot_id;
+    let new = v.create_snapshot("new").unwrap().snapshot_id;
+    assert!(Change::Chmod(0o640).until_refused(&v, 0..files).is_some());
+    disk.short_of_room(&v);
+
+    let done = AtomicBool::new(false);
+    let finished = std::thread::scope(|s| {
+        for t in 0..4 {
+            let (v, done) = (&v, &done);
+            s.spawn(move || {
+                for n in (0..files).cycle().skip(t * 100) {
+                    if done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    v.lookup(&root(), ROOT, &name(n)).unwrap();
+                }
+            });
+        }
+        v.delete_snapshot(new).unwrap();
+        let finished = (0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            v.finish_snapshot_cleanup().unwrap();
+            v.list_snapshots().unwrap().len() == 1
+        });
+        done.store(true, Ordering::SeqCst);
+        finished
+    });
+    assert!(
+        finished,
+        "it waited for reads that had not ended all at once"
+    );
+    healthy(&v, "cleaned up");
+    assert!(v.verify_snapshot(old, true).unwrap().is_clean());
 }
 
 /// A restore that does not fit is refused before it starts and hands the dataset back unharmed; one

@@ -64,6 +64,7 @@ mod snapshot;
 mod tests;
 
 use std::collections::BTreeSet;
+use std::error::Error as _;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -546,6 +547,8 @@ struct ApplierState {
     cleanup_unprotected: bool,
     /// With these snapshots every row that is left to clean up is too large for the room there is.
     cleanup_waits: Option<SnapshotSet>,
+    /// The log says that it waits for readers; not again until it has ended.
+    cleanup_waits_for_readers: bool,
     /// A purge of erased domains is under way: no row may move between snapshots (`WP-2.5d`).
     purging: bool,
     /// Files whose rows a purge removes; the data store forgets them once that is durable.
@@ -609,6 +612,10 @@ struct Inner<E, D: JournalDir, S> {
     applying: DiskWork,
     changing: DiskWork,
     appending: DiskWork,
+    /// Reads of file data that the host answered with an error, and whether none has
+    /// succeeded since the last such one, or since the start.
+    read_errors: AtomicU64,
+    no_good_read: AtomicBool,
     /// One run of a snapshot schedule at a time. Taken before every other lock.
     schedule_lock: Mutex<()>,
     failures: Failures,
@@ -772,6 +779,36 @@ where
         self.wake.notify_all();
     }
 
+    /// Counts a read of file data that ended with `result`. The store goes on after an error, because
+    /// other files may be readable.
+    fn note_read<T>(&self, result: &Result<T>) {
+        match result {
+            Err(e) if e.kind() == ErrorKind::Io => {
+                let earlier = self.read_errors.fetch_add(1, Ordering::Relaxed);
+                if !self.no_good_read.swap(true, Ordering::Relaxed) || earlier == 0 {
+                    tracing::error!(error = %e, reason = ?e.source(), "file data cannot be read");
+                }
+            }
+            Err(_) => {}
+            // Looked at first, so that reads do not fight for the cache line.
+            Ok(_) if self.no_good_read.load(Ordering::Relaxed) => {
+                self.no_good_read.store(false, Ordering::Relaxed);
+            }
+            Ok(_) => {}
+        }
+    }
+
+    /// A read of the metadata is refused as read-only only after the engine has stopped for good, at an
+    /// I/O error of an earlier read or write. Without a new write nobody else would notice.
+    fn note_metadata<T>(&self, result: &Result<T>) {
+        if let Err(e) = result
+            && e.kind() == ErrorKind::ReadOnly
+            && !self.failures.any()
+        {
+            self.fail(FailureCause::Engine, e);
+        }
+    }
+
     fn fail(&self, cause: FailureCause, err: &Error) {
         self.failures.set(cause, err);
         // Damaged metadata: the file stays as it is. Closing it cleanly would overwrite the older
@@ -860,6 +897,14 @@ where
             self.inner.changing.piece(),
             self.inner.appending.piece(),
         ]
+    }
+
+    /// How many reads of file data the host has answered with an error since the start, and whether no
+    /// read has succeeded after the last of them (or at all). Takes no lock and reads no disk.
+    #[must_use]
+    pub fn read_errors(&self) -> (u64, bool) {
+        let errors = self.inner.read_errors.load(Ordering::Relaxed);
+        (errors, self.inner.no_good_read.load(Ordering::Relaxed))
     }
 
     /// Whether nothing new can be created although the dataset accepts writes: data files exist that

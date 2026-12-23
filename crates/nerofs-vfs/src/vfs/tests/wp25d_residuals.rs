@@ -135,7 +135,7 @@ fn erase_header_fields_only_and_erase_scrub_without_key() {
 
 /// How many bytes the journal has.
 fn journal_len(s: &ObjStack) -> usize {
-    let segments = s.dir.list().unwrap();
+    let segments = super::segment_files(&s.dir);
     let len = |name: &String| s.dir.open(name).unwrap().read_all().unwrap().len();
     segments.iter().map(len).sum()
 }

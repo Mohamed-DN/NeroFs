@@ -19,7 +19,6 @@ use nerofs_core::principal::Principal;
 use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::ManualClock;
 use nerofs_journal::JournalOptions;
-use nerofs_journal::dir::JournalDir;
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
 use nerofs_metadata::mem::MemEngine;
 use nerofs_storage::object::cdc::ChunkPolicy;
@@ -295,7 +294,7 @@ fn remote_offline_mode_jukebox_backpressure_and_journal_truncation() {
     v.checkpoint().unwrap();
     assert_eq!(v.read(&root(), f_local, 0, 5000).unwrap(), local_chunk);
     // Journal must be retained while undrained writes exist!
-    let segs_before = s.dir.list().unwrap().len();
+    let segs_before = super::segment_files(&s.dir).len();
     assert!(segs_before >= 2, "expected retained journal segments");
 
     // Exhaust the 20 KiB local tier -> NoSpace before the write is acknowledged (never drops).
@@ -317,7 +316,7 @@ fn remote_offline_mode_jukebox_backpressure_and_journal_truncation() {
     v2.drain_remote().unwrap();
     assert_eq!(v2.read(&root(), f_remote, 0, 6000).unwrap(), remote_data);
     assert_eq!(v2.read(&root(), f_local, 0, 5000).unwrap(), local_chunk);
-    let segs_after = s.dir.list().unwrap().len();
+    let segs_after = super::segment_files(&s.dir).len();
     assert!(
         segs_after <= segs_before,
         "journal should truncate after RemoteCommit"

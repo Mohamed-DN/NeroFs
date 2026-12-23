@@ -281,10 +281,10 @@ pub trait MetadataEngine: Send + Sync {
         Ok(None)
     }
 
-    /// Whether a snapshot of this engine is open. An engine that never changes a page in place keeps
-    /// what is replaced for as long as one is, so until then every commit takes room on the host,
-    /// also one that only removes rows. The default is for engines without a file.
-    fn has_readers(&self) -> bool {
+    /// Whether a snapshot from before the last commit is still open. An engine that never changes a page
+    /// in place keeps what was replaced since for as long as one is, so until then every commit takes
+    /// room on the host, also one that only removes rows. The default is for engines without a file.
+    fn has_older_readers(&self) -> bool {
         false
     }
 
