@@ -296,4 +296,7 @@ Merged as `42fcfc5`. On the lab VM, on exactly that tree: `cargo test --workspac
 
 By the author, in a cloud container: `cargo fuzz run` for 600 s each, without a crash: `erase_record` 94,978,279 runs,
 `key_store_record` 125,810,788, `vfs_record_v2_decode` 7,280,694. A roll of the key store with 4 096 domains took at most 26 ms in
-five runs with the sealed key file. The same two checks on the lab VM (T-F1, T-B7) are still owed.
+five runs with the sealed key file. The same roll on the lab VM (T-B7) belongs to WP-2.6.
+
+On the lab VM at `87a70a7` (T-F1), without a crash: `erase_record` 29,317,111 runs, `key_store_record` 34,819,925,
+`vfs_record_v2_decode` 1,958,826.
