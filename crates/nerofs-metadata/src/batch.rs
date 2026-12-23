@@ -17,6 +17,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use nerofs_core::format::FormatStamp;
 use nerofs_core::id::Lsn;
+use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::engine::{
@@ -80,6 +81,24 @@ pub trait Backend: Send + Sync {
 
     /// The backend's format stamp.
     fn format(&self) -> FormatStamp;
+
+    /// See [`MetadataEngine::host_room`].
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        Ok(None)
+    }
+
+    /// See [`MetadataEngine::reusable_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Backend errors.
+    fn reusable_bytes(&self) -> Result<u64> {
+        Ok(0)
+    }
 }
 
 /// A [`MetadataEngine`] over a [`Backend`].
@@ -252,6 +271,18 @@ impl<B: Backend> MetadataEngine for BatchEngine<B> {
 
     fn format(&self) -> FormatStamp {
         self.backend.format()
+    }
+
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        self.backend.host_room()
+    }
+
+    fn reusable_bytes(&self) -> Result<u64> {
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "metadata writer lock poisoned"))?;
+        self.backend.reusable_bytes()
     }
 }
 

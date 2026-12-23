@@ -44,6 +44,7 @@ const INVAL: u32 = 22;
 const FBIG: u32 = 27;
 const NAMETOOLONG: u32 = 63;
 const NOTEMPTY: u32 = 66;
+const DQUOT: u32 = 69;
 const STALE: u32 = 70;
 const BADHANDLE: u32 = 10001;
 const NOT_SYNC: u32 = 10002;
@@ -1313,6 +1314,43 @@ async fn vfs_errors_map_to_the_documented_statuses() {
 // ---------------------------------------------------------------------------------------------
 // Durability, the write verifier, exclusive CREATE
 // ---------------------------------------------------------------------------------------------
+
+/// TM-DS-01, PC-66: a client over its quota gets `NFS3ERR_DQUOT` at once, also for UNSTABLE writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quota_answers_dquot() {
+    use nerofs_metadata::schema::{QuotaLimits, QuotaSubject};
+    let (_dir, config) = tempconfig();
+    let running = start(&config).await;
+    let vfs = running.stack.dataset("tank").unwrap().vfs().clone();
+    vfs.set_quota_accounting(true).unwrap();
+    let limits = QuotaLimits {
+        bytes: Some(1000),
+        inodes: Some(1),
+    };
+    vfs.set_quota(QuotaSubject::User(1000), limits).unwrap();
+
+    let mut c = lan(&running, 1000).await;
+    let dir = c.mount("proj").await;
+    let (st, f) = c.create(&dir, "f", 0o666).await;
+    let f = f.unwrap();
+    assert_eq!(st, OK);
+    assert_eq!(c.write(&f, 0, UNSTABLE, &[1; 1000]).await.0, OK);
+    for stable in [UNSTABLE, FILE_SYNC] {
+        assert_eq!(c.write(&f, 1000, stable, b"x").await.0, DQUOT);
+    }
+    assert_eq!(c.setattr(&f, None, Some(1001), None).await.0, DQUOT);
+    assert_eq!(c.create(&dir, "g", 0o666).await.0, DQUOT);
+    assert_eq!(c.mkdir(&dir, "d", 0o777).await.0, DQUOT);
+    // Another user is refused too when the file is not theirs, and free with files of their own.
+    let mut other = lan(&running, 1001).await;
+    assert_eq!(other.write(&f, 1000, UNSTABLE, b"x").await.0, DQUOT);
+    assert_eq!(other.create(&dir, "g", 0o666).await.0, OK);
+    // Room comes back with a truncate.
+    assert_eq!(c.setattr(&f, None, Some(10), None).await.0, OK);
+    assert_eq!(c.write(&f, 10, FILE_SYNC, &[2; 990]).await.0, OK);
+    drop((c, other, vfs));
+    running.stop().await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_write_verifier_changes_across_a_restart_and_unstable_writes_say_so() {

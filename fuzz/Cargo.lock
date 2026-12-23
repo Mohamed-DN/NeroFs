@@ -397,6 +397,8 @@ dependencies = [
  "icu_normalizer",
  "nerofs-core",
  "redb",
+ "rustix",
+ "tracing",
 ]
 
 [[package]]

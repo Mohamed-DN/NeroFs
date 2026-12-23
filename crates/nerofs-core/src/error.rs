@@ -40,8 +40,11 @@ pub enum ErrorKind {
     InvalidArgument,
     /// A name exceeds the allowed length.
     NameTooLong,
-    /// No space is left on the device or in the quota.
+    /// No space is left on the device (`ENOSPC`, `NFS3ERR_NOSPC`).
     NoSpace,
+    /// A quota limit of the dataset, the owner or the group is reached (`EDQUOT`,
+    /// `NFS3ERR_DQUOT`, `PC-66`).
+    QuotaExceeded,
     /// The dataset is read-only (by configuration or after a sticky fsync failure).
     ReadOnly,
     /// The caller lacks the access the mode bits require (POSIX `EACCES`, `NFS3ERR_ACCES`).
@@ -87,6 +90,7 @@ impl ErrorKind {
             Self::InvalidArgument => "invalid argument",
             Self::NameTooLong => "name too long",
             Self::NoSpace => "no space",
+            Self::QuotaExceeded => "quota exceeded",
             Self::ReadOnly => "read-only",
             Self::PermissionDenied => "permission denied",
             Self::NotPermitted => "operation not permitted",
@@ -220,6 +224,7 @@ mod tests {
             ErrorKind::InvalidArgument,
             ErrorKind::NameTooLong,
             ErrorKind::NoSpace,
+            ErrorKind::QuotaExceeded,
             ErrorKind::ReadOnly,
             ErrorKind::PermissionDenied,
             ErrorKind::NotPermitted,
