@@ -903,6 +903,47 @@ fn append_raw(s: &Stack, kind_: u16, payload: &[u8]) {
     j.append(kind_, payload, Durability::LocalDurable).unwrap();
 }
 
+/// Acknowledged changes, then something that only a newer server knows: this one refuses the dataset
+/// each time and leaves the journal as it is, so the newer one still finds all of it.
+#[test]
+fn a_dataset_of_a_newer_server_is_refused_and_keeps_its_journal() {
+    let newer: [(u16, &[u8]); 4] = [
+        // A new kind of change.
+        (record::KIND_CONTENTS_START, &[3, 0]),
+        // Records that also say who made the change.
+        (record::KIND_CREATE, &[5, 0]),
+        (record::KIND_CREATE, &[6, 1]),
+        // A new flag in a known version.
+        (record::KIND_CREATE, &[3, 2]),
+    ];
+    for (kind_, payload) in newer {
+        let (s, v) = fresh();
+        for n in 0..5u8 {
+            v.create(&root(), ROOT, &[b'a' + n], 0o644).unwrap();
+        }
+        v.sync().unwrap();
+        drop(v);
+        append_raw(&s, kind_, payload);
+        let segments = || {
+            let names = s.dir.list().unwrap();
+            names
+                .into_iter()
+                .map(|n| (s.dir.durable_bytes(&n).unwrap(), n))
+                .collect::<Vec<_>>()
+        };
+        let before = segments();
+        assert!(!before.is_empty());
+        for _ in 0..2 {
+            assert_eq!(
+                kind(s.open(manual_options())),
+                ErrorKind::UnsupportedFormat,
+                "{kind_:#x} {payload:?}"
+            );
+            assert_eq!(segments(), before, "{kind_:#x} {payload:?}");
+        }
+    }
+}
+
 #[test]
 fn recovery_refuses_unknown_payloads_and_bad_records() {
     // An unknown payload version of a VFS kind.

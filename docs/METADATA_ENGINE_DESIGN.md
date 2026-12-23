@@ -85,6 +85,8 @@ there is no in-place upgrade (`Q2-15`).
 | `Q` | `row_kind[1]` ‖ `subject_id[8]` | `QuotaUsage` or `QuotaLimits` (32 bytes each, `crates/nerofs-metadata/src/quota.rs`), sealed as `NFMV` on encrypted datasets; `INCOMPAT_QUOTA = 1 << 4` in `F` while accounting is on (§3.6) | Active (WP-2.5a) |
 | `P` | `protocol_kind[1]` ‖ `key` | persisted protocol state (durable handles, NFSv4 clients) | Reserved (Phase 3/5) |
 | `U` | `domain_id[16]` ‖ `tag[32]` | domain-scoped dedup index (`ADR-0014` D5, `Q2-07`) | Reserved (WP-2.1c/2.2) |
+| `J` | `kind[1]` ‖ `key` | later state that nothing else can rebuild (§3.7) | Reserved (3A.4) |
+| `Y` | `kind[1]` ‖ `key` | later indexes that a scan can rebuild (§3.7) | Reserved (3A.4) |
 
 ### 3.2 Format stamp and feature bits
 
@@ -105,12 +107,13 @@ domain_id(16) | key_epoch(4) | locator(1) | target_len(2) | label_len(2)
 ```
 
 Optional tails follow in order: symlink target (plaintext or `NFDV` when `FLAG_ENCRYPTED_TARGET` is
-set), 8-byte create verifier (`FLAG_VERIFIER`), and optional I-29 label (`FLAG_LABEL`).
+set), optional I-29 label (`FLAG_LABEL`), 8-byte create verifier (`FLAG_VERIFIER`), and device numbers
+(`FLAG_RDEV`).
 
 - `FileType`: `Regular = 1`, `Directory = 2`, `Symlink = 3`, `Fifo = 4`, `Socket = 5`.
 - `Locator`: `None = 0`, `NativeById = 1`, `Inline = 2`, `ObjectManifest = 3`.
 - `flags`: `FLAG_VERIFIER (1 << 0)`, `FLAG_LABEL (1 << 1)`, `FLAG_OBJECT_LOCATOR (1 << 2)`,
-  `FLAG_ENCRYPTED_TARGET (1 << 3)`.
+  `FLAG_ENCRYPTED_TARGET (1 << 3)`, `FLAG_RDEV (1 << 4)`.
 
 ### 3.4 Cryptographic value envelopes (`NFMV` and `NFDV`)
 
@@ -157,6 +160,31 @@ subject. Usage and limits never share a row: usage follows the namespace, limits
   `Corrupt`; it does not enforce limits, because an acknowledged record must always apply.
 - `SET_QUOTA_ACCOUNTING` (`0x0140`) switches the counting on or off and recounts; `SET_QUOTA`
   (`0x0141`) stores or removes limits.
+
+### 3.7 Room for later features (plan 3A.4)
+
+Nothing below is written today. The table fixes where each thing goes, so that two features never take the
+same place, and says how a dataset gets it later without being converted. A server that does not know
+an item must refuse the dataset or open it read-only, and must not change it.
+
+| Later feature | Where | How an existing dataset gets it | A server without it |
+|---|---|---|---|
+| Version of a file's contents alone (sync, previous versions) | Inode record: flag bit 5 and an 8-byte tail after `rdev` | Written with the next change of the contents. Without the tail the contents version is `change`, which only errs on the side of "changed" | `incompat` bit 6: refuses |
+| Dataset incarnation (16 random bytes, new after every restore, of a snapshot or of a backup; not the `restore_epoch` counter in the snapshot rows) | `J`, kind 1 | Made when it is first needed. A restored backup brings the old value along inside the metadata, so `nerofs-backup restore` must leave a mark in the directory that makes the server renew it at the next open | `incompat` bit 7: refuses |
+| Original place of a trashed file; position of an incremental backup; results of repeated requests | `J`, kinds 2, 3 and 4 | Rows appear with use | `incompat` bit 7: refuses |
+| List of changes; parents of a file; links | `Y`, kinds 1, 2 and 3 | Built by a scan when switched on, dropped when switched off | `ro_compat` bit 1: opens read-only, because its changes would not reach the index |
+| Replace the contents and keep the id; copy by reference | Journal kinds `0x0180` to `0x018F` | A new record | Refuses with "unknown VFS record kind", and keeps the journal |
+| Who made a change, and over which protocol | Journal payload version 5 (plain) and 6 (encrypted, the caller inside the sealed part) | New records only; older ones say nothing | Refuses with "unsupported VFS record payload version", and keeps the journal |
+
+Rules for whoever builds one of them:
+
+- Set the feature bit in the same transaction as the first row, as ACLs, quotas and snapshots do.
+- A row that holds a name, a path or a person is sealed in an encrypted dataset, with the key of the erase
+  domain if it speaks about a file in one. Otherwise an erase leaves it behind.
+- `J` and `Y` are outside snapshots. What a restored snapshot must bring back with a file belongs in the
+  inode record or an extended attribute.
+- `B`, manifest flag bit 0 and extent kind 2 belong to scrub (WP-2.5b). Snapshot records already have their origin
+  and how long to keep them.
 
 ## 4. Candidate engines (spike plan)
 
