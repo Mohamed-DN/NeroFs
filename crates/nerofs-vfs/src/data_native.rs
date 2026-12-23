@@ -56,6 +56,24 @@
 //! lock. Writes copy the payload once (`to_vec`) because the storage API takes an owned
 //! `Vec<u8>` for a request that outlives the call; a borrowed slice cannot be queued.
 //!
+//! # New blocks and failed writes
+//!
+//! When a write to a newly allocated block fails, some file systems (ext4, seen on Linux 6.12)
+//! keep the block in the file although its data never arrived. After the failure the dataset is
+//! reopened and the journal replayed, which must therefore bring back every byte of such a block:
+//!
+//! - the VFS pads a write to whole blocks where the block holds no data yet
+//!   ([`DataStore::exposed_block`], [`DataStore::has_data`]), so the record has them all;
+//! - bytes past the end of the file are not in the record, so replay writes zeros there
+//!   ([`DataStore::settle_end`]);
+//! - `punch_hole` (the default one) writes zeros, and leaves a block alone that is a hole and only
+//!   partly punched.
+//!
+//! Not covered: when the kernel fails a write in the background and drops the page, a read may show
+//! the old contents until the next `sync_dirty` reports the error and fails the store. That is at
+//! most one checkpoint interval (30 s by default). Also not covered is a journal of a version that
+//! did not pad: a hole older than its last checkpoint cannot be told from data any more.
+//!
 //! # Durability
 //!
 //! The first time a process resolves an id by any mutation (create, write, truncate, remove,
@@ -103,6 +121,8 @@ const FILE_MODE: u32 = 0o600;
 const DIR_MODE: u32 = 0o700;
 /// Largest offset or size the host takes (`off_t` is signed).
 const MAX_HOST: u64 = u64::MAX >> 1;
+/// Largest block size that is taken from the host.
+const MAX_BLOCK: u64 = crate::record::MAX_BLOCK as u64;
 /// Scratch file for the size probe, in the plane root (outside the `<lo>/<mid>/<id>` layout).
 const PROBE_NAME: &str = ".max-file-size-probe";
 
@@ -116,6 +136,8 @@ pub struct NativeData {
     max_file_size: u64,
     /// Descriptors kept for unsynced files before an internal sync.
     max_dirty_files: usize,
+    /// Block size of the host file system.
+    block: u64,
 }
 
 #[derive(Debug, Default)]
@@ -128,6 +150,10 @@ struct State {
     /// Directories this process already marked dirty once (R-1.5-22): entries that a previous
     /// process left in the page cache reach the disk with the first sync after the first resolve.
     covered: BTreeSet<Vec<u8>>,
+}
+
+fn zero_bytes(n: u64) -> Vec<u8> {
+    vec![0; usize::try_from(n).unwrap_or(0)]
 }
 
 fn corrupt() -> Error {
@@ -227,8 +253,14 @@ impl NativeData {
                 fallback
             }
         };
+        // Anything unusual (a pseudo file system, the large records of a copy-on-write one) falls
+        // back to the usual page size.
+        let block = Some(plane.statvfs()?.block_bytes)
+            .filter(|b| b.is_power_of_two() && (512..=MAX_BLOCK).contains(b))
+            .unwrap_or(4096);
         Ok(Self {
             plane,
+            block,
             ctx,
             state: Mutex::new(State::default()),
             max_file_size,
@@ -463,6 +495,25 @@ impl NativeData {
             .wait()
     }
 
+    fn settle_end_locked(&self, st: &mut State, id: InodeId, size: u64) -> Result<()> {
+        let file = self.mutable_handle(st, id, ApplyMode::Recovery)?;
+        let set_len = || self.plane.set_len(self.ctx.clone(), &file, size)?.wait();
+        set_len()?;
+        let start = size - size % self.block;
+        if start == size || !self.has_data(id, start, self.block)? {
+            return Ok(());
+        }
+        // Explicit zeros: a file system may skip a size change that changes nothing.
+        let end = start.saturating_add(self.block).min(self.max_file_size);
+        let Some(zeros) = end.checked_sub(size).filter(|n| *n > 0) else {
+            return Ok(());
+        };
+        self.plane
+            .write(self.ctx.clone(), &file, size, zero_bytes(zeros))?
+            .wait()?;
+        set_len()
+    }
+
     fn remove_locked(&self, st: &mut State, id: InodeId, mode: ApplyMode) -> Result<()> {
         match self.plane.unlink(&rel(&file_name(id))?) {
             Ok(()) => {
@@ -540,6 +591,25 @@ impl DataStore for NativeData {
                 .set_len(self.ctx.clone(), &file, size)
                 .and_then(nerofs_storage::Pending::wait)
         });
+        Self::track(&mut st, r)
+    }
+
+    fn exposed_block(&self) -> Option<u64> {
+        Some(self.block)
+    }
+
+    fn has_data(&self, id: InodeId, off: u64, len: u64) -> Result<bool> {
+        match self.plane.has_data(&rel(&file_name(id))?, off, len) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            other => other,
+        }
+    }
+
+    fn settle_end(&self, id: InodeId, size: u64) -> Result<()> {
+        check_host_range(size, 0)?;
+        let mut st = self.lock()?;
+        Self::writable(&st)?;
+        let r = self.settle_end_locked(&mut st, id, size);
         Self::track(&mut st, r)
     }
 
@@ -755,6 +825,46 @@ mod tests {
             d.max_file_size(),
             super::MAX_HOST.min(NativePlane::fsize_limit())
         );
+    }
+
+    #[test]
+    fn holes_are_told_from_data_and_the_end_is_settled() {
+        let fx = Fixture::new();
+        let d = fx.open();
+        let b = d.exposed_block().unwrap();
+        assert!(!d.has_data(id(2), 0, b).unwrap(), "no such file");
+        d.create_empty(id(2), DOMAIN).unwrap();
+        d.truncate(id(2), 5 * b, Steady).unwrap();
+        d.write_at(id(2), 2 * b, &vec![7; b as usize], Steady)
+            .unwrap();
+        for synced in [false, true] {
+            let seen: Vec<bool> = (0..6)
+                .map(|i| d.has_data(id(2), i * b, b).unwrap())
+                .collect();
+            assert_eq!(seen, [false, false, true, false, false, false], "{synced}");
+            d.sync_dirty().unwrap();
+        }
+        // A punch leaves the holes at its two ends alone.
+        d.punch_hole(id(2), b + 1, 3 * b, Steady).unwrap();
+        assert!(!d.has_data(id(2), b, b).unwrap());
+        assert!(!d.has_data(id(2), 4 * b, b).unwrap());
+        assert_eq!(
+            d.read_at(id(2), 0, MAX_IO).unwrap(),
+            vec![0; 5 * b as usize]
+        );
+        // The end: what is behind it goes away, a hole stays a hole.
+        d.write_at(id(2), 0, &vec![9; 2 * b as usize], Steady)
+            .unwrap();
+        d.settle_end(id(2), b + 10).unwrap();
+        assert_eq!(d.size(id(2)).unwrap(), Some(b + 10));
+        d.truncate(id(2), 3 * b, Steady).unwrap();
+        let mut want = vec![9; b as usize + 10];
+        want.resize(3 * b as usize, 0);
+        assert_eq!(d.read_at(id(2), 0, MAX_IO).unwrap(), want);
+        d.settle_end(id(2), 2 * b + 10).unwrap();
+        assert!(!d.has_data(id(2), 2 * b, b).unwrap());
+        assert_eq!(d.size(id(2)).unwrap(), Some(2 * b + 10));
+        d.sync_dirty().unwrap();
     }
 
     #[test]

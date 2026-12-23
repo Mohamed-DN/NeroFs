@@ -188,6 +188,36 @@ pub trait DataStore: Send + Sync {
         Ok(None)
     }
 
+    /// The unit in which the host allocates space for a data file, if a write that fails can leave
+    /// old contents of the disk in a newly allocated block (see `data_native`). The bytes of such a block that
+    /// the write did not cover must then be in the journal as well, or replay could not restore
+    /// them. `None` for a store that never shows such a block.
+    fn exposed_block(&self) -> Option<u64> {
+        None
+    }
+
+    /// Whether the host holds data for any byte of `[off, off + len)` of the file. False for a hole,
+    /// past the end, and for a missing file. Only asked of a store with an
+    /// [`DataStore::exposed_block`].
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the host cannot answer.
+    fn has_data(&self, _id: InodeId, _off: u64, _len: u64) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// Replay only: the file ends at `size` after the record just applied. Cuts what a later record
+    /// left behind it and makes the rest of the last block zero on the host, where a failed write
+    /// may have left old contents that a later extension would show (see `data_native`).
+    ///
+    /// # Errors
+    ///
+    /// As [`DataStore::write_at`].
+    fn settle_end(&self, _id: InodeId, _size: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether [`DataStore::edit_cost`] depends on the old size of the file.
     fn rewrites_chunks(&self) -> bool {
         false
@@ -434,14 +464,32 @@ pub trait DataStore: Send + Sync {
         if off >= sz {
             return Ok(());
         }
-        let mut rem = off.saturating_add(len).min(sz) - off;
-        let mut cur = off;
+        let end = off.saturating_add(len).min(sz);
         let zeros = vec![0u8; MAX_IO.min(64 * 1024)];
-        while rem > 0 {
-            let chunk = usize::try_from(rem).unwrap_or(zeros.len()).min(zeros.len());
-            self.write_at(id, cur, &zeros[..chunk], mode)?;
-            cur = cur.saturating_add(chunk as u64);
-            rem -= chunk as u64;
+        let mut cur = off;
+        while cur < end {
+            let mut next = end.min(cur.saturating_add(zeros.len() as u64));
+            if let Some(block) = self.exposed_block() {
+                // A block that is only partly in the range and holds no data reads as zeros already.
+                // Writing to it would allocate it, and the journal does not have its other bytes
+                // (see `data_native`).
+                let start = cur - cur % block;
+                let stop = start.saturating_add(block);
+                if start < cur || stop > end {
+                    next = stop.min(end);
+                    if !self.has_data(id, start, block)? {
+                        cur = next;
+                        continue;
+                    }
+                } else {
+                    next = (next - next % block).max(stop);
+                }
+            }
+            while cur < next {
+                let n = usize::try_from(next - cur).map_or(zeros.len(), |n| n.min(zeros.len()));
+                self.write_at(id, cur, &zeros[..n], mode)?;
+                cur = cur.saturating_add(n as u64);
+            }
         }
         Ok(())
     }
@@ -567,6 +615,8 @@ mod sim {
 
     const PAGE: usize = 4096;
     const SECTOR: usize = 512;
+    /// What a new block holds when its write failed: never a byte of a test pattern by accident.
+    const OLD: u8 = 0xEE;
     /// Largest simulated file; keeps a bad size from exhausting memory. Reported by
     /// `DataStore::max_file_size` (R-1.8-6).
     const MAX_FILE: usize = 1 << 30;
@@ -594,6 +644,16 @@ mod sim {
         /// Set when this file was created over a removed, durably existing inode: the old file
         /// is what the disk still holds until the next successful sync.
         prev: Option<Box<SimFile>>,
+        /// See [`SimData::expose_old_blocks`]; the fields below are only kept if it is set.
+        exposes: bool,
+        /// Pages that hold data; the others are holes.
+        blocks: BTreeSet<usize>,
+        /// `blocks` at the last successful sync.
+        durable_blocks: BTreeSet<usize>,
+        /// Pages allocated since the last successful sync.
+        fresh: BTreeSet<usize>,
+        /// The rest of the last page holds old contents of the disk, which growing the file shows.
+        stale_tail: bool,
     }
 
     #[derive(Debug, Default)]
@@ -602,6 +662,7 @@ mod sim {
         /// Inode ids mutated by the current process (`B-P2-10`). Cleared on both `ProcessKill` and
         /// `PowerLoss`, matching `NativeData`'s empty per-process dirty descriptor table on reopen.
         process_dirty: BTreeSet<u64>,
+        exposes: bool,
         failed: bool,
         syncs: u64,
         fail_sync_in: Option<u64>,
@@ -665,12 +726,55 @@ mod sim {
             let old = self.current.len();
             self.current.clear();
             self.mark_dirty(0, old.max(1));
+            self.free_blocks(0);
             self.exists = true;
+        }
+
+        fn free_blocks(&mut self, len: usize) {
+            let keep = len.div_ceil(PAGE);
+            self.blocks.retain(|p| *p < keep);
+            self.fresh.retain(|p| *p < keep);
+            self.stale_tail = false;
+        }
+
+        /// Marks the pages of `[from, to)` as holding data.
+        fn allocate(&mut self, from: usize, to: usize) {
+            if !self.exposes || to <= from {
+                return;
+            }
+            for p in from / PAGE..=(to - 1) / PAGE {
+                if self.blocks.insert(p) {
+                    self.fresh.insert(p);
+                }
+            }
+        }
+
+        /// Grows the file to `len`.
+        fn grow(&mut self, len: usize) {
+            let old = self.current.len();
+            self.current.resize(len, 0);
+            if std::mem::take(&mut self.stale_tail) {
+                let end = old.next_multiple_of(PAGE).min(len);
+                if let Some(tail) = self.current.get_mut(old..end) {
+                    tail.fill(OLD);
+                }
+            }
+        }
+
+        /// Ends the file at `len` with zeros behind it, as [`DataStore::settle_end`].
+        fn settle(&mut self, len: usize) {
+            self.resize(len);
+            self.stale_tail = false;
         }
 
         fn resize(&mut self, len: usize) {
             let old = self.current.len();
-            self.current.resize(len, 0);
+            if len > old {
+                self.grow(len);
+            } else if len < old {
+                self.current.truncate(len);
+                self.free_blocks(len);
+            }
             let (lo, hi) = (len.min(old), len.max(old));
             self.mark_dirty(lo, hi.max(lo + 1));
         }
@@ -680,14 +784,17 @@ mod sim {
             for &p in &self.lost {
                 let start = p * PAGE;
                 let end = (start + PAGE).min(next.len());
+                let old = if self.fresh.contains(&p) { OLD } else { 0 };
                 for i in start..end {
                     if let Some(b) = next.get_mut(i) {
-                        *b = self.durable.get(i).copied().unwrap_or(0);
+                        *b = self.durable.get(i).copied().unwrap_or(old);
                     }
                 }
             }
             self.durable = next;
             self.dirty.clear();
+            self.fresh.clear();
+            self.durable_blocks.clone_from(&self.blocks);
         }
 
         fn fail_sync(&mut self) {
@@ -710,9 +817,28 @@ mod sim {
                 let i = pick(rng, pages.len())?;
                 pages.get(i).copied()
             };
+            let mut blocks = std::mem::take(&mut self.durable_blocks);
+            let mut stale_tail = false;
+            for &p in self.dirty.union(&self.lost) {
+                if self.fresh.contains(&p) && coin(rng)? {
+                    // The block is in the file, its data never arrived.
+                    blocks.insert(p);
+                    stale_tail |= p == len / PAGE;
+                    let start = (p * PAGE).min(len);
+                    if let Some(page) = next.get_mut(start..(start + PAGE).min(len)) {
+                        page.fill(OLD);
+                    }
+                }
+            }
             for p in pages {
                 if !coin(rng)? {
                     continue;
+                }
+                if self.blocks.contains(&p) {
+                    blocks.insert(p);
+                }
+                if p == len / PAGE && Some(p) != torn {
+                    stale_tail = false;
                 }
                 let start = p * PAGE;
                 let mut end = (start + PAGE).min(len).min(self.current.len());
@@ -731,6 +857,11 @@ mod sim {
             self.durable = next;
             self.dirty.clear();
             self.lost.clear();
+            self.fresh.clear();
+            blocks.retain(|p| *p < len.div_ceil(PAGE));
+            self.durable_blocks.clone_from(&blocks);
+            self.blocks = blocks;
+            self.stale_tail = stale_tail && !len.is_multiple_of(PAGE);
             Ok(())
         }
     }
@@ -768,6 +899,7 @@ mod sim {
         /// Creates the file. A live file is truncated to 0 (same inode). Otherwise this is a new
         /// inode: it has no durable bytes of the removed one, which the disk keeps until sync.
         fn create(&mut self, id: u64) {
+            let exposes = self.exposes;
             let e = self.files.entry(id).or_default();
             if e.exists {
                 e.reset();
@@ -781,6 +913,7 @@ mod sim {
             *e = SimFile {
                 exists: true,
                 prev: old.map(Box::new),
+                exposes,
                 ..SimFile::default()
             };
         }
@@ -820,6 +953,17 @@ mod sim {
         #[must_use]
         pub fn new() -> Self {
             Self::default()
+        }
+
+        /// From now on, a crash after a failed or unfinished write of a new page can leave old
+        /// contents of the disk in it, as ext4 does (see `data_native`), also behind the end of the file.
+        ///
+        /// # Errors
+        ///
+        /// Only if the simulator's lock is poisoned.
+        pub fn expose_old_blocks(&self) -> Result<()> {
+            self.lock()?.exposes = true;
+            Ok(())
         }
 
         fn lock(&self) -> Result<MutexGuard<'_, State>> {
@@ -958,6 +1102,30 @@ mod sim {
             MAX_FILE as u64
         }
 
+        fn exposed_block(&self) -> Option<u64> {
+            self.lock().ok()?.exposes.then_some(PAGE as u64)
+        }
+
+        fn has_data(&self, id: InodeId, off: u64, len: u64) -> Result<bool> {
+            let s = self.lock()?;
+            let Some(f) = s.files.get(&id.get()).filter(|f| f.exists) else {
+                return Ok(false);
+            };
+            let page = |at: u64| usize::try_from(at / PAGE as u64).unwrap_or(usize::MAX);
+            let last = page(off.saturating_add(len.max(1) - 1));
+            Ok(f.blocks.range(page(off)..=last).next().is_some())
+        }
+
+        fn settle_end(&self, id: InodeId, size: u64) -> Result<()> {
+            let mut s = self.lock()?;
+            s.writable()?;
+            let len = to_size(size)?;
+            s.ensure(id.get(), ApplyMode::Recovery)?;
+            s.live_mut(id.get())?.settle(len);
+            s.process_dirty.insert(id.get());
+            Ok(())
+        }
+
         fn space(&self) -> Result<DataSpace> {
             // A fixed 1 GiB device with 2^20 file slots; the files that exist take their bytes.
             const TOTAL: u64 = 1 << 30;
@@ -1028,8 +1196,9 @@ mod sim {
             let f = s.live_mut(id.get())?;
             let old_len = f.current.len();
             if old_len < end {
-                f.current.resize(end, 0);
+                f.grow(end);
             }
+            f.allocate(start, end);
             if let (Some(dst), Some(src)) = (f.current.get_mut(start..end), bytes.get(..n)) {
                 dst.copy_from_slice(src);
             }

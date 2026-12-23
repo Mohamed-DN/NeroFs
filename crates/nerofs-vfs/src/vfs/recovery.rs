@@ -554,7 +554,38 @@ fn replay_data<S: DataStore + ?Sized>(
     if changes_content && is_erased(crypto, record_domain(r))? {
         return Ok(());
     }
-    apply_data(data, r, mode)
+    apply_data(data, r, mode)?;
+    // The size after the record is known, so whatever the host has behind it is wrong: it comes from
+    // a later record, or from a write that failed (see `data_native`). Cutting it is safe because
+    // every later record is replayed too. A crash in here only leaves more behind the end, for the
+    // next replay.
+    if data.exposed_block().is_some() {
+        for (id, size) in ends_of(r) {
+            data.settle_end(id, size)?;
+        }
+    }
+    Ok(())
+}
+
+/// The files that end where `r` changed them, with their size.
+fn ends_of(r: &Record) -> Vec<(InodeId, u64)> {
+    let written_to_end = |size: u64| {
+        move |op: DataOp<'_>| match op {
+            DataOp::Write(id, off, bytes) if off.saturating_add(bytes.len() as u64) == size => {
+                Some((id, size))
+            }
+            DataOp::Truncate(id, size) => Some((id, size)),
+            _ => None,
+        }
+    };
+    let size = match r.inner() {
+        Record::Write(w) => w.inode.size,
+        _ => 0,
+    };
+    data_ops(r)
+        .into_iter()
+        .filter_map(written_to_end(size))
+        .collect()
 }
 
 /// Refuses a record whose write end or size is above the data store's maximum file size before

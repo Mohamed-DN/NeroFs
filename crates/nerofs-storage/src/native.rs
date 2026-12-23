@@ -40,7 +40,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use nerofs_core::space::HostRoom;
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Timespec, Timestamps};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, SeekFrom, Timespec, Timestamps,
+};
 use rustix::io::Errno;
 
 use crate::backend::{FailLatch, IoBackend, IoContext, IoFile, Pending, SyncKind};
@@ -199,6 +201,8 @@ pub struct HostSpace {
     pub free_files: u64,
     /// Free file slots available to an unprivileged process.
     pub avail_files: u64,
+    /// Block size of the file system in bytes.
+    pub block_bytes: u64,
 }
 
 /// Attribute changes for [`NativePlane::setattr`]; `None` leaves a field unchanged.
@@ -727,7 +731,25 @@ impl NativePlane {
             total_files: st.f_files,
             free_files: st.f_ffree,
             avail_files: st.f_favail,
+            block_bytes: unit,
         })
+    }
+
+    /// Whether the host file holds data anywhere in `[offset, offset + len)`: false for a hole and
+    /// past the end of the file. Written pages that are not on disk yet count as data. A file system
+    /// that cannot tell holes from data answers true for every byte of the file.
+    ///
+    /// # Errors
+    ///
+    /// As [`NativePlane::open_file`]; other mapped host errors.
+    pub fn has_data(&self, path: &RelPath, offset: u64, len: u64) -> Result<bool> {
+        let (dir, name) = self.parent(path)?;
+        let fd = self.open_regular(dir.as_fd(), name, OFlags::RDONLY)?;
+        match rustix::fs::seek(&fd, SeekFrom::Data(offset)) {
+            Ok(at) => Ok(at < offset.saturating_add(len)),
+            Err(Errno::NXIO) => Ok(false),
+            Err(e) => Err(errno_error("lseek", e, Stage::Other)),
+        }
     }
 
     /// Room on the host file system that holds the plane, for space admission.
