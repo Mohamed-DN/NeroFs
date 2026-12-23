@@ -429,7 +429,8 @@ router is opened: `cloudflared` connects from the server to Cloudflare.
 
 1. **First the gate.** In Cloudflare Zero Trust make an Access application for the name, with a policy that lets in only the people you name.
    Note its audience tag. For this name turn off what changes pages: Rocket Loader, email obfuscation, automatic analytics.
-   Turn on *Always Use HTTPS* for it (a configuration rule does it for one name; the switch of the zone changes all your names).
+   Send `http://` to `https://` with a redirect rule for this name (*Always Use HTTPS* is one switch for all your names).
+   Protect the Cloudflare account with two-factor sign-in: whoever takes it can send the tunnel other rules, without the check of step 4.
 2. Open the second door, in `/etc/nerofs/console.toml`, and restart the console:
 
    ```toml

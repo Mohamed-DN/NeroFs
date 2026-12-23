@@ -771,7 +771,8 @@ async fn the_socket_of_the_tunnel_is_closed_to_others() {
         s.read_to_string(&mut text).unwrap();
         text
     };
-    let slow: Vec<_> = (0..16)
+    // More than the 16 places, because a question below may take one before the last of them does.
+    let slow: Vec<_> = (0..32)
         .map(|_| {
             let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
             write!(s, "POST /sign-in HTTP/1.1\r\nHost: {NAME}\r\nOrigin: https://{NAME}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nCF-Connecting-IP: 203.0.113.8\r\n\r\n").unwrap();
