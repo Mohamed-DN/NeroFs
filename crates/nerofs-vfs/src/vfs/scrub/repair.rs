@@ -501,7 +501,7 @@ where
             Err(_) => {
                 // Row and object are both damaged.
                 let bridge = self.inner.data.remote_bridge();
-                let mut listed = match bridge {
+                let listed = match bridge {
                     Some(b) => b.catalog().get_pack(pack_id)?.is_some(),
                     None => false,
                 };
@@ -511,8 +511,10 @@ where
                     if unknown.is_some() {
                         return Ok(Verdict::Unrepairable);
                     }
-                    // The good chunks of the object may be the only ones.
-                    if let Some(meta) = data.salvage_catalog_row(pack_id, &live)? {
+                    // The good chunks of the object may be the only ones. They go into a new pack: a
+                    // row for this one would have to name the chunks that could not be read too.
+                    let (saved, complete) = data.save_unlisted_chunks(pack_id, &live)?;
+                    if let Some(meta) = saved {
                         let lock = self.begin()?;
                         self.commit_remote_gc(
                             &lock,
@@ -521,10 +523,9 @@ where
                                 removed_pack_ids: Vec::new(),
                             },
                         )?;
-                        listed = true;
                     }
                     // Before the lock: this reads what is not in the remote catalog yet.
-                    if !self.all_intact(data, &mut intact)? {
+                    if !complete || !self.all_intact(data, &mut intact)? {
                         return Ok(Verdict::Unrepairable);
                     }
                 }

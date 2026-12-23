@@ -16,7 +16,7 @@ use nerofs_core::id::{ChunkAddress, DatasetId};
 use nerofs_core::{Error, ErrorKind, Result};
 
 use super::remote_object::{remote_object_key, verify_remote_object_bytes};
-use super::remote_tier::{DrainedPack, MAX_PACK_CHUNKS, RemoteBridge};
+use super::remote_tier::{DrainedPack, RemoteBridge};
 use super::repair::{
     LiveNow, PackEvacuation, RepairSource, ReservedBytes, retain_live, same_reading,
 };
@@ -62,6 +62,15 @@ pub struct RemoteRepair {
     pub unrecoverable: Vec<ChunkAddress>,
     /// Two reads of the object differed. Nothing was written.
     pub unstable: bool,
+}
+
+/// Result of [`RemoteBridge::save_unlisted_chunks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedChunks {
+    /// The new pack, uploaded and compared by a full GET.
+    pub added: Option<DrainedPack>,
+    /// `false` if the object may hold more good chunks than were found.
+    pub complete: bool,
 }
 
 /// Whether a remote error is evidence against the object. Outages, denied access and other backend
@@ -299,41 +308,40 @@ impl RemoteBridge {
         }
     }
 
-    /// A catalog record with the chunks of `live` that can still be read from the damaged object of a
-    /// pack that the catalog does not list. `None` if there are none. The record only makes them
-    /// available: the object still has to be replaced with [`Self::repair_remote_pack`].
+    /// Uploads the chunks of `live` that still verify in the damaged object of a pack that the catalog
+    /// does not list, and that no other remote pack holds, as a new pack for the caller to commit. The
+    /// object stays as it is: what it lacks may have been misread, or may exist only there.
     ///
     /// # Errors
     ///
-    /// `Unavailable` if the remote tier is offline; other store errors.
-    pub fn salvage_catalog_record(
+    /// `Unavailable` if the remote tier is offline; `Corrupt` if the new object does not read back as
+    /// uploaded; other store errors, and those of a failed local tier (which provides the pack id).
+    pub fn save_unlisted_chunks<B: PackBackend>(
         &self,
+        local: &LocalTier<B>,
         dataset_id: DatasetId,
         pack_id: u64,
         live: &BTreeSet<ChunkAddress>,
-    ) -> Result<Option<DrainedPack>> {
-        let Ok(bytes) = self.read_object(dataset_id, pack_id)? else {
-            return Ok(None);
+    ) -> Result<SavedChunks> {
+        let mut out = SavedChunks {
+            added: None,
+            complete: true,
         };
-        let start = bytes.as_ptr().addr();
-        let chunks: Vec<_> = salvage_scan(&bytes, None, live)
-            .chunks
-            .into_iter()
-            .filter_map(|(address, env)| {
-                let offset = env.as_ptr().addr().checked_sub(start)?;
-                Some((address, offset as u64, u32::try_from(env.len()).ok()?))
-            })
-            // No object has more: the drain splits larger packs.
-            .take(MAX_PACK_CHUNKS)
-            .collect();
-        Ok((!chunks.is_empty()).then(|| DrainedPack {
-            pack_id,
-            pack_len: bytes.len() as u64,
-            // No object has this hash, so every check says that this one is damaged.
-            pack_hash: [0; 32],
-            etag: String::new(),
-            chunks,
-        }))
+        let Ok(bytes) = self.read_object(dataset_id, pack_id)? else {
+            return Ok(out);
+        };
+        let scan = salvage_scan(&bytes, None, live);
+        out.complete = scan.complete;
+        let mut envelopes = BTreeMap::new();
+        for (address, env) in scan.chunks {
+            if !self.has_other_remote_copy(dataset_id, address, pack_id)? {
+                envelopes.insert(address, env.to_vec());
+            }
+        }
+        if !envelopes.is_empty() {
+            out.added = Some(self.upload_copies(local, dataset_id, &envelopes, true)?);
+        }
+        Ok(out)
     }
 
     /// Full GET. The outer error is a failure that says nothing about the object.

@@ -150,10 +150,11 @@ pub trait ScrubData {
     ) -> Result<RemoteReplacement>;
     /// Reads the catalog row of a remote pack back from its object.
     fn rebuild_catalog_row(&self, pack_id: u64) -> Result<RemotePackMeta>;
-    /// A row with the chunks of `live` that the damaged object of an unlisted pack still has, if any.
-    fn salvage_catalog_row(
+    /// Uploads the chunks of `live` that only the damaged object of an unlisted pack still has. Returns
+    /// the new pack, if any, and whether the whole object was searched.
+    fn save_unlisted_chunks(
         &self,
         pack_id: u64,
         live: &BTreeSet<ChunkAddress>,
-    ) -> Result<Option<RemotePackMeta>>;
+    ) -> Result<(Option<RemotePackMeta>, bool)>;
 }

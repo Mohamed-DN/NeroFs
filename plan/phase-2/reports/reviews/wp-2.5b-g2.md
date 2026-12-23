@@ -68,12 +68,25 @@ Changes required, all fixed.
 
 | ID | Severity | Finding | Resolution |
 |---|---|---|---|
-| R7-1 | Important | A catalog row that was damaged before the open, with an object that is damaged too or that the store denied once: the repair deleted the object if every chunk was *listed* locally, although a local copy was damaged | The good chunks of the object are saved first, and it goes only if every other chunk verifies. One denial is no longer taken as proof. `a_catalog_row_damaged_at_rest_costs_no_chunk` |
+| R7-1 | Important | A catalog row that was damaged before the open, with an object that is damaged too or that the store denied once: the repair deleted the object if every chunk was *listed* locally, although a local copy was damaged | The good chunks of the object are saved first, and it goes only if every other chunk that is not in the remote catalog verifies locally. One denial is no longer taken as proof. `a_catalog_row_damaged_at_rest_costs_no_chunk` |
 | R7-2 | Minor | The note for owners read as if a clean stop allowed going back to an older build | Corrected |
 | R7-3 | Minor | R5-6 is not rare | Figure added below |
 
 Found by the author in the same round: a drain beside a checkpoint could report chunks that were just being stored
 as having no copy. Nothing was lost, but the error was false (`a_drain_beside_a_checkpoint_reports_no_damage`).
+
+## Round 8, of `a279992`
+
+Changes required, all fixed. The first fix of R7-1 gave the damaged object a new catalog row with the chunks that
+could be read. Everything else then took that row for the full contents.
+
+| ID | Severity | Finding | Resolution |
+|---|---|---|---|
+| R8-1 | Important | With such a row, the repair deleted a quarantined local pack that had the only good copy of a chunk the row did not name | The good chunks go into a new pack, and the damaged row and object stay until nothing needs them. Same test, more cases |
+| R8-2 | Important | One wrong read while the row was made could cost a chunk later | The same |
+| R8-3 | Minor | The object was no longer kept for a chunk without a good copy | The same. `an_object_is_kept_for_a_chunk_without_a_good_copy` |
+| R8-4 | Minor | Side effects of the row on the local scrub and on garbage collection | Gone with the row |
+| R8-5 | Minor | A chunk that the remote catalog lists elsewhere is not read again before the object goes. Losing it takes three faults at once | Open, see below |
 
 ## Still open
 
@@ -85,6 +98,7 @@ None loses acknowledged data or serves wrong bytes.
 | R2-3 | Minor | Changes that were given up are only in the log | Server wiring of scrub |
 | M-4 | Minor | Every damaged pack builds the live set of the dataset, and packs that cannot be repaired do not count for the limit of rule 7 | Before scrub is scheduled |
 | R3-2 | Minor | Scrub rows are not part of the admission of space. With thousands of findings on a very small, full disk a checkpoint could run out of space and stop the dataset. Estimated, not tested | Before scrub is scheduled |
+| R8-5 | Minor | See round 8 | Before scrub is scheduled |
 | R5-M3 | Minor | A preserved manifest that is gone completely is found by `verify_snapshot`, not by the scrub | Before scrub is scheduled |
 | R5-6 | Minor | When the newest commit of the metadata file is lost, redb may refuse the file instead of going back to the older one (78 of 240 opens in a test). Nothing is served wrongly; the dataset needs its backup | Known limit of the engine |
 | M-5 | Minor | `object_model_crash_sweep` can miss its own coverage target with an unlucky seed | Tests |

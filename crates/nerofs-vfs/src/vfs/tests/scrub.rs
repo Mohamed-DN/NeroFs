@@ -1156,11 +1156,20 @@ impl RemoteStore for Hooked {
     }
 }
 
-/// Says of the next objects it is asked about that they do not exist, as often as the counter says.
-#[derive(Debug)]
-struct Denying(SimRemote, Arc<Mutex<u32>>);
+/// What a [`Faulty`] store does wrong.
+#[derive(Debug, Default)]
+struct Faults {
+    /// How many of the next objects it is asked about do not exist, it says.
+    denials: u32,
+    /// Which full read returns a wrong byte, and where.
+    misread: Option<(u32, usize)>,
+    reads: u32,
+}
 
-impl RemoteStore for Denying {
+#[derive(Debug)]
+struct Faulty(SimRemote, Arc<Mutex<Faults>>);
+
+impl RemoteStore for Faulty {
     fn caps(&self) -> RemoteCaps {
         self.0.caps()
     }
@@ -1171,14 +1180,23 @@ impl RemoteStore for Denying {
         self.0.get_range(key, start, len)
     }
     fn get_object(&self, key: &str) -> Result<Vec<u8>> {
-        self.0.get_object(key)
+        let mut bytes = self.0.get_object(key)?;
+        let mut faults = self.1.lock().unwrap();
+        faults.reads += 1;
+        if let Some((n, at)) = faults.misread
+            && n == faults.reads
+        {
+            bytes[at] ^= 4;
+        }
+        Ok(bytes)
     }
     fn head_object(&self, key: &str) -> Result<ObjectMeta> {
-        let mut left = self.1.lock().unwrap();
-        if *left > 0 {
-            *left -= 1;
+        let mut faults = self.1.lock().unwrap();
+        if faults.denials > 0 {
+            faults.denials -= 1;
             return Err(Error::new(ErrorKind::NotFound, "denied"));
         }
+        drop(faults);
         self.0.head_object(key)
     }
     fn delete_object(&self, key: &str) -> Result<()> {
@@ -2231,63 +2249,132 @@ fn a_catalog_row_repair_never_deletes_an_object_in_use() {
     }
 }
 
-/// A row that was damaged before the open, and a local copy with a bad chunk. The object is intact but
-/// the store denies it once, or it has another bad chunk: every chunk is still there somewhere.
+/// A catalog row that was damaged before the open, with more damage in the object and in the local
+/// pack. While every chunk has a good copy somewhere, the repairs lose none.
 #[test]
 fn a_catalog_row_damaged_at_rest_costs_no_chunk() {
-    for (object_damaged, scrubbed) in [(false, false), (false, true), (true, false), (true, true)] {
-        let ctx = format!("object damaged: {object_damaged}, scrubbed: {scrubbed}");
-        let mut env = Env::new(false, true);
-        let v = env.open().unwrap();
-        let (_, pack) = env.add(&v, "victim", 60_000);
-        env.add(&v, "other", 9000);
-        v.drain_remote().unwrap();
-        let catalog = v.inner.data.remote_bridge().unwrap();
-        let meta = catalog.catalog().get_pack(pack).unwrap().unwrap();
-        let last = meta.chunks.iter().map(|c| c.1).max().unwrap();
-        assert!(meta.chunks.len() > 1);
-        drop((v, catalog));
-
-        env.damage(pack, FIRST_CHUNK);
-        let key = nerofs_metadata::schema::remote_pack_key(pack);
-        env.edit_rows(PREFIX_REMOTE_PACK, |k, mut row| {
-            if k == key {
-                row.truncate(row.len() - 3);
+    // Damaged: last chunk of the object, first chunk of the local pack, footer of the local pack.
+    // Then what the store does wrong once.
+    let denied = |f: &mut Faults| f.denials = 1;
+    let misread = |f: &mut Faults| f.misread = Some((3, FIRST_CHUNK));
+    let right = |_: &mut Faults| {};
+    type Fault<'a> = &'a dyn Fn(&mut Faults);
+    let cases: [(bool, bool, bool, Fault); 5] = [
+        (false, true, false, &denied),
+        (true, true, false, &right),
+        (true, true, false, &misread),
+        (true, false, true, &right),
+        (false, false, true, &denied),
+    ];
+    for (n, (object, chunk, footer, fault)) in cases.into_iter().enumerate() {
+        for encrypted in [false, true] {
+            let ctx = format!("case {n} encrypted={encrypted}");
+            let (env, pack, last) = catalog_row_damaged_at_rest(encrypted);
+            let sim = env.remote.clone().unwrap();
+            if object {
+                sim.corrupt_current_byte(&remote_object_key(DATASET, pack), last + 100, 4)
+                    .unwrap();
             }
-            Some(row)
-        });
-        let sim = env.remote.clone().unwrap();
-        let denials = Arc::new(Mutex::new(0));
-        if object_damaged {
-            let at = usize::try_from(last).unwrap() + 100;
-            sim.corrupt_current_byte(&remote_object_key(DATASET, pack), at, 4)
+            if chunk {
+                env.damage(pack, FIRST_CHUNK);
+            }
+            if footer {
+                let len = usize::try_from(env.packs.pack_len(pack).unwrap()).unwrap();
+                env.damage(pack, len - 5);
+            }
+            let store = Faulty(sim, Arc::default());
+            fault(&mut store.1.lock().unwrap());
+            let v = env
+                .open_with(ApplierMode::Manual, Some(Arc::new(store)))
                 .unwrap();
-        } else {
-            *denials.lock().unwrap() = 1;
+            for _ in 0..3 {
+                repair_all(&v);
+                for target in [
+                    ScrubTarget::LocalPacks,
+                    ScrubTarget::Manifests,
+                    ScrubTarget::RemoteDeep,
+                ] {
+                    env.scrub(&v, target);
+                }
+            }
+            repair_all(&v);
+            env.check_files(&v, &ctx);
+            v.drain_remote().unwrap();
+            v.run_gc(&eager()).unwrap();
+            for target in [
+                ScrubTarget::Manifests,
+                ScrubTarget::LocalPacks,
+                ScrubTarget::RemoteDeep,
+            ] {
+                assert_eq!(env.scrub(&v, target).outcome, ScrubOutcome::Clean, "{ctx}");
+            }
+            env.check_files(&v, &ctx);
+            drop(v);
+            // The remote tier alone has everything too.
+            for p in env.packs.list_packs().unwrap() {
+                env.packs.delete_pack_raw(p).unwrap();
+            }
+            env.check_files(&env.open().unwrap(), &ctx);
         }
-        let store = Arc::new(Denying(sim.clone(), denials));
-        let v = env.open_with(ApplierMode::Manual, Some(store)).unwrap();
-        if scrubbed {
-            env.scrub(&v, ScrubTarget::LocalPacks);
-        }
-        repair(&v);
-        env.clock.advance(Duration::from_secs(24 * 3600));
-        for target in [ScrubTarget::LocalPacks, ScrubTarget::Manifests] {
+    }
+}
+
+/// A chunk that is damaged everywhere keeps the object, whatever is repaired around it, until its file
+/// is gone.
+#[test]
+fn an_object_is_kept_for_a_chunk_without_a_good_copy() {
+    let (mut env, pack, _) = catalog_row_damaged_at_rest(false);
+    let sim = env.remote.clone().unwrap();
+    let object = remote_object_key(DATASET, pack);
+    env.damage(pack, FIRST_CHUNK);
+    sim.corrupt_current_byte(&object, FIRST_CHUNK, 8).unwrap();
+    let v = env.open().unwrap();
+    for _ in 0..3 {
+        repair_all(&v);
+        assert!(sim.get_object(&object).is_ok());
+        for target in [ScrubTarget::LocalPacks, ScrubTarget::RemoteDeep] {
             env.scrub(&v, target);
         }
-        repair(&v);
-        env.check_files(&v, &ctx);
-        v.drain_remote().unwrap();
-        v.run_gc(&eager()).unwrap();
-        for target in [
-            ScrubTarget::Manifests,
-            ScrubTarget::LocalPacks,
-            ScrubTarget::RemoteDeep,
-        ] {
-            assert_eq!(env.scrub(&v, target).outcome, ScrubOutcome::Clean, "{ctx}");
-        }
-        env.check_files(&v, &ctx);
     }
+    v.unlink(&root(), ROOT, b"victim").unwrap();
+    flush(&v);
+    let victim = *env.files.keys().next().unwrap();
+    env.files.remove(&victim);
+    repair_all(&v);
+    assert!(sim.get_object(&object).is_err());
+    env.check_files(&v, "after the removal");
+    v.run_gc(&eager()).unwrap();
+}
+
+/// A closed dataset with the files `victim`, of several chunks, and `other`, both drained. The catalog
+/// row of the pack of `victim` is damaged. Returns that pack and where its last chunk starts.
+fn catalog_row_damaged_at_rest(encrypted: bool) -> (Env, u64, usize) {
+    let mut env = Env::new(encrypted, true);
+    let v = env.open().unwrap();
+    let (_, pack) = env.add(&v, "victim", 60_000);
+    env.add(&v, "other", 9000);
+    v.drain_remote().unwrap();
+    let bridge = v.inner.data.remote_bridge().unwrap();
+    let meta = bridge.catalog().get_pack(pack).unwrap().unwrap();
+    assert!(meta.chunks.len() > 1);
+    let last = meta.chunks.iter().map(|c| c.1).max().unwrap();
+    drop(v);
+    let key = nerofs_metadata::schema::remote_pack_key(pack);
+    env.edit_rows(PREFIX_REMOTE_PACK, |k, mut row| {
+        if k == key {
+            row.truncate(row.len() - 3);
+        }
+        Some(row)
+    });
+    (env, pack, usize::try_from(last).unwrap())
+}
+
+fn repair_all(v: &ObjVfs) -> RepairReport {
+    let policy = RepairPolicy {
+        max_repairs: 100,
+        retry_unrepairable: true,
+    };
+    v.repair_findings(&policy).unwrap()
 }
 
 /// A checkpoint under way names chunks that are in no pack yet. They are not missing.

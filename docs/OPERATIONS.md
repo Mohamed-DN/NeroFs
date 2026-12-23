@@ -463,7 +463,8 @@ makes disks fail; we know of no case in use. XFS did not show it in the same tes
 tested other file systems.
 
 - Stop the service cleanly, update, and start it again. Without a disk error in the past there is nothing else to
-  do. A clean stop matters because the journal of an older build does not hold what a full repair needs.
+  do. A clean stop matters because the journal of an older build does not hold what a full repair needs. The
+  restart in the steps below is a clean stop too.
 - If the data disk had write errors before the update, compare the files written around that time with a backup.
   Updating does not correct files that are already wrong.
 - Do not go back to an older build with this dataset, which is not supported anyway (above). Restore the backup from

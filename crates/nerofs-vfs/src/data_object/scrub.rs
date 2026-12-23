@@ -326,14 +326,14 @@ impl<B: PackBackend> ScrubData for ObjectData<B> {
             .map(drained_to_meta)
     }
 
-    fn salvage_catalog_row(
+    fn save_unlisted_chunks(
         &self,
         pack_id: u64,
         live: &BTreeSet<ChunkAddress>,
-    ) -> Result<Option<RemotePackMeta>> {
-        let found = self
-            .need_remote()?
-            .salvage_catalog_record(self.dataset_id, pack_id, live)?;
-        Ok(found.map(drained_to_meta))
+    ) -> Result<(Option<RemotePackMeta>, bool)> {
+        let saved =
+            self.need_remote()?
+                .save_unlisted_chunks(&self.tier, self.dataset_id, pack_id, live)?;
+        Ok((saved.added.map(drained_to_meta), saved.complete))
     }
 }
