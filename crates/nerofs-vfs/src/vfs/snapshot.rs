@@ -146,7 +146,24 @@ pub(super) fn require_no_hold<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>)
     Ok(())
 }
 
-/// How large a step of a cleanup or a restore may be, and how to commit it.
+/// As [`step_limit`], for work that others may read beside; `None` if it has to wait for them.
+///
+/// Pages that a step frees are used again only when nobody reads an older state. Until then every
+/// step takes room, whatever it removes, so with little of it the steps end at half of the reserve.
+pub(super) fn step_limit_beside_readers<E: MetadataEngine>(
+    engine: &E,
+) -> Result<Option<(StepLimit, Commit)>> {
+    if let Some(h) = engine.host_room()?
+        && h.avail_bytes < h.reserve_bytes() / 2
+        && engine.has_older_readers()
+    {
+        return Ok(None);
+    }
+    step_limit(engine).map(Some)
+}
+
+/// How large a step of a cleanup or a restore may be, and how to commit it. A restore owns the dataset, so
+/// nobody reads beside it.
 ///
 /// The pages that lazy commits replace are free for reuse only after the next durable one. With
 /// little room on the file system the steps are therefore small and each is made durable.
@@ -191,10 +208,19 @@ where
         .map(|e| e.id)
         .collect();
     if deleted.is_empty() {
+        st.cleanup_waits_for_readers = false;
         return Ok(false);
     }
+    let Some((limit, mode)) = step_limit_beside_readers(&*inner.engine)? else {
+        // Tried again with the next batch or tick.
+        if !std::mem::replace(&mut st.cleanup_waits_for_readers, true) {
+            tracing::warn!(
+                "little room for metadata: the cleanup of deleted snapshots waits until older reads end"
+            );
+        }
+        return Ok(false);
+    };
     let step = |id| {
-        let (limit, mode) = step_limit(&*inner.engine)?;
         let mut w = CowTxn::new(inner.engine.write()?, st.snapshots.clone());
         let done = w.cleanup(id, limit)?;
         if !done.finished && done.moved + done.dropped == 0 {
