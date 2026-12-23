@@ -463,6 +463,7 @@ impl NativeData {
         dirs.sort_by_key(|d| Reverse(depth(d)));
         for d in dirs {
             self.plane.sync_dir(&rel_bytes(d)?)?;
+            self.synced.fetch_add(1, Ordering::Relaxed);
         }
         st.files.clear();
         st.dirty_dirs.clear();
@@ -1210,6 +1211,23 @@ mod tests {
         d.sync_dirty().unwrap();
         assert!(d.state.lock().unwrap().files.is_empty());
         assert!(d.state.lock().unwrap().dirty_dirs.is_empty());
+    }
+
+    #[test]
+    fn a_sync_after_many_removals_shows_progress() {
+        let fx = Fixture::new();
+        let d = fx.open();
+        for n in 1..=20 {
+            d.create_empty(id(n), DOMAIN).unwrap();
+        }
+        d.sync_dirty().unwrap();
+        for n in 1..=20 {
+            d.remove(id(n), Steady).unwrap();
+        }
+        // Every file was in a directory of its own.
+        let before = d.files_synced();
+        d.sync_dirty().unwrap();
+        assert!(d.files_synced() >= before + 20);
     }
 
     #[test]

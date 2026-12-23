@@ -738,7 +738,9 @@ where
                 .limit
                 .checked_add(ID_BLOCK)
                 .ok_or_else(|| Error::new(ErrorKind::NoSpace, "inode ids are exhausted"))?;
-            let unused = check_ids_unused(&*self.inner.data, lock.limit, limit);
+            // Each is in another directory, so on a cold disk all of them take a while.
+            let looked = || self.inner.changing.progress();
+            let unused = check_ids_unused(&*self.inner.data, lock.limit, limit, looked);
             // A file that could not be looked at says nothing about the others: only this call fails.
             let refused = matches!(&unused, Err(e) if e.kind() == ErrorKind::Corrupt);
             if refused || unused.is_ok() {
@@ -785,11 +787,13 @@ where
         f: impl FnOnce(&View<'_, E::Read<'_>>) -> Result<T>,
     ) -> Result<T> {
         let ov = self.overlay_read()?;
-        let v = View {
-            overlay: &ov,
-            snap: self.inner.engine.read()?,
-        };
-        f(&v)
+        let result = self
+            .inner
+            .engine
+            .read()
+            .and_then(|snap| f(&View { overlay: &ov, snap }));
+        self.inner.note_metadata(&result);
+        result
     }
 
     /// The inode `ino` and its ACL from one view; `Stale` when it does not exist.
@@ -1192,6 +1196,19 @@ where
         len: u32,
         flags: AccessFlags,
     ) -> Result<Vec<u8>> {
+        let result = self.read_visible(p, ino, offset, len, flags);
+        self.inner.note_metadata(&result);
+        result
+    }
+
+    fn read_visible(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        offset: u64,
+        len: u32,
+        flags: AccessFlags,
+    ) -> Result<Vec<u8>> {
         let ov = self.overlay_read()?;
         let v = View {
             overlay: &ov,
@@ -1233,7 +1250,9 @@ where
         if n == 0 {
             return Ok(Vec::new());
         }
-        rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n)
+        let result = rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n);
+        self.inner.note_read(&result);
+        result
     }
 
     /// `write(p, ino, offset, data, class)` with `class` volatile (NFS UNSTABLE) or
@@ -1339,7 +1358,13 @@ where
                 let (padded_offset, padded) = {
                     let ov = self.overlay_read()?;
                     let pending = ov.data_of(ino);
-                    pad_to_blocks(&*self.inner.data, pending, ino, inode.size, offset, data)?
+                    let padded =
+                        pad_to_blocks(&*self.inner.data, pending, ino, inode.size, offset, data);
+                    if padded.is_err() {
+                        // A success need not have read anything.
+                        self.inner.note_read(&padded);
+                    }
+                    padded?
                 };
                 let now = self.inner.clock.now();
                 let mut image = inode;

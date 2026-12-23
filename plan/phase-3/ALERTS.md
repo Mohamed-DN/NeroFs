@@ -1,6 +1,6 @@
 # Alerts to the owner (roadmap review, item 6)
 
-> Status: step 1 **Implemented**, the rest **Proposed** (2026-12-23). Decision record: `docs/adr/0021-alerts-to-the-owner.md`. Code facts are from `main` at `653fd9e`.
+> Status: steps 1 and 1b **Implemented**, the rest **Proposed** (2026-12-23). Decision record: `docs/adr/0021-alerts-to-the-owner.md`. Code facts are from `main` at `653fd9e`.
 > The way through NeroNet was discussed with the people who build its alerts; the details of the socket are not agreed yet.
 
 ## 1. What an owner should experience
@@ -22,7 +22,7 @@ in the command, never on the phone.
 | `dataset-newer-format` | urgent | The dataset needs a newer server | Restart with that version | `FailureCause::ReadOnlyFormat` |
 | `new-files-refused` | urgent | Data files that the metadata does not know | Restore | `Vfs::refuses_new_files()` |
 | `disk-hangs` | urgent | A disk hangs or is extremely slow: a change, a write to the journal, or a batch or checkpoint to the metadata and data, has made no progress for 120 s (not counted: work that takes long by its nature, such as a recount of the quotas), or a question about free space has had no answer for as long | Progress | `Vfs::disk_work()`, `last_lsn`, `durable_lsn`, free space |
-| `disk-errors` | urgent | A disk keeps answering reads or the question about free space with an error. Today the client gets the error and the server only notices when it writes | No error for 5 minutes and one good answer | To be built (step 1b), also for `/readyz` |
+| `disk-errors` | urgent | A disk answers reads of file data, or the question about free space, with errors in two looks within 5 minutes | A good answer, or an hour in which nobody reads (`/readyz` may keep the readers away), and no error for 5 minutes. A restart is no good answer | `Vfs::read_errors()`, free space; also in `/readyz` |
 | `disk-full` | urgent | Below 2 % or 1 GiB free, whichever is less, but never later than shortly before the server refuses writes; or the same for the places for files, with 1 % | Above 3 % or 1.5 GiB, whichever is less, and well above the refusal; and the same for the places for files, with 2 % | Free space of the three directories |
 | `disk-low` | warning | Below 10 % or 20 GiB, whichever is less | Above 12 % or 24 GiB, the same rule | Same |
 | `damage-found` | urgent | Scrub found damage that it could not repair | Repaired, or the file is gone | Scrub findings (WP-2.5b) |
@@ -104,7 +104,7 @@ Message to NeroNet, first draft:
 | Step | Content | Needs |
 |---|---|---|
 | 1 | The list: rules, thread, state file, metric. Codes for closed, read-only, newer format, new files refused, disk hangs, full, low | Nothing |
-| 1b | `disk-errors`: count the errors of reads and of the free-space question for each dataset | 1 |
+| 1b | `disk-errors`: errors of reads and of the free-space question. A metadata engine that stopped at a read error makes the dataset read-only at once, not at the next write | 1 |
 | 2 | `GET /v1/alerts`, mute, `nerofs status` | 3A.2 step A (PR 39) |
 | 3 | Backup codes | 1 |
 | 4 | Way to the NeroNet node | Agreement on the socket; NeroNet's alerts on its main branch |

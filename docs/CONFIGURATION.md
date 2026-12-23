@@ -139,13 +139,15 @@ machine prefer a tunnel or a local agent to `allow_remote = true`.
 | Request | Answer |
 |---|---|
 | `GET /healthz` | `200` while the process answers. It says nothing about the datasets |
-| `GET /readyz` | `200` when every dataset accepts writes. Otherwise `503`, one line per reason, for example `dataset <id>: read-only (journal)`, `dataset <id>: not open` or `dataset <id>: cannot create new files` |
+| `GET /readyz` | `200` when every dataset accepts writes. Otherwise, or when a disk keeps giving errors, `503`, one line per reason, for example `dataset <id>: read-only (journal)`, `dataset <id>: not open`, `dataset <id>: cannot create new files` or `dataset <id>: a disk gives errors` |
 | `GET /metrics` | The metrics below in OpenMetrics text format |
 
 A dataset turns read-only when its journal, data directory or metadata engine fails or an internal check does,
 and stays so until the server restarts (`read_only_format` is different: the dataset needs a newer
 server). The failure shows here as soon as the server itself has noticed it. The endpoint does no disk I/O of its
-own, so it cannot report a disk that broke while nothing uses it. A disk that hangs without returning an error
+own, so it cannot report a disk that broke while nothing uses it. A disk that answers reads of file data with errors
+does not make the dataset read-only, because other files may be fine: once the errors repeat, `/readyz` says `a disk gives errors` and
+`nerofs_alert_open` has `disk-errors`. A disk that hangs without returning an error
 does not make the dataset read-only; `nerofs_alert_open` shows it as `disk-hangs` once something has waited for two minutes. While
 the server stops, new connections are refused. A dataset that
 does not open at the start is not served, while the others are ([what to do](OPERATIONS.md)): it shows here as `not open`
@@ -162,6 +164,7 @@ so then nothing answers: alert on that too.
 | `nerofs_dataset_refuses_new_files` | `dataset` | 1 while nothing new can be created, because the data directory holds files that the metadata does not know and a new file would replace one ([what to do](OPERATIONS.md)). Noticed at the first new entry that needs a new block of ids. **Alert above 0** |
 | `nerofs_dataset_journal_last_lsn`, `nerofs_dataset_journal_durable_lsn` | `dataset` | Last journal record, and the last one known to be on stable storage |
 | `nerofs_dataset_journal_recovery_truncated_bytes` | `dataset` | Bytes cut from the end of the journal at the last start |
+| `nerofs_dataset_read_errors_total` | `dataset` | Reads of file data that a disk answered with an error, since the start |
 | `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
 | `nerofs_connections_accepted_total`, `nerofs_connections_served_total` | | Connections of all listeners before and after the network gate and limits |
 | `nerofs_connections_refused_total` | `reason` | `unknown_zone`, `zone_not_allowed`, `not_vouched`, `connection_limit` |
@@ -197,11 +200,12 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `dataset-read-only` | Its journal, data or metadata failed; `nerofs_dataset_failure` says which |
 | `dataset-newer-format` | Only a newer server can change it |
 | `new-files-refused` | As `nerofs_dataset_refuses_new_files` |
-| `disk-hangs` | Writing or a question about free space has waited two minutes for a disk, which hangs or is extremely slow. A hanging read alone is not noticed |
+| `disk-hangs` | Writing or a question about free space has waited two minutes for a disk, which hangs or is extremely slow. Not noticed: a read that hangs alone, and a hang while the server recounts quotas, takes or restores a snapshot or collects garbage |
+| `disk-errors` | A disk answers reads of file data, or the question about free space, with errors, again within 5 minutes. It stays until a read succeeds, or nobody has read for an hour, and 5 minutes pass without a new error. The log line `file data cannot be read` has the reason. Look at the disk and its cables, and check your backup |
 | `disk-full` | A disk of the dataset has less than 2 % or 1 GiB free, whichever is less, or room for less than 1 % of its files, or so little of either that the server is about to refuse writes |
 | `disk-low` | Less than 10 % or 20 GiB, whichever is less; not shown while `disk-full` is |
 
-The list is looked at every 15 seconds. The space alerts and `disk-hangs` stay for 5 minutes after the trouble is over, so that a disk
+The list is looked at every 15 seconds. The space alerts, `disk-hangs` and `disk-errors` stay for 5 minutes after the trouble is over, so that a disk
 around the limit does not report again and again. Under systemd the open alerts are kept in `/var/lib/nerofs/state/alerts.json`
 (with the names of the datasets, mode 600), so a restart does not report them as new. That file can be deleted at any time.
 

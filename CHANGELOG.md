@@ -472,3 +472,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-23 — Alerts, step 1 (`nerofs-server`, `plan/phase-3/ALERTS.md`, ADR-0021): the server keeps a list of what needs its
   owner now: a dataset that is closed, read-only, of a newer format or cannot take new files, and a disk that is low,
   full or does not answer. It is in the log and in the new metric `nerofs_alert_open`. Nothing is sent anywhere yet.
+- 2026-12-23 — Disks that give errors (`nerofs-vfs`, `nerofs-server`): when reads of file data keep failing, the alert `disk-errors`
+  opens and `/readyz` answers 503 with `a disk gives errors`; `nerofs_dataset_read_errors_total` counts them. A metadata
+  engine that stopped at a read error makes the dataset read-only at once, and no longer only at the next write.

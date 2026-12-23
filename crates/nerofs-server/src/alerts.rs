@@ -34,6 +34,9 @@ const TICK: Duration = Duration::from_secs(15);
 const HANGS_AFTER: Duration = Duration::from_secs(120);
 /// An alert that may come and go must be over for this long before it leaves the list.
 const OVER_AFTER: Duration = Duration::from_secs(300);
+/// Without any question to a disk its last error counts for this long. For ever would be wrong: `/readyz`
+/// may keep the clients away whose reads would show that it is over.
+const UNASKED: Duration = Duration::from_secs(3600);
 /// How long the start and the stop of the thread wait for the state file.
 const FILE_WAIT: Duration = Duration::from_secs(1);
 /// Largest state file that is read.
@@ -75,6 +78,8 @@ pub enum AlertCode {
     NewFilesRefused,
     /// A disk does not answer, or only after minutes.
     DiskHangs,
+    /// A disk keeps answering with an error.
+    DiskErrors,
     /// Almost no space is left.
     DiskFull,
     /// Little space is left.
@@ -91,6 +96,7 @@ impl AlertCode {
             Self::DatasetNewerFormat => "dataset-newer-format",
             Self::NewFilesRefused => "new-files-refused",
             Self::DiskHangs => "disk-hangs",
+            Self::DiskErrors => "disk-errors",
             Self::DiskFull => "disk-full",
             Self::DiskLow => "disk-low",
         }
@@ -107,7 +113,10 @@ impl AlertCode {
 
     /// Whether it can come and go by itself.
     const fn flutters(self) -> bool {
-        matches!(self, Self::DiskHangs | Self::DiskFull | Self::DiskLow)
+        matches!(
+            self,
+            Self::DiskHangs | Self::DiskErrors | Self::DiskFull | Self::DiskLow
+        )
     }
 }
 
@@ -217,11 +226,13 @@ struct Seen<'a> {
     health: Option<&'a DatasetSample>,
     /// For how long some work on a disk has made no progress.
     stuck: Duration,
+    /// Whether a disk keeps answering with errors.
+    errors: Sign,
     space: &'a [SpaceAnswer],
 }
 
 /// The rules: what `seen` says about every code.
-fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 7] {
+fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 8] {
     let is = |yes: bool| if yes { Sign::On } else { Sign::Off };
     // The worst disk decides. One that cannot say keeps the alert it has.
     let worst = |of: fn(Space) -> Sign| {
@@ -256,6 +267,7 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 7] {
                 is(silent || (!failed && seen.stuck >= HANGS_AFTER))
             },
         ),
+        (AlertCode::DiskErrors, seen.errors),
         (AlertCode::DiskFull, worst(Space::full)),
         (AlertCode::DiskLow, worst(Space::low)),
     ]
@@ -379,20 +391,20 @@ fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn space_of(dir: &Path) -> Option<Space> {
-    let s = rustix::fs::statvfs(dir).ok()?;
+fn space_of(dir: &Path) -> std::io::Result<Option<Space>> {
+    let s = rustix::fs::statvfs(dir)?;
     // A file system without a size, as some network ones, says nothing about space.
-    (s.f_blocks > 0).then(|| Space {
+    Ok((s.f_blocks > 0).then(|| Space {
         free: s.f_bavail.saturating_mul(s.f_frsize),
         total: s.f_blocks.saturating_mul(s.f_frsize),
         free_files: s.f_favail,
         total_files: s.f_files,
-    })
+    }))
 }
 
 #[cfg(not(target_os = "linux"))]
-const fn space_of(_: &Path) -> Option<Space> {
-    None
+const fn space_of(_: &Path) -> std::io::Result<Option<Space>> {
+    Ok(None)
 }
 
 /// Work on a disk, in a thread of its own, one piece at a time: a disk that hangs costs one thread
@@ -462,15 +474,18 @@ impl<T: Send + 'static> Aside<T> {
 #[derive(Debug)]
 struct Dir {
     path: PathBuf,
-    question: Aside<Option<Space>>,
+    question: Aside<std::io::Result<Option<Space>>>,
     last: Option<Space>,
+    /// How many answers were errors, and whether the last one was.
+    errors: (u64, bool),
 }
 
 impl Dir {
     /// Takes the answer to the last question and asks the next one.
     fn look(&mut self, now: Duration) -> SpaceAnswer {
         if let Some(answer) = self.question.take() {
-            self.last = answer;
+            self.errors = (self.errors.0 + u64::from(answer.is_err()), answer.is_err());
+            self.last = answer.ok().flatten();
         }
         if let Some(waiting) = self.question.waiting(now) {
             return SpaceAnswer::Waiting(waiting);
@@ -478,6 +493,35 @@ impl Dir {
         let path = self.path.clone();
         self.question.start(now, move || space_of(&path));
         self.last.map_or(SpaceAnswer::Unknown, SpaceAnswer::Known)
+    }
+}
+
+/// Tells errors that repeat from a single one.
+#[derive(Debug, Default)]
+struct Errors {
+    /// All that were seen so far.
+    count: u64,
+    /// When the last look found new ones.
+    last: Option<Duration>,
+}
+
+impl Errors {
+    /// `count` is the number since the start, `failing` whether no good answer followed
+    /// the last of them (or the start).
+    fn look(&mut self, count: u64, failing: bool, now: Duration) -> Sign {
+        let recent = self
+            .last
+            .is_some_and(|t| now.saturating_sub(t) < OVER_AFTER);
+        if count > self.count {
+            self.count = count;
+            self.last = Some(now);
+            if recent { Sign::On } else { Sign::Between }
+        } else if failing && now.saturating_sub(self.last.unwrap_or_default()) < UNASKED {
+            // Nobody has asked again, so nothing says that it is over.
+            Sign::Between
+        } else {
+            Sign::Off
+        }
     }
 }
 
@@ -490,10 +534,11 @@ struct Watched {
     dirs: Vec<Dir>,
     /// For each kind of disk work: the piece that runs, and since when it is the same one.
     work: [Option<(u64, Duration)>; 4],
+    errors: Errors,
 }
 
 impl Watched {
-    fn look(&mut self, now: Duration) -> [(AlertCode, Sign); 7] {
+    fn look(&mut self, now: Duration) -> [(AlertCode, Sign); 8] {
         let health = self.health.as_ref().and_then(|h| h.sample());
         let pieces = health.as_ref().map_or([None; 4], |h| {
             let [applying, changing, appending] = h.disk_work;
@@ -509,7 +554,18 @@ impl Watched {
         }
         let begun = self.work.iter().flatten().map(|(_, since)| *since).min();
         let space: Vec<_> = self.dirs.iter_mut().map(|d| d.look(now)).collect();
+        let answers = self.dirs.iter().map(|d| d.errors);
+        let (count, failing) = answers
+            .chain(health.as_ref().map(|h| h.read_errors))
+            .fold((0, false), |(n, f), (count, failing)| {
+                (n + count, f || failing)
+            });
+        // A closed dataset does not use its disks.
+        let errors = health
+            .as_ref()
+            .map_or(Sign::Between, |_| self.errors.look(count, failing, now));
         judge(&Seen {
+            errors,
             opened: self.health.is_some(),
             health: health.as_ref(),
             stuck: begun.map_or(Duration::ZERO, |b| now.saturating_sub(b)),
@@ -754,10 +810,12 @@ impl Alerts {
                                 path: path.clone(),
                                 question: Aside::new(),
                                 last: None,
+                                errors: (0, false),
                             })
                             .into()
                     }),
                     work: [None; 4],
+                    errors: Errors::default(),
                 }
             })
             .collect();
@@ -838,11 +896,12 @@ mod tests {
             opened: true,
             health: Some(health),
             stuck: Duration::ZERO,
+            errors: Sign::Off,
             space,
         }
     }
 
-    fn on(signs: [(AlertCode, Sign); 7]) -> Vec<AlertCode> {
+    fn on(signs: [(AlertCode, Sign); 8]) -> Vec<AlertCode> {
         let on = signs.into_iter().filter(|(_, s)| *s == Sign::On);
         on.map(|(c, _)| c).collect()
     }
@@ -856,6 +915,7 @@ mod tests {
             health: Some(Arc::clone(&fake) as Arc<dyn HealthSource>),
             dirs: Vec::new(),
             work: [None; 4],
+            errors: Errors::default(),
         };
         (watched, fake)
     }
@@ -899,6 +959,7 @@ mod tests {
             opened: false,
             health: None,
             stuck: Duration::ZERO,
+            errors: Sign::Off,
             space: &[],
         };
         assert_eq!(on(judge(&closed)), [DatasetClosed]);
@@ -961,7 +1022,7 @@ mod tests {
             })
         };
         let h = healthy();
-        let low = |space: &[SpaceAnswer]| judge(&seen(&h, space))[6].1;
+        let low = |space: &[SpaceAnswer]| judge(&seen(&h, space))[7].1;
         assert_eq!(low(&[known(tib), known(GIB), known(tib)]), Sign::On);
         // A disk that does not say anything ends no alert and begins none.
         assert_eq!(low(&[known(tib), SpaceAnswer::Unknown]), Sign::Between);
@@ -1117,6 +1178,70 @@ mod tests {
     }
 
     #[test]
+    fn errors_of_a_disk_count_when_they_repeat() {
+        let (d, fake) = watched("d");
+        let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+        let mut look = |at: u64, errors: (u64, bool)| {
+            fake.1.lock().unwrap().as_mut().unwrap().read_errors = errors;
+            w.tick(S(at), 0);
+            codes(&w.open)
+        };
+        // One bad moment, and another long after it.
+        assert_eq!(look(0, (1, true)), []);
+        assert_eq!(look(15, (1, false)), []);
+        assert_eq!(look(400, (2, true)), []);
+        // Again within minutes.
+        assert_eq!(look(500, (9, true)), [AlertCode::DiskErrors]);
+        // Nobody reads any more: that does not heal the disk.
+        assert_eq!(look(4000, (9, true)), [AlertCode::DiskErrors]);
+        assert_eq!(look(4015, (9, false)), [AlertCode::DiskErrors]);
+        assert_eq!(look(4315, (9, false)), []);
+        // For an hour. Then the next read has to tell.
+        look(5000, (10, true));
+        assert_eq!(look(5015, (11, true)), [AlertCode::DiskErrors]);
+        assert_eq!(look(8600, (11, true)), [AlertCode::DiskErrors]);
+        look(8615, (11, true));
+        assert_eq!(look(8915, (11, true)), []);
+    }
+
+    #[test]
+    fn a_restart_does_not_heal_a_disk() {
+        let (d, fake) = watched("d");
+        let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+        w.list
+            .apply(&"d".into(), AlertCode::DiskErrors, Sign::On, S(0), 5);
+        let mut look = |at: u64, errors: (u64, bool)| {
+            fake.1.lock().unwrap().as_mut().unwrap().read_errors = errors;
+            w.tick(S(at), 0);
+            codes(&w.open)
+        };
+        look(0, (0, true));
+        assert_eq!(look(900, (0, true)), [AlertCode::DiskErrors]);
+        look(915, (0, false));
+        assert_eq!(look(1215, (0, false)), []);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_disk_that_cannot_say_how_much_is_free_gives_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _fake) = watched("d");
+        d.dirs.push(Dir {
+            path: dir.path().join("gone"),
+            question: Aside::new(),
+            last: None,
+            errors: (0, false),
+        });
+        let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+        let found = (0..100).any(|n| {
+            w.tick(S(n), 0);
+            std::thread::sleep(Duration::from_millis(20));
+            codes(&w.open) == [AlertCode::DiskErrors]
+        });
+        assert!(found);
+    }
+
+    #[test]
     fn a_disk_that_filled_up_stays_an_alert_when_its_dataset_no_longer_opens() {
         let (mut d, _fake) = watched("d");
         d.health = None;
@@ -1233,11 +1358,12 @@ mod tests {
             path: dir.path().to_owned(),
             question: Aside::new(),
             last: None,
+            errors: (0, false),
         };
         assert_eq!(d.look(S(0)), SpaceAnswer::Unknown);
         while !matches!(d.look(S(1)), SpaceAnswer::Known(s) if s.total > 0) {
             std::thread::yield_now();
         }
-        assert_eq!(space_of(Path::new("/does/not/exist")), None);
+        assert!(space_of(Path::new("/does/not/exist")).is_err());
     }
 }
