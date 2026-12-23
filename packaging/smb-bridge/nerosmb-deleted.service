@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# Removes the deleted files that have been kept long enough, and earlier when the disk is nearly full.
+
+[Unit]
+Description=Remove old deleted files of the NeroFS SMB bridge
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
+After=var-lib-nerosmb-share.mount
+# Nothing to do, and no error, while the bridge is stopped.
+ConditionPathIsMountPoint=/var/lib/nerosmb/share
+
+[Service]
+Type=oneshot
+User=nerosmb
+Group=nerosmb
+ExecStart=/etc/nerosmb/nerosmb-deleted expire --timer
+UMask=0077
+ReadWritePaths=/var/lib/nerosmb/share
+InaccessiblePaths=-/etc/nerofs -/var/lib/nerofs -/etc/nerosmb/private -/run/nerosmb -/run/dbus
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectProc=invisible
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

@@ -435,6 +435,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     chunks. Usage is counted again. A restore leaves out what was erased since the snapshot.
   - Any hold on a snapshot refuses an erase. A restore waits for the purge of a running erase.
   - Residual table version 2: snapshots, recycle bins outside the erased directory, and chunks until the next garbage collection.
+- 2026-12-23 — SMB bridge (`packaging/smb-bridge`, `docs/SMB_BRIDGE.md`): deleted files can be taken back for 30
+  days. Each user finds only their own, in the share `NAME-deleted`; the oldest go earlier when the disk is nearly
+  full. New commands `keep-deleted DAYS|off` and `empty-deleted NAME`. On by default, also after an upgrade once
+  `install` and `start` are run again. Tags of deleted files are not kept.
 - 2026-12-22 — NeroNet identity (`nerofs-server`, `nerofs-security`, `nerofs-nfs`, `nerofs-core`): with the new
   `[neronet]` table, the NeroNet node on the host says which person a connecting device stands for, and that
   person's configured uid, gid and groups replace whatever the client claims. Unknown, unassigned and

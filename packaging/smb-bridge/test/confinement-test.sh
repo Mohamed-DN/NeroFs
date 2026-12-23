@@ -177,6 +177,127 @@ else:
     systemctl start nerosmb || bad=1
     [[ "$bad" == 0 ]]
 }
+client() { # user command path [text]: list, read, write or delete over SMB
+    "$python" -c '
+import sys, smbclient
+login, what, path, text = (sys.argv[1:] + [""])[:4]
+user, password = login.split(":", 1)
+smbclient.register_session("127.0.0.1", username=user, password=password, encrypt=True)
+path = r"\\\\127.0.0.1\\" + path
+if what == "list":
+    print(*sorted(smbclient.listdir(path)))
+elif what == "read":
+    print(smbclient.open_file(path, mode="rb").read().decode())
+elif what == "write":
+    smbclient.open_file(path, mode="wb").write(text.encode())
+else:
+    smbclient.remove(path)' "$@"
+}
+bin_tool() { as nerosmb /etc/nerosmb/nerosmb-deleted "$@"; }
+delete_one() { # user name: with a tag put on it again after the deletion, as a phone may do
+    client "$1" write "NeroFS\\$2" 'some text' && client "$1" delete "NeroFS\\$2" \
+        && client "$1" write "${1%%:*}-deleted\\$2:tag" red
+}
+deleted_files_expire() {
+    local user name streams=/var/lib/nerosmb/share/.nerosmb-streams before
+    user="$(sed -n 1p "$users")" name="$(sed -n 1p "$users" | cut -d: -f1)"
+    before="$(find "$streams" -type f | wc -l)"
+    delete_one "$user" bin-a || return 1
+    # The age counts from the deletion, not from the last change of the content.
+    touch_old() { as nerosmb touch -m -d '2001-01-01' "/var/lib/nerosmb/share/files/bin-old"; }
+    client "$user" write 'NeroFS\bin-old' x && touch_old && client "$user" delete 'NeroFS\bin-old' || return 1
+    [[ "$(find "$streams" -type f | wc -l)" == $((before + 1)) ]] || return 1
+    bin_tool expire --user "$name" --reserve 0 || return 1
+    [[ "$(client "$user" list "$name-deleted")" == 'bin-a bin-old' ]] || return 1
+    sleep 6
+    delete_one "$user" bin-b || return 1
+    bin_tool expire --user "$name" --reserve 0 --days 0.00006 || return 1
+    [[ "$(client "$user" list "$name-deleted")" == bin-b ]] || return 1
+    [[ "$(find "$streams" -type f | wc -l)" == $((before + 1)) ]] || return 1
+    # Nearly full: the oldest goes first, and no more than needed.
+    sleep 1
+    delete_one "$user" bin-c || return 1
+    bin_tool expire --user "$name" --days 30 --reserve $(($(stat -f -c '%a * %S' /var/lib/nerosmb/share) + 1)) || return 1
+    [[ "$(client "$user" list "$name-deleted")" == bin-c ]] || return 1
+    "$bridge" empty-deleted "$name" || return 1
+    [[ -z "$(client "$user" list "$name-deleted")" && "$(find "$streams" -type f | wc -l)" == "$before" ]] || return 1
+    systemctl start nerosmb-deleted.service && systemctl --quiet is-active nerosmb-deleted.timer
+}
+deleted_files_setting() {
+    local user name was
+    user="$(sed -n 1p "$users")" name="$(sed -n 1p "$users" | cut -d: -f1)" was="$(cat /etc/nerosmb/keep-deleted)"
+    "$bridge" keep-deleted off && client "$user" write 'NeroFS\bin-off' x && client "$user" delete 'NeroFS\bin-off' || return 1
+    [[ -z "$(client "$user" list "$name-deleted")" ]] || return 1
+    # More changes in a row than systemd allows starts.
+    local days
+    for days in 1 2 3 4 5 6; do "$bridge" keep-deleted "$days" || return 1; done
+    ! "$bridge" keep-deleted 0 && ! "$bridge" keep-deleted 3651 && ! "$bridge" keep-deleted '30 x' || return 1
+    "$bridge" keep-deleted 7 && delete_one "$user" bin-on || return 1
+    [[ "$(client "$user" list "$name-deleted")" == bin-on && "$(cat /etc/nerosmb/keep-deleted)" == 7 ]] || return 1
+    "$bridge" keep-deleted "${was%% *}" && "$bridge" empty-deleted "$name"
+}
+deleted_files_of_a_removed_user() {
+    local name=phone-gone password
+    password="$("$bridge" add-user "$name" | awk '/^Password:/ {print $2}')"
+    delete_one "$name:$password" bin-gone || return 1
+    "$bridge" remove-user "$name" || return 1
+    password="$("$bridge" add-user "$name" | awk '/^Password:/ {print $2}')"
+    [[ -z "$(client "$name:$password" list "$name-deleted")" ]] || return 1
+    # The same when the bridge is stopped in between.
+    delete_one "$name:$password" bin-gone || return 1
+    systemctl stop nerosmb
+    "$bridge" remove-user "$name" && password="$("$bridge" add-user "$name" | awk '/^Password:/ {print $2}')" || return 1
+    systemctl start nerosmb
+    [[ -z "$(client "$name:$password" list "$name-deleted")" ]] || return 1
+    # The same after a removal that was cut short and left the Unix user.
+    delete_one "$name:$password" bin-gone || return 1
+    gpasswd --delete "$name" nerosmb-users && pdbedit --configfile=/etc/nerosmb/admin.conf --delete --user="$name"
+    password="$("$bridge" add-user "$name" | awk '/^Password:/ {print $2}')"
+    [[ -z "$(client "$name:$password" list "$name-deleted")" ]] || return 1
+    # Access ends even if the settings cannot be written.
+    ln -s /dev/full /etc/nerosmb/deleted.conf.new
+    local held=0
+    "$bridge" remove-user "$name" || held=1
+    rm /etc/nerosmb/deleted.conf.new
+    [[ "$held" == 0 ]] && ! client "$name:$password" list NeroFS || return 1
+    password="$("$bridge" add-user "$name" | awk '/^Password:/ {print $2}')"
+    # A link in place of the folder is not followed, by root or by Samba.
+    "$bridge" remove-user "$name" || return 1
+    local bin=/var/lib/nerosmb/share/files/.nerosmb-deleted
+    as nerosmb rmdir "$bin/$name" 2>/dev/null
+    as nerosmb ln -s /run/nerosmb/state "$bin/$name" || return 1
+    password="$("$bridge" add-user "$name" | awk '/^Password:/ {print $2}')"
+    ! client "$name:$password" list "$name-deleted" | grep passdb || return 1
+    as nerosmb rm "$bin/$name"
+    find "$bin" -maxdepth 1 -name ".$name-*" -exec setpriv --reuid=nerosmb --regid=nerosmb --clear-groups rm -r -- {} +
+    systemctl reset-failed
+    "$bridge" remove-user "$name" && "$bridge" start
+}
+damaged_bin() { # an NFS client can do anything to the folders: the bridge starts, and the other files still expire
+    local user name bin=/var/lib/nerosmb/share/files/.nerosmb-deleted
+    user="$(sed -n 1p "$users")" name="$(sed -n 1p "$users" | cut -d: -f1)"
+    as nerosmb rm -r "$bin" || return 1
+    "$bridge" start && delete_one "$user" bin-1 && [[ "$(client "$user" list "$name-deleted")" == bin-1 ]] || return 1
+    as nerosmb sh -c "mkdir '$bin/$name/locked' && touch '$bin/$name/locked/x' && chmod 0 '$bin/$name/locked'"
+    # Deeper than Python can call.
+    as nerosmb python3 -c '
+import os, sys
+os.chdir(sys.argv[1])
+for _ in range(1100):
+    os.mkdir("d")
+    os.chdir("d")
+open("deep", "w").write("x")' "$bin/$name"
+    sleep 1
+    ! bin_tool expire --user "$name" --reserve 0 --days 0 || return 1    # it says that something was skipped
+    [[ -z "$(as nerosmb find "$bin/$name" -name 'bin-1' -o -name deep)" ]] || return 1
+    # Control codes in a name do not reach the terminal of the administrator.
+    as nerosmb mkdir "$bin/"$'\e[2Jx'
+    "$bridge" status > /tmp/status.txt
+    as nerosmb rmdir "$bin/"$'\e[2Jx'
+    grep -qF '^[[2Jx: 0 files' /tmp/status.txt && ! grep -q $'\e\[2J' /tmp/status.txt || return 1
+    as nerosmb chmod 700 "$bin/$name/locked"
+    as nerosmb rm -r "$bin/$name/locked" "$bin/$name/d"
+}
 crowd() { # one address cannot take every session
     python3 -c '
 import socket
@@ -200,6 +321,10 @@ check 'the connected users are listed' sessions_listed
 check 'a removed user is out' removed_user
 check 'a program that takes the port of NeroFS is not heard' impostor
 check 'links in place of the folders of the bridge lead nowhere' swapped_folders
+check 'deleted files go when they are old, and the oldest first when the disk is nearly full' deleted_files_expire
+check 'keeping deleted files can be changed and switched off' deleted_files_setting
+check 'nobody inherits the deleted files of a removed user' deleted_files_of_a_removed_user
+check 'damaged folders of deleted files stop neither the bridge nor the expiry' damaged_bin
 check 'one address cannot take every session' crowd
 sleep 2
 check 'both users still get in' login "$(sed -n 1p "$users")"

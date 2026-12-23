@@ -184,6 +184,12 @@ jobs:
           NEROFS_OBJ_MODEL_CRASH_POINTS: 20000
           NEROFS_OBJ_MODEL_CRASH_OPS: 300
         run: bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs --lib object_model_crash_sweep -- --nocapture
+      - name: quotas on the object plane, crash sweep
+        if: ${{ !cancelled() }}
+        env:
+          NEROFS_OBJ_QUOTA_CRASH_SEED: ${{ steps.seed.outputs.seed }}
+          NEROFS_OBJ_QUOTA_CRASH_POINTS: 20000
+        run: bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs --lib object_crashes_keep_the_quota_counters -- --nocapture
       - name: object and encrypted model sequences
         if: ${{ !cancelled() }}
         env:

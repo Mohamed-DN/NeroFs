@@ -36,7 +36,7 @@ LimitCORE=0
 UMask=0077
 RuntimeDirectory=nerosmb
 RuntimeDirectoryMode=0700
-ReadWritePaths=/var/lib/nerosmb/share /var/lib/nerosmb/files
+ReadWritePaths=/var/lib/nerosmb/share /var/lib/nerosmb/files -/var/lib/nerosmb/deleted
 InaccessiblePaths=-/etc/nerofs -/var/lib/nerofs -/etc/nerosmb/private
 # The firewall does not see local sockets. Samba needs none of these services.
 # rpcbind comes back into view if its socket restarts; the guide says to switch it off.
