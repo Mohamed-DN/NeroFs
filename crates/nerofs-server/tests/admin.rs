@@ -65,9 +65,20 @@ impl Server {
         Self::start_with(root, max_file_kib, "")
     }
 
+    /// With a view at `view`.
+    fn start_with_view(root: &Path, view: &Path, more_config: &str) -> Self {
+        let socket = format!("[admin]\nview_socket = \"{}\"\n", view.display());
+        let text = config_text(root).replacen("[admin]\n", &socket, 1) + more_config;
+        Self::start_text(root, "unlimited", &text)
+    }
+
     fn start_with(root: &Path, max_file_kib: &str, more_config: &str) -> Self {
+        Self::start_text(root, max_file_kib, &(config_text(root) + more_config))
+    }
+
+    fn start_text(root: &Path, max_file_kib: &str, text: &str) -> Self {
         let config = root.join("nerofs.toml");
-        std::fs::write(&config, config_text(root) + more_config).unwrap();
+        std::fs::write(&config, text).unwrap();
         let mut child = Command::new("bash")
             .arg("-c")
             .arg(format!(
@@ -1025,4 +1036,86 @@ fn a_limit_stops_a_writer_and_the_dataset_still_closes() {
     drop(vfs);
     assert!(channel.stop(Duration::from_secs(5)));
     stack.close().unwrap();
+}
+
+/// The socket for the owner's page (ADR-0022) shows what there is and changes nothing, and somebody who
+/// takes all its connections does not keep root out.
+#[test]
+fn the_view_shows_everything_and_changes_nothing() {
+    let dir = private_dir();
+    let view_dir = private_dir();
+    let view = view_dir.path().join("view.sock");
+    let more = "[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"127.0.0.0/8\"]\n\
+         [[zone]]\nname = \"far\"\ntrusted = true\ncidrs = [\"192.0.2.0/24\"]\n\
+         [[export]]\nname = \"photos\"\ndataset = \"main\"\nzones = [\"lan\", \"far\"]\n\
+         [[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n";
+    let server = Server::start_with_view(dir.path(), &view, more);
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&view), mode(&server.socket)), (0o660, 0o600));
+
+    // The first look for alerts comes a moment after the start.
+    let mut all = Value::Null;
+    for _ in 0..100 {
+        let (status, answer) = call(&view, "GET", "/v1/overview", "");
+        assert_eq!(status, 200, "{answer}");
+        all = answer;
+        if all["places"][0]["data"].is_object() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(all["status"]["datasets"][0]["name"], "main");
+    for place in ["journal", "metadata", "data"] {
+        let total = all["places"][0][place]["total_bytes"].as_str().unwrap();
+        assert!(total.parse::<u64>().unwrap() > 0, "{place}");
+    }
+    assert_eq!(all["places"][0]["backup"], Value::Null);
+    let zone = |name: &str, prefix: &str, served: bool| json!({"name": name, "addresses": [prefix], "neronet_uids": null, "served": served});
+    assert_eq!(
+        all["shares"],
+        json!([{
+            "name": "photos", "dataset": "main", "path": "/", "root_squash": true, "all_squash": false,
+            "zones": [zone("lan", "127.0.0.0/8", true), zone("far", "192.0.2.0/24", false)],
+        }])
+    );
+    // The page never needs to know where the files are.
+    let text = all.to_string();
+    assert!(!text.contains(&*dir.path().to_string_lossy()), "{text}");
+
+    for (method, path, body) in [
+        ("PUT", "/v1/datasets/main/quota-accounting", ON),
+        (
+            "PATCH",
+            "/v1/datasets/main/quotas/user-7",
+            "{\"files_limit\": 1}",
+        ),
+        ("POST", "/v1/datasets/main/quota-check", ""),
+        ("POST", "/v1/datasets/main/quota-repair", ""),
+        ("DELETE", "/v1/overview", ""),
+        ("HEAD", "/v1/status", ""),
+    ] {
+        let mut stream = UnixStream::connect(&view).unwrap();
+        let length = body.len();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\n{body}"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(
+            answer.starts_with("HTTP/1.1 403"),
+            "{method} {path}: {answer}"
+        );
+    }
+    assert!(server.audit("admin_started").is_empty());
+
+    let taken: Vec<_> = (0..64)
+        .map(|_| UnixStream::connect(&view).unwrap())
+        .collect();
+    let status = server.json("status", 0);
+    assert_eq!(status["datasets"][0]["quota_accounting"], false);
+    drop(taken);
+    assert_eq!(server.stop(), 0);
+    assert!(!view.exists());
 }

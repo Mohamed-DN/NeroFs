@@ -27,10 +27,12 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use nerofs_api::{
-    ApiError, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job, JobAction,
-    JobResult, JobState, LimitsPatch, MAX_PAGE, NoOptions, Problem, Quota, QuotaAccounting,
-    QuotaChange, QuotaPage, Space, Status, Subject, Usage,
+    ApiError, BackupState, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job,
+    JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NoOptions, Overview, Places, Problem,
+    Quota, QuotaAccounting, QuotaChange, QuotaPage, Share, ShareZone, Space, Status, Subject,
+    Usage,
 };
+use nerofs_core::config::{Config, ExportConfig, Protocol};
 use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{QuotaLimits, QuotaSubject, QuotaUsage};
@@ -139,6 +141,17 @@ struct State {
     refusals: LogLimiter,
     /// Set once somebody looks for alerts.
     alerts: OnceLock<OpenAlerts>,
+    /// What the configuration offers on the network. Set with the view.
+    shares: OnceLock<Vec<Share>>,
+}
+
+/// Which socket a request came through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Door {
+    /// For root and the server's account: everything.
+    Admin,
+    /// For whoever the rights of the file let in: the owner's page (ADR-0022). It shows and changes nothing.
+    View,
 }
 
 /// Who asked, for the log.
@@ -241,7 +254,7 @@ struct Change {
 pub struct AdminChannel {
     state: Arc<State>,
     stop: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for AdminChannel {
@@ -264,9 +277,7 @@ impl AdminChannel {
     ) -> Result<Self> {
         let run = u32::try_from(OsRng.next_u64()? >> 32).unwrap_or_default();
         let (socket, listener) = AdminSocket::bind(path)?;
-        let listener = UnixListener::from_std(listener).map_err(|e| {
-            Error::new(ErrorKind::Io, format!("[admin] socket: {e}")).with_source(e)
-        })?;
+        let listener = in_runtime(listener)?;
         let slots = datasets
             .into_iter()
             .map(|dataset| Arc::new(Slot::new(dataset)))
@@ -280,11 +291,45 @@ impl AdminChannel {
             requests: AtomicU64::new(0),
             refusals: LogLimiter::new(),
             alerts: OnceLock::new(),
+            shares: OnceLock::new(),
         });
         tracing::info!(socket = %socket.path().display(), "admin channel open for root");
         let (stop, stopping) = watch::channel(false);
-        let task = tokio::spawn(accept_loop(Arc::clone(&state), socket, listener, stopping));
-        Ok(Self { state, stop, task })
+        let door = Door::Admin;
+        let task = tokio::spawn(accept_loop(
+            Arc::clone(&state),
+            door,
+            socket,
+            listener,
+            stopping,
+        ));
+        Ok(Self {
+            state,
+            stop,
+            tasks: vec![task],
+        })
+    }
+
+    /// Opens a second socket at `path` for the owner's page: whoever may open the file can read the state
+    /// of the server and `shares`, and can change nothing. It has connections of its own, so a page that
+    /// takes them all does not keep root out. Only the first call counts for `shares`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn open_view(&mut self, path: &Path, shares: Vec<Share>) -> Result<()> {
+        let (socket, listener) = AdminSocket::bind_for_group(path)?;
+        let listener = in_runtime(listener)?;
+        let _ = self.state.shares.set(shares);
+        tracing::info!(socket = %socket.path().display(), "view for the owner's page open, read only");
+        self.tasks.push(tokio::spawn(accept_loop(
+            Arc::clone(&self.state),
+            Door::View,
+            socket,
+            listener,
+            self.stop.subscribe(),
+        )));
+        Ok(())
     }
 
     /// Shows `alerts` in the status. Only the first call counts.
@@ -303,15 +348,23 @@ impl AdminChannel {
             tracing::warn!("an admin command is still running; the server stops without it");
         }
         self.stop.send_replace(true);
-        if let Err(e) = self.task.await {
-            tracing::error!(error = %e, "the admin channel failed");
+        for task in self.tasks {
+            if let Err(e) = task.await {
+                tracing::error!(error = %e, "the admin channel failed");
+            }
         }
         done
     }
 }
 
+fn in_runtime(listener: std::os::unix::net::UnixListener) -> Result<UnixListener> {
+    UnixListener::from_std(listener)
+        .map_err(|e| Error::new(ErrorKind::Io, format!("[admin] socket: {e}")).with_source(e))
+}
+
 async fn accept_loop(
     state: Arc<State>,
+    door: Door,
     socket: AdminSocket,
     listener: UnixListener,
     mut stopping: watch::Receiver<bool>,
@@ -343,7 +396,7 @@ async fn accept_loop(
                     let state = Arc::clone(&state);
                     tasks.spawn(async move {
                         let _slot = slot;
-                        serve(state, stream, turned_away).await;
+                        serve(state, door, stream, turned_away).await;
                     });
                 }
                 Err(e) => {
@@ -361,12 +414,12 @@ async fn accept_loop(
     .await;
 }
 
-async fn serve(state: Arc<State>, stream: UnixStream, turned_away: bool) {
+async fn serve(state: Arc<State>, door: Door, stream: UnixStream, turned_away: bool) {
     let peer = stream.peer_cred();
     let service = service_fn(move |request: Request<Incoming>| {
         let state = Arc::clone(&state);
         let peer = peer.as_ref().ok().map(|c| (c.uid(), c.pid()));
-        async move { Ok::<_, Infallible>(state.answer(peer, request, turned_away).await) }
+        async move { Ok::<_, Infallible>(state.answer(door, peer, request, turned_away).await) }
     });
     let exchange = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -412,6 +465,7 @@ fn job_answer(job: &Job) -> Response<Full<Body>> {
 impl State {
     async fn answer(
         self: Arc<Self>,
+        door: Door,
         peer: Option<(u32, Option<i32>)>,
         request: Request<Incoming>,
         turned_away: bool,
@@ -424,7 +478,7 @@ impl State {
             pid,
             request_id,
         };
-        let allowed = peer.is_some() && (uid == 0 || uid == server_uid());
+        let allowed = peer.is_some() && (door == Door::View || uid == 0 || uid == server_uid());
         let answer = if allowed && turned_away {
             Err(caller.refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -433,7 +487,7 @@ impl State {
                 "Try again in a moment.",
             ))
         } else if allowed {
-            self.route(&caller, request).await
+            self.route(door, &caller, request).await
         } else {
             if let Some(suppressed_before) = self.refusals.allow() {
                 tracing::warn!(
@@ -453,10 +507,20 @@ impl State {
 
     async fn route(
         self: &Arc<Self>,
+        door: Door,
         caller: &Caller,
         request: Request<Incoming>,
     ) -> Answer<Response<Full<Body>>> {
         let (head, body) = request.into_parts();
+        // Before anything is looked at: nothing that changes something is a GET.
+        if door == Door::View && head.method != Method::GET {
+            return Err(caller.refuse(
+                StatusCode::FORBIDDEN,
+                "read_only",
+                "this socket only shows",
+                "Changes are made with the command `nerofs`, as root.",
+            ));
+        }
         let path: Vec<&str> = head.uri.path().split('/').skip(1).collect();
         let query = head.uri.query();
         let method = &head.method;
@@ -479,6 +543,10 @@ impl State {
             ["v1", "status"] => {
                 only(Method::GET)?;
                 Ok(json(StatusCode::OK, &self.status().await))
+            }
+            ["v1", "overview"] => {
+                only(Method::GET)?;
+                Ok(json(StatusCode::OK, &self.overview().await))
             }
             ["v1", "datasets", name, rest @ ..] => {
                 let slot = self.slot(caller, name)?;
@@ -607,6 +675,37 @@ impl State {
         })
         .await;
         flatten(done.ok()).map_err(|e| caller.engine_error(slot.dataset.name(), &e))
+    }
+
+    async fn overview(&self) -> Overview {
+        let room = |r: &Option<(u64, u64)>| {
+            r.map(|(total, free)| Space {
+                total_bytes: Bytes(u128::from(total)),
+                available_bytes: Bytes(u128::from(free)),
+            })
+        };
+        let status = self.status().await;
+        let facts = self.alerts.get().map(OpenAlerts::facts);
+        let places = facts.iter().flat_map(|f| f.iter()).map(|f| {
+            // In the order in which the alerts watch them.
+            let mut rooms = f.rooms.iter().map(room);
+            Places {
+                dataset: f.dataset.to_string(),
+                journal: rooms.next().flatten(),
+                metadata: rooms.next().flatten(),
+                data: rooms.next().flatten(),
+                backup: f.backup.map(|b| BackupState {
+                    checked_at: b.checked,
+                    max_age_seconds: b.max_age,
+                    proven_at: b.proven,
+                }),
+            }
+        });
+        Overview {
+            status,
+            places: places.collect(),
+            shares: self.shares.get().cloned().unwrap_or_default(),
+        }
     }
 
     async fn status(&self) -> Status {
@@ -919,6 +1018,43 @@ fn audited<T>(
 
 fn panicked() -> Error {
     Error::new(ErrorKind::Io, "internal error, see the server's log")
+}
+
+/// What `config` offers on the network, for the owner's page.
+#[must_use]
+pub fn shares(config: &Config) -> Vec<Share> {
+    let served = |zone: &str| {
+        let nfs = config
+            .listeners
+            .iter()
+            .filter(|l| l.protocol == Protocol::Nfs);
+        nfs.flat_map(|l| &l.zones).any(|z| z == zone)
+    };
+    let zone = |name: &String| ShareZone {
+        name: name.clone(),
+        addresses: config
+            .zones
+            .iter()
+            .filter(|z| z.name == *name)
+            .flat_map(|z| &z.cidrs)
+            .map(ToString::to_string)
+            .collect(),
+        neronet_uids: config
+            .neronet
+            .as_ref()
+            .filter(|n| n.zone == *name)
+            .map(|n| n.people.iter().map(|p| p.uid).collect()),
+        served: served(name),
+    };
+    let share = |e: &ExportConfig| Share {
+        name: e.name.clone(),
+        dataset: e.dataset.clone(),
+        path: e.path.clone(),
+        zones: e.zones.iter().map(zone).collect(),
+        root_squash: e.root_squash,
+        all_squash: e.all_squash,
+    };
+    config.exports.iter().map(share).collect()
 }
 
 /// The result of a closure on the blocking pool; `None` if it panicked.

@@ -20,7 +20,7 @@ use std::time::Duration;
 use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, Protocol};
 use nerofs_server::{
     AdminChannel, AlertFiles, Alerts, DRAIN_TIMEOUT, HandlerRegistry, MetricsHandler, NfsStack,
-    Server, ServerOptions, check_datasets, harden_process, log_filter, verify_copies,
+    Server, ServerOptions, check_datasets, harden_process, log_filter, shares, verify_copies,
 };
 
 /// Exit status for an invalid config or a server that could not start.
@@ -170,7 +170,14 @@ async fn serve_async(config: Config) -> Result<(), String> {
         let admin = config
             .admin
             .as_ref()
-            .map(|a| AdminChannel::start(&a.socket, stack.admin_datasets(), stack.failed()))
+            .map(|a| {
+                let datasets = stack.admin_datasets();
+                let mut channel = AdminChannel::start(&a.socket, datasets, stack.failed())?;
+                if let Some(view) = &a.view_socket {
+                    channel.open_view(view, shares(&config))?;
+                }
+                Ok::<_, nerofs_core::Error>(channel)
+            })
             .transpose()?;
         Ok((server, admin))
     };

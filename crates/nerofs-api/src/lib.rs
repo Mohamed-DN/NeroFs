@@ -149,6 +149,74 @@ pub struct Status {
     pub alerts_checked_at: Option<i64>,
 }
 
+/// `GET /v1/overview`: everything the owner's page shows about the server, in one answer that asks as
+/// little of the disks as [`Status`] does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overview {
+    /// As `GET /v1/status` gives it.
+    pub status: Status,
+    /// What the last look for alerts learned about each configured dataset; empty if nobody looks.
+    pub places: Vec<Places>,
+    /// The folders that are offered on the network.
+    pub shares: Vec<Share>,
+}
+
+/// Where a dataset keeps its things, and its backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Places {
+    /// The name of the dataset.
+    pub dataset: String,
+    /// Room for the journal; `None` if the disk has not said.
+    pub journal: Option<Space>,
+    /// Room for the metadata.
+    pub metadata: Option<Space>,
+    /// Room for the files.
+    pub data: Option<Space>,
+    /// `None` if the server knows nothing about backups.
+    pub backup: Option<BackupState>,
+}
+
+/// The backup of a dataset, as the last check of the backups found it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupState {
+    /// When the check ran, in seconds since 1970.
+    pub checked_at: u64,
+    /// How old a backup may be, in seconds.
+    pub max_age_seconds: u64,
+    /// When the newest one was made that passed its drill; `None` without one.
+    pub proven_at: Option<u64>,
+}
+
+/// A folder that is offered on the network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    /// Clients mount `/<name>`.
+    pub name: String,
+    /// The dataset it is in.
+    pub dataset: String,
+    /// The folder in the dataset.
+    pub path: String,
+    /// From where it can be reached. Everybody else is refused.
+    pub zones: Vec<ShareZone>,
+    /// Whether root of a client counts as nobody.
+    pub root_squash: bool,
+    /// Whether every client user counts as one account.
+    pub all_squash: bool,
+}
+
+/// A network from which a [`Share`] can be reached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareZone {
+    /// Its configured name.
+    pub name: String,
+    /// Its addresses, as prefixes.
+    pub addresses: Vec<String>,
+    /// The uids that NeroNet may vouch for there. `None` for a network where the client says who it is.
+    pub neronet_uids: Option<Vec<u32>>,
+    /// Whether an NFS listener serves this zone. Without one nobody can reach the share from it.
+    pub served: bool,
+}
+
 /// Whether a dataset works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
