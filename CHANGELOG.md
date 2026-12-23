@@ -429,6 +429,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - The directory of a `ca_file`, and of the file it links to, is checked like that of a secret.
   - `verify-copy` and `switch-profile` create nothing for a dataset that was never started.
   - Older servers refuse an object dataset with a chunk list above 1 MiB as damaged.
+  - If the disk of a key holder is not mounted, its encrypted datasets stay closed; no new key file is started for a
+    dataset that has its keys there. A key file that a newer version changed is refused, not rewritten.
   - Docs: `CONFIGURATION.md`, `USER_GUIDE.md` §13, `config/nerofs.example.toml`, `THREAT_MODEL.md`.
 - 2026-12-22 — Installable package and operations guide:
   - `packaging/`: Debian package and archive for amd64 and arm64 (built against glibc 2.36), sandboxed

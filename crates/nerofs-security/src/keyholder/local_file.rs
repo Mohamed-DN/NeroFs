@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use nerofs_core::crypto::{SecretKey, Wek, aead_open, aead_seal, derive_labeled_aead};
-use nerofs_core::format::{FormatStamp, FormatSupport};
+use nerofs_core::format::{Access, FormatStamp, FormatSupport};
 use nerofs_core::id::{DatasetId, WekEpoch};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
@@ -92,6 +92,16 @@ impl LocalSealedKeyHolder {
         atomic_write_private(&self.dir, FILE_NAME, TMP_NAME, &encoded)
     }
 
+    /// After a write that failed: the new file may be in place although it is not sure to survive a
+    /// power cut. What the next start would read is used from now on, so that no key works that is gone
+    /// then. A file that cannot be read changes nothing.
+    fn reload(&self, map: &mut BTreeMap<(DatasetId, WekEpoch), Wek>) {
+        let read = read_regular_private(&self.dir.join(FILE_NAME));
+        if let Ok(stored) = read.and_then(|bytes| decode_state(&bytes, &self.kek)) {
+            *map = stored;
+        }
+    }
+
     fn persist_with_fresh_salt(&self, map: &BTreeMap<(DatasetId, WekEpoch), Wek>) -> Result<()> {
         let mut rng = nerofs_core::rand::OsRng;
         self.persist(map, &mut rng)
@@ -123,6 +133,7 @@ impl KeyHolder for LocalSealedKeyHolder {
         map.insert(key, wek);
         if let Err(e) = self.persist(&map, rng) {
             map.remove(&key);
+            self.reload(&mut map);
             return Err(e);
         }
         Ok(())
@@ -189,6 +200,7 @@ impl KeyHolder for LocalSealedKeyHolder {
             if let Some(wek) = removed {
                 map.insert((dataset_id, epoch), wek);
             }
+            self.reload(&mut map);
             return Err(e);
         }
         Ok(DestroyReceipt {
@@ -246,7 +258,13 @@ fn decode_state(bytes: &[u8], kek: &SecretKey) -> Result<BTreeMap<(DatasetId, We
         ));
     }
     let stamp = FormatStamp::decode(&bytes[4..4 + FormatStamp::ENCODED_LEN])?;
-    let _ = stamp.check(STAMP_SUPPORT)?;
+    // Every change writes the file anew, without the feature that this build does not know.
+    if stamp.check(STAMP_SUPPORT)? != Access::ReadWrite {
+        return Err(Error::new(
+            ErrorKind::UnsupportedFormat,
+            "a newer version of NeroFS has changed the key file; upgrade NeroFS",
+        ));
+    }
     let mut salt = [0u8; WRAP_SALT_LEN];
     salt.copy_from_slice(&bytes[4 + FormatStamp::ENCODED_LEN..HDR]);
     let (key, nonce) = derive_labeled_aead(kek, &salt, b"nerofs local-kh v1")?;
@@ -612,5 +630,55 @@ mod tests {
                 .kind(),
             ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn a_failed_destroy_leaves_memory_and_file_equal() {
+        let dir = private_tempdir();
+        let kek = || SecretKey::from_bytes([0x11; 32]);
+        let ds = DatasetId::from_bytes([1; 16]);
+        let ep = WekEpoch::INITIAL;
+        let h = LocalSealedKeyHolder::open(dir.path(), kek()).unwrap();
+        h.create_wek(ds, ep, &mut SeededRng::new(1)).unwrap();
+        fault::fail_dir_sync_after(0);
+        h.destroy_wek(ds, ep).unwrap_err();
+        // Still wraps: whatever is wrapped now is lost at the next start.
+        let wraps = h.wrap(ds, ep, b"", b"k", &mut SeededRng::new(2)).is_ok();
+        let memory = h.wek_exists(ds, ep).unwrap();
+        drop(h);
+        let h = LocalSealedKeyHolder::open(dir.path(), kek()).unwrap();
+        let file = h.wek_exists(ds, ep).unwrap();
+        assert_eq!((memory, wraps), (file, file), "(memory, wraps) vs file");
+    }
+
+    #[test]
+    fn a_failed_create_leaves_memory_and_file_equal() {
+        let dir = private_tempdir();
+        let kek = || SecretKey::from_bytes([0x11; 32]);
+        let ds = DatasetId::from_bytes([1; 16]);
+        let ep = WekEpoch::INITIAL;
+        let h = LocalSealedKeyHolder::open(dir.path(), kek()).unwrap();
+        fault::fail_dir_sync_after(0);
+        h.create_wek(ds, ep, &mut SeededRng::new(1)).unwrap_err();
+        let memory = h.wek_exists(ds, ep).unwrap();
+        drop(h);
+        let h = LocalSealedKeyHolder::open(dir.path(), kek()).unwrap();
+        assert_eq!(memory, h.wek_exists(ds, ep).unwrap(), "memory vs file");
+    }
+
+    #[test]
+    fn a_read_only_key_file_is_not_rewritten() {
+        let dir = private_tempdir();
+        let kek = SecretKey::from_bytes([0x11; 32]);
+        let mut stamp = FormatStamp::current(STAMP_SUPPORT);
+        stamp.ro_compat = 1;
+        let salt = [9u8; WRAP_SALT_LEN];
+        let mut bytes = [&FILE_MAGIC[..], &stamp.encode(), &salt].concat();
+        let (key, nonce) = derive_labeled_aead(&kek, &salt, b"nerofs local-kh v1").unwrap();
+        let ct = aead_seal(&key, &nonce, &bytes, &0u32.to_be_bytes()).unwrap();
+        bytes.extend_from_slice(&ct);
+        atomic_write_private(dir.path(), FILE_NAME, TMP_NAME, &bytes).unwrap();
+        let e = LocalSealedKeyHolder::open(dir.path(), kek).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedFormat);
     }
 }

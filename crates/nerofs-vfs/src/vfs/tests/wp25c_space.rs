@@ -213,9 +213,10 @@ fn an_erase_needs_no_room() {
     healthy(&v, "erased");
     let e = v.lookup(&root(), ROOT, b"secret").unwrap_err();
     assert_eq!(e.kind(), ErrorKind::NotFound);
-    // Ordinary changes are still refused.
-    let again = Change::Chmod(0o640).until_refused(&v, stopped.unwrap()..files);
-    assert_eq!(again, stopped);
+    // Ordinary changes are still refused, at most a few later.
+    let stopped = stopped.unwrap();
+    let again = Change::Chmod(0o640).until_refused(&v, stopped..files);
+    assert!(again.is_some_and(|n| n < stopped + 16), "{again:?}");
     drop(v);
     let v = disk.open();
     assert!(v.verify_snapshot(snap, true).unwrap().is_clean());

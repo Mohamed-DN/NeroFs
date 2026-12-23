@@ -19,7 +19,7 @@ use super::remote::{
     ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteFault, RemoteHealth, RemoteStore, SimRemote,
 };
 use super::remote_object::{encode_remote_object, remote_object_key};
-use super::remote_tier::DrainedPack;
+use super::remote_tier::{DrainedPack, RemoteCatalog};
 use super::repair::{NoRepairSource, ReservedBytes};
 use super::salvage::salvage_scan;
 use super::scrub::{ScrubBudget, ScrubItem, ScrubVerdict};
@@ -845,4 +845,25 @@ fn a_repair_hold_does_not_count_as_a_reference() {
     let _carve = holds.pin_carve_chunks(BTreeSet::from([b]));
     assert_eq!(holds.snapshot_held_chunks(), BTreeSet::from([a, b]));
     assert_eq!(holds.snapshot_referenced_chunks(), BTreeSet::from([b]));
+}
+
+/// The catalog gets a pack again when its content was replaced.
+#[test]
+fn a_replaced_pack_leaves_no_old_places() {
+    let pack = |n: u8| DrainedPack {
+        pack_id: 1,
+        pack_len: 1000,
+        pack_hash: [n; 32],
+        etag: String::new(),
+        chunks: vec![(ChunkAddress::from_bytes([n; 32]), 100, 10)],
+    };
+    let catalog = RemoteCatalog::new();
+    catalog.insert(pack(1)).unwrap();
+    catalog.insert(pack(2)).unwrap();
+    let place = |n| {
+        catalog
+            .locate_chunk(ChunkAddress::from_bytes([n; 32]))
+            .unwrap()
+    };
+    assert!(place(1).is_none() && place(2).is_some());
 }

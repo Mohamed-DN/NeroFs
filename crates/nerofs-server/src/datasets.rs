@@ -504,15 +504,18 @@ pub(crate) fn open_each(
     let mut known = Vec::new();
     let mut usable = Vec::new();
     let mut failed = Vec::new();
-    // Two names for one directory are seen before either dataset is opened.
+    // Two names for one directory are seen before either dataset is opened, also if one of them cannot
+    // be opened for another reason.
     for d in &config.datasets {
-        let ready = ready(d).map_err(|e| with_dataset(&d.name, e));
-        match ready.and_then(|()| resolved_dirs(d)) {
+        match resolved_dirs(d) {
             Ok(dirs) => {
                 for (key, dir, real) in dirs {
                     refuse_shared(&mut known, d, key, dir, real)?;
                 }
-                usable.push(d);
+                match ready(d) {
+                    Ok(()) => usable.push(d),
+                    Err(e) => failed.push(FailedDataset::new(d, with_dataset(&d.name, e))),
+                }
             }
             Err(e) => failed.push(FailedDataset::new(d, e)),
         }

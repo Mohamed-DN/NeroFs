@@ -810,6 +810,28 @@ fn lose_local_packs(s: &Stack) {
     }
 }
 
+/// The first upload comes after the file has changed, so only a snapshot still has the old content.
+#[test]
+fn what_only_a_snapshot_has_goes_to_the_store_too() {
+    for encrypted in [false, true] {
+        let s = Stack::new(encrypted, true);
+        let v = s.open().unwrap();
+        let f = put(&v, "f", &noise(1, 40_000));
+        v.checkpoint().unwrap();
+        let id = v.create_snapshot("s").unwrap().snapshot_id;
+        v.write(&root(), f, 0, &noise(2, 40_000), Durability::LocalDurable)
+            .unwrap();
+        v.checkpoint().unwrap();
+        v.drain_remote().unwrap();
+        drop(v);
+        lose_local_packs(&s);
+        let v = s.open().unwrap();
+        assert_eq!(v.read(&root(), f, 0, 40_000).unwrap(), noise(2, 40_000));
+        let view = v.snapshot_view(id).unwrap();
+        assert_eq!(view.read(&root(), f, 0, 40_000).unwrap(), noise(1, 40_000));
+    }
+}
+
 fn stored_once(v: &V, ctx: &str) {
     let rb = v.inner.data.remote_bridge().unwrap();
     let mut seen = BTreeSet::new();

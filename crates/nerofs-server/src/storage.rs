@@ -455,7 +455,20 @@ impl StorageServices {
                 && !out.holders.contains_key(name)
                 && let Some(cfg) = config.key_holders.iter().find(|h| &h.name == name)
             {
-                let holder = Self::open_holder(cfg, create);
+                // All datasets, also those that this command does not open.
+                let mut users = config
+                    .datasets
+                    .iter()
+                    .filter(|d| d.encrypted() && d.key_holder.as_ref() == Some(name));
+                let used = users.find_map(|d| {
+                    let store = d.metadata_dir.join(KEYSTORE_DIR).join(KEYSTORE_FILE);
+                    // One that cannot be looked at may be there. A first start that was cut off is repeated
+                    // with a new key.
+                    let unused = matches!(exists(&store), Ok(false))
+                        || matches!(exists(&d.metadata_dir.join(FIRST_START_FILE)), Ok(true));
+                    (!unused).then_some(d.name.as_str())
+                });
+                let holder = Self::open_holder(cfg, create, used);
                 let holder = remember(holder, &format!("key_holder \"{name}\""));
                 out.holders.insert(name.clone(), holder);
             }
@@ -470,7 +483,12 @@ impl StorageServices {
         Ok(out)
     }
 
-    fn open_holder(cfg: &KeyHolderConfig, create: bool) -> Result<Arc<dyn KeyHolder>> {
+    /// `used`: a dataset that has a key in the holder, so its key file is not missing for being new.
+    fn open_holder(
+        cfg: &KeyHolderConfig,
+        create: bool,
+        used: Option<&str>,
+    ) -> Result<Arc<dyn KeyHolder>> {
         match cfg.backend()? {
             KeyHolderBackend::LocalFile { dir, kek_file } => {
                 let kek = parse_kek(kek_file)?;
@@ -480,6 +498,15 @@ impl StorageServices {
                         return Err(Error::new(
                             ErrorKind::NotFound,
                             format!("{} is missing", sealed.display()),
+                        ));
+                    }
+                    if let Some(dataset) = used {
+                        return Err(Error::new(
+                            ErrorKind::NotFound,
+                            format!(
+                                "{} is missing, but dataset \"{dataset}\" has its keys there. Is the disk mounted?",
+                                sealed.display()
+                            ),
                         ));
                     }
                     tracing::warn!(
@@ -1376,6 +1403,21 @@ mod tests {
         };
         services.holder(a).unwrap();
         services.holder(c).unwrap();
+        drop(services);
+        // The disk of the key holder is not mounted. A dataset with a key there shows that.
+        std::fs::remove_dir_all(p("good")).unwrap();
+        std::fs::create_dir_all(p("c/m").join(KEYSTORE_DIR)).unwrap();
+        std::fs::write(p("c/m").join(KEYSTORE_DIR).join(KEYSTORE_FILE), b"x").unwrap();
+        let services = StorageServices::open(&config).unwrap();
+        for d in [a, c] {
+            let e = services.holder(d).err().unwrap();
+            assert!(e.message().contains("\"c\" has its keys there"), "{e}");
+        }
+        assert!(!p("good").exists());
+        // Its first start was cut off, so the key was never used.
+        std::fs::write(p("c/m").join(FIRST_START_FILE), b"").unwrap();
+        let services = StorageServices::open(&config).unwrap();
+        services.holder(a).unwrap();
         let e = services.holder(b).err().unwrap();
         assert!(e.message().contains("key_holder \"bad\""), "{e}");
         assert!(services.remote(a).unwrap().is_none());

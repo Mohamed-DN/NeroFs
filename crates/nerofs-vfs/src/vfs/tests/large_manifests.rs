@@ -316,18 +316,22 @@ fn a_refused_change_does_not_pay_for_the_next_one() {
             reserve,
             2 - (reserve / MIB) as i64,
         );
+        let change = || match refused {
+            0 => v.setattr(&su, f, size(holes * STEP)).map(|_| ()),
+            1 => v.punch_hole(&su, f, last(5), 1).map(|_| ()),
+            _ => v
+                .write(&su, f, last(5), b"x", Durability::LocalDurable)
+                .map(|_| ()),
+        };
         // More often than a list is counted.
         for _ in 0..3 {
-            let e = match refused {
-                0 => v.setattr(&su, f, size(holes * STEP)).map(|_| ()),
-                1 => v.punch_hole(&su, f, last(5), 1).map(|_| ()),
-                _ => v
-                    .write(&su, f, last(5), b"x", Durability::LocalDurable)
-                    .map(|_| ()),
-            };
-            assert_eq!(e.unwrap_err().kind(), ErrorKind::NoSpace, "{refused}");
+            let e = change().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::NoSpace, "{refused}");
         }
         std::fs::remove_file(own.path().join("last")).unwrap();
+        // There is room for a change, but not for the list, which each kind of change writes again.
+        let e = change().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NoSpace, "{refused}");
         let e = v
             .write(&su, f, last(7), b"x", Durability::LocalDurable)
             .unwrap_err();

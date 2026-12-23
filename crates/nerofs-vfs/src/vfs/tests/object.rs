@@ -30,6 +30,8 @@ use nerofs_metadata::schema::{
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::manifest::{Extent, ExtentKind, Manifest};
 use nerofs_storage::object::pack::{PACK_FOOTER_LEN, parse_pack_footer};
+use nerofs_storage::object::remote::SimRemote;
+use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
 use super::{DATASET, dyn_clock, manual_options, model_state, run_vfs, vfs_state};
@@ -66,6 +68,7 @@ pub(super) struct ObjStack {
     pub(super) dir: SimDir,
     pub(super) pack_backend: SimObject,
     pub(super) clock: Arc<ManualClock>,
+    pub(super) remote: Option<SimRemote>,
     cap_bytes: u64,
     policy: ChunkPolicy,
 }
@@ -77,6 +80,7 @@ impl ObjStack {
             dir: SimDir::new(),
             pack_backend: SimObject::new(),
             clock: Arc::new(ManualClock::new(1_700_000_000_000_000_000)),
+            remote: None,
             cap_bytes,
             policy,
         }
@@ -173,7 +177,15 @@ impl ObjStack {
         crypto: Option<Arc<DatasetCrypto>>,
     ) -> Result<ObjectData<SimObject>, nerofs_core::Error> {
         let tier = LocalTier::open(self.pack_backend.clone(), DATASET, self.cap_bytes, 64 << 10)?;
-        Ok(ObjectData::new(tier, DATASET, crypto, self.policy, 1 << 30))
+        let data = ObjectData::new(tier, DATASET, crypto, self.policy, 1 << 30);
+        let Some(remote) = self.remote.clone() else {
+            return Ok(data);
+        };
+        Ok(data.with_remote(Arc::new(RemoteBridge::new(
+            Arc::new(remote),
+            dyn_clock(&self.clock),
+            RemoteTierConfig::default(),
+        ))))
     }
 
     pub(super) fn open_on(

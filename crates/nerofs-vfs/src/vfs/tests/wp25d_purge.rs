@@ -13,7 +13,7 @@ use nerofs_core::ErrorKind;
 use nerofs_core::crypto::DomainKeyStore;
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DomainId, InodeId, Lsn};
-use nerofs_core::rand::SeededRng;
+use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::Timestamp;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::EraseState;
@@ -24,10 +24,12 @@ use nerofs_metadata::snapshot::{
     parse_preserved_key, protected_inode, snapshot_domain_key,
 };
 use nerofs_storage::object::gc::GcPolicy;
+use nerofs_storage::object::remote::{RemoteStore, SimRemote};
+use nerofs_storage::object::tier::PackBackend;
 
 use super::object::ObjVfs;
 use super::sim_keys::{DEFAULT, Holder, SimKeys};
-use super::wp25d::pack_keys;
+use super::wp25d::{envelope_keys, pack_keys};
 use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file, root};
 use super::wp25d_erase::{busy_history, open_handle, seal, state_of};
 use crate::vfs::overlay::{open_value, seal_value};
@@ -156,6 +158,61 @@ pub(super) fn assert_nothing_left(s: &Setup, v: &ObjVfs, erased: &[DomainId]) {
         .filter(|(d, _)| erased.contains(d))
         .collect();
     assert_eq!(kept, []);
+}
+
+/// An erased file goes from the store as well, also what only a snapshot has. The store alone still has
+/// everything else.
+#[test]
+fn a_purge_reaches_the_store() {
+    let mut s = Setup::new(0x25D_0508);
+    let store = SimRemote::new();
+    s.s.remote = Some(store.clone());
+    s.window = Duration::ZERO;
+    let v = s.open();
+    let public = mkdir(&v, ROOT, b"public");
+    let secret = mkdir(&v, ROOT, b"secret");
+    let domain = v.set_directory_domain(&admin(), secret).unwrap();
+    let body = |seed: u64| {
+        let mut b = vec![0; 40_000];
+        SeededRng::new(seed).fill_bytes(&mut b).unwrap();
+        b
+    };
+    // In one object with the files that go.
+    put_file(&v, secret, b"in-snapshot", &body(1));
+    let before = put_file(&v, public, b"kept-in-snapshot", &body(2));
+    let snapshot = v.create_snapshot("s").unwrap().snapshot_id;
+    let r = root();
+    v.unlink(&r, secret, b"in-snapshot").unwrap();
+    v.unlink(&r, public, b"kept-in-snapshot").unwrap();
+    put_file(&v, secret, b"live", &body(3));
+    let kept = put_file(&v, public, b"kept", &body(4));
+    v.checkpoint().unwrap();
+    v.drain_remote().unwrap();
+    let stored = |erased: &[DomainId]| {
+        let objects = store.list_objects("", None, 1000).unwrap();
+        let bodies = objects.iter().map(|o| store.get_object(&o.key).unwrap());
+        bodies
+            .flat_map(|b| envelope_keys(&b))
+            .filter(|(d, _)| erased.contains(d))
+            .count()
+    };
+    assert!(stored(&[domain]) > 0);
+
+    let erased = seal(&v, domain).domains;
+    v.advance_erases().unwrap();
+    assert_eq!(state_of(&v, domain), DomainState::Purged);
+    v.drain_remote().unwrap();
+    assert_nothing_left(&s, &v, &erased);
+    assert_eq!(stored(&erased), 0);
+
+    v.close().unwrap();
+    for pack in s.s.pack_backend.list_packs().unwrap() {
+        s.s.pack_backend.delete_pack_raw(pack).unwrap();
+    }
+    let v = s.open();
+    assert_eq!(v.read(&r, kept, 0, 1 << 20).unwrap(), body(4));
+    let view = v.snapshot_view(snapshot).unwrap();
+    assert_eq!(view.read(&r, before, 0, 1 << 20).unwrap(), body(2));
 }
 
 /// The purge removes the erased tree from the dataset and from every snapshot, and touches nothing

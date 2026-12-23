@@ -1348,6 +1348,17 @@ fn two_names_for_one_directory_are_refused_by_serve() {
     assert!(e.contains("resolves to the same path"), "{e}");
     let e = nerofs_server::check_datasets(&config).unwrap_err();
     assert!(e.to_string().contains("resolves to the same path"), "{e}");
+    // Also while one of the two cannot be opened, here for want of its root key.
+    let sealed = "[[dataset]]\nmode = \"object\"\nlocal_capacity_gib = 1\nkey_holder = \"h\"\n";
+    let text = format!(
+        "{}\n[[key_holder]]\nname = \"h\"\nkind = \"local-file\"\ndir = {:?}\nkek_file = {:?}\n",
+        text.replacen("[[dataset]]\n", sealed, 1),
+        dir.path().join("holder"),
+        dir.path().join("none"),
+    );
+    let config = Config::from_toml_bytes(text.as_bytes()).expect("config");
+    let e = NfsStack::open(&config).unwrap_err().to_string();
+    assert!(e.contains("resolves to the same path"), "{e}");
     assert!(!dir.path().join("real/x").exists(), "nothing was created");
 }
 

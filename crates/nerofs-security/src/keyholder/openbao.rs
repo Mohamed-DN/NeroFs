@@ -277,6 +277,18 @@ impl LabHttpTransport {
     }
 }
 
+impl LabHttpTransport {
+    fn lost(&self, err: &io::Error) -> Error {
+        let message = match err.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                format!("OpenBao gave no answer within {} s", self.timeout.as_secs())
+            }
+            _ => format!("OpenBao connection failed: {err}"),
+        };
+        Error::new(ErrorKind::Io, message)
+    }
+}
+
 impl OpenBaoTransport for LabHttpTransport {
     fn request(
         &self,
@@ -290,7 +302,7 @@ impl OpenBaoTransport for LabHttpTransport {
         reject_ctl_or_ws(token, "OpenBao token")?;
         let mut stream = connect_any(self.host_port.as_str(), self.timeout)?;
         let req = build_request(method, path, &self.host_header, token, json_body);
-        let raw = exchange(&mut stream, &req)?;
+        let raw = exchange(&mut stream, &req).map_err(|e| self.lost(&e))?;
         parse_response(&raw.bytes, Link::LabPlain)
     }
 }

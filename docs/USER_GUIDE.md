@@ -550,8 +550,9 @@ Copy `vault.kek` now to a safe place away from this machine. The command never o
 
 This example keeps the root key on the same disk as the data, which is enough to try it out. Whoever takes that disk
 then has both, and the encryption protects only the copy in S3. For real use put `secrets` and the key holder
-directory on another device, or use an OpenBao server. If a device is not mounted, the start says that the key is
-missing; at the very first start it warns that it creates `weks.sealed`, so check that the path is the one you meant.
+directory on another device, or use an OpenBao server. If a device is not mounted, the encrypted datasets stay closed
+and the log says that the key is missing. Before the first encrypted dataset exists the server cannot know that: it then
+warns that it creates `weks.sealed`, so check that the path is the one you meant.
 
 ### 13.2 Create the encrypted dataset
 
@@ -701,7 +702,7 @@ All rows that apply, together:
 If `data_dir` is lost and the bucket is complete, the server can read the files from the bucket. It refuses a
 missing or empty `data_dir` first, because the disk may only not be mounted. To confirm that the data is really
 gone, create `data_dir` if it is missing (owner `nerofs`, mode 700), copy `dataset-id` from `metadata_dir` to
-`.nerofs-dataset` in it, add a second line with the word `object` (same owner, mode 600), and start again.
+`.nerofs-dataset` in it, add a second line with the word `object` (same owner, mode 600), and restart the server.
 Files stay in the bucket and are read from there; copy them to a new dataset. An automatic test covers this with a
 simulated store, not with a real one.
 

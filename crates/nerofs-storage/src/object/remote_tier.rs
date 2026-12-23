@@ -204,6 +204,10 @@ impl RemoteCatalog {
 
     fn insert_inner(s: &mut CatalogState, pack: DrainedPack) {
         let pid = pack.pack_id;
+        if s.packs.contains_key(&pid) {
+            // The places of the old content are wrong now.
+            s.chunks.retain(|_, c| c.pack_id != pid);
+        }
         for &(addr, offset, length) in &pack.chunks {
             // The newest pack serves a chunk, in whatever order the packs come: an older one may be
             // missing in the store.
@@ -542,6 +546,7 @@ impl Drop for RemoteTurn<'_> {
         let mut turns = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         turns.now = turns.now.wrapping_add(1);
         drop(turns);
+        // All: the one whose turn it is need not be the one that a single wake reaches.
         self.0.changed.notify_all();
     }
 }
