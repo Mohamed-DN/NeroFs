@@ -11,5 +11,7 @@ Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/OPERATIONS.md
 
 [Service]
 Type=oneshot
+# The note for the alerts of the server (nerofs.service has the same path).
+StateDirectory=nerofs-backup
 EnvironmentFile=/etc/nerofs/backup.env
-ExecStart=/usr/sbin/nerofs-backup status --in ${NEROFS_BACKUP_DIR} --max-age ${NEROFS_BACKUP_MAX_AGE_HOURS}
+ExecStart=/usr/sbin/nerofs-backup status --in ${NEROFS_BACKUP_DIR} --max-age ${NEROFS_BACKUP_MAX_AGE_HOURS} --note /var/lib/nerofs-backup/status.json

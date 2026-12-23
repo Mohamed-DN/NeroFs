@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -423,6 +424,50 @@ class BackupTest(unittest.TestCase):
         for text in ("[]", "7", "null", "{", "[" * 100_000, "\ud800".encode("utf-8", "surrogatepass")):
             (backup / "manifest.json").write_bytes(text if isinstance(text, bytes) else text.encode())
             self.refused(self.tool("verify", "--from", backup), "not a complete backup")
+
+    # ---- The note for the server -----------------------------------------------------------------
+
+    def test_the_note_says_which_dataset_has_a_proven_backup(self):
+        note = self.work / "note.json"
+
+        def check(code):
+            owner = ("--owner", "nobody") if os.geteuid() == 0 else ()
+            result = self.tool("status", "--in", self.work / "backups", "--note", note, *owner)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertEqual(stat.S_IMODE(note.stat().st_mode), 0o640)
+            found = json.loads(note.read_text())
+            self.assertEqual((found["version"], found["max_age"]), (1, 26 * 3600))
+            self.assertLess(abs(found["checked"] - time.time()), 60)
+            return found["left_out"], found["datasets"]
+
+        self.assertEqual(check(1), (None, {}))
+        backup = self.create()
+        self.assertEqual(check(1), ([], {"main": {"proven": 0}}))
+        self.assertEqual(self.drill(backup).returncode, 0)
+        left_out, datasets = check(0)
+        self.assertEqual(left_out, [])
+        self.assertLess(abs(datasets["main"]["proven"] - time.time()), 600)
+        self.change_manifest(backup, lambda m: m.update(left_out=["extra"]))
+        self.assertEqual(check(1), (["extra"], {"main": {"proven": 0}}), "a changed backup proves nothing")
+        # The backup disk is not there, with or without its mount point: what was known stays.
+        self.assertEqual(self.drill(backup).returncode, 1)
+        known = check(1)[1]
+        self.assertGreater(known["main"]["proven"], 0)
+        (self.work / "backups").rename(self.work / "away")
+        self.assertEqual(check(1), (None, known))
+        (self.work / "backups").mkdir()
+        self.assertEqual(check(1), (None, known))
+        # A backup from the future hides nothing.
+        (self.work / "backups").rmdir()
+        (self.work / "away").rename(self.work / "backups")
+        future = self.work / "backups" / "nerofs-20990101T000000Z"
+        shutil.copytree(backup, future)
+        self.change_manifest(future, lambda m: m.update(created="2099-01-01T00:00:00+00:00", left_out=["other"]))
+        self.assertEqual(check(1), (["extra"], known))
+        note.write_text("[]")
+        future.rename(self.work / "future")
+        backup.rename(self.work / "gone")
+        self.assertEqual(check(1), (None, {}))
 
     def test_a_dataset_name_cannot_leave_the_backup(self):
         for name in ("../../escaped", "a/b", "..", "", "Main", "a b", 7, ["main"]):
