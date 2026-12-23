@@ -411,8 +411,8 @@ use it on port 111 only when the clients need it (a mount with `port=` and `moun
 The `nfs` listener serves MOUNT v3 and NFSv3 (all procedures except `MKNOD`).
 
 Two small files per dataset are created on first start in `metadata_dir`, with mode 0600, and read
-on every later start: `dataset-id` (the dataset's random identity; if it is lost, a new one is made that does not match
-the metadata stamp and the start is refused) and `nfs-handle-keys` (up to four lines `<key id 1-255> <64 hex digits>`;
+on every later start: `dataset-id` (the dataset's random identity; if it is lost while other parts of the
+dataset are still there, the dataset is not opened and nothing is created in its place) and `nfs-handle-keys` (up to four lines `<key id 1-255> <64 hex digits>`;
 the first line signs new file handles and every line verifies; to rotate, add a line at the top).
 Both files are created atomically (temporary file, sync, link, directory sync). At every start the file must be a regular file (not a symlink) owned by the user running the server, with no group or other permission bits, in a directory that group and others cannot write, and the key file must parse; otherwise the start is refused with a message naming the rule. The `export` names also give the handles their export id: two export names whose ids collide (a 1 in 4 billion chance per pair) stop the start, rename one.
 Back up `dataset-id` with the metadata directory. Handles signed with a lost key are refused; `nerofs-backup restore` leaves

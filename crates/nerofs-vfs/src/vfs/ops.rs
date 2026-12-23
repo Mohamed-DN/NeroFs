@@ -452,6 +452,19 @@ fn rebuild<S: DataStore>(
     }
 }
 
+/// Whether `record` leaves everything as it was that a snapshot shows.
+const fn is_upkeep(record: &Record) -> bool {
+    matches!(
+        record,
+        Record::Alloc { .. }
+            | Record::RemoteCommit(_)
+            | Record::RemoteGc(_)
+            | Record::SnapshotCreate(_)
+            | Record::SnapshotDelete(_)
+            | Record::SnapshotSeal(_)
+    )
+}
+
 impl<E, D, S> Vfs<E, D, S>
 where
     E: MetadataEngine + 'static,
@@ -602,6 +615,9 @@ where
             }
         };
         self.inner.last_lsn.store(lsn.get(), Ordering::SeqCst);
+        if !is_upkeep(&record) {
+            self.inner.last_change.store(lsn.get(), Ordering::SeqCst);
+        }
         let pending = Pending {
             lsn,
             record: Arc::new(record),

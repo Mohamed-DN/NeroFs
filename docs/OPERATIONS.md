@@ -169,8 +169,8 @@ it stops trying, and `systemctl reset-failed nerofs` lets you start again.
 List the disks in `/etc/fstab`, mounted at `/var/lib/nerofs/journal`, `/var/lib/nerofs/metadata` and `/var/lib/nerofs/data`
 (ext4 or XFS), and keep the datasets one level below, as in section 4. The service waits for mounts
 that are in `/etc/fstab` and does not start without them. **It cannot know about a disk you mount by
-hand.** If only the data disk is missing, the server does not open the dataset, because the file `.nerofs-dataset`
-that marks a data directory as its own is not there. If all three directories are on missing disks it
+hand.** If one or two of the three directories are on missing disks, the server does not open the dataset and writes
+nothing in their place. If all three directories are on missing disks it
 notices nothing and creates new, empty datasets on the directories below. If a disk is missing, mount
 it before you start anything. The mounted directories must let `nerofs` in:
 

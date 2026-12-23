@@ -160,8 +160,11 @@ fn is_shard(name: &str) -> bool {
     name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Whether an entry of `dir` satisfies `wanted`.
+/// Whether an entry of `dir` satisfies `wanted`; a directory that does not exist has none.
 fn has_entry(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<bool> {
+    if !exists(dir)? {
+        return Ok(false);
+    }
     for entry in std::fs::read_dir(dir).map_err(|e| io_error("cannot list", dir, e))? {
         let entry = entry.map_err(|e| io_error("cannot list", dir, e))?;
         if entry.file_name().to_str().is_some_and(&wanted) {
@@ -179,13 +182,37 @@ fn has_entry(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<bool> {
 /// A directory that holds data is refused while the dataset has neither metadata nor journal: a new
 /// dataset would write over that data.
 ///
-/// `id` is `None` if the dataset has no id yet.
+/// Without an `id` only a new dataset may start: anything that is there belongs to a dataset whose
+/// `metadata_dir` is lost or not mounted. This writes nothing and creates no directory.
 fn check_data_owner(cfg: &DatasetConfig, id: Option<DatasetId>) -> Result<()> {
     let dir = &cfg.data_dir;
-    if !exists(&cfg.metadata_dir.join(redb_engine::FILE_NAME))?
-        && !has_entry(&cfg.journal_dir, |n| n.ends_with(SEGMENT_SUFFIX))?
-        && has_entry(dir, is_data)?
-    {
+    let metadata = cfg.metadata_dir.join(redb_engine::FILE_NAME);
+    let has_journal = has_entry(&cfg.journal_dir, |n| n.ends_with(SEGMENT_SUFFIX))?;
+    // An object-mode dataset gets its id after its metadata file, and a start that ended in between
+    // is repeated: `check_metadata` tells whether the file is empty.
+    let may_be_new = cfg.mode == DataMode::Object && id.is_none();
+    let has_state = has_journal || (exists(&metadata)? && !may_be_new);
+    let path = dir.join(DATA_OWNER_FILE);
+    let has_owner = exists(&path)?;
+    if id.is_none() && (has_state || has_owner) {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!(
+                "{} has no {DATASET_ID_FILE}, but {}: is its disk mounted? If not, bring the \
+                 directory back or restore a backup. A new dataset needs directories of its own",
+                cfg.metadata_dir.display(),
+                if has_owner {
+                    format!(
+                        "{} belongs to another dataset or to this one",
+                        dir.display()
+                    )
+                } else {
+                    "the dataset is not new".to_owned()
+                }
+            ),
+        ));
+    }
+    if !has_state && has_entry(dir, is_data)? {
         return Err(Error::new(
             ErrorKind::InvalidConfig,
             format!(
@@ -195,9 +222,9 @@ fn check_data_owner(cfg: &DatasetConfig, id: Option<DatasetId>) -> Result<()> {
             ),
         ));
     }
-    let path = dir.join(DATA_OWNER_FILE);
-    if !exists(&path)? {
-        if exists(&cfg.metadata_dir.join(DATA_MARKED_FILE))? {
+    let marked = exists(&cfg.metadata_dir.join(DATA_MARKED_FILE))?;
+    if !has_owner {
+        if marked {
             return Err(Error::new(
                 ErrorKind::InvalidConfig,
                 format!(
@@ -230,6 +257,18 @@ fn check_data_owner(cfg: &DatasetConfig, id: Option<DatasetId>) -> Result<()> {
                 "{} belongs to another dataset (see {DATA_OWNER_FILE} in it): use its own data_dir, \
                  or, if metadata_dir was lost or is not mounted, bring it back or restore a backup",
                 dir.display()
+            ),
+        ));
+    }
+    // A dataset that opened once always has a journal. With an empty metadata file as well, the
+    // recovery refuses it and says more.
+    if marked && !has_journal && std::fs::metadata(&metadata).is_ok_and(|m| m.len() > 0) {
+        return Err(Error::new(
+            ErrorKind::InvalidConfig,
+            format!(
+                "{} holds no journal, but the dataset is not new: is its disk mounted? If the journal \
+                 is lost, restore a backup (docs/OPERATIONS.md, section 7)",
+                cfg.journal_dir.display()
             ),
         ));
     }
@@ -290,6 +329,33 @@ fn check_packs_present(cfg: &DatasetConfig, engine: &RealEngine) -> Result<()> {
     ))
 }
 
+/// Looks into the metadata file, if there is one, before anything is created: it must not know files
+/// while `data_dir` has none, and without an `id` it must be empty.
+fn check_metadata(cfg: &DatasetConfig, id: Option<DatasetId>) -> Result<()> {
+    if !exists(&cfg.metadata_dir.join(redb_engine::FILE_NAME))? {
+        return Ok(());
+    }
+    let engine = redb_engine::open(&cfg.metadata_dir)?;
+    if id.is_none() && !is_fresh(&engine, &cfg.journal_dir)? {
+        return Err(missing_id(cfg));
+    }
+    if cfg.mode == DataMode::Object {
+        check_packs_present(cfg, &engine)
+    } else {
+        check_data_present(cfg, &engine)
+    }
+}
+
+fn missing_id(cfg: &DatasetConfig) -> Error {
+    Error::new(
+        ErrorKind::InvalidConfig,
+        format!(
+            "{} is missing: restore metadata_dir",
+            cfg.metadata_dir.join(DATASET_ID_FILE).display()
+        ),
+    )
+}
+
 /// Names dataset `id` as the owner of its data directory, then notes in the metadata directory that
 /// this was done. A full or read-only disk is only logged, so that a damaged dataset can still be
 /// inspected; the next start tries again.
@@ -319,25 +385,28 @@ fn record_data_owner(cfg: &DatasetConfig, id: DatasetId) {
     }
 }
 
-/// Reads the dataset id at `path`, or creates it (random, 0600, atomically) when the file is
-/// absent. The same checks as for the handle key file apply to an existing file (owner, mode, not a
-/// symlink, directory not writable by others).
+/// Reads the dataset id at `path`, if there is one. The same checks as for the handle key file apply
+/// (owner, mode, not a symlink, directory not writable by others).
+fn read_dataset_id(path: &Path) -> Result<Option<DatasetId>> {
+    if !exists(path)? {
+        return Ok(None);
+    }
+    let text = read_private_file(path, 128)?;
+    DatasetId::from_str(text.trim()).map(Some).map_err(|e| {
+        Error::new(
+            ErrorKind::InvalidConfig,
+            format!("{}: not a dataset id (32 hex digits)", path.display()),
+        )
+        .with_source(e)
+    })
+}
+
+/// Reads the dataset id at `path`, or creates it (random, 0600, atomically) when the file is absent.
 fn load_or_create_dataset_id(path: &Path) -> Result<DatasetId> {
     remove_stale_temp_files(path);
     for _ in 0..2 {
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => {
-                let text = read_private_file(path, 128)?;
-                return DatasetId::from_str(text.trim()).map_err(|e| {
-                    Error::new(
-                        ErrorKind::InvalidConfig,
-                        format!("{}: not a dataset id (32 hex digits)", path.display()),
-                    )
-                    .with_source(e)
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_error("cannot inspect", path, e)),
+        if let Some(id) = read_dataset_id(path)? {
+            return Ok(id);
         }
         let id = DatasetId::random(&mut OsRng)?;
         if create_private_file(path, format!("{id}\n").as_bytes())? == Created::Yes {
@@ -357,11 +426,11 @@ fn load_or_create_dataset_id(path: &Path) -> Result<DatasetId> {
 /// Adds the resolved path `real` of a directory to `known`, or refuses it if it is the same as, or
 /// inside, one that is there.
 fn refuse_shared(
-    known: &mut Vec<(String, std::path::PathBuf)>,
+    known: &mut Vec<(String, PathBuf)>,
     d: &DatasetConfig,
     key: &str,
     dir: &Path,
-    real: std::path::PathBuf,
+    real: PathBuf,
 ) -> Result<()> {
     let label = format!("dataset \"{}\" {key}", d.name);
     if let Some((other, _)) = known
@@ -388,7 +457,8 @@ fn refuse_shared(
 pub struct FailedDataset {
     /// The configured name.
     pub name: String,
-    /// The identity in its metadata directory, if that can be read.
+    /// The identity in its metadata directory or, if that is missing, in its data directory. The
+    /// second may be that of another dataset, so there are no `keys` with it.
     pub id: Option<DatasetId>,
     /// Its file-handle keys, if they can be read: they tell its clients from strangers.
     pub keys: Option<Arc<HandleKeys>>,
@@ -398,14 +468,13 @@ pub struct FailedDataset {
 
 impl FailedDataset {
     fn new(cfg: &DatasetConfig, error: Error) -> Self {
-        let id = read_private_file(&cfg.metadata_dir.join(DATASET_ID_FILE), 128)
-            .ok()
-            .and_then(|text| DatasetId::from_str(text.trim()).ok());
+        let read = |path: PathBuf| read_dataset_id(&path).ok().flatten();
+        let own = read(cfg.metadata_dir.join(DATASET_ID_FILE));
         Self {
             name: cfg.name.clone(),
-            id,
-            keys: load_keys(&cfg.metadata_dir.join(KEY_FILE_NAME))
-                .ok()
+            id: own.or_else(|| read(cfg.data_dir.join(DATA_OWNER_FILE))),
+            keys: own
+                .and_then(|_| load_keys(&cfg.metadata_dir.join(KEY_FILE_NAME)).ok())
                 .map(Arc::new),
             error,
         }
@@ -426,8 +495,7 @@ pub(crate) fn open_each(
     let mut known = Vec::new();
     let mut usable = Vec::new();
     let mut failed = Vec::new();
-    // The directories exist after this, so that two names for one of them are seen before either
-    // dataset is opened.
+    // Two names for one directory are seen before either dataset is opened.
     for d in &config.datasets {
         let ready = ready(d).map_err(|e| with_dataset(&d.name, e));
         match ready.and_then(|()| resolved_dirs(d)) {
@@ -457,9 +525,8 @@ pub(crate) fn open_each(
     Ok((datasets, failed))
 }
 
-/// Creates the directories of a dataset where they are missing and resolves their paths.
-fn resolved_dirs(d: &DatasetConfig) -> Result<Vec<(&'static str, &Path, std::path::PathBuf)>> {
-    OpenDataset::create_dirs(d)?;
+/// Resolves the paths of the directories of a dataset, also of those that do not exist yet.
+fn resolved_dirs(d: &DatasetConfig) -> Result<Vec<(&'static str, &Path, PathBuf)>> {
     [
         ("journal_dir", d.journal_dir.as_path()),
         ("metadata_dir", d.metadata_dir.as_path()),
@@ -467,16 +534,37 @@ fn resolved_dirs(d: &DatasetConfig) -> Result<Vec<(&'static str, &Path, std::pat
     ]
     .into_iter()
     .map(|(key, dir)| {
-        let real = std::fs::canonicalize(dir)
-            .map_err(|e| with_dataset(&d.name, io_error("cannot resolve", dir, e)))?;
+        let real = resolve(dir).map_err(|e| with_dataset(&d.name, e))?;
         Ok((key, dir, real))
     })
     .collect()
 }
 
+/// The path that `dir` has once it and its missing parents are created.
+fn resolve(dir: &Path) -> Result<PathBuf> {
+    let missing = |e| io_error("cannot resolve", dir, e);
+    // Without a slash at the end, which would hide a link to nowhere.
+    let dir = &dir.components().collect::<PathBuf>();
+    let mut there = dir.as_path();
+    while !exists(there)? {
+        there = there
+            .parent()
+            .ok_or_else(|| missing(std::io::ErrorKind::NotFound.into()))?;
+    }
+    let rest = dir
+        .strip_prefix(there)
+        .map_err(|e| missing(std::io::Error::other(e)))?;
+    let real = std::fs::canonicalize(there).map_err(missing)?;
+    Ok(if rest.as_os_str().is_empty() {
+        real
+    } else {
+        real.join(rest)
+    })
+}
+
 /// Checks every dataset's directories and (when present) its `dataset-id` and `nfs-handle-keys`
 /// files with the same rules `serve` enforces, without creating or modifying anything (R-MB2-47).
-/// Missing directories are reported as informational `"will be created"` notes, not errors.
+/// The missing directories of a new dataset are reported as `"will be created"` notes, not errors.
 ///
 /// # Errors
 ///
@@ -514,48 +602,22 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
                         d.name,
                         dir.display()
                     ));
-                    continue;
                 }
                 Err(e) => return Err(with_dataset(&d.name, io_error("cannot inspect", dir, e))),
                 Ok(_) => {
                     check_private_dir(dir).map_err(|e| with_dataset(&d.name, e))?;
                 }
             }
-            let real = std::fs::canonicalize(dir)
-                .map_err(|e| with_dataset(&d.name, io_error("cannot resolve", dir, e)))?;
+            let real = resolve(dir).map_err(|e| with_dataset(&d.name, e))?;
             refuse_shared(&mut canonical, d, key, dir, real)?;
         }
+        let id = read_dataset_id(&d.metadata_dir.join(DATASET_ID_FILE))
+            .map_err(|e| with_dataset(&d.name, e))?;
+        check_data_owner(d, id).map_err(|e| with_dataset(&d.name, e))?;
         if matches!(
             std::fs::symlink_metadata(&d.metadata_dir),
             Ok(md) if md.file_type().is_dir()
         ) {
-            let id_path = d.metadata_dir.join(DATASET_ID_FILE);
-            match std::fs::symlink_metadata(&id_path) {
-                Ok(_) => {
-                    let text =
-                        read_private_file(&id_path, 128).map_err(|e| with_dataset(&d.name, e))?;
-                    let id = DatasetId::from_str(text.trim()).map_err(|e| {
-                        with_dataset(
-                            &d.name,
-                            Error::new(
-                                ErrorKind::InvalidConfig,
-                                format!("{}: not a dataset id (32 hex digits)", id_path.display()),
-                            )
-                            .with_source(e),
-                        )
-                    })?;
-                    if d.data_dir.is_dir() && d.journal_dir.is_dir() {
-                        check_data_owner(d, Some(id)).map_err(|e| with_dataset(&d.name, e))?;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(with_dataset(
-                        &d.name,
-                        io_error("cannot inspect", &id_path, e),
-                    ));
-                }
-            }
             let key_path = d.metadata_dir.join(KEY_FILE_NAME);
             match std::fs::symlink_metadata(&key_path) {
                 Ok(_) => {
@@ -695,18 +757,6 @@ impl OpenDataset {
             .map_err(|e| with_dataset(&cfg.name, e))
     }
 
-    /// Creates the three directories of a dataset (mode 0700) where they are missing.
-    ///
-    /// # Errors
-    ///
-    /// `Io`, prefixed with the dataset name.
-    pub fn create_dirs(cfg: &DatasetConfig) -> Result<()> {
-        for dir in [&cfg.journal_dir, &cfg.metadata_dir, &cfg.data_dir] {
-            private_dir(dir).map_err(|e| with_dataset(&cfg.name, e))?;
-        }
-        Ok(())
-    }
-
     fn open_inner(
         cfg: &DatasetConfig,
         backend: &Arc<dyn IoBackend>,
@@ -714,19 +764,41 @@ impl OpenDataset {
         max_dirty_files: usize,
         background: bool,
     ) -> Result<Self> {
-        for dir in [&cfg.journal_dir, &cfg.metadata_dir, &cfg.data_dir] {
+        let dirs = [&cfg.journal_dir, &cfg.metadata_dir, &cfg.data_dir];
+        for dir in dirs {
+            if exists(dir)? {
+                check_private_dir(dir)?;
+            }
+        }
+        let locked = exists(&cfg.data_dir)?
+            .then(|| lock_data_dir(&cfg.data_dir))
+            .transpose()?;
+        // Before anything is created: a refused start leaves the mount point of a missing disk as it was.
+        let id_path = cfg.metadata_dir.join(DATASET_ID_FILE);
+        let object = cfg.mode == DataMode::Object;
+        let mut found = read_dataset_id(&id_path)?;
+        check_data_owner(cfg, found)?;
+        if locked.is_none() || (object && found.is_none()) {
+            check_metadata(cfg, found)?;
+        }
+        for dir in dirs {
             private_dir(dir)?;
             check_private_dir(dir)?;
         }
-        let object = cfg.mode == DataMode::Object;
-        let id_path = cfg.metadata_dir.join(DATASET_ID_FILE);
-        let found = if object && !exists(&id_path)? {
-            None
-        } else {
-            Some(load_or_create_dataset_id(&id_path)?)
+        let data_lock = match locked {
+            Some(lock) => lock,
+            None => {
+                let lock = lock_data_dir(&cfg.data_dir)?;
+                // Something may have been mounted there, or another server begun, in between.
+                found = read_dataset_id(&id_path)?;
+                check_data_owner(cfg, found)?;
+                lock
+            }
         };
-        let data_lock = lock_data_dir(&cfg.data_dir)?;
-        check_data_owner(cfg, found)?;
+        if !object {
+            found = Some(load_or_create_dataset_id(&id_path)?);
+        }
+
         let keys = Arc::new(load_or_create_keys(
             &cfg.metadata_dir.join(KEY_FILE_NAME),
             &mut OsRng,
@@ -748,12 +820,7 @@ impl OpenDataset {
         let id = match found {
             Some(id) if !(object && fresh) => id,
             _ if object && fresh => storage::begin_first_start(&cfg.metadata_dir, &id_path, found)?,
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::InvalidConfig,
-                    format!("{} is missing: restore metadata_dir", id_path.display()),
-                ));
-            }
+            _ => return Err(missing_id(cfg)),
         };
         storage::pin_data_plane(&cfg.metadata_dir, object, fresh)?;
         if !object {

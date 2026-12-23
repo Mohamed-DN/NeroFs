@@ -159,7 +159,7 @@ chmod 700 "$NERO_DIR"/{journal,metadata,data}
 
 `nerofs-server check` checks the dataset directories with the same rules as `serve` (mode, owner,
 separation) and validates `dataset-id` and `nfs-handle-keys` when they already exist. A directory
-that does not exist yet is reported as `will be created`, not as an error.
+of a new dataset that does not exist yet is reported as `will be created`, not as an error.
 
 On the first start the server adds two small files to `metadata_dir`, both mode 600:
 `dataset-id` (the dataset's identity) and `nfs-handle-keys` (the key that signs NFS file

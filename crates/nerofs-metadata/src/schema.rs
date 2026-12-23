@@ -20,6 +20,7 @@
 //! | `R` ‖ parent id ‖ cookie | [`CookieEntry`] or [`EncryptedCookieEntry`] |
 //! | `Q` ‖ row kind ‖ subject id | [`QuotaUsage`] or [`QuotaLimits`] (32 bytes each, `WP-2.5a`) |
 //! | `C`, `X`, `A`, `M`, `S`, `P`, `U` | reserved v2 key prefixes (see [`crate::schema_crypto`]) |
+//! | `J`, `Y` | reserved for later features (`docs/METADATA_ENGINE_DESIGN.md` §3.7) |
 
 use std::ops::Bound;
 
@@ -84,6 +85,12 @@ pub const PREFIX_DIRENT: u8 = b'D';
 pub const PREFIX_COOKIE: u8 = b'R';
 /// Key prefix of the boot epoch (MB-3, R-MB3-14).
 pub const PREFIX_EPOCH: u8 = b'E';
+/// Reserved prefix (`J ‖ kind[1] ‖ key`) of later state that nothing else can rebuild, such as where
+/// a trashed file came from (plan 3A.4). Nothing writes it yet.
+pub const PREFIX_STATE: u8 = b'J';
+/// Reserved prefix (`Y ‖ kind[1] ‖ key`) of later indexes that a scan can rebuild, such as a list of
+/// changes (plan 3A.4). Nothing writes it yet.
+pub const PREFIX_INDEX: u8 = b'Y';
 
 /// `incompat` bit 0: metadata values are AEAD-sealed under `K_ds` (`NFMV`, `Q2-14`).
 pub const INCOMPAT_ENCRYPTED_META: u64 = 1 << 0;
