@@ -30,7 +30,7 @@ use super::wp25d_domains::{admin, root};
 use super::wp25d_purge::{assert_no_rows, gc_everything};
 use super::{DATASET, clock, dyn_clock, env_count, manual_options};
 use crate::data_object::ObjectData;
-use crate::vfs::{EraseGap, EraseOptions, Vfs, VfsOptions};
+use crate::vfs::{EraseGap, EraseOptions, RestoreOptions, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 const DELAY: Duration = Duration::from_secs(3600);
@@ -422,10 +422,53 @@ fn end(m: &Matrix, v: CrashVfs, t: &Tree) {
     v.close().unwrap();
 }
 
+/// Goes back to a snapshot and dies at the `n`-th access. The next open completes the restore or finds
+/// that it never began, and what was erased is not back either way.
+fn restore_and_crash(m: &mut Matrix, t: &Tree, rng: &mut SeededRng, hits: &mut Hits) {
+    let Some(&(id, secret, public)) = t.snapshots.last() else {
+        return;
+    };
+    let v = m.open().unwrap();
+    m.cd.arm(1 + rng.next_u64().unwrap() % 20, None);
+    let done = v.restore_snapshot(id, RestoreOptions::default());
+    *hits.entry(m.cd.fired_io()).or_default() += 1;
+    if let Ok(report) = &done {
+        assert_eq!(report.erased.len(), usize::from(secret > 0));
+    }
+    let done = done.is_ok();
+    m.crash(rng);
+    if rng.next_u64().unwrap().is_multiple_of(2) {
+        m.cd.arm(1 + rng.next_u64().unwrap() % 12, None);
+        drop(m.open());
+        m.crash(rng);
+    }
+    let v = m.open().unwrap();
+    let p = root();
+    let back = v.lookup(&p, ROOT, b"last").is_err();
+    assert!(back || !done, "the restore was forgotten");
+    let count = if back { public } else { t.public.len() };
+    for (i, f) in t.public.iter().enumerate() {
+        let read = v.read(&p, f.ino, 0, 1 << 20);
+        assert_eq!(read.ok().as_ref(), (i < count).then_some(&f.body));
+    }
+    // Only the ordinary directory from before the domain can be back.
+    let plain = v.lookup(&p, ROOT, b"secret").map(|a| a.ino).ok();
+    assert_eq!(plain.is_some(), back && secret == 0);
+    let page = v.readdir(&p, ROOT, 0, 0, 100).unwrap();
+    let attr = v.getattr(ROOT).unwrap();
+    assert_eq!(attr.size, page.entries.len() as u64);
+    v.checkpoint().unwrap();
+    assert_no_rows(&m.engine.inner, &m.keys, &[t.domain, t.nested]);
+    if v.quota_accounting() {
+        assert_eq!(v.verify_quotas().unwrap(), []);
+    }
+    v.close().unwrap();
+}
+
 /// One run in which a single call takes the requested erase to its end, as with the default options.
 /// The process dies at the `n`-th access, and then up to three times more while it opens and goes on.
 /// Without `n` it only counts the accesses.
-fn run_whole(seed: u64, n: Option<u64>, hits: &mut Hits, later: &mut Hits) -> u64 {
+fn run_whole(seed: u64, n: Option<u64>, [hits, later, restores]: &mut [Hits; 3]) -> u64 {
     let mut m = Matrix::new(seed, Duration::ZERO);
     let mut rng = SeededRng::new(seed);
     let v = m.open().unwrap();
@@ -468,6 +511,7 @@ fn run_whole(seed: u64, n: Option<u64>, hits: &mut Hits, later: &mut Hits) -> u6
     assert!(after >= reached, "forgot {reached:?}, is at {after:?}");
     finish(&m, &v, &t);
     end(&m, v, &t);
+    restore_and_crash(&mut m, &t, &mut rng, restores);
     n
 }
 
@@ -509,12 +553,15 @@ fn erase_crash_matrix() {
 fn erase_crash_matrix_in_one_call() {
     let seeds = env_count("NEROFS_ERASE_CRASH_SEEDS", 200);
     let all = [Io::Journal, Io::Engine, Io::Data, Io::Keys];
-    let (mut hits, mut later) = (Hits::new(), Hits::new());
+    let mut hits = [Hits::new(), Hits::new(), Hits::new()];
     for case in 0..seeds {
         let seed = 0x25D_C480_0000 + case;
-        let calls = run_whole(seed, None, &mut hits, &mut later);
-        run_whole(seed, Some(crash_point(seed, calls)), &mut hits, &mut later);
+        let calls = run_whole(seed, None, &mut hits);
+        run_whole(seed, Some(crash_point(seed, calls)), &mut hits);
     }
-    covered("one call", seeds, &hits, &all);
-    covered("after the first crash", seeds, &later, &all);
+    let [first, later, restores] = &hits;
+    covered("one call", seeds, first, &all);
+    covered("after the first crash", seeds, later, &all);
+    let kinds = [Io::Journal, Io::Engine];
+    covered("in a restore afterwards", seeds, restores, &kinds);
 }

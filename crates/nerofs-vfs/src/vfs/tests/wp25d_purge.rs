@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use nerofs_core::ErrorKind;
+use nerofs_core::crypto::DomainKeyStore;
 use nerofs_core::durability::Durability;
-use nerofs_core::id::{DomainId, InodeId};
+use nerofs_core::id::{DomainId, InodeId, Lsn};
 use nerofs_core::rand::SeededRng;
 use nerofs_core::time::Timestamp;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
@@ -29,7 +30,7 @@ use super::wp25d::pack_keys;
 use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file, root};
 use super::wp25d_erase::{busy_history, open_handle, seal, state_of};
 use crate::vfs::overlay::{open_value, seal_value};
-use crate::vfs::{EraseGap, EraseOptions, SnapshotState};
+use crate::vfs::{EraseGap, EraseOptions, RestoreOptions, SnapshotState};
 
 const ROOT: InodeId = InodeId::ROOT;
 
@@ -506,4 +507,166 @@ fn a_purge_survives_a_power_cut() {
         assert_eq!(v.verify_quotas().unwrap(), []);
         v.close().unwrap();
     }
+}
+
+/// The entries of `dir`, checked against what the directory says about itself.
+fn names(v: &ObjVfs, dir: InodeId) -> Vec<Vec<u8>> {
+    let page = v.readdir(&root(), dir, 0, 0, 1000).unwrap();
+    let is_dir = |e: &&crate::vfs::DirEntry| e.file_type == crate::vfs::FileType::Directory;
+    let dirs = page.entries.iter().filter(is_dir).count();
+    let attr = v.getattr(dir).unwrap();
+    assert_eq!(attr.size, page.entries.len() as u64);
+    assert_eq!(attr.nlink as usize, 2 + dirs);
+    for e in &page.entries {
+        assert_eq!(v.lookup(&root(), dir, &e.name).unwrap().ino, e.ino);
+    }
+    page.entries.into_iter().map(|e| e.name).collect()
+}
+
+/// A restore brings back what the snapshot has except for what was erased since: the entries of the
+/// erased directories are gone, and the directories around them say so. The directory from before the
+/// domain was set is an ordinary one and does come back.
+#[test]
+fn a_restore_leaves_out_what_was_erased() {
+    for profile in [SemanticProfile::Posix, SemanticProfile::Windows] {
+        for safety_snapshot in [false, true] {
+            let options = RestoreOptions {
+                safety_snapshot,
+                deep_verify: true,
+                ..RestoreOptions::default()
+            };
+            let mut s = Setup::new(0x25D_0580);
+            s.profile = profile;
+            s.window = Duration::ZERO;
+            let v = s.open();
+            v.set_quota_accounting(true).unwrap();
+            let r = root();
+            let shared = mkdir(&v, ROOT, b"shared");
+            let [a, b] = [b"A", b"b"].map(|name| mkdir(&v, shared, name));
+            let first = v.create_snapshot("first").unwrap().snapshot_id;
+            let domains = [a, b].map(|dir| {
+                let domain = v.set_directory_domain(&admin(), dir).unwrap();
+                put_file(&v, dir, b"f", b"secret");
+                domain
+            });
+            put_file(&v, shared, b"kept", b"old");
+            let full = v.create_snapshot("full").unwrap().snapshot_id;
+            v.seal_snapshot(full).unwrap();
+            v.unlink(&r, shared, b"kept").unwrap();
+            put_file(&v, ROOT, b"newer", b"newer");
+
+            for domain in domains {
+                seal(&v, domain);
+            }
+            assert_eq!(v.advance_erases().unwrap().failed, []);
+            let times = {
+                let view = v.snapshot_view(full).unwrap();
+                let attr = view.getattr(shared).unwrap();
+                (attr.mtime, attr.ctime)
+            };
+            let report = v.restore_snapshot(full, options).unwrap();
+            assert_eq!(report.erased, [a, b]);
+            assert_eq!(report.damaged_files, []);
+
+            let v = s.open();
+            assert_eq!(names(&v, shared), [b"kept"]);
+            assert_eq!(names(&v, ROOT), [b"shared"]);
+            let attr = v.getattr(shared).unwrap();
+            assert_eq!((attr.mtime, attr.ctime), times);
+            assert_nothing_left(&s, &v, &domains);
+            assert_eq!(v.verify_quotas().unwrap(), []);
+            assert!(v.verify_snapshot(full, true).unwrap().is_clean());
+            // The name is free, in any spelling.
+            let again = mkdir(&v, shared, b"a");
+            assert_ne!(again, a);
+            put_file(&v, again, b"f", b"new");
+            assert_eq!(v.advance_erases().unwrap().moved, []);
+
+            let report = v.restore_snapshot(first, options).unwrap();
+            assert_eq!(report.erased, []);
+            let v = s.open();
+            assert_eq!(names(&v, shared), [b"A", b"b"]);
+            let f = put_file(&v, a, b"f", b"ordinary");
+            assert_eq!(v.read(&r, f, 0, 99).unwrap(), b"ordinary");
+            v.unlink(&r, a, b"f").unwrap();
+            // It can be protected and erased once more.
+            let domain = v.set_directory_domain(&admin(), a).unwrap();
+            put_file(&v, a, b"f", b"secret again");
+            seal(&v, domain);
+            assert_eq!(v.advance_erases().unwrap().failed, []);
+            assert_eq!(names(&v, shared), [b"b"]);
+            assert_nothing_left(&s, &v, &[domain, domains[0], domains[1]]);
+
+            if let Some(safety) = report.safety_snapshot {
+                let report = v.restore_snapshot(safety, options).unwrap();
+                assert_eq!(report.erased, []);
+                let v = s.open();
+                assert_eq!(names(&v, shared), [&b"kept"[..], b"a"]);
+                assert_eq!(v.verify_quotas().unwrap(), []);
+                v.close().unwrap();
+            } else {
+                v.close().unwrap();
+            }
+            s.open().close().unwrap();
+        }
+    }
+}
+
+/// While a purge is under way no row moves from one snapshot to another.
+#[test]
+fn a_purge_keeps_the_cleanup_of_snapshots_away() {
+    let s = Setup::new(0x25D_0590);
+    let v = s.open();
+    let f = put_file(&v, ROOT, b"f", b"one");
+    v.create_snapshot("older").unwrap();
+    let snap = v.create_snapshot("s").unwrap().snapshot_id;
+    let durable = Durability::LocalDurable;
+    v.write(&root(), f, 0, b"two", durable).unwrap();
+    v.checkpoint().unwrap();
+    v.inner.lock_applier().unwrap().purging = true;
+    v.delete_snapshot(snap).unwrap();
+    let before = inode_rows(&s.s.engine);
+    assert!(before.keys().any(|(epoch, _)| *epoch == snap));
+    v.finish_snapshot_cleanup().unwrap();
+    crate::vfs::applier::run_steps(&v.inner, true).unwrap();
+    assert_eq!(inode_rows(&s.s.engine), before);
+    v.inner.lock_applier().unwrap().purging = false;
+    v.finish_snapshot_cleanup().unwrap();
+    assert!(
+        inode_rows(&s.s.engine)
+            .keys()
+            .all(|(epoch, _)| *epoch != snap)
+    );
+    v.close().unwrap();
+}
+
+/// Metadata from before an erase can bring rows back of a file whose inode row is gone. Nothing names
+/// them any more, so the purge looks for them.
+#[test]
+fn a_purge_finds_rows_without_an_inode() {
+    let mut s = Setup::new(0x25D_05A0);
+    let v = s.open();
+    let dir = mkdir(&v, ROOT, b"d");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    put_file(&v, dir, b"f", b"secret");
+    let gone = put_file(&v, dir, b"gone", b"secret");
+    v.unlink(&root(), dir, b"gone").unwrap();
+    v.close().unwrap();
+    let mut w = s.s.engine.write().unwrap();
+    let mut stray = inode_key(gone);
+    stray[0] = b'X';
+    stray.push(1);
+    w.put(&stray, b"left over").unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+    s.keys
+        .clone()
+        .delete_domain_keys(&[domain], Lsn::new(100_000), 77)
+        .unwrap();
+    s.restored = true;
+    let v = s.open();
+    let progress = v.advance_erases().unwrap();
+    assert_eq!(progress.failed, []);
+    assert_ne!(progress.moved[0].purged_at_ns, 0);
+    assert_nothing_left(&s, &v, &[domain]);
+    v.close().unwrap();
 }

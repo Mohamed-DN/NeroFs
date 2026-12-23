@@ -1611,14 +1611,15 @@ fn a_snapshot_does_not_show_a_sealed_domain() {
         };
         seal(&v, t.domain);
         hidden(&v, "sealed");
+        let refused = v.restore_snapshot(snap, RestoreOptions::default());
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        let v = refused.dataset.unwrap();
         while !v.advance_erases().unwrap().moved.is_empty() {}
         let gone = [DomainState::KeysDeleted, DomainState::Destroyed];
         assert!(gone.contains(&state_of(&v, t.domain)));
         hidden(&v, "keys deleted");
-        let refused = v.restore_snapshot(snap, RestoreOptions::default());
-        let refused = refused.unwrap_err();
-        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
-        refused.dataset.unwrap().close().unwrap();
+        v.close().unwrap();
 
         let v = s.open();
         hidden(&v, "after a restart");

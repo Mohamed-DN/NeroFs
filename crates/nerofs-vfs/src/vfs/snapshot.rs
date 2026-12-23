@@ -22,8 +22,8 @@ use nerofs_metadata::cow::{CowTxn, SnapRead, SnapshotSet, StepLimit, for_each_pr
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::manifest::{for_each_manifest, for_each_preserved_manifest, read_manifest};
 use nerofs_metadata::schema::{
-    DomainRecord, DomainState, FileType, InodeRecord, PREFIX_DOMAIN, PREFIX_INODE, XattrNamespace,
-    inode_key, manifest_key, snapshot_key,
+    DomainState, FileType, InodeRecord, PREFIX_INODE, XattrNamespace, inode_key, manifest_key,
+    snapshot_key,
 };
 use nerofs_metadata::snapshot::{
     HoldMode, PROTECTED_PREFIXES, SnapshotDomainRoot, SnapshotGlobal, SnapshotKey, SnapshotOrigin,
@@ -37,7 +37,9 @@ use nerofs_metadata::snapshot_root::{
 use super::admit::METADATA_PAGES;
 use super::ext::resolve_xattr_target;
 use super::ops::{check_data_file, corrupt, stale};
-use super::overlay::{as_ref, get_acl, get_inode_row, is_erased, live_inode, open_value};
+use super::overlay::{
+    as_ref, get_acl, get_domains, get_erase_jobs, get_inode_row, is_erased, live_inode, open_value,
+};
 use super::read::Reader;
 use super::{ApplierState, Attr, DirPage, FailureCause, Inner, Vfs, perm};
 use crate::crypto::DatasetCrypto;
@@ -113,12 +115,49 @@ pub(super) fn live_snapshot<R: ReadTxn>(
     }
 }
 
-/// Refuses a restore once an erase was requested: it could not leave out what is erased yet.
-pub(super) fn require_active_domains<R: ReadTxn>(
+/// The domains that are sealed or erased, by the domain table.
+fn sealed_in_table<R: ReadTxn>(
+    r: &R,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<Vec<(DomainId, DomainState)>> {
+    let table = get_domains(r, crypto)?.into_iter();
+    let states = table.map(|(domain, row)| (domain, row.state));
+    Ok(states.filter(|(_, state)| state.is_sealed()).collect())
+}
+
+/// Refuses a new snapshot between the seal of a domain and the deletion of its keys, when it is neither
+/// there nor gone.
+fn require_no_sealed_domain<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<()> {
+    let sealed = sealed_in_table(r, crypto)?;
+    if sealed
+        .iter()
+        .any(|(_, state)| *state == DomainState::Sealed)
+    {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "no snapshot can be taken while a domain is being erased",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a restore while rows of an erased domain are left: it would put them back.
+pub(super) fn require_purged_domains<R: ReadTxn>(
     r: &R,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
-    refuse_domains(r, crypto, |state| state != DomainState::Active)
+    let jobs = get_erase_jobs(r, crypto)?;
+    let purged = |domain: &DomainId| {
+        let mut jobs = jobs.iter().filter(|job| job.purged_at_ns != 0);
+        jobs.any(|job| job.domains.contains(domain))
+    };
+    if sealed_in_table(r, crypto)?.iter().all(|(d, _)| purged(d)) {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        "no snapshot can be restored until the running erase has removed its data",
+    ))
 }
 
 /// Refuses while a snapshot has a hold: an erase would take content out of it (`WP-2.5d` §5.3). Lifting
@@ -130,29 +169,6 @@ pub(super) fn require_no_hold<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>)
             ErrorKind::NotPermitted,
             "a snapshot has a hold; nothing can be erased while it lasts",
         ));
-    }
-    Ok(())
-}
-
-/// Refuses while a domain has a state for which `refuses` says so.
-fn refuse_domains<R: ReadTxn>(
-    r: &R,
-    crypto: Option<&DatasetCrypto>,
-    refuses: impl Fn(DomainState) -> bool,
-) -> Result<()> {
-    let rows = r.range(
-        Bound::Included(&[PREFIX_DOMAIN][..]),
-        Bound::Excluded(&[PREFIX_DOMAIN + 1][..]),
-        usize::MAX,
-    )?;
-    for (key, raw) in rows {
-        let rec = DomainRecord::decode(&open_value(crypto, &key, raw)?)?;
-        if refuses(rec.state) {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "not available while a domain is being erased",
-            ));
-        }
     }
     Ok(())
 }
@@ -478,8 +494,7 @@ where
         let crypto = self.inner.crypto.as_deref();
         let created = {
             let r = self.inner.engine.read()?;
-            // Between the seal and the deletion of its keys a domain is neither there nor gone.
-            refuse_domains(&r, crypto, |state| state == DomainState::Sealed)?;
+            require_no_sealed_domain(&r, crypto)?;
             let live: Vec<_> = load_snapshot_records(&r, crypto)?
                 .into_iter()
                 .filter(|s| s.state == SnapshotState::Live)

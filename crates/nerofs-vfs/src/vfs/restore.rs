@@ -9,7 +9,11 @@
 //! durable commit ends it. If the process dies in between, [`Vfs::open`] sees the mark in the
 //! engine and does the work again from the start before it serves anything; every step only sets a
 //! row to what the snapshot says, so repeating it is harmless.
+//!
+//! What was erased since does not come back. The purge has taken it out of the snapshot, except for the
+//! entry of the erased directory in the one around it, which the restore leaves out (`WP-2.5d` §5.3).
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use nerofs_core::id::InodeId;
@@ -32,16 +36,20 @@ use nerofs_metadata::snapshot::{
 
 use super::Vfs;
 use super::admit::check_restore_room;
-use super::ops::corrupt;
-use super::overlay::{open_value, seal_value};
+use super::apply::{apply_kvs, is_casefold_active};
+use super::ops::{corrupt, touch_dir};
+use super::overlay::{
+    effect_kvs, find_entry_of, get_domain_root, get_inode, get_inode_row, open_value, seal_value,
+    sealed_domains,
+};
 use super::quota;
 use super::snapshot::{
     ChunkIndex, for_each_row, live_snapshot, load_snapshot_set, needs_manifest,
-    read_snapshot_global, require_active_domains, step_limit,
+    read_snapshot_global, require_purged_domains, step_limit,
 };
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
-use crate::record::{MAX_RESTORE_EPOCH, Record};
+use crate::record::{MAX_RESTORE_EPOCH, Record, Removal, domain_entry_effects};
 
 /// How [`Vfs::restore_snapshot`] behaves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +87,9 @@ pub struct RestoreReport {
     pub restore_epoch: u32,
     /// Files restored with missing or damaged chunks (`allow_damaged`), ascending.
     pub damaged_files: Vec<InodeId>,
+    /// Directories of the snapshot that were erased since, with all their content, ascending. They are
+    /// not back, so the dataset differs from the snapshot in them.
+    pub erased: Vec<InodeId>,
 }
 
 /// A restore that did not happen, or did not end.
@@ -127,7 +138,7 @@ where
     /// `Corrupt` if the snapshot is damaged (see [`RestoreOptions::allow_damaged`]); `NoSpace` if
     /// the file system of the metadata has no room for the rows it copies;
     /// `InvalidArgument` if there is no room for the safety snapshot or after 65 535 restores;
-    /// `Unsupported` while a domain is being erased. Later: journal and engine errors.
+    /// `Unsupported` until the purge of every erase that has begun. Later: journal and engine errors.
     pub fn restore_snapshot(
         mut self,
         id: u64,
@@ -166,7 +177,7 @@ where
         let new_restore_epoch = {
             let r = self.inner.engine.read()?;
             live_snapshot(&r, id, crypto)?;
-            require_active_domains(&r, crypto)?;
+            require_purged_domains(&r, crypto)?;
             self.inner.restore_epoch + 1
         };
         if new_restore_epoch > MAX_RESTORE_EPOCH {
@@ -175,7 +186,7 @@ where
                 format!("the dataset was already restored {MAX_RESTORE_EPOCH} times"),
             ));
         }
-        let damaged_files = self.preflight_restore(id, options)?;
+        let (damaged_files, erased) = self.preflight_restore(id, options)?;
         if let Some(first) = damaged_files.first()
             && !options.allow_damaged
         {
@@ -197,6 +208,7 @@ where
             safety_snapshot,
             restore_epoch: new_restore_epoch,
             damaged_files,
+            erased,
         })
     }
 
@@ -223,27 +235,35 @@ where
 
     /// Everything that could make the restore fail halfway, checked before it changes anything:
     /// every row decodes and the rows fit together. Returns the files with missing chunks, and with
-    /// `deep_verify` also those with damaged ones.
-    fn preflight_restore(&self, id: u64, options: RestoreOptions) -> Result<Vec<InodeId>> {
+    /// `deep_verify` also those with damaged ones, and the erased directories it names.
+    fn preflight_restore(
+        &self,
+        id: u64,
+        options: RestoreOptions,
+    ) -> Result<(Vec<InodeId>, Vec<InodeId>)> {
         let crypto = self.inner.crypto.as_deref();
-        {
+        let erased = {
             let r = self.inner.engine.read()?;
             let set = load_snapshot_set(&r, crypto)?;
             check_preserved_since(&r, id)?;
             let growth = restore_growth(&r, &set, id, options.safety_snapshot)?;
             check_restore_room(&*self.inner.engine, growth)?;
             let view = SnapRead::new(&r, &set, id)?;
-            check_rows(&view, crypto)?;
+            let gone = purged_roots(&view, crypto)?;
+            check_rows(&view, crypto, &gone)?;
             if quota::is_counting(&r)? {
                 quota::recount(&view, crypto)?;
             }
-        }
+            let entries = entries_of(&view, &gone)?.into_iter();
+            let erased: BTreeSet<InodeId> = entries.map(|(_, child)| child).collect();
+            erased.into_iter().collect()
+        };
         if options.deep_verify {
             let report = self.verify_snapshot(id, true)?;
             if report.root_matches == Some(false) {
                 return Err(corrupt("the snapshot does not match its sealed root"));
             }
-            return Ok(report.damaged_files);
+            return Ok((report.damaged_files, erased));
         }
         let r = self.inner.engine.read()?;
         let set = load_snapshot_set(&r, crypto)?;
@@ -257,13 +277,80 @@ where
             }
             Ok(())
         })?;
-        Ok(damaged)
+        Ok((damaged, erased))
     }
 }
 
+/// The roots of erased domains that have no inode in `r`, because a purge has removed it. In a view from
+/// before the domain was set it is an ordinary directory and still there.
+fn purged_roots<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<BTreeSet<InodeId>> {
+    let mut gone = BTreeSet::new();
+    for domain in sealed_domains(r, crypto)? {
+        if let Some(root) = get_domain_root(r, domain, crypto)?
+            && get_inode_row(r, root, crypto)?.is_none()
+        {
+            gone.insert(root);
+        }
+    }
+    Ok(gone)
+}
+
+/// The entries of `r` that name one of `children`, as parent and child. Only an encrypted dataset has
+/// erase domains, so nothing else is looked at.
+fn entries_of<R: ReadTxn>(r: &R, children: &BTreeSet<InodeId>) -> Result<Vec<(InodeId, InodeId)>> {
+    let mut found = Vec::new();
+    if children.is_empty() {
+        return Ok(found);
+    }
+    for_each_row(r, PREFIX_DIRENT, |key, raw| {
+        let child = EncryptedDirent::decode(raw)?.child;
+        if children.contains(&child) {
+            let parent = protected_inode(key).and_then(InodeId::new);
+            let parent = parent.ok_or_else(|| corrupt("malformed key of a directory entry"))?;
+            found.push((parent, child));
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Takes the entries of erased directories, which the snapshot still had, out of their parents. The
+/// times of the parents stay those of the snapshot: this may run at open, which reads no clock.
+fn remove_erased_entries<W: WriteTxn>(
+    w: &mut CowTxn<W>,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let gone = purged_roots(w, crypto)?;
+    let casefold = is_casefold_active(w, crypto)?;
+    for (parent, victim) in entries_of(w, &gone)? {
+        let mut parent_inode = get_inode(w, parent, crypto)?
+            .ok_or_else(|| corrupt("directory entry without its directory"))?;
+        let (name, cookie) = find_entry_of(w, parent, parent_inode.domain_id, victim, crypto)?
+            .ok_or_else(|| corrupt("directory entry without its cookie"))?;
+        let (mtime, ctime) = (parent_inode.mtime, parent_inode.ctime);
+        touch_dir(&mut parent_inode, mtime, -1, -1)?;
+        parent_inode.ctime = ctime;
+        let entry = Removal {
+            parent,
+            name,
+            victim,
+            cookie,
+            parent_inode,
+        };
+        for effect in domain_entry_effects(&entry) {
+            apply_kvs(w, &effect_kvs(&effect, crypto, casefold)?)?;
+        }
+    }
+    Ok(())
+}
+
 /// Decodes every protected row of `view` as far as that works without domain keys, and checks the
-/// references between them.
-fn check_rows<R: ReadTxn>(view: &R, crypto: Option<&DatasetCrypto>) -> Result<()> {
+/// references between them. Entries may name the directories in `gone`, which were erased.
+fn check_rows<R: ReadTxn>(
+    view: &R,
+    crypto: Option<&DatasetCrypto>,
+    gone: &BTreeSet<InodeId>,
+) -> Result<()> {
     let inode = |ino: InodeId| -> Result<Option<InodeRecord>> {
         let key = inode_key(ino);
         view.get(&key)?
@@ -271,7 +358,7 @@ fn check_rows<R: ReadTxn>(view: &R, crypto: Option<&DatasetCrypto>) -> Result<()
             .transpose()
     };
     let child_exists = |child: InodeId, file_type: FileType| -> Result<()> {
-        if inode(child)?.is_some_and(|i| i.file_type == file_type) {
+        if gone.contains(&child) || inode(child)?.is_some_and(|i| i.file_type == file_type) {
             Ok(())
         } else {
             Err(corrupt(format!(
@@ -368,7 +455,9 @@ pub(super) fn finish_restore<E: MetadataEngine>(
         restoring_id: None,
         ..global
     };
-    let mut w = engine.write()?;
+    // In one commit with the end of the restore, so it happens once and for all.
+    let mut w = CowTxn::new(engine.write()?, set);
+    remove_erased_entries(&mut w, crypto)?;
     w.put(&key, &seal_value(crypto, &key, done.encode().to_vec())?)?;
     // Usage follows the files that are back; whether to count, and the limits, stay as they are now
     // (`WP-2.5a` §9).
