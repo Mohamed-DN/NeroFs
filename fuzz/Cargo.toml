@@ -171,6 +171,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "quota_record"
+path = "fuzz_targets/quota_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "erase_record"
 path = "fuzz_targets/erase_record.rs"
 test = false

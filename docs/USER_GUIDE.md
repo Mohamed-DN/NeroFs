@@ -19,10 +19,10 @@ explains mounting, everyday use, security and troubleshooting for both.
 >   rpcbind; network zones with a deny-by-default gate; root squash; writes that are durable
 >   once acknowledged (see section 10); a clean shutdown on SIGTERM.
 > - **What does not:** file locking (no NLM/NSM, so clients mount with `nolock`), NFSv4, SMB, S3,
->   WebDAV, SFTP, quotas, snapshots, a management UI. Section 10 has the full list.
+>   WebDAV, SFTP, snapshots, a management UI. Section 10 has the full list.
 > - **In the code, but not reachable from the server yet:** encryption, object mode, the S3 remote
->   tier, garbage collection, ACLs, extended attributes and case-insensitive names. No configuration
->   key turns them on.
+>   tier, garbage collection, ACLs, extended attributes, case-insensitive names and quotas. No
+>   configuration key turns them on.
 
 ## Contents
 
@@ -421,8 +421,9 @@ sudo mount -t nfs -o vers=3,resvport nas.example:/proj /Volumes/nerofs
 - **The handle key file.** `<metadata_dir>/nfs-handle-keys` holds the key that signs file handles,
   so a client cannot invent a handle for a file it has not been given. It is created with mode
   600, must stay mode 600 and owned by the server user, and must not be a symlink; otherwise the
-  server refuses to start. Never copy or share it. **Back it up with the metadata directory:**
-  if it is lost, existing handles stop working and clients see stale handles until they remount.
+  server refuses to start. Never share it. If it is lost, the server makes a new one, existing
+  handles are refused and clients must remount. After going back to a backup that is intended: `nerofs-backup restore` leaves
+  the file out, because an old handle could reach a different file (`OPERATIONS.md`, section 7).
   To rotate, add a new line `<id 1-255> <64 hex digits>` at the top and keep the old lines until
   clients remount.
 - **Keep the server off untrusted networks.** Do not bind `0.0.0.0` on a machine with a public
@@ -443,13 +444,18 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
 - **NFSv3 over TCP only.** No NFSv2, NFSv4, UDP, Kerberos, NFS over TLS or the ACL side-band.
 - **`MKNOD` is refused** (no device, socket or FIFO nodes).
 - **Exports are whole directories.** A client mounts `/<export name>` only, not a sub-path.
-- **A full or failing disk stops the dataset until restart.** If the journal fails, writes answer
-  `NFS3ERR_ROFS` and reads keep working; if the data disk fails or fills up, reads fail too, and the
-  server may not start until there is space again. `df` shows the data disk, not the journal disk.
+- **A full disk refuses changes that need room.** When the journal, metadata or data disk has only
+  its reserve left (1/16 of the disk, at most 64 MiB), such changes answer `NFS3ERR_NOSPC`; reading
+  and removing files keep working. After the metadata disk was full, some long names and links may be
+  refused until the next restart. `df` shows the data disk, not the other two.
+- **A failing disk stops the dataset until restart.** If the journal fails, writes answer
+  `NFS3ERR_ROFS` and reads keep working; if the data disk fails, reads fail too. Another program that
+  takes the last space of a disk has the same effect.
 - **Write durability.** `UNSTABLE` writes are acknowledged before they reach the disk; `COMMIT`,
   `fsync` and synchronous writes make them durable. After a server restart clients resend writes
   they had not committed.
-- **No quotas or snapshots.** ACLs and extended attributes are not reachable over NFSv3.
+- **No snapshots, and no setting for quotas.** The file system layer can count and limit the space of
+  a dataset, a user or a group, but no configuration key turns that on yet. ACLs and extended attributes are not reachable over NFSv3.
 - **Hard links** need a metadata file system with hard link support.
 - **One process per dataset directory set;** no clustering, no remote tier.
 - **No format stability before the first release** ([upgrade policy](OPERATIONS.md#8-upgrade)).

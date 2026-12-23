@@ -258,6 +258,7 @@ impl ObjStack {
             CrashDir {
                 inner: self.dir.clone(),
                 cd: Arc::clone(&self.cd),
+                disk: None,
             },
             Arc::new(data),
             DATASET,

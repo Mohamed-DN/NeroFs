@@ -22,7 +22,6 @@ fuzz_target!(|data: &[u8]| {
             if let Ok(job) = EraseJob::decode(rest) {
                 assert_eq!(job.encode().expect("decoded job must re-encode"), rest);
                 let now = job.not_before_ns;
-                let _ = job.next_action(now, now, sel >= 128);
                 let _ = job.cancel(now);
                 let _ = job.seal(job.id, now, vec![job.root]);
                 let _ = job.keys_deleted(now);

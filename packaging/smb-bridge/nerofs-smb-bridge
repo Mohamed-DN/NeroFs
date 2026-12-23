@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# Installs and manages the NeroFS SMB bridge (docs/SMB_BRIDGE.md). Run as root on the NeroFS server.
+set -euo pipefail
+
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+conf=/etc/nerosmb
+base=/var/lib/nerosmb
+units=/etc/systemd/system
+mount_unit=var-lib-nerosmb-share.mount
+mark='NeroFS SMB bridge user'
+
+usage() {
+    cat >&2 <<'TEXT'
+usage: nerofs-smb-bridge install --allow NETWORK [--allow NETWORK]...
+       nerofs-smb-bridge start
+       nerofs-smb-bridge add-user NAME       creates a user, or gives it a new password
+       nerofs-smb-bridge remove-user NAME
+       nerofs-smb-bridge status
+       nerofs-smb-bridge uninstall           keeps the files in NeroFS
+
+NETWORK is the home network, for example 192.168.1.0/24. Every other address is refused.
+TEXT
+    exit 2
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+
+as_bridge() { setpriv --reuid=nerosmb --regid=nerosmb --clear-groups --no-new-privs "$@"; }
+
+# The accounts, in a directory that only root can read or write.
+passdb() { pdbedit --configfile="$conf/admin.conf" "$@"; }
+
+# Call accounts_readable first: a missing list looks like an empty one. A damaged list still does; removing
+# the Unix user, which remove-user also does, shuts the name out in that case too.
+has_account() { passdb --list 2>/dev/null | cut -d: -f1 | grep -qxF -- "$1"; }
+
+accounts_readable() {
+    # Without its configuration file pdbedit would quietly look at another list.
+    if [[ ! -r "$conf/admin.conf" || ! -s "$conf/private/passdb.tdb" ]] || ! passdb --list >/dev/null 2>&1; then
+        die "cannot read the accounts in $conf/private/passdb.tdb with $conf/admin.conf"
+    fi
+}
+
+in_group() { getent group nerosmb-users | cut -d: -f4 | tr , '\n' | grep -qxF -- "$1"; }
+
+check_name() {
+    [[ "$1" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "a name has 2 to 31 of a-z, 0-9 and -, and starts with a letter"
+    [[ "$1" != nerosmb && "$1" != root ]] || die "the name $1 is reserved"
+}
+
+is_ours() { [[ "$(getent passwd "$1" | cut -d: -f5)" == "$mark" ]]; }
+
+cmd_install() {
+    local allow=()
+    while (( $# > 0 )); do
+        [[ "$1" == --allow && $# -ge 2 ]] || usage
+        local net
+        net="$(python3 - "$2" <<'PY'
+import ipaddress
+import sys
+
+try:
+    net = ipaddress.ip_network(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+private = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10")]
+if not any(net.version == p.version and net.subnet_of(p) for p in private):
+    sys.exit(1)
+print(net.with_prefixlen)
+PY
+        )" || die "$2 is not a private network such as 192.168.1.0/24"
+        allow+=("$net")
+        shift 2
+    done
+    (( ${#allow[@]} > 0 )) || usage
+
+    local tool
+    for tool in smbd pdbedit mount.nfs setpriv nft python3; do
+        command -v "$tool" >/dev/null \
+            || die "$tool is missing; install: apt install --no-install-recommends samba samba-vfs-modules nfs-common nftables python3"
+    done
+    local module
+    for module in streams_depot fileid; do
+        [[ -n "$(find /usr/lib /usr/lib64 -path "*/samba/vfs/$module.so" -print -quit 2>/dev/null)" ]] \
+            || die "the Samba module $module is missing (package samba-vfs-modules)"
+    done
+    getent passwd nerofs >/dev/null || die "the user nerofs does not exist; install NeroFS first (docs/OPERATIONS.md)"
+    if systemctl is-active --quiet smbd.service; then
+        die "Samba already runs on this machine and both need port 445. If you do not use it: systemctl disable --now smbd nmbd"
+    fi
+
+    getent group nerosmb >/dev/null || groupadd --system nerosmb
+    getent passwd nerosmb >/dev/null || useradd --system --gid nerosmb --no-create-home \
+        --home-dir "$base" --shell /usr/sbin/nologin --comment 'NeroFS SMB bridge' nerosmb
+    getent group nerosmb-users >/dev/null || groupadd --system nerosmb-users
+    # Everything here belongs to root: Samba must not be able to swap a path that root uses later.
+    install -d -o root -g nerosmb -m 0750 "$base"
+    # The mount points stay read-only for everybody: without the mounts nothing can be stored here.
+    local dir
+    for dir in "$base/share" "$base/files"; do
+        mountpoint -q "$dir" || install -d -o root -g root -m 0555 "$dir"
+    done
+
+    install -d -m 0755 "$conf"
+    install -d -m 0700 "$conf/private"
+    install -m 0644 "$here/smb.conf" "$here/admin.conf" "$conf/"
+    if [[ ! -e "$conf/firewall.nft" ]]; then
+        install -m 0644 "$here/firewall.nft" "$conf/firewall.nft"
+    elif ! cmp -s "$here/firewall.nft" "$conf/firewall.nft"; then
+        echo "note: kept $conf/firewall.nft, which differs from $here/firewall.nft" >&2
+    fi
+    if [[ ! -e "$conf/share.conf" ]]; then
+        install -m 0644 "$here/share.conf" "$conf/share.conf"
+    elif ! cmp -s "$here/share.conf" "$conf/share.conf"; then
+        echo "note: kept $conf/share.conf, which differs from $here/share.conf" >&2
+    fi
+    printf '# Written by nerofs-smb-bridge install.\nhosts allow = 127.0.0.1 %s\nhosts deny = ALL\n' \
+        "${allow[*]}" > "$conf/allow.conf"
+    chmod 0644 "$conf/allow.conf"
+
+    install -m 0644 "$here/nerosmb.service" "$here/nerosmb-files.service" "$here/nerosmb-firewall.service" \
+        "$here/nerosmb-firewall-again.service" "$here/$mount_unit" "$units/"
+    install -d -m 0755 "$units/nerosmb.service.d"
+    {
+        echo '# Written by nerofs-smb-bridge install.'
+        echo '[Service]'
+        echo 'IPAddressDeny=any'
+        echo 'IPAddressAllow=localhost'
+        printf 'IPAddressAllow=%s\n' "${allow[@]}"
+    } > "$units/nerosmb.service.d/10-allow.conf"
+    chmod 0644 "$units/nerosmb.service.d/10-allow.conf"
+    # The directories in /run exist only while the service runs.
+    as_bridge testparm --option='state directory=/tmp' --option='cache directory=/tmp' \
+        -s "$conf/smb.conf" >/dev/null 2>&1 || die "Samba refuses $conf/smb.conf; run testparm -s $conf/smb.conf"
+    nft --check --file "$conf/firewall.nft" || die "nft refuses $conf/firewall.nft"
+    # Creates the empty list of accounts, which the service needs to start.
+    passdb --list >/dev/null 2>&1 || die "cannot create $conf/private/passdb.tdb"
+    systemctl daemon-reload
+
+    local uid gid
+    uid="$(id -u nerosmb)" gid="$(id -g nerosmb)"
+    cat <<TEXT
+Installed, not started. Now add this to /etc/nerofs/nerofs.toml (docs/SMB_BRIDGE.md, step 3):
+
+[[zone]]
+name = "bridge"
+trusted = true
+cidrs = ["127.0.0.1/32"]
+
+[[listener]]
+name = "nfs-bridge"
+protocol = "nfs"
+address = "127.0.0.1"
+port = 2049
+zones = ["bridge"]
+
+[[dataset]]
+name = "phone"
+journal_dir = "/var/lib/nerofs/journal/phone"
+metadata_dir = "/var/lib/nerofs/metadata/phone"
+data_dir = "/var/lib/nerofs/data/phone"
+root_uid = $uid
+root_gid = $gid
+root_mode = "0700"
+
+[[export]]
+name = "bridge"
+dataset = "phone"
+zones = ["bridge"]
+all_squash = true
+anon_uid = $uid
+anon_gid = $gid
+
+Then: systemctl restart nerofs && nerofs-smb-bridge start && nerofs-smb-bridge add-user NAME
+TEXT
+}
+
+cmd_start() {
+    systemctl enable --quiet nerosmb.service nerosmb-firewall-again.service
+    # Also stops and mounts again whatever needs the rules, so that every changed file is used.
+    systemctl restart nerosmb-firewall.service || die "no firewall rules; see: journalctl -u nerosmb-firewall -n 30"
+    systemctl start "$mount_unit" || die "NeroFS is not mounted; see: journalctl -u nerofs -u $mount_unit -n 30"
+    local owner
+    owner="$(as_bridge stat -c %U "$base/share")"
+    [[ "$owner" == nerosmb ]] || die "the exported directory belongs to $owner, it must belong to nerosmb (docs/SMB_BRIDGE.md, step 3)"
+    if [[ ! -e "$base/share/files" && ! -L "$base/share/files" ]]; then
+        as_bridge mkdir -m 0700 "$base/share/files" || die "the shared folder cannot be created"
+        echo "Created the empty folder \"files\" in the dataset: it is what clients see."
+    fi
+    systemctl restart nerosmb.service || die "it did not start; see: journalctl -u nerosmb -u nerosmb-files -n 30"
+    echo "The bridge is running."
+}
+
+cmd_add_user() {
+    check_name "$1"
+    [[ -d "$conf/private" ]] || die "run install first"
+    if ! getent passwd "$1" >/dev/null; then
+        useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin \
+            --comment "$mark" "$1"
+    elif ! is_ours "$1"; then
+        die "$1 is already a user of this machine; choose another name"
+    fi
+    usermod --append --groups nerosmb-users "$1"
+    # 20 characters out of 31, about 99 bits, without 0/o and 1/l/i, in groups that are easy to type.
+    local password
+    password="$(python3 -c 'import secrets; print("-".join("".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(4)) for _ in range(5)))')"
+    printf '%s\n%s\n' "$password" "$password" \
+        | passdb --password-from-stdin --create --user="$1" >/dev/null
+    has_account "$1" || die "the account was not created"
+    systemctl try-restart nerosmb.service
+    echo "User:     $1"
+    echo "Password: $password"
+    echo "It is shown only now. Type it on the phone, which can keep it."
+}
+
+cmd_remove_user() {
+    check_name "$1"
+    accounts_readable
+    getent passwd "$1" >/dev/null || has_account "$1" || die "there is no user $1"
+    # Each step may find its work already done. What counts is checked at the end.
+    ! has_account "$1" || passdb --delete --user="$1" || true
+    ! in_group "$1" || gpasswd --delete "$1" nerosmb-users >/dev/null || true
+    ! is_ours "$1" || userdel "$1" || true
+    # Ends the sessions that the user still has.
+    systemctl try-restart nerosmb.service || systemctl stop nerosmb.service
+    accounts_readable
+    if has_account "$1" || in_group "$1"; then
+        die "$1 STILL HAS ACCESS; stop the bridge: systemctl stop nerosmb"
+    fi
+    echo "Removed $1. Its files stay in the share."
+}
+
+# Who is connected. smbstatus insists on user id 0, but this Samba answers only nerosmb. So it runs in a user
+# namespace where nerosmb is called 0: outside, it has the rights of nerosmb, and it gets no capability. Root
+# prepares the namespace, because Ubuntu does not let other users make one.
+sessions() {
+    python3 - "$conf/smb.conf" <<'PY'
+import os, pwd, sys
+user = pwd.getpwnam("nerosmb")
+made_r, made_w = os.pipe()
+mapped_r, mapped_w = os.pipe()
+child = os.fork()
+if child == 0:
+    try:
+        os.close(mapped_w)
+        os.setsid()
+        os.chdir("/")
+        os.setgroups([])
+        os.unshare(os.CLONE_NEWUSER)
+        os.write(made_w, b"1")
+        if os.read(mapped_r, 1) != b"1":
+            os._exit(1)
+        os.setresgid(0, 0, 0)
+        os.setresuid(0, 0, 0)
+        os.execvp("setpriv", ["setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
+                              "smbstatus", "--configfile=" + sys.argv[1], "--processes"])
+    except Exception as error:
+        print(error, file=sys.stderr)
+    os._exit(1)
+os.close(made_w)
+if os.read(made_r, 1) == b"1":
+    for name, number in (("uid_map", user.pw_uid), ("gid_map", user.pw_gid)):
+        with open(f"/proc/{child}/{name}", "w") as f:
+            f.write(f"0 {number} 1")
+    os.write(mapped_w, b"1")
+os.close(mapped_w)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) != 0)
+PY
+}
+
+cmd_status() {
+    systemctl --no-pager --lines=0 status nerofs.service "$mount_unit" nerosmb-files.service nerosmb.service || true
+    echo; echo "Users:"
+    passdb --list | cut -d: -f1 | sed 's/^/  /'
+    echo; echo "Open sessions:"
+    # cat -v: a taken-over Samba could put control codes for the terminal into the list.
+    sessions 2>&1 | cat -v || echo "  cannot be listed; is nerosmb running?"
+}
+
+cmd_uninstall() {
+    systemctl disable --now --quiet nerosmb.service nerosmb-firewall-again.service || true
+    systemctl stop nerosmb-files.service "$mount_unit" || true
+    ! mountpoint -q "$base/files" || die "$base/files is still mounted; nothing was removed"
+    ! mountpoint -q "$base/share" || die "$base/share is still mounted; nothing was removed"
+    systemctl stop nerosmb-firewall.service || true
+    local user
+    for user in $(getent group nerosmb-users | cut -d: -f4 | tr , ' '); do
+        ! is_ours "$user" || userdel "$user"
+    done
+    # Only files that install wrote, by full name. The mount point and the share are not touched.
+    rm -f -- "${units:?}/nerosmb.service.d/10-allow.conf" "${units:?}/nerosmb.service" "${units:?}/nerosmb-files.service" \
+        "${units:?}/nerosmb-firewall.service" "${units:?}/nerosmb-firewall-again.service" "${units:?}/${mount_unit:?}" "${conf:?}/smb.conf" \
+        "${conf:?}/admin.conf" "${conf:?}/allow.conf" "${conf:?}/firewall.nft" \
+        "${conf:?}/private/passdb.tdb" "${conf:?}/private/secrets.tdb"
+    systemctl daemon-reload
+    cat <<TEXT
+Removed. The files are still in NeroFS. $conf/share.conf and the user nerosmb, who owns the files, were kept.
+NeroFS still offers the export to this machine. To end that, delete the zone, listener and export
+called "bridge" from /etc/nerofs/nerofs.toml and restart nerofs.
+TEXT
+}
+
+[[ $# -ge 1 ]] || usage
+command="$1"
+shift
+[[ "$(id -u)" == 0 ]] || die "run it as root"
+case "$command" in
+    install) cmd_install "$@" ;;
+    start) [[ $# == 0 ]] || usage; cmd_start ;;
+    add-user) [[ $# == 1 ]] || usage; cmd_add_user "$1" ;;
+    remove-user) [[ $# == 1 ]] || usage; cmd_remove_user "$1" ;;
+    status) [[ $# == 0 ]] || usage; cmd_status ;;
+    uninstall) [[ $# == 0 ]] || usage; cmd_uninstall ;;
+    *) usage ;;
+esac

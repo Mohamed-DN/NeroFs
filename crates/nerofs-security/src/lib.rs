@@ -32,7 +32,7 @@ pub use fabric::{
 pub use gate::{
     Admission, DENY_LOG_BURST, DENY_LOG_PER_SECOND, DenyReason, ListenerBinding, NetworkGate,
 };
-pub use held_store::HeldKeyStore;
+pub use held_store::{HeldKeyStore, SaveCopy};
 pub use keyholder::{
     DestroyReceipt, KeyHolder, KeyHolderCaps, LocalSealedKeyHolder, MemoryKeyHolder, OpenBaoConfig,
     OpenBaoTransitKeyHolder, OpenBaoTransport,

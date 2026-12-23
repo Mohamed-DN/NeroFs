@@ -93,19 +93,37 @@ impl ObjStack {
         checkpoint_bytes: u64,
         cap_bytes: u64,
     ) -> Result<ObjVfs, nerofs_core::Error> {
-        let tier = LocalTier::open(self.pack_backend.clone(), DATASET, cap_bytes, 64 << 10)?;
-        let data = Arc::new(ObjectData::new(
-            tier,
-            DATASET,
-            crypto.clone(),
-            self.policy,
-            1 << 30,
-        ));
         let opts = VfsOptions {
             crypto,
             checkpoint_bytes,
             ..manual_options()
         };
+        self.open_with_options(cap_bytes, opts)
+    }
+
+    /// Without space admission, so that a full tier is met by the applier.
+    fn open_unadmitted(&self) -> Result<ObjVfs, nerofs_core::Error> {
+        let opts = VfsOptions {
+            checkpoint_bytes: u64::MAX,
+            space_admission: false,
+            ..manual_options()
+        };
+        self.open_with_options(self.cap_bytes, opts)
+    }
+
+    pub(super) fn open_with_options(
+        &self,
+        cap_bytes: u64,
+        opts: VfsOptions,
+    ) -> Result<ObjVfs, nerofs_core::Error> {
+        let tier = LocalTier::open(self.pack_backend.clone(), DATASET, cap_bytes, 64 << 10)?;
+        let data = Arc::new(ObjectData::new(
+            tier,
+            DATASET,
+            opts.crypto.clone(),
+            self.policy,
+            1 << 30,
+        ));
         Vfs::open(
             Arc::clone(&self.engine),
             self.dir.clone(),
@@ -514,34 +532,148 @@ fn object_tk1_corruption_injection_smoke() {
     let _ = Manifest::decode;
 }
 
+/// OQ-5: the limit of the tier is checked before a write is acknowledged and never afterwards, so
+/// acknowledged data always fits and an overfull tier opens again.
 #[test]
-fn object_local_tier_capacity_backpressure_nospace() {
-    let s = ObjStack::new(2048, ChunkPolicy::TestSmallFastCdc);
+fn object_full_tier_refuses_writes_but_keeps_what_was_acknowledged() {
+    let s = ObjStack::new(8 << 10, ChunkPolicy::TestSmallFastCdc);
     let v = s.open(None, u64::MAX).unwrap();
     let f = v.create(&root(), ROOT, b"cap.bin", 0o644).unwrap().ino;
     v.write(&root(), f, 0, &[0x41; 1024], Durability::LocalDurable)
         .unwrap();
-    v.apply_pending().unwrap();
+    let refused = v.write(&root(), f, 1024, &[0x42; 8192], Durability::LocalDurable);
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::NoSpace);
     v.checkpoint().unwrap();
+    v.close().unwrap();
 
-    // Writing another 4 KiB exceeds the 2 KiB local tier budget -> applier refuses with NoSpace (never dropped).
-    v.write(&root(), f, 1024, &[0x42; 4096], Durability::LocalDurable)
+    // Without admission the write is acknowledged, so it is applied and carved over the limit.
+    let v = s.open_unadmitted().unwrap();
+    v.write(&root(), f, 1024, &[0x42; 8192], Durability::LocalDurable)
         .unwrap();
-    let err = v.apply_pending().unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::NoSpace);
+    v.checkpoint().unwrap();
+    assert!(v.failures().is_empty());
+    v.write(&root(), f, 9216, &[0x43; 8192], Durability::LocalDurable)
+        .unwrap();
     drop(v);
 
-    // Reopening with the same 2 KiB cap refuses recovery with NoSpace (never drops the journaled write).
-    assert_eq!(
-        s.open(None, u64::MAX).unwrap_err().kind(),
-        ErrorKind::NoSpace
-    );
+    // The same limit: replay, carve and open succeed, writes are refused, removing works.
+    let v = s.open(None, u64::MAX).unwrap();
+    assert_eq!(v.read(&root(), f, 0, 1024).unwrap(), [0x41; 1024]);
+    assert_eq!(v.read(&root(), f, 1024, 8192).unwrap(), [0x42; 8192]);
+    assert_eq!(v.read(&root(), f, 9216, 8192).unwrap(), [0x43; 8192]);
+    let refused = v.write(&root(), f, 0, b"x", Durability::Volatile);
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::NoSpace);
+    assert!(v.failures().is_empty());
+    v.unlink(&root(), ROOT, b"cap.bin").unwrap();
+    v.checkpoint().unwrap();
+    v.close().unwrap();
+}
 
-    // Reopening with sufficient capacity replays cleanly and preserves both committed and journaled bytes.
-    let v2 = s.open_with_cap(None, u64::MAX, 16 << 10).unwrap();
-    assert_eq!(v2.read(&root(), f, 0, 1024).unwrap(), vec![0x41; 1024]);
-    assert_eq!(v2.read(&root(), f, 1024, 4096).unwrap(), vec![0x42; 4096]);
-    v2.close().unwrap();
+/// Many small acknowledged edits of one large chunk are merged before they are carved: they neither
+/// fill the tier nor are they refused early, and the dataset opens again.
+#[test]
+fn many_small_edits_of_a_chunk_do_not_fill_the_tier() {
+    for policy in [ChunkPolicy::DefaultFastCdc, ChunkPolicy::TestSmallFastCdc] {
+        let s = ObjStack::new(16 << 20, policy);
+        let v = s.open(Some(make_crypto(0x51)), u64::MAX).unwrap();
+        let f = v.create(&root(), ROOT, b"big", 0o644).unwrap().ino;
+        let mut want: Vec<u8> = (0..1u32 << 20).map(|i| (i * 7 + i / 251) as u8).collect();
+        v.write(&root(), f, 0, &want, Durability::LocalDurable)
+            .unwrap();
+        v.sync().unwrap();
+        v.checkpoint().unwrap();
+        for i in 0..1000usize {
+            let at = i * 256;
+            v.write(
+                &root(),
+                f,
+                at as u64,
+                &[i as u8; 16],
+                Durability::LocalDurable,
+            )
+            .unwrap_or_else(|e| panic!("edit {i}: {e}"));
+            want[at..at + 16].fill(i as u8);
+        }
+        v.checkpoint().unwrap();
+        let used = {
+            let s = v.statfs().unwrap();
+            s.total_bytes - s.free_bytes
+        };
+        assert!(used < 5 << 20, "{used} bytes for two copies of 1 MiB");
+        // Go on, with a checkpoint each time, until superseded chunks do fill the tier.
+        let mut refused = false;
+        for (i, byte) in want.iter_mut().enumerate().take(400) {
+            match v.write(&root(), f, i as u64, &[9], Durability::LocalDurable) {
+                Ok(_) => *byte = 9,
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::NoSpace);
+                    refused = true;
+                    break;
+                }
+            }
+            v.checkpoint().unwrap();
+        }
+        assert!(refused);
+        assert!(v.failures().is_empty());
+        drop(v);
+        let v = s.open(Some(make_crypto(0x51)), u64::MAX).unwrap();
+        assert_eq!(v.read(&root(), f, 0, 1 << 20).unwrap(), want);
+        v.close().unwrap();
+    }
+}
+
+/// Merged writes leave the same bytes as writes applied one by one, among truncates and holes.
+#[test]
+fn merged_writes_equal_the_writes_in_order() {
+    use nerofs_core::rand::Rng;
+    for seed in 0..60u64 {
+        let mut rng = SeededRng::new(0x3e6e + seed);
+        let s = ObjStack::new(256 << 20, ChunkPolicy::TestSmallFastCdc);
+        let crypto = seed.is_multiple_of(2).then(|| make_crypto(seed));
+        let mut v = s.open(crypto.clone(), u64::MAX).unwrap();
+        let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+        let mut want: Vec<u8> = Vec::new();
+        for round in 0..4 {
+            for _ in 0..40 {
+                let r = rng.next_u64().unwrap();
+                let at = (r >> 8) as usize % 300_000;
+                let len = 1 + (r >> 32) as usize % [40, 5_000, 60_000][(r >> 60) as usize % 3];
+                match r % 16 {
+                    0 => {
+                        let set = SetAttr {
+                            size: Some(at as u64),
+                            ..SetAttr::default()
+                        };
+                        v.setattr(&root(), f, set).unwrap();
+                        want.resize(at, 0);
+                    }
+                    1 => {
+                        v.punch_hole(&root(), f, at as u64, len as u64).unwrap();
+                        let end = (at + len).min(want.len());
+                        if at < end {
+                            want[at..end].fill(0);
+                        }
+                    }
+                    _ => {
+                        let data = vec![(r >> 40) as u8 | 1; len];
+                        v.write(&root(), f, at as u64, &data, Durability::LocalDurable)
+                            .unwrap();
+                        want.resize(want.len().max(at + len), 0);
+                        want[at..at + len].copy_from_slice(&data);
+                    }
+                }
+            }
+            v.sync().unwrap();
+            if round % 2 == 0 {
+                v.checkpoint().unwrap();
+            } else {
+                drop(v);
+                v = s.open(crypto.clone(), u64::MAX).unwrap();
+            }
+            assert_eq!(v.read(&root(), f, 0, 1 << 20).unwrap(), want, "seed {seed}");
+        }
+        v.close().unwrap();
+    }
 }
 
 #[test]

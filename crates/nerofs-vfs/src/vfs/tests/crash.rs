@@ -22,6 +22,7 @@ use nerofs_core::durability::Durability;
 use nerofs_core::format::FormatStamp;
 use nerofs_core::id::{DomainId, InodeId, Lsn};
 use nerofs_core::rand::{Rng, SeededRng};
+use nerofs_core::space::HostRoom;
 use nerofs_core::time::ManualClock;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::{JournalDir, JournalFile, SyncHandle};
@@ -39,11 +40,12 @@ use crate::model::{self, Call, Model, Op, Outcome};
 use crate::vfs::{Vfs, VfsOptions};
 
 /// Which component an I/O call belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Io {
     Journal,
     Engine,
     Data,
+    Keys,
     /// Local pack files of the object data plane (`object_crash`).
     Pack,
     /// Mutating requests to the remote object store (`object_crash`).
@@ -57,6 +59,7 @@ struct CdState {
     fired: bool,
     /// Name of the call that fired.
     fired_at: Option<&'static str>,
+    fired_io: Option<Io>,
     calls: u64,
 }
 
@@ -73,7 +76,7 @@ fn crashed() -> Error {
 }
 
 impl Countdown {
-    fn tick(&self, io: Io) -> Result<()> {
+    pub(super) fn tick(&self, io: Io) -> Result<()> {
         self.tick_as(io, "")
     }
 
@@ -92,6 +95,7 @@ impl Countdown {
             if *n == 0 {
                 s.fired = true;
                 s.fired_at = Some(what);
+                s.fired_io = Some(io);
                 s.left = None;
                 return Err(crashed());
             }
@@ -106,6 +110,7 @@ impl Countdown {
         s.only = only;
         s.fired = false;
         s.fired_at = None;
+        s.fired_io = None;
     }
 
     pub(crate) fn disarm(&self) {
@@ -125,6 +130,11 @@ impl Countdown {
         self.state.lock().unwrap().fired_at
     }
 
+    /// The kind of the call that fired, if one did since `arm`.
+    pub(super) fn fired_io(&self) -> Option<Io> {
+        self.state.lock().unwrap().fired_io
+    }
+
     pub(crate) fn calls(&self) -> u64 {
         self.state.lock().unwrap().calls
     }
@@ -135,6 +145,17 @@ impl Countdown {
 pub(crate) struct CrashDir {
     pub(crate) inner: SimDir,
     pub(crate) cd: Arc<Countdown>,
+    pub(crate) disk: Option<(u64, SimData)>,
+}
+
+impl CrashDir {
+    pub(super) fn new(inner: SimDir, cd: Arc<Countdown>) -> Self {
+        Self {
+            inner,
+            cd,
+            disk: None,
+        }
+    }
 }
 
 pub(crate) struct CrashFile {
@@ -189,6 +210,12 @@ impl JournalFile for CrashFile {
 impl JournalDir for CrashDir {
     type File = CrashFile;
 
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        let disk = self.disk.as_ref();
+        disk.map(|(size, data)| one_disk(*size, &self.inner, data))
+            .transpose()
+    }
+
     fn list(&self) -> Result<Vec<String>> {
         self.inner.list()
     }
@@ -227,6 +254,17 @@ pub(crate) struct CrashEngine {
     pub(crate) fail_next_commit: AtomicBool,
     /// One-shot panic inside the next commit (R-1.5-23 injection).
     pub(crate) panic_next_commit: AtomicBool,
+}
+
+impl CrashEngine {
+    pub(super) fn new(inner: MemEngine, cd: Arc<Countdown>) -> Self {
+        Self {
+            inner,
+            cd,
+            fail_next_commit: AtomicBool::new(false),
+            panic_next_commit: AtomicBool::new(false),
+        }
+    }
 }
 
 pub(crate) struct CrashWrite<'a> {
@@ -300,9 +338,16 @@ pub(crate) struct CrashData {
     cd: Arc<Countdown>,
     /// A lower limit than `SimData`'s, to model a host that takes less than before.
     limit: Option<u64>,
+    disk: Option<(u64, SimDir)>,
 }
 
 impl DataStore for CrashData {
+    fn host_room(&self) -> Result<Option<HostRoom>> {
+        let disk = self.disk.as_ref();
+        disk.map(|(size, dir)| one_disk(*size, dir, &self.inner))
+            .transpose()
+    }
+
     fn max_file_size(&self) -> u64 {
         self.limit.unwrap_or_else(|| self.inner.max_file_size())
     }
@@ -359,9 +404,38 @@ pub(crate) struct Stack {
     pub(crate) engine: Arc<CrashEngine>,
     pub(crate) cd: Arc<Countdown>,
     pub(crate) clock: Arc<ManualClock>,
+    /// Journal and data are on one host file system of this size.
+    pub(crate) disk: Option<u64>,
+}
+
+/// Room on the one file system of `size` bytes that holds both stores; an overrun is a failure of
+/// space admission.
+fn one_disk(size: u64, dir: &SimDir, data: &SimData) -> Result<HostRoom> {
+    let mut used = {
+        let s = data.space()?;
+        s.total_bytes - s.free_bytes
+    };
+    for name in dir.list()? {
+        used += dir.open(&name)?.len()?;
+    }
+    let avail_bytes = size
+        .checked_sub(used)
+        .unwrap_or_else(|| panic!("{used} bytes on a disk of {size}"));
+    Ok(HostRoom {
+        total_bytes: size,
+        avail_bytes,
+        block_bytes: 1,
+        total_files: u64::MAX,
+        avail_files: u64::MAX,
+        device: 1,
+    })
 }
 
 impl Stack {
+    pub(crate) fn room(&self) -> HostRoom {
+        one_disk(self.disk.unwrap(), &self.dir, &self.data).unwrap()
+    }
+
     pub(crate) fn new() -> Self {
         let cd = Arc::new(Countdown::default());
         Self {
@@ -375,6 +449,7 @@ impl Stack {
             }),
             cd,
             clock: clock(),
+            disk: None,
         }
     }
 
@@ -389,10 +464,12 @@ impl Stack {
             CrashDir {
                 inner: self.dir.clone(),
                 cd: Arc::clone(&self.cd),
+                disk: self.disk.map(|size| (size, self.data.clone())),
             },
             Arc::new(CrashData {
                 inner: self.data.clone(),
                 limit,
+                disk: self.disk.map(|size| (size, self.dir.clone())),
                 cd: Arc::clone(&self.cd),
             }),
             super::DATASET,
@@ -999,7 +1076,7 @@ pub(crate) fn reopen(s: &mut Stack, rng: &mut SeededRng, options: VfsOptions, ag
     s.open(options).expect("recovery after a crash")
 }
 
-fn sweep_options() -> VfsOptions {
+pub(super) fn sweep_options() -> VfsOptions {
     VfsOptions {
         checkpoint_bytes: 3000,
         ..manual_options()
@@ -1009,9 +1086,22 @@ fn sweep_options() -> VfsOptions {
 /// One point of the sweep: a dry run counts the I/O calls of the workload, the real run crashes
 /// before a random one of them (or after the end).
 pub(super) fn sweep_point_with_options(seed: u64, mix: &Mix, options: VfsOptions) {
+    sweep_point_with(seed, mix, options, |_| (), |_, _| ());
+}
+
+/// As above, with `setup` on the new dataset and `check` on the recovered one, before and after
+/// [`check_recovered`] uses it.
+pub(super) fn sweep_point_with(
+    seed: u64,
+    mix: &Mix,
+    options: VfsOptions,
+    setup: fn(&TVfs),
+    check: fn(&TVfs, &str),
+) -> Option<&'static str> {
     let total = {
         let s = Stack::new();
         let v = s.open(options.clone()).unwrap();
+        setup(&v);
         let start = s.cd.calls();
         let mut m = Model::new(&*s.clock);
         let mut t = Trace::new(&v, &m);
@@ -1023,6 +1113,7 @@ pub(super) fn sweep_point_with_options(seed: u64, mix: &Mix, options: VfsOptions
     let point = 1 + below(&mut pick, total + 1);
     let mut s = Stack::new();
     let v = s.open(options.clone()).unwrap();
+    setup(&v);
     let mut m = Model::new(&*s.clock);
     let mut t = Trace::new(&v, &m);
     s.cd.arm(point, None);
@@ -1034,12 +1125,11 @@ pub(super) fn sweep_point_with_options(seed: u64, mix: &Mix, options: VfsOptions
     s.crash(power, &mut pick);
     let again = below(&mut pick, 4) == 0;
     let v = reopen(&mut s, &mut pick, options, again);
-    check_recovered(
-        &s,
-        &v,
-        &t,
-        &format!("seed {seed} point {point}/{total} power {power} again {again}"),
-    );
+    let ctx = format!("seed {seed} point {point}/{total} power {power} again {again}");
+    check(&v, &ctx);
+    check_recovered(&s, &v, &t, &ctx);
+    check(&v, &ctx);
+    t.fired
 }
 
 fn sweep_point(seed: u64, mix: &Mix) {

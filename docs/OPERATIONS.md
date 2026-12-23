@@ -193,11 +193,19 @@ Paths below `/home` do not work: the service cannot see them.
 
 ### 5.3 Watch the free space
 
-There are no quotas yet, and any client that may write can fill a disk. When the data disk is full,
-the dataset stops serving, reads included, and the server may not start again until there is room:
-you cannot delete files through NFS to get out of it. Enlarge the file system, or free space that is
-not NeroFS's. Alert on free space for all three directories; `df` on a client shows the data disk
-only.
+Quotas cannot be set from the server yet, and any client that may write can fill a disk. NeroFS keeps
+a reserve on each file system it uses: 1/16 of its size, at most 64 MiB, and 1/16 of its inodes, at
+most 1,024. When only the reserve is left, changes that need room fail with "no space"; reading and
+removing files through NFS keep working and make room again.
+
+Other programs do not respect that reserve. If one takes the last space, the dataset can stop as with
+a failed disk, and may not start until there is room; free space that is not NeroFS's, or enlarge the
+file system. Give NeroFS file systems of its own, and alert on the free space of all three
+directories: `df` on a client shows the data disk only.
+
+A start may take minutes when the metadata file system is nearly full and much of `metadata.redb` is
+unused: the file is compacted first. The log says when that starts (`compacting the metadata file`),
+when it ends, and the sizes. It is safe to interrupt.
 
 ### 5.4 Port 111
 
@@ -238,7 +246,8 @@ The server stops rather than guess when a dataset is damaged, incomplete or on t
 `journalctl -u nerofs -n 20` shows the reason. Then:
 
 1. Stop the service, or systemd keeps trying again: `sudo systemctl stop nerofs`.
-2. **Do not delete or move single files** in the journal, metadata or data directories. They belong together.
+2. **Do not delete or move single files** in the journal, metadata or data directories. They belong together (the only
+   exception is `nfs-handle-keys`, section 7).
 3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
    not, mount it and start the service.
 4. If the disks are fine, move the journal, metadata and data directories of the dataset away **together** and
@@ -294,7 +303,7 @@ could be somewhere it does not look.
 
 ## 7. Restore
 
-Restoring fills **missing or empty** directories. The tool never overwrites a dataset, so move the
+**Unmount the share on every client first.** Restoring fills **missing or empty** directories. The tool never overwrites a dataset, so move the
 old one away first and delete it only when you are happy with the result:
 
 ```sh
@@ -311,8 +320,14 @@ On a new machine, install the package first and copy `nerofs.toml` from the back
 backup; the directories may be elsewhere. `--dataset NAME` restores one dataset, and `--owner USER`
 is for a server that does not run as `nerofs`.
 
-Everything written after the backup is gone. Unmount and mount the share again on the clients, so
-they do not keep showing newer files from their cache.
+Everything written after the backup is gone. Clients must mount the share again: `nerofs-backup restore` leaves
+out the file `nfs-handle-keys`, so the server refuses every file handle from before the restore, and a client that stayed
+mounted gets errors until it mounts again. This matters because file numbers given out after the backup are given
+out again, and an old handle could reach a different file. If you go back in time **without** this tool, do that step yourself:
+
+- A copy of the directories: delete `nfs-handle-keys` in the metadata directory of each dataset before you start the server.
+- A snapshot of a virtual machine: disconnect its network before you go back, because the server may already run with the
+  old keys. Then stop the service, delete the file for each dataset, start the service, and connect the network again.
 
 ## 8. Upgrade
 
