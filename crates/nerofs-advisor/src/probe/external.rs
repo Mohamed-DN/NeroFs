@@ -210,6 +210,10 @@ impl Probe for FioProbe {
                 continue;
             }
             for (job, rw, bs) in FIO_JOBS {
+                // fio's own names for its files. It removes them itself, unless it is killed.
+                for number in 0..FIO_NUMJOBS {
+                    dir.expect_file(&format!("{job}.{number}.0"))?;
+                }
                 let mut cmd = Command::new(&fio);
                 cmd.arg(format!("--name={job}"))
                     .arg(format!("--directory={}", dir.path().display()))

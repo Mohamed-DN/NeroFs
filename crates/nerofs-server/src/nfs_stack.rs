@@ -133,10 +133,12 @@ impl NfsStack {
     /// No dataset opens, two datasets share a directory, or an export names a dataset that is not
     /// configured. The datasets already opened are closed again.
     pub fn open(config: &Config) -> Result<Self> {
-        let backend: Arc<dyn IoBackend> =
-            Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
         let max_dirty_files = dirty_files_per_dataset(config);
         let (datasets, mut failed) = open_each(config, |cfg| {
+            // A pool of its own (4 threads): on a shared one, four calls stuck on a disk that hangs
+            // would stop every dataset. 64 datasets have 256 such threads.
+            let backend: Arc<dyn IoBackend> =
+                Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
             OpenDataset::open(cfg, &backend, max_dirty_files)
         })?;
         for f in &failed {
@@ -181,9 +183,9 @@ impl NfsStack {
                 Err(e) => return Err((e, datasets)),
             };
         let ports = Arc::new(PortTable::new());
-        // One gate for the process: MOUNT and NFS share the 64 permits (R-MB2-10), and each
-        // connection takes its share of them (R-MB2-26 L-5).
-        let gate = BlockingGate::default();
+        // MOUNT and NFS share the permits of each dataset (R-MB2-10), and each connection takes its
+        // share of them (R-MB2-26 L-5).
+        let gate = BlockingGate::for_datasets(datasets.len());
         // The write verifier changes on every start (PC-72): a random nonce per process.
         let boot_nonce = match OsRng.next_u64() {
             Ok(n) => n,

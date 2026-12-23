@@ -367,6 +367,7 @@ fn opts() -> ConnOptions {
         write_timeout: Duration::from_millis(300),
         post_auth_idle: Duration::from_millis(300),
         pre_auth_budget: Arc::new(PreAuthBudget::default()),
+        ..ConnOptions::default()
     }
 }
 
@@ -1683,4 +1684,259 @@ async fn the_commit_verifier_follows_the_boot_nonce_the_epoch_and_a_failed_sync(
     assert_eq!(commit_verifier(&reply), (30, None));
     // 4 (status) + wcc_data (pre FALSE = 4 + post_op_attr = 4 + 84).
     assert_eq!(reply.len(), 4 + 4 + 4 + 84);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A dataset whose disk hangs does not stop the others.
+// ---------------------------------------------------------------------------------------------
+
+/// A dataset on a disk that does not answer until `release` is set.
+struct Hung {
+    inner: FakeDataset,
+    entered: AtomicUsize,
+    release: Arc<AtomicBool>,
+}
+
+macro_rules! forward {
+    ($($name:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => {
+        $(fn $name(&self, $($a: $t),*) -> $r { self.inner.$name($($a),*) })*
+    };
+}
+
+impl Dataset for Hung {
+    fn id(&self) -> DatasetId {
+        DatasetId::from_bytes([0xaa; 16])
+    }
+    fn getattr(&self, ino: InodeId) -> Result<Attr> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        while !self.release.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.inner.getattr(ino)
+    }
+    forward! {
+        resolve(c: &[String]) -> Result<Resolved>;
+        epoch() -> u64;
+        lookup(p: &Principal, d: InodeId, n: &[u8]) -> Result<Attr>;
+        access(p: &Principal, i: InodeId, m: AccessMask) -> Result<AccessMask>;
+        create(p: &Principal, d: InodeId, n: &[u8], m: u32) -> Result<Attr>;
+        create_exclusive(p: &Principal, d: InodeId, n: &[u8], m: u32, v: [u8; 8]) -> Result<(Attr, bool)>;
+        mkdir(p: &Principal, d: InodeId, n: &[u8], m: u32) -> Result<Attr>;
+        symlink(p: &Principal, d: InodeId, n: &[u8], t: &[u8]) -> Result<Attr>;
+        readlink(i: InodeId) -> Result<Vec<u8>>;
+        link(p: &Principal, i: InodeId, d: InodeId, n: &[u8]) -> Result<Attr>;
+        read(p: &Principal, i: InodeId, o: u64, l: u32, f: AccessFlags) -> Result<Vec<u8>>;
+        write(p: &Principal, i: InodeId, o: u64, b: &[u8], c: Durability, f: AccessFlags) -> Result<WriteReply>;
+        setattr(p: &Principal, i: InodeId, s: SetAttr, f: AccessFlags) -> Result<Attr>;
+        unlink(p: &Principal, d: InodeId, n: &[u8]) -> Result<()>;
+        rmdir(p: &Principal, d: InodeId, n: &[u8]) -> Result<()>;
+        rename(p: &Principal, a: InodeId, b: &[u8], c: InodeId, d: &[u8]) -> Result<()>;
+        readdir(p: &Principal, d: InodeId, c: u64, v: u64, l: u32) -> Result<DirPage>;
+        statfs() -> Result<StatFs>;
+        pathconf() -> PathConf;
+        limits() -> Limits;
+        sync() -> Result<()>;
+    }
+}
+
+/// Three exports, `healthy`, `hung0` and `hung1`, each of its own dataset, behind one program and one
+/// gate as in the server, with short waiting times.
+struct Disks {
+    exports: Arc<ExportTable>,
+    service: Arc<RpcService>,
+    hung: Vec<Arc<Hung>>,
+    release: Arc<AtomicBool>,
+}
+
+/// A failed test must end too: the runtime waits for the calls that hang.
+impl Drop for Disks {
+    fn drop(&mut self) {
+        self.release.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Longer than every waiting time of [`Disks`], far shorter than a hang.
+const SOON: Duration = Duration::from_secs(3);
+
+impl Disks {
+    fn new() -> Self {
+        let release = Arc::new(AtomicBool::new(false));
+        let file = || HashMap::from([(vec!["file".to_owned()], (9, 0, false))]);
+        let hung: Vec<_> = (0..2)
+            .map(|_| {
+                Arc::new(Hung {
+                    inner: FakeDataset::new(file()),
+                    entered: AtomicUsize::new(0),
+                    release: Arc::clone(&release),
+                })
+            })
+            .collect();
+        let healthy = Arc::new(FakeDataset::new(file()));
+        let mut handles = HandleRegistry::new();
+        handles.insert(dataset_id(), Arc::new(HandleKeys::from_single(1, &KEY)));
+        handles.insert(hung[0].id(), Arc::new(HandleKeys::from_single(1, &KEY)));
+        let mut exports = vec![export(&healthy, "healthy", "/", &["lan"])];
+        for (i, h) in hung.iter().enumerate() {
+            exports.push(Export::new(
+                format!("hung{i}"),
+                Arc::clone(h) as Arc<dyn Dataset>,
+                vec![],
+                vec!["lan".to_owned()],
+                SquashPolicy {
+                    root_squash: true,
+                    all_squash: false,
+                    anon_uid: 65534,
+                    anon_gid: 65534,
+                },
+            ));
+        }
+        let exports = Arc::new(ExportTable::new(exports, Arc::new(handles)).unwrap());
+        let gate = BlockingGate::for_datasets(3).with_wait(Duration::from_millis(500));
+        let service = Arc::new(RpcService::new(vec![Arc::new(NfsProgram::new(
+            Arc::clone(&exports),
+            gate,
+            1,
+        ))]));
+        Self {
+            exports,
+            service,
+            hung,
+            release,
+        }
+    }
+
+    fn connect(&self) -> Conn {
+        let opts = ConnOptions {
+            slot_timeout: Duration::from_millis(800),
+            ..ConnOptions::default()
+        };
+        connect(&self.service, "lan", opts, 64 * 1024)
+    }
+
+    /// GETATTR (1) or REMOVE of `x` (12) on inode 9 through export `name`.
+    fn request(&self, name: &str, procedure: u32, xid: u32) -> Vec<u8> {
+        let export = self.exports.find_visible("lan", name).unwrap();
+        let node = NodeRef {
+            ino: InodeId::new(9).unwrap(),
+            generation: Generation::new(0),
+        };
+        let mut w = XdrWriter::new();
+        w.opaque(&self.exports.encode_handle(export, node).unwrap());
+        if procedure == 12 {
+            w.opaque(b"x");
+        }
+        call(xid, NFS, 3, procedure, &w.finish().unwrap())
+    }
+
+    async fn send(&self, c: &mut Conn, name: &str, procedure: u32, xids: std::ops::Range<u32>) {
+        for xid in xids {
+            let request = self.request(name, procedure, xid);
+            c.client.write_all(&request).await.unwrap();
+        }
+    }
+
+    /// Asks for the healthy dataset and reads replies until its answer comes.
+    async fn assert_healthy(&self, c: &mut Conn) {
+        let request = self.request("healthy", 1, 9_999);
+        let answer = async {
+            c.client.write_all(&request).await.unwrap();
+            loop {
+                let reply = read_record(&mut c.client).await;
+                if xid_of(&reply) == 9_999 {
+                    break status_in(&reply);
+                }
+            }
+        };
+        let status = tokio::time::timeout(SOON, answer).await;
+        assert_eq!(status.expect("the healthy dataset must answer"), 0);
+    }
+}
+
+/// The xid after the record mark.
+fn xid_of(reply: &[u8]) -> u32 {
+    u32::from_be_bytes(reply[4..8].try_into().unwrap())
+}
+
+fn status_in(reply: &[u8]) -> u32 {
+    let results = success_results(reply, xid_of(reply));
+    u32::from_be_bytes(results[..4].try_into().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_dataset_does_not_stop_the_same_client_on_a_healthy_one() {
+    let d = Disks::new();
+    let mut c = d.connect();
+    // Eight run and eight wait: every slot of the connection is taken.
+    d.send(&mut c, "hung0", 1, 0..16).await;
+    assert_eq!(settled(&d.hung[0].entered, 8).await, 8);
+    d.assert_healthy(&mut c).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_hung_datasets_do_not_keep_every_slot_of_a_connection() {
+    let d = Disks::new();
+    let mut c = d.connect();
+    // Sixteen calls that all run: none of them can be refused, their slots must come free.
+    d.send(&mut c, "hung0", 1, 0..8).await;
+    d.send(&mut c, "hung1", 1, 8..16).await;
+    assert_eq!(settled(&d.hung[1].entered, 8).await, 8);
+    d.assert_healthy(&mut c).await;
+
+    // The connection goes on, and the calls that hung are answered in the end.
+    d.release.store(true, Ordering::SeqCst);
+    let mut answered: Vec<u32> = Vec::new();
+    while answered.len() < 16 {
+        let reply = tokio::time::timeout(SOON, read_record(&mut c.client)).await;
+        let reply = reply.expect("a call that hung is answered");
+        assert_eq!(status_in(&reply), 0);
+        answered.push(xid_of(&reply));
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, (0..16).collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_dataset_does_not_stop_other_clients_on_a_healthy_one() {
+    let d = Disks::new();
+    let mut busy = Vec::new();
+    for peer in 0..9 {
+        let mut c = d.connect();
+        d.send(&mut c, "hung0", 1, peer * 8..peer * 8 + 8).await;
+        busy.push(c);
+    }
+    assert_eq!(settled(&d.hung[0].entered, 64).await, 64, "all its permits");
+    d.assert_healthy(&mut d.connect()).await;
+}
+
+/// NFS3ERR_JUKEBOX for a mutation that did not start is no result to repeat: the duplicate request
+/// cache keeps only what was done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_refused_for_a_hung_dataset_is_run_when_the_client_tries_again() {
+    let d = Disks::new();
+    let mut c = d.connect();
+    d.send(&mut c, "hung0", 12, 0..8).await;
+    assert_eq!(settled(&d.hung[0].entered, 8).await, 8);
+    // Refused after the wait, and again, at once, under the same transaction id.
+    for _ in 0..2 {
+        let again = d.request("hung0", 12, 100);
+        let reply = tokio::time::timeout(SOON, ask(&mut c, &again)).await;
+        let reply = reply.expect("answered while the dataset hangs");
+        assert_eq!((xid_of(&reply), status_in(&reply)), (100, 10008));
+    }
+    // A repeat of a call that runs is dropped, not started a second time.
+    d.send(&mut c, "hung0", 12, 0..1).await;
+    assert_eq!(settled(&d.hung[0].entered, 9).await, 8);
+
+    d.release.store(true, Ordering::SeqCst);
+    for _ in 0..8 {
+        let reply = read_record(&mut c.client).await;
+        assert!(xid_of(&reply) < 8);
+        assert_eq!(status_in(&reply), 10004, "the fake dataset removes nothing");
+    }
+    let reply = ask(&mut c, &d.request("hung0", 12, 100)).await;
+    assert_eq!(
+        (xid_of(&reply), status_in(&reply)),
+        (100, 10004),
+        "now it ran"
+    );
 }

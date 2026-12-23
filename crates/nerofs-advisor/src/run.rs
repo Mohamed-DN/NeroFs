@@ -140,7 +140,14 @@ pub fn run(opts: RunOptions) -> Result<Outcome> {
     // Check every directory before any of them is touched: a refusal leaves nothing behind.
     let mut scratch = Vec::new();
     for s in &opts.stores {
-        scratch.push(ScratchDir::prepare(&s.name, &s.path, opts.max_bytes)?);
+        match ScratchDir::prepare(&s.name, &s.path, opts.max_bytes) {
+            Ok(dir) => scratch.push(dir),
+            Err(e) => {
+                // Nothing was written yet; the refusal says more than a failed cleanup would.
+                cleanup(&mut scratch, &mut Vec::new());
+                return Err(e);
+            }
+        }
     }
     let mut ctx = ProbeCtx::new(opts.roots.clone());
     ctx.stores = opts.stores.clone();
@@ -226,7 +233,8 @@ pub fn run(opts: RunOptions) -> Result<Outcome> {
 }
 
 fn cleanup(scratch: &mut [ScratchDir], warnings: &mut Vec<String>) {
-    for dir in scratch {
+    // The last one first: one may have been made inside another.
+    for dir in scratch.iter_mut().rev() {
         if let Err(e) = dir.cleanup() {
             warnings.push(format!(
                 "cleanup of the scratch directory of store {} failed: {e}",

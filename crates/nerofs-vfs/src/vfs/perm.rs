@@ -16,7 +16,7 @@
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::{AceMask, Acl, AclDecision};
-use nerofs_metadata::schema::{FileType, InodeRecord};
+use nerofs_metadata::schema::{FileType, InodeRecord, Mode};
 
 /// Read bit of one class.
 pub(super) const R: u32 = 4;
@@ -92,6 +92,32 @@ pub(super) fn may(p: &Principal, inode: &InodeRecord, acl: Option<&Acl>, want: u
             || inode.mode.get() & 0o111 != 0;
     }
     class_bits(p, inode) & want == want
+}
+
+/// The group and the mode of a new entry of type `t` that `p` creates in `dir` with `mode`
+/// (R-MB3-31). In a set-group-ID directory the entry takes the group of the directory, and a
+/// subdirectory the bit as well; elsewhere it takes the primary group of the caller. A file that
+/// asks for set-group-ID with group execute loses the bit when the caller is neither uid 0 nor in
+/// the group that the directory gave it: it would run with a group its creator is not in.
+pub(super) fn group_of_new(
+    p: &Principal,
+    dir: &InodeRecord,
+    t: FileType,
+    mode: Mode,
+) -> Result<(u32, Mode)> {
+    if dir.mode.get() & SETGID == 0 {
+        return Ok((p.gid(), mode));
+    }
+    let bits = mode.get();
+    let bits = if t == FileType::Directory {
+        bits | SETGID
+    } else if bits & (SETGID | GROUP_X) == SETGID | GROUP_X && !p.is_root() && !p.in_group(dir.gid)
+    {
+        bits & !SETGID
+    } else {
+        bits
+    };
+    Ok((dir.gid, Mode::new(bits)?))
 }
 
 fn denied_unless(ok: bool, what: &'static str) -> Result<()> {

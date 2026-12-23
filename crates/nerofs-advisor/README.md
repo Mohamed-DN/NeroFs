@@ -122,15 +122,23 @@ Keys: `steal_pct`, `cpu_psi_some_pct`, `cpu_busy_pct`, `cpu_hot_core_pct`, `memo
 
 - Read-only by default. `inventory` writes nothing.
 - `run` writes only inside `--scratch` directories. A directory is **refused** (before any byte is
-  written, for all stores) when it is not empty, is a symbolic link or a file, contains a NeroFS
-  dataset (`metadata.redb`, `*.nerojrnl`), or sits in a directory that does. A missing directory is
-  created (its parent must exist) and removed again. Residual risk: a data-only store directory
-  holds no marker file, so a scratch directory created inside a running data store is not detected.
-  Keep scratch directories outside the stores' own trees (for example `advisor-scratch/run` next to
-  the data directory, as in the example above).
+  written, for all stores) when it is not empty (so also when it has a dataset anywhere below it),
+  is a symbolic link or a file, or is in a NeroFS dataset at any depth. A dataset is known by the
+  files of its journal, metadata and data directories (`*.nerojrnl`, `metadata.redb`, `dataset-id`,
+  `data-dir-marked`, `nfs-handle-keys`, `.nerofs-dataset`), by the key stores of an encrypted one
+  (`keystore.nfks`, `weks.sealed`), and by the shard directories of an older data directory. The check follows
+  links in the path. It cannot see a dataset that has never been started or whose disk is not
+  mounted, so keep scratch directories outside the stores' own trees anyway (for example
+  `advisor-scratch/run` next to the data directory, as in the example above).
+- Inside that directory the advisor makes one of its own, with a random name and mode 0700, and
+  works only there. Two stores need two directories. A missing `--scratch` directory is created (its
+  parent must exist) and removed again.
 - Every write, by the benchmarks, fio and the workload, is first reserved against `--max-bytes` per
   store; when it is used up the writers stop and the report says so.
-- Everything written is removed at the end, and also when the run fails (`Drop`).
+- Everything the advisor made is removed at the end, and also when the run fails (`Drop`): the files
+  it knows by name and inode, then its empty directories. It deletes nothing else, follows no link,
+  and never deletes a directory with something in it. If somebody else put a file there, the file stays
+  and the run ends with a warning. A run that is killed leaves its `nerofs-advisor-...` directory behind.
 - No root is needed; anything that needs more is skipped with the reason.
 - The advisor never runs `qm`, never edits system settings and never contacts the hypervisor.
 - The advisor never reads serial numbers, MAC addresses or mount points and writes no scratch path.
@@ -179,4 +187,4 @@ optional fields may be added within schema 1; renaming or removing one needs sch
 real files from the lab VM, and `tests/fixtures/synthetic`, hand-written edge cases: aarch64
 `cpuinfo`, a NIC with unknown speed, a device with no `queue/` directory, an empty tree); a firing,
 a non-firing and a missing-fact test for every rule; the safety tests (refuses a non-empty scratch
-directory, caps the bytes, cleans up); an end-to-end run on the real `/proc` and `/sys`.
+directory and one in a dataset, caps the bytes, removes its own files and no others); an end-to-end run on the real `/proc` and `/sys`.

@@ -585,6 +585,35 @@ fn multi_pack_partial_drain_failure_never_drops_first_pack() {
     v2.close().unwrap();
 }
 
+/// An empty write that asks for `remote-durable` drains what came before it, and does not claim the
+/// class when the drain fails.
+#[test]
+fn an_empty_remote_durable_write_drains_first() {
+    let s = RemoteStack::new(1 << 20, RemoteTierConfig::default());
+    let (v, _bridge, _data) = s.open_with_bridge(None).unwrap();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+    let remote_durable = || v.write(&root(), f, 0, b"", Durability::RemoteDurable);
+    for data in [&[0x11; 5000][..], &[0x22; 5000]] {
+        v.write(&root(), f, 0, data, Durability::Volatile).unwrap();
+        let wrote = v.last_lsn();
+        assert!(v.drained_lsn().unwrap() < wrote);
+        let reply = remote_durable().unwrap();
+        assert_eq!(
+            (reply.written, reply.durability),
+            (0, Durability::RemoteDurable)
+        );
+        assert!(v.drained_lsn().unwrap() >= wrote);
+    }
+    v.write(&root(), f, 0, &[0x33; 5000], Durability::Volatile)
+        .unwrap();
+    let wrote = v.last_lsn();
+    for _ in 0..64 {
+        s.remote.queue_put_fault(RemoteFault::Timeout).unwrap();
+    }
+    assert!(remote_durable().is_err());
+    assert!(v.drained_lsn().unwrap() < wrote);
+}
+
 fn instant_retry() -> RemoteTierConfig {
     RemoteTierConfig {
         cache_bytes: 0,

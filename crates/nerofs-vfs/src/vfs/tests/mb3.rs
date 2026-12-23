@@ -20,7 +20,7 @@ use super::{DATASET, id, kind, manual_options, model_state, root, run_vfs, vfs_s
 use crate::data::DataStore;
 use crate::model::{self, Call, Model, Op};
 use crate::record;
-use crate::vfs::{FailureCause, SetAttr, SetTime};
+use crate::vfs::{Attr, FailureCause, SetAttr, SetTime, SpecialFileKind};
 
 const ROOT: InodeId = InodeId::ROOT;
 
@@ -1508,4 +1508,73 @@ fn link_max_bounds_links_and_subdirectories() {
     // Files in the full directory are still fine: only a new `..` is refused.
     assert!(v.create(&root(), d, b"x", 0o644).is_ok());
     assert!(v.symlink(&root(), d, b"l", b"t").is_ok());
+}
+
+/// R-MB3-31: what is created in a set-group-ID directory takes its group, a subdirectory takes the bit
+/// too, and only root or a member of that group can make a set-group-ID program there. The root of a
+/// dataset is such a directory like any other.
+#[test]
+fn a_setgid_directory_gives_its_group_to_new_entries() {
+    let (s, v) = fresh();
+    let set = SetAttr {
+        gid: Some(3000),
+        ..mode(0o2777)
+    };
+    let plain = v.mkdir(&root(), ROOT, b"plain", 0o777).unwrap().ino;
+    let team = v.mkdir(&root(), ROOT, b"team", 0o777).unwrap().ino;
+    v.setattr(&root(), team, set).unwrap();
+    v.setattr(&root(), ROOT, set).unwrap();
+    let member = Principal::new(1001, 100, &[3000]).unwrap();
+    let stranger = Principal::new(1002, 100, &[]).unwrap();
+    let mut made = Vec::new();
+    for dir in [team, ROOT] {
+        for (p, runs) in [(&root(), 0o2755), (&member, 0o2755), (&stranger, 0o755)] {
+            let name = |what: &str| format!("{what}-{}", p.uid()).into_bytes();
+            let mut check = |a: Attr, mode: u32| {
+                assert_eq!((a.uid, a.gid, a.mode), (p.uid(), 3000, mode), "{a:?}");
+                made.push(a);
+            };
+            check(v.create(p, dir, &name("file"), 0o660).unwrap(), 0o660);
+            check(v.create(p, dir, &name("prog"), 0o2755).unwrap(), runs);
+            // Without group execute the bit runs nothing, and Linux keeps it.
+            check(v.create(p, dir, &name("noexec"), 0o2644).unwrap(), 0o2644);
+            let excl = || v.create_exclusive(p, dir, &name("excl"), 0o2755, [7; 8]);
+            let (first, again) = (excl().unwrap(), excl().unwrap());
+            assert_eq!((first.1, again), (true, (first.0, false)));
+            check(first.0, runs);
+            check(v.symlink(p, dir, &name("link"), b"t").unwrap(), 0o777);
+            let fifo = v.mknod(p, dir, &name("fifo"), SpecialFileKind::Fifo, 0o2755, None);
+            check(fifo.unwrap(), runs);
+            let sub = v.mkdir(p, dir, &name("sub"), 0o755).unwrap();
+            check(sub, 0o2755);
+            if p.uid() != 1002 {
+                check(v.mkdir(p, sub.ino, b"deep", 0o700).unwrap(), 0o2700);
+            }
+        }
+    }
+    // A directory without the bit gives nothing.
+    let f = v.create(&member, plain, b"f", 0o2755).unwrap();
+    assert_eq!((f.gid, f.mode), (100, 0o2755));
+    let v = reopen(&s, v);
+    for a in made {
+        assert_eq!(v.getattr(a.ino).unwrap().gid, 3000);
+        assert_eq!(v.getattr(a.ino).unwrap().mode, a.mode);
+    }
+}
+
+/// R-MB3-32: a SETATTR that sets nothing changes nothing, so it makes nothing durable for its caller;
+/// one that sets something still does.
+#[test]
+fn an_empty_setattr_syncs_nothing() {
+    let (_s, v) = fresh();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+    v.write(&root(), f, 0, b"pending", Durability::Volatile)
+        .unwrap();
+    let before = v.durable_lsn();
+    assert!(before < v.last_lsn());
+    let a = v.setattr(&root(), f, SetAttr::default()).unwrap();
+    assert_eq!(a, v.getattr(f).unwrap());
+    assert_eq!(v.durable_lsn(), before);
+    v.setattr(&root(), f, mode(0o600)).unwrap();
+    assert_eq!(v.durable_lsn(), v.last_lsn());
 }

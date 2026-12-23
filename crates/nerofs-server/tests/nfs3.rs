@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use nerofs_core::config::Config;
+use nerofs_core::durability::Durability;
 use nerofs_core::id::InodeId;
 use nerofs_core::principal::Principal;
 use nerofs_nfs::record::frame;
@@ -2135,4 +2136,231 @@ async fn journal_sync_failure_returns_rofs_and_keeps_reads_serving() {
     drop(stream);
     let _ = task.await;
     drop(vfs);
+}
+
+/// COMMIT after the file was taken away from its writer: refusing it would make the client throw away
+/// data that it wrote legally.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_can_commit_after_the_file_changed_owner_and_mode() {
+    let (_dir, config) = tempconfig();
+    let running = start(&config).await;
+    let mut c = lan(&running, 1000).await;
+    let root = c.mount("proj").await;
+    let file = c.create(&root, "file", 0o644).await.1.unwrap();
+    assert_eq!(c.write(&file, 0, UNSTABLE, b"x").await.0, OK);
+    let vfs = running.stack.dataset("tank").unwrap().vfs().clone();
+    let admin = Principal::root();
+    let proj = vfs.lookup(&admin, InodeId::ROOT, b"proj").unwrap().ino;
+    let ino = vfs.lookup(&admin, proj, b"file").unwrap().ino;
+    let taken = nerofs_vfs::SetAttr {
+        uid: Some(0),
+        gid: Some(0),
+        mode: Some(0o600),
+        ..nerofs_vfs::SetAttr::default()
+    };
+    vfs.setattr(&admin, ino, taken).unwrap();
+    // The change was synced, and with it the write; this one is not.
+    vfs.write(&admin, ino, 1, b"y", Durability::Volatile)
+        .unwrap();
+    let written = vfs.last_lsn();
+    assert!(vfs.durable_lsn() < written);
+
+    assert_eq!(c.write(&file, 2, UNSTABLE, b"z").await.0, ACCES);
+    let mut w = XdrWriter::new();
+    w.opaque(&file).u64(0).u32(0);
+    assert_eq!(c.nfs(COMMIT, &finish(w)).await.0, OK);
+    assert!(vfs.durable_lsn() >= written);
+    drop((vfs, c));
+    running.stop().await;
+}
+
+/// What `docs/CONFIGURATION.md` tells administrators, until there is a subtree check (B-P3-03).
+#[tokio::test(flavor = "multi_thread")]
+async fn handles_keep_working_after_a_move_out_of_the_export() {
+    let (_dir, config) = tempconfig();
+    let running = start(&config).await;
+    let mut c = lan(&running, 1000).await;
+    let root = c.mount("proj").await;
+    let sub = c.mkdir(&root, "sub", 0o755).await.1.unwrap();
+    let file = c.create(&sub, "file", 0o644).await.1.unwrap();
+    let vfs = running.stack.dataset("tank").unwrap().vfs().clone();
+    let admin = Principal::root();
+    let ino = |name: &[u8]| vfs.lookup(&admin, InodeId::ROOT, name).unwrap().ino;
+    let (proj, other) = (ino(b"proj"), ino(b"other"));
+    // Nobody but root may enter the new place.
+    let closed = vfs.mkdir(&admin, other, b"closed", 0o700).unwrap().ino;
+    let moved = vfs.lookup(&admin, proj, b"sub").unwrap().ino;
+    vfs.rename(&admin, proj, b"sub", closed, b"sub").unwrap();
+    // Added after the move: the client never had a handle for it.
+    vfs.create(&admin, moved, b"later", 0o644).unwrap();
+
+    assert_eq!(c.write(&file, 0, FILE_SYNC, b"still").await.0, OK);
+    assert_eq!(c.read(&file, 0, 10).await.1, b"still");
+    assert_eq!(c.lookup(&sub, "later").await.0, OK);
+    assert_eq!(c.create(&sub, "new", 0o644).await.0, OK);
+    // A client that comes by name is kept out.
+    let other_root = c.mount("other").await;
+    let closed_fh = c.lookup(&other_root, "closed").await.1.unwrap();
+    assert_eq!(c.lookup(&closed_fh, "sub").await.0, ACCES);
+    drop((vfs, c));
+    running.stop().await;
+}
+
+/// The same as `a_hung_dataset_does_not_stop_the_same_client_on_a_healthy_one` in
+/// `nerofs-nfs/tests/wire.rs`, on a real file system that stops answering. Needs root:
+/// `NEROFS_FREEZE_DISK` is the mount point of a file system of its own that may be frozen (fsfreeze).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root and a file system to freeze"]
+async fn a_frozen_disk_of_one_dataset_does_not_stop_the_other_dataset() {
+    let disk = std::path::PathBuf::from(std::env::var("NEROFS_FREEZE_DISK").unwrap());
+    let freeze = |flag: &str| {
+        let s = std::process::Command::new("fsfreeze")
+            .arg(flag)
+            .arg(&disk)
+            .status();
+        assert!(s.unwrap().success());
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let on_disk = tempfile::tempdir_in(&disk).unwrap();
+    let mut text = config_text(dir.path());
+    for d in ["j", "m", "d"] {
+        text = text.replace(
+            &format!("\"{}/{d}\"", dir.path().display()),
+            &format!("\"{}/{d}\"", on_disk.path().display()),
+        );
+    }
+    let config = Config::from_toml_bytes(text.as_bytes()).unwrap();
+    let running = start(&config).await;
+    let mut c = lan(&running, 1000).await;
+    let tank = c.mount("proj").await;
+    let two = c.mount("two").await;
+    let file = c.create(&tank, "f", 0o644).await.1.unwrap();
+    assert_eq!(c.getattr(&two).await.0, OK);
+
+    freeze("-f");
+    let mut results = Vec::new();
+    for calls in [8u32, 16] {
+        let mut busy = lan(&running, 1000).await;
+        for xid in 0..calls {
+            let mut w = XdrWriter::new();
+            w.opaque(&file).u64(0).u32(1).u32(UNSTABLE).opaque(b"x");
+            let r = encode_call(5000 + xid, NFS, 3, WRITE, (1, &busy.cred), &finish(w));
+            busy.stream.write_all(&frame(&r).unwrap()).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // Sixteen take every slot of the connection until half of them are refused, after 5 s.
+        let wait = std::time::Duration::from_secs(9);
+        let mut w = XdrWriter::new();
+        w.opaque(&two);
+        let ask = encode_call(9999, NFS, 3, GETATTR, (1, &busy.cred), &finish(w));
+        busy.stream.write_all(&frame(&ask).unwrap()).await.unwrap();
+        // The refused writes are answered before it.
+        let mut refused = 0;
+        let answer = async {
+            loop {
+                let mut mark = [0u8; 4];
+                busy.stream.read_exact(&mut mark).await?;
+                let mut body = vec![0u8; (u32::from_be_bytes(mark) & 0x7fff_ffff) as usize];
+                busy.stream.read_exact(&mut body).await?;
+                if body[..4] == 9999u32.to_be_bytes() {
+                    break std::io::Result::Ok(());
+                }
+                refused += u32::from(body[24..28] == 10008u32.to_be_bytes());
+            }
+        };
+        let answered = matches!(tokio::time::timeout(wait, answer).await, Ok(Ok(())));
+        results.push((calls, answered, refused));
+    }
+    freeze("-u");
+    // Writes sent to the frozen dataset, whether the other one answered, writes refused by then.
+    eprintln!("{results:?}");
+    assert!(matches!(results[..], [(8, true, 0), (16, true, 1..=8)]));
+    drop(c);
+    running.stop().await;
+}
+
+/// R-MB3-31 and R-MB2-53 over the wire: a set-group-ID directory gives its group to what is created in
+/// it. A client other than root that names an owner or a group in CREATE is ignored in that, and the
+/// rest of its attributes still apply.
+#[tokio::test]
+async fn a_setgid_directory_gives_its_group_over_nfs() {
+    let (_dir, config) = tempconfig();
+    let running = start(&config).await;
+    let vfs = running.stack.dataset("tank").unwrap().vfs().clone();
+    let su = Principal::root();
+    let proj = vfs.lookup(&su, InodeId::ROOT, b"proj").unwrap().ino;
+    let team = vfs.mkdir(&su, proj, b"team", 0o777).unwrap().ino;
+    let set = nerofs_vfs::SetAttr {
+        mode: Some(0o2775),
+        gid: Some(3000),
+        ..nerofs_vfs::SetAttr::default()
+    };
+    vfs.setattr(&su, team, set).unwrap();
+    drop(vfs);
+    let mut c = lan(&running, 1001).await;
+    c.cred = encode_auth_sys(1, b"client", 1001, 100, &[3000]);
+    let root = c.mount("proj").await;
+    let team = c.lookup(&root, "team").await.1.unwrap();
+    let (st, fh) = c.create(&team, "f", 0o660).await;
+    assert_eq!(st, OK);
+    let file = c.getattr(&fh.unwrap()).await.1.unwrap();
+    assert_eq!((file.uid, file.gid), (1001, 3000));
+    let (st, fh) = c.mkdir(&team, "sub", 0o775).await;
+    assert_eq!(st, OK);
+    let sub = c.getattr(&fh.unwrap()).await.1.unwrap();
+    assert_eq!((sub.gid, sub.mode & 0o7777), (3000, 0o2775));
+
+    // GUARDED, mode 0660, uid 1002, gid 100, size 7.
+    let mut w = dirop(&team, "named");
+    w.u32(1).bool(true).u32(0o660);
+    w.bool(true).u32(1002).bool(true).u32(100);
+    w.bool(true).u64(7).u32(0).u32(0);
+    assert_eq!(c.nfs(CREATE, &finish(w)).await.0, OK);
+    let named = c.lookup(&team, "named").await.1.unwrap();
+    let named = c.getattr(&named).await.1.unwrap();
+    assert_eq!((named.uid, named.gid, named.size), (1001, 3000, 7));
+    drop(c);
+    running.stop().await;
+}
+
+/// Over the wire: a hard link by a stranger pins the file but does not open it, and a repeated
+/// exclusive create without write permission returns only the file with the same verifier.
+#[tokio::test]
+async fn a_stranger_gains_nothing_by_link_or_exclusive_create() {
+    let (_dir, config) = tempconfig();
+    let running = start(&config).await;
+    let mut owner = lan(&running, 1001).await;
+    let root = owner.mount("proj").await;
+    let private = owner.mkdir(&root, "private", 0o755).await.1.unwrap();
+    let secret = owner.create(&private, "secret", 0o600).await.1.unwrap();
+    assert_eq!(owner.write(&secret, 0, FILE_SYNC, b"secret").await.0, OK);
+    let excl = |dir: &[u8], verf: [u8; 8]| {
+        let mut w = dirop(dir, "excl");
+        w.u32(2).fixed_opaque(&verf);
+        finish(w)
+    };
+    assert_eq!(owner.nfs(CREATE, &excl(&private, [7; 8])).await.0, OK);
+
+    let mut other = lan(&running, 2002).await;
+    other.cred = encode_auth_sys(1, b"client", 2002, 2002, &[]);
+    let mine = other.mkdir(&root, "mine", 0o700).await.1.unwrap();
+    // LINK: allowed, although 2002 neither owns the file nor may read or write it.
+    let (_, fh, _) = other.lookup(&private, "secret").await;
+    let fh = fh.unwrap();
+    assert_eq!(other.link(&fh, &mine, "pin").await, OK);
+    assert_eq!(owner.remove(&private, "secret").await, OK);
+    let left = other.getattr(&fh).await.1.unwrap();
+    assert_eq!(
+        (left.nlink, left.uid),
+        (1, 1001),
+        "the owner's file lives on"
+    );
+    assert_eq!(other.read(&fh, 0, 6).await.0, ACCES, "but stays unreadable");
+    // Exclusive create: the right verifier returns the file, any other verifier does not, and a new
+    // name needs the right to write.
+    assert_eq!(other.nfs(CREATE, &excl(&private, [7; 8])).await.0, OK);
+    assert_eq!(other.nfs(CREATE, &excl(&private, [8; 8])).await.0, EXIST);
+    assert_eq!(other.create(&private, "new", 0o600).await.0, ACCES);
+    drop((owner, other));
+    running.stop().await;
 }

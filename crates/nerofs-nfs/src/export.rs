@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 
 use nerofs_core::config::ExportConfig;
 use nerofs_core::durability::Durability;
@@ -16,7 +17,8 @@ use nerofs_core::id::{DatasetId, Generation, InodeId};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_vfs::{Attr, DirPage, Limits, PathConf, SetAttr, StatFs, WriteReply};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 use crate::audit::LogLimiter;
 use crate::handle::{FileHandle, HandleError, HandleRegistry, export_id};
@@ -699,86 +701,183 @@ impl MountTable {
     }
 }
 
-/// Process-wide bound on VFS calls running on the blocking pool (R-MB2-10).
-#[derive(Debug, Clone)]
-pub struct BlockingGate {
+/// Most calls to one dataset that run at once (R-MB2-10).
+pub const DATASET_PERMITS: usize = 64;
+/// Most calls to all datasets together that run at once. Below the 512 threads of the runtime's
+/// blocking pool, so that the metrics and admin endpoints still find a thread when every dataset hangs.
+pub const TOTAL_PERMITS: usize = 480;
+/// Calls to one dataset that one connection may run at once (R-MB2-26 L-5); at most half of the
+/// dataset's permits.
+pub const CONN_BLOCKING_SHARE: usize = 8;
+/// How long a call waits for a permit before the client is told to try again later.
+pub const BUSY_WAIT: Duration = Duration::from_secs(5);
+
+/// A number of permits, and when one was last taken or given back.
+#[derive(Debug)]
+struct Lane {
     permits: Arc<Semaphore>,
+    moved: Mutex<Instant>,
 }
 
-/// Permits of the default [`BlockingGate`].
-pub const BLOCKING_PERMITS: usize = 64;
-/// Permits of the process-wide gate one connection may hold at once (R-MB2-26 L-5).
-pub const CONN_BLOCKING_SHARE: usize = 8;
+/// A permit of a [`Lane`].
+struct LanePermit {
+    lane: Arc<Lane>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for LanePermit {
+    fn drop(&mut self) {
+        self.lane.touch();
+    }
+}
+
+impl Lane {
+    fn new(permits: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(permits.max(1))),
+            moved: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn touch(&self) {
+        *self.moved.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    fn still_for(&self) -> Duration {
+        self.moved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .elapsed()
+    }
+
+    /// Takes a permit, waiting until `deadline`. When none is free and nothing has moved for `wait`,
+    /// the dataset hangs and waiting would only hold the caller's place: refused at once.
+    async fn enter(self: &Arc<Self>, wait: Duration, deadline: Instant) -> Result<LanePermit> {
+        let busy = || Error::new(ErrorKind::Unavailable, "the dataset does not answer");
+        let permit = match Arc::clone(&self.permits).try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) if self.still_for() >= wait => return Err(busy()),
+            Err(_) => {
+                match tokio::time::timeout_at(deadline, Arc::clone(&self.permits).acquire_owned())
+                    .await
+                {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(_)) => return Err(Error::new(ErrorKind::Io, "blocking gate closed")),
+                    Err(_) => return Err(busy()),
+                }
+            }
+        };
+        self.touch();
+        Ok(LanePermit {
+            lane: Arc::clone(self),
+            _permit: permit,
+        })
+    }
+}
+
+/// One [`Lane`] per dataset. The key is the address of the dataset object, not its id: two copies of a
+/// dataset may be configured under one id and are on different disks.
+#[derive(Debug, Default)]
+struct Lanes(Mutex<HashMap<usize, Arc<Lane>>>);
+
+impl Lanes {
+    fn of(&self, dataset: &Arc<dyn Dataset>, permits: usize) -> Arc<Lane> {
+        let key = Arc::as_ptr(dataset).cast::<()>().addr();
+        let mut lanes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            lanes
+                .entry(key)
+                .or_insert_with(|| Arc::new(Lane::new(permits))),
+        )
+    }
+}
+
+/// Bound on the VFS calls that run on the blocking pool (R-MB2-10), separate for each dataset: a
+/// disk that hangs keeps the permits of its own dataset and no others.
+///
+/// A call that finds no permit within [`BUSY_WAIT`] is refused **before it starts**. A call that has
+/// started is never given up: it may have changed something.
+#[derive(Debug, Clone)]
+pub struct BlockingGate {
+    lanes: Arc<Lanes>,
+    permits: usize,
+    wait: Duration,
+}
 
 impl Default for BlockingGate {
     fn default() -> Self {
-        Self::new(BLOCKING_PERMITS)
+        Self::new(DATASET_PERMITS)
     }
 }
 
 impl BlockingGate {
-    /// A gate that lets `permits` closures run at once.
+    /// A gate that lets `permits` closures per dataset run at once.
     #[must_use]
     pub fn new(permits: usize) -> Self {
         Self {
-            permits: Arc::new(Semaphore::new(permits.max(1))),
+            lanes: Arc::new(Lanes::default()),
+            permits: permits.max(1),
+            wait: BUSY_WAIT,
         }
     }
 
-    /// Runs `f` on the blocking pool once a permit is free.
+    /// The gate of a server with `datasets` datasets: [`DATASET_PERMITS`] each, fewer when they would
+    /// be more than [`TOTAL_PERMITS`] together.
+    #[must_use]
+    pub fn for_datasets(datasets: usize) -> Self {
+        let each = TOTAL_PERMITS.checked_div(datasets).unwrap_or(TOTAL_PERMITS);
+        Self::new(each.min(DATASET_PERMITS))
+    }
+
+    /// The same gate with another waiting time than [`BUSY_WAIT`].
+    #[must_use]
+    pub fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
+    }
+
+    /// Calls to one dataset that may run at once.
+    #[must_use]
+    pub fn permits(&self) -> usize {
+        self.permits
+    }
+
+    /// Calls to one dataset that one connection may run at once.
+    #[must_use]
+    pub fn connection_share(&self) -> usize {
+        (self.permits / 2).clamp(1, CONN_BLOCKING_SHARE)
+    }
+
+    /// Runs `f`, a call to `dataset`, on the blocking pool once the connection has a permit of its own
+    /// share and the dataset has one free. Both permits move into the closure, so cancelling the
+    /// request future does not release them while `f` still runs (M-2).
     ///
     /// # Errors
     ///
-    /// `Io` when the closure panicked or the runtime is shutting down.
-    pub async fn run<T, F>(&self, f: F) -> Result<T>
+    /// `Unavailable` when no permit came free in time; `f` did not run and will not. `Io` when the
+    /// closure panicked or the runtime is shutting down.
+    pub async fn run_for<T, F>(
+        &self,
+        conn: &ConnContext,
+        dataset: &Arc<dyn Dataset>,
+        f: F,
+    ) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let permit = Arc::clone(&self.permits)
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::new(ErrorKind::Io, "blocking gate closed"))?;
-        Self::spawn_with(permit, f).await
-    }
-
-    async fn spawn_with<P, T, F>(permit: P, f: F) -> Result<T>
-    where
-        P: Send + 'static,
-        T: Send + 'static,
-        F: FnOnce() -> T + Send + 'static,
-    {
+        let deadline = Instant::now() + self.wait;
+        let own = conn.lanes.of(dataset, self.connection_share());
+        let own = own.enter(self.wait, deadline).await?;
+        let all = self.lanes.of(dataset, self.permits);
+        let all = all.enter(self.wait, deadline).await?;
         tokio::task::spawn_blocking(move || {
             let out = f();
-            drop(permit);
+            drop((own, all));
             out
         })
         .await
         .map_err(|_| Error::new(ErrorKind::Io, "blocking task failed"))
-    }
-
-    /// Runs `f` like [`BlockingGate::run`], but first takes one of the connection's own permits
-    /// ([`CONN_BLOCKING_SHARE`] per connection, R-MB2-26 L-5). Both permits move into the blocking
-    /// closure so cancelling the request future does not release the share while `f` still runs
-    /// (M-2).
-    ///
-    /// # Errors
-    ///
-    /// `Io` when the closure panicked or the runtime is shutting down.
-    pub async fn run_for<T, F>(&self, conn: &ConnContext, f: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce() -> T + Send + 'static,
-    {
-        let own = Arc::clone(&conn.gate_share)
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::new(ErrorKind::Io, "blocking gate closed"))?;
-        let global = Arc::clone(&self.permits)
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::new(ErrorKind::Io, "blocking gate closed"))?;
-        Self::spawn_with((own, global), f).await
     }
 }
 
@@ -797,7 +896,7 @@ pub struct ConnContext {
     pub listener: Arc<str>,
     authenticated: AtomicBool,
     auth_wake: Notify,
-    gate_share: Arc<Semaphore>,
+    lanes: Lanes,
     on_authenticated: AuthHook,
     identity: Option<Credential>,
     withdrawn: Notify,
@@ -832,7 +931,7 @@ impl ConnContext {
             listener,
             authenticated: AtomicBool::new(false),
             auth_wake: Notify::new(),
-            gate_share: Arc::new(Semaphore::new(CONN_BLOCKING_SHARE)),
+            lanes: Lanes::default(),
             on_authenticated: Box::new(on_authenticated),
             identity: None,
             withdrawn: Notify::new(),
@@ -899,13 +998,19 @@ impl ConnContext {
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use nerofs_core::ErrorKind;
+    use nerofs_core::config::MAX_DATASETS;
+    use nerofs_core::id::DatasetId;
 
     use super::{
-        BlockingGate, CONN_BLOCKING_SHARE, ConnContext, MAX_MOUNT_ENTRIES, MountTable, NfsEndpoint,
-        PortTable,
+        BlockingGate, CONN_BLOCKING_SHARE, ConnContext, Dataset, MAX_MOUNT_ENTRIES, MountTable,
+        NfsEndpoint, PortTable, TOTAL_PERMITS,
     };
+    use crate::nfs::tests::StubDs;
 
     fn ip(n: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, n))
@@ -958,19 +1063,35 @@ mod tests {
         assert_eq!(t.port_for_zone("guest"), None);
     }
 
-    #[tokio::test]
-    async fn blocking_gate_runs_closures_and_limits_concurrency() {
-        let gate = BlockingGate::new(2);
+    fn dataset() -> Arc<dyn Dataset> {
+        // The same id each time: the gate tells datasets apart by the object.
+        Arc::new(StubDs(DatasetId::from_bytes([7; 16])))
+    }
+
+    fn conn() -> Arc<ConnContext> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let (zone, listener) = ("lan".into(), "l".into());
+        Arc::new(ConnContext::new(addr, addr, zone, listener, || {}))
+    }
+
+    /// Runs `calls` short closures on `ds`, each on the connection `on` gives; the most at once.
+    async fn peak(
+        gate: &BlockingGate,
+        ds: &Arc<dyn Dataset>,
+        calls: usize,
+        on: impl Fn() -> Arc<ConnContext>,
+    ) -> usize {
         let running = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let mut tasks = Vec::new();
-        for _ in 0..8 {
-            let (g, r, p) = (gate.clone(), Arc::clone(&running), Arc::clone(&peak));
+        for _ in 0..calls {
+            let (g, c, ds) = (gate.clone(), on(), Arc::clone(ds));
+            let (r, p) = (Arc::clone(&running), Arc::clone(&peak));
             tasks.push(tokio::spawn(async move {
-                g.run(move || {
+                g.run_for(&c, &ds, move || {
                     let now = r.fetch_add(1, Ordering::SeqCst) + 1;
                     p.fetch_max(now, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(20));
                     r.fetch_sub(1, Ordering::SeqCst);
                     7
                 })
@@ -980,46 +1101,74 @@ mod tests {
         for t in tasks {
             assert_eq!(t.await.unwrap().unwrap(), 7);
         }
-        assert!(peak.load(Ordering::SeqCst) <= 2);
+        peak.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn blocking_gate_runs_closures_and_limits_concurrency() {
+        assert!(peak(&BlockingGate::new(2), &dataset(), 8, conn).await <= 2);
     }
 
     #[tokio::test]
     async fn one_connection_holds_at_most_its_share_of_the_gate() {
-        let gate = BlockingGate::new(64);
-        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
-        let conn = Arc::new(ConnContext::new(
-            addr,
-            addr,
-            "lan".into(),
-            "l".into(),
-            || {},
-        ));
-        let running = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let mut tasks = Vec::new();
-        for _ in 0..40 {
-            let (g, c, r, p) = (
-                gate.clone(),
-                Arc::clone(&conn),
-                Arc::clone(&running),
-                Arc::clone(&peak),
-            );
-            tasks.push(tokio::spawn(async move {
-                g.run_for(&c, move || {
-                    let now = r.fetch_add(1, Ordering::SeqCst) + 1;
-                    p.fetch_max(now, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                    r.fetch_sub(1, Ordering::SeqCst);
-                })
-                .await
+        let one = conn();
+        let peak = peak(&BlockingGate::new(64), &dataset(), 40, || Arc::clone(&one)).await;
+        assert!(peak <= CONN_BLOCKING_SHARE);
+        assert!(peak >= 2, "the closures did overlap");
+    }
+
+    #[test]
+    fn the_permits_of_all_datasets_together_stay_below_the_blocking_pool() {
+        for n in 0..=MAX_DATASETS {
+            let gate = BlockingGate::for_datasets(n);
+            assert!(gate.permits() * n <= TOTAL_PERMITS, "{n}");
+            assert!((1..=CONN_BLOCKING_SHARE).contains(&gate.connection_share()));
+            assert!(gate.connection_share() < gate.permits(), "{n}");
+        }
+        let few = BlockingGate::for_datasets(7);
+        assert_eq!((few.permits(), few.connection_share()), (64, 8));
+        let most = BlockingGate::for_datasets(MAX_DATASETS);
+        assert_eq!((most.permits(), most.connection_share()), (7, 3));
+    }
+
+    #[tokio::test]
+    async fn a_dataset_that_hangs_refuses_what_has_not_started_and_only_that() {
+        let wait = Duration::from_millis(200);
+        let gate = BlockingGate::new(2).with_wait(wait);
+        let (hung, other) = (dataset(), dataset());
+        let (release, block) = std::sync::mpsc::channel::<()>();
+        let block = Arc::new(Mutex::new(block));
+        let mut stuck = Vec::new();
+        for _ in 0..2 {
+            let (g, ds, block) = (gate.clone(), Arc::clone(&hung), Arc::clone(&block));
+            stuck.push(tokio::spawn(async move {
+                let wait = move || block.lock().unwrap().recv().is_ok();
+                g.run_for(&conn(), &ds, wait).await
             }));
         }
-        for t in tasks {
-            t.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let refused = async || {
+            let (start, r, c) = (Instant::now(), Arc::clone(&ran), conn());
+            let out = gate.run_for(&c, &hung, move || r.fetch_add(1, Ordering::SeqCst));
+            assert_eq!(out.await.unwrap_err().kind(), ErrorKind::Unavailable);
+            start.elapsed()
+        };
+        assert!(refused().await >= wait, "it waits first");
+        assert!(refused().await < wait, "the next one is refused at once");
+        assert_eq!(gate.run_for(&conn(), &other, || 3).await.unwrap(), 3);
+
+        // The calls that had started were not given up, and the dataset serves again after them.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        for s in stuck {
+            assert!(s.await.unwrap().unwrap());
         }
-        assert!(peak.load(Ordering::SeqCst) <= CONN_BLOCKING_SHARE);
-        assert!(peak.load(Ordering::SeqCst) >= 2, "the closures did overlap");
+        assert_eq!(gate.run_for(&conn(), &hung, || 4).await.unwrap(), 4);
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "what was refused never ran");
     }
+
     #[test]
     fn authenticate_runs_the_hook_once() {
         let calls = Arc::new(AtomicUsize::new(0));

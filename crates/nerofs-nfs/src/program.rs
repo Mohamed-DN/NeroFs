@@ -29,6 +29,9 @@ pub enum ProcOutcome {
     Drop,
     /// The server failed to execute the call (nothing about the cause goes on the wire).
     SystemErr,
+    /// The dataset does not answer and the call was not started (`NFS3ERR_JUKEBOX`). `NfsProgram`
+    /// turns it into the failure body of the procedure, outside the duplicate request cache.
+    Busy,
 }
 
 /// What a program is told about a call.
@@ -164,7 +167,7 @@ impl RpcService {
                 Handling::Reply(reply_accept_error(call.xid, AcceptError::GarbageArgs))
             }
             ProcOutcome::Drop => Handling::Drop,
-            ProcOutcome::SystemErr => {
+            ProcOutcome::SystemErr | ProcOutcome::Busy => {
                 Handling::Reply(reply_accept_error(call.xid, AcceptError::SystemErr))
             }
         }

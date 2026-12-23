@@ -1111,3 +1111,25 @@ fn wp24a_crash_and_property_sweep() {
     }
     v.close().unwrap();
 }
+
+/// `link` to an inode that only an open handle keeps is refused before anything is logged, and the
+/// dataset stays writable.
+#[test]
+fn a_link_to_an_open_unlinked_file_is_refused() {
+    let r = root();
+    let os = ObjStack::new(ChunkPolicy::TestSmallFastCdc);
+    let v = os.open(sim_opts(None));
+    let f = v.create(&r, ROOT, b"a", 0o600).unwrap().ino;
+    v.write(&r, f, 0, b"kept", Durability::LocalDurable)
+        .unwrap();
+    let owner = LockOwner::new(ProtocolKind::Smb, b"c1".to_vec());
+    let h = v
+        .open_handle(&r, f, owner, ShareAccess::READ, ShareMode::ALL)
+        .unwrap();
+    v.unlink(&r, ROOT, b"a").unwrap();
+    assert_eq!(kind(v.link(&r, f, ROOT, b"b")), ErrorKind::Corrupt);
+    v.close_handle(h).unwrap();
+    assert_eq!(kind(v.lookup(&r, ROOT, b"b")), ErrorKind::NotFound);
+    assert_eq!(kind(v.getattr(f)), ErrorKind::Stale);
+    v.create(&r, ROOT, b"c", 0o600).unwrap();
+}

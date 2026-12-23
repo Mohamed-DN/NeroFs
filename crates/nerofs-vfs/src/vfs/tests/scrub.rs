@@ -2145,6 +2145,22 @@ fn a_manifest_lost_while_running_is_found_by_the_pass() {
     env.check_files(&v, "after the pass");
 }
 
+/// After a failed seal nothing says which domains may still be read. That is no damage: the pass
+/// stops and records nothing.
+#[test]
+fn a_manifest_pass_after_a_failed_seal_records_no_finding() {
+    let mut env = Env::new(true, false);
+    let v = env.open().unwrap();
+    env.add(&v, "file", 9000);
+    v.inner.crypto.as_deref().unwrap().bar_all();
+    let e = v.scrub_pass(
+        ScrubTarget::Manifests,
+        &ScrubPolicy::new(Arc::new(|_| false)),
+    );
+    assert_eq!(kind(e), ErrorKind::Unavailable);
+    assert!(found(&v).is_empty());
+}
+
 /// The manifests that snapshots preserved may use up a whole step; the files after them are still
 /// looked at.
 #[test]
