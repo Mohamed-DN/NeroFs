@@ -474,6 +474,44 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   the ids that were reserved before the last checkpoint, and refuses the dataset instead of opening it without them.
   When they are found only later, so that nothing new can be created, `/readyz` answers 503 with `cannot create new
   files` and the new metric `nerofs_dataset_refuses_new_files` is 1.
+- 2026-12-23 — `nerofs-advisor run` deletes only its own files. It used to empty the whole `--scratch` directory at the end,
+  with whatever somebody else had put there meanwhile, and it accepted a directory inside a running data directory. Now
+  it works in a new directory of its own (random name, mode 0700), removes the files it made and nothing else, and refuses a
+  `--scratch` directory in a dataset at any depth. **Changed:** two stores can no longer share one `--scratch` directory.
+- 2026-12-23 — `nerofs-backup` checks a backup before it unpacks it (`docs/OPERATIONS.md`, sections 6 and 7).
+  - Only what a dataset consists of is taken, and an archive that changes between the check and the copy is refused.
+  - A manifest or a dataset name that is not valid is a clear error.
+  - `drill` fails when the backup lacks a dataset of its configuration; it said that all was well when the manifest did not list one.
+  - New option `--manifest-sha256` for `verify`, `drill` and `restore`: the checksum that `create` now prints. The checksums in a
+    backup show damage, not who made it.
+  - **Changed:** `create` leaves out a dataset with such a foreign file in its directories, names the file and fails.
+  - `restore` creates directories as the service user, and both `restore` and `drill` check the free space for the files as they will
+    be on the disk. Archives that need too much memory or nest too deep are refused.
+  - New tests: `packaging/test/backup_test.py`.
+- 2026-12-23 — A disk that hangs stops only its own dataset (`nerofs-nfs`, `nerofs-server`): each dataset has its own limit of calls that
+  run at once and its own I/O threads, and calls that wait for a disk no longer take the places of calls to other
+  datasets. When too many calls to one dataset hang, further ones get `NFS3ERR_JUKEBOX` without being started, so clients wait and try
+  again. A call that has started is still never given up. A server with many datasets has more threads (4 for each).
+- 2026-12-23 — `nerofs-server verify-copy`: a directory with two entries, or inside itself, is reported as damage and the check
+  ends; it also needs less memory on large trees.
+- 2026-12-23 — Stricter configuration (`nerofs-core`). **Changed:** `check` and `serve` now refuse two listeners of which one uses the wildcard address
+  of the same port and family, `max_connections` above 65536, `root_uid` or `root_gid` 4294967295, and trusted zones that together
+  contain half of all addresses or more. `check` prints a note for an export below `/` of a dataset that does not exist yet.
+- 2026-12-23 — Documents: `COMMIT` without a permission check is recorded as a choice; moving a directory out of an export
+  does not take it away from clients that have it open (`docs/CONFIGURATION.md`, B-P3-03); corrected statements on NFSv2, `AUTH_SYS`, handles
+  and the crate diagram.
+- 2026-12-23 — Set-group-ID directories (`nerofs-vfs`, `nerofs-nfs`): new files, directories, symlinks and special files
+  take the group of a set-group-ID directory, and new directories the bit too, as on Linux. Someone outside that group
+  cannot create a set-group-ID program there. An owner or group in the attributes of an NFS CREATE, MKDIR or SYMLINK
+  counts for root only, as with the Linux server; before, naming a wrong one also lost the other attributes.
+- 2026-12-23 — Durability and erase (`nerofs-vfs`): a SETATTR that sets nothing no longer syncs the dataset. An empty write that
+  asks for `remote-durable` now uploads what came before it, or fails. If an erase cannot be sealed after it was
+  logged, the dataset stops answering until the next start, which finishes the seal.
+- 2026-12-23 — State manager (`nerofs-vfs`): locks and lease breaks are searched for expired ones only when one is due, not on
+  every operation. A second exclusive SMB lock over a lock of the same open is refused, as on Windows.
+- 2026-12-23 — What a start logs itself (the first records of a new dataset, the removal of files that were unlinked while open) is
+  checked against the metadata before it goes into the journal, as every operation already was. A record that could not be applied would
+  have kept the dataset closed. An unlinked file whose rows are damaged stays in place, with an error in the log, and the dataset opens.
 - 2026-12-23 — **Fixed**, please update if the data is on ext4 (`nerofs-vfs`, `nerofs-storage`, `7f405d0`): after a
   write error on the data disk and a restart, a part of a file written at that moment could show old contents of the
   disk. Native mode only, all earlier builds; XFS did not show it, other file systems were not tested. A write into a

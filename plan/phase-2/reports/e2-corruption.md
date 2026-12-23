@@ -16,6 +16,16 @@ On the lab VM, 2026-12-23, as reported by the lab. Commands: last section.
 | `T-K3` journal device, metadata device | `fc2b07d` | seeds 1 to 3, 100 runs each on each device | All 600 passed, nothing acknowledged was lost |
 | Journal rotate and retire | `928f8f7` | 100,000 crash points | No record lost |
 
+On the merged head `ed39b6c` (joined with quotas, purge, snapshots and alerts), also as reported by the lab:
+
+| Run | Result |
+|---|---|
+| Full suite | 1,566 passed in release, 1,549 in debug, 0 failed |
+| S3 and io_uring | 107 tests; 124 and 14 tests, all passed |
+| `T-K1` local packs and remote objects, new seeds, 30,000 each | Passed |
+| `T-K2` through the VFS, new seeds, 5,000 cases | Passed |
+| `T-K3` journal, metadata and data device (ext4), seed 4, 100 runs each | All passed, nothing acknowledged was lost |
+
 In an earlier full run `the_listening_socket_counter_sees_a_real_listener` failed while other lab work was running;
 alone it passed 5 of 5. `T-K3` first stopped on two states that the test did not know; see below.
 

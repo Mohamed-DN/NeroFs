@@ -45,8 +45,9 @@ Common options:
 run options:
   --scratch [NAME=]DIR      A scratch directory per store (repeatable). NAME is journal, metadata,
                             data or any word; without NAME the store is called scratch. The
-                            directory must be empty and not hold a NeroFS dataset; it is created
-                            if missing (its parent must exist) and emptied when the run ends.
+                            directory must be empty and not be in a NeroFS dataset; it is created
+                            if missing (its parent must exist). The advisor works in a new
+                            directory of its own in it and removes that when the run ends.
   --duration SECONDS        Sampling window (default 60)
   --interval SECONDS        Sampling interval (default 1)
   --workload NAME           external (default; real clients), journal-mixed, cached-mixed

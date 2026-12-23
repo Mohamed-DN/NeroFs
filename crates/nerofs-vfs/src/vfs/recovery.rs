@@ -763,14 +763,29 @@ pub(super) fn log_at_open<E: MetadataEngine, D: JournalDir, S: DataStore + ?Size
     rec: &Record,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<()> {
+    log_checked(engine, journal, rec, crypto, || {
+        apply_data(data, rec, |_| ApplyMode::Recovery)
+    })
+}
+
+/// Appends `rec` durably once the engine has taken it in a transaction that is not committed yet:
+/// a record in the journal that cannot be applied would stop this and every later open. `on_data`
+/// runs between the append and the commit.
+fn log_checked<E: MetadataEngine, D: JournalDir>(
+    engine: &E,
+    journal: &mut Journal<D>,
+    rec: &Record,
+    crypto: Option<&DatasetCrypto>,
+    on_data: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let lsn = journal.next_lsn()?;
     let (kind, payload) = record::encode(rec, lsn, crypto)?;
-    journal.append_at(lsn, kind, &payload, Durability::LocalDurable)?;
     let mut w = cow_write(engine, crypto)?;
     check_preconditions(&w, rec, lsn, crypto)?;
-    apply_data(data, rec, |_| ApplyMode::Recovery)?;
     apply_engine(&mut w, rec, crypto)?;
     w.set_applied_lsn(lsn)?;
+    journal.append_at(lsn, kind, &payload, Durability::LocalDurable)?;
+    on_data()?;
     w.commit(Commit::Lazy)
 }
 
@@ -851,7 +866,15 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
                 }
                 counted => counted?,
             };
-            log_at_open(engine, journal, data, &rec, crypto)?;
+            let before = journal.last_lsn();
+            match log_at_open(engine, journal, data, &rec, crypto) {
+                // Refused before anything was logged: it stays, still counted, and the dataset opens.
+                Err(e) if e.kind() == ErrorKind::Corrupt && journal.last_lsn() == before => {
+                    tracing::error!(inode = id.get(), error = %e, "orphan left in place");
+                    continue;
+                }
+                done => done?,
+            }
             settled = false;
         }
     }
@@ -1034,14 +1057,7 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
         root_inode,
         limit: INIT_LIMIT,
     };
-    let lsn = journal.next_lsn()?;
-    let (kind, payload) = record::encode(&init, lsn, crypto)?;
-    journal.append_at(lsn, kind, &payload, Durability::LocalDurable)?;
-    let mut w = cow_write(engine, crypto)?;
-    check_preconditions(&w, &init, Lsn::new(1), crypto)?;
-    apply_engine(&mut w, &init, crypto)?;
-    w.set_applied_lsn(lsn)?;
-    w.commit(Commit::Lazy)?;
+    log_checked(engine, journal, &init, crypto, || Ok(()))?;
 
     if profile != SemanticProfile::Posix {
         let sp = Record::SetProfile {
@@ -1049,14 +1065,7 @@ fn initialise<E: MetadataEngine, D: JournalDir>(
             unicode_version: UNICODE_CASEFOLD_VERSION,
             format: format.with_casefold(profile.uses_casefold()),
         };
-        let slsn = journal.next_lsn()?;
-        let (sk, spayload) = record::encode(&sp, slsn, crypto)?;
-        journal.append_at(slsn, sk, &spayload, Durability::LocalDurable)?;
-        let mut sw = cow_write(engine, crypto)?;
-        check_preconditions(&sw, &sp, slsn, crypto)?;
-        apply_engine(&mut sw, &sp, crypto)?;
-        sw.set_applied_lsn(slsn)?;
-        sw.commit(Commit::Lazy)?;
+        log_checked(engine, journal, &sp, crypto, || Ok(()))?;
     }
     Ok(())
 }

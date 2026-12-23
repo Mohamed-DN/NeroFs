@@ -247,11 +247,12 @@ pub(super) fn acks_durably(call: &Call, outcome: &Outcome) -> bool {
         | Op::CreateExcl { .. }
         | Op::Symlink { .. }
         | Op::Link { .. }
-        | Op::Setattr { .. }
         | Op::Unlink { .. }
         | Op::Rmdir { .. }
         | Op::Rename { .. }
         | Op::Sync => true,
+        // Setting nothing changes nothing, so it syncs nothing.
+        Op::Setattr { set, .. } => *set != crate::model::SetAttr::default(),
         Op::Write { class, .. } => *class == nerofs_core::durability::Durability::LocalDurable,
         Op::Lookup { .. }
         | Op::Getattr { .. }

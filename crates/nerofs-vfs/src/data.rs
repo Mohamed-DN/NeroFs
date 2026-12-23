@@ -109,6 +109,17 @@ pub struct RemoteDrain {
 ///
 /// `Corrupt` and `InvalidArgument` do not set the sticky failed flag; every other error from a
 /// mutation does, and the VFS fails the dataset on any data-plane error.
+///
+/// # Who may call what at the same time
+///
+/// The edits ([`create_empty`](Self::create_empty), [`write_at`](Self::write_at),
+/// [`truncate`](Self::truncate), [`remove`](Self::remove), [`punch_hole`](Self::punch_hole)),
+/// [`sync_dirty`](Self::sync_dirty) and [`take_manifest_updates`](Self::take_manifest_updates) have
+/// one caller at a time: the VFS calls them under its applier lock, or in recovery before anything
+/// else runs. A store need not order an edit against a `sync_dirty` that runs at the same time: such
+/// an edit may be missed by that sync and by the next one, so a new caller must take the applier
+/// lock too. Reads may run at any time, next to all of these. [`forget`](Self::forget) runs next to
+/// them as well, but only for files without edits that wait for a sync.
 pub trait DataStore: Send + Sync {
     /// The largest file size, and the largest write end, this store takes (R-1.8-6). The VFS
     /// refuses a larger size or write end with `InvalidArgument` before it logs anything, because a

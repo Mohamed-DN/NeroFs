@@ -102,7 +102,7 @@ A prefix needs its length, must have no host bits set (`192.0.2.5/24` is an erro
 suggests `192.0.2.0/24`), may not carry an IPv6 zone id, and may not be an IPv4-mapped IPv6
 network (write the IPv4 network). The same network twice in one zone is accepted; the same network
 (equal prefix length) in two different zones is refused as ambiguous. A trusted zone may not contain
-a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and `169.254.0.0/16` (self-assigned addresses; the arrival interface is not part of the match, so on a host with several networks any on-link neighbour could join). An untrusted zone may list them.
+a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and `169.254.0.0/16` (self-assigned addresses; the arrival interface is not part of the match, so on a host with several networks any on-link neighbour could join), and all trusted zones together may not contain half of the IPv4 or of the IPv6 addresses or more. An untrusted zone may list them.
 
 ### `[[listener]]` (repeatable, at most 32)
 
@@ -113,11 +113,13 @@ a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and
 | `address` | IP address | required | Address to bind. There is no default: `0.0.0.0` and `::` are explicit choices (every peer is classified on every address) |
 | `port` | integer 0-65535 | required | TCP port; `0` lets the OS choose (logged) |
 | `zones` | array of zone names | required | 1 to 64 zones whose peers may connect; every name must be a `[[zone]]`; every protocol so far needs every named zone to be `trusted` |
-| `max_connections` | integer ≥ 1 | `256` | Most simultaneous connections on this listener |
+| `max_connections` | integer 1-65536 | `256` | Most simultaneous connections on this listener |
 | `max_connections_per_peer` | integer ≥ 1, ≤ `max_connections` | `16` | Most simultaneous connections from one peer address on this listener |
 | `pre_auth_idle_timeout_secs` | integer 1-3600 | `30` | A connection that stays silent this long, or that a peer stops reading from, before its protocol has authenticated it is closed; once it fires, the connection stays failed |
 
-Two listeners may not use the same address and non-zero port. Only connections that passed the gate
+Two listeners may not use the same address and non-zero port, nor may one use `0.0.0.0` (or `::`) and the other an address of that
+family with the same port. `::` together with an IPv4 address is not refused by `check`: whether the system allows it
+depends on `net.ipv6.bindv6only`, and if it does not, the start fails. Only connections that passed the gate
 count against the limits, so a denied peer never uses a slot. The three limits are starting values
 (`(tune)`, `MINI-BETA.md` T-L6). The idle timeout stops silent connections and peers that stop reading (reads and writes are both timed until the protocol marks the connection authenticated; the protocol must keep its own write deadline afterwards); a client that sends one
 byte per interval is bounded by the protocol parser's own request limits (MB-2).
@@ -217,8 +219,8 @@ around the limit does not report again and again. Under systemd the open alerts 
 | `journal_dir` | absolute path | required | Journal directory (`DEPLOYMENT_ARCHITECTURE.md` §2.1) |
 | `metadata_dir` | absolute path | required | Metadata directory |
 | `data_dir` | absolute path | required | Data directory |
-| `root_uid` | integer ≥ 0 | `0` | Owner uid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
-| `root_gid` | integer ≥ 0 | `0` | Owner gid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
+| `root_uid` | integer 0-4294967294 | `0` | Owner uid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
+| `root_gid` | integer 0-4294967294 | `0` | Owner gid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
 | `root_mode` | octal string | `"0755"` | 3 or 4 octal digits (permission bits only, `0000`–`0777`) applied once when the dataset is created; ignored afterwards (R-MB2-45) |
 
 The directories must be absolute, contain no `..`, and be pairwise separate: none may equal or lie
@@ -243,6 +245,13 @@ only path it can use, and a sub-directory mount is refused.
 | `require_reserved_port` | boolean | `true` | Refuse mounts and requests from source ports of 1024 and above. On a client only root can use a lower port, so an ordinary user there cannot open a connection of their own and claim another uid. Linux mounts use a reserved port by default, macOS with `resvport`. Set it to `false` only for clients that cannot, such as user-space clients or clients behind a NAT that changes ports |
 | `anon_uid` | integer 1 or more | `65534` | uid of the anonymous principal (AUTH_NULL, squashed root); 0 is refused: the anonymous principal is never root |
 | `anon_gid` | integer 1 or more | `65534` | gid of the anonymous principal; 0 is refused |
+
+The export's `path` must exist when a client mounts it; otherwise the mount is refused. `check` can only tell for a dataset that does
+not exist yet: it then prints a note for every path but `/`. It does not open existing datasets.
+
+An export limits where clients can go by name, not what a handle is good for. **Moving a directory out of an export does not take it
+away from clients that had it open**: they keep using it, and what is added to it later, with the rights of their uid. To
+take access away, change owner or permissions of the files, or rename the export and restart, which makes all its handles stale.
 
 `protocol = "rpcbind"` (a `[[listener]]` protocol, trusted zones only) serves a minimal rpcbind
 (v2 GETPORT, v3 and v4 GETADDR) that tells a client the port of the `nfs` listener bound to its zone;

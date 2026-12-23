@@ -920,3 +920,97 @@ fn concurrent_lock_unlock_stress_leaves_clean_state() {
     }
     assert_eq!(sm.snapshot(), StateSnapshot::default());
 }
+
+/// MS-FSA 2.1.4.10 and the unlock of a byte range: the locks of one open do not block its own I/O,
+/// but an exclusive lock over any of them is refused. Shared locks stack, and each unlock takes one
+/// away, the exclusive one first.
+#[test]
+fn smb_locks_of_one_open_that_overlap() {
+    use LockMode::{Exclusive, Shared};
+    let clk = clock();
+    let sm = mgr(&clk, NfsLockEnforcement::Advisory);
+    let open = || {
+        sm.open_file(ino(1), smb(b"c"), ShareAccess::ALL, ShareMode::ALL)
+            .unwrap()
+    };
+    let (mine, other) = (open(), open());
+    let range = ByteRange::bounded(10, 10);
+    let lock = |oid, range, mode| {
+        sm.lock_range(
+            ino(1),
+            LockClass::SmbRange,
+            smb(b"c"),
+            Some(oid),
+            range,
+            mode,
+            None,
+        )
+        .map_err(|e| e.kind())
+    };
+    let unlock = || {
+        sm.unlock_range(ino(1), LockClass::SmbRange, &smb(b"c"), Some(mine), range)
+            .map_err(|e| e.kind())
+    };
+    let refused = Err(ErrorKind::PermissionDenied);
+    lock(mine, range, Exclusive).unwrap();
+    assert_eq!(lock(mine, range, Exclusive), refused);
+    assert_eq!(lock(mine, ByteRange::bounded(15, 1), Exclusive), refused);
+    lock(mine, ByteRange::bounded(20, 5), Exclusive).unwrap();
+    lock(mine, range, Shared).unwrap();
+    lock(mine, range, Shared).unwrap();
+    assert_eq!(sm.snapshot().locks, 4);
+    // The exclusive lock goes first: another open may share the range now.
+    assert_eq!(lock(other, range, Shared), refused);
+    unlock().unwrap();
+    lock(other, range, Shared).unwrap();
+    assert_eq!(lock(mine, range, Exclusive), refused);
+    unlock().unwrap();
+    unlock().unwrap();
+    assert_eq!(unlock(), Err(ErrorKind::NotFound));
+}
+
+/// The next expiry that the tables keep is right when timed locks and breaks come and go in any order.
+#[test]
+fn expiry_is_exact_without_a_scan_per_operation() {
+    let clk = clock();
+    let sm = mgr(&clk, NfsLockEnforcement::Advisory);
+    let secs = Duration::from_secs;
+    let lock = |i: u64, class, owner, timeout: Option<u64>| {
+        let whole = ByteRange::WHOLE_FILE;
+        let timeout = timeout.map(secs);
+        sm.lock_range(
+            ino(i),
+            class,
+            owner,
+            None,
+            whole,
+            LockMode::Exclusive,
+            timeout,
+        )
+        .unwrap();
+    };
+    let count = || sm.snapshot().locks;
+    let (dav_class, posix) = (LockClass::WebDavWholeFile, LockClass::PosixRange);
+    lock(1, dav_class, dav(b"late"), Some(30));
+    lock(2, dav_class, dav(b"early"), Some(10));
+    lock(3, dav_class, dav(b"never"), None);
+    lock(4, posix, nfs(b"p"), Some(20));
+    // The earliest one goes before it expires, so the kept instant is too early once.
+    sm.unlock_range(
+        ino(2),
+        dav_class,
+        &dav(b"early"),
+        None,
+        ByteRange::WHOLE_FILE,
+    )
+    .unwrap();
+    for (step, left) in [(10, 3), (9, 3), (1, 2), (9, 2), (1, 1), (1000, 1)] {
+        clk.advance(secs(step));
+        sm.expire_deadlines();
+        assert_eq!(count(), left);
+    }
+    lock(5, dav_class, dav(b"again"), Some(5));
+    clk.advance(secs(5));
+    sm.expire_deadlines();
+    assert_eq!(count(), 1);
+}

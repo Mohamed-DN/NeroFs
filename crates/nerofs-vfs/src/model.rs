@@ -66,6 +66,8 @@ const X: u32 = 1;
 const STICKY: u32 = 0o1000;
 const SETID: u32 = 0o6000;
 const SETGID: u32 = 0o2000;
+/// Group execute bit.
+const GROUP_X: u32 = 0o010;
 const SETUID: u32 = 0o4000;
 
 /// Result of a model operation: the error is the protocol-neutral kind of the brief.
@@ -746,11 +748,23 @@ impl Model {
                 None,
             ),
         };
+        // R-MB3-31: a set-group-ID directory gives its group to what is created in it, and the bit
+        // to a subdirectory; a caller outside that group cannot make a set-group-ID program.
+        let (mut mode, mut gid) = (mode, p.gid());
+        let parent = self.inner(dir)?;
+        if parent.mode & SETGID != 0 {
+            gid = parent.gid;
+            if is_dir {
+                mode |= SETGID;
+            } else if mode & GROUP_X != 0 && p.uid() != 0 && !p.in_group(gid) {
+                mode &= !SETGID;
+            }
+        }
         let node = Node {
             body,
             mode,
             uid: p.uid(),
-            gid: p.gid(),
+            gid,
             size,
             nlink: if is_dir { 2 } else { 1 },
             change: 1,

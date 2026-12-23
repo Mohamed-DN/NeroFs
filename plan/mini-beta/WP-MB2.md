@@ -148,6 +148,9 @@ policy beyond owner/mode checks (the VFS owns those, MB-3).
     permits around `spawn_blocking`, because the VFS is synchronous (I-34) and the Tokio blocking
     pool is not bounded by the connection count. On server shutdown the reader stops, in-flight
     requests finish, their replies are flushed (within the write deadline) and the task ends.
+    *Amended 2026-12-23: the 64 permits are per dataset (at most 480 in all), a call that gets none in 5 s
+    answers `NFS3ERR_JUKEBOX` without having started, and a request that runs longer than 10 s gives its
+    place among the 16 back, so that a hanging disk stops its own dataset only.*
 
 ### Handles
 
@@ -452,6 +455,10 @@ the client. These go into the MB-2b fix round with the G2 findings.
 52. **R-MB2-52: the user guide follows the code.** `docs/USER_GUIDE.md` is updated to R-MB2-45..47
     and its everyday-use section is run end to end on the lab VM as an ordinary user (root only for
     `mount`, `umount` and the mount point), with `nolock` on every mount.
+53. **R-MB2-53: owner and group in the attributes of a create.** CREATE, MKDIR and SYMLINK take a uid
+    or a gid from uid 0 only (after the squash); for everyone else both are ignored, as knfsd
+    `nfsd_create_setattr` does, so the group stays the one of R-MB3-31 and the remaining attributes
+    still apply. Before, a refused owner dropped them all.
 
 ## Acceptance criteria
 

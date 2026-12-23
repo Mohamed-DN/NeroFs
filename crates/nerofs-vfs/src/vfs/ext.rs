@@ -281,11 +281,13 @@ where
             })?;
             let id = self.alloc_id(&mut lock)?;
             let now = self.inner.clock.now();
+            let (gid, mode) =
+                perm::group_of_new(p, &parent, kind.to_file_type(), Mode::new(mode)?)?;
             let child = InodeRecord {
                 file_type: kind.to_file_type(),
-                mode: Mode::new(mode)?,
+                mode,
                 uid: p.uid(),
-                gid: p.gid(),
+                gid,
                 size: 0,
                 nlink: 1,
                 generation: Generation::INITIAL,

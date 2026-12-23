@@ -10,9 +10,9 @@ This tool copies the three while the server is stopped, so they belong to the sa
   nerofs-backup create  --to DIR [--config FILE] [--service UNIT] [--other-disk]
                         [--drill] [--workdir DIR] [--server PATH] [--owner USER]
   nerofs-backup status  --in DIR [--max-age HOURS] [--metrics FILE]
-  nerofs-backup verify  --from BACKUP
-  nerofs-backup drill   --from BACKUP [--workdir DIR] [--server PATH] [--owner USER]
-  nerofs-backup restore --from BACKUP [--config FILE] [--dataset NAME] [--owner USER]
+  nerofs-backup verify  --from BACKUP [--manifest-sha256 SUM]
+  nerofs-backup drill   --from BACKUP [--workdir DIR] [--server PATH] [--owner USER] [--manifest-sha256 SUM]
+  nerofs-backup restore --from BACKUP [--config FILE] [--dataset NAME] [--owner USER] [--manifest-sha256 SUM]
 
 create   writes a new directory below DIR. With --service it stops that systemd unit first and
          starts it again afterwards, also when the backup fails. With --drill it then runs the drill
@@ -21,27 +21,37 @@ create   writes a new directory below DIR. With --service it stops that systemd 
          is left out, and the command fails after it saved the others.
 status   says when the last backup was made and when one last passed its drill, and fails when the
          newest backup, or the newest one that passed, is older than --max-age.
-verify   checks every archive against the checksums in the backup.
+verify   checks every archive against the checksums in the backup, and that it holds only what a dataset
+         can hold.
 drill    restores into a scratch directory and runs `nerofs-server verify-copy` on it: every dataset
          must open, and every file in the metadata must have its data. The result is noted in the
-         backup, for status.
+         backup, for status. It fails when a dataset of the saved configuration is not in the backup.
 restore  fills the dataset directories named in the configuration. They must be missing or empty:
          this tool never deletes or overwrites a dataset.
+
+The checksums in a backup find damage. They do not say who made the backup: whoever can change it can
+change them too. create prints the SHA-256 of the manifest; keep it somewhere else and give it back with
+--manifest-sha256, and a backup that was changed or exchanged since then is refused.
 """
 
 import argparse
 import contextlib
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import pwd
+import re
+import resource
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import tomllib
@@ -58,6 +68,15 @@ HANDLE_KEYS = "nfs-handle-keys"
 F_OFD_SETLK = getattr(fcntl, "F_OFD_SETLK", 37)
 # Free space to leave on a disk that a copy is written to.
 RESERVE = 64 << 20
+# Bounds on what an archive may make this tool do. A dataset is three directories deep and has no long
+# names; the memory is enough for the list of holes of a file in about 15 million pieces.
+DEEPEST = 32
+LONGEST_HEADER = 1 << 20
+MEMORY = 2 << 30
+BLOCK = 4096
+# What nerofs-server accepts as the name of a dataset. It is also the start of a file name in the backup.
+DATASET_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 # metadata last: while it is missing, a restore is visibly unfinished.
 PARTS = ("journal", "data", "metadata")
 # Every key this tool knows how to handle. A dataset with any other key (a remote tier or a key
@@ -93,17 +112,33 @@ def say(text):
     show(f"nerofs-backup: {text}")
 
 
-def load_config(path):
+def load_config(path, checksum=None):
+    """Reads the datasets of a configuration; with a checksum, only if the file still has it."""
     try:
-        config = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        content = path.read_bytes()
+        config = tomllib.loads(content.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as e:
         raise Failure(f"{path}: {e}") from e
+    if checksum is not None and hashlib.sha256(content).hexdigest() != checksum:
+        raise Failure(f"{path}: changed after it was checked")
     if config.get("config_version") != 2:
         raise Failure(f"{path}: this tool reads config_version 2 only")
     datasets = config.get("dataset", [])
     if not datasets:
         raise Failure(f"{path}: no [[dataset]] is configured")
+    if not isinstance(datasets, list) or not all(isinstance(d, dict) for d in datasets):
+        raise Failure(f"{path}: dataset must be a list of tables, [[dataset]]")
+    names = set()
     for d in datasets:
+        name = d.get("name")
+        if not isinstance(name, str) or not DATASET_NAME.fullmatch(name):
+            raise Failure(
+                f"{path}: {name!r} is not a valid dataset name (1 to 32 characters of [a-z0-9_-], "
+                "starting with a letter)"
+            )
+        if name in names:
+            raise Failure(f"{path}: the dataset name \"{name}\" is used twice")
+        names.add(name)
         unknown = sorted(set(d) - DATASET_KEYS)
         if unknown:
             raise Failure(
@@ -111,8 +146,12 @@ def load_config(path):
                 "cannot back up or restore completely"
             )
         for part in PARTS:
-            if not os.path.isabs(d.get(f"{part}_dir", "")):
-                raise Failure(f"{path}: dataset \"{d.get('name')}\": {part}_dir must be an absolute path")
+            directory = d.get(f"{part}_dir")
+            if not isinstance(directory, str) or not os.path.isabs(directory):
+                raise Failure(f"{path}: dataset \"{name}\": {part}_dir must be an absolute path")
+        for key, value in d.items():
+            if not isinstance(value, (str, int)):
+                raise Failure(f"{path}: dataset \"{name}\": {key} must be a text or a whole number")
     return datasets
 
 
@@ -138,17 +177,42 @@ def same_disk(a, b):
     return sources[0].startswith("/dev/") and sources[0] == sources[1]
 
 
+def not_in_a_dataset(mode):
+    """Why a file of this type and mode is not part of a dataset, or None.
+
+    The server makes regular files and directories, 0600 and 0700. The symbolic links, devices and
+    set-user-ID bits of its clients are rows in the metadata, never files on the disk. Only a
+    directory may have a set-group-ID bit: it inherits that from a directory the operator made.
+    """
+    if not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
+        return "it is neither a regular file nor a directory"
+    if mode & (stat.S_ISUID | (stat.S_ISGID if stat.S_ISREG(mode) else 0)):
+        return "it has a set-user-ID or set-group-ID bit"
+    return None
+
+
 def archive_size(directory):
-    """About how large the archive of a directory gets; the server may be changing it meanwhile."""
+    """About how large the archive of a directory gets; the server may be changing it meanwhile.
+
+    Refuses what a restore would refuse, so that it is noticed now.
+    """
     size = 0
+    lost_and_found = os.path.join(directory, "lost+found")
     pending = [directory]
     while pending:
         try:
             with os.scandir(pending.pop()) as entries:
                 for entry in entries:
+                    if entry.path == lost_and_found:
+                        continue
                     with contextlib.suppress(FileNotFoundError):
                         # Holes take no room in the archive; each entry has a header.
-                        size += entry.stat(follow_symlinks=False).st_blocks * 512 + 1024
+                        status = entry.stat(follow_symlinks=False)
+                        size += status.st_blocks * 512 + 1024
+                        reason = not_in_a_dataset(status.st_mode)
+                        # tar leaves sockets out.
+                        if reason is not None and not stat.S_ISSOCK(status.st_mode):
+                            raise Failure(f"{entry.path} does not belong in a dataset: {reason}")
                         if entry.is_dir(follow_symlinks=False):
                             pending.append(entry.path)
         except FileNotFoundError:
@@ -304,6 +368,8 @@ def readable_size(dataset):
         return sum(archive_size(dataset[f"{part}_dir"]) for part in PARTS)
     except OSError as e:
         raise Failure(f"dataset \"{dataset['name']}\" was not backed up: {e.filename}: {e.strerror}") from e
+    except Failure as e:
+        raise Failure(f"dataset \"{dataset['name']}\" was not backed up: {e}") from e
 
 
 def create(args):
@@ -336,10 +402,11 @@ def create(args):
     need_space(parent, size, "this backup")
     if args.drill:
         find_server(args.server)
-        owner_ids(args.owner)
+        owner = owner_ids(args.owner)
         workdir = scratch_parent(args.workdir)
         both = workdir.stat().st_dev == parent.stat().st_dev
         try:
+            check_workdir(workdir, owner)
             need_space(workdir, 2 * size if both else size, "this backup with its drill" if both else "the drill")
         except Failure as e:
             # A backup without a proof is better than none; the drill reports the failure in the end.
@@ -393,6 +460,7 @@ def create(args):
         raise
     say("done; the backup is in:")
     show(final)
+    say(f"SHA-256 of its manifest, to keep in another place: {manifest_checksum(final)}")
     if args.drill:
         try:
             prove(final, args)
@@ -433,6 +501,54 @@ def read_time(text):
     return moment
 
 
+def read_manifest(source, noted=None):
+    """Reads and checks the manifest of a backup; with a noted checksum, only if it still has it."""
+    try:
+        content = (source / MANIFEST).read_bytes()
+    except OSError as e:
+        raise Failure(f"{source}: not a complete backup: {MANIFEST}: {e.strerror}") from e
+    if noted is not None and hashlib.sha256(content).hexdigest() != noted:
+        raise Failure(f"{source}: its {MANIFEST} is not the one you noted: this backup was changed or exchanged")
+    try:
+        manifest = json.loads(content.decode("utf-8"))
+    except (ValueError, RecursionError) as e:
+        raise Failure(f"{source}: not a complete backup: {MANIFEST}: {e}") from e
+    if not isinstance(manifest, dict):
+        raise Failure(f"{source}: not a complete backup: {MANIFEST} is not a JSON object")
+    if manifest.get("format") != FORMAT:
+        raise Failure(f"{source}: backup format {manifest.get('format')} is not supported by this tool")
+
+    def need(good, what):
+        if not good:
+            raise Failure(f"{source}: not a complete backup: {MANIFEST} has no valid {what}")
+
+    def is_checksum(value):
+        return isinstance(value, str) and SHA256.fullmatch(value) is not None
+
+    try:
+        read_time(manifest.get("created"))
+    except (TypeError, ValueError):
+        need(False, "\"created\"")
+    need(is_checksum(manifest.get("config_sha256")), "\"config_sha256\"")
+    left_out = manifest.get("left_out", [])
+    need(isinstance(left_out, list) and all(isinstance(name, str) for name in left_out), "\"left_out\"")
+    datasets = manifest.get("datasets")
+    need(isinstance(datasets, dict) and datasets, "\"datasets\"")
+    for name, parts in datasets.items():
+        need(DATASET_NAME.fullmatch(name), f"dataset name: {name!r}")
+        need(isinstance(parts, dict), f"entry for dataset \"{name}\"")
+        for part in PARTS:
+            entry = parts.get(part)
+            need(
+                isinstance(entry, dict)
+                and entry.get("file") == f"{name}.{part}.tar"
+                and is_checksum(entry.get("sha256"))
+                and type(entry.get("bytes")) is int and entry["bytes"] >= 0,
+                f"entry for the {part} of dataset \"{name}\"",
+            )
+    return manifest
+
+
 def proven(backup):
     """When this backup last passed its drill, or None."""
     try:
@@ -457,13 +573,15 @@ def status(args):
         except ValueError:
             continue
         try:
-            manifest = json.loads((path / MANIFEST).read_text(encoding="utf-8"))
+            manifest = read_manifest(path)
             for parts in manifest["datasets"].values():
                 for part in PARTS:
                     if (path / parts[part]["file"]).stat().st_size != parts[part]["bytes"]:
                         raise ValueError(f"{parts[part]['file']} has the wrong size")
             backups.append((read_time(manifest["created"]), proven(path), path, manifest.get("left_out", [])))
-        except (OSError, ValueError, KeyError, TypeError) as e:
+        except Failure as e:
+            problems.append(str(e))
+        except (OSError, ValueError) as e:
             problems.append(f"{path}: not a complete backup: {e}")
     newest = max((b[0] for b in backups), default=None)
     newest_proven = max((b[0] for b in backups if b[1] is not None), default=None)
@@ -502,42 +620,178 @@ def status(args):
     say(f"the newest backup and the newest proven one are at most {args.max_age:g} hours old")
 
 
-def verify(source):
-    """Checks every file of a backup and returns its manifest."""
+class HashingReader:
+    """Reads a file from its start to its end and knows the checksum of what it has read."""
+
+    def __init__(self, file):
+        self.file = file
+        self.digest = hashlib.sha256()
+        self.size = 0
+
+    def read(self, size):
+        chunk = self.file.read(size)
+        self.digest.update(chunk)
+        self.size += len(chunk)
+        return chunk
+
+    def finish(self):
+        """Reads the rest; returns the checksum and size of the whole file."""
+        while self.read(1 << 20):
+            pass
+        return self.digest.hexdigest(), self.size
+
+
+class Member(tarfile.TarInfo):
+    """A member of an archive. Its extra headers, for example a long name, are read into memory whole."""
+
+    def _proc_member(self, archive):
+        extra = (
+            tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK, tarfile.XHDTYPE, tarfile.XGLTYPE,
+            tarfile.SOLARIS_XHDTYPE,
+        )
+        if self.type in extra and self.size > LONGEST_HEADER:
+            raise Failure("not a readable archive: a header is too long")
+        return super()._proc_member(archive)
+
+
+@contextlib.contextmanager
+def limited_memory():
+    """Ends a run on an archive that needs far too much memory before the machine has none left."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limits = [limit for limit in (soft, hard, MEMORY) if limit != resource.RLIM_INFINITY]
+    resource.setrlimit(resource.RLIMIT_AS, (min(limits), hard))
     try:
-        manifest = json.loads((source / MANIFEST).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        raise Failure(f"{source}: not a complete backup: {e}") from e
-    if manifest.get("format") != FORMAT:
-        raise Failure(f"{source}: backup format {manifest.get('format')} is not supported by this tool")
-    expected = {CONFIG_COPY: manifest["config_sha256"]}
-    for name, parts in manifest["datasets"].items():
-        for part in PARTS:
-            if parts[part]["file"] != f"{name}.{part}.tar" or "/" in name:
-                raise Failure(f"{source}: unexpected file name in the manifest")
-            expected[parts[part]["file"]] = parts[part]["sha256"]
-    for name, checksum in expected.items():
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+
+
+def member_path(name):
+    """The path of a member below the dataset directory.
+
+    This tool archives ".", so every name is "." or starts with "./". Nothing else is taken, also not
+    another way to write the same path: `nfs-handle-keys` must have one name only.
+    """
+    if name == ".":
+        return ""
+    start, _, path = name.partition("/")
+    if start != "." or any(step in ("", ".", "..") for step in path.split("/")):
+        raise Failure(f"{name!r} is not a path inside a dataset")
+    if path.count("/") >= DEEPEST:
+        raise Failure(f"{name[:80]!r}... is deeper than any path inside a dataset")
+    return path
+
+
+def extents(member):
+    """Where the bytes that the archive has of a file belong in it; the rest are holes."""
+    if member.sparse is None:
+        return [(0, member.size)]
+    return [(offset, size) for offset, size in member.sparse if size != 0]
+
+
+def disk_size(member):
+    """The room a checked member takes when it is unpacked: every block that it has a byte in."""
+    if member.islnk():
+        return 0
+    # One for the inode, or for the entries of a directory.
+    blocks, free = 1, 0
+    for offset, size in extents(member):
+        if size > 0:
+            first, end = max(offset // BLOCK, free), (offset + size - 1) // BLOCK + 1
+            blocks += max(end - first, 0)
+            free = end
+    return blocks * BLOCK
+
+
+def check_member(member):
+    """Refuses a member that no dataset holds; returns its path, and that of the file it links to."""
+    path = member_path(member.name)
+    target = None
+    # Hard links to a file of the same dataset are genuine: a server killed while it names a new file
+    # leaves two names for it. They cannot lead outside, because no symbolic link is ever unpacked.
+    if member.islnk():
+        target = member_path(member.linkname)
+    kind = {tarfile.DIRTYPE: stat.S_IFDIR}.get(member.type, 0)
+    if member.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.GNUTYPE_SPARSE, tarfile.LNKTYPE):
+        kind = stat.S_IFREG
+    reason = not_in_a_dataset(kind | stat.S_IMODE(member.mode))
+    if reason is None and "" in (path, target) and kind != stat.S_IFDIR:
+        reason = "the dataset directory itself must be a directory"
+    end = 0
+    for offset, size in extents(member):
+        if offset < end or size < 0:
+            reason = "its list of holes is not valid"
+        end = offset + size
+    if member.size < 0 or end > member.size:
+        reason = "its size is not valid"
+    if not abs(member.mtime) < 1 << 40:
+        reason = "its time is not valid"
+    if reason is not None:
+        raise Failure(f"{member.name!r} does not belong in a dataset: {reason}")
+    return path, target
+
+
+def read_archive(file, part, unpack=None):
+    """Checks every member of an archive and gives it to `unpack`; returns the checksum and size,
+    the room that its files need, and what is wrong with it.
+
+    Checking and unpacking use the same parser, so they cannot understand an archive differently.
+    """
+    reader = HashingReader(file)
+    problem = None
+    seen_metadata = False
+    room = 0
+    try:
+        with limited_memory(), tarfile.open(
+            fileobj=reader, mode="r|", bufsize=1 << 20, tarinfo=Member
+        ) as archive:
+            while (member := archive.next()) is not None:
+                # tarfile keeps every member; a dataset can have millions of files.
+                archive.members.clear()
+                path, target = check_member(member)
+                room += disk_size(member)
+                seen_metadata |= path == METADATA_FILE
+                if unpack is not None:
+                    unpack(archive, member, path, target)
+        if part == "metadata" and not seen_metadata:
+            problem = Failure(f"{METADATA_FILE} is missing")
+    except Failure as e:
+        problem = e
+    except (tarfile.TarError, ValueError, OverflowError, RecursionError) as e:
+        problem = Failure(f"not a readable archive: {e}")
+    except MemoryError:
+        problem = Failure(f"not a readable archive: it needs more than {MEMORY >> 20} MiB of memory")
+    return *reader.finish(), room, problem
+
+
+def open_regular(path):
+    """Opens a file of a backup. One that is a pipe or a device could block or never end."""
+    file = open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK))
+    if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        file.close()
+        raise OSError(errno.EINVAL, "not a regular file", str(path))
+    return file
+
+
+def verify(source, noted=None):
+    """Checks every file of a backup. Returns its manifest, with the `room` each part needs on a disk."""
+    manifest = read_manifest(source, noted)
+    expected = [(CONFIG_COPY, None, {"sha256": manifest["config_sha256"]})]
+    for parts in manifest["datasets"].values():
+        expected += [(parts[part]["file"], part, parts[part]) for part in PARTS]
+    for name, part, entry in expected:
         try:
-            with open(source / name, "rb") as f:
-                actual, _ = sha256_copy(f)
+            with open_regular(source / name) as f:
+                checksum, size, room, problem = read_archive(f, part) if part else (*sha256_copy(f), 0, None)
         except OSError as e:
             raise Failure(f"{source}: damaged backup: {name}: {e.strerror}") from e
-        if actual != checksum:
+        if checksum != entry["sha256"] or size != entry.get("bytes", size):
             raise Failure(f"{source}: damaged backup: {name} does not match its checksum")
+        if problem is not None:
+            raise Failure(f"{source}: refused, not a backup of a dataset: {name}: {problem}")
+        entry["room"] = room
     say(f"{source}: {len(expected)} files match their checksums")
     return manifest
-
-
-def make_parents(directory, owner):
-    missing = []
-    parent = directory.parent
-    while not parent.exists():
-        missing.append(parent)
-        parent = parent.parent
-    for p in reversed(missing):
-        p.mkdir(mode=0o700)
-        if owner is not None:
-            os.chown(p, *owner)
 
 
 def owner_ids(name):
@@ -557,7 +811,186 @@ def run_as(owner):
     return {"user": owner[0], "group": owner[1], "extra_groups": [], "cwd": "/"}
 
 
-def restore_into(source, datasets, owner):
+def as_owner(owner, action):
+    """Calls `action` as the user the files will belong to, never as root in that user's directory."""
+    if owner is None:
+        action()
+        return
+    receive, send = os.pipe()
+    child = os.fork()
+    if child == 0:
+        status = 1
+        try:
+            os.close(receive)
+            os.setgroups([])
+            os.setgid(owner[1])
+            os.setuid(owner[0])
+            os.chdir("/")
+            action()
+            status = 0
+        except BaseException as e:
+            os.write(send, str(e).encode("utf-8", "backslashreplace")[:4096])
+        finally:
+            # Nothing of the cleanup of this program may run twice.
+            os._exit(status)
+    try:
+        os.close(send)
+        with open(receive, encoding="utf-8", errors="replace") as f:
+            reason = f.read()
+        _, status = os.waitpid(child, 0)
+    except BaseException:
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+        raise
+    if status != 0:
+        raise Failure(reason or "the process that unpacks it was killed")
+
+
+def way_to(path):
+    """Every directory on the way to an existing one, through symbolic links, with the next step in it."""
+    here, steps, links = "/", list(reversed(Path(os.path.abspath(path)).parts[1:])), 0
+    while steps:
+        step = steps.pop()
+        yield here, step
+        place = os.path.join(here, step)
+        if step == "..":
+            here = os.path.dirname(here)
+        elif os.path.islink(place):
+            links += 1
+            if links > 40:
+                raise Failure(f"{path}: too many symbolic links")
+            target = os.readlink(place)
+            here = "/" if target.startswith("/") else here
+            steps += reversed([s for s in target.split("/") if s not in ("", ".")])
+        else:
+            here = place
+    yield here, None
+
+
+def controls(owner, directory):
+    """Whether that user can change where the path of an existing directory leads, or what is in it."""
+    open_to_all = []
+    for place, step in way_to(directory):
+        status = os.stat(place)
+        if status.st_uid == owner[0]:
+            return True
+        # In a directory such as /tmp nobody can replace what belongs to root.
+        sticky = status.st_mode & stat.S_ISVTX and step is not None
+        if not sticky or os.lstat(os.path.join(place, step)).st_uid != 0:
+            open_to_all.append(place)
+
+    def check():
+        for place in open_to_all:
+            if os.access(place, os.W_OK):
+                raise Failure(place)
+
+    try:
+        as_owner(owner, check)
+    except Failure:
+        return True
+    return False
+
+
+def existing_parent(directory):
+    parent = directory.parent
+    while not parent.exists():
+        parent = parent.parent
+    return parent
+
+
+def make_directory(directory, owner):
+    """Makes a directory and its missing parents for the user the files will belong to.
+
+    Root makes at most the first of them, and only where that user can change nothing. All others are
+    made by the user, with no more rights than the user has.
+    """
+    parent = existing_parent(directory)
+    missing = [directory, *directory.parents]
+    missing = missing[: missing.index(parent)][::-1]
+    if owner is not None and not controls(owner, parent):
+        first = missing.pop(0)
+        first.mkdir(mode=0o700)
+        os.chown(first, *owner, follow_symlinks=False)
+
+    def make():
+        for place in missing:
+            place.mkdir(mode=0o700)
+
+    try:
+        as_owner(owner, make)
+    except (Failure, OSError) as e:
+        raise Failure(f"cannot create {directory} as the user of the server: {e}") from e
+
+
+def put_in_place(staging, target, owner):
+    def move():
+        staging.rename(target)
+        fsync_dir(target.parent)
+
+    if owner is not None and controls(owner, target.parent):
+        as_owner(owner, move)
+    else:
+        move()
+
+
+def remove_staging(staging, owner):
+    """Removes an unfinished copy, as its user."""
+    with contextlib.suppress(Failure, OSError):
+        as_owner(owner, lambda: shutil.rmtree(staging, ignore_errors=True))
+    # Only root can remove the directory itself from one of root. It is empty now.
+    with contextlib.suppress(OSError):
+        staging.rmdir()
+
+
+def unpack_archive(file, part, checksum, staging):
+    """Unpacks an archive into an empty directory of its own. `checksum` is that of the checked archive."""
+    directories = []
+
+    def unpack(archive, member, path, target):
+        # Files created after the backup give their ids to other files after a restore. Without the
+        # old keys the server makes new ones, so a handle that a client still holds is refused
+        # instead of reaching another file.
+        if part == "metadata" and HANDLE_KEYS in (path, target):
+            return
+        place = staging / path
+        if member.isdir():
+            if path:
+                place.mkdir(mode=0o700)
+            directories.append((place, member.mode & 0o3777, member.mtime))
+        elif target is not None:
+            os.link(staging / target, place, follow_symlinks=False)
+        else:
+            # Never through a link and never over another file: O_EXCL refuses both.
+            fd = os.open(place, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+            with open(fd, "wb", buffering=0) as sink:
+                content = archive.fileobj
+                content.seek(member.offset_data)
+                for offset, size in extents(member):
+                    sink.seek(offset)
+                    while size > 0:
+                        chunk = content.read(min(size, 1 << 20))
+                        if not chunk:
+                            raise Failure(f"{member.name!r} is cut off")
+                        written = 0
+                        while written < len(chunk):
+                            written += sink.write(memoryview(chunk)[written:])
+                        size -= len(chunk)
+                sink.truncate(member.size)
+                os.fchmod(fd, member.mode & 0o777)
+                os.utime(fd, (member.mtime, member.mtime))
+
+    actual, _, _, problem = read_archive(file, part, unpack)
+    if problem is not None:
+        raise problem
+    if actual != checksum:
+        raise Failure("it changed after it was checked")
+    # Last, because a new entry changes the time, and a directory may be read-only.
+    for place, mode, mtime in reversed(directories):
+        place.chmod(mode)
+        os.utime(place, (mtime, mtime))
+
+
+def restore_into(source, manifest, datasets, owner):
     """Extracts the datasets next to their targets, then moves them into place."""
     moves = []
     for d in datasets:
@@ -572,35 +1005,25 @@ def restore_into(source, datasets, owner):
             staging = target.with_name(f".{target.name}.restoring")
             if staging.exists():
                 raise Failure(f"{staging} is left over from an interrupted restore; remove it first")
-            # Files created after the backup give their ids to other files after a restore. Without the
-            # old keys the server makes new ones, so a handle that a client still holds is refused
-            # instead of reaching another file.
-            skip = ["--anchored", f"--exclude=./{HANDLE_KEYS}"] if part == "metadata" else []
-            moves.append((source / f"{d['name']}.{part}.tar", staging, target, skip))
+            entry = manifest["datasets"][d["name"]][part]
+            moves.append((source / entry["file"], staging, target, part, entry["sha256"]))
     try:
-        for tarball, staging, target, skip in moves:
+        for tarball, staging, target, part, checksum in moves:
             say(f"restoring {target}")
-            make_parents(target, owner)
-            staging.mkdir(mode=0o700)
-            if owner is not None:
-                os.chown(staging, *owner, follow_symlinks=False)
-            # Unpacked as the user the files will belong to, never as root in that user's directory.
-            command = [
-                "tar", "--extract", "--preserve-permissions", "--no-same-owner",
-                *skip, "--directory", str(staging), "--file=-",
-            ]
-            with open(tarball, "rb") as f:
-                if subprocess.run(command, stdin=f, check=False, **run_as(owner)).returncode != 0:
-                    raise Failure(f"cannot extract {tarball}")
+            make_directory(staging, owner)
+            try:
+                with open_regular(tarball) as f:
+                    as_owner(owner, lambda: unpack_archive(f, part, checksum, staging))
+            except (Failure, OSError) as e:
+                raise Failure(f"cannot extract {tarball}: {e}") from e
             if subprocess.run(["sync", "--file-system", str(staging)], check=False).returncode != 0:
                 raise Failure(f"cannot write {target} to disk")
     except BaseException:
-        for _, staging, _, _ in moves:
-            shutil.rmtree(staging, ignore_errors=True)
+        for _, staging, _, _, _ in moves:
+            remove_staging(staging, owner)
         raise
-    for _, staging, target, _ in moves:
-        staging.rename(target)
-        fsync_dir(target.parent)
+    for _, staging, target, _, _ in moves:
+        put_in_place(staging, target, owner)
 
 
 def restore(args):
@@ -610,11 +1033,19 @@ def restore(args):
         if not datasets:
             raise Failure(f"{args.config}: no dataset \"{args.dataset}\"")
     owner = owner_ids(args.owner)
-    manifest = verify(args.source)
+    manifest = verify(args.source, args.manifest_sha256)
     for d in datasets:
         if d["name"] not in manifest["datasets"]:
             raise Failure(f"{args.source}: no dataset \"{d['name']}\" in this backup")
-    restore_into(args.source, datasets, owner)
+    disks = {}
+    for d in datasets:
+        for part in PARTS:
+            place = existing_parent(Path(d[f"{part}_dir"]))
+            disk = disks.setdefault(os.stat(place).st_dev, [place, 0])
+            disk[1] += manifest["datasets"][d["name"]][part]["room"]
+    for place, room in disks.values():
+        need_space(place, room, "this restore")
+    restore_into(args.source, manifest, datasets, owner)
     say("done; the configuration file was not changed (the backup holds a copy of the old one)")
     say("clients that had the share mounted must unmount it and mount it again")
 
@@ -634,8 +1065,17 @@ def scratch_parent(workdir):
     return parent
 
 
+def check_workdir(workdir, owner):
+    """Refuses a place for a drill where the user of the server could exchange the copy of root."""
+    if owner is None:
+        return
+    with tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=workdir) as scratch:
+        if controls(owner, scratch):
+            raise Failure(f"{workdir}: the user of the server can change it; name a --workdir that only root can change")
+
+
 def prove(source, args):
-    """Runs the drill and notes in the backup that it passed."""
+    """Runs the drill, notes in the backup that it passed and returns the datasets it does not hold."""
     # Whatever an earlier drill found, only this one counts now.
     try:
         (source / PROOF).unlink(missing_ok=True)
@@ -643,7 +1083,7 @@ def prove(source, args):
     except OSError as e:
         stale = f"; the note that an earlier drill passed could not be removed, so do not trust 'status': {e.strerror}"
     try:
-        run_drill(source, args)
+        return run_drill(source, args)
     except (Failure, OSError) as e:
         raise Failure(f"{e}{stale}") from e
 
@@ -651,13 +1091,23 @@ def prove(source, args):
 def run_drill(source, args):
     server = find_server(args.server)
     workdir = scratch_parent(args.workdir)
-    checksum = manifest_checksum(source)
-    manifest = verify(source)
-    saved = [d for d in load_config(source / CONFIG_COPY) if d["name"] in manifest["datasets"]]
-    if not saved or len(saved) != len(manifest["datasets"]):
+    owner = owner_ids(args.owner)
+    check_workdir(workdir, owner)
+    checksum = getattr(args, "manifest_sha256", None) or manifest_checksum(source)
+    manifest = verify(source, checksum)
+    left_out = manifest.get("left_out", [])
+    configured = load_config(source / CONFIG_COPY, manifest["config_sha256"])
+    saved = [d for d in configured if d["name"] in manifest["datasets"]]
+    if len(saved) != len(manifest["datasets"]):
         raise Failure(f"{source}: its configuration does not name the datasets it holds")
+    missing = {d["name"] for d in configured} - set(manifest["datasets"]) - set(left_out)
+    if missing:
+        raise Failure(
+            f"{source}: its configuration names {', '.join(sorted(missing))}, which it does not hold and "
+            "does not list as left out"
+        )
     need_space(
-        workdir, sum(parts[p]["bytes"] for parts in manifest["datasets"].values() for p in PARTS), "this drill"
+        workdir, sum(parts[p]["room"] for parts in manifest["datasets"].values() for p in PARTS), "this drill"
     )
     with tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=workdir) as scratch:
         lines = ["config_version = 2"]
@@ -666,11 +1116,10 @@ def run_drill(source, args):
             d.update({f"{part}_dir": f"{scratch}/{number}/{part}" for part in PARTS})
             # A JSON string or integer is also a TOML string or integer.
             lines += [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in d.items()]
-        owner = owner_ids(args.owner)
         if owner is not None:
             # Root keeps the directory that holds the configuration; the owner only passes through.
             os.chmod(scratch, 0o711)
-        restore_into(source, saved, owner)
+        restore_into(source, manifest, saved, owner)
         config = Path(scratch) / CONFIG_COPY
         config.write_text("\n".join(lines) + "\n", encoding="utf-8")
         config.chmod(0o644)
@@ -679,17 +1128,23 @@ def run_drill(source, args):
         if subprocess.run(command, check=False, **run_as(owner)).returncode != 0:
             raise Failure("DRILL FAILED: this backup does not hold every file; keep your older backups")
     say(f"drill passed: {len(saved)} dataset(s) opened and every file has its data")
-    if manifest.get("left_out"):
-        say(f"warning: this backup does not hold {', '.join(manifest['left_out'])}: keep an older one that does")
+    if left_out:
+        say(f"warning: this backup does not hold {', '.join(left_out)}: keep an older one that does")
     passed = datetime.datetime.now(datetime.UTC).isoformat()
     try:
         write_file(source / PROOF, json.dumps({"passed": passed, "manifest_sha256": checksum}) + "\n", 0o600)
     except OSError as e:
         say(f"cannot note the result in the backup, so 'status' will not count it: {e.strerror}")
+    return left_out
 
 
 def drill(args):
-    prove(args.source, args)
+    left_out = prove(args.source, args)
+    if left_out:
+        raise Failure(
+            f"{args.source}: what it holds passed, but it does not hold {', '.join(left_out)}: "
+            "keep an older backup that does"
+        )
 
 
 def hours(text):
@@ -706,6 +1161,13 @@ def filled_path(text):
     return Path(text)
 
 
+def noted_checksum(text):
+    text = text.strip().lower()
+    if not SHA256.fullmatch(text):
+        raise argparse.ArgumentTypeError("not a SHA-256 checksum (64 hexadecimal digits)")
+    return text
+
+
 def drill_options(parser):
     parser.add_argument("--workdir", type=filled_path)
     parser.add_argument("--server", default="nerofs-server")
@@ -719,6 +1181,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     config = {"type": filled_path, "default": Path("/etc/nerofs/nerofs.toml")}
     source = {"type": filled_path, "required": True, "dest": "source"}
+    noted = {"type": noted_checksum, "metavar": "SUM"}
     p = commands.add_parser("create")
     p.add_argument("--to", type=filled_path, required=True)
     p.add_argument("--config", **config)
@@ -732,11 +1195,14 @@ def main():
     p.add_argument("--metrics", type=filled_path)
     p = commands.add_parser("verify")
     p.add_argument("--from", **source)
+    p.add_argument("--manifest-sha256", **noted)
     p = commands.add_parser("drill")
     p.add_argument("--from", **source)
+    p.add_argument("--manifest-sha256", **noted)
     drill_options(p)
     p = commands.add_parser("restore")
     p.add_argument("--from", **source)
+    p.add_argument("--manifest-sha256", **noted)
     p.add_argument("--config", **config)
     p.add_argument("--dataset")
     p.add_argument("--owner", default="nerofs")
@@ -750,7 +1216,7 @@ def main():
             signal.signal(s, stop)
     try:
         if args.command == "verify":
-            verify(args.source)
+            verify(args.source, args.manifest_sha256)
         else:
             {"create": create, "drill": drill, "restore": restore, "status": status}[args.command](args)
     except (Failure, OSError) as e:

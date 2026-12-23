@@ -19,7 +19,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::export::ConnContext;
+use crate::export::{BUSY_WAIT, ConnContext};
 use crate::program::{Handling, RpcService};
 use crate::record::{RecordDecoder, RecordError};
 
@@ -31,6 +31,12 @@ pub const RECORD_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// An authenticated connection that sends nothing for this long is closed (R-MB2-9).
 pub const POST_AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
+/// A request that runs longer than this gives its in-flight slot back and takes one again for its
+/// reply, so that calls to a disk that hangs do not keep the calls to other datasets from being read.
+/// Longer than [`BUSY_WAIT`], so what runs this long has started and holds permits of its dataset:
+/// their number is bounded by the connection's share.
+pub const SLOT_TIMEOUT: Duration = Duration::from_secs(10);
+const _: () = assert!(SLOT_TIMEOUT.as_secs() > BUSY_WAIT.as_secs());
 /// Bytes of records that all unauthenticated connections of a process may hold together
 /// (R-MB2-27). A fixed constant until a configuration key reads it.
 pub const PRE_AUTH_BUDGET: usize = 64 * 1024 * 1024;
@@ -148,6 +154,8 @@ impl Drop for Hold {
 pub struct ConnOptions {
     /// Requests processed at once.
     pub max_inflight: usize,
+    /// Time after which a running request no longer counts as one of them ([`SLOT_TIMEOUT`]).
+    pub slot_timeout: Duration,
     /// Time a started record has to complete.
     pub record_timeout: Duration,
     /// Time one reply has to be written completely.
@@ -162,6 +170,7 @@ impl Default for ConnOptions {
     fn default() -> Self {
         Self {
             max_inflight: MAX_INFLIGHT,
+            slot_timeout: SLOT_TIMEOUT,
             record_timeout: RECORD_TIMEOUT,
             write_timeout: REPLY_WRITE_TIMEOUT,
             post_auth_idle: POST_AUTH_IDLE_TIMEOUT,
@@ -312,6 +321,7 @@ where
                     break 'conn write_reason(end);
                 }
             };
+            let (permits, slot_timeout) = (Arc::clone(&permits), opts.slot_timeout);
             let (tx, service, ctx, closing, hold) = (
                 tx.clone(),
                 Arc::clone(&service),
@@ -320,15 +330,32 @@ where
                 Arc::clone(&hold),
             );
             tasks.spawn(async move {
-                let handling = service.handle_record(&ctx, &record).await;
+                let mut slot = Some(permit);
+                let handling = {
+                    let mut call = std::pin::pin!(service.handle_record(&ctx, &record));
+                    if let Ok(h) = tokio::time::timeout(slot_timeout, &mut call).await {
+                        h
+                    } else {
+                        // The call goes on: it may be changing something.
+                        drop(slot.take());
+                        call.await
+                    }
+                };
                 // The request is done with its bytes: return the exact wire length (payload plus
                 // every fragment header) so multi-fragment records cannot leak budget (M-1).
                 drop(record);
                 hold.give(used);
                 match handling {
                     Handling::Reply(bytes) => {
+                        let slot = match slot {
+                            Some(s) => s,
+                            None => match permits.acquire_owned().await {
+                                Ok(s) => s,
+                                Err(_) => return,
+                            },
+                        };
                         // A closed queue means the writer is gone; the connection is ending.
-                        let _ = tx.send((bytes, permit)).await;
+                        let _ = tx.send((bytes, slot)).await;
                     }
                     Handling::Drop => {}
                     Handling::Close => closing.notify_one(),

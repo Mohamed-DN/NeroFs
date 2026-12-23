@@ -77,6 +77,9 @@ pub(crate) struct LeaseTable {
     by_id: BTreeMap<LeaseId, LeaseEntry>,
     by_inode: BTreeMap<InodeId, Vec<LeaseId>>,
     next_id: u64,
+    /// No break falls due before this instant (a lower bound: the break that set it may have been
+    /// acknowledged); `None` when no break is pending. It spares every operation a scan.
+    next_deadline: Option<MonoInstant>,
 }
 
 impl LeaseTable {
@@ -264,6 +267,9 @@ impl LeaseTable {
     /// Revokes every lease whose break deadline has elapsed (`T-O2`, `PC-33`).
     /// Returns the number of revoked/downgraded leases.
     pub(super) fn expire_deadlines(&mut self, now: MonoInstant) -> usize {
+        if self.next_deadline.is_none_or(|next| now < next) {
+            return 0;
+        }
         let due: Vec<(LeaseId, LeaseState)> = self
             .by_id
             .values()
@@ -287,6 +293,7 @@ impl LeaseTable {
                 e.break_deadline = None;
             }
         }
+        self.next_deadline = self.by_id.values().filter_map(|e| e.break_deadline).min();
         count
     }
 
@@ -310,6 +317,7 @@ impl LeaseTable {
                 let dl = e.break_deadline.unwrap_or(deadline);
                 e.breaking_to = Some(next_target);
                 e.break_deadline = Some(dl);
+                self.next_deadline = self.next_deadline.into_iter().chain([dl]).min();
                 out.push(PendingBreakInfo {
                     lease_id: e.id,
                     inode: e.inode,
