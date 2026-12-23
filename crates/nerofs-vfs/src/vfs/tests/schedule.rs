@@ -452,15 +452,17 @@ fn an_unfinished_erase_costs_no_snapshot() {
     for n in 3..MAX_LIVE_SNAPSHOTS {
         v.create_snapshot(&format!("mine{n}")).unwrap();
     }
-    super::wp25d_erase::seal(&v, t.domain);
     s.s.clock.advance(HOUR);
     change(&v, 9);
     let before = names(&v);
     assert!(matches!(run(&v, &hourly(3)).taken, Taken::ListFull));
     v.delete_snapshot(v.list_snapshots().unwrap()[5].snapshot_id)
         .unwrap();
+    // Asked right after the seal, and again later.
+    super::wp25d_erase::seal(&v, t.domain);
     let r = run(&v, &hourly(3));
     assert!(matches!(r.taken, Taken::Erasing));
+    assert!(matches!(run(&v, &hourly(3)).taken, Taken::Erasing));
     assert_eq!(r.removed, Vec::<u64>::new());
     assert_eq!(names(&v).len(), before.len() - 1);
     v.close().unwrap();

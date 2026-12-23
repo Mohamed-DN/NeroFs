@@ -71,7 +71,7 @@ Added by step 1:
 | Disk low (`disk-low`) | The schedule goes on. Stopping would not help: the space is held by the old snapshots, and only the turn of the schedule lets them go |
 | No room for a new one | Taking fails and is tried again. Because expiry goes by order, no old one goes in place of the missing one |
 | Metadata disk nearly full | As `WP-2.5c.md` says, with a snapshot even deleting a file or `chmod` can be refused with "no space". Deleting a snapshot is never refused for lack of space; the oldest gives room most reliably |
-| 256 snapshots | Only one that is not needed anyway makes room (R6). If there is none, taking fails until somebody deletes one |
+| 256 snapshots | Only one that is not needed anyway makes room (R6). If there is none, taking fails until one is not needed any more or somebody deletes one |
 | Numbers that cannot fit | The schedule may keep at most 200. It needs one place more than it keeps. If that and the ones by hand exceed 256, the start and the listing warn before the limit is reached |
 
 No early deletion on a full disk, not even as an option for now: a client that fills the disk, by mistake or on purpose, could otherwise make
@@ -114,11 +114,17 @@ Space comes back after the next garbage collection and its grace time, not at on
 
 ### Alert
 
-`snapshots-stopped` (warning) opens when a dataset with a schedule had no successful run for 24 h while it was open. "Nothing changed, none
-needed" is a success. The watcher judges by the **time of the last success**, not by the last error: a thread that hangs reports no error. After
-a start the 24 h begin again; the text gives the time of the newest automatic snapshot, so that restarts do not hide it.
+`snapshots-stopped` (warning) judges a dataset with a schedule by what lasts, not by the last error, because a thread that hangs reports none:
+
+- **At once** when the list is full: that does not pass by itself.
+- **After 24 h** without a successful run. "Nothing changed, none needed" is a success; one that is due but not taken is none.
+- **After 24 h** in which removal did not work or waits for a wrong date (`Expired::WrongClock`, `Expired::Failed`), even if new ones are
+  taken. Otherwise one wrong reading, years ahead, would fill the list unnoticed. The text gives the date and the number of that snapshot.
+
+The start of each state is kept in the state file of the alerts, so a machine that runs a few hours a day gets the alert too. It closes with the
+next success. `nerofs snapshot list` shows the last result beside the next due time.
 The advice depends on the cause, which `Taken` and `Expired` name: list full, list full **because expiry is paused**, clock, no room,
-unfinished erase, or see the log. It closes with the next success.
+unfinished erase, or see the log.
 
 ### Command (step B of `WP-3A.2`, done with that thread)
 

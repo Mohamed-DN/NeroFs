@@ -34,6 +34,8 @@ pub const MAX_SCHEDULED_SNAPSHOTS: u32 = 200;
 /// number in the settings, or a wall clock that runs wild, the history goes slowly enough to be saved.
 const MOST_IN_AN_HOUR: usize = 2;
 const PACE: Duration = Duration::from_secs(3600);
+/// How often one call looks for a snapshot to remove.
+const MOST_ROUNDS: usize = 8;
 
 /// Seconds in an hour and in a day.
 const HOUR: i64 = 3600;
@@ -331,10 +333,20 @@ where
                 return Ok(Taken::ListFull);
             }
         }
-        if has_sealed_domain(&self.inner.engine.read()?, self.inner.crypto.as_deref())? {
+        let erasing =
+            || has_sealed_domain(&self.inner.engine.read()?, self.inner.crypto.as_deref());
+        if erasing()? {
             return Ok(Taken::Erasing);
         }
-        let new = self.create_snapshot_for(&scheduled_name(now), SnapshotOrigin::Schedule, None)?;
+        let new =
+            match self.create_snapshot_for(&scheduled_name(now), SnapshotOrigin::Schedule, None) {
+                Ok(new) => new,
+                // A seal just before was not in the metadata yet.
+                Err(e) if e.kind() == ErrorKind::Unsupported && erasing()? => {
+                    return Ok(Taken::Erasing);
+                }
+                Err(e) => return Err(e),
+            };
         *place = Some(self.inner.clock.monotonic());
         Ok(Taken::New(new))
     }
@@ -387,7 +399,8 @@ where
         if expiry == Expiry::Paused {
             return Ok(Expired::Paused);
         }
-        loop {
+        // Each round removes one or finds that somebody changed the list. The rest is for the next call.
+        for _ in 0..MOST_ROUNDS {
             let latest = self.inner.clock.now().secs().saturating_add(CLOCK_SLACK);
             let dated = self.scheduled_snapshots()?;
             if dated.iter().any(|s| s.created.secs() > latest) {
@@ -412,6 +425,7 @@ where
                 Err(e) => return Err(e),
             }
         }
+        Ok(Expired::Done)
     }
 
     /// When `schedule` takes its next snapshot at the earliest; a time that has come means now. It takes
