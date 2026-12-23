@@ -124,6 +124,7 @@ Space comes back after the next garbage collection and its grace time, not at on
 The start of each state is kept in the state file of the alerts, so a machine that runs a few hours a day gets the alert too. It closes with the
 next success. After a restart or a sleep the same trouble has to last for two hours before it counts (a schedule that says nothing: eight), or to be a week old, so that one bad moment does not
 join a trouble of yesterday. If an upload runs for days, it makes way every 6 and a half hours even if no snapshot is due, so that it does not look like a schedule that hangs.
+Not noticed: removal that fails while the server never runs for a day at a time, because none is due in the first hour and that hour counts as good.
 A dataset that has failed keeps the state it had; `dataset-read-only` says why nothing runs. `nerofs snapshot list` shows the last result beside the next due time.
 The advice depends on the cause, which `Taken` and `Expired` name: list full, list full **because expiry is paused**, clock, no room,
 unfinished erase, or see the log.

@@ -30,7 +30,7 @@ const LOW_SPACE_GC: Duration = Duration::from_secs(60);
 const SNAPSHOT_TICK: Duration = Duration::from_secs(60);
 /// How long a snapshot that is due waits for an upload before it interrupts it. An upload starts from the
 /// front each time, and a collection interrupts it too, so most snapshots are taken then.
-const SNAPSHOT_PATIENCE: Duration = Duration::from_secs(1800);
+pub(crate) const SNAPSHOT_PATIENCE: Duration = Duration::from_secs(1800);
 
 /// When to do what.
 #[derive(Debug)]
@@ -277,7 +277,7 @@ fn collect(dataset: &str, vfs: &ObjectVfs, grace: Duration) -> Result<()> {
 
 /// Runs one attempt of a task. A panic in it is a failure like others: the thread goes on. If a lock
 /// that writers need was held, the dataset fails at the next change and says so.
-fn attempt<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn attempt<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
         Err(Error::new(
             ErrorKind::Io,
@@ -341,7 +341,7 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
         if let Some((t, s)) = &mut snapshots
             && t.due <= Instant::now()
         {
-            match attempt(|| s.run(dataset, vfs)) {
+            match s.run(dataset, vfs) {
                 Ok(Ran::Obstacle) => t.blocked(),
                 result => t.finish(dataset, result.map(|_| ())),
             }

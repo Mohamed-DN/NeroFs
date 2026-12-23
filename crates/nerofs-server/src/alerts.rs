@@ -26,9 +26,10 @@ use nerofs_vfs::FailureCause;
 use serde::{Deserialize, Serialize};
 
 use crate::datasets::DATASET_ID_FILE;
+use crate::maintenance::SNAPSHOT_PATIENCE;
 use crate::metrics::{DatasetSample, HealthSource};
 use crate::nfs_stack::NfsStack;
-use crate::snapshots::{SnapshotSample, SnapshotTrouble};
+use crate::snapshots::{LOOK_AGAIN, SnapshotSample, SnapshotTrouble};
 
 /// Time between two looks.
 const TICK: Duration = Duration::from_secs(15);
@@ -72,7 +73,9 @@ const SNAPSHOTS_AGAIN: Duration = Duration::from_secs(2 * 3600);
 /// Without a word from the schedule for this long the time begins to count, for example because an upload runs.
 const SNAPSHOTS_QUIET: Duration = Duration::from_secs(3600);
 /// An upload keeps the schedule waiting for six hours and a half at most, so silence is a trouble only after this.
-const SNAPSHOTS_SILENT: Duration = Duration::from_secs(8 * 3600);
+pub(crate) const SNAPSHOTS_SILENT: Duration = Duration::from_secs(8 * 3600);
+const _: () =
+    assert!(LOOK_AGAIN.as_secs() + SNAPSHOT_PATIENCE.as_secs() < SNAPSHOTS_SILENT.as_secs());
 /// So old a trouble is worth a word also soon after the start: some machines never run for long.
 const SNAPSHOTS_LONG_AGO: i64 = 7 * 86_400;
 /// How soon. By then the clock is set.
@@ -232,7 +235,7 @@ impl AlertCode {
             ),
             // The cause is known only after a run: `SnapshotTrouble::explain`.
             Self::SnapshotsStopped => (
-                "its snapshots by schedule do not work : none is taken, or no old one removed",
+                "its snapshots by schedule do not work: none is taken, or no old one removed",
                 "The server's log may say why: journalctl -u nerofs",
             ),
         }
@@ -495,7 +498,7 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 12] {
 struct Stalled {
     /// By the wall clock.
     since: i64,
-    /// It was so in an earlier run of the server already.
+    /// It was so in an earlier run of the server, or before the machine slept.
     earlier: bool,
 }
 
@@ -526,6 +529,11 @@ fn judge_snapshots(
         *stalled = None;
         return Sign::Off;
     }
+    let stays = s.trouble.is_some_and(SnapshotTrouble::stays);
+    if up < CLOCK_SET {
+        // What was known is not to be replaced by the date of a clock that is not set yet.
+        return if stays { Sign::On } else { Sign::Between };
+    }
     let secs = |d: Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
     let known = stalled.filter(|s| (NO_DATE..=wall).contains(&s.since));
     let Stalled { since, earlier } = *stalled.insert(known.unwrap_or(Stalled {
@@ -533,15 +541,13 @@ fn judge_snapshots(
         earlier: false,
     }));
     let passed = wall.saturating_sub(since);
-    let again = if s.trouble.is_some() {
-        SNAPSHOTS_AGAIN
-    } else {
-        SNAPSHOTS_SILENT
-    };
-    let on = s.trouble.is_some_and(SnapshotTrouble::stays)
+    // One bad run is no trouble that lasts, however long it had to wait for its turn.
+    let lasting = |least: Duration| s.failing.min(up) >= least;
+    let on = stays
         || s.quiet >= SNAPSHOTS_STOPPED
-        || (passed >= secs(SNAPSHOTS_STOPPED) && s.quiet.min(up) >= again)
-        || (passed >= SNAPSHOTS_LONG_AGO && earlier && s.trouble.is_some() && up >= CLOCK_SET);
+        || (passed >= secs(SNAPSHOTS_STOPPED)
+            && (lasting(SNAPSHOTS_AGAIN) || s.quiet.min(up) >= SNAPSHOTS_SILENT))
+        || (passed >= SNAPSHOTS_LONG_AGO && earlier && lasting(CLOCK_SET));
     if on { Sign::On } else { Sign::Between }
 }
 
@@ -1090,6 +1096,9 @@ impl Watcher {
             let passed = i64::try_from(now.saturating_sub(then).as_secs()).unwrap_or(i64::MAX);
             if wall.saturating_sub(wall_then) > passed.saturating_add(CLOCK_SLACK) {
                 self.awake = now;
+                for stalled in self.datasets.iter_mut().filter_map(|d| d.stalled.as_mut()) {
+                    stalled.earlier = true;
+                }
             }
         }
         if let Some(stored) = self.earlier.take() {
@@ -1804,6 +1813,7 @@ mod tests {
                 last_success: last.then_some(1),
                 quiet: S(quiet),
                 trouble,
+                failing: S(if trouble.is_some() { quiet } else { 0 }),
                 ..SnapshotSample::default()
             }),
             ..healthy()
@@ -1823,10 +1833,6 @@ mod tests {
             })
         };
         let before = |hours: i64| ago(hours).map(|s| Stalled { earlier: true, ..s });
-        let minute = Some(Stalled {
-            since: NOW - 60,
-            earlier: false,
-        });
         for (trouble, quiet, last, known, sign, then) in [
             // Works, or worked just now.
             (None, 60, true, before(90), Off, None),
@@ -1838,7 +1844,8 @@ mod tests {
             (None, 24 * HOUR - 1, true, ago(23), Between, ago(23)),
             (None, 24 * HOUR, true, ago(24), On, ago(24)),
             // It fails.
-            (Some(WrongDate), 60, true, None, Between, minute),
+            (Some(WrongDate), 60, true, None, Between, None),
+            (Some(WrongDate), HOUR, true, None, Between, ago(1)),
             (Some(Erasing), 24 * HOUR, true, ago(24), On, ago(24)),
             // It failed before the restart too. The first bad moment after it is not enough.
             (
@@ -1868,10 +1875,20 @@ mod tests {
             (Some(NoRoom), HOUR, false, ago(-500), Between, ago(1)),
             (Some(NoRoom), 2 * HOUR, false, ago(400_000), Between, ago(2)),
             // That does not pass by itself.
-            (Some(Full), 0, false, None, On, ago(0)),
-            (Some(FullPaused), 0, false, None, On, ago(0)),
-            (Some(FullWrongDate), 0, false, None, On, ago(0)),
-            (Some(FullForNow), 60, true, None, Between, minute),
+            (Some(Full), 0, false, None, On, None),
+            (Some(Full), HOUR, false, None, On, ago(1)),
+            (Some(FullPaused), 0, false, None, On, None),
+            (Some(FullWrongDate), 0, false, None, On, None),
+            (Some(FullForNow), HOUR, true, None, Between, ago(1)),
+            // The clock is not set yet.
+            (
+                Some(WrongDate),
+                60,
+                false,
+                before(-500),
+                Between,
+                before(-500),
+            ),
         ] {
             let mut stalled = known;
             let sample = schedule(trouble, quiet, last);
@@ -1919,6 +1936,46 @@ mod tests {
             assert_eq!(look(later - 1, night), []);
             assert_eq!(look(later, night), [AlertCode::SnapshotsStopped]);
         }
+    }
+
+    #[test]
+    fn one_bad_run_after_a_long_wait_is_no_day_of_trouble() {
+        const NOW: i64 = 1_800_000_000;
+        let mut stalled = Some(Stalled {
+            since: NOW - 90_000,
+            earlier: true,
+        });
+        let mut sample = schedule(Some(SnapshotTrouble::Erasing), 4 * 3600, true);
+        sample.snapshots.as_mut().unwrap().failing = S(60);
+        let sign = judge_snapshots(Some(&sample), &mut stalled, S(3 * 3600), NOW);
+        assert_eq!(sign, Sign::Between);
+    }
+
+    #[test]
+    fn a_clock_that_is_set_late_forgets_no_trouble() {
+        const NOW: i64 = 1_800_000_000;
+        let (mut d, fake) = watched("d");
+        let known = Stalled {
+            since: NOW - 90_000,
+            earlier: true,
+        };
+        d.stalled = Some(known);
+        let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+        let mut look = |up: u64, wall: i64, trouble| {
+            *fake.1.lock().unwrap() = Some(schedule(Some(trouble), up, false));
+            w.tick(S(up), wall);
+            (codes(&w.open), w.datasets[0].stalled)
+        };
+        assert_eq!(
+            look(15, 15, SnapshotTrouble::WrongDate),
+            (vec![], Some(known))
+        );
+        assert_eq!(
+            look(30, NOW, SnapshotTrouble::NoRoom),
+            (vec![], Some(known))
+        );
+        let later = look(7230, NOW + 7200, SnapshotTrouble::NoRoom);
+        assert_eq!(later, (vec![AlertCode::SnapshotsStopped], Some(known)));
     }
 
     #[test]

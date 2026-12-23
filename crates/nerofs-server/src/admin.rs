@@ -46,7 +46,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::admin_socket::{AdminSocket, server_uid};
-use crate::alerts::{AlertCode, OpenAlerts};
+use crate::alerts::{AlertCode, OpenAlerts, SNAPSHOTS_SILENT};
 use crate::alerts_neronet::{NeroNetAlerts, NeroNetState, NotTaken};
 use crate::datasets::{AdminDataset, FailedDataset};
 use crate::logging::AUDIT_TARGET;
@@ -1342,7 +1342,7 @@ fn told(code: AlertCode, since: i64, snapshots: Option<&SnapshotSample>) -> nero
     if let Some(s) = snapshots {
         match code {
             AlertCode::SnapshotsStopped => {
-                if let Some(trouble) = s.trouble {
+                if let Some(trouble) = s.trouble.filter(|_| s.silent < SNAPSHOTS_SILENT) {
                     (message, next_step) = trouble.explain(s.dated.as_deref());
                 } else if s.quiet >= Duration::from_secs(3600) {
                     message = "its snapshots by schedule wait for other work that does not end";
@@ -1508,7 +1508,9 @@ fn shown(limits: QuotaLimits) -> String {
 mod tests {
     use nerofs_api::{Alert, DatasetState, DatasetStatus};
 
-    use super::{AlertCode, FailureCause, SnapshotSample, keep_from_restart, problem, told};
+    use super::{
+        AlertCode, FailureCause, SNAPSHOTS_SILENT, SnapshotSample, keep_from_restart, problem, told,
+    };
 
     #[test]
     fn an_alert_says_what_is_in_the_way_of_the_snapshots() {
@@ -1530,6 +1532,12 @@ mod tests {
         let silent = SnapshotSample {
             quiet: std::time::Duration::from_secs(9 * 3600),
             ..sample(None, true)
+        };
+        assert!(stopped(Some(&silent)).next_step.contains("S3 store"));
+        let silent = SnapshotSample {
+            quiet: SNAPSHOTS_SILENT,
+            silent: SNAPSHOTS_SILENT,
+            ..sample(Some(Erasing), true)
         };
         assert!(stopped(Some(&silent)).next_step.contains("S3 store"));
         let mut said = vec![general.message];
