@@ -6,7 +6,8 @@
 //!
 //! The parent starts this test binary again as a child that appends `local-durable` records to an
 //! [`FsDir`] journal and prints `ACK <lsn>` after each acknowledgement. The parent kills the child
-//! with `SIGKILL` at a random moment, reopens the journal and checks that every acknowledged
+//! with `SIGKILL` at a random moment (every other time counted from its first acknowledgement, so that a
+//! slow machine also kills a child that is writing, not only one that is starting), reopens the journal and checks that every acknowledged
 //! record is present with the expected bytes.
 //!
 //! - `NEROFS_KILL_ITERS`: number of kills (default 20; the lab VM gate uses 10 000).
@@ -15,7 +16,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use nerofs_core::durability::Durability;
@@ -83,6 +84,7 @@ fn sigkill_never_loses_acknowledged_records() {
             .unwrap();
         let stdout = child.stdout.take().unwrap();
         let acks = Arc::new(Mutex::new(Vec::new()));
+        let (first, first_ack) = mpsc::channel();
         let reader = {
             let acks = Arc::clone(&acks);
             std::thread::spawn(move || {
@@ -92,10 +94,16 @@ fn sigkill_never_loses_acknowledged_records() {
                         .and_then(|n| n.parse::<u64>().ok())
                     {
                         acks.lock().unwrap().push(n);
+                        let _ = first.send(());
                     }
                 }
             })
         };
+        if i % 2 == 0 {
+            first_ack
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the child acknowledges something");
+        }
         std::thread::sleep(Duration::from_micros(
             1_000 + rng.next_u64().unwrap() % 60_000,
         ));

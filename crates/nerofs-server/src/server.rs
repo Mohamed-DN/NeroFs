@@ -378,7 +378,7 @@ impl Drop for Slot {
     }
 }
 
-async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     // A closed channel (the server is gone) also means stop.
     let _ = rx.wait_for(|stopping| *stopping).await;
 }

@@ -179,7 +179,7 @@ impl Checker<'_> {
 
     fn row(&mut self, key: &[u8], plain: &[u8]) {
         let name = |k: &DomainSubkeys, d, binding: NameBinding<'_>, sealed: &[u8]| {
-            open_domain_name(&k.name, DATASET, d, binding, sealed).is_ok()
+            open_domain_name(k, DATASET, d, binding, sealed).is_ok()
         };
         match key[0] {
             b'D' => {

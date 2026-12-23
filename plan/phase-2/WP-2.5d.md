@@ -6,9 +6,9 @@
 - Depends on: 2.2b (GC), 2.4c (ACLs), 2.5a (quotas), 2.5b (scrub), 2.5c (snapshots). Merges last of these
 - Rules bound here: `ADR-0014` D1, D2, D6 to D9 and acceptance criteria 2 and 3; `Q2-03` to `Q2-06`,
   `Q2-08`, `Q2-09`; `R2-01`; `INV-7`, `INV-8`; `T-O1`, `T-O7`, `T-C4`, `T-B7`
-- Status: part A (§3) and steps 2 to 7 of part B (§8) are merged, with their lab gate. Steps 8 and 9 (the purge,
-  restores after an erase, T-C4 for all of it, the search with every old copy and every key that is left) are written and
-  tested in a cloud container; their review and the lab come next.
+- Status: all steps of §8 are merged (pull requests 11, 16, 31 and 40; `main` = `42fcfc5`), reviewed, and passed the lab.
+  Still owed: ten minutes of fuzzing for each of the three decoders of §7.9 on the lab VM (T-F1), and the time of a roll with
+  4 096 domains there (T-B7, measured by WP-2.6). No key in the configuration and no command offers an erase yet.
   Findings F1 to F9 describe `main` = `2b89d8f`; part A is based on `a3524e2` (with WP-2.4c). `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal

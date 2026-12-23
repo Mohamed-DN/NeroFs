@@ -7,7 +7,7 @@
 One declarative TOML file, `/etc/nerofs/nerofs.toml` by convention (`DEPLOYMENT_ARCHITECTURE.md`
 §2.2). A complete example with every default is in
 [`config/nerofs.example.toml`](../config/nerofs.example.toml); as shipped it opens **no** network
-listener.
+listener. The one thing it turns on is the local socket of [`[admin]`](#admin-optional-one).
 
 ## Rules
 
@@ -18,7 +18,7 @@ listener.
   newer schema is refused with an upgrade message before any schema check, so its new keys are not
   reported as typos.
 - **Schema 1 files keep loading.** Schema 1 is exactly `config_version` and `[log]`, which are also
-  schema-2 keys with the same meaning. A schema-1 file that contains `[[zone]]`, `[[listener]]`, `[[export]]` or
+  schema-2 keys with the same meaning. A schema-1 file that contains `[admin]`, `[[zone]]`, `[[listener]]`, `[[export]]` or
   `[[dataset]]` is refused with "need config_version = 2".
 - **`config_version` is an integer in every schema.** The version probe reads it as an integer
   before any schema check, so a binary that meets a newer schema can say "newer than this binary
@@ -37,6 +37,9 @@ listener.
 | `nerofs-server check --config <path>` | Validates the file (all rules below) and prints `configuration is valid` | 0 valid · 1 invalid or unreadable · 2 usage error |
 | `nerofs-server serve --config <path>` | Validates the file, starts logging, binds the configured listeners and serves until SIGTERM or SIGINT; then stops accepting, drains (up to 30 s, then aborts what is left) and exits 0 | 0 clean stop · 1 invalid config or the server could not start (a bind failed, no dataset opened, or no handler exists for a listener's protocol) · 2 usage error |
 | `nerofs-server verify-copy --config <path>` | For restored copies only, refused for a configuration with a `[[listener]]`: opens every dataset (replaying its journal, creating none), reads the last byte of every regular file, lists the first 20 files per dataset whose data is missing or short, and closes them | 0 nothing missing · 1 damage found, invalid config, or a dataset that is missing, in use or does not open · 2 usage error |
+
+The command `nerofs` manages a running server through the socket of `[admin]`; see
+[OPERATIONS.md](OPERATIONS.md#57-the-command-nerofs).
 
 A bare `nerofs-server --config <path>` is a usage error: only `serve` starts a network service.
 With no `[[listener]]` the server opens nothing, logs "no listener configured; nothing is served"
@@ -74,6 +77,18 @@ any user id; keep trusted zones to networks you control. The one exception is th
 | `config_version` | integer | required | Schema version; `1` or `2` |
 | `log.level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | `info` | Most verbose level written |
 | `log.format` | `text` \| `json` | `text` | Log format on standard error; `json` writes one object per line |
+
+### `[admin]` (optional, one)
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `socket` | absolute path, at most 107 bytes | required | The Unix socket the server creates for the command `nerofs` (ADR-0020). Without the table there is none |
+
+The socket is never on the network, and only uid 0 and the account the server runs as get an answer; the kernel says who
+calls. Its directory must exist, belong to root or to that account, and not be writable by group or others: the packaged service
+creates `/run/nerofs` with mode 0700. The server creates `<socket>.lock` beside it. Everything the socket can do, root can already do with the files of the
+datasets, so it gives nobody new rights. A change made through it is logged with target `audit` as `admin_started`, then `admin_done` or `admin_failed`; a
+refused caller is `admin_refused`.
 
 ### `[[zone]]` (repeatable, at most 64)
 

@@ -91,6 +91,7 @@ apt-get install -y "$package" nfs-common
 [[ "$(systemctl is-enabled nerofs || true)" == disabled ]] || die "the service is enabled"
 [[ "$(systemctl is-active nerofs || true)" == inactive ]] || die "the service is running"
 [[ "$(stat -c %U:%G:%a /usr/bin/nerofs-server)" == root:root:755 ]] || die "binary owner or mode"
+[[ "$(stat -c %U:%G:%a /usr/bin/nerofs)" == root:root:755 ]] || die "command owner or mode"
 [[ -s /usr/share/doc/nerofs/THIRD_PARTY_LICENSES.txt ]] || die "no third-party licenses"
 nerofs-server check --config /etc/nerofs/nerofs.toml
 systemd-analyze verify /usr/lib/systemd/system/nerofs.service
@@ -138,6 +139,7 @@ wait_ready
 [[ "$(stat -c %U:%a /var/lib/nerofs)" == nerofs:700 ]] || die "state directory owner or mode"
 systemd-analyze security --no-pager nerofs | tail -n 1
 curl -fsS http://127.0.0.1:9464/readyz || die "not ready over HTTP"
+[[ "$(stat -c %U:%a /run/nerofs)" == nerofs:700 ]] || die "socket directory owner or mode"
 ok "runs as user nerofs inside the sandbox"
 
 step "write through NFS"
@@ -162,6 +164,48 @@ snapshot > "$work/first"
 umount "$mnt"
 same_tree first
 ok "a tree written by a client reads back after a remount"
+
+step "the command nerofs"
+nerofs status
+grep -q 'State   works' <<< "$(nerofs status main)" || die "status does not say that the dataset works"
+[[ "$(nerofs status --output json | python3 -c 'import json, sys; print(json.load(sys.stdin)["datasets"][0]["name"])')" == main ]] \
+    || die "no JSON status"
+refused "Run the command with sudo" client nerofs status
+refused "Run the command with sudo" client nerofs quota off main
+# Behind the directory the server checks the caller itself. The restart below brings the modes back.
+chmod 0755 /run/nerofs
+chmod 0666 /run/nerofs/admin.sock
+[[ "$(client curl -sS -o /dev/null -w '%{http_code}' --unix-socket /run/nerofs/admin.sock http://localhost/v1/status || true)" == 403 ]] \
+    || die "another user got an answer from the admin socket"
+journalctl --sync
+grep -q "admin_refused.*uid=$(id -u nobody)" <<< "$(journalctl -u nerofs --no-pager -o cat)" || die "the refusal is not in the log"
+refused "quotas are off" nerofs quota list main
+refused "Add --yes" nerofs quota on main < /dev/null
+nerofs quota on main --yes
+nerofs quota check main
+owner="$(id -u nobody)"
+nerofs quota set main --user "$owner" --files 0
+mount_share
+touch -r "$mnt" "$work/before" # same_tree compares the times of directories too
+refused "quota exceeded" client touch "$mnt/over-the-limit"
+nerofs quota set main --user "$owner" --files none
+client touch "$mnt/over-the-limit"
+client rm "$mnt/over-the-limit"
+client touch -r "$work/before" "$mnt"
+umount "$mnt"
+nerofs quota set main --total --space 1TiB
+systemctl restart nerofs
+wait_ready
+grep -qF '1.0 TiB' <<< "$(nerofs quota show main --total)" || die "a restart lost the limit"
+nerofs quota set main --total --space none
+nerofs quota off main
+grep -q 'admin_done.*quota_set' <<< "$(journalctl -u nerofs --no-pager -o cat)" || die "the change is not in the log"
+systemctl stop nerofs
+refused "no NeroFS server answers" nerofs status
+start_service
+wait_ready
+same_tree first
+ok "nerofs shows and limits a dataset, only for root, and a limit survives a restart"
 
 step "crash"
 old_pid="$(systemctl show --property=MainPID --value nerofs)"
@@ -367,6 +411,7 @@ start_service
 wait_ready
 [[ "$(curl -sS http://127.0.0.1:9464/readyz)" == *": not open" ]] || die "readyz does not say it"
 journalctl -u nerofs --no-pager -o cat | grep 'dataset not opened' | grep -q extra || die "the log does not say it"
+grep -q 'NOT OPEN' <<< "$(nerofs status extra || true)" || die "nerofs status does not say it"
 same_tree first
 ok "the other dataset is served, and the damaged one is reported"
 refused 'dataset "extra" was not backed up' \

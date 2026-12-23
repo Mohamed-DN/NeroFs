@@ -82,7 +82,7 @@ fn erase_residual_attrs_documented() {
             file_type: entry.file_type,
             cookie: entry.cookie,
         };
-        let open = |d| open_domain_name(&default.name, DATASET, d, binding, &entry.enc_name);
+        let open = |d| open_domain_name(&default, DATASET, d, binding, &entry.enc_name);
         let name = open(DEFAULT).or_else(|_| open(domain)).ok();
         entries.push((parent, entry.child, name.map(|(_, name)| name)));
     }

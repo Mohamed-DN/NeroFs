@@ -1,0 +1,1081 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The local admin channel (ADR-0020, `plan/phase-3/WP-3A.2.md`): HTTP and JSON on a Unix socket.
+//!
+//! - The kernel says who is calling. Only uid 0 and the user running the server are served; nothing
+//!   in a request can change that.
+//! - Everything that touches a dataset runs on the blocking pool. The closure that does the work also
+//!   owns the right to do it (one at a time for each dataset), the dataset and the last audit line, so
+//!   a caller that leaves changes nothing.
+//! - Work that may take long is a job: the answer comes at once, and the caller asks again.
+
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::panic::AssertUnwindSafe;
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Bytes as Body, Incoming};
+use hyper::header::{self, HeaderValue};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use nerofs_api::{
+    ApiError, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job, JobAction,
+    JobResult, JobState, LimitsPatch, MAX_PAGE, NoOptions, Problem, Quota, QuotaAccounting,
+    QuotaChange, QuotaPage, Space, Status, Subject, Usage,
+};
+use nerofs_core::rand::{OsRng, Rng};
+use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_metadata::schema::{QuotaLimits, QuotaSubject, QuotaUsage};
+use nerofs_nfs::audit::LogLimiter;
+use nerofs_vfs::FailureCause;
+use nerofs_vfs::vfs::QuotaStatus;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::admin_socket::{AdminSocket, server_uid};
+use crate::datasets::{AdminDataset, FailedDataset};
+use crate::logging::AUDIT_TARGET;
+use crate::metrics::cause_label;
+use crate::server::wait_for_shutdown;
+
+/// Connections at one time.
+const MAX_CONNECTIONS: usize = 16;
+/// Connections above that number that still get an answer, which is "too busy".
+const MAX_TURNED_AWAY: usize = 16;
+/// Jobs that are remembered for each dataset, so that whoever started one finds its result even if
+/// others started more.
+const KEPT_JOBS: usize = 16;
+/// Largest request head.
+const MAX_HEAD_BYTES: usize = 8192;
+/// Largest request body.
+const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Time to send a head, and time to send a body.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time for a whole connection.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long `status` waits for the disks to say how much room they have.
+const SPACE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time a connection gets to finish at shutdown, when no work is left.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+/// More pieces of work than can ever run at one time.
+const MAX_WORK: u32 = 1024;
+/// Pause after a failed `accept()`, so that the loop cannot spin.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(50);
+
+/// A refusal: status and body.
+type Refusal = (StatusCode, ApiError);
+type Answer<T> = std::result::Result<T, Refusal>;
+
+/// One dataset and what runs on it.
+struct Slot {
+    dataset: Arc<dyn AdminDataset>,
+    /// One change or check at a time.
+    busy: Arc<Semaphore>,
+    /// One question about free space at a time, because a disk that hangs never answers. Everybody
+    /// who asks meanwhile gets the same answer.
+    asking_space: Arc<Semaphore>,
+    asked_space_at: Mutex<tokio::time::Instant>,
+    space: watch::Sender<Option<Space>>,
+    /// The newest last.
+    jobs: Mutex<VecDeque<Job>>,
+}
+
+impl Slot {
+    fn new(dataset: Arc<dyn AdminDataset>) -> Self {
+        Self {
+            dataset,
+            busy: Arc::new(Semaphore::new(1)),
+            asking_space: Arc::new(Semaphore::new(1)),
+            asked_space_at: Mutex::new(tokio::time::Instant::now()),
+            space: watch::channel(None).0,
+            jobs: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn jobs(&self) -> MutexGuard<'_, VecDeque<Job>> {
+        self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn job(&self, id: &str) -> Option<Job> {
+        self.jobs().iter().find(|job| job.id == id).cloned()
+    }
+
+    fn last_job(&self) -> Option<Job> {
+        self.jobs().back().cloned()
+    }
+
+    fn set_job(&self, job: Job) {
+        let mut jobs = self.jobs();
+        jobs.retain(|old| old.id != job.id);
+        if jobs.len() == KEPT_JOBS {
+            jobs.pop_front();
+        }
+        jobs.push_back(job);
+    }
+}
+
+struct State {
+    slots: Vec<Arc<Slot>>,
+    /// The datasets that did not open, as `status` shows them.
+    not_open: Vec<DatasetStatus>,
+    started: Instant,
+    /// Every closure on the blocking pool holds a permit; shutdown waits until it has them all.
+    work: Arc<Semaphore>,
+    /// Makes request ids of two runs of the server differ.
+    run: u32,
+    requests: AtomicU64,
+    refusals: LogLimiter,
+}
+
+/// Who asked, for the log.
+#[derive(Clone)]
+struct Caller {
+    uid: u32,
+    pid: Option<i32>,
+    request_id: String,
+}
+
+impl Caller {
+    fn refuse(
+        &self,
+        status: StatusCode,
+        code: &str,
+        message: impl Into<String>,
+        next_step: impl Into<String>,
+    ) -> Refusal {
+        let error = ApiError {
+            code: code.to_owned(),
+            message: message.into(),
+            next_step: next_step.into(),
+            request_id: self.request_id.clone(),
+        };
+        (status, error)
+    }
+
+    fn bad_request(&self, message: impl Into<String>) -> Refusal {
+        self.refuse(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            message,
+            "Correct what the message names, then send it again.",
+        )
+    }
+
+    /// What an error of the engine means for the person who asked.
+    fn engine_error(&self, dataset: &str, e: &Error) -> Refusal {
+        let (status, code, next_step) = match e.kind() {
+            ErrorKind::ReadOnly => (
+                StatusCode::CONFLICT,
+                "dataset_read_only",
+                format!("Run `nerofs status {dataset}`: it says why and what to do."),
+            ),
+            ErrorKind::NoSpace => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                "no_space",
+                "Make room on the disks of the journal and the metadata, then try again."
+                    .to_owned(),
+            ),
+            ErrorKind::InvalidArgument => (
+                StatusCode::CONFLICT,
+                "refused",
+                "Nothing was changed. Correct what the message names, then try again.".to_owned(),
+            ),
+            ErrorKind::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "stopping",
+                "Try again when the server has started.".to_owned(),
+            ),
+            ErrorKind::Corrupt => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "damaged",
+                "Keep the dataset as it is and read docs/OPERATIONS.md, section 5.6.".to_owned(),
+            ),
+            _ => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed",
+                format!(
+                    "Run `nerofs status {dataset}` and read the server's log: journalctl -u nerofs"
+                ),
+            ),
+        };
+        let message = if e.kind() == ErrorKind::InvalidArgument {
+            e.message().to_owned()
+        } else {
+            e.to_string()
+        };
+        self.refuse(status, code, message, next_step)
+    }
+
+    fn stopping(&self) -> Refusal {
+        self.refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "stopping",
+            "the server is stopping, or too much work is waiting",
+            "Try again in a moment.",
+        )
+    }
+}
+
+/// A change for the log: what and with which values.
+struct Change {
+    action: &'static str,
+    subject: String,
+    values: String,
+}
+
+/// The running admin channel.
+pub struct AdminChannel {
+    state: Arc<State>,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl std::fmt::Debug for AdminChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminChannel").finish_non_exhaustive()
+    }
+}
+
+impl AdminChannel {
+    /// Creates the socket and serves `datasets` on it until [`Self::stop`]; `failed` are only shown.
+    /// Needs a Tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidConfig` if the place of the socket is not safe or another server uses it; `Io`.
+    pub fn start(
+        path: &Path,
+        datasets: Vec<Arc<dyn AdminDataset>>,
+        failed: &[FailedDataset],
+    ) -> Result<Self> {
+        let run = u32::try_from(OsRng.next_u64()? >> 32).unwrap_or_default();
+        let (socket, listener) = AdminSocket::bind(path)?;
+        let listener = UnixListener::from_std(listener).map_err(|e| {
+            Error::new(ErrorKind::Io, format!("[admin] socket: {e}")).with_source(e)
+        })?;
+        let slots = datasets
+            .into_iter()
+            .map(|dataset| Arc::new(Slot::new(dataset)))
+            .collect();
+        let state = Arc::new(State {
+            slots,
+            not_open: failed.iter().map(not_open).collect(),
+            started: Instant::now(),
+            work: Arc::new(Semaphore::new(MAX_WORK as usize)),
+            run,
+            requests: AtomicU64::new(0),
+            refusals: LogLimiter::new(),
+        });
+        tracing::info!(socket = %socket.path().display(), "admin channel open for root");
+        let (stop, stopping) = watch::channel(false);
+        let task = tokio::spawn(accept_loop(Arc::clone(&state), socket, listener, stopping));
+        Ok(Self { state, stop, task })
+    }
+
+    /// Refuses new work, waits up to `patience` for what runs, then closes the channel. Returns
+    /// whether all work ended; if not, a dataset is still in use.
+    pub async fn stop(self, patience: Duration) -> bool {
+        let idle = tokio::time::timeout(patience, self.state.work.acquire_many(MAX_WORK)).await;
+        let done = matches!(idle, Ok(Ok(_)));
+        if !done {
+            // Giving up the wait also gave its permits back; nothing may start with them now.
+            self.state.work.close();
+            tracing::warn!("an admin command is still running; the server stops without it");
+        }
+        self.stop.send_replace(true);
+        if let Err(e) = self.task.await {
+            tracing::error!(error = %e, "the admin channel failed");
+        }
+        done
+    }
+}
+
+async fn accept_loop(
+    state: Arc<State>,
+    socket: AdminSocket,
+    listener: UnixListener,
+    mut stopping: watch::Receiver<bool>,
+) {
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let extra = Arc::new(Semaphore::new(MAX_TURNED_AWAY));
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut stopping) => break,
+            Some(ended) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Err(e) = ended
+                    && e.is_panic()
+                {
+                    tracing::error!("an admin connection handler panicked");
+                }
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    let (slot, turned_away) = match Arc::clone(&slots).try_acquire_owned() {
+                        Ok(slot) => (slot, false),
+                        Err(_) => match Arc::clone(&extra).try_acquire_owned() {
+                            Ok(slot) => (slot, true),
+                            // Too many even for that: the connection closes.
+                            Err(_) => continue,
+                        },
+                    };
+                    let state = Arc::clone(&state);
+                    tasks.spawn(async move {
+                        let _slot = slot;
+                        serve(state, stream, turned_away).await;
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "accept failed on the admin socket");
+                    tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+                }
+            },
+        }
+    }
+    drop(listener);
+    drop(socket);
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+}
+
+async fn serve(state: Arc<State>, stream: UnixStream, turned_away: bool) {
+    let peer = stream.peer_cred();
+    let service = service_fn(move |request: Request<Incoming>| {
+        let state = Arc::clone(&state);
+        let peer = peer.as_ref().ok().map(|c| (c.uid(), c.pid()));
+        async move { Ok::<_, Infallible>(state.answer(peer, request, turned_away).await) }
+    });
+    let exchange = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(REQUEST_TIMEOUT)
+        .keep_alive(false)
+        .max_buf_size(MAX_HEAD_BYTES)
+        .serve_connection(TokioIo::new(stream), service);
+    match tokio::time::timeout(EXCHANGE_TIMEOUT, exchange).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::debug!(error = %e, "admin connection failed"),
+        Err(_) => tracing::debug!("admin connection timed out"),
+    }
+}
+
+fn json<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Body>> {
+    let (status, text) = match serde_json::to_vec(body) {
+        Ok(text) => (status, text),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot encode an admin answer");
+            (StatusCode::INTERNAL_SERVER_ERROR, b"{}".to_vec())
+        }
+    };
+    let mut response = Response::new(Full::new(Body::from(text)));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn job_answer(job: &Job) -> Response<Full<Body>> {
+    let status = if job.state == JobState::Running {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    json(status, job)
+}
+
+impl State {
+    async fn answer(
+        self: Arc<Self>,
+        peer: Option<(u32, Option<i32>)>,
+        request: Request<Incoming>,
+        turned_away: bool,
+    ) -> Response<Full<Body>> {
+        let n = self.requests.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("{:08x}-{n}", self.run);
+        let (uid, pid) = peer.unwrap_or((u32::MAX, None));
+        let caller = Caller {
+            uid,
+            pid,
+            request_id,
+        };
+        let allowed = peer.is_some() && (uid == 0 || uid == server_uid());
+        let answer = if allowed && turned_away {
+            Err(caller.refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too_many_requests",
+                "too many admin commands are running at once; nothing was done",
+                "Try again in a moment.",
+            ))
+        } else if allowed {
+            self.route(&caller, request).await
+        } else {
+            if let Some(suppressed_before) = self.refusals.allow() {
+                tracing::warn!(
+                    target: AUDIT_TARGET, event = "admin_refused", request_id = %caller.request_id,
+                    uid, pid, suppressed_before, "admin channel used by another user"
+                );
+            }
+            Err(caller.refuse(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "only root may manage this server",
+                "Run the command with sudo.",
+            ))
+        };
+        answer.unwrap_or_else(|(status, error)| json(status, &ErrorReply { error }))
+    }
+
+    async fn route(
+        self: &Arc<Self>,
+        caller: &Caller,
+        request: Request<Incoming>,
+    ) -> Answer<Response<Full<Body>>> {
+        let (head, body) = request.into_parts();
+        let path: Vec<&str> = head.uri.path().split('/').skip(1).collect();
+        let query = head.uri.query();
+        let method = &head.method;
+        let only = |allowed: Method| {
+            if *method == allowed {
+                Ok(())
+            } else {
+                Err(caller.refuse(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "method_not_allowed",
+                    format!("this path takes {allowed} requests"),
+                    "Correct the request.",
+                ))
+            }
+        };
+        if query.is_some() && !matches!(path.as_slice(), ["v1", "datasets", _, "quotas"]) {
+            return Err(caller.bad_request("this path takes no query parameters"));
+        }
+        match path.as_slice() {
+            ["v1", "status"] => {
+                only(Method::GET)?;
+                Ok(json(StatusCode::OK, &self.status().await))
+            }
+            ["v1", "datasets", name, rest @ ..] => {
+                let slot = self.slot(caller, name)?;
+                match rest {
+                    ["quotas"] => {
+                        only(Method::GET)?;
+                        let (after, limit) = page_query(caller, query)?;
+                        let page = self.quota_page(caller, &slot, after, limit).await?;
+                        Ok(json(StatusCode::OK, &page))
+                    }
+                    ["quotas", subject] => {
+                        let subject = Subject::from_str(subject)
+                            .map_err(|e| caller.bad_request(e.to_string()))?;
+                        if *method == Method::GET {
+                            let quota = self.quota(caller, &slot, subject).await?;
+                            return Ok(json(StatusCode::OK, &quota));
+                        }
+                        only(Method::PATCH)?;
+                        let patch: LimitsPatch = read_body(caller, body).await?;
+                        let change = self.set_quota(caller, &slot, subject, patch).await?;
+                        Ok(json(StatusCode::OK, &change))
+                    }
+                    ["quota-accounting"] => {
+                        only(Method::PUT)?;
+                        let wanted: QuotaAccounting = read_body(caller, body).await?;
+                        let action = if wanted.enabled {
+                            JobAction::QuotaOn
+                        } else {
+                            JobAction::QuotaOff
+                        };
+                        self.start_job(caller, &slot, action)
+                            .map(|j| job_answer(&j))
+                    }
+                    ["quota-repair"] => {
+                        only(Method::POST)?;
+                        no_options(caller, body).await?;
+                        self.start_job(caller, &slot, JobAction::QuotaRepair)
+                            .map(|j| job_answer(&j))
+                    }
+                    ["quota-check"] => {
+                        only(Method::POST)?;
+                        no_options(caller, body).await?;
+                        self.start_job(caller, &slot, JobAction::QuotaCheck)
+                            .map(|j| job_answer(&j))
+                    }
+                    ["jobs", id] => {
+                        only(Method::GET)?;
+                        let job = slot.job(id).ok_or_else(|| {
+                            caller.refuse(
+                                StatusCode::NOT_FOUND,
+                                "not_found",
+                                "the server does not remember this job",
+                                "It keeps the last jobs of each dataset, until it stops. Its log has \
+                                 the result: journalctl -u nerofs --grep audit",
+                            )
+                        })?;
+                        Ok(json(StatusCode::OK, &job))
+                    }
+                    _ => Err(not_found(caller)),
+                }
+            }
+            _ => Err(not_found(caller)),
+        }
+    }
+
+    fn slot(&self, caller: &Caller, name: &str) -> Answer<Arc<Slot>> {
+        let found = self.slots.iter().find(|s| s.dataset.name() == name);
+        found.map(Arc::clone).ok_or_else(|| {
+            if self.not_open.iter().any(|d| d.name == name) {
+                return caller.refuse(
+                    StatusCode::CONFLICT,
+                    "dataset_not_open",
+                    format!("dataset {name} did not open when the server started"),
+                    format!("Run `nerofs status {name}`: it says why and what to do."),
+                );
+            }
+            let names: Vec<_> = self.slots.iter().map(|s| s.dataset.name()).collect();
+            let next = if names.is_empty() {
+                "The configuration has no [[dataset]] yet: docs/OPERATIONS.md, section 4."
+                    .to_owned()
+            } else {
+                format!("The datasets are: {}.", names.join(", "))
+            };
+            // The name comes from the caller, so it is not repeated.
+            caller.refuse(
+                StatusCode::NOT_FOUND,
+                "no_such_dataset",
+                "this server has no dataset with that name",
+                next,
+            )
+        })
+    }
+
+    fn work_permit(&self, caller: &Caller) -> Answer<OwnedSemaphorePermit> {
+        Arc::clone(&self.work)
+            .try_acquire_owned()
+            .map_err(|_| caller.stopping())
+    }
+
+    fn busy_permit(caller: &Caller, slot: &Slot) -> Answer<OwnedSemaphorePermit> {
+        Arc::clone(&slot.busy).try_acquire_owned().map_err(|_| {
+            caller.refuse(
+                StatusCode::CONFLICT,
+                "busy",
+                "another change or check of this dataset is running",
+                format!(
+                    "Wait until it is done; `nerofs status {}` shows it.",
+                    slot.dataset.name()
+                ),
+            )
+        })
+    }
+
+    /// Reads from a dataset on the blocking pool.
+    async fn read<T: Send + 'static>(
+        &self,
+        caller: &Caller,
+        slot: &Arc<Slot>,
+        f: impl FnOnce(&dyn AdminDataset) -> Result<T> + Send + 'static,
+    ) -> Answer<T> {
+        let permit = self.work_permit(caller)?;
+        let theirs = Arc::clone(slot);
+        let done = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f(theirs.dataset.as_ref())
+        })
+        .await;
+        flatten(done.ok()).map_err(|e| caller.engine_error(slot.dataset.name(), &e))
+    }
+
+    async fn status(&self) -> Status {
+        // All disks are asked at once, so the longest wait is that of one.
+        let asked: Vec<_> = self.slots.iter().map(|s| self.ask_space(s)).collect();
+        let mut datasets = Vec::with_capacity(self.slots.len());
+        for (slot, asked) in self.slots.iter().zip(asked) {
+            let space = match asked {
+                Some((mut answer, deadline)) => {
+                    match tokio::time::timeout_at(deadline, answer.changed()).await {
+                        Ok(Ok(())) => *answer.borrow_and_update(),
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
+            let dataset = &slot.dataset;
+            let failures = dataset.failures();
+            let state = match &failures {
+                None => DatasetState::Closed,
+                Some(f) if f.is_empty() => DatasetState::Writable,
+                Some(_) => DatasetState::ReadOnly,
+            };
+            datasets.push(DatasetStatus {
+                name: dataset.name().to_owned(),
+                id: Some(dataset.id().to_string()),
+                state,
+                problems: failures
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(problem)
+                    .collect(),
+                space,
+                quota_accounting: dataset.quota_accounting().unwrap_or(false),
+                last_job: slot.last_job(),
+            });
+        }
+        datasets.extend(self.not_open.iter().cloned());
+        Status {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            uptime_seconds: self.started.elapsed().as_secs(),
+            datasets,
+        }
+    }
+
+    /// Asks for the free space, or joins whoever is asking. Returns where the answer will be, and
+    /// until when to wait for it.
+    fn ask_space(
+        &self,
+        slot: &Arc<Slot>,
+    ) -> Option<(watch::Receiver<Option<Space>>, tokio::time::Instant)> {
+        // Before the attempt to ask: if somebody else is asking, their answer comes after this.
+        let answer = slot.space.subscribe();
+        let mut asked_at = slot
+            .asked_space_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Ok(alone) = Arc::clone(&slot.asking_space).try_acquire_owned() else {
+            return Some((answer, *asked_at + SPACE_TIMEOUT));
+        };
+        let permit = Arc::clone(&self.work).try_acquire_owned().ok()?;
+        let now = tokio::time::Instant::now();
+        *asked_at = now;
+        drop(asked_at);
+        let slot = Arc::clone(slot);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let space = match slot.dataset.space() {
+                Ok(s) => Some(Space {
+                    total_bytes: Bytes(u128::from(s.total_bytes)),
+                    available_bytes: Bytes(u128::from(s.avail_bytes)),
+                }),
+                Err(e) => {
+                    tracing::warn!(dataset = slot.dataset.name(), error = %e, "cannot read free space");
+                    None
+                }
+            };
+            // In this order: whoever finds somebody asking is sure to see the answer.
+            drop(alone);
+            slot.space.send_replace(space);
+        });
+        Some((answer, now + SPACE_TIMEOUT))
+    }
+
+    async fn quota_page(
+        &self,
+        caller: &Caller,
+        slot: &Arc<Slot>,
+        after: Option<Subject>,
+        limit: usize,
+    ) -> Answer<QuotaPage> {
+        require_accounting(caller, slot)?;
+        self.read(caller, slot, move |dataset| {
+            // One more than asked tells whether there is a next page.
+            let mut found = dataset.list_quotas(after.map(to_engine), limit + 1)?;
+            let more = found.len() > limit;
+            found.truncate(limit);
+            let quotas: Vec<_> = found.into_iter().map(from_status).collect();
+            let next = quotas.last().filter(|_| more).map(|q: &Quota| q.subject);
+            Ok(QuotaPage { quotas, next })
+        })
+        .await
+    }
+
+    async fn quota(&self, caller: &Caller, slot: &Arc<Slot>, subject: Subject) -> Answer<Quota> {
+        require_accounting(caller, slot)?;
+        self.read(caller, slot, move |dataset| {
+            dataset.quota(to_engine(subject)).map(from_status)
+        })
+        .await
+    }
+
+    async fn set_quota(
+        &self,
+        caller: &Caller,
+        slot: &Arc<Slot>,
+        subject: Subject,
+        patch: LimitsPatch,
+    ) -> Answer<QuotaChange> {
+        if matches!(subject, Subject::User(0) | Subject::Group(0)) {
+            return Err(caller.refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "root_has_no_limit",
+                "user 0 and group 0 (root) cannot have limits",
+                "Limit another user or group, or the whole dataset.",
+            ));
+        }
+        if patch == LimitsPatch::default() {
+            return Err(caller.bad_request("the request names no limit to change"));
+        }
+        let busy = Self::busy_permit(caller, slot)?;
+        require_accounting(caller, slot)?;
+        let permit = self.work_permit(caller)?;
+        let (who, theirs) = (caller.clone(), Arc::clone(slot));
+        let done = tokio::task::spawn_blocking(move || {
+            let _held = (busy, permit);
+            let dataset = theirs.dataset.as_ref();
+            let mut change = Change {
+                action: "quota_set",
+                subject: subject.to_string(),
+                values: String::new(),
+            };
+            let engine = to_engine(subject);
+            let before = dataset.quota(engine)?;
+            let mut limits = before.limits;
+            if let Some(space) = patch.space_limit {
+                limits.bytes = space.map(|b| b.0);
+            }
+            if let Some(files) = patch.files_limit {
+                limits.inodes = files;
+            }
+            change.values = format!("{} -> {}", shown(before.limits), shown(limits));
+            audited(&who, dataset.name(), &change, || {
+                dataset.set_quota(engine, limits)?;
+                let after = dataset.quota(engine)?;
+                Ok(QuotaChange {
+                    before: from_status(before),
+                    after: from_status(after),
+                })
+            })
+        })
+        .await;
+        flatten(done.ok()).map_err(|e| caller.engine_error(slot.dataset.name(), &e))
+    }
+
+    /// Starts `action`, or answers at once if there is nothing to do.
+    fn start_job(&self, caller: &Caller, slot: &Arc<Slot>, action: JobAction) -> Answer<Job> {
+        let busy = Self::busy_permit(caller, slot)?;
+        let on = slot
+            .dataset
+            .quota_accounting()
+            .map_err(|e| caller.engine_error(slot.dataset.name(), &e))?;
+        let mut job = Job {
+            id: caller.request_id.clone(),
+            action,
+            state: JobState::Running,
+            result: None,
+            error: None,
+        };
+        match action {
+            JobAction::QuotaOn if on => {}
+            JobAction::QuotaOff if !on => {}
+            JobAction::QuotaRepair | JobAction::QuotaCheck if !on => {
+                return Err(accounting_off(caller, slot));
+            }
+            _ => {
+                let permit = self.work_permit(caller)?;
+                slot.set_job(job.clone());
+                let (who, theirs) = (caller.clone(), Arc::clone(slot));
+                let mut ended = job.clone();
+                tokio::task::spawn_blocking(move || {
+                    match run_job(&who, theirs.dataset.as_ref(), action) {
+                        Ok(result) => {
+                            ended.state = JobState::Done;
+                            ended.result = Some(result);
+                        }
+                        Err(e) => {
+                            ended.state = JobState::Failed;
+                            let name = theirs.dataset.name();
+                            let (_, mut error) = who.engine_error(name, &e);
+                            if action == JobAction::QuotaOff
+                                && e.kind() == ErrorKind::InvalidArgument
+                            {
+                                error.next_step = format!(
+                                    "See the limits with `nerofs quota list {name}`, and remove each \
+                                     with `nerofs quota set {name} ... --space none --files none`."
+                                );
+                            }
+                            ended.error = Some(error);
+                        }
+                    }
+                    theirs.set_job(ended);
+                    // Last: whoever finds the dataset free also finds the result.
+                    drop((busy, permit));
+                });
+                return Ok(job);
+            }
+        }
+        job.state = JobState::Done;
+        job.result = Some(JobResult::default());
+        Ok(job)
+    }
+}
+
+fn run_job(who: &Caller, dataset: &dyn AdminDataset, action: JobAction) -> Result<JobResult> {
+    let change = Change {
+        action: action.as_str(),
+        subject: String::new(),
+        values: String::new(),
+    };
+    audited(who, dataset.name(), &change, || match action {
+        JobAction::QuotaOn | JobAction::QuotaRepair | JobAction::QuotaOff => {
+            dataset.set_quota_accounting(action != JobAction::QuotaOff)?;
+            Ok(JobResult {
+                changed: true,
+                ..JobResult::default()
+            })
+        }
+        JobAction::Unknown => Err(panicked()),
+        JobAction::QuotaCheck => {
+            let found = dataset.verify_quotas()?;
+            Ok(JobResult {
+                changed: false,
+                differences_total: u64::try_from(found.len()).unwrap_or(u64::MAX),
+                differences: found
+                    .into_iter()
+                    .take(MAX_PAGE)
+                    .map(|m| Difference {
+                        subject: from_engine(m.subject),
+                        stored: m.stored.map(usage),
+                        counted: m.counted.map(usage),
+                    })
+                    .collect(),
+            })
+        }
+    })
+}
+
+/// Runs `f` between two audit lines. A panic becomes an error, so that the second line and the end
+/// of the job are never missing while the server lives.
+fn audited<T>(
+    who: &Caller,
+    dataset: &str,
+    change: &Change,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let Change {
+        action,
+        subject,
+        values,
+    } = change;
+    tracing::info!(
+        target: AUDIT_TARGET, event = "admin_started", request_id = %who.request_id, uid = who.uid,
+        pid = who.pid, action, dataset, subject, values, "admin command started"
+    );
+    let result = std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(panicked()));
+    match &result {
+        Ok(_) => tracing::info!(
+            target: AUDIT_TARGET, event = "admin_done", request_id = %who.request_id, uid = who.uid,
+            pid = who.pid, action, dataset, subject, values, "admin command done"
+        ),
+        Err(e) => tracing::warn!(
+            target: AUDIT_TARGET, event = "admin_failed", request_id = %who.request_id, uid = who.uid,
+            pid = who.pid, action, dataset, subject, values, error = %e, "admin command failed"
+        ),
+    }
+    result
+}
+
+fn panicked() -> Error {
+    Error::new(ErrorKind::Io, "internal error, see the server's log")
+}
+
+/// The result of a closure on the blocking pool; `None` if it panicked.
+fn flatten<T>(done: Option<Result<T>>) -> Result<T> {
+    done.unwrap_or_else(|| Err(panicked()))
+}
+
+fn not_found(caller: &Caller) -> Refusal {
+    caller.refuse(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "this server has nothing at that path",
+        "Use a `nerofs` command of the same version as the server.",
+    )
+}
+
+fn accounting_off(caller: &Caller, slot: &Slot) -> Refusal {
+    let name = slot.dataset.name();
+    caller.refuse(
+        StatusCode::CONFLICT,
+        "quota_accounting_off",
+        format!("quotas are off for dataset {name}, so nothing is counted"),
+        format!("Turn them on first: nerofs quota on {name}"),
+    )
+}
+
+fn require_accounting(caller: &Caller, slot: &Slot) -> Answer<()> {
+    match slot.dataset.quota_accounting() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(accounting_off(caller, slot)),
+        Err(e) => Err(caller.engine_error(slot.dataset.name(), &e)),
+    }
+}
+
+/// `after` and `limit`, each at most once and nothing else.
+fn page_query(caller: &Caller, query: Option<&str>) -> Answer<(Option<Subject>, usize)> {
+    let (mut after, mut limit) = (None, None);
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
+        match pair.split_once('=') {
+            Some(("after", v)) if after.is_none() => {
+                let subject = v.parse().map_err(|_| {
+                    caller.bad_request("after must be dataset, user-<uid> or group-<gid>")
+                })?;
+                after = Some(subject);
+            }
+            Some(("limit", v)) if limit.is_none() => {
+                let n = v.parse().ok().filter(|n| (1..=MAX_PAGE).contains(n));
+                limit = Some(n.ok_or_else(|| {
+                    caller.bad_request(format!("limit must be a number from 1 to {MAX_PAGE}"))
+                })?);
+            }
+            _ => return Err(caller.bad_request("the parameters are after and limit, once each")),
+        }
+    }
+    Ok((after, limit.unwrap_or(MAX_PAGE)))
+}
+
+async fn read_body<T: DeserializeOwned>(caller: &Caller, body: Incoming) -> Answer<T> {
+    decode(caller, &read_bytes(caller, body).await?)
+}
+
+/// For requests without options: no body, or `{}`.
+async fn no_options(caller: &Caller, body: Incoming) -> Answer<()> {
+    let bytes = read_bytes(caller, body).await?;
+    if !bytes.is_empty() {
+        decode::<NoOptions>(caller, &bytes)?;
+    }
+    Ok(())
+}
+
+fn decode<T: DeserializeOwned>(caller: &Caller, bytes: &[u8]) -> Answer<T> {
+    serde_json::from_slice(bytes).map_err(|e| caller.bad_request(format!("bad body: {e}")))
+}
+
+async fn read_bytes(caller: &Caller, body: Incoming) -> Answer<Body> {
+    let collected = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        Limited::new(body, MAX_BODY_BYTES).collect(),
+    )
+    .await;
+    match collected {
+        Ok(Ok(all)) => Ok(all.to_bytes()),
+        Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
+            Err(caller.bad_request(format!("the body is longer than {MAX_BODY_BYTES} bytes")))
+        }
+        _ => Err(caller.bad_request("the body did not arrive")),
+    }
+}
+
+/// Name, identity and reason of a dataset that did not open; never its keys.
+fn not_open(failed: &FailedDataset) -> DatasetStatus {
+    DatasetStatus {
+        name: failed.name.clone(),
+        id: failed.id.map(|id| id.to_string()),
+        state: DatasetState::NotOpen,
+        problems: vec![Problem {
+            code: "not_open".to_owned(),
+            message: failed.error.to_string(),
+            next_step: "Change nothing in its directories yet. Read docs/OPERATIONS.md, section 5.6; after \
+                        the repair run: sudo systemctl restart nerofs"
+                .to_owned(),
+        }],
+        space: None,
+        quota_accounting: false,
+        last_job: None,
+    }
+}
+
+fn problem(cause: FailureCause) -> Problem {
+    const RESTART: &str = "Read the server's log (journalctl -u nerofs), repair the cause, then run: \
+                           sudo systemctl restart nerofs";
+    let (message, next_step) = match cause {
+        FailureCause::Journal => (
+            "writing the journal failed, so no further change is accepted",
+            "Check the disk of journal_dir and its free space. ",
+        ),
+        FailureCause::DataPlane => (
+            "writing or reading the data files failed",
+            "Check the disk of data_dir and its free space. ",
+        ),
+        FailureCause::Engine => (
+            "writing the metadata failed",
+            "Check the disk of metadata_dir and its free space. ",
+        ),
+        FailureCause::Precondition => (
+            "a change did not fit the stored state, so the server stopped changing this dataset",
+            "Make a copy of the dataset before you go on. ",
+        ),
+        FailureCause::ReadOnlyFormat => {
+            return Problem {
+                code: cause_label(cause).to_owned(),
+                message: "a newer NeroFS wrote this dataset; this version can only read it"
+                    .to_owned(),
+                next_step: "Install the newer version again.".to_owned(),
+            };
+        }
+    };
+    Problem {
+        code: cause_label(cause).to_owned(),
+        message: message.to_owned(),
+        next_step: format!("{next_step}{RESTART}"),
+    }
+}
+
+const fn to_engine(subject: Subject) -> QuotaSubject {
+    match subject {
+        Subject::Dataset => QuotaSubject::Dataset,
+        Subject::User(id) => QuotaSubject::User(id),
+        Subject::Group(id) => QuotaSubject::Group(id),
+    }
+}
+
+const fn from_engine(subject: QuotaSubject) -> Subject {
+    match subject {
+        QuotaSubject::Dataset => Subject::Dataset,
+        QuotaSubject::User(id) => Subject::User(id),
+        QuotaSubject::Group(id) => Subject::Group(id),
+    }
+}
+
+fn from_status(s: QuotaStatus) -> Quota {
+    Quota {
+        subject: from_engine(s.subject),
+        space_used: Bytes(s.usage.bytes),
+        space_limit: s.limits.bytes.map(Bytes),
+        files_used: s.usage.inodes,
+        files_limit: s.limits.inodes,
+    }
+}
+
+const fn usage(u: QuotaUsage) -> Usage {
+    Usage {
+        space: Bytes(u.bytes),
+        files: u.inodes,
+    }
+}
+
+/// Limits for the log.
+fn shown(limits: QuotaLimits) -> String {
+    let text = |n: Option<u128>| n.map_or_else(|| "none".to_owned(), |n| n.to_string());
+    format!(
+        "bytes {} files {}",
+        text(limits.bytes),
+        text(limits.inodes.map(u128::from))
+    )
+}
