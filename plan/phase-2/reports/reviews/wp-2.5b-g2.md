@@ -86,7 +86,11 @@ could be read. Everything else then took that row for the full contents.
 | R8-2 | Important | One wrong read while the row was made could cost a chunk later | The same |
 | R8-3 | Minor | The object was no longer kept for a chunk without a good copy | The same. `an_object_is_kept_for_a_chunk_without_a_good_copy` |
 | R8-4 | Minor | Side effects of the row on the local scrub and on garbage collection | Gone with the row |
-| R8-5 | Minor | A chunk that the remote catalog lists elsewhere is not read again before the object goes. Losing it takes three faults at once | Open, see below |
+| R8-5 | Minor | A chunk that the remote catalog lists elsewhere is not read again before the object goes. Losing it takes three faults at once | The object is read twice before it may go. `an_object_that_was_misread_once_is_kept` |
+
+The reviewer **approved** the fix (`7e44817`) with R8-5 in its present form as the one suggestion. Also run by the reviewer: 60 stops and
+crashes between the new pack and the removal of the object, 128 runs with journal faults inside the repair, 72
+with a store that took no uploads: all ended with clean scrubs and every file readable from the remote tier alone.
 
 ## Still open
 
@@ -98,7 +102,7 @@ None loses acknowledged data or serves wrong bytes.
 | R2-3 | Minor | Changes that were given up are only in the log | Server wiring of scrub |
 | M-4 | Minor | Every damaged pack builds the live set of the dataset, and packs that cannot be repaired do not count for the limit of rule 7 | Before scrub is scheduled |
 | R3-2 | Minor | Scrub rows are not part of the admission of space. With thousands of findings on a very small, full disk a checkpoint could run out of space and stop the dataset. Estimated, not tested | Before scrub is scheduled |
-| R8-5 | Minor | See round 8 | Before scrub is scheduled |
+| R9-2 | Minor | While one chunk anywhere has no good copy, a damaged catalog row with a damaged object stays, and garbage collection waits, because nobody knows what the row named. It ends when the affected file is deleted | By design; to be said in the operator guide with the scrub commands |
 | R5-M3 | Minor | A preserved manifest that is gone completely is found by `verify_snapshot`, not by the scrub | Before scrub is scheduled |
 | R5-6 | Minor | When the newest commit of the metadata file is lost, redb may refuse the file instead of going back to the older one (78 of 240 opens in a test). Nothing is served wrongly; the dataset needs its backup | Known limit of the engine |
 | M-5 | Minor | `object_model_crash_sweep` can miss its own coverage target with an unlucky seed | Tests |

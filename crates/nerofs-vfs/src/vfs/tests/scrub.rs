@@ -2346,6 +2346,48 @@ fn an_object_is_kept_for_a_chunk_without_a_good_copy() {
     v.run_gc(&eager()).unwrap();
 }
 
+/// The pack that a repair saved a chunk into is damaged later, so that the old object has the only good
+/// copy again. One wrong read of it must not cost the chunk.
+#[test]
+fn an_object_that_was_misread_once_is_kept() {
+    let (env, pack, last) = catalog_row_damaged_at_rest(false);
+    let sim = env.remote.clone().unwrap();
+    env.damage(pack, FIRST_CHUNK);
+    sim.corrupt_current_byte(&remote_object_key(DATASET, pack), last + 100, 4)
+        .unwrap();
+    // The last chunk is damaged in both places at first, and keeps the object.
+    env.damage(pack, last + 100);
+    let store = Faulty(sim.clone(), Arc::default());
+    let faults = Arc::clone(&store.1);
+    let v = env
+        .open_with(ApplierMode::Manual, Some(Arc::new(store)))
+        .unwrap();
+    repair_all(&v);
+    let ids = || {
+        let objects = sim.list_objects(&remote_dataset_prefix(DATASET), None, 100);
+        let keys = objects.unwrap().into_iter().map(|o| o.key);
+        keys.collect::<BTreeSet<_>>()
+    };
+    let old = remote_object_key(DATASET, pack);
+    let new = ids().into_iter().max().unwrap();
+    assert_ne!(new, old);
+    // The first chunk of the old object is in it.
+    sim.corrupt_current_byte(&new, FIRST_CHUNK, 4).unwrap();
+    env.damage(pack, last + 100);
+    *faults.lock().unwrap() = Faults {
+        misread: Some((3, FIRST_CHUNK)),
+        ..Faults::default()
+    };
+    repair_all(&v);
+    for _ in 0..3 {
+        for target in [ScrubTarget::LocalPacks, ScrubTarget::RemoteDeep] {
+            env.scrub(&v, target);
+        }
+        repair_all(&v);
+    }
+    env.check_files(&v, "misread once");
+}
+
 /// A closed dataset with the files `victim`, of several chunks, and `other`, both drained. The catalog
 /// row of the pack of `victim` is damaged. Returns that pack and where its last chunk starts.
 fn catalog_row_damaged_at_rest(encrypted: bool) -> (Env, u64, usize) {

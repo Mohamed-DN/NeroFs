@@ -323,15 +323,18 @@ impl RemoteBridge {
         pack_id: u64,
         live: &BTreeSet<ChunkAddress>,
     ) -> Result<SavedChunks> {
+        let first = self.read_object(dataset_id, pack_id)?;
+        // One wrong read could hide a chunk.
+        let second = self.read_object(dataset_id, pack_id)?;
         let mut out = SavedChunks {
             added: None,
-            complete: true,
+            complete: same_reading(&first, &second),
         };
-        let Ok(bytes) = self.read_object(dataset_id, pack_id)? else {
+        let Ok(bytes) = first.or(second) else {
             return Ok(out);
         };
         let scan = salvage_scan(&bytes, None, live);
-        out.complete = scan.complete;
+        out.complete &= scan.complete;
         let mut envelopes = BTreeMap::new();
         for (address, env) in scan.chunks {
             if !self.has_other_remote_copy(dataset_id, address, pack_id)? {

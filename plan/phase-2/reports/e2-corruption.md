@@ -60,6 +60,10 @@ before. That is corrected in the commit after it, where all 134 metadata tests p
 After the snapshots were joined (`d279bbe`) `T-K2` ran again: engine 5,000 cases and VFS 2,000 cases, seed
 20816000000, no wrong read and no wrong answer.
 
+With main `653fd9e` joined, the full workspace passed at `7e44817` (1,547 passed, 0 failed, 6 ignored). The last
+change after it reads a damaged remote object twice; the scrub tests (54) and those of the object store (52) passed
+with it.
+
 ### What `T-K3` found
 
 The first runs on the data device failed on ext4: after a failed write and a restart, a file could show what the
