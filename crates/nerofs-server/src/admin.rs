@@ -17,7 +17,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full, Limited};
@@ -44,6 +44,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::admin_socket::{AdminSocket, server_uid};
+use crate::alerts::OpenAlerts;
 use crate::datasets::{AdminDataset, FailedDataset};
 use crate::logging::AUDIT_TARGET;
 use crate::metrics::cause_label;
@@ -136,6 +137,8 @@ struct State {
     run: u32,
     requests: AtomicU64,
     refusals: LogLimiter,
+    /// Set once somebody looks for alerts.
+    alerts: OnceLock<OpenAlerts>,
 }
 
 /// Who asked, for the log.
@@ -276,11 +279,17 @@ impl AdminChannel {
             run,
             requests: AtomicU64::new(0),
             refusals: LogLimiter::new(),
+            alerts: OnceLock::new(),
         });
         tracing::info!(socket = %socket.path().display(), "admin channel open for root");
         let (stop, stopping) = watch::channel(false);
         let task = tokio::spawn(accept_loop(Arc::clone(&state), socket, listener, stopping));
         Ok(Self { state, stop, task })
+    }
+
+    /// Shows `alerts` in the status. Only the first call counts.
+    pub fn publish_alerts(&self, alerts: OpenAlerts) {
+        let _ = self.state.alerts.set(alerts);
     }
 
     /// Refuses new work, waits up to `patience` for what runs, then closes the channel. Returns
@@ -633,10 +642,25 @@ impl State {
                 space,
                 quota_accounting: dataset.quota_accounting().unwrap_or(false),
                 last_job: slot.last_job(),
+                alerts: Vec::new(),
             });
         }
         datasets.extend(self.not_open.iter().cloned());
+        let open = self.alerts.get();
+        for alert in open.map(OpenAlerts::get).iter().flat_map(|a| a.iter()) {
+            if let Some(d) = datasets.iter_mut().find(|d| *d.name == *alert.dataset) {
+                let (message, next_step) = alert.code.explain();
+                d.alerts.push(nerofs_api::Alert {
+                    code: alert.code.as_str().to_owned(),
+                    severity: alert.code.severity().as_str().to_owned(),
+                    since: alert.since,
+                    message: message.to_owned(),
+                    next_step: next_step.to_owned(),
+                });
+            }
+        }
         Status {
+            alerts_checked_at: Some(open.map_or(0, OpenAlerts::last_look)),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             uptime_seconds: self.started.elapsed().as_secs(),
             datasets,
@@ -998,6 +1022,7 @@ fn not_open(failed: &FailedDataset) -> DatasetStatus {
         space: None,
         quota_accounting: false,
         last_job: None,
+        alerts: Vec::new(),
     }
 }
 

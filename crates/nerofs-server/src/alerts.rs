@@ -111,6 +111,47 @@ impl AlertCode {
         }
     }
 
+    /// What it means and what to do, each as sentences for a person.
+    #[must_use]
+    pub const fn explain(self) -> (&'static str, &'static str) {
+        match self {
+            Self::DatasetClosed => (
+                "it did not open when the server started, and is not served",
+                "Change nothing in its directories yet. Read docs/OPERATIONS.md, section 5.6",
+            ),
+            Self::DatasetReadOnly => (
+                "a disk or a check failed, so changes are refused",
+                "Read the server's log (journalctl -u nerofs), repair the cause, then run: \
+                 sudo systemctl restart nerofs",
+            ),
+            Self::DatasetNewerFormat => (
+                "a newer NeroFS wrote it; this version can only read it",
+                "Install the newer version again.",
+            ),
+            Self::NewFilesRefused => (
+                "nothing new can be created: the data directory holds files that the metadata does not know",
+                "Save what is new in it before you restart the server. Read docs/OPERATIONS.md, section 5.6",
+            ),
+            Self::DiskHangs => (
+                "one of its disks does not answer, or only after minutes",
+                "Look at the disk and its cables (dmesg shows errors), and check that you have a backup.",
+            ),
+            Self::DiskErrors => (
+                "one of its disks keeps answering with errors, so some files cannot be read",
+                "Check that you have a backup, then look at the disk and its cables (dmesg, smartctl).",
+            ),
+            Self::DiskFull => (
+                "one of its disks is full, or has no room for more files",
+                "Free space on the disks of journal_dir, metadata_dir and data_dir, or enlarge them. \
+                 Never delete anything inside these directories by hand.",
+            ),
+            Self::DiskLow => (
+                "one of its disks is nearly full",
+                "Delete what you no longer need through the share, or plan a larger disk.",
+            ),
+        }
+    }
+
     /// Whether it can come and go by itself.
     const fn flutters(self) -> bool {
         matches!(

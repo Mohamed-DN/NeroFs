@@ -332,6 +332,13 @@ fn a_dataset_that_did_not_open_is_shown_with_the_reason() {
     let all = server.json("status broken", 4);
     assert_eq!(all["datasets"][0]["state"], "not_open");
     assert_eq!(all["datasets"][0]["id"], Value::Null);
+    // The first look for alerts may still be under way.
+    let codes = || server.json("status broken", 4)["datasets"][0]["alerts"][0]["code"].clone();
+    let found = (0..200).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        codes() == "dataset-closed"
+    });
+    assert!(found, "{}", codes());
     let refused = server.json("quota list broken", 1);
     assert_eq!(refused["error"]["code"], "dataset_not_open");
     server.run("status main", 0);

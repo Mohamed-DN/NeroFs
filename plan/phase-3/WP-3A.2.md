@@ -63,7 +63,7 @@ Each step is its own pull request with tests on a real dataset and a running ser
 
 | Request | Does |
 |---|---|
-| `GET /v1/status` | Server version, uptime; per dataset: name, id, writable or the causes why not (also that it did not open), size and free space, quota accounting on or off, the last job |
+| `GET /v1/status` | Server version, uptime; per dataset: name, id, writable or the causes why not (also that it did not open), size and free space, quota accounting on or off, the last job, and the open alerts with what to do (`ALERTS.md`) |
 | `GET /v1/datasets/{name}/quotas?after=&limit=` | Usage and limits, in pages of at most 1,000 |
 | `GET /v1/datasets/{name}/quotas/{subject}` | One subject: `dataset`, `user-1000` or `group-1000` |
 | `PATCH /v1/datasets/{name}/quotas/{subject}` | Sets limits. A field that is absent stays as it is, `null` removes the limit. The answer has the limits before and after |

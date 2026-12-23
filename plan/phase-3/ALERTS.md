@@ -1,6 +1,6 @@
 # Alerts to the owner (roadmap review, item 6)
 
-> Status: steps 1 and 1b **Implemented**, the rest **Proposed** (2026-12-23). Decision record: `docs/adr/0021-alerts-to-the-owner.md`. Code facts are from `main` at `653fd9e`.
+> Status: steps 1, 1b and 2 **Implemented**, the rest **Proposed** (2026-12-23). Decision record: `docs/adr/0021-alerts-to-the-owner.md`. Code facts are from `main` at `653fd9e`.
 > The way through NeroNet was discussed with the people who build its alerts; the details of the socket are not agreed yet.
 
 ## 1. What an owner should experience
@@ -65,7 +65,7 @@ server can read and not write. The server takes the numbers, checks them (size, 
 
 | Way | Begins with | Rules |
 |---|---|---|
-| Admin channel `GET /v1/alerts`, `nerofs status` | Always | Names appear here only. Exit status 4 of `nerofs status` if an urgent one is open |
+| Admin channel `GET /v1/status`, `nerofs status` | Always | Names appear here only. Exit status 4 of `nerofs status` if an urgent one is open |
 | NeroNet node | A button, or `nerofs alerts neronet on` | Unix socket on the same host, guarded by file rights on both sides. The whole list, at each change and every 60 s. At most 64 KiB, 2 s per attempt |
 | Web Push from the owner's page | A button on the page, for each browser | Only `urgent` and `warning`. At most one message in 10 minutes, then one for all that is new. Again after 24 h while an urgent one is open |
 
@@ -105,7 +105,8 @@ Message to NeroNet, first draft:
 |---|---|---|
 | 1 | The list: rules, thread, state file, metric. Codes for closed, read-only, newer format, new files refused, disk hangs, full, low | Nothing |
 | 1b | `disk-errors`: errors of reads and of the free-space question. A metadata engine that stopped at a read error makes the dataset read-only at once, not at the next write | 1 |
-| 2 | `GET /v1/alerts`, mute, `nerofs status` | 3A.2 step A (PR 39) |
+| 2 | The alerts of each dataset in `GET /v1/status` and `nerofs status`, with what to do | 3A.2 step A |
+| 2b | Muting | The owner's page, which is where somebody would do it |
 | 3 | Backup codes | 1 |
 | 4 | Way to the NeroNet node | Agreement on the socket; NeroNet's alerts on its main branch |
 | 5 | Codes of scrub, snapshots, S3 store and key holder | Their branches on main |

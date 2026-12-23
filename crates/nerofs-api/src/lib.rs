@@ -141,6 +141,10 @@ pub struct Status {
     pub uptime_seconds: u64,
     /// The configured datasets: those that are open, then those that did not open.
     pub datasets: Vec<DatasetStatus>,
+    /// When the server last looked for alerts, in seconds since 1970; 0 if it does not look, `None` from a
+    /// server that knows no alerts. If this is old, no alert means nothing.
+    #[serde(default)]
+    pub alerts_checked_at: Option<i64>,
 }
 
 /// Whether a dataset works.
@@ -177,6 +181,24 @@ pub struct DatasetStatus {
     pub quota_accounting: bool,
     /// The last piece of longer work since the server started, for example a count.
     pub last_job: Option<Job>,
+    /// What needs the owner now.
+    #[serde(default)]
+    pub alerts: Vec<Alert>,
+}
+
+/// Something about a dataset that needs its owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alert {
+    /// Stable, for example `disk-full`. A newer server may send codes that are not known here.
+    pub code: String,
+    /// `urgent`: files cannot be written or may be lost. `warning`: it becomes urgent if nobody acts.
+    pub severity: String,
+    /// When it began, in seconds since 1970, by the clock of the server.
+    pub since: i64,
+    /// One sentence for a person.
+    pub message: String,
+    /// What to do about it.
+    pub next_step: String,
 }
 
 /// One reason why a dataset does not accept changes.
