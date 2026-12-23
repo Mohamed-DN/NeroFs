@@ -46,7 +46,10 @@ tree="$work/tree"
 
 install -D -m 0755 "$binary" "$tree/usr/bin/nerofs-server"
 install -D -m 0755 "$root/packaging/nerofs-backup.py" "$tree/usr/sbin/nerofs-backup"
-install -D -m 0644 "$root/packaging/systemd/nerofs.service" "$tree/usr/lib/systemd/system/nerofs.service"
+for unit in nerofs.service nerofs-backup.service nerofs-backup.timer nerofs-backup-check.service nerofs-backup-check.timer; do
+    install -D -m 0644 "$root/packaging/systemd/$unit" "$tree/usr/lib/systemd/system/$unit"
+done
+install -D -m 0644 "$root/packaging/backup.env" "$tree/etc/nerofs/backup.env"
 install -D -m 0644 "$root/packaging/sysusers.d/nerofs.conf" "$tree/usr/lib/sysusers.d/nerofs.conf"
 install -D -m 0644 "$root/config/nerofs.example.toml" "$tree/etc/nerofs/nerofs.toml"
 install -D -m 0644 "$root/packaging/needrestart.conf" "$tree/etc/needrestart/conf.d/nerofs.conf"
