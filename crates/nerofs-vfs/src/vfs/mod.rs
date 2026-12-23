@@ -989,7 +989,11 @@ where
         self.inner.failures.check_mutable()?;
         self.sync()?;
         // With the thread, the thread applies and checkpoints (Minor-6); then it stops.
-        let result = self.run_checkpoint(true);
+        let mut result = self.run_checkpoint(true);
+        // With little room only a part of the scrub's findings is stored at a time.
+        while result.is_ok() && self.inner.scrub.is_dirty() {
+            result = self.run_checkpoint(true);
+        }
         self.stop_thread();
         result
     }

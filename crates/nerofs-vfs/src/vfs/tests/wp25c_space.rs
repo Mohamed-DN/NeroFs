@@ -25,6 +25,7 @@ use nerofs_journal::sim::SimDir;
 use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::engine::MetadataEngine;
 use nerofs_metadata::redb_engine::{self, RedbBackend};
+use nerofs_metadata::scrub_rows::MAX_FINDINGS;
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::tier::{LocalTier, SimObject};
 
@@ -756,4 +757,41 @@ fn random_histories_with_little_room() {
     }
     println!("done and refused: {counts:?}");
     assert!(counts["chmod"][1] > 0, "the room never ran out");
+}
+
+/// As many findings as are ever kept take more room than is left. What does not fit stays in memory,
+/// and files can still be made, changed and removed.
+#[test]
+fn findings_never_fill_the_metadata() {
+    let Some(base) = small_dir() else { return };
+    for free in [60, 20, 8] {
+        let disk = Disk::new(&base);
+        let (v, files) = disk.filled(free);
+        v.pretend_damage(MAX_FINDINGS).unwrap();
+        for n in 0..300 {
+            v.checkpoint().unwrap();
+            if n % 3 == 0 {
+                Change::Chmod(0o640).make(&v, n % files).unwrap();
+            }
+        }
+        healthy(&v, "with findings");
+        assert_eq!(
+            v.scrub_findings(None, usize::MAX).unwrap().len(),
+            MAX_FINDINGS
+        );
+        let room = v.inner.engine.host_room().unwrap().unwrap();
+        println!("{free}%: {} of {} left", room.avail_bytes, room.total_bytes);
+        assert!(room.avail_bytes >= room.reserve_bytes());
+        for n in 0..files.min(500) {
+            Change::Unlink.make(&v, n).unwrap();
+        }
+        v.close().unwrap();
+        let v = disk.open();
+        healthy(&v, "opened again");
+        let kept = v.scrub_findings(None, usize::MAX).unwrap().len();
+        println!("{free}%: {kept} findings stored");
+        assert!(free == 60 || kept < MAX_FINDINGS);
+        v.create(&root(), ROOT, b"new", 0o600).unwrap();
+        v.close().unwrap();
+    }
 }

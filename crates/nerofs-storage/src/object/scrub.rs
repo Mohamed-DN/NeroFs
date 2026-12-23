@@ -149,6 +149,11 @@ pub struct ScrubStep {
     /// Whether every local read bypassed the page cache as far as the backend can tell. If not, the
     /// medium itself was not checked.
     pub cache_bypassed: bool,
+    /// The disk of the local packs answers no read at all, so the errors say nothing about single packs.
+    /// The cursor did not move and there are no findings.
+    pub disk_silent: bool,
+    /// Items that were read and are intact.
+    pub intact: u64,
 }
 
 impl ScrubStep {
@@ -159,6 +164,8 @@ impl ScrubStep {
             bytes_read: 0,
             paused: false,
             cache_bypassed: true,
+            disk_silent: false,
+            intact: 0,
         }
     }
 }
@@ -272,6 +279,7 @@ struct LocalReads<'a, B> {
     backend: &'a B,
     bytes: Cell<u64>,
     bypassed: Cell<bool>,
+    intact: Cell<u64>,
 }
 
 impl<B: PackBackend> LocalReads<'_, B> {
@@ -331,6 +339,7 @@ impl<B: PackBackend> LocalTier<B> {
             backend: self.backend(),
             bytes: Cell::new(0),
             bypassed: Cell::new(true),
+            intact: Cell::new(0),
         };
         while let Some(at) = step.cursor {
             let Some(stored) = self.stored_pack(at.next_pack_id, at.last_pack_id)? else {
@@ -370,7 +379,31 @@ impl<B: PackBackend> LocalTier<B> {
         }
         step.bytes_read = reads.bytes.get();
         step.cache_bypassed = reads.bypassed.get();
+        step.intact = reads.intact.get();
+        let failed = step.findings.iter().any(|f| f.cause == ErrorKind::Io);
+        if failed && step.intact == 0 && !self.disk_answers(cursor.next_pack_id)? {
+            step.cursor = Some(cursor);
+            step.findings.clear();
+            step.disk_silent = true;
+        }
         Ok(step)
+    }
+
+    /// Whether the disk returns the beginning of any of a few packs, `near` among them.
+    fn disk_answers(&self, near: u64) -> Result<bool> {
+        let last = self.last_pack_id()?;
+        for from in [near, 0, last / 2, last] {
+            let Some(StoredPack::Sealed(pack)) = self.stored_pack(from, last)? else {
+                continue;
+            };
+            let read = self
+                .backend()
+                .read_pack_range_uncached(pack.pack_id, 0, PACK_HEADER_LEN);
+            if !matches!(read, Err(e) if e.kind() == ErrorKind::Io) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Checks the items of one pack from `first_item` on. Returns the next item if the budget ran
@@ -417,6 +450,7 @@ impl<B: PackBackend> LocalTier<B> {
                 )?,
             };
             let Some(failure) = failure else {
+                reads.intact.set(reads.intact.get().saturating_add(1));
                 continue;
             };
             if self.sealed_pack(pack.pack_id)?.is_none() {

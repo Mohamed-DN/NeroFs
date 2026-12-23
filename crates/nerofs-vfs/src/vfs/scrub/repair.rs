@@ -139,10 +139,13 @@ where
         self.inner.scrub.with(|st| {
             report.paused = st.repair.paused;
             for (&id, row) in &st.findings {
-                let confirmed = !matches!(
-                    row.class,
-                    FindingClass::Unstable | FindingClass::Inconclusive
-                );
+                let confirmed = match row.class {
+                    FindingClass::Damaged | FindingClass::MissingChunk => true,
+                    // The next checkpoint settles a lost commit.
+                    FindingClass::RolledBack
+                    | FindingClass::Unstable
+                    | FindingClass::Inconclusive => false,
+                };
                 let wanted = match row.state {
                     FindingState::Open => true,
                     FindingState::Unrepairable => {
