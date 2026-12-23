@@ -259,6 +259,10 @@ the metadata and the journal do not know: one of the three was lost, cut short, 
 The server does not go on, because it would empty or replace files. It cannot notice every such case: after the
 metadata was lost or directories of different dates were mixed, compare important files with a backup even if it starts.
 
+"Not a redb database: magic number mismatch" on a dataset that never started before means that its very first start
+was interrupted, in a version older than this guide. Nothing was stored yet: start empty as described next. On any
+other dataset the metadata file is damaged, and step 4 applies.
+
 To start empty on purpose, stop the service, move all three directories away together, and start it again; it
 creates new ones. With separate disks, move the dataset directory of each (`.../journal/main` and so on), never the
 mount point. If the service was refused several times, run `sudo systemctl reset-failed nerofs` before the start.

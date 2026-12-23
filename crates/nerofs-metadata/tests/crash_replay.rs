@@ -13,7 +13,8 @@
 //! checkpoint. The recovered state must equal the model for the recovered journal end, and that end
 //! must cover every acknowledged record.
 //!
-//! `NEROFS_REPLAY_ITERS` sets the number of kills (default 15).
+//! `NEROFS_REPLAY_ITERS` sets the number of kills (default 15), `NEROFS_CREATE_KILLS` that of the test
+//! which kills the child while it makes a new engine (default 60).
 
 #![cfg(unix)]
 #![allow(
@@ -43,6 +44,7 @@ const CHECKPOINT_EVERY: u64 = 20;
 /// Records replayed per lazy commit during recovery (bounds the write overlay).
 const REPLAY_CHUNK: u64 = 4096;
 const CHILD_ENV: &str = "NEROFS_REPLAY_CHILD_DIR";
+const CREATE_ENV: &str = "NEROFS_CREATE_CHILD_DIR";
 
 fn key(n: u64) -> Vec<u8> {
     format!("k{:06}", n % KEYS).into_bytes()
@@ -229,4 +231,71 @@ fn sigkill_then_replay_rebuilds_the_exact_state() {
     }
     assert!(acked > 0, "the child never acknowledged anything");
     println!("crash replay: {iterations} SIGKILLs, last acknowledged LSN {acked}");
+}
+
+/// The child of the test below: makes a new engine.
+#[test]
+fn create_child() {
+    if let Some(dir) = std::env::var_os(CREATE_ENV) {
+        println!("START");
+        std::io::stdout().flush().unwrap();
+        drop(redb_engine::open(Path::new(&dir)).unwrap());
+        println!("DONE");
+    }
+}
+
+/// A process killed at any moment of the first open leaves a directory that opens.
+#[test]
+fn sigkill_while_the_engine_is_created_leaves_a_directory_that_opens() {
+    let kills: u64 = std::env::var("NEROFS_CREATE_KILLS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let tmp = match std::env::var_os("NEROFS_REPLAY_DIR") {
+        Some(base) => tempfile::tempdir_in(base).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let exe = std::env::current_exe().unwrap();
+    let run = |i: u64, wait: Option<Duration>| {
+        let dir = tmp.path().join(i.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let mut child = Command::new(&exe)
+            .args(["create_child", "--exact", "--nocapture", "--test-threads=1"])
+            .env(CREATE_ENV, &dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok);
+        // The harness prints the name of the test on the same line.
+        assert!(lines.any(|l| l.ends_with("START")), "run {i}");
+        let start = std::time::Instant::now();
+        if let Some(wait) = wait {
+            std::thread::sleep(wait);
+            child.kill().unwrap();
+        }
+        let done = lines.any(|l| l == "DONE");
+        let took = start.elapsed();
+        child.wait().unwrap();
+        (dir, done, took)
+    };
+    // Spread the kills over the time that a whole creation takes here.
+    let whole = (0..5).map(|i| run(i, None).2).max().unwrap();
+    let (mut cut, mut half_made) = (0, 0);
+    for i in 0..kills {
+        let wait = whole.mul_f64(i as f64 / kills as f64);
+        let (dir, done, _) = run(5 + i, Some(wait));
+        cut += u64::from(!done);
+        half_made += u64::from(!done && std::fs::read_dir(&dir).unwrap().next().is_some());
+        let engine = redb_engine::open(&dir)
+            .map_err(|e| format!("killed after {wait:?} of {whole:?}: {e}"))
+            .unwrap();
+        assert_eq!(engine.read().unwrap().applied_lsn().unwrap(), Lsn::ZERO);
+    }
+    println!(
+        "creation: {kills} SIGKILLs over {whole:?}, {cut} before the end, {half_made} with a file"
+    );
+    assert!(half_made > 0, "no kill came while the file was being made");
 }
