@@ -437,7 +437,7 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(check(1), (["extra"], {"main": {"proven": 0}}), "a changed backup proves nothing")
         # The backup disk is not there: said at once, and not with the note of yesterday.
         (self.work / "backups").rename(self.work / "away")
-        self.assertEqual(check(1), ([], {}))
+        self.assertEqual(check(1), (None, {}))
 
     def test_a_dataset_name_cannot_leave_the_backup(self):
         for name in ("../../escaped", "a/b", "..", "", "Main", "a b", 7, ["main"]):

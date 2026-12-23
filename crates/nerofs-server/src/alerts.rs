@@ -56,7 +56,8 @@ const NOTE_TOO_OLD: i64 = 48 * 3600;
 /// Times of a note may be ahead by this much.
 const CLOCK_SLACK: i64 = 300;
 /// A machine that was off makes the backup it missed after the start, and may not know the time at once.
-const BACKUP_GRACE: Duration = Duration::from_secs(2 * 3600);
+/// The backup comes with a drill, which takes hours if there is much to read.
+const BACKUP_GRACE: Duration = Duration::from_secs(6 * 3600);
 /// So old a backup is worth a word also right after the start: some machines never run for long.
 const BACKUP_TOO_OLD: i64 = 7 * 86_400;
 
@@ -188,7 +189,8 @@ impl AlertCode {
             ),
             Self::BackupLate => (
                 "it has no recent backup that is known to work, or the backups are no longer checked",
-                "See whether the backup disk is connected and has room, and read why: \
+                "Keep the newest backup that passed its drill, also when you need room. See whether the backup \
+                 disk is connected and has room, and read why: \
                  journalctl -u nerofs-backup -u nerofs-backup-check. After the repair run: \
                  sudo systemctl start nerofs-backup (the share is unavailable during the copy)",
             ),
@@ -341,7 +343,8 @@ enum Backups {
 }
 
 impl Backups {
-    /// The rules for the backups of `dataset`, which was made at `created`. `up` is how long the server runs.
+    /// The rules for the backups of `dataset`, which was made at `created`. `up` is how long the
+    /// server runs, or since the machine was last asleep.
     fn judge(
         &self,
         dataset: &str,
@@ -371,10 +374,10 @@ impl Backups {
                     true if up < BACKUP_GRACE && age < BACKUP_TOO_OLD => Sign::Between,
                     true => Sign::On,
                 };
-                let incomplete = if note.left_out.contains(dataset) {
-                    Sign::On
-                } else {
-                    Sign::Off
+                let incomplete = match &note.left_out {
+                    None => Sign::Between,
+                    Some(names) if names.contains(dataset) => Sign::On,
+                    Some(_) => Sign::Off,
                 };
                 [late, incomplete, Sign::Off]
             }
@@ -759,7 +762,7 @@ struct Watched {
 }
 
 impl Watched {
-    fn look(&mut self, now: Duration, wall: i64, backups: &Backups) -> [(AlertCode, Sign); 11] {
+    fn look(&mut self, now: Duration, backup: [(AlertCode, Sign); 3]) -> [(AlertCode, Sign); 11] {
         let health = self.health.as_ref().and_then(|h| h.sample());
         let pieces = health.as_ref().map_or([None; 4], |h| {
             let [applying, changing, appending] = h.disk_work;
@@ -793,7 +796,7 @@ impl Watched {
             health: health.as_ref(),
             stuck: begun.map_or(Duration::ZERO, |b| now.saturating_sub(b)),
             space: &space,
-            backup: backups.judge(&self.name, self.created, now, wall),
+            backup,
         })
     }
 }
@@ -849,6 +852,9 @@ struct Watcher {
     /// `None` if the server was not told about backups.
     note: Option<NoteFile>,
     backups: Backups,
+    /// The last look by both clocks, and when the machine started or woke up.
+    last: Option<(Duration, i64)>,
+    awake: Duration,
     list: List,
     open: OpenAlerts,
     /// Where the list is kept, and the save that runs.
@@ -870,6 +876,8 @@ impl Watcher {
             datasets,
             note: None,
             backups: Backups::NotAsked,
+            last: None,
+            awake: Duration::ZERO,
             list: List::default(),
             open,
             file: file.map(|f| (f, Aside::new())),
@@ -913,6 +921,13 @@ impl Watcher {
 
     /// One look at everything.
     fn tick(&mut self, now: Duration, wall: i64) {
+        // The monotonic clock stands still while the machine sleeps, and a clock that was wrong jumps.
+        if let Some((then, wall_then)) = self.last.replace((now, wall)) {
+            let passed = i64::try_from(now.saturating_sub(then).as_secs()).unwrap_or(i64::MAX);
+            if wall.saturating_sub(wall_then) > passed.saturating_add(CLOCK_SLACK) {
+                self.awake = now;
+            }
+        }
         if let Some(stored) = self.earlier.take() {
             self.remember(stored);
             self.unsaved = true;
@@ -942,8 +957,10 @@ impl Watcher {
         if let Some(backups) = answer {
             self.hear(backups);
         }
+        let up = now.saturating_sub(self.awake);
         for d in &mut self.datasets {
-            for (code, sign) in d.look(now, wall, &self.backups) {
+            let backup = self.backups.judge(&d.name, d.created, up, wall);
+            for (code, sign) in d.look(now, backup) {
                 match self.list.apply(&d.name, code, sign, now, wall) {
                     None => continue,
                     Some(Change::Began) => {
@@ -1471,6 +1488,23 @@ mod tests {
             std::os::unix::fs::symlink(dir.path().join("other"), &path).unwrap();
             look(&[AlertCode::BackupLate, AlertCode::BackupIncomplete]);
         }
+    }
+
+    #[test]
+    fn a_machine_that_slept_first_makes_the_backup_it_missed() {
+        const DAY: i64 = 86_400;
+        let (d, _fake) = watched("d");
+        let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+        let friday = 1_800_000_000;
+        let text = format!(
+            r#"{{"version":1,"checked":{friday},"max_age":93600,"left_out":[],"datasets":{{"d":{{"proven":{friday}}}}}}}"#
+        );
+        w.backups = Backups::Note(BackupNote::parse(text.as_bytes()).unwrap());
+        w.tick(S(90_000), friday + 60);
+        w.tick(S(90_015), friday + 3 * DAY);
+        assert_eq!(codes(&w.open), []);
+        w.tick(S(90_015 + 6 * 3600), friday + 3 * DAY + 6 * 3600);
+        assert_eq!(codes(&w.open), [AlertCode::BackupLate]);
     }
 
     #[test]

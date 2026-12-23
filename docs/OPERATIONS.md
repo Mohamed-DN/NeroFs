@@ -437,6 +437,13 @@ at 08:00, at 20:00 and an hour after a start (raise
 writes `nerofs_backup_newest_timestamp_seconds` and `nerofs_backup_newest_proven_timestamp_seconds` for the text file
 collector of node_exporter; alert on their age.
 
+To use another way of backup instead, turn both timers off and delete what the server knows of them, or it says for ever that the backup is late:
+
+```sh
+sudo systemctl disable --now nerofs-backup.timer nerofs-backup-check.timer
+sudo rm -f /var/lib/nerofs-backup/status.json
+```
+
 Old backups are not deleted. When the disk is full, the next backup is refused and the check fails a day later: delete old
 ones yourself, never the newest that passed.
 

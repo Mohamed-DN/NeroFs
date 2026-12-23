@@ -269,7 +269,13 @@ if systemctl start nerofs-backup.service; then die "a backup without a directory
 mount -t tmpfs -o size=2g tmpfs "$work/disk"
 sed -i "s|^NEROFS_BACKUP_DIR=.*|NEROFS_BACKUP_DIR=$work/disk|" /etc/nerofs/backup.env
 # Of the backup only: the disk of the test machine may be nearly full.
-alerts() { nerofs status --output json | python3 -c 'import json, sys; print(*(a["code"] for d in json.load(sys.stdin)["datasets"] for a in d["alerts"] if a["code"].startswith("backup-")))'; }
+alerts() {
+    nerofs status --output json | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+found = [a["code"] for d in status["datasets"] for a in d["alerts"] if a["code"].startswith("backup-")]
+print("not looked yet" if not status["alerts_checked_at"] else " ".join(found) or "none")' || true
+}
 wait_alerts() {
     for (( i = 0; i < 100; i++ )); do
         if [[ "$(alerts)" == "$1" ]]; then return; fi
@@ -285,11 +291,11 @@ systemctl start nerofs-backup.service || { journalctl -u nerofs-backup --no-page
 grep -q '"proven": [1-9]' /var/lib/nerofs-backup/status.json || die "the backup did not tell the server"
 systemctl start nerofs-backup-check.service || die "the check failed after a proven backup"
 wait_ready
-wait_alerts ""
+wait_alerts none
 echo damaged > /var/lib/nerofs-backup/status.json
 wait_alerts backup-late
 systemctl start nerofs-backup-check.service
-wait_alerts ""
+wait_alerts none
 same_tree first
 systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
 ok "the timer's backup passes its drill, and the check fails without one"
@@ -467,6 +473,7 @@ ok "a package upgrade keeps the configuration and leaves the restart to the oper
 step "remove and purge"
 apt-get remove -y nerofs
 ! systemctl is-active --quiet nerofs-backup.timer || die "remove left the backup timer running"
+[[ ! -e /var/lib/nerofs-backup ]] || die "remove left the note about the backups"
 ! systemctl is-active --quiet nerofs || die "still running after removal"
 [[ -s /var/lib/nerofs/metadata/main/metadata.redb ]] || die "removal deleted the dataset"
 apt-get install -y "$newer"
