@@ -470,6 +470,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   day, week, month) if the dataset changed, and keeps the last one of each of the last N hours, days, weeks and
   months. Clock errors do not use up the history, and
   it never removes a snapshot that a person, a backup or a restore took. The server setting follows with object mode.
+- 2026-12-23 — Snapshots by schedule (`nerofs-vfs`, library only), safer removal: at most two are taken and two removed in an
+  hour, by a clock that nobody sets, and none is removed in the first hour after an open, while a snapshot is dated in the
+  future, or before the new one exists. An unchanged dataset no longer gets a new snapshot at each restart. Removal can be
+  paused (`Expiry::Paused`), `Vfs::expired_snapshots` tells what would go, and the report names the cause when nothing was done.
 - 2026-12-23 — Files that the metadata does not know (`nerofs-vfs`, `nerofs-server`): the start now also looks for them among
   the ids that were reserved before the last checkpoint, and refuses the dataset instead of opening it without them.
   When they are found only later, so that nothing new can be created, `/readyz` answers 503 with `cannot create new
