@@ -228,6 +228,9 @@ deleted_files_setting() {
     user="$(sed -n 1p "$users")" name="$(sed -n 1p "$users" | cut -d: -f1)" was="$(cat /etc/nerosmb/keep-deleted)"
     "$bridge" keep-deleted off && client "$user" write 'NeroFS\bin-off' x && client "$user" delete 'NeroFS\bin-off' || return 1
     [[ -z "$(client "$user" list "$name-deleted")" ]] || return 1
+    # More changes in a row than systemd allows starts.
+    local days
+    for days in 1 2 3 4 5 6; do "$bridge" keep-deleted "$days" || return 1; done
     ! "$bridge" keep-deleted 0 && ! "$bridge" keep-deleted 3651 && ! "$bridge" keep-deleted '30 x' || return 1
     "$bridge" keep-deleted 7 && delete_one "$user" bin-on || return 1
     [[ "$(client "$user" list "$name-deleted")" == bin-on && "$(cat /etc/nerosmb/keep-deleted)" == 7 ]] || return 1
@@ -245,6 +248,11 @@ deleted_files_of_a_removed_user() {
     systemctl stop nerosmb
     "$bridge" remove-user "$name" && password="$("$bridge" add-user "$name" | awk '/^Password:/ {print $2}')" || return 1
     systemctl start nerosmb
+    [[ -z "$(client "$name:$password" list "$name-deleted")" ]] || return 1
+    # The same after a removal that was cut short and left the Unix user.
+    delete_one "$name:$password" bin-gone || return 1
+    gpasswd --delete "$name" nerosmb-users && pdbedit --configfile=/etc/nerosmb/admin.conf --delete --user="$name"
+    password="$("$bridge" add-user "$name" | awk '/^Password:/ {print $2}')"
     [[ -z "$(client "$name:$password" list "$name-deleted")" ]] || return 1
     # Access ends even if the settings cannot be written.
     ln -s /dev/full /etc/nerosmb/deleted.conf.new
@@ -282,6 +290,11 @@ open("deep", "w").write("x")' "$bin/$name"
     sleep 1
     ! bin_tool expire --user "$name" --reserve 0 --days 0 || return 1    # it says that something was skipped
     [[ -z "$(as nerosmb find "$bin/$name" -name 'bin-1' -o -name deep)" ]] || return 1
+    # Control codes in a name do not reach the terminal of the administrator.
+    as nerosmb mkdir "$bin/"$'\e[2Jx'
+    "$bridge" status > /tmp/status.txt
+    as nerosmb rmdir "$bin/"$'\e[2Jx'
+    grep -qF '^[[2Jx: 0 files' /tmp/status.txt && ! grep -q $'\e\[2J' /tmp/status.txt || return 1
     as nerosmb chmod 700 "$bin/$name/locked"
     as nerosmb rm -r "$bin/$name/locked" "$bin/$name/d"
 }

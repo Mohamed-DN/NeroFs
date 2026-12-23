@@ -107,7 +107,8 @@ def walk(folder):
     while True:
         below = []
         try:
-            if len(os.fsencode(here)) > 4000:
+            # Samba cannot write there, and no program can name what is in it.
+            if len(os.fsencode(here)) > 4094:
                 raise OSError("too deep")
             handle = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         except FileNotFoundError:
@@ -188,13 +189,20 @@ def expire(days, reserve, names):
         if remove(file):
             early += 1
             missing -= file[1]
-    # Empty for a day: Samba may be about to put a file in one that is in use.
+    # Unchanged for a day, that is, also not emptied just now: Samba may be about to put a file in one that is in use.
     for changed, _, _, path in reversed(folders):
         if changed < now - DAY:
             try:
-                os.rmdir(path)
+                if os.lstat(path).st_ctime == changed:
+                    os.rmdir(path)
             except OSError:
                 pass    # not empty
+    for name in names:
+        if name.startswith("."):    # retired: nobody puts anything there
+            try:
+                os.rmdir(f"{BIN}/{name}")
+            except OSError:
+                pass
     if old or early:
         print(f"removed {old} files deleted more than {days:g} days ago and {early} newer ones to make room")
     if missing > 0:
@@ -230,8 +238,13 @@ def cmd_empty(args):
 
 
 def cmd_retire(args):
-    if os.path.lexists(f"{BIN}/{args.user}"):
+    try:
+        # A link in place of the bin could hide the real one: then this fails, and the new user gets no view.
+        if os.path.islink(BIN):
+            raise OSError(f"{BIN} is a link")
         os.rename(f"{BIN}/{args.user}", f"{BIN}/.{args.user}-{time.time_ns() // 1000}")
+    except FileNotFoundError:
+        pass
 
 
 def cmd_report(args):
