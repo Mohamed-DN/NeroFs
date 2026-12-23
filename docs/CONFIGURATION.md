@@ -2,7 +2,7 @@
 
 > Status: **Accepted**; schema version 1 **Implemented** (WP-1.1c); schema version 2 (zones,
 > listeners, datasets, exports, rpcbind) **Implemented** (WP-MB1/MB-2, mini-beta lane). Object mode, encryption, S3 copies
-> and scheduled garbage collection **Experimental** (WP-2.2c): no lab evidence for the server yet. Keys are added by the work package
+> and scheduled garbage collection **Experimental** (WP-2.2c). Keys are added by the work package
 > that first reads them; a key that nothing reads does not exist.
 
 One declarative TOML file, `/etc/nerofs/nerofs.toml` by convention (`DEPLOYMENT_ARCHITECTURE.md`
