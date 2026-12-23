@@ -79,7 +79,8 @@ cloud container (first seed 1):
 | Format 2 segment, unencrypted: a record of another dataset with the same LSN | 52 |
 
 The mark does nothing for the last row. The share of the three histories is a choice of the test, not a measure of how often they happen.
-The runs of `T-K3` on the journal device were made before the mark and are to be repeated.
+`T-K3` on the journal device was repeated with the mark (`eb4a4d2`, lab, 2026-12-23): seeds 1 to 3, data on ext4 and on XFS, the journal always
+on ext4. All 600 runs passed, nothing acknowledged was lost.
 
 ### Tests
 
