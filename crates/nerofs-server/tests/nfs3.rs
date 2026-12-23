@@ -2279,6 +2279,74 @@ async fn a_frozen_disk_of_one_dataset_does_not_stop_the_other_dataset() {
     running.stop().await;
 }
 
+/// The alert is about the dataset whose disk hangs and no other, also while clients keep both busy.
+/// Needs what `a_frozen_disk_of_one_dataset_does_not_stop_the_other_dataset` needs, and three minutes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root and a file system to freeze"]
+async fn a_frozen_disk_is_an_alert_for_its_own_dataset() {
+    use std::time::{Duration, Instant};
+    let disk = std::path::PathBuf::from(std::env::var("NEROFS_FREEZE_DISK").unwrap());
+    let freeze = |flag: &str| {
+        let s = std::process::Command::new("fsfreeze")
+            .arg(flag)
+            .arg(&disk)
+            .status();
+        assert!(s.unwrap().success());
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let on_disk = tempfile::tempdir_in(&disk).unwrap();
+    let mut text = config_text(dir.path());
+    for d in ["j", "m", "d"] {
+        text = text.replace(
+            &format!("\"{}/{d}\"", dir.path().display()),
+            &format!("\"{}/{d}\"", on_disk.path().display()),
+        );
+    }
+    let config = Config::from_toml_bytes(text.as_bytes()).unwrap();
+    let running = start(&config).await;
+    let alerts = nerofs_server::Alerts::start(&config, &running.stack, None).unwrap();
+    let open = alerts.open();
+    let hangs = || -> Vec<String> {
+        let all = open.get();
+        let hangs = all
+            .iter()
+            .filter(|a| a.code == nerofs_server::AlertCode::DiskHangs);
+        hangs.map(|a| a.dataset.to_string()).collect()
+    };
+    let mut c = lan(&running, 1000).await;
+    let tank = c.mount("proj").await;
+    let two = c.mount("two").await;
+    let stuck = c.create(&tank, "f", 0o644).await.1.unwrap();
+    let healthy = c.create(&two, "f", 0o644).await.1.unwrap();
+
+    freeze("-f");
+    // More than the threads and queue places that the dataset has for its disk.
+    let mut busy = lan(&running, 1000).await;
+    for xid in 0..16u32 {
+        let mut w = XdrWriter::new();
+        w.opaque(&stuck).u64(0).u32(1).u32(UNSTABLE).opaque(b"x");
+        let call = encode_call(5000 + xid, NFS, 3, WRITE, (1, &busy.cred), &finish(w));
+        busy.stream.write_all(&frame(&call).unwrap()).await.unwrap();
+    }
+    let begun = Instant::now();
+    let mut served = true;
+    while served && hangs().is_empty() && begun.elapsed() < Duration::from_secs(170) {
+        let write = c.write(&healthy, 0, FILE_SYNC, b"works");
+        served = matches!(
+            tokio::time::timeout(Duration::from_secs(9), write).await,
+            Ok((OK, ..))
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (found, after) = (hangs(), begun.elapsed());
+    freeze("-u");
+    eprintln!("{found:?} after {after:?}");
+    assert!(served, "the healthy dataset stopped");
+    assert_eq!(found, ["tank"]);
+    drop((c, busy, alerts));
+    running.stop().await;
+}
+
 /// R-MB3-31 and R-MB2-53 over the wire: a set-group-ID directory gives its group to what is created in
 /// it. A client other than root that names an owner or a group in CREATE is ignored in that, and the
 /// rest of its attributes still apply.
