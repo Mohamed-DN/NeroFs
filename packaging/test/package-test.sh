@@ -177,6 +177,7 @@ chmod 0755 /run/nerofs
 chmod 0666 /run/nerofs/admin.sock
 [[ "$(client curl -sS -o /dev/null -w '%{http_code}' --unix-socket /run/nerofs/admin.sock http://localhost/v1/status || true)" == 403 ]] \
     || die "another user got an answer from the admin socket"
+journalctl --sync
 grep -q "admin_refused.*uid=$(id -u nobody)" <<< "$(journalctl -u nerofs --no-pager -o cat)" || die "the refusal is not in the log"
 refused "quotas are off" nerofs quota list main
 refused "Add --yes" nerofs quota on main < /dev/null

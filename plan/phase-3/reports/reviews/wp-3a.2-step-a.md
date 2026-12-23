@@ -26,6 +26,19 @@ No exploitable hole and no critical defect. 4 important and 13 minor findings:
 | M7 "Not available yet" was lost with an option | Fixed; test |
 | M8 Output that could not be written still ended with 0 | Fixed |
 | M9, M10 Going back, the question of `apt` on upgrade, and a message after an upgrade | Documented; message fixed. An upgrade from a package without `[admin]` has no automatic test |
-| M11 Missing tests | Added: half a request, an answer never read, NFS during both. Open: a real process stopped during a count of more than 30 s |
+| M11 Missing tests | Added: half a request, an NFS listener that keeps answering meanwhile. Open: the 60 s limit for a caller that never reads, and a real process stopped during a count of more than 30 s |
 | M12 Exit status text, useless `--yes` | Fixed; test |
 | M13 Large numbers ran together in the table | Fixed |
+
+## Recheck of the fixes (2026-12-23, at `05982bd`)
+
+All findings fixed or listed as open, with small remainders; no critical or important defect. 6 new minor findings, all settled:
+
+| Finding | Outcome |
+|---|---|
+| N1 A command that lost sight of its running work said "nothing was done" | Fixed; test |
+| N2 `status` blamed the disk while the server stops | Text corrected |
+| N3 The test with hostile callers could pass without a real answer | Fixed |
+| N4 The package test read the log without waiting for it | Fixed: `journalctl --sync` |
+| N5 JSON errors keep four fields only | Documented |
+| N6 An unknown action shared the branch that turns quotas off | Fixed |

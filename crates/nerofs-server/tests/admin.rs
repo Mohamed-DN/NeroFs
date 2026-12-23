@@ -434,6 +434,7 @@ fn hostile_callers_do_not_disturb_the_shares() {
         std::thread::sleep(Duration::from_millis(50));
         out = server.nerofs("quota show main --user 7 --output json");
     }
+    assert!(out.status.success(), "{out:?}");
     let quota: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(quota["files_limit"], Value::Null);
     assert_eq!(server.stop(), 0);
@@ -732,6 +733,33 @@ fn everybody_who_asks_at_once_learns_the_free_space() {
         let status = caller.join().unwrap();
         assert_eq!(status["datasets"][0]["space"]["total_bytes"], "10");
     }
+    assert!(channel.stop(Duration::from_secs(5)));
+}
+
+#[test]
+fn a_command_that_loses_sight_of_its_work_says_so() {
+    let slow = Slow::held();
+    let mut channel = Channel::slow(&slow);
+    let socket = channel.socket.clone();
+    let command = std::thread::spawn(move || nerofs(&socket, "quota on slow --yes"));
+    let end = Instant::now() + Duration::from_secs(5);
+    while channel.call("GET", "/v1/status", "").1["datasets"][0]["last_job"].is_null() {
+        assert!(Instant::now() < end, "the work did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Silent connections are thrown out after 10 seconds; the command gives up before.
+    let silent: Vec<_> = (0..16)
+        .map(|_| UnixStream::connect(&channel.socket).unwrap())
+        .collect();
+    let out = command.join().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        text.contains("the work was started") && !text.contains("nothing was done"),
+        "{text}"
+    );
+    drop(silent);
+    slow.release();
     assert!(channel.stop(Duration::from_secs(5)));
 }
 

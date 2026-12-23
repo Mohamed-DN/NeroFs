@@ -101,7 +101,7 @@ nerofs quota set DATASET (--total | --user UID | --group GID) [--space SIZE|none
 - `on` and `repair` say that writes wait, and ask; a script passes `--yes`. Nothing is lost by them, so this is not the confirmation of section 6.
 - Ctrl-C stops watching a job, not the job. `nerofs` says that.
 - Without `sudo`, the socket directory refuses the caller. The text then says "run it with sudo", not "the server cannot be reached".
-- With `--output json` the answer of the server goes to standard output unchanged, errors too. The text form may change, the JSON only grows.
+- With `--output json` the answer of the server goes to standard output with every field, also those `nerofs` does not know; errors have the four fields of section 4. The text form may change, the JSON only grows.
 - Sizes need a unit: `500GB` is 500 x 1000^3 and `500GiB` is 500 x 1024^3. `500G` is refused with both spellings, because guessing would be
   wrong by 7 percent.
 - `set` prints the limits before and after, and the command that puts the old ones back.
@@ -150,7 +150,7 @@ the new table as it is.
    the dataset opens again with correct counters.
 7. Repeated `quota on` does nothing. Every help line and error text, read against the actual behavior.
 
-**Not tested, open:** a stop of the real process while a count takes longer than 30 seconds (it needs millions of files). The parts are tested: the
+**Not tested, open:** the 60 second limit for a caller that never reads a long answer; an upgrade from a package without `[admin]`; a stop of the real process while a count takes longer than 30 seconds (it needs millions of files). The parts are tested: the
 channel gives up in time with a dataset that hangs, and a journal that was not closed is replayed (kill tests of `nerofs-vfs`). The review of the code and what
 came of it: `reports/reviews/wp-3a.2-step-a.md`.
 

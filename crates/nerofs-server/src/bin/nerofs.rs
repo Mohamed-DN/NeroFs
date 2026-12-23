@@ -540,6 +540,17 @@ impl Client {
                     failures += 1;
                     pause = LONGEST_PAUSE;
                 }
+                // What the last answer says about its own request must not sound like the work ended.
+                Err(e) if e.may_pass() => {
+                    return Err(Failure::new(
+                        EXIT_UNREACHABLE,
+                        "lost_sight",
+                        "the work was started, but the server no longer says how it goes",
+                        format!(
+                            "It goes on as long as the server runs. Look with: sudo nerofs status {dataset}"
+                        ),
+                    ));
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -658,7 +669,7 @@ fn dataset_text(out: &mut String, d: &DatasetStatus) {
         DatasetState::Unknown => "not known to this command; use the one of the server's version",
     };
     let space = d.space.map_or_else(
-        || "unknown, the disk does not answer".to_owned(),
+        || "not known right now; if this stays, the disk may not answer".to_owned(),
         |s| {
             format!(
                 "{} free of {}",
@@ -947,7 +958,15 @@ async fn quota_job(
     let base = format!("/v1/datasets/{dataset}");
     let on = matches!(action, JobAction::QuotaOn);
     let job: Reply<Job> = match action {
-        JobAction::QuotaOn | JobAction::QuotaOff | JobAction::Unknown => {
+        JobAction::Unknown => {
+            return Err(Failure::new(
+                EXIT_FAILURE,
+                "internal",
+                "there is no such command",
+                "Report this as a bug.",
+            ));
+        }
+        JobAction::QuotaOn | JobAction::QuotaOff => {
             let body = QuotaAccounting { enabled: on };
             let path = format!("{base}/quota-accounting");
             client.call(Method::PUT, &path, Some(&body)).await?
