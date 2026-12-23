@@ -176,6 +176,8 @@ so then nothing answers: alert on that too.
 | `nerofs_dataset_journal_last_lsn`, `nerofs_dataset_journal_durable_lsn` | `dataset` | Last journal record, and the last one known to be on stable storage |
 | `nerofs_dataset_journal_recovery_truncated_bytes` | `dataset` | Bytes cut from the end of the journal at the last start |
 | `nerofs_dataset_read_errors_total` | `dataset` | Reads of file data that a disk answered with an error, since the start |
+| `nerofs_dataset_snapshots` | `dataset`, `origin` | Snapshots by who took them: `manual`, `schedule`, `alarm`, `backup`, `before_restore`. Only for a dataset with a schedule |
+| `nerofs_dataset_snapshot_schedule_last_success_timestamp_seconds` | `dataset` | When the schedule last did all it had to, also when nothing was due; 0 if never. **Alert when it is older than a day** |
 | `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
 | `nerofs_connections_accepted_total`, `nerofs_connections_served_total` | | Connections of all listeners before and after the network gate and limits |
 | `nerofs_connections_refused_total` | `reason` | `unknown_zone`, `zone_not_allowed`, `not_vouched`, `connection_limit` |
@@ -262,6 +264,8 @@ These keys need `mode = "object"`; with `native` they are refused (`encryption =
 | `drain_interval_secs` | integer 1-2592000 | `60` | Seconds between uploads. Needs `s3` | Yes |
 | `allow_unencrypted_s3` | boolean | `false` | Must be `true` to use `s3` with `encryption = false`: the store then holds readable data | Not back to `false` while `s3` is set |
 
+| `[dataset.snapshots]` | table | none | Snapshots by schedule ("Snapshots" below) | Yes |
+
 A change takes effect at the next start. A dataset that was created in one mode is never opened in
 the other, and encryption cannot be switched on or off: make a new dataset and copy the files.
 
@@ -284,6 +288,30 @@ A pack that holds a damaged chunk is left as it is, the log names it, and the re
 Local space is freed whether or not the S3 store answers. Objects in the store are collected and
 rewritten by the same rules, at their own time: rewriting one uploads its used data again.
 Writers wait for short steps of a collection (`USER_GUIDE.md` 13.7).
+
+**Snapshots.** With this table right after the keys of the dataset, the server takes a snapshot in every hour in which
+something changed, and removes old ones of its own. Without it, none is taken and none is removed.
+
+```toml
+[dataset.snapshots]
+hourly = 24
+daily = 30
+weekly = 0
+monthly = 0
+expire = true      # optional; false: take new ones, remove none
+```
+
+- **For now this only prepares.** Nothing can list, open or delete a snapshot yet; those commands come next. Leave it off unless you test it.
+- The numbers say how many hours, days, weeks and months keep their last snapshot. They count periods *that have a snapshot*: a dataset
+  that changes on two days a week keeps its 30 daily ones for months. All four are required and make at most 200 together.
+  With `hourly = 0` one is taken each day at most. Days, weeks and months are in UTC.
+- **Only snapshots that the schedule took are ever removed**, the oldest first, at most two in an hour and none in the first hour after a
+  start. The log says at the start how many the numbers do not need, so there is time to correct a wrong one.
+- None is removed while `expire = false` or `gc_interval_secs = 0`, or while one is dated more than an hour in the future.
+- **A snapshot is not a backup.** It is on the same disk. A deleted file takes up space, and can be read again by an administrator, until the last
+  snapshot that has it is gone.
+- With snapshots and a nearly full metadata disk, even deleting a file can be refused with "no space". Lower numbers make room, two snapshots an hour.
+- An upload to the S3 store is interrupted for a snapshot that waits for more than five minutes. A collection is not.
 
 **Uploads.** They run in batches of about a minute and make way for a collection that is due. A damaged
 pack is not uploaded as it is, but its readable data is. While some data has no readable copy, every
@@ -309,7 +337,7 @@ ended before the keys were in use, for example because the key holder did not an
 nothing if no file was stored; delete them only if this was not a copy of a dataset in use.
 
 **After any restore, set `gc_interval_secs = 0`** before the first start, and keep it until the files are
-checked. If `metadata_dir` and `journal_dir` are older than `data_dir` or the bucket, the newer data looks unused, and a
+checked. It also stops the snapshot schedule from removing any. If `metadata_dir` and `journal_dir` are older than `data_dir` or the bucket, the newer data looks unused, and a
 collection would delete it.
 
 A start is also refused if one of the directories looks new but another shows that the dataset was in

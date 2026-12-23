@@ -459,10 +459,10 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
 - **Write durability.** `UNSTABLE` writes are acknowledged before they reach the disk; `COMMIT`,
   `fsync` and synchronous writes make them durable. After a server restart clients resend writes
   they had not committed.
-- **No snapshots yet.** The file system layer can take them, but only in object mode, which no configuration key
-  turns on. Quotas work: see [the command `nerofs`](OPERATIONS.md#57-the-command-nerofs). ACLs and extended
+- **Snapshots are not usable yet.** A dataset in object mode can take them by schedule
+  ([`[dataset.snapshots]`](CONFIGURATION.md)), but nothing can list, open or delete them so far. Quotas work: see [the command `nerofs`](OPERATIONS.md#57-the-command-nerofs). ACLs and extended
   attributes are not reachable over NFSv3.
-- **For developers who take snapshots through the library:** while a snapshot exists and the metadata disk
+- **With snapshots:** while one exists and the metadata disk
   is nearly full, any change can fail with "no space left on device", even deleting a file, because the
   snapshot keeps what the change replaces. Delete a snapshot, the oldest first; that is never refused.
 - **Secure erase is for developers so far.** An encrypted dataset in object mode can make a directory unreadable for

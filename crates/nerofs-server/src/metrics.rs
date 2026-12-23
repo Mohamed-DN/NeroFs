@@ -21,7 +21,8 @@
 //! - A `Host` that is a DNS name is refused, so a web page cannot reach the endpoint through an
 //!   administrator's browser by rebinding its own name to 127.0.0.1.
 //! - One request per connection, a bounded header buffer and one deadline for the whole exchange.
-//! - A scrape reads atomics only: it takes no lock of the data path and does no disk I/O.
+//! - A scrape takes no lock of the data path and does no disk I/O: it reads atomics, and copies that the
+//!   threads which look at something leave behind.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -50,6 +51,7 @@ use prometheus_client::metrics::gauge::ConstGauge;
 use crate::alerts::{AlertCode, OpenAlerts};
 use crate::conn::{AcceptedConnection, HandlerFuture, ProtocolHandler};
 use crate::server::GateStats;
+use crate::snapshots::{ORIGINS, SnapshotSample};
 
 /// Time one connection gets from accept to the end of the reply.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -82,6 +84,8 @@ pub struct DatasetSample {
     pub retired_segments: u64,
     /// Bytes recovery cut from the end of the journal when the dataset was opened.
     pub recovery_truncated_bytes: u64,
+    /// The snapshot schedule; `None` without one.
+    pub snapshots: Option<SnapshotSample>,
 }
 
 /// Something with a dataset's health. `sample` runs on the network runtime: it must not block.
@@ -467,6 +471,33 @@ fn encode_datasets(
             sample(&mut family, &[("dataset", id.as_str())], &value)?;
         }
     }
+    let scheduled = || open().filter_map(|(id, s)| Some((id, s.snapshots.as_ref()?)));
+    // Without a schedule nobody counts them.
+    if scheduled().next().is_none() {
+        return Ok(());
+    }
+    let mut family = encoder.encode_descriptor(
+        "dataset_snapshots",
+        "Snapshots of a dataset with a schedule, by who took them",
+        None,
+        MetricType::Gauge,
+    )?;
+    for (id, s) in scheduled() {
+        for ((_, origin), n) in ORIGINS.iter().zip(s.counts) {
+            let labels = [("dataset", id.as_str()), ("origin", origin)];
+            sample(&mut family, &labels, &ConstGauge::new(n))?;
+        }
+    }
+    let mut family = encoder.encode_descriptor(
+        "dataset_snapshot_schedule_last_success_timestamp_seconds",
+        "When the snapshot schedule last did all it had to, 0 if never",
+        None,
+        MetricType::Gauge,
+    )?;
+    for (id, s) in scheduled() {
+        let value = ConstGauge::new(s.last_success.unwrap_or(0));
+        sample(&mut family, &[("dataset", id.as_str())], &value)?;
+    }
     Ok(())
 }
 
@@ -554,6 +585,7 @@ mod tests {
         ALL_CAUSES, Arc, DatasetId, DatasetSample, FailureCause, HealthSource, MetricsHandler,
         cause_label,
     };
+    use crate::snapshots::SnapshotSample;
 
     struct Fixed(u8, Option<DatasetSample>);
 
@@ -690,6 +722,32 @@ mod tests {
                 cause_label(cause)
             );
             assert_eq!(raised, [expected.as_str()]);
+        }
+    }
+
+    #[test]
+    fn snapshots_are_counted_only_with_a_schedule() {
+        let with = |snapshots| {
+            let sample = DatasetSample {
+                snapshots,
+                ..DatasetSample::default()
+            };
+            let h = handler(vec![Some(sample)]);
+            (h.metrics.encode().unwrap(), h.state.sources[0].id())
+        };
+        assert!(!with(None).0.contains("snapshot"));
+        let (text, id) = with(Some(SnapshotSample {
+            last_success: Some(1234),
+            counts: [1, 54, 0, 0, 2],
+        }));
+        for line in [
+            format!("nerofs_dataset_snapshots{{dataset=\"{id}\",origin=\"schedule\"}} 54"),
+            format!("nerofs_dataset_snapshots{{dataset=\"{id}\",origin=\"before_restore\"}} 2"),
+            format!(
+                "nerofs_dataset_snapshot_schedule_last_success_timestamp_seconds{{dataset=\"{id}\"}} 1234"
+            ),
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }
     }
 
