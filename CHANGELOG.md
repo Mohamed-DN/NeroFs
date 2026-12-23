@@ -427,6 +427,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   and `/metrics` (OpenMetrics) over HTTP/1 on hyper. Off by default, behind the network gate, trusted zones
   only, loopback unless the new listener key `allow_remote` is set; datasets appear by id only. New direct
   dependencies of the server: `hyper`, `hyper-util`, `http-body-util`, `prometheus-client`.
+- 2026-12-23 — SMB bridge (`packaging/smb-bridge`, `docs/SMB_BRIDGE.md`): deleted files can be taken back for 30
+  days. Each user finds only their own, in the share `NAME-deleted`; the oldest go earlier when the disk is nearly
+  full. New commands `keep-deleted DAYS|off` and `empty-deleted NAME`. On by default, also after an upgrade once
+  `install` and `start` are run again. Tags of deleted files are not kept.
 - 2026-12-22 — NeroNet identity (`nerofs-server`, `nerofs-security`, `nerofs-nfs`, `nerofs-core`): with the new
   `[neronet]` table, the NeroNet node on the host says which person a connecting device stands for, and that
   person's configured uid, gid and groups replace whatever the client claims. Unknown, unassigned and
