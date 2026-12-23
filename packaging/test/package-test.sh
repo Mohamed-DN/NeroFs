@@ -482,6 +482,17 @@ for path in /var/lib/nerofs /run/nerofs/admin.sock; do
 done
 runuser -u nerofs-console -- test -w /run/nerofs-view/view.sock || die "the user of the console cannot use the view"
 ! client curl -sS --unix-socket /run/nerofs-view/view.sock http://localhost/v1/overview 2>/dev/null || die "anybody can use the view"
+[[ "$(stat -c '%U:%G %a' /run/nerofs-public)" == "nerofs-console:nerofs-public 2750" ]] || die "wrong rights on the directory of the tunnel"
+[[ -z "$(ls -A /run/nerofs-public)" ]] || die "the public door is open without being asked for"
+printf '\n[public]\nhost = "nerofs.example.org"\n' >> /etc/nerofs/console.toml
+systemctl restart nerofs-console
+page https://localhost:9443/sign-in > /dev/null
+door=/run/nerofs-public/console.sock
+[[ "$(stat -c '%U:%G %a' $door)" == "nerofs-console:nerofs-public 660" ]] || die "wrong rights on the public door"
+tunnel() { runuser -u nobody -g nerofs-public -- curl -sS -o /dev/null -w '%{http_code}' --unix-socket $door "$@" http://nerofs.example.org/sign-in; }
+[[ "$(tunnel -H 'CF-Connecting-IP: 203.0.113.7')" == 200 ]] || die "the tunnel is not answered"
+[[ "$(tunnel)" == 403 ]] || die "a visitor without an address is answered"
+! runuser -u nobody -- curl -sS --unix-socket $door http://nerofs.example.org/sign-in 2>/dev/null || die "anybody here can be the tunnel"
 same_tree first
 ok "the web console runs as its own user, reaches only what the server shows, and lets nobody in without an invitation"
 

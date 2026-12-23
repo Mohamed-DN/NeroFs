@@ -417,10 +417,50 @@ Invite others from the page, under *People*. An **owner** sees everything and de
 
 - **You lost the password or the phone:** run step 3 again with the same name. The old password, code and sessions end when the new code is used.
 - **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
-- **Never forward this port from the internet.** From outside, use NeroNet or another VPN.
+- **Never forward this port from the internet.** From outside, use NeroNet or another VPN, or a public name as in section 5.9.
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
 - *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
 - Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *People*.
+
+### 5.9 The web console on a public name
+
+Only if you want the page without NeroNet or a VPN. Cloudflare then sees what the page shows and what you type into it. No port of your
+router is opened: `cloudflared` connects from the server to Cloudflare.
+
+1. **First the gate.** In Cloudflare Zero Trust make an Access application for the name, with a policy that lets in only the people you name.
+   Note its audience tag. For this name turn off what changes pages: Rocket Loader, email obfuscation, automatic analytics.
+2. Open the second door, in `/etc/nerofs/console.toml`, and restart the console:
+
+   ```toml
+   [public]
+   host = "nerofs.example.org"
+   ```
+
+3. Let `cloudflared` reach it: `sudo systemctl edit cloudflared`, then restart it after step 4.
+
+   ```ini
+   [Service]
+   SupplementaryGroups=nerofs-public
+   ```
+
+4. In the configuration of the tunnel. `access` is not optional: without it only the password and the code protect the page.
+
+   ```yaml
+   ingress:
+     - hostname: nerofs.example.org
+       service: unix:/run/nerofs-public/console.sock
+       originRequest:
+         access:
+           required: true
+           teamName: YOUR-TEAM
+           audTag: ["AUDIENCE-TAG"]
+     - service: http_status:404
+   ```
+
+5. Try it from outside in a private window: the page of Cloudflare must come first, then that of NeroFS.
+
+From outside you can look, sign out, end sessions and remove somebody. Invitations and roles are given at home or through NeroNet.
+To close the door, remove `[public]` and restart the console.
 
 ## 6. Backup
 

@@ -27,7 +27,7 @@ use nerofs_console::config::Config;
 use nerofs_console::model::Role;
 use nerofs_console::source::Source;
 use nerofs_console::store::leave_invitation;
-use nerofs_console::web::Site;
+use nerofs_console::web::{Arrival, Site, open_public, serve_public};
 use tokio::net::UnixListener;
 
 const HOST: &str = "nero.local:9470";
@@ -144,7 +144,7 @@ impl Home {
             server(&socket, &marco);
         }
         let text = format!(
-            "listen = \"127.0.0.1:0\"\nhosts = [\"nero.local\"]\nnetworks = [\"127.0.0.0/8\"]\ntime_zone = \"UTC\"\nserver = {socket:?}\nstate_dir = {:?}\n[names]\n1000 = \"Anna\"\n1001 = \"Marco\"\n",
+            "listen = \"127.0.0.1:0\"\nhosts = [\"nero.local\"]\nnetworks = [\"127.0.0.0/8\"]\ntime_zone = \"UTC\"\nserver = {socket:?}\nstate_dir = {:?}\n[public]\nhost = \"nerofs.example.org\"\n[names]\n1000 = \"Anna\"\n1001 = \"Marco\"\n",
             dir.path()
         );
         let config = Config::parse(&text).unwrap();
@@ -164,10 +164,12 @@ impl Home {
     }
 
     async fn send(&self, request: Request<Full<Bytes>>) -> Got {
-        let r = self
-            .site
-            .answer("127.0.0.1".parse::<IpAddr>().unwrap(), request)
-            .await;
+        let home = "127.0.0.1".parse::<IpAddr>().unwrap();
+        self.arrive(Arrival::Home(home), request).await
+    }
+
+    async fn arrive(&self, arrival: Arrival, request: Request<Full<Bytes>>) -> Got {
+        let r = self.site.answer(arrival, request).await;
         let (head, body) = r.into_parts();
         let text = |name: &str| {
             head.headers
@@ -406,7 +408,7 @@ async fn what_the_server_says_is_text_and_every_page_is_closed() {
         // With `no-referrer` a browser sends `Origin: null`, and no form would ever be accepted.
         assert_eq!(r["referrer-policy"], "same-origin");
         assert_eq!(
-            r["cache-control"] == "no-store",
+            r["cache-control"] == "no-store, no-transform",
             !path.starts_with("/assets")
         );
     }
@@ -591,4 +593,139 @@ async fn a_disk_that_hangs_does_not_hide_the_alerts() {
     );
     let page = h.get("/space", &ada).await.body;
     assert!(page.contains("did not say who uses how much"), "{page}");
+}
+
+const NAME: &str = "nerofs.example.org";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let ask =
+        async |method: &str, path: &str, token: &str, headers: &[(&str, &str)], form: &str| {
+            let mut r = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", format!("__Host-nerofs={token}"))
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/x-www-form-urlencoded");
+            for (k, v) in headers {
+                r = r.header(*k, *v);
+            }
+            let r = r.body(Full::from(form.to_owned())).unwrap();
+            h.arrive(Arrival::Public, r).await
+        };
+    let visitor = ("cf-connecting-ip", "203.0.113.7");
+    let good = [("host", NAME), visitor];
+    assert_eq!(ask("GET", "/", &ada, &good, "").await.status, 200);
+    // Each name has one door, and the visitor is named once.
+    for (headers, want) in [
+        (vec![("host", HOST), visitor], 421),
+        (vec![("host", "nerofs.example.org:443"), visitor], 421),
+        (vec![("host", NAME)], 403),
+        (vec![("host", NAME), visitor, visitor], 403),
+        (
+            vec![("host", NAME), ("cf-connecting-ip", "1.2.3.4, 5.6.7.8")],
+            403,
+        ),
+        (vec![("host", NAME), ("cf-connecting-ip", "")], 403),
+        (vec![("host", NAME), ("x-forwarded-for", "1.2.3.4")], 403),
+    ] {
+        assert_eq!(
+            ask("GET", "/", &ada, &headers, "").await.status,
+            want,
+            "{headers:?}"
+        );
+    }
+    let r = Request::get("/").header("host", HOST);
+    let r = r
+        .header(visitor.0, visitor.1)
+        .body(Full::default())
+        .unwrap();
+    assert_eq!(h.send(r).await.status, 403, "a tunnel to the wrong door");
+    let r = Request::get("/").header("host", NAME);
+    assert_eq!(h.send(r.body(Full::default()).unwrap()).await.status, 421);
+
+    // An owner from outside looks and closes, and lets nobody in.
+    let bob = "name=Bob&role=owner&uid=";
+    for path in ["/people/invite", "/people/role", "/welcome", "/join"] {
+        let got = ask("POST", path, &ada, &good, bob).await;
+        assert!(
+            got.status == 403 && got.body.contains("Only at home"),
+            "{path}"
+        );
+    }
+    for path in ["/people/invite", "/welcome"] {
+        assert_eq!(
+            ask("GET", path, &ada, &good, "").await.status,
+            403,
+            "{path}"
+        );
+    }
+    let vera = h.invited(&ada, "name=Vera&role=viewer&uid=").await;
+    assert_eq!(
+        ask("POST", "/people/sessions", &ada, &good, "name=Vera")
+            .await
+            .location,
+        "/people"
+    );
+    assert_eq!(ask("GET", "/", &vera, &good, "").await.location, "/sign-in");
+
+    // The brake holds up one visitor, not the others, and the log knows the address.
+    let wrong = "name=Ada&password=wrong&code=1";
+    for _ in 0..5 {
+        assert_eq!(ask("POST", "/sign-in", "", &good, wrong).await.status, 403);
+    }
+    assert_eq!(ask("POST", "/sign-in", "", &good, wrong).await.status, 429);
+    let other = [("host", NAME), ("cf-connecting-ip", "2001:db8::1")];
+    assert_eq!(ask("POST", "/sign-in", "", &other, wrong).await.status, 403);
+    assert_eq!(h.post("/sign-in", "", wrong).await.status, 403);
+    assert!(h.get("/people", &ada).await.body.contains("203.0.113.7"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn from_the_internet_nobody_learns_that_there_is_no_owner_yet() {
+    let h = Home::new(true);
+    assert!(h.get("/sign-in", "").await.body.contains("--role owner"));
+    let r = Request::get("/sign-in").header("host", NAME);
+    let r = r.header("cf-connecting-ip", "203.0.113.7");
+    let got = h
+        .arrive(Arrival::Public, r.body(Full::default()).unwrap())
+        .await;
+    assert!(got.status == 200 && !got.body.contains("--role owner"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_socket_of_the_tunnel_is_closed_to_others() {
+    use std::io::{Read, Write};
+    let h = Home::new(true);
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("console.sock");
+    let mode =
+        |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+    for open in [0o755, 0o770, 0o751] {
+        mode(open);
+        assert!(open_public(&socket).is_err(), "{open:o}");
+    }
+    mode(0o750);
+    drop(open_public(&socket).unwrap());
+    // What an earlier run left is no reason to stop; a running page or another file is.
+    let listener = open_public(&socket).unwrap();
+    assert!(open_public(&socket).is_err());
+    std::fs::write(dir.path().join("file"), "x").unwrap();
+    assert!(open_public(&dir.path().join("file")).is_err());
+    let rights = std::fs::metadata(&socket).unwrap().permissions().mode();
+    assert_eq!(rights & 0o777, 0o660);
+    let Home { site, .. } = h;
+    tokio::spawn(serve_public(Arc::new(site), listener));
+    for _ in 0..200 {
+        let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let ask = format!(
+            "GET /sign-in HTTP/1.1\r\nHost: {NAME}\r\nCF-Connecting-IP: 203.0.113.7\r\n\r\n"
+        );
+        s.write_all(ask.as_bytes()).unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    }
 }

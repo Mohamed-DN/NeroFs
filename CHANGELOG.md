@@ -550,3 +550,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   one-time code. It changes nothing in the storage, is off by default and accepts private networks only.
 - 2026-12-23 — `[admin] view_socket` (`nerofs-server`): a second local socket that only shows. `GET /v1/overview` gives the status,
   the room on the three disks, the state of the backups and the shares.
+- 2026-12-23 — Web console on a public name (`nerofs-console`, `[public]` in `console.toml`): a second door for a Cloudflare tunnel, off
+  unless asked for. From outside nobody can invite or change roles.

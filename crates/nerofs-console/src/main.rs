@@ -13,7 +13,7 @@ use nerofs_console::auth::{self, Door};
 use nerofs_console::config::Config;
 use nerofs_console::model::Role;
 use nerofs_console::source::Source;
-use nerofs_console::web::{Site, serve};
+use nerofs_console::web::{Site, open_public, serve, serve_public};
 use nerofs_console::{store, tls};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -140,7 +140,15 @@ async fn start(config: Config) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| format!("{}: {e}", config.listen))?;
+    let public = match &config.public {
+        Some(p) => Some((open_public(&p.socket).map_err(text)?, p.host.clone())),
+        None => None,
+    };
     let site = Arc::new(Site::new(config, door, source));
+    if let Some((socket, host)) = public {
+        tracing::info!("open to the internet as https://{host}, for the tunnel");
+        tokio::spawn(serve_public(Arc::clone(&site), socket));
+    }
     let looking = Arc::clone(&site);
     tokio::spawn(async move {
         let mut clock = tokio::time::interval(LOOK);
