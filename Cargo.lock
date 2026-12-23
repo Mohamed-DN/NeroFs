@@ -982,7 +982,9 @@ dependencies = [
  "nerofs-core",
  "nerofs-journal",
  "redb",
+ "rustix",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

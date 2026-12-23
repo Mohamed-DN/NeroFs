@@ -37,6 +37,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use nerofs_core::space::HostRoom;
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Timespec, Timestamps};
@@ -156,6 +157,31 @@ pub struct Attr {
     pub mtime: Timestamp,
     /// Last status change.
     pub ctime: Timestamp,
+}
+
+/// Room on the file system that holds `file`.
+pub(crate) fn host_room(file: impl std::os::fd::AsFd) -> Result<HostRoom> {
+    let fd = file.as_fd();
+    let vfs = rustix::fs::fstatvfs(fd)
+        .map_err(|e| errno_error("fstatvfs of a store", e, Stage::Other))?;
+    let stat =
+        rustix::fs::fstat(fd).map_err(|e| errno_error("fstat of a store", e, Stage::Other))?;
+    Ok(HostRoom {
+        total_bytes: vfs.f_blocks.saturating_mul(vfs.f_frsize),
+        avail_bytes: vfs.f_bavail.saturating_mul(vfs.f_frsize),
+        block_bytes: vfs.f_frsize,
+        total_files: if vfs.f_files == 0 {
+            u64::MAX
+        } else {
+            vfs.f_files
+        },
+        avail_files: if vfs.f_files == 0 {
+            u64::MAX
+        } else {
+            vfs.f_favail
+        },
+        device: stat.st_dev,
+    })
 }
 
 /// Space of the host file system under a plane ([`NativePlane::statvfs`]).
@@ -702,6 +728,15 @@ impl NativePlane {
             free_files: st.f_ffree,
             avail_files: st.f_favail,
         })
+    }
+
+    /// Room on the host file system that holds the plane, for space admission.
+    ///
+    /// # Errors
+    ///
+    /// The mapped host error.
+    pub fn host_room(&self) -> Result<HostRoom> {
+        host_room(&self.root)
     }
 
     /// The soft `RLIMIT_FSIZE` limit, or `i64::MAX` (`off_t` is signed) when there is none: the

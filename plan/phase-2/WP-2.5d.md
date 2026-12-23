@@ -6,9 +6,9 @@
 - Depends on: 2.2b (GC), 2.4c (ACLs), 2.5a (quotas), 2.5b (scrub), 2.5c (snapshots). Merges last of these
 - Rules bound here: `ADR-0014` D1, D2, D6 to D9 and acceptance criteria 2 and 3; `Q2-03` to `Q2-06`,
   `Q2-08`, `Q2-09`; `R2-01`; `INV-7`, `INV-8`; `T-O1`, `T-O7`, `T-C4`, `T-B7`
-- Status: part A (§3) is merged. Part B (§4 to §8) is in progress: steps 2 to 6 of §8 are written, with tests
-  that pass in a cloud container; their lab gate is still to come. An erase gets as far as `KeysDeleted`: no roll,
-  no receipt and no purge yet.
+- Status: part A (§3) and steps 2 to 6 of part B (§8) are merged, with their lab gate. Step 7 is written and
+  reviewed, and T-C4 covers the first four transitions. Both passed the lab at `db5a2a4`; later changes are tested in a cloud container only.
+  An erase gets as far as `Destroyed`, with a receipt. There is no purge yet.
   Findings F1 to F9 describe `main` = `2b89d8f`; part A is based on `a3524e2` (with WP-2.4c). `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal
@@ -72,8 +72,8 @@ directory domain can be created. F1 to F3 are the reason why part A does not wai
 - `RollOutcome` separates "the roll is committed" from "everything is destroyed". `all_destroyed` covers every
   outstanding epoch, not only the last one; a destroy failure is part of the outcome, so nobody rolls twice.
 - A failed commit destroys nothing and blocks the store until it is reopened (F1).
-- OpenBao removes a key in two writes, its policy and then the archive with the key bytes (upstream source, `main`,
-  2026-12-22; `UNVERIFIED` on a live server). After a failure between them the key looks absent. `destroy_wek` therefore
+- OpenBao removes a key in two writes, its policy and then the archive with the key bytes (seen on
+  OpenBao 2.7.4 with `scripts/openbao-lab.sh`). After a failure between them the key looks absent. `destroy_wek` therefore
   creates an absent key again and deletes it, and confirms only a deletion that succeeded in the same call.
 - A roll refuses when the holder has the next epoch and the store does not know it: the store is an old copy.
   Limits: a copy so old that its next epoch is destroyed too is not recognised this way, nor are two equal copies used
@@ -107,7 +107,8 @@ request record.
 
 `purged` is separate from the state: with a holder that cannot confirm, data is purged while the receipt
 stays at `KeysDeleted`. The decoder rejects any job whose state lacks the fields that prove it.
-`EraseJob::next_action` is the whole schedule and is pure. `rolled` records one roll per job; `confirm_destroyed`
+`Vfs::advance_erases` holds the schedule (§5.2). `rolled` records the roll that counts: a second one replaces it only
+if a key came back with an old key store and was deleted again. `confirm_destroyed`
 adds a late confirmation and keeps the epochs, since other erases may have rolled further in the meantime.
 
 ### 3.3 The rest
@@ -175,8 +176,17 @@ runs anyway; it needs no key holder.
 
 **Key store backup.** A roll makes every older copy of the key store useless, on purpose. From then until the next
 backup, one file holds the only way to the dataset. `roll_wek` therefore gets a hook between its commit and the
-destruction, where the caller can store a copy; without one, the receipt and the runbook state the exposure. A copy
+destruction, where the caller can store a copy (`HeldKeyStore::with_copies`); as long as that fails, no epoch is
+destroyed. Without a hook, the receipt and the runbook state the exposure. A copy
 that lists an interrupted epoch *above* its current one may have been taken inside a roll; a restore check warns.
+
+**When the roll happens.** `VfsOptions::key_roll_window` lets erases wait for each other, up to the 24 h of `Q2-05`. The
+default is **zero**: until the roll, an older copy of the key store still opens the erased keys, so waiting is
+something an administrator chooses. A roll serves every erase whose keys are deleted by then. If the holder fails or does
+not confirm, it is asked again after 1 minute, then after twice as long each time, up to 24 h. A restart forgets the
+pause. Failed rolls and missing confirmations have pauses of their own, so that an erase that waits for the
+administrator does not hold up the roll for a new one. A roll is recorded only once the holder has answered: with a
+holder that cannot confirm, a failed copy or destruction is tried again like any other.
 
 **Interrupted rolls.** After a crash inside a roll, a job stays at `KeysDeleted` and the receipt names the reason. The
 administrator ends it with an explicit call, `Vfs::confirm_live_key_store(cap)`, after checking that the dataset is not
@@ -335,7 +345,7 @@ Proposed text for the controller; the table version becomes 2 when it is accepte
 | Snapshots | Names and times of snapshots; past tree shape in `H` keys; the domain root's own name in snapshots of the parent domain |
 | Erase ledger, key store tombstones | Domain ids, times, wrapping epochs, the holder's answer, the root's inode number, for ever |
 | Dataset erase | Attributes stay readable under `K_ds` until the dataset is purged, and in backups for as long as a wrapping key for `K_ds` lives |
-| OpenBao storage | Backups and replicas of OpenBao itself (row 10). `UNVERIFIED`: whether `encrypt` on an absent key creates it when the token may `create`; the lab policy should not grant that on the encrypt path |
+| OpenBao storage | Backups and replicas of OpenBao itself (row 10). `encrypt` on an absent key creates it when the token may `create` (seen on 2.7.4), so `wrap` looks the key up first, and the token policy grants only `update` on the encrypt path |
 
 ## 7. Acceptance criteria
 
@@ -348,14 +358,16 @@ Tests in `crates/nerofs-vfs/src/vfs/tests/wp25d.rs`, encrypted `ObjectData`, can
    again after a restore.** A control run without the roll must fail.
 2. `erase_crash_matrix` (T-C4): a crash at each of the five transitions × ≥ 200 seeds, and inside every step
    of the roll, with a journaled key store file. After recovery the job completes, survivors read back, and
-   nothing is readable after `KeysDeleted` was returned. Purge also crashes between batches, with snapshots.
+   nothing is readable after `KeysDeleted` was returned. Written for the first four transitions
+   (`wp25d_crash.rs`; the key store is simulated, its own file has crash tests in `nerofs-security`). Purge also crashes between batches, with snapshots.
 3. `prop_domain_binding`: after random operations every envelope, name, xattr and manifest opens with the
    domain of its inode and with no other (F5).
 4. Holds: compliance refuses at request and at seal; governance needs its capability; no hold does not block.
 5. Purge with 0, 1 and several snapshots: no row of the domain is left; every other row and every other
    snapshot is unchanged; the space comes back after grace; `verify_quotas()` is empty after seal and purge.
 6. `Destroyed` is never reported with `LocalSealedKeyHolder`, with the holder offline, or with a wrong holder.
-   `erase_key_holder_destroy_confirmed` runs against OpenBao in the lab, with a DELETE that fails half way.
+   `erase_key_holder_destroy_confirmed` runs against OpenBao, with a DELETE that fails half way
+   (`scripts/openbao-lab.sh`; also in CI).
 7. Every public operation returns `Stale` on a sealed domain. Erase after a restore leaves the plain directory alone.
 8. A dataset erase can be finished after a restart, and its receipt outlives `Vfs::purge`.
 9. Part A unit tests; `erase_record`, `key_store_record`, `vfs_record_v2_decode` at T-F1; T-B7 measured.
@@ -372,7 +384,7 @@ sweep every row without an `I` row; reconcile without the first pass.
 
 1. Part A: compile, test, G2. It can merge on its own once WP-2.4c is in.
 2. F5: domain in `DataStore` (written). 3. Flag, kinds, codecs, golden bytes. 4. `SET_DOMAIN`, rename and `rmdir` rules.
-5. Request, cancel, seal, access checks. 6. Key trait, key deletion, open reconciliation (3 to 6 written). 7. Roll. A key
+5. Request, cancel, seal, access checks. 6. Key trait, key deletion, open reconciliation. 7. Roll, receipt (3 to 7 written). A key
 that was deleted again after a restore has a new tombstone, whose epoch may be the current one: such a job needs a roll
 of its own before `Destroyed`, whatever it recorded earlier.
 8. Purge, GC, quotas, snapshots. 9. Crash matrix, reachability, mutants, OpenBao lab run. 10. Docs

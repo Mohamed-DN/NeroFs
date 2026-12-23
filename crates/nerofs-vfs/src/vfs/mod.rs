@@ -37,20 +37,23 @@
 //! dataset read-only.
 
 mod acl;
+mod admit;
 mod applier;
 mod apply;
 mod erase;
+mod erase_keys;
 mod ext;
 mod gc;
 mod ops;
 mod overlay;
 mod perm;
 mod profile;
+mod quota;
 mod recovery;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -68,6 +71,7 @@ use nerofs_storage::object::gc::GcTracker;
 pub use erase::{
     DomainInfo, EraseCapability, EraseFailure, EraseOptions, EraseProgress, KeyStoreHandle,
 };
+pub use erase_keys::{EraseGap, EraseReceipt};
 pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };
@@ -81,6 +85,7 @@ pub use nerofs_metadata::schema::{
     smb_unmap_private_use, validate_utf16_name,
 };
 pub use profile::{CasefoldCollision, ProfilePreflightReport};
+pub use quota::{QuotaMismatch, QuotaStatus};
 
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataSpace, DataStore};
@@ -142,6 +147,10 @@ pub struct VfsOptions {
     pub crypto: Option<Arc<DatasetCrypto>>,
     /// The key store that [`Self::crypto`] was built from. Needed for erase domains (`WP-2.5d`).
     pub key_store: Option<KeyStoreHandle>,
+    /// How long an erase may wait for others, so that they share one roll of the wrapping key; at most
+    /// 24 h (`Q2-05`). Until the roll, older copies of the key store can open the erased keys, so the
+    /// default is not to wait.
+    pub key_roll_window: Duration,
     /// Retain journal segments until they are drained to the remote tier (`WP-2.2a`).
     pub retain_journal_until_drained: bool,
     /// Allow creating character and block device nodes via `mknod` (root only, `PC-64`).
@@ -157,6 +166,12 @@ pub struct VfsOptions {
     pub accept_restored_backup: bool,
     /// Dataset semantic profile (`WP-2.4b`, `ADR-0006`, `Q2-17`).
     pub profile: SemanticProfile,
+    /// Refuse a change with `NoSpace` before it is acknowledged when the stores have no room for it
+    /// and for what is logged but not applied (OQ-5, `WP-2.5a`; default on). Without it the
+    /// configured limit of a local object tier is not enforced at all.
+    pub space_admission: bool,
+    /// Bytes `space_admission` keeps free on the data plane (default 0).
+    pub min_free_bytes: u64,
     /// Applier thread or hand-driven applier.
     pub applier: ApplierMode,
 }
@@ -178,12 +193,15 @@ impl Default for VfsOptions {
             root_mode: 0o755,
             crypto: None,
             key_store: None,
+            key_roll_window: Duration::ZERO,
             accept_restored_backup: false,
             retain_journal_until_drained: false,
             allow_device_nodes: false,
             prealloc_policy: PreallocPolicy::BestEffort,
             xattr_bridge: XattrBridge::Off,
             profile: SemanticProfile::Posix,
+            space_admission: true,
+            min_free_bytes: 0,
             applier: ApplierMode::Thread,
         }
     }
@@ -516,6 +534,10 @@ struct Inner<E, D: JournalDir, S> {
     options: VfsOptions,
     /// Active dataset semantic profile (`SemanticProfile::as_u8()`, `WP-2.4b`).
     profile: AtomicU8,
+    /// Quota accounting is on (`INCOMPAT_QUOTA`, `WP-2.5a`); changes under the mutation lock.
+    quota: AtomicBool,
+    /// Space admission (OQ-5).
+    space: Mutex<admit::SpaceBudget>,
     /// Schema v2 cryptographic context (`None` for unencrypted datasets, `WP-2.1b`).
     crypto: Option<Arc<DatasetCrypto>>,
     /// The mutation lock (§4.1); also guards id allocation.
@@ -533,7 +555,7 @@ struct Inner<E, D: JournalDir, S> {
     /// monotonically and GC never races drain.
     drain_lock: Mutex<()>,
     /// Serializes the steps of erase jobs (`WP-2.5d`); taken before the mutation lock.
-    erase_lock: Mutex<()>,
+    erase_lock: Mutex<erase_keys::HolderRetry>,
     /// In-memory monotonic grace-period tracker (`T-O6`, `WP-2.2b`). Resets conservatively on
     /// dataset reopen.
     gc_tracker: Mutex<GcTracker>,

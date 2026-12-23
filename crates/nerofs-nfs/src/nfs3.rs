@@ -46,6 +46,8 @@ pub mod stat {
     pub const NAMETOOLONG: u32 = 63;
     /// Directory not empty.
     pub const NOTEMPTY: u32 = 66;
+    /// Quota limit reached.
+    pub const DQUOT: u32 = 69;
     /// Stale file handle.
     pub const STALE: u32 = 70;
     /// Not a handle this server issued.
@@ -81,6 +83,7 @@ pub const fn status_of(kind: ErrorKind) -> u32 {
         ErrorKind::InvalidArgument => stat::INVAL,
         ErrorKind::NameTooLong => stat::NAMETOOLONG,
         ErrorKind::NoSpace => stat::NOSPC,
+        ErrorKind::QuotaExceeded => stat::DQUOT,
         // A sticky failure (journal, data plane, engine) answers ROFS on every mutation until
         // the dataset is reopened (B-P3-02).
         ErrorKind::ReadOnly => stat::ROFS,
@@ -363,6 +366,7 @@ mod tests {
             (ErrorKind::InvalidArgument, stat::INVAL),
             (ErrorKind::NameTooLong, stat::NAMETOOLONG),
             (ErrorKind::NoSpace, stat::NOSPC),
+            (ErrorKind::QuotaExceeded, stat::DQUOT),
             (ErrorKind::ReadOnly, stat::ROFS),
             (ErrorKind::PermissionDenied, stat::ACCES),
             (ErrorKind::NotPermitted, stat::PERM),

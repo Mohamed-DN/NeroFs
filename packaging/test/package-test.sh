@@ -327,7 +327,14 @@ ok "an older backup brings back the older tree"
 
 step "damaged backups"
 cp -a "$backup" "$work/damaged"
-printf X | dd of="$work/damaged/main.data.tar" bs=1 seek=1000000 conv=notrunc status=none
+# Changes one byte whatever it was: the data is random, so a fixed byte could already be there.
+python3 -c '
+import sys
+with open(sys.argv[1], "r+b") as f:
+    f.seek(1_000_000)
+    byte = f.read(1)[0]
+    f.seek(1_000_000)
+    f.write(bytes([byte ^ 0xFF]))' "$work/damaged/main.data.tar"
 refused "does not match its checksum" nerofs-backup verify --from "$work/damaged"
 rm "$work/damaged/main.metadata.tar"
 refused "damaged backup" nerofs-backup restore --from "$work/damaged"

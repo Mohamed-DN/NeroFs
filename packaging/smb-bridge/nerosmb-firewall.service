@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# Firewall rules of the SMB bridge (firewall.nft). The bridge does not start without them.
+
+[Unit]
+Description=Firewall rules for the NeroFS SMB bridge
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
+# nftables.service clears every table when it starts.
+After=nftables.service
+PartOf=nftables.service
+# Both throw away every rule that is not in /etc/nftables.conf.
+ReloadPropagatedFrom=nftables.service
+Before=var-lib-nerosmb-share.mount nerosmb.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/nerosmb/firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/nerosmb/firewall.nft
+ExecStop=/usr/sbin/nft delete table inet nerosmb

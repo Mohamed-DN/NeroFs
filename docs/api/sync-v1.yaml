@@ -1,0 +1,318 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+openapi: 3.1.0
+info:
+  title: NeroFS sync interface
+  version: 0.1.0-draft
+  summary: Draft for ADR-0018. Nothing of it is implemented.
+  description: Every request that contains an id, version or anchor of an earlier epoch is answered with 410.
+  license: {name: AGPL-3.0-only, identifier: AGPL-3.0-only}
+servers:
+  - url: https://{server}/sync/v1
+    variables: {server: {default: "192.168.1.10:8443"}}
+security: [{device: []}]
+paths:
+  /pair:
+    post:
+      summary: Store this device's key. Only while the local command waits for it.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, device_name, public_key, proof]
+              properties:
+                code: {type: string, minLength: 22, maxLength: 22, description: "128 random bits, base64url"}
+                device_name: {type: string, minLength: 1, maxLength: 64}
+                public_key: {type: string, maxLength: 200, description: "P-256 key, DER SubjectPublicKeyInfo, base64"}
+                proof: {type: string, maxLength: 200, description: "Signature by that key over the code and the server's key hash"}
+      responses:
+        "200":
+          description: Confirmed on the server
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [certificate, datasets, digits]
+                properties:
+                  digits: {type: string, pattern: "^[0-9]{6}$", description: The phone computes the same digits and shows them while it waits}
+                  certificate: {type: string, description: "Envelope for TLS, DER, base64"}
+                  datasets: {type: array, items: {$ref: "#/components/schemas/Dataset"}}
+        "403": {$ref: "#/components/responses/Refused"}
+  /datasets:
+    get:
+      summary: What this device may use
+      responses:
+        "200":
+          description: The datasets
+          content: {application/json: {schema: {type: array, items: {$ref: "#/components/schemas/Dataset"}}}}
+  /datasets/{dataset}/items/{id}:
+    parameters: [{$ref: "#/components/parameters/dataset"}, {$ref: "#/components/parameters/id"}]
+    get:
+      responses:
+        "200": {$ref: "#/components/responses/Item"}
+        "404": {$ref: "#/components/responses/NoSuchItem"}
+        "410": {$ref: "#/components/responses/Expired"}
+    patch:
+      summary: Rename, move, set dates, restore from the trash. All or nothing.
+      parameters: [{$ref: "#/components/parameters/operation"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [seen]
+              properties:
+                seen: {$ref: "#/components/schemas/Place"}
+                name: {$ref: "#/components/schemas/Name"}
+                parent: {$ref: "#/components/schemas/Id"}
+                created: {type: string, format: date-time}
+                modified: {type: string, format: date-time}
+      responses:
+        "200": {$ref: "#/components/responses/Item"}
+        "403": {$ref: "#/components/responses/Denied"}
+        "404": {$ref: "#/components/responses/NoSuchItem"}
+        "410": {$ref: "#/components/responses/Expired"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "422": {$ref: "#/components/responses/Invalid"}
+    delete:
+      summary: Move to the trash; an item that is in the trash is removed for good.
+      parameters:
+        - {$ref: "#/components/parameters/operation"}
+        - {name: seen_parent, in: query, required: true, schema: {$ref: "#/components/schemas/Id"}}
+        - {name: seen_name, in: query, required: true, schema: {type: string, maxLength: 765}}
+        - {name: contents, in: query, description: Required for a file, schema: {$ref: "#/components/schemas/Counter"}}
+        - {name: recursive, in: query, description: Required for a folder that has entries, schema: {type: boolean, default: false}}
+        - {name: since, in: query, description: Required with recursive; refused if anything below changed later, schema: {$ref: "#/components/schemas/Anchor"}}
+      responses:
+        "204": {description: Done and durable}
+        "403": {$ref: "#/components/responses/Denied"}
+        "404": {$ref: "#/components/responses/NoSuchItem"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Expired"}
+        "422": {$ref: "#/components/responses/Invalid"}
+  /datasets/{dataset}/items/{id}/children:
+    parameters: [{$ref: "#/components/parameters/dataset"}, {$ref: "#/components/parameters/id"}]
+    get:
+      parameters: [{$ref: "#/components/parameters/page"}]
+      responses:
+        "200":
+          description: One page. The anchor was read before the first page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [anchor, items]
+                properties:
+                  anchor: {$ref: "#/components/schemas/Anchor"}
+                  items: {type: array, maxItems: 1000, items: {$ref: "#/components/schemas/Item"}}
+                  next: {type: string, maxLength: 200}
+        "404": {$ref: "#/components/responses/NoSuchItem"}
+        "410": {$ref: "#/components/responses/Expired"}
+  /datasets/{dataset}/items/{id}/contents:
+    parameters: [{$ref: "#/components/parameters/dataset"}, {$ref: "#/components/parameters/id"}]
+    get:
+      parameters:
+        - {name: Range, in: header, schema: {type: string, maxLength: 64}, description: One range only}
+        - {name: If-Match, in: header, required: true, schema: {type: string, maxLength: 64}, description: Contents version}
+      responses:
+        "200": {description: All, content: {application/octet-stream: {}}}
+        "206": {description: The range, content: {application/octet-stream: {}}}
+        "404": {$ref: "#/components/responses/NoSuchItem"}
+        "410": {$ref: "#/components/responses/Expired"}
+        "409": {$ref: "#/components/responses/Conflict"}
+    put:
+      summary: Put a complete upload in place, only if the contents are still the ones the device saw.
+      parameters: [{$ref: "#/components/parameters/operation"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [upload, contents]
+              properties:
+                upload: {$ref: "#/components/schemas/Key"}
+                contents: {$ref: "#/components/schemas/Counter"}
+                modified: {type: string, format: date-time}
+      responses:
+        "200": {$ref: "#/components/responses/Item"}
+        "403": {$ref: "#/components/responses/Denied"}
+        "404": {$ref: "#/components/responses/NoSuchItem"}
+        "410": {$ref: "#/components/responses/Expired"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "422": {$ref: "#/components/responses/Invalid"}
+        "507": {$ref: "#/components/responses/Full"}
+  /datasets/{dataset}/items:
+    parameters: [{$ref: "#/components/parameters/dataset"}]
+    post:
+      summary: Create a folder, or a file from a complete upload
+      parameters: [{$ref: "#/components/parameters/operation"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [parent, name, kind]
+              properties:
+                parent: {$ref: "#/components/schemas/Id"}
+                name: {$ref: "#/components/schemas/Name"}
+                kind: {enum: [file, folder]}
+                upload: {$ref: "#/components/schemas/Key"}
+                created: {type: string, format: date-time}
+                modified: {type: string, format: date-time}
+      responses:
+        "201": {$ref: "#/components/responses/Item"}
+        "403": {$ref: "#/components/responses/Denied"}
+        "422": {$ref: "#/components/responses/Invalid"}
+        "404": {$ref: "#/components/responses/NoSuchItem"}
+        "410": {$ref: "#/components/responses/Expired"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "507": {$ref: "#/components/responses/Full"}
+  /datasets/{dataset}/changes:
+    parameters: [{$ref: "#/components/parameters/dataset"}]
+    get:
+      summary: Changes after an anchor, oldest first
+      parameters:
+        - {name: since, in: query, required: true, schema: {$ref: "#/components/schemas/Anchor"}}
+      responses:
+        "200":
+          description: Up to 1000 changes. The new anchor covers exactly what was sent.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [anchor, updated, removed, relist, more]
+                properties:
+                  anchor: {$ref: "#/components/schemas/Anchor"}
+                  updated: {type: array, items: {$ref: "#/components/schemas/Item"}}
+                  removed: {type: array, items: {$ref: "#/components/schemas/Id"}}
+                  relist:
+                    type: array
+                    description: Folders among the updated ones that must be walked again
+                    items: {$ref: "#/components/schemas/Id"}
+                  more: {type: boolean}
+        "410": {$ref: "#/components/responses/Expired"}
+  /datasets/{dataset}/uploads:
+    parameters: [{$ref: "#/components/parameters/dataset"}]
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [upload, size, sha256, target]
+              properties:
+                target: {$ref: "#/components/schemas/Id", description: "The item to replace, or the folder for a new one"}
+                upload: {$ref: "#/components/schemas/Key"}
+                size: {type: integer, format: int64, minimum: 0}
+                sha256: {type: string, pattern: "^[0-9a-f]{64}$", description: Checked before the upload can be used}
+      responses:
+        "201": {description: Ready}
+        "403": {$ref: "#/components/responses/Denied"}
+        "404": {$ref: "#/components/responses/NoSuchItem"}
+        "410": {$ref: "#/components/responses/Expired"}
+        "507": {$ref: "#/components/responses/Full"}
+  /datasets/{dataset}/uploads/{upload}:
+    parameters:
+      - {$ref: "#/components/parameters/dataset"}
+      - {name: upload, in: path, required: true, schema: {$ref: "#/components/schemas/Key"}}
+    get:
+      summary: How much has arrived
+      responses:
+        "200":
+          description: The next offset
+          content: {application/json: {schema: {type: object, required: [offset], properties: {offset: {type: integer, format: int64}}}}}
+        "404": {description: Unknown or ended; start again}
+    patch:
+      summary: The next piece, at exactly the next offset
+      parameters: [{name: offset, in: query, required: true, schema: {type: integer, format: int64, minimum: 0}}]
+      requestBody: {required: true, content: {application/octet-stream: {}}}
+      responses:
+        "204": {description: Taken}
+        "404": {description: Unknown or ended; start again}
+        "409": {description: Wrong offset; ask with GET}
+        "507": {$ref: "#/components/responses/Full"}
+    delete:
+      responses:
+        "204": {description: Gone}
+components:
+  securitySchemes:
+    device: {type: mutualTLS, description: The key stored at pairing}
+  parameters:
+    dataset: {name: dataset, in: path, required: true, schema: {type: string, maxLength: 64}}
+    id: {name: id, in: path, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    page: {name: page, in: query, schema: {type: string, maxLength: 200}}
+    operation:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Random for each change, the same when it is repeated
+      schema: {$ref: "#/components/schemas/Key"}
+  schemas:
+    Id: {type: string, maxLength: 128, description: "Authenticated by the server, contains the epoch; also `root` and `trash`"}
+    Key: {type: string, pattern: "^[A-Za-z0-9_-]{22}$", description: "128 random bits, base64url"}
+    Counter: {type: string, maxLength: 64, description: Epoch and counter; opaque to the device}
+    Anchor: {type: string, maxLength: 128, description: Opaque to the device}
+    Name: {type: string, minLength: 1, maxLength: 255, description: "Unicode NFC, at most 255 bytes, no slash and no zero byte"}
+    Place:
+      type: object
+      additionalProperties: false
+      description: Where the device saw the item
+      required: [parent, name]
+      properties:
+        parent: {$ref: "#/components/schemas/Id"}
+        name: {type: string, maxLength: 765}
+    Version:
+      type: object
+      additionalProperties: false
+      required: [contents, metadata]
+      properties:
+        contents: {$ref: "#/components/schemas/Counter"}
+        metadata: {$ref: "#/components/schemas/Counter"}
+    Dataset:
+      type: object
+      required: [name, writable]
+      properties: {name: {type: string}, writable: {type: boolean}}
+    Item:
+      type: object
+      required: [id, parent, name, kind, version, writable]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        parent: {$ref: "#/components/schemas/Id"}
+        name: {type: string}
+        kind: {enum: [file, folder, symlink]}
+        size: {type: integer, format: int64}
+        created: {type: string, format: date-time}
+        modified: {type: string, format: date-time}
+        version: {$ref: "#/components/schemas/Version"}
+        writable: {type: boolean}
+  responses:
+    Item: {description: The item as it is now, content: {application/json: {schema: {$ref: "#/components/schemas/Item"}}}}
+    NoSuchItem: {description: "The item in the address, or a folder named in the request, does not exist or this device may not know that it does. The device keeps its own change and saves it as a new file."}
+    Denied: {description: The user or this device may not do that}
+    Expired: {description: "The anchor, or the epoch in an id or version, is no longer valid; see D6 and D7 of ADR-0018"}
+    Invalid: {description: "Name not in NFC or not allowed, hash of the upload wrong, or a repeated key with another request"}
+    Refused: {description: No reason is given}
+    Full: {description: No space or quota left}
+    Conflict:
+      description: Nothing was changed. The upload, if any, is kept.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [reason]
+            properties:
+              reason: {enum: [version, place, changed_below, not_yours_below, name_taken, moves_into_itself, in_trash, upload_gone, upload_incomplete]}
+              item: {$ref: "#/components/schemas/Item"}

@@ -53,9 +53,13 @@ install -D -m 0644 "$root/packaging/backup.env" "$tree/etc/nerofs/backup.env"
 install -D -m 0644 "$root/packaging/sysusers.d/nerofs.conf" "$tree/usr/lib/sysusers.d/nerofs.conf"
 install -D -m 0644 "$root/config/nerofs.example.toml" "$tree/etc/nerofs/nerofs.toml"
 install -D -m 0644 "$root/packaging/needrestart.conf" "$tree/etc/needrestart/conf.d/nerofs.conf"
+# The SMB bridge (docs/SMB_BRIDGE.md) is only copied here; nerofs-smb-bridge installs it on request.
+install -D -m 0755 -t "$tree/usr/lib/nerofs/smb-bridge" "$root/packaging/smb-bridge/nerofs-smb-bridge"
+install -m 0644 -t "$tree/usr/lib/nerofs/smb-bridge" "$root"/packaging/smb-bridge/{smb.conf,share.conf,admin.conf,firewall.nft,nerosmb.service,nerosmb-files.service,nerosmb-firewall.service,nerosmb-firewall-again.service,var-lib-nerosmb-share.mount}
+ln -s ../lib/nerofs/smb-bridge/nerofs-smb-bridge "$tree/usr/sbin/nerofs-smb-bridge"
 doc="$tree/usr/share/doc/nerofs"
 install -d "$doc"
-install -m 0644 "$root/docs/OPERATIONS.md" "$root/docs/USER_GUIDE.md" "$root/docs/CONFIGURATION.md" \
+install -m 0644 "$root/docs/OPERATIONS.md" "$root/docs/SMB_BRIDGE.md" "$root/docs/USER_GUIDE.md" "$root/docs/CONFIGURATION.md" \
     "$root/LICENSE-EXCEPTION.md" "$root/THIRD_PARTY_NOTICES.md" "$doc/"
 install -m 0644 "$root/config/nerofs.example.toml" "$doc/nerofs.example.toml"
 install -m 0644 "$root/LICENSE" "$doc/copyright"

@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! `T-C4`, `erase_crash_matrix`: the process dies inside each step of an erase, at any access to the
+//! journal, the metadata engine, the packs, the key store or its holder. Once each step is a call of its
+//! own, and once a single call takes them all, as in production. The purge joins with step 8 of the brief.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nerofs_core::crypto::DomainKeyStore;
+use nerofs_core::durability::Durability;
+use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
+use nerofs_core::rand::{Rng, SeededRng};
+use nerofs_core::time::ManualClock;
+use nerofs_core::{ErrorKind, Result};
+use nerofs_journal::sim::{CrashMode, SimDir};
+use nerofs_metadata::erase::EraseState;
+use nerofs_metadata::mem::MemEngine;
+use nerofs_storage::object::cdc::ChunkPolicy;
+use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
+
+use super::crash::{Countdown, CrashDir, CrashEngine, Io};
+use super::sim_keys::SimKeys;
+use super::wp25d_domains::{admin, root};
+use super::{DATASET, clock, dyn_clock, env_count, manual_options};
+use crate::data_object::ObjectData;
+use crate::vfs::{EraseGap, EraseOptions, Vfs, VfsOptions};
+
+const ROOT: InodeId = InodeId::ROOT;
+const DELAY: Duration = Duration::from_secs(3600);
+
+/// `SimObject` behind the countdown.
+struct CrashPacks {
+    inner: SimObject,
+    cd: Arc<Countdown>,
+}
+
+impl PackBackend for CrashPacks {
+    fn list_packs(&self) -> Result<Vec<u64>> {
+        self.inner.list_packs()
+    }
+
+    fn write_pack(&self, pack_id: u64, bytes: &[u8]) -> Result<()> {
+        self.cd.tick(Io::Data)?;
+        self.inner.write_pack(pack_id, bytes)
+    }
+
+    fn read_pack(&self, pack_id: u64) -> Result<Vec<u8>> {
+        self.inner.read_pack(pack_id)
+    }
+
+    fn read_pack_range(&self, pack_id: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.inner.read_pack_range(pack_id, offset, len)
+    }
+
+    fn remove_pack(&self, pack_id: u64) -> Result<()> {
+        self.cd.tick(Io::Data)?;
+        self.inner.remove_pack(pack_id)
+    }
+
+    fn sync_pack(&self, pack_id: u64) -> Result<()> {
+        self.cd.tick(Io::Data)?;
+        self.inner.sync_pack(pack_id)
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        self.cd.tick(Io::Data)?;
+        self.inner.sync_dir()
+    }
+}
+
+type CrashVfs = Vfs<CrashEngine, CrashDir, ObjectData<CrashPacks>>;
+
+/// The steps of an erase, each with the state that it leads to.
+const STEPS: [EraseState; 4] = [
+    EraseState::Requested,
+    EraseState::Sealed,
+    EraseState::KeysDeleted,
+    EraseState::Destroyed,
+];
+
+struct Matrix {
+    engine: Arc<CrashEngine>,
+    dir: SimDir,
+    packs: SimObject,
+    clock: Arc<ManualClock>,
+    keys: SimKeys,
+    cd: Arc<Countdown>,
+    /// From the deletion of the keys to the roll.
+    window: Duration,
+}
+
+/// A dataset with a protected tree, something nested in it, and files that must survive.
+struct Tree {
+    domain: DomainId,
+    nested: DomainId,
+    secret: Vec<Planted>,
+    public: Vec<Planted>,
+}
+
+struct Planted {
+    dir: InodeId,
+    name: String,
+    ino: InodeId,
+    body: Vec<u8>,
+}
+
+impl Matrix {
+    fn new(seed: u64, window: Duration) -> Self {
+        let cd = Arc::new(Countdown::default());
+        let keys = SimKeys::new(seed);
+        keys.set_power(Arc::clone(&cd));
+        Self {
+            engine: Arc::new(CrashEngine::new(MemEngine::new(), Arc::clone(&cd))),
+            dir: SimDir::new(),
+            packs: SimObject::new(),
+            clock: clock(),
+            keys,
+            cd,
+            window,
+        }
+    }
+
+    fn open(&self) -> Result<CrashVfs> {
+        let crypto = self.keys.crypto();
+        let packs = CrashPacks {
+            inner: self.packs.clone(),
+            cd: Arc::clone(&self.cd),
+        };
+        let tier = LocalTier::open(packs, DATASET, 16 << 20, 64 << 10)?;
+        let policy = ChunkPolicy::TestSmallFastCdc;
+        let data = ObjectData::new(tier, DATASET, Some(Arc::clone(&crypto)), policy, 1 << 30);
+        let options = VfsOptions {
+            crypto: Some(crypto),
+            key_store: Some(self.keys.handle()),
+            key_roll_window: self.window,
+            ..manual_options()
+        };
+        Vfs::open(
+            Arc::clone(&self.engine),
+            CrashDir::new(self.dir.clone(), Arc::clone(&self.cd)),
+            Arc::new(data),
+            DATASET,
+            dyn_clock(&self.clock),
+            options,
+        )
+    }
+
+    fn crash(&mut self, rng: &mut SeededRng) {
+        self.cd.disarm();
+        let engine = self.engine.inner.crash(rng).unwrap();
+        self.engine = Arc::new(CrashEngine::new(engine, Arc::clone(&self.cd)));
+        let (journal, packs) = if rng.next_u64().unwrap().is_multiple_of(2) {
+            (CrashMode::PowerLoss, SimObjectCrashMode::PowerLoss)
+        } else {
+            (CrashMode::ProcessKill, SimObjectCrashMode::ProcessKill)
+        };
+        self.dir.crash(journal, rng).unwrap();
+        self.packs.crash(packs).unwrap();
+        self.keys.restart();
+    }
+}
+
+fn body(rng: &mut SeededRng, tag: &str) -> Vec<u8> {
+    let len = usize::try_from(rng.next_u64().unwrap() % 20_000).unwrap() + 1;
+    tag.bytes().cycle().take(len).collect()
+}
+
+/// Files with their content acknowledged as durable, some of it carved and some only in the journal.
+fn plant(v: &CrashVfs, rng: &mut SeededRng) -> Tree {
+    let p = root();
+    let maybe_checkpoint = |rng: &mut SeededRng| {
+        if rng.next_u64().unwrap().is_multiple_of(3) {
+            v.checkpoint().unwrap();
+        }
+    };
+    let mkdir = |parent, name: &[u8]| v.mkdir(&p, parent, name, 0o700).unwrap().ino;
+    let file = |dir, name: &str, body: Vec<u8>| {
+        let ino = v.create(&p, dir, name.as_bytes(), 0o600).unwrap().ino;
+        v.write(&p, ino, 0, &body, Durability::LocalDurable)
+            .unwrap();
+        Planted {
+            dir,
+            name: name.to_owned(),
+            ino,
+            body,
+        }
+    };
+    let dir = mkdir(ROOT, b"secret");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    let sub = mkdir(dir, b"sub");
+    let nested = v.set_directory_domain(&admin(), sub).unwrap();
+    let other = mkdir(ROOT, b"other");
+    v.set_directory_domain(&admin(), other).unwrap();
+    let (mut secret, mut public) = (Vec::new(), Vec::new());
+    for i in 0..1 + rng.next_u64().unwrap() % 3 {
+        let name = format!("f{i}");
+        secret.push(file(dir, &name, body(rng, "secret ")));
+        maybe_checkpoint(rng);
+        secret.push(file(sub, &name, body(rng, "deeper secret ")));
+        public.push(file(ROOT, &name, body(rng, "public ")));
+        maybe_checkpoint(rng);
+        public.push(file(other, &name, body(rng, "someone else's ")));
+    }
+    v.sync().unwrap();
+    Tree {
+        domain,
+        nested,
+        secret,
+        public,
+    }
+}
+
+/// Takes the erase to `target` from the state before it.
+fn step(m: &Matrix, v: &CrashVfs, t: &Tree, target: EraseState) -> Result<()> {
+    let state = |v: &CrashVfs| v.list_erases().unwrap()[0].state;
+    match target {
+        EraseState::Requested => {
+            let delay = EraseOptions { delay: DELAY };
+            v.request_erase(&admin(), t.domain, delay).map(drop)
+        }
+        EraseState::Sealed => {
+            m.clock.advance(DELAY);
+            let id = v.list_erases()?[0].id;
+            v.seal_erase(id).map(drop)
+        }
+        _ => {
+            if target == EraseState::Destroyed {
+                m.clock.advance(DELAY);
+            }
+            let progress = v.advance_erases()?;
+            match progress.failed.into_iter().next() {
+                Some(f) => Err(nerofs_core::Error::new(f.kind, f.message)),
+                None => {
+                    assert_eq!(state(v), target);
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// What must hold in every state, at any time.
+fn check(m: &Matrix, v: &CrashVfs, t: &Tree) -> Option<EraseState> {
+    let p = root();
+    for f in &t.public {
+        assert_eq!(v.read(&p, f.ino, 0, 1 << 20).unwrap(), f.body);
+        let found = v.lookup(&p, f.dir, f.name.as_bytes()).unwrap();
+        assert_eq!(found.ino, f.ino);
+    }
+    let job = v.list_erases().unwrap().pop();
+    let state = job.as_ref().map(|job| job.state);
+    let sealed = state.is_some_and(|s| s >= EraseState::Sealed);
+    for f in &t.secret {
+        match v.read(&p, f.ino, 0, 1 << 20) {
+            Ok(read) => assert!(!sealed && read == f.body),
+            Err(e) => assert!(sealed && e.kind() == ErrorKind::Stale, "{e}"),
+        }
+    }
+    let crypto = v.inner.crypto.as_ref().unwrap();
+    let deleted = state.is_some_and(|s| s >= EraseState::KeysDeleted);
+    for d in [t.domain, t.nested] {
+        let live = m.keys.live_domains().iter().any(|(id, _)| *id == d);
+        assert!(sealed || live, "a key went before the seal");
+        if deleted {
+            assert!(!live && crypto.domain_subkeys(d, KeyEpoch::INITIAL).is_err());
+        }
+    }
+    if let Some(job) = &job
+        && state == Some(EraseState::Destroyed)
+    {
+        let last = m.keys.tombstones().iter().map(|t| t.wek_epoch).max();
+        assert!(last.unwrap() < m.keys.current_epoch());
+        assert_eq!(m.keys.outstanding(), 0, "claimed too early");
+        assert_eq!(job.domains.len(), 2);
+    }
+    state
+}
+
+/// Goes on after the crash as a server and its administrator would, until nothing is left to do.
+fn finish(m: &Matrix, v: &CrashVfs, t: &Tree) {
+    if v.list_erases().unwrap().is_empty() {
+        let delay = EraseOptions { delay: DELAY };
+        v.request_erase(&admin(), t.domain, delay).unwrap();
+    }
+    let mut id = Lsn::ZERO;
+    for _ in 0..8 {
+        m.clock.advance(DELAY);
+        v.advance_erases().unwrap();
+        check(m, v, t);
+        id = v.list_erases().unwrap()[0].id;
+        let gaps = v.erase_receipt(id).unwrap().gaps;
+        if gaps == [EraseGap::NotPurged] {
+            break;
+        }
+        if gaps
+            .iter()
+            .any(|g| matches!(g, EraseGap::InterruptedRolls(_)))
+        {
+            v.confirm_live_key_store(&admin()).unwrap();
+        }
+    }
+    assert_eq!(v.erase_receipt(id).unwrap().gaps, [EraseGap::NotPurged]);
+    assert_eq!(check(m, v, t), Some(EraseState::Destroyed));
+    let progress = v.advance_erases().unwrap();
+    assert!(progress.moved.is_empty() && progress.failed.is_empty());
+}
+
+/// Where a crash landed. `None` is one after the last access.
+type Hits = BTreeMap<Option<Io>, u64>;
+
+/// One run: everything before `target` succeeds, then the process dies at the `n`-th access of that
+/// step, or right after it if there are fewer. Without `n` it only counts the accesses.
+fn run(seed: u64, target: EraseState, n: Option<u64>, hits: &mut Hits) -> u64 {
+    // The roll is a step of its own.
+    let mut m = Matrix::new(seed, DELAY);
+    let mut rng = SeededRng::new(seed);
+    let v = m.open().unwrap();
+    let t = plant(&v, &mut rng);
+    let mut before = None;
+    for state in STEPS.into_iter().take_while(|s| *s != target) {
+        step(&m, &v, &t, state).unwrap();
+        before = Some(state);
+        assert_eq!(check(&m, &v, &t), before);
+    }
+    let calls = m.cd.calls();
+    let Some(n) = n else {
+        step(&m, &v, &t, target).unwrap();
+        return m.cd.calls() - calls;
+    };
+    m.cd.arm(n, None);
+    let done = step(&m, &v, &t, target);
+    assert!(done.is_ok() || m.cd.fired(), "{done:?}");
+    *hits.entry(m.cd.fired_io()).or_default() += 1;
+    drop(v);
+    let mut rng = SeededRng::new(seed ^ n);
+    m.crash(&mut rng);
+
+    // Every other time the process dies again while it opens.
+    if rng.next_u64().unwrap().is_multiple_of(2) {
+        m.cd.arm(1 + rng.next_u64().unwrap() % 12, None);
+        drop(m.open());
+        m.crash(&mut rng);
+    }
+    let v = m.open().unwrap();
+    let after = check(&m, &v, &t);
+    let allowed = [before, Some(target)];
+    assert!(allowed.contains(&after), "{before:?} -> {after:?}");
+    assert!(done.is_err() || after == Some(target), "forgot {target:?}");
+    finish(&m, &v, &t);
+    end(&m, v, &t);
+    n
+}
+
+/// The finished erase is still there after a restart.
+fn end(m: &Matrix, v: CrashVfs, t: &Tree) {
+    v.close().unwrap();
+    let v = m.open().unwrap();
+    assert_eq!(check(m, &v, t), Some(EraseState::Destroyed));
+    v.close().unwrap();
+}
+
+/// One run in which a single call takes the requested erase to its end, as with the default options.
+/// The process dies at the `n`-th access, and then up to three times more while it opens and goes on.
+/// Without `n` it only counts the accesses.
+fn run_whole(seed: u64, n: Option<u64>, hits: &mut Hits, later: &mut Hits) -> u64 {
+    let mut m = Matrix::new(seed, Duration::ZERO);
+    let mut rng = SeededRng::new(seed);
+    let v = m.open().unwrap();
+    let t = plant(&v, &mut rng);
+    step(&m, &v, &t, EraseState::Requested).unwrap();
+    m.clock.advance(DELAY);
+    let calls = m.cd.calls();
+    let Some(n) = n else {
+        v.advance_erases().unwrap();
+        assert_eq!(check(&m, &v, &t), Some(EraseState::Destroyed));
+        return m.cd.calls() - calls;
+    };
+    m.cd.arm(n, None);
+    let done = v.advance_erases();
+    *hits.entry(m.cd.fired_io()).or_default() += 1;
+    let mut reached = Some(EraseState::Requested);
+    let reported = done.iter().flat_map(|p| &p.moved).map(|job| job.state);
+    reached = reached.max(reported.max());
+    assert!(m.cd.fired() || reached == Some(EraseState::Destroyed));
+    drop(v);
+    let mut rng = SeededRng::new(seed ^ n);
+    m.crash(&mut rng);
+
+    for _ in 0..rng.next_u64().unwrap() % 4 {
+        m.cd.arm(1 + rng.next_u64().unwrap() % 40, None);
+        if let Ok(v) = m.open() {
+            m.clock.advance(DELAY);
+            let done = v.advance_erases();
+            let reported = done.iter().flat_map(|p| &p.moved).map(|job| job.state);
+            reached = reached.max(reported.max());
+            if !m.keys.interrupted_epochs().is_empty() {
+                let _ = v.confirm_live_key_store(&admin());
+            }
+        }
+        *later.entry(m.cd.fired_io()).or_default() += 1;
+        m.crash(&mut rng);
+    }
+    let v = m.open().unwrap();
+    let after = check(&m, &v, &t);
+    assert!(after >= reached, "forgot {reached:?}, is at {after:?}");
+    finish(&m, &v, &t);
+    end(&m, v, &t);
+    n
+}
+
+/// Every kind of access in `kinds` was the last one often enough, so the runs crashed where they claim.
+fn covered(what: &str, seeds: u64, hits: &Hits, kinds: &[Io]) {
+    println!("{what}: {seeds} seeds, last access {hits:?}");
+    for io in kinds {
+        let count = hits.get(&Some(*io)).copied().unwrap_or(0);
+        assert!(seeds < 200 || count >= seeds / 50, "{what}: {io:?} {count}");
+    }
+}
+
+fn crash_point(seed: u64, calls: u64) -> u64 {
+    1 + SeededRng::new(!seed).next_u64().unwrap() % (calls + 1)
+}
+
+#[test]
+fn erase_crash_matrix() {
+    let seeds = env_count("NEROFS_ERASE_CRASH_SEEDS", 200);
+    let all = [Io::Journal, Io::Engine, Io::Data, Io::Keys];
+    for (i, target) in STEPS.into_iter().enumerate() {
+        let mut hits = Hits::new();
+        for case in 0..seeds {
+            let seed = 0x25D_C400_0000 + ((i as u64) << 20) + case;
+            let calls = run(seed, target, None, &mut hits);
+            run(seed, target, Some(crash_point(seed, calls)), &mut hits);
+        }
+        // With the manual applier only the checkpoint before a deletion touches the engine and the packs.
+        let kinds = match target {
+            EraseState::KeysDeleted => &all[..],
+            EraseState::Destroyed => &[Io::Journal, Io::Keys],
+            _ => &[Io::Journal],
+        };
+        covered(&format!("{target:?}"), seeds, &hits, kinds);
+    }
+}
+
+#[test]
+fn erase_crash_matrix_in_one_call() {
+    let seeds = env_count("NEROFS_ERASE_CRASH_SEEDS", 200);
+    let all = [Io::Journal, Io::Engine, Io::Data, Io::Keys];
+    let (mut hits, mut later) = (Hits::new(), Hits::new());
+    for case in 0..seeds {
+        let seed = 0x25D_C480_0000 + case;
+        let calls = run_whole(seed, None, &mut hits, &mut later);
+        run_whole(seed, Some(crash_point(seed, calls)), &mut hits, &mut later);
+    }
+    covered("one call", seeds, &hits, &all);
+    covered("after the first crash", seeds, &later, &all);
+}
