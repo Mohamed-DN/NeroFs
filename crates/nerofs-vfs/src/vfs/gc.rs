@@ -754,7 +754,8 @@ where
     ///
     /// # Errors
     ///
-    /// `NotPermitted` while a snapshot has a hold;
+    /// `NotPermitted` while a snapshot has a hold, or while an erase has not ended: its receipt
+    /// ([`Vfs::erase_receipt`]) goes with the dataset, so save it first;
     /// `Unavailable` if the remote tier is offline (local state stays intact); I/O or engine
     /// errors from subsequent purge steps.
     pub fn purge(mut self) -> Result<PurgeReport> {
@@ -768,6 +769,7 @@ where
                 "a snapshot of this dataset has a hold; the dataset cannot be purged",
             ));
         }
+        self.require_final_receipts()?;
         self.stop_thread();
         let remote_objects_deleted = {
             let remote = self.inner.data.remote_bridge();

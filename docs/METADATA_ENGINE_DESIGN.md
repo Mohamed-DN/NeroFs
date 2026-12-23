@@ -81,6 +81,7 @@ there is no in-place upgrade (`Q2-15`).
 | `M` | `ino[8]` ‖ `offset[8]` | one piece of the manifest of the file, `offset` counted in the stored value (Virtual Object Mode) | Active (WP-2.1c) |
 | `S` | (none), or `snapshot_id[8]`, with a sub-row per erase domain | restore state; snapshot record with hold fields; domain roots (`crates/nerofs-metadata/src/snapshot.rs`) | Active (WP-2.5c) |
 | `H` | `snapshot_id[8]` ‖ original key | stored bytes of that key before its first change after the snapshot, or an "absent" marker; never re-sealed (ADR-0016) | Active (WP-2.5c) |
+| `L` | `kind[1]` ‖ erase id `[8]` or `domain_id[16]` | `EraseJob`, the receipt of an erase; or the root directory of a domain (`crates/nerofs-metadata/src/erase.rs`), sealed as `NFMV`. `INCOMPAT_ERASE_DOMAINS = 1 << 5` in `F` | Active (WP-2.5d) |
 | `Q` | `row_kind[1]` ‖ `subject_id[8]` | `QuotaUsage` or `QuotaLimits` (32 bytes each, `crates/nerofs-metadata/src/quota.rs`), sealed as `NFMV` on encrypted datasets; `INCOMPAT_QUOTA = 1 << 4` in `F` while accounting is on (§3.6) | Active (WP-2.5a) |
 | `P` | `protocol_kind[1]` ‖ `key` | persisted protocol state (durable handles, NFSv4 clients) | Reserved (Phase 3/5) |
 | `U` | `domain_id[16]` ‖ `tag[32]` | domain-scoped dedup index (`ADR-0014` D5, `Q2-07`) | Reserved (WP-2.1c/2.2) |

@@ -28,6 +28,7 @@ use super::manual_options;
 use super::object::ObjVfs;
 use super::sim_keys::{DEFAULT, Fault};
 use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file, root};
+use super::wp25d_purge::assert_nothing_left;
 use crate::record::{EngineEffect, Record};
 use crate::state::{LockOwner, OpenId, ProtocolKind, ShareAccess, ShareMode};
 use crate::vfs::apply::apply_kvs;
@@ -52,20 +53,20 @@ fn sorted<const N: usize>(mut domains: [DomainId; N]) -> [DomainId; N] {
     domains
 }
 
-fn open_handle(v: &ObjVfs, ino: InodeId) -> Result<OpenId> {
+pub(super) fn open_handle(v: &ObjVfs, ino: InodeId) -> Result<OpenId> {
     let owner = LockOwner::new(ProtocolKind::Smb, b"h".to_vec());
     v.open_handle(&root(), ino, owner, ShareAccess::READ, ShareMode::ALL)
 }
 
 /// Requests the erase of `domain` without delay and seals it.
-fn seal(v: &ObjVfs, domain: DomainId) -> EraseJob {
+pub(super) fn seal(v: &ObjVfs, domain: DomainId) -> EraseJob {
     let job = v.request_erase(&admin(), domain, now()).unwrap();
     let sealed = v.seal_erase(job.id).unwrap().unwrap();
     assert_eq!((sealed.id, sealed.state), (job.id, EraseState::Sealed));
     sealed
 }
 
-fn state_of(v: &ObjVfs, domain: DomainId) -> DomainState {
+pub(super) fn state_of(v: &ObjVfs, domain: DomainId) -> DomainState {
     let all = v.list_domains().unwrap();
     all.iter().find(|d| d.id == domain).unwrap().state
 }
@@ -451,6 +452,10 @@ fn an_orphan_of_a_sealed_domain_is_left_to_the_purge() {
     assert_eq!(v.last_lsn().get(), last.get() + 1, "only the plain one");
     assert!(marked(t.file) && !marked(plain));
     assert_counted(&v, true);
+    assert_eq!(v.advance_erases().unwrap().failed, []);
+    assert!(!marked(t.file));
+    assert_nothing_left(&s, &v, &[t.domain, t.nested]);
+    assert_counted(&v, true);
     v.close().unwrap();
 }
 
@@ -790,7 +795,7 @@ fn an_outdated_key_context_loses_the_deleted_keys() {
 }
 
 /// Every kind of record that touches something inside `dir`, whose directories start with one entry.
-fn busy_history(v: &ObjVfs, dir: InodeId) {
+pub(super) fn busy_history(v: &ObjVfs, dir: InodeId) {
     let r = root();
     let durable = Durability::LocalDurable;
     let flags = SetXattrFlags::default();
@@ -962,6 +967,8 @@ fn an_old_backup_does_not_bring_erased_data_back() {
             assert_eq!(v.list_erases().unwrap(), moved);
             assert_counted(&v, quotas);
             assert_out_of_reach(&v, &t);
+            assert_nothing_left(&s, &v, &erased);
+            assert_eq!(entries(&v).len(), before.len() + 1);
             v.close().unwrap();
         }
     }
@@ -1597,9 +1604,6 @@ fn a_snapshot_does_not_show_a_sealed_domain() {
             let want = [(b"a public one".to_vec(), public), (b"g".to_vec(), g)];
             assert_eq!(names, want, "{when}");
             assert_eq!(view.read(&r, g, 0, 99).unwrap(), b"for all", "{when}");
-            // Neither can start or end while the rows of the domain are still there.
-            let refused = v.create_snapshot("late").map(drop);
-            assert_eq!(kind(refused), ErrorKind::Unsupported, "{when}");
             let report = v.verify_snapshot(snap, true).unwrap();
             assert!(report.is_clean(), "{when}: {report:?}");
             v.snapshot_space().unwrap();
@@ -1608,14 +1612,15 @@ fn a_snapshot_does_not_show_a_sealed_domain() {
         };
         seal(&v, t.domain);
         hidden(&v, "sealed");
+        let refused = v.restore_snapshot(snap, RestoreOptions::default());
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        let v = refused.dataset.unwrap();
         while !v.advance_erases().unwrap().moved.is_empty() {}
         let gone = [DomainState::KeysDeleted, DomainState::Destroyed];
         assert!(gone.contains(&state_of(&v, t.domain)));
         hidden(&v, "keys deleted");
-        let refused = v.restore_snapshot(snap, RestoreOptions::default());
-        let refused = refused.unwrap_err();
-        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
-        refused.dataset.unwrap().close().unwrap();
+        v.close().unwrap();
 
         let v = s.open();
         hidden(&v, "after a restart");

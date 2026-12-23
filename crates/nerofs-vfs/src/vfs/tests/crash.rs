@@ -78,7 +78,7 @@ fn crashed() -> Error {
 }
 
 impl Countdown {
-    pub(super) fn tick(&self, io: Io) -> Result<()> {
+    pub(crate) fn tick(&self, io: Io) -> Result<()> {
         self.tick_as(io, "")
     }
 
@@ -259,7 +259,7 @@ pub(crate) struct CrashEngine {
 }
 
 impl CrashEngine {
-    pub(super) fn new(inner: MemEngine, cd: Arc<Countdown>) -> Self {
+    pub(crate) fn new(inner: MemEngine, cd: Arc<Countdown>) -> Self {
         Self {
             inner,
             cd,

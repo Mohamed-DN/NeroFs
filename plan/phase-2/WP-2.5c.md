@@ -455,11 +455,11 @@ which is what ADR-0014 requires. WP-2.5d has to add:
    the domain root's own name in snapshots of the parent domain.
 
 **State.** Point 1 is implemented here, because a view must not show what is sealed; every call of a
-view and every read of `verify_snapshot` holds the lock that a seal waits for. Points 2 to 6 come
-with the purge. Until then any `T` row in a state other than `Active` makes create and restore return
-`Unsupported`, also after the erase has ended; the chunks of an erased domain stay as long as a snapshot
-lists them, unreadable; and `verify_snapshot` checks that they are stored but does not open them. No
-configuration key offers snapshots or erase domains before that.
+view and every read of `verify_snapshot` holds the lock that a seal waits for. WP-2.5d adds the rest with
+the purge: once the rows are gone, GC sees the chunks as dead (point 2); a snapshot can be taken again as
+soon as the keys are deleted, and restored as soon as the purge is done; `verify_snapshot` leaves out what
+was erased and uses the stored root of each erased domain. No configuration key offers snapshots or erase
+domains yet.
 
 **Hold fields (I-14).** This WP writes only `hold_mode` = 0. Every reader honours other values already:
 delete and purge refuse any hold. An unknown mode is a decode error, so it fails closed. Phase 6 adds

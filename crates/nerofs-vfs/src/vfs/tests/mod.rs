@@ -41,9 +41,12 @@ mod wp25a_limits;
 mod wp25c;
 mod wp25c_space;
 mod wp25d;
+mod wp25d_binding;
 mod wp25d_crash;
 mod wp25d_domains;
 mod wp25d_erase;
+mod wp25d_purge;
+mod wp25d_residuals;
 mod wp25d_roll;
 
 use std::collections::BTreeMap;

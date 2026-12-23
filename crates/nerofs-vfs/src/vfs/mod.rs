@@ -48,6 +48,7 @@ mod ops;
 mod overlay;
 mod perm;
 mod profile;
+mod purge;
 mod quota;
 mod read;
 mod recovery;
@@ -56,6 +57,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
@@ -536,6 +538,10 @@ struct ApplierState {
     cleanup_uncommitted: bool,
     /// With these snapshots every row that is left to clean up is too large for the room there is.
     cleanup_waits: Option<SnapshotSet>,
+    /// A purge of erased domains is under way: no row may move between snapshots (`WP-2.5d`).
+    purging: bool,
+    /// Files whose rows a purge removes; the data store forgets them once that is durable.
+    purged_files: BTreeSet<InodeId>,
 }
 
 /// Wake-up and stop signals of the applier thread.

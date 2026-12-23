@@ -467,6 +467,14 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   and `/metrics` (OpenMetrics) over HTTP/1 on hyper. Off by default, behind the network gate, trusted zones
   only, loopback unless the new listener key `allow_remote` is set; datasets appear by id only. New direct
   dependencies of the server: `hyper`, `hyper-util`, `http-body-util`, `prometheus-client`.
+- 2026-12-23 — Phase 2 WP-2.5d (erase domains, `ADR-0014`; library API, no configuration key yet): a directory of
+  an encrypted dataset, or the whole dataset, can be made unreadable for good.
+  - An erase is requested with a delay, sealed, loses its keys, and reaches `Destroyed` once the key holder has
+    confirmed that the old wrapping key is gone. The receipt names what is not proven.
+  - The purge removes the rows of the erased data, live and in every snapshot; garbage collection then frees the
+    chunks. Usage is counted again. A restore leaves out what was erased since the snapshot.
+  - Any hold on a snapshot refuses an erase. A restore waits for the purge of a running erase.
+  - Residual table version 2: snapshots, recycle bins outside the erased directory, and chunks until the next garbage collection.
 - 2026-12-23 — SMB bridge (`packaging/smb-bridge`, `docs/SMB_BRIDGE.md`): deleted files can be taken back for 30
   days. Each user finds only their own, in the share `NAME-deleted`; the oldest go earlier when the disk is nearly
   full. New commands `keep-deleted DAYS|off` and `empty-deleted NAME`. On by default, also after an upgrade once
