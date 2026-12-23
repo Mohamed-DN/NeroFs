@@ -7,6 +7,11 @@ set -e
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
 fi
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+    # Nobody checks the backups any more. The backups themselves stay.
+    rm -f /var/lib/nerofs-backup/status.json
+    rmdir /var/lib/nerofs-backup 2>/dev/null || true
+fi
 if [ "$1" = purge ]; then
     # User data is never deleted by the package, and the user that owns it stays.
     echo "nerofs: datasets (by default in /var/lib/nerofs) and the user 'nerofs' were kept."

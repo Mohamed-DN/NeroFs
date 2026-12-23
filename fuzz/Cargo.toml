@@ -12,6 +12,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "=0.4.13"
+nerofs-api = { path = "../crates/nerofs-api" }
 nerofs-core = { path = "../crates/nerofs-core" }
 nerofs-metadata = { path = "../crates/nerofs-metadata" }
 nerofs-journal = { path = "../crates/nerofs-journal", features = ["test-util"] }
@@ -20,6 +21,13 @@ nerofs-storage = { path = "../crates/nerofs-storage" }
 nerofs-nfs = { path = "../crates/nerofs-nfs" }
 # Drives the NFS program from a synchronous fuzz target (nfs3_args).
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "sync", "macros"] }
+
+[[bin]]
+name = "backup_note"
+path = "fuzz_targets/backup_note.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "config_decode"

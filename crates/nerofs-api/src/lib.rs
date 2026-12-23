@@ -13,6 +13,8 @@
 //! does not know are refused; a client ignores what it does not know in an answer. Sizes in bytes are
 //! strings of digits ([`Bytes`]), because browsers round large JSON numbers.
 
+pub mod backup;
+
 use std::fmt;
 use std::str::FromStr;
 
@@ -192,6 +194,7 @@ pub struct Alert {
     /// Stable, for example `disk-full`. A newer server may send codes that are not known here.
     pub code: String,
     /// `urgent`: files cannot be written or may be lost. `warning`: it becomes urgent if nobody acts.
+    /// `notice`: good to know.
     pub severity: String,
     /// When it began, in seconds since 1970, by the clock of the server.
     pub since: i64,
