@@ -3,8 +3,8 @@
 - Reviewers: independent review agents, one for the data path and one for the server, keys, S3 and documents,
   2026-12-22 and 2026-12-23. A separate security review read the branch at `b8d02f9`, `cf18d4f` and `46d707b`.
 - Method: code reading, adversarial and randomised tests, changes made to the code on purpose to see whether a test
-  notices, killed processes, and fake S3 and OpenBao servers, all in cloud containers. No lab run, no real S3 store
-  and no real OpenBao server.
+  notices, killed processes, and fake S3 and OpenBao servers, all in cloud containers. The lab run came after the
+  reviews.
 
 ## Rounds
 
@@ -91,7 +91,17 @@ ignored. In the first run 14 of them failed because they filled the same 16 MiB 
 passed with one of its own, three of them in the release build. After the fixes of round 7 the storage, security, server and
 backup tests and the related tests of `nerofs-vfs` ran again and passed; the whole suite runs in CI.
 
+Lab, 2026-12-23, on the tree of the merge `b7e6c67`, as its operator reported it:
+
+- Whole suite: 1833 passed in release and 1816 in debug, 0 failed. `s3` 114, `io-uring` 127 and 15, package 26 checks of 26.
+- Small file systems: 12 of 12 on 16 MiB and 15 of 15 on 24 MiB; "accepted 123, refused 101" on 512 MiB. Full datasets: 4 of 4.
+- 2,000 SIGKILLs inside the garbage collection, every file checked after each.
+- The live tests for OpenBao and S3, and three runs of the server with both, 60 SIGKILLs in all: no readable content on disk or in
+  the bucket, and every file read back from S3 after the local packs were deleted.
+- At first 20 server tests and the first runs with both services failed, because the keys lay in directories that the group
+  could write to or that another user owned; the server refuses those on purpose. They passed after the permissions were
+  corrected. The tests now set the permissions of their directories themselves.
+
 ## Open
 
-- The lab: kill campaigns on ext4, a real S3 store and a real OpenBao server.
 - Small writes still store about 1 MiB each. Until that change is in, object mode is not offered.
