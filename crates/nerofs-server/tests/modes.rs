@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1318,8 +1318,13 @@ fn an_s3_copy_is_uploaded_catches_up_after_an_outage_and_is_garbage_collected() 
     // The copy is complete: without the local packs, the files are read from the store.
     std::fs::rename(lab.path("d"), lab.path("d-away")).unwrap();
     let config = lab.config("", &[&dataset, NO_GC].concat(), &tables);
-    // An empty directory may as well be a disk that is not mounted, so this needs a decision.
+    // It may as well be a disk that is not mounted, so this needs a decision.
     lab.refused(&config, "is its disk mounted?");
+    assert!(!lab.path("d").exists(), "a refused start made data_dir");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(lab.path("d"))
+        .unwrap();
     std::fs::copy(
         lab.path("m").join("dataset-id"),
         lab.path("d").join(".nerofs-dataset"),
@@ -2094,6 +2099,42 @@ fn an_offline_command_starts_nothing() {
     std::fs::rename(lab.path("holder"), lab.path("away")).unwrap();
     switch("weks.sealed is missing");
     assert!(!lab.path("holder").exists());
+}
+
+/// The metadata file is there before the id. Without an id only an empty one is that of a first start.
+#[test]
+fn a_dataset_without_an_id_starts_only_if_it_is_empty() {
+    let lab = Lab::new();
+    let config = lab.config("", &[OBJECT, PLAIN, NO_GC].concat(), "");
+    std::fs::create_dir(lab.path("m")).unwrap();
+    std::fs::set_permissions(lab.path("m"), PermissionsExt::from_mode(0o700)).unwrap();
+    // Something in the way stops the first start before the id.
+    std::fs::create_dir(lab.path("m/first-start")).unwrap();
+    refused(&lab, &config);
+    std::fs::remove_dir(lab.path("m/first-start")).unwrap();
+    assert!(lab.path("m/metadata.redb").exists() && !lab.path("m/dataset-id").exists());
+
+    let mut tree = Tree::new();
+    let s = lab.start(&config);
+    small_work(&mut s.client(), &mut tree);
+    s.term();
+
+    for f in ["m/dataset-id", "j", "d"] {
+        std::fs::rename(lab.path(f), lab.path("away").with_extension(&f[..1])).unwrap();
+    }
+    for needle in ["is its disk mounted?", "dataset-id is missing"] {
+        let out = refused(&lab, &config);
+        assert!(out.contains(needle), "{out}");
+        // This mark alone would do. It is only written if the disk has room.
+        let _ = std::fs::remove_file(lab.path("m/data-dir-marked"));
+        assert!(!lab.path("j").exists() && !lab.path("d").exists());
+    }
+    for f in ["m/dataset-id", "j", "d"] {
+        std::fs::rename(lab.path("away").with_extension(&f[..1]), lab.path(f)).unwrap();
+    }
+    let s = lab.start(&config);
+    verify(&mut s.client(), &tree);
+    s.term();
 }
 
 /// Without encryption nothing but the id ties a dataset to its objects in the store.
