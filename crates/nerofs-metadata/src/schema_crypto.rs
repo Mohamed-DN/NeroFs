@@ -62,7 +62,8 @@ pub const NFDV_VERSION: u8 = 2;
 /// Header length of `NFDV`: `magic(4) + ver(1) + alg(1) + pad_bucket(1) + reserved(1) + epoch(4) + salt(32)`.
 pub const NFDV_HEADER_LEN: usize = 44;
 
-/// AEAD algorithm byte used in `NFMV` and `NFDV` (AES-256-GCM / HKDF-SHA256).
+/// Algorithm byte of `NFDV` symlink targets and xattrs, and of `NFMV` values and names written before
+/// [`META_AEAD_XAES256_GCM`] (AES-256-GCM / HKDF-SHA256).
 pub const META_AEAD_AES256_GCM: u8 = 1;
 /// AEAD algorithm byte of XAES-256-GCM ([`RowKey`]), which `NFMV` values and names are sealed with.
 /// Its nonce is in the first 24 bytes of the salt field, the others are 0.

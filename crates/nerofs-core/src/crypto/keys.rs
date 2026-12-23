@@ -184,11 +184,13 @@ impl RowKey {
         let failed = |_| Error::new(ErrorKind::Io, "AES-256 key setup failed");
         let unbound = UnboundCipherKey::new(&AES_256, key.as_bytes()).map_err(failed)?;
         let aes = EncryptingKey::ecb(unbound).map_err(failed)?;
-        let mut k1 = [0u8; 16];
-        aes.encrypt(&mut k1).map_err(failed)?;
+        let mut block = [0u8; 16];
+        aes.encrypt(&mut block).map_err(failed)?;
+        let mut l = u128::from_be_bytes(block);
+        block.zeroize();
         // Doubling in GF(2^128), without a branch on key bits.
-        let l = u128::from_be_bytes(k1);
-        k1 = ((l << 1) ^ (0x87 * (l >> 127))).to_be_bytes();
+        let k1 = ((l << 1) ^ (0x87 * (l >> 127))).to_be_bytes();
+        l.zeroize();
         Ok(Self { aes, k1 })
     }
 

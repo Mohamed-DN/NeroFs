@@ -374,10 +374,11 @@ envelope and no hash. The code is checked against both test vectors of the speci
   (D6, addendum A1) does not change, and neither does the erase claim.
 
 **Compatibility.** Envelopes of algorithm 1 are still opened, so a dataset may hold both, and a row
-moves to algorithm 2 when it is next written. A version without this addendum refuses algorithm 2
-with `UnsupportedFormat`; there is no new `incompat` bit, because its first read of such a row fails
-closed. This changes a format frozen at step 2.1. It is done now because no released version has
-written an encrypted dataset.
+moves to algorithm 2 when it is next written. A version without this addendum refuses each algorithm 2
+row with `UnsupportedFormat`, but not the dataset: it may open one that holds both, and write to it,
+before it meets such a row. There is no new `incompat` bit, because no released version can create an
+encrypted dataset. If one is released before this change, the bit is needed. This changes a format
+frozen at step 2.1.
 
 **Alternatives.** A cache of opened directory inodes was tried and dropped: it kept more plaintext
 in memory for little gain. AES-256-GCM directly under one key with 96-bit random nonces is limited
