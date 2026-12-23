@@ -189,6 +189,9 @@ struct Remote {
     /// With a rejection of the object, not of the credentials.
     refuse_object: Arc<AtomicBool>,
     list_down: Arc<AtomicBool>,
+    /// Answers each listing with one more key, for ever, and counts them.
+    endless_list: Arc<AtomicBool>,
+    lists: Arc<AtomicUsize>,
     /// Damages the body of each new object; its footer stays right.
     damage_puts: Arc<AtomicBool>,
     /// Answers with ETags of 257 bytes.
@@ -255,6 +258,15 @@ impl RemoteStore for Remote {
         if self.list_down.load(Ordering::SeqCst) {
             return Err(Error::new(ErrorKind::PermissionDenied, "no list right"));
         }
+        if self.endless_list.load(Ordering::SeqCst) {
+            let n = self.lists.fetch_add(1, Ordering::SeqCst);
+            return Ok(vec![ObjectMeta {
+                key: format!("{p}x{n:08}"),
+                size: 1,
+                etag: "e".to_owned(),
+                version_id: None,
+            }]);
+        }
         self.inner.list_objects(p, a, l)
     }
     fn health(&self) -> RemoteHealth {
@@ -294,6 +306,8 @@ impl Stack {
                 refuse_after: Arc::default(),
                 refuse_object: Arc::default(),
                 list_down: Arc::default(),
+                endless_list: Arc::default(),
+                lists: Arc::default(),
                 damage_puts: Arc::default(),
                 long_etags: Arc::default(),
                 held: Arc::default(),
@@ -529,6 +543,22 @@ fn a_slowly_refusing_store_ends_the_batch() {
     );
     assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing more to try");
     assert_eq!(r.puts.load(Ordering::SeqCst), 1);
+}
+
+/// Other datasets wait for the turn that this listing holds.
+#[test]
+fn a_listing_with_one_key_on_each_page_is_given_up() {
+    let s = Stack::new(true, true);
+    let v = s.open().unwrap();
+    put(&v, "a", &[1; 1000]);
+    v.drain_remote().unwrap();
+    let r = s.remote.as_ref().unwrap();
+    r.endless_list.store(true, Ordering::SeqCst);
+    let e = v.run_gc(&eager()).unwrap_err();
+    assert!(e.message().contains("too few objects"), "{e}");
+    assert_eq!(r.lists.load(Ordering::SeqCst), 4162);
+    r.endless_list.store(false, Ordering::SeqCst);
+    v.run_gc(&eager()).unwrap();
 }
 
 /// Local fragments of uploaded packs while the store cannot be listed or refuses uploads.

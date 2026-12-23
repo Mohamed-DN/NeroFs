@@ -2101,6 +2101,41 @@ fn an_offline_command_starts_nothing() {
     assert!(!lab.path("holder").exists());
 }
 
+/// The admin channel serves a dataset of either kind.
+#[test]
+fn the_nerofs_command_manages_an_encrypted_dataset() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let admin = [DISK, "[admin]\nsocket = \"@/admin.sock\"\n"].concat();
+    let config = lab.config("", &[OBJECT, SEALED, NO_GC].concat(), &admin);
+    let nerofs = |line: &str, needle: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_nerofs"))
+            .args(line.split_whitespace())
+            .arg("--socket")
+            .arg(lab.path("admin.sock"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        lab.check_output(&text);
+        assert!(out.status.success() && text.contains(needle), "{text}");
+    };
+    let mut tree = Tree::new();
+    let s = lab.start(&config);
+    nerofs("status", "Dataset tank");
+    nerofs("status", "works");
+    nerofs("quota on tank --yes", "Quotas are on");
+    nerofs("quota set tank --user 1234 --space 5GiB", "5.0 GiB");
+    small_work(&mut s.client(), &mut tree);
+    nerofs("quota check tank", "are correct");
+    s.term();
+    let s = lab.start(&config);
+    nerofs("quota show tank --user 1234", "5.0 GiB");
+    nerofs("quota check tank", "are correct");
+    verify(&mut s.client(), &tree);
+    s.term();
+}
+
 /// The metadata file is there before the id. Without an id only an empty one is that of a first start.
 #[test]
 fn a_dataset_without_an_id_starts_only_if_it_is_empty() {

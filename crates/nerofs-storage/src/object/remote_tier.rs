@@ -430,6 +430,11 @@ impl<P> Default for DrainBatch<P> {
 /// must not be able to keep a pass running, or its memory growing, for ever.
 const MAX_UNKNOWN_KEYS: usize = 1 << 20;
 
+/// Pages of one listing that may be nearly empty. After those, a page has to bring
+/// [`FEW_KEYS`] on average, or a store could make a pass ask a million times.
+const SHORT_PAGES: usize = 4096;
+const FEW_KEYS: usize = 64;
+
 /// Configuration for the remote tier attachment.
 #[derive(Debug, Clone, Copy)]
 pub struct RemoteTierConfig {
@@ -1179,8 +1184,8 @@ impl RemoteBridge {
         Ok(())
     }
 
-    /// Lists every object under `prefix`. Fails when the store does not advance or returns more
-    /// than [`MAX_UNKNOWN_KEYS`] keys above `known`.
+    /// Lists every object under `prefix`. Fails when the store does not advance, returns more than
+    /// [`MAX_UNKNOWN_KEYS`] keys above `known`, or spreads them over too many pages ([`SHORT_PAGES`]).
     fn for_each_object(
         &self,
         prefix: &str,
@@ -1190,6 +1195,7 @@ impl RemoteBridge {
         const PAGE: usize = 1024;
         let limit = known.saturating_add(MAX_UNKNOWN_KEYS);
         let mut total = 0usize;
+        let mut pages = 0usize;
         let mut after: Option<String> = None;
         loop {
             let page = match self.store.list_objects(prefix, after.as_deref(), PAGE) {
@@ -1209,6 +1215,13 @@ impl RemoteBridge {
                 return Err(Error::new(
                     ErrorKind::Io,
                     "the remote listing does not advance or has far more objects than expected",
+                ));
+            }
+            pages += 1;
+            if pages > SHORT_PAGES + total / FEW_KEYS {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    "the store returns too few objects with each page of its listing",
                 ));
             }
             page.into_iter().for_each(&mut each);

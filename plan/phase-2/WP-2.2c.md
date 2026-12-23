@@ -80,7 +80,7 @@ None is met until its evidence is linked here.
 - Metadata restored over newer data makes the newer packs look unused. Documented (`gc_interval_secs = 0` after a restore), not
   detected.
 - The support of the store for a conditional `PUT` is assumed, not tested at the start.
-- One pass over the listing of the store has a limit of entries, not of time: a store that answers slowly, but in
+- One pass over the listing of the store has a limit of entries and of requests, not of time: a store that answers slowly, but in
   time for each request, holds up the collection and the uploads of the datasets that share it.
 - A preserved row of a snapshot that cannot be read stops every collection of that dataset and holds back
   `remote-durable`, until no snapshot needs that row (`WP-2.5c` §8).
