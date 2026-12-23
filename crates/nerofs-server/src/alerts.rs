@@ -675,6 +675,8 @@ struct Dir {
     last: Option<Space>,
     /// How many answers were errors, and whether the last one was.
     errors: (u64, bool),
+    /// It has said something, whatever it was.
+    answered: bool,
 }
 
 impl Dir {
@@ -711,6 +713,7 @@ impl Dir {
         if let Some(answer) = answer {
             self.errors = (self.errors.0 + u64::from(answer.is_err()), answer.is_err());
             self.last = answer.ok().flatten();
+            self.answered = true;
         }
     }
 }
@@ -1010,7 +1013,7 @@ impl Watcher {
         now < SETTLE
             && (self.earlier.running.is_some()
                 || self.backups == Backups::NotYet
-                || dirs.any(|d| d.last.is_none() && d.errors.0 == 0))
+                || dirs.any(|d| !d.answered))
     }
 
     fn publish(&self, now: Duration, wall: i64) {
@@ -1134,6 +1137,7 @@ impl Alerts {
                                 question: Aside::new(),
                                 last: None,
                                 errors: (0, false),
+                                answered: false,
                             })
                             .into()
                     }),
@@ -1691,6 +1695,7 @@ mod tests {
             question: Aside::new(),
             last: None,
             errors: (0, false),
+            answered: false,
         });
         let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
         let found = (0..100).any(|n| {
@@ -1823,6 +1828,7 @@ mod tests {
             question: Aside::new(),
             last: None,
             errors: (0, false),
+            answered: false,
         };
         let (_owed, blocked) = channel::<()>();
         d.question.start(S(15), move || {
@@ -1845,6 +1851,7 @@ mod tests {
             question: Aside::new(),
             last: None,
             errors: (0, false),
+            answered: false,
         };
         while !matches!(d.answer(S(1)), SpaceAnswer::Known(s) if s.total > 0) {
             d.ask(S(1));

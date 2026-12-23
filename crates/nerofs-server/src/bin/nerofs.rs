@@ -950,8 +950,8 @@ fn neronet_text(state: &NeroNetAlerts, now: i64) -> String {
             ),
             (Some(p), _) => writeln!(
                 out,
-                "Alerts do not go to NeroNet. It could not be told: {}.\nIf it runs, it will say that this server \
-                 does not answer. Then turn the alerts on and off again.",
+                "Alerts do not go to NeroNet. It could not be told yet: {}.\nThe server keeps trying. Until \
+                 then NeroNet may say that this server does not answer.",
                 p.message
             ),
             (None, Some(_)) => writeln!(
@@ -987,6 +987,13 @@ fn neronet_text(state: &NeroNetAlerts, now: i64) -> String {
     };
     if let Some(socket) = &state.socket {
         let _ = writeln!(out, "Its socket: {socket}");
+    }
+    if let Some(old) = &state.leaving {
+        let _ = writeln!(
+            out,
+            "The node of before, at {old}, could not be told yet that no more alerts come. The server keeps \
+             trying. Until then it may say that this server does not answer."
+        );
     }
     let _ = writeln!(
         out,

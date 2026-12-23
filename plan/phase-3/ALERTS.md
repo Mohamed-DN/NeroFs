@@ -87,8 +87,9 @@ Message to NeroNet, agreed with that side (`docs/STORAGE_ALERTS.md` there): one 
 - Unknown fields are ignored, an unknown code is shown in general words. A list that is older than the last one is refused, until none was taken
   for 2 minutes. Within one run `at` never goes back, whatever the clock does.
 - `"ends": "off"` says that the owner turned it off or chose another node: the node forgets this server. `"ends": "stopped"` says that the server
-  stops in order, as for its nightly backup: the node keeps the problems and waits 2 hours instead of 5 minutes. A server that died says neither. Both
-  are sent once and wait 2 s at most. A list without the field cancels them.
+  stops in order, as for its nightly backup: the node keeps the problems and waits 2 hours instead of 5 minutes. A server that died says neither. `stopped` is
+  sent once and waits 2 s at most; `off` is repeated each minute until it is taken, also after a restart. Each has a newer `at` than any list
+  before it. A list without the field cancels them.
 - The first list after a start waits until every disk and the note of the backups was asked once, 60 s at most. Otherwise it would report as over
   what was only not looked at yet.
 - At most 256 problems, the urgent ones first. A refused list counts as silence there, so the ids and codes stay within its limits (a test checks that).

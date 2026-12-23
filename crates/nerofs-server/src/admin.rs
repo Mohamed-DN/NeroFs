@@ -1011,13 +1011,11 @@ fn neronet_answer(state: NeroNetState) -> nerofs_api::NeroNetAlerts {
             ),
             NotTaken::NobodyLooks => (
                 "nobody_looks",
-                "Look at the server's log for the reason: journalctl -u nerofs. A backup first, then a restart \
-                 of the server, makes it look again."
-                    .to_owned(),
+                "Run sudo nerofs status and do what it says there.".to_owned(),
             ),
             NotTaken::Unread(_) => (
                 "unread",
-                "Try again in a minute. If it stays so, choose again: sudo nerofs alerts neronet on, or off."
+                "The server reads it again every minute. If it stays so, choose again: sudo nerofs alerts neronet on, or off."
                     .to_owned(),
             ),
         };
@@ -1029,6 +1027,7 @@ fn neronet_answer(state: NeroNetState) -> nerofs_api::NeroNetAlerts {
     });
     nerofs_api::NeroNetAlerts {
         enabled: state.on,
+        leaving: state.leaving.map(|s| s.display().to_string()),
         socket: state.socket.map(|s| s.display().to_string()),
         server: state.server,
         datasets: state

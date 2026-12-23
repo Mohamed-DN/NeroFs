@@ -80,6 +80,9 @@ struct Setting {
     server: String,
     /// By the configured name of a dataset. One that is gone keeps its id, in case it comes back.
     subjects: BTreeMap<String, String>,
+    /// The socket of a node that still waits for lists, and is to be told that no more come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    leaving: Option<PathBuf>,
 }
 
 fn new_id() -> io::Result<String> {
@@ -96,10 +99,30 @@ impl Setting {
         let bytes = read_small(path, MAX_FILE_BYTES)?;
         let setting: Self = serde_json::from_slice(&bytes)?;
         let ids = setting.subjects.values().chain([&setting.server]);
-        if !ids.into_iter().all(|id| is_id(id)) || socket_problem(&setting.socket).is_some() {
+        let sockets = setting.leaving.iter().chain([&setting.socket]);
+        if !ids.into_iter().all(|id| is_id(id))
+            || sockets.into_iter().any(|s| socket_problem(s).is_some())
+        {
             return Err(io::Error::other("it does not hold a valid setting"));
         }
         Ok(setting)
+    }
+
+    /// The same choice, with another node or none. The one of before is to be told.
+    fn moved(self, on: bool, socket: Option<&Path>) -> Self {
+        let socket = socket.map_or_else(|| self.socket.clone(), Path::to_path_buf);
+        let left = self.on && !(on && socket == self.socket);
+        let leaving = if left {
+            Some(self.socket)
+        } else {
+            self.leaving.filter(|l| !(on && *l == socket))
+        };
+        Self {
+            on,
+            socket,
+            leaving,
+            ..self
+        }
     }
 
     /// Gives each of `datasets` an id. Returns whether one was missing.
@@ -200,6 +223,8 @@ pub struct NeroNetState {
     pub taken_at: Option<i64>,
     /// Why the last attempt failed. If it was turned off: why the node could not be told.
     pub problem: Option<NotTaken>,
+    /// The socket of a node that is still to be told that no more lists come. The server keeps trying.
+    pub leaving: Option<PathBuf>,
 }
 
 /// What is known of the setting.
@@ -248,21 +273,15 @@ impl Shared {
         *self.held() = held;
     }
 
-    /// At the start.
-    fn read_first(&self) {
-        let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Reads the file from the task. Returns why it could not.
+    fn read_now(&self) -> Option<String> {
+        let _one = self.one_change();
         self.read();
-        if let Held::Unread(Some(why)) = &*self.held() {
-            tracing::error!(
-                error = %why,
-                "cannot read whether alerts go to NeroNet, so they do not; turn it on again: sudo nerofs \
-                 alerts neronet on"
-            );
+        if let Held::Unread(why) = &*self.held() {
+            return why.clone();
         }
         // A dataset that is new since then.
-        let Some(mut setting) = self.setting() else {
-            return;
-        };
+        let mut setting = self.setting()?;
         let saved = setting
             .name_all(&self.datasets)
             .and_then(|new| match &self.file {
@@ -273,6 +292,29 @@ impl Shared {
             tracing::warn!(error = %e, "cannot save the ids for NeroNet; they change with a restart");
         }
         *self.held() = Held::Known(Some(setting));
+        None
+    }
+
+    fn one_change(&self) -> MutexGuard<'_, ()> {
+        self.changing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The node at `socket` knows that no more lists come. Does not wait for the disk, which may hang while
+    /// another node waits for that very alert.
+    fn left(self: &Arc<Self>, socket: &Path) {
+        if let Held::Known(Some(setting)) = &mut *self.held() {
+            setting.leaving.take_if(|l| l == socket);
+        }
+        let shared = Arc::clone(self);
+        // If it cannot be saved, the node is told once more after a restart, which harms nobody.
+        drop(tokio::task::spawn_blocking(move || {
+            let _one = shared.one_change();
+            if let (Some(file), Some(setting)) = (&shared.file, shared.setting())
+                && let Err(e) = store(file, &setting)
+            {
+                tracing::warn!(error = %e, "cannot save the setting of the alerts to NeroNet");
+            }
+        }));
     }
 
     /// Notes how it went, unless the owner has changed the setting meanwhile.
@@ -380,19 +422,17 @@ impl NeroNetAlerts {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
         }
         self.change(|old| {
-            let mut setting = match old {
+            let old = match old {
                 Some(old) => old,
                 None => Setting {
-                    on: true,
+                    on: false,
                     socket: DEFAULT_NERONET_SOCKET.into(),
                     server: new_id()?,
                     subjects: BTreeMap::new(),
+                    leaving: None,
                 },
             };
-            setting.on = true;
-            if let Some(socket) = socket {
-                socket.clone_into(&mut setting.socket);
-            }
+            let mut setting = old.moved(true, socket);
             setting.name_all(&self.0.datasets)?;
             Ok(Some(setting))
         })
@@ -404,7 +444,7 @@ impl NeroNetAlerts {
     ///
     /// `WouldBlock` while another change waits for the disk; errors of the disk. Then it is as before.
     pub fn turn_off(&self) -> io::Result<()> {
-        self.change(|old| Ok(old.map(|old| Setting { on: false, ..old })))
+        self.change(|old| Ok(old.map(|old| old.moved(false, None))))
     }
 
     fn change(
@@ -431,25 +471,43 @@ impl NeroNetAlerts {
         };
         shared.read();
         let held = shared.held().clone();
+        // What cannot be read must not turn it on again later. It is kept beside, for whoever looks.
+        let mut aside = None;
         let old = match (held, &shared.file) {
             (Held::Known(old), _) => old,
-            // What cannot be read must not turn it on again later. It is kept beside, for whoever looks.
             (Held::Unread(_), Some(file)) => {
-                std::fs::rename(file, file.with_extension("unreadable"))?;
+                let kept = file.with_extension("unreadable");
+                std::fs::rename(file, &kept)?;
+                aside = Some((kept, file));
                 None
             }
             (Held::Unread(_), None) => None,
         };
-        let new = f(old)?;
-        if let Some(setting) = &new {
-            let file = shared.file.as_deref().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "the server has no directory to remember the setting in",
-                )
-            })?;
-            store(file, setting)?;
-        }
+        let changed = f(old).and_then(|new| match (&new, &shared.file) {
+            (None, _) => Ok(new),
+            (Some(setting), Some(file)) => store(file, setting).map(|()| new),
+            (Some(_), None) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the server has no directory to remember the setting in",
+            )),
+        });
+        let new = match (changed, aside) {
+            (Err(e), Some((kept, file))) => {
+                let _ = std::fs::rename(kept, file);
+                return Err(e);
+            }
+            (changed, aside) => {
+                let new = changed?;
+                if let Some((kept, _)) = aside {
+                    tracing::warn!(
+                        kept = %kept.display(),
+                        "the old setting of the alerts to NeroNet cannot be read and was set aside; if they were \
+                         on, NeroNet will say that a server with the old id does not answer"
+                    );
+                }
+                new
+            }
+        };
         *shared.held() = Held::Known(new);
         shared.progress.send_modify(|p| {
             *p = Progress {
@@ -487,6 +545,7 @@ impl NeroNetAlerts {
                 .collect(),
             taken_at: progress.taken_at,
             problem: unread.or(progress.problem),
+            leaving: setting.and_then(|s| s.leaving),
         }
     }
 
@@ -504,7 +563,10 @@ fn store(file: &Path, setting: &Setting) -> io::Result<()> {
     // "Off" must still be off after a power cut.
     #[cfg(unix)]
     if let Some(dir) = file.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
+        // The new file is in its place already, so this is no reason to report a failure.
+        if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+            tracing::warn!(error = %e, "the setting of the alerts to NeroNet may not survive a power cut");
+        }
     }
     Ok(())
 }
@@ -629,13 +691,15 @@ struct Sent {
 #[derive(Default)]
 struct Delivery {
     last: Option<Sent>,
-    /// The node that expects lists, by the setting it got the last one with.
+    /// The setting with which this run began to send lists.
     told: Option<Setting>,
-    /// The latest `at` that was sent to it. The node refuses a list that is older than the one before, and the
-    /// wall clock may be set back.
+    /// The latest `at` that was sent. It never goes back: the node refuses a list that is older than the one
+    /// before, and the wall clock may be set back.
     newest: i64,
-    /// The last failure in the log, and when.
-    logged: Option<(std::mem::Discriminant<NotTaken>, Instant)>,
+    /// The last failure in the log: the round, what and when.
+    logged: Option<(u64, std::mem::Discriminant<NotTaken>, Instant)>,
+    /// The last goodbye that failed, by the round.
+    left: Option<(u64, Instant)>,
 }
 
 async fn run(shared: Arc<Shared>, timing: Timing, stopped: oneshot::Receiver<()>) {
@@ -645,9 +709,11 @@ async fn run(shared: Arc<Shared>, timing: Timing, stopped: oneshot::Receiver<()>
         _ = stopped => {}
     }
     // Without a list of its own, this run has nothing to say.
-    if let (Some(told), Some(_)) = (&delivery.told, &delivery.last) {
+    if let Some(told) = delivery.told.take() {
         let (alerts, _) = shared.open.look_at();
-        let result = delivery.goodbye(told, &alerts, Ends::Stopped, timing).await;
+        let result = delivery
+            .goodbye(&told, &told.socket, &alerts, Ends::Stopped, timing)
+            .await;
         if let Err(e) = result {
             tracing::info!(reason = %e, "NeroNet could not be told that this server stops");
         }
@@ -656,56 +722,85 @@ async fn run(shared: Arc<Shared>, timing: Timing, stopped: oneshot::Receiver<()>
 
 impl Delivery {
     async fn goodbye(
-        &self,
-        told: &Setting,
+        &mut self,
+        setting: &Setting,
+        socket: &Path,
         alerts: &[Alert],
         ends: Ends,
         timing: Timing,
     ) -> Result<(), NotTaken> {
-        // The clock may be all there is after a restart.
-        let at = self.newest.max(unix_time(SystemTime::now()));
-        let line = message(told, alerts, at, Some(ends))?;
-        send(&told.socket, &line, timing.goodbye).await
+        // Newer than a list that may still be on its way, which would cancel this.
+        self.newest = unix_time(SystemTime::now()).max(self.newest.saturating_add(1));
+        let line = message(setting, alerts, self.newest, Some(ends))?;
+        send(socket, &line, timing.goodbye).await
+    }
+
+    /// Tells the node that was left, and again until it takes it.
+    async fn leave(&mut self, shared: &Arc<Shared>, setting: &Setting, round: u64, timing: Timing) {
+        let Some(socket) = &setting.leaving else {
+            return;
+        };
+        let tried = self.left.filter(|(r, _)| *r == round);
+        if tried.is_some_and(|(_, when)| when.elapsed() < timing.every) {
+            return;
+        }
+        let result = self.goodbye(setting, socket, &[], Ends::Off, timing).await;
+        self.left = Some((round, Instant::now()));
+        match &result {
+            Ok(()) => shared.left(socket),
+            Err(e) if tried.is_none() => tracing::warn!(
+                error = %e,
+                "NeroNet could not be told that no more alerts come; trying again"
+            ),
+            Err(_) => {}
+        }
+        if !setting.on {
+            shared.note(round, Some(&result));
+        }
     }
 
     /// Never returns.
     async fn go_on(&mut self, shared: &Arc<Shared>, timing: Timing) {
         let mut changed = shared.progress.subscribe();
-        // The disk may hang; the server does not wait for it.
-        let reader = Arc::clone(shared);
-        let _ = tokio::task::spawn_blocking(move || reader.read_first()).await;
-        // An earlier run has sent lists.
-        self.told = shared.setting().filter(|s| s.on);
+        let mut read: Option<Instant> = None;
         let mut seen = (0, Instant::now());
         loop {
+            // The disk may hang; the server does not wait for it.
+            let unread = matches!(*shared.held(), Held::Unread(_));
+            if unread && read.is_none_or(|r| r.elapsed() >= timing.every) {
+                let reader = Arc::clone(shared);
+                let why = tokio::task::spawn_blocking(move || reader.read_now()).await;
+                if let (None, Ok(Some(why))) = (read, why) {
+                    tracing::error!(
+                        error = %why,
+                        "cannot read whether alerts go to NeroNet, so they do not; trying again. To choose \
+                         again: sudo nerofs alerts neronet on"
+                    );
+                }
+                read = Some(Instant::now());
+            }
             // A new setting is tried at once.
             let _ = tokio::time::timeout(timing.look, changed.changed()).await;
             let round = changed.borrow_and_update().round;
-            let setting = shared.setting().filter(|s| s.on);
+            let setting = shared.setting();
             let look = shared.open.look_at();
             if look.1 != seen.0 {
                 seen = (look.1, Instant::now());
             }
-            let socket = setting.as_ref().map(|s| &s.socket);
-            if let Some(told) = self.told.take_if(|t| Some(&t.socket) != socket) {
-                let result = self.goodbye(&told, &[], Ends::Off, timing).await;
-                self.newest = 0;
-                if let Err(e) = &result {
-                    tracing::warn!(error = %e, "NeroNet could not be told that no more alerts come");
-                }
-                if setting.is_none() {
-                    shared.note(round, Some(&result));
-                }
+            if let Some(setting) = &setting {
+                self.leave(shared, setting, round, timing).await;
             }
-            let Some(setting) = setting else {
+            let Some(setting) = setting.filter(|s| s.on) else {
                 shared.note(round, None);
-                self.last = None;
+                (self.last, self.told) = (None, None);
                 continue;
             };
             // Silence is right then: the node says that this server no longer answers.
             if seen.1.elapsed() > timing.stale {
-                shared.note(round, Some(&Err(NotTaken::NobodyLooks)));
-                self.last = None;
+                let nobody = Err(NotTaken::NobodyLooks);
+                shared.note(round, Some(&nobody));
+                self.log(round, &nobody, timing);
+                (self.last, self.told) = (None, None);
                 continue;
             }
             let (alerts, at) = look;
@@ -720,6 +815,8 @@ impl Delivery {
                 continue;
             }
             self.newest = at.max(self.newest);
+            // It may get the list without a word.
+            self.told = Some(setting.clone());
             // The owner does not wait for an attempt with the setting of before.
             let mut other = changed.clone();
             let result = match message(&setting, &alerts, self.newest, None) {
@@ -729,10 +826,6 @@ impl Delivery {
                 },
                 Err(e) => Some(Err(NotTaken::Failed(e.to_string()))),
             };
-            // It may have got the list without a word.
-            if matches!(result, None | Some(Ok(()) | Err(NotTaken::Slow))) {
-                self.told = Some(setting);
-            }
             let Some(result) = result else {
                 self.last = None;
                 continue;
@@ -759,14 +852,14 @@ impl Delivery {
             return;
         };
         let kind = std::mem::discriminant(e);
-        let first = !same_round || was_ok;
-        let other = self
-            .logged
-            .is_none_or(|(k, when)| k != kind && when.elapsed() >= timing.log_again);
+        let first = same_round && was_ok;
+        let other = self.logged.is_none_or(|(r, k, when)| {
+            r != round || (k != kind && when.elapsed() >= timing.log_again)
+        });
         if !first && !other {
             return;
         }
-        self.logged = Some((kind, Instant::now()));
+        self.logged = Some((round, kind, Instant::now()));
         if *e == NotTaken::NoNode {
             // It is not set up yet, or is starting.
             tracing::info!("no NeroNet node takes the alerts now; trying again");
@@ -980,9 +1073,28 @@ mod tests {
         assert_eq!(list["open"][0]["code"], "disk-low");
         nothing_comes(&new, FAST.every * 2).await;
 
+        // A node that is away when it is left is told later, even by the next run.
+        let (alerts, task) = start(dir.path(), &open, FAST);
+        let at = take(&new).await["at"].as_i64();
+        std::fs::rename(dir.path().join("new"), dir.path().join("away")).unwrap();
+        alerts.turn_on(Some(&dir.path().join("old"))).unwrap();
+        take(&old).await;
+        let state = until(&alerts, |s| s.taken_at.is_some()).await;
+        assert_eq!(state.leaving, Some(dir.path().join("new")));
+        drop(task);
+        std::fs::rename(dir.path().join("away"), dir.path().join("new")).unwrap();
+        let (alerts, task) = start(dir.path(), &open, FAST);
+        let list = take(&new).await;
+        assert_eq!(list["ends"], "off");
+        assert!(list["at"].as_i64() > at);
+        // And the next list, to whichever node, is not older.
+        assert!(take(&old).await["at"].as_i64() >= list["at"].as_i64());
+        until(&alerts, |s| s.leaving.is_none()).await;
+        drop(task);
+
         // A node that hangs does not hold up the stop.
         let (_alerts, task) = start(dir.path(), &open, FAST);
-        take(&new).await;
+        take(&old).await;
         let begin = Instant::now();
         task.stop().await;
         assert!(begin.elapsed() < Duration::from_secs(5));
@@ -1003,6 +1115,11 @@ mod tests {
         assert_eq!(alerts.state().subjects, state.subjects);
         alerts.turn_off().unwrap();
         assert_eq!(take(&node).await["ends"], "off");
+        // Until this is in the file, the next run would say it again.
+        let file = dir.path().join("state/alerts-neronet.json");
+        while std::fs::read_to_string(&file).unwrap().contains("leaving") {
+            tokio::time::sleep(FAST.look).await;
+        }
         drop(task);
 
         let (alerts, _task) = start(dir.path(), &open, FAST);
@@ -1012,7 +1129,6 @@ mod tests {
         alerts.turn_on(None).unwrap();
         assert_eq!(take(&node).await["server"], before["server"]);
         use std::os::unix::fs::PermissionsExt;
-        let file = dir.path().join("state/alerts-neronet.json");
         let mode = std::fs::metadata(file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
@@ -1117,7 +1233,9 @@ mod tests {
         rig.alerts.turn_on(None).unwrap();
         nothing_comes(&node, timing.stale * 2).await;
         rig.open.set(Vec::new(), 65);
-        assert_eq!(take(&node).await["at"], 65);
+        let list = take(&node).await;
+        assert!(list["at"].as_i64() > Some(65), "not older than the goodbye");
+        assert_eq!(list.get("ends"), None);
     }
 
     /// An attempt that began before the owner changed the setting says nothing about the new one.
@@ -1184,6 +1302,13 @@ mod tests {
                 _ => false,
             };
             assert_eq!(until(&alerts, unread).await.socket, None, "{bad}");
+            // Good again by itself: it is read again.
+            if bad.is_empty() {
+                let file = other.path().join("state/alerts-neronet.json");
+                std::fs::write(&file, &good).unwrap();
+                until(&alerts, |s| s.on).await;
+                continue;
+            }
             // "Off" is kept too: what could not be read does not turn it on again.
             alerts.turn_off().unwrap();
             assert_eq!(alerts.state().problem, None);
@@ -1218,6 +1343,7 @@ mod tests {
             socket: "/run/x".into(),
             server: new_id().unwrap(),
             subjects: BTreeMap::new(),
+            leaving: None,
         };
         assert!(setting.name_all(&names).unwrap());
         assert!(!setting.name_all(&names).unwrap());

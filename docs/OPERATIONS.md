@@ -376,7 +376,8 @@ sudo nerofs alerts neronet off
 - If NeroNet hears nothing for 5 minutes, it says that this server does not answer: the machine died, or the server did.
 - When the server is stopped in order, by you or by the nightly backup, it tells NeroNet, which then waits 2 hours. A backup that copies for
   longer raises that alert although all is well; it ends when the server is back.
-- `off` tells NeroNet too, so it does not wait for this server any more.
+  And if the server does not start again after it was stopped, you hear of it only after those 2 hours.
+- `off` tells NeroNet too, so it does not wait for this server any more. If NeroNet is not running then, the server tells it later.
 - The setting is kept in `/var/lib/nerofs/state/alerts-neronet.json` and survives restarts.
 
 For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,

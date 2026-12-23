@@ -228,6 +228,9 @@ pub struct NeroNetAlerts {
     /// `forbidden`, `slow`, `refused`, `failed`, `nobody_looks`, or `unread` if the setting is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<Problem>,
+    /// The socket of a node that is still to be told that no more lists come. The server keeps trying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaving: Option<String>,
 }
 
 /// A dataset and the id that stands for it in NeroNet.
