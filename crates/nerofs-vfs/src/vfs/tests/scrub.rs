@@ -2144,6 +2144,43 @@ fn erased_files_are_no_damage_of_a_snapshot() {
     }
 }
 
+/// Damaged and lost manifests of an erased domain go with its purge, and garbage collection goes on.
+#[test]
+fn a_purge_ends_the_damage_of_erased_files() {
+    for reopened in [false, true] {
+        let mut env = Env::new(true, false);
+        env.keys = Some(SimKeys::new(0x33));
+        let mut v = env.open().unwrap();
+        env.add(&v, "kept", 9000);
+        let dir = mkdir(&v, ROOT, b"secret");
+        let domain = v.set_directory_domain(&admin(), dir).unwrap();
+        let lost = put_file(&v, dir, b"lost", &[7; 9000]);
+        let damaged = put_file(&v, dir, b"damaged", &[8; 9000]);
+        flush(&v);
+        drop(v);
+        env.edit_rows(PREFIX_MANIFEST, |k, row| {
+            (k != manifest_key(lost, 0)).then_some(row)
+        });
+        env.damage_row(&manifest_key(damaged, 0));
+        v = env.open().unwrap();
+        assert_eq!(kind(v.run_gc(&eager())), ErrorKind::Corrupt);
+        let options = EraseOptions {
+            delay: Duration::ZERO,
+        };
+        let job = v.request_erase(&admin(), domain, options).unwrap();
+        if reopened {
+            v.seal_erase(job.id).unwrap().unwrap();
+            drop(v);
+            v = env.open().unwrap();
+        }
+        assert!(v.advance_erases().unwrap().failed.is_empty());
+        v.run_gc(&eager()).unwrap();
+        let report = env.scrub(&v, ScrubTarget::Manifests);
+        assert_eq!(report.outcome, ScrubOutcome::Clean, "reopened={reopened}");
+        env.check_files(&v, "after the purge");
+    }
+}
+
 /// A damaged catalog row of a pack that nothing needs, whose object is lost too, goes away.
 #[test]
 fn a_damaged_catalog_row_of_a_dead_pack_is_dropped() {

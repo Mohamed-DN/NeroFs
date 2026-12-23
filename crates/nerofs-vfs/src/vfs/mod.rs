@@ -52,15 +52,18 @@ mod ops;
 mod overlay;
 mod perm;
 mod profile;
+mod purge;
 mod quota;
 mod read;
 mod recovery;
 mod restore;
+mod schedule;
 pub mod scrub;
 mod snapshot;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
@@ -99,6 +102,7 @@ pub use nerofs_metadata::snapshot::{
 pub use profile::{CasefoldCollision, ProfilePreflightReport};
 pub use quota::{QuotaMismatch, QuotaStatus};
 pub use restore::{RestoreError, RestoreOptions, RestoreReport};
+pub use schedule::{MAX_SCHEDULED_SNAPSHOTS, ScheduleReport, SnapshotSchedule};
 pub use snapshot::{MAX_LIVE_SNAPSHOTS, SnapshotSpaceReport, SnapshotVerifyReport, SnapshotView};
 
 use crate::crypto::DatasetCrypto;
@@ -527,6 +531,10 @@ struct ApplierState {
     cleanup_unprotected: bool,
     /// With these snapshots every row that is left to clean up is too large for the room there is.
     cleanup_waits: Option<SnapshotSet>,
+    /// A purge of erased domains is under way: no row may move between snapshots (`WP-2.5d`).
+    purging: bool,
+    /// Files whose rows a purge removes; the data store forgets them once that is durable.
+    purged_files: BTreeSet<InodeId>,
 }
 
 /// Wake-up and stop signals of the applier thread.
@@ -578,6 +586,10 @@ struct Inner<E, D: JournalDir, S> {
     boot: u64,
     /// LSN of the last appended record.
     last_lsn: AtomicU64,
+    /// LSN of the last record that a new snapshot would show; after an open the last one of all.
+    last_change: AtomicU64,
+    /// One run of a snapshot schedule at a time. Taken before every other lock.
+    schedule_lock: Mutex<()>,
     failures: Failures,
     applier: Mutex<ApplierState>,
     /// Serializes concurrent `Vfs::drain_remote` and `Vfs::run_gc` calls so `W` advances

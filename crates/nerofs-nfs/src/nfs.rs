@@ -312,6 +312,12 @@ impl NfsProgram {
             }
             Err(HandleRejection::Stale(_)) => return fail_body(procedure, stat::STALE),
             Err(HandleRejection::Port) => return fail_body(procedure, stat::PERM),
+            Err(HandleRejection::NotOpen { genuine }) => {
+                if genuine {
+                    ctx.conn.authenticate();
+                }
+                return fail_body(procedure, stat::JUKEBOX);
+            }
         };
         // A handle only this server could have issued: the peer is a real client (R-MB2-27).
         ctx.conn.authenticate();
@@ -814,6 +820,7 @@ impl NfsProgram {
             }
             Err(HandleRejection::Stale(_)) => return Err(stat::STALE),
             Err(HandleRejection::Port) => return Err(stat::PERM),
+            Err(HandleRejection::NotOpen { .. }) => return Err(stat::JUKEBOX),
         };
         // Another dataset or another export: the two names cannot be one atomic change, and an
         // export is its own namespace with its own policy. Decided before any VFS call.

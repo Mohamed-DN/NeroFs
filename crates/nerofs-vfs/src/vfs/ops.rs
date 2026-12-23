@@ -442,6 +442,90 @@ fn rebuild<S: DataStore>(
     }
 }
 
+/// Whether `record` leaves everything as it was that a snapshot shows.
+const fn is_upkeep(record: &Record) -> bool {
+    matches!(
+        record,
+        Record::Alloc { .. }
+            | Record::RemoteCommit(_)
+            | Record::RemoteGc(_)
+            | Record::SnapshotCreate(_)
+            | Record::SnapshotDelete(_)
+            | Record::SnapshotSeal(_)
+    )
+}
+
+/// Whether the block `[start, start + block)` of `id` holds no data on the host yet when the next
+/// record is applied: a hole, or past the end of the file.
+fn is_new_block<S: DataStore>(
+    data: &S,
+    pending: Option<&VecDeque<(Lsn, Arc<Record>)>>,
+    id: InodeId,
+    start: u64,
+    block: u64,
+) -> Result<bool> {
+    let stop = start.saturating_add(block);
+    // The newest operation that decides wins, so the search starts there.
+    for (_, r) in pending.into_iter().flatten().rev() {
+        for op in data_ops(r).into_iter().rev().filter(|op| op.id() == id) {
+            match op {
+                DataOp::Create(..) | DataOp::Remove(_) => return Ok(true),
+                DataOp::Truncate(_, size) if size <= start => return Ok(true),
+                DataOp::Write(_, at, bytes)
+                    if at < stop && at.saturating_add(bytes.len() as u64) > start =>
+                {
+                    return Ok(false);
+                }
+                // A punch writes zeros: whole blocks, or into a block that has data. Either way the
+                // block is what it was, or replay restores all of it.
+                DataOp::Truncate(..) | DataOp::Write(..) | DataOp::PunchHole(..) => {}
+            }
+        }
+    }
+    Ok(!data.has_data(id, start, block)?)
+}
+
+/// What a write logs, as offset and bytes: `data` at `off`, padded with the visible bytes around it
+/// to whole blocks where it touches a block that holds no data yet (see `data_native`). If the
+/// write to the host fails, such a block can hold anything, and only the journal can say what the
+/// bytes around `data` were. Bytes past the end of the file (`size` before the write) are left out:
+/// replay knows them to be zero.
+fn pad_to_blocks<S: DataStore>(
+    store: &S,
+    pending: Option<&VecDeque<(Lsn, Arc<Record>)>>,
+    id: InodeId,
+    size: u64,
+    off: u64,
+    data: &[u8],
+) -> Result<(u64, Vec<u8>)> {
+    let Some(block) = store.exposed_block() else {
+        return Ok((off, data.to_vec()));
+    };
+    let len = |from: u64, to: u64| usize::try_from(to.saturating_sub(from)).unwrap_or(0);
+    let visible = |from: u64, to: u64| -> Result<Vec<u8>> {
+        let mut bytes = match len(from, to.min(size)) {
+            0 => Vec::new(),
+            n => rebuild(store, pending, id, from, n)?,
+        };
+        bytes.resize(len(from, to), 0);
+        Ok(bytes)
+    };
+    let end = off.saturating_add(data.len() as u64);
+    let (first, last) = (off - off % block, end - end % block);
+    let (mut from, mut to) = (off, end);
+    if first < off && is_new_block(store, pending, id, first, block)? {
+        from = first;
+    }
+    if last < end && end < size && is_new_block(store, pending, id, last, block)? {
+        to = last.saturating_add(block).min(size);
+    }
+    let mut bytes = visible(from, off)?;
+    bytes.reserve_exact(data.len() + len(end, to));
+    bytes.extend_from_slice(data);
+    bytes.append(&mut visible(end, to)?);
+    Ok((from, bytes))
+}
+
 impl<E, D, S> Vfs<E, D, S>
 where
     E: MetadataEngine + 'static,
@@ -609,6 +693,9 @@ where
             }
         };
         self.inner.last_lsn.store(lsn.get(), Ordering::SeqCst);
+        if !is_upkeep(&record) {
+            self.inner.last_change.store(lsn.get(), Ordering::SeqCst);
+        }
         let pending = Pending {
             lsn,
             record: Arc::new(record),
@@ -1251,6 +1338,11 @@ where
                         ProtocolKind::NfsV3,
                     )
                     .map_err(|c| map_state_conflict(&c))?;
+                let (padded_offset, padded) = {
+                    let ov = self.overlay_read()?;
+                    let pending = ov.data_of(ino);
+                    pad_to_blocks(&*self.inner.data, pending, ino, inode.size, offset, data)?
+                };
                 let now = self.inner.clock.now();
                 let mut image = inode;
                 image.size = image.size.max(end);
@@ -1264,11 +1356,11 @@ where
                     &lock,
                     Record::Write(Write {
                         id: ino,
-                        offset,
+                        offset: padded_offset,
                         inode: image,
-                        // PERF (1.7): the payload is copied into the record and then encoded, two
+                        // PERF (1.7): the payload was copied for the record and is then encoded, two
                         // copies of up to 8 MiB per write (R-1.5-3 cost, measured in 1.7).
-                        data: data.to_vec(),
+                        data: padded,
                     }),
                 )?;
             }

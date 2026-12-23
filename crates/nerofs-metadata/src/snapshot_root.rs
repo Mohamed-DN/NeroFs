@@ -256,14 +256,12 @@ where
     let mut inodes = RowCursor::new(inode_prefix);
     let mut others = other_prefixes.map(RowCursor::new);
     let mut states: BTreeMap<DomainId, DomainState> = BTreeMap::new();
-    let mut inode_count = 0u64;
     let mut row_count = 0u64;
 
     while let Some(inode) = inodes.next(view)? {
         // Stricter than the cursor: exactly 9 bytes, so an id has one `I` row.
         let ino = parse_inode_key(&inode.key)?;
         let domain = domain_of(ino, &inode.value)?;
-        increment(&mut inode_count)?;
         increment(&mut row_count)?;
         let mut leaf = UnkeyedHasher::new();
         leaf.update(LEAF_LABEL);
@@ -290,6 +288,27 @@ where
         .into_iter()
         .map(|(id, state)| (id, state.finish()))
         .collect();
+    Ok(ComputedRoot {
+        root: root_of_domains(input, row_count, &domains)?,
+        domains,
+    })
+}
+
+/// The root of a snapshot from the roots of its domains and its number of rows, the only number that
+/// they do not give.
+///
+/// # Errors
+///
+/// [`ErrorKind::Corrupt`] if a counter overflows.
+pub fn root_of_domains(
+    input: &SnapshotRootInput,
+    row_count: u64,
+    domains: &BTreeMap<DomainId, SnapshotDomainRoot>,
+) -> Result<SnapshotRoot> {
+    let inode_count = domains
+        .values()
+        .try_fold(0u64, |sum, domain| sum.checked_add(domain.inode_count))
+        .ok_or_else(|| corrupt("snapshot root counter overflows"))?;
     let domain_count = u32::try_from(domains.len())
         .map_err(|_| corrupt("snapshot holds too many erase domains"))?;
     let mut hasher = UnkeyedHasher::new();
@@ -300,18 +319,15 @@ where
     hasher.update(&inode_count.to_be_bytes());
     hasher.update(&row_count.to_be_bytes());
     hasher.update(&domain_count.to_be_bytes());
-    for (id, domain) in &domains {
+    for (id, domain) in domains {
         hasher.update(&id.to_bytes());
         hasher.update(&domain.subroot);
     }
-    Ok(ComputedRoot {
-        root: SnapshotRoot {
-            root: hasher.finalize(),
-            inode_count,
-            row_count,
-            domain_count,
-        },
-        domains,
+    Ok(SnapshotRoot {
+        root: hasher.finalize(),
+        inode_count,
+        row_count,
+        domain_count,
     })
 }
 

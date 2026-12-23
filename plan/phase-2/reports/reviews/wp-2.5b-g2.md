@@ -5,7 +5,8 @@
 - Method: code reading, adversarial tests, switched-off parts of the fixes, and random campaigns on simulated
   backends in a cloud container. No lab run, real disk or real S3 store.
 - Verdict: round 1 changes required; round 2 **approved with minors**. Round 3, on the
-  merges with the quotas and erase step 7 (`f6ca632`): **approved**, one minor point, fixed.
+  merges with the quotas and erase step 7 (`f6ca632`): **approved**, one minor point, fixed. Round 5, on the
+  merge with the snapshots (`d279bbe`): changes required, all fixed in `ac78b13`.
 
 | ID | Severity | Finding | Resolution |
 |---|---|---|---|
@@ -28,15 +29,35 @@
 - 108 restarts across an erase and its key roll, half of them with the newest metadata commit lost: right each time.
 - The rolls used the simulated key store.
 
+## Round 5, after the merge with the snapshots
+
+| ID | Severity | Finding | Resolution |
+|---|---|---|---|
+| R5-I1 | Important | The manifests that snapshots preserved could use up a whole step of the manifest pass. It then ended as clean without looking for files that had lost their manifest | The step goes on with those files. `a_lost_manifest_is_found_behind_those_of_a_snapshot` |
+| R5-M1 | Minor | With little room, the cleanup of a deleted snapshot was not protected against an engine that falls back to its older commit | Every cleanup is protected before anything relies on it |
+| R5-M2 | Minor | `verify_snapshot` reported files of an erased domain as damaged once their chunks were gone | Sealed domains are left out. `erased_files_are_no_damage_of_a_snapshot` |
+| R5-M3 | Minor | The scrub does not find a preserved manifest that is gone completely | Documented below: `verify_snapshot` finds it |
+| R5-M4 | Minor | No test fails without the applier lock that repair holds while it collects references | Hardening, kept |
+| R5-5 | Minor | A damaged catalog row stayed for ever if nothing in its pack was live and the object was lost too | The row goes. `a_damaged_catalog_row_of_a_dead_pack_is_dropped` |
+
+The merge with the purge (WP-2.5d) needed three more changes, made by the author:
+
+- A purge removes the manifest of a file before its inode row. A crash in between looked like a lost manifest
+  and stopped garbage collection. Files of sealed domains no longer count (`erase_crash_matrix`).
+- The rows removed by a purge are protected against a fallback of the engine before the purge is recorded.
+- A purge also ends the damage of the files it removes, which was open
+  before (M-1; `a_purge_ends_the_damage_of_erased_files`).
+
 ## Still open
 
 None loses acknowledged data or serves wrong bytes.
 
 | ID | Severity | Point | Owner |
 |---|---|---|---|
-| M-1 | Minor | A lost manifest inside a sealed domain stops GC and drain, and the file cannot be removed by a client | Purge (WP-2.5d) |
 | R2-1 | Minor | GC compaction still moves chunks of erased domains to new packs. They are unreadable without the key. GC must not drop them by itself; the purge must, holding `drain_lock` | Purge (WP-2.5d) |
 | R2-3 | Minor | Changes that were given up are only in the log | Server wiring of scrub |
 | M-4 | Minor | Every damaged pack builds the live set of the dataset, and packs that cannot be repaired do not count for the limit of rule 7 | Before scrub is scheduled |
 | R3-2 | Minor | Scrub rows are not part of the admission of space. With thousands of findings on a very small, full disk a checkpoint could run out of space and stop the dataset. Estimated, not tested | Before scrub is scheduled |
+| R5-M3 | Minor | A preserved manifest that is gone completely is found by `verify_snapshot`, not by the scrub | Before scrub is scheduled |
+| R5-6 | Minor | When the newest commit of the metadata file is lost, redb sometimes refuses the file instead of going back to the older one. Nothing is served wrongly; the dataset needs its backup | Known limit of the engine |
 | M-5 | Minor | `object_model_crash_sweep` can miss its own coverage target with an unlucky seed | Tests |

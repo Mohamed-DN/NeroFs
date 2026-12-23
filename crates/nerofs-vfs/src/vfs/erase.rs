@@ -38,6 +38,7 @@ use super::overlay::{
     get_erase_jobs, get_inode, has_entries, has_xattrs,
 };
 use super::recovery::log_at_open;
+use super::snapshot::require_no_hold;
 use super::{FailureCause, Vfs, poisoned};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
@@ -627,7 +628,8 @@ where
     /// # Errors
     ///
     /// `Unsupported` as for [`Self::set_directory_domain`]; `ReadOnly`; `NotFound` for an unknown
-    /// domain; `NotPermitted` if it is being erased already, or a domain around it or inside it is;
+    /// domain; `NotPermitted` if it is being erased already, or a domain around it or inside it is, or
+    /// while a snapshot has a hold;
     /// `InvalidArgument` for a delay that overflows the clock.
     pub fn request_erase(
         &self,
@@ -643,6 +645,7 @@ where
             let id = self.next_lsn(&lock);
             let crypto = self.inner.crypto.as_deref();
             let step = self.with_view(|v| {
+                require_no_hold(v, crypto)?;
                 let table = get_domains(v, crypto)?;
                 let state_of = |id: &DomainId| {
                     let at = table.binary_search_by_key(id, |(id, _)| *id).ok()?;
@@ -800,6 +803,7 @@ where
         }
         // Last, so that one roll serves all of them.
         self.destroy_old_keys(&mut jobs, retry, &mut progress)?;
+        self.purge_erased(&mut jobs, &mut progress)?;
         let moved = jobs.into_iter().zip(&before);
         progress.moved = moved.filter(|(a, b)| a != *b).map(|(a, _)| a).collect();
         for job in &progress.moved {
@@ -809,7 +813,7 @@ where
     }
 
     /// Deletes the keys of the sealed `job` from the key store and from memory.
-    fn delete_keys(&self, job: &EraseJob) -> Result<EraseJob> {
+    pub(super) fn delete_keys(&self, job: &EraseJob) -> Result<EraseJob> {
         let (crypto, store) = self.domain_keys()?;
         // Recovery decodes every record after the last checkpoint. None of these may need the keys.
         if self.replay_floor()? < job.seal_lsn {
@@ -870,6 +874,8 @@ where
                 let Some(requested) = requested else {
                     return Ok(None);
                 };
+                // One may have been set since the request.
+                require_no_hold(v, Some(crypto))?;
                 let domains = nested_domains(&get_domains(v, Some(crypto))?, requested.root);
                 let job = requested.seal(seal_lsn, self.now_ns(), domains)?;
                 let rows = rows_after(v, &job, Some(crypto))?;

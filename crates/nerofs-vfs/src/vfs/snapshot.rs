@@ -22,20 +22,24 @@ use nerofs_metadata::cow::{CowTxn, SnapRead, SnapshotSet, StepLimit, for_each_pr
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::manifest::{for_each_manifest, for_each_preserved_manifest, read_manifest};
 use nerofs_metadata::schema::{
-    DomainRecord, DomainState, FileType, InodeRecord, PREFIX_DOMAIN, PREFIX_INODE, XattrNamespace,
-    inode_key, manifest_key, snapshot_key,
+    DomainState, FileType, InodeRecord, PREFIX_INODE, XattrNamespace, inode_key, manifest_key,
+    snapshot_key,
 };
 use nerofs_metadata::snapshot::{
-    HoldMode, PROTECTED_PREFIXES, SnapshotGlobal, SnapshotOrigin, SnapshotRecord, SnapshotState,
-    protected_inode, snapshot_domain_key, snapshot_domain_range, snapshot_global_key,
-    validate_snapshot_name,
+    HoldMode, PROTECTED_PREFIXES, SnapshotDomainRoot, SnapshotGlobal, SnapshotKey, SnapshotOrigin,
+    SnapshotRecord, SnapshotRoot, SnapshotState, parse_any_snapshot_key, protected_inode,
+    snapshot_domain_range, snapshot_global_key, validate_snapshot_name,
 };
-use nerofs_metadata::snapshot_root::{ComputedRoot, SnapshotRootInput, compute_snapshot_root};
+use nerofs_metadata::snapshot_root::{
+    ComputedRoot, SnapshotRootInput, compute_snapshot_root, root_of_domains,
+};
 
 use super::admit::METADATA_PAGES;
 use super::ext::resolve_xattr_target;
 use super::ops::{check_data_file, corrupt, stale};
-use super::overlay::{as_ref, get_acl, get_inode_row, live_inode, open_value};
+use super::overlay::{
+    as_ref, get_acl, get_domains, get_inode_row, is_erased, live_inode, open_value,
+};
 use super::read::Reader;
 use super::{ApplierState, Attr, DirPage, FailureCause, Inner, Vfs, perm};
 use crate::crypto::DatasetCrypto;
@@ -111,25 +115,28 @@ pub(super) fn live_snapshot<R: ReadTxn>(
     }
 }
 
-/// Refuses while an erase domain is being erased: its rows cannot be preserved or put back
-/// consistently before WP-2.5d defines how.
-pub(super) fn require_active_domains<R: ReadTxn>(
-    r: &R,
-    crypto: Option<&DatasetCrypto>,
-) -> Result<()> {
-    let rows = r.range(
-        Bound::Included(&[PREFIX_DOMAIN][..]),
-        Bound::Excluded(&[PREFIX_DOMAIN + 1][..]),
-        usize::MAX,
-    )?;
-    for (key, raw) in rows {
-        let rec = DomainRecord::decode(&open_value(crypto, &key, raw)?)?;
-        if rec.state != DomainState::Active {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "snapshots are not available while a domain is being erased",
-            ));
-        }
+/// Refuses a new snapshot between the seal of a domain and the deletion of its keys, when it is neither
+/// there nor gone.
+fn require_no_sealed_domain<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<()> {
+    let mut table = get_domains(r, crypto)?.into_iter();
+    if table.any(|(_, row)| row.state == DomainState::Sealed) {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "no snapshot can be taken while a domain is being erased",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses while a snapshot has a hold: an erase would take content out of it (`WP-2.5d` §5.3). Lifting
+/// one comes with the hold itself, so there is no exception for any role yet.
+pub(super) fn require_no_hold<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<()> {
+    let held = |s: &SnapshotRecord| s.hold_mode != HoldMode::None;
+    if load_snapshot_records(r, crypto)?.iter().any(held) {
+        return Err(Error::new(
+            ErrorKind::NotPermitted,
+            "a snapshot has a hold; nothing can be erased while it lasts",
+        ));
     }
     Ok(())
 }
@@ -168,7 +175,7 @@ where
     D: JournalDir,
     S: DataStore,
 {
-    if st.cleanup_waits.as_ref() == Some(&st.snapshots) {
+    if st.purging || st.cleanup_waits.as_ref() == Some(&st.snapshots) {
         return Ok(false);
     }
     let deleted: Vec<u64> = st
@@ -264,28 +271,70 @@ fn domain_of(crypto: Option<&DatasetCrypto>, ino: InodeId, raw: &[u8]) -> Result
     Ok(InodeRecord::decode(&plain)?.domain_id)
 }
 
+const fn root_input(rec: &SnapshotRecord) -> SnapshotRootInput {
+    SnapshotRootInput {
+        snapshot_id: rec.snapshot_id,
+        alloc_next: rec.alloc_next,
+        profile: rec.profile,
+    }
+}
+
 fn root_of<R: ReadTxn>(
     view: &R,
     rec: &SnapshotRecord,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<ComputedRoot> {
-    let input = SnapshotRootInput {
-        snapshot_id: rec.snapshot_id,
-        alloc_next: rec.alloc_next,
-        profile: rec.profile,
+    compute_snapshot_root(view, &root_input(rec), |ino, raw| {
+        domain_of(crypto, ino, raw)
+    })
+}
+
+/// Whether the snapshot `rec` is still what `sealed` and the stored roots of its domains say.
+///
+/// The rows of an erased domain are gone or about to go, so nothing can be said about them: its stored
+/// root stands for them. The root over all domains still has to come out right with it.
+fn matches_seal<R: ReadTxn>(
+    r: &R,
+    rec: &SnapshotRecord,
+    sealed: SnapshotRoot,
+    computed: &ComputedRoot,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<bool> {
+    let (start, end) = snapshot_domain_range(rec.snapshot_id);
+    let mut stored = BTreeMap::new();
+    for (key, raw) in r.range(as_ref(&start), as_ref(&end), usize::MAX)? {
+        let SnapshotKey::Domain(_, domain) = parse_any_snapshot_key(&key)? else {
+            return Err(corrupt("snapshot domain row under another key"));
+        };
+        let root = SnapshotDomainRoot::decode(&open_value(crypto, &key, raw)?)?;
+        stored.insert(domain, root);
+    }
+    let mut domains = computed.domains.clone();
+    let mut erased = false;
+    for (domain, root) in &stored {
+        if is_erased(crypto, *domain)? {
+            domains.insert(*domain, *root);
+            erased = true;
+        }
+    }
+    let root = if erased {
+        root_of_domains(&root_input(rec), sealed.row_count, &domains)?
+    } else {
+        computed.root
     };
-    compute_snapshot_root(view, &input, |ino, raw| domain_of(crypto, ino, raw))
+    Ok(root == sealed && domains == stored)
 }
 
 /// Result of [`Vfs::verify_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotVerifyReport {
     /// The recomputed root equals the sealed one, subtree roots included; `None` if the snapshot
-    /// was never sealed.
+    /// was never sealed. For an erased domain, whose rows are gone, its stored root is taken.
     pub root_matches: Option<bool>,
     /// The root of the rows as they are now.
     pub computed: nerofs_metadata::snapshot::SnapshotRoot,
-    /// Files with a missing chunk, or with `deep` also with a damaged one, ascending.
+    /// Files with a missing chunk, or with `deep` also with a damaged one, ascending. Files of an
+    /// erased domain are left out: nobody can read them anyway.
     pub damaged_files: Vec<InodeId>,
 }
 
@@ -413,7 +462,7 @@ where
         let crypto = self.inner.crypto.as_deref();
         let created = {
             let r = self.inner.engine.read()?;
-            require_active_domains(&r, crypto)?;
+            require_no_sealed_domain(&r, crypto)?;
             let live: Vec<_> = load_snapshot_records(&r, crypto)?
                 .into_iter()
                 .filter(|s| s.state == SnapshotState::Live)
@@ -564,41 +613,23 @@ where
         let set = load_snapshot_set(&r, crypto)?;
         let view = SnapRead::new(&r, &set, id)?;
         let computed = root_of(&view, &rec, crypto)?;
-        let root_matches = match rec.sealed {
-            None => None,
-            Some(sealed) => {
-                let (start, end) = snapshot_domain_range(id);
-                let mut stored = r
-                    .range(as_ref(&start), as_ref(&end), usize::MAX)?
-                    .into_iter();
-                let mut same = sealed == computed.root;
-                for (domain, root) in &computed.domains {
-                    let key = snapshot_domain_key(id, *domain);
-                    same &= match stored.next() {
-                        Some((k, raw)) if k == key => {
-                            open_value(crypto, &key, raw)? == root.encode()
-                        }
-                        _ => false,
-                    };
-                }
-                Some(same && stored.next().is_none())
-            }
-        };
+        let root_matches = rec
+            .sealed
+            .map(|sealed| matches_seal(&r, &rec, sealed, &computed, crypto))
+            .transpose()?;
         let chunks = ChunkIndex::new(data)?;
         let mut damaged_files = Vec::new();
-        let is_sealed = |ino| match (crypto, get_inode_row(&view, ino, crypto)?) {
-            (Some(c), Some(inode)) => c.is_domain_sealed(inode.domain_id),
+        // Repair, GC and a purge drop chunks that nobody can read any more.
+        let is_unreadable = |d: Option<DomainId>| match (crypto, d) {
+            (Some(c), Some(d)) => c.is_domain_sealed(d),
             _ => Ok(false),
         };
         for_each_manifest(&view, |ino, manifest| {
-            let reads_back = || -> Result<bool> {
-                let inode = get_inode_row(&view, ino, crypto)?;
-                self.file_reads_back(ino, manifest, inode.map(|i| i.domain_id))
-            };
-            if is_sealed(ino)? {
-                // Repair and GC drop chunks that nobody can read any more.
+            let domain = get_inode_row(&view, ino, crypto)?.map(|i| i.domain_id);
+            if is_unreadable(domain)? {
                 return Ok(());
             }
+            let reads_back = || self.file_reads_back(ino, manifest, domain);
             if !chunks.has_all(&data.manifest_chunk_addresses(ino, manifest)?)
                 || (deep && !reads_back()?)
             {
@@ -611,6 +642,7 @@ where
             let inode = InodeRecord::decode(&open_value(crypto, key, raw.to_vec())?)?;
             if let Some(ino) = protected_inode(key).and_then(InodeId::new)
                 && needs_manifest(&inode)
+                && !is_unreadable(Some(inode.domain_id))?
                 && view.get(&manifest_key(ino, 0))?.is_none()
             {
                 damaged_files.push(ino);

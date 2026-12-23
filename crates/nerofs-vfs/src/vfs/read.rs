@@ -20,7 +20,8 @@ use super::ext::{
 };
 use super::ops::{corrupt, dir_inode, dir_verifier, named_inode, stale};
 use super::overlay::{
-    as_ref, decode_cookie_entry, get_acl, get_inode_row, live_inode, resolve_dirent,
+    as_ref, decode_cookie_entry, get_acl, get_domain_root, get_inode_row, live_inode,
+    resolve_dirent, sealed_domains,
 };
 use super::{Attr, DirEntry, DirPage, MAX_READDIR, perm};
 use crate::crypto::DatasetCrypto;
@@ -52,7 +53,15 @@ impl Reader<'_> {
         };
         match get_inode_row(r, child, Some(crypto))? {
             Some(inode) => crypto.is_domain_sealed(inode.domain_id),
-            None => Ok(false),
+            // A purge has removed the inode of an erased root. Any other one is missing by damage.
+            None => {
+                for domain in sealed_domains(r, Some(crypto))? {
+                    if get_domain_root(r, domain, Some(crypto))? == Some(child) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
         }
     }
 

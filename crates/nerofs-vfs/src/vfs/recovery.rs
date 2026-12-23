@@ -633,18 +633,54 @@ fn replay_data<E: MetadataEngine, S: DataStore + ?Sized>(
             return Ok(());
         }
     }
-    apply_data(data, r, mode)
+    apply_data(data, r, mode)?;
+    // The size after the record is known, so whatever the host has behind it is wrong: it comes from
+    // a later record, or from a write that failed (see `data_native`). Cutting it is safe because
+    // every later record is replayed too. A crash in here only leaves more behind the end, for the
+    // next replay.
+    if data.exposed_block().is_some() {
+        for (id, size) in ends_of(r) {
+            data.settle_end(id, size)?;
+        }
+    }
+    Ok(())
+}
+
+/// The files that end where `r` changed them, with their size.
+fn ends_of(r: &Record) -> Vec<(InodeId, u64)> {
+    let written_to_end = |size: u64| {
+        move |op: DataOp<'_>| match op {
+            DataOp::Write(id, off, bytes) if off.saturating_add(bytes.len() as u64) == size => {
+                Some((id, size))
+            }
+            DataOp::Truncate(id, size) => Some((id, size)),
+            _ => None,
+        }
+    };
+    let size = match r.inner() {
+        Record::Write(w) => w.inode.size,
+        _ => 0,
+    };
+    data_ops(r)
+        .into_iter()
+        .filter_map(written_to_end(size))
+        .collect()
 }
 
 /// Whether the engine has `ino` as a regular file, which needs a manifest in a data store that keeps
-/// them. A row that does not decode is the damage of that row, and does not count here.
+/// them. A row that does not decode is the damage of that row, and does not count here. Nor does a
+/// file of a sealed domain: nobody can read it, and a purge takes its manifest before its inode row.
 pub(super) fn needs_manifest<R: ReadTxn>(
     r: &R,
     ino: InodeId,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<bool> {
     match get_inode_row(r, ino, crypto) {
-        Ok(row) => Ok(row.is_some_and(|i| i.file_type == FileType::Regular)),
+        Ok(Some(row)) if row.file_type == FileType::Regular => match crypto {
+            Some(c) => Ok(!c.is_domain_sealed(row.domain_id)?),
+            None => Ok(true),
+        },
+        Ok(_) => Ok(false),
         Err(e) if e.kind() == ErrorKind::Corrupt => Ok(false),
         Err(e) => Err(e),
     }
@@ -1400,6 +1436,8 @@ where
             overlay: RwLock::new(Overlay::default()),
             pending_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
+            last_change: AtomicU64::new(last.get()),
+            schedule_lock: Mutex::new(()),
             failures: Failures::default(),
             applier: Mutex::new(ApplierState {
                 applied: last,
@@ -1411,6 +1449,8 @@ where
                 snapshots,
                 cleanup_unprotected: false,
                 cleanup_waits: None,
+                purging: false,
+                purged_files: BTreeSet::new(),
             }),
             drain_lock: Mutex::new(()),
             erase_lock: Mutex::default(),
@@ -1580,6 +1620,8 @@ where
             overlay: RwLock::new(overlay),
             pending_bytes: AtomicU64::new(pending),
             last_lsn: AtomicU64::new(last.get()),
+            last_change: AtomicU64::new(last.get()),
+            schedule_lock: Mutex::new(()),
             failures,
             applier: Mutex::new(ApplierState {
                 applied: start.applied,
@@ -1591,6 +1633,8 @@ where
                 snapshots,
                 cleanup_unprotected: false,
                 cleanup_waits: None,
+                purging: false,
+                purged_files: BTreeSet::new(),
             }),
             drain_lock: Mutex::new(()),
             erase_lock: Mutex::default(),
@@ -1607,6 +1651,7 @@ where
         };
         let vfs = Self::start(inner)?;
         vfs.inner.last_lsn.store(last.get(), Ordering::SeqCst);
+        vfs.inner.last_change.store(last.get(), Ordering::SeqCst);
         Ok(vfs)
     }
 }

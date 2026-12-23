@@ -132,7 +132,8 @@ impl RpcService {
             }
         };
         let credential = match call.credential() {
-            Ok(c) => c,
+            // What the client says about itself does not count where the network says who it is.
+            Ok(claimed) => conn.identity().cloned().unwrap_or(claimed),
             Err(stat) => {
                 self.protocol_error(conn, "unusable credential");
                 return Handling::Reply(reply_auth_error(call.xid, stat));

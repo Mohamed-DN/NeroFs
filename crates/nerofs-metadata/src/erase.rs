@@ -32,7 +32,7 @@ pub const DEFAULT_ERASE_DELAY_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
 /// Longest batching window for the wrapping-key roll (`T-O7`, `Q2-05`): 24 h.
 pub const MAX_ROLL_WINDOW_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
 /// Version of the residual table (ADR-0014 D9) that receipts written by this binary refer to.
-pub const RESIDUAL_TABLE_VERSION: u8 = 1;
+pub const RESIDUAL_TABLE_VERSION: u8 = 2;
 
 /// What an erase never removes, as receipts of the given version state it (ADR-0014 D9).
 ///
@@ -41,7 +41,8 @@ pub const RESIDUAL_TABLE_VERSION: u8 = 1;
 /// [`ErrorKind::UnsupportedFormat`] for a version that this binary does not know.
 pub fn residual_table(version: u8) -> Result<&'static str> {
     match version {
-        RESIDUAL_TABLE_VERSION => Ok(RESIDUALS_1),
+        1 => Ok(RESIDUALS_1),
+        RESIDUAL_TABLE_VERSION => Ok(RESIDUALS_2),
         _ => Err(Error::new(
             ErrorKind::UnsupportedFormat,
             "the receipt refers to a residual table that this version does not know",
@@ -49,7 +50,10 @@ pub fn residual_table(version: u8) -> Result<&'static str> {
     }
 }
 
-const RESIDUALS_1: &str = "\
+/// A table never changes once a receipt may name it, so a new one is the old one and more.
+macro_rules! residuals_1 {
+    () => {
+        "\
 1. Metadata remnants and backups: sizes, times, modes, owners, link counts and ACLs.
 2. Local and remote tiers: number, length and place of the encrypted chunks, domain id, key epoch, object times.
 3. Metadata: the shape of the tree, and name lengths rounded up to 32 bytes.
@@ -62,7 +66,24 @@ const RESIDUALS_1: &str = "\
 10. Key holder: its own backups and its deletion delay. That it destroys what it confirms is assumed.
 11. Replicas: none exist in this version.
 12. Before the erase, physical space figures could hint at equal content inside the domain.
-";
+"
+    };
+}
+
+const RESIDUALS_1: &str = residuals_1!();
+
+/// With snapshots (WP-2.5c).
+const RESIDUALS_2: &str = concat!(
+    residuals_1!(),
+    "\
+13. Snapshots, until they are deleted: their names and times, the name of the erased directory, and the \
+number and a checksum of what was in it. Until the remains are removed also all of point 1 and 3.
+14. Recycle bins and other folders outside the erased directory: whatever was moved or copied there, in \
+full. Empty the recycle bin, or erase it too.
+15. This dataset: the encrypted chunks, until a garbage collection after the removal of the remains deletes them. \
+A receipt does not say whether that has happened.
+"
+);
 
 /// Longest key holder kind in a receipt, in bytes.
 pub const MAX_HOLDER_KIND_LEN: usize = 64;
@@ -808,12 +829,27 @@ mod tests {
         assert_eq!(kind(DomainRoot::decode(&zero)), ErrorKind::Corrupt);
     }
 
+    /// A receipt of version 1 keeps saying what it said, and version 2 only adds to it.
+    #[test]
+    fn residual_tables_only_grow() {
+        let [first, second] = [1, 2].map(|v| residual_table(v).unwrap());
+        assert_eq!(first.lines().count(), 12);
+        let more = second.strip_prefix(first).unwrap();
+        assert!(more.starts_with("13. Snapshots") && more.contains("\n14. Recycle bins"));
+        assert!(more.contains("\n15. This dataset: the encrypted chunks"));
+        assert_eq!(second.lines().count(), 15);
+        assert_eq!(
+            residual_table(3).unwrap_err().kind(),
+            ErrorKind::UnsupportedFormat
+        );
+    }
+
     #[test]
     fn job_golden_header() {
         let enc = sealed().encode().unwrap();
         // 28 bytes of identity, ten u64 fields, three u16 lengths, two domains.
         assert_eq!(enc.len(), 28 + 80 + 6 + 32);
-        assert_eq!(enc[..4], [1, 3, 1, 1]);
+        assert_eq!(enc[..4], [1, 3, 1, 2]);
         assert_eq!(enc[4..12], 50u64.to_be_bytes());
         assert_eq!(enc[12..28], [0x20; 16]);
         assert_eq!(enc[28..36], 1_000u64.to_be_bytes());

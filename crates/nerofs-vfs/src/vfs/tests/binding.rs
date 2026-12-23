@@ -533,7 +533,9 @@ fn sealed_rows_and_records_survive_changes_and_crash_replay() {
 /// The bytes an unencrypted dataset writes, pinned before the encrypted formats changed.
 #[test]
 fn unencrypted_dataset_bytes_are_unchanged() {
-    let s = Stack::new();
+    let mut s = Stack::new();
+    // The records as they are without a pad.
+    s.data = crate::data::SimData::new();
     let r = root();
     let v = s
         .open(VfsOptions {

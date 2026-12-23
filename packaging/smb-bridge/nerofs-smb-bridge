@@ -19,6 +19,8 @@ usage: nerofs-smb-bridge install --allow NETWORK [--allow NETWORK]...
        nerofs-smb-bridge start
        nerofs-smb-bridge add-user NAME       creates a user, or gives it a new password
        nerofs-smb-bridge remove-user NAME
+       nerofs-smb-bridge keep-deleted DAYS|off   how long deleted files can be taken back (at first 30 days)
+       nerofs-smb-bridge empty-deleted NAME      removes now what NAME deleted, for good
        nerofs-smb-bridge status
        nerofs-smb-bridge uninstall           keeps the files in NeroFS
 
@@ -50,6 +52,89 @@ in_group() { getent group nerosmb-users | cut -d: -f4 | tr , '\n' | grep -qxF --
 check_name() {
     [[ "$1" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "a name has 2 to 31 of a-z, 0-9 and -, and starts with a letter"
     [[ "$1" != nerosmb && "$1" != root ]] || die "the name $1 is reserved"
+}
+
+bridge_users() { getent group nerosmb-users | cut -d: -f4 | tr , '\n' | grep -v '^$' || true; }
+
+# In a second file first: a full disk must not leave an empty one, which would mean the 30 days again.
+set_keep_deleted() {
+    echo "$1" > "$conf/keep-deleted.new" && chmod 0644 "$conf/keep-deleted.new" \
+        && mv "$conf/keep-deleted.new" "$conf/keep-deleted"
+}
+
+# What Samba needs to keep deleted files, and for each user a share that shows only what they deleted.
+# The setting is the number of days, with "off" before it when nothing new is kept.
+deleted_conf() {
+    local user
+    echo '# Written by nerofs-smb-bridge. Included at the end of the share in share.conf.'
+    if [[ "$(cat "$conf/keep-deleted")" != off* ]]; then
+        # Above streams_depot, so that a file which is taken back keeps its place for tags. minsize: Apple
+        # devices make and delete an empty file for each one they save.
+        cat <<'TEXT'
+    vfs objects = recycle streams_depot fileid
+    recycle:repository = .nerosmb-deleted/%U
+    recycle:keeptree = yes
+    recycle:versions = yes
+    recycle:minsize = 1
+    recycle:exclude = .DS_Store ._*
+TEXT
+    fi
+    for user in $(bridge_users); do
+        cat <<TEXT
+
+[$user-deleted]
+    path = $base/deleted/$user
+    valid users = $user
+    read only = no
+    guest ok = no
+    browseable = no
+    force user = nerosmb
+    create mask = 0600
+    directory mask = 0700
+    follow symlinks = no
+    wide links = no
+    posix locking = no
+    kernel oplocks = no
+    kernel share modes = no
+    strict sync = yes
+    ea support = no
+    store dos attributes = no
+    map archive = no
+    nt acl support = no
+    acl allow execute always = yes
+    vfs objects = streams_depot fileid
+    streams_depot:directory = $base/share/.nerosmb-streams
+    streams_depot:check_valid = no
+    fileid:algorithm = fsname
+    veto files = /.nfs*/
+TEXT
+    done
+}
+
+# Fails, and leaves the old file, if the new one cannot be written whole.
+write_deleted_conf() {
+    local text
+    [[ -s "$conf/keep-deleted" ]] || set_keep_deleted 30 || return 1
+    text="$(deleted_conf)" || return 1
+    printf '%s\n' "$text" > "$conf/deleted.conf.new" \
+        && chmod 0644 "$conf/deleted.conf.new" \
+        && mv "$conf/deleted.conf.new" "$conf/deleted.conf"
+}
+
+# systemd refuses more than five starts within ten seconds. Those that the administrator asks for, such as for several
+# new users in a row, do not count.
+uncounted() {
+    systemctl reset-failed nerosmb-firewall.service nerosmb-files.service nerosmb.service 2>/dev/null || true
+}
+
+# With the folders of the users, if the bridge runs. Returns when it is ready again.
+restart_bridge() {
+    case "$(systemctl show -p ActiveState --value nerosmb.service)" in
+        # The folders are looked at again at the next start.
+        inactive | failed) systemctl stop nerosmb-files.service; return ;;
+    esac
+    uncounted
+    systemctl stop nerosmb-files.service nerosmb.service && systemctl start nerosmb.service
 }
 
 is_ours() { [[ "$(getent passwd "$1" | cut -d: -f5)" == "$mark" ]]; }
@@ -85,7 +170,7 @@ PY
             || die "$tool is missing; install: apt install --no-install-recommends samba samba-vfs-modules nfs-common nftables python3"
     done
     local module
-    for module in streams_depot fileid; do
+    for module in streams_depot fileid recycle; do
         [[ -n "$(find /usr/lib /usr/lib64 -path "*/samba/vfs/$module.so" -print -quit 2>/dev/null)" ]] \
             || die "the Samba module $module is missing (package samba-vfs-modules)"
     done
@@ -114,17 +199,24 @@ PY
     elif ! cmp -s "$here/firewall.nft" "$conf/firewall.nft"; then
         echo "note: kept $conf/firewall.nft, which differs from $here/firewall.nft" >&2
     fi
-    if [[ ! -e "$conf/share.conf" ]]; then
+    # The version without the bin for deleted files, if nobody changed it, can be replaced.
+    if [[ ! -e "$conf/share.conf" ]] || sha256sum "$conf/share.conf" \
+            | grep -q '^0144d45b9a0354250766938a89ae10ef15cfd48cc0ae192f68500d41c81c29ae '; then
         install -m 0644 "$here/share.conf" "$conf/share.conf"
     elif ! cmp -s "$here/share.conf" "$conf/share.conf"; then
         echo "note: kept $conf/share.conf, which differs from $here/share.conf" >&2
+        grep -q '^ *include = /etc/nerosmb/deleted.conf' "$conf/share.conf" \
+            || echo "note: it does not keep deleted files; copy the last lines of the new one, from \"veto files\"" >&2
     fi
+    write_deleted_conf
+    install -m 0755 "$here/nerosmb-deleted" "$conf/nerosmb-deleted"
     printf '# Written by nerofs-smb-bridge install.\nhosts allow = 127.0.0.1 %s\nhosts deny = ALL\n' \
         "${allow[*]}" > "$conf/allow.conf"
     chmod 0644 "$conf/allow.conf"
 
     install -m 0644 "$here/nerosmb.service" "$here/nerosmb-files.service" "$here/nerosmb-firewall.service" \
-        "$here/nerosmb-firewall-again.service" "$here/$mount_unit" "$units/"
+        "$here/nerosmb-firewall-again.service" "$here/nerosmb-deleted.service" "$here/nerosmb-deleted.timer" \
+        "$here/$mount_unit" "$units/"
     install -d -m 0755 "$units/nerosmb.service.d"
     {
         echo '# Written by nerofs-smb-bridge install.'
@@ -181,7 +273,9 @@ TEXT
 }
 
 cmd_start() {
-    systemctl enable --quiet nerosmb.service nerosmb-firewall-again.service
+    write_deleted_conf || echo "note: cannot write $conf/deleted.conf; is the disk full?" >&2
+    systemctl enable --quiet nerosmb.service nerosmb-firewall-again.service nerosmb-deleted.timer
+    uncounted
     # Also stops and mounts again whatever needs the rules, so that every changed file is used.
     systemctl restart nerosmb-firewall.service || die "no firewall rules; see: journalctl -u nerosmb-firewall -n 30"
     systemctl start "$mount_unit" || die "NeroFS is not mounted; see: journalctl -u nerofs -u $mount_unit -n 30"
@@ -193,17 +287,25 @@ cmd_start() {
         echo "Created the empty folder \"files\" in the dataset: it is what clients see."
     fi
     systemctl restart nerosmb.service || die "it did not start; see: journalctl -u nerosmb -u nerosmb-files -n 30"
+    systemctl start nerosmb-deleted.timer
     echo "The bridge is running."
 }
 
 cmd_add_user() {
     check_name "$1"
     [[ -d "$conf/private" ]] || die "run install first"
+    if getent passwd "$1" >/dev/null && ! is_ours "$1"; then
+        die "$1 is already a user of this machine; choose another name"
+    fi
+    # Whatever a former user of this name deleted is put out of reach before the new one can come in. A removal that
+    # was cut short can have left the Unix user, but not its place in the group.
+    if ! in_group "$1"; then
+        install -d -m 0700 "$conf/new-users"
+        : > "$conf/new-users/$1"
+    fi
     if ! getent passwd "$1" >/dev/null; then
         useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin \
             --comment "$mark" "$1"
-    elif ! is_ours "$1"; then
-        die "$1 is already a user of this machine; choose another name"
     fi
     usermod --append --groups nerosmb-users "$1"
     # 20 characters out of 31, about 99 bits, without 0/o and 1/l/i, in groups that are easy to type.
@@ -212,7 +314,9 @@ cmd_add_user() {
     printf '%s\n%s\n' "$password" "$password" \
         | passdb --password-from-stdin --create --user="$1" >/dev/null
     has_account "$1" || die "the account was not created"
-    systemctl try-restart nerosmb.service
+    write_deleted_conf
+    # Shows the new user their deleted files, and restarts the bridge with it.
+    restart_bridge
     echo "User:     $1"
     echo "Password: $password"
     echo "It is shown only now. Type it on the phone, which can keep it."
@@ -226,13 +330,42 @@ cmd_remove_user() {
     ! has_account "$1" || passdb --delete --user="$1" || true
     ! in_group "$1" || gpasswd --delete "$1" nerosmb-users >/dev/null || true
     ! is_ours "$1" || userdel "$1" || true
+    # What can fail here must not keep the next steps from ending the access.
+    write_deleted_conf || echo "note: cannot write $conf/deleted.conf; is the disk full?" >&2
     # Ends the sessions that the user still has.
-    systemctl try-restart nerosmb.service || systemctl stop nerosmb.service
+    restart_bridge || systemctl stop nerosmb.service
     accounts_readable
     if has_account "$1" || in_group "$1"; then
         die "$1 STILL HAS ACCESS; stop the bridge: systemctl stop nerosmb"
     fi
-    echo "Removed $1. Its files stay in the share."
+    # A new user of this name does not find them (nerosmb-deleted, NEW_USERS).
+    echo "Removed $1. Its files stay in the share. What it deleted goes when it is old enough;"
+    echo "to remove that now: nerofs-smb-bridge empty-deleted $1"
+}
+
+cmd_keep_deleted() {
+    [[ -e "$conf/deleted.conf" ]] || die "run install first"
+    local days
+    days="$(awk '{print $NF}' "$conf/keep-deleted")"
+    if [[ "$1" == off ]]; then
+        set_keep_deleted "off $days" || die "the setting cannot be written"
+        echo "From now on a deleted file is gone at once. What was deleted before still goes after $days days;"
+        echo "to remove it now: nerofs-smb-bridge empty-deleted NAME"
+    else
+        [[ "$1" =~ ^[1-9][0-9]{0,3}$ && "$1" -le 3650 ]] || die "give a number of days from 1 to 3650, or off"
+        set_keep_deleted "$1" || die "the setting cannot be written"
+        echo "Deleted files can be taken back for $1 days. Until then they use space."
+    fi
+    write_deleted_conf
+    uncounted
+    systemctl try-restart nerosmb.service
+}
+
+cmd_empty_deleted() {
+    check_name "$1"
+    mountpoint -q "$base/share" || die "the bridge is not running"
+    # cat -v: names in the share can hold control codes for the terminal.
+    as_bridge "$conf/nerosmb-deleted" empty "$1" 2>&1 | cat -v
 }
 
 # Who is connected. smbstatus insists on user id 0, but this Samba answers only nerosmb. So it runs in a user
@@ -277,24 +410,31 @@ cmd_status() {
     systemctl --no-pager --lines=0 status nerofs.service "$mount_unit" nerosmb-files.service nerosmb.service || true
     echo; echo "Users:"
     passdb --list | cut -d: -f1 | sed 's/^/  /'
+    echo; echo "Days that deleted files are kept: $(cat "$conf/keep-deleted" 2>/dev/null || echo off)"
+    # Not for long: when NeroFS is down, the share does not answer.
+    if timeout -s KILL 10 mountpoint -q "$base/share"; then
+        as_bridge timeout -s KILL 30 "$conf/nerosmb-deleted" report 2>&1 | cat -v || echo "  the bins cannot be read"
+    fi
     echo; echo "Open sessions:"
     # cat -v: a taken-over Samba could put control codes for the terminal into the list.
     sessions 2>&1 | cat -v || echo "  cannot be listed; is nerosmb running?"
 }
 
 cmd_uninstall() {
-    systemctl disable --now --quiet nerosmb.service nerosmb-firewall-again.service || true
-    systemctl stop nerosmb-files.service "$mount_unit" || true
+    systemctl disable --now --quiet nerosmb.service nerosmb-firewall-again.service nerosmb-deleted.timer || true
+    systemctl stop nerosmb-deleted.service nerosmb-files.service "$mount_unit" || true
     ! mountpoint -q "$base/files" || die "$base/files is still mounted; nothing was removed"
     ! mountpoint -q "$base/share" || die "$base/share is still mounted; nothing was removed"
     systemctl stop nerosmb-firewall.service || true
     local user
-    for user in $(getent group nerosmb-users | cut -d: -f4 | tr , ' '); do
+    for user in $(bridge_users); do
         ! is_ours "$user" || userdel "$user"
     done
     # Only files that install wrote, by full name. The mount point and the share are not touched.
     rm -f -- "${units:?}/nerosmb.service.d/10-allow.conf" "${units:?}/nerosmb.service" "${units:?}/nerosmb-files.service" \
         "${units:?}/nerosmb-firewall.service" "${units:?}/nerosmb-firewall-again.service" "${units:?}/${mount_unit:?}" "${conf:?}/smb.conf" \
+        "${units:?}/nerosmb-deleted.service" "${units:?}/nerosmb-deleted.timer" "${conf:?}/nerosmb-deleted" \
+        "${conf:?}/deleted.conf" "${conf:?}/keep-deleted" "${conf:?}/keep-deleted.new" "${conf:?}"/new-users/* \
         "${conf:?}/admin.conf" "${conf:?}/allow.conf" "${conf:?}/firewall.nft" \
         "${conf:?}/private/passdb.tdb" "${conf:?}/private/secrets.tdb"
     systemctl daemon-reload
@@ -314,6 +454,8 @@ case "$command" in
     start) [[ $# == 0 ]] || usage; cmd_start ;;
     add-user) [[ $# == 1 ]] || usage; cmd_add_user "$1" ;;
     remove-user) [[ $# == 1 ]] || usage; cmd_remove_user "$1" ;;
+    keep-deleted) [[ $# == 1 ]] || usage; cmd_keep_deleted "$1" ;;
+    empty-deleted) [[ $# == 1 ]] || usage; cmd_empty_deleted "$1" ;;
     status) [[ $# == 0 ]] || usage; cmd_status ;;
     uninstall) [[ $# == 0 ]] || usage; cmd_uninstall ;;
     *) usage ;;

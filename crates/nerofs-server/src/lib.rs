@@ -23,8 +23,10 @@
 mod conn;
 mod datasets;
 mod hardening;
+mod listen;
 mod logging;
 mod metrics;
+mod neronet;
 mod nfs_stack;
 mod server;
 mod verify_copy;
@@ -32,7 +34,9 @@ mod verify_copy;
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };
-pub use datasets::{DATASET_ID_FILE, OpenDataset, RealEngine, RealVfs, check_datasets};
+pub use datasets::{
+    DATASET_ID_FILE, FailedDataset, OpenDataset, RealEngine, RealVfs, check_datasets,
+};
 pub use hardening::harden_process;
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
 pub use metrics::{DatasetSample, HealthSource, MetricsHandler};

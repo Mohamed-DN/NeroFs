@@ -26,7 +26,14 @@
 //! Open refuses a newer format or unknown incompatible features (INV-9) and a file whose data has
 //! no format stamp. redb holds an exclusive file lock, so a second process cannot open the same
 //! file; the compare-and-set on the applied LSN catches a second writer inside the process.
+//!
+//! redb writes the mark of a valid file last, and refuses a file without it. A new file is therefore
+//! made under another name and gets its own name only when it is complete, so a process killed at any
+//! moment of the first open leaves either no `metadata.redb` or a good one. This does not hold where the
+//! file has to be made in place: in an existing empty file, behind a symbolic link without a target,
+//! and on a file system without hard links.
 
+use std::io;
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -57,6 +64,9 @@ const FORMAT_KEY: &str = "format";
 const ROLLED_BACK_KEY: &str = "rolled_back";
 /// File name of the database inside the metadata directory.
 pub const FILE_NAME: &str = "metadata.redb";
+
+/// What a file that is still being made is called: this and a number.
+const NEW_FILE_PREFIX: &str = "metadata.redb.new-";
 
 /// Format of the redb engine layout (two tables, keys above).
 pub const REDB_FORMAT: FormatSupport = FormatSupport {
@@ -253,7 +263,119 @@ pub fn check_closed(dir: &Path, options: &RedbOptions) -> Result<OpenReport> {
     checked
 }
 
+/// Makes `metadata.redb` in `dir` if nothing has that name. See the module documentation.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the engine owns its file; this is its I/O seam"
+)]
+fn create_file(dir: &Path) -> Result<()> {
+    let failed = |what: &str, e: io::Error| io(format!("{what} in {}: {e}", dir.display()));
+
+    let path = dir.join(FILE_NAME);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        // An error here is an error of the open that follows.
+        _ => return Ok(()),
+    }
+    // A name that no other process uses, whatever its process id.
+    let mut number = 0u32;
+    let new = loop {
+        let new = dir.join(format!("{NEW_FILE_PREFIX}{number}"));
+        match std::fs::File::create_new(&new) {
+            Ok(_) => break new,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && number < 10_000 => number += 1,
+            Err(e) => return Err(failed("cannot create the metadata file", e)),
+        }
+    };
+    let made = Database::create(&new)
+        .map_err(map)
+        .and_then(|db| check_or_init_format(&db).map(drop))
+        // A link never replaces a file, unlike a rename.
+        .and_then(|()| match std::fs::hard_link(&new, &path) {
+            Ok(()) => Ok(()),
+            // Another process was faster, and may have removed this file. The open that follows deals
+            // with what is there.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                ) =>
+            {
+                Ok(())
+            }
+            // The open that follows makes the file in place.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                tracing::warn!(
+                    error = %e,
+                    "no hard links here: a kill during this first start can leave a metadata file \
+                     that does not open"
+                );
+                Ok(())
+            }
+            Err(e) => Err(failed("cannot name the new metadata file", e)),
+        });
+    // If this fails, the open that follows removes it, or the next one.
+    let _ = std::fs::remove_file(&new);
+    made
+}
+
+/// Removes what killed processes left while they made the file. Only for a process that has
+/// `metadata.redb` open: nobody else can need these files then.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the engine owns its file; this is its I/O seam"
+)]
+fn remove_unfinished_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        // Only what `create_file` makes: a person may have put a copy beside it.
+        let ours = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(NEW_FILE_PREFIX))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !ours {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => tracing::info!(file = ?name, "removed an unfinished metadata file"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(file = ?name, error = %e, "cannot remove an unfinished metadata file");
+            }
+        }
+    }
+}
+
+/// Makes the name of the file durable: without it, a power cut could take away the whole file.
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the engine owns its file; this is its I/O seam"
+    )
+)]
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io(format!("cannot sync {}: {e}", dir.display())))?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
+    create_file(dir)?;
     let path = dir.join(FILE_NAME);
     let open_file = |compacted| -> Result<RedbBackend> {
         let mut backend = open_on(RawFile::open(&path, true).map_err(io)?, options, compacted)?;
@@ -261,6 +383,8 @@ fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
         Ok(backend)
     };
     let mut backend = open_file(None)?;
+    remove_unfinished_files(dir);
+    sync_dir(dir)?;
     // A malformed one is for the caller to find; it only turns the comparison below off.
     let applied = backend.snapshot()?.applied_lsn().ok();
     if !backend.give_back_unused_space()? {
@@ -910,6 +1034,93 @@ mod tests {
         assert!(empty > full && empty > 500_000, "{full} {empty}");
     }
 
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn an_unfinished_new_file_is_made_again() {
+        let d = tempfile::tempdir().unwrap();
+        // As redb leaves it when it is killed before the mark of a valid file.
+        let left = d.path().join(format!("{}0", super::NEW_FILE_PREFIX));
+        std::fs::write(&left, vec![0; 1 << 20]).unwrap();
+        let e = open(d.path()).unwrap();
+        assert_eq!(names(d.path()), [super::FILE_NAME]);
+        let mut w = e.write().unwrap();
+        w.put(b"a", b"b").unwrap();
+        w.commit(Commit::Checkpoint).unwrap();
+        drop(e);
+        let e = open(d.path()).unwrap();
+        assert_eq!(e.read().unwrap().get(b"a").unwrap().unwrap(), b"b");
+        assert_eq!(names(d.path()), [super::FILE_NAME]);
+    }
+
+    /// A process killed between the link and the removal of the first name leaves two names.
+    #[test]
+    fn a_second_name_of_the_file_goes_at_the_next_open() {
+        let d = tempfile::tempdir().unwrap();
+        let e = open(d.path()).unwrap();
+        let mut w = e.write().unwrap();
+        w.put(b"a", b"b").unwrap();
+        w.commit(Commit::Checkpoint).unwrap();
+        drop(e);
+        let second = d.path().join(format!("{}0", super::NEW_FILE_PREFIX));
+        std::fs::hard_link(d.path().join(super::FILE_NAME), &second).unwrap();
+        let e = open(d.path()).unwrap();
+        assert_eq!(names(d.path()), [super::FILE_NAME]);
+        assert_eq!(e.read().unwrap().get(b"a").unwrap().unwrap(), b"b");
+        drop(e);
+        // A copy that a person named alike stays.
+        let copy = format!("{}from-backup", super::NEW_FILE_PREFIX);
+        std::fs::write(d.path().join(&copy), b"copy").unwrap();
+        drop(open(d.path()).unwrap());
+        assert!(names(d.path()).contains(&copy));
+    }
+
+    /// One of the openers wins, and the others say that the file is in use.
+    #[test]
+    fn openers_of_a_new_engine_do_not_disturb_each_other() {
+        for _ in 0..50 {
+            let d = tempfile::tempdir().unwrap();
+            let start = std::sync::Barrier::new(4);
+            let opened: Vec<_> = std::thread::scope(|t| {
+                let threads: Vec<_> = (0..4)
+                    .map(|_| {
+                        t.spawn(|| {
+                            start.wait();
+                            let e = open(d.path());
+                            // Keeps a winner open until everyone has tried.
+                            start.wait();
+                            e.map(drop).map_err(|e| e.to_string())
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let won = opened.iter().filter(|r| r.is_ok()).count();
+            assert_eq!(won, 1, "{opened:?}");
+            for e in opened.into_iter().filter_map(Result::err) {
+                assert!(e.contains("already open"), "{e}");
+            }
+            open(d.path()).unwrap();
+            assert_eq!(names(d.path()), [super::FILE_NAME]);
+        }
+    }
+
+    /// A file under the real name is never taken for an unfinished one: it may be all that is left
+    /// of a dataset.
+    #[test]
+    fn a_file_without_the_mark_is_refused_and_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(super::FILE_NAME);
+        std::fs::write(&path, vec![0; 1 << 20]).unwrap();
+        assert!(open(d.path()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0; 1 << 20]);
+    }
+
     #[test]
     fn redb_engine_passes_the_conformance_suite() {
         let dirs = std::cell::RefCell::new(Vec::new());
@@ -1297,11 +1508,12 @@ mod tests {
         assert!(looked_lost > 0);
     }
 
-    /// A crash while the file is created loses no state, so it is not a rollback.
+    /// A crash while the file is created in place loses no state, so it is not a rollback.
     #[test]
     fn losing_the_first_commit_of_a_new_file_is_not_a_rollback() {
         let d = tempfile::tempdir().unwrap();
         let crashed = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(super::FILE_NAME), []).unwrap();
         let mut bytes = {
             let _e = open(d.path()).unwrap();
             std::fs::read(d.path().join(super::FILE_NAME)).unwrap()

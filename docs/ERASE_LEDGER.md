@@ -17,8 +17,10 @@ have no erase claim (ADR-0014 D1).
 - **Residual**: stays readable to whoever holds `K_ds` or the raw bytes, with the ADR-0014 D9 row.
 - **None**: holds nothing that belongs to a domain.
 
-The erase state machine is not wired into the VFS yet, so the purge column of ADR-0014 D7 is still
-planned. This table is about what the keys protect.
+This table is about what the keys protect in copies that nobody can reach any more. In the dataset itself the
+purge also removes the rows of an erased domain, live and in every snapshot, and garbage collection then removes
+its chunks. The rows `T`, `L` and `S` stay, and so does the entry of the
+erased directory itself in snapshots of its parent (ADR-0014 D9 row 13).
 
 ## Metadata key prefixes
 
@@ -48,6 +50,8 @@ planned. This table is about what the keys protect.
 | `Q` | Quota usage and limits | Residual (row 1) | Per dataset, uid and gid: totals of bytes and inodes, under `K_ds`; the uid or gid itself is in the key, in clear |
 | `P` | Protocol state | Not defined yet | Reserved (Phase 3/5); names must be under `K_d` (ADR-0014 D6) |
 | `U` | Dedup index | Not defined yet | Reserved (Phase 5); layout is `domain_id`, keyed tag |
+| `J` | State that nothing else can rebuild | Not defined yet | Reserved (3A.4); names, paths and persons must be under `K_d` |
+| `Y` | Indexes that a scan can rebuild | Not defined yet | Reserved (3A.4); names and links must be under `K_d` |
 
 ## VFS journal record kinds
 
