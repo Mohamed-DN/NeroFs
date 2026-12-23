@@ -201,7 +201,7 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `dataset-newer-format` | Only a newer server can change it |
 | `new-files-refused` | As `nerofs_dataset_refuses_new_files` |
 | `disk-hangs` | Writing or a question about free space has waited two minutes for a disk, which hangs or is extremely slow. Not noticed: a read that hangs alone, and a hang while the server recounts quotas, takes or restores a snapshot or collects garbage |
-| `disk-errors` | A disk answers reads of file data, or the question about free space, with errors, again within 5 minutes. It stays until a read succeeds, or nobody has read for an hour, and 5 minutes pass without a new error. The log line `file data cannot be read` has the reason. Look at the disk and its cables, and check your backup |
+| `disk-errors` | A disk answers reads of file data, or the question about free space, with errors: again within 5 minutes, again without a good read between them, or 10 times within 15 seconds. It stays until a read succeeds, or nobody has read for an hour, and 5 minutes pass without a new error. The log line `file data cannot be read` has the reason. Look at the disk and its cables, and check your backup |
 | `disk-full` | A disk of the dataset has less than 2 % or 1 GiB free, whichever is less, or room for less than 1 % of its files, or so little of either that the server is about to refuse writes |
 | `disk-low` | Less than 10 % or 20 GiB, whichever is less; not shown while `disk-full` is |
 

@@ -34,11 +34,12 @@ const TICK: Duration = Duration::from_secs(15);
 const HANGS_AFTER: Duration = Duration::from_secs(120);
 /// An alert that may come and go must be over for this long before it leaves the list.
 const OVER_AFTER: Duration = Duration::from_secs(300);
+/// So many errors within one look are no single bad moment.
+const MANY_ERRORS: u64 = 10;
 /// Without any question to a disk its last error counts for this long. For ever would be wrong: `/readyz`
 /// may keep the clients away whose reads would show that it is over.
 const UNASKED: Duration = Duration::from_secs(3600);
-/// How long a look waits for a disk to say how much is free. One that hangs is not asked again, so it costs
-/// this once.
+/// How long a look waits for the disks to say how much is free. One that hangs is not asked again.
 const SPACE_WAIT: Duration = Duration::from_millis(100);
 /// How long the start and the stop of the thread wait for the state file.
 const FILE_WAIT: Duration = Duration::from_secs(1);
@@ -141,16 +142,20 @@ impl AlertCode {
             ),
             Self::DiskErrors => (
                 "one of its disks keeps answering with errors, so some files cannot be read",
-                "Check that you have a backup, then look at the disk and its cables (dmesg, smartctl).",
+                "Check that you have a backup, then look at the disk and its cables (dmesg, smartctl). After \
+                 the repair open a file on the share: the alert ends about 5 minutes later.",
             ),
             Self::DiskFull => (
                 "one of its disks is full, or has no room for more files",
-                "Free space on the disks of journal_dir, metadata_dir and data_dir, or enlarge them. \
-                 Never delete anything inside these directories by hand.",
+                "Delete what you no longer need through the share, or free space or enlarge the disks of \
+                 journal_dir, metadata_dir and data_dir (df shows which one is full). Never delete anything \
+                 inside these directories by hand.",
             ),
             Self::DiskLow => (
                 "one of its disks is nearly full",
-                "Delete what you no longer need through the share, or plan a larger disk.",
+                "df shows which one it is: that of journal_dir, metadata_dir or data_dir. Delete what you no \
+                 longer need through the share, or plan a larger disk. Never delete anything inside these \
+                 directories by hand.",
             ),
         }
     }
@@ -525,19 +530,30 @@ struct Dir {
 }
 
 impl Dir {
-    /// Asks, and gives the disk a moment to answer; else the next look takes the answer. Without the moment
-    /// a full disk would show one look late.
-    fn look(&mut self, now: Duration) -> SpaceAnswer {
+    /// Takes a late answer and asks again, unless the disk still owes one.
+    fn ask(&mut self, now: Duration) {
         let late = self.question.take();
         self.hear(late);
-        if let Some(waiting) = self.question.waiting(now) {
-            return SpaceAnswer::Waiting(waiting);
+        if self.question.running.is_none() {
+            let path = self.path.clone();
+            self.question.start(now, move || space_of(&path));
         }
-        let path = self.path.clone();
-        self.question.start(now, move || space_of(&path));
-        let answer = self.question.take_within(SPACE_WAIT);
-        self.hear(answer);
-        self.last.map_or(SpaceAnswer::Unknown, SpaceAnswer::Known)
+    }
+
+    /// Waits until `deadline` for an answer to the question that [`Self::ask`] asked just now.
+    fn listen(&mut self, now: Duration, deadline: Instant) {
+        if self.question.waiting(now) == Some(Duration::ZERO) {
+            let most = deadline.saturating_duration_since(Instant::now());
+            let answer = self.question.take_within(most);
+            self.hear(answer);
+        }
+    }
+
+    fn answer(&self, now: Duration) -> SpaceAnswer {
+        self.question.waiting(now).map_or_else(
+            || self.last.map_or(SpaceAnswer::Unknown, SpaceAnswer::Known),
+            SpaceAnswer::Waiting,
+        )
     }
 
     fn hear(&mut self, answer: Option<std::io::Result<Option<Space>>>) {
@@ -555,6 +571,8 @@ struct Errors {
     count: u64,
     /// When the last look found new ones.
     last: Option<Duration>,
+    /// No good answer has come since then.
+    failing: bool,
 }
 
 impl Errors {
@@ -564,10 +582,17 @@ impl Errors {
         let recent = self
             .last
             .is_some_and(|t| now.saturating_sub(t) < OVER_AFTER);
+        let unhealed = self.last.is_some() && self.failing;
+        self.failing = failing;
         if count > self.count {
+            let many = count - self.count >= MANY_ERRORS;
             self.count = count;
             self.last = Some(now);
-            if recent { Sign::On } else { Sign::Between }
+            if recent || unhealed || many {
+                Sign::On
+            } else {
+                Sign::Between
+            }
         } else if failing && now.saturating_sub(self.last.unwrap_or_default()) < UNASKED {
             // Nobody has asked again, so nothing says that it is over.
             Sign::Between
@@ -605,7 +630,7 @@ impl Watched {
             });
         }
         let begun = self.work.iter().flatten().map(|(_, since)| *since).min();
-        let space: Vec<_> = self.dirs.iter_mut().map(|d| d.look(now)).collect();
+        let space: Vec<_> = self.dirs.iter().map(|d| d.answer(now)).collect();
         let answers = self.dirs.iter().map(|d| d.errors);
         let (count, failing) = answers
             .chain(health.as_ref().map(|h| h.read_errors))
@@ -727,6 +752,15 @@ impl Watcher {
         if let Some(stored) = self.earlier.take() {
             self.remember(stored);
             self.unsaved = true;
+        }
+        // All disks are asked at once and given one moment together. Without it a full disk would show one
+        // look late.
+        for dir in self.datasets.iter_mut().flat_map(|d| &mut d.dirs) {
+            dir.ask(now);
+        }
+        let deadline = Instant::now() + SPACE_WAIT;
+        for dir in self.datasets.iter_mut().flat_map(|d| &mut d.dirs) {
+            dir.listen(now, deadline);
         }
         for d in &mut self.datasets {
             for (code, sign) in d.look(now) {
@@ -1238,10 +1272,10 @@ mod tests {
             w.tick(S(at), 0);
             codes(&w.open)
         };
-        // One bad moment, and another long after it.
+        // One bad moment, and another long after it with good reads between them.
         assert_eq!(look(0, (1, true)), []);
         assert_eq!(look(15, (1, false)), []);
-        assert_eq!(look(400, (2, true)), []);
+        assert_eq!(look(400, (2, false)), []);
         // Again within minutes.
         assert_eq!(look(500, (9, true)), [AlertCode::DiskErrors]);
         // Nobody reads any more: that does not heal the disk.
@@ -1254,6 +1288,24 @@ mod tests {
         assert_eq!(look(8600, (11, true)), [AlertCode::DiskErrors]);
         look(8615, (11, true));
         assert_eq!(look(8915, (11, true)), []);
+    }
+
+    #[test]
+    fn errors_far_apart_count_when_nothing_was_read_between_them_or_they_are_many() {
+        for (first, second) in [((1, true), (2, true)), ((1, false), (11, false))] {
+            let (d, fake) = watched("d");
+            let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+            let mut look = |at: u64, errors: (u64, bool)| {
+                fake.1.lock().unwrap().as_mut().unwrap().read_errors = errors;
+                w.tick(S(at), 0);
+                codes(&w.open)
+            };
+            // Before the first read nothing is known, which is no error.
+            assert_eq!(look(0, (0, true)), []);
+            assert_eq!(look(15, first), []);
+            assert_eq!(look(30, first), []);
+            assert_eq!(look(1000, second), [AlertCode::DiskErrors]);
+        }
     }
 
     #[test]
@@ -1412,8 +1464,9 @@ mod tests {
             last: None,
             errors: (0, false),
         };
-        while !matches!(d.look(S(1)), SpaceAnswer::Known(s) if s.total > 0) {
-            std::thread::yield_now();
+        while !matches!(d.answer(S(1)), SpaceAnswer::Known(s) if s.total > 0) {
+            d.ask(S(1));
+            d.listen(S(1), Instant::now() + S(1));
         }
         assert!(space_of(Path::new("/does/not/exist")).is_err());
     }

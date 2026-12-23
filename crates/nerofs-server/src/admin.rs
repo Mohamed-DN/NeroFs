@@ -44,7 +44,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::admin_socket::{AdminSocket, server_uid};
-use crate::alerts::OpenAlerts;
+use crate::alerts::{AlertCode, OpenAlerts};
 use crate::datasets::{AdminDataset, FailedDataset};
 use crate::logging::AUDIT_TARGET;
 use crate::metrics::cause_label;
@@ -659,6 +659,7 @@ impl State {
                 });
             }
         }
+        keep_from_restart(&mut datasets);
         Status {
             alerts_checked_at: Some(open.map_or(0, OpenAlerts::last_look)),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1006,6 +1007,30 @@ async fn read_bytes(caller: &Caller, body: Incoming) -> Answer<Body> {
     }
 }
 
+/// A dataset that refuses new files opens no more after a restart. So that nobody restarts the server
+/// before saving what is new in it, every advice that ends with a restart begins with that.
+fn keep_from_restart(datasets: &mut [DatasetStatus]) {
+    let refused = AlertCode::NewFilesRefused.as_str();
+    let refusing = |d: &&DatasetStatus| d.alerts.iter().any(|a| a.code == refused);
+    let names: Vec<_> = datasets.iter().filter(refusing).map(|d| &*d.name).collect();
+    if names.is_empty() {
+        return;
+    }
+    let first = format!(
+        "First save what is new in {}: it stays closed after a restart. ",
+        names.join(", ")
+    );
+    for d in datasets {
+        let problems = d.problems.iter_mut().map(|p| &mut p.next_step);
+        let alerts = d.alerts.iter_mut().filter(|a| a.code != refused);
+        for step in problems.chain(alerts.map(|a| &mut a.next_step)) {
+            if step.contains("restart nerofs") {
+                step.insert_str(0, &first);
+            }
+        }
+    }
+}
+
 /// Name, identity and reason of a dataset that did not open; never its keys.
 fn not_open(failed: &FailedDataset) -> DatasetStatus {
     DatasetStatus {
@@ -1103,4 +1128,44 @@ fn shown(limits: QuotaLimits) -> String {
         text(limits.bytes),
         text(limits.inodes.map(u128::from))
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
+mod tests {
+    use nerofs_api::{Alert, DatasetState, DatasetStatus};
+
+    use super::{FailureCause, keep_from_restart, problem};
+
+    #[test]
+    fn nobody_is_sent_to_a_restart_before_saving_what_is_new() {
+        let dataset = |name: &str, code: &str| DatasetStatus {
+            name: name.to_owned(),
+            id: None,
+            state: DatasetState::ReadOnly,
+            problems: vec![problem(FailureCause::Journal)],
+            space: None,
+            quota_accounting: false,
+            last_job: None,
+            alerts: vec![Alert {
+                code: code.to_owned(),
+                severity: "urgent".to_owned(),
+                since: 0,
+                message: String::new(),
+                next_step: "x".to_owned(),
+            }],
+        };
+        let mut all = vec![dataset("a", "disk-full"), dataset("b", "disk-low")];
+        let before = all.clone();
+        keep_from_restart(&mut all);
+        assert_eq!(all, before);
+        // A restart is one for all datasets.
+        all.push(dataset("c", "new-files-refused"));
+        keep_from_restart(&mut all);
+        for d in &all {
+            let step = &d.problems.first().unwrap().next_step;
+            assert!(step.starts_with("First save what is new in c:"), "{step}");
+            assert_eq!(d.alerts.first().unwrap().next_step, "x");
+        }
+    }
 }

@@ -327,7 +327,7 @@ sudo nerofs quota check main        # count again and compare; changes nothing
 - Every change is in the log, with the number of the user who asked: `journalctl -u nerofs --grep admin_`.
 
 For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,
-1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable or has an urgent alert, `quota check`
+1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable or has an urgent alert, or the server no longer looks for alerts, `quota check`
 when numbers are wrong).
 
 *"no NeroFS server answers"* although the service runs: either the service was not restarted since an upgrade, or

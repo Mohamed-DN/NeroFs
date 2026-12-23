@@ -671,6 +671,14 @@ fn is_urgent(alert: &Alert) -> bool {
     alert.severity != "warning" && alert.severity != "notice"
 }
 
+/// Whether the server no longer looks for alerts, so that none means nothing.
+fn nobody_looks(status: &Status, now: i64) -> bool {
+    status
+        .alerts_checked_at
+        .is_some_and(|at| now.saturating_sub(at) > ALERTS_TOO_OLD)
+        && status.uptime_seconds > ALERTS_TOO_OLD.unsigned_abs()
+}
+
 /// `now` is the time in seconds since 1970.
 fn status_text(status: &Status, now: i64) -> String {
     let mut out = format!(
@@ -684,13 +692,11 @@ fn status_text(status: &Status, now: i64) -> String {
     for d in &status.datasets {
         dataset_text(&mut out, d, now);
     }
-    if let Some(at) = status.alerts_checked_at
-        && now.saturating_sub(at) > ALERTS_TOO_OLD
-        && status.uptime_seconds > ALERTS_TOO_OLD.unsigned_abs()
-    {
+    if nobody_looks(status, now) {
         out.push_str(
-            "\nThe server has stopped looking for full or failing disks.\n  \
-             What to do: sudo systemctl restart nerofs\n",
+            "\nThe server has stopped looking for full or failing disks, so other alerts may be missing or old.\n  \
+             What to do: read the whole `nerofs status`. If no dataset says that nothing new can be created, run: \
+             sudo systemctl restart nerofs\n",
         );
     }
     out
@@ -949,6 +955,7 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
                 .any(|d| d.state != DatasetState::Writable || d.alerts.iter().any(is_urgent));
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now = now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            let bad = bad || nobody_looks(&status, now);
             Ok(Output::new(all, status_text(&status, now), bad))
         }
         Action::QuotaList(dataset) => {
