@@ -43,7 +43,11 @@ pub struct Dataset {
     pub data: Option<Room>,
     /// The backup.
     pub backup: Backup,
-    /// Who uses how much; `None` while usage is not counted.
+    /// Why it takes no changes, in the words of the server.
+    pub problems: Vec<Problem>,
+    /// Whether the server counts who uses how much.
+    pub counted: bool,
+    /// Who uses how much; `None` if it is not counted or could not be read.
     pub people: Option<Vec<PersonUse>>,
     /// Used bytes of the file disk, oldest first, one for each day.
     pub history: Vec<(Time, u64)>,
@@ -72,6 +76,15 @@ pub struct Alert {
     /// The server's own words, for a code that this page does not know.
     pub message: String,
     /// The same, for what to do.
+    pub next_step: String,
+}
+
+/// Why a dataset takes no changes, in the words of the server.
+#[derive(Debug, Clone)]
+pub struct Problem {
+    /// What it is.
+    pub message: String,
+    /// What to do.
     pub next_step: String,
 }
 
@@ -115,7 +128,8 @@ pub struct Backup {
     pub proven: Option<Time>,
     /// How old it may be, in seconds.
     pub max_age: Option<i64>,
-    /// The last nights, the oldest first: when each began, and whether a proven backup was made.
+    /// Those of the last nights of which it is known, the oldest first: when each began, and whether a proven
+    /// backup was made.
     pub nights: Vec<(Time, bool)>,
 }
 
@@ -160,8 +174,8 @@ pub struct Zone {
     pub addresses: Vec<String>,
     /// The people NeroNet may name there; `None` for a network where the device says who it is.
     pub people: Option<Vec<String>>,
-    /// Whether the server listens there. Without it nobody can reach the share from this network.
-    pub served: bool,
+    /// The port where the server listens there. Without one nobody can reach the share from this network.
+    pub port: Option<u16>,
 }
 
 /// What somebody may do on this page.

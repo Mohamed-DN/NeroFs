@@ -496,6 +496,8 @@ struct Slow {
     wake: Condvar,
     on: std::sync::atomic::AtomicBool,
     hold_space: bool,
+    hold_quotas: bool,
+    readers: std::sync::atomic::AtomicUsize,
     refuses: bool,
 }
 
@@ -562,6 +564,12 @@ impl AdminDataset for SlowDataset {
         })
     }
     fn list_quotas(&self, after: Option<QuotaSubject>, limit: usize) -> Result<Vec<QuotaStatus>> {
+        if self.1.hold_quotas {
+            self.1
+                .readers
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.1.wait();
+        }
         let first = match after {
             Some(QuotaSubject::User(id)) => id + 1,
             _ => 1,
@@ -643,6 +651,34 @@ impl Channel {
 }
 
 const ON: &str = "{\"enabled\": true}";
+
+/// The files are served from the same threads. Whoever asks a disk that hangs again and again, and leaves
+/// each time, must not take them all.
+#[test]
+fn a_disk_that_hangs_keeps_two_threads_however_often_it_is_asked() {
+    let slow = Arc::new(Slow {
+        held: Mutex::new(true),
+        hold_quotas: true,
+        on: true.into(),
+        ..Slow::default()
+    });
+    let mut channel = Channel::slow(&slow);
+    let ask = "GET /v1/datasets/slow/quotas HTTP/1.1\r\nHost: x\r\n\r\n";
+    for _ in 0..40 {
+        let mut stream = UnixStream::connect(&channel.socket).unwrap();
+        stream.write_all(ask.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (status, answer) = channel.call("GET", "/v1/datasets/slow/quotas", "");
+    assert_eq!((status, &answer["error"]["code"]), (503, &json!("busy")));
+    assert_eq!(slow.readers.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // The others are asked as before.
+    assert_eq!(channel.call("GET", "/v1/status", "").0, 200);
+    slow.release();
+    let (status, _) = channel.call("GET", "/v1/datasets/slow/quotas", "");
+    assert_eq!(status, 200);
+    assert!(channel.stop(Duration::from_secs(5)));
+}
 
 /// After a restart such a dataset stays closed, so it must be told also when nobody looks for alerts.
 #[test]
@@ -1070,12 +1106,12 @@ fn the_view_shows_everything_and_changes_nothing() {
         assert!(total.parse::<u64>().unwrap() > 0, "{place}");
     }
     assert_eq!(all["places"][0]["backup"], Value::Null);
-    let zone = |name: &str, prefix: &str, served: bool| json!({"name": name, "addresses": [prefix], "neronet_uids": null, "served": served});
+    let zone = |name: &str, prefix: &str, port: Option<u16>| json!({"name": name, "addresses": [prefix], "neronet_uids": null, "port": port});
     assert_eq!(
         all["shares"],
         json!([{
             "name": "photos", "dataset": "main", "path": "/", "root_squash": true, "all_squash": false,
-            "zones": [zone("lan", "127.0.0.0/8", true), zone("far", "192.0.2.0/24", false)],
+            "zones": [zone("lan", "127.0.0.0/8", Some(0)), zone("far", "192.0.2.0/24", None)],
         }])
     );
     // The page never needs to know where the files are.

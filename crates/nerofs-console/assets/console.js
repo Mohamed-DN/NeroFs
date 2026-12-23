@@ -2,6 +2,10 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
+// Marks a load that no person asked for: it does not keep somebody signed in.
+const mark = "?look";
+if (location.search === mark) history.replaceState(null, "", location.pathname);
+
 // Keeps an open page true. Every page works without this file; pages with a form are left alone.
 if ("live" in document.body.dataset) {
   const every = 30_000;
@@ -18,7 +22,10 @@ if ("live" in document.body.dataset) {
       return;
     }
     stale.hidden = true;
-    if (before !== undefined && now !== before) location.reload();
+    if (before !== undefined && now !== before) {
+      history.replaceState(null, "", mark);
+      location.reload();
+    }
     before = now;
   };
   look();

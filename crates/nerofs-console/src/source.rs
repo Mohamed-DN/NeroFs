@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::model::{
-    Alert, Backup, Dataset, Day, PersonUse, Room, Severity, Share, Time, View, Zone,
+    Alert, Backup, Dataset, Day, PersonUse, Problem, Room, Severity, Share, Time, View, Zone,
 };
 use crate::store;
 use crate::text::days_back;
@@ -57,6 +57,9 @@ struct Past {
     used: Vec<(Time, u64)>,
     /// When each proven backup was made.
     proven: Vec<Time>,
+    /// The first look of each day that knew about backups, and the newest proven one at that time.
+    #[serde(default)]
+    looks: Vec<(Time, Option<Time>)>,
     /// The largest users of each day.
     #[serde(default)]
     days: Vec<Day>,
@@ -240,12 +243,15 @@ impl Source {
         let datasets = o.status.datasets.into_iter().map(|d| {
             let places = o.places.iter().find(|p| p.dataset == d.name);
             let data = places.and_then(|p| p.data).or(d.space).map(room);
-            let proven = places
-                .and_then(|p| p.backup)
+            let backup = places.and_then(|p| p.backup);
+            let proven = backup
                 .and_then(|b| b.proven_at)
                 .and_then(|t| Time::try_from(t).ok());
             let past = history.datasets.entry(d.name.clone()).or_default();
-            past.note(data, proven, now, &self.zone);
+            past.note(data, now, &self.zone);
+            if backup.is_some() {
+                past.note_backup(proven, now, &self.zone);
+            }
             let people = quotas.get(&d.name).map(|q| self.people(q));
             if let Some(people) = &people {
                 past.note_people(people, now, &self.zone);
@@ -258,11 +264,18 @@ impl Source {
                 data,
                 backup: Backup {
                     proven,
-                    max_age: places
-                        .and_then(|p| p.backup)
-                        .and_then(|b| i64::try_from(b.max_age_seconds).ok()),
+                    max_age: backup.and_then(|b| i64::try_from(b.max_age_seconds).ok()),
                     nights: past.nights(now, &self.zone),
                 },
+                problems: d
+                    .problems
+                    .into_iter()
+                    .map(|p| Problem {
+                        message: p.message,
+                        next_step: p.next_step,
+                    })
+                    .collect(),
+                counted: d.quota_accounting,
                 people,
                 history: past.used.clone(),
                 days: past.days.clone(),
@@ -290,7 +303,7 @@ impl Source {
                             people: z
                                 .neronet_uids
                                 .map(|uids| uids.into_iter().map(|u| self.name(u)).collect()),
-                            served: z.served,
+                            port: z.port,
                         })
                         .collect(),
                     root_squash: s.root_squash,
@@ -358,7 +371,7 @@ fn date(at: Time, zone: &TimeZone) -> Option<jiff::civil::Date> {
 }
 
 impl Past {
-    fn note(&mut self, data: Option<Room>, proven: Option<Time>, now: Time, zone: &TimeZone) {
+    fn note(&mut self, data: Option<Room>, now: Time, zone: &TimeZone) {
         if let Some(room) = data {
             match self.used.last_mut() {
                 // The clock may have been wrong before; the newest look counts.
@@ -369,6 +382,16 @@ impl Past {
             }
             let extra = self.used.len().saturating_sub(MAX_DAYS);
             self.used.drain(..extra);
+        }
+    }
+
+    fn note_backup(&mut self, proven: Option<Time>, now: Time, zone: &TimeZone) {
+        // The clock may have been wrong before.
+        self.looks.retain(|l| l.0 <= now);
+        if self.looks.last().map(|l| date(l.0, zone)) != Some(date(now, zone)) {
+            self.looks.push((now, proven));
+            let extra = self.looks.len().saturating_sub(NIGHTS + 1);
+            self.looks.drain(..extra);
         }
         if let Some(at) = proven.filter(|at| !self.proven.contains(at)) {
             self.proven.push(at);
@@ -394,25 +417,32 @@ impl Past {
         self.days.drain(..extra);
     }
 
-    /// The nights since this page first looked: what was before is not known and not shown. The last one is
-    /// not called missed as long as the day may still bring its backup.
+    /// The nights of which it is known. One is missed only if a look on a later day still found an older
+    /// backup to be the newest: while this page did not look, there may have been one.
     fn nights(&self, now: Time, zone: &TimeZone) -> Vec<(Time, bool)> {
-        let (Some(first), Some(today)) = (
-            self.used.first().and_then(|u| date(u.0, zone)),
-            date(now, zone),
-        ) else {
-            return Vec::new();
-        };
         let made: Vec<_> = self.proven.iter().filter_map(|t| date(*t, zone)).collect();
-        let nights = days_back(now, zone, NIGHTS)
+        // Without any proven backup, only the days since this page looks.
+        let first = self.looks.first().and_then(|l| date(l.0, zone));
+        let missed: Vec<_> = self
+            .looks
+            .iter()
+            .filter_map(|(at, newest)| {
+                let after = match newest {
+                    Some(t) => date(*t, zone)?,
+                    None => first?.yesterday().ok()?,
+                };
+                Some((after, date(*at, zone)?))
+            })
+            .collect();
+        days_back(now, zone, NIGHTS)
             .into_iter()
             .filter_map(|begins| {
                 let day = date(begins, zone)?;
                 let ok = made.contains(&day);
-                let known = day > first || ok;
-                (known && (ok || day < today)).then_some((begins, ok))
-            });
-        nights.collect()
+                let known = ok || missed.iter().any(|(from, to)| *from < day && day < *to);
+                known.then_some((begins, ok))
+            })
+            .collect()
     }
 }
 
@@ -434,18 +464,20 @@ mod tests {
     #[test]
     fn a_day_keeps_its_last_look_and_old_days_go() {
         let (utc, mut p) = (TimeZone::UTC, Past::default());
-        p.note(room_of(1), None, 100, &utc);
-        p.note(room_of(2), None, 200, &utc);
-        p.note(None, None, DAY, &utc);
-        p.note(room_of(3), None, DAY + 5, &utc);
+        p.note(room_of(1), 100, &utc);
+        p.note(room_of(2), 200, &utc);
+        p.note(None, DAY, &utc);
+        p.note(room_of(3), DAY + 5, &utc);
         assert_eq!(p.used, [(200, 2), (DAY + 5, 3)]);
         for d in 2..500 {
-            p.note(room_of(4), Some(d * DAY), d * DAY, &utc);
-            p.note(room_of(4), Some(d * DAY), d * DAY, &utc);
+            for _ in 0..2 {
+                p.note(room_of(4), d * DAY, &utc);
+                p.note_backup(Some(d * DAY), d * DAY, &utc);
+            }
         }
         assert_eq!((p.used.len(), p.proven.len()), (MAX_DAYS, MAX_DAYS));
         // A clock that was ahead does not leave days in the future behind for ever.
-        p.note(room_of(5), None, 499 * DAY - 7, &utc);
+        p.note(room_of(5), 499 * DAY - 7, &utc);
         assert_eq!(p.used.last(), Some(&(499 * DAY - 7, 5)));
     }
 
@@ -476,23 +508,44 @@ mod tests {
 
     #[test]
     fn a_night_is_missed_only_if_it_is_known_to_be() {
-        let (utc, mut p) = (TimeZone::UTC, Past::default());
-        assert!(p.nights(DAY, &utc).is_empty());
-        // First look on day 10; the backup it tells of was made on day 9.
-        p.note(room_of(1), Some(9 * DAY + 60), 10 * DAY + 5, &utc);
-        p.note(room_of(1), Some(11 * DAY + 60), 11 * DAY + 90, &utc);
-        let nights = |now| {
+        let utc = TimeZone::UTC;
+        let nights = |p: &Past, now| {
             p.nights(now, &utc)
                 .into_iter()
                 .map(|(t, ok)| (t / DAY, ok))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(nights(11 * DAY + 100), [(9, true), (11, true)]);
+        let mut p = Past::default();
+        assert!(nights(&p, DAY).is_empty());
+        // First look on day 10; the backup it tells of was made on day 8.
+        p.note_backup(Some(8 * DAY + 60), 10 * DAY + 5, &utc);
+        assert_eq!(nights(&p, 10 * DAY + 9), [(8, true), (9, false)]);
+        // Nobody looked on days 11 to 14. Day 15 has a new one: what was made before is not known.
+        p.note_backup(Some(15 * DAY + 60), 15 * DAY + 90, &utc);
+        p.note_backup(Some(15 * DAY + 60), 16 * DAY + 90, &utc);
+        let known = [(8, true), (9, false), (15, true)];
         assert_eq!(
-            nights(13 * DAY + 100),
-            [(9, true), (11, true), (12, false)],
+            nights(&p, 16 * DAY + 99),
+            known,
             "today may still bring one"
         );
+        // One that passed its check after midnight counts for the day on which it was made.
+        p.note_backup(Some(15 * DAY + 60), 17 * DAY + 1, &utc);
+        assert_eq!(nights(&p, 17 * DAY + 2).last(), Some(&(16, false)));
+        p.note_backup(Some(16 * DAY + 86_000), 17 * DAY + 900, &utc);
+        assert_eq!(nights(&p, 17 * DAY + 999).last(), Some(&(16, true)));
+
+        let mut p = Past::default();
+        p.note_backup(None, 10 * DAY, &utc);
+        p.note_backup(None, 12 * DAY, &utc);
+        assert_eq!(nights(&p, 12 * DAY + 1), [(10, false), (11, false)]);
+        for d in 13..100 {
+            p.note_backup(None, d * DAY, &utc);
+        }
+        assert_eq!(p.looks.len(), NIGHTS + 1);
+        // A clock that was ahead.
+        p.note_backup(None, 90 * DAY, &utc);
+        assert_eq!(p.looks.last(), Some(&(90 * DAY, None)));
     }
 
     #[test]

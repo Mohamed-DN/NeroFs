@@ -31,12 +31,14 @@ Option 3, with HTML made on the server.
    certificate the page makes its own, and prints the fingerprint on the server for comparison.
 4. **Who comes in.** Password (Argon2id, 64 MiB, one at a time) and a one-time code (RFC 6238) that counts once. There is no first password and no open setup page: the first
    owner needs an invitation made on the server by whoever runs it. Others are invited from the page. An invitation is 100 random bits, works once, for 24 hours; its hash is stored. Failed
-   sign-ins slow down their address, not the account, so nobody can lock the owner out from elsewhere.
+   sign-ins slow down their address, not the account. An address is a whole /64 in IPv6, because one device can take any address of it: so a hostile device on
+   the same IPv6 network can make the others there wait, up to 15 minutes; they still get in over IPv4, or from another network.
 5. **What the browser may do.** A list of names (against DNS rebinding), forms only from our own page, a `__Host-` cookie with `SameSite=Strict`, a content policy without any inline
-   script or style, no resource of anybody else. Sessions live in memory: 256 random bits, one hour idle, one day at most.
+   script or style, no resource of anybody else. Sessions live in memory: 256 random bits, one hour idle, one day at most. An open page asks every 30 seconds whether
+   something it shows changed, and loads again if so; neither keeps the session alive.
 6. **Roles.** Owner, viewer, and own space only. The role is read again at each request, so a change counts at once. An operator role exists in the model and is offered when there is
    something it may do. The last owner cannot be removed. No role reads files.
-7. **The page never claims more than is known.** Unknown is shown as unknown, a dataset without a proven backup is always something to do, and a silent server is said to be silent instead of
+7. **The page never claims more than is known.** Unknown is shown as unknown (also a night during which the page did not look), a dataset without a proven backup or one that does not work is always something to do, and a silent server is said to be silent instead of
    showing its last numbers. It does not say that all files are intact, and it does not promise a single file back, because `nerofs-backup restore` restores a dataset.
 8. **History belongs to the page**: used space of each day for 400 days, the largest twenty users of each of the last 30 days, and the backups it has seen. What was before its first look is empty.
 
@@ -50,6 +52,8 @@ on purpose; those of the threads, with the orange, were checked in pairs for col
 - A certificate made at home gives one warning in each browser. NeroNet names with a trusted certificate remove it; passkeys need such a name and come with it.
 - Whoever takes over the page can lie to the owner about the state of the storage, but not change it.
 - Accounts of the page are not accounts of the file shares.
+- The page knows who may come in over NFS, not who comes in through the SMB bridge, and says so.
+- The threads that read who uses how much are those that serve files. The server lets two readings of a dataset run at one time, so a disk that hangs cannot use them up.
 
 ## Acceptance criteria
 - Every route is tried by an owner, a viewer, a person and a stranger (test).

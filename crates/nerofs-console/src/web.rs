@@ -25,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::auth::{Denied, Door, Moment, Who};
+use crate::auth::{Denied, Door, Moment, Who, place};
 use crate::config::Config;
 use crate::forms;
 use crate::model::{Role, View};
@@ -464,7 +464,9 @@ impl Site {
             "/welcome" => return page(StatusCode::OK, forms::welcome(w, self.server(), None)),
             _ => {}
         }
-        let Some(who) = self.who(v, path != "/pulse").await else {
+        // `look`: the script loads the page again (console.js).
+        let active = path != "/pulse" && query != "look";
+        let Some(who) = self.who(v, active).await else {
             return if path == "/pulse" {
                 plain(StatusCode::FORBIDDEN, "")
             } else {
@@ -509,7 +511,14 @@ impl Site {
             "/" | "/space" | "/shares" | "/copies" | "/pulse" => {
                 let view = self.source.view().await;
                 if path == "/pulse" {
-                    return pulse(&view);
+                    return pulse(view.ok().map(|v| {
+                        if seen(true) {
+                            news(&v)
+                        } else {
+                            // Not a word about others, not even that something changed.
+                            pages::own(w, &me, &v, who.uid).into_string()
+                        }
+                    }));
                 }
                 let view = match view {
                     Ok(view) => view,
@@ -706,21 +715,33 @@ impl Site {
 
 /// A short text that changes when a page would, for the script: it asks this often and loads a page only
 /// if there is something new.
-fn pulse(view: &Result<Arc<View>, String>) -> Reply {
-    match view {
-        Ok(v) => {
-            let mut same = View::clone(v);
-            same.now = 0;
-            same.alerts_checked_at = None;
-            let mut r = plain(StatusCode::OK, "");
-            *r.body_mut() = Full::new(secret::fingerprint(format!("{same:?}").as_bytes()).into());
-            r
-        }
-        Err(_) => plain(StatusCode::BAD_GATEWAY, ""),
-    }
+fn pulse(shown: Option<String>) -> Reply {
+    let Some(shown) = shown else {
+        return plain(StatusCode::BAD_GATEWAY, "");
+    };
+    let mut r = plain(StatusCode::OK, "");
+    *r.body_mut() = Full::new(secret::fingerprint(shown.as_bytes()).into());
+    r
 }
 
-/// How many connections each address has.
+/// What a page shows, without the time of the look.
+fn news(v: &View) -> String {
+    let mut v = v.clone();
+    let looks = v.alerts_checked_at.is_some_and(|at| v.now - at < 120);
+    v.alerts_checked_at = looks.then_some(0);
+    v.now = 0;
+    for d in &mut v.datasets {
+        if let Some(last) = d.history.last_mut() {
+            last.0 = 0;
+        }
+        if let Some(last) = d.days.last_mut() {
+            last.at = 0;
+        }
+    }
+    format!("{v:?}")
+}
+
+/// How many connections each address, or each /64, has.
 type Counts = Arc<Mutex<HashMap<IpAddr, usize>>>;
 
 /// One connection of an address, for as long as it lasts.
@@ -728,6 +749,7 @@ struct Seat(Counts, IpAddr);
 
 impl Seat {
     fn take(counts: &Counts, ip: IpAddr) -> Option<Self> {
+        let ip = place(ip);
         let mut all = counts.lock().unwrap_or_else(PoisonError::into_inner);
         let n = all.entry(ip).or_insert(0);
         if *n >= MAX_FROM_ONE {

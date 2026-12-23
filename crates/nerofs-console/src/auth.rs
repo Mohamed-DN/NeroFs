@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -153,6 +153,8 @@ pub struct Door {
     tries: Mutex<HashMap<IpAddr, Tries>>,
     hashing: Mutex<()>,
     waiting: AtomicUsize,
+    /// Whether nobody has ever come in.
+    new: AtomicBool,
     /// Checked when there is no such account, so that a wrong name takes as long as a wrong password.
     nobody: String,
 }
@@ -161,8 +163,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// One home can use a whole /64, so that counts as one address.
-fn place(ip: IpAddr) -> IpAddr {
+/// One device can take any address of its /64, so that counts as one address.
+pub(crate) fn place(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() & (u128::MAX << 64)).into()),
         v4 @ IpAddr::V4(_) => v4,
@@ -191,7 +193,8 @@ struct Try<'a> {
 }
 
 impl Try<'_> {
-    fn was_right(self) {
+    /// It was no mistake, or nobody looked.
+    fn does_not_count(self) {
         let mut tries = lock(&self.door.tries);
         if let Some(t) = tries.get_mut(&self.place) {
             // Only this one: whoever has an account must not be able to clear their guesses at another.
@@ -214,9 +217,11 @@ impl Door {
     /// As [`Store::open`].
     pub fn open(dir: &std::path::Path) -> io::Result<Self> {
         let failed = |_| io::Error::other("the system gives no random numbers");
+        let store = Store::open(dir)?;
         Ok(Self {
+            new: AtomicBool::new(store.accounts().is_empty()),
             inside: Mutex::new(Inside {
-                store: Store::open(dir)?,
+                store,
                 sessions: HashMap::new(),
                 joining: HashMap::new(),
             }),
@@ -234,7 +239,11 @@ impl Door {
             tries.retain(|_, t| m.tick.saturating_duration_since(t.last) < FORGIVEN);
         }
         if tries.len() >= MAX_ADDRESSES && !tries.contains_key(&place) {
-            return Err(Denied::Busy);
+            // Whoever fills this must not keep everybody else out. The one with the fewest mistakes goes.
+            let least = tries.iter().min_by_key(|(_, t)| (t.mistakes, t.last));
+            if let Some(least) = least.map(|(p, _)| *p) {
+                tries.remove(&least);
+            }
         }
         let t = tries.entry(place).or_insert(Tries {
             mistakes: 0,
@@ -284,7 +293,13 @@ impl Door {
             .as_ref()
             .map_or(self.nobody.as_str(), |a| a.password.as_str());
         let fits = password.len() <= MAX_PASSWORD
-            && self.hashed(|| secret::password_fits(password, stored))?;
+            && match self.hashed(|| secret::password_fits(password, stored)) {
+                Ok(fits) => fits,
+                Err(busy) => {
+                    attempt.does_not_count();
+                    return Err(busy);
+                }
+            };
         let step = account
             .as_ref()
             .and_then(|a| a.app.accepts(code, m.now, a.app_step));
@@ -317,7 +332,7 @@ impl Door {
         }
         inside.begin(&account.name, &token, m.tick);
         drop(inside);
-        attempt.was_right();
+        attempt.does_not_count();
         Ok(token)
     }
 
@@ -467,7 +482,7 @@ impl Door {
             }
         };
         drop(inside);
-        attempt.was_right();
+        attempt.does_not_count();
         Ok((invitation, app))
     }
 
@@ -506,6 +521,7 @@ impl Door {
             account,
             m.entry(&invitation.name, Event::Joined(invitation.role)),
         )?;
+        self.new.store(false, Ordering::Relaxed);
         inside.joining.remove(&invitation.code);
         // Whoever was signed in under this name before is not the one who has the new password.
         inside.end(&invitation.name);
@@ -531,9 +547,9 @@ impl Door {
             last_seen: a.last_seen,
             sessions: sessions(&a.name),
         });
-        let open = inside.store.invitations(m.now);
-        let open = open.map(|i| model::Invitation {
-            name: i.name.clone(),
+        let open = inside.store.open_invitations(m.now);
+        let open = open.into_iter().map(|i| model::Invitation {
+            name: i.name,
             role: i.role,
             until: i.until,
         });
@@ -547,7 +563,7 @@ impl Door {
     /// Whether nobody has ever come in: then the page says how the first owner does.
     #[must_use]
     pub fn is_new(&self) -> bool {
-        lock(&self.inside).store.accounts().is_empty()
+        self.new.load(Ordering::Relaxed)
     }
 }
 
@@ -687,13 +703,7 @@ mod tests {
     }
 
     fn digits(app: &AppSecret, now: Time) -> String {
-        (0..1_000_000)
-            .map(|n| format!("{n:06}"))
-            .find(|c| {
-                app.accepts(c, now, now / 30 - 1)
-                    .is_some_and(|s| s == now / 30)
-            })
-            .unwrap()
+        app.digits(now / 30)
     }
 
     #[test]
@@ -928,5 +938,65 @@ mod tests {
             .unwrap();
         h.ada();
         assert!(h.door.who(&old, true, m.tick).is_none());
+    }
+
+    #[test]
+    fn whoever_crowds_the_door_does_not_lock_others_out() {
+        let h = Home::new();
+        h.ada();
+        let m = h.at(60, "192.168.1.5");
+        // So many sign-ins wait that nobody looks at this one: no mistake of theirs.
+        h.door.waiting.store(MAX_WAITING, Ordering::Relaxed);
+        for _ in 0..20 {
+            assert!(matches!(
+                h.door.sign_in("Ada", PASSWORD, "000000", &m),
+                Err(Denied::Busy)
+            ));
+        }
+        h.door.waiting.store(0, Ordering::Relaxed);
+        // Every address that is remembered made a mistake.
+        for n in 0..u32::try_from(MAX_ADDRESSES).unwrap() {
+            let from = IpAddr::V4((0x0a00_0000 + n).into());
+            let _ = h.door.welcome("no such code", &Moment { from, ..m });
+        }
+        assert_eq!(lock(&h.door.tries).len(), MAX_ADDRESSES);
+        h.door
+            .sign_in("Ada", PASSWORD, &h.code("Ada", &m), &m)
+            .unwrap();
+        assert_eq!(lock(&h.door.tries).len(), MAX_ADDRESSES);
+    }
+
+    #[test]
+    fn an_invitation_of_the_command_is_shown_and_can_be_taken_back() {
+        let h = Home::new();
+        assert!(h.door.is_new());
+        let ada = h.ada();
+        assert!(!h.door.is_new());
+        let m = h.at(10, "::1");
+        let left = |name: &str, role| {
+            let (code, i) = invitation(name, role, None, m.now).unwrap();
+            leave_invitation(h.dir.path(), &i).unwrap();
+            code
+        };
+        let code = left("Bob", Role::Viewer);
+        let open = h.door.people(&ada, &m).unwrap().open;
+        assert_eq!((open.len(), open[0].name.as_str()), (1, "Bob"));
+        h.door.cancel(&ada, "Bob", &m).unwrap();
+        assert!(h.door.people(&ada, &m).unwrap().open.is_empty());
+        assert!(matches!(
+            h.door.welcome(&code, &m),
+            Err(Denied::NoInvitation)
+        ));
+        assert!(h.door.cancel(&ada, "Bob", &m).is_err());
+        // The only owner cannot become less by mistake, and the code is not used up.
+        let code = left("Ada", Role::Viewer);
+        for _ in 0..2 {
+            let (_, app) = h.door.welcome(&code, &m).unwrap();
+            let six = digits(&app, m.now);
+            assert!(matches!(
+                h.door.join(&code, PASSWORD, &six, &m),
+                Err(Denied::Refused(Refusal::LastOwner))
+            ));
+        }
     }
 }

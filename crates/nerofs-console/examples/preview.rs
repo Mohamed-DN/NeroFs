@@ -63,13 +63,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         name: "casa".into(),
         addresses: vec!["192.168.1.0/24".into()],
         people: None,
-        served: true,
+        port: Some(2049),
     };
     let mesh = Zone {
         name: "neronet".into(),
         addresses: vec!["100.64.0.0/10".into()],
         people: Some(vec!["Anna".into(), "Marco".into()]),
-        served: true,
+        port: Some(2049),
     };
     let room = |total: u64, free: u64| {
         Some(Room {
@@ -94,6 +94,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_age: Some(2 * DAY),
                     nights: nights(&[17]),
                 },
+                problems: vec![],
+                counted: true,
                 people: Some(vec![
                     person("Anna", 1001, 1212, Some(2000), 184_220),
                     person("Marco", 1002, 871, Some(1000), 96_412),
@@ -135,6 +137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_age: Some(2 * DAY),
                     nights: nights(&[0, 1, 2]),
                 },
+                problems: vec![],
+                counted: true,
                 people: Some(vec![
                     person("Marco", 1002, 402, None, 61_300),
                     person("Anna", 1001, 71, Some(100), 8_204),

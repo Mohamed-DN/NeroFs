@@ -410,6 +410,8 @@ private networks, and runs as a user that cannot reach your files or keys.
 
 5. Type the code, scan the QR code with an app for one-time codes, and choose a password.
 
+Changed `hosts` later? Restart the console: it makes a certificate for the new names, and browsers ask once more.
+
 Invite others from the page, under *People*. An **owner** sees everything and decides who comes in. A **viewer** sees everything. Somebody with
 **own space only** sees how much they use, and the time of the last backup. These roles are about the page; who opens which file is decided by the shares and their permissions.
 
@@ -417,7 +419,7 @@ Invite others from the page, under *People*. An **owner** sees everything and de
 - **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
 - **Never forward this port from the internet.** From outside, use NeroNet or another VPN.
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
-- *Nights* are known from the day the console first ran. Before that the page shows nothing rather than a guess.
+- *Nights* are known while the console runs. For nights during which it was off the page shows nothing rather than a guess.
 - Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *People*.
 
 ## 6. Backup

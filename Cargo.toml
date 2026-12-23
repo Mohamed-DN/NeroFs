@@ -31,6 +31,13 @@ dbg_macro = "deny"
 
 # The redb open (metadata engine) relies on panic=unwind: a panic on a damaged file is caught and
 # reported as a Corrupt error. Do not set panic = "abort" without revisiting that.
+# Made to be slow; without this each sign-in in a test takes a second.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

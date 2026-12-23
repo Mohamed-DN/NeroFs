@@ -181,7 +181,7 @@ impl AppSecret {
     }
 
     /// The six digits for one step of time (RFC 6238 with SHA-1, which is what the apps have).
-    fn digits(&self, step: i64) -> String {
+    pub(crate) fn digits(&self, step: i64) -> String {
         let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &self.0);
         let tag = hmac::sign(&key, &step.to_be_bytes());
         let mac = tag.as_ref();

@@ -73,6 +73,11 @@ const SPACE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// More pieces of work than can ever run at one time.
 const MAX_WORK: u32 = 1024;
+/// Readings of one dataset at one time. A disk that hangs keeps its thread for ever, also after whoever asked
+/// has gone, and the files are served from the same threads.
+const MAX_READS: usize = 2;
+/// How long a reading waits for its turn.
+const READ_TURN: Duration = Duration::from_secs(5);
 /// Pause after a failed `accept()`, so that the loop cannot spin.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(50);
 
@@ -85,6 +90,8 @@ struct Slot {
     dataset: Arc<dyn AdminDataset>,
     /// One change or check at a time.
     busy: Arc<Semaphore>,
+    /// [`MAX_READS`]
+    reading: Arc<Semaphore>,
     /// One question about free space at a time, because a disk that hangs never answers. Everybody
     /// who asks meanwhile gets the same answer.
     asking_space: Arc<Semaphore>,
@@ -99,6 +106,7 @@ impl Slot {
         Self {
             dataset,
             busy: Arc::new(Semaphore::new(1)),
+            reading: Arc::new(Semaphore::new(MAX_READS)),
             asking_space: Arc::new(Semaphore::new(1)),
             asked_space_at: Mutex::new(tokio::time::Instant::now()),
             space: watch::channel(None).0,
@@ -660,17 +668,26 @@ impl State {
         })
     }
 
-    /// Reads from a dataset on the blocking pool.
+    /// Reads from a dataset on the blocking pool, at most [`MAX_READS`] at one time.
     async fn read<T: Send + 'static>(
         &self,
         caller: &Caller,
         slot: &Arc<Slot>,
         f: impl FnOnce(&dyn AdminDataset) -> Result<T> + Send + 'static,
     ) -> Answer<T> {
+        let turn = tokio::time::timeout(READ_TURN, Arc::clone(&slot.reading).acquire_owned()).await;
+        let Ok(Ok(turn)) = turn else {
+            return Err(caller.refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "earlier questions about this dataset have no answer yet",
+                "Try again in a moment. If it stays so, look at the disk of metadata_dir (dmesg shows errors).",
+            ));
+        };
         let permit = self.work_permit(caller)?;
         let theirs = Arc::clone(slot);
         let done = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _held = (permit, turn);
             f(theirs.dataset.as_ref())
         })
         .await;
@@ -1023,12 +1040,13 @@ fn panicked() -> Error {
 /// What `config` offers on the network, for the owner's page.
 #[must_use]
 pub fn shares(config: &Config) -> Vec<Share> {
-    let served = |zone: &str| {
-        let nfs = config
+    let port = |zone: &str| {
+        let mut nfs = config
             .listeners
             .iter()
             .filter(|l| l.protocol == Protocol::Nfs);
-        nfs.flat_map(|l| &l.zones).any(|z| z == zone)
+        nfs.find(|l| l.zones.iter().any(|z| z == zone))
+            .map(|l| l.port)
     };
     let zone = |name: &String| ShareZone {
         name: name.clone(),
@@ -1044,7 +1062,7 @@ pub fn shares(config: &Config) -> Vec<Share> {
             .as_ref()
             .filter(|n| n.zone == *name)
             .map(|n| n.people.iter().map(|p| p.uid).collect()),
-        served: served(name),
+        port: port(name),
     };
     let share = |e: &ExportConfig| Share {
         name: e.name.clone(),

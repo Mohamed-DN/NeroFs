@@ -179,9 +179,9 @@ impl Store {
             let Ok(file) = File::open(dir.join(name)) else {
                 continue;
             };
-            for line in BufReader::new(file).lines() {
-                // A power cut can leave half a line at the end.
-                if let Ok(entry) = serde_json::from_str(&line?) {
+            for line in BufReader::new(file).split(b'\n') {
+                // A power cut can leave half a line at the end, also half a letter.
+                if let Ok(entry) = serde_json::from_slice(&line?) {
                     recent.push(entry);
                     if recent.len() > 2 * RECENT {
                         recent.drain(..RECENT);
@@ -217,6 +217,28 @@ impl Store {
     /// Invitations that still work at `now`.
     pub fn invitations(&self, now: Time) -> impl Iterator<Item = &Invitation> {
         self.all.invitations.iter().filter(move |i| i.until > now)
+    }
+
+    /// The same, and those that the command on the server made.
+    #[must_use]
+    pub fn open_invitations(&self, now: Time) -> Vec<Invitation> {
+        let made = self.commanded().into_iter().map(|(_, i)| i);
+        let ours = self.invitations(now).cloned();
+        ours.chain(made.filter(|i| i.until > now)).collect()
+    }
+
+    /// The invitations of the command on the server and their files.
+    fn commanded(&self) -> Vec<(PathBuf, Invitation)> {
+        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        files
+            .filter(|f| {
+                let name = f.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("invitation-") && name.ends_with(".json")
+            })
+            .filter_map(|f| Some((f.path(), read(&f.path()).ok().flatten()?)))
+            .take(MOST)
+            .collect()
     }
 
     /// The newest entries of the log, the newest first.
@@ -297,10 +319,15 @@ impl Store {
     ///
     /// `Unknown`, `Disk`.
     pub fn cancel(&mut self, name: &str, entry: Entry) -> Result<(), Refusal> {
+        let made = self.commanded();
+        let files: Vec<_> = made.iter().filter(|(_, i)| same(&i.name, name)).collect();
+        for (file, _) in &files {
+            std::fs::remove_file(file)?;
+        }
         self.change(entry, |all| {
             let before = all.invitations.len();
             all.invitations.retain(|i| !same(&i.name, name));
-            if all.invitations.len() == before {
+            if all.invitations.len() == before && files.is_empty() {
                 Err(Refusal::Unknown)
             } else {
                 Ok(())
@@ -340,6 +367,15 @@ impl Store {
         // Only the command on the server may replace an account.
         if listed && self.account(&account.name).is_some() {
             return Err(Refusal::Taken);
+        }
+        let others = |a: &Account| a.role == Role::Owner && !same(&a.name, &account.name);
+        if account.role != Role::Owner
+            && self
+                .account(&account.name)
+                .is_some_and(|a| a.role == Role::Owner)
+            && !self.accounts().iter().any(others)
+        {
+            return Err(Refusal::LastOwner);
         }
         if !listed {
             // First, so that it cannot be used twice.
@@ -575,7 +611,14 @@ mod tests {
             .append(true)
             .open(d.path().join("log.jsonl"))
             .unwrap();
-        log.write_all(b"{\"at\": 5, \"wh").unwrap();
+        log.write_all(
+            "{\"at\": 5, \"who\": \"Niccol\u{f2}"
+                .as_bytes()
+                .split_last()
+                .unwrap()
+                .1,
+        )
+        .unwrap();
         let mut s = Store::open(d.path()).unwrap();
         s.note(entry(9)).unwrap();
         assert_eq!(Store::open(d.path()).unwrap().recent().count(), 2);

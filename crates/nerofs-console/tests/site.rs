@@ -9,6 +9,9 @@ use std::convert::Infallible;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -31,7 +34,7 @@ const HOST: &str = "nero.local:9470";
 const PASSWORD: &str = "a+long%26enough%3Done";
 
 /// What a server with two people says. A name in it tries to be HTML.
-fn answer(path: &str) -> String {
+fn answer(path: &str, marco: u128) -> String {
     let quota = |uid, used| Quota {
         subject: Subject::User(uid),
         space_used: Size(used),
@@ -40,7 +43,7 @@ fn answer(path: &str) -> String {
         files_limit: None,
     };
     if path.ends_with("/quotas") {
-        let quotas = vec![quota(1000, 5_000_000_000), quota(1001, 7_000_000_000)];
+        let quotas = vec![quota(1000, 5_000_000_000), quota(1001, marco)];
         return serde_json::to_string(&QuotaPage { quotas, next: None }).unwrap();
     }
     let space = Some(Space {
@@ -85,15 +88,16 @@ fn answer(path: &str) -> String {
     .unwrap()
 }
 
-fn server(socket: &Path) {
+fn server(socket: &Path, marco: &Arc<AtomicU64>) {
+    let marco = Arc::clone(marco);
     let listener = UnixListener::bind(socket).unwrap();
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            let service = service_fn(|r: Request<hyper::body::Incoming>| async move {
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(answer(
-                    r.uri().path(),
-                )))))
+            let marco = Arc::clone(&marco);
+            let service = service_fn(move |r: Request<hyper::body::Incoming>| {
+                let text = answer(r.uri().path(), marco.load(Ordering::Relaxed).into());
+                async move { Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(text)))) }
             });
             tokio::spawn(
                 hyper::server::conn::http1::Builder::new()
@@ -106,6 +110,8 @@ fn server(socket: &Path) {
 struct Home {
     site: Site,
     dir: tempfile::TempDir,
+    /// What the second person uses.
+    marco: Arc<AtomicU64>,
 }
 
 struct Got {
@@ -123,8 +129,9 @@ impl Home {
             .tempdir()
             .unwrap();
         let socket = dir.path().join("view.sock");
+        let marco = Arc::new(AtomicU64::new(7_000_000_000));
         if with_server {
-            server(&socket);
+            server(&socket, &marco);
         }
         let text = format!(
             "listen = \"127.0.0.1:0\"\nhosts = [\"nero.local\"]\nnetworks = [\"127.0.0.0/8\"]\ntime_zone = \"UTC\"\nserver = {socket:?}\nstate_dir = {:?}\n[names]\n1000 = \"Anna\"\n1001 = \"Marco\"\n",
@@ -142,6 +149,7 @@ impl Home {
         Self {
             site: Site::new(config, Door::open(dir.path()).unwrap(), source),
             dir,
+            marco,
         }
     }
 
@@ -534,4 +542,27 @@ async fn without_the_server_people_still_come_in_and_nothing_old_is_shown() {
         .post("/sign-in", "", "name=Ada&password=wrong&code=1")
         .await;
     assert!(wrong.status == 403 && wrong.cookie.is_none() && !wrong.body.contains("value=\"wrong"));
+}
+
+/// Else every open page would load itself again and again, and tell somebody what others do.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_page_loads_again_only_for_what_it_shows() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let anna = h.invited(&ada, "name=Anna&role=person&uid=1000").await;
+    let both = async || {
+        (
+            h.get("/pulse", &ada).await.body,
+            h.get("/pulse", &anna).await.body,
+        )
+    };
+    let before = both().await;
+    // Longer than an answer of the server is kept.
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    assert_eq!(both().await, before, "nothing happened");
+    h.marco.store(8_000_000_000, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    let after = both().await;
+    assert_ne!(after.0, before.0);
+    assert_eq!(after.1, before.1, "somebody else's files");
 }

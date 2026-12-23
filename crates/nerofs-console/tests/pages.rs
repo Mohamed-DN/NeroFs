@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! What the pages say when something is wrong or not known: never that all is well.
+#![allow(clippy::unwrap_used, reason = "a failure is a failed test")]
+
+use jiff::tz::TimeZone;
+use nerofs_api::DatasetState;
+use nerofs_console::model::*;
+use nerofs_console::pages::{self, Me};
+use nerofs_console::text::{Lang, Theme, Words};
+
+const DAY: i64 = 86_400;
+const NOW: Time = 20_000 * DAY + 40_000;
+const GB: u64 = 1_000_000_000;
+
+fn words() -> Words {
+    Words {
+        lang: Lang::En,
+        zone: TimeZone::UTC,
+        theme: Theme::Dark,
+    }
+}
+
+fn me(role: Role) -> Me {
+    Me {
+        name: "Ada".into(),
+        role,
+    }
+}
+
+fn alert(code: &str, severity: Severity) -> Alert {
+    Alert {
+        code: code.into(),
+        severity,
+        since: NOW - 60,
+        message: String::new(),
+        next_step: String::new(),
+    }
+}
+
+/// A dataset with which nothing is wrong.
+fn good(name: &str) -> Dataset {
+    Dataset {
+        name: name.into(),
+        state: DatasetState::Writable,
+        alerts: vec![],
+        journal: None,
+        metadata: None,
+        data: Some(Room {
+            total: 1000 * GB,
+            free: 100 * GB,
+        }),
+        backup: Backup {
+            proven: Some(NOW - 3600),
+            max_age: Some(2 * DAY),
+            nights: vec![],
+        },
+        problems: vec![],
+        counted: true,
+        people: Some(vec![]),
+        history: vec![],
+        days: vec![],
+    }
+}
+
+fn view(datasets: Vec<Dataset>) -> View {
+    View {
+        server: "nero".into(),
+        now: NOW,
+        alerts_checked_at: Some(NOW - 5),
+        datasets,
+        shares: vec![],
+    }
+}
+
+fn today(datasets: Vec<Dataset>) -> String {
+    pages::today(&words(), &me(Role::Owner), &view(datasets)).into_string()
+}
+
+#[test]
+fn nothing_to_do_is_said_only_if_it_is_so() {
+    assert!(today(vec![good("a")]).contains("Nothing to do"));
+    // As the server sends it to everybody who never made a backup.
+    let mut d = good("a");
+    d.backup.proven = None;
+    d.alerts = vec![alert("backup-unknown", Severity::Notice)];
+    let page = today(vec![d.clone()]);
+    assert!(page.contains("One thing to do"), "{page}");
+    d.alerts.clear();
+    assert!(today(vec![d]).contains("One thing to do"));
+    // Nobody looks for alerts, and a dataset does not work.
+    for state in [
+        DatasetState::NotOpen,
+        DatasetState::Closed,
+        DatasetState::ReadOnly,
+    ] {
+        let mut d = good("a");
+        d.state = state;
+        d.problems = vec![Problem {
+            message: "the <reason>".into(),
+            next_step: String::new(),
+        }];
+        let page = today(vec![good("b"), d]);
+        assert!(
+            page.contains("One thing to do in a") && page.contains("the &lt;reason&gt;"),
+            "{page}"
+        );
+    }
+    let mut v = view(vec![good("a")]);
+    v.alerts_checked_at = Some(NOW - 500);
+    let page = pages::today(&words(), &me(Role::Owner), &v).into_string();
+    assert!(page.contains("I cannot tell"), "{page}");
+}
+
+#[test]
+fn nobody_is_sent_to_a_restart_before_saving_what_is_new() {
+    let (mut a, mut b) = (good("a"), good("b"));
+    a.alerts = vec![alert("backup-late", Severity::Warning)];
+    let page = today(vec![a.clone(), b.clone()]);
+    assert!(!page.contains("First save"));
+    // A restart is one for all datasets.
+    b.alerts = vec![alert("new-files-refused", Severity::Urgent)];
+    let page = today(vec![a, b]);
+    assert_eq!(
+        page.matches("First save what is new in b:").count(),
+        1,
+        "{page}"
+    );
+}
+
+#[test]
+fn how_long_the_disk_lasts_is_said_only_if_it_is_known() {
+    let space = |history: Vec<(Time, u64)>| {
+        let mut d = good("a");
+        d.history = history;
+        pages::space(&words(), &me(Role::Owner), &view(vec![d])).into_string()
+    };
+    let days = |n: i64, daily: u64| -> Vec<_> {
+        let at = |b: i64| (NOW - b * DAY, 900 * GB - u64::try_from(b).unwrap() * daily);
+        (0..n).rev().map(at).collect()
+    };
+    let few = space(days(4, 100 * GB));
+    assert!(
+        few.contains("some more days")
+            && !few.contains("two years")
+            && !few.contains("a month")
+            && !few.contains("class=\"ahead\""),
+        "{few}"
+    );
+    assert!(space(days(20, GB)).contains("At this pace it is full around"));
+    assert!(space(days(20, 0)).contains("over two years"));
+}
+
+#[test]
+fn not_counted_not_read_and_empty_are_three_things() {
+    let page = |f: &dyn Fn(&mut Dataset)| {
+        let mut d = good("a");
+        f(&mut d);
+        let v = view(vec![d]);
+        let space = pages::space(&words(), &me(Role::Owner), &v).into_string();
+        let own = pages::own(&words(), &me(Role::Person), &v, Some(7)).into_string();
+        (space, own)
+    };
+    let (space, own) = page(&|_| {});
+    assert!(
+        space.contains("Nobody has files here yet") && own.contains("You have no files here yet")
+    );
+    let (space, own) = page(&|d| d.people = None);
+    assert!(
+        space.contains("did not say who uses") && own.contains("I cannot tell how much you use")
+    );
+    let (space, own) = page(&|d| (d.people, d.counted) = (None, false));
+    assert!(space.contains("nerofs quota on a") && own.contains("I cannot tell how much you use"));
+    let (space, _) =
+        page(&|d| (d.people, d.counted, d.state) = (None, false, DatasetState::NotOpen));
+    assert!(space.contains("did not open") && !space.contains("quota on"));
+}
+
+#[test]
+fn the_room_of_one_disk_is_not_counted_twice() {
+    let page = pages::space(
+        &words(),
+        &me(Role::Owner),
+        &view(vec![good("a"), good("b")]),
+    )
+    .into_string();
+    assert!(!page.contains("200\u{a0}GB"), "{page}");
+}
+
+#[test]
+fn a_share_can_be_mounted_as_the_page_says() {
+    let zone = |port| Zone {
+        name: "lan".into(),
+        addresses: vec!["192.168.1.0/24".into()],
+        people: None,
+        port,
+    };
+    let mut v = view(vec![good("a")]);
+    let share = |from| Share {
+        name: "photos".into(),
+        dataset: "a".into(),
+        path: "/".into(),
+        from,
+        root_squash: true,
+        all_squash: false,
+    };
+    v.shares = vec![share(vec![zone(None), zone(Some(2050))])];
+    let page = pages::shares(&words(), &me(Role::Viewer), &v).into_string();
+    assert!(
+        page.contains("vers=3,proto=tcp,nolock,port=2050,mountport=2050 nero:/photos"),
+        "{page}"
+    );
+    v.shares = vec![share(vec![zone(None)])];
+    let page = pages::shares(&words(), &me(Role::Viewer), &v).into_string();
+    assert!(!page.contains("mount -t"), "nobody can reach it");
+}

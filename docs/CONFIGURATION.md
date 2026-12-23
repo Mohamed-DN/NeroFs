@@ -92,7 +92,7 @@ datasets, so it gives nobody new rights. A change made through it is logged with
 refused caller is `admin_refused`.
 
 Whoever may connect to `view_socket` reads the names of datasets and shares, the networks they are offered to, room on the disks, alerts and who uses how much; no
-file name, no file and no key. The permissions of its directory decide who that is: the packaged directory `/run/nerofs-view` belongs
+file name, no file and no key. For a dataset that did not open it gives the reason, which can name a directory of the server. The permissions of its directory decide who that is: the packaged directory `/run/nerofs-view` belongs
 to the group `nerofs-view`, and only the user of the console is in it. The two sockets have connections of their own, so a console that takes all of its own does not keep `nerofs` out.
 
 ### `[[zone]]` (repeatable, at most 64)

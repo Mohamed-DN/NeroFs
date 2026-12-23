@@ -107,6 +107,11 @@ fn invite(config: &Config, mut args: Vec<String>) -> Result<(), String> {
         .map_err(|_| "the name must have 1 to 64 letters, and a person needs --uid".to_owned())?;
     store::leave_invitation(&config.state_dir, &invitation).map_err(|e| e.to_string())?;
     let host = config.hosts.first().map_or("", String::as_str);
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
     println!(
         "{code}\n\nOpen https://{host}:{}/welcome and type this code. It works once, for 24 hours.",
         config.listen.port()

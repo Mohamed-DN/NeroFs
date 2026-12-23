@@ -10,6 +10,8 @@ use std::fmt::Write as _;
 
 use maud::{Html, html};
 
+use nerofs_api::DatasetState;
+
 use crate::model::{Dataset, PersonUse, Time, View};
 use crate::text::Words;
 
@@ -72,6 +74,8 @@ pub enum Spot {
 enum Night {
     Woven,
     Loose,
+    /// This page looked, and it is not known whether there was a backup, or the day is not over.
+    Unsaid,
     /// Before the first look.
     Unknown,
 }
@@ -152,8 +156,9 @@ impl Cloth {
             .map(
                 |(i, day)| match d.backup.nights.iter().find(|n| n.0 == *day) {
                     Some((_, true)) => Night::Woven,
-                    _ if first < ends(i) => Night::Loose,
-                    _ => Night::Unknown,
+                    Some((_, false)) => Night::Loose,
+                    None if first < ends(i) => Night::Unsaid,
+                    None => Night::Unknown,
                 },
             )
             .collect();
@@ -289,7 +294,13 @@ pub fn cloth(
         _ => 26,
     };
     let Some(c) = Cloth::new(w, v, d, colours, total) else {
-        return html! { p.empty { (w.t("Il disco non ha risposto.", "The disk did not answer.")) } };
+        let why = match d.state {
+            DatasetState::NotOpen | DatasetState::Closed => {
+                w.t("Questi dati non si sono aperti.", "This data did not open.")
+            }
+            _ => w.t("Il disco non ha risposto.", "The disk did not answer."),
+        };
+        return html! { p.empty { (why) } };
     };
     let missed = d.backup.nights.iter().filter(|n| !n.1).count();
     let label = format!(
@@ -333,7 +344,10 @@ fn draw(
             let mut i = 0;
             while i < NIGHTS {
                 let from = i;
-                let state = |i: usize| (here(i), c.nights.get(i) == Some(&Night::Loose));
+                let state = |i: usize| {
+                    let open = matches!(c.nights.get(i), Some(Night::Loose | Night::Unsaid));
+                    (here(i), open)
+                };
                 while i < NIGHTS && state(i) == state(from) {
                     i += 1;
                 }
@@ -594,6 +608,8 @@ mod tests {
                     people: people.iter().map(|p| (p.uid, p.space)).collect(),
                 })
                 .collect(),
+            problems: vec![],
+            counted: true,
             people: Some(people),
         }
     }
@@ -612,7 +628,7 @@ mod tests {
         assert_eq!(c.nights[..26], [Night::Unknown; 26]);
         assert_eq!(
             c.nights[26..],
-            [Night::Loose, Night::Woven, Night::Loose, Night::Loose]
+            [Night::Unsaid, Night::Woven, Night::Loose, Night::Unsaid]
         );
         assert_eq!(c.bands[0].threads[..26], [0; 26]);
         assert_eq!(c.bands[0].threads[26..], [50; 4]);

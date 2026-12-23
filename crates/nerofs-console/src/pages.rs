@@ -16,6 +16,8 @@ use crate::model::{
 use crate::text::Words;
 
 const DAY: i64 = 86_400;
+/// The alert after which nobody may restart the server.
+const REFUSED: &str = "new-files-refused";
 /// The roles that can be given. The one between owner and viewer comes with the first button that changes
 /// something in the storage; until then it would be a second name for viewer.
 pub const OFFERED: [Role; 3] = [Role::Owner, Role::Viewer, Role::Person];
@@ -185,15 +187,18 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "I file nuovi vengono rifiutati, o lo saranno tra poco.",
                 "New files are refused, or will be soon.",
             ),
-            ("Libera spazio adesso.", "Free some room now."),
+            (
+                "Togli dalle cartelle condivise quello che non serve, oppure ingrandisci il disco. Mai a mano dentro le cartelle di NeroFS.",
+                "Delete what nobody needs through the shares, or enlarge the disk. Never by hand inside the directories of NeroFS.",
+            ),
         ),
         "backup-late" => {
             let (title, _, next) = texts(
                 ("La copia è in ritardo", "The backup is late"),
                 ("", ""),
                 (
-                    "Controlla che il disco delle copie sia collegato. Il motivo è nel registro: journalctl -u nerofs-backup",
-                    "Check that the backup disk is connected. The log has the reason: journalctl -u nerofs-backup",
+                    "Tieni l'ultima copia buona, anche se serve spazio, e controlla che il disco delle copie sia collegato. Il motivo è nel registro: journalctl -u nerofs-backup",
+                    "Keep the newest good backup, also when you need room, and check that the backup disk is connected. The log has the reason: journalctl -u nerofs-backup",
                 ),
             );
             let last = d.backup.proven.map_or_else(
@@ -231,15 +236,15 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "The other data was saved, this was not.",
             ),
             (
-                "Risolvi prima gli altri avvisi di questi dati, poi rifai la copia.",
-                "First solve the other alerts of this data, then back up again.",
+                "Tieni le copie più vecchie, che li hanno. Il motivo è nel registro: journalctl -u nerofs-backup",
+                "Keep the older backups, which hold it. The log has the reason: journalctl -u nerofs-backup",
             ),
         ),
         "backup-unknown" => texts(
             ("Nessuno controlla le copie", "Nobody checks the backups"),
             (
-                "Il controllo delle copie non è mai stato acceso.",
-                "The check of the backups was never turned on.",
+                "Il server non sa di nessuna copia controllata.",
+                "The server knows of no proven backup.",
             ),
             (
                 "Accendi la copia di ogni notte: è nella guida, capitolo 6.",
@@ -253,8 +258,33 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Clients wait and keep what they have not written yet.",
             ),
             (
-                "Non riavviare più volte. Leggi il motivo qui sotto.",
-                "Do not restart again and again. Read the reason below.",
+                "Per ora non cambiare niente nelle sue cartelle. Cosa fare è nella guida, capitolo 5.6.",
+                "Change nothing in its directories yet. What to do is in the guide, section 5.6.",
+            ),
+        ),
+        "dataset-newer-format" => texts(
+            (
+                "L'ha scritto un NeroFS più nuovo",
+                "A newer NeroFS wrote this data",
+            ),
+            (
+                "Questa versione lo può solo leggere.",
+                "This version can only read it.",
+            ),
+            (
+                "Installa di nuovo la versione più nuova e riavvia il server.",
+                "Install the newer version again and restart the server.",
+            ),
+        ),
+        "new-files-refused" => texts(
+            ("I file nuovi vengono rifiutati", "New files are refused"),
+            (
+                "Nella cartella dei dati ci sono file che NeroFS non conosce.",
+                "The data directory holds files that NeroFS does not know.",
+            ),
+            (
+                "Copia su un altro computer, dalla cartella condivisa, quello che c'è di nuovo. Fino ad allora non riavviare il server e ferma la copia di ogni notte: sudo systemctl disable --now nerofs-backup.timer. Poi segui la guida, capitolo 5.6.",
+                "Copy what is new to another computer, through the share. Until then do not restart the server, and stop the nightly backup: sudo systemctl disable --now nerofs-backup.timer. Then follow the guide, section 5.6.",
             ),
         ),
         "dataset-read-only" => texts(
@@ -267,8 +297,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "A disk failed and NeroFS stopped before doing harm.",
             ),
             (
-                "Fai una copia di ciò che è cambiato, poi controlla il disco.",
-                "Save what is new, then check the disk.",
+                "Leggi il registro (journalctl -u nerofs), ripara la causa, poi: sudo systemctl restart nerofs",
+                "Read the log (journalctl -u nerofs), repair the cause, then: sudo systemctl restart nerofs",
             ),
         ),
         "disk-hangs" => texts(
@@ -278,8 +308,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Writes have been stuck for at least two minutes.",
             ),
             (
-                "Controlla il cavo e l'alimentazione del disco.",
-                "Check the cable and the power of the disk.",
+                "Controlla il disco e i suoi cavi (dmesg mostra gli errori), e di avere una copia.",
+                "Look at the disk and its cables (dmesg shows errors), and check that you have a backup.",
             ),
         ),
         "disk-errors" => texts(
@@ -289,8 +319,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Some files may not open.",
             ),
             (
-                "Fai subito una copia e prepara un disco nuovo.",
-                "Back up now and get a new disk ready.",
+                "Controlla di avere una copia, poi guarda il disco e i suoi cavi (dmesg, smartctl).",
+                "Check that you have a backup, then look at the disk and its cables (dmesg, smartctl).",
             ),
         ),
         _ => (a.message.clone(), String::new(), a.next_step.clone()),
@@ -328,6 +358,17 @@ fn full_day(d: &Dataset) -> Option<Time> {
     (daily > 0.0 && days < 730.0).then(|| last + (days as i64) * DAY)
 }
 
+/// What a dataset that does not work is called if no alert says it: nobody may be looking for alerts.
+fn broken(d: &Dataset) -> Option<&'static str> {
+    let codes: &[&'static str] = match d.state {
+        DatasetState::NotOpen | DatasetState::Closed => &["dataset-closed"],
+        DatasetState::ReadOnly => &["dataset-read-only", "dataset-newer-format"],
+        DatasetState::Writable | DatasetState::Unknown => &[],
+    };
+    let told = d.alerts.iter().any(|a| codes.contains(&a.code.as_str()));
+    codes.first().copied().filter(|_| !told)
+}
+
 fn worst(v: &View) -> Vec<(&Dataset, &Alert)> {
     let mut all: Vec<_> = v
         .datasets
@@ -350,24 +391,57 @@ fn looked(w: &Words, v: &View) -> Html {
 }
 
 /// What the first page asks for: the alerts of the server, and what it does not say by itself. A dataset
-/// without a proven backup is never passed over in silence.
+/// without a proven backup or one that does not work is never passed over in silence.
 fn to_do(v: &View) -> Vec<(&Dataset, Alert)> {
     let mut all: Vec<(&Dataset, Alert)> =
         worst(v).into_iter().map(|(d, a)| (d, a.clone())).collect();
+    // For the server a notice; for a page that says "nothing to do" it is something to do.
+    for (_, a) in all.iter_mut().filter(|(_, a)| a.code == "backup-unknown") {
+        a.severity = Severity::Warning;
+    }
+    let ours = |code: &str, severity| Alert {
+        code: code.to_owned(),
+        severity,
+        since: v.now,
+        message: String::new(),
+        next_step: String::new(),
+    };
     for d in &v.datasets {
+        if let Some(code) = broken(d) {
+            all.push((d, ours(code, Severity::Urgent)));
+        }
         if d.backup.proven.is_none() && !d.alerts.iter().any(|a| a.code.starts_with("backup-")) {
-            let unknown = Alert {
-                code: "backup-unknown".to_owned(),
-                severity: Severity::Warning,
-                since: v.now,
-                message: String::new(),
-                next_step: String::new(),
-            };
-            all.push((d, unknown));
+            all.push((d, ours("backup-unknown", Severity::Warning)));
         }
     }
     all.sort_by_key(|(_, a)| a.severity);
     all
+}
+
+/// The datasets that open no more after a restart. The restart is one for all, so every advice begins with
+/// saving what is new in them, as the server says it too (`keep_from_restart`).
+fn save_first(w: &Words, v: &View) -> Option<String> {
+    let refuses = |d: &&Dataset| d.alerts.iter().any(|a| a.code == REFUSED);
+    let names: Vec<_> = v
+        .datasets
+        .iter()
+        .filter(refuses)
+        .map(|d| &*d.name)
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "{} {}: {}",
+            w.t(
+                "Prima salva quello che c'è di nuovo in",
+                "First save what is new in"
+            ),
+            names.join(", "),
+            w.t(
+                "dopo un riavvio resta chiuso, anche dopo quello della copia di ogni notte.",
+                "it stays closed after a restart, also after the one by the nightly backup.",
+            )
+        )
+    })
 }
 
 /// The first page: what to do, and the cloth of each dataset. The numbers stand on both.
@@ -378,6 +452,7 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
         .iter()
         .filter(|(_, a)| a.severity != Severity::Notice)
         .count();
+    let first = save_first(w, v);
     let looks = v.alerts_checked_at.is_some_and(|at| v.now - at < 120);
     let one = match list.first() {
         Some((d, _)) if v.datasets.len() > 1 && list.iter().all(|x| x.0.name == d.name) => {
@@ -409,7 +484,9 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
                         div {
                             h2 { @if a.severity == Severity::Urgent { strong { (w.t("Subito:", "At once:")) } " " } (title) }
                             @if one.is_empty() && v.datasets.len() > 1 { p.where { (d.name) } }
+                            @if a.code != REFUSED && let Some(first) = &first { p { strong { (first) } } }
                             p { (meaning) @if !meaning.is_empty() { " " } (next) }
+                            @if a.code.starts_with("dataset-") { @for p in &d.problems { p.where { (w.t("Il server dice:", "The server says:")) " " span lang="en" { (p.message) } } } }
                         }
                     }
                 }
@@ -427,7 +504,7 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
             }
         }
         @if !v.datasets.is_empty() {
-            p.key { (w.t("Ogni notte la copia tesse i fili insieme. Dove manca, i fili restano sciolti.", "Every night the backup weaves the threads together. Where it is missing they hang loose.")) }
+            p.key { (w.t("Ogni notte la copia tesse i fili insieme. Dove non se ne vede una, i fili restano sciolti.", "Every night the backup weaves the threads together. Where none was seen they hang loose.")) }
         }
     };
     shell(
@@ -460,6 +537,7 @@ fn state(w: &Words, v: &View, d: &Dataset) -> String {
             Some(w.t("non si è aperto", "did not open").to_owned())
         }
         DatasetState::ReadOnly => Some(w.t("si legge soltanto", "read only").to_owned()),
+        DatasetState::Unknown => Some(w.t("stato sconosciuto", "state not known").to_owned()),
         _ => None,
     };
     let copy = d.backup.proven.map(|at| {
@@ -493,14 +571,20 @@ fn at(p: f64) -> String {
 /// Who uses how much, for each dataset.
 #[must_use]
 pub fn space(w: &Words, me: &Me, v: &View) -> Html {
-    let rooms = || v.datasets.iter().filter_map(|d| d.data);
-    let (free, total) = (
-        rooms().map(|r| r.free).sum(),
-        rooms().map(|r| r.total).sum(),
-    );
+    // No sum over the datasets: two of them can be on the same disk, and share its room.
     let head = html! {
-        h1 { (w.size(free)) " " (w.t("liberi", "free")) }
-        p { (w.t("su", "of")) " " (w.size(total)) ", " (w.t("in", "in")) " " (v.datasets.len()) " " (w.t("archivi", "datasets")) }
+        @if let [d] = v.datasets.as_slice() {
+            @match d.data {
+                Some(r) => {
+                    h1 { (w.size(r.free)) " " (w.t("liberi", "free")) }
+                    p { (w.t("su", "of")) " " (w.size(r.total)) }
+                }
+                None => h1 { (w.t("Non so quanto spazio resta", "I cannot tell how much room is left")) },
+            }
+        } @else {
+            h1 { (w.t("Chi usa lo spazio", "Who uses the space")) }
+            p { (w.t("Lo spazio libero è quello del disco. Due archivi sullo stesso disco se lo dividono.", "Free space is that of the disk. Two datasets on one disk share it.")) }
+        }
     };
     let colours = cloth::colours(v);
     let body = html! { @for d in &v.datasets { (dataset_space(w, v, d, &colours)) } };
@@ -525,7 +609,13 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, colours: &[u32]) -> Html {
                 @if let Some(r) = d.data { p { (w.size(r.free)) " " (w.t("liberi", "free")) } }
             }
             @if d.history.len() > 1 && let Some(r) = d.data { (growth(w, v.now, d, r)) }
-            @if people.is_empty() {
+            @if matches!(d.state, DatasetState::NotOpen | DatasetState::Closed) {
+                p.empty { (w.t("Questi dati non si sono aperti.", "This data did not open.")) }
+            } @else if d.counted && d.people.is_none() {
+                p.empty { (w.t("Il server non ha detto chi usa quanto. Riprova tra poco.", "The server did not say who uses how much. Try again soon.")) }
+            } @else if d.counted && people.is_empty() {
+                p.empty { (w.t("Nessuno ha ancora file qui.", "Nobody has files here yet.")) }
+            } @else if people.is_empty() {
                 p.empty { (w.t("Lo spazio per persona non viene contato. Si accende con", "Usage for each person is not counted. Turn it on with")) " " code { "nerofs quota on " (d.name) } "." }
             } @else {
                 table {
@@ -591,7 +681,8 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
         .map(|p| format!("{:.1},{:.2} ", x(p.0), y(p.1)))
         .collect();
     let full = full_day(d);
-    let daily = pace(&d.history).unwrap_or(0.0).max(0.0);
+    let known = pace(&d.history);
+    let daily = known.unwrap_or(0.0).max(0.0);
     let end = full.unwrap_or(i64::MAX).min(last + AHEAD);
     #[allow(
         clippy::cast_precision_loss,
@@ -615,6 +706,12 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
             ),
             w.day(at, now)
         ),
+        None if known.is_none() => w
+            .t(
+                "Per dire quanto dura servono ancora alcuni giorni",
+                "It takes some more days to tell how long it lasts",
+            )
+            .to_owned(),
         None => w
             .t(
                 "A questo ritmo basta per più di due anni",
@@ -626,7 +723,7 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
         figure.growth {
             figcaption {
                 strong { (sentence) }
-                span { "+" (w.size(monthly)) " " (w.t("negli ultimi 30 giorni", "in the last 30 days")) }
+                @if known.is_some() { span { (w.t("circa", "about")) " +" (w.size(monthly)) " " (w.t("al mese", "a month")) } }
             }
             svg.chart role="img" aria-label=(sentence) {
                 svg viewBox="0 0 1000 100" preserveAspectRatio="none" width="100%" height="140" {
@@ -634,7 +731,7 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
                     line.base x1="0" x2="1000" y1="100" y2="100" {}
                     polygon.area points=(format!("0,100 {line}{:.1},100", x(last))) {}
                     polyline.past points=(line) {}
-                    line.ahead x1=(format!("{:.1}", x(last))) y1=(format!("{:.2}", y(used))) x2=(format!("{:.1}", x(end))) y2=(format!("{:.2}", y(then))) {}
+                    @if known.is_some() { line.ahead x1=(format!("{:.1}", x(last))) y1=(format!("{:.2}", y(used))) x2=(format!("{:.1}", x(end))) y2=(format!("{:.2}", y(then))) {} }
                 }
                 circle.now cx=(at(x(last) / 10.0)) cy=(format!("{:.1}", y(used) * 1.4)) r="6" {}
                 @if full.is_some_and(|f| f <= last + AHEAD) {
@@ -655,12 +752,12 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
 pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
     let head = html! {
         h1 { @if v.shares.len() == 1 { (w.t("Una cartella condivisa", "One shared folder")) } @else { (v.shares.len()) " " (w.t("cartelle condivise", "shared folders")) } }
-        p { (w.t("Da un indirizzo che non è in questo elenco non entra nessuno.", "Nobody comes in from an address that is not listed here.")) }
+        p { (w.t("Con NFS entra solo chi è in questo elenco. Se hai acceso il ponte SMB, per iPhone e Windows, chi passa da lì lo decide il ponte: qui non si vede.", "Over NFS only those listed here come in. If you turned on the SMB bridge, for iPhone and Windows, it decides who comes in that way: this page does not show it.")) }
     };
     let body = html! {
     @for s in &v.shares { (share(w, v, s)) }
     section { ul.arrivals { li.stop {
-                       div.from { strong { (w.t("Tutto il resto", "Everything else")) } span { (w.t("Internet compreso", "the internet too")) } }
+                       div.from { strong { (w.t("Tutto il resto, con NFS", "Everything else, over NFS")) } span { (w.t("Internet compreso", "the internet too")) } }
                        (rail(false))
                        div.to { strong { (w.t("Non entra", "Kept out")) } span { (w.t("chiuso prima di leggere un solo byte", "closed before a single byte is read")) } }
                    }
@@ -686,14 +783,14 @@ fn share(w: &Words, v: &View, s: &Share) -> Html {
             }
             ul.arrivals {
                 @for z in &s.from {
-                    li class=(if z.served { "good" } else { "stop" }) {
+                    li class=(if z.port.is_some() { "good" } else { "stop" }) {
                         div.from {
                             strong { (z.name) }
                             span { (z.addresses.join(", ")) }
                         }
-                        (rail(z.served))
+                        (rail(z.port.is_some()))
                         div.to {
-                            @if !z.served {
+                            @if z.port.is_none() {
                                 strong { (w.t("Non risponde", "Not served")) }
                                 span { (w.t("il server non ascolta su questa rete", "the server does not listen on this network")) }
                             } @else if let Some(people) = &z.people {
@@ -707,9 +804,11 @@ fn share(w: &Words, v: &View, s: &Share) -> Html {
                     }
                 }
                 }
-            p.connect {
-                span { (w.t("Da Linux", "From Linux")) }
-                code { "sudo mount -t nfs -o vers=3 " (v.server) ":/" (s.name) " /mnt" }
+            @if let Some(port) = s.from.iter().find_map(|z| z.port) {
+                p.connect {
+                    span { (w.t("Da Linux", "From Linux")) }
+                    code { "sudo mount -t nfs -o vers=3,proto=tcp,nolock,port=" (port) ",mountport=" (port) " " (v.server) ":/" (s.name) " /mnt" }
+                }
             }
             @if s.all_squash {
                 p.note { (w.t("Tutti contano come un solo account: qui i permessi tra persone non valgono.", "Everybody counts as one account: permissions between people do not apply here.")) }
@@ -788,7 +887,7 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
                         0 => w.t("Nessuna notte saltata.", "No night missed.").to_owned(),
                         1 => w.t("Una notte saltata.", "One night missed.").to_owned(),
                         n => format!("{n} {}", w.t("notti saltate.", "nights missed.")),
-                    }) }
+                    }) " " (w.t("Le notti di cui non si sa niente non ci sono.", "Nights of which nothing is known are left out.")) }
                 }
             }
         }
@@ -992,10 +1091,11 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>) -> Html {
         .filter_map(|d| Some((d, theirs(d)?)))
         .collect();
     let used = mine.iter().map(|(_, p)| p.space).sum();
+    let unsure = v.datasets.is_empty() || v.datasets.iter().any(|d| d.people.is_none());
     let body = html! {
         (top(w, me, &v.server, None, &[]))
         main #main { div.head {
-            h1 { @if mine.is_empty() { (w.t("Non hai ancora file qui", "You have no files here yet")) } @else { (w.size(used)) " " (w.t("usati", "used")) } }
+            h1 { @if mine.is_empty() && unsure { (w.t("Non so quanto spazio usi", "I cannot tell how much you use")) } @else if mine.is_empty() { (w.t("Non hai ancora file qui", "You have no files here yet")) } @else { (w.size(used)) " " (w.t("usati", "used")) } }
             p { (w.t("il tuo spazio su", "your space on")) " " (v.server) }
         } div.body {
             @for (d, p) in &mine {
@@ -1010,6 +1110,7 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>) -> Html {
                     p.state { @if let Some(at) = d.backup.proven { (sign("good")) span { (w.t("Copia fatta e controllata", "Backup made and checked")) " " (w.moment(at, v.now)) } } @else { (sign("unknown")) span { (w.t("Non c'è ancora una copia controllata", "There is no proven backup yet")) } } }
                 }
             }
+            @if unsure { p.note { (w.t("Una parte dell'archivio non dice chi usa quanto: qui può mancare qualcosa.", "Part of the storage does not say who uses how much: something may be missing here.")) } }
             p.note { (w.t("La copia salva tutto l'archivio, se il disco si rompe. Per un file cancellato per sbaglio chiedi subito al proprietario.", "The backup saves the whole dataset if the disk breaks. For a file deleted by mistake ask the owner at once.")) }
         } }
     };

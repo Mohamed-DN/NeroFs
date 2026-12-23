@@ -5,7 +5,6 @@
 //! The certificate: the one of the configuration, or one that this page makes for itself. Only TLS 1.3.
 
 use std::io;
-use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -108,25 +107,37 @@ pub fn server_config(config: &Config) -> io::Result<Arc<ServerConfig>> {
 ///
 /// # Errors
 ///
-/// As [`server_config`].
+/// If there is none yet, or the page still runs with the one for other names.
 pub fn certificate_fingerprint(config: &Config) -> io::Result<String> {
-    let (chain, _) = load(config)?;
+    // Only looks: a new one would not be the one that browsers get from the running page.
+    let certificate = match &config.tls {
+        Some((c, _)) => std::fs::read(c)?,
+        None => {
+            let own = store::read::<Own>(&config.state_dir.join("certificate.json"))?;
+            let own = own.ok_or_else(|| {
+                other("there is no certificate yet: start nerofs-console first, it makes one")
+            })?;
+            if own.hosts != config.hosts {
+                return Err(other(
+                    "`hosts` changed: restart nerofs-console first, it makes a certificate for the new names",
+                ));
+            }
+            own.certificate.into_bytes()
+        }
+    };
+    let mut chain = CertificateDer::pem_slice_iter(&certificate);
     let first = chain
-        .first()
+        .next()
+        .transpose()
+        .map_err(other)?
         .ok_or_else(|| other("there is no certificate in the file"))?;
-    let hex = fingerprint(first).to_uppercase();
+    let hex = fingerprint(&first).to_uppercase();
     let pairs: Vec<String> = hex
         .as_bytes()
         .chunks(2)
         .map(|p| String::from_utf8_lossy(p).into_owned())
         .collect();
     Ok(pairs.join(":"))
-}
-
-/// Whether `host` is an address, for texts.
-#[must_use]
-pub fn is_address(host: &str) -> bool {
-    host.parse::<IpAddr>().is_ok()
 }
 
 #[cfg(test)]
@@ -158,5 +169,24 @@ mod tests {
         let other = own(dir.path(), &b, now).unwrap().certificate;
         assert_ne!(other, first);
         assert_eq!(own(dir.path(), &b, now).unwrap().certificate, other);
+    }
+
+    #[test]
+    fn the_fingerprint_is_that_of_the_running_page_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |host: &str| {
+            Config::parse(&format!(
+                "listen = \"127.0.0.1:0\"\nhosts = [{host:?}]\nnetworks = [\"127.0.0.0/8\"]\ntime_zone = \"UTC\"\nstate_dir = {:?}\n",
+                dir.path()
+            ))
+            .unwrap()
+        };
+        assert!(certificate_fingerprint(&config("a.local")).is_err());
+        assert!(!dir.path().join("certificate.json").exists());
+        server_config(&config("a.local")).unwrap();
+        let shown = certificate_fingerprint(&config("a.local")).unwrap();
+        assert_eq!(shown.len(), 32 * 3 - 1);
+        assert!(certificate_fingerprint(&config("b.local")).is_err());
+        assert_eq!(certificate_fingerprint(&config("a.local")).unwrap(), shown);
     }
 }

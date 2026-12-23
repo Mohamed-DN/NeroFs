@@ -213,8 +213,8 @@ pub struct ShareZone {
     pub addresses: Vec<String>,
     /// The uids that NeroNet may vouch for there. `None` for a network where the client says who it is.
     pub neronet_uids: Option<Vec<u32>>,
-    /// Whether an NFS listener serves this zone. Without one nobody can reach the share from it.
-    pub served: bool,
+    /// The port of the NFS listener for this zone. Without one nobody can reach the share from it.
+    pub port: Option<u16>,
 }
 
 /// Whether a dataset works.
