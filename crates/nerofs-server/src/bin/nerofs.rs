@@ -9,15 +9,16 @@ use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes as Body;
 use hyper::{Method, Request, header};
 use hyper_util::rt::TokioIo;
 use nerofs_api::{
-    ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, Job, JobAction,
-    JobState, LimitsPatch, Quota, QuotaAccounting, QuotaChange, QuotaPage, Status, Subject, Usage,
+    Alert, ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, Job,
+    JobAction, JobState, LimitsPatch, Quota, QuotaAccounting, QuotaChange, QuotaPage, Status,
+    Subject, Usage,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -38,6 +39,8 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(70);
 const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 /// How often a question about a job may get lost before `nerofs` gives up.
 const MAX_LOST_QUESTIONS: u32 = 5;
+/// If the server has not looked for alerts for this many seconds, it no longer does.
+const ALERTS_TOO_OLD: i64 = 300;
 /// Largest answer that is read. A page of quotas is far smaller.
 const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 
@@ -53,7 +56,7 @@ Usage: nerofs status [DATASET]
        nerofs --version | --help
 
 Commands:
-  status        Whether each dataset works, what to do if not, and its free space
+  status        Whether each dataset works, its free space, what needs you and what to do
   quota list    What each user and group uses, and the limits
   quota show    The same for one user, one group or the whole dataset
   quota on      Count what everybody uses, which limits need. Writing to the dataset
@@ -663,7 +666,28 @@ fn duration(seconds: u64) -> String {
     }
 }
 
-fn status_text(status: &Status) -> String {
+fn is_urgent(alert: &Alert) -> bool {
+    // What a newer server says in other words is not taken lightly.
+    alert.severity != "warning" && alert.severity != "notice"
+}
+
+/// Whether the server no longer looks for alerts, so that none means nothing.
+fn nobody_looks(status: &Status, now: i64) -> bool {
+    status
+        .alerts_checked_at
+        .is_some_and(|at| now.saturating_sub(at) > ALERTS_TOO_OLD)
+        && status.uptime_seconds > ALERTS_TOO_OLD.unsigned_abs()
+}
+
+/// Whether `nerofs status` ends with [`EXIT_PROBLEM`].
+fn needs_somebody(status: &Status, now: i64) -> bool {
+    let bad =
+        |d: &DatasetStatus| d.state != DatasetState::Writable || d.alerts.iter().any(is_urgent);
+    status.datasets.iter().any(bad) || nobody_looks(status, now)
+}
+
+/// `now` is the time in seconds since 1970.
+fn status_text(status: &Status, now: i64) -> String {
     let mut out = format!(
         "NeroFS {}, running for {}\n",
         status.version,
@@ -673,12 +697,19 @@ fn status_text(status: &Status) -> String {
         out.push_str("\nNo dataset is configured yet: docs/OPERATIONS.md, section 4.\n");
     }
     for d in &status.datasets {
-        dataset_text(&mut out, d);
+        dataset_text(&mut out, d, now);
+    }
+    if nobody_looks(status, now) {
+        out.push_str(
+            "\nThe server has stopped looking for full or failing disks, so other alerts may be missing or old.\n  \
+             What to do: read the whole `nerofs status`. If no dataset says that nothing new can be created, and this message is still there after a minute, run: \
+             sudo systemctl restart nerofs\n",
+        );
     }
     out
 }
 
-fn dataset_text(out: &mut String, d: &DatasetStatus) {
+fn dataset_text(out: &mut String, d: &DatasetStatus, now: i64) {
     let state = match d.state {
         DatasetState::Writable => "works",
         DatasetState::ReadOnly => "READ-ONLY: changes are refused",
@@ -707,6 +738,21 @@ fn dataset_text(out: &mut String, d: &DatasetStatus) {
             out,
             "  Problem: {}.\n  What to do: {}",
             p.message, p.next_step
+        );
+    }
+    // The state and the problems above say these already, and with the reason.
+    let said = [
+        "dataset-closed",
+        "dataset-read-only",
+        "dataset-newer-format",
+    ];
+    for a in d.alerts.iter().filter(|a| !said.contains(&a.code.as_str())) {
+        let word = if is_urgent(a) { "Problem" } else { "Warning" };
+        let age = duration(now.saturating_sub(a.since).max(0).unsigned_abs());
+        let _ = writeln!(
+            out,
+            "  {word}: {} (for {age}).\n  What to do: {}",
+            a.message, a.next_step
         );
     }
     if let Some(job) = &d.last_job {
@@ -910,11 +956,13 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
                     ));
                 }
             }
-            let bad = status
-                .datasets
-                .iter()
-                .any(|d| d.state != DatasetState::Writable);
-            Ok(Output::new(all, status_text(&status), bad))
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let now = now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            Ok(Output::new(
+                all,
+                status_text(&status, now),
+                needs_somebody(&status, now),
+            ))
         }
         Action::QuotaList(dataset) => {
             let (mut known, mut all, mut next) = (Vec::new(), Vec::new(), None::<Subject>);
@@ -1088,7 +1136,8 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
 mod tests {
     use super::{
-        Action, Bytes, JobAction, LimitsPatch, Parsed, Subject, clean, human, parse, size,
+        Action, Bytes, DatasetState, JobAction, LimitsPatch, Parsed, Status, Subject, clean, human,
+        json, needs_somebody, parse, size, status_text,
     };
 
     fn args(line: &str) -> Parsed {
@@ -1195,6 +1244,53 @@ mod tests {
             assert!(size(bad).is_err(), "{bad:?}");
         }
         assert!(size(&format!("{}PB", u128::MAX)).is_err());
+    }
+
+    #[test]
+    fn alerts_are_told_in_words_and_once() {
+        let mut status: Status = serde_json::from_value(json!({
+            "version": "1", "uptime_seconds": 9000, "alerts_checked_at": 10_000,
+            "datasets": [{
+                "name": "main", "id": null, "state": "read_only", "problems": [], "space": null,
+                "quota_accounting": false, "last_job": null,
+                "alerts": [
+                    {"code": "dataset-read-only", "severity": "urgent", "since": 1,
+                     "message": "said above", "next_step": "x"},
+                    {"code": "disk-low", "severity": "warning", "since": 2800,
+                     "message": "nearly full", "next_step": "make room"},
+                    {"code": "of-tomorrow", "severity": "new", "since": 99_999,
+                     "message": "something new", "next_step": "look"},
+                ],
+            }],
+        }))
+        .unwrap();
+        let text = status_text(&status, 10_000);
+        assert!(!text.contains("said above"), "{text}");
+        assert!(
+            text.contains("Warning: nearly full (for 2 h 0 min).\n  What to do: make room"),
+            "{text}"
+        );
+        // A clock that was put back does not lead to nonsense.
+        assert!(text.contains("Problem: something new (for 0 s)."), "{text}");
+        assert!(!text.contains("stopped looking"), "{text}");
+        assert!(status_text(&status, 10_301).contains("stopped looking"));
+        assert!(needs_somebody(&status, 10_000));
+        let main = status.datasets.first_mut().unwrap();
+        main.state = DatasetState::Writable;
+        assert!(needs_somebody(&status, 10_000));
+        let main = status.datasets.first_mut().unwrap();
+        main.alerts.retain(|a| a.code == "disk-low");
+        assert!(!needs_somebody(&status, 10_000));
+        assert!(needs_somebody(&status, 10_301));
+        status.uptime_seconds = 5;
+        assert!(!status_text(&status, 10_301).contains("stopped looking"));
+    }
+
+    #[test]
+    fn an_answer_without_alerts_is_understood() {
+        let old = json!({"version": "1", "uptime_seconds": 9000, "datasets": []});
+        let status: Status = serde_json::from_value(old).unwrap();
+        assert!(!status_text(&status, 10_000).contains("stopped looking"));
     }
 
     #[test]

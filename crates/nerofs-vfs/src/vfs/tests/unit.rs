@@ -1621,3 +1621,44 @@ fn a_long_step_shows_progress() {
     v.checkpoint().unwrap();
     assert!(done() >= before + 50);
 }
+
+#[test]
+fn a_disk_that_cannot_be_read_is_noticed_without_a_write() {
+    let s = Stack::new();
+    let v = s.open(manual_options()).unwrap();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap();
+    v.write(&root(), f.ino, 0, b"x", Durability::LocalDurable)
+        .unwrap();
+    v.checkpoint().unwrap();
+    let read = || v.read(&root(), f.ino, 0, 1);
+    assert_eq!(v.read_errors(), (0, true));
+    read().unwrap();
+    assert_eq!(v.read_errors(), (0, false));
+    s.data.fail_reads(true).unwrap();
+    for _ in 0..2 {
+        assert_eq!(kind(read()), ErrorKind::Io);
+    }
+    assert_eq!(v.read_errors(), (2, true));
+    // Other files may be readable, so the dataset goes on.
+    assert_eq!(v.failures(), []);
+    s.data.fail_reads(false).unwrap();
+    read().unwrap();
+    assert_eq!(v.read_errors(), (2, false));
+
+    // What the metadata engine answers after an I/O error, until it is opened again.
+    let stopped = || nerofs_core::Error::new(ErrorKind::ReadOnly, "metadata engine failed earlier");
+    v.with_view(|_| Err::<(), _>(stopped())).unwrap_err();
+    assert_eq!(v.failures(), [FailureCause::Engine]);
+}
+
+#[test]
+fn long_work_can_be_left_out() {
+    let work = crate::vfs::DiskWork::default();
+    let running = work.begin();
+    let before = work.piece().unwrap();
+    assert_eq!(work.unwatched(|| work.piece()), None);
+    assert_ne!(work.piece().unwrap(), before);
+    drop(running);
+    assert_eq!(work.unwatched(|| work.piece()), None);
+    assert_eq!(work.piece(), None);
+}
