@@ -17,6 +17,7 @@ use nerofs_core::principal::Principal;
 use nerofs_core::rand::SeededRng;
 use nerofs_core::time::Clock;
 use nerofs_core::{ErrorKind, Result};
+use nerofs_metadata::cow::{CowTxn, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::{EraseJob, MAX_ERASE_DOMAINS};
 use nerofs_metadata::schema::{
@@ -319,7 +320,7 @@ fn the_number_of_live_domains_is_limited() {
         t.keys.clone().create_domain(domain).unwrap();
         EngineEffect::PutDomain(domain, row.encode().to_vec())
     };
-    let mut w = t.s.engine.write().unwrap();
+    let mut w = CowTxn::new(t.s.engine.write().unwrap(), SnapshotSet::default());
     // One is left. A sealed domain does not count.
     for n in 0..MAX_ERASE_DOMAINS - 2 {
         let kvs = effect_kvs(&row(n, DomainState::Active), Some(&crypto), false).unwrap();
@@ -528,7 +529,7 @@ impl Bench {
 
     fn apply(&self, rec: &Record, lsn: Lsn) {
         self.check(rec, lsn).unwrap();
-        let mut w = self.t.s.engine.write().unwrap();
+        let mut w = CowTxn::new(self.t.s.engine.write().unwrap(), SnapshotSet::default());
         apply_engine(&mut w, rec, Some(&self.crypto)).unwrap();
         w.commit(Commit::Checkpoint).unwrap();
     }

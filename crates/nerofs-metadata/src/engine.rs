@@ -43,8 +43,8 @@ use nerofs_core::{Error, ErrorKind, Result};
 
 /// Largest key an engine accepts.
 pub const MAX_KEY: usize = 4096;
-/// Largest value an engine accepts.
-pub const MAX_VALUE: usize = 16 * 1024 * 1024;
+/// Largest value an engine accepts: 16 MiB, and the byte that keeping a row for a snapshot adds.
+pub const MAX_VALUE: usize = 16 * 1024 * 1024 + 1;
 
 /// How a write transaction is committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

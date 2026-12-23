@@ -24,6 +24,7 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::MetadataEngine;
 
 use super::apply::{apply_batch, checkpoint};
+use super::snapshot::cleanup_once;
 use super::{ApplierState, FailureCause, Inner, poisoned};
 use crate::data::DataStore;
 
@@ -169,6 +170,11 @@ where
         total += n;
         // After every batch: the journal cannot be retired before a checkpoint.
         maybe_checkpoint(inner, &mut st);
+        // One bounded step per batch: records never wait long behind the cleanup, and a constant
+        // stream of them does not keep it from ending.
+        if !inner.failures.any() {
+            cleanup_once(inner, &mut st)?;
+        }
         if n == 0 || st.applied >= target {
             return Ok(total);
         }

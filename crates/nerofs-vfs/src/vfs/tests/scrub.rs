@@ -28,6 +28,7 @@ use nerofs_metadata::schema::{
     parse_manifest_key, seal_meta_value,
 };
 use nerofs_metadata::scrub_rows::{FindingRow, PREFIX_SCRUB, ScrubStateRow};
+use nerofs_metadata::snapshot::{PREFIX_PRESERVED, preserved_key};
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::damage::RawDamage;
 use nerofs_storage::object::gc::GcPolicy;
@@ -91,6 +92,8 @@ struct Env {
     retain: bool,
     capacity: u64,
     files: BTreeMap<InodeId, Vec<u8>>,
+    /// What snapshots must show: snapshot, file, content.
+    kept: Vec<(u64, InodeId, Vec<u8>)>,
 }
 
 impl Env {
@@ -107,6 +110,7 @@ impl Env {
             retain: false,
             capacity: 64 << 20,
             files: BTreeMap::new(),
+            kept: Vec::new(),
         }
     }
 
@@ -195,6 +199,26 @@ impl Env {
                 got.err()
             );
         }
+        for (snapshot, ino, bytes) in &self.kept {
+            let view = v.snapshot_view(*snapshot).unwrap();
+            let got = view
+                .read(&root(), *ino, 0, u32::try_from(bytes.len()).unwrap())
+                .map_err(|e| e.kind());
+            assert!(
+                got.as_ref() == Ok(bytes),
+                "{ctx}: file {ino} in snapshot {snapshot}: {:?}",
+                got.err()
+            );
+        }
+    }
+
+    /// Takes a snapshot and removes file `name`, which only the snapshot shows from then on.
+    fn keep_only_in_snapshot(&mut self, v: &ObjVfs, name: &str, ino: InodeId) -> u64 {
+        let id = v.create_snapshot(name).unwrap().snapshot_id;
+        v.unlink(&root(), ROOT, name.as_bytes()).unwrap();
+        flush(v);
+        self.kept.push((id, ino, self.files.remove(&ino).unwrap()));
+        id
     }
 
     fn crash(&mut self, power: bool, seed: u64) {
@@ -2161,4 +2185,146 @@ fn findings_survive_a_clock_that_steps_back() {
     assert_eq!(report.outcome, ScrubOutcome::Damaged);
     assert_eq!(report.open_findings, 1);
     assert_eq!(repair(&v).repaired, 1);
+}
+
+/// WP-2.5c: what only a snapshot shows is as alive as a current file.
+#[test]
+fn damage_that_only_a_snapshot_shows_is_found_and_repaired() {
+    for (encrypted, target) in [
+        (false, ScrubTarget::LocalPacks),
+        (true, ScrubTarget::LocalPacks),
+        (true, ScrubTarget::RemoteDeep),
+    ] {
+        let mut env = Env::new(encrypted, true);
+        let v = env.open().unwrap();
+        let (victim, pack) = env.add(&v, "victim", 1000);
+        env.add(&v, "other", 9000);
+        v.drain_remote().unwrap();
+        let snapshot = env.keep_only_in_snapshot(&v, "victim", victim);
+        if target == ScrubTarget::LocalPacks {
+            env.damage(pack, FIRST_CHUNK);
+        } else {
+            let key = remote_object_key(DATASET, pack);
+            let remote = env.remote.as_ref().unwrap();
+            remote.corrupt_current_byte(&key, FIRST_CHUNK, 4).unwrap();
+        }
+        assert_eq!(env.scrub(&v, target).outcome, ScrubOutcome::Damaged);
+        let listed = v.scrub_findings(None, 10).unwrap();
+        let ranges = &listed[0].affected;
+        assert_eq!(ranges.len(), 1, "{ranges:?}");
+        assert_eq!(
+            (ranges[0].snapshot, ranges[0].ino),
+            (Some(snapshot), victim)
+        );
+        let done = repair(&v);
+        assert_eq!(done.repaired, listed.len(), "{done:?}");
+        env.check_files(&v, "repaired");
+        assert_eq!(env.scrub(&v, target).outcome, ScrubOutcome::Clean);
+
+        // And as dead as any other once the snapshot is gone.
+        v.delete_snapshot(snapshot).unwrap();
+        env.kept.clear();
+        v.run_gc(&eager()).unwrap();
+        v.run_gc(&eager()).unwrap();
+        for target in [ScrubTarget::Manifests, target] {
+            assert_eq!(env.scrub(&v, target).outcome, ScrubOutcome::Clean);
+        }
+        env.check_files(&v, "collected");
+    }
+}
+
+/// The intact chunk beside the damaged one belongs to a snapshot only: it moves with the others, and
+/// without another copy of the damaged one the pack stays.
+#[test]
+fn repair_does_not_drop_the_chunks_of_a_snapshot() {
+    for remote in [false, true] {
+        let mut env = Env::new(true, remote);
+        let v = env.open().unwrap();
+        let (a, _, pack) = shared_pack(&mut env, &v);
+        if remote {
+            v.drain_remote().unwrap();
+        }
+        let snapshot = env.keep_only_in_snapshot(&v, "a", a);
+        env.damage(pack, FIRST_CHUNK);
+        env.scrub(&v, ScrubTarget::LocalPacks);
+        let done = repair(&v);
+        assert_eq!(done.repaired, usize::from(remote), "{done:?}");
+        assert_eq!(done.unrepairable, usize::from(!remote), "{done:?}");
+        assert_eq!(env.packs.list_packs().unwrap().contains(&pack), !remote);
+        if remote {
+            env.check_files(&v, "moved");
+        } else {
+            // One of the two is lost; the other must read.
+            let view = v.snapshot_view(snapshot).unwrap();
+            let old = view.read(&root(), a, 0, 1000).is_ok();
+            let (&b, bytes) = env.files.iter().next().unwrap();
+            assert!(old != (read_all(&v, b, 1000).as_ref() == Ok(bytes)));
+        }
+    }
+}
+
+#[test]
+fn a_damaged_manifest_of_a_snapshot_is_reported_and_keeps_everything() {
+    let mut env = Env::new(false, true);
+    let v = env.open().unwrap();
+    let (a, _, pack) = shared_pack(&mut env, &v);
+    v.drain_remote().unwrap();
+    let snapshot = env.keep_only_in_snapshot(&v, "a", a);
+    env.kept.clear();
+    let key = preserved_key(snapshot, &manifest_key(a, 0));
+    env.edit_rows(PREFIX_PRESERVED, |k, mut row| {
+        if k == key {
+            let middle = row.len() / 2;
+            row[middle] ^= 4;
+        }
+        Some(row)
+    });
+    env.damage(pack, FIRST_CHUNK);
+
+    let item = FindingItem::SnapshotManifest(snapshot, a);
+    assert_eq!(
+        env.scrub(&v, ScrubTarget::Manifests).outcome,
+        ScrubOutcome::Damaged
+    );
+    assert!(env.scrub(&v, ScrubTarget::LocalPacks).open_findings > 0);
+    assert!(
+        found(&v)
+            .iter()
+            .any(|f| (f.0, f.1) == (item, FindingClass::Damaged))
+    );
+    // Nobody knows what it refers to, so nothing is removed.
+    repair(&v);
+    assert!(env.packs.list_packs().unwrap().contains(&pack));
+    assert_eq!(kind(v.run_gc(&eager())), ErrorKind::Corrupt);
+
+    // Without the snapshot there is no damage left.
+    v.delete_snapshot(snapshot).unwrap();
+    v.finish_snapshot_cleanup().unwrap();
+    v.run_gc(&eager()).unwrap();
+    assert_eq!(
+        env.scrub(&v, ScrubTarget::Manifests).outcome,
+        ScrubOutcome::Clean
+    );
+    assert!(found(&v).iter().all(|f| f.0 != item));
+    env.check_files(&v, "snapshot deleted");
+}
+
+#[test]
+fn crash_during_a_repair_for_a_snapshot() {
+    for target in [ScrubTarget::LocalPacks, ScrubTarget::RemoteDeep] {
+        crash_points("for a snapshot", 1, |env, v| {
+            let (victim, pack) = env.add(v, "victim", 1000);
+            env.add(v, "other", 3000);
+            v.drain_remote().unwrap();
+            env.keep_only_in_snapshot(v, "victim", victim);
+            if target == ScrubTarget::LocalPacks {
+                env.damage(pack, FIRST_CHUNK);
+            } else {
+                let key = remote_object_key(DATASET, pack);
+                let remote = env.remote.as_ref().unwrap();
+                remote.corrupt_current_byte(&key, FIRST_CHUNK, 4).unwrap();
+            }
+            target
+        });
+    }
 }

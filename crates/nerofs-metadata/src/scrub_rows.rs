@@ -147,6 +147,8 @@ pub enum FindingItem {
     NameIndex,
     /// The metadata file as a whole.
     MetadataFile,
+    /// The manifest of a file as it was at this snapshot (`WP-2.5c`).
+    SnapshotManifest(u64, InodeId),
 }
 
 impl FindingItem {
@@ -160,6 +162,7 @@ impl FindingItem {
             Self::Block(offset) => (6, Some(offset)),
             Self::NameIndex => (7, None),
             Self::MetadataFile => (8, None),
+            Self::SnapshotManifest(id, _) => (9, Some(id)),
         };
         out.push(kind);
         if let Some(id) = id {
@@ -168,23 +171,26 @@ impl FindingItem {
         if let Self::Chunk(_, address) = self {
             out.extend_from_slice(address.as_bytes());
         }
+        if let Self::SnapshotManifest(_, ino) = self {
+            out.extend_from_slice(&ino.get().to_be_bytes());
+        }
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let inode = |raw| InodeId::new(raw).ok_or_else(|| corrupt("finding holds inode id 0"));
         Ok(match r.u8()? {
             1 => Self::Pack(r.u64()?),
             2 => {
                 let id = r.u64()?;
                 Self::Chunk(id, ChunkAddress::from_bytes(r.take::<32>()?))
             }
-            3 => Self::Manifest(
-                InodeId::new(r.u64()?).ok_or_else(|| corrupt("finding holds inode id 0"))?,
-            ),
+            3 => Self::Manifest(inode(r.u64()?)?),
             4 => Self::CatalogRow(r.u64()?),
             5 => Self::Segment(Lsn::new(r.u64()?)),
             6 => Self::Block(r.u64()?),
             7 => Self::NameIndex,
             8 => Self::MetadataFile,
+            9 => Self::SnapshotManifest(r.u64()?, inode(r.u64()?)?),
             _ => return Err(corrupt("unknown finding item")),
         })
     }
@@ -515,6 +521,7 @@ mod tests {
             FindingItem::Block(8192),
             FindingItem::NameIndex,
             FindingItem::MetadataFile,
+            FindingItem::SnapshotManifest(5, InodeId::new(9).unwrap()),
         ]
     }
 

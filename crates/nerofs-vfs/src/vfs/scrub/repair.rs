@@ -110,9 +110,10 @@ const fn unit_of(id: FindingId) -> Unit {
         FindingItem::CatalogRow(p) => Unit::CatalogRow(p),
         FindingItem::Segment(lsn) => Unit::Segment(lsn),
         FindingItem::NameIndex => Unit::NameIndex,
-        FindingItem::Manifest(_) | FindingItem::Block(_) | FindingItem::MetadataFile => {
-            Unit::ReportOnly(id.item)
-        }
+        FindingItem::Manifest(_)
+        | FindingItem::SnapshotManifest(..)
+        | FindingItem::Block(_)
+        | FindingItem::MetadataFile => Unit::ReportOnly(id.item),
     }
 }
 
@@ -328,25 +329,11 @@ where
         Ok(data.staged_bytes()?.saturating_add(pending))
     }
 
-    /// Everything that is referred to now, except by a repair.
-    fn live_set(&self, data: &dyn ScrubData) -> Result<BTreeSet<ChunkAddress>> {
-        let mut live = data.known_live()?;
-        if let Some(holds) = self.inner.data.gc_holds() {
-            live.extend(holds.snapshot_referenced_chunks());
-        }
-        Ok(live)
-    }
-
-    fn pin(
-        &self,
-        chunks: &BTreeSet<ChunkAddress>,
-        pack_id: u64,
-    ) -> Result<Option<RepairHoldGuard>> {
+    fn pin(&self, chunks: &BTreeSet<ChunkAddress>, pack_id: u64) -> Option<RepairHoldGuard> {
         self.inner
             .data
             .gc_holds()
             .map(|h| h.pin_repair(chunks.clone(), BTreeSet::from([pack_id])))
-            .transpose()
     }
 
     /// With writers held off by `lock`: applies and carves everything logged, and returns whether
@@ -359,10 +346,14 @@ where
     ) -> Result<bool> {
         self.sync()?;
         self.run_checkpoint(true)?;
-        let live = self.live_set(data)?;
-        Ok(members
-            .iter()
-            .any(|a| live.contains(a) && !copied.contains(a)))
+        // A row that a power cut could bring back names chunks that must exist.
+        self.finish_snapshot_cleanup()?;
+        let (live, unknown) = self.references(data, None)?;
+        // A manifest that became unreadable meanwhile: start again, and then keep the source.
+        Ok(unknown.is_some()
+            || members
+                .iter()
+                .any(|a| live.contains(a) && !copied.contains(a)))
     }
 
     fn repair_local(&self, data: &dyn ScrubData, pack_id: u64) -> Result<Verdict> {
@@ -377,8 +368,8 @@ where
                 return Ok(Verdict::Gone);
             }
             let members = data.pack_addresses(pack_id, false)?;
-            let _pin = self.pin(&members, pack_id)?;
-            let live = self.live_set(data)?;
+            let _pin = self.pin(&members, pack_id);
+            let (live, unknown) = self.references(data, None)?;
             let moved = data.repair_local(
                 pack_id,
                 &live,
@@ -396,7 +387,7 @@ where
                     Verdict::Unrepairable
                 });
             }
-            if !data.unreadable()?.manifests.is_empty() {
+            if unknown.is_some() {
                 // It may hold chunks of a file whose manifest is lost (rule 8).
                 return Ok(Verdict::Unrepairable);
             }
@@ -424,8 +415,8 @@ where
                 return Ok(Verdict::Gone);
             }
             let members = data.pack_addresses(pack_id, true)?;
-            let _pin = self.pin(&members, pack_id)?;
-            let live = self.live_set(data)?;
+            let _pin = self.pin(&members, pack_id);
+            let (live, unknown) = self.references(data, None)?;
             let mut new =
                 data.repair_remote(pack_id, &live, &|asked| self.live_among(data, asked))?;
             if new.unstable {
@@ -440,7 +431,7 @@ where
                     Verdict::Gone
                 });
             }
-            let known = data.unreadable()?.manifests.is_empty();
+            let known = unknown.is_none();
             let lock = self.begin()?;
             let mut again = false;
             if !known {
@@ -521,12 +512,10 @@ where
                     }
                     return Ok(done);
                 }
-                if !data.unreadable()?.manifests.is_empty() {
-                    return Ok(Verdict::Unrepairable);
-                }
                 let lock = self.begin()?;
                 self.sync()?;
                 self.run_checkpoint(true)?;
+                self.finish_snapshot_cleanup()?;
                 if !self.all_located(data)? {
                     return Ok(Verdict::Unrepairable);
                 }
@@ -548,7 +537,7 @@ where
         Ok(Verdict::repaired(RepairAction::CatalogRow))
     }
 
-    /// Whether some tier lists every live chunk.
+    /// Whether every live chunk is known and listed by some tier.
     fn all_located(&self, data: &dyn ScrubData) -> Result<bool> {
         let local: BTreeSet<ChunkAddress> = self
             .inner
@@ -557,7 +546,11 @@ where
             .iter()
             .flat_map(|s| s.chunks.iter().map(|&(a, _)| a))
             .collect();
-        for address in self.live_set(data)? {
+        let (live, unknown) = self.references(data, None)?;
+        if unknown.is_some() {
+            return Ok(false);
+        }
+        for address in live {
             if !local.contains(&address) && !data.is_remote(address)? {
                 return Ok(false);
             }
@@ -608,16 +601,20 @@ where
     }
 
     /// A manifest may have been replaced or deleted, or its chunks found again. The metadata file
-    /// is never repaired in place (rule 9).
+    /// is never repaired in place (rule 9), and neither is what a snapshot preserved.
     fn recheck(&self, data: &dyn ScrubData, item: FindingItem) -> Result<Verdict> {
-        let FindingItem::Manifest(ino) = item else {
-            return Ok(Verdict::Unrepairable);
-        };
-        let intact = match stored_manifest(&self.inner.engine.read()?, ino)? {
-            None => !data.unreadable()?.manifests.contains(&ino),
-            Some(raw) => {
-                matches!(data.check_manifest(ino, &raw), Ok(missing) if missing.is_empty())
+        let intact = match item {
+            FindingItem::Manifest(ino) => match stored_manifest(&self.inner.engine.read()?, ino)? {
+                None => !data.unreadable()?.manifests.contains(&ino),
+                Some(raw) => {
+                    matches!(data.check_manifest(ino, &raw), Ok(missing) if missing.is_empty())
+                }
+            },
+            FindingItem::SnapshotManifest(..) => {
+                let found = self.check_preserved(data)?.0;
+                !found.iter().any(|(damaged, _)| *damaged == item)
             }
+            _ => false,
         };
         Ok(if intact {
             Verdict::Gone

@@ -18,7 +18,8 @@ use nerofs_core::rand::SeededRng;
 use nerofs_core::time::ManualClock;
 use nerofs_journal::dir::{JournalDir, JournalFile};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
-use nerofs_metadata::engine::{Commit, MAX_VALUE, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::cow::MAX_PROTECTED_VALUE;
+use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::schema::{
     PREFIX_MANIFEST, carved_key, checkpoint_key, decode_carved_lsn, decode_data_lsn,
@@ -825,6 +826,61 @@ fn object_encrypted_zero_plaintext_and_q230_fresh_salts() {
     v.close().unwrap();
 }
 
+/// A closed dataset with one file `many` whose manifest just fits one metadata value, as many small
+/// writes would leave it: `(file, step, size)`. Before each multiple of `step` in it there is a hole of
+/// one byte; a write there takes the manifest over the limit after a few.
+pub(super) fn manifest_at_the_limit(
+    s: &ObjStack,
+    crypto: Option<&Arc<DatasetCrypto>>,
+) -> (InodeId, u64, u64) {
+    let (v, data) = s.open_with_data(crypto.cloned(), u64::MAX).unwrap();
+    let f = v.create(&root(), ROOT, b"many", 0o644).unwrap().ino;
+    v.write(&root(), f, 0, &[7; 4096], Durability::LocalDurable)
+        .unwrap();
+    v.checkpoint().unwrap();
+
+    // The state just below the limit, as many small writes would leave it: the same chunk over
+    // and over, one byte of hole between two copies.
+    let mut m = data.committed_manifest(f).unwrap().unwrap();
+    let chunk = m.extents[0];
+    let step = 4097;
+    let mut end = 4096;
+    for i in 1..=(MAX_PROTECTED_VALUE as u64 - 500) / 94 {
+        m.extents.push(Extent {
+            file_offset: end,
+            plain_len: 1,
+            kind: ExtentKind::Hole,
+        });
+        m.extents.push(Extent {
+            file_offset: i * step,
+            ..chunk
+        });
+        end = i * step + 4096;
+    }
+    m.file_size = end;
+    m.recompute_merkle();
+    let attr = SetAttr {
+        size: Some(end),
+        ..SetAttr::default()
+    };
+    v.setattr(&root(), f, attr).unwrap();
+    v.checkpoint().unwrap();
+    v.close().unwrap();
+    let key = manifest_key(f, 0);
+    let mut raw = m.encode();
+    if let Some(c) = crypto {
+        let (sub, ds) = (c.dataset_subkeys(), c.dataset_id());
+        raw = c
+            .with_rng(|rng| seal_meta_value(sub, ds, &key, &raw, rng))
+            .unwrap();
+    }
+    assert!(raw.len() <= MAX_PROTECTED_VALUE && raw.len() > MAX_PROTECTED_VALUE - 600);
+    let mut w = s.engine.write().unwrap();
+    w.put(&key, &raw).unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+    (f, step, end)
+}
+
 /// A manifest larger than one metadata value: the write that takes it over the limit was
 /// acknowledged, so the checkpoint must work, and a dataset that crashed before it must open.
 #[test]
@@ -833,51 +889,7 @@ fn object_manifest_larger_than_one_metadata_value() {
         let crypto = encrypted.then(|| make_crypto(0x16));
         let mut s = ObjStack::new(64 << 20, ChunkPolicy::TestSmallFastCdc);
         let open = |s: &ObjStack| s.open_with_data(crypto.clone(), u64::MAX).unwrap();
-        let (v, data) = open(&s);
-        let f = v.create(&root(), ROOT, b"many", 0o644).unwrap().ino;
-        v.write(&root(), f, 0, &[7; 4096], Durability::LocalDurable)
-            .unwrap();
-        v.checkpoint().unwrap();
-
-        // The state just below the limit, as many small writes would leave it: the same chunk over
-        // and over, one byte of hole between two copies.
-        let mut m = data.committed_manifest(f).unwrap().unwrap();
-        let chunk = m.extents[0];
-        let step = 4097;
-        let mut end = 4096;
-        for i in 1..=(MAX_VALUE as u64 - 500) / 94 {
-            m.extents.push(Extent {
-                file_offset: end,
-                plain_len: 1,
-                kind: ExtentKind::Hole,
-            });
-            m.extents.push(Extent {
-                file_offset: i * step,
-                ..chunk
-            });
-            end = i * step + 4096;
-        }
-        m.file_size = end;
-        m.recompute_merkle();
-        let attr = SetAttr {
-            size: Some(end),
-            ..SetAttr::default()
-        };
-        v.setattr(&root(), f, attr).unwrap();
-        v.checkpoint().unwrap();
-        v.close().unwrap();
-        let key = manifest_key(f, 0);
-        let mut raw = m.encode();
-        if let Some(c) = &crypto {
-            let (sub, ds) = (c.dataset_subkeys(), c.dataset_id());
-            raw = c
-                .with_rng(|rng| seal_meta_value(sub, ds, &key, &raw, rng))
-                .unwrap();
-        }
-        assert!(raw.len() <= MAX_VALUE && raw.len() > MAX_VALUE - 600);
-        let mut w = s.engine.write().unwrap();
-        w.put(&key, &raw).unwrap();
-        w.commit(Commit::Checkpoint).unwrap();
+        let (f, step, end) = manifest_at_the_limit(&s, crypto.as_ref());
 
         // Each write turns a hole into a chunk.
         let fill = |v: &ObjVfs, holes: std::ops::Range<u64>| {
@@ -909,7 +921,10 @@ fn object_manifest_larger_than_one_metadata_value() {
         let (v, _) = open(&s);
         check(&v, 12);
         let sizes = rows(&s);
-        assert!(sizes.len() == 2 && sizes[0] == MAX_VALUE, "{sizes:?}");
+        assert!(
+            sizes.len() == 2 && sizes[0] == MAX_PROTECTED_VALUE,
+            "{sizes:?}"
+        );
         fill(&v, 13..15);
         v.checkpoint().unwrap();
         v.close().unwrap();
@@ -918,7 +933,7 @@ fn object_manifest_larger_than_one_metadata_value() {
 
         // A lost piece is damage, never a shorter file.
         v.close().unwrap();
-        let second = manifest_key(f, MAX_VALUE as u64);
+        let second = manifest_key(f, MAX_PROTECTED_VALUE as u64);
         let put = |value: Option<&[u8]>| {
             let mut w = s.engine.write().unwrap();
             match value {

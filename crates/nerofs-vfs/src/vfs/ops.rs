@@ -12,13 +12,13 @@
 //! lock; for `local-durable`, `GroupCommit::sync()` outside the lock so concurrent operations
 //! share one fsync; wake the applier.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, RwLockReadGuard};
 use std::time::Duration;
 
 use nerofs_core::durability::Durability;
-use nerofs_core::id::{Generation, InodeId, Lsn};
+use nerofs_core::id::{ChunkAddress, Generation, InodeId, Lsn};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
@@ -27,19 +27,21 @@ use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
     CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, RemotePackMeta,
-    SmbNameCheck, cookie_range, inode_key, is_smb_representable, parse_cookie_key, validate_name,
+    SmbNameCheck, inode_key, is_smb_representable, validate_name,
 };
 
 use super::apply::check_operation;
 use super::erase::is_domain_root;
 use super::overlay::{
-    DataOp, Overlay, Pending, View, as_ref, charged, data_ops, decode_cookie_entry, get_acl,
-    get_acl_for_removal, has_entries, live_inode, record_kvs, resolve_dirent,
+    DataOp, Overlay, Pending, View, charged, data_ops, get_acl, get_acl_for_removal, has_entries,
+    live_inode, record_kvs, resolve_dirent,
 };
+use super::read::Reader;
 use super::recovery::check_ids_unused;
 use super::{
-    Alloc, ApplierMode, Attr, DirEntry, DirPage, FailureCause, ID_BLOCK, Limits, MAX_PARENT_STEPS,
-    MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply, perm, poisoned,
+    Alloc, ApplierMode, Attr, CHANGE_BITS, DirPage, FailureCause, ID_BLOCK, Limits,
+    MAX_PARENT_STEPS, MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply,
+    XattrBridge, perm, poisoned,
 };
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataStore, MAX_IO, RemoteDrain};
@@ -87,6 +89,15 @@ pub(super) fn named_inode<R: ReadTxn>(
     live_inode(r, id, crypto)?.ok_or_else(|| corrupt(format!("inode {id} is named but missing")))
 }
 
+/// The change counter after one more change. Its upper 16 bits stay free, because the reported
+/// value carries the restore epoch there (`WP-2.5c` §7.1).
+fn next_change(change: u64) -> Result<u64> {
+    change
+        .checked_add(1)
+        .filter(|&c| c < 1 << CHANGE_BITS)
+        .ok_or_else(|| corrupt("change counter overflow"))
+}
+
 /// Directory effect of §7.3: mtime = ctime = now, change + 1, size and nlink deltas.
 pub(super) fn touch_dir(
     d: &mut InodeRecord,
@@ -96,10 +107,7 @@ pub(super) fn touch_dir(
 ) -> Result<()> {
     d.mtime = now;
     d.ctime = now;
-    d.change = d
-        .change
-        .checked_add(1)
-        .ok_or_else(|| corrupt("change counter overflow"))?;
+    d.change = next_change(d.change)?;
     d.size = d
         .size
         .checked_add_signed(size_delta)
@@ -112,10 +120,7 @@ pub(super) fn touch_dir(
 }
 
 pub(super) fn bump(i: &mut InodeRecord) -> Result<()> {
-    i.change = i
-        .change
-        .checked_add(1)
-        .ok_or_else(|| corrupt("change counter overflow"))?;
+    i.change = next_change(i.change)?;
     Ok(())
 }
 
@@ -225,7 +230,9 @@ pub(super) fn check_data_file(inode: &InodeRecord, what: &'static str) -> Result
 
 /// The cookie verifier of a directory: a fixed function of its id and birth time, so it never
 /// changes while the directory lives and differs between directories (R-MB3-4). FNV-1a, 64 bit.
-fn dir_verifier(dir: InodeId, btime: Timestamp) -> u64 {
+/// A restore rolls the directory's cookie allocator back, so old cookies could name other entries:
+/// the restore epoch goes in as well, except epoch 0, which keeps the value it always had.
+pub(super) fn dir_verifier(dir: InodeId, btime: Timestamp, restore_epoch: u32) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |bytes: &[u8]| {
         for &b in bytes {
@@ -236,6 +243,9 @@ fn dir_verifier(dir: InodeId, btime: Timestamp) -> u64 {
     feed(&dir.to_be_bytes());
     feed(&btime.secs().to_be_bytes());
     feed(&btime.subsec_nanos().to_be_bytes());
+    if restore_epoch != 0 {
+        feed(&restore_epoch.to_be_bytes());
+    }
     // Never 0, which a client sends when it holds no verifier (M-4).
     h.max(1)
 }
@@ -438,13 +448,29 @@ where
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
+    /// The metadata reads of this dataset, over whatever rows they are given.
+    pub(super) fn reader(&self) -> Reader<'_> {
+        Reader {
+            crypto: self.inner.crypto.as_deref(),
+            casefold: self.profile().uses_casefold(),
+            bridge_ea: self.inner.options.xattr_bridge == XattrBridge::Ea,
+            restore_epoch: self.inner.restore_epoch,
+            hides_sealed: false,
+        }
+    }
+
+    /// The attributes of `ino` as reported to clients.
+    pub(super) fn attr(&self, ino: InodeId, inode: &InodeRecord) -> Attr {
+        Attr::new(ino, inode, self.inner.restore_epoch)
+    }
+
     /// The overlay for reading. A poisoned lock (a panic while a writer held it) fails the
     /// dataset and the overlay is still served, so metadata reads keep working as §4.6 requires
     /// (C1-20). That is safe because a writer can only stop in a consistent state: `insert`
     /// computes everything fallible before it changes the maps, and `prune` runs after the
     /// engine commit, so a partly pruned record's keys and data operations are all already in
     /// the engine and on the host. Mutations are refused before they log anything.
-    fn overlay_read(&self) -> Result<RwLockReadGuard<'_, Overlay>> {
+    pub(super) fn overlay_read(&self) -> Result<RwLockReadGuard<'_, Overlay>> {
         match self.inner.overlay.read() {
             Ok(g) => Ok(g),
             Err(poison) => {
@@ -567,7 +593,7 @@ where
         let (kind, payload) = record::encode(&record, next, crypto)?;
         let kvs = Arc::new(record_kvs(&record, crypto, self.profile().uses_casefold())?);
         let bytes = charged(&record, payload.len());
-        self.admit_space(&record, bytes)?;
+        self.admit_space(&record, bytes, &kvs)?;
         let lsn = match self
             .inner
             .journal
@@ -696,33 +722,7 @@ where
     /// `InvalidArgument`, `NameTooLong`, `NotFound`; engine errors; `Corrupt` for a dangling
     /// entry.
     pub fn lookup(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Attr> {
-        let crypto = self.inner.crypto.as_deref();
-        self.with_view(|v| {
-            let d = dir_inode(v, dir, crypto)?;
-            let acl = get_acl(v, dir, crypto)?;
-            perm::require(
-                p,
-                &d,
-                acl.as_ref(),
-                perm::X,
-                "search permission denied on the directory",
-            )?;
-            validate_name(name, NameUse::Lookup)?;
-            if name == b"." {
-                return Ok(Attr::new(dir, &d));
-            }
-            if name == b".." {
-                let parent = d
-                    .parent
-                    .ok_or_else(|| corrupt("directory without a parent"))?;
-                return Ok(Attr::new(parent, &named_inode(v, parent, crypto)?));
-            }
-            let casefold = self.profile().uses_casefold();
-            let (_stored, e) =
-                resolve_dirent(v, dir, d.domain_id, d.key_epoch, name, crypto, casefold)?
-                    .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
-            Ok(Attr::new(e.child, &named_inode(v, e.child, crypto)?))
-        })
+        self.with_view(|v| self.reader().lookup(v, p, dir, name))
     }
 
     /// `getattr(ino)`; no permission is needed (the protocol adapter has the handle).
@@ -731,13 +731,7 @@ where
     ///
     /// `Stale` when the id does not exist; engine errors.
     pub fn getattr(&self, ino: InodeId) -> Result<Attr> {
-        let crypto = self.inner.crypto.as_deref();
-        self.with_view(|v| {
-            Ok(Attr::new(
-                ino,
-                &live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?,
-            ))
-        })
+        self.with_view(|v| self.reader().getattr(v, ino))
     }
 
     /// `access(p, ino, requested)`: the subset of `requested` the caller is granted (R-MB3-12).
@@ -762,12 +756,7 @@ where
         requested: AccessMask,
         flags: AccessFlags,
     ) -> Result<AccessMask> {
-        let crypto = self.inner.crypto.as_deref();
-        self.with_view(|v| {
-            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
-            let acl = get_acl(v, ino, crypto)?;
-            Ok(perm::access_mask(p, &inode, acl.as_ref(), requested, flags))
-        })
+        self.with_view(|v| self.reader().access(v, p, ino, requested, flags))
     }
 
     /// `create(p, dir, name, mode)`: a regular file owned by the caller, acknowledged
@@ -843,19 +832,7 @@ where
     ///
     /// `Stale`, `InvalidArgument` for an inode that is not a symlink.
     pub fn readlink(&self, ino: InodeId) -> Result<Vec<u8>> {
-        let crypto = self.inner.crypto.as_deref();
-        self.with_view(|v| {
-            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
-            if inode.file_type != FileType::Symlink {
-                return Err(Error::new(
-                    ErrorKind::InvalidArgument,
-                    "readlink of something that is not a symlink",
-                ));
-            }
-            inode
-                .target
-                .ok_or_else(|| corrupt("symlink inode without a target"))
-        })
+        self.with_view(|v| self.reader().readlink(v, ino))
     }
 
     fn make(
@@ -920,7 +897,7 @@ where
                         drop(lock);
                         // The original may still be logged but not durable: make it so.
                         self.make_durable()?;
-                        Ok((Attr::new(child, &inode), false))
+                        Ok((self.attr(child, &inode), false))
                     };
                 }
                 return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
@@ -994,7 +971,7 @@ where
                 cookie,
             };
             self.log_creation(&mut lock, entry, parent_acl.as_ref())?;
-            (Attr::new(id, &child), true)
+            (self.attr(id, &child), true)
         };
         self.make_durable()?;
         Ok(result)
@@ -1095,7 +1072,7 @@ where
                     cookie,
                 }),
             )?;
-            Attr::new(ino, &target_inode)
+            self.attr(ino, &target_inode)
         };
         self.make_durable()?;
         Ok(attr)
@@ -1383,7 +1360,7 @@ where
                 }
             }
             if set == SetAttr::default() {
-                Attr::new(ino, &inode)
+                self.attr(ino, &inode)
             } else {
                 check_setattr_rights(p, &inode, acl.as_ref(), &set, flags)?;
                 if let Some(size) = set.size {
@@ -1463,7 +1440,7 @@ where
                     _ => Record::Setattr(attrs),
                 };
                 self.log(&lock, record)?;
-                Attr::new(ino, &image)
+                self.attr(ino, &image)
             }
         };
         self.make_durable()?;
@@ -1981,51 +1958,7 @@ where
         verifier: u64,
         limit: u32,
     ) -> Result<DirPage> {
-        let crypto = self.inner.crypto.as_deref();
-        self.with_view(|v| {
-            let d = dir_inode(v, dir, crypto)?;
-            let acl = get_acl(v, dir, crypto)?;
-            perm::require(
-                p,
-                &d,
-                acl.as_ref(),
-                perm::R,
-                "read permission denied on the directory",
-            )?;
-            if limit == 0 || limit > MAX_READDIR {
-                return Err(Error::new(
-                    ErrorKind::InvalidArgument,
-                    format!("readdir limit must be 1..={MAX_READDIR}"),
-                ));
-            }
-            let expect = dir_verifier(dir, d.btime);
-            if cookie != 0 && verifier != 0 && verifier != expect {
-                return Err(Error::new(
-                    ErrorKind::BadCookie,
-                    "cookie verifier does not belong to this directory",
-                ));
-            }
-            let (start, end) = cookie_range(dir, cookie);
-            let take = usize::try_from(limit).unwrap_or(usize::MAX);
-            let rows = v.range(as_ref(&start), as_ref(&end), take.saturating_add(1))?;
-            let eof = rows.len() <= take;
-            let mut entries = Vec::new();
-            for (k, val) in rows.into_iter().take(take) {
-                let (_, cookie) = parse_cookie_key(&k)?;
-                let e = decode_cookie_entry(&val, dir, cookie, d.domain_id, crypto)?;
-                entries.push(DirEntry {
-                    name: e.name,
-                    ino: e.child,
-                    file_type: e.file_type,
-                    cookie,
-                });
-            }
-            Ok(DirPage {
-                entries,
-                eof,
-                verifier: expect,
-            })
-        })
+        self.with_view(|v| self.reader().readdir(v, p, dir, cookie, verifier, limit))
     }
 
     /// `statfs()`: space of the file system under the data plane (R-MB3-16).
@@ -2125,7 +2058,9 @@ where
         self.sync()?;
         self.run_checkpoint(true)?;
         let target = self.carved_lsn()?;
-        let RemoteDrain { packs, incomplete } = self.inner.data.drain_remote()?;
+        let (in_use, unread) = self.chunks_in_use()?;
+        let RemoteDrain { packs, incomplete } = self.inner.data.drain_remote(&in_use)?;
+        let incomplete = incomplete.or(unread);
         let current_drained = self.drained_lsn()?;
         // What was uploaded is recorded either way; `W` moves only if nothing is missing (INV-5).
         let target = if incomplete.is_some() {
@@ -2156,6 +2091,23 @@ where
             return Err(e);
         }
         self.drained_lsn()
+    }
+
+    /// Chunks of the live files and of everything snapshots preserved. `W` covers both. Those of sealed
+    /// and erased domains are left out: nobody may read them, so they are not copied again.
+    ///
+    /// A damaged manifest leaves the set incomplete and is returned next to it: it holds `W` back, not
+    /// the uploads.
+    pub(super) fn chunks_in_use(&self) -> Result<(BTreeSet<ChunkAddress>, Option<Error>)> {
+        match self.inner.data.scrub_data() {
+            Some(data) => {
+                // First: what is read again meanwhile is in the set.
+                let unread = data.check_references_known().err();
+                let (in_use, unknown) = self.references(data, None)?;
+                Ok((in_use, unread.or(unknown)))
+            }
+            None => Ok((self.inner.data.live_chunk_addresses()?, None)),
+        }
     }
 }
 

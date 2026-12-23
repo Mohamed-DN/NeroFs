@@ -35,6 +35,7 @@ use nerofs_journal::dir::{JournalDir, ReadSource};
 use nerofs_journal::scrub::InconclusiveReason;
 use nerofs_journal::{ScrubOutcome as JournalOutcome, ScrubProgress as JournalProgress};
 use nerofs_metadata::engine::{MetaScrubFault, MetadataEngine, ReadTxn};
+use nerofs_metadata::manifest::for_each_preserved_manifest;
 use nerofs_metadata::schema::NameBinding;
 use nerofs_metadata::schema::{
     PREFIX_CASEFOLD, PREFIX_COOKIE, PREFIX_INODE, PREFIX_MANIFEST, PREFIX_REMOTE_PACK,
@@ -57,9 +58,9 @@ use super::overlay::{
     decode_cookie_entry, get_casefold_entry, get_dirent, get_inode, open_row_name,
 };
 use super::recovery::{decode_remote_pack_row, needs_manifest};
-use super::{FailureCause, Vfs};
+use super::{FailureCause, Vfs, poisoned};
 use crate::data::DataStore;
-use crate::data_scrub::ScrubData;
+use crate::data_scrub::{ChunkUse, ScrubData};
 use state::{CACHED, DAMAGED, JournalPass, NamePosition, UNDECIDED, UNVERIFIABLE};
 
 /// Default pace of scrub reads from local media (32 MiB/s).
@@ -245,6 +246,8 @@ impl fmt::Debug for ScrubPolicy {
 /// A byte range of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AffectedRange {
+    /// The newest snapshot that shows this version of the file; `None` for the current one.
+    pub snapshot: Option<u64>,
     /// The file.
     pub ino: InodeId,
     /// First byte.
@@ -374,6 +377,17 @@ const fn from_stored(c: StoredCursor) -> Option<ScrubCursor> {
             last_pack_id,
         }),
         StoredCursor::Offset(_) | StoredCursor::CatalogRow(_) | StoredCursor::Inode(_) => None,
+    }
+}
+
+/// The finding about a manifest, from the answer of [`ScrubData::check_manifest`].
+fn judge_manifest(missing: Result<Vec<ChunkAddress>>) -> Result<Option<FindingClass>> {
+    match missing {
+        Ok(missing) if missing.is_empty() => Ok(None),
+        Ok(_) => Ok(Some(FindingClass::MissingChunk)),
+        Err(e) if e.kind() == ErrorKind::Corrupt => Ok(Some(FindingClass::Damaged)),
+        Err(e) if e.kind() == ErrorKind::UnsupportedFormat => Ok(Some(FindingClass::Inconclusive)),
+        Err(e) => Err(e),
     }
 }
 
@@ -764,10 +778,10 @@ where
         let Some(data) = self.inner.data.scrub_data().filter(|_| !asked.is_empty()) else {
             return Ok(0);
         };
-        if !data.unreadable()?.manifests.is_empty() {
+        let (live, unknown) = self.references(data, Some(&asked))?;
+        if unknown.is_some() {
             return Ok(0);
         }
-        let live = self.live_among(data, &asked)?;
         let before = result.findings.len();
         result
             .findings
@@ -778,21 +792,85 @@ where
         Ok((before - result.findings.len()) as u64)
     }
 
-    /// Those of `asked` that a manifest or a hold of something else than a repair refers to now.
+    /// The chunks, among `asked` if given, that a file, a snapshot, or a hold of something else than a
+    /// repair refers to now. A manifest that cannot be read leaves the set incomplete and is returned as
+    /// the error next to it: then no chunk may count as dead.
+    pub(super) fn references(
+        &self,
+        data: &dyn ScrubData,
+        asked: Option<&BTreeSet<ChunkAddress>>,
+    ) -> Result<(BTreeSet<ChunkAddress>, Option<Error>)> {
+        let (mut live, mut unknown, r) = {
+            // A checkpoint takes a chunk out of the current manifests first and adds the row that keeps
+            // it for a snapshot later. None runs while the applier is locked, so no chunk is missed.
+            let _applier = self.inner.lock_applier()?;
+            let live = match asked {
+                Some(asked) => data
+                    .uses_of(asked)?
+                    .into_iter()
+                    .map(|u| u.address)
+                    .collect(),
+                None => data.known_live()?,
+            };
+            let lost = data.unreadable()?.manifests.len();
+            let unknown = (lost > 0).then(|| {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    format!("the chunk manifests of {lost} files are damaged"),
+                )
+            });
+            (live, unknown, self.inner.engine.read()?)
+        };
+        let damaged = Self::for_preserved_uses(data, &r, |_, u| {
+            if asked.is_none_or(|asked| asked.contains(&u.address)) {
+                live.insert(u.address);
+            }
+        })?;
+        unknown = unknown.or(damaged);
+        if let Some(holds) = self.inner.data.gc_holds() {
+            let held = holds.snapshot_referenced_chunks();
+            live.extend(
+                held.into_iter()
+                    .filter(|a| asked.is_none_or(|s| s.contains(a))),
+            );
+        }
+        Ok((live, unknown))
+    }
+
     fn live_among(
         &self,
         data: &dyn ScrubData,
         asked: &BTreeSet<ChunkAddress>,
     ) -> Result<BTreeSet<ChunkAddress>> {
-        let mut live: BTreeSet<ChunkAddress> = data
-            .uses_of(asked)?
-            .into_iter()
-            .map(|u| u.address)
-            .collect();
-        if let Some(holds) = self.inner.data.gc_holds() {
-            live.extend(holds.snapshot_referenced_chunks().intersection(asked));
+        Ok(self.references(data, Some(asked))?.0)
+    }
+
+    /// Calls `f` for every chunk that a manifest preserved for a snapshot refers to, with the id of the
+    /// newest snapshot that shows it. Returns the first damage, which hides some of them.
+    fn for_preserved_uses(
+        data: &dyn ScrubData,
+        r: &impl ReadTxn,
+        mut f: impl FnMut(u64, ChunkUse),
+    ) -> Result<Option<Error>> {
+        let mut damaged = None;
+        let done = for_each_preserved_manifest(r, |snapshot, ino, manifest| {
+            let uses = manifest.and_then(|m| match (ino, m) {
+                (Some(ino), Some(raw)) => data.manifest_uses(ino, raw),
+                _ => Ok(Vec::new()),
+            });
+            match uses {
+                Ok(uses) => uses.into_iter().for_each(|u| f(snapshot, u)),
+                Err(e) if e.kind() == ErrorKind::Corrupt => {
+                    damaged.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
+            Ok(())
+        });
+        match done {
+            Err(e) if e.kind() == ErrorKind::Corrupt => Ok(damaged.or(Some(e))),
+            done => done.map(|()| damaged),
         }
-        Ok(live)
     }
 
     /// The file ranges behind each finding, resolved now in one pass over the manifests, and whether
@@ -805,8 +883,14 @@ where
         let mut wanted: BTreeMap<ChunkAddress, Vec<usize>> = BTreeMap::new();
         for (at, id) in ids.enumerate() {
             out.push((Vec::new(), false));
-            if let (FindingItem::Manifest(ino), Some((ranges, _))) = (id.item, out.last_mut()) {
+            let whole = match id.item {
+                FindingItem::Manifest(ino) => Some((None, ino)),
+                FindingItem::SnapshotManifest(snapshot, ino) => Some((Some(snapshot), ino)),
+                _ => None,
+            };
+            if let (Some((snapshot, ino)), Some((ranges, _))) = (whole, out.last_mut()) {
                 ranges.push(AffectedRange {
+                    snapshot,
                     ino,
                     offset: 0,
                     len: u64::MAX,
@@ -834,17 +918,23 @@ where
         let Some(data) = self.inner.data.scrub_data().filter(|_| !wanted.is_empty()) else {
             return Ok(out);
         };
-        for u in data.uses_of(&wanted.keys().copied().collect())? {
+        let mut add = |snapshot, u: ChunkUse| {
             for &at in wanted.get(&u.address).into_iter().flatten() {
                 if let Some((ranges, _)) = out.get_mut(at) {
                     ranges.push(AffectedRange {
+                        snapshot,
                         ino: u.ino,
                         offset: u.offset,
                         len: u.len,
                     });
                 }
             }
+        };
+        for u in data.uses_of(&wanted.keys().copied().collect())? {
+            add(None, u);
         }
+        let r = self.inner.engine.read()?;
+        Self::for_preserved_uses(data, &r, |snapshot, u| add(Some(snapshot), u))?;
         for (ranges, truncated) in &mut out {
             ranges.sort_unstable();
             *truncated = ranges.len() > MAX_AFFECTED;
@@ -923,6 +1013,7 @@ where
         out: &mut StepResult,
     ) -> Result<()> {
         if from == 0 {
+            self.preserved_manifest_step(data, out)?;
             // Also those found at the open or by an edit.
             for ino in data.unreadable()?.manifests {
                 out.find(FindingItem::Manifest(ino), FindingClass::Damaged);
@@ -975,21 +1066,58 @@ where
         Ok(())
     }
 
+    /// The manifests that snapshots preserved, all in one step.
+    fn preserved_manifest_step(&self, data: &dyn ScrubData, out: &mut StepResult) -> Result<()> {
+        let (suspects, bytes) = self.check_preserved(data)?;
+        out.bytes = out.bytes.saturating_add(bytes);
+        if suspects.is_empty() {
+            return Ok(());
+        }
+        // The snapshot may have been deleted meanwhile, and its chunks collected. Nothing is while this
+        // lock is held.
+        let _drain = self
+            .inner
+            .drain_lock
+            .lock()
+            .map_err(|_| poisoned("drain"))?;
+        for (item, class) in self.check_preserved(data)?.0 {
+            out.find(item, class);
+        }
+        Ok(())
+    }
+
+    /// The damage in what snapshots preserved now, and the bytes read.
+    fn check_preserved(
+        &self,
+        data: &dyn ScrubData,
+    ) -> Result<(Vec<(FindingItem, FindingClass)>, u64)> {
+        let (mut found, mut bytes) = (Vec::new(), 0u64);
+        for_each_preserved_manifest(&self.inner.engine.read()?, |snapshot, ino, manifest| {
+            let missing = manifest.and_then(|m| match (ino, m) {
+                (Some(ino), Some(raw)) => {
+                    bytes = bytes.saturating_add(raw.len() as u64);
+                    data.check_manifest(ino, raw)
+                }
+                _ => Ok(Vec::new()),
+            });
+            if let Some(class) = judge_manifest(missing)? {
+                let item = ino.map_or(FindingItem::MetadataFile, |ino| {
+                    FindingItem::SnapshotManifest(snapshot, ino)
+                });
+                found.push((item, class));
+            }
+            Ok(())
+        })?;
+        Ok((found, bytes))
+    }
+
     fn check_manifest_of(
         &self,
         data: &dyn ScrubData,
         ino: InodeId,
         out: &mut StepResult,
     ) -> Result<()> {
-        let judge = |raw: &[u8]| match data.check_manifest(ino, raw) {
-            Ok(missing) if missing.is_empty() => Ok(None),
-            Ok(_) => Ok(Some(FindingClass::MissingChunk)),
-            Err(e) if e.kind() == ErrorKind::Corrupt => Ok(Some(FindingClass::Damaged)),
-            Err(e) if e.kind() == ErrorKind::UnsupportedFormat => {
-                Ok(Some(FindingClass::Inconclusive))
-            }
-            Err(e) => Err(e),
-        };
+        let judge = |raw: &[u8]| judge_manifest(data.check_manifest(ino, raw));
         let Some(raw) = stored_manifest(&self.inner.engine.read()?, ino)? else {
             return Ok(());
         };

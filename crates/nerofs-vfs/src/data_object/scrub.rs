@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 
 use nerofs_core::id::{ChunkAddress, DomainId, InodeId};
 use nerofs_core::{Error, ErrorKind, Result};
-use nerofs_metadata::schema::{RemotePackMeta, manifest_key, open_meta_value};
+use nerofs_metadata::schema::RemotePackMeta;
 use nerofs_storage::object::manifest::Manifest;
 use nerofs_storage::object::remote_tier::RemoteBridge;
 use nerofs_storage::object::repair::{LiveNow, NoRepairSource, PackEvacuation, ReservedBytes};
@@ -32,13 +32,8 @@ fn uses_in<'a>((&ino, m): (&'a InodeId, &'a Manifest)) -> impl Iterator<Item = C
 }
 
 impl State {
-    /// Every reference of a known manifest to a chunk. Each manifest source belongs here, or what it
-    /// refers to looks dead (WP-2.5c adds snapshots).
-    pub(super) fn chunk_uses(&self) -> impl Iterator<Item = ChunkUse> {
-        self.committed.iter().flat_map(uses_in)
-    }
-
-    /// [`Self::chunk_uses`] without the files of the domains in `barred`.
+    /// Every reference of the current manifests to a chunk, without the files of the domains in
+    /// `barred`. What snapshots preserved is in the engine: `Vfs::references` adds it.
     pub(super) fn uses_outside<'a>(
         &'a self,
         barred: &'a BTreeSet<DomainId>,
@@ -68,26 +63,6 @@ impl State {
 }
 
 impl<B: PackBackend> ObjectData<B> {
-    /// Decodes the stored manifest of `ino`.
-    pub(super) fn decode_manifest(&self, ino: InodeId, raw: &[u8]) -> Result<Manifest> {
-        let m = match &self.crypto {
-            Some(c) => Manifest::decode(&open_meta_value(
-                c.dataset_subkeys(),
-                c.dataset_id(),
-                &manifest_key(ino, 0),
-                raw,
-            )?),
-            None => Manifest::decode(raw),
-        }?;
-        if m.inode != ino {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "manifest inode id disagrees with metadata key",
-            ));
-        }
-        Ok(m)
-    }
-
     pub(super) fn unknown_manifest() -> Error {
         Error::new(
             ErrorKind::Corrupt,
@@ -159,7 +134,7 @@ impl<B: PackBackend> ScrubData for ObjectData<B> {
     }
 
     fn check_manifest(&self, ino: InodeId, raw: &[u8]) -> Result<Vec<ChunkAddress>> {
-        let m = self.decode_manifest(ino, raw)?;
+        let m = self.open_manifest(ino, raw)?;
         let mut missing = Vec::new();
         if self.barred_domains()?.contains(&m.domain_id) {
             return Ok(missing);
@@ -173,6 +148,18 @@ impl<B: PackBackend> ScrubData for ObjectData<B> {
             }
         }
         Ok(missing)
+    }
+
+    fn manifest_uses(&self, ino: InodeId, raw: &[u8]) -> Result<Vec<ChunkUse>> {
+        let m = self.open_manifest(ino, raw)?;
+        if self.barred_domains()?.contains(&m.domain_id) {
+            return Ok(Vec::new());
+        }
+        Ok(uses_in((&ino, &m)).collect())
+    }
+
+    fn check_references_known(&self) -> Result<()> {
+        self.lock()?.check_references_known()
     }
 
     fn unreadable(&self) -> Result<Unreadable> {

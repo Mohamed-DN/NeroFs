@@ -15,6 +15,7 @@ use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::dir::{JournalDir, JournalFile};
 use nerofs_metadata::acl::{AceMask, AceWho, Acl};
+use nerofs_metadata::cow::{CowTxn, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::schema::{
@@ -93,7 +94,7 @@ fn usage(v: &TVfs, subject: QuotaSubject) -> QuotaUsage {
 
 /// Writes engine rows behind the back of the VFS.
 fn poke(engine: &MemEngine, kvs: &[Kv]) {
-    let mut w = engine.write().unwrap();
+    let mut w = CowTxn::new(engine.write().unwrap(), SnapshotSet::default());
     apply_kvs(&mut w, kvs).unwrap();
     w.commit(Commit::Checkpoint).unwrap();
 }
@@ -568,11 +569,7 @@ fn records_that_miscount_are_refused() {
     let twice = vec![rows[0], rows[0]];
     for rows in [unsorted, twice] {
         assert_eq!(
-            kind(record::encode(
-                &with(rows),
-                nerofs_core::id::Lsn::new(1),
-                None
-            )),
+            kind(record::encode(&with(rows), Lsn::new(1), None)),
             ErrorKind::Corrupt
         );
     }

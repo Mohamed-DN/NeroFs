@@ -841,9 +841,7 @@ fn a_repair_hold_does_not_count_as_a_reference() {
     let holds = Arc::new(super::gc::GcHolds::new());
     let a = ChunkAddress::from_bytes([1; 32]);
     let b = ChunkAddress::from_bytes([2; 32]);
-    let _repair = holds
-        .pin_repair(BTreeSet::from([a]), BTreeSet::from([1]))
-        .unwrap();
+    let _repair = holds.pin_repair(BTreeSet::from([a]), BTreeSet::from([1]));
     let _carve = holds.pin_carve_chunks(BTreeSet::from([b]));
     assert_eq!(holds.snapshot_held_chunks(), BTreeSet::from([a, b]));
     assert_eq!(holds.snapshot_referenced_chunks(), BTreeSet::from([b]));

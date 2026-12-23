@@ -16,6 +16,8 @@ use nerofs_core::id::ChunkAddress;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::manifest::for_each_preserved_manifest;
+use nerofs_metadata::snapshot::HoldMode;
 use nerofs_storage::object::gc::{GcCandidate, GcHolds, GcPolicy, GcReport, PurgeReport};
 use nerofs_storage::object::remote_tier::{MAX_PACK_CHUNKS, RemoteBridge};
 
@@ -32,8 +34,8 @@ where
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
-    /// Returns the dataset's shared [`GcHolds`] registry for open-unlinked (`WP-2.4a`) and
-    /// snapshot (`WP-2.5c`) hooks, or `None` on non-object data planes.
+    /// Returns the dataset's shared [`GcHolds`] registry for open-unlinked files
+    /// (`WP-2.4a`) and in-flight carves and drains, or `None` on non-object data planes.
     #[must_use]
     pub fn gc_holds(&self) -> Option<Arc<GcHolds>> {
         self.inner.data.gc_holds()
@@ -60,6 +62,7 @@ where
         // Hold `mutation` across flush/checkpoint/mark/compact/sweep/log so concurrent writers
         // cannot allocate, re-reference, or seal chunks against a stale `mark_set` (G2 Critical #1).
         // Lock order: drain_lock -> remote_op_lock -> mutation -> overlay -> applier -> ObjectData -> LocalTier.
+        self.finish_snapshot_cleanup()?;
         let mut_guard = self.begin()?;
 
         self.inner.failures.check_mutable()?;
@@ -70,6 +73,8 @@ where
         // Flush and carve all durable writes into committed manifests before computing mark set.
         self.sync()?;
         self.run_checkpoint(true)?;
+        // Again, for snapshots deleted since; none can be deleted while the lock is held.
+        self.finish_snapshot_cleanup()?;
 
         let mut report = GcReport::default();
         let now = self.inner.clock.monotonic();
@@ -80,6 +85,9 @@ where
             None => (BTreeSet::new(), BTreeSet::new()),
         };
         mark_set.extend(held_chunks);
+        if let Some(e) = self.add_preserved_chunks(&self.inner.engine.read()?, &mut mark_set)? {
+            return Err(e);
+        }
 
         // Phase 1: Copy-before-delete compaction of fragmented non-pinned local packs. If it fails,
         // the other phases still reclaim what they can and the error is returned at the end.
@@ -375,6 +383,34 @@ where
         Ok(())
     }
 
+    /// Adds the chunks of every manifest that a snapshot preserved (`WP-2.5c`), read from the engine
+    /// each time: an in-memory list would be empty after a restart, and one missed refill would
+    /// delete data. A damaged row is left out and the first such error returned as the value; then,
+    /// and on an error, `out` is incomplete and nothing may be deleted by it.
+    pub(super) fn add_preserved_chunks(
+        &self,
+        r: &impl ReadTxn,
+        out: &mut BTreeSet<ChunkAddress>,
+    ) -> Result<Option<Error>> {
+        let mut damaged = None;
+        for_each_preserved_manifest(r, |_, ino, manifest| {
+            let add = || -> Result<()> {
+                if let (Some(ino), Some(manifest)) = (ino, manifest?) {
+                    out.extend(self.inner.data.manifest_chunk_addresses(ino, manifest)?);
+                }
+                Ok(())
+            };
+            match add() {
+                Err(e) if e.kind() == ErrorKind::Corrupt => {
+                    damaged.get_or_insert(e);
+                    Ok(())
+                }
+                res => res,
+            }
+        })?;
+        Ok(damaged)
+    }
+
     pub(super) fn commit_remote_gc(
         &self,
         lock: &std::sync::MutexGuard<'_, super::Alloc>,
@@ -396,9 +432,20 @@ where
     ///
     /// # Errors
     ///
+    /// `NotPermitted` while a snapshot has a hold;
     /// `Unavailable` if the remote tier is offline (local state stays intact); I/O or engine
     /// errors from subsequent purge steps.
     pub fn purge(mut self) -> Result<PurgeReport> {
+        if self
+            .snapshot_records()?
+            .iter()
+            .any(|s| s.hold_mode != HoldMode::None)
+        {
+            return Err(Error::new(
+                ErrorKind::NotPermitted,
+                "a snapshot of this dataset has a hold; the dataset cannot be purged",
+            ));
+        }
         self.stop_thread();
         let remote_objects_deleted = {
             let remote = self.inner.data.remote_bridge();

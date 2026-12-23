@@ -282,14 +282,16 @@ pub trait DataStore: Send + Sync {
         Ok(())
     }
 
-    /// Uploads and verifies all un-drained sealed local packs to the remote tier (`WP-2.2a`,
-    /// `INV-5`). Returns newly verified [`RemotePackMeta`] records ready for `Record::RemoteCommit`.
+    /// Uploads and verifies the chunks of `in_use` that the remote tier does not hold yet (`WP-2.2a`,
+    /// `INV-5`). `in_use` must name every chunk of the live files and of what snapshots preserved:
+    /// cursor `W` may advance once all of them are covered. Returns newly verified
+    /// [`RemotePackMeta`] records ready for `Record::RemoteCommit`.
     ///
     /// # Errors
     ///
     /// `Unavailable` if the remote tier is offline or suffers a transient failure (does not trip
     /// the local sticky failure latch); `Corrupt` if remote verification fails.
-    fn drain_remote(&self) -> Result<RemoteDrain> {
+    fn drain_remote(&self, _in_use: &BTreeSet<ChunkAddress>) -> Result<RemoteDrain> {
         Ok(RemoteDrain::default())
     }
 
@@ -467,6 +469,43 @@ pub trait DataStore: Send + Sync {
     /// Lock poison errors.
     fn inode_chunk_addresses(&self, _id: InodeId) -> Result<BTreeSet<ChunkAddress>> {
         Ok(BTreeSet::new())
+    }
+
+    /// Chunk addresses referenced by `manifest`, the stored bytes of an `M` row of `id` that a
+    /// snapshot preserved (`WP-2.5c`). GC must keep them.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unsupported`] on stores without manifests; `Corrupt` if it does not decode.
+    fn manifest_chunk_addresses(
+        &self,
+        _id: InodeId,
+        _manifest: &[u8],
+    ) -> Result<BTreeSet<ChunkAddress>> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "this data store has no manifests",
+        ))
+    }
+
+    /// Reads up to `len` bytes at `off` of the file version described by `manifest` (see
+    /// [`DataStore::manifest_chunk_addresses`]), with the checks of [`DataStore::read_at`]. The
+    /// current version of the file and staged edits play no part.
+    ///
+    /// # Errors
+    ///
+    /// As [`DataStore::manifest_chunk_addresses`]; `Corrupt` for a missing or damaged chunk.
+    fn read_manifest(
+        &self,
+        _id: InodeId,
+        _manifest: &[u8],
+        _off: u64,
+        _len: usize,
+    ) -> Result<Vec<u8>> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "this data store has no manifests",
+        ))
     }
 }
 

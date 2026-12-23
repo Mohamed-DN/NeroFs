@@ -90,6 +90,11 @@ pub trait ScrubData {
     /// Decodes a stored manifest and returns the chunks it refers to that no tier lists.
     /// `Corrupt` if it does not decode, does not belong to `ino`, or breaks its own checks.
     fn check_manifest(&self, ino: InodeId, raw: &[u8]) -> Result<Vec<ChunkAddress>>;
+    /// What a stored manifest of `ino` that a snapshot preserved refers to; nothing if its domain is
+    /// sealed or erased, as in [`Self::uses_of`]. `Corrupt` if it does not decode.
+    fn manifest_uses(&self, ino: InodeId, raw: &[u8]) -> Result<Vec<ChunkUse>>;
+    /// `Corrupt` while something is unreadable, so that what it refers to is not known.
+    fn check_references_known(&self) -> Result<()>;
     /// What could not be decoded when the dataset opened, or was found damaged since.
     fn unreadable(&self) -> Result<Unreadable>;
     /// Records that the stored manifest of `ino` is damaged.
@@ -108,7 +113,8 @@ pub trait ScrubData {
     /// unknown.
     fn check_edit(&self, ino: InodeId) -> Result<()>;
 
-    /// Every reference of the known manifests to one of `addresses`. Files of sealed and erased domains
+    /// Every reference of the known current manifests to one of `addresses`. Those of snapshots are
+    /// not among them: use `Vfs::references`. Files of sealed and erased domains
     /// are left out, here and in [`Self::known_live`]: nobody may read them any more, so a damaged chunk
     /// of theirs is no loss and must not be copied.
     fn uses_of(&self, addresses: &BTreeSet<ChunkAddress>) -> Result<Vec<ChunkUse>>;

@@ -35,7 +35,7 @@ use nerofs_core::rand::Rng;
 use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{
-    RemoteChunkSpan, RemotePackMeta, manifest_key, parse_manifest_key, seal_meta_value,
+    RemoteChunkSpan, RemotePackMeta, manifest_key, open_meta_value, seal_meta_value,
 };
 use nerofs_storage::object::cdc::{ChunkPolicy, FastCdc};
 use nerofs_storage::object::gc::{CarveHoldGuard, GcHolds};
@@ -835,6 +835,24 @@ impl<B: PackBackend> ObjectData<B> {
         Ok(())
     }
 
+    /// Opens and decodes the stored bytes of the `M` row of `ino`.
+    fn open_manifest(&self, ino: InodeId, raw: &[u8]) -> Result<Manifest> {
+        let m = if let Some(c) = &self.crypto {
+            let kv_key = manifest_key(ino, 0);
+            let plain = open_meta_value(c.dataset_subkeys(), c.dataset_id(), &kv_key, raw)?;
+            Manifest::decode(&plain)?
+        } else {
+            Manifest::decode(raw)?
+        };
+        if m.inode != ino {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "manifest inode id disagrees with metadata key",
+            ));
+        }
+        Ok(m)
+    }
+
     /// Applies the staged edits of one inode in order. Writes in a row that touch the same chunk are
     /// merged first: one by one, each would seal and store a new copy of the whole chunk, and many
     /// small writes would fill the tier.
@@ -1152,7 +1170,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         st.committed.clear();
         st.unreadable.manifests.clear();
         for (ino, raw) in manifests {
-            match self.decode_manifest(ino, &raw) {
+            match self.open_manifest(ino, &raw) {
                 Ok(m) => {
                     st.committed.insert(ino, m);
                 }
@@ -1250,7 +1268,10 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         remote.commit_catalog(converted)
     }
 
-    fn drain_remote(&self) -> Result<RemoteDrain> {
+    fn drain_remote(
+        &self,
+        in_use: &BTreeSet<nerofs_core::id::ChunkAddress>,
+    ) -> Result<RemoteDrain> {
         let Some(remote) = &self.remote else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -1259,27 +1280,20 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         };
         let pinned: BTreeSet<u64> = self.tier.pack_ids()?.into_iter().collect();
         let _guard = self.holds.pin_drain_packs(pinned);
-        // Draining deletes nothing, so what is known can be uploaded; `W` stays where it is while
-        // something is unreadable.
-        let barred = self.barred_domains()?;
-        let (live, known) = {
-            let st = self.lock()?;
-            let live = st.uses_outside(&barred).map(|u| u.address).collect();
-            (live, st.check_references_known())
-        };
-        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id, &live)?;
-        let lost = (!drained.blocked.is_empty()).then(|| {
+        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id, in_use)?;
+        let incomplete = (!drained.blocked.is_empty()).then(|| {
             Error::new(
                 ErrorKind::Corrupt,
                 format!(
-                    "{} live chunks have no verified copy to upload; remote durability is on hold",
+                    "{} chunks of files or snapshots have no verified copy to upload; remote \
+                     durability is on hold",
                     drained.blocked.len()
                 ),
             )
         });
         Ok(RemoteDrain {
             packs: drained.packs.into_iter().map(drained_to_meta).collect(),
-            incomplete: drained.interrupted.or(lost).or(known.err()),
+            incomplete: drained.interrupted.or(incomplete),
         })
     }
 
@@ -1305,7 +1319,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     fn live_chunk_addresses(&self) -> Result<BTreeSet<nerofs_core::id::ChunkAddress>> {
         let st = self.lock()?;
         st.check_references_known()?;
-        Ok(st.chunk_uses().map(|u| u.address).collect())
+        Ok(st.committed.values().flat_map(chunk_addresses).collect())
     }
 
     fn scrub_data(&self) -> Option<&dyn ScrubData> {
@@ -1482,15 +1496,24 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         id: InodeId,
     ) -> Result<BTreeSet<nerofs_core::id::ChunkAddress>> {
         let st = self.lock()?;
-        let mut out = BTreeSet::new();
-        if let Some(m) = st.committed.get(&id) {
-            for ext in &m.extents {
-                if let Some(ChunkRef { address, .. }) = ext.chunk_ref() {
-                    out.insert(address);
-                }
-            }
-        }
-        Ok(out)
+        Ok(st
+            .committed
+            .get(&id)
+            .into_iter()
+            .flat_map(chunk_addresses)
+            .collect())
+    }
+
+    fn manifest_chunk_addresses(
+        &self,
+        id: InodeId,
+        manifest: &[u8],
+    ) -> Result<BTreeSet<nerofs_core::id::ChunkAddress>> {
+        Ok(chunk_addresses(&self.open_manifest(id, manifest)?).collect())
+    }
+
+    fn read_manifest(&self, id: InodeId, manifest: &[u8], off: u64, len: usize) -> Result<Vec<u8>> {
+        self.read_manifest_slice(&self.open_manifest(id, manifest)?, off, len)
     }
 
     fn create_empty(&self, id: InodeId, domain: DomainId) -> Result<()> {
@@ -1871,9 +1894,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     }
 }
 
-/// Helper used by `vfs::recovery` to decode an `M` prefix key (`M ‖ ino ‖ offset`).
-pub(crate) fn decode_manifest_kv_key(key: &[u8]) -> Result<(InodeId, u64)> {
-    parse_manifest_key(key)
+/// Every chunk address a manifest refers to, slices of damaged chunks included.
+fn chunk_addresses(m: &Manifest) -> impl Iterator<Item = nerofs_core::id::ChunkAddress> + '_ {
+    m.extents
+        .iter()
+        .filter_map(|ext| ext.chunk_ref().map(|c| c.address))
 }
 
 fn drained_to_meta(p: DrainedPack) -> RemotePackMeta {

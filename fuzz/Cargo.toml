@@ -171,6 +171,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "snapshot_record"
+path = "fuzz_targets/snapshot_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "acl_decode"
 path = "fuzz_targets/acl_decode.rs"
 test = false
