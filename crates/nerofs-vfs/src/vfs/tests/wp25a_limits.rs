@@ -12,6 +12,7 @@ use nerofs_core::durability::Durability;
 use nerofs_core::id::{InodeId, Lsn};
 use nerofs_core::principal::Principal;
 use nerofs_core::rand::{Rng, SeededRng};
+use nerofs_core::time::ManualClock;
 use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::dir::{JournalDir, JournalFile};
 use nerofs_metadata::acl::{AceMask, AceWho, Acl};
@@ -25,14 +26,18 @@ use nerofs_metadata::schema::{
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::GcPolicy;
 
-use super::crash::{MIXES, Stack, TVfs, sweep_options, sweep_point_with};
+use super::crash::{
+    CrashData, CrashDir, CrashEngine, MIXES, Stack, TVfs, sweep_options, sweep_point_with,
+};
 use super::object::ObjStack;
+use super::object_crash::{self, CrashPacks, Death, ObjVfs, eager_gc};
 use super::wp24a::make_crypto;
 use super::wp24c::{allow, count_prefix, inheritable};
 use super::wp25a::{Usage, naive_count, options, used};
 use super::{env_count, kind, manual_options, model_state, root, run_vfs, vfs_state, who};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
+use crate::data_object::ObjectData;
 use crate::model::{self, Model, Op, Outcome};
 use crate::record::{self, Record};
 use crate::state::{LockOwner, ProtocolKind, ShareAccess, ShareMode};
@@ -685,20 +690,134 @@ fn over(before: &Usage, after: &Usage, limits: &[(QuotaSubject, QuotaLimits)]) -
     })
 }
 
-/// T-P1 with counters and limits: the VFS refuses exactly the operations the rules refuse, and
-/// after every step each subject's counters are the model's.
+/// A simulated dataset on one of the data planes.
+trait Plane: Sized {
+    type Data: DataStore + 'static;
+
+    fn new(seed: u64, encrypted: bool) -> Self;
+    fn open(&self) -> Vfs<CrashEngine, CrashDir, Self::Data>;
+    fn crash(&mut self, power: bool, rng: &mut SeededRng);
+    fn clock(&self) -> Arc<ManualClock>;
+    fn engine(&self) -> Arc<CrashEngine>;
+    fn crypto(&self) -> Option<Arc<DatasetCrypto>>;
+    /// Work the plane does on its own, chosen by `r`.
+    fn maintain(v: &Vfs<CrashEngine, CrashDir, Self::Data>, r: u64);
+    /// The durability to ask for when the model's call asks for `class`.
+    fn class(class: Durability) -> Durability;
+}
+
+struct Native(Stack, Option<Arc<DatasetCrypto>>);
+
+impl Plane for Native {
+    type Data = CrashData;
+
+    fn new(seed: u64, encrypted: bool) -> Self {
+        Self(Stack::new(), encrypted.then(|| make_crypto(seed)))
+    }
+
+    fn open(&self) -> TVfs {
+        self.0.open(options(self.crypto())).unwrap()
+    }
+
+    fn crash(&mut self, power: bool, rng: &mut SeededRng) {
+        self.0.crash(power, rng);
+    }
+
+    fn clock(&self) -> Arc<ManualClock> {
+        Arc::clone(&self.0.clock)
+    }
+
+    fn engine(&self) -> Arc<CrashEngine> {
+        Arc::clone(&self.0.engine)
+    }
+
+    fn crypto(&self) -> Option<Arc<DatasetCrypto>> {
+        self.1.clone()
+    }
+
+    fn maintain(_: &TVfs, _: u64) {}
+
+    fn class(class: Durability) -> Durability {
+        class
+    }
+}
+
+impl Plane for object_crash::ObjStack {
+    type Data = ObjectData<CrashPacks>;
+
+    fn new(seed: u64, encrypted: bool) -> Self {
+        let mut s = Self::new(seed, encrypted);
+        s.retain_journal = seed % 4 < 2;
+        s
+    }
+
+    fn open(&self) -> ObjVfs {
+        self.open().unwrap().0
+    }
+
+    fn crash(&mut self, power: bool, rng: &mut SeededRng) {
+        let death = if power {
+            Death::PowerReordered
+        } else {
+            Death::Kill
+        };
+        self.crash(death, rng);
+    }
+
+    fn clock(&self) -> Arc<ManualClock> {
+        Arc::clone(&self.clock)
+    }
+
+    fn engine(&self) -> Arc<CrashEngine> {
+        Arc::clone(&self.engine)
+    }
+
+    fn crypto(&self) -> Option<Arc<DatasetCrypto>> {
+        self.crypto.clone()
+    }
+
+    fn maintain(v: &ObjVfs, r: u64) {
+        if r.is_multiple_of(2) {
+            v.run_gc(&eager_gc()).unwrap();
+        } else {
+            v.drain_remote().unwrap();
+        }
+    }
+
+    /// This plane has a remote tier, which the model does not know.
+    fn class(class: Durability) -> Durability {
+        match class {
+            Durability::RemoteDurable => Durability::LocalDurable,
+            class => class,
+        }
+    }
+}
+
 #[test]
 fn random_operations_under_limits_agree_with_the_model() {
     let cases = env_count("NEROFS_VFS_QUOTA_MODEL_CASES", 200);
     let ops = env_count("NEROFS_VFS_QUOTA_MODEL_OPS", 60);
+    model_run::<Native>(cases, ops);
+}
+
+#[test]
+fn random_operations_under_limits_agree_with_the_model_on_objects() {
+    let cases = env_count("NEROFS_VFS_QUOTA_OBJ_MODEL_CASES", 100);
+    let ops = env_count("NEROFS_VFS_QUOTA_OBJ_MODEL_OPS", 60);
+    model_run::<object_crash::ObjStack>(cases, ops);
+}
+
+/// T-P1 with counters and limits: the VFS refuses exactly the operations the rules refuse, and
+/// after every step each subject's counters are the model's.
+fn model_run<P: Plane>(cases: u64, ops: u64) {
     let (mut refusals, mut done) = (0u64, 0u64);
     for case in 0..cases {
         let seed = 0x9a07_b000 + case;
         let mut rng = SeededRng::new(seed);
-        let crypto = (case % 2 == 1).then(|| make_crypto(seed));
-        let mut s = Stack::new();
-        let mut v = s.open(options(crypto.clone())).unwrap();
-        let mut m = Model::new(&*s.clock);
+        let mut s = P::new(seed, case % 2 == 1);
+        let (crypto, clock) = (s.crypto(), s.clock());
+        let mut v = s.open();
+        let mut m = Model::new(&*clock);
         v.set_quota_accounting(true).unwrap();
         let mut limits: Vec<(QuotaSubject, QuotaLimits)> = Vec::new();
         for step in 0..ops {
@@ -717,9 +836,12 @@ fn random_operations_under_limits_agree_with_the_model() {
                     limits.push((subject, limit));
                 }
             }
-            let call = model::generate_call(&mut rng, &m);
+            let mut call = model::generate_call(&mut rng, &m);
+            if let Op::Write { class, .. } = &mut call.op {
+                *class = P::class(*class);
+            }
             let mut next = m.clone();
-            let want = model::apply(&mut next, &call, &*s.clock);
+            let want = model::apply(&mut next, &call, &*clock);
             let (before, after) = (model_usage(&m), model_usage(&next));
             let got = run_vfs(&v, &call);
             if !matches!(want, Outcome::Err(_)) && over(&before, &after, &limits) {
@@ -750,20 +872,22 @@ fn random_operations_under_limits_agree_with_the_model() {
                         op: Op::Sync,
                     };
                     let _ = run_vfs(&v, &sync);
-                    model::apply(&mut m, &sync, &*s.clock);
+                    model::apply(&mut m, &sync, &*clock);
                     drop(v);
                     s.crash(r & 1 == 0, &mut rng);
-                    v = s.open(options(crypto.clone())).unwrap();
+                    v = s.open();
                     let next = InodeId::new(v.next_inode_id().unwrap()).unwrap();
                     assert!(m.set_next_inode(next));
                 }
+                55..=70 => P::maintain(&v, r >> 56),
                 _ => {}
             }
         }
         assert_eq!(vfs_state(&v).unwrap(), model_state(&m), "seed {seed}");
         assert_eq!(v.verify_quotas().unwrap(), []);
         v.close().unwrap();
-        let r = s.engine.inner.read().unwrap();
+        let engine = s.engine();
+        let r = engine.inner.read().unwrap();
         assert_eq!(naive_count(&r, crypto.as_deref()), model_usage(&m));
         for (subject, limit) in limits {
             assert_eq!(
