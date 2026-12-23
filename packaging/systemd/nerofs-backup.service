@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# Nightly backup with a drill (docs/OPERATIONS.md, section 6). Started by nerofs-backup.timer.
+
+[Unit]
+Description=NeroFS backup, restored once to prove that it works
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/OPERATIONS.md
+# At boot a missed backup waits until the server runs: it must not hold the datasets first.
+After=nerofs.service remote-fs.target
+
+[Service]
+Type=oneshot
+# A disk that hangs must not keep the share down for ever. Raise it in a drop-in for very large datasets.
+TimeoutStartSec=12h
+RuntimeDirectory=nerofs-backup
+EnvironmentFile=/etc/nerofs/backup.env
+ExecStart=/usr/sbin/nerofs-backup create --to ${NEROFS_BACKUP_DIR} --service nerofs.service --other-disk --drill --workdir ${NEROFS_BACKUP_WORKDIR}
+# Only when the tool was killed before it could start the server again.
+ExecStopPost=/bin/sh -c 'if [ -e /run/nerofs-backup/stopped ]; then systemctl reset-failed nerofs.service; systemctl start --no-block nerofs.service; fi'

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# Fails when there is no recent backup that passed its drill. It does not depend on the backup
+# having run, so a backup that never starts is noticed too.
+
+[Unit]
+Description=NeroFS check that a recent backup exists and was proven
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/OPERATIONS.md
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/nerofs/backup.env
+ExecStart=/usr/sbin/nerofs-backup status --in ${NEROFS_BACKUP_DIR} --max-age ${NEROFS_BACKUP_MAX_AGE_HOURS}
