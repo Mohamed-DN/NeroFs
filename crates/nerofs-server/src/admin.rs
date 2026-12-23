@@ -1034,7 +1034,7 @@ fn keep_from_restart(datasets: &mut [DatasetStatus]) {
         return;
     }
     let first = format!(
-        "First save what is new in {}: it stays closed after a restart. ",
+        "First save what is new in {}: it stays closed after a restart, also after one by nerofs-backup. ",
         names.join(", ")
     );
     for d in datasets {

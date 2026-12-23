@@ -265,7 +265,8 @@ To repair it:
 1. If no dataset opened, stop the service, or systemd keeps trying again: `sudo systemctl stop nerofs`. Otherwise
    the others stay in service until step 5.
    If `sudo nerofs status` says that nothing new can be created in one of them, save what is new in that one first: it
-   stays closed after the restart.
+   stays closed after the restart. If that is the dataset to repair, the server still uses its directories: once you
+   have saved what is new, stop the service here as well.
 2. **Do not delete or move single files** in the journal, metadata or data directories. They belong together (the only
    exception is `nfs-handle-keys`, section 7).
 3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
@@ -283,7 +284,7 @@ To repair it:
    done
    sudo nerofs-backup restore --from /mnt/backup/nerofs-20260101T020000Z --dataset photos
    ```
-5. `sudo systemctl restart nerofs`. This interrupts the other datasets for a moment; their clients wait and carry on.
+5. `sudo systemctl restart nerofs` (it also starts a service that you stopped). This interrupts the other datasets for a moment; their clients wait and carry on.
 
 "No new dataset was created", "incomplete", "cannot be rebuilt" and "older than it" mean that the data directory holds files that
 the metadata and the journal do not know: one of the three was lost, cut short, or comes from another date.
