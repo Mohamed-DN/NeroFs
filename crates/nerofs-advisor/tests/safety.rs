@@ -29,6 +29,16 @@ fn names(dir: &std::path::Path) -> Vec<String> {
     v
 }
 
+/// What the server leaves in the directories of a dataset (`nerofs-server/src/datasets.rs`).
+const MARKERS: &[&str] = &[
+    "metadata.redb",
+    "dataset-id",
+    "data-dir-marked",
+    "nfs-handle-keys",
+    "00000000000000000001.nerojrnl",
+    ".nerofs-dataset",
+];
+
 // ---- refusing unsafe directories ----------------------------------------------------------
 
 #[test]
@@ -47,13 +57,67 @@ fn refuses_a_directory_that_is_not_empty_and_leaves_it_alone() {
 
 #[test]
 fn refuses_a_directory_that_holds_a_nerofs_dataset() {
-    for marker in ["metadata.redb", "00000000000000000001.nerojrnl"] {
+    for marker in MARKERS {
         let t = tempfile::tempdir().expect("tempdir");
         std::fs::write(t.path().join(marker), b"x").expect("write");
         let err = ScratchDir::prepare("data", t.path(), 1 << 20).expect_err("refused");
         assert!(err.message().contains("NeroFS dataset"), "{marker}: {err}");
-        assert_eq!(names(t.path()), [marker]);
+        assert_eq!(names(t.path()), [*marker]);
     }
+}
+
+#[test]
+fn refuses_a_directory_at_any_depth_in_a_dataset() {
+    for marker in MARKERS {
+        for below in ["s", "ef/s", "ef/cd/s"] {
+            for made_before in [false, true] {
+                let t = tempfile::tempdir().expect("tempdir");
+                std::fs::write(t.path().join(marker), b"x").expect("write");
+                let dir = t.path().join(below);
+                std::fs::create_dir_all(dir.parent().expect("parent")).expect("mkdir");
+                if made_before {
+                    std::fs::create_dir(&dir).expect("mkdir");
+                }
+                let err = ScratchDir::prepare("data", &dir, 1 << 20).expect_err("refused");
+                assert!(err.message().contains(marker), "{marker} {below}: {err}");
+                assert_eq!(dir.exists(), made_before, "nothing was created");
+            }
+        }
+    }
+}
+
+#[test]
+fn refuses_the_data_directory_of_an_older_server_and_not_other_short_names() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let dir = t.path().join("scratch");
+    std::fs::create_dir(t.path().join("ab")).expect("mkdir");
+    drop(ScratchDir::prepare("data", &dir, 1 << 20).expect("one short name is no dataset"));
+    std::fs::create_dir(t.path().join("ab").join("0f")).expect("mkdir");
+    let err = ScratchDir::prepare("data", &dir, 1 << 20).expect_err("refused");
+    assert!(err.message().contains("NeroFS dataset"), "{err}");
+}
+
+#[test]
+fn refuses_a_directory_with_a_dataset_further_down() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let deep = t.path().join("a/b/c");
+    std::fs::create_dir_all(&deep).expect("mkdir");
+    std::fs::write(deep.join(".nerofs-dataset"), b"x").expect("write");
+    ScratchDir::prepare("data", t.path(), 1 << 20).expect_err("refused");
+    assert_eq!(names(t.path()), ["a"]);
+}
+
+#[test]
+fn a_link_further_up_does_not_hide_a_dataset() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let data = t.path().join("data");
+    std::fs::create_dir_all(data.join("ef")).expect("mkdir");
+    std::fs::write(data.join(".nerofs-dataset"), b"x").expect("write");
+    let link = t.path().join("elsewhere");
+    std::os::unix::fs::symlink(data.join("ef"), &link).expect("symlink");
+    let err = ScratchDir::prepare("data", &link.join("s"), 1 << 20).expect_err("refused");
+    assert!(err.message().contains("NeroFS dataset"), "{err}");
+    assert!(names(&data.join("ef")).is_empty());
 }
 
 #[test]
@@ -134,9 +198,10 @@ fn cleanup_removes_what_was_written_and_a_directory_it_created() {
     let t = tempfile::tempdir().expect("tempdir");
     let dir = t.path().join("made-by-advisor");
     let mut s = ScratchDir::prepare("journal", &dir, 1 << 20).expect("prepare");
-    std::fs::write(dir.join("a.bin"), b"x").expect("write");
-    std::fs::create_dir(dir.join("sub")).expect("mkdir");
-    std::fs::write(dir.join("sub").join("b.bin"), b"y").expect("write");
+    s.create_file("a.bin").expect("create");
+    s.expect_file("made-by-a-tool").expect("free name");
+    s.expect_file("never-made").expect("free name");
+    std::fs::write(s.path().join("made-by-a-tool"), b"y").expect("write");
     s.cleanup().expect("cleanup");
     assert!(!dir.exists());
     s.cleanup().expect("cleanup twice is fine");
@@ -146,7 +211,7 @@ fn cleanup_removes_what_was_written_and_a_directory_it_created() {
 fn cleanup_keeps_a_directory_it_did_not_create() {
     let t = tempfile::tempdir().expect("tempdir");
     let mut s = ScratchDir::prepare("journal", t.path(), 1 << 20).expect("prepare");
-    std::fs::write(t.path().join("a.bin"), b"x").expect("write");
+    s.create_file("a.bin").expect("create");
     s.cleanup().expect("cleanup");
     assert!(t.path().exists());
     assert!(names(t.path()).is_empty());
@@ -157,10 +222,94 @@ fn dropping_a_scratch_dir_cleans_up_too() {
     let t = tempfile::tempdir().expect("tempdir");
     let dir = t.path().join("dropped");
     {
-        let _s = ScratchDir::prepare("journal", &dir, 1 << 20).expect("prepare");
-        std::fs::write(dir.join("a.bin"), b"x").expect("write");
+        let s = ScratchDir::prepare("journal", &dir, 1 << 20).expect("prepare");
+        s.create_file("a.bin").expect("create");
     }
     assert!(!dir.exists());
+}
+
+#[test]
+fn the_advisor_works_in_a_private_directory_of_its_own() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().expect("tempdir");
+    let shared = t.path().join("shared");
+    std::fs::create_dir(&shared).expect("mkdir");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let made = t.path().join("made");
+    let a = ScratchDir::prepare("a", &shared, 1 << 20).expect("prepare");
+    let b = ScratchDir::prepare("b", &made, 1 << 20).expect("prepare");
+    assert_ne!(a.path().file_name(), b.path().file_name(), "random names");
+    for dir in [a.path(), b.path(), made.as_path()] {
+        let mode = std::fs::metadata(dir).expect("metadata").permissions();
+        assert_eq!(mode.mode() & 0o777, 0o700, "{}", dir.display());
+    }
+    assert_eq!(
+        a.path().parent(),
+        Some(shared.canonicalize().expect("path").as_path())
+    );
+    let err = ScratchDir::prepare("c", &shared, 1 << 20).expect_err("in use by another store");
+    assert!(err.message().contains("not empty"), "{err}");
+}
+
+#[test]
+fn cleanup_never_removes_what_the_advisor_did_not_make() {
+    let t = tempfile::tempdir().expect("tempdir");
+    // Beside the advisor's directory: nothing of it is in the way.
+    let shared = t.path().join("shared");
+    std::fs::create_dir(&shared).expect("mkdir");
+    let mut s = ScratchDir::prepare("a", &shared, 1 << 20).expect("prepare");
+    std::fs::create_dir_all(shared.join("theirs/deep")).expect("mkdir");
+    std::fs::write(shared.join("theirs/deep/f"), b"keep").expect("write");
+    s.create_file("a.bin").expect("create");
+    s.cleanup().expect("cleanup");
+    assert_eq!(names(&shared), ["theirs"]);
+    assert!(shared.join("theirs/deep/f").exists());
+
+    // Inside it, and in a directory that the advisor made: both stay, and that is said.
+    let made = t.path().join("made");
+    let mut s = ScratchDir::prepare("a", &made, 1 << 20).expect("prepare");
+    let own = s.path().to_owned();
+    s.create_file("a.bin").expect("create");
+    std::fs::write(own.join("theirs"), b"keep").expect("write");
+    let err = s.cleanup().expect_err("not empty");
+    assert!(err.message().contains("did not make"), "{err}");
+    assert_eq!(names(&own), ["theirs"]);
+}
+
+#[test]
+fn cleanup_follows_no_link_and_knows_its_files_by_inode() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let victim = t.path().join("victim");
+    std::fs::create_dir(&victim).expect("mkdir");
+    std::fs::write(victim.join("f"), b"keep").expect("write");
+    let link = |to: &std::path::Path, at: &std::path::Path| {
+        std::os::unix::fs::symlink(to, at).expect("symlink");
+    };
+
+    let mut s = ScratchDir::prepare("a", &t.path().join("one"), 1 << 20).expect("prepare");
+    let own = s.path().to_owned();
+    for name in ["a", "b"] {
+        s.create_file(name).expect("create");
+        std::fs::remove_file(own.join(name)).expect("remove");
+    }
+    s.expect_file("c").expect("free name");
+    link(&victim.join("f"), &own.join("a"));
+    std::fs::write(own.join("b"), b"keep").expect("write");
+    link(&victim, &own.join("c"));
+    assert!(s.create_file("a").is_err() && s.open_file("a").is_err());
+    s.cleanup().expect_err("replaced files stay");
+    assert_eq!(names(&own), ["a", "b", "c"]);
+
+    // The whole directory replaced by a link: only the files in the real one are removed.
+    let mut s = ScratchDir::prepare("a", &t.path().join("two"), 1 << 20).expect("prepare");
+    let own = s.path().to_owned();
+    s.create_file("f").expect("create");
+    let moved = t.path().join("moved");
+    std::fs::rename(&own, &moved).expect("rename");
+    link(&victim, &own);
+    s.cleanup().expect_err("the directory was replaced");
+    assert!(names(&moved).is_empty());
+    assert_eq!(names(&victim), ["f"]);
 }
 
 // ---- the byte cap -------------------------------------------------------------------------
@@ -203,7 +352,7 @@ fn the_fsync_benchmark_stops_at_the_cap_and_removes_its_file() {
     );
     assert_eq!(s.budget().used(), 4096 * 40);
     assert!(r.p50_us <= r.p99_us && r.p99_us <= r.max_us);
-    assert!(names(t.path()).is_empty(), "the benchmark file is removed");
+    assert!(names(s.path()).is_empty(), "the benchmark file is removed");
 }
 
 #[test]
@@ -212,7 +361,7 @@ fn the_fsync_benchmark_refuses_a_budget_too_small_to_measure() {
     let s = ScratchDir::prepare("journal", t.path(), 4096 * 3).expect("prepare");
     let err = fsync_bench(&s, 1000).expect_err("too few operations");
     assert_eq!(err.kind(), ErrorKind::InvalidArgument);
-    assert!(names(t.path()).is_empty());
+    assert!(names(s.path()).is_empty());
 }
 
 #[test]
@@ -270,7 +419,7 @@ fn the_workload_writes_less_than_the_cap_and_only_inside_the_scratch_directory()
         let prepared = scratch[0].budget().used();
         wait(&|| scratch[0].budget().used() > prepared);
         std::thread::sleep(Duration::from_millis(800));
-        let while_running = names(&mine);
+        let while_running = names(scratch[0].path());
         // Before any assertion: a panic in here would wait for the workload for ever.
         stop.store(true, Ordering::Release);
         let stats = h.join().expect("join").expect("workload");
@@ -304,7 +453,7 @@ fn the_external_workload_writes_nothing() {
     )
     .expect("run");
     assert!(stats.is_empty() && ready.load(Ordering::Acquire));
-    assert!(names(t.path()).is_empty());
+    assert!(names(scratch[0].path()).is_empty());
     assert_eq!(scratch[0].budget().used(), 0);
 }
 
@@ -349,6 +498,26 @@ fn a_run_refuses_before_writing_anything_when_one_store_is_unsafe() {
     assert_eq!(err.kind(), ErrorKind::InvalidArgument);
     assert!(!good.exists(), "the good directory was not left behind");
     assert_eq!(names(&bad), ["keep"]);
+}
+
+#[test]
+fn nested_scratch_directories_are_all_removed() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let outer = t.path().join("outer");
+    let store = |name: &str, path: std::path::PathBuf| StoreSpec {
+        name: name.to_owned(),
+        path,
+    };
+    let mut stores = vec![
+        store("journal", outer.clone()),
+        store("data", outer.join("inner")),
+    ];
+    let outcome = run(options(stores.clone(), WorkloadKind::External)).expect("run");
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    assert!(names(t.path()).is_empty());
+    stores.push(store("metadata", outer.clone()));
+    run(options(stores, WorkloadKind::External)).expect_err("the same directory twice");
+    assert!(names(t.path()).is_empty());
 }
 
 #[test]

@@ -469,3 +469,17 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   the ids that were reserved before the last checkpoint, and refuses the dataset instead of opening it without them.
   When they are found only later, so that nothing new can be created, `/readyz` answers 503 with `cannot create new
   files` and the new metric `nerofs_dataset_refuses_new_files` is 1.
+- 2026-12-23 — `nerofs-advisor run` deletes only its own files. It used to empty the whole `--scratch` directory at the end,
+  with whatever somebody else had put there meanwhile, and it accepted a directory inside a running data directory. Now
+  it works in a new directory of its own (random name, mode 0700), removes the files it made and nothing else, and refuses a
+  `--scratch` directory in a dataset at any depth. **Changed:** two stores can no longer share one `--scratch` directory.
+- 2026-12-23 — `nerofs-backup` checks a backup before it unpacks it (`docs/OPERATIONS.md`, sections 6 and 7).
+  - Only regular files and directories inside the dataset are taken. Before, a changed archive could bring in
+    symbolic links, pipes, set-user-ID files, and its own `nfs-handle-keys` under another spelling of the name, which let
+    whoever chose the keys sign a handle for any file. An archive that changes between the check and the copy is refused.
+  - A manifest or a dataset name that is not valid is a clear error.
+  - `drill` fails when the backup lacks a dataset of its configuration; it said that all was well when the manifest did not list one.
+  - New option `--manifest-sha256` for `verify`, `drill` and `restore`: the checksum that `create` now prints. The checksums in a
+    backup show damage, not who made it.
+  - **Changed:** `create` leaves out a dataset with such a foreign file in its directories, names the file and fails.
+  - New tests: `packaging/test/backup_test.py`.
