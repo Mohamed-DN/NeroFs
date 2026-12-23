@@ -23,7 +23,9 @@ use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, Lsn};
 use nerofs_core::rand::{Rng, SeededRng};
 
-use super::{DATASET, downgraded, kind, open_sim, payload, small, to_v2};
+use super::{
+    DATASET, downgraded, kind, open_sim, payload, segment_names, settle_mark, small, to_v2,
+};
 use crate::dir::JournalDir;
 use crate::format::{
     Decoded, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentHeader, SegmentTag, decode_record,
@@ -32,6 +34,7 @@ use crate::format::{
 use crate::journal::{Journal, Record};
 use crate::scrub::{DamageClass, ScrubOutcome, ScrubProgress};
 use crate::sim::{CrashMode, Damage, SimDir};
+use crate::watermark::{self, MARK_NAME, MarkState};
 
 const OTHER_DATASET: DatasetId = DatasetId::from_bytes([0x99; 16]);
 const KINDS: [&str; 6] = [
@@ -138,8 +141,8 @@ fn build(d: &mut Draw) -> Case {
             .unwrap();
         if d.one_in(4) {
             j.sync().unwrap();
-            // Names sort in LSN order, so the greatest is the active segment.
-            let name = dir.list().unwrap().into_iter().max().unwrap();
+            // The last one is the active segment.
+            let name = segment_names(&dir).pop().unwrap();
             let bytes = dir.durable_bytes(&name).unwrap().unwrap();
             versions.push((name, bytes));
         }
@@ -162,9 +165,7 @@ fn build(d: &mut Draw) -> Case {
         let last = j.last_lsn();
         j = open_sim(&dir, last);
     }
-    let mut names = dir.list().unwrap();
-    names.sort();
-    let segs: Vec<Seg> = names
+    let segs: Vec<Seg> = segment_names(&dir)
         .into_iter()
         .map(|name| {
             let bytes = dir.durable_bytes(&name).unwrap().unwrap();
@@ -459,7 +460,7 @@ fn tk1_running_journal_detects_every_corruption() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Blind {
     /// Records at the end of the log are gone or damaged, no intact later record proves that they
-    /// were durable, and the caller did not know either: a torn tail looks the same.
+    /// were durable, and neither the caller nor the durable mark says so: a torn tail looks the same.
     UnwitnessedTail { lost_from: Lsn },
     /// A record of another dataset with the same LSN and a valid checksum, in a segment of
     /// format 2. Encrypted datasets find it one layer up, where the payload is authenticated. In
@@ -475,7 +476,7 @@ enum Expect {
 }
 
 /// What `Journal::open` can know about `hit`, from the undamaged segments, the damaged bytes `new`
-/// and the caller's `known_durable`. Written from the format and the recovery rules, not from the
+/// and `known_durable`, from the caller or the durable mark. Written from the format and the recovery rules, not from the
 /// outcome.
 fn expect_at_rest(segs: &[Seg], hit: &Hit, new: &[u8], known_durable: Lsn) -> Expect {
     let s = &segs[hit.seg];
@@ -543,6 +544,7 @@ fn tk1_journal_at_rest_detects_or_lists_every_corruption() {
     let mut swapped_tails: Vec<u64> = Vec::new();
     let mut twins: Vec<u64> = Vec::new();
     let mut upgraded = 0u64;
+    let mut with_mark = 0u64;
     let mut seed = first_seed;
     while detected < goal {
         assert!(
@@ -562,22 +564,28 @@ fn tk1_journal_at_rest_detects_or_lists_every_corruption() {
         // The caller knows the applied LSN: all of the log after a clean stop, some prefix after an
         // unclean one, and never less than what was retired.
         let retired = first.get() - 1;
-        let known = if d.one_in(3) {
+        let applied = if d.one_in(3) {
             last
         } else {
             Lsn::new(retired + d.below(usize::try_from(last.get() - retired).unwrap()) as u64)
         };
+        // The durable mark: synced because the journal was quiet, or lost, or whatever a power cut
+        // left of the unsynced writes.
+        let mark = d.below(3);
         let Some(hit) = draw_damage(&mut d, &case, k, false) else {
             redrawn += 1;
             continue;
         };
         let Case {
             dir,
-            journal,
+            mut journal,
             segs,
             upgraded: case_upgraded,
             ..
         } = case;
+        if mark == 0 {
+            settle_mark(&mut journal);
+        }
         drop(journal);
         dir.crash(CrashMode::PowerLoss, &mut SeededRng::new(this))
             .unwrap();
@@ -588,12 +596,29 @@ fn tk1_journal_at_rest_detects_or_lists_every_corruption() {
         }
         dir.drop_caches().unwrap();
         let new = dir.durable_bytes(name).unwrap().unwrap();
+        let marked = match (mark, watermark::read(&dir, DATASET)) {
+            (0, found) => {
+                assert_eq!(found, MarkState::Read(last), "seed {this}");
+                last
+            }
+            (1, _) => {
+                dir.remove(MARK_NAME).unwrap();
+                Lsn::ZERO
+            }
+            (_, MarkState::Read(lsn)) => {
+                assert!(lsn <= last, "seed {this}: the mark never runs ahead");
+                lsn
+            }
+            _ => Lsn::ZERO,
+        };
+        with_mark += u64::from(mark == 0);
+        let known = applied.max(marked);
         let want = expect_at_rest(&segs, &hit, &new, known);
         let ctx = format!(
-            "seed {this}, {} in {name}, known durable {known}: {:?}, expected {want:?}",
+            "seed {this}, {} in {name}, applied {applied}, mark {marked}: {:?}, expected {want:?}",
             KINDS[k], hit.damage
         );
-        match (Journal::open(dir, DATASET, small(), known), want) {
+        match (Journal::open(dir, DATASET, small(), applied), want) {
             (Err(e), Expect::Detected) => {
                 assert_eq!(e.kind(), ErrorKind::Corrupt, "{ctx}: {e}");
                 detected += 1;
@@ -606,6 +631,7 @@ fn tk1_journal_at_rest_detects_or_lists_every_corruption() {
                 unaffected += 1;
             }
             (Ok((j, _)), Expect::Blind(Blind::UnwitnessedTail { lost_from })) => {
+                assert_ne!(mark, 0, "{ctx}: the mark proves the tail");
                 // Nothing worse than a shorter log: what is left is exact.
                 assert_eq!(j.last_lsn().get() + 1, lost_from.get(), "{ctx}");
                 let kept = usize::try_from(lost_from.get() - first.get()).unwrap();
@@ -632,6 +658,10 @@ fn tk1_journal_at_rest_detects_or_lists_every_corruption() {
          {redrawn} without effect (both redrawn); per kind {KINDS:?}: {per_kind:?}"
     );
     println!("T-K1 journal, at rest: {upgraded} of the detected cases had format 2 segments");
+    println!(
+        "T-K1 journal, at rest: {with_mark} damaged journals had a synced durable mark; none of them \
+         is an unwitnessed tail"
+    );
     println!(
         "T-K1 journal, at rest, not distinguishable and NOT counted as detected (D1): {} unwitnessed \
          tails by damage or a cut, seeds {tails:?}; {} unwitnessed tails by a record from another \

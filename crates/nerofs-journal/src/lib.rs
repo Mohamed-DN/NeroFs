@@ -14,6 +14,7 @@
 //! - [`journal`]: [`Journal`] (single owner).
 //! - [`group`]: [`GroupCommit`] (shared, one fsync per batch).
 //! - [`scrub`]: re-reads live segments and compares them with what was written (WP-2.5b).
+//! - [`watermark`]: the durable mark, which tells a damaged last batch from a torn tail.
 
 pub mod dir;
 pub mod format;
@@ -24,7 +25,9 @@ pub mod scrub;
 pub mod sim;
 #[cfg(test)]
 mod tests;
+pub mod watermark;
 
 pub use group::GroupCommit;
 pub use journal::{Journal, JournalOptions, Record, RecoveryReport};
 pub use scrub::{JournalScrub, ScrubOutcome, ScrubProgress, ScrubReport};
+pub use watermark::MarkState;

@@ -947,6 +947,8 @@ async fn an_export_can_require_reserved_ports_and_squash_everyone() {
 
 #[test]
 fn a_data_directory_serves_one_dataset_and_one_server() {
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = tempfile::tempdir().expect("tempdir");
     let config = load(dir.path());
     let stack = NfsStack::open(&config).expect("open");
@@ -964,11 +966,23 @@ fn a_data_directory_serves_one_dataset_and_one_server() {
         .unwrap();
     let mut one = only_scratch.clone();
     one.replace_range(start..end, "");
-    let one = one.replace("dataset = \"tank\"", "dataset = \"scratch\"");
-    let one = Config::from_toml_bytes(one.as_bytes()).expect("config");
+    let one_text = one.replace("dataset = \"tank\"", "dataset = \"scratch\"");
+    let one = Config::from_toml_bytes(one_text.as_bytes()).expect("config");
     // While the first server runs, the lock refuses it whatever the files say.
     let e = NfsStack::open(&one).unwrap_err().to_string();
     assert!(e.contains("in use by another server process"), "{e}");
+    // The same for a journal directory, with data and metadata of its own.
+    let journal = one_text.replace("/d\"", "/d8\"").replace("/j9\"", "/j\"");
+    let journal = Config::from_toml_bytes(journal.as_bytes()).expect("config");
+    std::fs::rename(dir.path().join("m/dataset-id"), dir.path().join("id")).unwrap();
+    std::fs::create_dir(dir.path().join("m9")).unwrap();
+    std::fs::set_permissions(dir.path().join("m9"), PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::copy(dir.path().join("id"), dir.path().join("m9/dataset-id")).unwrap();
+    std::fs::rename(dir.path().join("id"), dir.path().join("m/dataset-id")).unwrap();
+    let e = NfsStack::open(&journal).unwrap_err().to_string();
+    assert!(e.contains("j is in use by another server process"), "{e}");
+    std::fs::remove_dir_all(dir.path().join("m9")).unwrap();
+    std::fs::remove_dir_all(dir.path().join("d8")).unwrap();
     stack.close().expect("close");
     let e = NfsStack::open(&one).unwrap_err().to_string();
     assert!(e.contains("belongs to another dataset"), "{e}");

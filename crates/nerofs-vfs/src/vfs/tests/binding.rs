@@ -345,7 +345,7 @@ type Frame = (Lsn, Lsn, u16, Vec<u8>);
 
 /// The records of the only journal segment, and that segment's name and header.
 fn segment(s: &Stack) -> (String, Vec<u8>, Vec<Frame>) {
-    let names = s.dir.list().unwrap();
+    let names = super::segment_files(&s.dir);
     assert_eq!(names.len(), 1);
     let bytes = s.dir.open(&names[0]).unwrap().read_all().unwrap();
     let tag = SegmentHeader::decode(&bytes).unwrap().tag;

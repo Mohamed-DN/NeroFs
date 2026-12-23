@@ -22,12 +22,13 @@ mod recovery;
 mod rotate;
 mod scrub;
 mod tk1;
+mod watermark;
 
 use nerofs_core::id::{DatasetId, Lsn};
 
 use crate::dir::JournalDir;
 use crate::format::{Decoded, SegmentHeader, SegmentTag, decode_record, encode_record};
-use crate::journal::{Journal, JournalOptions};
+use crate::journal::{Journal, JournalOptions, SEGMENT_SUFFIX};
 use crate::sim::SimDir;
 
 pub(crate) const DATASET: DatasetId = DatasetId::from_bytes([0x42; 16]);
@@ -53,6 +54,21 @@ pub(crate) fn open_sim(dir: &SimDir, known: Lsn) -> Journal<SimDir> {
     Journal::open(dir.clone(), DATASET, small(), known)
         .unwrap()
         .0
+}
+
+/// The segment files of `dir` in LSN order.
+pub(crate) fn segment_names(dir: &SimDir) -> Vec<String> {
+    let mut names = dir.list().unwrap();
+    names.retain(|n| n.ends_with(SEGMENT_SUFFIX));
+    names.sort();
+    names
+}
+
+/// Makes the durable mark durable, as the owner of the journal does once it is quiet.
+pub(crate) fn settle_mark(j: &mut Journal<SimDir>) {
+    if let Some((lsn, handle)) = j.begin_mark_sync().unwrap() {
+        j.finish_mark_sync(lsn, handle.sync_data()).unwrap();
+    }
 }
 
 /// The header of a format-2 segment, as an older binary wrote it.
@@ -86,7 +102,7 @@ pub(crate) fn to_v2(segment: &[u8]) -> Vec<u8> {
 /// The media of `dir` as an older binary would have left them.
 pub(crate) fn downgraded(dir: &SimDir) -> SimDir {
     let old = SimDir::new();
-    for name in dir.list().unwrap() {
+    for name in segment_names(dir) {
         let bytes = dir.durable_bytes(&name).unwrap().unwrap();
         old.put_durable(&name, to_v2(&bytes)).unwrap();
     }

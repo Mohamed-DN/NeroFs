@@ -381,6 +381,20 @@ class BackupTest(unittest.TestCase):
 
     # ---- S2: the manifest and the names in it ----------------------------------------------------
 
+    @unittest.skipUnless(os.geteuid() == 0, "only root acts for another user")
+    def test_a_drill_refuses_a_closed_workdir_before_it_unpacks(self):
+        backup = self.fresh_backup()
+        closed = self.work / "closed"
+        inner = closed / "work"
+        inner.mkdir(parents=True)
+        inner.chmod(0o755)
+        closed.chmod(0o700)
+        options = ("--owner", "nobody", "--server", self.server, "--workdir", inner)
+        result = self.tool("drill", "--from", backup, *options)
+        self.refused(result, "cannot open it; name another --workdir")
+        self.assertNotIn("checking", result.stdout + result.stderr)
+        self.assertEqual(list(inner.iterdir()), [])
+
     def test_a_malformed_manifest_is_an_error_and_not_a_traceback(self):
         def put(key, value):
             return lambda m: m.update({key: value})

@@ -103,6 +103,7 @@ use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::{Clock, ManualClock, MonoInstant, SystemClock, Timestamp};
 use nerofs_journal::JournalOptions;
 use nerofs_journal::dir::FsDir;
+use nerofs_journal::watermark::MARK_NAME;
 use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::redb_engine::{self, RedbBackend};
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
@@ -845,8 +846,11 @@ fn lost_metadata_is_rebuilt_with_the_usage_or_refused() {
         let mut segments: Vec<_> = std::fs::read_dir(&layout.journal)
             .unwrap()
             .map(|e| e.unwrap().path())
+            .filter(|p| !p.ends_with(MARK_NAME))
             .collect();
         segments.sort();
+        // Without the durable mark, which would refuse a journal that lost its end first.
+        std::fs::remove_file(layout.journal.join(MARK_NAME)).unwrap();
         let end = segments.last().unwrap();
         let bytes = std::fs::read(end).unwrap();
         std::fs::write(end, &bytes[..bytes.len() - cut]).unwrap();
