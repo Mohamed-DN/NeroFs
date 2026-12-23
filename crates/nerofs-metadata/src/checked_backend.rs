@@ -1071,6 +1071,8 @@ pub(crate) mod testing {
         pub(crate) sync: AtomicBool,
         /// Length changes fail.
         pub(crate) set_len: AtomicBool,
+        /// The change that brings [`Self::changes`] to this number fails, if it is not zero.
+        pub(crate) fail_at: AtomicUsize,
         pub(crate) panic_on_read: AtomicBool,
         /// The next this many reads return one flipped bit.
         pub(crate) flip_reads: AtomicUsize,
@@ -1085,6 +1087,10 @@ pub(crate) mod testing {
             self.syncs.load(Ordering::SeqCst)
                 + self.writes.load(Ordering::SeqCst)
                 + self.resizes.load(Ordering::SeqCst)
+        }
+
+        fn fails(&self, kind: &AtomicBool) -> bool {
+            kind.load(Ordering::SeqCst) || self.fail_at.load(Ordering::SeqCst) == self.changes()
         }
     }
 
@@ -1137,7 +1143,7 @@ pub(crate) mod testing {
 
         fn set_len(&self, len: u64) -> IoResult<()> {
             self.faults.resizes.fetch_add(1, Ordering::SeqCst);
-            if self.faults.set_len.load(Ordering::SeqCst) {
+            if self.faults.fails(&self.faults.set_len) {
                 return Err(BackendError::from(io::Error::from(
                     io::ErrorKind::StorageFull,
                 )));
@@ -1147,7 +1153,7 @@ pub(crate) mod testing {
 
         fn sync_data(&self) -> IoResult<()> {
             self.faults.syncs.fetch_add(1, Ordering::SeqCst);
-            if self.faults.sync.load(Ordering::SeqCst) {
+            if self.faults.fails(&self.faults.sync) {
                 return Err(BackendError::from(io::Error::from(
                     io::ErrorKind::Interrupted,
                 )));
@@ -1157,7 +1163,7 @@ pub(crate) mod testing {
 
         fn write(&self, offset: u64, data: &[u8]) -> IoResult<()> {
             self.faults.writes.fetch_add(1, Ordering::SeqCst);
-            if self.faults.write.load(Ordering::SeqCst) {
+            if self.faults.fails(&self.faults.write) {
                 self.file.write(offset, &data[..data.len() / 2])?;
                 return Err(BackendError::from(io::Error::other("injected write error")));
             }

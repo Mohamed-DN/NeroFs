@@ -255,26 +255,33 @@ pub fn check_closed(dir: &Path, options: &RedbOptions) -> Result<OpenReport> {
 
 fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
     let path = dir.join(FILE_NAME);
-    let open_file = || -> Result<RedbBackend> {
-        let mut backend = open_on(RawFile::open(&path, true).map_err(io)?, options)?;
+    let open_file = |compacted| -> Result<RedbBackend> {
+        let mut backend = open_on(RawFile::open(&path, true).map_err(io)?, options, compacted)?;
         backend.path = Some(path.clone());
         Ok(backend)
     };
-    let mut backend = open_file()?;
+    let mut backend = open_file(None)?;
+    let applied = backend.snapshot()?.applied_lsn()?;
     if !backend.give_back_unused_space()? {
         // The compaction stopped half way. Each of its steps is a commit of its own, so the file is
         // intact, but neither redb nor the checks go on with it until it is opened again.
         drop(backend);
-        backend = open_file()?;
+        backend = open_file(Some(applied))?;
     }
     Ok(backend)
 }
 
-fn open_on<M: Medium>(medium: M, options: &RedbOptions) -> Result<RedbBackend> {
+/// `compacted` is the applied LSN of a file whose compaction just failed in this process. The commit
+/// it was writing is then no loss: every commit of a compaction holds the same state.
+fn open_on<M: Medium>(
+    medium: M,
+    options: &RedbOptions,
+    compacted: Option<Lsn>,
+) -> Result<RedbBackend> {
     let health = Arc::new(Health::default());
     // Locks the file; the lock is kept from here until the engine closes.
     let file = CheckedFile::open(medium, Arc::clone(&health), options.check_blocks)?;
-    let opened = open_locked(&file, &health, options);
+    let opened = open_locked(&file, &health, options, compacted);
     match opened {
         Ok((db, stamp, report)) => Ok(RedbBackend {
             db: Some(db),
@@ -297,6 +304,7 @@ fn open_locked<M: Medium>(
     file: &Arc<CheckedFile<M>>,
     health: &Health,
     options: &RedbOptions,
+    compacted: Option<Lsn>,
 ) -> Result<(Database, FormatStamp, OpenReport)> {
     let mut report = if options.check_integrity_on_open {
         check_on_view(file, health, options)?
@@ -314,6 +322,9 @@ fn open_locked<M: Medium>(
         // The stamp is the first commit of a file and every later one comes after it. If it was the
         // commit that got lost, there was no state yet: the process stopped while creating the file.
         report.rolled_back &= !new;
+        if report.rolled_back && compacted.is_some() {
+            report.rolled_back = compacted != Some(applied_lsn(&db)?);
+        }
         report.rolled_back = remember_rollback(&db, report.rolled_back)?;
         Ok((db, stamp))
     })?;
@@ -519,6 +530,13 @@ fn check_or_init_format(db: &Database) -> Result<(FormatStamp, bool)> {
         tx.commit().map_err(map)?;
     }
     Ok((stamp, init))
+}
+
+fn applied_lsn(db: &Database) -> Result<Lsn> {
+    let tx = db.begin_read().map_err(map)?;
+    let meta = tx.open_table(META).map_err(map)?;
+    let raw = meta.get(LSN_KEY).map_err(map)?;
+    decode_lsn(raw.as_ref().map(|v| v.value()))
 }
 
 /// Stores that the file was rolled back; returns whether that is so, now or since an earlier open.
@@ -970,8 +988,16 @@ mod tests {
         dir: &std::path::Path,
         options: &RedbOptions,
     ) -> (super::RedbBackend, std::sync::Arc<Faults>) {
-        let (file, faults) = FaultyFile::open(&dir.join(super::FILE_NAME));
-        (super::open_on(file, options).unwrap(), faults)
+        faulty_at(&dir.join(super::FILE_NAME), options, None)
+    }
+
+    fn faulty_at(
+        path: &std::path::Path,
+        options: &RedbOptions,
+        compacted: Option<Lsn>,
+    ) -> (super::RedbBackend, std::sync::Arc<Faults>) {
+        let (file, faults) = FaultyFile::open(path);
+        (super::open_on(file, options, compacted).unwrap(), faults)
     }
 
     fn put(key: &[u8], value: &[u8]) -> Batch {
@@ -1200,6 +1226,74 @@ mod tests {
         let r = e.read().unwrap();
         assert_eq!(r.applied_lsn().unwrap(), Lsn::new(1));
         assert_eq!(r.get(b"k").unwrap(), Some(vec![1]));
+    }
+
+    /// The commit that a failed compaction was writing is no lost commit, but one from before the
+    /// compaction is, and an earlier rollback stays known.
+    #[test]
+    fn a_failed_compaction_is_not_a_rollback() {
+        let options = RedbOptions::default();
+        let d = tempfile::tempdir().unwrap();
+        let start = d.path().join("start");
+        {
+            let (b, _) = faulty_at(&start, &options, None);
+            // Large rows between small ones, then most are removed: the compaction has to move pages.
+            for lsn in 0..24u64 {
+                let (add, round) = (lsn < 12, lsn % 12 * 1_000);
+                let rows = (0..150u64).filter(|n| add || n % 9 != 0).map(|n| {
+                    let len = if n % 50 == 0 { 20_000 } else { 900 };
+                    let value = add.then(|| vec![7; len]);
+                    ((round + n).to_be_bytes().to_vec(), value)
+                });
+                b.apply(
+                    &rows.collect(),
+                    Lsn::new(lsn),
+                    Lsn::new(lsn + 1),
+                    Commit::Checkpoint,
+                )
+                .unwrap();
+            }
+            b.protect_checkpoint().unwrap();
+        }
+        let applied = Lsn::new(24);
+        let (path, copy) = (d.path().join("file"), d.path().join("copy"));
+        let (mut failed, mut looked_lost) = (0, 0);
+        for change in 1.. {
+            std::fs::copy(&start, &path).unwrap();
+            let (mut b, faults) = faulty_at(&path, &options, None);
+            assert!(!b.open_report().rolled_back);
+            faults
+                .fail_at
+                .store(faults.changes() + change, Ordering::SeqCst);
+            let result =
+                b.db.as_mut()
+                    .unwrap()
+                    .compact(super::CompactionMode::Balanced);
+            drop(b);
+            if result.is_ok() {
+                break;
+            }
+            failed += 1;
+            std::fs::copy(&path, &copy).unwrap();
+            let (b, _) = faulty_at(&copy, &options, None);
+            looked_lost += u32::from(b.open_report().rolled_back);
+            drop(b);
+            std::fs::copy(&path, &copy).unwrap();
+            let other = Some(Lsn::new(25));
+            let (b, _) = faulty_at(&copy, &options, other);
+            let lost = b.open_report().rolled_back;
+            drop(b);
+            // Known from an earlier open, whatever the compaction did.
+            let (b, _) = faulty_at(&copy, &options, Some(applied));
+            assert_eq!(b.open_report().rolled_back, lost, "change {change}");
+            drop(b);
+
+            let (b, _) = faulty_at(&path, &options, Some(applied));
+            assert!(!b.open_report().rolled_back, "change {change}");
+            assert_eq!(b.snapshot().unwrap().applied_lsn().unwrap(), applied);
+        }
+        println!("{failed} failed compactions, {looked_lost} looked like a lost commit");
+        assert!(looked_lost > 0);
     }
 
     /// A crash while the file is created loses no state, so it is not a rollback.

@@ -48,7 +48,11 @@ such case.
 | Fuzz `pack_salvage`, 601 s (`915f142`) | 11,005,386 runs, no crash |
 | Fuzz `scrub_record`, 601 s (`915f142`) | 67,826,231 runs, no crash |
 
-After the quotas were joined: @AFTER@
+After the quotas were joined: the full workspace passed at `f6ca632` (main `048ef04` with the quotas and
+erase step 7; 1,318 passed, 0 failed, 3 ignored), and so did the tests on small file systems (24 MiB, and 200
+inodes; tmpfs). The third review round ran 2,900 more seeds with quotas, erases and key rolls: no wrong read
+(`reviews/wp-2.5b-g2.md`). The change after it touches only the rollback mark at open; the metadata, VFS and
+server tests and the `T-K2` campaigns were run again on it: @FINAL@
 
 ## What is not proved
 
