@@ -443,3 +443,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   running in this case, so watch `/readyz` or the log. With no dataset open the server still does not start, and
   two datasets that share a directory still stop it. `nerofs-backup create` leaves out a dataset it cannot read,
   saves the others and then fails; `status` fails while the newest backup lacks one.
+- 2026-12-23 — A dataset with a missing directory is refused before anything is created (`nerofs-server`): no new
+  `dataset-id` and no empty directory in place of a disk that is not mounted. `/readyz` names such a dataset by the id
+  in its data directory, and `check-config` finds the case too.
