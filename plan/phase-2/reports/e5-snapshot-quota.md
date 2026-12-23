@@ -3,7 +3,7 @@
 Snapshots (the other half of E5) add their results with WP-2.5c.
 
 **Where these ran:** a cloud container with 4 cores, not the lab. They are early checks. The gate is the run
-on the lab VM, which is still pending.
+on the lab VM, whose results are not part of this report.
 
 **Commit:** `bd40b43973f15c6c12452ac59902485d498e3398`. Later commits up to the hand-over change documents
 only, or merge history whose content was already in it.
