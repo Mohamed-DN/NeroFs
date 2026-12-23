@@ -779,7 +779,7 @@ impl OpenDataset {
                         ..RemoteTierConfig::default()
                     },
                 )
-                .with_remote_lock(remote.lock),
+                .with_turns(remote.turns),
             ));
         }
         let options = VfsOptions { crypto, ..options };

@@ -16,7 +16,7 @@
 //! changes that are never refused. Other datasets and programs on the same file systems are seen
 //! only through what they have already written: `min_free_bytes` keeps more room for them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -265,17 +265,29 @@ pub(crate) struct SpaceBudget {
     /// of one checkpoint are merged, so together they keep at most the whole file once; twice
     /// is counted, because records logged before a checkpoint may be applied after it.
     kept: HashMap<InodeId, u64>,
-    /// The checkpoint count `kept` belongs to.
+    /// Files whose list of chunks was counted: a checkpoint writes it again as a whole, once for all
+    /// changes of the file since the last one.
+    listed: HashSet<InodeId>,
+    /// The checkpoint count `kept` and `listed` belong to.
     checkpoints: u64,
 }
 
 impl SpaceBudget {
-    /// The part of `cost` for kept bytes that was not counted since the last checkpoint.
-    fn new_kept(&mut self, id: InodeId, cost: u64, file: u64, checkpoints: u64) -> u64 {
+    /// Starts to count anew after a checkpoint.
+    fn see_checkpoints(&mut self, checkpoints: u64) {
         if self.checkpoints != checkpoints {
             self.checkpoints = checkpoints;
-            self.kept.clear();
+            self.start_counting();
         }
+    }
+
+    fn start_counting(&mut self) {
+        self.kept.clear();
+        self.listed.clear();
+    }
+
+    /// The part of `cost` for kept bytes that was not counted since the last checkpoint.
+    fn new_kept(&mut self, id: InodeId, cost: u64, file: u64) -> u64 {
         let counted = self.kept.entry(id).or_default();
         let new = cost.min(file.saturating_sub(*counted));
         *counted = counted.saturating_add(new);
@@ -427,7 +439,7 @@ where
             self.settle(budget.room.reserve())?;
             budget.unsettled = Need::default();
             budget.overdraft = 0;
-            budget.kept.clear();
+            budget.start_counting();
             budget.room = self.room(&budget, Need::default())?;
             admitted = budget.room.take(need);
         }
@@ -436,6 +448,11 @@ where
             admitted = budget.room.take(need);
         }
         if !admitted && refusable {
+            // Nothing of it is logged, so nothing of it counts for the next one.
+            if let Some(id) = edited_inode(record.inner()) {
+                budget.kept.remove(&id);
+                budget.listed.remove(&id);
+            }
             return Err(Error::new(
                 ErrorKind::NoSpace,
                 "the stores have no room for this change",
@@ -470,7 +487,7 @@ where
                 self.settle(budget.room.reserve())?;
                 budget.unsettled = Need::default();
                 budget.overdraft = 0;
-                budget.kept.clear();
+                budget.start_counting();
                 budget.room = self.room(&budget, Need::default())?;
             }
             if !budget.room.take(need) {
@@ -523,6 +540,25 @@ where
             meta: meta(payload).0,
             rows: meta(payload).1,
         };
+        budget.see_checkpoints(self.inner.checkpoints.load(Ordering::SeqCst));
+        // `None` for a file that was counted. The list of a file cut to `size` is shorter.
+        let mut list = |id: InodeId, size: u64| {
+            let room = store.chunk_list_room(id, size)?;
+            Ok::<_, Error>(if room > 0 && budget.listed.insert(id) {
+                room
+            } else {
+                0
+            })
+        };
+        let list = match (edit_of(rec), edited_inode(rec)) {
+            (Edit::Write(_) | Edit::Shrink(_), Some(id)) => list(id, u64::MAX)?,
+            (Edit::Resize(id, image), _) => list(id, image.size)?,
+            _ => 0,
+        };
+        let with_list = |need: Need| Need {
+            rows: need.rows.saturating_add(list),
+            ..need
+        };
         let old = edited_inode(rec).map(old_size).transpose()?.unwrap_or(0);
         Ok(match edit_of(rec) {
             Edit::Write(edit) => {
@@ -535,17 +571,14 @@ where
                     ..edit
                 });
                 let kept = store.edit_cost(&edit).saturating_sub(plain);
-                let checkpoints = self.inner.checkpoints.load(Ordering::SeqCst);
                 let kept = match edited_inode(rec) {
-                    Some(id) if kept > 0 => {
-                        budget.new_kept(id, kept, old.saturating_mul(2), checkpoints)
-                    }
+                    Some(id) if kept > 0 => budget.new_kept(id, kept, old.saturating_mul(2)),
                     _ => kept,
                 };
                 let data = plain
                     .saturating_add(kept)
                     .saturating_add(bytes.saturating_sub(edit.payload));
-                (of(data, edit.payload), true)
+                (with_list(of(data, edit.payload)), true)
             }
             Edit::Shrink(edit) => {
                 // It ends the run of writes that are merged.
@@ -556,7 +589,7 @@ where
                     old_size: old,
                     ..edit
                 });
-                (of(data, 0), data > 0)
+                (with_list(of(data, 0)), data > 0 || list > 0)
             }
             Edit::Resize(id, image) => {
                 budget.kept.remove(&id);
@@ -571,7 +604,7 @@ where
                 } else {
                     0
                 };
-                (of(data, 0), data > 0)
+                (with_list(of(data, 0)), data > 0 || list > 0)
             }
             Edit::Grow => {
                 let files = match rec {

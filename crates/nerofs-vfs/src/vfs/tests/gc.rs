@@ -10,8 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -33,7 +33,7 @@ use nerofs_storage::object::gc::{DEFAULT_GC_GRACE, GcPolicy};
 use nerofs_storage::object::manifest::ExtentKind;
 use nerofs_storage::object::remote::{self, PutOpts, RemoteFault, RemoteStore, SimRemote};
 use nerofs_storage::object::remote_object::{remote_dataset_prefix, remote_object_key};
-use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
+use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig, RemoteTurns};
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
 use super::{DATASET, dyn_clock, manual_options};
@@ -78,7 +78,7 @@ struct GcStack {
     target_pack_bytes: usize,
     policy: ChunkPolicy,
     cfg: RemoteTierConfig,
-    remote_lock: Arc<Mutex<()>>,
+    turns: Arc<RemoteTurns>,
 }
 
 impl GcStack {
@@ -97,7 +97,7 @@ impl GcStack {
                 allow_plaintext: true,
                 ..RemoteTierConfig::default()
             },
-            remote_lock: Arc::new(Mutex::new(())),
+            turns: Arc::default(),
         }
     }
 
@@ -118,7 +118,7 @@ impl GcStack {
         )?;
         let bridge = Arc::new(
             RemoteBridge::new(remote, dyn_clock(&self.clock), self.cfg)
-                .with_remote_lock(Arc::clone(&self.remote_lock)),
+                .with_turns(Arc::clone(&self.turns)),
         );
         let data = Arc::new(
             ObjectData::new(tier, self.ds, crypto.clone(), self.policy, 64 << 20)
@@ -436,8 +436,14 @@ fn gc_reconcile_detects_missing_and_reclaims_orphans() {
     assert_eq!(r.remote_orphans_reclaimed, 1);
     assert_eq!(r.reconcile_missing_remote_packs, vec![committed_pid]);
     assert_eq!(r.unrecognized_remote_keys, vec![foreign_key.clone()]);
-    // Missing committed pack stays in catalog (never silently deleted).
-    assert!(bridge.catalog().contains_pack(committed_pid).unwrap());
+    // What was in the missing pack went up again.
+    let packs = bridge.catalog().pack_ids().unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_ne!(packs[0], committed_pid);
+    bridge.verify_remote_pack(DATASET, packs[0]).unwrap();
+    let r = vfs.run_gc(&policy).unwrap();
+    assert_eq!(r.reconcile_missing_remote_packs, Vec::<u64>::new());
+    assert_eq!(bridge.catalog().pack_ids().unwrap(), packs);
     // Unrecognized key stays untouched in remote store.
     assert_eq!(
         stack.remote.get_object(&foreign_key).unwrap(),
@@ -449,17 +455,17 @@ fn gc_reconcile_detects_missing_and_reclaims_orphans() {
 #[test]
 fn gc_per_remote_serialization_under_concurrent_threads() {
     let shared_remote = SimRemote::new();
-    let shared_lock = Arc::new(Mutex::new(()));
+    let shared = Arc::<RemoteTurns>::default();
     let ds_a = DatasetId::from_bytes([0xA1; 16]);
     let ds_b = DatasetId::from_bytes([0xB2; 16]);
 
     let mut sa = GcStack::new(ds_a);
     sa.remote = shared_remote.clone();
-    sa.remote_lock = Arc::clone(&shared_lock);
+    sa.turns = Arc::clone(&shared);
 
     let mut sb = GcStack::new(ds_b);
     sb.remote = shared_remote;
-    sb.remote_lock = shared_lock;
+    sb.turns = shared;
 
     let (va, _, _) = sa.open(None).unwrap();
     let (vb, _, _) = sb.open(None).unwrap();

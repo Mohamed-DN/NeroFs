@@ -39,25 +39,35 @@ use nerofs_metadata::schema::{
 };
 use nerofs_storage::object::cdc::{ChunkPolicy, FastCdc};
 use nerofs_storage::object::gc::{CarveHoldGuard, GcHolds};
-use nerofs_storage::object::manifest::{ChunkRef, Extent, ExtentKind, Manifest, ReadSpan};
+use nerofs_storage::object::manifest::{
+    ChunkRef, Extent, ExtentKind, MANIFEST_HEADER_LEN, MAX_EXTENT_LEN, Manifest, ReadSpan,
+};
 use nerofs_storage::object::pack::{PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN};
 use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, DrainedPack, RemoteBridge};
 use nerofs_storage::object::tier::{Compaction, LocalPackSummary, LocalTier, PackBackend};
 
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataEdit, DataSpace, DataStore, MAX_IO};
+use crate::vfs::manifest_room;
 
 /// Default maximum logical file size for the object plane (16 TiB, matching ext4).
 pub const DEFAULT_OBJECT_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024 * 1024;
 /// Attempts of a read that changes of the file and collections overtake.
 const MAX_OVERTAKEN_READS: u32 = 16;
-/// A file with this many extents takes no more edits. Each edit walks all of them when it is carved,
-/// also after a crash, and the manifest is in memory several times (up to 90 MB each) while it is
-/// written. As each write is carved on its own, this also bounds the size of a file: about 1 TiB in
+/// A file with this many extents takes no more edits. Each checkpoint writes all of them again, and
+/// the manifest is in memory several times (up to 90 MB each) while it is written. As each write is carved on its own, this also bounds the size of a file: about 1 TiB in
 /// writes of 1 MiB, 4 GiB in writes of 4 KiB.
 const MAX_EDITABLE_EXTENTS: usize = 1 << 20;
 /// Fixed file-slot count reported in `DataSpace`.
 const REPORTED_FILE_SLOTS: u64 = 1 << 24;
+
+/// Whether nothing replaced the manifest `b` that was read.
+fn same(a: Option<&Arc<Manifest>>, b: Option<&Arc<Manifest>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
 
 /// Chunks that one checkpoint found unreadable in a file. They count as unreadable until it is
 /// done, so that all edits beside such a chunk are treated alike, and it is asked for only once.
@@ -71,7 +81,7 @@ enum PendingEdit {
     },
     Write {
         offset: u64,
-        bytes: Vec<u8>,
+        bytes: Arc<[u8]>,
     },
     Truncate {
         size: u64,
@@ -85,7 +95,7 @@ enum PendingEdit {
 #[derive(Debug, Default)]
 struct State {
     /// Committed manifests (loaded at open and updated after each `sync_dirty` carve).
-    committed: BTreeMap<InodeId, Manifest>,
+    committed: BTreeMap<InodeId, Arc<Manifest>>,
     /// Uncommitted edits since the last `sync_dirty` carve.
     staged: BTreeMap<InodeId, Vec<PendingEdit>>,
     /// Inodes deleted since the last `sync_dirty` carve.
@@ -185,34 +195,25 @@ impl<B: PackBackend> ObjectData<B> {
         }
     }
 
+    /// The next `count` chunks after file offset `at`, without holes.
     fn collect_prefetch_addrs(
         manifest: &Manifest,
-        after_addr: nerofs_core::id::ChunkAddress,
+        at: u64,
         count: usize,
     ) -> Vec<nerofs_core::id::ChunkAddress> {
         if count == 0 {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(count);
+        let next = manifest.extents.partition_point(|e| e.file_offset <= at);
         let mut seen = BTreeSet::new();
-        let mut found = false;
-        for ext in &manifest.extents {
-            if let Some(ChunkRef { address, .. }) = ext.chunk_ref() {
-                if !found {
-                    if address == after_addr {
-                        found = true;
-                    }
-                    continue;
-                }
-                if seen.insert(address) {
-                    out.push(address);
-                    if out.len() >= count {
-                        break;
-                    }
-                }
-            }
-        }
-        out
+        manifest
+            .extents
+            .iter()
+            .skip(next)
+            .filter_map(|ext| ext.chunk_ref().map(|c| c.address))
+            .filter(|address| seen.insert(*address))
+            .take(count)
+            .collect()
     }
 
     /// Borrows the underlying local pack tier (for capacity inspection and `T-K1` smoke tests).
@@ -227,7 +228,7 @@ impl<B: PackBackend> ObjectData<B> {
     ///
     /// Lock poison errors.
     pub fn committed_manifest(&self, id: InodeId) -> Result<Option<Manifest>> {
-        Ok(self.lock()?.committed.get(&id).cloned())
+        Ok(self.lock()?.committed.get(&id).map(|m| (**m).clone()))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
@@ -337,7 +338,11 @@ impl<B: PackBackend> ObjectData<B> {
                     chunk_offset,
                     slice_len,
                 } => {
-                    let prefetch = Self::collect_prefetch_addrs(manifest, address, prefetch_count);
+                    let prefetch = Self::collect_prefetch_addrs(
+                        manifest,
+                        off.saturating_add(out.len() as u64),
+                        prefetch_count,
+                    );
                     let env = self.fetch_envelope(address, &prefetch)?;
                     let opened = if let Some(c) = &self.crypto {
                         let sub = c.domain_subkeys(manifest.domain_id, key_epoch)?;
@@ -641,7 +646,7 @@ impl<B: PackBackend> ObjectData<B> {
                 }
                 // Check if `new_size` cuts inside an existing chunk extent.
                 let mut split: Option<Extent> = None;
-                for ext in &m.extents {
+                for ext in m.overlapping(new_size, new_size + 1) {
                     let ext_end = ext
                         .end()
                         .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
@@ -682,11 +687,11 @@ impl<B: PackBackend> ObjectData<B> {
                 let mut r_end = p_end;
                 let mut repl = Vec::new();
                 let mut right = Vec::new();
-                for ext in &m.extents {
+                for ext in m.overlapping(p_start, p_end) {
                     let ext_end = ext
                         .end()
                         .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
-                    if ext_end <= p_start || ext.file_offset >= p_end || ext.chunk_ref().is_none() {
+                    if ext.chunk_ref().is_none() {
                         continue;
                     }
                     let need_left = ext.file_offset < p_start;
@@ -751,11 +756,11 @@ impl<B: PackBackend> ObjectData<B> {
                 let mut loaded: Vec<(u64, Vec<u8>)> = Vec::new();
                 let mut kept_left: Option<Extent> = None;
                 let mut kept_right: Option<Extent> = None;
-                for ext in &m.extents {
+                for ext in m.overlapping(w_start, w_end) {
                     let ext_end = ext
                         .end()
                         .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
-                    if ext_end <= w_start || ext.file_offset >= w_end || ext.chunk_ref().is_none() {
+                    if ext.chunk_ref().is_none() {
                         continue;
                     }
                     let need_left = ext.file_offset < w_start;
@@ -882,7 +887,7 @@ impl<B: PackBackend> ObjectData<B> {
         if let [(offset, bytes)] = group.writes[..] {
             return Ok(vec![PendingEdit::Write {
                 offset,
-                bytes: bytes.to_vec(),
+                bytes: bytes.into(),
             }]);
         }
         let written: Vec<(u64, u64)> = touching(&group.writes)
@@ -890,16 +895,12 @@ impl<B: PackBackend> ObjectData<B> {
             .filter_map(|parts| range_of(parts))
             .collect();
         let mut chunks = Vec::new();
-        for ext in &m.extents {
+        for ext in m.overlapping(group.start, group.end) {
             let end = ext
                 .end()
                 .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
             // Nothing is left of what the writes cover completely, so it is neither read nor a border.
-            if end > group.start
-                && ext.file_offset < group.end
-                && ext.chunk_ref().is_some()
-                && !group.covers(&written, ext.file_offset, end)
-            {
+            if ext.chunk_ref().is_some() && !group.covers(&written, ext.file_offset, end) {
                 let plain = self.read_extent_for_carve(m.inode, m.domain_id, ext, lost)?;
                 chunks.push((ext.file_offset, end, plain));
             }
@@ -1176,7 +1177,7 @@ fn merge_parts(parts: &[Part<'_>], chunks: &[ChunkBytes]) -> Result<Option<Pendi
     }
     Ok(Some(PendingEdit::Write {
         offset: start,
-        bytes: merged,
+        bytes: merged.into(),
     }))
 }
 
@@ -1187,13 +1188,6 @@ type SeqWrite<'a> = (usize, u64, &'a [u8]);
 /// not matter.
 fn group_writes<'a>(m: &Manifest, run: &'a [PendingEdit]) -> Result<Vec<WriteGroup<'a>>> {
     let overflow = || Error::new(ErrorKind::Corrupt, "extent overflow");
-    // Disjoint chunk extents in file order.
-    let mut chunks = Vec::with_capacity(m.extents.len());
-    for ext in &m.extents {
-        if !matches!(ext.kind, ExtentKind::Hole) {
-            chunks.push((ext.file_offset, ext.end().ok_or_else(overflow)?));
-        }
-    }
     let mut parts = Vec::with_capacity(run.len());
     for (seq, edit) in run.iter().enumerate() {
         let PendingEdit::Write { offset, bytes } = edit else {
@@ -1205,12 +1199,16 @@ fn group_writes<'a>(m: &Manifest, run: &'a [PendingEdit]) -> Result<Vec<WriteGro
         let end = offset
             .checked_add(bytes.len() as u64)
             .ok_or_else(overflow)?;
-        let first = chunks.partition_point(|c| c.1 <= *offset);
-        let after = chunks.partition_point(|c| c.0 < end);
-        let cut = chunks.get(first..after).unwrap_or(&[]);
-        let start = cut.first().map_or(*offset, |c| c.0.min(*offset));
-        let end = cut.last().map_or(end, |c| c.1.max(end));
-        parts.push((start, end, seq, *offset, bytes.as_slice()));
+        let chunk = |e: &&Extent| e.kind != ExtentKind::Hole;
+        let cut = m.overlapping(*offset, end);
+        let first = cut.iter().find(chunk);
+        let start = first.map_or(*offset, |e| e.file_offset.min(*offset));
+        let last = cut.iter().rfind(chunk);
+        let end = match last {
+            Some(e) => e.end().ok_or_else(overflow)?.max(end),
+            None => end,
+        };
+        parts.push((start, end, seq, *offset, &**bytes));
     }
     parts.sort_unstable_by_key(|p| (p.0, p.2));
     let mut groups: Vec<(u64, u64, Vec<SeqWrite<'_>>)> = Vec::new();
@@ -1271,7 +1269,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                     "manifest inode id disagrees with metadata key",
                 ));
             }
-            st.committed.insert(ino, m);
+            st.committed.insert(ino, Arc::new(m));
         }
         Ok(())
     }
@@ -1453,18 +1451,18 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     fn upload_chunks(
         &self,
         chunks: &BTreeSet<nerofs_core::id::ChunkAddress>,
-    ) -> Result<(
-        Option<RemotePackMeta>,
-        BTreeSet<nerofs_core::id::ChunkAddress>,
-    )> {
+        choose: &mut dyn FnMut(
+            &BTreeSet<nerofs_core::id::ChunkAddress>,
+        ) -> BTreeSet<nerofs_core::id::ChunkAddress>,
+    ) -> Result<Option<RemotePackMeta>> {
         let Some(remote) = &self.remote else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "remote tier is not configured",
             ));
         };
-        let (pack, unreadable) = remote.upload_chunks(&self.tier, self.dataset_id, chunks)?;
-        Ok((pack.map(drained_to_meta), unreadable))
+        let pack = remote.upload_chunks(&self.tier, self.dataset_id, chunks, choose)?;
+        Ok(pack.map(drained_to_meta))
     }
 
     fn remove_local_packs(&self, pack_ids: &[u64]) -> Result<u64> {
@@ -1654,7 +1652,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         st.staged_bytes = st.staged_bytes.saturating_add(bytes.len() as u64);
         st.staged.entry(id).or_default().push(PendingEdit::Write {
             offset: off,
-            bytes: bytes.to_vec(),
+            bytes: bytes.into(),
         });
         Ok(())
     }
@@ -1723,11 +1721,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 (st.committed.get(&id).cloned(), st.staged.get(&id).cloned())
             };
             attempts += 1;
-            match self.read_from(base.as_ref(), edits.as_deref(), off, len) {
+            match self.read_from(base.as_deref(), edits.as_deref(), off, len) {
                 Err(e)
                     if attempts < MAX_OVERTAKEN_READS
                         && matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::NotFound)
-                        && self.lock()?.committed.get(&id) != base.as_ref() => {}
+                        && !same(self.lock()?.committed.get(&id), base.as_ref()) => {}
                 other => return other,
             }
         }
@@ -1751,7 +1749,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 .map(|(&id, ops)| (id, ops.clone()))
                 .collect();
             let removed: Vec<InodeId> = st.removed.iter().copied().collect();
-            let bases: BTreeMap<InodeId, Manifest> = dirty
+            let bases: BTreeMap<InodeId, Arc<Manifest>> = dirty
                 .iter()
                 .filter_map(|(id, _)| st.committed.get(id).cloned().map(|m| (*id, m)))
                 .collect();
@@ -1781,14 +1779,17 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 ));
                 break;
             }
-            let mut m = base_manifests.get(ino).cloned().unwrap_or_else(|| {
-                Manifest::empty(
-                    *ino,
-                    Generation::INITIAL,
-                    self.default_domain(),
-                    self.policy.id(),
-                )
-            });
+            let mut m = base_manifests.get(ino).map_or_else(
+                || {
+                    Manifest::empty(
+                        *ino,
+                        Generation::INITIAL,
+                        self.default_domain(),
+                        self.policy.id(),
+                    )
+                },
+                |m| (**m).clone(),
+            );
             if let Err(e) =
                 self.apply_edits_to_manifest(&mut m, edits, &mut pin_guards, &mut Lost::new())
             {
@@ -1838,7 +1839,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             st.manifest_updates.insert(ino, None);
         }
         for (ino, m, encoded) in new_manifests {
-            st.committed.insert(ino, m);
+            st.committed.insert(ino, Arc::new(m));
             st.manifest_updates.insert(ino, Some(encoded));
         }
         st.staged.clear();
@@ -1852,6 +1853,18 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn rewrites_chunks(&self) -> bool {
         true
+    }
+
+    fn chunk_list_room(&self, id: InodeId, size: u64) -> Result<u64> {
+        let extents = {
+            let st = self.lock()?;
+            let list = st.committed.get(&id);
+            list.map_or(0, |m| m.extents.partition_point(|e| e.file_offset < size))
+        };
+        let bytes = (extents as u64).saturating_mul(MAX_EXTENT_LEN as u64);
+        Ok(manifest_room(
+            bytes.saturating_add(MANIFEST_HEADER_LEN as u64),
+        ))
     }
 
     /// A chunk is never changed in place: an edit seals its new bytes together with what stays of

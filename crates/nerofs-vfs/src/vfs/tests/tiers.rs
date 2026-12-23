@@ -178,6 +178,10 @@ struct Remote {
     /// Refuses uploads, each answer after this many seconds.
     refuse_after: Arc<AtomicU64>,
     list_down: Arc<AtomicBool>,
+    /// Damages the body of each new object; its footer stays right.
+    damage_puts: Arc<AtomicBool>,
+    /// This object cannot be deleted.
+    held: Arc<Mutex<Option<String>>>,
 }
 impl std::fmt::Debug for Remote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -196,6 +200,11 @@ impl RemoteStore for Remote {
             self.clock.advance(Duration::from_secs(wait));
             return Err(Error::new(ErrorKind::PermissionDenied, "denied"));
         }
+        if self.damage_puts.load(Ordering::SeqCst) {
+            let mut body = body.to_vec();
+            body[300] ^= 1;
+            return self.inner.put_object(key, &body, o);
+        }
         self.inner.put_object(key, body, o)
     }
     fn get_range(&self, key: &str, s: u64, l: usize) -> Result<Vec<u8>> {
@@ -211,6 +220,12 @@ impl RemoteStore for Remote {
     }
     fn delete_object(&self, key: &str) -> Result<()> {
         self.hook.call();
+        if self.held.lock().unwrap().as_deref() == Some(key) {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "the object is locked",
+            ));
+        }
         self.inner.delete_object(key)
     }
     fn list_objects(&self, p: &str, a: Option<&str>, l: usize) -> Result<Vec<ObjectMeta>> {
@@ -255,6 +270,8 @@ impl Stack {
                 puts: Arc::default(),
                 refuse_after: Arc::default(),
                 list_down: Arc::default(),
+                damage_puts: Arc::default(),
+                held: Arc::default(),
             }),
             clock,
             clock_hook: Hook::default(),
@@ -732,6 +749,194 @@ fn check_kept(v: &V, n: u64) {
     }
 }
 
+fn lose_local_packs(s: &Stack) {
+    for p in s.packs.inner.list_packs().unwrap() {
+        s.packs.inner.delete_pack_raw(p).unwrap();
+    }
+}
+
+fn stored_once(v: &V, ctx: &str) {
+    let rb = v.inner.data.remote_bridge().unwrap();
+    let mut seen = BTreeSet::new();
+    for pack in rb.catalog().all_packs().unwrap() {
+        for (addr, _, _) in pack.chunks {
+            assert!(seen.insert(addr), "{ctx}: the store has {addr} twice");
+        }
+    }
+}
+
+/// Local packs are compacted at other times than objects, so a new local pack holds chunks that the
+/// store has already. They must not go up again each time.
+#[test]
+fn the_store_holds_each_chunk_once() {
+    let s = Stack::new(true, true);
+    let v = s.open().unwrap();
+    for i in 0..5 {
+        put(&v, &format!("keep{i}"), &noise(i, 3000));
+    }
+    put(&v, "mid0", &noise(77, 7_000));
+    v.checkpoint().unwrap();
+    let stored = || {
+        let there = s.remote.as_ref().unwrap().inner.list_objects("", None, 999);
+        there.unwrap().iter().map(|m| m.size).sum::<u64>()
+    };
+    for round in 1..=20u64 {
+        v.drain_remote().unwrap();
+        put(&v, &format!("mid{round}"), &noise(1000 + round, 7_000));
+        put(&v, "gone", &noise(2000 + round, 8_000));
+        v.checkpoint().unwrap();
+        v.unlink(&root(), ROOT, b"gone").unwrap();
+        let old = format!("mid{}", round - 1);
+        v.unlink(&root(), ROOT, old.as_bytes()).unwrap();
+        v.run_gc(&eager()).unwrap();
+        stored_once(&v, &format!("round {round}"));
+        assert!(stored() < 3 * (15_000 + 7_000), "{} bytes", stored());
+    }
+    v.drain_remote().unwrap();
+    drop(v);
+    lose_local_packs(&s);
+    check_kept(&s.open().unwrap(), 5);
+}
+
+/// Someone deleted objects of the bucket. What the server still has goes up again; a chunk that is
+/// nowhere else stays known as lost and does not keep the others.
+#[test]
+fn objects_missing_in_the_store_go_up_again() {
+    for lost_too in [false, true] {
+        let s = Stack::new(true, true);
+        let v = s.open().unwrap();
+        for i in 0..6 {
+            put(&v, &format!("keep{i}"), &noise(i, 3000));
+        }
+        v.checkpoint().unwrap();
+        v.drain_remote().unwrap();
+        put(&v, "other", &noise(50, 9_000));
+        v.checkpoint().unwrap();
+        v.drain_remote().unwrap();
+        let store = &s.remote.as_ref().unwrap().inner;
+        let gone = *objects(&v).iter().next().unwrap();
+        store
+            .delete_object(&remote_object_key(DATASET, gone))
+            .unwrap();
+        let f = v.lookup(&root(), ROOT, b"keep0").unwrap().ino;
+        if lost_too {
+            let addrs = v.inner.data.inode_chunk_addresses(f).unwrap();
+            let addr = *addrs.iter().next().unwrap();
+            for p in s.packs.inner.list_packs().unwrap() {
+                if let Some((at, _)) = place(&s.packs.inner, p, addr) {
+                    s.packs.inner.corrupt_pack_byte(p, at + 200, 1).unwrap();
+                }
+            }
+        }
+        let r = v.run_gc(&eager()).unwrap();
+        assert_eq!(r.reconcile_missing_remote_packs, [gone]);
+        assert_eq!(objects(&v).contains(&gone), lost_too);
+        let (after, puts) = (objects(&v), s.remote.as_ref().unwrap().puts.clone());
+        let before = puts.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            v.run_gc(&eager()).unwrap();
+        }
+        assert_eq!(objects(&v), after);
+        assert_eq!(puts.load(Ordering::SeqCst), before, "nothing goes up twice");
+        if !lost_too {
+            store_is_complete(&s, &v, "restored");
+        }
+        drop(v);
+        lose_local_packs(&s);
+        let v = s.open().unwrap();
+        for i in u64::from(lost_too)..6 {
+            let f = v.lookup(&root(), ROOT, format!("keep{i}").as_bytes());
+            let read = v.read(&root(), f.unwrap().ino, 0, 3000).unwrap();
+            assert_eq!(read, noise(i, 3000));
+        }
+        if lost_too {
+            let e = v.read(&root(), f, 0, 3000).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Corrupt);
+        }
+    }
+}
+
+/// An object under a legal hold, or that the credentials may not delete, stays; the rest goes.
+#[test]
+fn an_object_that_cannot_be_deleted_does_not_keep_others() {
+    let s = Stack::new(true, true);
+    let v = s.open().unwrap();
+    let remote = s.remote.as_ref().unwrap();
+    for i in 0..4 {
+        put(&v, &format!("drop{i}"), &noise(i, 9_000));
+        v.checkpoint().unwrap();
+    }
+    v.drain_remote().unwrap();
+    let first = *objects(&v).iter().next().unwrap();
+    *remote.held.lock().unwrap() = Some(remote_object_key(DATASET, first));
+    for i in 0..4 {
+        v.unlink(&root(), ROOT, format!("drop{i}").as_bytes())
+            .unwrap();
+    }
+    for round in 0..5 {
+        // From the second round on the held object is an orphan, and first in each list.
+        let e = v.run_gc(&eager()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+        let there = remote.inner.list_objects("", None, 99).unwrap();
+        assert_eq!(there.len(), 1, "round {round}");
+        assert!(objects(&v).is_empty());
+        put(&v, "next", &noise(100 + round, 9_000));
+        v.checkpoint().unwrap();
+        v.drain_remote().unwrap();
+        v.unlink(&root(), ROOT, b"next").unwrap();
+    }
+    *remote.held.lock().unwrap() = None;
+    v.run_gc(&eager()).unwrap();
+    assert!(remote.inner.list_objects("", None, 99).unwrap().is_empty());
+}
+
+/// The store has the only copy, and damages the object that is to take its place.
+#[test]
+fn the_last_copy_goes_only_after_the_new_one_was_read_back() {
+    let s = Stack::new(true, true);
+    let v = s.open().unwrap();
+    half_dead_objects(&v, 2);
+    drop(v);
+    lose_local_packs(&s);
+    let v = s.open().unwrap();
+    let before = objects(&v);
+    let remote = s.remote.as_ref().unwrap();
+    remote.damage_puts.store(true, Ordering::SeqCst);
+    assert_eq!(v.run_gc(&eager()).unwrap_err().kind(), ErrorKind::Corrupt);
+    assert_eq!(objects(&v), before);
+    let there = remote.inner.list_objects("", None, 99).unwrap();
+    assert_eq!(there.len(), before.len(), "the damaged object is gone");
+    check_kept(&v, 2);
+    remote.damage_puts.store(false, Ordering::SeqCst);
+    assert_eq!(v.run_gc(&eager()).unwrap().remote_packs_compacted, 2);
+    check_kept(&v, 2);
+}
+
+/// Another dataset uploads to the same store for a long time. Local space is freed meanwhile.
+#[test]
+fn local_space_is_freed_while_another_dataset_has_its_turn() {
+    let s = Stack::new(true, true);
+    let v = s.open().unwrap();
+    put(&v, "x", &noise(1, 12_000));
+    v.checkpoint().unwrap();
+    v.drain_remote().unwrap();
+    v.unlink(&root(), ROOT, b"x").unwrap();
+    let rb = v.inner.data.remote_bridge().unwrap();
+    let turn = rb.lock_remote_ops();
+    std::thread::scope(|scope| {
+        let collection = scope.spawn(|| v.run_gc(&eager()).unwrap());
+        let start = std::time::Instant::now();
+        while s.packs.used() > 0 && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let left = s.packs.used();
+        assert!(!collection.is_finished() && objects(&v).len() == 1);
+        drop(turn);
+        assert_eq!(left, 0, "the collection waited for the other dataset");
+        assert_eq!(collection.join().unwrap().remote_packs_swept, 1);
+    });
+}
+
 #[test]
 fn fragmented_objects_are_rewritten_once() {
     let s = Stack::new(true, true);
@@ -1099,9 +1304,10 @@ fn heal(s: &Stack, w: &mut World) {
         }
     }
 }
-/// Each live chunk has a copy in the store that verifies.
+/// Each live chunk has a copy in the store that verifies, and no chunk has two.
 fn store_is_complete(s: &Stack, v: &V, ctx: &str) {
     let rb = v.inner.data.remote_bridge().unwrap();
+    stored_once(v, ctx);
     for a in v.inner.data.live_chunk_addresses().unwrap() {
         let l = rb
             .catalog()

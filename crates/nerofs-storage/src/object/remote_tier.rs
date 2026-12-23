@@ -7,7 +7,7 @@
 //! verification, optional local hydration, and sequential prefetch (`WP-2.2a`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use nerofs_core::crypto::{chunk_address, ct_eq};
@@ -21,7 +21,7 @@ use super::pack::{PackIndex, read_verified_chunk, verify_pack_bytes};
 use super::remote::{ObjectMeta, PutOpts, RemoteHealth, RemoteStore};
 use super::remote_object::{
     REMOTE_FOOTER_LEN, encode_remote_object_with_index, parse_remote_footer,
-    parse_remote_object_key, remote_dataset_prefix, remote_object_key,
+    parse_remote_object_key, remote_dataset_prefix, remote_object_key, verify_remote_object_bytes,
 };
 use super::tier::{LocalPackSummary, LocalTier, PackBackend};
 
@@ -209,6 +209,11 @@ impl RemoteCatalog {
     fn insert_inner(s: &mut CatalogState, pack: DrainedPack) {
         let pid = pack.pack_id;
         for &(addr, offset, length) in &pack.chunks {
+            // The newest pack serves a chunk, in whatever order the packs come: an older one may be
+            // missing in the store.
+            if s.chunks.get(&addr).is_some_and(|c| c.pack_id > pid) {
+                continue;
+            }
             s.chunks.insert(
                 addr,
                 RemoteChunkEntry {
@@ -297,6 +302,15 @@ impl RemoteCatalog {
             .lock()
             .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
         Ok(s.chunks.contains_key(&addr))
+    }
+
+    /// Whether a committed remote pack holds one of the chunks of `pack`.
+    fn overlaps(&self, pack: &LocalPackSummary) -> Result<bool> {
+        let s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        Ok(pack.chunks.iter().any(|(a, _)| s.chunks.contains_key(a)))
     }
 
     /// Leaves in `addrs` only the chunks that no committed remote pack holds.
@@ -443,6 +457,52 @@ impl Default for RemoteTierConfig {
     }
 }
 
+/// Keeps the uploads and collections of datasets that share a store apart. They get it in the order in
+/// which they ask: a long upload, which gives it back after each batch and asks again at once, lets
+/// the others in. A `Mutex` does not promise that.
+#[derive(Debug, Default)]
+pub struct RemoteTurns {
+    state: Mutex<Turns>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Turns {
+    /// The number the next one gets.
+    next: u64,
+    /// The number whose turn it is.
+    now: u64,
+}
+
+/// The turn of one user of a store; see [`RemoteTurns`].
+#[derive(Debug)]
+pub struct RemoteTurn<'a>(&'a RemoteTurns);
+
+impl RemoteTurns {
+    /// Waits for a turn. A panic during another one does no harm, because this guards no data.
+    pub fn take(&self) -> RemoteTurn<'_> {
+        let mut turns = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mine = turns.next;
+        turns.next = turns.next.wrapping_add(1);
+        while turns.now != mine {
+            turns = self
+                .changed
+                .wait(turns)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        RemoteTurn(self)
+    }
+}
+
+impl Drop for RemoteTurn<'_> {
+    fn drop(&mut self) {
+        let mut turns = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.now = turns.now.wrapping_add(1);
+        drop(turns);
+        self.0.changed.notify_all();
+    }
+}
+
 /// Coordinates a [`RemoteStore`] with [`HealthGate`], [`RemoteCatalog`], and [`ChunkReadCache`].
 pub struct RemoteBridge {
     store: Arc<dyn RemoteStore>,
@@ -451,7 +511,7 @@ pub struct RemoteBridge {
     cache: ChunkReadCache,
     hydrate_local: bool,
     allow_plaintext: bool,
-    remote_op_lock: Arc<Mutex<()>>,
+    turns: Arc<RemoteTurns>,
 }
 
 impl std::fmt::Debug for RemoteBridge {
@@ -475,7 +535,7 @@ impl RemoteBridge {
             cache: ChunkReadCache::new(cfg.cache_bytes, cfg.prefetch_chunks),
             hydrate_local: cfg.hydrate_local,
             allow_plaintext: cfg.allow_plaintext,
-            remote_op_lock: Arc::new(Mutex::new(())),
+            turns: Arc::default(),
         }
     }
 
@@ -485,20 +545,16 @@ impl RemoteBridge {
         self.allow_plaintext
     }
 
-    /// Attaches a shared per-remote serialization mutex across datasets sharing one backend
-    /// (`WP-2.2b`).
+    /// Shares the turns of the store with other datasets that use it (`WP-2.2b`).
     #[must_use]
-    pub fn with_remote_lock(mut self, lock: Arc<Mutex<()>>) -> Self {
-        self.remote_op_lock = lock;
+    pub fn with_turns(mut self, turns: Arc<RemoteTurns>) -> Self {
+        self.turns = turns;
         self
     }
 
-    /// Acquires the per-remote serialization lock for GC, drain, reconcile, or purge (`WP-2.2b`).
-    /// It guards no data, so a panic of another dataset's thread does not spoil it.
-    pub fn lock_remote_ops(&self) -> MutexGuard<'_, ()> {
-        self.remote_op_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// Waits for a turn at the store, for a batch of uploads, a collection or a purge (`WP-2.2b`).
+    pub fn lock_remote_ops(&self) -> RemoteTurn<'_> {
+        self.turns.take()
     }
 
     /// Loads persisted remote pack metadata from the metadata engine at open.
@@ -680,9 +736,10 @@ impl RemoteBridge {
     ///
     /// Coverage is judged by chunk address, never by pack id: only the catalog says what the remote
     /// holds (`INV-5`). Each upload is verified (`HEAD` size and `NFRO` footer) before the pack is
-    /// returned. A pack that is damaged, holds more than [`MAX_PACK_CHUNKS`], or whose id a different
-    /// remote object already uses, is not uploaded; its readable missing chunks are copied into new
-    /// packs that are. Those exist only remotely: the drain never takes local capacity. What is left
+    /// returned. A pack that is damaged, holds more than [`MAX_PACK_CHUNKS`] or a chunk that the store has
+    /// already, or whose id a different remote object uses, is not uploaded; its readable missing
+    /// chunks are copied into new packs that are. So the store holds each chunk once. Those exist
+    /// only remotely: the drain never takes local capacity. What is left
     /// in [`DrainBacklog::missing`] after the last batch has no verified copy in the store.
     ///
     /// # Errors
@@ -703,7 +760,8 @@ impl RemoteBridge {
         summaries.retain(|s| backlog.last_pack.is_none_or(|last| s.pack_id > last));
         summaries.sort_unstable_by_key(|s| s.pack_id);
         let mut batch = DrainBatch::default();
-        let mut chunks = 0usize;
+        // The catalog does not have them before the caller commits them.
+        let mut sent: BTreeSet<ChunkAddress> = BTreeSet::new();
         let mut tried = 0usize;
         let started = self.health.clock.monotonic();
         for summary in summaries {
@@ -721,7 +779,7 @@ impl RemoteBridge {
                 .monotonic()
                 .saturating_duration_since(started);
             if batch.packs.len() >= DRAIN_BATCH_PACKS
-                || chunks >= DRAIN_BATCH_CHUNKS
+                || sent.len() >= DRAIN_BATCH_CHUNKS
                 || (taken >= DRAIN_BATCH_TIME && tried > 0)
             {
                 batch.more = true;
@@ -737,11 +795,12 @@ impl RemoteBridge {
                 dataset_id,
                 &summary,
                 &backlog.missing,
+                &sent,
                 &mut batch.packs,
             );
             for pack in batch.packs.iter().skip(before) {
-                chunks = chunks.saturating_add(pack.chunks.len());
                 for (addr, _, _) in &pack.chunks {
+                    sent.insert(*addr);
                     backlog.missing.remove(addr);
                 }
             }
@@ -768,18 +827,21 @@ impl RemoteBridge {
     }
 
     /// Uploads one local pack, or copies of its readable chunks in `missing` if it cannot go up as it
-    /// is. What was uploaded is in `out` also after an error.
+    /// is. `sent` went up in this batch already. What was uploaded is in `out` also after an error.
     fn drain_pack<B: PackBackend>(
         &self,
         local: &LocalTier<B>,
         dataset_id: DatasetId,
         summary: &LocalPackSummary,
         missing: &BTreeSet<ChunkAddress>,
+        sent: &BTreeSet<ChunkAddress>,
         out: &mut Vec<DrainedPack>,
     ) -> Result<()> {
         let pid = summary.pack_id;
         if summary.chunks.len() <= MAX_PACK_CHUNKS
             && !self.catalog.contains_pack(pid)?
+            && !self.catalog.overlaps(summary)?
+            && !summary.chunks.iter().any(|(addr, _)| sent.contains(addr))
             && let Ok(bytes) = local.read_raw_pack(pid)
             && pack_is_intact(&bytes, dataset_id)
             && let Some(pack) = self.try_upload_pack(dataset_id, pid, &bytes)?
@@ -800,39 +862,65 @@ impl RemoteBridge {
         Ok(())
     }
 
-    /// Uploads verified copies of `chunks`, from here or from the store, as one new pack that is not
-    /// stored locally. Also returns the chunks that have no readable copy; there is no pack if that
-    /// is all of them.
+    /// Uploads verified copies of some of `chunks`, from here or from the store, as one new pack that
+    /// is not stored locally. `choose` is told which of `chunks` have no readable copy, and says
+    /// which others to upload; there is no pack if it wants none.
     ///
     /// # Errors
     ///
-    /// `Unavailable` if the store is needed and cannot be reached; as an upload otherwise.
+    /// `Unavailable` if the store is needed and cannot be reached; `Corrupt` if the new object does not
+    /// read back; as an upload otherwise.
     pub fn upload_chunks<B: PackBackend>(
         &self,
         local: &LocalTier<B>,
         dataset_id: DatasetId,
         chunks: &BTreeSet<ChunkAddress>,
-    ) -> Result<(Option<DrainedPack>, BTreeSet<ChunkAddress>)> {
-        let mut envelopes = Vec::with_capacity(chunks.len());
+        choose: &mut dyn FnMut(&BTreeSet<ChunkAddress>) -> BTreeSet<ChunkAddress>,
+    ) -> Result<Option<DrainedPack>> {
+        // Each with whether it is only in the store.
+        let mut readable: BTreeMap<ChunkAddress, (Vec<u8>, bool)> = BTreeMap::new();
         let mut unreadable = BTreeSet::new();
         for &addr in chunks {
             if let Ok(Some(env)) = local.get_chunk_if_present(addr) {
-                envelopes.push(env);
+                readable.insert(addr, (env, false));
                 continue;
             }
             match self.fetch_remote_verified(dataset_id, addr) {
-                Ok(env) => envelopes.push(env),
+                Ok(env) => {
+                    readable.insert(addr, (env, true));
+                }
                 Err(e) if e.kind() == ErrorKind::Corrupt => {
                     unreadable.insert(addr);
                 }
                 Err(e) => return Err(e),
             }
         }
-        if envelopes.is_empty() {
-            return Ok((None, unreadable));
+        let wanted = choose(&unreadable);
+        readable.retain(|addr, _| wanted.contains(addr));
+        if readable.is_empty() {
+            return Ok(None);
         }
+        let last_copies = readable.values().any(|(_, remote)| *remote);
+        let envelopes: Vec<Vec<u8>> = readable.into_values().map(|(env, _)| env).collect();
         let pack = self.upload_copies(local, dataset_id, &envelopes)?;
-        Ok((Some(pack), unreadable))
+        if last_copies {
+            // The caller deletes the objects these came from. An upload checks size and footer only.
+            let key = remote_object_key(dataset_id, pack.pack_id);
+            let stored = self.store.get_object(&key).and_then(|bytes| {
+                verify_remote_object_bytes(
+                    &bytes,
+                    Some(dataset_id),
+                    Some(pack.pack_id),
+                    Some(&pack.pack_hash),
+                )
+            });
+            if let Err(e) = stored {
+                // Nothing refers to it. If this fails it is an orphan for a later collection.
+                let _ = self.store.delete_object(&key);
+                return Err(e);
+            }
+        }
+        Ok(Some(pack))
     }
 
     /// Uploads envelopes as a new pack that is not stored locally, under the first id that is free.
@@ -1115,8 +1203,8 @@ impl RemoteBridge {
     }
 
     /// Reconciles remote objects under `packs/<ds_hex>/` against the committed [`RemoteCatalog`]
-    /// (`WP-2.2b`). Unrecognized keys are reported and left untouched; missing committed packs are
-    /// surfaced explicitly and never silently deleted.
+    /// (`WP-2.2b`). Unrecognized keys are reported and left untouched. A committed pack counts as
+    /// missing if it is not listed and the store does not find it by its name either.
     ///
     /// # Errors
     ///
@@ -1153,8 +1241,19 @@ impl RemoteBridge {
                 unrecognized_keys.push(meta.key);
             }
         })?;
-        let missing_committed_packs: Vec<u64> =
-            committed.difference(&seen_committed).copied().collect();
+        let mut missing_committed_packs = Vec::new();
+        for &pid in committed.difference(&seen_committed) {
+            match self.store.head_object(&remote_object_key(dataset_id, pid)) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => missing_committed_packs.push(pid),
+                Err(e) => {
+                    if e.kind() == ErrorKind::Unavailable {
+                        self.health.record_failure();
+                    }
+                    return Err(e);
+                }
+            }
+        }
         self.health.record_success();
         Ok(ReconcileReport {
             orphans,
@@ -1164,66 +1263,64 @@ impl RemoteBridge {
         })
     }
 
-    /// Deletes superseded or swept remote pack objects (`WP-2.2b`). Callers MUST durably commit
-    /// `Record::RemoteGc` removing these pack ids BEFORE calling this method (`INV-7`).
+    /// Deletes superseded or swept remote pack objects (`WP-2.2b`); returns how many went. Callers MUST
+    /// durably commit `Record::RemoteGc` removing these pack ids BEFORE calling this method (`INV-7`).
+    ///
+    /// An object that the store refuses to delete does not keep the others.
     ///
     /// # Errors
     ///
-    /// `Unavailable` if offline or transient delete failure; `Io` on backend failure.
+    /// The first refusal, at the end; `Unavailable` at once if the store cannot be reached.
     pub fn delete_packs(&self, dataset_id: DatasetId, pack_ids: &[u64]) -> Result<usize> {
-        if pack_ids.is_empty() {
-            return Ok(0);
-        }
-        if !self.health.allow_request() {
-            return Err(Error::new(
-                ErrorKind::Unavailable,
-                "remote tier offline; remote pack delete deferred",
-            ));
-        }
-        let mut deleted = 0usize;
-        for &pid in pack_ids {
-            let key = remote_object_key(dataset_id, pid);
-            match self.store.delete_object(&key) {
-                Ok(()) => deleted += 1,
-                Err(e) if e.kind() == ErrorKind::Unavailable => {
-                    self.health.record_failure();
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        self.health.record_success();
+        let keys = pack_ids
+            .iter()
+            .map(|&pid| remote_object_key(dataset_id, pid));
+        let mut deleted = 0;
+        self.delete_keys(keys, |_| deleted += 1)?;
         Ok(deleted)
     }
 
-    /// Deletes orphan remote object keys identified by [`Self::reconcile`] (`WP-2.2b`).
+    /// Deletes orphan remote object keys identified by [`Self::reconcile`] (`WP-2.2b`), and tells
+    /// `deleted` each one that went. As [`Self::delete_packs`] otherwise.
     ///
     /// # Errors
     ///
-    /// `Unavailable` if offline or transient delete failure; `Io` on backend failure.
-    pub fn delete_orphan_keys(&self, keys: &[String]) -> Result<usize> {
-        if keys.is_empty() {
-            return Ok(0);
+    /// As [`Self::delete_packs`].
+    pub fn delete_orphan_keys(&self, keys: &[String], deleted: impl FnMut(&str)) -> Result<()> {
+        self.delete_keys(keys.iter().cloned(), deleted)
+    }
+
+    fn delete_keys(
+        &self,
+        keys: impl ExactSizeIterator<Item = String>,
+        mut deleted: impl FnMut(&str),
+    ) -> Result<()> {
+        if keys.len() == 0 {
+            return Ok(());
         }
         if !self.health.allow_request() {
             return Err(Error::new(
                 ErrorKind::Unavailable,
-                "remote tier offline; orphan reclaim deferred",
+                "remote tier offline; delete deferred",
             ));
         }
-        let mut deleted = 0usize;
+        let mut first = Ok(());
         for key in keys {
-            match self.store.delete_object(key) {
-                Ok(()) => deleted += 1,
+            match self.store.delete_object(&key) {
+                Ok(()) => deleted(&key),
                 Err(e) if e.kind() == ErrorKind::Unavailable => {
                     self.health.record_failure();
                     return Err(e);
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    first = first.and_then(|()| {
+                        Err(Error::new(e.kind(), format!("{key}: {}", e.message())).with_source(e))
+                    });
+                }
             }
         }
         self.health.record_success();
-        Ok(deleted)
+        first
     }
 
     /// Removes all remote objects scoped under `packs/<ds_hex>/` and clears in-memory catalog and

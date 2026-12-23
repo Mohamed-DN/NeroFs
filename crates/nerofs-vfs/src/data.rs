@@ -188,6 +188,17 @@ pub trait DataStore: Send + Sync {
         edit.payload
     }
 
+    /// What the metadata engine may need to store the list of the chunks of file `id` again, up to
+    /// `size`: every checkpoint after a change of the file does that (OQ-5). 0 for a short list, and for
+    /// a store that has none.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    fn chunk_list_room(&self, _id: InodeId, _size: u64) -> Result<u64> {
+        Ok(0)
+    }
+
     /// The most file slots of the host a new file takes, with the directories it may need.
     fn files_per_create(&self) -> u64 {
         0
@@ -373,8 +384,9 @@ pub trait DataStore: Send + Sync {
         Ok(Compaction::default())
     }
 
-    /// Uploads verified copies of `chunks`, from any tier, as one new remote pack. Also returns the
-    /// chunks without a readable copy; there is no pack if that is all of them.
+    /// Uploads verified copies of some of `chunks`, from any tier, as one new remote pack. `choose` is
+    /// told which of them have no readable copy, and says which others to upload; there is no pack if
+    /// it wants none.
     ///
     /// # Errors
     ///
@@ -382,7 +394,8 @@ pub trait DataStore: Send + Sync {
     fn upload_chunks(
         &self,
         _chunks: &BTreeSet<ChunkAddress>,
-    ) -> Result<(Option<RemotePackMeta>, BTreeSet<ChunkAddress>)> {
+        _choose: &mut dyn FnMut(&BTreeSet<ChunkAddress>) -> BTreeSet<ChunkAddress>,
+    ) -> Result<Option<RemotePackMeta>> {
         Err(Error::new(
             ErrorKind::Unsupported,
             "remote tier is not configured",

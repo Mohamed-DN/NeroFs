@@ -21,6 +21,7 @@ mod binding;
 mod crash;
 mod damage;
 mod gc;
+mod large_manifests;
 mod mb3;
 mod object;
 mod object_crash;

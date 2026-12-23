@@ -21,7 +21,8 @@ use nerofs_metadata::schema::{
     UNICODE_CASEFOLD_VERSION, acl_key, all_casefold_range, alloc_key, carved_key, casefold_key,
     checkpoint_key, cookie_key, decode_drained_lsn, decode_limit, drained_key, encode_carved_lsn,
     encode_data_lsn, encrypted_casefold_key, fold_name_bytes, format_key, manifest_key,
-    open_meta_value, orphan_key, parse_cookie_key, profile_key, remote_pack_key, xattr_range,
+    manifest_range, open_meta_value, orphan_key, parse_cookie_key, profile_key, remote_pack_key,
+    xattr_range,
 };
 
 use super::overlay::{
@@ -1343,6 +1344,26 @@ where
     Ok(())
 }
 
+/// Bytes of a manifest in one row. The metadata engine stores a large row in one run of pages whose
+/// length is a power of two: 1 MiB for this and what else is in the page.
+pub(crate) const MANIFEST_PIECE: usize = MANIFEST_RUN - 2 * 4096;
+/// See [`MANIFEST_PIECE`].
+const MANIFEST_RUN: usize = 1 << 20;
+/// A manifest up to this size is among the pages that are counted for every record.
+const SMALL_MANIFEST: u64 = 4096;
+
+/// The most the metadata engine takes from its file system for a manifest of about `len` bytes. It may
+/// have grown a little when it is written: each change counts for itself.
+pub(crate) const fn manifest_room(len: u64) -> u64 {
+    if len <= SMALL_MANIFEST {
+        return 0;
+    }
+    let len = len.saturating_add(2 * 4096);
+    let runs = (len / MANIFEST_PIECE as u64).saturating_mul(MANIFEST_RUN as u64);
+    let last = len % MANIFEST_PIECE as u64 + 2 * 4096;
+    runs.saturating_add(last.next_power_of_two())
+}
+
 /// Step 2 of the checkpoint: atomically commits `K = c`, any object-plane manifest updates (`M`,
 /// in as many pieces as they need; [`join_manifests`] reads them back), and (when `data.uses_carve_cursor()`) `V = c` with [`Commit::Checkpoint`] (`INV-5`).
 ///
@@ -1358,16 +1379,26 @@ pub(crate) fn write_checkpoint_with_carve<E: MetadataEngine, S: DataStore + ?Siz
     let mut w = engine.write()?;
     w.put(&checkpoint_key(), &encode_data_lsn(c))?;
     for (ino, val) in manifest_updates {
-        // Pieces of `MAX_VALUE` bytes, keyed by their offset in the encoded manifest.
+        // Keyed by their offset in the encoded manifest.
         let mut at = 0u64;
-        for piece in val.iter().flat_map(|bytes| bytes.chunks(MAX_VALUE)) {
+        for piece in val.iter().flat_map(|bytes| bytes.chunks(MANIFEST_PIECE)) {
             w.put(&manifest_key(ino, at), piece)?;
-            at += MAX_VALUE as u64;
+            at += MANIFEST_PIECE as u64;
+        }
+        // What is left of one in pieces of `MAX_VALUE`, as they were at first.
+        for old in (0..at).step_by(MAX_VALUE) {
+            if !old.is_multiple_of(MANIFEST_PIECE as u64) {
+                w.delete(&manifest_key(ino, old))?;
+            }
         }
         // What is left of a longer one.
-        while w.get(&manifest_key(ino, at))?.is_some() {
-            w.delete(&manifest_key(ino, at))?;
-            at += MAX_VALUE as u64;
+        let (_, to) = manifest_range(ino);
+        let from = manifest_key(ino, at);
+        while let Some((key, _)) = w
+            .range(Bound::Included(&from), to.as_ref().map(Vec::as_slice), 1)?
+            .pop()
+        {
+            w.delete(&key)?;
         }
     }
     if data.uses_carve_cursor() {

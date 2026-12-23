@@ -5,7 +5,7 @@
 //! Garbage collection, reconciliation, orphan reclamation, copy-before-delete compaction, and
 //! full dataset purge (`WP-2.2b`, `T-O6`, `INV-5`, `INV-6`, `INV-7`, `TM-MC-04`, `TM-XT-02`).
 //!
-//! Strict lock ordering: `drain_lock` → `remote_op_lock` → VFS `mutation`/applier →
+//! Strict lock ordering: `drain_lock` → turn at the store → VFS `mutation`/applier →
 //! `ObjectData::state` → `LocalTier::state`.
 
 use std::collections::BTreeSet;
@@ -46,13 +46,24 @@ struct Group {
     sources: Vec<(LocalPackSummary, u64)>,
 }
 
+/// A remote pack that is replaced.
+#[derive(Debug)]
+struct RemoteSource {
+    pack_id: u64,
+    /// Its chunks, without those of a missing pack that another one holds.
+    chunks: BTreeSet<ChunkAddress>,
+    live: BTreeSet<ChunkAddress>,
+    /// Its object is not in the store any more. What can be read elsewhere goes up again, also when
+    /// that is not all of it.
+    missing: bool,
+}
+
 /// Remote packs whose live chunks go into one new pack.
 #[derive(Debug, Default)]
 struct RemoteGroup {
-    live: BTreeSet<ChunkAddress>,
     live_bytes: u64,
-    /// The packs, each with all its chunks.
-    sources: Vec<(u64, BTreeSet<ChunkAddress>)>,
+    live_chunks: usize,
+    sources: Vec<RemoteSource>,
 }
 
 /// Size of a pack with these chunks.
@@ -93,42 +104,50 @@ where
     /// `ReadOnly` if failed; `Unavailable` if the remote tier is offline; `Corrupt` on integrity
     /// mismatch during compaction or verification.
     pub fn run_gc(&self, policy: &GcPolicy) -> Result<GcReport> {
-        // Lock order: drain_lock -> remote_op_lock -> mutation -> overlay -> applier -> ObjectData -> LocalTier.
+        // Lock order: drain_lock -> turn at the store -> mutation -> overlay -> applier -> ObjectData -> LocalTier.
         let _drain_guard = self
             .inner
             .drain_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let remote = self.inner.data.remote_bridge();
-        let _remote_guard = remote.as_ref().map(|r| r.lock_remote_ops());
         self.inner.failures.check_mutable()?;
         if !self.inner.data.uses_carve_cursor() {
             return Ok(GcReport::default());
         }
 
         let mut report = GcReport::default();
-        let mark_set = {
-            let _mutation = self.quiesce()?;
-            let mut live = self.inner.data.live_chunk_addresses()?;
-            if let Some(holds) = self.inner.data.gc_holds() {
-                live.extend(holds.snapshot_held_chunks());
-            }
-            live
-        };
+        let mark_set = self.mark()?;
         // The local tier first, whole dead packs before others: it needs nothing from the store, so
-        // a store that is slow, down or full of strange objects does not hold it up.
+        // a store that is slow, down, full of strange objects or busy with another dataset does not
+        // hold it up.
         let swept = self.sweep_local(policy, &mark_set, &mut report);
         self.inner.failures.check_mutable()?;
         let spared = self.remove_spare_packs(&mark_set, &mut report);
         self.inner.failures.check_mutable()?;
         let compacted = self.compact_local(policy, &mark_set, &mut report);
         self.inner.failures.check_mutable()?;
-        let remote_done = match (remote.as_ref(), self.inner.data.dataset_id()) {
-            (Some(rb), Some(ds)) => self.collect_remote(policy, &mark_set, rb, ds, &mut report),
+        let remote = self.inner.data.remote_bridge();
+        let remote_done = match (remote, self.inner.data.dataset_id()) {
+            (Some(rb), Some(ds)) => {
+                let _turn = rb.lock_remote_ops();
+                // The turn may have taken long to come.
+                let mark_set = self.mark()?;
+                self.collect_remote(policy, &mark_set, &rb, ds, &mut report)
+            }
             _ => Ok(()),
         };
         swept.and(spared).and(compacted).and(remote_done)?;
         Ok(report)
+    }
+
+    /// The chunks that a manifest or a hold refers to.
+    fn mark(&self) -> Result<BTreeSet<ChunkAddress>> {
+        let _mutation = self.quiesce()?;
+        let mut live = self.inner.data.live_chunk_addresses()?;
+        if let Some(holds) = self.inner.data.gc_holds() {
+            live.extend(holds.snapshot_held_chunks());
+        }
+        Ok(live)
     }
 
     /// Commits every write into manifests and returns with `mutation` held, so nothing changes
@@ -367,7 +386,7 @@ where
             .collect())
     }
 
-    /// Phase 3: the store. The caller holds the lock on it, so nothing else adds or removes packs
+    /// Phase 3: the store. The caller has its turn at it, so nothing else adds or removes packs
     /// meanwhile.
     fn collect_remote(
         &self,
@@ -381,30 +400,46 @@ where
         // An abandoned upload must not share its id with a pack made later: the store never
         // replaces an object, so that pack could not be uploaded.
         self.inner.data.skip_pack_ids(&listed.listed_pack_ids)?;
+        let missing: BTreeSet<u64> = listed.missing_committed_packs.iter().copied().collect();
         let swept = self.sweep_remote(policy, mark_set, rb, ds, listed, report);
         self.inner.failures.check_mutable()?;
-        swept.and(self.compact_remote(policy, mark_set, rb, ds, report))
+        swept.and(self.compact_remote(policy, mark_set, rb, ds, &missing, report))
     }
 
-    /// Replaces fragmented remote packs by new ones with their live chunks. Local packs do not
-    /// matter: the two tiers are compacted at different times, and only the chunks count.
+    /// Replaces fragmented remote packs, and those whose objects are `missing`, by new ones with their
+    /// live chunks. Local packs do not matter: the two tiers are compacted at different times, and
+    /// only the chunks count.
     fn compact_remote(
         &self,
         policy: &GcPolicy,
         mark_set: &BTreeSet<ChunkAddress>,
         rb: &RemoteBridge,
         ds: DatasetId,
+        missing: &BTreeSet<u64>,
         report: &mut GcReport,
     ) -> Result<()> {
         let pinned = self.pinned_packs();
         let mut groups: Vec<RemoteGroup> = Vec::new();
-        for p in rb.catalog().all_packs()? {
+        let packs = rb.catalog().all_packs()?;
+        let present: BTreeSet<ChunkAddress> = if missing.is_empty() {
+            BTreeSet::new()
+        } else {
+            let there = packs.iter().filter(|p| !missing.contains(&p.pack_id));
+            there.flat_map(|p| &p.chunks).map(|c| c.0).collect()
+        };
+        for p in packs {
             if pinned.contains(&p.pack_id) {
                 continue;
             }
+            let lost = missing.contains(&p.pack_id);
+            let mut chunks = BTreeSet::new();
             let mut live = BTreeSet::new();
             let mut live_bytes = 0u64;
             for &(addr, _, len) in &p.chunks {
+                if lost && present.contains(&addr) {
+                    continue;
+                }
+                chunks.insert(addr);
                 if mark_set.contains(&addr) && live.insert(addr) {
                     live_bytes = live_bytes.saturating_add(u64::from(len));
                 }
@@ -413,29 +448,39 @@ where
             let after = packed_len(live.len(), live_bytes);
             let saved_pct =
                 p.pack_len.saturating_sub(after).saturating_mul(100) / p.pack_len.max(1);
-            if live.is_empty() || saved_pct < u64::from(policy.compaction_dead_ratio_pct).max(1) {
+            let worth = saved_pct >= u64::from(policy.compaction_dead_ratio_pct).max(1);
+            if !lost && (live.is_empty() || !worth) {
                 continue;
             }
             if groups.last().is_none_or(|g| {
                 g.sources.len() >= MAX_REMOTE_GC_REMOVED
                     || g.live_bytes + live_bytes > MAX_COMPACTED_BYTES
-                    || g.live.len() + live.len() > MAX_COMPACTED_CHUNKS
+                    || g.live_chunks + live.len() > MAX_COMPACTED_CHUNKS
             }) {
                 groups.push(RemoteGroup::default());
             }
             if let Some(group) = groups.last_mut() {
                 group.live_bytes += live_bytes;
-                group.live.extend(live);
-                group.sources.push((
-                    p.pack_id,
-                    p.chunks.iter().map(|&(addr, _, _)| addr).collect(),
-                ));
+                group.live_chunks += live.len();
+                group.sources.push(RemoteSource {
+                    pack_id: p.pack_id,
+                    chunks,
+                    live,
+                    missing: lost,
+                });
             }
         }
+        let mut first = Ok(());
         for group in groups {
-            self.compact_remote_group(&group, rb, ds, report)?;
+            let done = self.compact_remote_group(&group, rb, ds, report);
+            self.inner.failures.check_mutable()?;
+            let offline = matches!(&done, Err(e) if e.kind() == ErrorKind::Unavailable);
+            first = first.and(done);
+            if offline {
+                break;
+            }
         }
-        Ok(())
+        first
     }
 
     fn compact_remote_group(
@@ -447,29 +492,39 @@ where
     ) -> Result<()> {
         // INV-5 / INV-7: upload and verify the new pack BEFORE committing RemoteGc, and commit it
         // with a checkpoint BEFORE deleting the old ones.
-        let (Some(new), unreadable) = self.inner.data.upload_chunks(&group.live)? else {
-            return Ok(());
-        };
-        let new_id = new.pack_id;
-        // A pack with a chunk that has no readable copy stays as it is.
-        let sources: Vec<&(u64, BTreeSet<ChunkAddress>)> = group
+        let all: BTreeSet<ChunkAddress> = group
             .sources
             .iter()
-            .filter(|(_, addrs)| addrs.is_disjoint(&unreadable))
-            .collect();
-        let copied: BTreeSet<ChunkAddress> = new.chunks.iter().map(|c| c.address).collect();
-        let dead: BTreeSet<ChunkAddress> = sources
-            .iter()
-            .flat_map(|(_, addrs)| addrs.difference(&copied))
+            .flat_map(|s| &s.live)
             .copied()
             .collect();
-        let mut ids: Vec<u64> = sources.iter().map(|(pid, _)| *pid).collect();
+        // A pack with a chunk that has no readable copy stays as it is, and nothing of it is copied: a
+        // copy would be made again by every collection.
+        let mut replaced: Vec<&RemoteSource> = Vec::new();
+        let new = self.inner.data.upload_chunks(&all, &mut |unreadable| {
+            let whole = |s: &&RemoteSource| s.live.is_disjoint(unreadable);
+            replaced = group.sources.iter().filter(whole).collect();
+            let copied = group.sources.iter().filter(|s| whole(s) || s.missing);
+            let copied = copied.flat_map(|s| s.live.difference(unreadable));
+            copied.copied().collect()
+        })?;
+        let new_id = new.as_ref().map(|p| p.pack_id);
+        let copied: BTreeSet<ChunkAddress> = new
+            .iter()
+            .flat_map(|p| p.chunks.iter().map(|c| c.address))
+            .collect();
+        let dead: BTreeSet<ChunkAddress> = replaced
+            .iter()
+            .flat_map(|s| s.chunks.difference(&copied))
+            .copied()
+            .collect();
+        let mut ids: Vec<u64> = replaced.iter().map(|s| s.pack_id).collect();
         ids.sort_unstable();
         let mut logged = false;
         let committed = self.commit_replacement(&dead, &ids, new, &mut logged);
         if !logged {
             // Nothing can refer to the new object. If this fails it is an orphan for a later pass.
-            let _ = rb.delete_packs(ds, &[new_id]);
+            let _ = rb.delete_packs(ds, new_id.as_slice());
             return committed;
         }
         committed?;
@@ -492,10 +547,10 @@ where
         &self,
         dead: &BTreeSet<ChunkAddress>,
         ids: &[u64],
-        new: RemotePackMeta,
+        new: Option<RemotePackMeta>,
         logged: &mut bool,
     ) -> Result<()> {
-        if ids.is_empty() {
+        if ids.is_empty() && new.is_none() {
             return Ok(());
         }
         let mutation = self.quiesce()?;
@@ -504,7 +559,7 @@ where
             return Ok(());
         }
         let gc = Record::RemoteGc(RemoteGc {
-            added_packs: vec![new],
+            added_packs: new.into_iter().collect(),
             removed_pack_ids: ids.to_vec(),
         });
         let done = self.log(&mutation, gc);
@@ -560,12 +615,17 @@ where
             }
             tracker.retain_orphans(&seen);
         }
-        report.remote_orphans_reclaimed = rb.delete_orphan_keys(&orphans)?;
+        let mut reclaimed = Vec::new();
+        let mut first = rb.delete_orphan_keys(&orphans, |key| reclaimed.push(key.to_owned()));
+        report.remote_orphans_reclaimed = reclaimed.len();
         {
             let mut tracker = self.tracker();
-            for key in orphans {
+            for key in reclaimed {
                 tracker.clear(&GcCandidate::RemoteOrphan(key));
             }
+        }
+        if matches!(&first, Err(e) if e.kind() == ErrorKind::Unavailable) {
+            return first;
         }
 
         let mut dead: Vec<(u64, BTreeSet<ChunkAddress>)> = Vec::new();
@@ -607,7 +667,14 @@ where
                 let addrs: Vec<ChunkAddress> = swept.iter().flat_map(|(_, a)| a).copied().collect();
                 (ids, addrs)
             };
-            report.remote_packs_swept += rb.delete_packs(ds, &ids)?;
+            // They are out of the catalog: what is not deleted now is an orphan for a later pass.
+            report.remote_packs_swept += ids.len();
+            if let Err(e) = rb.delete_packs(ds, &ids) {
+                if e.kind() == ErrorKind::Unavailable {
+                    return first.and(Err(e));
+                }
+                first = first.and(Err(e));
+            }
             for addr in addrs {
                 rb.cache().evict(addr);
             }
@@ -616,7 +683,7 @@ where
                 tracker.clear(&GcCandidate::RemotePack(*pid));
             }
         }
-        Ok(())
+        first
     }
 
     fn commit_remote_gc(&self, lock: &MutexGuard<'_, Alloc>, gc: RemoteGc) -> Result<()> {

@@ -19,8 +19,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use nerofs_core::config::{
     Config, DatasetConfig, KeyHolderBackend, KeyHolderConfig, S3RemoteConfig,
@@ -40,6 +40,7 @@ use nerofs_security::{
 use nerofs_storage::object::remote::{
     ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteHealth, RemoteStore,
 };
+use nerofs_storage::object::remote_tier::RemoteTurns;
 use nerofs_vfs::DatasetCrypto;
 use zeroize::Zeroizing;
 
@@ -269,12 +270,12 @@ fn openbao_holder(
     )
 }
 
-/// An S3 store shared by the datasets that name it, with the lock that keeps their uploads and
+/// An S3 store shared by the datasets that name it, with the turns that keep their uploads and
 /// garbage collections apart.
 #[derive(Clone)]
 pub(crate) struct SharedRemote {
     pub(crate) store: Arc<dyn RemoteStore>,
-    pub(crate) lock: Arc<Mutex<()>>,
+    pub(crate) turns: Arc<RemoteTurns>,
     /// Content of [`REMOTE_TARGET_FILE`].
     pub(crate) target: String,
 }
@@ -387,7 +388,7 @@ impl StorageServices {
         Self::open_with(config, |cfg| {
             Ok(SharedRemote {
                 store: Arc::new(NoStore),
-                lock: Arc::default(),
+                turns: Arc::default(),
                 target: remote_target(cfg),
             })
         })
@@ -848,7 +849,7 @@ impl RemoteStore for NoStore {
 
 #[cfg(feature = "s3")]
 mod s3 {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use nerofs_core::Result;
@@ -915,7 +916,7 @@ mod s3 {
         }
         Ok(SharedRemote {
             store: Arc::new(S3RemoteStore::open(&load(cfg)?)?),
-            lock: Arc::new(Mutex::new(())),
+            turns: Arc::default(),
             target: remote_target(cfg),
         })
     }
@@ -1156,12 +1157,12 @@ mod tests {
         }
         let config = Config::from_toml_str(&text).unwrap();
         let services = StorageServices::open_without_stores(&config).unwrap();
-        let locks: Vec<_> = config
+        let turns: Vec<_> = config
             .datasets
             .iter()
-            .map(|d| services.remote(d).unwrap().unwrap().lock)
+            .map(|d| services.remote(d).unwrap().unwrap().turns)
             .collect();
-        assert!(Arc::ptr_eq(&locks[0], &locks[1]));
-        assert!(!Arc::ptr_eq(&locks[0], &locks[2]));
+        assert!(Arc::ptr_eq(&turns[0], &turns[1]));
+        assert!(!Arc::ptr_eq(&turns[0], &turns[2]));
     }
 }

@@ -33,6 +33,7 @@ use super::{DATASET, dyn_clock, manual_options, model_state, run_vfs, vfs_state}
 use crate::crypto::DatasetCrypto;
 use crate::data_object::ObjectData;
 use crate::model::{self, Model, Outcome};
+use crate::vfs::apply::MANIFEST_PIECE;
 use crate::vfs::{KeyStoreHandle, SetAttr, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -839,13 +840,13 @@ fn object_manifest_larger_than_one_metadata_value() {
             .unwrap();
         v.checkpoint().unwrap();
 
-        // The state just below the limit, as many small writes would leave it: the same chunk over
-        // and over, one byte of hole between two copies.
+        // A long list, as many small writes would leave it: the same chunk over and over, one byte of
+        // hole between two copies. Stored in rows of `MAX_VALUE`, as before they were made smaller.
         let mut m = data.committed_manifest(f).unwrap().unwrap();
         let chunk = m.extents[0];
         let step = 4097;
         let mut end = 4096;
-        for i in 1..=(MAX_VALUE as u64 - 500) / 94 {
+        for i in 1..=(MAX_VALUE as u64 + 5000) / 94 {
             m.extents.push(Extent {
                 file_offset: end,
                 plain_len: 1,
@@ -866,17 +867,19 @@ fn object_manifest_larger_than_one_metadata_value() {
         v.setattr(&root(), f, attr).unwrap();
         v.checkpoint().unwrap();
         v.close().unwrap();
-        let key = manifest_key(f, 0);
         let mut raw = m.encode();
         if let Some(c) = &crypto {
             let (sub, ds) = (c.dataset_subkeys(), c.dataset_id());
             raw = c
-                .with_rng(|rng| seal_meta_value(sub, ds, &key, &raw, rng))
+                .with_rng(|rng| seal_meta_value(sub, ds, &manifest_key(f, 0), &raw, rng))
                 .unwrap();
         }
-        assert!(raw.len() <= MAX_VALUE && raw.len() > MAX_VALUE - 600);
+        assert!(raw.len() > MAX_VALUE && raw.len() < MAX_VALUE + 6000);
         let mut w = s.engine.write().unwrap();
-        w.put(&key, &raw).unwrap();
+        for (n, piece) in raw.chunks(MAX_VALUE).enumerate() {
+            w.put(&manifest_key(f, (n * MAX_VALUE) as u64), piece)
+                .unwrap();
+        }
         w.commit(Commit::Checkpoint).unwrap();
 
         // Each write turns a hole into a chunk.
@@ -898,7 +901,7 @@ fn object_manifest_larger_than_one_metadata_value() {
             let (from, to) = (from.as_ref(), to.as_ref());
             let rows = s.engine.read().unwrap();
             let rows = rows
-                .range(from.map(Vec::as_slice), to.map(Vec::as_slice), 9)
+                .range(from.map(Vec::as_slice), to.map(Vec::as_slice), 99)
                 .unwrap();
             rows.iter().map(|(_, v)| v.len()).collect::<Vec<_>>()
         };
@@ -909,7 +912,12 @@ fn object_manifest_larger_than_one_metadata_value() {
         let (v, _) = open(&s);
         check(&v, 12);
         let sizes = rows(&s);
-        assert!(sizes.len() == 2 && sizes[0] == MAX_VALUE, "{sizes:?}");
+        let last = sizes.len() - 1;
+        assert!(last > 0 && sizes[last] <= MANIFEST_PIECE, "{sizes:?}");
+        assert!(
+            sizes[..last].iter().all(|&n| n == MANIFEST_PIECE),
+            "{sizes:?}"
+        );
         fill(&v, 13..15);
         v.checkpoint().unwrap();
         v.close().unwrap();
@@ -918,7 +926,7 @@ fn object_manifest_larger_than_one_metadata_value() {
 
         // A lost piece is damage, never a shorter file.
         v.close().unwrap();
-        let second = manifest_key(f, MAX_VALUE as u64);
+        let second = manifest_key(f, MANIFEST_PIECE as u64);
         let put = |value: Option<&[u8]>| {
             let mut w = s.engine.write().unwrap();
             match value {

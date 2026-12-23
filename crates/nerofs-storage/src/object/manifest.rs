@@ -15,6 +15,8 @@
 //! instead of failing the dataset or being dropped (`PC-63`). A manifest holding one sets
 //! [`FLAG_HAS_SLICES`], so a binary that predates slices refuses it (`UnsupportedFormat`).
 
+use std::ops::Range;
+
 use nerofs_core::crypto::{MAX_ENVELOPE_PAYLOAD, ct_eq, unkeyed_tag};
 use nerofs_core::id::{ChunkAddress, DomainId, Generation, InodeId, KeyEpoch, KeyedTag};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -28,6 +30,8 @@ pub const MANIFEST_VERSION: u16 = 1;
 pub const MANIFEST_HEADER_LEN: usize = 84;
 /// Hash algorithm id: BLAKE3-256.
 pub const HASH_ALG_BLAKE3: u8 = 1;
+/// Most bytes that one extent takes in the encoded form.
+pub const MAX_EXTENT_LEN: usize = 85;
 /// Tag algorithm id: BLAKE3-keyed-256.
 pub const TAG_ALG_BLAKE3_KEYED: u8 = 1;
 /// Header flag: at least one extent is an [`ExtentKind::Slice`]. Set if and only if that is true.
@@ -398,61 +402,66 @@ impl Manifest {
             ));
         }
 
-        let mut next: Vec<Extent> = Vec::with_capacity(self.extents.len() + new_chunks.len() + 2);
-        let mut inserted = false;
-        for ext in &self.extents {
+        let old = self.indices(start, end);
+        let mut next: Vec<Extent> = Vec::with_capacity(new_chunks.len() + 2);
+        if old.start == self.extents.len() && self.file_size < start {
+            Self::push_hole_span(&mut next, self.file_size, start);
+        }
+        let mut rest = None;
+        for ext in self.extents.get(old.clone()).unwrap_or(&[]) {
             let ext_end = ext
                 .end()
                 .ok_or_else(|| corrupt("manifest extent end overflows u64"))?;
-            if ext_end <= start {
-                next.push(*ext);
-                continue;
+            if ext.chunk_ref().is_some() && (ext.file_offset < start || ext_end > end) {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "replace_range partially overlaps an existing chunk",
+                ));
             }
-            if ext.file_offset >= end {
-                if !inserted {
-                    next.extend_from_slice(&new_chunks);
-                    inserted = true;
-                }
-                next.push(*ext);
-                continue;
-            }
-            // Overlaps `[start, end)`.
             if ext.file_offset < start {
-                match ext.kind {
-                    ExtentKind::Hole => Self::push_hole_span(&mut next, ext.file_offset, start),
-                    ExtentKind::Chunk { .. } | ExtentKind::Slice { .. } => {
-                        return Err(Error::new(
-                            ErrorKind::InvalidArgument,
-                            "replace_range partially overlaps an existing chunk (prefix)",
-                        ));
-                    }
-                }
-            }
-            if !inserted {
-                next.extend_from_slice(&new_chunks);
-                inserted = true;
+                Self::push_hole_span(&mut next, ext.file_offset, start);
             }
             if ext_end > end {
-                match ext.kind {
-                    ExtentKind::Hole => Self::push_hole_span(&mut next, end, ext_end),
-                    ExtentKind::Chunk { .. } | ExtentKind::Slice { .. } => {
-                        return Err(Error::new(
-                            ErrorKind::InvalidArgument,
-                            "replace_range partially overlaps an existing chunk (suffix)",
-                        ));
-                    }
-                }
+                rest = Some(ext_end);
             }
         }
-        if !inserted {
-            if self.file_size < start {
-                Self::push_hole_span(&mut next, self.file_size, start);
-            }
-            next.extend_from_slice(&new_chunks);
+        next.extend(new_chunks);
+        if let Some(ext_end) = rest {
+            Self::push_hole_span(&mut next, end, ext_end);
         }
-        self.extents = Self::coalesce_holes(next);
+        self.put_extents(old, next);
         self.file_size = self.file_size.max(end);
         Ok(())
+    }
+
+    /// Where the extents are that share a byte with `[start, end)`, by binary search. Without one it
+    /// is the empty range where such an extent would be.
+    fn indices(&self, start: u64, end: u64) -> Range<usize> {
+        let first = self
+            .extents
+            .partition_point(|e| e.end().is_some_and(|e| e <= start));
+        let after = self.extents.partition_point(|e| e.file_offset < end);
+        first..after.max(first)
+    }
+
+    /// The extents that share a byte with `[start, end)`. The cost does not depend on the length of
+    /// the file.
+    #[must_use]
+    pub fn overlapping(&self, start: u64, end: u64) -> &[Extent] {
+        self.extents.get(self.indices(start, end)).unwrap_or(&[])
+    }
+
+    /// Puts `new` in the place of the extents `at` and joins the holes that then touch.
+    fn put_extents(&mut self, at: Range<usize>, new: Vec<Extent>) {
+        let hole = |e: &&Extent| e.kind == ExtentKind::Hole;
+        let before = self.extents.get(..at.start).unwrap_or(&[]);
+        let start = at.start - before.iter().rev().take_while(hole).count();
+        let after = self.extents.get(at.end..).unwrap_or(&[]);
+        let end = at.end + after.iter().take_while(hole).count();
+        let mut all = self.extents.get(start..at.start).unwrap_or(&[]).to_vec();
+        all.extend(new);
+        all.extend_from_slice(self.extents.get(at.end..end).unwrap_or(&[]));
+        self.extents.splice(start..end, Self::coalesce_holes(all));
     }
 
     /// Truncates the manifest to `new_size`, extending with explicit holes when growing.
@@ -476,36 +485,31 @@ impl Manifest {
         if new_size == self.file_size {
             return Ok(());
         }
+        let len = self.extents.len();
         if new_size > self.file_size {
-            let mut next = std::mem::take(&mut self.extents);
+            let mut next = Vec::new();
             Self::push_hole_span(&mut next, self.file_size, new_size);
-            self.extents = Self::coalesce_holes(next);
+            self.put_extents(len..len, next);
             self.file_size = new_size;
             return Ok(());
         }
-        let mut next = Vec::with_capacity(self.extents.len());
-        for ext in &self.extents {
-            if ext.file_offset >= new_size {
-                break;
-            }
-            let ext_end = ext
+        let keep = self.extents.partition_point(|e| e.file_offset < new_size);
+        if let Some(last) = keep.checked_sub(1).and_then(|i| self.extents.get_mut(i)) {
+            let end = last
                 .end()
                 .ok_or_else(|| corrupt("manifest extent end overflows u64"))?;
-            if ext_end <= new_size {
-                next.push(*ext);
-            } else {
-                match ext.kind {
-                    ExtentKind::Hole => Self::push_hole_span(&mut next, ext.file_offset, new_size),
-                    ExtentKind::Chunk { .. } | ExtentKind::Slice { .. } => {
-                        return Err(Error::new(
-                            ErrorKind::InvalidArgument,
-                            "truncate cuts inside a chunk extent; rewrite tail first",
-                        ));
-                    }
+            if end > new_size {
+                if last.kind != ExtentKind::Hole {
+                    return Err(Error::new(
+                        ErrorKind::InvalidArgument,
+                        "truncate cuts inside a chunk extent; rewrite tail first",
+                    ));
                 }
+                last.plain_len = u32::try_from(new_size - last.file_offset)
+                    .map_err(|_| corrupt("manifest hole is too long"))?;
             }
         }
-        self.extents = Self::coalesce_holes(next);
+        self.extents.truncate(keep);
         self.file_size = new_size;
         Ok(())
     }
@@ -523,7 +527,10 @@ impl Manifest {
         let end = off.saturating_add(len as u64).min(self.file_size);
         let mut cursor = off;
         let mut out = Vec::new();
-        for ext in &self.extents {
+        let first = self
+            .extents
+            .partition_point(|e| e.end().is_some_and(|end| end <= off));
+        for ext in self.extents.iter().skip(first) {
             let ext_end = ext
                 .end()
                 .ok_or_else(|| corrupt("manifest extent end overflows u64"))?;
@@ -760,6 +767,8 @@ fn take_arr<const N: usize>(buf: &[u8], at: usize) -> Result<[u8; N]> {
 
 #[cfg(test)]
 mod tests {
+    use nerofs_core::rand::{Rng, SeededRng};
+
     use super::*;
 
     fn chunk_ext(off: u64, len: u32, fill: u8) -> Extent {
@@ -894,5 +903,76 @@ mod tests {
             Manifest::decode(&far.encode()).unwrap_err().kind(),
             ErrorKind::Corrupt
         );
+    }
+
+    /// Edits against a list of what each byte of the file is: nothing, or byte `n` of a chunk.
+    #[test]
+    fn random_edits_agree_with_a_list_of_bytes() {
+        let bytes_of = |m: &Manifest| -> Vec<Option<(ChunkAddress, u32)>> {
+            let mut out = Vec::new();
+            for e in &m.extents {
+                assert_eq!(e.file_offset, out.len() as u64);
+                let c = e.chunk_ref();
+                out.extend((0..e.plain_len).map(|n| c.map(|c| (c.address, c.chunk_offset + n))));
+            }
+            out
+        };
+        for seed in 0..300 {
+            let mut rng = SeededRng::new(seed);
+            let mut next = |n: u64| {
+                let mut b = [0; 8];
+                rng.fill_bytes(&mut b).unwrap();
+                u64::from_le_bytes(b) % n
+            };
+            let ino = InodeId::new(7).unwrap();
+            let mut m = Manifest::empty(ino, Generation::INITIAL, DomainId::from_bytes([1; 16]), 2);
+            let mut model = Vec::new();
+            for step in 0..60u8 {
+                let (start, len) = (next(150), next(40));
+                let end = start + len;
+                let before = m.clone();
+                let cut = |at: u64| {
+                    let over = before.overlapping(at, at + 1);
+                    over.iter()
+                        .any(|e| e.chunk_ref().is_some() && e.file_offset < at)
+                };
+                if next(4) == 0 {
+                    let done = m.splice_truncate(start);
+                    assert_eq!(done.is_err(), cut(start), "seed {seed} step {step}");
+                    if done.is_ok() {
+                        model.resize(start as usize, None);
+                    }
+                } else {
+                    let new = match (len, next(3)) {
+                        (0, _) => vec![],
+                        (_, 0) => vec![Extent {
+                            kind: ExtentKind::Hole,
+                            ..chunk_ext(start, len as u32, 0)
+                        }],
+                        _ => vec![chunk_ext(start, len as u32, step)],
+                    };
+                    let done = m.splice_range(start, end, new.clone());
+                    assert_eq!(
+                        done.is_err(),
+                        cut(start) || cut(end),
+                        "seed {seed} step {step}"
+                    );
+                    if done.is_ok() {
+                        model.resize(model.len().max(end as usize), None);
+                        for (n, at) in (start..end).enumerate() {
+                            let c = new[0].chunk_ref();
+                            model[at as usize] = c.map(|c| (c.address, n as u32));
+                        }
+                    }
+                }
+                assert_eq!(bytes_of(&m), model, "seed {seed} step {step}");
+                let holes = |w: &[Extent]| w.iter().all(|e| e.kind == ExtentKind::Hole);
+                assert!(
+                    !m.extents.windows(2).any(holes),
+                    "holes stay apart: {seed} {step}"
+                );
+                m.finish().unwrap();
+            }
+        }
     }
 }
