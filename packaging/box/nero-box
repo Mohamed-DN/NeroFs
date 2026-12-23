@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+"""Sets up the ready-made system (docs/BOX.md). The guide in the browser will call it; people do not.
+
+usage: nero-box disks
+       nero-box setup --files DISK (--copies DISK | --no-copies) [--erase DISK]...
+       nero-box add-device NAME
+       nero-box check
+
+DISK is an "id" from `disks`. Every answer is one JSON object. Exit status: 0 done, 1 refused or failed, 2 wrong usage.
+"""
+
+import argparse
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+STATE = Path("/etc/nero/box.json")
+FSTAB = Path("/etc/fstab")
+CONFIG = Path("/etc/nerofs/nerofs.toml")
+BACKUP_ENV = Path("/etc/nerofs/backup.env")
+FILES_AT = "/var/lib/nerofs"
+COPIES_AT = "/var/lib/nero/copies"
+LABELS = {"files": "nero-files", "copies": "nero-copies"}
+SMALLEST = 2 * 1024**3
+PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+
+
+class Refused(Exception):
+    """Something the person can put right. The guide has words for each code."""
+
+    def __init__(self, code, detail=""):
+        super().__init__(f"{code}: {detail}")
+        self.code, self.detail = code, detail
+
+
+def run(*command, stdin=None):
+    done = subprocess.run(command, input=stdin, capture_output=True, text=True)
+    if done.returncode != 0:
+        said = (done.stderr or done.stdout).strip()
+        raise Refused("command_failed", f"{' '.join(command)}: {said[-2000:]}")
+    return done.stdout
+
+
+def write(path, text, mode=0o644):
+    """The whole new file or the old one, also after a power cut."""
+    new = path.with_name(path.name + ".new")
+    with open(new, "w", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), mode)
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(new, path)
+    folder = os.open(path.parent, os.O_RDONLY)
+    os.fsync(folder)
+    os.close(folder)
+
+
+def load_state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {"ready": False}
+
+
+def save_state(state):
+    write(STATE, json.dumps(state, indent=1) + "\n", 0o600)
+
+
+# Disks
+
+
+def flat(device):
+    yield device
+    for child in device.get("children", []):
+        yield from flat(child)
+
+
+def disk_id(path):
+    """A name that stays the same when the disks change places."""
+    names = {"by-id": [], "by-path": []}
+    for kind, found in names.items():
+        folder = Path("/dev/disk") / kind
+        for link in folder.iterdir() if folder.is_dir() else ():
+            if link.resolve() == Path(path):
+                found.append(link.name)
+    # The names with maker and serial number before the bare numbers.
+    by_id = sorted(names["by-id"], key=lambda n: (n.startswith(("wwn-", "nvme-eui.", "scsi-3")), n))
+    return (by_id or sorted(names["by-path"]) or [None])[0]
+
+
+def disks():
+    tree = json.loads(run(
+        "lsblk", "--json", "--bytes", "--output",
+        "NAME,PATH,TYPE,SIZE,RO,RM,TRAN,MODEL,SERIAL,FSTYPE,LABEL,PARTUUID,PTTYPE,MOUNTPOINTS"))["blockdevices"]
+    found = []
+    for disk in tree:
+        if disk["type"] != "disk" or disk["path"].startswith(("/dev/zram", "/dev/ram", "/dev/fd", "/dev/nbd")):
+            continue
+        parts = list(flat(disk))
+        mounted = [m for p in parts for m in p["mountpoints"] if m]
+        labels = {p["label"] for p in parts if p["label"]}
+        if "/" in mounted or "/boot/efi" in mounted:
+            holds = "system"
+        elif labels & set(LABELS.values()):
+            holds = "nero"
+        elif len(parts) > 1 or disk["fstype"] or disk["pttype"]:
+            holds = "other"
+        else:
+            holds = "nothing"
+        found.append({
+            "id": disk_id(disk["path"]),
+            "path": disk["path"],
+            "name": (disk["model"] or "").strip() or None,
+            "size": disk["size"],
+            "connection": disk["tran"],
+            "removable": disk["rm"],
+            "read_only": disk["ro"],
+            "holds": holds,
+            "labels": sorted(labels),
+            "in_use": bool(mounted) or any(p["type"] not in ("disk", "part") for p in parts),
+            "partuuids": [p["partuuid"] for p in parts if p["partuuid"]],
+        })
+    return found
+
+
+def choose(wanted, found):
+    for disk in found:
+        if disk["id"] is not None and disk["id"] == wanted:
+            return disk
+    raise Refused("no_such_disk", wanted)
+
+
+def check_disk(disk, may_erase):
+    if disk["holds"] == "system":
+        raise Refused("system_disk", disk["id"])
+    if disk["read_only"]:
+        raise Refused("read_only_disk", disk["id"])
+    if disk["in_use"]:
+        raise Refused("disk_in_use", disk["id"])
+    if disk["size"] < SMALLEST:
+        raise Refused("disk_too_small", disk["id"])
+    # Files or copies of a Nero are never erased here, whatever was asked: they may be the only ones left.
+    if disk["holds"] == "nero":
+        raise Refused("disk_of_a_nero", disk["id"])
+    if disk["holds"] != "nothing" and disk["id"] not in may_erase:
+        raise Refused("disk_not_empty", disk["id"])
+
+
+def prepare(purpose, part, disk_path):
+    """Makes the one partition. The disk was checked; O_EXCL makes the kernel refuse one that got in use since."""
+    try:
+        held = os.open(disk_path, os.O_RDWR | os.O_EXCL)
+    except OSError as error:
+        raise Refused("disk_in_use", f"{disk_path}: {error.strerror}") from error
+    os.close(held)
+    # Old signatures inside the new partition would confuse the next look at the disk.
+    run("wipefs", "--all", "--force", *[p for p in partitions(disk_path)], disk_path)
+    run("sfdisk", "--quiet", "--wipe", "always", "--wipe-partitions", "always", disk_path,
+        stdin=f'label: gpt\nuuid={part}, type=L, name="{LABELS[purpose]}"\n')
+    device = wait_for(part)
+    run("mkfs.ext4", "-q", "-F", "-L", LABELS[purpose], device)
+    run("udevadm", "trigger", "--settle", device)
+
+
+def partitions(disk_path):
+    tree = json.loads(run("lsblk", "--json", "--output", "PATH,TYPE", disk_path))["blockdevices"][0]
+    return [p["path"] for p in flat(tree) if p["type"] == "part"]
+
+
+def wait_for(part):
+    link = Path("/dev/disk/by-partuuid") / part
+    for _ in range(100):
+        run("udevadm", "settle")
+        if link.exists():
+            return str(link)
+        time.sleep(0.1)
+    raise Refused("disk_did_not_answer", part)
+
+
+# Setting up
+
+
+def home_networks():
+    """The network of the way out. Nothing else is let in."""
+    routes = json.loads(run("ip", "-json", "-4", "route", "show", "default") or "[]")
+    if not routes:
+        raise Refused("no_network")
+    links = json.loads(run("ip", "-json", "-4", "address", "show", "dev", routes[0]["dev"]))
+    for address in (a for link in links for a in link["addr_info"]):
+        net = ipaddress.ip_interface(f"{address['local']}/{address['prefixlen']}").network
+        if any(net.subnet_of(p) for p in PRIVATE):
+            # nero.local can lead to the address that IPv6 gives itself within the same network.
+            return [str(net), "fe80::/10"]
+    raise Refused("not_a_home_network", ", ".join(a["local"] for link in links for a in link["addr_info"]))
+
+
+def mount_disks(state):
+    kept = [line for line in FSTAB.read_text().splitlines() if not line.endswith("# nero-box")]
+    # nofail: without the disk the machine still starts and can say what is wrong. The services that need it do not.
+    # Two minutes: a slow machine or a disk that has to spin up needs more than 30 seconds, and a disk that comes
+    # too late stays out until the next start.
+    options = "nofail,nodev,nosuid,noexec,errors=remount-ro,x-systemd.device-timeout=2min"
+    for purpose, place in (("files", FILES_AT), ("copies", COPIES_AT)):
+        if state.get(purpose):
+            kept.append(f"PARTUUID={state[purpose]['part']} {place} ext4 {options} 0 2 # nero-box")
+    write(FSTAB, "\n".join(kept) + "\n")
+    run("systemctl", "daemon-reload")
+    for purpose, place in (("files", FILES_AT), ("copies", COPIES_AT)):
+        if state.get(purpose) and not os.path.ismount(place):
+            if not os.path.isdir(place):
+                os.mkdir(place, 0o000)
+            run("systemctl", "start", run("systemd-escape", "--path", "--suffix=mount", place).strip())
+
+
+def configure_files():
+    said = run("nerofs-smb-bridge", "install", *[a for net in home_networks() for a in ("--allow", net)])
+    # The bridge says which lines it needs, with the numbers of this machine.
+    lines = re.search(r"^\[\[zone\]\]$.*?(?=^Then: )", said, re.MULTILINE | re.DOTALL)
+    if not lines:
+        raise Refused("unexpected_answer", "nerofs-smb-bridge install")
+    head = 'config_version = 2\n\n[log]\nlevel = "info"\nformat = "text"\n\n[admin]\nsocket = "/run/nerofs/admin.sock"\n\n'
+    write(CONFIG, f"# Written by nero-box.\n{head}{lines[0]}")
+    run("systemctl", "enable", "nerofs.service")
+    run("systemctl", "restart", "nerofs.service")
+    run("nerofs-smb-bridge", "start")
+
+
+def configure_copies():
+    os.chmod(COPIES_AT, 0o711)
+    for name, mode in (("backups", 0o700), ("drill", 0o711)):
+        os.makedirs(f"{COPIES_AT}/{name}", exist_ok=True)
+        os.chmod(f"{COPIES_AT}/{name}", mode)
+    write(BACKUP_ENV, "# Written by nero-box.\n"
+          f"NEROFS_BACKUP_DIR={COPIES_AT}/backups\nNEROFS_BACKUP_WORKDIR={COPIES_AT}/drill\nNEROFS_BACKUP_MAX_AGE_HOURS=26\n")
+    # The first copy now, opened again as a test: whoever leaves the guide has one that is known to work.
+    run("systemctl", "start", "nerofs-backup.service")
+    run("systemctl", "enable", "--now", "nerofs-backup.timer", "nerofs-backup-check.timer")
+
+
+def cmd_setup(args):
+    state = load_state()
+    if state["ready"]:
+        raise Refused("already_set_up")
+    if args.files == args.copies:
+        raise Refused("same_disk", args.files)
+    home_networks()  # before anything is erased
+    found = disks()
+    wanted = {"files": args.files, "copies": args.copies}
+    # Look at both disks before touching either.
+    todo = []
+    for purpose, wish in wanted.items():
+        if wish is None:
+            state.pop(purpose, None)
+            continue
+        disk = choose(wish, found)
+        begun = state.get(purpose)
+        if begun and begun["disk"] == wish and begun["part"] in disk["partuuids"]:
+            # An earlier try got as far as this disk. Its partition is ours; it is formatted unless that was finished.
+            if LABELS[purpose] not in disk["labels"]:
+                todo.append((purpose, disk))
+            continue
+        check_disk(disk, args.erase)
+        state[purpose] = {"disk": wish, "part": str(uuid.uuid4())}
+        todo.append((purpose, disk))
+    save_state(state)
+    for purpose, disk in todo:
+        prepare(purpose, state[purpose]["part"], disk["path"])
+    mount_disks(state)
+    configure_files()
+    if args.copies:
+        configure_copies()
+    state["ready"] = True
+    save_state(state)
+    return {"address": "smb://nero.local/NeroFS", "copies": bool(args.copies)}
+
+
+# Every day
+
+
+def active(unit):
+    return subprocess.run(["systemctl", "--quiet", "is-active", unit]).returncode == 0
+
+
+def cmd_check(_):
+    state = load_state()
+    if not state["ready"]:
+        return {"ready": False}
+    answer = {"ready": True, "problems": []}
+    for purpose, place in (("files", FILES_AT), ("copies", COPIES_AT)):
+        if state.get(purpose) and not os.path.ismount(place):
+            answer["problems"].append(f"{purpose}_disk_missing")
+    if not active("nerofs.service"):
+        answer["problems"].append("files_stopped")
+    elif subprocess.run(["nerofs", "status"], capture_output=True).returncode != 0:
+        answer["problems"].append("files_need_attention")
+    if not active("nerosmb.service"):
+        answer["problems"].append("sharing_stopped")
+    if not state.get("copies"):
+        answer["problems"].append("no_copies")
+    elif subprocess.run(["nerofs-backup", "status", "--in", f"{COPIES_AT}/backups"], capture_output=True).returncode != 0:
+        answer["problems"].append("copies_old")
+    return answer
+
+
+def cmd_add_device(args):
+    if not load_state()["ready"]:
+        raise Refused("not_set_up")
+    said = dict(line.split(":", 1) for line in run("nerofs-smb-bridge", "add-user", args.name).splitlines() if ":" in line)
+    return {"name": args.name, "password": said["Password"].strip(), "address": "smb://nero.local/NeroFS"}
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="nero-box", description="Sets up the ready-made system.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("disks").set_defaults(do=lambda _: {"disks": disks()})
+    setup = commands.add_parser("setup")
+    setup.add_argument("--files", required=True, metavar="DISK")
+    copies = setup.add_mutually_exclusive_group(required=True)
+    copies.add_argument("--copies", metavar="DISK")
+    copies.add_argument("--no-copies", action="store_true")
+    setup.add_argument("--erase", action="append", default=[], metavar="DISK")
+    setup.set_defaults(do=cmd_setup)
+    device = commands.add_parser("add-device")
+    device.add_argument("name")
+    device.set_defaults(do=cmd_add_device)
+    commands.add_parser("check").set_defaults(do=cmd_check)
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.exit(1, "run it as root\n")
+    # One at a time, also when a page is opened twice.
+    lock = open("/run/nero-box.lock", "w", encoding="utf-8")
+    try:
+        if args.command in ("setup", "add-device"):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Refused("busy") from None
+        print(json.dumps(args.do(args)))
+    except Refused as refused:
+        print(json.dumps({"problem": refused.code, "detail": refused.detail}))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

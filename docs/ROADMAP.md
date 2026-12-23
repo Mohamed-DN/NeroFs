@@ -3,6 +3,7 @@
 > Status: **Accepted** (owner review 2026-11-29/30). Phases follow spec §20. Durations are not
 > estimated until team size is known; each phase ends on its exit criteria, not on a date.
 > Order of the next features, proposed in December 2026: `plan/ROADMAP-REVIEW-2026-12.md`.
+> Easy installation for everybody (Linux, Proxmox, VMware, Windows, Mac), after the useful functions and security: `plan/EASY-INSTALL.md`.
 > How the work flows, step by step, with review and integrity gates: `EXECUTION_PLAN.md`.
 
 ```mermaid

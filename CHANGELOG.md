@@ -538,3 +538,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   engine that stopped at a read error makes the dataset read-only at once, and no longer only at the next write.
 - 2026-12-23 — Alerts in `nerofs status` (`nerofs-server`, `nerofs-api`): each dataset shows what needs its owner, since when and
   what to do. The exit status is 4 also when an urgent alert is open.
+- 2026-12-23 — Ready-made system, first piece, **Experimental** and not published (`packaging/box`, `docs/BOX.md`): a disk image with NeroFS and the SMB
+  bridge that starts with Secure Boot on, and `nero-box`, which checks and prepares the disks and sets everything up. The plan for all
+  platforms is `plan/EASY-INSTALL.md`.
