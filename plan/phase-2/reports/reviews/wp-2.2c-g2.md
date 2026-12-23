@@ -101,6 +101,7 @@ Lab, 2026-12-23, on the tree of the merge `b7e6c67`, as its operator reported it
 - At first 20 server tests and the first runs with both services failed, because the keys lay in directories that the group
   could write to or that another user owned; the server refuses those on purpose. They passed after the permissions were
   corrected. The tests now set the permissions of their directories themselves.
+  (A later run in a cloud container with umask 0002 found 21 such tests.)
 
 ## Open
 
