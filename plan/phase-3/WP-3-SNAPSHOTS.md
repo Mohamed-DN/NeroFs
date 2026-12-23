@@ -1,7 +1,7 @@
 # Scheduled snapshots in the server
 
-> Status: **Proposed** (2026-12-23). The part in the library (`Vfs::run_snapshot_schedule`) is on `main` since PR 41; nothing else here is
-> built. Code starts after this plan is accepted; steps 2 to 5 also wait for the encryption branch, which brings object mode and
+> Status: **Accepted** (2026-12-23); the numbers in §2 are provisional until the owner has seen them. The part in the library (`Vfs::run_snapshot_schedule`) is on `main` since PR 41; step 1 comes
+> with this plan. Steps 2 to 5 also wait for the encryption branch, which brings object mode and
 > `maintenance.rs`. Builds on `WP-2.5c.md`, ADR-0016 and `WP-2.5d.md` §5.3. The codes and the command follow `ALERTS.md` and `WP-3A.2.md`.
 
 ## 1. What an owner should experience
@@ -16,7 +16,7 @@ What it is not: a **backup**. Snapshots are on the same disk, in the same metada
 root on the server. They also need object mode, which is Experimental: a `native` dataset, today's default, gets none, and every page
 that mentions snapshots must say so.
 
-## 2. The safe default (for the owner to confirm)
+## 2. The safe default (provisional)
 
 | | Proposal | Why |
 |---|---|---|
@@ -52,7 +52,13 @@ To add:
 - **R2, announced.** At the start, and in `nerofs snapshot list`, the server says how many existing snapshots the present numbers do not need.
 - **R3, not after a restored backup.** While `gc_interval_secs = 0`, the schedule takes snapshots but removes none. That setting is what the
   guide asks for after a restore, and it means "delete nothing yet".
+  A backup carries its snapshots with it. When expiry is allowed again, it goes by order and slowly, so an old backup does not lose its
+  history because of its age. After going back to a snapshot on the same dataset, the automatic ones, newer ones included, stay and count.
 - **R4, removing the block removes nothing.** The snapshots stay until a person deletes them, and the listing says that they no longer expire.
+
+- **R5, a wrong clock.** Also at most two are *taken* in an hour of the same clock. One jump, forward or back, costs one place. A clock that
+  keeps running wild costs at most two snapshots an hour, so the present history lasts at least a day and not minutes. A `keep_until` that a
+  wrong clock makes look past is removed no faster.
 
 ## 4. When there is little room
 
@@ -124,7 +130,7 @@ Each is one small pull request with its own review.
 
 | Step | What | Needs |
 |---|---|---|
-| 1 | Library: R1 (two an hour), R3 as an argument, and "how many would go" without changing anything | Nothing |
+| 1 | Library: R1 and R5 (two an hour), R3 as an argument, and "how many would go" without changing anything | Nothing |
 | 2 | Configuration, task, log and metrics; off without the block | Encryption branch on `main` |
 | 3 | Alert `snapshots-stopped` and the extra sentence of the disk alerts | 2 |
 | 4 | `nerofs snapshot list, create, delete` | 2, with the commands thread |

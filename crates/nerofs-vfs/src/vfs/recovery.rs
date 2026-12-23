@@ -1477,7 +1477,7 @@ where
             appending: DiskWork::default(),
             read_errors: AtomicU64::new(0),
             no_good_read: AtomicBool::new(true),
-            schedule_lock: Mutex::new(()),
+            schedule_lock: Mutex::default(),
             failures: Failures::default(),
             applier: Mutex::new(ApplierState {
                 applied: last,
@@ -1667,7 +1667,7 @@ where
             appending: DiskWork::default(),
             read_errors: AtomicU64::new(0),
             no_good_read: AtomicBool::new(true),
-            schedule_lock: Mutex::new(()),
+            schedule_lock: Mutex::default(),
             failures,
             applier: Mutex::new(ApplierState {
                 applied: start.applied,

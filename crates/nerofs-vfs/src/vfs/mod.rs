@@ -104,7 +104,7 @@ pub use nerofs_metadata::snapshot::{
 pub use profile::{CasefoldCollision, ProfilePreflightReport};
 pub use quota::{QuotaMismatch, QuotaStatus};
 pub use restore::{RestoreError, RestoreOptions, RestoreReport};
-pub use schedule::{MAX_SCHEDULED_SNAPSHOTS, ScheduleReport, SnapshotSchedule};
+pub use schedule::{Expiry, MAX_SCHEDULED_SNAPSHOTS, ScheduleReport, SnapshotSchedule};
 pub use snapshot::{MAX_LIVE_SNAPSHOTS, SnapshotSpaceReport, SnapshotVerifyReport, SnapshotView};
 
 use crate::crypto::DatasetCrypto;
@@ -601,7 +601,7 @@ struct Inner<E, D: JournalDir, S> {
     read_errors: AtomicU64,
     no_good_read: AtomicBool,
     /// One run of a snapshot schedule at a time. Taken before every other lock.
-    schedule_lock: Mutex<()>,
+    schedule_lock: Mutex<schedule::Paces>,
     failures: Failures,
     applier: Mutex<ApplierState>,
     /// Serializes concurrent `Vfs::drain_remote` and `Vfs::run_gc` calls so `W` advances
