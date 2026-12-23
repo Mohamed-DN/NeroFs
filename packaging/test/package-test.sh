@@ -347,6 +347,43 @@ sed 's/^name = "main"$/&\nfuture_setting = true/' /etc/nerofs/nerofs.toml > "$wo
 refused "future_setting" nerofs-backup create --to "$work/backups" --config "$work/future.toml"
 ok "a dataset with unknown settings is refused instead of half saved"
 
+step "one damaged dataset of two"
+cat >> /etc/nerofs/nerofs.toml <<TOML
+
+[[dataset]]
+name = "extra"
+journal_dir = "/var/lib/nerofs/journal/extra"
+metadata_dir = "/var/lib/nerofs/metadata/extra"
+data_dir = "/var/lib/nerofs/data/extra"
+TOML
+systemctl restart nerofs
+wait_ready
+mkdir "$work/two"
+nerofs-backup create --to "$work/two" --service nerofs --drill --workdir "$work"
+both="$(find "$work/two" -mindepth 1 -maxdepth 1)"
+systemctl stop nerofs
+mv /var/lib/nerofs/metadata/extra "$work/extra-metadata"
+start_service
+wait_ready
+[[ "$(curl -sS http://127.0.0.1:9464/readyz)" == *": not open" ]] || die "readyz does not say it"
+journalctl -u nerofs --no-pager -o cat | grep 'dataset not opened' | grep -q extra || die "the log does not say it"
+same_tree first
+ok "the other dataset is served, and the damaged one is reported"
+refused 'dataset "extra" was not backed up' \
+    nerofs-backup create --to "$work/two" --service nerofs --drill --workdir "$work"
+wait_ready
+partial="$(find "$work/two" -mindepth 1 -maxdepth 1 -newer "$both/manifest.json" ! -path "$both")"
+[[ -s "$partial/main.data.tar" && -e "$partial/drill-passed.json" ]] || die "the other dataset was not saved"
+refused "does not hold extra" nerofs-backup status --in "$work/two"
+ok "a backup saves the other dataset and says which one is missing"
+for part in journal metadata data; do mv "/var/lib/nerofs/$part/extra" "$work/extra-$part.damaged"; done
+nerofs-backup restore --from "$both" --dataset extra
+systemctl restart nerofs
+wait_ready
+curl -fsS http://127.0.0.1:9464/readyz || die "not ready after the repair"
+same_tree first
+ok "one dataset is restored while the other stays in service"
+
 step "upgrade"
 old_pid="$(systemctl show --property=MainPID --value nerofs)"
 apt-get install -y "$newer"

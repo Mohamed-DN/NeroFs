@@ -6,7 +6,7 @@
 //! the RPC services, adapt them to the handler seam, publish the listener ports to rpcbind and
 //! close everything on shutdown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ use nerofs_security::Identity;
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
 use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHandler};
-use crate::datasets::{OpenDataset, check_datasets};
+use crate::datasets::{FailedDataset, OpenDataset, open_each};
 use crate::hardening::dirty_files_per_dataset;
 use crate::metrics::HealthSource;
 
@@ -104,6 +104,7 @@ impl ProtocolHandler for NfsHandler {
 /// Everything MB-2 puts behind the `nfs` and `rpcbind` protocols.
 pub struct NfsStack {
     datasets: Vec<OpenDataset>,
+    failed: Vec<FailedDataset>,
     nfs: Arc<NfsHandler>,
     rpcbind: Arc<NfsHandler>,
     ports: Arc<PortTable>,
@@ -115,39 +116,36 @@ impl std::fmt::Debug for NfsStack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NfsStack")
             .field("datasets", &self.datasets)
+            .field("failed", &self.failed)
             .finish_non_exhaustive()
     }
 }
 
 impl NfsStack {
-    /// Opens every `[[dataset]]` (journal recovery runs here) and builds the services. When
-    /// anything fails, the datasets already opened are closed again.
+    /// Opens every `[[dataset]]` (journal recovery runs here) and builds the services.
+    ///
+    /// A dataset that does not open does not stop the others: it is logged as an error and listed
+    /// by [`NfsStack::failed`], its exports refuse a mount, and clients that still have one mounted
+    /// are told to try again later. It stays closed until the next start.
     ///
     /// # Errors
     ///
-    /// A dataset that does not open, a handle-key file that is refused, or an export naming a
-    /// dataset that is not open.
+    /// No dataset opens, two datasets share a directory, or an export names a dataset that is not
+    /// configured. The datasets already opened are closed again.
     pub fn open(config: &Config) -> Result<Self> {
         let backend: Arc<dyn IoBackend> =
             Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
-        // The directories exist after this, so the checks that `check` makes on resolved paths (two
-        // names for one directory) hold for `serve` too.
-        for cfg in &config.datasets {
-            OpenDataset::create_dirs(cfg)?;
-        }
-        check_datasets(config)?;
         let max_dirty_files = dirty_files_per_dataset(config);
-        let mut datasets: Vec<OpenDataset> = Vec::new();
-        for cfg in &config.datasets {
-            match OpenDataset::open(cfg, &backend, max_dirty_files) {
-                Ok(d) => datasets.push(d),
-                Err(e) => {
-                    close_all(datasets);
-                    return Err(e);
-                }
-            }
+        let (datasets, mut failed) = open_each(config, |cfg| {
+            OpenDataset::open(cfg, &backend, max_dirty_files)
+        })?;
+        for f in &failed {
+            tracing::error!(dataset = %f.name, error = %f.error, "dataset not opened; it is not served");
         }
-        match Self::build(config, datasets) {
+        if datasets.is_empty() && !failed.is_empty() {
+            return Err(failed.remove(0).error);
+        }
+        match Self::build(config, datasets, failed) {
             Ok(stack) => Ok(stack),
             Err((e, datasets)) => {
                 close_all(datasets);
@@ -159,6 +157,7 @@ impl NfsStack {
     fn build(
         config: &Config,
         datasets: Vec<OpenDataset>,
+        failed: Vec<FailedDataset>,
     ) -> std::result::Result<Self, (Error, Vec<OpenDataset>)> {
         let mut by_name: HashMap<String, Arc<dyn Dataset>> = HashMap::new();
         let mut handles = HandleRegistry::new();
@@ -166,10 +165,21 @@ impl NfsStack {
             by_name.insert(d.name().to_owned(), d.dataset());
             handles.insert(d.id(), d.keys());
         }
-        let exports = match ExportTable::from_config(&config.exports, &by_name, Arc::new(handles)) {
-            Ok(t) => Arc::new(t),
-            Err(e) => return Err((e, datasets)),
-        };
+        for f in &failed {
+            // A copy that is open under the same id keeps its keys.
+            if let (Some(id), Some(keys)) = (f.id, &f.keys)
+                && !handles.contains(id)
+            {
+                handles.insert(id, Arc::clone(keys));
+            }
+        }
+        let not_open: HashSet<String> = failed.iter().map(|f| f.name.clone()).collect();
+        let exports =
+            match ExportTable::from_config(&config.exports, &by_name, &not_open, Arc::new(handles))
+            {
+                Ok(t) => Arc::new(t),
+                Err(e) => return Err((e, datasets)),
+            };
         let ports = Arc::new(PortTable::new());
         // One gate for the process: MOUNT and NFS share the 64 permits (R-MB2-10), and each
         // connection takes its share of them (R-MB2-26 L-5).
@@ -199,6 +209,7 @@ impl NfsStack {
             .collect();
         Ok(Self {
             datasets,
+            failed,
             nfs: Arc::new(NfsHandler::new(nfs_service).with_options(options.clone())),
             rpcbind: Arc::new(NfsHandler::new(rpcbind_service).with_options(options)),
             ports,
@@ -242,6 +253,12 @@ impl NfsStack {
     #[must_use]
     pub fn health_sources(&self) -> Vec<Arc<dyn HealthSource>> {
         self.datasets.iter().map(OpenDataset::health).collect()
+    }
+
+    /// The configured datasets that did not open.
+    #[must_use]
+    pub fn failed(&self) -> &[FailedDataset] {
+        &self.failed
     }
 
     /// An opened dataset by name.

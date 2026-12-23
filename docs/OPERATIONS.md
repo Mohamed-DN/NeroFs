@@ -168,7 +168,7 @@ it stops trying, and `systemctl reset-failed nerofs` lets you start again.
 List the disks in `/etc/fstab`, mounted at `/var/lib/nerofs/journal`, `/var/lib/nerofs/metadata` and `/var/lib/nerofs/data`
 (ext4 or XFS), and keep the datasets one level below, as in section 4. The service waits for mounts
 that are in `/etc/fstab` and does not start without them. **It cannot know about a disk you mount by
-hand.** If only the data disk is missing, the server refuses to start, because the file `.nerofs-dataset`
+hand.** If only the data disk is missing, the server does not open the dataset, because the file `.nerofs-dataset`
 that marks a data directory as its own is not there. If all three directories are on missing disks it
 notices nothing and creates new, empty datasets on the directories below. If a disk is missing, mount
 it before you start anything. The mounted directories must let `nerofs` in:
@@ -237,22 +237,48 @@ zones = ["admin"]
 ```
 
 `curl http://127.0.0.1:9464/readyz` answers `200` while every dataset accepts writes, and `503` with the
-reason when one has become read-only. Watch that, and that it answers at all. It has no login:
+reason when one has become read-only or did not open at the start. Watch that, and that it answers at all. It has no login:
 [what it shows and what it cannot see](CONFIGURATION.md).
 
-### 5.6 When the server refuses to start
+### 5.6 When a dataset does not open or the server refuses to start
 
-The server stops rather than guess when a dataset is damaged, incomplete or on the wrong disk.
-`journalctl -u nerofs -n 20` shows the reason. Then:
+The server does not guess when a dataset is damaged, incomplete or on the wrong disk: it leaves that
+dataset closed and serves the others. **The service then looks healthy to systemd**, so watch `/readyz`
+(section 5.5) or the log: `journalctl -u nerofs | grep 'dataset not opened'` shows which one and why. With
+no dataset left to serve, the server does not start. Datasets are opened one after the other, before anything is
+served, so a disk that hangs without an error still holds up all of them.
 
-1. Stop the service, or systemd keeps trying again: `sudo systemctl stop nerofs`.
+While a dataset is closed, its exports cannot be mounted. Clients that had one mounted wait, as they do while the
+server is down, and keep what they have not written yet. They carry on by themselves once the dataset is
+repaired and the server restarted; after a restore they must mount again (section 7). The server does not try
+again by itself.
+
+Backups go on for the other datasets. One whose directories cannot be read is left out, and one that can be
+read is copied as it is, damage included, so the drill fails. Either way the backup command and
+`nerofs-backup status` report a failure until the repair. **Keep the older backups**, which hold the dataset intact.
+
+To repair it:
+
+1. If no dataset opened, stop the service, or systemd keeps trying again: `sudo systemctl stop nerofs`. Otherwise
+   the others stay in service until step 5.
 2. **Do not delete or move single files** in the journal, metadata or data directories. They belong together (the only
    exception is `nfs-handle-keys`, section 7).
 3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
-   not, mount it and start the service.
+   not, mount it and go on with step 5.
 4. If the disks are fine, move the journal, metadata and data directories of the dataset away **together** and
    restore a backup (section 7). Keep the old ones until you have what you need: files in the data directory
    may still be whole, although their names are lost.
+   Use these commands and not those of section 7, which put **every** dataset back to the date of the backup. For a dataset
+   `photos` with the directories of section 4:
+
+   ```sh
+   # A directory that is missing altogether gives an error here that does not matter.
+   for part in journal metadata data; do
+       sudo mv /var/lib/nerofs/$part/photos /var/lib/nerofs/$part/photos.damaged
+   done
+   sudo nerofs-backup restore --from /mnt/backup/nerofs-20260101T020000Z --dataset photos
+   ```
+5. `sudo systemctl restart nerofs`. This interrupts the other datasets for a moment; their clients wait and carry on.
 
 "No new dataset was created", "incomplete", "cannot be rebuilt" and "older than it" mean that the data directory holds files that
 the metadata and the journal do not know: one of the three was lost, cut short, or comes from another date.
@@ -277,6 +303,9 @@ It stops the service, copies every configured dataset and the configuration file
 directory such as `/mnt/backup/nerofs-20260101T020000Z`, and starts the service again, also when
 the copy fails or your session is cut off. **The share is unavailable during the copy**, so its length is how long it takes to
 read all your data once. There is no backup without a stop yet.
+
+A dataset that cannot be read, for example because its disk is missing, is left out: the others are saved, the
+command says which one is missing and fails.
 
 Without `--service` the tool never stops anything: it refuses a dataset that a server has open.
 

@@ -5,7 +5,7 @@
 //! Exports, the dataset seam, the zone-aware port table and the mount list (WP-MB2: R-MB2-2,
 //! R-MB2-14, R-MB2-15, R-MB2-16).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -323,12 +323,31 @@ pub enum HandleRejection {
     /// A genuine handle of a visible export that does not serve the caller's source port:
     /// `NFS3ERR_PERM`.
     Port,
+    /// The handle is for a dataset that is not open, or names an unknown one while a configured
+    /// dataset is not open and its identity could not be read: `NFS3ERR_JUKEBOX`. The client keeps
+    /// the handle and its unwritten data and tries again, as it does while the server is down.
+    NotOpen {
+        /// Whether the MAC verified, so that only this server can have issued the handle.
+        genuine: bool,
+    },
+}
+
+/// An export whose dataset did not open.
+#[derive(Debug)]
+struct ClosedExport {
+    name: String,
+    id: u32,
+    zones: Vec<String>,
 }
 
 /// Every export of the server and the handle keys of their datasets.
 #[derive(Debug)]
 pub struct ExportTable {
     exports: Vec<Export>,
+    /// Exports of the datasets that did not open.
+    not_open: Vec<ClosedExport>,
+    /// Whether a configured dataset did not open (it may have no export).
+    dataset_missing: bool,
     handles: Arc<HandleRegistry>,
     stale_log: LogLimiter,
 }
@@ -342,37 +361,41 @@ impl ExportTable {
     /// one of them).
     pub fn new(mut exports: Vec<Export>, handles: Arc<HandleRegistry>) -> Result<Self> {
         exports.sort_by(|a, b| a.name.cmp(&b.name));
-        for (i, a) in exports.iter().enumerate() {
-            if let Some(b) = exports.iter().skip(i + 1).find(|b| b.id == a.id) {
-                return Err(Error::new(
-                    ErrorKind::InvalidConfig,
-                    format!(
-                        "exports \"{}\" and \"{}\" have the same handle id ({:08x}); rename one of them",
-                        a.name, b.name, a.id
-                    ),
-                ));
-            }
-        }
+        refuse_equal_ids(exports.iter().map(|e| e.name.as_str()))?;
         Ok(Self {
             exports,
+            not_open: Vec::new(),
+            dataset_missing: false,
             handles,
             stale_log: LogLimiter::new(),
         })
     }
 
     /// Builds the table from the configuration; `datasets` maps dataset names to their
-    /// [`Dataset`].
+    /// [`Dataset`], and `not_open` names the configured datasets that did not open. The exports of
+    /// those stay listed, but cannot be mounted.
     ///
     /// # Errors
     ///
-    /// `InvalidConfig` when an export names a dataset that was not opened.
+    /// `InvalidConfig` when an export names a dataset in neither, or two exports have the same id.
     pub fn from_config(
         configs: &[ExportConfig],
         datasets: &HashMap<String, Arc<dyn Dataset>>,
+        not_open: &HashSet<String>,
         handles: Arc<HandleRegistry>,
     ) -> Result<Self> {
+        refuse_equal_ids(configs.iter().map(|c| c.name.as_str()))?;
         let mut exports = Vec::with_capacity(configs.len());
+        let mut closed = Vec::new();
         for c in configs {
+            if not_open.contains(&c.dataset) {
+                closed.push(ClosedExport {
+                    name: c.name.clone(),
+                    id: export_id(&c.name),
+                    zones: c.zones.clone(),
+                });
+                continue;
+            }
             let dataset = datasets.get(&c.dataset).ok_or_else(|| {
                 Error::new(
                     ErrorKind::InvalidConfig,
@@ -400,7 +423,10 @@ impl ExportTable {
             );
             exports.push(export.with_reserved_port(c.require_reserved_port));
         }
-        Self::new(exports, handles)
+        let mut table = Self::new(exports, handles)?;
+        table.not_open = closed;
+        table.dataset_missing = !not_open.is_empty();
+        Ok(table)
     }
 
     /// The exports `zone` may see, sorted by name. This is the only way MOUNT lists or resolves
@@ -417,10 +443,34 @@ impl ExportTable {
         self.visible(zone).find(|e| e.name == name)
     }
 
+    /// The names of all exports `zone` may see, sorted, with those whose dataset is not open.
+    #[must_use]
+    pub fn visible_names<'a>(&'a self, zone: &'a str) -> Vec<&'a str> {
+        let mut names: Vec<&str> = self
+            .visible(zone)
+            .map(|e| e.name.as_str())
+            .chain(self.closed(zone).map(|e| e.name.as_str()))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    fn closed<'a>(&'a self, zone: &'a str) -> impl Iterator<Item = &'a ClosedExport> + 'a {
+        self.not_open
+            .iter()
+            .filter(move |e| e.zones.iter().any(|z| z == zone))
+    }
+
+    /// Whether `zone` may see an export `name` whose dataset is not open.
+    #[must_use]
+    pub fn is_not_open(&self, zone: &str, name: &str) -> bool {
+        self.closed(zone).any(|e| e.name == name)
+    }
+
     /// Whether an export of that name exists at all (for the audit reason only).
     #[must_use]
     pub fn exists(&self, name: &str) -> bool {
-        self.exports.iter().any(|e| e.name == name)
+        self.exports.iter().any(|e| e.name == name) || self.not_open.iter().any(|e| e.name == name)
     }
 
     /// The handle keys of every dataset.
@@ -455,14 +505,14 @@ impl ExportTable {
     ///
     /// # Errors
     ///
-    /// [`HandleRejection::Bad`] (`BADHANDLE`), [`HandleRejection::Stale`] (`STALE`) or
-    /// [`HandleRejection::Port`] (`PERM`).
+    /// [`HandleRejection::Bad`] (`BADHANDLE`), [`HandleRejection::Stale`] (`STALE`),
+    /// [`HandleRejection::Port`] (`PERM`) or
+    /// [`HandleRejection::NotOpen`] (`JUKEBOX`).
     pub fn decode_handle(
         &self,
         ctx: &ConnContext,
         bytes: &[u8],
     ) -> std::result::Result<(FileHandle, &Export), HandleRejection> {
-        let handle = self.handles.decode(bytes).map_err(HandleRejection::Bad)?;
         let refuse = |reason: &'static str, answer: HandleRejection| {
             if let Some(suppressed_before) = self.stale_log.allow() {
                 tracing::warn!(
@@ -479,6 +529,20 @@ impl ExportTable {
             }
             answer
         };
+        let handle = match self.handles.decode(bytes) {
+            Ok(handle) => handle,
+            // The id and the keys of a dataset that is not open may be unreadable too, so the MAC
+            // cannot be checked. The answer says nothing about the handle.
+            Err(HandleError::UnknownDataset) if self.dataset_missing => {
+                let answer = HandleRejection::NotOpen { genuine: false };
+                return Err(refuse("dataset_not_open", answer));
+            }
+            Err(e) => return Err(HandleRejection::Bad(e)),
+        };
+        if self.closed(&ctx.zone).any(|e| e.id == handle.export) {
+            let answer = HandleRejection::NotOpen { genuine: true };
+            return Err(refuse("dataset_not_open", answer));
+        }
         let stale = |reason| refuse(reason, HandleRejection::Stale(reason));
         let Some(export) = self.exports.iter().find(|e| e.id == handle.export) else {
             return Err(stale("export_unknown"));
@@ -494,6 +558,23 @@ impl ExportTable {
         }
         Ok((handle, export))
     }
+}
+
+/// Refuses two exports with the same handle id.
+fn refuse_equal_ids<'a>(names: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut seen: HashMap<u32, &str> = HashMap::new();
+    for name in names {
+        let id = export_id(name);
+        if let Some(other) = seen.insert(id, name) {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                format!(
+                    "exports \"{other}\" and \"{name}\" have the same handle id ({id:08x}); rename one of them"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// An NFS listener's port and the zones it serves, as rpcbind reports them.
