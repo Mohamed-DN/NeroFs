@@ -255,6 +255,10 @@ pub enum Event {
     SignedIn(Way),
     /// Sign-ins that failed one after the other.
     Failed(u32),
+    /// The password was right and the code wrong: a mistyped code, or somebody who knows the password.
+    WrongCode(u32),
+    /// Too many of those from the internet: the account is closed there until a sign-in at home.
+    ClosedOutside,
     /// Somebody was invited.
     Invited(String, Role),
     /// A role was changed.

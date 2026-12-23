@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -21,11 +23,11 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use jiff::Timestamp;
 use maud::Html;
 use rustls::ServerConfig;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::auth::{Denied, Door, Moment, Who, place};
+use crate::auth::{Came, Denied, Door, Moment, Who, place};
 use crate::config::Config;
 use crate::forms;
 use crate::model::{Role, View};
@@ -49,6 +51,20 @@ const LONGEST: Duration = Duration::from_secs(300);
 const MAX_HEAD: usize = 16 * 1024;
 /// Largest form.
 const MAX_FORM: usize = 8 * 1024;
+/// Requests through the public door at one time; the others wait. They have seats of their own, so nobody on
+/// the internet takes those of home.
+const MAX_PUBLIC: usize = 64;
+/// Those of one visitor, or of one /64.
+const MAX_VISITOR: usize = 16;
+/// The public name is asked for only over TLS, for a year from the last visit.
+const ONLY_TLS: HeaderValue = HeaderValue::from_static("max-age=31536000");
+/// Nobody keeps a page, and nobody on the way changes it.
+const PRIVATE: &str = "no-store, no-transform";
+/// In it Cloudflare writes who visits. A visitor cannot: it is replaced on the way.
+const VISITOR: HeaderName = HeaderName::from_static("cf-connecting-ip");
+/// In it Cloudflare Access says who passed its sign-in. `cloudflared` checks it. Here it only has to be there: that
+/// proves nothing, but without it the gate was forgotten, and then nobody gets in instead of everybody.
+const GATE: HeaderName = HeaderName::from_static("cf-access-jwt-assertion");
 /// Fields of a form.
 const MAX_FIELDS: usize = 16;
 /// The browser sends a cookie with this prefix only over TLS, and only to the name that set it.
@@ -66,6 +82,17 @@ pub struct Site {
     config: Config,
     door: Arc<Door>,
     source: Source,
+    /// The requests of each visitor from the internet.
+    visitors: Counts,
+}
+
+/// Through which door a request comes.
+#[derive(Debug, Clone, Copy)]
+pub enum Arrival {
+    /// The port at home and in NeroNet, from this address.
+    Home(IpAddr),
+    /// The socket of the tunnel. Who visits stands in a header.
+    Public,
 }
 
 /// One request, once its name is known to be ours.
@@ -115,20 +142,20 @@ fn page(status: StatusCode, html: Html) -> Reply {
     reply(
         status,
         "text/html; charset=utf-8",
-        "no-store",
+        PRIVATE,
         html.into_string(),
     )
 }
 
 fn plain(status: StatusCode, text: &'static str) -> Reply {
-    reply(status, "text/plain; charset=utf-8", "no-store", text)
+    reply(status, "text/plain; charset=utf-8", PRIVATE, text)
 }
 
 fn go(to: &'static str) -> Reply {
     let mut r = reply(
         StatusCode::SEE_OTHER,
         "text/plain; charset=utf-8",
-        "no-store",
+        PRIVATE,
         "",
     );
     r.headers_mut()
@@ -172,7 +199,7 @@ fn with_theme(mut r: Reply, t: Theme) -> Reply {
 }
 
 fn asset(path: &str) -> Option<Reply> {
-    const DAY: &str = "public, max-age=600";
+    const DAY: &str = "public, max-age=600, no-transform";
     let (kind, body): (_, &'static [u8]) = match path {
         "console.css" => (
             "text/css; charset=utf-8",
@@ -283,6 +310,7 @@ impl Visit {
                 return (StatusCode::TOO_MANY_REQUESTS, text);
             }
             Denied::Busy => (StatusCode::SERVICE_UNAVAILABLE, w.t("Troppi accessi insieme. Riprova tra poco.", "Too many sign-ins at once. Try again soon.")),
+            Denied::OnlyHome => (StatusCode::FORBIDDEN, w.t("Da internet questo accesso è chiuso: troppi codici sbagliati con la password giusta. Entra una volta da casa e si riapre. Se non eri tu, qualcuno conosce la tua password.", "From the internet this account is closed: too many wrong codes with the right password. Sign in once at home to open it again. If it was not you, somebody knows your password.")),
             Denied::NotAllowed => (StatusCode::FORBIDDEN, w.t("Solo un proprietario può farlo.", "Only an owner can do this.")),
             Denied::NoInvitation => (StatusCode::FORBIDDEN, w.t("Questo invito non vale: è già stato usato, è scaduto o il codice è sbagliato.", "This invitation does not work: it was used, it is too old, or the code is wrong.")),
             Denied::Password => (StatusCode::BAD_REQUEST, w.t("La password deve avere almeno 12 caratteri.", "The password needs at least 12 characters.")),
@@ -305,6 +333,35 @@ impl Visit {
                 w,
                 w.t("Non si può", "Not possible"),
                 &text,
+                Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+            ),
+        )
+    }
+
+    /// Before anything else, for somebody whose password is probably known.
+    fn known(&self) -> Reply {
+        let w = &self.words;
+        page(
+            StatusCode::OK,
+            forms::message(
+                w,
+                w.t("Qualcuno conosce la tua password?", "Does somebody know your password?"),
+                w.t("Da internet è stata scritta la tua password giusta con molti codici sbagliati. Se eri tu, non serve fare niente. Altrimenti cambiala: fatti invitare di nuovo da un proprietario con lo stesso nome, e scegline una nuova. Se sei l'unico proprietario, l'invito si fa con il comando sul server.", "Your right password was typed from the internet with many wrong codes. If it was you, there is nothing to do. Otherwise change it: let an owner invite you again under the same name, and choose a new one. If you are the only owner, the command on the server makes the invitation."),
+                Some(("/", w.t("Continua", "Continue"))),
+            ),
+        )
+    }
+
+    /// Who may come in is decided at home: whoever stole a session on the way cannot use it to stay, or to put
+    /// the others out.
+    fn only_home(&self) -> Reply {
+        let w = &self.words;
+        page(
+            StatusCode::FORBIDDEN,
+            forms::message(
+                w,
+                w.t("Solo da casa", "Only at home"),
+                w.t("Chi può entrare si decide da casa o con NeroNet, non da internet. Da qui puoi chiudere gli accessi aperti di una persona.", "Who may come in is decided at home or through NeroNet, not from the internet. From here you can end the sessions of a person."),
                 Some(("/", w.t("Torna all'inizio", "Back to the start"))),
             ),
         )
@@ -363,6 +420,7 @@ impl Site {
             config,
             door: Arc::new(door),
             source,
+            visitors: Counts::default(),
         }
     }
 
@@ -377,20 +435,76 @@ impl Site {
     }
 
     /// Answers one request.
-    pub async fn answer<B>(&self, from: IpAddr, request: Request<B>) -> Reply
+    pub async fn answer<B>(&self, arrival: Arrival, request: Request<B>) -> Reply
+    where
+        B: Body<Data = Bytes> + Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let mut r = self.answered(arrival, request).await;
+        if matches!(arrival, Arrival::Public) {
+            r.headers_mut()
+                .insert(header::STRICT_TRANSPORT_SECURITY, ONLY_TLS);
+        }
+        r
+    }
+
+    async fn answered<B>(&self, arrival: Arrival, request: Request<B>) -> Reply
     where
         B: Body<Data = Bytes> + Send,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let (head, body) = request.into_parts();
         // A page of a stranger whose name points here must not be able to talk to us.
-        let host =
-            single(&head.headers, &header::HOST).filter(|h| self.config.hosts.contains(&bare(h)));
+        let host = single(&head.headers, &header::HOST).filter(|h| match arrival {
+            Arrival::Home(_) => self.config.hosts.contains(&bare(h)),
+            Arrival::Public => {
+                let public = self.config.public.as_ref();
+                public.is_some_and(|p| h.eq_ignore_ascii_case(&p.host))
+            }
+        });
         let (Some(host), None) = (host, head.uri.authority()) else {
             return plain(
                 StatusCode::MISDIRECTED_REQUEST,
                 "This name is not in `hosts` of console.toml.\n",
             );
+        };
+        let from = match arrival {
+            // Behind a tunnel to this port everybody would have the address of the tunnel, and the brake would
+            // hold up all together.
+            Arrival::Home(_) if head.headers.contains_key(&VISITOR) => None,
+            Arrival::Home(ip) => Some(ip),
+            Arrival::Public => single(&head.headers, &VISITOR).and_then(|ip| ip.parse().ok()),
+        };
+        let Some(from) = from else {
+            tracing::warn!(
+                "refused: {VISITOR} is missing, or a tunnel leads to `listen` instead of [public]"
+            );
+            return plain(
+                StatusCode::FORBIDDEN,
+                "A tunnel must lead to the socket of [public] in console.toml and say who visits.\n",
+            );
+        };
+        let public = matches!(arrival, Arrival::Public);
+        if public && single(&head.headers, &GATE).is_none_or(str::is_empty) {
+            tracing::warn!(
+                "refused: {GATE} is missing: Cloudflare Access does not guard this name"
+            );
+            return plain(
+                StatusCode::FORBIDDEN,
+                "This name must be guarded by Cloudflare Access.\n",
+            );
+        }
+        // Until this request is answered.
+        let _seat = if public {
+            let Some(seat) = Seat::take(&self.visitors, from, [MAX_VISITOR; 2]) else {
+                return plain(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many requests at once.\n",
+                );
+            };
+            Some(seat)
+        } else {
+            None
         };
         let visit = Visit {
             words: Words {
@@ -401,6 +515,7 @@ impl Site {
             host: host.to_owned(),
             moment: Moment {
                 from,
+                public,
                 now: Timestamp::now().as_second(),
                 tick: Instant::now(),
             },
@@ -447,22 +562,26 @@ impl Site {
     }
 
     async fn who(&self, v: &Visit, active: bool) -> Option<Who> {
-        let (door, token, tick) = (Arc::clone(&self.door), v.token.clone()?, v.moment.tick);
-        apart(move || Ok(door.who(&token, active, tick)))
+        let (door, token, m) = (Arc::clone(&self.door), v.token.clone()?, v.moment);
+        apart(move || Ok(door.who(&token, active, &m)))
             .await
             .ok()
             .flatten()
     }
 
+    /// From the internet it says nothing about how to begin.
+    fn sign_in(&self, v: &Visit, trouble: Option<&str>) -> Html {
+        let new = !v.moment.public && self.door.is_new();
+        // Nor the name of the machine.
+        let server = if v.moment.public { "" } else { self.server() };
+        forms::sign_in(&v.words, server, new, trouble)
+    }
+
     async fn show(&self, v: &Visit, path: &str, query: &str) -> Reply {
         let w = &v.words;
         match path {
-            "/sign-in" => {
-                return page(
-                    StatusCode::OK,
-                    forms::sign_in(w, self.server(), self.door.is_new(), None),
-                );
-            }
+            "/welcome" | "/people/invite" if v.moment.public => return v.only_home(),
+            "/sign-in" => return page(StatusCode::OK, self.sign_in(v, None)),
             "/welcome" => return page(StatusCode::OK, forms::welcome(w, self.server(), None)),
             _ => {}
         }
@@ -577,6 +696,14 @@ impl Site {
 
     async fn act(&self, v: &Visit, path: &str, form: Form) -> Reply {
         let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
+        if v.moment.public
+            && matches!(
+                path,
+                "/welcome" | "/join" | "/people/invite" | "/people/role" | "/people/remove"
+            )
+        {
+            return v.only_home();
+        }
         match path {
             "/sign-in" => {
                 let came = apart(move || {
@@ -589,13 +716,13 @@ impl Site {
                 })
                 .await;
                 return match came {
-                    Ok(token) => with_cookie(go("/"), Some(&token)),
+                    Ok(Came { token, known }) => {
+                        let next = if known { v.known() } else { go("/") };
+                        with_cookie(next, Some(&token))
+                    }
                     Err(d) => {
                         let (status, text) = v.why(&d);
-                        page(
-                            status,
-                            forms::sign_in(w, self.server(), self.door.is_new(), Some(&text)),
-                        )
+                        page(status, self.sign_in(v, Some(&text)))
                     }
                 };
             }
@@ -746,25 +873,24 @@ fn news(v: &View) -> String {
 /// How many connections each address has, and with `true` each /64.
 type Counts = Arc<Mutex<HashMap<(IpAddr, bool), usize>>>;
 
-/// One connection of an address, for as long as it lasts.
+/// One connection or request of an address, for as long as it lasts.
 struct Seat(Counts, IpAddr);
 
 impl Seat {
-    /// One device can take many addresses of its /64, so that has a limit too, with room for the other devices.
-    fn limits(ip: IpAddr) -> [((IpAddr, bool), usize); 2] {
-        [
-            ((ip, false), MAX_FROM_ONE),
-            ((place(ip), true), MAX_FROM_NETWORK),
-        ]
+    /// One device can take many addresses of its /64, so that has a limit too.
+    const fn keys(ip: IpAddr, network: IpAddr) -> [(IpAddr, bool); 2] {
+        [(ip, false), (network, true)]
     }
 
-    fn take(counts: &Counts, ip: IpAddr) -> Option<Self> {
+    /// `most`: of the address and of its /64.
+    fn take(counts: &Counts, ip: IpAddr, most: [usize; 2]) -> Option<Self> {
+        let keys = Self::keys(ip, place(ip));
         let mut all = counts.lock().unwrap_or_else(PoisonError::into_inner);
-        let full = |(key, most)| all.get(&key).is_some_and(|n| *n >= most);
-        if Self::limits(ip).into_iter().any(full) {
+        let full = |(key, most)| all.get(key).is_some_and(|n| *n >= most);
+        if keys.iter().zip(most).any(full) {
             return None;
         }
-        for (key, _) in Self::limits(ip) {
+        for key in keys {
             *all.entry(key).or_insert(0) += 1;
         }
         Some(Self(Arc::clone(counts), ip))
@@ -774,7 +900,7 @@ impl Seat {
 impl Drop for Seat {
     fn drop(&mut self) {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        for (key, _) in Self::limits(self.1) {
+        for key in Self::keys(self.1, place(self.1)) {
             if let Some(n) = all.get_mut(&key) {
                 *n -= 1;
                 if *n == 0 {
@@ -820,7 +946,7 @@ pub async fn serve(
         }
         let (Ok(permit), Some(seat)) = (
             Arc::clone(&free).try_acquire_owned(),
-            Seat::take(&counts, ip),
+            Seat::take(&counts, ip, [MAX_FROM_ONE, MAX_FROM_NETWORK]),
         ) else {
             continue;
         };
@@ -838,7 +964,7 @@ async fn connection(site: Arc<Site>, acceptor: TlsAcceptor, stream: TcpStream, p
     };
     let service = service_fn(move |request| {
         let site = Arc::clone(&site);
-        async move { Ok::<_, Infallible>(site.answer(peer.ip(), request).await) }
+        async move { Ok::<_, Infallible>(site.answer(Arrival::Home(peer.ip()), request).await) }
     });
     let served = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -848,6 +974,74 @@ async fn connection(site: Arc<Site>, acceptor: TlsAcceptor, stream: TcpStream, p
         .await;
     if let Err(e) = served {
         tracing::debug!("{}: {e}", peer.ip());
+    }
+}
+
+/// Opens the socket for the tunnel in a directory that only the tunnel can enter.
+///
+/// # Errors
+///
+/// If the directory is open to others, or another page listens there.
+pub fn open_public(path: &Path) -> io::Result<UnixListener> {
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    let md = std::fs::symlink_metadata(dir)?;
+    let me = rustix::process::geteuid().as_raw();
+    if !md.is_dir() || md.uid() != me || md.mode() & 0o027 != 0 {
+        return Err(io::Error::other(format!(
+            "{} must be a directory of the user that runs this (uid {me}) that its group may enter and nobody else (mode 2750)",
+            dir.display()
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if !md.file_type().is_socket() => {
+            return Err(io::Error::other(format!("{} is no socket", path.display())));
+        }
+        Ok(_) if std::os::unix::net::UnixStream::connect(path).is_ok() => {
+            return Err(io::Error::other(format!("{} is in use", path.display())));
+        }
+        // What an earlier run left.
+        Ok(_) => std::fs::remove_file(path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(listener)
+}
+
+/// Serves the tunnel until it is dropped.
+pub async fn serve_public(site: Arc<Site>, listener: UnixListener) {
+    let free = Arc::new(Semaphore::new(MAX_PUBLIC));
+    loop {
+        let Ok(permit) = Arc::clone(&free).acquire_owned().await else {
+            return;
+        };
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                tracing::warn!("accept: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let site = Arc::clone(&site);
+        tokio::spawn(async move {
+            let _held = permit;
+            let service = service_fn(move |request| {
+                let site = Arc::clone(&site);
+                async move { Ok::<_, Infallible>(site.answer(Arrival::Public, request).await) }
+            });
+            // One request each: a connection that is closed while the tunnel sends the next form would lose it.
+            let served = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(PATIENCE)
+                .max_buf_size(MAX_HEAD)
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service);
+            if let Ok(Err(e)) = tokio::time::timeout(LONGEST, served).await {
+                tracing::debug!("tunnel: {e}");
+            }
+        });
     }
 }
 
