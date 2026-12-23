@@ -85,6 +85,9 @@ python3 -I tools/bench/phase2_report.py ./bench-results/phase2 > report.md
 tools/bench/scrub.sh ./bench-results/phase2                # before committing results
 ```
 
+`nfs_lookup.py` compares lookups of a plain and an encrypted object dataset over NFS, in alternated
+rounds with a fixed verdict rule. Commands and the reason: `plan/phase-2/WP-2.6.md` §3.1 and §8.
+
 `run` works only inside `nerofs-bench/` on the three store disks. It stops with exit code 10 before a
 job that would not fit in `--window-min` (default 130); the same command continues later. It
 refuses a busy machine (`--max-busy-cores`), a rebuilt binary, another commit or another profile in the same `--out`.

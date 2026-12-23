@@ -6,20 +6,36 @@
 //! a timer calls [`Vfs::run_snapshot_schedule`] about once a minute.
 
 use std::collections::BTreeSet;
+use std::ops::Bound;
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use nerofs_core::time::Timestamp;
+use nerofs_core::time::{MonoInstant, Timestamp};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
-use nerofs_metadata::engine::MetadataEngine;
-use nerofs_metadata::snapshot::{HoldMode, SnapshotOrigin, SnapshotRecord, SnapshotState};
+use nerofs_metadata::cow::preserved_range;
+use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
+use nerofs_metadata::snapshot::{
+    HoldMode, PREFIX_PRESERVED, SnapshotOrigin, SnapshotRecord, SnapshotState,
+};
 
-use super::{MAX_LIVE_SNAPSHOTS, Vfs, poisoned};
+use super::overlay::as_ref;
+use super::snapshot::has_sealed_domain;
+use super::{MAX_LIVE_SNAPSHOTS, Vfs};
 use crate::data::DataStore;
 
 /// Largest number of snapshots a schedule may keep. The rest of
 /// [`MAX_LIVE_SNAPSHOTS`](super::MAX_LIVE_SNAPSHOTS) stays free for those a person takes.
 pub const MAX_SCHEDULED_SNAPSHOTS: u32 = 200;
+
+/// Most snapshots that a schedule takes, and most that it removes, in any hour of a clock that nobody
+/// sets. In normal use a new one replaces at most one on average, so it always keeps up. With a wrong
+/// number in the settings, or a wall clock that runs wild, the history goes slowly enough to be saved.
+const MOST_IN_AN_HOUR: usize = 2;
+const PACE: Duration = Duration::from_secs(3600);
+/// How often one call looks for a snapshot to remove.
+const MOST_ROUNDS: usize = 8;
 
 /// Seconds in an hour and in a day.
 const HOUR: i64 = 3600;
@@ -39,13 +55,93 @@ pub struct SnapshotSchedule {
     pub monthly: u16,
 }
 
-/// What [`Vfs::run_snapshot_schedule`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How far the date of a snapshot may be ahead of the clock before nothing is removed any more.
+const CLOCK_SLACK: i64 = HOUR;
+
+/// Whether [`Vfs::run_snapshot_schedule`] may remove old snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expiry {
+    /// Those that the schedule no longer needs.
+    Allowed,
+    /// None at all, for example until a restored backup has been checked. With [`MAX_LIVE_SNAPSHOTS`] in
+    /// the dataset, none can be taken either.
+    Paused,
+}
+
+/// When something was done last, to do it at most [`MOST_IN_AN_HOUR`] times in an hour.
+#[derive(Debug, Default)]
+struct Pace([Option<MonoInstant>; MOST_IN_AN_HOUR]);
+
+impl Pace {
+    /// The place of a time that no longer counts, if there is one.
+    fn free(&mut self, now: MonoInstant) -> Option<&mut Option<MonoInstant>> {
+        self.0
+            .iter_mut()
+            .find(|t| t.is_none_or(|t| now.saturating_duration_since(t) >= PACE))
+    }
+}
+
+/// What the schedule of an open dataset did lately.
+#[derive(Debug)]
+pub(super) struct Paces {
+    taken: Pace,
+    removed: Pace,
+}
+
+impl Paces {
+    /// For a dataset opened at `now`. Nothing is removed in the first hour: a server that starts again and
+    /// again would otherwise remove some each time.
+    pub(super) fn new(now: MonoInstant) -> Self {
+        Self {
+            taken: Pace::default(),
+            removed: Pace([Some(now); MOST_IN_AN_HOUR]),
+        }
+    }
+}
+
+/// Whether a snapshot was taken, and if not, why.
+#[derive(Debug)]
+pub enum Taken {
+    /// A new one.
+    New(SnapshotRecord),
+    /// The present period has one already.
+    NotDue,
+    /// One is due, but nothing changed since the last one of the schedule.
+    Unchanged,
+    /// One is due, but two were taken in the last hour already: the wall clock is probably wrong.
+    TooSoon,
+    /// One is due, but the dataset has [`MAX_LIVE_SNAPSHOTS`] and the schedule has none to spare.
+    ListFull,
+    /// One is due, but a directory is being erased and its keys are not deleted yet.
+    Erasing,
+    /// One is due, and taking it failed.
+    Failed(Error),
+}
+
+/// Whether old snapshots could be removed.
+#[derive(Debug)]
+pub enum Expired {
+    /// None is left that may go, or the rest goes later because of the limit per hour.
+    Done,
+    /// The caller said [`Expiry::Paused`].
+    Paused,
+    /// A snapshot of the schedule is dated in the future. Either it was taken with a wrong clock or the
+    /// clock is wrong now, so nobody can say which ones are old. It goes on when the clock has passed that
+    /// date or somebody deleted that snapshot.
+    WrongClock,
+    /// Removing one failed.
+    Failed(Error),
+}
+
+/// What [`Vfs::run_snapshot_schedule`] did. The next call tries again what was not possible.
+#[derive(Debug)]
 pub struct ScheduleReport {
-    /// The new snapshot, if one was due.
-    pub taken: Option<SnapshotRecord>,
-    /// Ids of the snapshots that were removed.
+    /// The new snapshot, or why there is none.
+    pub taken: Taken,
+    /// Ids of the snapshots that were removed, also if something else failed.
     pub removed: Vec<u64>,
+    /// Whether more could have been removed.
+    pub expired: Expired,
 }
 
 /// Year, month (1 to 12) and day of the month of a day counted from 1970-01-01 (Gregorian calendar).
@@ -170,73 +266,166 @@ where
 {
     /// Takes a snapshot if one is due and something changed since the last one of the schedule, then
     /// removes those that `schedule` no longer needs. It only counts and removes snapshots that a
-    /// schedule took and that nobody holds; one with a `keep_until` stays until the clock shows that
-    /// time. The rest belongs to whoever took it.
+    /// schedule took, that nobody holds and that have no `keep_until`. The rest belongs to whoever took it.
+    /// Two calls at the same time run one after the other.
     ///
-    /// The first run after an open may take a snapshot of an unchanged dataset. Two calls at the same time
-    /// run one after the other.
+    /// It takes at most two in an hour and removes at most two, the oldest first, by a clock that nobody
+    /// sets, and removes none in the first hour after an open. What is left over waits for a later call.
     ///
-    /// With [`MAX_LIVE_SNAPSHOTS`] in the dataset, the one that the new snapshot replaces is removed
-    /// first. If the schedule has none to spare, taking one fails until somebody deletes a snapshot.
+    /// An old one never goes before the new one exists. With [`MAX_LIVE_SNAPSHOTS`] in the dataset only
+    /// one that is not needed anyway makes room, so the schedule needs one place more than it keeps.
     /// A full disk never shortens the history.
     ///
     /// # Errors
     ///
     /// `InvalidArgument` for a schedule that [`SnapshotSchedule::validate`] refuses; as
-    /// [`Self::create_snapshot`] and [`Self::delete_snapshot`]. The next call tries again.
-    pub fn run_snapshot_schedule(&self, schedule: &SnapshotSchedule) -> Result<ScheduleReport> {
+    /// [`Self::list_snapshots`]. In both cases nothing was done. The report has the rest.
+    pub fn run_snapshot_schedule(
+        &self,
+        schedule: &SnapshotSchedule,
+        expiry: Expiry,
+    ) -> Result<ScheduleReport> {
         schedule.validate()?;
-        let _one = self
+        // It holds times only, which a panic cannot leave half written.
+        let mut paces = self
             .inner
             .schedule_lock
             .lock()
-            .map_err(|_| poisoned("snapshot schedule"))?;
-        let now = self.inner.clock.now();
+            .unwrap_or_else(PoisonError::into_inner);
         let last = self.scheduled_snapshots()?.pop();
-        // The id is the LSN of the snapshot's own record.
-        let changed = last
-            .as_ref()
-            .is_none_or(|s| self.inner.last_change.load(Ordering::SeqCst) > s.snapshot_id);
-        let due = changed && schedule.is_due(last.map(|s| s.created), now);
-
         let mut removed = Vec::new();
-        if due && self.live_snapshots()?.len() >= MAX_LIVE_SNAPSHOTS {
-            self.remove_expired(schedule, Some(now), &mut removed)?;
-        }
-        let taken = due
-            .then(|| self.create_snapshot_for(&scheduled_name(now), SnapshotOrigin::Schedule, None))
-            .transpose();
-        let cleaned = self.remove_expired(schedule, None, &mut removed);
-        let taken = taken?;
-        cleaned?;
-        Ok(ScheduleReport { taken, removed })
+        let taken = self
+            .take_if_due(schedule, expiry, last, &mut paces, &mut removed)
+            .unwrap_or_else(Taken::Failed);
+        let expired = self
+            .remove_expired(schedule, expiry, &mut paces.removed, &mut removed)
+            .unwrap_or_else(Expired::Failed);
+        Ok(ScheduleReport {
+            taken,
+            removed,
+            expired,
+        })
     }
 
-    /// Removes the snapshots that `schedule` does not need, or will not need once there is one of the
-    /// time `planned`, and adds their ids to `removed`.
-    fn remove_expired(
+    fn take_if_due(
         &self,
         schedule: &SnapshotSchedule,
-        planned: Option<Timestamp>,
+        expiry: Expiry,
+        last: Option<SnapshotRecord>,
+        paces: &mut Paces,
         removed: &mut Vec<u64>,
-    ) -> Result<()> {
+    ) -> Result<Taken> {
         let now = self.inner.clock.now();
+        if !schedule.is_due(last.as_ref().map(|s| s.created), now) {
+            return Ok(Taken::NotDue);
+        }
+        if let Some(last) = last
+            && !self.changed_since(last.snapshot_id)?
+        {
+            return Ok(Taken::Unchanged);
+        }
+        let Some(place) = paces.taken.free(self.inner.clock.monotonic()) else {
+            return Ok(Taken::TooSoon);
+        };
+        if self.live_snapshots()?.len() >= MAX_LIVE_SNAPSHOTS {
+            self.remove_expired(schedule, expiry, &mut paces.removed, removed)?;
+            if self.live_snapshots()?.len() >= MAX_LIVE_SNAPSHOTS {
+                return Ok(Taken::ListFull);
+            }
+        }
+        let erasing =
+            || has_sealed_domain(&self.inner.engine.read()?, self.inner.crypto.as_deref());
+        if erasing()? {
+            return Ok(Taken::Erasing);
+        }
+        let new =
+            match self.create_snapshot_for(&scheduled_name(now), SnapshotOrigin::Schedule, None) {
+                Ok(new) => new,
+                // A seal just before was not in the metadata yet.
+                Err(e) if e.kind() == ErrorKind::Unsupported && erasing()? => {
+                    return Ok(Taken::Erasing);
+                }
+                Err(e) => return Err(e),
+            };
+        *place = Some(self.inner.clock.monotonic());
+        Ok(Taken::New(new))
+    }
+
+    /// Whether anything changed that snapshot `id` shows. The id is the LSN of the snapshot's own record.
+    fn changed_since(&self, id: u64) -> Result<bool> {
+        // Since the open, also what is not in the metadata yet.
+        if self.inner.last_change.load(Ordering::SeqCst) > id {
+            return Ok(true);
+        }
+        // Before the open: a change copied the old row for this snapshot or for a newer one. A new file
+        // changes its directory, so it is seen too.
+        let (from, _) = preserved_range(id, 0);
+        let end = [PREFIX_PRESERVED + 1];
+        let rows = self
+            .inner
+            .engine
+            .read()?
+            .range(as_ref(&from), Bound::Excluded(&end[..]), 1)?;
+        Ok(!rows.is_empty())
+    }
+
+    /// The ids of the snapshots that `schedule` does not need, the oldest first: what
+    /// [`Self::run_snapshot_schedule`] removes in time, if it is allowed to. Changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a schedule that [`SnapshotSchedule::validate`] refuses; as
+    /// [`Self::list_snapshots`].
+    pub fn expired_snapshots(&self, schedule: &SnapshotSchedule) -> Result<Vec<u64>> {
+        schedule.validate()?;
         let candidates: Vec<_> = self
             .scheduled_snapshots()?
             .into_iter()
-            .filter(|s| s.hold_mode == HoldMode::None && s.keep_until.is_none_or(|t| t <= now))
+            .filter(|s| s.hold_mode == HoldMode::None && s.keep_until.is_none())
             .map(|s| (s.snapshot_id, s.created))
-            .chain(planned.map(|at| (u64::MAX, at)))
             .collect();
-        for id in schedule.expired(&candidates) {
-            match self.delete_snapshot(id) {
-                Ok(()) => removed.push(id),
-                // Somebody else deleted it.
+        Ok(schedule.expired(&candidates))
+    }
+
+    /// Removes [`Self::expired_snapshots`], the oldest first and no more than `pace` allows, and adds their
+    /// ids to `removed`.
+    fn remove_expired(
+        &self,
+        schedule: &SnapshotSchedule,
+        expiry: Expiry,
+        pace: &mut Pace,
+        removed: &mut Vec<u64>,
+    ) -> Result<Expired> {
+        if expiry == Expiry::Paused {
+            return Ok(Expired::Paused);
+        }
+        // Each round removes one or finds that somebody changed the list. The rest is for the next call.
+        for _ in 0..MOST_ROUNDS {
+            let latest = self.inner.clock.now().secs().saturating_add(CLOCK_SLACK);
+            let dated = self.scheduled_snapshots()?;
+            if dated.iter().any(|s| s.created.secs() > latest) {
+                return Ok(Expired::WrongClock);
+            }
+            let Some(place) = pace.free(self.inner.clock.monotonic()) else {
+                return Ok(Expired::Done);
+            };
+            let Some(&id) = self.expired_snapshots(schedule)?.first() else {
+                return Ok(Expired::Done);
+            };
+            // Somebody may delete or keep another one while this waits, and then this one is needed.
+            let still = |_: &SnapshotRecord| Ok(self.expired_snapshots(schedule)?.contains(&id));
+            match self.delete_snapshot_if(id, still) {
+                Ok(true) => {
+                    *place = Some(self.inner.clock.monotonic());
+                    removed.push(id);
+                }
+                // The list is another one now.
+                Ok(false) => {}
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::Stale) => {}
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        Ok(Expired::Done)
     }
 
     /// When `schedule` takes its next snapshot at the earliest; a time that has come means now. It takes
