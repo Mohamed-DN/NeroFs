@@ -272,6 +272,15 @@ impl SimDir {
         Ok(())
     }
 
+    /// A disk that does not answer: every call waits until the returned guard is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Only if the simulator's lock is poisoned.
+    pub fn hang(&self) -> Result<impl Drop + '_> {
+        self.lock()
+    }
+
     /// Makes the data sync `n` calls from now fail (0 = the next one).
     ///
     /// # Errors

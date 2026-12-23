@@ -101,6 +101,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nerofs_core::id::{DatasetId, DomainId, InodeId};
@@ -138,6 +139,7 @@ pub struct NativeData {
     max_dirty_files: usize,
     /// Block size of the host file system.
     block: u64,
+    synced: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -265,6 +267,7 @@ impl NativeData {
             state: Mutex::new(State::default()),
             max_file_size,
             max_dirty_files: MAX_DIRTY_FILES,
+            synced: AtomicU64::new(0),
         })
     }
 
@@ -451,6 +454,7 @@ impl NativeData {
             if let Err(e) = p.wait() {
                 first_err.get_or_insert(e);
             }
+            self.synced.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(e) = first_err {
             return Err(e);
@@ -694,6 +698,10 @@ impl DataStore for NativeData {
         let mut st = self.lock()?;
         Self::writable(&st)?;
         self.sync_locked(&mut st)
+    }
+
+    fn files_synced(&self) -> u64 {
+        self.synced.load(Ordering::Relaxed)
     }
 }
 

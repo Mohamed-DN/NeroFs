@@ -60,7 +60,7 @@ where
         // cannot allocate, re-reference, or seal chunks against a stale `mark_set` (G2 Critical #1).
         // Lock order: drain_lock -> remote_op_lock -> mutation -> overlay -> applier -> ObjectData -> LocalTier.
         self.finish_snapshot_cleanup()?;
-        let mut_guard = self.begin()?;
+        let mut_guard = self.begin_long()?;
 
         self.inner.failures.check_mutable()?;
         if !self.inner.data.uses_carve_cursor() {
@@ -373,11 +373,7 @@ where
         Ok(damaged)
     }
 
-    fn commit_remote_gc(
-        &self,
-        lock: &std::sync::MutexGuard<'_, super::Alloc>,
-        gc: RemoteGc,
-    ) -> Result<()> {
+    fn commit_remote_gc(&self, lock: &super::Change<'_>, gc: RemoteGc) -> Result<()> {
         self.log(lock, Record::RemoteGc(gc))?;
         self.make_durable()?;
         self.run_checkpoint(true)

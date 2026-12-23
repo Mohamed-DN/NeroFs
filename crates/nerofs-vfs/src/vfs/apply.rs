@@ -1387,11 +1387,18 @@ where
                         .map_err(|e| fail(FailureCause::Engine, e))?;
                 }
                 EngineEffect::RebuildCasefoldIndex(enable) => {
-                    apply_rebuild_casefold_index(&mut w, enable, inner.crypto.as_deref())
+                    let index =
+                        || apply_rebuild_casefold_index(&mut w, enable, inner.crypto.as_deref());
+                    inner
+                        .applying
+                        .unwatched(index)
                         .map_err(|e| fail(FailureCause::Engine, e))?;
                 }
                 EngineEffect::RebuildQuota(on) => {
-                    apply_rebuild_quota(&mut w, on, inner.crypto.as_deref())
+                    let count = || apply_rebuild_quota(&mut w, on, inner.crypto.as_deref());
+                    inner
+                        .applying
+                        .unwatched(count)
                         .map_err(|e| fail(FailureCause::Engine, e))?;
                 }
                 _ => {}
@@ -1400,12 +1407,14 @@ where
         apply_kvs(&mut w, &p.kvs).map_err(|e| fail(FailureCause::Engine, e))?;
         after_snapshot_record(&mut w, &p.record, inner.crypto.as_deref())
             .map_err(|e| fail(FailureCause::Engine, e))?;
+        inner.applying.progress();
     }
     // PERF (1.7): data effects run one call at a time; writes to the same file could be
     // coalesced per batch.
     for p in batch {
         apply_data(&*inner.data, &p.record, |_| ApplyMode::Steady)
             .map_err(|e| fail(FailureCause::DataPlane, e))?;
+        inner.applying.progress();
     }
     w.set_applied_lsn(last)
         .map_err(|e| fail(FailureCause::Engine, e))?;

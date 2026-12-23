@@ -76,8 +76,8 @@ use super::overlay::{
 use super::restore::finish_restore;
 use super::snapshot::{load_snapshot_set, read_snapshot_global};
 use super::{
-    Alloc, ApplierMode, ApplierState, Control, FailureCause, Failures, ID_BLOCK, INIT_LIMIT, Inner,
-    Vfs, VfsOptions, applier, quota,
+    Alloc, ApplierMode, ApplierState, Control, DiskWork, FailureCause, Failures, ID_BLOCK,
+    INIT_LIMIT, Inner, Vfs, VfsOptions, applier, quota,
 };
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
@@ -1299,6 +1299,9 @@ where
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(last.get()),
             ids_refused: AtomicBool::new(false),
+            applying: DiskWork::default(),
+            changing: DiskWork::default(),
+            appending: DiskWork::default(),
             schedule_lock: Mutex::new(()),
             failures: Failures::default(),
             applier: Mutex::new(ApplierState {
@@ -1482,6 +1485,9 @@ where
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(last.get()),
             ids_refused: AtomicBool::new(false),
+            applying: DiskWork::default(),
+            changing: DiskWork::default(),
+            appending: DiskWork::default(),
             schedule_lock: Mutex::new(()),
             failures,
             applier: Mutex::new(ApplierState {

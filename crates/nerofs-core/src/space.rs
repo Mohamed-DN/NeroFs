@@ -30,4 +30,10 @@ impl HostRoom {
         const MOST: u64 = 64 << 20;
         (self.total_bytes / PART).min(MOST)
     }
+
+    /// The same for file slots: 1/16 of them, at most 1024.
+    #[must_use]
+    pub fn reserve_files(&self) -> u64 {
+        (self.total_files / 16).min(1024)
+    }
 }

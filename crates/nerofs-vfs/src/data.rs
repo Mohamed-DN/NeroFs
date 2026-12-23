@@ -182,6 +182,11 @@ pub trait DataStore: Send + Sync {
     /// `ReadOnly` if the store has failed; `Io` (and the store fails) if the sync fails.
     fn sync_dirty(&self) -> Result<()>;
 
+    /// How many files `sync_dirty` has synced since the start: a long call moves it. Must not wait.
+    fn files_synced(&self) -> u64 {
+        0
+    }
+
     /// Space of the host file system under the store, for `statfs` (R-MB3-16).
     ///
     /// # Errors
@@ -1066,6 +1071,15 @@ mod sim {
             s.fail_write_in = Some(n);
             s.partial_len = Some(prefix);
             Ok(())
+        }
+
+        /// A disk that does not answer: every call waits until the returned guard is dropped.
+        ///
+        /// # Errors
+        ///
+        /// Only if the simulator's lock is poisoned.
+        pub fn hang(&self) -> Result<impl Drop + '_> {
+            self.lock()
         }
 
         /// Number of successful `sync_dirty` calls so far.

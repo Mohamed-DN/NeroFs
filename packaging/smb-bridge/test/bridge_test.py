@@ -10,6 +10,8 @@ Needs the Python package smbprotocol. Each test works in its own new directory a
   bridge_test.py ... load DIR LEDGER      write files until the server dies; the ledger gets one
                                           line for each file whose close was acknowledged
   bridge_test.py ... verify DIR LEDGER    every file of the ledger must be there, byte for byte
+
+What suite deletes stays in the bins of the two users: "nerofs-smb-bridge empty-deleted NAME" removes it.
 """
 import argparse
 import contextlib
@@ -27,6 +29,7 @@ import smbclient
 from smbclient import shutil as smbshutil
 from smbprotocol.connection import Connection, Dialects
 from smbprotocol.exceptions import SMBException, SMBOSError, SMBResponseException
+from smbprotocol.file_info import FileLinkInformation, InfoType
 from smbprotocol.open import (
     CreateDisposition,
     FilePipePrinterAccessMask,
@@ -34,6 +37,7 @@ from smbprotocol.open import (
     LockFlags,
     Open,
     SMB2LockElement,
+    SMB2SetInfoRequest,
 )
 from smbprotocol.session import Session
 from smbprotocol.tree import TreeConnect
@@ -42,6 +46,7 @@ MIB = 1024 * 1024
 SHARING_VIOLATION = 0xC0000043
 LOCK_NOT_GRANTED = 0xC0000055
 ACCESS_DENIED = 0xC0000022
+WRITE_PROTECTED = 0xC00000A2
 NOT_FOUND = (0xC0000034, 0xC000003A)
 
 
@@ -402,9 +407,49 @@ def test_deleted_file_comes_back(args, a, b, d):
     assert b.read(f + ":tag") == b"blue"
     a.remove(f)
     assert len(a.listdir(deleted(a, d))) == 3
-    # Deleting there is final.
-    a.remove(deleted(a, d, names[0]))
-    assert len(a.listdir(deleted(a, d))) == 2
+
+
+def test_deleted_files_are_read_only(args, a, b, d):
+    """Somebody who takes that share for the ordinary folder loses nothing there."""
+    a.write(d + "\\f", b"kept")
+    a.remove(d + "\\f")
+    a.write(d + "\\g", b"other")
+    top = rf"\\{args.server}\{a.name}-deleted"
+    for call, *rest in ((a.remove, deleted(a, d, "f")), (a.write, deleted(a, d, "f"), b"x"),
+                        (a.write, deleted(a, d, "f:tag"), b"x"), (a.write, deleted(a, d, "new"), b"x"),
+                        (a.write, top + "\\new", b"x"), (a.mkdir, top + "\\new"), (a.rmdir, deleted(a, d)),
+                        (a.rename, deleted(a, d, "f"), deleted(a, d, "h"))):
+        expect_error((ACCESS_DENIED, WRITE_PROTECTED), call, *rest)
+    # Samba does not look at "read only" for a second name.
+    link = FileLinkInformation()
+    link["file_name"] = d.rsplit("\\", 1)[1] + "\\second"
+    request = SMB2SetInfoRequest()
+    request["info_type"] = InfoType.SMB2_0_INFO_FILE
+    request["file_info_class"] = link.INFO_CLASS
+    request["buffer"] = link
+    with a.open(deleted(a, d, "f"), desired_access=FilePipePrinterAccessMask.FILE_READ_ATTRIBUTES) as f:
+        handle = f.fd
+        request["file_id"] = handle.file_id
+        tree = handle.tree_connect
+        sent = handle.connection.send(request, tree.session.session_id, tree.tree_connect_id)
+        expect_error((ACCESS_DENIED, WRITE_PROTECTED), handle.connection.receive, sent)
+    assert a.listdir(deleted(a, d)) == ["f"] and a.read(deleted(a, d, "f")) == b"kept"
+
+
+def test_deleted_while_open_on_an_apple_device(args, a, b, d):
+    """It renames the file first, to a name that it shows to nobody."""
+    for i, content in enumerate((b"\xff\xd8\xff\xe0photo", b"\xff\xd8\xff\xe0photo", b"text")):
+        a.write(d + "\\f", content)
+        with a.open(d + "\\f"):
+            a.rename(d + "\\f", d + f"\\.smbdeleteAAA{i}")
+            a.remove(d + f"\\.smbdeleteAAA{i}")
+    # The names change when the share is opened, so open it in a session of its own.
+    later = Client(args, f"{a.name}:{a.password}")
+    names = later.listdir(deleted(later, d))
+    assert len(names) == 3 and all(n.startswith("Deleted 2") for n in names), names
+    assert len([n for n in names if n.endswith(".jpg")]) == 2, names
+    assert {later.read(deleted(later, d, n)) for n in names} == {b"\xff\xd8\xff\xe0photo", b"text"}
+    later.close()
 
 
 def test_deleted_folder_comes_back(args, a, b, d):
@@ -562,10 +607,6 @@ def main():
         except Exception as e:  # noqa: BLE001
             failed.append(name + " (cleanup)")
             print(f"  FAIL  {name}: cannot remove its directory: {e}", flush=True)
-        # What the tests deleted, for good. Not every bridge keeps it.
-        for c in (a, b):
-            with contextlib.suppress(SMBException, OSError, ValueError):
-                c.rmtree(deleted(c, d))
     print(f"{len(tests)} tests, {len(failed)} failed: {', '.join(failed) or 'none'}")
     a.close()
     b.close()

@@ -194,9 +194,24 @@ else:
     smbclient.remove(path)' "$@"
 }
 bin_tool() { as nerosmb /etc/nerosmb/nerosmb-deleted "$@"; }
-delete_one() { # user name: with a tag put on it again after the deletion, as a phone may do
+delete_one() { # user name: with a tag on the deleted file, given through a second name for it
+    local files=/var/lib/nerosmb/share/files
     client "$1" write "NeroFS\\$2" 'some text' && client "$1" delete "NeroFS\\$2" \
-        && client "$1" write "${1%%:*}-deleted\\$2:tag" red
+        && as nerosmb ln "$files/.nerosmb-deleted/${1%%:*}/$2" "$files/$2-again" \
+        && client "$1" write "NeroFS\\$2-again:tag" red && as nerosmb rm "$files/$2-again"
+}
+hidden_names() { # many files of the same second, and several runs at once that see them in another order
+    local user name bin="/var/lib/nerosmb/share/files/.nerosmb-deleted"
+    user="$(sed -n 1p "$users")" name="${user%%:*}"
+    # shellcheck disable=SC2016  # for the inner shell
+    as nerosmb sh -c 'cd "$1" && for i in $(seq 60); do echo "$i" > ".smbdeleteAAA$i"; done && ln -s x .smbdeleteBBB' \
+        - "$bin/$name" || return 1
+    for _ in 1 2 3; do bin_tool names "$name" & done
+    bin_tool expire --user "$name" --reserve 0 && wait || return 1
+    as nerosmb rm "$bin/$name/.smbdeleteBBB"
+    [[ "$(client "$user" list "$name-deleted" | grep -o 'Deleted 2' | wc -l)" == 60 ]] || return 1
+    [[ "$(as nerosmb sh -c "cat '$bin/$name'/*" | sort -n | uniq | wc -l)" == 60 ]] || return 1
+    "$bridge" empty-deleted "$name"
 }
 deleted_files_expire() {
     local user name streams=/var/lib/nerosmb/share/.nerosmb-streams before
@@ -222,6 +237,15 @@ deleted_files_expire() {
     "$bridge" empty-deleted "$name" || return 1
     [[ -z "$(client "$user" list "$name-deleted")" && "$(find "$streams" -type f | wc -l)" == "$before" ]] || return 1
     systemctl start nerosmb-deleted.service && systemctl --quiet is-active nerosmb-deleted.timer
+}
+old_samba_is_noticed() { # as after an update of the distribution
+    local status
+    status="$("$bridge" status)"
+    [[ "$status" != *"NOT IN USE"* ]] || return 1
+    cp -p /usr/sbin/smbd /usr/sbin/smbd.new && mv /usr/sbin/smbd.new /usr/sbin/smbd
+    status="$("$bridge" status)"
+    [[ "$status" == *"NOT IN USE"* ]] || return 1
+    "$bridge" start && status="$("$bridge" status)" && [[ "$status" != *"NOT IN USE"* ]]
 }
 deleted_files_setting() {
     local user name was
@@ -321,10 +345,16 @@ check 'the connected users are listed' sessions_listed
 check 'a removed user is out' removed_user
 check 'a program that takes the port of NeroFS is not heard' impostor
 check 'links in place of the folders of the bridge lead nowhere' swapped_folders
+# bridge_test.py leaves what it deleted, and the checks below look at whole lists.
+while IFS=: read -r name _; do
+    as nerosmb find "/var/lib/nerosmb/share/files/.nerosmb-deleted/$name" -mindepth 1 -delete
+done < "$users"
+check 'hidden names of deleted files become visible, and none is lost' hidden_names
 check 'deleted files go when they are old, and the oldest first when the disk is nearly full' deleted_files_expire
 check 'keeping deleted files can be changed and switched off' deleted_files_setting
 check 'nobody inherits the deleted files of a removed user' deleted_files_of_a_removed_user
 check 'damaged folders of deleted files stop neither the bridge nor the expiry' damaged_bin
+check 'status tells that an updated Samba is not in use yet' old_samba_is_noticed
 check 'one address cannot take every session' crowd
 sleep 2
 check 'both users still get in' login "$(sed -n 1p "$users")"
