@@ -32,6 +32,8 @@ pub const MANIFEST_HEADER_LEN: usize = 84;
 pub const HASH_ALG_BLAKE3: u8 = 1;
 /// Most bytes that one extent takes in the encoded form.
 pub const MAX_EXTENT_LEN: usize = 85;
+/// Bytes of a hole of at most `u32::MAX` bytes in the encoded form.
+pub const HOLE_EXTENT_LEN: usize = 13;
 /// Tag algorithm id: BLAKE3-keyed-256.
 pub const TAG_ALG_BLAKE3_KEYED: u8 = 1;
 /// Header flag: at least one extent is an [`ExtentKind::Slice`]. Set if and only if that is true.

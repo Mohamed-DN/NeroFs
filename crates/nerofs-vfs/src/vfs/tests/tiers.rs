@@ -29,7 +29,7 @@ use nerofs_storage::object::remote::{
     ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteFault, RemoteHealth, RemoteStore, SimRemote,
 };
 use nerofs_storage::object::remote_object::remote_object_key;
-use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
+use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig, RemoteTurns};
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
 use super::{DATASET, dyn_clock, manual_options};
@@ -1013,6 +1013,32 @@ fn refused_uploads_end_a_batch_after_a_while() {
     let _ = v.drain_remote_until(&stop);
     let tried = remote.puts.load(Ordering::SeqCst);
     assert!((1..=4).contains(&tried), "{tried} uploads in one turn");
+}
+
+/// Everyone gets a turn, in the order of asking, also after a holder that panicked.
+#[test]
+fn turns_at_the_store_come_in_order() {
+    let turns = Arc::new(RemoteTurns::default());
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let first = turns.take();
+    let waiting: Vec<_> = (0..8)
+        .map(|i| {
+            let (turns, order) = (Arc::clone(&turns), Arc::clone(&order));
+            let waiter = std::thread::spawn(move || {
+                let _turn = turns.take();
+                order.lock().unwrap().push(i);
+                assert!(i % 3 != 0, "expected panic of holder {i}");
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            waiter
+        })
+        .collect();
+    drop(first);
+    for (i, waiter) in waiting.into_iter().enumerate() {
+        assert_eq!(waiter.join().is_err(), i % 3 == 0);
+    }
+    assert_eq!(*order.lock().unwrap(), (0..8).collect::<Vec<_>>());
+    let _free_again = turns.take();
 }
 
 /// A group of packs cannot be written as one. Each is tried alone before the collection gives up.

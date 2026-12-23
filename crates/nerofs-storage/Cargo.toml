@@ -16,7 +16,7 @@ test-util = []
 # The io_uring backend (ADR-0003: opt-in; WP-1.7b). Linux only; the only `unsafe` module.
 io-uring = ["dep:io-uring", "dep:libc"]
 # S3-compatible remote object store driver (Q2-21, WP-2.2a). Uses rustls + aws-lc-rs; no OpenSSL.
-s3 = ["dep:object_store", "dep:tokio"]
+s3 = ["dep:async-trait", "dep:http-body", "dep:object_store", "dep:tokio"]
 
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
@@ -25,6 +25,9 @@ nerofs-core = { path = "../nerofs-core" }
 zeroize = "1.9.2"
 # S3-compatible remote object store client (Apache-2.0/MIT, pre-1.0 pinned, Q2-21, WP-2.2a).
 object_store = { version = "=0.14.3", default-features = false, features = ["aws"], optional = true }
+# To limit the length of every answer of the store (WP-2.2c); object_store uses the same two (MIT, MIT/Apache-2.0).
+async-trait = { version = "0.1.92", optional = true }
+http-body = { version = "1.1.0", optional = true }
 # Private single-threaded runtime inside S3RemoteStore (Q2-21, WP-2.2a).
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "time", "sync"], optional = true }
 

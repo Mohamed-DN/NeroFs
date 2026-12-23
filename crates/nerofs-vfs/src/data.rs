@@ -199,6 +199,12 @@ pub trait DataStore: Send + Sync {
         Ok(0)
     }
 
+    /// What the metadata engine may need for the entries of a hole of `len` bytes at the end of a file. 0 for
+    /// a short list, and for a store that has none.
+    fn hole_list_room(&self, _len: u64) -> u64 {
+        0
+    }
+
     /// The most file slots of the host a new file takes, with the directories it may need.
     fn files_per_create(&self) -> u64 {
         0

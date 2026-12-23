@@ -40,7 +40,8 @@ use nerofs_metadata::schema::{
 use nerofs_storage::object::cdc::{ChunkPolicy, FastCdc};
 use nerofs_storage::object::gc::{CarveHoldGuard, GcHolds};
 use nerofs_storage::object::manifest::{
-    ChunkRef, Extent, ExtentKind, MANIFEST_HEADER_LEN, MAX_EXTENT_LEN, Manifest, ReadSpan,
+    ChunkRef, Extent, ExtentKind, HOLE_EXTENT_LEN, MANIFEST_HEADER_LEN, MAX_EXTENT_LEN, Manifest,
+    ReadSpan,
 };
 use nerofs_storage::object::pack::{PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN};
 use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, DrainedPack, RemoteBridge};
@@ -1865,6 +1866,10 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         Ok(manifest_room(
             bytes.saturating_add(MANIFEST_HEADER_LEN as u64),
         ))
+    }
+
+    fn hole_list_room(&self, len: u64) -> u64 {
+        manifest_room((len / u64::from(u32::MAX)).saturating_mul(HOLE_EXTENT_LEN as u64))
     }
 
     /// A chunk is never changed in place: an edit seals its new bytes together with what stays of

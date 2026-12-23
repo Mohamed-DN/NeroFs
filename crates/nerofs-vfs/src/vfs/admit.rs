@@ -16,7 +16,7 @@
 //! changes that are never refused. Other datasets and programs on the same file systems are seen
 //! only through what they have already written: `min_free_bytes` keeps more room for them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -265,9 +265,10 @@ pub(crate) struct SpaceBudget {
     /// of one checkpoint are merged, so together they keep at most the whole file once; twice
     /// is counted, because records logged before a checkpoint may be applied after it.
     kept: HashMap<InodeId, u64>,
-    /// Files whose list of chunks was counted: a checkpoint writes it again as a whole, once for all
-    /// changes of the file since the last one.
-    listed: HashSet<InodeId>,
+    /// Per file, how often its list of chunks was counted. A checkpoint writes it again as a whole, once
+    /// for all changes of the file since the last one. Twice is counted here as well: a change that is
+    /// logged while a checkpoint runs is written by the next one.
+    listed: HashMap<InodeId, u8>,
     /// The checkpoint count `kept` and `listed` belong to.
     checkpoints: u64,
 }
@@ -449,7 +450,11 @@ where
         }
         if !admitted && refusable {
             // Nothing of it is logged, so nothing of it counts for the next one.
-            if let Some(id) = edited_inode(record.inner()) {
+            let resized = match edit_of(record.inner()) {
+                Edit::Resize(id, _) => Some(id),
+                _ => None,
+            };
+            if let Some(id) = edited_inode(record.inner()).or(resized) {
                 budget.kept.remove(&id);
                 budget.listed.remove(&id);
             }
@@ -541,25 +546,32 @@ where
             rows: meta(payload).1,
         };
         budget.see_checkpoints(self.inner.checkpoints.load(Ordering::SeqCst));
-        // `None` for a file that was counted. The list of a file cut to `size` is shorter.
+        // The list of a file cut to `size` is shorter.
         let mut list = |id: InodeId, size: u64| {
             let room = store.chunk_list_room(id, size)?;
-            Ok::<_, Error>(if room > 0 && budget.listed.insert(id) {
-                room
-            } else {
-                0
-            })
+            let times = budget.listed.entry(id).or_default();
+            *times = times.saturating_add(u8::from(room > 0));
+            Ok::<_, Error>(if *times <= 2 { room } else { 0 })
         };
         let list = match (edit_of(rec), edited_inode(rec)) {
             (Edit::Write(_) | Edit::Shrink(_), Some(id)) => list(id, u64::MAX)?,
             (Edit::Resize(id, image), _) => list(id, image.size)?,
             _ => 0,
         };
+        // A file that grows gets holes, each an entry of a list that the store does not have yet. The
+        // first two checkpoints may write them, as above.
+        let (edited, end) = match edit_of(rec) {
+            Edit::Write(e) => (edited_inode(rec), e.end),
+            Edit::Resize(id, image) => (Some(id), image.size),
+            _ => (edited_inode(rec), 0),
+        };
+        let old = edited.map(old_size).transpose()?.unwrap_or(0);
+        let grown = end.saturating_sub(old);
+        let list = list.saturating_add(store.hole_list_room(grown).saturating_mul(2));
         let with_list = |need: Need| Need {
             rows: need.rows.saturating_add(list),
             ..need
         };
-        let old = edited_inode(rec).map(old_size).transpose()?.unwrap_or(0);
         Ok(match edit_of(rec) {
             Edit::Write(edit) => {
                 let edit = DataEdit {
@@ -593,10 +605,9 @@ where
             }
             Edit::Resize(id, image) => {
                 budget.kept.remove(&id);
-                let old_size = old_size(id)?;
-                let data = if image.size < old_size {
+                let data = if image.size < old {
                     store.edit_cost(&DataEdit {
-                        old_size,
+                        old_size: old,
                         start: image.size,
                         end: u64::MAX,
                         payload: 0,
@@ -687,5 +698,43 @@ where
             j.retire_before(next)
         })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row of several pages needs them in one piece, and free pages inside the file may not be.
+    #[test]
+    fn long_rows_do_not_count_on_the_room_inside_the_engine() {
+        let host = HostRoom {
+            total_bytes: 1 << 40,
+            avail_bytes: 1 << 30,
+            block_bytes: 4096,
+            total_files: 1 << 20,
+            avail_files: 1 << 20,
+            device: 1,
+        };
+        let mut room = Room {
+            data: u64::MAX,
+            meta: Side::new(Some(host)),
+            inside: 1 << 40,
+            ..Room::default()
+        };
+        let left = room.meta.bytes;
+        assert!(room.take(Need {
+            meta: left + 1,
+            ..Need::default()
+        }));
+        assert_eq!(room.meta.bytes, left);
+        assert!(!room.take(Need {
+            rows: left + 1,
+            ..Need::default()
+        }));
+        assert!(room.take(Need {
+            rows: left,
+            ..Need::default()
+        }));
     }
 }

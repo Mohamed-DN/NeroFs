@@ -1045,6 +1045,8 @@ dependencies = [
 name = "nerofs-storage"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "http-body",
  "io-uring",
  "libc",
  "nerofs-core",
