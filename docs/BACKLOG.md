@@ -312,6 +312,5 @@ Source: `research/raw/T20-round3-ideas.md` (ideas), `research/raw/T21-round3-pri
 | Reserve of free space, checked before a write is accepted | A full disk fails the dataset until a restart |
 | Checksums for the native data plane | Damage by the disk is not detected |
 | Audit trail of file operations, hash-chained | Only connections, mounts and refused handles are recorded |
-| One damaged dataset does not stop the others | Today the whole start is refused |
 | Fuzz target for the duplicate request cache and the connection loop | Not covered by fuzzing |
 | NFS over TLS (RFC 9289) or Kerberos | Identities and data are cleartext on the network |

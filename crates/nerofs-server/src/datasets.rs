@@ -12,6 +12,7 @@
 
 use std::fs::File;
 use std::ops::Bound;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Weak};
@@ -279,6 +280,124 @@ fn load_or_create_dataset_id(path: &Path) -> Result<DatasetId> {
     ))
 }
 
+/// Adds the resolved path `real` of a directory to `known`, or refuses it if it is the same as, or
+/// inside, one that is there.
+fn refuse_shared(
+    known: &mut Vec<(String, std::path::PathBuf)>,
+    d: &DatasetConfig,
+    key: &str,
+    dir: &Path,
+    real: std::path::PathBuf,
+) -> Result<()> {
+    let label = format!("dataset \"{}\" {key}", d.name);
+    if let Some((other, _)) = known
+        .iter()
+        .find(|(_, p)| p.starts_with(&real) || real.starts_with(p))
+    {
+        return Err(with_dataset(
+            &d.name,
+            Error::new(
+                ErrorKind::InvalidConfig,
+                format!(
+                    "{label} ({}) resolves to the same path as or inside {other}",
+                    dir.display()
+                ),
+            ),
+        ));
+    }
+    known.push((label, real));
+    Ok(())
+}
+
+/// A configured dataset that did not open.
+#[derive(Debug)]
+pub struct FailedDataset {
+    /// The configured name.
+    pub name: String,
+    /// The identity in its metadata directory, if that can be read.
+    pub id: Option<DatasetId>,
+    /// Its file-handle keys, if they can be read: they tell its clients from strangers.
+    pub keys: Option<Arc<HandleKeys>>,
+    /// Why it did not open.
+    pub error: Error,
+}
+
+impl FailedDataset {
+    fn new(cfg: &DatasetConfig, error: Error) -> Self {
+        let id = read_private_file(&cfg.metadata_dir.join(DATASET_ID_FILE), 128)
+            .ok()
+            .and_then(|text| DatasetId::from_str(text.trim()).ok());
+        Self {
+            name: cfg.name.clone(),
+            id,
+            keys: load_keys(&cfg.metadata_dir.join(KEY_FILE_NAME))
+                .ok()
+                .map(Arc::new),
+            error,
+        }
+    }
+}
+
+/// Opens every dataset of `config` with `open`. One that does not open is in the second list and
+/// does not keep the others from opening.
+///
+/// # Errors
+///
+/// `InvalidConfig` when two datasets share a directory, under whatever names: nothing is opened.
+pub(crate) fn open_each(
+    config: &Config,
+    open: impl Fn(&DatasetConfig) -> Result<OpenDataset>,
+) -> Result<(Vec<OpenDataset>, Vec<FailedDataset>)> {
+    let mut known = Vec::new();
+    let mut usable = Vec::new();
+    let mut failed = Vec::new();
+    // The directories exist after this, so that two names for one of them are seen before either
+    // dataset is opened.
+    for d in &config.datasets {
+        match resolved_dirs(d) {
+            Ok(dirs) => {
+                for (key, dir, real) in dirs {
+                    refuse_shared(&mut known, d, key, dir, real)?;
+                }
+                usable.push(d);
+            }
+            Err(e) => failed.push(FailedDataset::new(d, e)),
+        }
+    }
+    let mut datasets = Vec::new();
+    for d in usable {
+        // Damage that a check misses may end in a panic: that too concerns this dataset only.
+        let result = catch_unwind(AssertUnwindSafe(|| open(d))).unwrap_or_else(|_| {
+            Err(with_dataset(
+                &d.name,
+                Error::new(ErrorKind::Corrupt, "opening the dataset panicked"),
+            ))
+        });
+        match result {
+            Ok(dataset) => datasets.push(dataset),
+            Err(e) => failed.push(FailedDataset::new(d, e)),
+        }
+    }
+    Ok((datasets, failed))
+}
+
+/// Creates the directories of a dataset where they are missing and resolves their paths.
+fn resolved_dirs(d: &DatasetConfig) -> Result<Vec<(&'static str, &Path, std::path::PathBuf)>> {
+    OpenDataset::create_dirs(d)?;
+    [
+        ("journal_dir", d.journal_dir.as_path()),
+        ("metadata_dir", d.metadata_dir.as_path()),
+        ("data_dir", d.data_dir.as_path()),
+    ]
+    .into_iter()
+    .map(|(key, dir)| {
+        let real = std::fs::canonicalize(dir)
+            .map_err(|e| with_dataset(&d.name, io_error("cannot resolve", dir, e)))?;
+        Ok((key, dir, real))
+    })
+    .collect()
+}
+
 /// Checks every dataset's directories and (when present) its `dataset-id` and `nfs-handle-keys`
 /// files with the same rules `serve` enforces, without creating or modifying anything (R-MB2-47).
 /// Missing directories are reported as informational `"will be created"` notes, not errors.
@@ -311,23 +430,7 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
             }
             let real = std::fs::canonicalize(dir)
                 .map_err(|e| with_dataset(&d.name, io_error("cannot resolve", dir, e)))?;
-            let label = format!("dataset \"{}\" {key}", d.name);
-            if let Some((other, _)) = canonical
-                .iter()
-                .find(|(_, p)| p.starts_with(&real) || real.starts_with(p))
-            {
-                return Err(with_dataset(
-                    &d.name,
-                    Error::new(
-                        ErrorKind::InvalidConfig,
-                        format!(
-                            "{label} ({}) resolves to the same path as or inside {other}",
-                            dir.display()
-                        ),
-                    ),
-                ));
-            }
-            canonical.push((label, real));
+            refuse_shared(&mut canonical, d, key, dir, real)?;
         }
         if matches!(
             std::fs::symlink_metadata(&d.metadata_dir),

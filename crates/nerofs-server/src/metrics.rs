@@ -23,6 +23,7 @@
 //! - One request per connection, a bounded header buffer and one deadline for the whole exchange.
 //! - A scrape reads atomics only: it takes no lock of the data path and does no disk I/O.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::net::IpAddr;
@@ -105,6 +106,8 @@ const fn cause_label(cause: FailureCause) -> &'static str {
 
 struct State {
     sources: Vec<Arc<dyn HealthSource>>,
+    /// The datasets that did not open at the start, with their id where it is known.
+    not_open: Vec<Option<DatasetId>>,
     gate: OnceLock<Arc<GateStats>>,
 }
 
@@ -125,11 +128,13 @@ impl fmt::Debug for MetricsHandler {
 }
 
 impl MetricsHandler {
-    /// A handler reporting on `sources`.
+    /// A handler reporting on `sources` and on the datasets that did not open (`None` for one whose
+    /// id cannot be read).
     #[must_use]
-    pub fn new(sources: Vec<Arc<dyn HealthSource>>) -> Self {
+    pub fn new(sources: Vec<Arc<dyn HealthSource>>, not_open: Vec<Option<DatasetId>>) -> Self {
         let state = Arc::new(State {
             sources,
+            not_open,
             gate: OnceLock::new(),
         });
         let mut metrics = Metrics::new();
@@ -197,6 +202,12 @@ impl MetricsHandler {
         let mut problems = String::new();
         if stopping {
             problems.push_str("stopping\n");
+        }
+        for id in &self.state.not_open {
+            match id {
+                Some(id) => problems.push_str(&format!("dataset {id}: not open\n")),
+                None => problems.push_str("dataset with an unreadable id: not open\n"),
+            }
         }
         for source in &self.state.sources {
             let id = source.id();
@@ -341,13 +352,34 @@ const DATASET_COUNTERS: [(&str, &str, Field); 2] = [
 
 impl Collector for ServerCollector {
     fn encode(&self, mut encoder: DescriptorEncoder<'_>) -> fmt::Result {
-        let samples: Vec<(String, Option<DatasetSample>)> = self
+        // A set: a copied dataset has the id of its original, and a label may appear once.
+        let mut samples: BTreeMap<String, Option<DatasetSample>> = self
             .0
-            .sources
+            .not_open
             .iter()
-            .map(|s| (s.id().to_string(), s.sample()))
+            .flatten()
+            .map(|id| (id.to_string(), None))
             .collect();
+        for source in &self.0.sources {
+            let new = source.sample();
+            samples
+                .entry(source.id().to_string())
+                .and_modify(|known| {
+                    // Of two with one id, the one with a problem shows.
+                    if known.as_ref().is_some_and(|k| k.failures.is_empty()) {
+                        known.clone_from(&new);
+                    }
+                })
+                .or_insert(new);
+        }
         encode_datasets(&mut encoder, &samples)?;
+        let family = encoder.encode_descriptor(
+            "datasets_not_open",
+            "Configured datasets that did not open at the start and are not served",
+            None,
+            MetricType::Gauge,
+        )?;
+        ConstGauge::new(self.0.not_open.len() as u64).encode(family)?;
         match self.0.gate.get() {
             Some(gate) => encode_gate(&mut encoder, gate),
             None => Ok(()),
@@ -357,11 +389,11 @@ impl Collector for ServerCollector {
 
 fn encode_datasets(
     encoder: &mut DescriptorEncoder<'_>,
-    samples: &[(String, Option<DatasetSample>)],
+    samples: &BTreeMap<String, Option<DatasetSample>>,
 ) -> fmt::Result {
     let mut family = encoder.encode_descriptor(
         "dataset_writable",
-        "1 while the dataset accepts writes, 0 once it is read-only or closed",
+        "1 while the dataset accepts writes, 0 if it is read-only, closed or did not open",
         None,
         MetricType::Gauge,
     )?;
@@ -465,7 +497,7 @@ mod tests {
             .zip(samples)
             .map(|(n, s)| Arc::new(Fixed(n, s)) as Arc<dyn HealthSource>)
             .collect();
-        MetricsHandler::new(sources)
+        MetricsHandler::new(sources, Vec::new())
     }
 
     fn failed(causes: &[FailureCause]) -> Option<DatasetSample> {
