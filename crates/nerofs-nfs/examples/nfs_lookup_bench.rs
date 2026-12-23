@@ -34,7 +34,7 @@ use std::error::Error;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nerofs_nfs::record::frame;
@@ -240,11 +240,12 @@ where
         clients.push(c);
     }
     let next = AtomicU64::new(0);
+    let failed = AtomicBool::new(false);
     let all = Mutex::new(Vec::new());
     let start = Instant::now();
     let work = |mut c: Client| -> Res<()> {
         let mut lat = Vec::new();
-        while time.is_none_or(|t| start.elapsed() < t) {
+        while !failed.load(Ordering::Relaxed) && time.is_none_or(|t| start.elapsed() < t) {
             let n = next.fetch_add(1, Ordering::Relaxed);
             if n >= limit {
                 break;
@@ -252,7 +253,7 @@ where
             let t = Instant::now();
             if let Err(e) = op(&mut c, n) {
                 // Stop the other threads: one failed call invalidates the run.
-                next.store(limit, Ordering::Relaxed);
+                failed.store(true, Ordering::Relaxed);
                 return Err(e);
             }
             lat.push(t.elapsed().as_secs_f64() * 1e6);

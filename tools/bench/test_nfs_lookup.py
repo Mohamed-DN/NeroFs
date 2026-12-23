@@ -6,6 +6,8 @@
 Usage: python3 -m unittest discover -s tools/bench -p 'test_*.py'
 """
 import math
+import os
+import tempfile
 import unittest
 
 import nfs_lookup
@@ -18,12 +20,14 @@ def rows(ratios, plain=1000.0):
             ops = plain * n * (ratio if s == "object-enc" else 1)
             out.append({"round": n, "store": s, "threads": t, "ops": int(ops), "seconds": 1.0,
                         "ops_per_s": ops, "p50_us": 1.0, "p99_us": 2.0, "max_us": 3.0,
-                        "server_cpu_us_per_op": 4.0})
+                        "server_cpu_us_per_op": 4.0, "steal_s": 0.0,
+                        "context_switches": 5})
     return out
 
 
 def meta(publishable=True):
     return {"nerofs_commit": "abc", "network": "loopback", "publishable": publishable,
+            "server_commit": "abc", "server_sha256": "00", "server_cpus": [0], "client_cpus": [1],
             "settings": nfs_lookup.SETTINGS}
 
 
@@ -55,6 +59,14 @@ class Rule(unittest.TestCase):
         self.assertEqual(nfs_lookup.judge([0.9] * 11 + [0.1])[0], "pass")
 
 
+class Files(unittest.TestCase):
+    def test_rows_survive_saving(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "rounds.csv")
+            nfs_lookup.save_rows(path, rows([0.9, 0.8]))
+            self.assertEqual(nfs_lookup.load_rows(path), rows([0.9, 0.8]))
+
+
 class Order(unittest.TestCase):
     def test_every_round_measures_everything_and_the_order_is_balanced(self):
         first = {t: 0 for t in nfs_lookup.THREADS}
@@ -75,7 +87,7 @@ class Report(unittest.TestCase):
     def test_verdicts(self):
         text, passed = nfs_lookup.report(meta(), rows([0.9] * 12))
         self.assertTrue(passed)
-        self.assertIn("| 32 | 0.900 | 0.900 to 0.900 | 12 | pass |", text)
+        self.assertIn("| 32 | 0.900 | 0.900 to 0.900 | 1.000 | 12 | pass |", text)
         self.assertFalse(nfs_lookup.report(meta(), rows([0.8] * 12))[1])
 
     def test_a_run_that_is_not_publishable_has_no_verdict(self):

@@ -80,17 +80,26 @@ name this point; **to be confirmed by the owner at the phase exit.** Until then 
 
 - What was seen: about 0.60 at 1 thread in a short lab run (median of 3), against a target of 0.85. An
   encrypted lookup opens three sealed values, and an unencrypted one does little else than read them.
+  In a cloud container the shared read transaction then moved it from 0.62 to 0.54 (no lab figure yet).
 - Why change it: nobody meets a lookup inside the process. A client also pays for the request, which costs both
   datasets the same. Making the unencrypted path faster also makes the old ratio worse, although every user gains.
 - What stays: the number 0.85, the thread counts, and the ratio inside the process. `phase2_report.py`
   still prints that ratio and still says FAIL below 0.85; the published report must say "not reached".
   Create is judged as before.
 - What is new: `tools/bench/nfs_lookup.py` runs one server with a plain and an encrypted object dataset and
-  sends LOOKUP calls over loopback, one call in flight per connection. The client has no cache. There is no
-  wire delay, so this is harder on encryption than a real network. Results from a second machine may be
-  reported beside it but do not decide.
+  sends LOOKUP calls over loopback, one call in flight per connection. The client has no cache. Server and
+  client each have half of the CPUs for themselves, so the client's work does not hide the cost of encryption
+  when the server is busy; loopback adds no wire delay, which would hide it when the server is idle. The report
+  prints the ratio of server CPU per lookup beside the throughput. Results from a second machine may be reported
+  beside it but do not decide.
 - The verdict rule (12 to 40 alternated rounds and a 95 % interval) is in the script and was fixed before
-  any lab run. A try-out in a cloud container, two rounds of a smoke run, only showed that the program works.
+  any lab run. What was known by then: two rounds of a smoke run in a cloud container (20,000 files, 4 shared
+  CPUs) printed 0.85, 0.91 and 0.89 at 1, 8 and 32 threads. The CPUs were separated after that, because sharing
+  them favoured encryption; the same try-out then printed 0.91, 0.96 and 0.89. These numbers are no result.
+- One measured run per commit. Every run that was started is reported, also one that failed or was given up:
+  repeating a run until it passes would void the interval.
+- Limits: each run has one data set, so the interval covers the variation between rounds only. The warm-up looks
+  up every file, but with 1M files the metadata may not fit redb's 256 MiB cache; the report prints the file sizes.
 - The files are empty, because a lookup reads the directory entry and the attributes and no content.
 - It can fail too. Then T-B4 has failed, and the target is not moved a second time.
 
@@ -216,12 +225,13 @@ Lookups over NFS (§3.1). The server must have object mode and encryption:
 ```bash
 cargo build --release --locked -p nerofs-server --bin nerofs-server
 cargo build --release --locked -p nerofs-nfs --example nfs_lookup_bench
-python3 -I tools/bench/nfs_lookup.py run --smoke --out ~/nfs-lookup-smoke   # checks the harness
-python3 -I tools/bench/nfs_lookup.py run --out ~/nfs-lookup                 # same line to continue
+python3 -I tools/bench/nfs_lookup.py run --smoke --server-commit <sha> --out ~/nfs-lookup-smoke
+python3 -I tools/bench/nfs_lookup.py run --server-commit <sha> --out ~/nfs-lookup   # repeat to continue
 python3 -I tools/bench/nfs_lookup.py report ~/nfs-lookup
 ```
 
-Build the server by itself, as shown: together with the examples it would get their `test-util` features.
+Build the server in the same step and log its SHA-256; a verdict needs the server and the script from one commit.
+Build it by itself, as shown: together with the examples it would get their `test-util` features.
 Do not commit `server.log`; it holds paths.
 
 `drain` needs an S3 server (as in `reports/wp-2.2a-s3-lab.md`) and `key-roll-openbao` an OpenBao server with the
