@@ -100,6 +100,12 @@ impl Source {
         })
     }
 
+    /// The name of the machine.
+    #[must_use]
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
     /// The server now, or why it does not answer.
     ///
     /// # Errors

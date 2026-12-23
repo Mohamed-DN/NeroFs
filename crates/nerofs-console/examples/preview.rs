@@ -156,6 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Account {
             name: "Mohamed".into(),
             role: Role::Owner,
+            uid: None,
             ways: vec![Way::Passkey, Way::PasswordAndCode],
             last_seen: Some(NOW - 120),
             sessions: 2,
@@ -163,6 +164,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Account {
             name: "Marco".into(),
             role: Role::Operator,
+            uid: None,
             ways: vec![Way::NeroNet],
             last_seen: Some(NOW - DAY - 20_000),
             sessions: 1,
@@ -170,6 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Account {
             name: "Anna".into(),
             role: Role::Person,
+            uid: None,
             ways: vec![Way::NeroNet, Way::Passkey],
             last_seen: Some(NOW - 5 * DAY),
             sessions: 0,
@@ -235,10 +238,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("copies", pages::copies(&w, &me, &v)),
             (
                 "people",
-                pages::people(&w, &me, &v, &accounts, &invitations, &log),
+                pages::people(&w, &me, &v.server, v.now, &accounts, &invitations, &log),
             ),
-            ("own", pages::own(&w, &anna, &v, family, own)),
-            ("sign-in", pages::sign_in(&w, &v.server)),
+            ("own", pages::own(&w, &anna, &v, Some(own.uid))),
+            (
+                "sign-in",
+                nerofs_console::forms::sign_in(&w, &v.server, false, None),
+            ),
         ] {
             std::fs::write(dir.join(format!("{name}-{code}.html")), page.into_string())?;
         }

@@ -15,7 +15,9 @@ use crate::model::{
 use crate::text::Words;
 
 const DAY: i64 = 86_400;
-const ROLES: [Role; 4] = [Role::Owner, Role::Operator, Role::Viewer, Role::Person];
+/// The roles that can be given. The one between owner and viewer comes with the first button that changes
+/// something in the storage; until then it would be a second name for viewer.
+pub const OFFERED: [Role; 3] = [Role::Owner, Role::Viewer, Role::Person];
 
 /// A page of the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,8 @@ pub enum Page {
     Copies,
     /// Who may open this page.
     People,
+    /// One's own account; not in the menu.
+    Me,
 }
 
 /// Who is looking.
@@ -45,7 +49,7 @@ const MARK: Html = Html::from_already_escaped_const(
     r##"<svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><path d="M12 39V13l24 24V9" fill="none" stroke="currentColor" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="36" cy="9" r="5" fill="#FFCC00" stroke="currentColor" stroke-width="2.6"/></svg>"##,
 );
 
-fn document(w: &Words, title: &str, class: &str, body: Html) -> Html {
+pub(crate) fn document(w: &Words, title: &str, class: &str, body: Html) -> Html {
     html! {
         (DOCTYPE)
         html lang=(w.code()) {
@@ -64,7 +68,7 @@ fn document(w: &Words, title: &str, class: &str, body: Html) -> Html {
     }
 }
 
-fn shell(
+pub(crate) fn shell(
     w: &Words,
     me: &Me,
     server: &str,
@@ -854,7 +858,7 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
     )
 }
 
-fn role(w: &Words, r: Role) -> &str {
+pub(crate) fn role(w: &Words, r: Role) -> &str {
     match r {
         Role::Owner => w.t("Proprietario", "Owner"),
         Role::Operator => w.t("Gestore", "Operator"),
@@ -876,7 +880,8 @@ fn way_in(w: &Words, way: Way) -> &str {
 pub fn people(
     w: &Words,
     me: &Me,
-    v: &View,
+    server: &str,
+    now: Time,
     accounts: &[Account],
     open: &[Invitation],
     log: &[Entry],
@@ -885,38 +890,31 @@ pub fn people(
         h1 { (accounts.len()) " " (w.t("persone possono entrare", "people can sign in")) }
         p { (w.t("Qui decidi chi apre questa pagina. Chi apre i file lo decidono le cartelle.", "Here you decide who opens this page. Who opens files is decided by the shares.")) }
     };
-    let rights: [(&str, [bool; 4]); 5] = [
+    let rights: [(&str, [bool; 3]); 4] = [
         (
             w.t(
                 "Vede il suo spazio e l'ultima copia",
                 "Sees their own space and the last backup",
             ),
-            [true, true, true, true],
+            [true, true, true],
         ),
         (
             w.t(
                 "Vede avvisi, dischi, cartelle e lo spazio di tutti",
                 "Sees alerts, disks, shares and everybody's space",
             ),
-            [true, true, true, false],
-        ),
-        (
-            w.t(
-                "Cambia limiti e copie istantanee",
-                "Changes limits and snapshots",
-            ),
-            [true, true, false, false],
+            [true, true, false],
         ),
         (
             w.t(
                 "Invita, cambia ruoli, chiude le sessioni",
                 "Invites, changes roles, ends sessions",
             ),
-            [true, false, false, false],
+            [true, false, false],
         ),
         (
             w.t("Legge i file degli altri", "Reads other people's files"),
-            [false, false, false, false],
+            [false, false, false],
         ),
     ];
     let body = html! {
@@ -930,20 +928,20 @@ pub fn people(
                     li {
                         div { strong { (a.name) } span { (role(w, a.role)) } }
                         div.ways { span { (a.ways.iter().map(|x| way_in(w, *x)).collect::<Vec<_>>().join(w.t(" o ", " or "))) } span {
-                            @if let Some(at) = a.last_seen { (w.t("entrato", "last in")) " " (w.moment(at, v.now)) } @else { (w.t("mai entrato", "never signed in")) }
+                            @if let Some(at) = a.last_seen { (w.t("entrato", "last in")) " " (w.moment(at, now)) } @else { (w.t("mai entrato", "never signed in")) }
                         } }
                         div.act {
-                            @if a.sessions > 0 { a href={ "/people/" (a.name) } {
+                            @if a.sessions > 0 { a href={ "/person?name=" (encoded(&a.name)) } {
                                 (a.sessions) " " (if a.sessions == 1 { w.t("sessione aperta", "open session") } else { w.t("sessioni aperte", "open sessions") })
-                            } } @else { a href={ "/people/" (a.name) } { (w.t("Gestisci", "Manage")) } }
+                            } } @else { a href={ "/person?name=" (encoded(&a.name)) } { (w.t("Gestisci", "Manage")) } }
                         }
                     }
                 }
                 @for i in open {
                     li.waiting {
                         div { strong { (i.name) } span { (role(w, i.role)) } }
-                        div.ways { span { (w.t("invito non ancora usato", "invitation not used yet")) } span { (w.t("vale fino a", "valid until")) " " (w.moment(i.until, v.now)) } }
-                        div.act { a href="/people/invite" { (w.t("Annulla l'invito", "Cancel it")) } }
+                        div.ways { span { (w.t("invito non ancora usato", "invitation not used yet")) } span { (w.t("vale fino a", "valid until")) " " (w.moment(i.until, now)) } }
+                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" { (w.t("Annulla l'invito", "Cancel it")) } } }
                     }
                 }
             }
@@ -951,10 +949,10 @@ pub fn people(
         section.plate {
             h2 { (w.t("Cosa può fare ogni ruolo", "What each role may do")) }
              table.rights {
-                thead { tr { td {} @for r in ROLES { th scope="col" { (role(w, r)) } } } }
+                thead { tr { td {} @for r in OFFERED { th scope="col" { (role(w, r)) } } } }
                 tbody { @for (what, who) in rights { tr data-none=(w.t("nessuno", "nobody")) {
                     th scope="row" { (what) }
-                    @for (r, yes) in ROLES.into_iter().zip(who) { td {
+                    @for (r, yes) in OFFERED.into_iter().zip(who) { td {
                         @if yes { (sign("good")) span.hidden { (w.t("sì", "yes")) } span.as aria-hidden="true" { (role(w, r)) } }
                         @else { span.no { (w.t("no", "no")) } }
                     } }
@@ -966,8 +964,8 @@ pub fn people(
             ol.log {
                 @for e in log {
                     li class=[matches!(e.what, Event::Failed(_)).then_some("bad")] {
-                        time datetime=(Words::iso(e.at)) { (w.moment(e.at, v.now)) }
-                        span { strong { (e.who) } " " (event(w, &e.what)) }
+                        time datetime=(Words::iso(e.at)) { (w.moment(e.at, now)) }
+                        span { strong { @if e.who.is_empty() { (w.t("Uno sconosciuto", "Somebody unknown")) } @else { (e.who) } } " " (event(w, &e.what)) }
                         span.addr { (e.from) }
                     }
                 }
@@ -977,7 +975,7 @@ pub fn people(
     shell(
         w,
         me,
-        &v.server,
+        server,
         Page::People,
         head,
         w.t("Persone", "People"),
@@ -1023,55 +1021,80 @@ fn event(w: &Words, e: &Event) -> String {
     }
 }
 
-/// What somebody without a role in the storage sees: their own space.
+/// What somebody without a role in the storage sees: their own space, in every dataset that has some.
 #[must_use]
-pub fn own(w: &Words, me: &Me, v: &View, d: &Dataset, p: &PersonUse) -> Html {
-    let share = p.limit.map(|l| percent(p.space, l));
+pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>) -> Html {
+    let theirs = |d: &Dataset| {
+        let people = d.people.as_ref()?;
+        people.iter().find(|p| Some(p.uid) == uid).cloned()
+    };
+    let mine: Vec<(&Dataset, PersonUse)> = v
+        .datasets
+        .iter()
+        .filter_map(|d| Some((d, theirs(d)?)))
+        .collect();
+    let used = mine.iter().map(|(_, p)| p.space).sum();
     let body = html! {
         header.enamel { div.wide { a.word href="/" { (MARK) "NeroFS" } a.me href="/me" { span.who { (me.name) } } } }
         div.band { div.wide {
-            h1 { @if let Some(l) = p.limit { (w.size(l.saturating_sub(p.space))) " " (w.t("ancora liberi", "still free")) } @else { (w.size(p.space)) " " (w.t("usati", "used")) } }
-            p { (w.t("nel tuo spazio su", "in your space on")) " " (v.server) }
+            h1 { @if mine.is_empty() { (w.t("Non hai ancora file qui", "You have no files here yet")) } @else { (w.size(used)) " " (w.t("usati", "used")) } }
+            p { (w.t("il tuo spazio su", "your space on")) " " (v.server) }
         } }
         main #main.wide {
-            section.plate {
-                h2 { (w.t("Il tuo spazio", "Your space")) }
-                @if let (Some(l), Some(s)) = (p.limit, share) {
-                    svg.gauge.big class=[(s >= 90.0).then_some("near")] aria-hidden="true" { rect.rail width="100%" height="100%" {} rect.used width=(at(s)) height="100%" {} }
-                    p { (w.size(p.space)) " " (w.t("usati su", "used of")) " " (w.size(l)) ", " (w.count(p.files)) " " (w.t("file e cartelle", "files and folders")) }
+            @for (d, p) in &mine {
+                section.plate {
+                    h2 { (d.name) }
+                    @if let Some(l) = p.limit {
+                        @let s = percent(p.space, l);
+                        svg.gauge.big class=[(s >= 90.0).then_some("near")] aria-hidden="true" { rect.rail width="100%" height="100%" {} rect.used width=(at(s)) height="100%" {} }
+                        p { (w.size(p.space)) " " (w.t("usati su", "used of")) " " (w.size(l)) }
+                    } @else { p { (w.size(p.space)) ", " (w.t("senza limite", "no limit")) } }
+                    p { (w.count(p.files)) " " (w.t("file e cartelle", "files and folders")) }
+                    p.state { @if let Some(at) = d.backup.proven { (sign("good")) span { (w.t("Copia fatta e controllata", "Backup made and checked")) " " (w.moment(at, v.now)) } } @else { (sign("unknown")) span { (w.t("Non c'è ancora una copia controllata", "There is no proven backup yet")) } } }
                 }
             }
-            section.plate {
-                h2 { (w.t("La tua copia", "Your backup")) }
-                p.state { @if let Some(at) = d.backup.proven { (sign("good")) span { (w.t("Fatta e controllata", "Made and checked")) " " (w.moment(at, v.now)) } } @else { (sign("unknown")) span { (w.t("Non c'è ancora una copia controllata", "There is no proven backup yet")) } } }
-                p.note { (w.t("La copia salva tutto l'archivio, se il disco si rompe. Per un file cancellato per sbaglio chiedi subito al proprietario.", "The backup saves the whole dataset if the disk breaks. For a file deleted by mistake ask the owner at once.")) }
-            }
-            section.plate {
-                h2 { (w.t("Dove trovi i tuoi file", "Where your files are")) }
-                @for s in v.shares.iter().filter(|s| s.dataset == d.name) { p.connect { span { (s.name) } code { (v.server) ":/" (s.name) } } }
-            }
+            p.note { (w.t("La copia salva tutto l'archivio, se il disco si rompe. Per un file cancellato per sbaglio chiedi subito al proprietario.", "The backup saves the whole dataset if the disk breaks. For a file deleted by mistake ask the owner at once.")) }
         }
     };
     document(w, w.t("Il tuo spazio", "Your space"), "own", body)
 }
 
-/// The sign-in page. It tells nobody which version runs or who has an account.
+/// The server does not answer. Nothing old is shown in its place.
 #[must_use]
-pub fn sign_in(w: &Words, server: &str) -> Html {
+pub fn silent(w: &Words, me: &Me, server: &str) -> Html {
+    let title = w.t("Il server non risponde", "The server does not answer");
     let body = html! {
-        main.door {
-            div.plaque { p.word { (MARK) "NeroFS" } p.name { (server) } }
-            form method="post" action="/sign-in" {
-                h1 { (w.t("Entra", "Sign in")) }
-                button.primary type="button" data-passkey="" { (w.t("Usa la passkey", "Use a passkey")) }
-                p.or { (w.t("oppure", "or")) }
-                label { (w.t("Nome", "Name")) input name="name" autocomplete="username" autocapitalize="none" required; }
-                label { "Password" input name="password" type="password" autocomplete="current-password" required; }
-                label { (w.t("Codice dell'app", "Code from the app")) input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required; }
-                button type="submit" { (w.t("Entra", "Sign in")) }
-                p.note { (w.t("Non riesci a entrare? Chi ha accesso al server può darti un nuovo invito.", "Cannot get in? Whoever has access to the server can give you a new invitation.")) }
-            }
-        }
+        p { (w.t("NeroFS è spento, si sta avviando o è bloccato. Questa pagina riprova da sola.", "NeroFS is off, starting or stuck. This page tries again by itself.")) }
+        p { (w.t("Se dura più di qualche minuto, guarda sul server:", "If this lasts more than a few minutes, look on the server:")) " " code { "systemctl status nerofs" } }
     };
-    document(w, w.t("Entra", "Sign in"), "out", body)
+    if me.role == Role::Person {
+        return crate::forms::message(
+            w,
+            title,
+            w.t("Riprova tra qualche minuto.", "Try again in a few minutes."),
+            None,
+        );
+    }
+    shell(
+        w,
+        me,
+        server,
+        Page::Today,
+        html! { h1 { (title) } },
+        title,
+        body,
+    )
+}
+
+/// A text as a value in an address.
+fn encoded(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }

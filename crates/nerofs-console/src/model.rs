@@ -174,6 +174,8 @@ pub struct Account {
     pub name: String,
     /// What they may do.
     pub role: Role,
+    /// Whose space is theirs.
+    pub uid: Option<u32>,
     /// How they sign in.
     pub ways: Vec<Way>,
     /// Their last sign-in.

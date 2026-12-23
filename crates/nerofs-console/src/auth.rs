@@ -526,6 +526,7 @@ impl Door {
         let accounts = inside.store.accounts().iter().map(|a| model::Account {
             name: a.name.clone(),
             role: a.role,
+            uid: a.uid,
             ways: vec![Way::PasswordAndCode],
             last_seen: a.last_seen,
             sessions: sessions(&a.name),
