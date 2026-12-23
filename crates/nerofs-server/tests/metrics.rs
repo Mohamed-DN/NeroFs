@@ -46,12 +46,18 @@ struct Process {
     child: Child,
     nfs: SocketAddr,
     health: SocketAddr,
+    /// The log up to the first listener.
+    log: String,
 }
 
 impl Process {
     fn start(root: &Path, max_file_kib: u32) -> Self {
+        Self::start_with(root, max_file_kib, &config_text(root))
+    }
+
+    fn start_with(root: &Path, max_file_kib: u32, text: &str) -> Self {
         let config = root.join("nerofs.toml");
-        std::fs::write(&config, config_text(root)).unwrap();
+        std::fs::write(&config, text).unwrap();
         // SIGXFSZ is ignored (inherited across exec), so a write beyond the limit fails with EFBIG.
         let mut child = Command::new("bash")
             .arg("-c")
@@ -65,11 +71,13 @@ impl Process {
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let mut log = String::new();
         let mut address = |listener: &str| {
             let want = format!("listener={listener} ");
             let line = lines
                 .by_ref()
                 .map_while(Result::ok)
+                .inspect(|l| log.extend([l, "\n"]))
                 .find(|l| l.contains("listening") && l.contains(&want))
                 .expect("the listener line");
             let at = line.split("address=").nth(1).expect("address");
@@ -78,7 +86,12 @@ impl Process {
         let (nfs, health) = (address("nfs"), address("health"));
         // Keep draining the log so the server never blocks on a full pipe.
         std::thread::spawn(move || lines.map_while(Result::ok).for_each(drop));
-        Self { child, nfs, health }
+        Self {
+            child,
+            nfs,
+            health,
+            log,
+        }
     }
 
     fn get(&self, path: &str) -> (u16, String) {
@@ -209,6 +222,72 @@ fn a_failed_journal_turns_readiness_and_the_metric_and_leaks_no_name() {
     }
 }
 
+/// A dataset that did not open is an error in the log, a reason not to be ready and a metric. Only
+/// the log names it.
+#[test]
+fn a_dataset_that_did_not_open_is_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path().display().to_string();
+    let extra = |name: &str| {
+        format!(
+            "[[dataset]]\nname = \"{name}\"\njournal_dir = \"{r}/{name}/j\"\n\
+             metadata_dir = \"{r}/{name}/m\"\ndata_dir = \"{r}/{name}/d\"\n"
+        )
+    };
+    let text = config_text(dir.path()) + &extra("secretbad") + &extra("secretlost");
+    let server = Process::start_with(dir.path(), 64 * 1024, &text);
+    assert_eq!(server.get("/readyz"), (200, "ready\n".to_owned()));
+    let count = |text: &str, n: u8| {
+        let line = format!("nerofs_datasets_not_open {n}");
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    };
+    count(&server.get("/metrics").1, 0);
+    drop(server);
+
+    // One loses its data, the other everything, the identity too.
+    let id = std::fs::read_to_string(dir.path().join("secretbad/m/dataset-id")).unwrap();
+    let id = id.trim();
+    std::fs::remove_dir_all(dir.path().join("secretbad/d")).unwrap();
+    std::fs::remove_dir_all(dir.path().join("secretlost")).unwrap();
+    std::fs::write(dir.path().join("secretlost"), b"").unwrap();
+    let mut server = Process::start_with(dir.path(), 64 * 1024, &text);
+    for name in ["secretbad", "secretlost"] {
+        let logged = |l: &str| l.contains("ERROR") && l.contains(name);
+        assert!(server.log.lines().any(logged), "{name}: {}", server.log);
+    }
+    let (status, ready) = server.get("/readyz");
+    assert_eq!(status, 503);
+    let mut reasons: Vec<_> = ready.lines().map(str::to_owned).collect();
+    reasons.sort();
+    let mut expected = [
+        format!("dataset {id}: not open"),
+        "dataset with an unreadable id: not open".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(reasons, expected);
+    let (_, metrics) = server.get("/metrics");
+    count(&metrics, 2);
+    let line = format!("nerofs_dataset_writable{{dataset=\"{id}\"}} 0");
+    assert!(metrics.lines().any(|l| l == line), "{line}\n{metrics}");
+    for text in [&ready, &metrics] {
+        assert!(!text.contains("secret") && !text.contains(&r), "{text}");
+    }
+    // The dataset that did open is served.
+    create_file(&mut TcpStream::connect(server.nfs).unwrap());
+
+    // With no dataset left the server does not start.
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    drop(server);
+    std::fs::remove_dir_all(dir.path().join("d")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_nerofs-server"))
+        .args(["serve", "--config"])
+        .arg(dir.path().join("nerofs.toml"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+}
+
 /// The endpoint watches the datasets without holding them: after a scrape, and with connections
 /// that never finish a request, SIGTERM still closes them cleanly and soon.
 #[test]
@@ -250,7 +329,7 @@ async fn start(timeout: Duration) -> InProcess {
          [[listener]]\nname = \"health\"\nprotocol = \"metrics\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"admin\"]\n",
     )
     .unwrap();
-    let handler = MetricsHandler::new(Vec::new()).with_timeout(timeout);
+    let handler = MetricsHandler::new(Vec::new(), Vec::new()).with_timeout(timeout);
     let mut registry = HandlerRegistry::new();
     registry.register(Protocol::Metrics, Arc::new(handler.clone()));
     let server = Server::start(&config, &registry, ServerOptions::default())

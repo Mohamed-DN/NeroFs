@@ -155,19 +155,22 @@ async fn serve_async(config: Config) -> Result<(), String> {
     // Signal handlers first: a SIGTERM during a long journal replay is then kept and acted on
     // once the datasets are open, instead of killing the process mid-recovery (I-1).
     let signal = shutdown_signal().map_err(|e| format!("cannot install signal handlers: {e}"))?;
-    // Datasets open (and recover) before any listener binds: a dataset that does not open is a
-    // startup failure, not a half-running server.
+    // Datasets open (and recover) before any listener binds. One that does not open is reported in
+    // the log and by the metrics endpoint, and the others are served.
     let stack = NfsStack::open(&config).map_err(|e| e.to_string())?;
     let mut handlers = HandlerRegistry::new();
     stack.register(&mut handlers);
-    let metrics = MetricsHandler::new(stack.health_sources());
+    let metrics = MetricsHandler::new(
+        stack.health_sources(),
+        stack.failed().iter().map(|f| f.id).collect(),
+    );
     handlers.register(Protocol::Metrics, Arc::new(metrics.clone()));
     let started = async {
         let server = Server::start(&config, &handlers, ServerOptions::default()).await?;
         let admin = config
             .admin
             .as_ref()
-            .map(|a| AdminChannel::start(&a.socket, stack.admin_datasets()))
+            .map(|a| AdminChannel::start(&a.socket, stack.admin_datasets(), stack.failed()))
             .transpose()?;
         Ok((server, admin))
     };

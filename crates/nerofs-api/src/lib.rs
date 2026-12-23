@@ -139,7 +139,7 @@ pub struct Status {
     pub version: String,
     /// Seconds since the admin channel opened, which is when the server was ready.
     pub uptime_seconds: u64,
-    /// The configured datasets in the order of the configuration.
+    /// The configured datasets: those that are open, then those that did not open.
     pub datasets: Vec<DatasetStatus>,
 }
 
@@ -151,6 +151,8 @@ pub enum DatasetState {
     Writable,
     /// Refuses changes until the server restarts; `problems` says why.
     ReadOnly,
+    /// Did not open when the server started, and is not served; `problems` says why.
+    NotOpen,
     /// Being closed, because the server stops.
     Closed,
     /// Something a newer server knows. A server never sends it.
@@ -163,8 +165,8 @@ pub enum DatasetState {
 pub struct DatasetStatus {
     /// Its name in the configuration.
     pub name: String,
-    /// Its identity, as metrics show it.
-    pub id: String,
+    /// Its identity, as metrics show it; `None` if it did not open and the identity cannot be read.
+    pub id: Option<String>,
     /// Whether it works.
     pub state: DatasetState,
     /// Why it does not accept changes; empty while it does.
@@ -180,7 +182,7 @@ pub struct DatasetStatus {
 /// One reason why a dataset does not accept changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
-    /// Stable: `journal`, `data_plane`, `engine`, `precondition` or `read_only_format`.
+    /// Stable: `journal`, `data_plane`, `engine`, `precondition`, `read_only_format` or `not_open`.
     pub code: String,
     /// One sentence for a person.
     pub message: String,

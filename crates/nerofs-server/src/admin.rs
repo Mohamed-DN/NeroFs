@@ -44,7 +44,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::admin_socket::{AdminSocket, server_uid};
-use crate::datasets::AdminDataset;
+use crate::datasets::{AdminDataset, FailedDataset};
 use crate::logging::AUDIT_TARGET;
 use crate::metrics::cause_label;
 use crate::server::wait_for_shutdown;
@@ -127,6 +127,8 @@ impl Slot {
 
 struct State {
     slots: Vec<Arc<Slot>>,
+    /// The datasets that did not open, as `status` shows them.
+    not_open: Vec<DatasetStatus>,
     started: Instant,
     /// Every closure on the blocking pool holds a permit; shutdown waits until it has them all.
     work: Arc<Semaphore>,
@@ -246,12 +248,17 @@ impl std::fmt::Debug for AdminChannel {
 }
 
 impl AdminChannel {
-    /// Creates the socket and serves `datasets` on it until [`Self::stop`]. Needs a Tokio runtime.
+    /// Creates the socket and serves `datasets` on it until [`Self::stop`]; `failed` are only shown.
+    /// Needs a Tokio runtime.
     ///
     /// # Errors
     ///
     /// `InvalidConfig` if the place of the socket is not safe or another server uses it; `Io`.
-    pub fn start(path: &Path, datasets: Vec<Arc<dyn AdminDataset>>) -> Result<Self> {
+    pub fn start(
+        path: &Path,
+        datasets: Vec<Arc<dyn AdminDataset>>,
+        failed: &[FailedDataset],
+    ) -> Result<Self> {
         let run = u32::try_from(OsRng.next_u64()? >> 32).unwrap_or_default();
         let (socket, listener) = AdminSocket::bind(path)?;
         let listener = UnixListener::from_std(listener).map_err(|e| {
@@ -263,6 +270,7 @@ impl AdminChannel {
             .collect();
         let state = Arc::new(State {
             slots,
+            not_open: failed.iter().map(not_open).collect(),
             started: Instant::now(),
             work: Arc::new(Semaphore::new(MAX_WORK as usize)),
             run,
@@ -530,6 +538,14 @@ impl State {
     fn slot(&self, caller: &Caller, name: &str) -> Answer<Arc<Slot>> {
         let found = self.slots.iter().find(|s| s.dataset.name() == name);
         found.map(Arc::clone).ok_or_else(|| {
+            if self.not_open.iter().any(|d| d.name == name) {
+                return caller.refuse(
+                    StatusCode::CONFLICT,
+                    "dataset_not_open",
+                    format!("dataset {name} did not open when the server started"),
+                    format!("Run `nerofs status {name}`: it says why and what to do."),
+                );
+            }
             let names: Vec<_> = self.slots.iter().map(|s| s.dataset.name()).collect();
             let next = if names.is_empty() {
                 "The configuration has no [[dataset]] yet: docs/OPERATIONS.md, section 4."
@@ -607,7 +623,7 @@ impl State {
             };
             datasets.push(DatasetStatus {
                 name: dataset.name().to_owned(),
-                id: dataset.id().to_string(),
+                id: Some(dataset.id().to_string()),
                 state,
                 problems: failures
                     .unwrap_or_default()
@@ -619,6 +635,7 @@ impl State {
                 last_job: slot.last_job(),
             });
         }
+        datasets.extend(self.not_open.iter().cloned());
         Status {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             uptime_seconds: self.started.elapsed().as_secs(),
@@ -962,6 +979,25 @@ async fn read_bytes(caller: &Caller, body: Incoming) -> Answer<Body> {
             Err(caller.bad_request(format!("the body is longer than {MAX_BODY_BYTES} bytes")))
         }
         _ => Err(caller.bad_request("the body did not arrive")),
+    }
+}
+
+/// Name, identity and reason of a dataset that did not open; never its keys.
+fn not_open(failed: &FailedDataset) -> DatasetStatus {
+    DatasetStatus {
+        name: failed.name.clone(),
+        id: failed.id.map(|id| id.to_string()),
+        state: DatasetState::NotOpen,
+        problems: vec![Problem {
+            code: "not_open".to_owned(),
+            message: failed.error.to_string(),
+            next_step: "Change nothing in its directories yet. Read docs/OPERATIONS.md, section 5.6; after \
+                        the repair run: sudo systemctl restart nerofs"
+                .to_owned(),
+        }],
+        space: None,
+        quota_accounting: false,
+        last_job: None,
     }
 }
 

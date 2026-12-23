@@ -308,6 +308,29 @@ fn a_dataset_that_stopped_says_why_and_what_to_do() {
 }
 
 #[test]
+fn a_dataset_that_did_not_open_is_shown_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path().display();
+    std::fs::write(dir.path().join("file"), "x").unwrap();
+    // Its journal directory is a file.
+    let broken = format!(
+        "[[dataset]]\nname = \"broken\"\njournal_dir = \"{r}/file\"\nmetadata_dir = \"{r}/bm\"\ndata_dir = \"{r}/bd\"\n"
+    );
+    let server = Server::start_with(dir.path(), "unlimited", &broken);
+    let text = server.run("status", 4);
+    for part in ["works", "Dataset broken", "NOT OPEN", "5.6"] {
+        assert!(text.contains(part), "{part} not in {text}");
+    }
+    let all = server.json("status broken", 4);
+    assert_eq!(all["datasets"][0]["state"], "not_open");
+    assert_eq!(all["datasets"][0]["id"], Value::Null);
+    let refused = server.json("quota list broken", 1);
+    assert_eq!(refused["error"]["code"], "dataset_not_open");
+    server.run("status main", 0);
+    assert_eq!(server.stop(), 0);
+}
+
+#[test]
 fn without_a_server_the_command_says_what_to_check() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("admin.sock");
@@ -550,7 +573,7 @@ impl Channel {
             .build()
             .unwrap();
         let guard = runtime.enter();
-        let channel = AdminChannel::start(&socket, datasets).unwrap();
+        let channel = AdminChannel::start(&socket, datasets, &[]).unwrap();
         drop(guard);
         Self {
             runtime,

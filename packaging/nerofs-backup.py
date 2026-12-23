@@ -17,7 +17,8 @@ This tool copies the three while the server is stopped, so they belong to the sa
 create   writes a new directory below DIR. With --service it stops that systemd unit first and
          starts it again afterwards, also when the backup fails. With --drill it then runs the drill
          on the new backup. --other-disk refuses a DIR on the system disk or on the disk of a
-         dataset, for example because the backup disk is not mounted.
+         dataset, for example because the backup disk is not mounted. A dataset that cannot be read
+         is left out, and the command fails after it saved the others.
 status   says when the last backup was made and when one last passed its drill, and fails when the
          newest backup, or the newest one that passed, is older than --max-age.
 verify   checks every archive against the checksums in the backup.
@@ -281,8 +282,8 @@ def stopped_service(unit):
                 if not has_job(unit_state(unit)):
                     break
                 time.sleep(0.5)
-            # The unit counts as started before the datasets are open; one that cannot open ends
-            # the server at once.
+            # The unit counts as started before the datasets are open; a server that can open none
+            # ends at once. One that serves only some of them says so in its log and in /readyz.
             time.sleep(3)
             state = unit_state(unit)
             running = state.get("ActiveState") == "active" or has_job(state)
@@ -295,16 +296,36 @@ def stopped_service(unit):
                 say(problems[-1])
 
 
+def readable_size(dataset):
+    """About how large the archives of a dataset get; a Failure if it cannot be backed up."""
+    metadata = Path(dataset["metadata_dir"]) / METADATA_FILE
+    try:
+        os.close(os.open(metadata, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC))
+        return sum(archive_size(dataset[f"{part}_dir"]) for part in PARTS)
+    except OSError as e:
+        raise Failure(f"dataset \"{dataset['name']}\" was not backed up: {e.filename}: {e.strerror}") from e
+
+
 def create(args):
-    datasets = load_config(args.config)
+    configured = load_config(args.config)
     parent = args.to.resolve()
     if not parent.is_dir():
         raise Failure(f"{parent}: not a directory; create it (or mount the backup disk) first")
-    for d in datasets:
+    datasets, size, left_out = [], 0, {}
+    for d in configured:
+        try:
+            size += readable_size(d)
+            datasets.append(d)
+        except Failure as e:
+            say(f"warning: {e}")
+            left_out[d["name"]] = str(e)
+    if not datasets:
+        raise Failure("; ".join(left_out.values()))
+    for d in configured:
         for part in PARTS:
             if parent.is_relative_to(Path(d[f"{part}_dir"]).resolve()):
                 raise Failure(f"{parent} is inside the {part} directory of dataset \"{d['name']}\"")
-            if args.other_disk and same_disk(parent, d[f"{part}_dir"]):
+            if args.other_disk and d["name"] not in left_out and same_disk(parent, d[f"{part}_dir"]):
                 raise Failure(
                     f"{parent} is on the same disk as the {part} directory of dataset "
                     f"\"{d['name']}\"; is the backup disk mounted?"
@@ -312,7 +333,6 @@ def create(args):
     if args.other_disk and same_disk(parent, "/"):
         raise Failure(f"{parent} is on the system disk; is the backup disk mounted?")
     # All of this before the service is stopped: a mistake must not cost an outage.
-    size = sum(archive_size(d[f"{part}_dir"]) for d in datasets for part in PARTS)
     need_space(parent, size, "this backup")
     if args.drill:
         find_server(args.server)
@@ -343,10 +363,20 @@ def create(args):
             shutil.copyfile(args.config, partial / CONFIG_COPY)
             for d in datasets:
                 say(f"copying dataset \"{d['name']}\"")
-                manifest["datasets"][d["name"]] = {
-                    part: archive(d[f"{part}_dir"], partial / f"{d['name']}.{part}.tar")
-                    for part in PARTS
-                }
+                try:
+                    manifest["datasets"][d["name"]] = {
+                        part: archive(d[f"{part}_dir"], partial / f"{d['name']}.{part}.tar")
+                        for part in PARTS
+                    }
+                except Failure as e:
+                    # tar could not read it, for example because its disk fails.
+                    for part in PARTS:
+                        (partial / f"{d['name']}.{part}.tar").unlink(missing_ok=True)
+                    left_out[d["name"]] = f"dataset \"{d['name']}\" was not backed up: {e}"
+                    say(f"warning: {left_out[d['name']]}")
+            if not manifest["datasets"]:
+                raise Failure("; ".join(left_out.values()))
+            manifest["left_out"] = sorted(left_out)
         with open(partial / CONFIG_COPY, "rb") as f:
             manifest["config_sha256"] = sha256_copy(f)[0]
             os.fsync(f.fileno())
@@ -370,6 +400,7 @@ def create(args):
             problems.append(f"{final}: {e}")
     else:
         say("run 'nerofs-backup drill' on it before you rely on it")
+    problems.extend(left_out.values())
     if problems:
         raise Failure("; ".join(problems))
 
@@ -417,7 +448,7 @@ def status(args):
     if not args.directory.is_dir():
         raise Failure(f"{args.directory}: not a directory; is the backup disk mounted?")
     now = datetime.datetime.now(datetime.UTC)
-    # (when it was made, when it passed its drill, where it is)
+    # (when it was made, when it passed its drill, where it is, the datasets it does not hold)
     backups = []
     problems = []
     for path in sorted(args.directory.glob("nerofs-*")):
@@ -431,7 +462,7 @@ def status(args):
                 for part in PARTS:
                     if (path / parts[part]["file"]).stat().st_size != parts[part]["bytes"]:
                         raise ValueError(f"{parts[part]['file']} has the wrong size")
-            backups.append((read_time(manifest["created"]), proven(path), path))
+            backups.append((read_time(manifest["created"]), proven(path), path, manifest.get("left_out", [])))
         except (OSError, ValueError, KeyError, TypeError) as e:
             problems.append(f"{path}: not a complete backup: {e}")
     newest = max((b[0] for b in backups), default=None)
@@ -449,9 +480,9 @@ def status(args):
                 f"{metric} {int(moment.timestamp()) if moment else 0}",
             ]
         write_file(args.metrics, "\n".join(lines) + "\n", 0o644)
-    for made, passed, path in backups:
+    for _, passed, path, left_out in backups:
         result = f"passed its drill on {passed:%Y-%m-%d %H:%M} UTC" if passed else "never passed a drill"
-        say(f"{path.name}: {result}")
+        say(f"{path.name}: {result}" + (f"; WITHOUT {', '.join(left_out)}" if left_out else ""))
     for path in sorted(args.directory.glob(".nerofs-*.partial")):
         say(f"{path.name}: a backup that is being made now or was cut off; remove it if none is running")
     limit = datetime.timedelta(hours=args.max_age)
@@ -463,6 +494,9 @@ def status(args):
         elif now - moment > limit:
             age = int((now - moment).total_seconds() // 3600)
             problems.append(f"the newest {what} is {age} hours old, more than {args.max_age:g}")
+    for made, _, path, left_out in backups:
+        if made == newest and left_out:
+            problems.append(f"{path.name} does not hold {', '.join(left_out)}: keep an older backup that does")
     if problems:
         raise Failure("; ".join(problems))
     say(f"the newest backup and the newest proven one are at most {args.max_age:g} hours old")
@@ -645,6 +679,8 @@ def run_drill(source, args):
         if subprocess.run(command, check=False, **run_as(owner)).returncode != 0:
             raise Failure("DRILL FAILED: this backup does not hold every file; keep your older backups")
     say(f"drill passed: {len(saved)} dataset(s) opened and every file has its data")
+    if manifest.get("left_out"):
+        say(f"warning: this backup does not hold {', '.join(manifest['left_out'])}: keep an older one that does")
     passed = datetime.datetime.now(datetime.UTC).isoformat()
     try:
         write_file(source / PROOF, json.dumps({"passed": passed, "manifest_sha256": checksum}) + "\n", 0o600)

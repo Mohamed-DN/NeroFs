@@ -436,6 +436,13 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   person's configured uid, gid and groups replace whatever the client claims. Unknown, unassigned and
   forwarding devices are refused, and so is everybody while the node does not answer. Open connections end when
   their device is removed. The zone's listeners accept from the tunnel's interface only (Linux). Off by default.
+- 2026-12-23 — Plan 3A.8, item 2 (`nerofs-server`, `nerofs-nfs`): a dataset that does not open no longer stops the
+  others. It is an `ERROR` in the log with its name, `not open` in `/readyz` (503) and counted by the new metric
+  `nerofs_datasets_not_open`. Its exports refuse a mount; clients that had one mounted get `NFS3ERR_JUKEBOX`, so
+  they wait and keep unwritten data until it is repaired and the server restarted. **Changed:** the service now keeps
+  running in this case, so watch `/readyz` or the log. With no dataset open the server still does not start, and
+  two datasets that share a directory still stop it. `nerofs-backup create` leaves out a dataset it cannot read,
+  saves the others and then fails; `status` fails while the newest backup lacks one.
 - 2026-12-23 — Step A of 3A.2 (`nerofs-server`, `nerofs-api`, `nerofs-core`): the command `nerofs` shows each dataset's state and free
   space, turns quotas on and off, sets limits for a user, a group or a dataset, and checks or repairs the counters, on a running server. It uses a
   Unix socket that answers only root and the server's own account (ADR-0020). New table `[admin]`: off without it, on in the packaged

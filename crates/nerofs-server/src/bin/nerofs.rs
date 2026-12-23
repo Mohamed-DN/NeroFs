@@ -665,6 +665,7 @@ fn dataset_text(out: &mut String, d: &DatasetStatus) {
     let state = match d.state {
         DatasetState::Writable => "works",
         DatasetState::ReadOnly => "READ-ONLY: changes are refused",
+        DatasetState::NotOpen => "NOT OPEN: it is not served, the other datasets are",
         DatasetState::Closed => "closed, the server is stopping",
         DatasetState::Unknown => "not known to this command; use the one of the server's version",
     };
@@ -680,11 +681,10 @@ fn dataset_text(out: &mut String, d: &DatasetStatus) {
     );
     let quotas = if d.quota_accounting { "on" } else { "off" };
     // Writing to a String cannot fail.
-    let _ = write!(
-        out,
-        "\nDataset {}\n  State   {state}\n  Space   {space}\n  Quotas  {quotas}\n",
-        d.name
-    );
+    let _ = write!(out, "\nDataset {}\n  State   {state}\n", d.name);
+    if d.state != DatasetState::NotOpen {
+        let _ = write!(out, "  Space   {space}\n  Quotas  {quotas}\n");
+    }
     for p in &d.problems {
         let _ = writeln!(
             out,

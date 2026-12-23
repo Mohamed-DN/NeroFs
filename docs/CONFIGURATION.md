@@ -35,7 +35,7 @@ listener. The one thing it turns on is the local socket of [`[admin]`](#admin-op
 | Command | Effect | Exit status |
 |---|---|---|
 | `nerofs-server check --config <path>` | Validates the file (all rules below) and prints `configuration is valid` | 0 valid · 1 invalid or unreadable · 2 usage error |
-| `nerofs-server serve --config <path>` | Validates the file, starts logging, binds the configured listeners and serves until SIGTERM or SIGINT; then stops accepting, drains (up to 30 s, then aborts what is left) and exits 0 | 0 clean stop · 1 invalid config or the server could not start (a bind failed, or no handler exists for a listener's protocol) · 2 usage error |
+| `nerofs-server serve --config <path>` | Validates the file, starts logging, binds the configured listeners and serves until SIGTERM or SIGINT; then stops accepting, drains (up to 30 s, then aborts what is left) and exits 0 | 0 clean stop · 1 invalid config or the server could not start (a bind failed, no dataset opened, or no handler exists for a listener's protocol) · 2 usage error |
 | `nerofs-server verify-copy --config <path>` | For restored copies only, refused for a configuration with a `[[listener]]`: opens every dataset (replaying its journal, creating none), reads the last byte of every regular file, lists the first 20 files per dataset whose data is missing or short, and closes them | 0 nothing missing · 1 damage found, invalid config, or a dataset that is missing, in use or does not open · 2 usage error |
 
 The command `nerofs` manages a running server through the socket of `[admin]`; see
@@ -139,7 +139,7 @@ machine prefer a tunnel or a local agent to `allow_remote = true`.
 | Request | Answer |
 |---|---|
 | `GET /healthz` | `200` while the process answers. It says nothing about the datasets |
-| `GET /readyz` | `200` when every dataset accepts writes. Otherwise `503`, one line per reason, for example `dataset <id>: read-only (journal)` |
+| `GET /readyz` | `200` when every dataset accepts writes. Otherwise `503`, one line per reason, for example `dataset <id>: read-only (journal)` or `dataset <id>: not open` |
 | `GET /metrics` | The metrics below in OpenMetrics text format |
 
 A dataset turns read-only when its journal, data directory or metadata engine fails or an internal check does,
@@ -148,11 +148,14 @@ server). The failure shows here as soon as the server itself has noticed it. The
 own, so it cannot report a disk that broke while nothing uses it, nor one that hangs without returning an
 error; a sign of the latter is `last_lsn` staying above a `durable_lsn` that no longer moves. While
 the server stops, new connections are refused. A dataset that
-cannot be opened at start stops the server, so then nothing answers: alert on that too.
+does not open at the start is not served, while the others are ([what to do](OPERATIONS.md)): it shows here as `not open`
+until a restart opens it, and the log gives its name and the reason. If no dataset opens the server does not start,
+so then nothing answers: alert on that too.
 
 | Metric | Labels | Meaning |
 |---|---|---|
 | `nerofs_dataset_writable` | `dataset` | 1 while the dataset accepts writes, else 0. **Alert on 0** |
+| `nerofs_datasets_not_open` | | Datasets that did not open at the start, also those whose id cannot be read. **Alert above 0** |
 | `nerofs_dataset_failure` | `dataset`, `cause` | 1 for each cause: `journal`, `data_plane`, `engine`, `precondition`, `read_only_format` |
 | `nerofs_dataset_journal_last_lsn`, `nerofs_dataset_journal_durable_lsn` | `dataset` | Last journal record, and the last one known to be on stable storage |
 | `nerofs_dataset_journal_recovery_truncated_bytes` | `dataset` | Bytes cut from the end of the journal at the last start |
@@ -165,11 +168,13 @@ Each connection carries one request and has 10 seconds in all. The `Host` header
 address or `localhost` (a DNS name gets `421`), so that a web page cannot read the endpoint through a browser on
 the same machine; configure the scraper with the address, not a host name. Each scrape is a connection
 and writes the usual `zone classification` audit line. Metric names may still change before the first
-release. A Prometheus rule for the two cases that matter (use your own job name):
+release. A Prometheus rule for the cases that matter (use your own job name):
 
 ```yaml
 - alert: NeroFSDatasetReadOnly
   expr: nerofs_dataset_writable == 0
+- alert: NeroFSDatasetNotOpen
+  expr: nerofs_datasets_not_open > 0
 - alert: NeroFSDown
   expr: up{job="nerofs"} == 0
 ```

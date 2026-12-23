@@ -253,7 +253,7 @@ INFO nerofs_server::server: listening listener=nfs-local protocol=nfs address=12
 INFO nerofs_server: nerofs-server ready listeners=1
 ```
 
-`serve` exits with status 1 and one `ERROR` line if it cannot start (a directory mode, a port in
+`serve` exits with status 1 and an `ERROR` line if it cannot start (a directory mode, a port in
 use, a bad config). Section 11 lists the messages.
 
 Stop it with SIGTERM (or Ctrl-C if it runs in a terminal). Unmount the clients first (section
@@ -481,6 +481,7 @@ Messages below were produced while checking this guide.
 | `mount.nfs: mounting host:/nope failed, reason given by server: No such file or directory` | No such export, or one this client's zone may not see (the server answers the same). Log reasons: `no_such_export`, `not_an_export_path` (you asked for `/proj/sub`). |
 | `Permission denied` when you create a file in a fresh mount | The root directory defaults to owner uid 0, mode 755 when `root_uid`/`root_gid` were left at `0`. Set them on creation or see section 7.2. |
 | The mount works without `nolock` but `rpc-statd` and `rpcbind` start on the client | That is the mount helper reacting to a locking-enabled mount. Add `nolock`. |
+| `ERROR ... dataset not opened; it is not served`, a mount fails with a server fault, or programs hang on one share only | That dataset is damaged or its disk is missing; the others are served. See [`OPERATIONS.md`](OPERATIONS.md), section 5.6. |
 | Programs hang on `/mnt/nerofs` after the server stopped | `hard` mount waiting for the server. Start the server again, or `sudo umount -f /mnt/nerofs` (or `-l`). |
 | `showmount -e` says `Program not registered` | There is no rpcbind listener on 111, and `showmount` needs one (section 7.1). Mounting does not. |
 
