@@ -48,6 +48,20 @@ The merge with the purge (WP-2.5d) needed three more changes, made by the author
 - A purge also ends the damage of the files it removes, which was open
   before (M-1; `a_purge_ends_the_damage_of_erased_files`).
 
+## Round 6, of `ac78b13` and the merge with the purge (`e4de391`)
+
+Changes required, all fixed in `03c47e8`.
+
+| ID | Severity | Finding | Resolution |
+|---|---|---|---|
+| R6-1 | Important | The fix of R5-5 could delete an intact remote object, possibly the only copy, if the store answered wrongly while its catalog row was rebuilt and rightly just after | Row and object go only if nothing in the pack is in use; otherwise the repair tries again. `a_catalog_row_repair_never_deletes_an_object_in_use` |
+| R6-2 | Minor | After a purge, garbage collection stayed stopped if the damage was found while the dataset ran | The purge clears that too. `a_purge_ends_the_damage_of_erased_files` |
+| R6-3 | Minor | No test failed without the protection of a purge against a fallback of the engine | `a_purge_survives_the_loss_of_the_newest_commit` |
+
+Also run by the reviewer: 48 purges on redb, reopened intact and with the newest commit lost (43 went back, 5 were
+refused, see R5-6), and 10 rounds with 250 erases beside writers, snapshots, GC, drain, repair and
+scrub: no wrong read, no false finding, no deadlock.
+
 ## Still open
 
 None loses acknowledged data or serves wrong bytes.

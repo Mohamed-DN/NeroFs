@@ -342,8 +342,62 @@ fn an_old_file_far_above_the_reserved_ids_stops_new_files_not_the_start() {
         std::fs::rename(at(part), at(&format!("{part}-new"))).unwrap();
         std::fs::rename(at(&format!("{part}-old")), at(part)).unwrap();
     }
+    let again = tempfile::tempdir().expect("tempdir");
+    for part in ["j", "m", "d"] {
+        copy(&at(part), &again.path().join(part));
+    }
     let known = never_replaces(&config, &at("d")).expect("nothing in the next block of ids");
     assert!(!known);
+
+    // `/readyz` and the metrics learn of it at the first refusal.
+    let config = self::config(again.path());
+    let stack = NfsStack::open(&config).unwrap();
+    let vfs = stack.dataset("main").expect("dataset").vfs();
+    let create = |n: u32| vfs.create(&p, InodeId::ROOT, format!("n{n}").as_bytes(), 0o644);
+    let mut n = 0;
+    while create(n).is_ok() {
+        assert!(!vfs.refuses_new_files());
+        n += 1;
+    }
+    create(n).unwrap_err();
+    assert!(vfs.refuses_new_files() && vfs.failures().is_empty());
+    let sample = stack.health_sources()[0].sample().expect("open");
+    assert!(sample.refuses_new_files);
+    stack.close().unwrap();
+    NfsStack::open(&config).expect_err("found by the next start");
+}
+
+/// The lost records created files with ids that were reserved before the last checkpoint.
+#[test]
+fn files_newer_than_the_checkpoint_are_found_in_its_block_of_ids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = config(dir.path());
+    let at = |p: &str| dir.path().join(p);
+    let stack = NfsStack::open(&config).unwrap();
+    put(&stack, b"first", b"before the checkpoint");
+    let vfs = stack.dataset("main").expect("dataset").vfs();
+    let p = Principal::root();
+    vfs.create(&p, InodeId::ROOT, b"gone", 0o644).unwrap();
+    vfs.unlink(&p, InodeId::ROOT, b"gone").unwrap();
+    vfs.checkpoint().unwrap();
+    for part in ["j", "m"] {
+        copy(&at(part), &at(&format!("{part}-old")));
+    }
+    put(&stack, b"old", OLD);
+    stack.close().unwrap();
+    for part in ["j", "m"] {
+        std::fs::rename(at(part), at(&format!("{part}-new"))).unwrap();
+        std::fs::rename(at(&format!("{part}-old")), at(part)).unwrap();
+    }
+    let e = never_replaces(&config, &at("d")).unwrap_err();
+    assert!(e.contains("older than it"), "{e}");
+    // Without the file the same state opens.
+    for f in files(&at("d")) {
+        if std::fs::read(&f).unwrap() == OLD {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+    NfsStack::open(&config).unwrap().close().unwrap();
 }
 
 #[test]

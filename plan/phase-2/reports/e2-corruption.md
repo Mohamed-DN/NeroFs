@@ -1,7 +1,7 @@
 # E2 — Corruption, scrub and repair (WP-2.5b)
 
 **Where these ran:** a cloud container with 4 cores, not the lab. They are early checks. The gate is the
-run on the lab VM, which is still pending; `T-K3` has not run anywhere.
+run on the lab VM, which is still pending except for `T-K3` on the data device.
 
 **Commit:** `ffd1d9c`, before the quotas (WP-2.5a) were joined, unless a row says otherwise. Seeds start at
 20816000000. Each harness prints the seed of a failure.
@@ -16,7 +16,8 @@ run on the lab VM, which is still pending; `T-K3` has not run anywhere.
 | `T-K1` journal, at rest | 5,000 corruptions | 5,000 detected, **not counting the cases below**; 547 redrawn |
 | `T-K2` engine | 5,000 at rest, 5,000 running | 0 wrong reads, missing keys included. At rest: 2,162 refused at open, 620 rolled back and reported, 2,218 intact |
 | `T-K2` through the VFS | 2,500 at rest, 2,500 running | 0 wrong answers. 1,573 running cases stopped the dataset, which reopened with everything acknowledged |
-| `T-K3` write errors | — | **Not run.** Needs dm-flakey and root on the lab |
+| `T-K3` write errors, data device | Lab VM, `c53ac16`: 5 seeds of 100 runs on ext4, 5 seeds of 100 on XFS | All passed. Every acknowledged operation was there after the reopen |
+| `T-K3` write errors, journal and metadata device | — | No result recorded here yet |
 | Journal rotate and retire | 100,000 crash points | 82,170 inside an operation; no record lost |
 
 The controls of `T-K2`, with the checks turned off, see wrong reads (10 of 10 wanted, at rest and running),
@@ -56,9 +57,23 @@ the VFS and server tests passed (587, 3 ignored), and so did `T-K2` (engine 5,00
 20816000000, no wrong read); one metadata test failed, because a malformed applied LSN was refused earlier than
 before. That is corrected in the commit after it, where all 134 metadata tests pass.
 
+After the snapshots were joined (`d279bbe`) `T-K2` ran again: engine 5,000 cases and VFS 2,000 cases, seed
+20816000000, no wrong read and no wrong answer.
+
+### What `T-K3` found
+
+The first runs on the data device failed on ext4: after a failed write and a restart, a file could show what the
+disk held before in a new block. The cause was in the native store and is fixed by `7f405d0` (see `CHANGELOG.md`
+and `docs/OPERATIONS.md` section 8). XFS never showed it. The test also learned that a failing disk may refuse an
+operation before the dataset stops: that is allowed only if nothing was logged for it (for a new file, at most
+the reservation of ids), and the dataset must stop within 60 s.
+
+If the disk fails while nothing is waiting to be written, no write reaches it. The dataset then answers such
+operations with I/O errors but does not mark itself as failed, so health checks stay green until the next write.
+
 ## What is not proved
 
-- Real devices: `T-K3`, a real page cache under scrub, real S3.
+- Real devices: `T-K3` on the journal and metadata device, a real page cache under scrub, real S3.
 - `scrub` and `repair` are a library only. Nothing in the server starts them, and there is no configuration
   or metric yet. The degraded open is not the default.
 - In an unencrypted dataset, damage to the plaintext tag or key epoch of a manifest extent passes the

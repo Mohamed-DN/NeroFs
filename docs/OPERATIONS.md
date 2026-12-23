@@ -240,7 +240,7 @@ zones = ["admin"]
 ```
 
 `curl http://127.0.0.1:9464/readyz` answers `200` while every dataset accepts writes, and `503` with the
-reason when one has become read-only or did not open at the start. Watch that, and that it answers at all. It has no login:
+reason when one has become read-only, did not open at the start or cannot take new files. Watch that, and that it answers at all. It has no login:
 [what it shows and what it cannot see](CONFIGURATION.md).
 
 ### 5.6 When a dataset does not open or the server refuses to start
@@ -285,7 +285,9 @@ To repair it:
 
 "No new dataset was created", "incomplete", "cannot be rebuilt" and "older than it" mean that the data directory holds files that
 the metadata and the journal do not know: one of the three was lost, cut short, or comes from another date.
-The server does not go on, because it would empty or replace files. It cannot notice every such case: after the
+The server does not go on, because it would empty or replace files. If it finds such files only later, it goes on with
+what it has but creates nothing new, and `/readyz` says `cannot create new files`. The next start then leaves the dataset closed, so save what is new in it
+before you restart, and restore a backup. It cannot notice every such case: after the
 metadata was lost or directories of different dates were mixed, compare important files with a backup even if it starts.
 
 "Not a redb database: magic number mismatch" on a dataset that never started before means that its very first start
@@ -452,6 +454,20 @@ converter.
   even if it seems to start. Go back by restoring the backup taken before the upgrade.
 
 The policy after the first release is not decided yet; it will be written here before that release.
+
+**Update if your data is on ext4 (fixed on 23 December 2026).** Builds made before commit `7f405d0` have a fault that
+needs three things together: files stored in native mode (the default), a data disk with ext4, and a write error on
+that disk followed by a restart of NeroFS. A part of a file written at that moment could then show what the disk held
+there before, such as a piece of a deleted file, to anybody who may read that file. We found it with a test that
+makes disks fail; we know of no case in use. XFS did not show it in the same test.
+
+- Update and restart the service. Without a disk error in the past there is nothing else to do.
+- If the data disk had write errors before the update, compare the files written around that time with a backup.
+  Updating does not correct files that are already wrong.
+- Stop the service cleanly before going back to an older build: it refuses a journal that holds one of the larger
+  records of the new one.
+- What remains: after such an error, a read can show old contents for a short time, until the error is noticed at the next
+  checkpoint (30 seconds by default) and the dataset stops.
 
 To upgrade:
 

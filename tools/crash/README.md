@@ -70,9 +70,10 @@ from cut to cut.
 
 ## Write errors (`power-cut.sh --error-writes`)
 
-Status: the script and both tests are written, but the script has **not been run yet**, so there is
-no `T-K3` result. The tests alone were run with failures injected into the sync calls of the test
-process, on tmpfs and without a remount; that checks the tests, not the behaviour on a failing device.
+Status: run on the lab VM for the data device, on ext4 and XFS, with the fix of 2026-12-23 (`c53ac16`):
+100 counted runs for each of 5 seeds on each file system, all passed. Results are in
+`plan/phase-2/reports/e2-corruption.md`. `NEROFS_PC_DATA_FS=xfs` puts XFS on the data device; the default is
+ext4, and the journal and metadata devices always have ext4.
 
 `T-K3` (`plan/phase-2/WP-2.5b.md` §10.3, `B-P2-06`). The same three devices, but one of them
 (`journal`, `meta` or `data`) gets a dm-flakey `error_writes` table: every write and flush fails with
