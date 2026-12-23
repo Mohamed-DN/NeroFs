@@ -54,7 +54,8 @@ this profile must say "time-limited"; `phase2_report.py` prints it. Both profile
 | T-B1 | `small-object`, `small-native` | stat (one lookup), read, readdir (a whole directory), create (create + one write), rename (to another directory), delete |
 | T-B2 | `large-*` | 1 MiB sequential reads, `volatile` writes, `local-durable` writes on a 16 GiB file |
 | T-B3 | `large-*` | 4 KiB random reads and `local-durable` writes, 1, 8, 32 threads |
-| T-B4 | `small-object` | encrypted / plain ratio of median create and lookup throughput, per thread count, ≥ 0.85 |
+| T-B4 | `small-object` | encrypted / plain ratio of median create and lookup throughput inside the process, per thread count, ≥ 0.85. For lookups see §3.1 |
+| T-B4, lookups | `nfs_lookup.py` | the same ratio for LOOKUP over NFS, ≥ 0.85, per thread count (§3.1) |
 | T-B5 | `recovery-*` | engine open and total open after an abort that leaves a full checkpoint interval: 64 MiB of data, or 30 s (at most 262,144) of creates |
 | T-B6 | report, `--baseline` | loss above 10 % against an earlier result of the same profile; the first baseline has nothing to compare with |
 | T-B7 | `key-roll`, `key-roll-openbao` | roll with 4,096 domains, one erased, on the sealed file and on the lab OpenBao |
@@ -70,6 +71,28 @@ Verdict rules, fixed before any run:
   reported next to it.
 - `T-B5` and `T-B7` judge the **slowest** run, because a restart that is sometimes too slow is too slow.
 - Fewer than 5 runs, a smoke run, an unclean tree or shared disks give "no verdict", never a pass.
+
+### 3.1 Lookups of T-B4 are judged over NFS (provisional)
+
+**This changes a target after its result was seen.** Proposed on 2026-12-23, after the lab had measured
+the ratio inside the process; accepted under the owner's general authorisation of 23 December, which did not
+name this point; **to be confirmed by the owner at the phase exit.** Until then it is provisional.
+
+- What was seen: about 0.60 at 1 thread in a short lab run (median of 3), against a target of 0.85. An
+  encrypted lookup opens three sealed values, and an unencrypted one does little else than read them.
+- Why change it: nobody meets a lookup inside the process. A client also pays for the request, which costs both
+  datasets the same. Making the unencrypted path faster also makes the old ratio worse, although every user gains.
+- What stays: the number 0.85, the thread counts, and the ratio inside the process. `phase2_report.py`
+  still prints that ratio and still says FAIL below 0.85; the published report must say "not reached".
+  Create is judged as before.
+- What is new: `tools/bench/nfs_lookup.py` runs one server with a plain and an encrypted object dataset and
+  sends LOOKUP calls over loopback, one call in flight per connection. The client has no cache. There is no
+  wire delay, so this is harder on encryption than a real network. Results from a second machine may be
+  reported beside it but do not decide.
+- The verdict rule (12 to 40 alternated rounds and a 95 % interval) is in the script and was fixed before
+  any lab run. A try-out in a cloud container, two rounds of a smoke run, only showed that the program works.
+- The files are empty, because a lookup reads the directory entry and the attributes and no content.
+- It can fail too. Then T-B4 has failed, and the target is not moved a second time.
 
 ## 4. Method
 
@@ -188,6 +211,19 @@ python3 -I tools/bench/phase2_report.py ~/bench-smoke   # exits 1: a smoke run h
 python3 -I tools/bench/phase2.py run --out ~/bench-2.6 --window-min 130
 ```
 
+Lookups over NFS (§3.1). The server must have object mode and encryption:
+
+```bash
+cargo build --release --locked -p nerofs-server --bin nerofs-server
+cargo build --release --locked -p nerofs-nfs --example nfs_lookup_bench
+python3 -I tools/bench/nfs_lookup.py run --smoke --out ~/nfs-lookup-smoke   # checks the harness
+python3 -I tools/bench/nfs_lookup.py run --out ~/nfs-lookup                 # same line to continue
+python3 -I tools/bench/nfs_lookup.py report ~/nfs-lookup
+```
+
+Build the server by itself, as shown: together with the examples it would get their `test-util` features.
+Do not commit `server.log`; it holds paths.
+
 `drain` needs an S3 server (as in `reports/wp-2.2a-s3-lab.md`) and `key-roll-openbao` an OpenBao server with the
 Transit engine. `Q2-26` asks for the S3 server in a separate container; if it shares the lab VM, the
 report must say so. Credentials go in environment variables only.
@@ -196,7 +232,7 @@ report must say so. Credentials go in environment variables only.
 
 1. Raw rows, `meta.json`, session captures and the report are committed and scrubbed; every number in
    the report comes from `phase2_report.py`.
-2. Every "B" threshold reads "pass", or its trigger has an ADR or a ruling (`T-B4`: ADR-0014; `T-B5`:
+2. Every "B" threshold reads "pass", or its trigger has an ADR or a ruling (`T-B4`: ADR-0014 and §3.1; `T-B5`:
    quick-repair or a shorter checkpoint cadence, `R-1.3-10`).
 3. The report states the time limit of §2, the platform limits of §4 and the attempts that did not count.
 4. B-P2-03 and B-P2-14 are closed with a ruling.
