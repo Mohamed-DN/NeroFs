@@ -17,8 +17,9 @@ have no erase claim (ADR-0014 D1).
 - **Residual**: stays readable to whoever holds `K_ds` or the raw bytes, with the ADR-0014 D9 row.
 - **None**: holds nothing that belongs to a domain.
 
-The erase state machine is not wired into the VFS yet, so the purge column of ADR-0014 D7 is still
-planned. This table is about what the keys protect.
+This table is about what the keys protect in copies that nobody can reach any more. In the dataset itself the
+purge also removes the rows of an erased domain, live and in every snapshot, and garbage collection then removes
+its chunks. The rows marked `T`, `L` and `S` stay.
 
 ## Metadata key prefixes
 

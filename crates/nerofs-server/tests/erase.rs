@@ -501,7 +501,7 @@ fn fill(v: &FileVfs, dir: InodeId, marker: &[u8], tag: &str) {
 /// is copied after every step, as a backup, a storage with old object versions or a stolen disk would
 /// have it. It has snapshots of the erased directory, and goes back to one of them at the end.
 #[test]
-fn no_key_that_is_left_opens_anything_erased() {
+fn erase_key_reachability() {
     for profile in [SemanticProfile::Posix, SemanticProfile::Windows] {
         nothing_erased_opens(profile);
     }

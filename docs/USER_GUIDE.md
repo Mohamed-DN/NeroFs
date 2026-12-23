@@ -460,6 +460,10 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
 - **For developers who take snapshots through the library:** while a snapshot exists and the metadata disk
   is nearly full, any change can fail with "no space left on device", even deleting a file, because the
   snapshot keeps what the change replaces. Delete a snapshot, the oldest first; that is never refused.
+- **Secure erase is for developers so far.** An encrypted dataset in object mode can make a directory unreadable for
+  good, in every snapshot and backup too, but only through the library. Whoever offers it must know that it does not
+  reach copies outside that directory. A recycle bin, such as the planned one of the SMB bridge, must lie inside the
+  protected directory, or be emptied or erased with it.
 - **Hard links** need a metadata file system with hard link support.
 - **One process per dataset directory set;** no clustering, no remote tier.
 - **No format stability before the first release** ([upgrade policy](OPERATIONS.md#8-upgrade)).

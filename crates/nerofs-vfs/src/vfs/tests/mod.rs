@@ -44,6 +44,7 @@ mod wp25d_crash;
 mod wp25d_domains;
 mod wp25d_erase;
 mod wp25d_purge;
+mod wp25d_residuals;
 mod wp25d_roll;
 
 use std::collections::BTreeMap;
