@@ -1023,7 +1023,12 @@ async fn a_dataset_that_does_not_open_does_not_stop_the_others() {
     running.stop().await;
 
     // The disk of one directory is not mounted, or something else is in its place.
-    for (name, lost, put_a_file) in [("a", "d2", false), ("b", "m2", false), ("c", "d2", true)] {
+    for (name, lost, put_a_file) in [
+        ("a", "d2", false),
+        ("b", "m2", false),
+        ("c", "d2", true),
+        ("e", "j2", false),
+    ] {
         std::fs::rename(at(lost), at("away")).unwrap();
         if put_a_file {
             std::fs::write(at(lost), b"").unwrap();
@@ -1160,7 +1165,7 @@ async fn data_without_its_metadata_and_metadata_without_its_data_are_refused() {
     let e = refused_tank(&config);
     assert!(e.contains("is empty, but the dataset has files"), "{e}");
     assert!(!at("d/.nerofs-dataset").exists() && !at("m/data-dir-marked").exists());
-    std::fs::remove_dir(at("d")).unwrap();
+    assert!(!at("d").exists());
     std::fs::rename(at("away"), at("d")).unwrap();
     let stack = NfsStack::open(&config).expect("reopen");
     stack.close().expect("close");
@@ -1200,7 +1205,7 @@ fn a_missing_metadata_disk_is_refused_and_nothing_is_written() {
         let e = nerofs_server::check_datasets(&config).unwrap_err();
         assert!(e.to_string().contains(why), "{e}");
     };
-    refused("belongs to another dataset");
+    refused("has no dataset-id, but");
     // The data directory does not say whose it is; the journal still tells that this is no new one.
     let owner = at("d/.nerofs-dataset");
     let saved = std::fs::read(&owner).unwrap();
@@ -1243,6 +1248,26 @@ fn an_empty_mount_point_is_refused_before_the_journal_is_replayed_into_it() {
     open().expect("reopen").close().expect("close");
 }
 
+/// The data directory of a closed dataset may belong to another one. The keys of the first must not
+/// answer for the handles of the second.
+#[test]
+fn the_id_of_a_foreign_data_directory_comes_without_keys() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = load(dir.path());
+    let at = |p: &str| dir.path().join(p);
+    let stack = NfsStack::open(&config).expect("open");
+    let scratch = stack.dataset("scratch").unwrap().id();
+    stack.close().expect("close");
+    std::fs::remove_dir_all(at("d")).unwrap();
+    copy_tree(&at("d2"), &at("d"));
+    std::fs::remove_file(at("m/dataset-id")).unwrap();
+    let stack = NfsStack::open(&config).expect("the other dataset opens");
+    let failed = &stack.failed()[0];
+    assert_eq!((failed.name.as_str(), failed.id), ("tank", Some(scratch)));
+    assert!(at("m/nfs-handle-keys").exists() && failed.keys.is_none());
+    stack.close().expect("close");
+}
+
 #[test]
 fn two_names_for_one_directory_are_refused_by_serve() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1254,6 +1279,9 @@ fn two_names_for_one_directory_are_refused_by_serve() {
     let config = Config::from_toml_bytes(text.as_bytes()).expect("config");
     let e = NfsStack::open(&config).unwrap_err().to_string();
     assert!(e.contains("resolves to the same path"), "{e}");
+    let e = nerofs_server::check_datasets(&config).unwrap_err();
+    assert!(e.to_string().contains("resolves to the same path"), "{e}");
+    assert!(!dir.path().join("real/x").exists(), "nothing was created");
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -376,7 +376,8 @@ partial="$(find "$work/two" -mindepth 1 -maxdepth 1 -newer "$both/manifest.json"
 [[ -s "$partial/main.data.tar" && -e "$partial/drill-passed.json" ]] || die "the other dataset was not saved"
 refused "does not hold extra" nerofs-backup status --in "$work/two"
 ok "a backup saves the other dataset and says which one is missing"
-for part in journal metadata data; do mv "/var/lib/nerofs/$part/extra" "$work/extra-$part.damaged"; done
+[[ ! -e /var/lib/nerofs/metadata/extra ]] || die "the server created a new directory in place of the missing one"
+for part in journal data; do mv "/var/lib/nerofs/$part/extra" "$work/extra-$part.damaged"; done
 nerofs-backup restore --from "$both" --dataset extra
 systemctl restart nerofs
 wait_ready
