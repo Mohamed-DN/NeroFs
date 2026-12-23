@@ -42,7 +42,7 @@ in the command, never on the phone.
 ## 3. How the list is made
 
 - One thread, `alerts`, looks every 15 seconds. It reads health from memory; free space is asked in a separate thread, one question at a
-  time for each directory, and nobody waits for the answer, so that a disk that hangs stops neither the list nor the shares.
+  time for each directory, and a look waits at most a tenth of a second for the answer, so that a disk that hangs stops neither the list nor the shares.
 - A pure function gets the state, the earlier list and the time, and returns the new list. All rules, limits and pauses are in it, so
   tests need no clock and no disk.
 - **No flutter:** separate limits for beginning and ending, and an alert must be gone for 5 minutes before it is taken off the list. If it comes back in that time it

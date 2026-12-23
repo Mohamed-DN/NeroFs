@@ -37,6 +37,9 @@ const OVER_AFTER: Duration = Duration::from_secs(300);
 /// Without any question to a disk its last error counts for this long. For ever would be wrong: `/readyz`
 /// may keep the clients away whose reads would show that it is over.
 const UNASKED: Duration = Duration::from_secs(3600);
+/// How long a look waits for a disk to say how much is free. One that hangs is not asked again, so it costs
+/// this once.
+const SPACE_WAIT: Duration = Duration::from_millis(100);
 /// How long the start and the stop of the thread wait for the state file.
 const FILE_WAIT: Duration = Duration::from_secs(1);
 /// Largest state file that is read.
@@ -522,18 +525,26 @@ struct Dir {
 }
 
 impl Dir {
-    /// Takes the answer to the last question and asks the next one.
+    /// Asks, and gives the disk a moment to answer; else the next look takes the answer. Without the moment
+    /// a full disk would show one look late.
     fn look(&mut self, now: Duration) -> SpaceAnswer {
-        if let Some(answer) = self.question.take() {
-            self.errors = (self.errors.0 + u64::from(answer.is_err()), answer.is_err());
-            self.last = answer.ok().flatten();
-        }
+        let late = self.question.take();
+        self.hear(late);
         if let Some(waiting) = self.question.waiting(now) {
             return SpaceAnswer::Waiting(waiting);
         }
         let path = self.path.clone();
         self.question.start(now, move || space_of(&path));
+        let answer = self.question.take_within(SPACE_WAIT);
+        self.hear(answer);
         self.last.map_or(SpaceAnswer::Unknown, SpaceAnswer::Known)
+    }
+
+    fn hear(&mut self, answer: Option<std::io::Result<Option<Space>>>) {
+        if let Some(answer) = answer {
+            self.errors = (self.errors.0 + u64::from(answer.is_err()), answer.is_err());
+            self.last = answer.ok().flatten();
+        }
     }
 }
 
@@ -1401,7 +1412,6 @@ mod tests {
             last: None,
             errors: (0, false),
         };
-        assert_eq!(d.look(S(0)), SpaceAnswer::Unknown);
         while !matches!(d.look(S(1)), SpaceAnswer::Known(s) if s.total > 0) {
             std::thread::yield_now();
         }
