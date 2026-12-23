@@ -6,7 +6,7 @@
 # Builds the installable files from a compiled server: a Debian package and a tar archive, each
 # for the architecture of the binary's build host, plus SHA256SUMS.
 # Usage: packaging/build-package.sh --binary PATH --licenses PATH --out DIR [--version VERSION]
-# PATH is the server; the command `nerofs` must lie beside it, as cargo builds it.
+# PATH is the server; `nerofs` and `nerofs-console` must lie beside it, as cargo builds them.
 # Without --version the version is the workspace version plus the commit, which sorts before the
 # release of the same number. The compile step is in .github/workflows/package.yml.
 set -euo pipefail
@@ -38,9 +38,11 @@ version="${version/-/\~}" # 0.1.0-beta.1 must sort before 0.1.0
 arch="$(dpkg --print-architecture)"
 command="$(dirname "$binary")/nerofs"
 [[ -x "$command" ]] || { echo "$command is missing: build the whole nerofs-server package" >&2; exit 1; }
+console="$(dirname "$binary")/nerofs-console"
+[[ -x "$console" ]] || { echo "$console is missing: build the package nerofs-console too" >&2; exit 1; }
 
-# The oldest glibc that has every symbol the two programs need.
-glibc="$(objdump -T "$binary" "$command" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)"
+# The oldest glibc that has every symbol the programs need.
+glibc="$(objdump -T "$binary" "$command" "$console" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)"
 [[ -n "$glibc" ]] || { echo "cannot read the glibc version of $binary" >&2; exit 1; }
 
 work="$(mktemp -d)"
@@ -49,12 +51,14 @@ tree="$work/tree"
 
 install -D -m 0755 "$binary" "$tree/usr/bin/nerofs-server"
 install -D -m 0755 "$command" "$tree/usr/bin/nerofs"
+install -D -m 0755 "$console" "$tree/usr/bin/nerofs-console"
 install -D -m 0755 "$root/packaging/nerofs-backup.py" "$tree/usr/sbin/nerofs-backup"
-for unit in nerofs.service nerofs-backup.service nerofs-backup.timer nerofs-backup-check.service nerofs-backup-check.timer; do
+for unit in nerofs.service nerofs-console.service nerofs-backup.service nerofs-backup.timer nerofs-backup-check.service nerofs-backup-check.timer; do
     install -D -m 0644 "$root/packaging/systemd/$unit" "$tree/usr/lib/systemd/system/$unit"
 done
 install -D -m 0644 "$root/packaging/backup.env" "$tree/etc/nerofs/backup.env"
 install -D -m 0644 "$root/packaging/sysusers.d/nerofs.conf" "$tree/usr/lib/sysusers.d/nerofs.conf"
+install -D -m 0644 "$root/packaging/tmpfiles.d/nerofs.conf" "$tree/usr/lib/tmpfiles.d/nerofs.conf"
 install -D -m 0644 "$root/config/nerofs.example.toml" "$tree/etc/nerofs/nerofs.toml"
 install -D -m 0644 "$root/packaging/needrestart.conf" "$tree/etc/needrestart/conf.d/nerofs.conf"
 # The SMB bridge (docs/SMB_BRIDGE.md) is only copied here; nerofs-smb-bridge installs it on request.
@@ -66,6 +70,8 @@ install -d "$doc"
 install -m 0644 "$root/docs/OPERATIONS.md" "$root/docs/SMB_BRIDGE.md" "$root/docs/USER_GUIDE.md" "$root/docs/CONFIGURATION.md" \
     "$root/LICENSE-EXCEPTION.md" "$root/THIRD_PARTY_NOTICES.md" "$doc/"
 install -m 0644 "$root/config/nerofs.example.toml" "$doc/nerofs.example.toml"
+install -m 0644 "$root/config/console.example.toml" "$doc/console.example.toml"
+install -m 0644 "$root/crates/nerofs-console/assets/OFL-FamiljenGrotesk.txt" "$doc/OFL-FamiljenGrotesk.txt"
 install -m 0644 "$root/LICENSE" "$doc/copyright"
 install -m 0644 "$licenses" "$doc/THIRD_PARTY_LICENSES.txt"
 {

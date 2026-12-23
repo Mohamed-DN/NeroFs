@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# The owner's web page (docs/OPERATIONS.md, section 5.8). Off until it is switched on.
+# Local changes belong in a drop-in (`systemctl edit nerofs-console`): an upgrade replaces this file.
+
+[Unit]
+Description=NeroFS web console
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/OPERATIONS.md
+Wants=network-online.target
+# Not Requires=nerofs.service: the page says so when the server is down, and is needed most then.
+After=network-online.target nerofs.service
+ConditionPathExists=/etc/nerofs/console.toml
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+# A user of its own. Its group opens the door that only shows; it reaches no file and no key of NeroFS.
+User=nerofs-console
+Group=nerofs-console
+SupplementaryGroups=nerofs-view
+ExecStart=/usr/bin/nerofs-console serve
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=1024
+# Memory holds the secrets of the sign-ins.
+LimitCORE=0
+UMask=0077
+StateDirectory=nerofs-console
+StateDirectoryMode=0700
+# If something goes wrong here, the storage server beside it keeps its memory and its processor.
+MemoryMax=512M
+TasksMax=128
+CPUWeight=20
+IOWeight=20
+
+InaccessiblePaths=-/var/lib/nerofs -/run/nerofs -/var/lib/nerofs-backup
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

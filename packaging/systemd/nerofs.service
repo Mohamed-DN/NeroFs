@@ -43,6 +43,8 @@ Environment=NEROFS_BACKUP_NOTE=/var/lib/nerofs-backup/status.json
 # The socket for the command `nerofs`. Only this user and root can reach it.
 RuntimeDirectory=nerofs
 RuntimeDirectoryMode=0700
+# The socket for the web console, if `view_socket` asks for it (tmpfiles.d/nerofs.conf makes the directory).
+ReadWritePaths=-/run/nerofs-view
 
 # Ports 2049 and above need no capability. The optional rpcbind listener on port 111 does; see
 # docs/OPERATIONS.md for the drop-in.

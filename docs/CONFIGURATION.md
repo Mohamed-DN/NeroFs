@@ -83,12 +83,17 @@ any user id; keep trusted zones to networks you control. The one exception is th
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `socket` | absolute path, at most 107 bytes | required | The Unix socket the server creates for the command `nerofs` (ADR-0020). Without the table there is none |
+| `view_socket` | absolute path, at most 107 bytes | none | A second socket that only shows, for the web console (ADR-0022). It answers `GET /v1/overview`, the status and the usage of each person, and refuses every other method |
 
 The socket is never on the network, and only uid 0 and the account the server runs as get an answer; the kernel says who
 calls. Its directory must exist, belong to root or to that account, and not be writable by group or others: the packaged service
 creates `/run/nerofs` with mode 0700. The server creates `<socket>.lock` beside it. Everything the socket can do, root can already do with the files of the
 datasets, so it gives nobody new rights. A change made through it is logged with target `audit` as `admin_started`, then `admin_done` or `admin_failed`; a
 refused caller is `admin_refused`.
+
+Whoever may connect to `view_socket` reads the names of datasets and shares, the networks they are offered to, room on the disks, alerts and who uses how much; no
+file name, no file and no key. For a dataset that did not open it gives the reason, which can name a directory of the server. The permissions of its directory decide who that is: the packaged directory `/run/nerofs-view` belongs
+to the group `nerofs-view`, and only the user of the console is in it. The two sockets have connections of their own, so a console that takes all of its own does not keep `nerofs` out.
 
 ### `[[zone]]` (repeatable, at most 64)
 
@@ -346,3 +351,20 @@ has no person and cannot connect in this zone.
 ### Not in schema 2 yet
 
 Nothing is reserved at the moment: every key of schema 2 is read by code.
+
+## The web console: `/etc/nerofs/console.toml`
+
+A file of its own for `nerofs-console` (ADR-0022, [OPERATIONS.md](OPERATIONS.md#58-the-web-console)). Unknown keys are errors. An
+example is `config/console.example.toml`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `listen` | address and port | required | Where the page listens, TLS 1.3 only |
+| `hosts` | names or addresses, without a port | required, at least one | What people type in the browser. A request for any other name is refused, which stops a foreign website from reaching the page through a name of its own |
+| `networks` | address prefixes | required, at least one | From where a browser may connect; anybody else is closed before a byte is read. Only loopback, private, link-local and `100.64.0.0/10` (NeroNet) prefixes are accepted |
+| `server` | absolute path | `/run/nerofs-view/view.sock` | The `view_socket` of the server |
+| `state_dir` | absolute path | `/var/lib/nerofs-console` | Accounts, the log, the certificate and 400 days of history. It must belong to the user that runs the page, mode 0700 |
+| `certificate`, `key` | paths to PEM files | none | A certificate that browsers trust already. Without them the page makes its own |
+| `time_zone` | name such as `Europe/Rome` | that of the system | The clock of the page |
+| `language` | `"en"` or `"it"` | `"en"` | For a browser that asks for neither |
+| `[names]` | uid = name | none | Names of the people; without one the page shows the number |

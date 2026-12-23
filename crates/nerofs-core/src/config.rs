@@ -177,6 +177,10 @@ pub struct PersonConfig {
 pub struct AdminConfig {
     /// The Unix socket the server creates.
     pub socket: PathBuf,
+    /// A second socket that only shows and changes nothing, for the group of its directory: the owner's web
+    /// page (ADR-0022). None by default.
+    #[serde(default)]
+    pub view_socket: Option<PathBuf>,
 }
 
 /// A `[[zone]]` table: a named set of network prefixes (ADR-0008).
@@ -678,9 +682,24 @@ impl Config {
 const MAX_SOCKET_PATH_BYTES: usize = 107;
 
 fn validate_admin(admin: Option<&AdminConfig>) -> Result<(), ConfigError> {
-    let Some(AdminConfig { socket }) = admin else {
+    let Some(admin) = admin else {
         return Ok(());
     };
+    validate_socket("socket", &admin.socket)?;
+    let Some(view) = &admin.view_socket else {
+        return Ok(());
+    };
+    validate_socket("view_socket", view)?;
+    // The directory of the view is open to a group, and that of the other socket must not be.
+    if view.parent() == admin.socket.parent() {
+        return Err(ConfigError::new(
+            "[admin] view_socket must be in another directory than socket",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_socket(key: &str, socket: &std::path::Path) -> Result<(), ConfigError> {
     let problem = if !socket.is_absolute() {
         "must be an absolute path"
     } else if socket
@@ -695,7 +714,7 @@ fn validate_admin(admin: Option<&AdminConfig>) -> Result<(), ConfigError> {
     } else {
         return Ok(());
     };
-    Err(ConfigError::new(format!("[admin] socket {problem}")))
+    Err(ConfigError::new(format!("[admin] {key} {problem}")))
 }
 
 fn check_size(len: usize) -> Result<(), ConfigError> {
@@ -2051,6 +2070,14 @@ cidrs = [\"{cidr}\"]
             ("[admin]\nsocket = \"127.0.0.1:9000\"", "absolute"),
             ("[admin]\nsocket = \"/run/../etc/x\"", "`..`"),
             ("[admin]\nsocket = \"/\"", "name a file"),
+            (
+                "[admin]\nsocket = \"/a/s\"\nview_socket = \"v\"",
+                "view_socket must be an absolute",
+            ),
+            (
+                "[admin]\nsocket = \"/a/s\"\nview_socket = \"/a/v\"",
+                "another directory",
+            ),
             (
                 "[admin]\nsocket = \"/a\"\naddress = \"0.0.0.0\"",
                 "unknown field",

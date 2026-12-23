@@ -548,3 +548,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-23 — Alerts about backups (`nerofs-server`, `nerofs-backup`): `nerofs status` says when a dataset has no recent backup
   that passed its drill, when the newest backup had to leave it out, and when nobody checks the backups at all. The units of the
   package tell the server by themselves (`nerofs-backup status --note`).
+- 2026-12-23 — Web console (`nerofs-console`, ADR-0022): a page for the browser that shows what needs the owner, who uses how much, what is
+  shared with whom, and night by night whether a proven backup was made. Several people with roles, invited with a code; password and
+  one-time code. It changes nothing in the storage, is off by default and accepts private networks only.
+- 2026-12-23 — `[admin] view_socket` (`nerofs-server`): a second local socket that only shows. `GET /v1/overview` gives the status,
+  the room on the three disks, the state of the backups and the shares.
