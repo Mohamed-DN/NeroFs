@@ -6,7 +6,9 @@
 //! pieces of [`MAX_PROTECTED_VALUE`] bytes and a rest, each at its offset in the encoded bytes.
 //!
 //! A checkpoint and a restore write all pieces of a file, changed or not. So the rows that a snapshot
-//! preserved of a manifest are always all of it, and can be put together without any other row.
+//! preserved of a manifest are all of it, and can be put together without any other row. The one exception:
+//! while a newer snapshot that is being deleted still holds the manifest, an older one may have markers
+//! for pieces added since, and nothing else. Cleanup hands it the rest.
 
 use std::ops::Bound;
 
@@ -159,6 +161,8 @@ where
                 bytes.extend_from_slice(piece);
                 Pieces::Open(bytes)
             }
+            // A piece added since. The manifest itself is still with a newer snapshot.
+            (None, Ok(None)) => return Ok(()),
             // The manifest had no such piece then.
             (Some(pieces), Ok(None)) => pieces,
             _ => {
@@ -354,6 +358,30 @@ mod tests {
             let bytes = read_manifest(&w, ino(5)).unwrap().unwrap();
             assert_eq!((bytes[FULL], bytes.len()), (b'b', FULL + 1));
         }
+    }
+
+    /// A manifest that grows while a deleted snapshot still holds the old one is no damage: it comes once,
+    /// from that snapshot, until cleanup moves it.
+    #[test]
+    fn a_manifest_that_grows_before_a_cleanup_is_whole() {
+        use SnapshotState::{Deleting, Live};
+        let engine = MemEngine::new();
+        let mut w = CowTxn::new(engine.write().unwrap(), SnapshotSet::default());
+        put(&mut w, 5, 0, b"old");
+        w.set_snapshots(set(&[(1, Live), (2, Live)]));
+        put(&mut w, 5, 0, b"newer");
+        w.set_snapshots(set(&[(1, Live), (2, Deleting)]));
+        put(&mut w, 5, 0, &vec![1; FULL]);
+        put(&mut w, 5, FULL, b"rest");
+        let old = |id| [(id, 5, Some((b'o', b'd', 3)))];
+        assert!(
+            w.get(&preserved_key(1, &manifest_key(ino(5), FULL as u64)))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(preserved(&w), old(2));
+        assert!(w.cleanup(2, 9).unwrap().finished);
+        assert_eq!(preserved(&w), old(1));
     }
 
     /// One that cannot be read is reported, and those after it still come.

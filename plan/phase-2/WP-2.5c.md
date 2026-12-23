@@ -102,8 +102,9 @@ against new unwrapped writers.
 `MAX_VALUE − 1` bytes, which is 16 MiB: check it at the original `put`, so that preserving cannot fail later.
 
 A manifest above 16 MiB is stored in several rows. A checkpoint and a restore write all of them, changed or
-not, so the rows that a snapshot preserved of a manifest are always the whole manifest
-(`nerofs-metadata/src/manifest.rs`). A cleanup moves the manifest rows of one file in one step or not at
+not, so the rows that a snapshot preserved of a manifest are the whole manifest
+(`nerofs-metadata/src/manifest.rs`). The exception: while a newer snapshot in state `Deleting` still holds the
+manifest, an older one may have markers for pieces added since and nothing else. A cleanup moves the manifest rows of one file in one step or not at
 all.
 
 ## 3. Snapshot id, create and the journal
@@ -183,7 +184,8 @@ copies nothing keeps the rule of WP-2.5a. The way out is to delete a snapshot, t
   open or change of the snapshots tries again; without an older snapshot the row is simply dropped.
 - A restore that may not fit is refused before it starts. Without a safety snapshot, rows that no snapshot
   needs are not counted, so going back to a state with fewer files works on a full device.
-- An erase (WP-2.5d) that copies rows is never refused: they are few and use the reserve.
+- An erase (WP-2.5d) that copies rows is never refused: they are few and use the reserve. The same
+  holds for an erase repeated at open after a backup was restored; that path has no check of the room.
 - An unlinked file whose rows cannot be copied stays as an orphan until a later open. Recovery takes a
   checkpoint whenever the orphans it removed may have used up the room it measured.
 

@@ -98,6 +98,11 @@ Faults inserted, one at a time:
 | An erase is refused for its copies | `an_erase_needs_no_room` |
 | A `keep_until` in the past is accepted | `origin_and_end_of_a_snapshot_are_kept` |
 
+The same reviewer then read the fixes (deb4f7d). S1 to S5 are closed and the new record fields are correct. One
+finding, Minor: a manifest that grew past 16 MiB while a newer snapshot was being deleted was reported as
+damaged by GC and the space report until the cleanup had run. Fixed in the next commit with the test
+`a_manifest_that_grows_before_a_cleanup_is_whole`, which fails without the fix.
+
 `copies_for_a_snapshot_never_fill_the_metadata` failed once on a 24 MiB file system and passed three times with
 the same program: with 20 % free, the room was sometimes enough for removing every file. The test now
 starts with 15 % free for that case.
