@@ -33,7 +33,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "=0.1.44"
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["process", "system"] }

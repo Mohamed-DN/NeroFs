@@ -42,7 +42,7 @@ rustix = { version = "1.1.6", features = ["fs", "process"] }
 zeroize = "1.9.2"
 # Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
 tracing = "=0.1.44"
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std", "ansi", "json"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "std", "ansi", "json"] }
 # ADR-0003: Tokio runs the protocol servers. Only the features the listeners use.
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros", "io-util"] }
 # The metrics endpoint: hyper is the one HTTP stack (THREAT_MODEL.md TM-MP-05). HTTP/1 only. The client is for
