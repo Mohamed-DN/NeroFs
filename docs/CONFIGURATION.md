@@ -124,7 +124,7 @@ machine prefer a tunnel or a local agent to `allow_remote = true`.
 | Request | Answer |
 |---|---|
 | `GET /healthz` | `200` while the process answers. It says nothing about the datasets |
-| `GET /readyz` | `200` when every dataset accepts writes. Otherwise `503`, one line per reason, for example `dataset <id>: read-only (journal)` or `dataset <id>: not open` |
+| `GET /readyz` | `200` when every dataset accepts writes. Otherwise `503`, one line per reason, for example `dataset <id>: read-only (journal)`, `dataset <id>: not open` or `dataset <id>: cannot create new files` |
 | `GET /metrics` | The metrics below in OpenMetrics text format |
 
 A dataset turns read-only when its journal, data directory or metadata engine fails or an internal check does,
@@ -142,6 +142,7 @@ so then nothing answers: alert on that too.
 | `nerofs_dataset_writable` | `dataset` | 1 while the dataset accepts writes, else 0. **Alert on 0** |
 | `nerofs_datasets_not_open` | | Datasets that did not open at the start, also those whose id cannot be read. **Alert above 0** |
 | `nerofs_dataset_failure` | `dataset`, `cause` | 1 for each cause: `journal`, `data_plane`, `engine`, `precondition`, `read_only_format` |
+| `nerofs_dataset_refuses_new_files` | `dataset` | 1 while nothing new can be created, because the data directory holds files that the metadata does not know and a new file would replace one ([what to do](OPERATIONS.md)). Noticed at the first file that needs a new block of ids. **Alert above 0** |
 | `nerofs_dataset_journal_last_lsn`, `nerofs_dataset_journal_durable_lsn` | `dataset` | Last journal record, and the last one known to be on stable storage |
 | `nerofs_dataset_journal_recovery_truncated_bytes` | `dataset` | Bytes cut from the end of the journal at the last start |
 | `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |

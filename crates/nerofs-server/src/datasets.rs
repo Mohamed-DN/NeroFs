@@ -686,6 +686,7 @@ impl HealthSource for RealHealth {
         let stats = vfs.stats();
         Some(DatasetSample {
             failures: vfs.failures(),
+            refuses_new_files: vfs.refuses_new_files(),
             last_lsn: vfs.last_lsn().get(),
             durable_lsn: vfs.durable_lsn().get(),
             checkpoints: stats.checkpoints,

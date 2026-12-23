@@ -60,8 +60,8 @@ use nerofs_metadata::schema::{
     PREFIX_REMOTE_PACK, ProfileRecord, RemotePackMeta, SemanticProfile, UNICODE_CASEFOLD_VERSION,
     all_casefold_range, alloc_key, carved_key, casefold_key, checkpoint_key, decode_carved_lsn,
     decode_data_lsn, decode_drained_lsn, decode_limit, drained_key, encode_limit,
-    encrypted_casefold_key, epoch_key, fold_name_bytes, format_key, open_meta_value, orphan_range,
-    parse_cookie_key, parse_orphan_key, parse_remote_pack_key, profile_key,
+    encrypted_casefold_key, epoch_key, fold_name_bytes, format_key, inode_key, open_meta_value,
+    orphan_range, parse_cookie_key, parse_orphan_key, parse_remote_pack_key, profile_key,
 };
 use nerofs_storage::object::gc::GcTracker;
 
@@ -775,6 +775,25 @@ fn check_data_accounted_for<E: MetadataEngine, S: DataStore>(
     }
     let stored = engine.read()?.get(&alloc_key())?;
     let stored = stored.map(|b| decode_limit(&b)).transpose()?.unwrap_or(0);
+    // The last block from before the range: a file there without a row was created by a record that is
+    // lost, because a removal is durable before the checkpoint that forgets it. Objects have no files
+    // apart from the metadata.
+    if !metadata_lost && !data.uses_carve_cursor() {
+        let r = engine.read()?;
+        let first = stored.saturating_sub(ID_BLOCK).max(INIT_LIMIT);
+        for id in (first..stored).filter_map(InodeId::new) {
+            if !pass1.created.contains_key(&id)
+                && !pass1.removed.contains_key(&id)
+                && r.get(&inode_key(id))?.is_none()
+                && data.size(id)?.is_some()
+            {
+                return Err(foreign_data(format_args!(
+                    "neither the metadata nor the journal knows data file {id}, so they are older than it \
+                     or incomplete"
+                )));
+            }
+        }
+    }
     let limit = stored.max(reserved);
     check_ids_unused(data, limit, limit.saturating_add(ID_BLOCK))
 }
@@ -1239,6 +1258,7 @@ where
             pending_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(last.get()),
+            ids_refused: AtomicBool::new(false),
             schedule_lock: Mutex::new(()),
             failures: Failures::default(),
             applier: Mutex::new(ApplierState {
@@ -1421,6 +1441,7 @@ where
             pending_bytes: AtomicU64::new(pending),
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(last.get()),
+            ids_refused: AtomicBool::new(false),
             schedule_lock: Mutex::new(()),
             failures,
             applier: Mutex::new(ApplierState {

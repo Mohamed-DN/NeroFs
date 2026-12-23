@@ -583,6 +583,8 @@ struct Inner<E, D: JournalDir, S> {
     last_lsn: AtomicU64,
     /// LSN of the last record that a new snapshot would show; after an open the last one of all.
     last_change: AtomicU64,
+    /// The last attempt to reserve inode ids was refused: nothing new can be created.
+    ids_refused: AtomicBool,
     /// One run of a snapshot schedule at a time. Taken before every other lock.
     schedule_lock: Mutex<()>,
     failures: Failures,
@@ -726,6 +728,13 @@ where
     #[must_use]
     pub fn failures(&self) -> Vec<FailureCause> {
         self.inner.failures.causes()
+    }
+
+    /// Whether nothing new can be created although the dataset accepts writes: data files exist that
+    /// the metadata does not know, and a new file would replace one. Reads no disk.
+    #[must_use]
+    pub fn refuses_new_files(&self) -> bool {
+        self.inner.ids_refused.load(Ordering::Relaxed)
     }
 
     /// What the journal found and repaired when this dataset was opened: bytes cut from the end

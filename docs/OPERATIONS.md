@@ -282,7 +282,9 @@ To repair it:
 
 "No new dataset was created", "incomplete", "cannot be rebuilt" and "older than it" mean that the data directory holds files that
 the metadata and the journal do not know: one of the three was lost, cut short, or comes from another date.
-The server does not go on, because it would empty or replace files. It cannot notice every such case: after the
+The server does not go on, because it would empty or replace files. If it finds such files only later, it goes on with
+what it has but creates nothing new, and `/readyz` says `cannot create new files`. The next start then leaves the dataset closed, so save what is new in it
+before you restart, and restore a backup. It cannot notice every such case: after the
 metadata was lost or directories of different dates were mixed, compare important files with a backup even if it starts.
 
 "Not a redb database: magic number mismatch" on a dataset that never started before means that its very first start

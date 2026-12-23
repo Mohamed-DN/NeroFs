@@ -65,6 +65,8 @@ const OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=
 pub struct DatasetSample {
     /// Why the dataset is read-only; empty while it is healthy.
     pub failures: Vec<FailureCause>,
+    /// Nothing new can be created, although existing files can be changed.
+    pub refuses_new_files: bool,
     /// LSN of the last record appended to the journal.
     pub last_lsn: u64,
     /// Highest LSN known to be durable.
@@ -220,6 +222,9 @@ impl MetricsHandler {
                         causes.join(", ")
                     ));
                 }
+                Some(s) if s.refuses_new_files => {
+                    problems.push_str(&format!("dataset {id}: cannot create new files\n"));
+                }
                 Some(_) => {}
             }
         }
@@ -319,7 +324,12 @@ fn sample(
 
 type Field = fn(&DatasetSample) -> u64;
 
-const DATASET_GAUGES: [(&str, &str, Field); 3] = [
+const DATASET_GAUGES: [(&str, &str, Field); 4] = [
+    (
+        "dataset_refuses_new_files",
+        "1 while nothing new can be created, because a new file would replace unknown data",
+        |s| u64::from(s.refuses_new_files),
+    ),
     (
         "dataset_journal_last_lsn",
         "Sequence number of the last journal record",
@@ -513,6 +523,15 @@ mod tests {
             r = r.header("host", *host);
         }
         h.respond(&r.body(()).unwrap(), false).status()
+    }
+
+    #[test]
+    fn readiness_says_that_nothing_new_can_be_created() {
+        let h = handler(vec![Some(DatasetSample {
+            refuses_new_files: true,
+            ..DatasetSample::default()
+        })]);
+        assert_eq!(h.ready(false).status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
