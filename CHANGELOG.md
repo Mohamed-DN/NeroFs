@@ -469,3 +469,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   the ids that were reserved before the last checkpoint, and refuses the dataset instead of opening it without them.
   When they are found only later, so that nothing new can be created, `/readyz` answers 503 with `cannot create new
   files` and the new metric `nerofs_dataset_refuses_new_files` is 1.
+- 2026-12-23 — Alerts, step 1 (`nerofs-server`, `plan/phase-3/ALERTS.md`, ADR-0021): the server keeps a list of what needs its
+  owner now: a dataset that is closed, read-only, of a newer format or cannot take new files, and a disk that is low,
+  full or does not answer. It is in the log and in the new metric `nerofs_alert_open`. Nothing is sent anywhere yet.

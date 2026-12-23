@@ -1,0 +1,1240 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! What is wrong with the datasets now and needs their owner (ADR-0021, `plan/phase-3/ALERTS.md`).
+//!
+//! One thread looks at the state every [`TICK`] and keeps the list of open [`Alert`]s. It never waits
+//! for a disk: questions about free space, and the file that remembers the list over a restart, are
+//! left to threads of their own, one at a time for each. Nothing in the data path waits for this
+//! module, and nothing leaves the server from here.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use nerofs_core::config::Config;
+use nerofs_core::id::DatasetId;
+use nerofs_core::space::HostRoom;
+use nerofs_vfs::FailureCause;
+use serde::{Deserialize, Serialize};
+
+use crate::metrics::{DatasetSample, HealthSource};
+use crate::nfs_stack::NfsStack;
+
+/// Time between two looks.
+const TICK: Duration = Duration::from_secs(15);
+/// A disk that gives no sign of progress for this long is said to hang. A checkpoint on a very slow
+/// disk may take a minute.
+const HANGS_AFTER: Duration = Duration::from_secs(120);
+/// An alert that may come and go must be over for this long before it leaves the list.
+const OVER_AFTER: Duration = Duration::from_secs(300);
+/// How long the start and the stop of the thread wait for the state file.
+const FILE_WAIT: Duration = Duration::from_secs(1);
+/// Largest state file that is read.
+const MAX_STATE_BYTES: u64 = 256 * 1024;
+
+const GIB: u64 = 1 << 30;
+
+/// How much an alert matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Severity {
+    /// Becomes urgent if nobody acts.
+    Warning,
+    /// Files cannot be written or may be lost.
+    Urgent,
+}
+
+impl Severity {
+    /// The stable name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Warning => "warning",
+            Self::Urgent => "urgent",
+        }
+    }
+}
+
+/// What is wrong. The name of a code ([`AlertCode::as_str`]) never gets another meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AlertCode {
+    /// The dataset did not open at the start.
+    DatasetClosed,
+    /// The journal, the data or the metadata failed; reads may go on.
+    DatasetReadOnly,
+    /// The dataset can only be changed by a newer server.
+    DatasetNewerFormat,
+    /// Nothing new can be created: there are data files that the metadata does not know.
+    NewFilesRefused,
+    /// A disk does not answer, or only after minutes.
+    DiskHangs,
+    /// Almost no space is left.
+    DiskFull,
+    /// Little space is left.
+    DiskLow,
+}
+
+impl AlertCode {
+    /// The stable name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DatasetClosed => "dataset-closed",
+            Self::DatasetReadOnly => "dataset-read-only",
+            Self::DatasetNewerFormat => "dataset-newer-format",
+            Self::NewFilesRefused => "new-files-refused",
+            Self::DiskHangs => "disk-hangs",
+            Self::DiskFull => "disk-full",
+            Self::DiskLow => "disk-low",
+        }
+    }
+
+    /// How much it matters.
+    #[must_use]
+    pub const fn severity(self) -> Severity {
+        match self {
+            Self::DiskLow => Severity::Warning,
+            _ => Severity::Urgent,
+        }
+    }
+
+    /// Whether it can come and go by itself.
+    const fn flutters(self) -> bool {
+        matches!(self, Self::DiskHangs | Self::DiskFull | Self::DiskLow)
+    }
+}
+
+/// Something that is wrong now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    /// What it is.
+    pub code: AlertCode,
+    /// The configured name of the dataset. It must not leave the server.
+    pub dataset: Arc<str>,
+    /// The id of the dataset, if it could be read.
+    pub dataset_id: Option<DatasetId>,
+    /// When it began, in seconds since 1970, by the clock of that moment.
+    pub since: i64,
+}
+
+/// What one look says about one code, from good to bad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Sign {
+    /// It is not so.
+    Off,
+    /// Not bad enough to begin, not good enough to end; or unknown.
+    Between,
+    /// It is so.
+    On,
+}
+
+/// Space of a file system that the server's account can use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Space {
+    /// In bytes.
+    free: u64,
+    total: u64,
+    /// Places for files; 0 in all if the file system has no fixed number.
+    free_files: u64,
+    total_files: u64,
+}
+
+/// Bad below `begin`, good above `end`.
+const fn between(free: u64, begin: u64, end: u64) -> Sign {
+    if free < begin {
+        Sign::On
+    } else if free > end {
+        Sign::Off
+    } else {
+        Sign::Between
+    }
+}
+
+impl Space {
+    /// `begin` and `end` are a percentage of the disk and a size; the smaller of the two counts, so that a
+    /// large disk does not complain with a terabyte free, nor a small one all the time.
+    fn limit(self, percent: u64, bytes: u64) -> u64 {
+        (self.total / 100 * percent).min(bytes)
+    }
+
+    /// Also when the server is about to refuse writes, which on a small disk is earlier than 2 %, and
+    /// when there are places for hardly any more files.
+    fn full(self) -> Sign {
+        let kept = HostRoom {
+            total_bytes: self.total,
+            avail_bytes: self.free,
+            block_bytes: 0,
+            total_files: self.total_files,
+            avail_files: self.free_files,
+            device: 0,
+        }
+        .reserve_bytes();
+        let begin = self.limit(2, GIB).max(kept / 4 * 5);
+        let end = self.limit(3, GIB + GIB / 2).max(kept / 2 * 3);
+        let files = if self.total_files == 0 {
+            Sign::Off
+        } else {
+            between(
+                self.free_files,
+                self.total_files / 100,
+                self.total_files / 50,
+            )
+        };
+        between(self.free, begin, end).max(files)
+    }
+
+    fn low(self) -> Sign {
+        between(
+            self.free,
+            self.limit(10, 20 * GIB),
+            self.limit(12, 24 * GIB),
+        )
+    }
+}
+
+/// What is known about the free space of one directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpaceAnswer {
+    /// No answer yet, for this long.
+    Waiting(Duration),
+    /// The disk cannot say.
+    Unknown,
+    Known(Space),
+}
+
+/// Everything one look sees of a dataset.
+struct Seen<'a> {
+    /// `false` if it did not open at the start.
+    opened: bool,
+    /// `None` for one that is closed.
+    health: Option<&'a DatasetSample>,
+    /// For how long some work on a disk has made no progress.
+    stuck: Duration,
+    space: &'a [SpaceAnswer],
+}
+
+/// The rules: what `seen` says about every code.
+fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 7] {
+    let is = |yes: bool| if yes { Sign::On } else { Sign::Off };
+    // The worst disk decides. One that cannot say keeps the alert it has.
+    let worst = |of: fn(Space) -> Sign| {
+        let signs = seen.space.iter().map(|a| match a {
+            SpaceAnswer::Known(space) => of(*space),
+            SpaceAnswer::Waiting(_) | SpaceAnswer::Unknown => Sign::Between,
+        });
+        signs.max().unwrap_or(Sign::Between)
+    };
+    let failures = seen.health.map_or(&[][..], |h| h.failures.as_slice());
+    let newer = failures.contains(&FailureCause::ReadOnlyFormat);
+    let failed = failures.iter().any(|c| *c != FailureCause::ReadOnlyFormat);
+    let silent = seen
+        .space
+        .iter()
+        .any(|a| matches!(a, SpaceAnswer::Waiting(t) if *t >= HANGS_AFTER));
+    [
+        (AlertCode::DatasetClosed, is(!seen.opened)),
+        (AlertCode::DatasetReadOnly, is(failed)),
+        (AlertCode::DatasetNewerFormat, is(newer)),
+        (
+            AlertCode::NewFilesRefused,
+            is(seen.health.is_some_and(|h| h.refuses_new_files)),
+        ),
+        (
+            AlertCode::DiskHangs,
+            if seen.health.is_none() {
+                // A closed dataset does not use its disks.
+                Sign::Between
+            } else {
+                // A failed journal makes no progress either, but that is another alert.
+                is(silent || (!failed && seen.stuck >= HANGS_AFTER))
+            },
+        ),
+        (AlertCode::DiskFull, worst(Space::full)),
+        (AlertCode::DiskLow, worst(Space::low)),
+    ]
+}
+
+/// The open alerts, with what is needed to end them.
+#[derive(Debug, Default)]
+struct List(BTreeMap<(Arc<str>, AlertCode), Entry>);
+
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    since: i64,
+    /// Since when it is over, by the monotonic clock.
+    over: Option<Duration>,
+}
+
+/// What became of an alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Began,
+    Ended,
+}
+
+impl List {
+    /// Applies `sign`. `now` is a monotonic time, `wall` only becomes the shown beginning.
+    fn apply(
+        &mut self,
+        dataset: &Arc<str>,
+        code: AlertCode,
+        sign: Sign,
+        now: Duration,
+        wall: i64,
+    ) -> Option<Change> {
+        let key = (Arc::clone(dataset), code);
+        let Some(entry) = self.0.get_mut(&key) else {
+            if sign != Sign::On {
+                return None;
+            }
+            self.0.insert(
+                key,
+                Entry {
+                    since: wall,
+                    over: None,
+                },
+            );
+            return Some(Change::Began);
+        };
+        if sign != Sign::Off {
+            entry.over = None;
+            return None;
+        }
+        let over = *entry.over.get_or_insert(now);
+        if code.flutters() && now.saturating_sub(over) < OVER_AFTER {
+            return None;
+        }
+        self.0.remove(&key);
+        Some(Change::Ended)
+    }
+}
+
+/// One line of the state file.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    dataset: String,
+    code: AlertCode,
+    since: i64,
+}
+
+/// The alerts of an earlier run. Anything that is not a list of them counts as none: one message
+/// too many is better than a server that does not start.
+fn load(path: &Path) -> Vec<Stored> {
+    let mut bytes = Vec::new();
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::OFlags;
+        let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, flags.bits().cast_signed());
+    }
+    let read = options.open(path).and_then(|f| {
+        if !f.metadata()?.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        f.take(MAX_STATE_BYTES).read_to_end(&mut bytes)?;
+        serde_json::from_slice(&bytes).map_err(std::io::Error::from)
+    });
+    read.unwrap_or_else(|e| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(error = %e, "cannot read the earlier alerts; they may be reported again");
+        }
+        Vec::new()
+    })
+}
+
+/// Replaces the state file.
+fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.recursive(true);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    if let Some(dir) = path.parent() {
+        dirs.create(dir)?;
+    }
+    // A leftover, or something else in its place, is not written into.
+    let new = path.with_extension("new");
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut file = options.open(&new)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(new, path)
+}
+
+#[cfg(target_os = "linux")]
+fn space_of(dir: &Path) -> Option<Space> {
+    let s = rustix::fs::statvfs(dir).ok()?;
+    // A file system without a size, as some network ones, says nothing about space.
+    (s.f_blocks > 0).then(|| Space {
+        free: s.f_bavail.saturating_mul(s.f_frsize),
+        total: s.f_blocks.saturating_mul(s.f_frsize),
+        free_files: s.f_favail,
+        total_files: s.f_files,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn space_of(_: &Path) -> Option<Space> {
+    None
+}
+
+/// Work on a disk, in a thread of its own, one piece at a time: a disk that hangs costs one thread
+/// and stops nobody.
+#[derive(Debug)]
+struct Aside<T> {
+    running: Option<(Receiver<T>, Duration)>,
+}
+
+impl<T: Send + 'static> Aside<T> {
+    const fn new() -> Self {
+        Self { running: None }
+    }
+
+    /// Starts `work` at `now` unless the last piece still runs. Returns whether it started.
+    fn start(&mut self, now: Duration, work: impl FnOnce() -> T + Send + 'static) -> bool {
+        if self.running.is_some() {
+            return false;
+        }
+        let (tx, rx) = channel();
+        let started = std::thread::Builder::new()
+            .name("alerts-disk".to_owned())
+            .spawn(move || {
+                let _ = tx.send(work());
+            });
+        if started.is_ok() {
+            self.running = Some((rx, now));
+        }
+        started.is_ok()
+    }
+
+    /// The result, once.
+    fn take(&mut self) -> Option<T> {
+        let (rx, _) = self.running.as_ref()?;
+        match rx.try_recv() {
+            Ok(result) => {
+                self.running = None;
+                Some(result)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.running = None;
+                None
+            }
+        }
+    }
+
+    /// As [`Self::take`], but waits a little.
+    fn take_within(&mut self, most: Duration) -> Option<T> {
+        let (rx, _) = self.running.as_ref()?;
+        let result = rx.recv_timeout(most);
+        if !matches!(result, Err(RecvTimeoutError::Timeout)) {
+            self.running = None;
+        }
+        result.ok()
+    }
+
+    /// For how long the piece that runs has done so.
+    fn waiting(&self, now: Duration) -> Option<Duration> {
+        self.running
+            .as_ref()
+            .map(|(_, since)| now.saturating_sub(*since))
+    }
+}
+
+/// One directory and what is known about its space.
+#[derive(Debug)]
+struct Dir {
+    path: PathBuf,
+    question: Aside<Option<Space>>,
+    last: Option<Space>,
+}
+
+impl Dir {
+    /// Takes the answer to the last question and asks the next one.
+    fn look(&mut self, now: Duration) -> SpaceAnswer {
+        if let Some(answer) = self.question.take() {
+            self.last = answer;
+        }
+        if let Some(waiting) = self.question.waiting(now) {
+            return SpaceAnswer::Waiting(waiting);
+        }
+        let path = self.path.clone();
+        self.question.start(now, move || space_of(&path));
+        self.last.map_or(SpaceAnswer::Unknown, SpaceAnswer::Known)
+    }
+}
+
+/// A configured dataset, open or not.
+struct Watched {
+    name: Arc<str>,
+    id: Option<DatasetId>,
+    /// `None` if it did not open.
+    health: Option<Arc<dyn HealthSource>>,
+    dirs: Vec<Dir>,
+    /// For each kind of disk work: the piece that runs, and since when it is the same one.
+    work: [Option<(u64, Duration)>; 3],
+}
+
+impl Watched {
+    fn look(&mut self, now: Duration) -> [(AlertCode, Sign); 7] {
+        let health = self.health.as_ref().and_then(|h| h.sample());
+        let pieces = health.as_ref().map_or([None; 3], |h| {
+            let [applying, appending] = h.disk_work;
+            // Records that wait for the journal's disk count as one more piece.
+            let syncing = (h.last_lsn > h.durable_lsn).then_some(h.durable_lsn);
+            [applying, appending, syncing]
+        });
+        for (work, piece) in self.work.iter_mut().zip(pieces) {
+            *work = piece.map(|p| match *work {
+                Some((before, since)) if before == p => (p, since),
+                _ => (p, now),
+            });
+        }
+        let begun = self.work.iter().flatten().map(|(_, since)| *since).min();
+        let space: Vec<_> = self.dirs.iter_mut().map(|d| d.look(now)).collect();
+        judge(&Seen {
+            opened: self.health.is_some(),
+            health: health.as_ref(),
+            stuck: begun.map_or(Duration::ZERO, |b| now.saturating_sub(b)),
+            space: &space,
+        })
+    }
+}
+
+/// The open alerts, for whoever shows or delivers them.
+#[derive(Clone, Default)]
+pub struct OpenAlerts(Arc<Mutex<Look>>);
+
+/// The result of the last look.
+#[derive(Clone, Default)]
+struct Look {
+    alerts: Arc<[Alert]>,
+    /// By the wall clock; 0 before the first look.
+    at: i64,
+}
+
+impl fmt::Debug for OpenAlerts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.get().iter()).finish()
+    }
+}
+
+impl OpenAlerts {
+    /// What is wrong now, by dataset. Waits for no disk.
+    #[must_use]
+    pub fn get(&self) -> Arc<[Alert]> {
+        self.look().alerts
+    }
+
+    /// When the list was last brought up to date, in seconds since 1970; 0 if never. If this stands
+    /// still, an empty list means nothing.
+    #[must_use]
+    pub fn last_look(&self) -> i64 {
+        self.look().at
+    }
+
+    fn look(&self) -> Look {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set(&self, alerts: Vec<Alert>, at: i64) {
+        let alerts = alerts.into();
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Look { alerts, at };
+    }
+}
+
+/// Everything the thread owns.
+struct Watcher {
+    datasets: Vec<Watched>,
+    list: List,
+    open: OpenAlerts,
+    /// Where the list is kept, and the save that runs.
+    file: Option<(PathBuf, Aside<std::io::Result<()>>)>,
+    /// The list of the earlier run, until it is read. Nothing is saved before.
+    earlier: Aside<Vec<Stored>>,
+    /// The list has changed since it was last given to a save.
+    unsaved: bool,
+    save_failed: bool,
+}
+
+impl Watcher {
+    fn new(datasets: Vec<Watched>, file: Option<PathBuf>, open: OpenAlerts) -> Self {
+        let mut earlier = Aside::new();
+        if let Some(path) = file.clone() {
+            earlier.start(Duration::ZERO, move || load(&path));
+        }
+        let mut watcher = Self {
+            datasets,
+            list: List::default(),
+            open,
+            file: file.map(|f| (f, Aside::new())),
+            earlier,
+            unsaved: false,
+            save_failed: false,
+        };
+        if let Some(stored) = watcher.earlier.take_within(FILE_WAIT) {
+            watcher.remember(stored);
+        }
+        watcher
+    }
+
+    /// Adds the alerts of the earlier run; the looks end those that are over.
+    fn remember(&mut self, stored: Vec<Stored>) {
+        for s in stored {
+            // A dataset that is no longer configured cannot be looked at.
+            let Some(d) = self.datasets.iter().find(|d| *d.name == *s.dataset) else {
+                continue;
+            };
+            let entry = Entry {
+                since: s.since,
+                over: None,
+            };
+            let known = self.list.0.entry((Arc::clone(&d.name), s.code));
+            known.or_insert(entry).since = s.since;
+        }
+    }
+
+    /// One look at everything.
+    fn tick(&mut self, now: Duration, wall: i64) {
+        if let Some(stored) = self.earlier.take() {
+            self.remember(stored);
+            self.unsaved = true;
+        }
+        for d in &mut self.datasets {
+            for (code, sign) in d.look(now) {
+                match self.list.apply(&d.name, code, sign, now, wall) {
+                    None => continue,
+                    Some(Change::Began) => {
+                        tracing::warn!(dataset = %d.name, code = code.as_str(), "alert");
+                    }
+                    Some(Change::Ended) => {
+                        tracing::info!(dataset = %d.name, code = code.as_str(), "alert is over");
+                    }
+                }
+                self.unsaved = true;
+            }
+        }
+        self.publish(wall);
+        self.save(now);
+    }
+
+    fn publish(&self, wall: i64) {
+        let ids: HashMap<_, _> = self.datasets.iter().map(|d| (&d.name, d.id)).collect();
+        let full = |dataset: &Arc<str>| {
+            let key = (Arc::clone(dataset), AlertCode::DiskFull);
+            self.list.0.contains_key(&key)
+        };
+        let alerts = self
+            .list
+            .0
+            .iter()
+            // "Full" says it already.
+            .filter(|((dataset, code), _)| *code != AlertCode::DiskLow || !full(dataset))
+            .map(|((dataset, code), entry)| Alert {
+                code: *code,
+                dataset: Arc::clone(dataset),
+                dataset_id: ids.get(dataset).copied().flatten(),
+                since: entry.since,
+            })
+            .collect();
+        self.open.set(alerts, wall);
+    }
+
+    fn save(&mut self, now: Duration) {
+        let Some((path, saving)) = &mut self.file else {
+            return;
+        };
+        if let Some(result) = saving.take() {
+            if let Err(e) = &result {
+                self.unsaved = true;
+                if !self.save_failed {
+                    tracing::warn!(error = %e, "cannot save the alerts; a restart may report them again");
+                }
+            }
+            self.save_failed = result.is_err();
+        }
+        if !self.unsaved || self.earlier.running.is_some() {
+            return;
+        }
+        let stored: Vec<_> = self
+            .list
+            .0
+            .iter()
+            .map(|((dataset, code), entry)| Stored {
+                dataset: dataset.to_string(),
+                code: *code,
+                since: entry.since,
+            })
+            .collect();
+        let Ok(bytes) = serde_json::to_vec(&stored) else {
+            return;
+        };
+        let path = path.clone();
+        self.unsaved = !saving.start(now, move || save(&path, &bytes));
+    }
+
+    /// Gives the last save a moment.
+    fn finish(&mut self) {
+        if let Some((_, saving)) = &mut self.file {
+            let _ = saving.take_within(FILE_WAIT);
+        }
+        if self.unsaved {
+            self.save(Duration::ZERO);
+            if let Some((_, saving)) = &mut self.file {
+                let _ = saving.take_within(FILE_WAIT);
+            }
+        }
+    }
+}
+
+/// The running thread.
+#[derive(Debug)]
+pub struct Alerts {
+    open: OpenAlerts,
+    /// Dropped to stop the thread.
+    stop: Option<Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Alerts {
+    /// The first directory of systemd's `STATE_DIRECTORY`, which lists several with `:` between them.
+    #[must_use]
+    pub fn state_dir(value: &std::ffi::OsStr) -> Option<PathBuf> {
+        let first = std::env::split_paths(value).next()?;
+        first.is_absolute().then_some(first)
+    }
+
+    /// Watches every dataset of `config`; `stack` says which of them are open. With a `state_dir` the list
+    /// survives a restart.
+    ///
+    /// # Errors
+    ///
+    /// If the thread cannot be started.
+    pub fn start(
+        config: &Config,
+        stack: &NfsStack,
+        state_dir: Option<&Path>,
+    ) -> std::io::Result<Self> {
+        let datasets = config
+            .datasets
+            .iter()
+            .map(|d| {
+                let open = stack.dataset(&d.name);
+                let failed = stack.failed().iter().find(|f| f.name == d.name);
+                Watched {
+                    name: d.name.as_str().into(),
+                    id: open
+                        .map(crate::OpenDataset::id)
+                        .or_else(|| failed.and_then(|f| f.id)),
+                    health: open.map(crate::OpenDataset::health),
+                    // The space of a closed dataset is that of a mount point whose disk is missing.
+                    dirs: open.map_or_else(Vec::new, |_| {
+                        [&d.journal_dir, &d.metadata_dir, &d.data_dir]
+                            .map(|path| Dir {
+                                path: path.clone(),
+                                question: Aside::new(),
+                                last: None,
+                            })
+                            .into()
+                    }),
+                    work: [None; 3],
+                }
+            })
+            .collect();
+        let file = state_dir.map(|d| d.join("state").join("alerts.json"));
+        let open = OpenAlerts::default();
+        let handle = open.clone();
+        let (stop, stopped) = channel();
+        let thread = std::thread::Builder::new()
+            .name("alerts".to_owned())
+            .spawn(move || {
+                let mut watcher = Watcher::new(datasets, file, handle);
+                let start = Instant::now();
+                loop {
+                    let wall = SystemTime::now().duration_since(UNIX_EPOCH);
+                    let wall = wall.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+                    watcher.tick(start.elapsed(), wall);
+                    if stopped.recv_timeout(TICK) != Err(RecvTimeoutError::Timeout) {
+                        watcher.finish();
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self {
+            open,
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+
+    /// The open alerts; stays valid after the end of the thread, with the last list.
+    #[must_use]
+    pub fn open(&self) -> OpenAlerts {
+        self.open.clone()
+    }
+}
+
+impl Drop for Alerts {
+    /// Ends the thread. It must be gone before the datasets are closed, because a look at the health of one
+    /// holds it for a moment. Whatever the disks do, it takes a few seconds at most.
+    fn drop(&mut self) {
+        self.stop = None;
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("the alert thread panicked");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: fn(u64) -> Duration = Duration::from_secs;
+
+    struct Fake(DatasetId, Mutex<Option<DatasetSample>>);
+
+    impl HealthSource for Fake {
+        fn id(&self) -> DatasetId {
+            self.0
+        }
+
+        fn sample(&self) -> Option<DatasetSample> {
+            self.1.lock().unwrap().clone()
+        }
+    }
+
+    fn healthy() -> DatasetSample {
+        DatasetSample {
+            last_lsn: 7,
+            durable_lsn: 7,
+            ..DatasetSample::default()
+        }
+    }
+
+    fn seen<'a>(health: &'a DatasetSample, space: &'a [SpaceAnswer]) -> Seen<'a> {
+        Seen {
+            opened: true,
+            health: Some(health),
+            stuck: Duration::ZERO,
+            space,
+        }
+    }
+
+    fn on(signs: [(AlertCode, Sign); 7]) -> Vec<AlertCode> {
+        let on = signs.into_iter().filter(|(_, s)| *s == Sign::On);
+        on.map(|(c, _)| c).collect()
+    }
+
+    fn watched(name: &str) -> (Watched, Arc<Fake>) {
+        let id = DatasetId::from_bytes([7; 16]);
+        let fake = Arc::new(Fake(id, Mutex::new(Some(healthy()))));
+        let watched = Watched {
+            name: name.into(),
+            id: Some(id),
+            health: Some(Arc::clone(&fake) as Arc<dyn HealthSource>),
+            dirs: Vec::new(),
+            work: [None; 3],
+        };
+        (watched, fake)
+    }
+
+    fn codes(open: &OpenAlerts) -> Vec<AlertCode> {
+        open.get().iter().map(|a| a.code).collect()
+    }
+
+    #[test]
+    fn every_fault_has_its_own_code() {
+        use AlertCode::*;
+        assert_eq!(on(judge(&seen(&healthy(), &[]))), []);
+        for cause in [
+            FailureCause::Journal,
+            FailureCause::DataPlane,
+            FailureCause::Engine,
+            FailureCause::Precondition,
+        ] {
+            let h = DatasetSample {
+                failures: vec![cause],
+                ..healthy()
+            };
+            // Its journal stands still, which is no second alert.
+            let s = Seen {
+                stuck: S(900),
+                ..seen(&h, &[])
+            };
+            assert_eq!(on(judge(&s)), [DatasetReadOnly]);
+        }
+        let h = DatasetSample {
+            failures: vec![FailureCause::ReadOnlyFormat],
+            ..healthy()
+        };
+        assert_eq!(on(judge(&seen(&h, &[]))), [DatasetNewerFormat]);
+        let h = DatasetSample {
+            refuses_new_files: true,
+            ..healthy()
+        };
+        assert_eq!(on(judge(&seen(&h, &[]))), [NewFilesRefused]);
+        let closed = Seen {
+            opened: false,
+            health: None,
+            stuck: Duration::ZERO,
+            space: &[],
+        };
+        assert_eq!(on(judge(&closed)), [DatasetClosed]);
+        let h = healthy();
+        for (wait, want) in [(119, &[][..]), (120, &[DiskHangs][..])] {
+            let stuck = Seen {
+                stuck: S(wait),
+                ..seen(&h, &[])
+            };
+            assert_eq!(on(judge(&stuck)), want);
+            assert_eq!(on(judge(&seen(&h, &[SpaceAnswer::Waiting(S(wait))]))), want);
+        }
+    }
+
+    #[test]
+    fn space_counts_by_the_smaller_limit_and_the_worst_disk() {
+        let signs = |free, total| {
+            let s = Space {
+                free,
+                total,
+                free_files: 0,
+                total_files: 0,
+            };
+            (s.low(), s.full())
+        };
+        let tib = 1024 * GIB;
+        assert_eq!(signs(100 * GIB, 100 * tib), (Sign::Off, Sign::Off));
+        assert_eq!(signs(19 * GIB, 100 * tib), (Sign::On, Sign::Off));
+        assert_eq!(signs(22 * GIB, 100 * tib), (Sign::Between, Sign::Off));
+        assert_eq!(signs(GIB - 1, 100 * tib), (Sign::On, Sign::On));
+        assert_eq!(signs(5 * GIB, 10 * GIB), (Sign::Off, Sign::Off));
+        assert_eq!(signs(0, 10 * GIB), (Sign::On, Sign::On));
+        assert_eq!(signs(u64::MAX, u64::MAX), (Sign::Off, Sign::Off));
+
+        // A small disk is full when the server refuses writes, and any disk without places for files.
+        let mib = GIB / 1024;
+        assert_eq!(signs(70 * mib, GIB).1, Sign::On);
+        assert_eq!(signs(90 * mib, GIB).1, Sign::Between);
+        assert_eq!(signs(100 * mib, GIB).1, Sign::Off);
+        let files = |free_files| {
+            Space {
+                free: tib,
+                total: tib,
+                free_files,
+                total_files: 1000,
+            }
+            .full()
+        };
+        assert_eq!([9, 15, 21].map(files), [Sign::On, Sign::Between, Sign::Off]);
+
+        let known = |free| {
+            SpaceAnswer::Known(Space {
+                free,
+                total: tib,
+                free_files: 0,
+                total_files: 0,
+            })
+        };
+        let h = healthy();
+        let low = |space: &[SpaceAnswer]| judge(&seen(&h, space))[6].1;
+        assert_eq!(low(&[known(tib), known(GIB), known(tib)]), Sign::On);
+        // A disk that does not say anything ends no alert and begins none.
+        assert_eq!(low(&[known(tib), SpaceAnswer::Unknown]), Sign::Between);
+        assert_eq!(low(&[known(tib), known(tib)]), Sign::Off);
+    }
+
+    #[test]
+    fn a_disk_around_the_limit_gives_one_alert() {
+        let mut list = List::default();
+        let d: Arc<str> = "d".into();
+        let mut apply =
+            |sign, at| list.apply(&d, AlertCode::DiskLow, sign, S(at), 1000 + at as i64);
+        assert_eq!(apply(Sign::Between, 0), None);
+        assert_eq!(apply(Sign::On, 15), Some(Change::Began));
+        for n in 0..100 {
+            let sign = [Sign::Off, Sign::On, Sign::Off, Sign::Between][n as usize % 4];
+            assert_eq!(apply(sign, 30 + 15 * n), None);
+        }
+        assert_eq!(apply(Sign::Off, 2000), None);
+        assert_eq!(apply(Sign::Off, 2299), None);
+        assert_eq!(apply(Sign::Off, 2300), Some(Change::Ended));
+        assert_eq!(apply(Sign::On, 2315), Some(Change::Began));
+        // What only a restart can end is over at once.
+        let mut apply = |sign| list.apply(&d, AlertCode::DatasetClosed, sign, S(0), 0);
+        assert_eq!(apply(Sign::On), Some(Change::Began));
+        assert_eq!(apply(Sign::Off), Some(Change::Ended));
+    }
+
+    #[test]
+    fn a_disk_hangs_only_without_any_progress() {
+        let (d, fake) = watched("d");
+        let open = OpenAlerts::default();
+        let mut w = Watcher::new(vec![d], None, open.clone());
+        let set = |last, durable| {
+            let mut h = fake.1.lock().unwrap();
+            let h = h.as_mut().unwrap();
+            (h.last_lsn, h.durable_lsn) = (last, durable);
+        };
+        // Busy: always behind, always moving.
+        for n in 0..20 {
+            set(n + 10, n);
+            w.tick(S(15 * n), 0);
+            assert_eq!(codes(&open), []);
+        }
+        for n in 20..30 {
+            w.tick(S(15 * n), 77);
+        }
+        assert_eq!(codes(&open), [AlertCode::DiskHangs]);
+        assert_eq!(open.get()[0].since, 77);
+        // The applier, or an append to the journal, does the same piece for minutes.
+        for piece in 0..2 {
+            let (d, fake) = watched("d");
+            let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+            let work = |done| {
+                fake.1.lock().unwrap().as_mut().unwrap().disk_work[piece] = done;
+            };
+            for n in 0..20 {
+                work(Some(n));
+                w.tick(S(15 * n), 0);
+            }
+            assert_eq!(codes(&w.open), []);
+            for n in 20..30 {
+                w.tick(S(15 * n), 0);
+            }
+            assert_eq!(codes(&w.open), [AlertCode::DiskHangs]);
+            work(None);
+            w.tick(S(450), 0);
+            w.tick(S(750), 0);
+            assert_eq!(codes(&w.open), []);
+        }
+        // A dataset that is closed for the shutdown is not a new alert.
+        *fake.1.lock().unwrap() = None;
+        w.tick(S(450), 0);
+        assert_eq!(codes(&open), [AlertCode::DiskHangs]);
+    }
+
+    #[test]
+    fn full_hides_low() {
+        let (d, _fake) = watched("d");
+        let open = OpenAlerts::default();
+        let mut w = Watcher::new(vec![d], None, open.clone());
+        let name: Arc<str> = "d".into();
+        for code in [AlertCode::DiskLow, AlertCode::DiskFull] {
+            w.list.apply(&name, code, Sign::On, S(0), 5);
+            w.publish(9);
+            assert_eq!(codes(&open), [code]);
+        }
+    }
+
+    /// Runs looks until the save that they started is done.
+    fn settle(w: &mut Watcher, now: u64) {
+        w.tick(S(now), 500);
+        while w.file.as_ref().unwrap().1.running.is_some() || w.unsaved {
+            std::thread::sleep(Duration::from_millis(2));
+            w.tick(S(now), 500);
+        }
+    }
+
+    #[test]
+    fn a_restart_does_not_begin_the_same_alert_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state/alerts.json");
+        let run = |fail: bool| {
+            let (d, fake) = watched("d");
+            if fail {
+                fake.1.lock().unwrap().as_mut().unwrap().refuses_new_files = true;
+            }
+            let open = OpenAlerts::default();
+            let w = Watcher::new(vec![d], Some(file.clone()), open.clone());
+            (w, open)
+        };
+        let (mut w, _) = run(true);
+        settle(&mut w, 0);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("new-files-refused") && text.contains("500"),
+            "{text}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let (mut w, open) = run(true);
+        w.tick(S(0), 900);
+        assert!(!w.unsaved);
+        assert_eq!(open.get()[0].since, 500, "the first beginning stays");
+        let (mut w, open) = run(false);
+        settle(&mut w, 0);
+        assert_eq!(codes(&open), []);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+    }
+
+    #[test]
+    fn a_damaged_or_foreign_state_file_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alerts.json");
+        let loaded = |content: &[u8]| {
+            std::fs::write(&file, content).unwrap();
+            let (d, _fake) = watched("d");
+            let w = Watcher::new(vec![d], Some(file.clone()), OpenAlerts::default());
+            w.list.0.len()
+        };
+        let line = |d: &str, c: &str| format!(r#"[{{"dataset":"{d}","code":"{c}","since":1}}]"#);
+        assert_eq!(loaded(line("d", "disk-low").as_bytes()), 1);
+        assert_eq!(loaded(line("other", "disk-low").as_bytes()), 0);
+        assert_eq!(loaded(line("d", "unheard-of").as_bytes()), 0);
+        assert_eq!(loaded(b""), 0);
+        assert_eq!(loaded(b"{}"), 0);
+        assert_eq!(loaded(&[0xFF; 100]), 0);
+        assert_eq!(loaded(&vec![b'['; 400_000]), 0);
+    }
+
+    #[test]
+    fn a_disk_that_filled_up_stays_an_alert_when_its_dataset_no_longer_opens() {
+        let (mut d, _fake) = watched("d");
+        d.health = None;
+        let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+        w.list
+            .apply(&"d".into(), AlertCode::DiskFull, Sign::On, S(0), 5);
+        for n in 0..50 {
+            w.tick(S(15 * n), 0);
+        }
+        assert_eq!(
+            codes(&w.open),
+            [AlertCode::DatasetClosed, AlertCode::DiskFull]
+        );
+    }
+
+    #[test]
+    fn systemd_may_name_several_directories() {
+        let dir = |v: &str| Alerts::state_dir(v.as_ref());
+        assert_eq!(dir("/var/lib/a"), Some("/var/lib/a".into()));
+        assert_eq!(dir("/var/lib/a:/var/lib/b"), Some("/var/lib/a".into()));
+        assert_eq!(dir(""), None);
+        assert_eq!(dir("a"), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn something_else_in_place_of_the_state_file_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alerts.json");
+        let other = dir.path().join("other");
+        let line = r#"[{"dataset":"d","code":"disk-low","since":1}]"#;
+        std::fs::write(&other, line).unwrap();
+        for name in ["alerts.json", "alerts.new"] {
+            std::os::unix::fs::symlink(&other, dir.path().join(name)).unwrap();
+        }
+        assert!(load(&file).is_empty());
+        save(&file, b"[]").unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), line);
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_file());
+        // Nobody writes to it: an ordinary open would wait for ever.
+        std::fs::remove_file(&file).unwrap();
+        let mode = rustix::fs::Mode::from_raw_mode(0o600);
+        rustix::fs::mknodat(rustix::fs::CWD, &file, rustix::fs::FileType::Fifo, mode, 0).unwrap();
+        assert!(load(&file).is_empty());
+    }
+
+    #[test]
+    fn a_state_file_that_answers_late_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alerts.json");
+        let (d, fake) = watched("d");
+        fake.1.lock().unwrap().as_mut().unwrap().refuses_new_files = true;
+        let mut w = Watcher::new(vec![d], Some(file.clone()), OpenAlerts::default());
+        let (answer, late) = channel::<Vec<Stored>>();
+        w.earlier.start(S(0), move || late.recv().unwrap());
+        w.tick(S(0), 900);
+        w.tick(S(15), 915);
+        assert!(!file.exists() && w.unsaved);
+        let stored = Stored {
+            dataset: "d".to_owned(),
+            code: AlertCode::NewFilesRefused,
+            since: 500,
+        };
+        answer.send(vec![stored]).unwrap();
+        while w.earlier.running.is_some() {
+            w.tick(S(30), 930);
+        }
+        assert_eq!(w.open.get()[0].since, 500);
+        assert_eq!(w.open.last_look(), 930);
+        w.finish();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("500"));
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_saved_stops_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state"), b"a file in the way").unwrap();
+        let (d, fake) = watched("d");
+        fake.1.lock().unwrap().as_mut().unwrap().refuses_new_files = true;
+        let open = OpenAlerts::default();
+        let file = dir.path().join("state/alerts.json");
+        let mut w = Watcher::new(vec![d], Some(file), open.clone());
+        for n in 0..50 {
+            w.tick(S(n), 0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(w.save_failed);
+        assert_eq!(codes(&open), [AlertCode::NewFilesRefused]);
+    }
+
+    #[test]
+    fn a_question_that_hangs_is_asked_once() {
+        let (release, blocked) = channel::<()>();
+        let mut aside = Aside::new();
+        assert!(aside.start(S(1), move || blocked.recv().is_ok()));
+        assert!(!aside.start(S(2), || true));
+        assert_eq!(aside.take(), None);
+        assert_eq!(aside.waiting(S(70)), Some(S(69)));
+        release.send(()).unwrap();
+        let answer = loop {
+            if let Some(answer) = aside.take() {
+                break answer;
+            }
+            std::thread::yield_now();
+        };
+        assert!(answer && aside.waiting(S(80)).is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_space_of_a_directory_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = Dir {
+            path: dir.path().to_owned(),
+            question: Aside::new(),
+            last: None,
+        };
+        assert_eq!(d.look(S(0)), SpaceAnswer::Unknown);
+        while !matches!(d.look(S(1)), SpaceAnswer::Known(s) if s.total > 0) {
+            std::thread::yield_now();
+        }
+        assert_eq!(space_of(Path::new("/does/not/exist")), None);
+    }
+}

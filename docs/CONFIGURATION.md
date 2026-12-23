@@ -156,6 +156,8 @@ so then nothing answers: alert on that too.
 |---|---|---|
 | `nerofs_dataset_writable` | `dataset` | 1 while the dataset accepts writes, else 0. **Alert on 0** |
 | `nerofs_datasets_not_open` | | Datasets that did not open at the start, also those whose id cannot be read. **Alert above 0** |
+| `nerofs_alert_open` | `dataset`, `code`, `severity` | 1 for each thing that needs you now, absent when it is over: the codes below. **Alert on any** |
+| `nerofs_alert_last_look_timestamp_seconds` | | When the server last looked for alerts, 0 if never. **Alert when it is older than 5 minutes**: then an empty list means nothing |
 | `nerofs_dataset_failure` | `dataset`, `cause` | 1 for each cause: `journal`, `data_plane`, `engine`, `precondition`, `read_only_format` |
 | `nerofs_dataset_refuses_new_files` | `dataset` | 1 while nothing new can be created, because the data directory holds files that the metadata does not know and a new file would replace one ([what to do](OPERATIONS.md)). Noticed at the first new entry that needs a new block of ids. **Alert above 0** |
 | `nerofs_dataset_journal_last_lsn`, `nerofs_dataset_journal_durable_lsn` | `dataset` | Last journal record, and the last one known to be on stable storage |
@@ -178,9 +180,29 @@ release. A Prometheus rule for the cases that matter (use your own job name):
   expr: nerofs_datasets_not_open > 0
 - alert: NeroFSRefusesNewFiles
   expr: nerofs_dataset_refuses_new_files > 0
+- alert: NeroFSNeedsYou
+  expr: nerofs_alert_open > 0
+- alert: NeroFSNobodyLooks
+  expr: time() - nerofs_alert_last_look_timestamp_seconds > 300
 - alert: NeroFSDown
   expr: up{job="nerofs"} == 0
 ```
+
+The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is over`) with the name of the dataset.
+
+| Code | Meaning |
+|---|---|
+| `dataset-closed` | It did not open at the start ([what to do](OPERATIONS.md)) |
+| `dataset-read-only` | Its journal, data or metadata failed; `nerofs_dataset_failure` says which |
+| `dataset-newer-format` | Only a newer server can change it |
+| `new-files-refused` | As `nerofs_dataset_refuses_new_files` |
+| `disk-hangs` | A disk has given no answer for two minutes, or is extremely slow |
+| `disk-full` | A disk of the dataset has less than 2 % or 1 GiB free, whichever is less, or room for less than 1 % of its files, or so little that the server is about to refuse writes |
+| `disk-low` | Less than 10 % or 20 GiB, whichever is less; not shown while `disk-full` is |
+
+The list is looked at every 15 seconds. The space alerts and `disk-hangs` stay for 5 minutes after the trouble is over, so that a disk
+around the limit does not report again and again. Under systemd the open alerts are kept in `/var/lib/nerofs/state/alerts.json`
+(with the names of the datasets, mode 600), so a restart does not report them as new. That file can be deleted at any time.
 
 ### `[[dataset]]` (repeatable, at most 64)
 

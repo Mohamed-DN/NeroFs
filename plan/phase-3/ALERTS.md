@@ -1,0 +1,124 @@
+# Alerts to the owner (roadmap review, item 6)
+
+> Status: step 1 **Implemented**, the rest **Proposed** (2026-12-23). Decision record: `docs/adr/0021-alerts-to-the-owner.md`. Code facts are from `main` at `653fd9e`.
+> The way through NeroNet was discussed with the people who build its alerts; the details of the socket are not agreed yet.
+
+## 1. What an owner should experience
+
+1. The page of the server has a button "Tell me on this phone when something is wrong". No file, no command, no account.
+2. A message comes only when there is something to do. It does not say what is stored, because others may see the locked screen.
+3. A tap opens the page: what is wrong, since when, what it means for the files, and the next step.
+4. When it is over, the alert goes away by itself.
+
+## 2. The codes
+
+Severity: **urgent** = files cannot be written or may be lost, tell now. **warning** = it becomes urgent if nobody acts. **notice** = only on the page and
+in the command, never on the phone.
+
+| Code | Severity | Begins | Ends | Source |
+|---|---|---|---|---|
+| `dataset-closed` | urgent | The dataset did not open at the start | Restart that opens it | `NfsStack::failed()` |
+| `dataset-read-only` | urgent | Journal, data or metadata failed | Restart | `Vfs::failures()` |
+| `dataset-newer-format` | urgent | The dataset needs a newer server | Restart with that version | `FailureCause::ReadOnlyFormat` |
+| `new-files-refused` | urgent | Data files that the metadata does not know | Restore | `Vfs::refuses_new_files()` |
+| `disk-hangs` | urgent | A disk hangs or is extremely slow: a write to the journal, or a batch or checkpoint to the metadata and data, has made no progress for 120 s, or a question about free space has had no answer for as long | Progress | `Vfs::disk_work()`, `last_lsn`, `durable_lsn`, free space |
+| `disk-errors` | urgent | A disk keeps answering reads or the question about free space with an error. Today the client gets the error and the server only notices when it writes | No error for 5 minutes and one good answer | To be built (step 1b), also for `/readyz` |
+| `disk-full` | urgent | Below 2 % or 1 GiB free, whichever is less, but never later than shortly before the server refuses writes; or below 1 % of the places for files | Above 3 % or 1.5 GiB, whichever is less, and well above the refusal; and above 2 % of the places for files | Free space of the three directories |
+| `disk-low` | warning | Below 10 % or 20 GiB, whichever is less | Above 12 % or 24 GiB, the same rule | Same |
+| `damage-found` | urgent | Scrub found damage that it could not repair | Repaired, or the file is gone | Scrub findings (WP-2.5b) |
+| `damage-repaired` | notice | Scrub repaired something | After 30 days | Same |
+| `backup-late` | warning | No proven backup within the set age, or the check itself has not run for 48 h | A newer proven backup | Section 4 |
+| `backup-incomplete` | warning | The newest backup lacks a dataset | A complete one | Section 4 |
+| `backup-never` | notice | No backup was ever set up | Set up, or muted for good | Section 4 |
+| `snapshots-stopped` | warning | The last scheduled snapshot failed for 24 h, also because the list of 256 is full | One succeeds | `run_snapshot_schedule` |
+| `store-unreachable` | warning | The S3 store or the key holder has not answered for 1 h | It answers | Encryption branch |
+| `disk-worn` | warning | The disk itself reports that it is failing | Disk replaced | Later, section 6 |
+
+- A code is about one dataset or about the whole server. Two directories on one disk give one alert for each dataset, not for each directory.
+- The numbers are first choices and are to be checked with real use. None can be changed yet; the space limits will be first.
+- `disk-low` is not shown while `disk-full` is open. A dataset that is closed keeps the disk alerts it had, because nobody asks its disks.
+- Free space means what the server account can use (`f_bavail`), as for the admission of writes.
+
+## 3. How the list is made
+
+- One thread, `alerts`, looks every 15 seconds. It reads health from memory; free space is asked in a separate thread, one question at a
+  time for each directory, and nobody waits for the answer, so that a disk that hangs stops neither the list nor the shares.
+- A pure function gets the state, the earlier list and the time, and returns the new list. All rules, limits and pauses are in it, so
+  tests need no clock and no disk.
+- **No flutter:** separate limits for beginning and ending, and an alert must be gone for 5 minutes before it is taken off the list. If it comes back in that time it
+  is the same alert.
+- **Time** is counted with the monotonic clock; the wall clock is only shown. A clock that jumps must not begin or end anything, except for
+  the backup age, where a date in the future counts as late.
+- The list is kept in `/var/lib/nerofs/state/alerts.json` (0600, replaced atomically), so that a restart does not report everything again. If it is missing, damaged or not a regular file the server starts with an
+  empty one and says so in the log: one message too many is better than none. If the disk is slow to give it, the alerts begin without it, and it is not overwritten before it was read. If it cannot be written, delivery goes on from memory.
+- The list holds at most one entry per code and dataset (64 datasets), so its size is bounded.
+- The metric `nerofs_alert_last_look_timestamp_seconds` tells when the list was last looked at: without it a list that nobody keeps looks like "all is well".
+- The metric `nerofs_alert_open{dataset, code, severity}` and the log have the list too, for those who do have a monitoring system.
+
+## 4. The backup
+
+The backup tool runs as root in its own service and the server cannot see the backup disk. `nerofs-backup status` already writes metrics with `--metrics`. It gets one more
+option that writes a small file with fixed fields (time of the check, time of the newest backup and of the newest proven one, whether a dataset is missing) to a directory that the
+server can read and not write. The server takes the numbers, checks them (size, type, plausible time) and never shows text from the file.
+
+## 5. Delivery
+
+| Way | Begins with | Rules |
+|---|---|---|
+| Admin channel `GET /v1/alerts`, `nerofs status` | Always | Names appear here only. Exit status 4 of `nerofs status` if an urgent one is open |
+| NeroNet node | A button, or `nerofs alerts neronet on` | Unix socket on the same host, guarded by file rights on both sides. The whole list, at each change and every 60 s. At most 64 KiB, 2 s per attempt |
+| Web Push from the owner's page | A button on the page, for each browser | Only `urgent` and `warning`. At most one message in 10 minutes, then one for all that is new. Again after 24 h while an urgent one is open |
+
+Message to NeroNet, first draft:
+
+```json
+{"version": 1, "server": "<random id made for this purpose>", "at": 1798000000,
+ "open": [{"code": "disk-low", "severity": "warning", "since": 1797990000, "subject": "<random id>"}]}
+```
+
+- `server` and `subject` are made for this list. The dataset id is part of file handles, so it does not leave the server.
+- Unknown fields are ignored, an unknown code is shown in general words. A list that is older than the last one is dropped.
+- When both ways are on in the same browser, the page switches its own off, so nobody gets everything twice.
+- NeroNet's node must not be able to change anything in NeroFS through this socket. The answer is only "taken" or "not taken".
+
+## 6. What it does not do
+
+- It does not watch a server that is off. The page says so, and that NeroNet can.
+- It does not read SMART values yet. The service has no access to devices on purpose; a separate small root service would write a file as the backup does. To be decided after the rest works.
+- It does not block anybody (the ransomware brake, item 9, will only add codes).
+- It has no e-mail. Reasons are in the decision record.
+
+## 7. Threats
+
+| Threat | Answer |
+|---|---|
+| Somebody reads messages on the way or on a locked screen | Codes only; encrypted to the browser; one size |
+| A false push address makes the server call machines in the home network | Known push services only, HTTPS, no redirects |
+| A flood of alerts hides the important one, or empties a battery | One per code and dataset, one message in 10 minutes, urgent first |
+| Somebody with access to the page mutes an attack | Muting is written to the audit log; an urgent one is muted for at most 7 days |
+| A tampered state or backup file | Small, strict decoders; a fuzz target comes with the backup file (step 3). A backup file that cannot be read is an alert by itself (`backup-late`), a state file only a line in the log; neither stops anything |
+| The alert thread fails | It is outside the data path. `/readyz` and the metrics do not depend on it |
+
+## 8. Steps
+
+| Step | Content | Needs |
+|---|---|---|
+| 1 | The list: rules, thread, state file, metric. Codes for closed, read-only, newer format, new files refused, disk hangs, full, low | Nothing |
+| 1b | `disk-errors`: count the errors of reads and of the free-space question for each dataset | 1 |
+| 2 | `GET /v1/alerts`, mute, `nerofs status` | 3A.2 step A (PR 39) |
+| 3 | Backup codes | 1 |
+| 4 | Way to the NeroNet node | Agreement on the socket; NeroNet's alerts on its main branch |
+| 5 | Codes of scrub, snapshots, S3 store and key holder | Their branches on main |
+| 6 | Button and Web Push | The owner's page (item 8) with a trusted certificate |
+
+Each step is one pull request. Steps 1 to 3 already serve everybody who has the command or a monitoring system.
+
+## 9. Sources and open points
+
+- Web Push on an iPhone, for pages on the Home Screen, asked for by a tap: <https://webkit.org/?p=13878>. Encryption: RFC 8291. Server identity: RFC 8292.
+- Microsoft keeps moving the end of plain passwords for sending mail: <https://techcommunity.microsoft.com/blog/exchange/updated-exchange-online-smtp-auth-basic-authentication-deprecation-timeline/4489835>
+  (title and date read, not the dates in it).
+- UnifiedPush is an open way without the makers of the browsers, on Android, compatible with RFC 8030 and 8291: <https://f-droid.org/is/2026/01/08/unifiedpush-5-years.html>. Whether our messages reach
+  it unchanged is not tried.
+- Not tried: a real push service, a real iPhone.
+- Open: how the page of a server without NeroNet gets a certificate that browsers trust (belongs to item 8).

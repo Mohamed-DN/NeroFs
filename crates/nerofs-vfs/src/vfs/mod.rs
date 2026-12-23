@@ -585,6 +585,9 @@ struct Inner<E, D: JournalDir, S> {
     last_change: AtomicU64,
     /// The last attempt to reserve inode ids was refused: nothing new can be created.
     ids_refused: AtomicBool,
+    /// What the applier does on the disks, and the append to the journal.
+    applying: DiskWork,
+    appending: DiskWork,
     /// One run of a snapshot schedule at a time. Taken before every other lock.
     schedule_lock: Mutex<()>,
     failures: Failures,
@@ -619,6 +622,33 @@ pub struct VfsStats {
     pub checkpoints: u64,
     /// Journal segments retired by those checkpoints.
     pub retired_segments: u64,
+}
+
+/// Work on a disk that others can look at without waiting for it. One thread at a time does it.
+#[derive(Debug, Default)]
+struct DiskWork {
+    running: AtomicBool,
+    done: AtomicU64,
+}
+
+impl DiskWork {
+    fn begin(&self) -> impl Drop + '_ {
+        struct Running<'a>(&'a DiskWork);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.done.fetch_add(1, Ordering::Relaxed);
+                self.0.running.store(false, Ordering::Relaxed);
+            }
+        }
+        self.running.store(true, Ordering::Relaxed);
+        Running(self)
+    }
+
+    /// The number of pieces done before the one that runs, or `None` if none runs.
+    fn piece(&self) -> Option<u64> {
+        let running = self.running.load(Ordering::Relaxed);
+        running.then(|| self.done.load(Ordering::Relaxed))
+    }
 }
 
 fn poisoned(what: &str) -> Error {
@@ -728,6 +758,14 @@ where
     #[must_use]
     pub fn failures(&self) -> Vec<FailureCause> {
         self.inner.failures.causes()
+    }
+
+    /// The pieces of disk work that run now: a batch or checkpoint of the applier, and an append to the
+    /// journal. Each is a number that changes with the next piece, so one that stays the same for long
+    /// means a disk that does not answer. Takes no lock and reads no disk.
+    #[must_use]
+    pub fn disk_work(&self) -> [Option<u64>; 2] {
+        [self.inner.applying.piece(), self.inner.appending.piece()]
     }
 
     /// Whether nothing new can be created although the dataset accepts writes: data files exist that

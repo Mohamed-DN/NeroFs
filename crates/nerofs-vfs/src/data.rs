@@ -1057,6 +1057,15 @@ mod sim {
             Ok(())
         }
 
+        /// A disk that does not answer: every call waits until the returned guard is dropped.
+        ///
+        /// # Errors
+        ///
+        /// Only if the simulator's lock is poisoned.
+        pub fn hang(&self) -> Result<impl Drop + '_> {
+            self.lock()
+        }
+
         /// Number of successful `sync_dirty` calls so far.
         ///
         /// # Errors

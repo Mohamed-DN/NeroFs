@@ -661,11 +661,13 @@ where
         let bytes = charged(&record, payload.len());
         let kvs = record_kvs(&record, crypto, self.profile().uses_casefold())?;
         self.admit_space(&record, bytes, &kvs)?;
-        let lsn = match self
+        let appending = self.inner.appending.begin();
+        let appended = self
             .inner
             .journal
-            .append_at(next, kind, &payload, Durability::Volatile)
-        {
+            .append_at(next, kind, &payload, Durability::Volatile);
+        drop(appending);
+        let lsn = match appended {
             Ok(lsn) => lsn,
             Err(e) => {
                 self.inner.fail(FailureCause::Journal, &e);

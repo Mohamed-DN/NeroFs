@@ -1511,3 +1511,41 @@ fn root_owner_and_mode_apply_only_on_initial_creation() {
     };
     assert_eq!(s.open(bad).unwrap_err().kind(), ErrorKind::InvalidConfig);
 }
+
+#[test]
+fn work_on_a_disk_that_does_not_answer_can_be_seen() {
+    let s = Stack::new();
+    let v = s.open(manual_options()).unwrap();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap();
+    v.write(&root(), f.ino, 0, b"x", Durability::LocalDurable)
+        .unwrap();
+    assert_eq!(v.disk_work(), [None, None]);
+    let hangs = |which: usize| {
+        while v.disk_work()[which].is_none() {
+            std::thread::yield_now();
+        }
+        // An earlier piece may have to end first; then the count stands still.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let stuck = v.disk_work();
+        assert!(
+            stuck[which].is_some() && stuck[1 - which].is_none(),
+            "{stuck:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(v.disk_work(), stuck);
+    };
+    std::thread::scope(|threads| {
+        let disk = s.data.hang().unwrap();
+        let work = threads.spawn(|| v.checkpoint());
+        hangs(0);
+        drop(disk);
+        work.join().unwrap().unwrap();
+
+        let disk = s.dir.hang().unwrap();
+        let work = threads.spawn(|| v.create(&root(), ROOT, b"g", 0o644));
+        hangs(1);
+        drop(disk);
+        work.join().unwrap().unwrap();
+    });
+    assert_eq!(v.disk_work(), [None, None]);
+}
