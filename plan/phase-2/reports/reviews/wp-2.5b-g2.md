@@ -16,7 +16,7 @@
 | M-3 | Minor | Erase deleted keys on a checkpoint that might not be protected yet | It protects the checkpoint first. No test fails without this: hardening |
 | M-4 | Minor | Listing findings scanned every manifest once per finding | One scan per page. The cost of repair per pack is still open |
 | R2-2 | Minor | The manifest check of erased files had no test that fails without it | `erased_data_is_not_copied_again` covers it |
-| R3-1 | Minor | A compaction that failed at open was reported as a lost commit (298 of 754 images; the state was complete in all) | The reopen in the same process compares the applied LSN. A crash during a compaction can still be reported as a rollback |
+| R3-1 | Minor | A compaction that failed at open was reported as a lost commit (298 of 754 images; the state was complete in all) | The reopen in the same process compares the applied LSN; the reviewer approved the fix at `27f62fc`. A crash during a compaction can still be reported as a rollback |
 
 ## Round 3
 

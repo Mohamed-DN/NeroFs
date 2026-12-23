@@ -49,10 +49,12 @@ such case.
 | Fuzz `scrub_record`, 601 s (`915f142`) | 67,826,231 runs, no crash |
 
 After the quotas were joined: the full workspace passed at `f6ca632` (main `048ef04` with the quotas and
-erase step 7; 1,318 passed, 0 failed, 3 ignored), and so did the tests on small file systems (24 MiB, and 200
-inodes; tmpfs). The third review round ran 2,900 more seeds with quotas, erases and key rolls: no wrong read
-(`reviews/wp-2.5b-g2.md`). The change after it touches only the rollback mark at open; the metadata, VFS and
-server tests and the `T-K2` campaigns were run again on it: @FINAL@
+erase step 7; 1,318 passed, 0 failed, 3 ignored). The tests on small file systems (24 MiB, and 200 inodes;
+tmpfs) passed at `571aa94`. The third review round ran 2,900 more seeds with quotas, erases and key rolls: no
+wrong read (`reviews/wp-2.5b-g2.md`). The change after it touches only the rollback mark at open. At `27f62fc`
+the VFS and server tests passed (587, 3 ignored), and so did `T-K2` (engine 5,000 and VFS 2,000 cases, seed
+20816000000, no wrong read); one metadata test failed, because a malformed applied LSN was refused earlier than
+before. That is corrected in the commit after it, where all 134 metadata tests pass.
 
 ## What is not proved
 

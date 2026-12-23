@@ -261,12 +261,13 @@ fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
         Ok(backend)
     };
     let mut backend = open_file(None)?;
-    let applied = backend.snapshot()?.applied_lsn()?;
+    // A malformed one is for the caller to find; it only turns the comparison below off.
+    let applied = backend.snapshot()?.applied_lsn().ok();
     if !backend.give_back_unused_space()? {
         // The compaction stopped half way. Each of its steps is a commit of its own, so the file is
         // intact, but neither redb nor the checks go on with it until it is opened again.
         drop(backend);
-        backend = open_file(Some(applied))?;
+        backend = open_file(applied)?;
     }
     Ok(backend)
 }
