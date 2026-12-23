@@ -1228,6 +1228,12 @@ impl<B: PackBackend> LocalTier<B> {
         self.read_sealed(address, None, false)
     }
 
+    /// Whether a sealed pack holds `address` and its bytes on the medium still verify.
+    #[must_use]
+    pub fn holds_intact(&self, address: ChunkAddress) -> bool {
+        matches!(self.read_sealed(address, None, true), Ok(Some(_)))
+    }
+
     /// Reads a verified envelope from any sealed pack that lists `address`, except `exclude`.
     /// `Ok(None)` if none lists it; the first error if none of the listed copies verifies.
     ///

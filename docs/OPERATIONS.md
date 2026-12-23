@@ -459,13 +459,15 @@ The policy after the first release is not decided yet; it will be written here b
 needs three things together: files stored in native mode (the default), a data disk with ext4, and a write error on
 that disk followed by a restart of NeroFS. A part of a file written at that moment could then show what the disk held
 there before, such as a piece of a deleted file, to anybody who may read that file. We found it with a test that
-makes disks fail; we know of no case in use. XFS did not show it in the same test.
+makes disks fail; we know of no case in use. XFS did not show it in the same test. We have not
+tested other file systems.
 
-- Update and restart the service. Without a disk error in the past there is nothing else to do.
+- Stop the service cleanly, update, and start it again. Without a disk error in the past there is nothing else to
+  do. A clean stop matters because the journal of an older build does not hold what a full repair needs.
 - If the data disk had write errors before the update, compare the files written around that time with a backup.
   Updating does not correct files that are already wrong.
-- Stop the service cleanly before going back to an older build: it refuses a journal that holds one of the larger
-  records of the new one.
+- Do not go back to an older build with this dataset, which is not supported anyway (above). Restore the backup from
+  before the update instead. An older build may refuse the journal.
 - What remains: after such an error, a read can show old contents for a short time, until the error is noticed at the next
   checkpoint (30 seconds by default) and the dataset stops.
 

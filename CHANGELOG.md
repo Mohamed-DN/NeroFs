@@ -471,8 +471,9 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   files` and the new metric `nerofs_dataset_refuses_new_files` is 1.
 - 2026-12-23 — **Fixed**, please update if the data is on ext4 (`nerofs-vfs`, `nerofs-storage`, `7f405d0`): after a
   write error on the data disk and a restart, a part of a file written at that moment could show old contents of the
-  disk. Native mode only, all earlier builds; XFS did not show it. A write into a new block is now logged as
-  whole blocks, so the restart can bring all of it back. Going back to an older build needs a clean stop first. See
+  disk. Native mode only, all earlier builds; XFS did not show it, other file systems were not tested. A write into a
+  new block is now logged as whole blocks, so the restart can bring all of it back. Stop the service cleanly before
+  the update. An older build may refuse the journal of a new one. See
   `docs/OPERATIONS.md` section 8 for what to check and what remains.
 - 2026-12-23 — WP-2.5b (`nerofs-vfs`, `nerofs-storage`, `nerofs-journal`, `nerofs-metadata`): scrub and repair, as a library that the
   server does not start yet. Passes over packs, remote objects, manifests, the journal and the metadata find damage;

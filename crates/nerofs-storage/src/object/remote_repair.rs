@@ -16,11 +16,11 @@ use nerofs_core::id::{ChunkAddress, DatasetId};
 use nerofs_core::{Error, ErrorKind, Result};
 
 use super::remote_object::{remote_object_key, verify_remote_object_bytes};
-use super::remote_tier::{DrainedPack, RemoteBridge};
+use super::remote_tier::{DrainedPack, MAX_PACK_CHUNKS, RemoteBridge};
 use super::repair::{
     LiveNow, PackEvacuation, RepairSource, ReservedBytes, retain_live, same_reading,
 };
-use super::salvage::verified_span;
+use super::salvage::{salvage_scan, verified_span};
 use super::tier::{LocalTier, PackBackend};
 
 /// [`RepairSource`] over the read cache and the committed remote packs.
@@ -257,7 +257,7 @@ impl RemoteBridge {
     /// # Errors
     ///
     /// `Corrupt` if the object is damaged or missing, confirmed by a second read, and `Io` if the two
-    /// reads differed; `Unavailable` if the remote tier is offline; other store errors.
+    /// reads differed, or if the object reads well but the store says that it is damaged or missing; `Unavailable` if the remote tier is offline; other store errors.
     pub fn rebuild_catalog_record(
         &self,
         dataset_id: DatasetId,
@@ -272,6 +272,7 @@ impl RemoteBridge {
             .as_ref()
             .map_err(|e| Error::new(e.kind(), "remote object of the catalog record is missing"))
             .and_then(|bytes| record_of(dataset_id, pack_id, bytes));
+        let readable = parsed.is_ok();
         match (parsed, head) {
             (_, Err(e)) if !is_remote_damage(e.kind()) => Err(e),
             (Ok(mut meta), Ok(head)) => {
@@ -281,7 +282,12 @@ impl RemoteBridge {
             }
             _ => {
                 let second = self.read_object(dataset_id, pack_id)?;
-                Err(if same_reading(&first, &second) {
+                Err(if readable {
+                    Error::new(
+                        ErrorKind::Io,
+                        "a remote object that reads well has no metadata",
+                    )
+                } else if same_reading(&first, &second) {
                     Error::new(
                         ErrorKind::Corrupt,
                         "remote object cannot provide its catalog record",
@@ -291,6 +297,43 @@ impl RemoteBridge {
                 })
             }
         }
+    }
+
+    /// A catalog record with the chunks of `live` that can still be read from the damaged object of a
+    /// pack that the catalog does not list. `None` if there are none. The record only makes them
+    /// available: the object still has to be replaced with [`Self::repair_remote_pack`].
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if the remote tier is offline; other store errors.
+    pub fn salvage_catalog_record(
+        &self,
+        dataset_id: DatasetId,
+        pack_id: u64,
+        live: &BTreeSet<ChunkAddress>,
+    ) -> Result<Option<DrainedPack>> {
+        let Ok(bytes) = self.read_object(dataset_id, pack_id)? else {
+            return Ok(None);
+        };
+        let start = bytes.as_ptr().addr();
+        let chunks: Vec<_> = salvage_scan(&bytes, None, live)
+            .chunks
+            .into_iter()
+            .filter_map(|(address, env)| {
+                let offset = env.as_ptr().addr().checked_sub(start)?;
+                Some((address, offset as u64, u32::try_from(env.len()).ok()?))
+            })
+            // No object has more: the drain splits larger packs.
+            .take(MAX_PACK_CHUNKS)
+            .collect();
+        Ok((!chunks.is_empty()).then(|| DrainedPack {
+            pack_id,
+            pack_len: bytes.len() as u64,
+            // No object has this hash, so every check says that this one is damaged.
+            pack_hash: [0; 32],
+            etag: String::new(),
+            chunks,
+        }))
     }
 
     /// Full GET. The outer error is a failure that says nothing about the object.

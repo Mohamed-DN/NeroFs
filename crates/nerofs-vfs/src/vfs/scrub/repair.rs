@@ -501,10 +501,33 @@ where
             Err(_) => {
                 // Row and object are both damaged.
                 let bridge = self.inner.data.remote_bridge();
-                let listed = match bridge {
+                let mut listed = match bridge {
                     Some(b) => b.catalog().get_pack(pack_id)?.is_some(),
                     None => false,
                 };
+                let mut intact = BTreeSet::new();
+                if !listed {
+                    let (live, unknown) = self.references(data, None)?;
+                    if unknown.is_some() {
+                        return Ok(Verdict::Unrepairable);
+                    }
+                    // The good chunks of the object may be the only ones.
+                    if let Some(meta) = data.salvage_catalog_row(pack_id, &live)? {
+                        let lock = self.begin()?;
+                        self.commit_remote_gc(
+                            &lock,
+                            RemoteGc {
+                                added_packs: vec![meta],
+                                removed_pack_ids: Vec::new(),
+                            },
+                        )?;
+                        listed = true;
+                    }
+                    // Before the lock: this reads what is not in the remote catalog yet.
+                    if !self.all_intact(data, &mut intact)? {
+                        return Ok(Verdict::Unrepairable);
+                    }
+                }
                 let mut members = None;
                 if listed {
                     members = Some(data.pack_addresses(pack_id, true)?);
@@ -533,7 +556,7 @@ where
                         // The object is good now and was not when its row was rebuilt: try that again.
                         return Ok(Verdict::Deferred(ErrorKind::Io));
                     }
-                } else if !self.all_located(data)? {
+                } else if !self.all_intact(data, &mut intact)? {
                     return Ok(Verdict::Unrepairable);
                 }
                 // Nothing needs the pack, so its row and object can go.
@@ -554,23 +577,25 @@ where
         Ok(Verdict::repaired(RepairAction::CatalogRow))
     }
 
-    /// Whether every live chunk is known and listed by some tier.
-    fn all_located(&self, data: &dyn ScrubData) -> Result<bool> {
-        let local: BTreeSet<ChunkAddress> = self
-            .inner
-            .data
-            .local_pack_summaries()?
-            .iter()
-            .flat_map(|s| s.chunks.iter().map(|&(a, _)| a))
-            .collect();
+    /// Whether every live chunk is known, and is in the remote catalog or in a local pack that still
+    /// verifies. `intact` holds the local ones that were checked already.
+    fn all_intact(
+        &self,
+        data: &dyn ScrubData,
+        intact: &mut BTreeSet<ChunkAddress>,
+    ) -> Result<bool> {
         let (live, unknown) = self.references(data, None)?;
         if unknown.is_some() {
             return Ok(false);
         }
         for address in live {
-            if !local.contains(&address) && !data.is_remote(address)? {
+            if intact.contains(&address) || data.is_remote(address)? {
+                continue;
+            }
+            if !data.is_intact_locally(address) {
                 return Ok(false);
             }
+            intact.insert(address);
         }
         Ok(true)
     }

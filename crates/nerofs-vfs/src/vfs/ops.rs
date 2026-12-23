@@ -2200,7 +2200,7 @@ where
             Some(data) => {
                 // First: what is read again meanwhile is in the set.
                 let unread = data.check_references_known().err();
-                let (in_use, unknown) = self.references(data, None)?;
+                let (in_use, unknown) = self.named_chunks(data, None)?;
                 Ok((in_use, unread.or(unknown)))
             }
             None => Ok((self.inner.data.live_chunk_addresses()?, None)),

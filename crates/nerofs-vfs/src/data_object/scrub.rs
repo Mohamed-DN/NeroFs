@@ -256,6 +256,10 @@ impl<B: PackBackend> ScrubData for ObjectData<B> {
             .map_or(Ok(false), |r| r.catalog().contains_chunk(address))
     }
 
+    fn is_intact_locally(&self, address: ChunkAddress) -> bool {
+        self.tier.holds_intact(address)
+    }
+
     fn quarantined(&self) -> Result<Vec<QuarantinedPack>> {
         self.tier.quarantined_packs()
     }
@@ -320,5 +324,16 @@ impl<B: PackBackend> ScrubData for ObjectData<B> {
         self.need_remote()?
             .rebuild_catalog_record(self.dataset_id, pack_id)
             .map(drained_to_meta)
+    }
+
+    fn salvage_catalog_row(
+        &self,
+        pack_id: u64,
+        live: &BTreeSet<ChunkAddress>,
+    ) -> Result<Option<RemotePackMeta>> {
+        let found = self
+            .need_remote()?
+            .salvage_catalog_record(self.dataset_id, pack_id, live)?;
+        Ok(found.map(drained_to_meta))
     }
 }

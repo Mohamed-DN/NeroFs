@@ -800,6 +800,24 @@ where
         data: &dyn ScrubData,
         asked: Option<&BTreeSet<ChunkAddress>>,
     ) -> Result<(BTreeSet<ChunkAddress>, Option<Error>)> {
+        let (mut live, unknown) = self.named_chunks(data, asked)?;
+        if let Some(holds) = self.inner.data.gc_holds() {
+            let held = holds.snapshot_referenced_chunks();
+            live.extend(
+                held.into_iter()
+                    .filter(|a| asked.is_none_or(|s| s.contains(a))),
+            );
+        }
+        Ok((live, unknown))
+    }
+
+    /// As [`Self::references`], without the holds. Those also name chunks of a checkpoint that is under
+    /// way, which are not in a pack yet: a drain has nothing to upload for them.
+    pub(super) fn named_chunks(
+        &self,
+        data: &dyn ScrubData,
+        asked: Option<&BTreeSet<ChunkAddress>>,
+    ) -> Result<(BTreeSet<ChunkAddress>, Option<Error>)> {
         let (mut live, mut unknown, r) = {
             // A checkpoint takes a chunk out of the current manifests first and adds the row that keeps
             // it for a snapshot later. None runs while the applier is locked, so no chunk is missed.
@@ -827,13 +845,6 @@ where
             }
         })?;
         unknown = unknown.or(damaged);
-        if let Some(holds) = self.inner.data.gc_holds() {
-            let held = holds.snapshot_referenced_chunks();
-            live.extend(
-                held.into_iter()
-                    .filter(|a| asked.is_none_or(|s| s.contains(a))),
-            );
-        }
         Ok((live, unknown))
     }
 

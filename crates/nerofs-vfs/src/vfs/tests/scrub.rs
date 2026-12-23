@@ -5,7 +5,7 @@
 //! Scrub and repair end to end (WP-2.5b §10.4): every row of tables 4.1 and 4.2, crash points,
 //! concurrent work, outages, the breaker, the schedule, and what survives a restart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use nerofs_core::crypto::{DatasetKey, DomainKey};
 use nerofs_core::durability::Durability;
-use nerofs_core::id::{DomainId, InodeId};
+use nerofs_core::id::{ChunkAddress, DomainId, InodeId};
 use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::{Clock, ManualClock, SystemClock};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -1156,6 +1156,47 @@ impl RemoteStore for Hooked {
     }
 }
 
+/// Says of the next objects it is asked about that they do not exist, as often as the counter says.
+#[derive(Debug)]
+struct Denying(SimRemote, Arc<Mutex<u32>>);
+
+impl RemoteStore for Denying {
+    fn caps(&self) -> RemoteCaps {
+        self.0.caps()
+    }
+    fn put_object(&self, key: &str, body: &[u8], opts: PutOpts) -> Result<PutReceipt> {
+        self.0.put_object(key, body, opts)
+    }
+    fn get_range(&self, key: &str, start: u64, len: usize) -> Result<Vec<u8>> {
+        self.0.get_range(key, start, len)
+    }
+    fn get_object(&self, key: &str) -> Result<Vec<u8>> {
+        self.0.get_object(key)
+    }
+    fn head_object(&self, key: &str) -> Result<ObjectMeta> {
+        let mut left = self.1.lock().unwrap();
+        if *left > 0 {
+            *left -= 1;
+            return Err(Error::new(ErrorKind::NotFound, "denied"));
+        }
+        self.0.head_object(key)
+    }
+    fn delete_object(&self, key: &str) -> Result<()> {
+        self.0.delete_object(key)
+    }
+    fn list_objects(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectMeta>> {
+        self.0.list_objects(prefix, after, limit)
+    }
+    fn health(&self) -> RemoteHealth {
+        self.0.health()
+    }
+}
+
 /// While the repair copies a pack, a write is applied that refers to a chunk of it which was dead
 /// when the repair chose what to copy (rule 5).
 #[test]
@@ -2188,6 +2229,77 @@ fn a_catalog_row_repair_never_deletes_an_object_in_use() {
         }
         env.check_files(&v, &ctx);
     }
+}
+
+/// A row that was damaged before the open, and a local copy with a bad chunk. The object is intact but
+/// the store denies it once, or it has another bad chunk: every chunk is still there somewhere.
+#[test]
+fn a_catalog_row_damaged_at_rest_costs_no_chunk() {
+    for (object_damaged, scrubbed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let ctx = format!("object damaged: {object_damaged}, scrubbed: {scrubbed}");
+        let mut env = Env::new(false, true);
+        let v = env.open().unwrap();
+        let (_, pack) = env.add(&v, "victim", 60_000);
+        env.add(&v, "other", 9000);
+        v.drain_remote().unwrap();
+        let catalog = v.inner.data.remote_bridge().unwrap();
+        let meta = catalog.catalog().get_pack(pack).unwrap().unwrap();
+        let last = meta.chunks.iter().map(|c| c.1).max().unwrap();
+        assert!(meta.chunks.len() > 1);
+        drop((v, catalog));
+
+        env.damage(pack, FIRST_CHUNK);
+        let key = nerofs_metadata::schema::remote_pack_key(pack);
+        env.edit_rows(PREFIX_REMOTE_PACK, |k, mut row| {
+            if k == key {
+                row.truncate(row.len() - 3);
+            }
+            Some(row)
+        });
+        let sim = env.remote.clone().unwrap();
+        let denials = Arc::new(Mutex::new(0));
+        if object_damaged {
+            let at = usize::try_from(last).unwrap() + 100;
+            sim.corrupt_current_byte(&remote_object_key(DATASET, pack), at, 4)
+                .unwrap();
+        } else {
+            *denials.lock().unwrap() = 1;
+        }
+        let store = Arc::new(Denying(sim.clone(), denials));
+        let v = env.open_with(ApplierMode::Manual, Some(store)).unwrap();
+        if scrubbed {
+            env.scrub(&v, ScrubTarget::LocalPacks);
+        }
+        repair(&v);
+        env.clock.advance(Duration::from_secs(24 * 3600));
+        for target in [ScrubTarget::LocalPacks, ScrubTarget::Manifests] {
+            env.scrub(&v, target);
+        }
+        repair(&v);
+        env.check_files(&v, &ctx);
+        v.drain_remote().unwrap();
+        v.run_gc(&eager()).unwrap();
+        for target in [
+            ScrubTarget::Manifests,
+            ScrubTarget::LocalPacks,
+            ScrubTarget::RemoteDeep,
+        ] {
+            assert_eq!(env.scrub(&v, target).outcome, ScrubOutcome::Clean, "{ctx}");
+        }
+        env.check_files(&v, &ctx);
+    }
+}
+
+/// A checkpoint under way names chunks that are in no pack yet. They are not missing.
+#[test]
+fn a_drain_beside_a_checkpoint_reports_no_damage() {
+    let mut env = Env::new(false, true);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 9000);
+    let holds = v.gc_holds().unwrap();
+    let not_sealed = ChunkAddress::from_bytes([7; 32]);
+    let _carving = holds.pin_carve_chunks(BTreeSet::from([not_sealed]));
+    v.drain_remote().unwrap();
 }
 
 /// Damaged and lost manifests of an erased domain go with its purge, and garbage collection goes on.

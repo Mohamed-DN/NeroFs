@@ -126,6 +126,8 @@ pub trait ScrubData {
     fn pack_addresses(&self, pack_id: u64, remote: bool) -> Result<BTreeSet<ChunkAddress>>;
     /// Whether the remote catalog lists `address`.
     fn is_remote(&self, address: ChunkAddress) -> Result<bool>;
+    /// Whether a local pack holds `address`, read from the medium and checked.
+    fn is_intact_locally(&self, address: ChunkAddress) -> bool;
     /// Local packs that could not be opened.
     fn quarantined(&self) -> Result<Vec<QuarantinedPack>>;
     /// Bytes acknowledged and applied but not stored in packs yet.
@@ -148,4 +150,10 @@ pub trait ScrubData {
     ) -> Result<RemoteReplacement>;
     /// Reads the catalog row of a remote pack back from its object.
     fn rebuild_catalog_row(&self, pack_id: u64) -> Result<RemotePackMeta>;
+    /// A row with the chunks of `live` that the damaged object of an unlisted pack still has, if any.
+    fn salvage_catalog_row(
+        &self,
+        pack_id: u64,
+        live: &BTreeSet<ChunkAddress>,
+    ) -> Result<Option<RemotePackMeta>>;
 }
