@@ -27,9 +27,9 @@ in the command, never on the phone.
 | `disk-low` | warning | Below 10 % or 20 GiB, whichever is less | Above 12 % or 24 GiB, the same rule | Same |
 | `damage-found` | urgent | Scrub found damage that it could not repair | Repaired, or the file is gone | Scrub findings (WP-2.5b) |
 | `damage-repaired` | notice | Scrub repaired something | After 30 days | Same |
-| `backup-late` | warning | No proven backup within the set age, or the check itself has not run for 48 h | A newer proven backup | Section 4 |
-| `backup-incomplete` | warning | The newest backup lacks a dataset | A complete one | Section 4 |
-| `backup-never` | notice | No backup was ever set up | Set up, or muted for good | Section 4 |
+| `backup-late` | warning | Not while `new-files-refused` is open, whose advice forbids a restart. The dataset has no proven backup within the set age and 6 hours more (the check runs that long after the backup), the check itself has not run for 48 h, a time is in the future, or the note cannot be read. In the first 6 hours after the server started or the machine woke up only if the backup is older than a week: a machine that was off makes the missed one first, with its drill. A new dataset counts from its creation | A newer proven backup | Section 4 |
+| `backup-incomplete` | warning | The newest backup had to leave the dataset out | One that holds it | Section 4 |
+| `backup-unknown` | notice | There is no note: nobody has set up the check of the backups | The first check, or muted for good | Section 4 |
 | `snapshots-stopped` | warning | The last scheduled snapshot failed for 24 h, also because the list of 256 is full | One succeeds | `run_snapshot_schedule` |
 | `store-unreachable` | warning | The S3 store or the key holder has not answered for 1 h | It answers | Encryption branch |
 | `disk-worn` | warning | The disk itself reports that it is failing | Disk replaced | Later, section 6 |
@@ -57,9 +57,15 @@ in the command, never on the phone.
 
 ## 4. The backup
 
-The backup tool runs as root in its own service and the server cannot see the backup disk. `nerofs-backup status` already writes metrics with `--metrics`. It gets one more
-option that writes a small file with fixed fields (time of the check, time of the newest backup and of the newest proven one, whether a dataset is missing) to a directory that the
-server can read and not write. The server takes the numbers, checks them (size, type, plausible time) and never shows text from the file.
+The backup tool runs as root in its own service and the server cannot see the backup disk. `nerofs-backup status --note FILE` writes a small file: the time of the check, the age that it
+allows, for each dataset the time of its newest proven backup, and the datasets that the newest backup had to leave out. Both backup units do so, the one of
+the night also when the backup failed. The file is `/var/lib/nerofs-backup/status.json`, 0640 `root:nerofs` in a directory of root, so the
+server can read and not write it. The unit of the server names it in `NEROFS_BACKUP_NOTE`; without that variable there are no backup codes. This way an upgrade of the package is enough and nobody edits a configuration.
+The server takes the numbers, checks them (size, type, plausible time), looks up its own names of datasets in the file, and never shows text from it.
+
+The dataset is known by its name in the configuration. A backup of another dataset with the same name in the same directory would count, and one
+that is renamed has no backup until the next night. If the check sees no backup at all, usually because the disk is not there,
+the times it knew before stay in the note, and so does an open `backup-incomplete`.
 
 ## 5. Delivery
 
@@ -96,7 +102,7 @@ Message to NeroNet, first draft:
 | A false push address makes the server call machines in the home network | Known push services only, HTTPS, no redirects |
 | A flood of alerts hides the important one, or empties a battery | One per code and dataset, one message in 10 minutes, urgent first |
 | Somebody with access to the page mutes an attack | Muting is written to the audit log; an urgent one is muted for at most 7 days |
-| A tampered state or backup file | Small, strict decoders; a fuzz target comes with the backup file (step 3). A backup file that cannot be read is an alert by itself (`backup-late`), a state file only a line in the log; neither stops anything |
+| A tampered state or backup file | Small, strict decoders; the fuzz target `backup_note` reads the backup file. A backup file that cannot be read is an alert by itself (`backup-late`), a state file only a line in the log; neither stops anything |
 | The alert thread fails | It is outside the data path. `/readyz` and the metrics do not depend on it |
 
 ## 8. Steps

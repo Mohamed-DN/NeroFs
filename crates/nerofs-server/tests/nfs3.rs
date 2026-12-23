@@ -1210,10 +1210,14 @@ fn a_closed_dataset_is_an_alert_until_it_opens() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = load(dir.path());
     let at = |p: &str| dir.path().join(p);
+    let files = nerofs_server::AlertFiles {
+        state_dir: Some(dir.path().to_owned()),
+        backup_note: None,
+    };
     let look = |begun: Option<i64>| {
         let stack = NfsStack::open(&config).expect("open");
         let id = stack.failed().first().and_then(|f| f.id);
-        let alerts = nerofs_server::Alerts::start(&config, &stack, Some(dir.path())).unwrap();
+        let alerts = nerofs_server::Alerts::start(&config, &stack, files.clone()).unwrap();
         let open = alerts.open();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         // The first look and its save are done when the file is there.
@@ -2353,7 +2357,12 @@ async fn a_frozen_disk_is_an_alert_for_its_own_dataset() {
     }
     let config = Config::from_toml_bytes(text.as_bytes()).unwrap();
     let running = start(&config).await;
-    let alerts = nerofs_server::Alerts::start(&config, &running.stack, None).unwrap();
+    let alerts = nerofs_server::Alerts::start(
+        &config,
+        &running.stack,
+        nerofs_server::AlertFiles::default(),
+    )
+    .unwrap();
     let open = alerts.open();
     let hangs = || -> Vec<String> {
         let all = open.get();

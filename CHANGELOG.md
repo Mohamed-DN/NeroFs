@@ -583,3 +583,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-23 — **Fixed** (`nerofs-metadata`, `nerofs-vfs`): on a nearly full metadata disk, cleaning up deleted snapshots while
   something reads, or opening the dataset, could use up the last free bytes, and the dataset then became read-only. The
   cleanup now waits for the readers, and the metadata file is compacted only when the disk has the room for it.
+- 2026-12-23 — Alerts about backups (`nerofs-server`, `nerofs-backup`): `nerofs status` says when a dataset has no recent backup
+  that passed its drill, when the newest backup had to leave it out, and when nobody checks the backups at all. The units of the
+  package tell the server by themselves (`nerofs-backup status --note`).

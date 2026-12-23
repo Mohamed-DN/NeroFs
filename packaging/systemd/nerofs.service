@@ -38,6 +38,8 @@ UMask=0077
 # elsewhere add ReadWritePaths= in a drop-in.
 StateDirectory=nerofs
 StateDirectoryMode=0700
+# What the backup units found, for the alerts. The server only reads it.
+Environment=NEROFS_BACKUP_NOTE=/var/lib/nerofs-backup/status.json
 # The socket for the command `nerofs`. Only this user and root can reach it.
 RuntimeDirectory=nerofs
 RuntimeDirectoryMode=0700

@@ -18,12 +18,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nerofs_api::backup::{BackupNote, MAX_NOTE_BYTES};
 use nerofs_core::config::Config;
 use nerofs_core::id::DatasetId;
 use nerofs_core::space::HostRoom;
 use nerofs_vfs::FailureCause;
 use serde::{Deserialize, Serialize};
 
+use crate::datasets::DATASET_ID_FILE;
 use crate::metrics::{DatasetSample, HealthSource};
 use crate::nfs_stack::NfsStack;
 
@@ -46,11 +48,26 @@ const FILE_WAIT: Duration = Duration::from_secs(1);
 /// Largest state file that is read.
 const MAX_STATE_BYTES: u64 = 256 * 1024;
 
+/// The check of the backups runs twice a day, some hours after the backup, and the age that it allows is
+/// meant for that moment.
+const BACKUP_MARGIN: i64 = 6 * 3600;
+/// Without a new note for this long nobody checks the backups any more.
+const NOTE_TOO_OLD: i64 = 48 * 3600;
+/// Times of a note may be ahead by this much.
+const CLOCK_SLACK: i64 = 300;
+/// A machine that was off makes the backup it missed after the start, and may not know the time at once.
+/// The backup comes with a drill, which takes hours if there is much to read.
+const BACKUP_GRACE: Duration = Duration::from_secs(6 * 3600);
+/// So old a backup is worth a word also right after the start: some machines never run for long.
+const BACKUP_TOO_OLD: i64 = 7 * 86_400;
+
 const GIB: u64 = 1 << 30;
 
 /// How much an alert matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Severity {
+    /// Good to know. Never sent to a phone.
+    Notice,
     /// Becomes urgent if nobody acts.
     Warning,
     /// Files cannot be written or may be lost.
@@ -62,6 +79,7 @@ impl Severity {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Notice => "notice",
             Self::Warning => "warning",
             Self::Urgent => "urgent",
         }
@@ -88,6 +106,12 @@ pub enum AlertCode {
     DiskFull,
     /// Little space is left.
     DiskLow,
+    /// No recent backup is known to work.
+    BackupLate,
+    /// The newest backup lacks the dataset.
+    BackupIncomplete,
+    /// Nobody checks the backups for the server.
+    BackupUnknown,
 }
 
 impl AlertCode {
@@ -103,6 +127,9 @@ impl AlertCode {
             Self::DiskErrors => "disk-errors",
             Self::DiskFull => "disk-full",
             Self::DiskLow => "disk-low",
+            Self::BackupLate => "backup-late",
+            Self::BackupIncomplete => "backup-incomplete",
+            Self::BackupUnknown => "backup-unknown",
         }
     }
 
@@ -110,7 +137,8 @@ impl AlertCode {
     #[must_use]
     pub const fn severity(self) -> Severity {
         match self {
-            Self::DiskLow => Severity::Warning,
+            Self::DiskLow | Self::BackupLate | Self::BackupIncomplete => Severity::Warning,
+            Self::BackupUnknown => Severity::Notice,
             _ => Severity::Urgent,
         }
     }
@@ -158,6 +186,23 @@ impl AlertCode {
                 "df shows which one it is: that of journal_dir, metadata_dir or data_dir. Delete what you no \
                  longer need through the share, or plan a larger disk. Never delete anything inside these \
                  directories by hand.",
+            ),
+            Self::BackupLate => (
+                "it has no recent backup that is known to work, or the backups are no longer checked",
+                "Keep the newest backup that passed its drill and holds this dataset, also when you need room. \
+                 See whether the backup disk is connected and has room, and read why: \
+                 journalctl -u nerofs-backup -u nerofs-backup-check. After the repair run: \
+                 sudo systemctl start nerofs-backup (the share is unavailable during the copy)",
+            ),
+            Self::BackupIncomplete => (
+                "the newest backup could not save it",
+                "Keep the older backups, which hold it. This says why it was left out: \
+                 journalctl -u nerofs-backup",
+            ),
+            Self::BackupUnknown => (
+                "the server knows of no backup of it",
+                "Turn on the backup of every night: docs/OPERATIONS.md, section 6. If you save this dataset in \
+                 another way, there is nothing to do.",
             ),
         }
     }
@@ -280,10 +325,90 @@ struct Seen<'a> {
     /// Whether a disk keeps answering with errors.
     errors: Sign,
     space: &'a [SpaceAnswer],
+    backup: [(AlertCode, Sign); 3],
+}
+
+/// What the file of the backup tool says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Backups {
+    /// The server was not told where the file is.
+    NotAsked,
+    /// The disk has not given the file yet.
+    NotYet,
+    /// There is no file.
+    NoNote,
+    /// The file cannot be read or is not a note.
+    BadNote,
+    Note(BackupNote),
+}
+
+impl Backups {
+    /// The rules for the backups of `dataset`, which was made at `created`. `up` is how long the
+    /// server runs, or since the machine was last asleep.
+    fn judge(
+        &self,
+        dataset: &str,
+        created: Option<i64>,
+        up: Duration,
+        wall: i64,
+    ) -> [(AlertCode, Sign); 3] {
+        let [late, incomplete, unknown] = match self {
+            Self::NotAsked => [Sign::Off; 3],
+            Self::NotYet => [Sign::Between; 3],
+            Self::NoNote => [Sign::Off, Sign::Off, Sign::On],
+            Self::BadNote => [Sign::On, Sign::Between, Sign::Off],
+            Self::Note(note) => {
+                let time = |t: u64| i64::try_from(t).unwrap_or(i64::MAX);
+                let checked = time(note.checked);
+                let proven = note.datasets.get(dataset).map_or(0, |d| time(d.proven));
+                let ahead = |t: i64| t > wall.saturating_add(CLOCK_SLACK);
+                // A new dataset has its first backup in the next night.
+                let from = proven.max(created.filter(|t| !ahead(*t)).unwrap_or(0));
+                let age = wall.saturating_sub(from);
+                let late = ahead(checked)
+                    || ahead(proven)
+                    || wall.saturating_sub(checked) > NOTE_TOO_OLD
+                    || age > time(note.max_age).saturating_add(BACKUP_MARGIN);
+                let late = match late {
+                    false => Sign::Off,
+                    true if up < BACKUP_GRACE && age < BACKUP_TOO_OLD => Sign::Between,
+                    true => Sign::On,
+                };
+                let incomplete = match &note.left_out {
+                    None => Sign::Between,
+                    Some(names) if names.contains(dataset) => Sign::On,
+                    Some(_) => Sign::Off,
+                };
+                [late, incomplete, Sign::Off]
+            }
+        };
+        [
+            (AlertCode::BackupLate, late),
+            (AlertCode::BackupIncomplete, incomplete),
+            (AlertCode::BackupUnknown, unknown),
+        ]
+    }
+}
+
+/// Reads the file of the backup tool.
+fn read_note(path: &Path) -> Backups {
+    let max = u64::try_from(MAX_NOTE_BYTES).unwrap_or(u64::MAX);
+    match read_small(path, max.saturating_add(1)) {
+        Ok(bytes) => BackupNote::parse(&bytes).map_or(Backups::BadNote, Backups::Note),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Backups::NoNote,
+        Err(_) => Backups::BadNote,
+    }
+}
+
+/// The file with what is known about the backups.
+#[derive(Debug)]
+struct NoteFile {
+    path: PathBuf,
+    question: Aside<Backups>,
 }
 
 /// The rules: what `seen` says about every code.
-fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 8] {
+fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 11] {
     let is = |yes: bool| if yes { Sign::On } else { Sign::Off };
     // The worst disk decides. One that cannot say keeps the alert it has.
     let worst = |of: fn(Space) -> Sign| {
@@ -293,6 +418,11 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 8] {
         });
         signs.max().unwrap_or(Sign::Between)
     };
+    let [mut late, incomplete, unknown] = seen.backup;
+    // A backup restarts the server, which such a dataset does not survive: first its own advice.
+    if seen.health.is_some_and(|h| h.refuses_new_files) {
+        late.1 = Sign::Off;
+    }
     let failures = seen.health.map_or(&[][..], |h| h.failures.as_slice());
     let newer = failures.contains(&FailureCause::ReadOnlyFormat);
     let failed = failures.iter().any(|c| *c != FailureCause::ReadOnlyFormat);
@@ -321,6 +451,9 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 8] {
         (AlertCode::DiskErrors, seen.errors),
         (AlertCode::DiskFull, worst(Space::full)),
         (AlertCode::DiskLow, worst(Space::low)),
+        late,
+        incomplete,
+        unknown,
     ]
 }
 
@@ -391,6 +524,18 @@ struct Stored {
 /// The alerts of an earlier run. Anything that is not a list of them counts as none: one message
 /// too many is better than a server that does not start.
 fn load(path: &Path) -> Vec<Stored> {
+    let read = read_small(path, MAX_STATE_BYTES)
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(std::io::Error::from));
+    read.unwrap_or_else(|e| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(error = %e, "cannot read the earlier alerts; they may be reported again");
+        }
+        Vec::new()
+    })
+}
+
+/// The first `most` bytes of a regular file.
+fn read_small(path: &Path, most: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -400,19 +545,12 @@ fn load(path: &Path) -> Vec<Stored> {
         let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, flags.bits().cast_signed());
     }
-    let read = options.open(path).and_then(|f| {
-        if !f.metadata()?.is_file() {
-            return Err(std::io::Error::other("not a regular file"));
-        }
-        f.take(MAX_STATE_BYTES).read_to_end(&mut bytes)?;
-        serde_json::from_slice(&bytes).map_err(std::io::Error::from)
-    });
-    read.unwrap_or_else(|e| {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(error = %e, "cannot read the earlier alerts; they may be reported again");
-        }
-        Vec::new()
-    })
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    file.take(most).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Replaces the state file.
@@ -439,6 +577,12 @@ fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(new, path)
+}
+
+/// Seconds since 1970; 0 for anything before.
+fn unix_time(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[cfg(target_os = "linux")]
@@ -617,10 +761,12 @@ struct Watched {
     /// For each kind of disk work: the piece that runs, and since when it is the same one.
     work: [Option<(u64, Duration)>; 4],
     errors: Errors,
+    /// When it was made, by the wall clock; `None` if that cannot be told.
+    created: Option<i64>,
 }
 
 impl Watched {
-    fn look(&mut self, now: Duration) -> [(AlertCode, Sign); 8] {
+    fn look(&mut self, now: Duration, backup: [(AlertCode, Sign); 3]) -> [(AlertCode, Sign); 11] {
         let health = self.health.as_ref().and_then(|h| h.sample());
         let pieces = health.as_ref().map_or([None; 4], |h| {
             let [applying, changing, appending] = h.disk_work;
@@ -654,6 +800,7 @@ impl Watched {
             health: health.as_ref(),
             stuck: begun.map_or(Duration::ZERO, |b| now.saturating_sub(b)),
             space: &space,
+            backup,
         })
     }
 }
@@ -706,6 +853,12 @@ impl OpenAlerts {
 /// Everything the thread owns.
 struct Watcher {
     datasets: Vec<Watched>,
+    /// `None` if the server was not told about backups.
+    note: Option<NoteFile>,
+    backups: Backups,
+    /// The last look by both clocks, and when the machine started or woke up.
+    last: Option<(Duration, i64)>,
+    awake: Duration,
     list: List,
     open: OpenAlerts,
     /// Where the list is kept, and the save that runs.
@@ -725,6 +878,10 @@ impl Watcher {
         }
         let mut watcher = Self {
             datasets,
+            note: None,
+            backups: Backups::NotAsked,
+            last: None,
+            awake: Duration::ZERO,
             list: List::default(),
             open,
             file: file.map(|f| (f, Aside::new())),
@@ -736,6 +893,18 @@ impl Watcher {
             watcher.remember(stored);
         }
         watcher
+    }
+
+    /// Also looks at the file at `path`, where the backup tool says what it found.
+    fn with_note(mut self, path: Option<PathBuf>) -> Self {
+        if let Some(path) = path {
+            self.backups = Backups::NotYet;
+            self.note = Some(NoteFile {
+                path,
+                question: Aside::new(),
+            });
+        }
+        self
     }
 
     /// Adds the alerts of the earlier run; the looks end those that are over.
@@ -756,6 +925,13 @@ impl Watcher {
 
     /// One look at everything.
     fn tick(&mut self, now: Duration, wall: i64) {
+        // The monotonic clock stands still while the machine sleeps, and a clock that was wrong jumps.
+        if let Some((then, wall_then)) = self.last.replace((now, wall)) {
+            let passed = i64::try_from(now.saturating_sub(then).as_secs()).unwrap_or(i64::MAX);
+            if wall.saturating_sub(wall_then) > passed.saturating_add(CLOCK_SLACK) {
+                self.awake = now;
+            }
+        }
         if let Some(stored) = self.earlier.take() {
             self.remember(stored);
             self.unsaved = true;
@@ -765,12 +941,30 @@ impl Watcher {
         for dir in self.datasets.iter_mut().flat_map(|d| &mut d.dirs) {
             dir.ask(now);
         }
+        if let Some(note) = &mut self.note {
+            let late = note.question.take();
+            let path = note.path.clone();
+            note.question.start(now, move || read_note(&path));
+            if let Some(backups) = late {
+                self.hear(backups);
+            }
+        }
         let deadline = Instant::now() + SPACE_WAIT;
         for dir in self.datasets.iter_mut().flat_map(|d| &mut d.dirs) {
             dir.listen(now, deadline);
         }
+        let most = deadline.saturating_duration_since(Instant::now());
+        let answer = self
+            .note
+            .as_mut()
+            .and_then(|n| n.question.take_within(most));
+        if let Some(backups) = answer {
+            self.hear(backups);
+        }
+        let up = now.saturating_sub(self.awake);
         for d in &mut self.datasets {
-            for (code, sign) in d.look(now) {
+            let backup = self.backups.judge(&d.name, d.created, up, wall);
+            for (code, sign) in d.look(now, backup) {
                 match self.list.apply(&d.name, code, sign, now, wall) {
                     None => continue,
                     Some(Change::Began) => {
@@ -785,6 +979,13 @@ impl Watcher {
         }
         self.publish(wall);
         self.save(now);
+    }
+
+    fn hear(&mut self, backups: Backups) {
+        if backups == Backups::BadNote && self.backups != backups {
+            tracing::warn!("the file with the state of the backups cannot be read or understood");
+        }
+        self.backups = backups;
     }
 
     fn publish(&self, wall: i64) {
@@ -856,6 +1057,15 @@ impl Watcher {
     }
 }
 
+/// Files outside the datasets. Without them the server still looks at the datasets.
+#[derive(Debug, Clone, Default)]
+pub struct AlertFiles {
+    /// A directory of the server. In it the list survives a restart.
+    pub state_dir: Option<PathBuf>,
+    /// Where `nerofs-backup status --note` says what it found.
+    pub backup_note: Option<PathBuf>,
+}
+
 /// The running thread.
 #[derive(Debug)]
 pub struct Alerts {
@@ -873,17 +1083,12 @@ impl Alerts {
         first.is_absolute().then_some(first)
     }
 
-    /// Watches every dataset of `config`; `stack` says which of them are open. With a `state_dir` the list
-    /// survives a restart.
+    /// Watches every dataset of `config`; `stack` says which of them are open.
     ///
     /// # Errors
     ///
     /// If the thread cannot be started.
-    pub fn start(
-        config: &Config,
-        stack: &NfsStack,
-        state_dir: Option<&Path>,
-    ) -> std::io::Result<Self> {
+    pub fn start(config: &Config, stack: &NfsStack, files: AlertFiles) -> std::io::Result<Self> {
         let datasets = config
             .datasets
             .iter()
@@ -909,22 +1114,24 @@ impl Alerts {
                     }),
                     work: [None; 4],
                     errors: Errors::default(),
+                    created: std::fs::metadata(d.metadata_dir.join(DATASET_ID_FILE))
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .map(unix_time),
                 }
             })
             .collect();
-        let file = state_dir.map(|d| d.join("state").join("alerts.json"));
+        let file = files.state_dir.map(|d| d.join("state").join("alerts.json"));
         let open = OpenAlerts::default();
         let handle = open.clone();
         let (stop, stopped) = channel();
         let thread = std::thread::Builder::new()
             .name("alerts".to_owned())
             .spawn(move || {
-                let mut watcher = Watcher::new(datasets, file, handle);
+                let mut watcher = Watcher::new(datasets, file, handle).with_note(files.backup_note);
                 let start = Instant::now();
                 loop {
-                    let wall = SystemTime::now().duration_since(UNIX_EPOCH);
-                    let wall = wall.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-                    watcher.tick(start.elapsed(), wall);
+                    watcher.tick(start.elapsed(), unix_time(SystemTime::now()));
                     if stopped.recv_timeout(TICK) != Err(RecvTimeoutError::Timeout) {
                         watcher.finish();
                         return;
@@ -991,10 +1198,11 @@ mod tests {
             stuck: Duration::ZERO,
             errors: Sign::Off,
             space,
+            backup: Backups::NotAsked.judge("d", None, Duration::ZERO, 0),
         }
     }
 
-    fn on(signs: [(AlertCode, Sign); 8]) -> Vec<AlertCode> {
+    fn on(signs: [(AlertCode, Sign); 11]) -> Vec<AlertCode> {
         let on = signs.into_iter().filter(|(_, s)| *s == Sign::On);
         on.map(|(c, _)| c).collect()
     }
@@ -1009,6 +1217,7 @@ mod tests {
             dirs: Vec::new(),
             work: [None; 4],
             errors: Errors::default(),
+            created: None,
         };
         (watched, fake)
     }
@@ -1048,12 +1257,18 @@ mod tests {
             ..healthy()
         };
         assert_eq!(on(judge(&seen(&h, &[]))), [NewFilesRefused]);
+        let and_no_backup = Seen {
+            backup: Backups::BadNote.judge("d", None, S(900_000), 0),
+            ..seen(&h, &[])
+        };
+        assert_eq!(on(judge(&and_no_backup)), [NewFilesRefused]);
         let closed = Seen {
             opened: false,
             health: None,
             stuck: Duration::ZERO,
             errors: Sign::Off,
             space: &[],
+            backup: Backups::NotAsked.judge("d", None, Duration::ZERO, 0),
         };
         assert_eq!(on(judge(&closed)), [DatasetClosed]);
         let h = healthy();
@@ -1200,6 +1415,105 @@ mod tests {
         *fake.1.lock().unwrap() = None;
         w.tick(S(450), 0);
         assert_eq!(codes(&open), [AlertCode::DiskHangs]);
+    }
+
+    #[test]
+    fn a_backup_is_late_when_nothing_proves_a_recent_one() {
+        use Sign::{Between, Off, On};
+        const HOUR: i64 = 3600;
+        let now = 1_800_000_000;
+        let long = S(100 * 3600);
+        let ago = |hours: i64| now - hours * HOUR;
+        let note = |checked: i64, proven: i64| {
+            let text = format!(
+                r#"{{"version":1,"checked":{checked},"max_age":{},"left_out":["x"],"datasets":{{"d":{{"proven":{proven}}}}}}}"#,
+                26 * HOUR
+            );
+            Backups::Note(BackupNote::parse(text.as_bytes()).unwrap())
+        };
+        let late = |b: &Backups, created, up| b.judge("d", created, up, now)[0].1;
+        for (checked, proven, want) in [
+            (ago(1), ago(5), Off),
+            // The age that the check allows, and the hours until it runs.
+            (ago(1), ago(32), Off),
+            (ago(1), ago(33), On),
+            (ago(1), 0, On),
+            // Nobody checks any more.
+            (ago(49), ago(5), On),
+            // From the future.
+            (ago(-1), ago(5), On),
+            (ago(1), ago(-1), On),
+        ] {
+            assert_eq!(
+                late(&note(checked, proven), None, long),
+                want,
+                "{checked} {proven}"
+            );
+        }
+        // Right after the start of the machine the missed backup gets its chance, unless it is very old.
+        assert_eq!(late(&note(ago(60), ago(60)), None, S(60)), Between);
+        assert_eq!(late(&note(ago(60), ago(200)), None, S(60)), On);
+        // A new dataset waits for its first night, and not for ever.
+        assert_eq!(late(&note(ago(1), 0), Some(ago(10)), long), Off);
+        assert_eq!(late(&note(ago(1), 0), Some(ago(40)), long), On);
+        assert_eq!(late(&note(ago(1), 0), Some(ago(-9)), long), On);
+
+        let signs = |b: Backups, name| b.judge(name, None, long, now).map(|(_, sign)| sign);
+        assert_eq!(signs(note(ago(1), ago(5)), "x"), [On, On, Off]);
+        assert_eq!(signs(Backups::NotAsked, "d"), [Off; 3]);
+        assert_eq!(signs(Backups::NotYet, "d"), [Between; 3]);
+        assert_eq!(signs(Backups::NoNote, "d"), [Off, Off, On]);
+        assert_eq!(signs(Backups::BadNote, "d"), [On, Between, Off]);
+    }
+
+    #[test]
+    fn the_note_of_the_backup_tool_is_read_at_each_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let (d, _fake) = watched("d");
+        let mut w =
+            Watcher::new(vec![d], None, OpenAlerts::default()).with_note(Some(path.clone()));
+        let mut look = |want: &[AlertCode]| {
+            let found = (0..200).any(|_| {
+                w.tick(S(9000), 1_800_000_000);
+                std::thread::sleep(Duration::from_millis(5));
+                codes(&w.open) == want
+            });
+            assert!(found, "{:?} is not {want:?}", codes(&w.open));
+        };
+        look(&[AlertCode::BackupUnknown]);
+        std::fs::write(&path, "{}").unwrap();
+        look(&[AlertCode::BackupLate]);
+        let good = r#"{"version":1,"checked":1799999999,"max_age":93600,"left_out":[],"datasets":{"d":{"proven":1799990000}}}"#;
+        std::fs::write(&path, good).unwrap();
+        look(&[]);
+        std::fs::write(&path, good.replace("[]", "[\"d\"]")).unwrap();
+        look(&[AlertCode::BackupIncomplete]);
+        std::fs::remove_file(&path).unwrap();
+        // Neither a link nor anything else that is not a file.
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(dir.path().join("other"), good).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("other"), &path).unwrap();
+            look(&[AlertCode::BackupLate, AlertCode::BackupIncomplete]);
+        }
+    }
+
+    #[test]
+    fn a_machine_that_slept_first_makes_the_backup_it_missed() {
+        const DAY: i64 = 86_400;
+        let (d, _fake) = watched("d");
+        let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+        let friday = 1_800_000_000;
+        let text = format!(
+            r#"{{"version":1,"checked":{friday},"max_age":93600,"left_out":[],"datasets":{{"d":{{"proven":{friday}}}}}}}"#
+        );
+        w.backups = Backups::Note(BackupNote::parse(text.as_bytes()).unwrap());
+        w.tick(S(90_000), friday + 60);
+        w.tick(S(90_015), friday + 3 * DAY);
+        assert_eq!(codes(&w.open), []);
+        w.tick(S(90_015 + 6 * 3600), friday + 3 * DAY + 6 * 3600);
+        assert_eq!(codes(&w.open), [AlertCode::BackupLate]);
     }
 
     #[test]
