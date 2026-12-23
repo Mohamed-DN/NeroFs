@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -27,9 +27,10 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use nerofs_api::{
-    ApiError, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job, JobAction,
-    JobResult, JobState, LimitsPatch, MAX_PAGE, NoOptions, Problem, Quota, QuotaAccounting,
-    QuotaChange, QuotaPage, Space, Status, Subject, Usage,
+    ApiError, Bytes, DEFAULT_NERONET_SOCKET, DatasetState, DatasetStatus, Difference, ErrorReply,
+    Job, JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
+    NoOptions, Problem, Quota, QuotaAccounting, QuotaChange, QuotaPage, Space, Status, Subject,
+    Usage,
 };
 use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -45,6 +46,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::admin_socket::{AdminSocket, server_uid};
 use crate::alerts::{AlertCode, OpenAlerts};
+use crate::alerts_neronet::{NeroNetAlerts, NeroNetState, NotTaken};
 use crate::datasets::{AdminDataset, FailedDataset};
 use crate::logging::AUDIT_TARGET;
 use crate::metrics::cause_label;
@@ -67,6 +69,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `status` waits for the disks to say how much room they have.
 const SPACE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long turning on the alerts to NeroNet waits for the first attempt, which takes 5 s at most.
+const FIRST_ATTEMPT: Duration = Duration::from_secs(7);
 /// Time a connection gets to finish at shutdown, when no work is left.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// More pieces of work than can ever run at one time.
@@ -139,6 +143,8 @@ struct State {
     refusals: LogLimiter,
     /// Set once somebody looks for alerts.
     alerts: OnceLock<OpenAlerts>,
+    /// Set once they can go to NeroNet.
+    neronet: OnceLock<NeroNetAlerts>,
 }
 
 /// Who asked, for the log.
@@ -280,6 +286,7 @@ impl AdminChannel {
             requests: AtomicU64::new(0),
             refusals: LogLimiter::new(),
             alerts: OnceLock::new(),
+            neronet: OnceLock::new(),
         });
         tracing::info!(socket = %socket.path().display(), "admin channel open for root");
         let (stop, stopping) = watch::channel(false);
@@ -290,6 +297,11 @@ impl AdminChannel {
     /// Shows `alerts` in the status. Only the first call counts.
     pub fn publish_alerts(&self, alerts: OpenAlerts) {
         let _ = self.state.alerts.set(alerts);
+    }
+
+    /// Lets root turn the alerts to NeroNet on and off. Only the first call counts.
+    pub fn publish_neronet(&self, neronet: NeroNetAlerts) {
+        let _ = self.state.neronet.set(neronet);
     }
 
     /// Refuses new work, waits up to `patience` for what runs, then closes the channel. Returns
@@ -480,6 +492,16 @@ impl State {
                 only(Method::GET)?;
                 Ok(json(StatusCode::OK, &self.status().await))
             }
+            ["v1", "alerts", "neronet"] => {
+                if *method == Method::GET {
+                    let state = self.neronet(caller)?.state();
+                    return Ok(json(StatusCode::OK, &neronet_answer(state)));
+                }
+                only(Method::PUT)?;
+                let wanted: NeroNetSetting = read_body(caller, body).await?;
+                let state = self.set_neronet(caller, wanted).await?;
+                Ok(json(StatusCode::OK, &neronet_answer(state)))
+            }
             ["v1", "datasets", name, rest @ ..] => {
                 let slot = self.slot(caller, name)?;
                 match rest {
@@ -542,6 +564,80 @@ impl State {
             }
             _ => Err(not_found(caller)),
         }
+    }
+
+    fn neronet(&self, caller: &Caller) -> Answer<&NeroNetAlerts> {
+        self.neronet.get().ok_or_else(|| {
+            caller.refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "starting",
+                "the server is still starting",
+                "Try again in a moment.",
+            )
+        })
+    }
+
+    async fn set_neronet(&self, caller: &Caller, wanted: NeroNetSetting) -> Answer<NeroNetState> {
+        let neronet = self.neronet(caller)?.clone();
+        if !wanted.enabled && wanted.socket.is_some() {
+            return Err(caller.bad_request("socket belongs to enabled = true"));
+        }
+        let socket = wanted
+            .socket
+            .map(PathBuf::from)
+            .or_else(|| neronet.state().socket)
+            .unwrap_or_else(|| DEFAULT_NERONET_SOCKET.into());
+        let change = Change {
+            action: "alerts_neronet",
+            subject: String::new(),
+            values: if wanted.enabled {
+                format!("on socket={socket:?}")
+            } else {
+                "off".to_owned()
+            },
+        };
+        let permit = self.work_permit(caller)?;
+        let (who, theirs) = (caller.clone(), neronet.clone());
+        let done = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            audited(&who, "", &change, || {
+                let done = if wanted.enabled {
+                    theirs.turn_on(&socket)
+                } else {
+                    theirs.turn_off()
+                };
+                done.map_err(|e| {
+                    let kind = match e.kind() {
+                        std::io::ErrorKind::InvalidInput => ErrorKind::InvalidArgument,
+                        std::io::ErrorKind::Unsupported => ErrorKind::Unsupported,
+                        _ => ErrorKind::Io,
+                    };
+                    Error::new(kind, e.to_string())
+                })
+            })
+        })
+        .await;
+        flatten(done.ok()).map_err(|e| match e.kind() {
+            ErrorKind::InvalidArgument => caller.bad_request(e.message()),
+            ErrorKind::Unsupported => caller.refuse(
+                StatusCode::CONFLICT,
+                "no_state_directory",
+                e.message(),
+                "Start the server with systemd, as the package does, or set STATE_DIRECTORY to a \
+                 directory of its own.",
+            ),
+            _ => caller.refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed",
+                format!("the setting could not be saved, so nothing changed: {e}"),
+                "Look at the disk of /var/lib/nerofs and at the server's log: journalctl -u nerofs",
+            ),
+        })?;
+        Ok(if wanted.enabled {
+            neronet.tried(FIRST_ATTEMPT).await
+        } else {
+            neronet.state()
+        })
     }
 
     fn slot(&self, caller: &Caller, name: &str) -> Answer<Arc<Slot>> {
@@ -884,6 +980,53 @@ fn run_job(who: &Caller, dataset: &dyn AdminDataset, action: JobAction) -> Resul
             })
         }
     })
+}
+
+fn neronet_answer(state: NeroNetState) -> nerofs_api::NeroNetAlerts {
+    let problem = state.problem.map(|p| {
+        let (code, next_step) = match &p {
+            NotTaken::NoNode => (
+                "no_node",
+                "Is NeroNet running on this machine, and is its node told to take alerts \
+                 (-storage-socket)? Give the same path here with --node-socket. The server keeps trying.",
+            ),
+            NotTaken::Forbidden => (
+                "forbidden",
+                "Start the NeroNet node with -whois-group nerofs, and let that group enter the \
+                 directory of the socket. The server keeps trying.",
+            ),
+            NotTaken::Slow => (
+                "slow",
+                "Look at the NeroNet node. The server keeps trying.",
+            ),
+            NotTaken::Refused(_) | NotTaken::Failed(_) => (
+                if matches!(p, NotTaken::Refused(_)) {
+                    "refused"
+                } else {
+                    "failed"
+                },
+                "Are both programs up to date? The log of the NeroNet node may say more. The server keeps \
+                 trying.",
+            ),
+        };
+        Problem {
+            code: code.to_owned(),
+            message: p.to_string(),
+            next_step: next_step.to_owned(),
+        }
+    });
+    nerofs_api::NeroNetAlerts {
+        enabled: state.on,
+        socket: state.socket.map(|s| s.display().to_string()),
+        server: state.server,
+        datasets: state
+            .subjects
+            .into_iter()
+            .map(|(name, id)| NeroNetSubject { name, id })
+            .collect(),
+        taken_at: state.taken_at,
+        problem,
+    }
 }
 
 /// Runs `f` between two audit lines. A panic becomes an error, so that the second line and the end

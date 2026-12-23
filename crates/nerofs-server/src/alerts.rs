@@ -7,7 +7,7 @@
 //! One thread looks at the state every [`TICK`] and keeps the list of open [`Alert`]s. It never waits
 //! for a disk: questions about free space, and the file that remembers the list over a restart, are
 //! left to threads of their own, one at a time for each. Nothing in the data path waits for this
-//! module, and nothing leaves the server from here.
+//! module, and nothing leaves the server from here; `alerts_neronet` sends the list if the owner wants it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -535,7 +535,7 @@ fn load(path: &Path) -> Vec<Stored> {
 }
 
 /// The first `most` bytes of a regular file.
-fn read_small(path: &Path, most: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_small(path: &Path, most: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -554,7 +554,7 @@ fn read_small(path: &Path, most: u64) -> std::io::Result<Vec<u8>> {
 }
 
 /// Replaces the state file.
-fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut dirs = std::fs::DirBuilder::new();
     dirs.recursive(true);
     let mut options = std::fs::OpenOptions::new();
@@ -580,7 +580,7 @@ fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Seconds since 1970; 0 for anything before.
-fn unix_time(t: SystemTime) -> i64 {
+pub(crate) fn unix_time(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
@@ -835,6 +835,12 @@ impl OpenAlerts {
     #[must_use]
     pub fn last_look(&self) -> i64 {
         self.look().at
+    }
+
+    /// Both of the above, from the same look.
+    pub(crate) fn look_at(&self) -> (Arc<[Alert]>, i64) {
+        let look = self.look();
+        (look.alerts, look.at)
     }
 
     fn look(&self) -> Look {

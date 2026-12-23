@@ -23,6 +23,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// Where the packaged configuration puts the socket.
 pub const DEFAULT_SOCKET: &str = "/run/nerofs/admin.sock";
 
+/// Where a NeroNet node on the same host is expected to take alerts.
+pub const DEFAULT_NERONET_SOCKET: &str = "/run/neronet/storage.sock";
+
 /// Most lines in one [`QuotaPage`] and differences in one [`JobResult`].
 pub const MAX_PAGE: usize = 1000;
 
@@ -202,6 +205,48 @@ pub struct Alert {
     pub message: String,
     /// What to do about it.
     pub next_step: String,
+}
+
+/// Whether the alerts go to the NeroNet node on this host, and how that goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeroNetAlerts {
+    /// Whether they do.
+    pub enabled: bool,
+    /// The node's socket; absent if it was never turned on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
+    /// The id that NeroNet shows for this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// Which dataset each other id stands for. NeroNet never gets the names.
+    pub datasets: Vec<NeroNetSubject>,
+    /// When the node last took the list, in seconds since 1970; absent if it has not since it was turned
+    /// on or the server started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<i64>,
+    /// Why the last attempt failed. `code`: `no_node`, `forbidden`, `slow`, `refused` or `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<Problem>,
+}
+
+/// A dataset and the id that stands for it in NeroNet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeroNetSubject {
+    /// The name in the configuration.
+    pub name: String,
+    /// The id.
+    pub id: String,
+}
+
+/// Turns the alerts to NeroNet on or off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeroNetSetting {
+    /// Whether they go there.
+    pub enabled: bool,
+    /// The node's socket. Without it the one of before, or [`DEFAULT_NERONET_SOCKET`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
 }
 
 /// One reason why a dataset does not accept changes.

@@ -23,6 +23,7 @@
 mod admin;
 mod admin_socket;
 mod alerts;
+mod alerts_neronet;
 mod conn;
 mod datasets;
 mod hardening;
@@ -36,6 +37,7 @@ mod verify_copy;
 
 pub use admin::AdminChannel;
 pub use alerts::{Alert, AlertCode, AlertFiles, Alerts, OpenAlerts, Severity};
+pub use alerts_neronet::{NeroNetAlerts, NeroNetState, NeroNetTask, NotTaken};
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };

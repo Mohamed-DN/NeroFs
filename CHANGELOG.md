@@ -541,3 +541,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-23 — Alerts about backups (`nerofs-server`, `nerofs-backup`): `nerofs status` says when a dataset has no recent backup
   that passed its drill, when the newest backup had to leave it out, and when nobody checks the backups at all. The units of the
   package tell the server by themselves (`nerofs-backup status --note`).
+- 2026-12-23 — Alerts through NeroNet (`nerofs-server`, `nerofs-api`): `sudo nerofs alerts neronet on` sends the list of what needs the
+  owner to the NeroNet node on the same machine, at each change and once a minute. Off until somebody turns it on. Names do not
+  leave the server; the command shows which made-up id stands for which dataset.

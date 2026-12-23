@@ -19,8 +19,9 @@ use std::time::Duration;
 
 use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, Protocol};
 use nerofs_server::{
-    AdminChannel, AlertFiles, Alerts, DRAIN_TIMEOUT, HandlerRegistry, MetricsHandler, NfsStack,
-    Server, ServerOptions, check_datasets, harden_process, log_filter, verify_copies,
+    AdminChannel, AlertFiles, Alerts, DRAIN_TIMEOUT, HandlerRegistry, MetricsHandler,
+    NeroNetAlerts, NfsStack, Server, ServerOptions, check_datasets, harden_process, log_filter,
+    verify_copies,
 };
 
 /// Exit status for an invalid config or a server that could not start.
@@ -198,6 +199,7 @@ async fn serve_async(config: Config) -> Result<(), String> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute()),
     };
+    let state_dir = files.state_dir.clone();
     let alerts = Alerts::start(&config, &stack, files)
         .inspect_err(|e| tracing::error!(error = %e, "cannot watch for alerts"))
         .ok();
@@ -205,6 +207,11 @@ async fn serve_async(config: Config) -> Result<(), String> {
     let open_alerts = alerts.as_ref().map(Alerts::open).unwrap_or_default();
     if let Some(admin) = &admin {
         admin.publish_alerts(open_alerts.clone());
+    }
+    let names = config.datasets.iter().map(|d| d.name.clone()).collect();
+    let (neronet, sending) = NeroNetAlerts::start(state_dir.as_deref(), names, open_alerts.clone());
+    if let Some(admin) = &admin {
+        admin.publish_neronet(neronet);
     }
     metrics.publish_alerts(open_alerts);
     let handle = server.shutdown_handle();
@@ -219,6 +226,7 @@ async fn serve_async(config: Config) -> Result<(), String> {
     let (report, ()) = tokio::join!(server.run(), stop);
     // The handlers hold the datasets: release them, then close (journal sync, apply, checkpoint).
     drop(handlers);
+    drop(sending);
     drop(alerts);
     let closed = stack.close();
     tracing::info!(aborted = report.aborted, "nerofs-server stopped");

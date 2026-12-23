@@ -361,9 +361,24 @@ sudo nerofs quota check main        # count again and compare; changes nothing
 - `quota set` prints the command that puts the old limits back. `quota off` needs all limits removed first.
 - Every change is in the log, with the number of the user who asked: `journalctl -u nerofs --grep admin_`.
 
+**Alerts on your phone through NeroNet.** If a NeroNet node runs on the same machine, it can bring the alerts of `nerofs status` to you:
+
+```sh
+sudo nerofs alerts neronet on       # turn it on; says at once whether NeroNet took the list
+sudo nerofs alerts neronet          # how it goes, and which id stands for which dataset
+sudo nerofs alerts neronet off
+```
+
+- The node needs `-storage-socket /run/neronet/storage.sock` and `-whois-group nerofs`, and that group must be able to enter the directory of
+  the socket. For another path add `--node-socket PATH`.
+- Only what is wrong, how much it matters and since when goes there, with made-up ids. Names, paths and addresses do not.
+- If NeroNet hears nothing for 5 minutes, it says that this server does not answer. That is wanted when the machine died, and it also
+  happens when you stop NeroFS for longer. Turn it off first if that disturbs.
+- The setting is kept in `/var/lib/nerofs/state/alerts-neronet.json` and survives restarts.
+
 For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,
 1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable or has an urgent alert, or the server no longer looks for alerts, `quota check`
-when numbers are wrong).
+when numbers are wrong, `alerts neronet` when it is on and NeroNet does not take the list).
 
 *"no NeroFS server answers"* although the service runs: either the service was not restarted since an upgrade, or
 the configuration comes from an older package and does not have the socket. Add this and restart:
