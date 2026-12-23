@@ -405,7 +405,7 @@ pub(crate) fn effect_kvs(
                 let sub = c.domain_subkeys(*parent_domain, *parent_key_epoch)?;
                 let enc_name = c.with_rng(|rng| {
                     seal_domain_name(
-                        &sub.name,
+                        &sub,
                         c.dataset_id(),
                         *parent_domain,
                         *parent_key_epoch,
@@ -1000,7 +1000,7 @@ fn open_row_name(
 ) -> Result<Vec<u8>> {
     let epoch = validate_nfdv_header(sealed, NAME_PAD_BUCKET)?;
     let sub = c.domain_subkeys(domain, epoch)?;
-    let (_ep, name) = open_domain_name(&sub.name, c.dataset_id(), domain, binding, sealed)?;
+    let (_ep, name) = open_domain_name(&sub, c.dataset_id(), domain, binding, sealed)?;
     Ok(name)
 }
 
@@ -1014,7 +1014,7 @@ pub(crate) fn seal_casefold_name(
 ) -> Result<Vec<u8>> {
     let sub = c.domain_subkeys(domain, epoch)?;
     let binding = NameBinding::Casefold { row_key };
-    c.with_rng(|rng| seal_domain_name(&sub.name, c.dataset_id(), domain, epoch, binding, name, rng))
+    c.with_rng(|rng| seal_domain_name(&sub, c.dataset_id(), domain, epoch, binding, name, rng))
 }
 
 /// The entry `name` of directory `parent`, if it exists.

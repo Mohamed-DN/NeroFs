@@ -1070,7 +1070,7 @@ fn put_name_wire(
             let sub = c.domain_subkeys(domain, epoch)?;
             let binding = NameBinding::Record { parent };
             let sealed = c.with_rng(|rng| {
-                seal_domain_name(&sub.name, c.dataset_id(), domain, epoch, binding, name, rng)
+                seal_domain_name(&sub, c.dataset_id(), domain, epoch, binding, name, rng)
             })?;
             let len =
                 u16::try_from(sealed.len()).map_err(|_| corrupt("encrypted name too long"))?;
@@ -1102,7 +1102,7 @@ fn read_name_wire(
             }
             let sub = c.domain_subkeys(domain, ep)?;
             let binding = NameBinding::Record { parent };
-            let (_ep, pt) = open_domain_name(&sub.name, c.dataset_id(), domain, binding, sealed)?;
+            let (_ep, pt) = open_domain_name(&sub, c.dataset_id(), domain, binding, sealed)?;
             Ok(pt)
         }
     }
