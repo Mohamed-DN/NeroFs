@@ -15,7 +15,11 @@
 | 5 | `cf18d4f` | Changes required: four Important |
 | 6, server | `46d707b` | **Approved**, four Minor |
 | 6, data path | `46d707b` | Changes required: three Important |
-| Security | `46d707b` | **Approved** for the lab. Object mode must not be offered before the change for small writes |
+| Security | `b8d02f9` | Changes required: two High |
+| Security | `46d707b` | **Approved** for the lab, may merge after it. Object mode must not be offered before the change for small writes |
+| 7, data path | `d71ae76` | **Approved**, one Minor |
+| 7, server | `d71ae76` | Changes required in documents only: one Important |
+| Security | `d71ae76` | **Approved**, two Low |
 
 ## Critical and Important findings
 
@@ -28,13 +32,17 @@
 | A-5 (3) | Important | A spare pack could go although the other copy of a chunk was damaged | The other copy is verified: `a_spare_pack_stays_with_the_only_good_copy_of_a_revived_chunk` |
 | B-1 (3) | Important | An interruption between the format record and the name profile left a dataset that opened with the wrong name rules | The change is finished at the next start |
 | R4 | Important | Local compaction made the bucket grow, and the chunk lists that a checkpoint writes were not counted | `the_store_holds_each_chunk_once`; the space admission counts the lists |
+| H1 (security) | High | Each read copied the whole chunk list of a file, so that many reads at once of a file in many pieces took gigabytes | Readers share the list, and an edit finds its place by binary search |
+| H2 (security) | High | The chunk lists were not counted against the metadata disk | The same as R4 |
 | R5A-1 to 3 | Important | The list of a file that grows by holes, changes logged during a checkpoint, and a refused truncate were counted wrongly, so that a full metadata disk failed the dataset | Counted: `large_manifests.rs` |
 | R5B-1 | Important | One answer of the S3 store with a huge length stopped the server | Every answer, errors and listings too, has a byte limit before memory is taken |
 | R6-A1 | Important | Growth below about 1.2 TiB for each file was still neither counted nor refused | A file that grows is refused without room, also with a short list: `files_that_grow_by_holes_never_fail_the_dataset` with 20,000 files |
 | R6-A2 | Important | A merge left two functions that create the metadata file. The second one failed on a file system without hard links | One is left, that of `main` |
 | R6-A3 | Important | A nearly full metadata disk with snapshots sometimes failed the dataset | Two causes, both also on `main`: the cleanup of a deleted snapshot beside a long read, and a compaction at the open that filled gaps in the file. The tests in `wp25c_space.rs` cover both |
 
-## Minor points of round 6 and of the security review
+| R7-B1 | Important | `nerofs-backup` refused the whole configuration if one dataset was encrypted, in object mode or copied to S3, so the other datasets lost their backup too. The documents did not say so | It leaves out only that dataset, saves the others and then fails: `test_a_dataset_with_other_settings_does_not_cost_the_others_their_backup`; documents and alerts say it |
+
+## Minor points of rounds 6 and 7 and of the security reviews
 
 - Two names for one directory are noticed also while the key holder or the store of one dataset is refused.
 - A key holder whose disk is not mounted stays closed if a dataset has its keys there. Before, a new key file was started
@@ -42,7 +50,9 @@
 - A key file or key-store record that a newer version changed is refused, instead of being written again without what that
   version added.
 - After a failed write of the key file, memory and file hold the same keys.
-- A pack that is recorded a second time leaves no places of its old content in the catalog.
+- A pack that is recorded a second time leaves no places of its old content in the catalog, and an older pack with the same
+  chunk serves it.
+- A key that is destroyed again after a failed sync is reported as gone only once the directory is synced.
 - An OpenBao server that never answers is named, with the time limit.
 - New tests where a deliberate change went unnoticed: uploads of what only a snapshot has, and room for the chunk list
   when a hole is punched or a file is cut. A test of an erase with a store was added: the erased data leaves the bucket.
@@ -54,6 +64,13 @@ Accepted as they are:
 - `RemoteTurns` wakes all waiters. No test fails if it wakes one, because the system happens to wake the longest waiter.
 - After an erase, an object whose dead part is below one percent is not written again, so encrypted data without its key can
   stay there. This is the rule of the remote collection for every object.
+
+Open, for a later change:
+
+- An object dataset that has filled its `local_capacity_gib` raises no alert; writes get "no space".
+- An S3 error such as HTTP 400 while data that only the store has is read counts as a disk error in the health report.
+- No test fails without the room that a repair holds for its new pack, without the key store being held open while a dataset is
+  open, or without the warning for a new key file.
 
 ## Measurements
 
@@ -71,7 +88,8 @@ A read of 4 KiB takes about 8 µs with 1,000,000 chunks.
 
 Cloud container, all features, with the tests for a full disk on file systems of 16, 24 and 512 MiB: 1763 passed, 0 failed, 12
 ignored. In the first run 14 of them failed because they filled the same 16 MiB file system at the same time; each
-passed with one of its own, three of them in the release build.
+passed with one of its own, three of them in the release build. After the fixes of round 7 the storage, security, server and
+backup tests and the related tests of `nerofs-vfs` ran again and passed; the whole suite runs in CI.
 
 ## Open
 

@@ -146,8 +146,8 @@ identity, see the [export options](CONFIGURATION.md).
 
 **Experimental:** encryption, object mode and S3 copies are off unless you configure them
 ([user guide, section 13](USER_GUIDE.md#13-encrypted-datasets-and-s3-copies-experimental)).
-`nerofs-backup` refuses a dataset with any of those settings, because it does not know about the key
-holder and the store; back it up as described there.
+`nerofs-backup` leaves out a dataset with any of those settings, because it does not know about the key
+holder and the store. It saves the others and then fails, so the alert about it stays. Back it up as described there.
 
 ## 5. Run the service
 
@@ -473,8 +473,8 @@ sudo rm -f /var/lib/nerofs-backup/status.json
 Old backups are not deleted. When the disk is full, the next backup is refused and the check fails a day later: delete old
 ones yourself, never the newest that passed. If one of your datasets was left out of that one, keep the newest that passed and holds it too.
 
-The tool refuses a dataset with configuration keys it does not know, because part of such a dataset
-could be somewhere it does not look.
+The tool leaves out a dataset with configuration keys it does not know, because part of such a dataset
+could be somewhere it does not look. It saves the other datasets, names the one it left out and fails.
 
 ## 7. Restore
 

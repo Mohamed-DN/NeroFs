@@ -850,20 +850,24 @@ fn a_repair_hold_does_not_count_as_a_reference() {
 /// The catalog gets a pack again when its content was replaced.
 #[test]
 fn a_replaced_pack_leaves_no_old_places() {
-    let pack = |n: u8| DrainedPack {
-        pack_id: 1,
+    let pack = |pack_id, n: u8| DrainedPack {
+        pack_id,
         pack_len: 1000,
         pack_hash: [n; 32],
         etag: String::new(),
         chunks: vec![(ChunkAddress::from_bytes([n; 32]), 100, 10)],
     };
     let catalog = RemoteCatalog::new();
-    catalog.insert(pack(1)).unwrap();
-    catalog.insert(pack(2)).unwrap();
+    catalog.insert(pack(5, 1)).unwrap();
+    catalog.insert(pack(5, 2)).unwrap();
     let place = |n| {
         catalog
             .locate_chunk(ChunkAddress::from_bytes([n; 32]))
             .unwrap()
     };
     assert!(place(1).is_none() && place(2).is_some());
+    // The older pack with the same chunk serves it again.
+    catalog.insert(pack(4, 2)).unwrap();
+    catalog.insert(pack(5, 1)).unwrap();
+    assert_eq!(place(2).map(|c| c.pack_id), Some(4));
 }

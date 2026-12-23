@@ -667,8 +667,9 @@ tail --pid="$(cat "$NERO_DIR/server.pid")" -f /dev/null      # wait until it has
 
 - Move both archives off this machine, to different places. Whoever has both can read everything. The
   first one also holds the S3 credentials.
-- `nerofs-backup` ([`OPERATIONS.md`](OPERATIONS.md)) refuses these datasets for now, because it does not know
-  about the key holder and the store. `verify-copy` does check a restored one. It never contacts the
+- `nerofs-backup` ([`OPERATIONS.md`](OPERATIONS.md)) cannot save these datasets for now, because it does not know
+  about the key holder and the store. It saves the others, names what it left out, and ends with an error every night,
+  so that nobody takes the backup for complete. `verify-copy` does check a restored one. It never contacts the
   bucket, so it finds out whether `data_dir` alone holds everything.
 - `metadata_dir`, `journal_dir` and `data_dir` belong together. Always copy and restore all three from
   the same moment.
@@ -765,6 +766,7 @@ free space to rewrite packs.
 | `kek_file does not open the sealed keys, or they are damaged` | The wrong root key file, or a damaged `weks.sealed`. Restore the pair from the backup. |
 | `the directory of a secret or CA file, here <dir>, must belong to root or the server's user ...` | A directory on the way to the file can be changed by others. Correct its owner or mode, or move the file. |
 | `WEK <dataset id>:1 not found` | The key holder directory is empty or belongs to other datasets. Restore it. |
+| `.../weks.sealed is missing, but dataset "..." has its keys there` | The disk of the key holder is not mounted, or `dir` names another directory. Mount it, or restore the key holder directory from the backup. |
 | `.../keystore.nfks is missing` | Restore `metadata_dir` from the backup. |
 | `the dataset has neither metadata nor a journal, but ... says that it was in use` | `metadata_dir` and `journal_dir` are empty, not mounted or restored only in part. Mount them, or restore all three directories from the same moment. |
 | `key directory <dir> is already in use` | Another server, or `switch-profile` while the server runs. |

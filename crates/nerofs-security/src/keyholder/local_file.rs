@@ -203,6 +203,10 @@ impl KeyHolder for LocalSealedKeyHolder {
             self.reload(&mut map);
             return Err(e);
         }
+        if removed.is_none() {
+            // An earlier try may have written the file and then failed to sync its name.
+            sync_dir(&self.dir)?;
+        }
         Ok(DestroyReceipt {
             confirmed: false,
             holder_kind: "local-sealed-file".to_owned(),
@@ -649,6 +653,22 @@ mod tests {
         let h = LocalSealedKeyHolder::open(dir.path(), kek()).unwrap();
         let file = h.wek_exists(ds, ep).unwrap();
         assert_eq!((memory, wraps), (file, file), "(memory, wraps) vs file");
+    }
+
+    /// The key is gone from memory after the first try, but a power cut could still bring it back.
+    #[test]
+    fn a_repeated_destroy_syncs_what_the_first_one_did_not() {
+        let dir = private_tempdir();
+        let kek = SecretKey::from_bytes([0x11; 32]);
+        let (ds, ep) = (DatasetId::from_bytes([1; 16]), WekEpoch::INITIAL);
+        let h = LocalSealedKeyHolder::open(dir.path(), kek).unwrap();
+        h.create_wek(ds, ep, &mut SeededRng::new(1)).unwrap();
+        for _ in 0..2 {
+            fault::fail_dir_sync_after(0);
+            h.destroy_wek(ds, ep).unwrap_err();
+        }
+        h.destroy_wek(ds, ep).unwrap();
+        assert!(!h.wek_exists(ds, ep).unwrap());
     }
 
     #[test]

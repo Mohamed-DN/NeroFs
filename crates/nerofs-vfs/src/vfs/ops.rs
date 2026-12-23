@@ -1323,7 +1323,7 @@ where
             let now = {
                 let v = View {
                     overlay: &ov,
-                    snap: self.inner.engine.read()?,
+                    snap: self.inner.snapshot()?,
                 };
                 let crypto = self.inner.crypto.as_deref();
                 live_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?.size

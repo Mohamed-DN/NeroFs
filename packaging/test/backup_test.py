@@ -485,6 +485,25 @@ class BackupTest(unittest.TestCase):
 
     # ---- S2: a drill that saw only a part --------------------------------------------------------
 
+    def test_a_dataset_with_other_settings_does_not_cost_the_others_their_backup(self):
+        self.write_config("main", "extra", extra='mode = "object"\nkey_holder = "disk"\nencryption = true\n')
+        result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
+        self.refused(result, 'dataset "extra" uses encryption, key_holder, mode')
+        backup = next((self.work / "backups").iterdir())
+        manifest = json.loads((backup / "manifest.json").read_text())
+        self.assertEqual((list(manifest["datasets"]), manifest["left_out"]), (["main"], ["extra"]))
+        self.refused(self.drill(backup), "it does not hold extra")
+        self.assertTrue((backup / "drill-passed.json").exists())
+        settings = self.config.read_text()
+        self.write_config("main", base="restored")
+        self.config.write_text(self.config.read_text() + settings[settings.rindex("[[dataset]]"):])
+        self.refused(self.tool("restore", "--from", backup, "--config", self.config, "--owner", "nobody"), "extra")
+        self.nothing_restored()
+        result = self.tool(
+            "restore", "--from", backup, "--config", self.config, "--owner", "nobody", "--dataset", "main"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_the_drill_fails_on_a_subset(self):
         self.make_dataset("extra")
         self.write_config("main", "extra")

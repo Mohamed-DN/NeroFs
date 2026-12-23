@@ -157,6 +157,22 @@ struct CatalogState {
     chunks: BTreeMap<ChunkAddress, RemoteChunkEntry>,
 }
 
+impl CatalogState {
+    fn rebuild_chunks(&mut self) {
+        self.chunks.clear();
+        for (&pack_id, pack) in &self.packs {
+            for &(addr, offset, length) in &pack.chunks {
+                let entry = RemoteChunkEntry {
+                    pack_id,
+                    offset,
+                    length,
+                };
+                self.chunks.insert(addr, entry);
+            }
+        }
+    }
+}
+
 /// In-memory catalog of verified remote `NFRO` packs loaded from metadata prefix `O`.
 #[derive(Debug, Default)]
 pub struct RemoteCatalog {
@@ -204,9 +220,11 @@ impl RemoteCatalog {
 
     fn insert_inner(s: &mut CatalogState, pack: DrainedPack) {
         let pid = pack.pack_id;
-        if s.packs.contains_key(&pid) {
-            // The places of the old content are wrong now.
-            s.chunks.retain(|_, c| c.pack_id != pid);
+        if let Some(old) = s.packs.get_mut(&pid) {
+            // The places of the old content are wrong now, and another pack may have its chunks.
+            *old = pack;
+            s.rebuild_chunks();
+            return;
         }
         for &(addr, offset, length) in &pack.chunks {
             // The newest pack serves a chunk, in whatever order the packs come: an older one may be
@@ -382,20 +400,7 @@ impl RemoteCatalog {
         for p in added {
             s.packs.insert(p.pack_id, p);
         }
-        let mut rebuilt = BTreeMap::new();
-        for (&pid, pack) in &s.packs {
-            for &(addr, offset, length) in &pack.chunks {
-                rebuilt.insert(
-                    addr,
-                    RemoteChunkEntry {
-                        pack_id: pid,
-                        offset,
-                        length,
-                    },
-                );
-            }
-        }
-        s.chunks = rebuilt;
+        s.rebuild_chunks();
         Ok(())
     }
 
