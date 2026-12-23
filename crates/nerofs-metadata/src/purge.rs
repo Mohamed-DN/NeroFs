@@ -21,10 +21,13 @@
 use std::collections::BTreeSet;
 use std::ops::Bound;
 
-use nerofs_core::Result;
 use nerofs_core::id::InodeId;
+use nerofs_core::{Error, ErrorKind, Result};
 
-use crate::cow::{SnapshotEpoch, SnapshotSet, StepLimit, for_each_preserved, preserved_range};
+use crate::cow::{
+    SnapshotEpoch, SnapshotSet, StepLimit, for_each_preserved, for_each_preserved_or_damaged,
+    preserved_range,
+};
 use crate::engine::{ReadTxn, WriteTxn};
 use crate::schema::{PREFIX_INODE, PREFIX_MANIFEST, corrupt, inode_key};
 use crate::snapshot::{
@@ -35,6 +38,11 @@ use crate::snapshot::{
 /// Rows fetched at once. Manifests may take 16 MiB each.
 const PAGE_ROWS: usize = 256;
 const MANIFEST_PAGE_ROWS: usize = 4;
+/// Keys of a root directory handled together; each is looked up in every snapshot.
+const ROOT_KEYS: usize = 16;
+/// Rows and ranges a step may look at for each row that it may delete. Looking is cheaper, but the
+/// writers wait for it all the same.
+const LOOKS_PER_ROW: usize = 8;
 
 const fn page_rows(prefix: u8) -> usize {
     if prefix == PREFIX_MANIFEST {
@@ -102,16 +110,26 @@ fn for_each_live<R: ReadTxn>(
     }
 }
 
-/// Calls `f` with every inode row there is: live, and preserved in any epoch.
+/// Calls `f` with every inode row there is: live, and preserved in any epoch. A damaged preserved row
+/// comes as its error.
 fn for_each_inode_row<R: ReadTxn>(
     r: &R,
-    mut f: impl FnMut(u64, &[u8]) -> Result<()>,
+    mut f: impl FnMut(u64, Result<&[u8]>) -> Result<()>,
 ) -> Result<()> {
-    for_each_preserved(r, PREFIX_INODE, |_, key, value| match value {
+    for_each_preserved_or_damaged(r, PREFIX_INODE, |_, key, value| match value.transpose() {
         Some(value) => f(inode_of(key)?, value),
         None => Ok(()),
     })?;
-    for_each_live(r, PREFIX_INODE, f)
+    for_each_live(r, PREFIX_INODE, |ino, value| f(ino, Ok(value)))
+}
+
+/// `None` for a damaged row, which says nothing about its domain.
+fn unless_damaged<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == ErrorKind::Corrupt => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Inodes that have rows, live or preserved, but no inode row anywhere. No view shows such rows, so
@@ -127,7 +145,7 @@ fn for_each_inode_row<R: ReadTxn>(
 ///
 /// # Errors
 ///
-/// Engine errors, [`nerofs_core::ErrorKind::Corrupt`] for a malformed row.
+/// Engine errors, [`ErrorKind::Corrupt`] for a malformed row.
 pub fn stray_inodes<R: ReadTxn>(r: &R) -> Result<BTreeSet<u64>> {
     let mut known = BTreeSet::new();
     for_each_inode_row(r, |ino, _| {
@@ -156,22 +174,18 @@ pub fn stray_inodes<R: ReadTxn>(r: &R) -> Result<BTreeSet<u64>> {
 /// Where a purge is. It lives in memory only; after a failure or a crash a new one starts over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Stage {
-    /// Rows of the files in epoch `epochs[at]`, under prefix number `prefix`, after this key.
-    Preserved {
+    /// Rows of the files, from inode `from` on, under prefix number `prefix`. `at` numbers the epochs,
+    /// and the live rows come after them.
+    Files {
         at: usize,
         prefix: usize,
-        after: Option<Vec<u8>>,
+        from: u64,
     },
-    /// Live rows of the files under prefix number `prefix`, after this inode.
-    Live {
-        prefix: usize,
-        after: Option<u64>,
-    },
-    /// The root directories: `roots[at]`, prefix number `prefix`, and the keys that are left there.
+    /// The root directories: `roots[at]`, its keys under prefix number `prefix` after key `after`.
     Root {
         at: usize,
         prefix: usize,
-        keys: Option<Vec<Vec<u8>>>,
+        after: Option<Vec<u8>>,
     },
     Done,
 }
@@ -181,6 +195,7 @@ enum Stage {
 pub struct Purge {
     files: BTreeSet<u64>,
     roots: Vec<u64>,
+    unreadable: BTreeSet<u64>,
     /// The epochs at the start. A newer one never gets rows of a file that is purged.
     epochs: Vec<u64>,
     stage: Stage,
@@ -190,11 +205,18 @@ pub struct Purge {
 struct Budget {
     rows: usize,
     bytes: usize,
+    looks: usize,
 }
 
 impl Budget {
     const fn spent(&self) -> bool {
-        self.rows == 0 || self.bytes == 0
+        self.rows == 0 || self.bytes == 0 || self.looks == 0
+    }
+
+    /// Something was read and stays.
+    const fn look(&mut self, bytes: usize) {
+        self.looks = self.looks.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(bytes);
     }
 
     const fn take(&mut self, bytes: usize) {
@@ -209,9 +231,13 @@ impl Purge {
     /// `with_strays` removes [`stray_inodes`] too, whatever their domain was; their rule for the
     /// caller holds also when a snapshot is being deleted.
     ///
+    /// A damaged inode row does not stop the purge of the others: `is_erased` answers
+    /// [`ErrorKind::Corrupt`] for it. One readable row of a file tells the domain of all its rows. A file
+    /// without one stays, see [`Self::unreadable`].
+    ///
     /// # Errors
     ///
-    /// Engine errors and those of `is_erased`; [`nerofs_core::ErrorKind::Corrupt`] for a malformed row
+    /// Engine errors and other errors of `is_erased`; [`ErrorKind::Corrupt`] for a malformed key
     /// and for a file that is in an erased domain in one place and outside in another. Nothing is
     /// deleted then.
     pub fn find<R: ReadTxn>(
@@ -222,36 +248,46 @@ impl Purge {
         mut is_erased: impl FnMut(u64, &[u8]) -> Result<bool>,
     ) -> Result<Self> {
         let mut erased = BTreeSet::new();
+        let mut kept = BTreeSet::new();
+        let mut unreadable = BTreeSet::new();
         for_each_inode_row(r, |ino, raw| {
-            if is_erased(ino, raw)? {
-                erased.insert(ino);
-            }
+            match unless_damaged(raw.and_then(|raw| is_erased(ino, raw)))? {
+                Some(true) => erased.insert(ino),
+                Some(false) => kept.insert(ino),
+                None => unreadable.insert(ino),
+            };
             Ok(())
         })?;
-        let (roots, mut files): (BTreeSet<u64>, BTreeSet<u64>) =
+        let (roots_found, mut files): (BTreeSet<u64>, BTreeSet<u64>) =
             erased.into_iter().partition(|ino| roots.contains(ino));
-        if !files.is_empty() {
-            for_each_inode_row(r, |ino, raw| {
-                if files.contains(&ino) && !is_erased(ino, raw)? {
-                    return Err(corrupt("a file belongs to two erase domains"));
-                }
-                Ok(())
-            })?;
+        if !files.is_disjoint(&kept) {
+            return Err(corrupt("a file belongs to two erase domains"));
         }
+        // Each view of a root directory speaks for itself.
+        unreadable
+            .retain(|ino| roots.contains(ino) || !(files.contains(ino) || kept.contains(ino)));
         let deleting = |e: &SnapshotEpoch| e.state == SnapshotState::Deleting;
         if with_strays || set.epochs().iter().any(deleting) {
             files.extend(stray_inodes(r)?);
         }
         Ok(Self {
             files,
-            roots: roots.into_iter().collect(),
+            roots: roots_found.into_iter().collect(),
+            unreadable,
             epochs: set.epochs().iter().map(|e| e.id).collect(),
-            stage: Stage::Preserved {
+            stage: Stage::Files {
                 at: 0,
                 prefix: 0,
-                after: None,
+                from: 0,
             },
         })
+    }
+
+    /// The inodes whose inode rows are all damaged, and root directories with a damaged one. They may
+    /// belong to an erased domain, so while there are any the purge is not complete.
+    #[must_use]
+    pub const fn unreadable(&self) -> &BTreeSet<u64> {
+        &self.unreadable
     }
 
     /// Whether there is nothing to purge.
@@ -265,13 +301,13 @@ impl Purge {
         self.files.iter().filter_map(|ino| InodeId::new(*ino))
     }
 
-    /// Deletes rows, up to `limit`, and returns whether everything is gone. All manifest rows of one
+    /// Deletes rows, up to `limit` and without looking at many more, and returns whether everything is gone. All manifest rows of one
     /// file go in one step. `set` must be the snapshots stored in `w`. Call it again only after `w` was
     /// committed; after a failure start over with [`Self::find`].
     ///
     /// # Errors
     ///
-    /// Engine errors and those of `is_erased`; [`nerofs_core::ErrorKind::Corrupt`] for a malformed row.
+    /// Engine errors and those of `is_erased`; [`ErrorKind::Corrupt`] for a malformed row.
     pub fn step<W: WriteTxn>(
         &mut self,
         w: &mut W,
@@ -279,99 +315,60 @@ impl Purge {
         limit: StepLimit,
         mut is_erased: impl FnMut(u64, &[u8]) -> Result<bool>,
     ) -> Result<bool> {
+        let rows = limit.rows.max(1);
         let mut budget = Budget {
-            rows: limit.rows.max(1),
+            rows,
             bytes: limit.bytes.max(1),
+            looks: rows.saturating_mul(LOOKS_PER_ROW),
         };
         let prefixes: Vec<u8> = inode_row_last().collect();
         while !budget.spent() {
             self.stage = match std::mem::replace(&mut self.stage, Stage::Done) {
-                Stage::Preserved { at, prefix, after } => match self.epochs.get(at) {
-                    Some(_) if self.files.is_empty() => Stage::Root {
+                Stage::Files { at, .. } if self.files.is_empty() || at > self.epochs.len() => {
+                    Stage::Root {
                         at: 0,
-                        prefix: 0,
-                        keys: None,
-                    },
-                    None => Stage::Live {
                         prefix: 0,
                         after: None,
-                    },
-                    Some(epoch) => match prefixes.get(prefix) {
-                        None => Stage::Preserved {
-                            at: at + 1,
-                            prefix: 0,
-                            after: None,
-                        },
-                        Some(p) => {
-                            match purge_preserved(w, &self.files, *epoch, *p, after, &mut budget)? {
-                                Some(last) => Stage::Preserved {
-                                    at,
-                                    prefix,
-                                    after: Some(last),
-                                },
-                                None => Stage::Preserved {
-                                    at,
-                                    prefix: prefix + 1,
-                                    after: None,
-                                },
-                            }
-                        }
-                    },
-                },
-                Stage::Live { prefix, after } => match prefixes.get(prefix) {
-                    None => Stage::Root {
-                        at: 0,
+                    }
+                }
+                Stage::Files { at, prefix, from } => match prefixes.get(prefix) {
+                    None => Stage::Files {
+                        at: at + 1,
                         prefix: 0,
-                        keys: None,
+                        from: 0,
                     },
                     Some(p) => {
-                        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-                        match self.files.range((from, Bound::Unbounded)).next() {
-                            Some(ino) => {
-                                let done = delete_rows(w, *p, *ino, &mut budget)?;
-                                let after = if done { Some(*ino) } else { after };
-                                Stage::Live { prefix, after }
-                            }
-                            None => Stage::Live {
+                        let epoch = self.epochs.get(at).copied();
+                        match delete_files(w, &self.files, epoch, *p, from, &mut budget)? {
+                            Some(from) => Stage::Files { at, prefix, from },
+                            None => Stage::Files {
+                                at,
                                 prefix: prefix + 1,
-                                after: None,
+                                from: 0,
                             },
                         }
                     }
                 },
-                Stage::Root { at, prefix, keys } => {
+                Stage::Root { at, prefix, after } => {
                     match (self.roots.get(at), prefixes.get(prefix)) {
                         (None, _) => return Ok(true),
                         (Some(_), None) => Stage::Root {
                             at: at + 1,
                             prefix: 0,
-                            keys: None,
+                            after: None,
                         },
                         (Some(ino), Some(p)) => {
-                            let mut keys = match keys {
-                                Some(keys) => keys,
-                                None => keys_of(w, set, *p, *ino)?,
-                            };
                             let views = Views::of(set, *ino);
+                            let keys = views.keys(w, *p, after.as_deref(), &mut budget)?;
+                            let last = keys.last().cloned();
                             let erased = views.erased(w, &mut is_erased)?;
-                            while let Some(key) = keys.pop() {
-                                views.purge_key(w, &key, &erased, &mut budget)?;
-                                if budget.spent() {
-                                    break;
-                                }
+                            for key in &keys {
+                                views.purge_key(w, key, &erased, &mut budget)?;
                             }
-                            if keys.is_empty() {
-                                Stage::Root {
-                                    at,
-                                    prefix: prefix + 1,
-                                    keys: None,
-                                }
-                            } else {
-                                Stage::Root {
-                                    at,
-                                    prefix,
-                                    keys: Some(keys),
-                                }
+                            Stage::Root {
+                                at,
+                                prefix: prefix + usize::from(last.is_none()),
+                                after: last,
                             }
                         }
                     }
@@ -383,84 +380,69 @@ impl Purge {
     }
 }
 
-/// Deletes the rows of `files` under `prefix` in `epoch`, from after key `after` on. Returns where to
-/// go on, `None` at the end.
-fn purge_preserved<W: WriteTxn>(
+/// Deletes the rows of `files` under `prefix` in `epoch`, or the live ones without it, from inode
+/// `from` on. Returns the inode to go on with, `None` at the end.
+///
+/// It goes through the files or through the rows, whichever is shorter: after a page of rows it jumps
+/// to the next file.
+fn delete_files<W: WriteTxn>(
     w: &mut W,
     files: &BTreeSet<u64>,
-    epoch: u64,
+    epoch: Option<u64>,
     prefix: u8,
-    after: Option<Vec<u8>>,
+    mut from: u64,
     budget: &mut Budget,
-) -> Result<Option<Vec<u8>>> {
-    let (start, end) = preserved_range(epoch, prefix);
-    let mut from = after.map_or(start, Bound::Excluded);
-    let mut last_file = None;
-    let mut last_key = None;
-    loop {
-        let rows = w.range(as_slice(&from), as_slice(&end), page_rows(prefix))?;
+) -> Result<Option<u64>> {
+    let (_, end) = match epoch {
+        Some(id) => preserved_range(id, prefix),
+        None => (Bound::Unbounded, Bound::Excluded(vec![prefix + 1])),
+    };
+    // The pieces of a manifest go together.
+    let mut started = None;
+    let must_stop = |budget: &Budget, started: Option<u64>, ino: u64| {
+        budget.spent() && (prefix != PREFIX_MANIFEST || started != Some(ino))
+    };
+    while let Some(file) = files.range(from..).next().copied() {
+        if must_stop(budget, started, file) {
+            return Ok(Some(file));
+        }
+        let (start, _) = match epoch {
+            Some(id) => preserved_rows_of(id, prefix, file),
+            None => rows_of(prefix, file),
+        };
+        let rows = w.range(as_slice(&start), as_slice(&end), page_rows(prefix))?;
+        budget.look(0);
         if rows.is_empty() {
             return Ok(None);
         }
-        for (key, raw) in rows {
-            let ino = inode_of(parse_preserved_key(&key)?.1)?;
-            // Between two files only: the pieces of a manifest go together.
-            if budget.spent() && (prefix != PREFIX_MANIFEST || last_file != Some(ino)) {
-                return Ok(last_key);
+        let page = rows.len();
+        for (at, (key, raw)) in rows.into_iter().enumerate() {
+            let ino = inode_of(match epoch {
+                Some(_) => parse_preserved_key(&key)?.1,
+                None => &key,
+            })?;
+            // The first row was paid for with the range.
+            if at > 0 && must_stop(budget, started, ino) {
+                return Ok(Some(ino));
             }
             if files.contains(&ino) {
                 w.delete(&key)?;
                 budget.take(raw.len());
+                started = Some(ino);
+                from = ino;
+            } else {
+                budget.look(raw.len());
+                let Some(next) = ino.checked_add(1) else {
+                    return Ok(None);
+                };
+                from = next;
             }
-            last_file = Some(ino);
-            last_key = Some(key.clone());
-            from = Bound::Excluded(key);
+        }
+        if page < page_rows(prefix) {
+            return Ok(None);
         }
     }
-}
-
-/// Deletes the live rows of `ino` under `prefix`. `false` if some are left.
-fn delete_rows<W: WriteTxn>(w: &mut W, prefix: u8, ino: u64, budget: &mut Budget) -> Result<bool> {
-    let (start, end) = rows_of(prefix, ino);
-    loop {
-        let rows = w.range(as_slice(&start), as_slice(&end), page_rows(prefix))?;
-        if rows.is_empty() {
-            return Ok(true);
-        }
-        for (key, value) in rows {
-            if budget.spent() && prefix != PREFIX_MANIFEST {
-                return Ok(false);
-            }
-            w.delete(&key)?;
-            budget.take(value.len());
-        }
-    }
-}
-
-/// Every key of `ino` under `prefix`, live or in any epoch.
-fn keys_of<R: ReadTxn>(r: &R, set: &SnapshotSet, prefix: u8, ino: u64) -> Result<Vec<Vec<u8>>> {
-    let mut keys = BTreeSet::new();
-    let ranges = set
-        .epochs()
-        .iter()
-        .map(|e| (true, preserved_rows_of(e.id, prefix, ino)));
-    for (preserved, (mut from, end)) in ranges.chain([(false, rows_of(prefix, ino))]) {
-        loop {
-            let rows = r.range(as_slice(&from), as_slice(&end), page_rows(prefix))?;
-            for (key, _) in &rows {
-                keys.insert(if preserved {
-                    parse_preserved_key(key)?.1.to_vec()
-                } else {
-                    key.clone()
-                });
-            }
-            let Some((last, _)) = rows.into_iter().next_back() else {
-                break;
-            };
-            from = Bound::Excluded(last);
-        }
-    }
-    Ok(keys.into_iter().collect())
+    Ok(None)
 }
 
 /// What each snapshot and the live dataset show of one inode.
@@ -477,6 +459,40 @@ impl Views {
             ino,
             epochs: epochs.copied().collect(),
         }
+    }
+
+    /// The next keys of the inode under `prefix` after `after`, live or in any epoch, in ascending
+    /// order. Empty at the end.
+    fn keys<R: ReadTxn>(
+        &self,
+        r: &R,
+        prefix: u8,
+        after: Option<&[u8]>,
+        budget: &mut Budget,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut keys = BTreeSet::new();
+        let epochs = self.epochs.iter().map(|e| Some(e.id));
+        for epoch in epochs.chain([None]) {
+            let (start, end) = match epoch {
+                Some(id) => preserved_rows_of(id, prefix, self.ino),
+                None => rows_of(prefix, self.ino),
+            };
+            let start = match (after, epoch) {
+                (None, _) => start,
+                (Some(key), Some(id)) => Bound::Excluded(preserved_key(id, key)),
+                (Some(key), None) => Bound::Excluded(key.to_vec()),
+            };
+            budget.look(0);
+            for (key, value) in r.range(as_slice(&start), as_slice(&end), ROOT_KEYS)? {
+                budget.look(value.len());
+                keys.insert(match epoch {
+                    Some(_) => parse_preserved_key(&key)?.1.to_vec(),
+                    None => key,
+                });
+            }
+        }
+        // A key beyond these may have others before it that did not fit in one of the pages.
+        Ok(keys.into_iter().take(ROOT_KEYS).collect())
     }
 
     /// The preserved rows of `key`, one place per epoch, and its live value.
@@ -501,22 +517,27 @@ impl Views {
     }
 
     /// For each epoch, and last for the live dataset: whether the inode is in an erased domain there.
+    /// Not where its row is damaged: such a view keeps what it has.
     fn erased<R: ReadTxn>(
         &self,
         r: &R,
         is_erased: &mut impl FnMut(u64, &[u8]) -> Result<bool>,
     ) -> Result<Vec<bool>> {
         let ino = InodeId::new(self.ino).ok_or_else(|| corrupt("inode id 0"))?;
-        let (rows, live) = self.rows(r, &inode_key(ino))?;
-        let mut check = |value: &Option<Vec<u8>>| match value {
-            Some(raw) => is_erased(self.ino, raw),
-            None => Ok(false),
+        let key = inode_key(ino);
+        let mut check = |value: Result<Option<&[u8]>>| {
+            let erased = match value {
+                Ok(Some(raw)) => is_erased(self.ino, raw),
+                Ok(None) => Ok(false),
+                Err(e) => Err(e),
+            };
+            Ok::<_, Error>(unless_damaged(erased)?.unwrap_or(false))
         };
-        let mut seen = check(&live)?;
+        let mut seen = check(Ok(r.get(&key)?.as_deref()))?;
         let mut erased = vec![seen];
-        for row in rows.iter().rev() {
-            if let Some(value) = row {
-                seen = check(value)?;
+        for e in self.epochs.iter().rev() {
+            if let Some(raw) = r.get(&preserved_key(e.id, &key))? {
+                seen = check(decode_preserved(&raw))?;
             }
             erased.push(seen);
         }
@@ -532,6 +553,9 @@ impl Views {
         erased: &[bool],
         budget: &mut Budget,
     ) -> Result<()> {
+        for _ in &self.epochs {
+            budget.look(0);
+        }
         let (rows, live) = self.rows(w, key)?;
         let (Some((live_erased, erased)), true) =
             (erased.split_last(), erased.len() == rows.len() + 1)

@@ -19,7 +19,8 @@ have no erase claim (ADR-0014 D1).
 
 This table is about what the keys protect in copies that nobody can reach any more. In the dataset itself the
 purge also removes the rows of an erased domain, live and in every snapshot, and garbage collection then removes
-its chunks. The rows marked `T`, `L` and `S` stay.
+its chunks. The rows `T`, `L` and `S` stay, and so does the entry of the
+erased directory itself in snapshots of its parent (ADR-0014 D9 row 13).
 
 ## Metadata key prefixes
 

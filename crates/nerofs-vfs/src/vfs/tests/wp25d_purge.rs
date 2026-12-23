@@ -5,7 +5,8 @@
 //! WP-2.5d tests: the purge of erased domains, live and in snapshots, and what has to work after it
 //! (brief §5.3, §5.4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nerofs_core::ErrorKind;
@@ -19,8 +20,8 @@ use nerofs_metadata::erase::EraseState;
 use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::schema::{DomainState, InodeRecord, SemanticProfile, inode_key, snapshot_key};
 use nerofs_metadata::snapshot::{
-    HoldMode, PREFIX_PRESERVED, SnapshotRecord, decode_preserved, parse_preserved_key,
-    protected_inode,
+    HoldMode, PREFIX_PRESERVED, SnapshotDomainRoot, SnapshotRecord, decode_preserved,
+    parse_preserved_key, protected_inode, snapshot_domain_key,
 };
 use nerofs_storage::object::gc::GcPolicy;
 
@@ -30,7 +31,8 @@ use super::wp25d::pack_keys;
 use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file, root};
 use super::wp25d_erase::{busy_history, open_handle, seal, state_of};
 use crate::vfs::overlay::{open_value, seal_value};
-use crate::vfs::{EraseGap, EraseOptions, RestoreOptions, SnapshotState};
+use crate::vfs::purge::NoCleanup;
+use crate::vfs::{ApplierMode, EraseGap, EraseOptions, RestoreOptions, SnapshotState, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 
@@ -350,7 +352,17 @@ fn a_failed_purge_is_not_recorded() {
     seal(&v, domain);
     v.checkpoint().unwrap();
 
-    // The purge reads every inode row, and this one is damaged.
+    // An earlier call removed the rows of one file and failed before the data store could forget it.
+    let mut w = s.s.engine.write().unwrap();
+    for (_, key) in inode_rows(&s.s.engine).into_keys() {
+        if ino_of(&key) == first {
+            w.delete(&key).unwrap();
+        }
+    }
+    w.commit(Commit::Checkpoint).unwrap();
+    v.inner.lock_applier().unwrap().purged_files.insert(first);
+
+    // The only inode row of this file is damaged, so it may belong to the domain.
     let key = inode_key(kept);
     let good = s.s.engine.read().unwrap().get(&key).unwrap().unwrap();
     let mut bad = good.clone();
@@ -364,6 +376,8 @@ fn a_failed_purge_is_not_recorded() {
     let progress = v.advance_erases().unwrap();
     assert_eq!(progress.failed.len(), 1);
     assert_eq!(progress.failed[0].kind, ErrorKind::Corrupt);
+    let named = format!("inode {kept}");
+    assert!(progress.failed[0].message.contains(&named), "{progress:?}");
     assert!(progress.next_at_ns.is_some());
     let job = v.list_erases().unwrap().remove(0);
     assert_eq!((job.state, job.purged_at_ns), (EraseState::Destroyed, 0));
@@ -371,16 +385,11 @@ fn a_failed_purge_is_not_recorded() {
     let gaps = v.erase_receipt(job.id).unwrap().gaps;
     assert_eq!(gaps, [EraseGap::NotPurged]);
 
-    // The rows of one file went before the failure.
-    let mut w = s.s.engine.write().unwrap();
-    for (_, key) in inode_rows(&s.s.engine).into_keys() {
-        if ino_of(&key) == first {
-            w.delete(&key).unwrap();
-        }
-    }
-    w.put(&key, &good).unwrap();
-    w.commit(Commit::Checkpoint).unwrap();
-    v.inner.lock_applier().unwrap().purged_files.insert(first);
+    // Everything else went.
+    let left = inode_rows(&s.s.engine).into_keys();
+    let left: BTreeSet<InodeId> = left.map(|(_, key)| ino_of(&key)).collect();
+    assert_eq!(left, BTreeSet::from([ROOT, kept]));
+    put(&good);
     let progress = v.advance_erases().unwrap();
     assert_eq!(progress.failed, []);
     assert_eq!(state_of(&v, domain), DomainState::Purged);
@@ -702,14 +711,14 @@ fn a_purge_keeps_the_cleanup_of_snapshots_away() {
     let durable = Durability::LocalDurable;
     v.write(&root(), f, 0, b"two", durable).unwrap();
     v.checkpoint().unwrap();
-    v.inner.lock_applier().unwrap().purging = true;
+    let purging = NoCleanup::new(&v.inner).unwrap();
     v.delete_snapshot(snap).unwrap();
     let before = inode_rows(&s.s.engine);
     assert!(before.keys().any(|(epoch, _)| *epoch == snap));
     v.finish_snapshot_cleanup().unwrap();
     crate::vfs::applier::run_steps(&v.inner, true).unwrap();
     assert_eq!(inode_rows(&s.s.engine), before);
-    v.inner.lock_applier().unwrap().purging = false;
+    drop(purging);
     v.finish_snapshot_cleanup().unwrap();
     assert!(
         inode_rows(&s.s.engine)
@@ -748,4 +757,196 @@ fn a_purge_finds_rows_without_an_inode() {
     assert_ne!(progress.moved[0].purged_at_ns, 0);
     assert_nothing_left(&s, &v, &[domain]);
     v.close().unwrap();
+}
+
+/// An erase does not take the way to repair damage. A damaged inode row whose file has a good one in a
+/// snapshot stops nothing. One without stops the purge from being recorded, but no restore.
+#[test]
+fn a_damaged_row_blocks_no_restore() {
+    for in_snapshot in [true, false] {
+        let mut s = Setup::new(0x25D_05B0);
+        s.window = Duration::ZERO;
+        let v = s.open();
+        let dir = mkdir(&v, ROOT, b"d");
+        let domain = v.set_directory_domain(&admin(), dir).unwrap();
+        put_file(&v, dir, b"f", b"secret");
+        let old = put_file(&v, ROOT, b"old", b"good");
+        let snap = v.create_snapshot("good").unwrap().snapshot_id;
+        let new = put_file(&v, ROOT, b"new", b"new");
+        let durable = Durability::LocalDurable;
+        v.write(&root(), old, 0, b"late", durable).unwrap();
+        v.checkpoint().unwrap();
+        let key = inode_key(if in_snapshot { old } else { new });
+        let mut bad = s.s.engine.read().unwrap().get(&key).unwrap().unwrap();
+        *bad.last_mut().unwrap() ^= 1;
+        let mut w = s.s.engine.write().unwrap();
+        w.put(&key, &bad).unwrap();
+        w.commit(Commit::Checkpoint).unwrap();
+
+        seal(&v, domain);
+        let progress = v.advance_erases().unwrap();
+        assert_eq!(progress.failed.is_empty(), in_snapshot, "{progress:?}");
+        let options = RestoreOptions {
+            safety_snapshot: false,
+            ..RestoreOptions::default()
+        };
+        let report = v.restore_snapshot(snap, options).unwrap();
+        assert_eq!(report.erased, [dir]);
+        let v = s.open();
+        assert_eq!(names(&v, ROOT), [b"old"]);
+        assert_eq!(v.read(&root(), old, 0, 9).unwrap(), b"good");
+        assert_eq!(v.advance_erases().unwrap().failed, []);
+        assert_eq!(state_of(&v, domain), DomainState::Purged);
+        assert_nothing_left(&s, &v, &[domain]);
+        v.close().unwrap();
+    }
+}
+
+/// The stored root of an erased domain stands for its rows, but not for more: neither it nor the root over
+/// all domains can be changed without notice.
+#[test]
+fn a_changed_root_is_noticed_after_an_erase() {
+    let mut s = Setup::new(0x25D_05C0);
+    s.window = Duration::ZERO;
+    let v = s.open();
+    let dir = mkdir(&v, ROOT, b"d");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    put_file(&v, dir, b"f", b"secret");
+    let snap = v.create_snapshot("s").unwrap().snapshot_id;
+    v.seal_snapshot(snap).unwrap();
+    seal(&v, domain);
+    v.advance_erases().unwrap();
+    v.checkpoint().unwrap();
+    let matches = || v.verify_snapshot(snap, false).unwrap().root_matches;
+    assert_eq!(matches(), Some(true));
+    let crypto = s.keys.crypto();
+    let get = |key: &[u8]| {
+        let raw = s.s.engine.read().unwrap().get(key).unwrap().unwrap();
+        open_value(Some(&crypto), key, raw).unwrap()
+    };
+    let put = |key: &[u8], plain: &[u8]| {
+        let raw = seal_value(Some(&crypto), key, plain.to_vec()).unwrap();
+        let mut w = s.s.engine.write().unwrap();
+        w.put(key, &raw).unwrap();
+        w.commit(Commit::Checkpoint).unwrap();
+    };
+    // The erased domain, then one that is still there.
+    for id in [domain, DEFAULT] {
+        let key = snapshot_domain_key(snap, id);
+        let good = get(&key);
+        let mut changed = SnapshotDomainRoot::decode(&good).unwrap();
+        changed.inode_count += 1;
+        put(&key, &changed.encode());
+        assert_eq!(matches(), Some(false));
+        put(&key, &good);
+        assert_eq!(matches(), Some(true));
+    }
+    let key = snapshot_key(snap);
+    let good = get(&key);
+    let mut changed = SnapshotRecord::decode(&good).unwrap();
+    changed.sealed.as_mut().unwrap().root[0] ^= 1;
+    put(&key, &changed.encode().unwrap());
+    assert_eq!(matches(), Some(false));
+    put(&key, &good);
+    assert_eq!(matches(), Some(true));
+    v.close().unwrap();
+}
+
+/// Everything at once, with the applier thread: a writer, garbage collection, snapshots that come and
+/// go, and one erase after the other.
+#[test]
+fn erases_among_writers_snapshots_and_gc() {
+    for seed in 0..6 {
+        let mut s = Setup::new(0x25D_0B00 + seed);
+        s.window = Duration::ZERO;
+        let options = VfsOptions {
+            crypto: Some(s.keys.crypto()),
+            key_store: Some(s.keys.handle()),
+            applier: ApplierMode::Thread,
+            key_roll_window: Duration::ZERO,
+            checkpoint_bytes: 20_000,
+            ..super::manual_options()
+        };
+        let v = s.s.open_with(options).unwrap().0;
+        v.set_quota_accounting(true).unwrap();
+        let stop = AtomicBool::new(false);
+        let running = || !stop.load(Ordering::SeqCst);
+        let mut erased = Vec::new();
+        let kept = std::thread::scope(|t| {
+            let writer = t.spawn(|| {
+                let dir = mkdir(&v, ROOT, b"writer");
+                let mut kept = VecDeque::new();
+                for i in 0_u32.. {
+                    if !running() {
+                        break;
+                    }
+                    let body = i.to_le_bytes().repeat(800);
+                    let name = format!("w{i}");
+                    kept.push_back((put_file(&v, dir, name.as_bytes(), &body), name, body));
+                    if kept.len() > 6 && i % 3 == 0 {
+                        let (_, name, _) = kept.pop_front().unwrap();
+                        v.unlink(&root(), dir, name.as_bytes()).unwrap();
+                    }
+                }
+                kept
+            });
+            t.spawn(|| {
+                let mut taken = VecDeque::new();
+                for i in 0.. {
+                    if !running() {
+                        break;
+                    }
+                    match v.create_snapshot(&format!("s{i}")) {
+                        Ok(snap) => {
+                            v.seal_snapshot(snap.snapshot_id).unwrap();
+                            taken.push_back(snap.snapshot_id);
+                        }
+                        Err(e) => assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}"),
+                    }
+                    if taken.len() > 3 {
+                        let id = taken.remove(i % 3).unwrap();
+                        let report = v.verify_snapshot(id, true).unwrap();
+                        assert!(report.is_clean(), "{report:?}");
+                        v.delete_snapshot(id).unwrap();
+                    }
+                }
+            });
+            t.spawn(|| {
+                while running() {
+                    v.run_gc(&gc_everything()).unwrap();
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            });
+            for n in 0..6_u8 {
+                let dir = mkdir(&v, ROOT, &[b'e', b'0' + n]);
+                let domain = v.set_directory_domain(&admin(), dir).unwrap();
+                for k in 0..12 {
+                    put_file(&v, dir, &[b'f', b'a' + k], &[n; 9000]);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+                for k in 0..6 {
+                    v.unlink(&root(), dir, &[b'f', b'a' + k]).unwrap();
+                }
+                erased.extend(seal(&v, domain).domains);
+                assert_eq!(v.advance_erases().unwrap().failed, []);
+            }
+            stop.store(true, Ordering::SeqCst);
+            writer.join().unwrap()
+        });
+        v.checkpoint().unwrap();
+        for (ino, _, body) in &kept {
+            assert_eq!(v.read(&root(), *ino, 0, 10_000).unwrap(), *body);
+        }
+        for snap in v.list_snapshots().unwrap() {
+            if snap.state == SnapshotState::Live {
+                let report = v.verify_snapshot(snap.snapshot_id, true).unwrap();
+                assert!(report.is_clean(), "{report:?}");
+            }
+        }
+        assert_eq!(v.verify_quotas().unwrap(), []);
+        v.finish_snapshot_cleanup().unwrap();
+        assert_nothing_left(&s, &v, &erased);
+        v.close().unwrap();
+        s.open().close().unwrap();
+    }
 }

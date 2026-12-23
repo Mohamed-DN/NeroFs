@@ -80,6 +80,8 @@ const RESIDUALS_2: &str = concat!(
 number and a checksum of what was in it. Until the remains are removed also all of point 1 and 3.
 14. Recycle bins and other folders outside the erased directory: whatever was moved or copied there, in \
 full. Empty the recycle bin, or erase it too.
+15. This dataset: the encrypted chunks, until a garbage collection after the removal of the remains deletes them. \
+A receipt does not say whether that has happened.
 "
 );
 

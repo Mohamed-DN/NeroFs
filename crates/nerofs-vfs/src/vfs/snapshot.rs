@@ -38,7 +38,7 @@ use super::admit::METADATA_PAGES;
 use super::ext::resolve_xattr_target;
 use super::ops::{check_data_file, corrupt, stale};
 use super::overlay::{
-    as_ref, get_acl, get_domains, get_erase_jobs, get_inode_row, is_erased, live_inode, open_value,
+    as_ref, get_acl, get_domains, get_inode_row, is_erased, live_inode, open_value,
 };
 use super::read::Reader;
 use super::{ApplierState, Attr, DirPage, FailureCause, Inner, Vfs, perm};
@@ -115,49 +115,17 @@ pub(super) fn live_snapshot<R: ReadTxn>(
     }
 }
 
-/// The domains that are sealed or erased, by the domain table.
-fn sealed_in_table<R: ReadTxn>(
-    r: &R,
-    crypto: Option<&DatasetCrypto>,
-) -> Result<Vec<(DomainId, DomainState)>> {
-    let table = get_domains(r, crypto)?.into_iter();
-    let states = table.map(|(domain, row)| (domain, row.state));
-    Ok(states.filter(|(_, state)| state.is_sealed()).collect())
-}
-
 /// Refuses a new snapshot between the seal of a domain and the deletion of its keys, when it is neither
 /// there nor gone.
 fn require_no_sealed_domain<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<()> {
-    let sealed = sealed_in_table(r, crypto)?;
-    if sealed
-        .iter()
-        .any(|(_, state)| *state == DomainState::Sealed)
-    {
+    let mut table = get_domains(r, crypto)?.into_iter();
+    if table.any(|(_, row)| row.state == DomainState::Sealed) {
         return Err(Error::new(
             ErrorKind::Unsupported,
             "no snapshot can be taken while a domain is being erased",
         ));
     }
     Ok(())
-}
-
-/// Refuses a restore while rows of an erased domain are left: it would put them back.
-pub(super) fn require_purged_domains<R: ReadTxn>(
-    r: &R,
-    crypto: Option<&DatasetCrypto>,
-) -> Result<()> {
-    let jobs = get_erase_jobs(r, crypto)?;
-    let purged = |domain: &DomainId| {
-        let mut jobs = jobs.iter().filter(|job| job.purged_at_ns != 0);
-        jobs.any(|job| job.domains.contains(domain))
-    };
-    if sealed_in_table(r, crypto)?.iter().all(|(d, _)| purged(d)) {
-        return Ok(());
-    }
-    Err(Error::new(
-        ErrorKind::Unsupported,
-        "no snapshot can be restored until the running erase has removed its data",
-    ))
 }
 
 /// Refuses while a snapshot has a hold: an erase would take content out of it (`WP-2.5d` §5.3). Lifting

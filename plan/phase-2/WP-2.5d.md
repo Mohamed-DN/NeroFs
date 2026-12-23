@@ -259,10 +259,14 @@ holder that cannot confirm. For a dataset erase it replaces the *Purge* step.
 - **Order**, so that an interrupted purge can find the rest: oldest snapshot epoch first, live rows last (an older
   view falls through to newer rows), and within each epoch the `I` row of an inode after all rows that depend on it.
   Purge and snapshot cleanup exclude each other, because cleanup moves `H` rows between epochs.
-- Replay (§5.5) can leave `D`, `R`, `C`, `X`, `A` and `M` rows whose inode has no `I` row, and so can a snapshot that is
-  being deleted. They are looked for only after an erase that was rebuilt from the key store, or while an epoch is being
+- A snapshot that is being deleted can hold `D`, `R`, `C`, `X`, `A` and `M` rows whose inode has no `I` row. No replay (§5.5)
+  is known to leave any, but after one they are looked for too, as a precaution. That happens only after an erase that was rebuilt from the key store, or while an epoch is being
   deleted, and only right after `run_checkpoint(true)` under the mutation lock. At any other moment the `M` row of a
-  live file that was just reclaimed looks the same, and a snapshot may still need it.
+  file that was just reclaimed looks the same, although the data store is about to remove it itself.
+- A damaged `I` row does not stop the purge: one readable row of the inode, live or in a snapshot, tells its domain. If there
+  is none, everything else is removed, the purge is not recorded, and the error names the inode. A restore is then
+  allowed all the same, because it may be the repair.
+- A step is limited in the rows that it deletes and in those that it only looks at, because writers wait for it.
 - Quota usage: purge must not change usage rows outside the journal, because later `Charged` records state
   absolute values. A sealed domain stays counted until the purge, which then switches accounting on once more: that
   record recounts everything. Only after it is the purge recorded. `reclaim_orphans` skips the orphans of a sealed domain.
@@ -355,7 +359,8 @@ Proposed text for the controller; the table version becomes 2 when it is accepte
 
 Tests in `crates/nerofs-vfs/src/vfs/tests/wp25d.rs`, encrypted `ObjectData`, canary content and names.
 
-1. The ADR-0014 tests: `erase_key_reachability`, `erase_marker_scan`, `erase_survivors_verify`,
+1. The ADR-0014 tests (two are part of others: `erase_marker_scan` and `erase_survivors_verify` of `erase_key_reachability`,
+   `erase_restore_old_backup` is `an_old_backup_does_not_bring_erased_data_back`): `erase_key_reachability`, `erase_marker_scan`, `erase_survivors_verify`,
    `erase_restore_old_backup`, `erase_scrub_without_key`, `xdev_across_domains`, and the D9 row tests that are
    not marked Phase 3 or 6. `erase_key_reachability` tries every reachable key on every envelope and name in
    journal, metadata, packs, all object versions and all backups. **It runs with a snapshot of the domain and

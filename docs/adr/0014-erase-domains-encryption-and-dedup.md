@@ -208,7 +208,7 @@ decompress; check `keyed_tag(plaintext) == inner.tag == manifest.tag` (end to en
 | `Sealed` | `ERASE(domain set)` journal record is `local-durable` | the subtree leaves the namespace; I/O on open handles fails; a tombstone `(domain_id, erase LSN)` is kept for ever as the erase ledger row (R2-01) |
 | `KeysDeleted` | wrapped K_d records removed from the live key store; key cache and decrypted chunk cache entries for the domain evicted and zeroized | the running server can no longer read the domain |
 | `Destroyed` | WEK_{n+1} created; every surviving wrapped key rewrapped; destruction of WEK_n confirmed by the key holder; every replica acknowledged (Phase 6) | **no copy of K_d anywhere is unwrappable**: old key-store backups, metadata backups, freed metadata pages and journal remnants are all wrapped under WEK_n or under keys only WEK_n unwraps |
-| `Purged` | GC deleted local chunks, remote objects (including old versions where the bucket allows), dedup index range, manifests and journal records | hygiene only; not part of the guarantee |
+| `Purged` | every metadata row of the domain is deleted, live and in snapshots, manifests and dedup index range included. The chunks, local and remote (old versions where the bucket allows), are garbage from then on and go with the next collections, after the grace period; the state does not wait for them (D9 row 15) | hygiene only; not part of the guarantee |
 
 - Recovery replays an `ERASE` record idempotently and then finishes the state machine. Records
   before the erase LSN that belong to a tombstoned domain apply their metadata effects only; their
@@ -251,8 +251,9 @@ volumes. Keyed tags and ciphertext addresses cannot be linked to a candidate pla
 | 12 | The domain, before the erase | Same-domain dedup oracle through coarse physical-space numbers | Dedup scope = domain (D5) | Accepted. No write-path dedup, logical quotas, no index queries | `dedup_no_write_timing_oracle`, `dedup_quota_logical` |
 | 13 | Metadata snapshots (`S` and `H` rows, WP-2.5c), until they are deleted | Snapshot names and times; the domain root's own name in its parent directory; per sealed snapshot the number of inodes of the domain and the checksum of its rows. Until the purge also the inode attributes, ACLs and the shape of the tree as they were | The parent's rows belong to another domain; the checksum lets the rest of the snapshot still be verified | **Not covered** until the snapshot is deleted. The purge removes every other row of the domain from every snapshot | `a_purge_removes_the_erased_tree_everywhere`, `a_purged_snapshot_is_still_checked` |
 | 14 | Recycle bins and other directories outside the domain (for example the recycle bin of the SMB bridge) | Whatever was moved or copied there, in full and readable | It is content of another domain | **Not covered.** A recycle bin must lie inside the domain, or be emptied or erased with it. The SMB bridge must keep one bin for each domain before the two are offered together | to be written with the recycle bin |
+| 15 | Local tier, remote tier | The encrypted chunks of a purged domain, until garbage collection deletes them | GC has a grace period and runs on its own | **Covered cryptographically**, like row 5. The receipt says that it does not know | `a_purge_removes_the_erased_tree_everywhere` (GC after the purge leaves none) |
 
-Rows 13 and 14 are new in version 2 of this table. A receipt names the version it was written with.
+Rows 13 to 15 are new in version 2 of this table. A receipt names the version it was written with.
 
 ### D10. Format-versioning hooks (all present from step 2.1)
 

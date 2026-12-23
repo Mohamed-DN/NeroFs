@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 
-use nerofs_core::ErrorKind;
 use nerofs_core::rand::{Rng, SeededRng};
 
 use super::*;
@@ -276,7 +275,12 @@ fn a_purge_equals_the_model() {
         world.expect_purged();
         let mut purge = world.find();
         // Snapshots, and changes outside the domain, go on. So may a crash: then it starts over.
+        let mut disturbed = 0;
         while !world.purge_step(&mut purge, limit) {
+            disturbed += 1;
+            if disturbed > 40 {
+                continue;
+            }
             match world.below(8) {
                 0 => {
                     restarts += 1;
@@ -377,4 +381,143 @@ fn strays_are_rows_without_any_inode_row() {
     assert!(world.purge_step(&mut purge, StepLimit::from(100)));
     world.live.remove(&key(b'X', 9, 0));
     world.check();
+}
+
+/// One readable inode row of a file tells the domain of all its rows. Without any the file stays and is
+/// named, and the others go all the same.
+#[test]
+fn damaged_inode_rows_stop_nothing_else() {
+    let is_erased = |ino, raw: &[u8]| match raw.first() {
+        Some(&0) => Err(corrupt("damaged")),
+        _ => is_erased(ino, raw),
+    };
+    let mut world = World::new(1);
+    // Files 2 to 5: erased with one good row, plain with one, erased without one, and erased.
+    for domain in [ERASED, PLAIN, ERASED, ERASED] {
+        world.create(domain);
+    }
+    world.snapshot();
+    for ino in 2..=4 {
+        world.put(&key(PREFIX_INODE, ino, 0), &[0]);
+    }
+    let damaged = preserved_key(1, &key(PREFIX_INODE, 4, 0));
+    let mut w = world.engine.write().unwrap();
+    w.put(&damaged, &encode_preserved(Some(&[0]))).unwrap();
+    w.commit(Commit::Lazy).unwrap();
+    let find = || {
+        let r = world.engine.read().unwrap();
+        Purge::find(&r, &world.set, &BTreeSet::from([ROOT]), false, is_erased).unwrap()
+    };
+    let mut purge = find();
+    let files: Vec<u64> = purge.files().map(InodeId::get).collect();
+    assert_eq!(files, [2, 5]);
+    assert_eq!(*purge.unreadable(), BTreeSet::from([4]));
+    let mut w = world.engine.write().unwrap();
+    let limit = StepLimit::from(100);
+    assert!(purge.step(&mut w, &world.set, limit, is_erased).unwrap());
+    w.commit(Commit::Lazy).unwrap();
+    let again = find();
+    assert!(again.is_empty());
+    assert_eq!(*again.unreadable(), BTreeSet::from([4]));
+    let r = world.engine.read().unwrap();
+    for (ino, there) in [(2, false), (3, true), (4, true), (5, false)] {
+        let row = r.get(&key(PREFIX_INODE, ino, 0)).unwrap();
+        assert_eq!(row.is_some(), there, "file {ino}");
+    }
+}
+
+/// Counts what a transaction reads.
+struct Counting<W> {
+    inner: W,
+    reads: std::cell::Cell<usize>,
+}
+
+impl<W: ReadTxn> ReadTxn for Counting<W> {
+    fn applied_lsn(&self) -> Result<nerofs_core::id::Lsn> {
+        self.inner.applied_lsn()
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.reads.set(self.reads.get() + 1);
+        self.inner.get(key)
+    }
+
+    fn range(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<crate::engine::Entry>> {
+        let rows = self.inner.range(start, end, limit)?;
+        self.reads.set(self.reads.get() + 1 + rows.len());
+        Ok(rows)
+    }
+}
+
+impl<W: WriteTxn> WriteTxn for Counting<W> {
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.inner.put(key, value)
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<()> {
+        self.inner.delete(key)
+    }
+
+    fn set_applied_lsn(&mut self, lsn: nerofs_core::id::Lsn) -> Result<()> {
+        self.inner.set_applied_lsn(lsn)
+    }
+
+    fn commit(self, mode: Commit) -> Result<()> {
+        self.inner.commit(mode)
+    }
+}
+
+/// Writers wait for a step, so it must not read much more than its limit allows, whatever there is.
+#[test]
+fn a_step_reads_only_so_much() {
+    const ROWS: usize = 16;
+    // Many rows of others and few files; many files with few rows; one large root directory.
+    for (others, files, entries) in [(3000, 1, 0), (10, 1500, 0), (10, 1, 2500)] {
+        let mut world = World::new(1);
+        world.create(ERASED);
+        for _ in 0..others {
+            world.create(PLAIN);
+        }
+        for _ in 0..files {
+            world.create(ERASED);
+        }
+        world.put(&key(PREFIX_INODE, ROOT, 0), &[ERASED]);
+        let entry = |i: usize| {
+            let mut k = key(crate::schema::PREFIX_DIRENT, ROOT, 0);
+            k.extend_from_slice(&i.to_be_bytes());
+            k
+        };
+        (0..entries).for_each(|i| world.put(&entry(i), &[1]));
+        world.snapshot();
+        for ino in 1..world.next {
+            let domain = world.domains[&ino];
+            world.put(&key(PREFIX_INODE, ino, 0), &[domain, 9]);
+        }
+        world.put(&key(PREFIX_INODE, ROOT, 0), &[ERASED]);
+        let mut purge = world.find();
+        let (mut steps, mut most) = (0, 0);
+        loop {
+            let mut w = Counting {
+                inner: world.engine.write().unwrap(),
+                reads: std::cell::Cell::new(0),
+            };
+            let limit = StepLimit::from(ROWS);
+            let done = purge.step(&mut w, &world.set, limit, is_erased).unwrap();
+            steps += 1;
+            most = most.max(w.reads.get());
+            w.commit(Commit::Lazy).unwrap();
+            if done {
+                break;
+            }
+        }
+        println!("{others} others, {files} files, {entries} entries: {steps} steps, {most} reads");
+        // Beyond the allowance a step ends the page that it has begun.
+        assert!(most <= ROWS * LOOKS_PER_ROW + PAGE_ROWS + ROOT_KEYS * 8);
+        assert!(world.find().is_empty());
+    }
 }

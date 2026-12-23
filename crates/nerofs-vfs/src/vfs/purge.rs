@@ -14,19 +14,19 @@
 
 use std::collections::BTreeSet;
 
-use nerofs_core::Result;
 use nerofs_core::id::{DomainId, InodeId};
+use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, WriteTxn};
 use nerofs_metadata::erase::{EraseJob, EraseOrigin, EraseState};
 use nerofs_metadata::purge::Purge;
-use nerofs_metadata::schema::{InodeRecord, inode_key};
+use nerofs_metadata::schema::{DomainRecord, DomainState, InodeRecord, inode_key};
 use nerofs_metadata::snapshot::SnapshotState;
 
 use super::erase::EraseProgress;
 use super::erase_keys::retry_at;
 use super::ops::corrupt;
-use super::overlay::{get_domain_root, get_domains, open_value};
+use super::overlay::{get_domain_root, get_domains, get_erase_jobs, open_value};
 use super::snapshot::{load_snapshot_set, step_limit};
 use super::{FailureCause, Inner, Vfs};
 use crate::crypto::DatasetCrypto;
@@ -36,10 +36,10 @@ use crate::data::DataStore;
 const MAX_ROUNDS: usize = 4;
 
 /// Keeps the cleanup of deleted snapshots away, which would move rows between epochs.
-struct NoCleanup<'a, E: MetadataEngine, D: JournalDir, S: DataStore>(&'a Inner<E, D, S>);
+pub(super) struct NoCleanup<'a, E: MetadataEngine, D: JournalDir, S: DataStore>(&'a Inner<E, D, S>);
 
 impl<'a, E: MetadataEngine, D: JournalDir, S: DataStore> NoCleanup<'a, E, D, S> {
-    fn new(inner: &'a Inner<E, D, S>) -> Result<Self> {
+    pub(super) fn new(inner: &'a Inner<E, D, S>) -> Result<Self> {
         inner.lock_applier()?.purging = true;
         Ok(Self(inner))
     }
@@ -109,7 +109,7 @@ where
                 Ok(()) => job
                     .purged(self.now_ns())
                     .and_then(|after| self.log_erase_step(after)),
-                Err(e) => Err(nerofs_core::Error::new(e.kind(), e.message().to_owned())),
+                Err(e) => Err(Error::new(e.kind(), e.message().to_owned())),
             };
             match step {
                 Ok(after) => *job = after,
@@ -131,12 +131,14 @@ where
         crypto: &DatasetCrypto,
     ) -> Result<()> {
         self.finish_snapshot_cleanup()?;
+        let unreadable;
         {
             let _no_cleanup = NoCleanup::new(&self.inner)?;
             let mut rounds = 0;
             loop {
                 let purge = self.find_rows(domains, with_strays, crypto)?;
                 if purge.is_empty() {
+                    unreadable = purge.unreadable().clone();
                     break;
                 }
                 if rounds == MAX_ROUNDS {
@@ -159,7 +161,47 @@ where
         }
         // Of snapshots deleted meanwhile.
         self.inner.kick();
+        if let Some(first) = unreadable.first() {
+            return Err(corrupt(format!(
+                "everything readable of the erased data was removed, but {} damaged inode row(s) may \
+                 belong to it, the first of inode {first}; repair them, or restore a snapshot without them",
+                unreadable.len()
+            )));
+        }
         Ok(())
+    }
+
+    /// Refuses a restore while rows of a sealed domain are left: it would put them back. A damaged row
+    /// that keeps the purge from its end is no reason, or an erase would block the repair.
+    pub(super) fn require_purged_domains(&self) -> Result<()> {
+        let crypto = self.inner.crypto.as_deref();
+        let r = self.inner.engine.read()?;
+        let jobs = get_erase_jobs(&r, crypto)?;
+        let purged = |domain: &DomainId| {
+            let mut jobs = jobs.iter().filter(|job| job.purged_at_ns != 0);
+            jobs.any(|job| job.domains.contains(domain))
+        };
+        let table = get_domains(&r, crypto)?;
+        let sealed = table.iter().filter(|(_, row)| row.state.is_sealed());
+        let left: Vec<_> = sealed.filter(|(d, _)| !purged(d)).collect();
+        if left.is_empty() {
+            return Ok(());
+        }
+        let keys_gone = |row: &DomainRecord| row.state != DomainState::Sealed;
+        if let Some(crypto) = crypto
+            && left.iter().all(|(_, row)| keys_gone(row))
+        {
+            let domains: BTreeSet<_> = left.iter().map(|(d, _)| *d).collect();
+            if !domains.contains(&crypto.default_domain())
+                && self.find_rows(&domains, false, crypto)?.is_empty()
+            {
+                return Ok(());
+            }
+        }
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "no snapshot can be restored until the running erase has removed its data",
+        ))
     }
 
     fn find_rows(
@@ -209,6 +251,10 @@ where
             // gone. It is free again after each step.
             let _lock = self.begin()?;
             let mut st = self.inner.lock_applier()?;
+            debug_assert!(
+                st.purging,
+                "the cleanup of snapshots may run between two steps"
+            );
             let (mut limit, mode) = step_limit(&*self.inner.engine)?;
             if cfg!(test) {
                 // The few rows of a test take several steps, so that a crash can fall between two.

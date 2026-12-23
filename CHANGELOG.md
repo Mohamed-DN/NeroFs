@@ -434,4 +434,4 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - The purge removes the rows of the erased data, live and in every snapshot; garbage collection then frees the
     chunks. Usage is counted again. A restore leaves out what was erased since the snapshot.
   - Any hold on a snapshot refuses an erase. A restore waits for the purge of a running erase.
-  - Residual table version 2: snapshots, and recycle bins outside the erased directory.
+  - Residual table version 2: snapshots, recycle bins outside the erased directory, and chunks until the next garbage collection.

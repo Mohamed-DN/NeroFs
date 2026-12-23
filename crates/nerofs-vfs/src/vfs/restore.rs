@@ -45,7 +45,7 @@ use super::overlay::{
 use super::quota;
 use super::snapshot::{
     ChunkIndex, for_each_row, live_snapshot, load_snapshot_set, needs_manifest,
-    read_snapshot_global, require_purged_domains, step_limit,
+    read_snapshot_global, step_limit,
 };
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
@@ -177,9 +177,9 @@ where
         let new_restore_epoch = {
             let r = self.inner.engine.read()?;
             live_snapshot(&r, id, crypto)?;
-            require_purged_domains(&r, crypto)?;
             self.inner.restore_epoch + 1
         };
+        self.require_purged_domains()?;
         if new_restore_epoch > MAX_RESTORE_EPOCH {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
