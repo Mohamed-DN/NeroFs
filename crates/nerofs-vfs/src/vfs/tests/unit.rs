@@ -394,8 +394,9 @@ fn no_record_cases_sync_when_durable_is_requested() {
     assert_eq!((v.last_lsn(), v.durable_lsn()), (last, last));
     v.write(&root(), f, 0, b"y", Durability::Volatile).unwrap();
     let last = v.last_lsn();
+    // A SETATTR that sets nothing: no record, and nothing of its own to sync (R-MB3-32).
     v.setattr(&root(), f, SetAttr::default()).unwrap();
-    assert_eq!((v.last_lsn(), v.durable_lsn()), (last, last));
+    assert_eq!((v.last_lsn(), v.durable_lsn() < last), (last, true));
     assert_eq!(v.sync().unwrap(), last);
 }
 

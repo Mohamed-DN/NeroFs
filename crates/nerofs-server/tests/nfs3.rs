@@ -2236,5 +2236,88 @@ async fn a_frozen_disk_of_one_dataset_does_not_stop_the_other_dataset() {
     eprintln!("{results:?}");
     assert!(matches!(results[..], [(8, true, 0), (16, true, 1..=8)]));
     drop(c);
+/// R-MB3-31 and R-MB2-53 over the wire: a set-group-ID directory gives its group to what is created in
+/// it. A client other than root that names an owner or a group in CREATE is ignored in that, and the
+/// rest of its attributes still apply.
+#[tokio::test]
+async fn a_setgid_directory_gives_its_group_over_nfs() {
+    let (_dir, config) = tempconfig();
+    let running = start(&config).await;
+    let vfs = running.stack.dataset("tank").unwrap().vfs().clone();
+    let su = Principal::root();
+    let proj = vfs.lookup(&su, InodeId::ROOT, b"proj").unwrap().ino;
+    let team = vfs.mkdir(&su, proj, b"team", 0o777).unwrap().ino;
+    let set = nerofs_vfs::SetAttr {
+        mode: Some(0o2775),
+        gid: Some(3000),
+        ..nerofs_vfs::SetAttr::default()
+    };
+    vfs.setattr(&su, team, set).unwrap();
+    drop(vfs);
+    let mut c = lan(&running, 1001).await;
+    c.cred = encode_auth_sys(1, b"client", 1001, 100, &[3000]);
+    let root = c.mount("proj").await;
+    let team = c.lookup(&root, "team").await.1.unwrap();
+    let (st, fh) = c.create(&team, "f", 0o660).await;
+    assert_eq!(st, OK);
+    let file = c.getattr(&fh.unwrap()).await.1.unwrap();
+    assert_eq!((file.uid, file.gid), (1001, 3000));
+    let (st, fh) = c.mkdir(&team, "sub", 0o775).await;
+    assert_eq!(st, OK);
+    let sub = c.getattr(&fh.unwrap()).await.1.unwrap();
+    assert_eq!((sub.gid, sub.mode & 0o7777), (3000, 0o2775));
+
+    // GUARDED, mode 0660, uid 1002, gid 100, size 7.
+    let mut w = dirop(&team, "named");
+    w.u32(1).bool(true).u32(0o660);
+    w.bool(true).u32(1002).bool(true).u32(100);
+    w.bool(true).u64(7).u32(0).u32(0);
+    assert_eq!(c.nfs(CREATE, &finish(w)).await.0, OK);
+    let named = c.lookup(&team, "named").await.1.unwrap();
+    let named = c.getattr(&named).await.1.unwrap();
+    assert_eq!((named.uid, named.gid, named.size), (1001, 3000, 7));
+    drop(c);
+    running.stop().await;
+}
+
+/// Over the wire: a hard link by a stranger pins the file but does not open it, and a repeated
+/// exclusive create without write permission returns only the file with the same verifier.
+#[tokio::test]
+async fn a_stranger_gains_nothing_by_link_or_exclusive_create() {
+    let (_dir, config) = tempconfig();
+    let running = start(&config).await;
+    let mut owner = lan(&running, 1001).await;
+    let root = owner.mount("proj").await;
+    let private = owner.mkdir(&root, "private", 0o755).await.1.unwrap();
+    let secret = owner.create(&private, "secret", 0o600).await.1.unwrap();
+    assert_eq!(owner.write(&secret, 0, FILE_SYNC, b"secret").await.0, OK);
+    let excl = |dir: &[u8], verf: [u8; 8]| {
+        let mut w = dirop(dir, "excl");
+        w.u32(2).fixed_opaque(&verf);
+        finish(w)
+    };
+    assert_eq!(owner.nfs(CREATE, &excl(&private, [7; 8])).await.0, OK);
+
+    let mut other = lan(&running, 2002).await;
+    other.cred = encode_auth_sys(1, b"client", 2002, 2002, &[]);
+    let mine = other.mkdir(&root, "mine", 0o700).await.1.unwrap();
+    // LINK: allowed, although 2002 neither owns the file nor may read or write it.
+    let (_, fh, _) = other.lookup(&private, "secret").await;
+    let fh = fh.unwrap();
+    assert_eq!(other.link(&fh, &mine, "pin").await, OK);
+    assert_eq!(owner.remove(&private, "secret").await, OK);
+    let left = other.getattr(&fh).await.1.unwrap();
+    assert_eq!(
+        (left.nlink, left.uid),
+        (1, 1001),
+        "the owner's file lives on"
+    );
+    assert_eq!(other.read(&fh, 0, 6).await.0, ACCES, "but stays unreadable");
+    // Exclusive create: the right verifier returns the file, any other verifier does not, and a new
+    // name needs the right to write.
+    assert_eq!(other.nfs(CREATE, &excl(&private, [7; 8])).await.0, OK);
+    assert_eq!(other.nfs(CREATE, &excl(&private, [8; 8])).await.0, EXIST);
+    assert_eq!(other.create(&private, "new", 0o600).await.0, ACCES);
+    drop((owner, other));
     running.stop().await;
 }

@@ -299,7 +299,7 @@ client implements `fcntl` locks as advisory; `UNVERIFIED` per kernel version).
 
 | Topic | SMB | NFSv3 + NLM | NFSv4.x | S3 | DAV | SFTP v3 | NeroFS rule |
 |---|---|---|---|---|---|---|---|
-| **Byte-range locks** | Open-based, shared/exclusive, **exact-range unlock** (MS-SMB2 §3.3.5.14; unlock of a non-matching range → `STATUS_RANGE_NOT_LOCKED`), mandatory | Owner-based (`NLM_LOCK/UNLOCK/TEST/CANCEL`), POSIX-style (coalesce/split), advisory | Owner-based, POSIX-style, `LOCK/LOCKT/LOCKU`, state via stateids; server **may** enforce | none | whole-resource `LOCK` | none | **PC-30** The state manager has two lock classes with a defined conflict relation: `SmbRange` (per open, exact-match unlock, mandatory) and `PosixRange` (per lock-owner, coalescing, advisory). Any SMB lock conflicts with any overlapping NFS lock request and vice versa (`NFS4ERR_DENIED`, `NLM4_DENIED`, `STATUS_LOCK_NOT_GRANTED`). |
+| **Byte-range locks** | Open-based, shared/exclusive, **exact-range unlock** (MS-SMB2 §3.3.5.14; unlock of a non-matching range → `STATUS_RANGE_NOT_LOCKED`), mandatory | Owner-based (`NLM_LOCK/UNLOCK/TEST/CANCEL`), POSIX-style (coalesce/split), advisory | Owner-based, POSIX-style, `LOCK/LOCKT/LOCKU`, state via stateids; server **may** enforce | none | whole-resource `LOCK` | none | **PC-30** The state manager has two lock classes with a defined conflict relation: `SmbRange` (per open, exact-match unlock, mandatory) and `PosixRange` (per lock-owner, coalescing, advisory). Any SMB lock conflicts with any overlapping NFS lock request and vice versa (`NFS4ERR_DENIED`, `NLM4_DENIED`, `STATUS_LOCK_NOT_GRANTED`). An exclusive SMB lock that overlaps any lock of the same open is refused too; shared locks of one open stack, and an unlock takes the exclusive lock of the range first (MS-FSA 2.1.4.10 and the unlock of a byte range). |
 | **Enforcement against I/O** | server refuses conflicting read/write (`STATUS_FILE_LOCK_CONFLICT`) | `READ/WRITE` carry no lock context | `READ/WRITE` carry a stateid; `NFS4ERR_LOCKED` is defined for conflicts (RFC 7530 §13.1) | PUT/DELETE on a locked object | `423 Locked` | `SSH_FX_FAILURE` | **PC-31** Every I/O path from every protocol calls `check_io(inode, range, mode, owner)`. An **SMB lock is enforced against NFSv3/NFSv4/WebDAV/SFTP/S3 I/O** (refusals: `NFS3ERR_ACCES`, `NFS4ERR_LOCKED`, `423`/`409 OperationAborted` for S3 (S3 has no standard lock error; mapping `UNVERIFIED`), `SSH_FX_PERMISSION_DENIED`). **NFS locks are enforced against other NFS lock owners' I/O only if** the share sets `nfs_lock_enforcement = mandatory` (default `advisory`); they are always enforced against SMB I/O. Closes the DittoFS asymmetry (L4). |
 | **Share modes / deny modes** | `FILE_SHARE_READ/WRITE/DELETE` on open (MS-SMB2 CREATE; MS-FSA §2.1.5.1.2.2) | none | `OPEN` `share_access` / `share_deny` (RFC 7530 §9.7); Linux client uses deny-none; deprecated in 4.1 (`want` flags) | none | none | `OPEN` flags only | **PC-32** One deny matrix in the state manager. NFSv3, S3, WebDAV and SFTP have no open state: each request is an implicit short-lived open with deny-none and an access mode derived from the operation, and is **checked against existing deny modes** (so an SMB open with `FILE_SHARE_READ` only blocks an NFSv3 WRITE with `NFS3ERR_ACCES`). Delete/rename conflicts follow PC-7. Per-stream: opens are checked against opens of the same stream; between a file and its streams only delete is judged (matches MS-FSA 2.1.5.1.2.2 as summarized in DittoFS RFC 14 §6, `UNVERIFIED` against the primary text). |
 | **Leases / oplocks / delegations** | Oplocks (batch, level II, exclusive), leases V1/V2 (R/W/H), directory leases | none (only attribute cache) | read/write **delegations** (4.0), directory delegations + `CB_NOTIFY` (4.1) | none (HTTP cache headers only) | none | none | **PC-33** Conflicting access by **any** client or protocol breaks cached state held by others: SMB leases and NFS delegations are different views of one table in the state manager. Break orchestration is asynchronous (the requesting operation is parked on a future with a deadline, `ARCHITECTURE.md` §4.4; no thread blocks). While a break is pending: SMB returns `STATUS_PENDING` (async response); NFSv3 `NFS3ERR_JUKEBOX`; NFSv4 `NFS4ERR_DELAY`; S3 `503 SlowDown`; WebDAV `503` with `Retry-After`; SFTP holds the request until the deadline, then `SSH_FX_FAILURE`. After the deadline (proposal: configurable, default 35 s as Windows Server's oplock break timeout, `UNVERIFIED`; delegation recall bounded by the NFSv4 lease time) the holder is revoked server-side. NFSv3 clients **cannot be broken**: they cache by attributes (`actimeo`), so only protocol-neutral attribute correctness helps (PC-60). |
@@ -562,6 +562,13 @@ matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases
   accepts a writer. A write or size change by a non-root clears set-uid and set-gid. A SETATTR that carries a
   uid or a gid clears set-uid of a non-directory, and set-gid when group execute is set, for every caller
   (root included) and after an explicit mode of the same call, as Linux `notify_change` does (R-MB3-25).
+  A new entry takes the group of a set-gid directory, whoever creates it, and a subdirectory takes the bit
+  too; in any other directory it takes the caller's primary group. A non-directory created there with
+  set-gid and group execute loses set-gid when the caller is neither root nor in that group (R-MB3-31, as
+  Linux `inode_init_owner` and `mode_strip_sgid`). Over NFS only root may name an owner or a group in the
+  attributes of CREATE, MKDIR and SYMLINK; for everyone else both are ignored and the other attributes
+  apply (R-MB2-53, as knfsd `nfsd_create_setattr`). A SETATTR that sets nothing logs nothing and syncs
+  nothing: its reply is stable because it changed nothing (R-MB3-32).
   The owner override of knfsd is an explicit flag: `AccessFlags::OWNER_OVERRIDE` on `write_with`,
   `setattr_with` (size) and `access_with` lets the owner of the inode write or truncate whatever the
   mode says; read, execute and search checks are unchanged and a non-owner gains nothing (R-MB3-29; the
@@ -569,7 +576,8 @@ matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases
   Errors: `NotPermitted` is EPERM (`NFS3ERR_PERM`), `PermissionDenied` is EACCES (`NFS3ERR_ACCES`).
   Tests: `access_table`, `access_agrees_with_operations`, `chown_rules`, `chmod_rules`, `times_rules`,
   `sticky_directory`, `permission_order_per_operation`, `setid_bits_cleared_for_non_root`,
-  `chown_to_root_drops_setid_for_every_caller`, `owner_override_lets_the_owner_write_a_read_only_file`.
+  `chown_to_root_drops_setid_for_every_caller`, `a_setgid_directory_gives_its_group_to_new_entries`,
+  `an_empty_setattr_syncs_nothing`, `owner_override_lets_the_owner_write_a_read_only_file`.
 - **Extended VFS semantics (WP-2.4a, `PC-7`, `PC-50`, `PC-60`, `PC-63`, `PC-64`, `PC-65`, `T-O4`, `ADR-0014` D1).**
   `Vfs::mknod` creates `Fifo`/`Socket` nodes and root-only `CharDevice`/`BlockDevice` nodes gated
   by `VfsOptions::allow_device_nodes` (default `false`; `NotPermitted` otherwise), storing `rdev`
@@ -626,7 +634,7 @@ matches the clients' expectations is `UNVERIFIED` until the Phase 3 parity cases
   file systems: if one of those fills first the dataset fails read-only, fail-stop, G2 M-3), link_max
   65 000 (it also bounds the subdirectories of a directory: `mkdir` in a directory with `LINK_MAX` links
   is `TooManyLinks`), name_max 255, no_trunc, chown_restricted, case-preserving, and the I/O, readdir and file size
-  limits. Known gaps, left to MB-4 (R-MB3-19): no set-gid directory inheritance, no atime update on read, no
+  limits. Known gaps, left to MB-4 (R-MB3-19): no atime update on read, no
   `XDEV` in the VFS (the adapter compares the datasets of both handles of LINK and RENAME, an MB-2
   acceptance criterion).
 - **Format (MB-3, R-MB3-1).** MB-3 datasets carry `incompat` bit 1 in the `F` stamp and journal payload

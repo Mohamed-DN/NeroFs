@@ -11,7 +11,7 @@ use std::time::Duration;
 use nerofs_core::crypto::DomainKeyStore;
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DomainId, InodeId, KeyEpoch, Lsn};
-use nerofs_core::principal::{AccessFlags, AccessMask};
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::rand::SeededRng;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::{Ace, AceFlags, AceMask, AceType, AceWho, Acl};
@@ -19,6 +19,7 @@ use nerofs_metadata::cow::{CowTxn, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::{EraseJob, EraseOrigin, EraseState};
 use nerofs_metadata::mem::MemEngine;
+use nerofs_metadata::quota::QuotaSubject;
 use nerofs_metadata::schema::{
     DomainState, SemanticProfile, UNICODE_CASEFOLD_VERSION, XattrNamespace, checkpoint_key,
     cookie_key, decode_data_lsn, directory_ranges, format_key, orphan_key,
@@ -1712,4 +1713,83 @@ fn metadata_older_than_a_snapshot_is_refused() {
             assert_eq!(v.read(&root(), f, 0, 9).unwrap(), want);
         }
     }
+}
+
+/// A seal that fails after its record is in the journal closes the dataset: nothing is readable in
+/// this process, and the next start finishes the erase.
+#[test]
+fn a_seal_that_fails_after_its_record_closes_the_dataset() {
+    let s = Setup::new(0x25D_0F03);
+    let v = s.open();
+    let t = tree(&v);
+    let r = root();
+    let other = put_file(&v, ROOT, b"other", b"other");
+    let job = v.request_erase(&admin(), t.domain, now()).unwrap();
+    crate::crypto::FAIL_SEAL.set(true);
+    assert_eq!(kind(v.seal_erase(job.id)), ErrorKind::Io);
+    assert_eq!(v.list_erases().unwrap()[0].state, EraseState::Sealed);
+    assert_eq!(v.failures(), [FailureCause::Precondition]);
+    assert_eq!(kind(v.advance_erases()), ErrorKind::ReadOnly);
+    assert_eq!(kind(v.create(&r, ROOT, b"new", 0o600)), ErrorKind::ReadOnly);
+    assert_eq!(kind(v.read(&r, t.file, 0, 10)), ErrorKind::Io);
+    assert_eq!(kind(v.getattr(t.file)), ErrorKind::Io);
+    assert_eq!(kind(v.readdir(&r, t.sub, 0, 0, 10)), ErrorKind::Io);
+    assert_eq!(kind(v.readlink(t.link)), ErrorKind::Io);
+    assert!(v.lookup(&r, ROOT, b"secret").is_err());
+    drop(v);
+    let v = s.open();
+    let moved = v.advance_erases().unwrap().moved;
+    assert_eq!(moved.len(), 1);
+    assert!(moved[0].purged_at_ns != 0, "{moved:?}");
+    for ino in [t.dir, t.sub, t.inner, t.file, t.link] {
+        assert_eq!(kind(v.getattr(ino)), ErrorKind::Stale);
+    }
+    assert_eq!(kind(v.lookup(&r, ROOT, b"secret")), ErrorKind::NotFound);
+    assert_eq!(v.read(&r, other, 0, 10).unwrap(), b"other");
+}
+
+/// R-MB3-31 with everything that hangs on the group: the entries of a set-group-ID erase domain are
+/// charged to the group of the directory, and an inherited `CREATOR GROUP` entry names it.
+#[test]
+fn a_setgid_domain_charges_its_group_and_inherits_acls_for_it() {
+    let s = Setup::new(0x25D_0F05);
+    let v = s.open();
+    let r = root();
+    count_usage(&v, true);
+    let dir = mkdir(&v, ROOT, b"team");
+    let set = SetAttr {
+        gid: Some(3000),
+        mode: Some(0o2777),
+        ..SetAttr::default()
+    };
+    v.setattr(&r, dir, set).unwrap();
+    v.set_directory_domain(&admin(), dir).unwrap();
+    assert_eq!(v.getattr(dir).unwrap().mode, 0o2777);
+    let ace = |who, flags| Ace {
+        ace_type: AceType::Allow,
+        flags,
+        mask: AceMask::ALL,
+        who,
+    };
+    let inherit = AceFlags::FILE_INHERIT.union(AceFlags::DIRECTORY_INHERIT);
+    let acl = Acl::new(vec![
+        ace(AceWho::Everyone, AceFlags::NONE),
+        ace(AceWho::CreatorGroup, inherit),
+    ]);
+    v.setacl(&r, dir, &acl.unwrap()).unwrap();
+    let p = Principal::new(1001, 100, &[3000]).unwrap();
+    let f = v.create(&p, dir, b"f", 0o660).unwrap().ino;
+    let sub = v.mkdir(&p, dir, b"sub", 0o770).unwrap();
+    v.write(&p, f, 0, b"12345", Durability::LocalDurable)
+        .unwrap();
+    assert_eq!(sub.mode & 0o2000, 0o2000);
+    for ino in [f, sub.ino] {
+        let (acl, _) = v.getacl(&r, ino).unwrap();
+        let named = |gid| acl.aces().iter().any(|a| a.who == AceWho::Gid(gid));
+        assert!(named(3000) && !named(100), "{acl:?}");
+    }
+    let team = v.quota(QuotaSubject::Group(3000)).unwrap().usage;
+    assert_eq!((team.bytes, team.inodes), (5, 3), "directory, file, sub");
+    assert_eq!(v.quota(QuotaSubject::Group(100)).unwrap().usage.inodes, 0);
+    assert_counted(&v, true);
 }

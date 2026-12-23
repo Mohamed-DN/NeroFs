@@ -39,7 +39,7 @@ use super::overlay::{
 };
 use super::recovery::log_at_open;
 use super::snapshot::require_no_hold;
-use super::{Vfs, poisoned};
+use super::{FailureCause, Vfs, poisoned};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
 use crate::record::{self, EraseSeal, EraseStep, Record, Removal, SetDomain, domain_entry_effects};
@@ -883,7 +883,12 @@ where
             let job = seal.step.job.clone();
             self.log(&lock, Record::Erase(seal))?;
             // Before the lock goes, so that no later record can reach these domains.
-            crypto.seal_domains(&job.domains)?;
+            // The seal is in the journal by now, so a failure must close the dataset: a client could
+            // still read what the job list shows as sealed. The next start seals from the journal.
+            crypto.seal_domains(&job.domains).inspect_err(|e| {
+                crypto.bar_all();
+                self.inner.fail(FailureCause::Precondition, e);
+            })?;
             job
         };
         // Every operation holds the overlay while it uses a key. One that found a domain still open

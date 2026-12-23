@@ -495,3 +495,12 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-23 — Documents: `COMMIT` without a permission check is recorded as a choice; moving a directory out of an export
   does not take it away from clients that have it open (`docs/CONFIGURATION.md`, B-P3-03); corrected statements on NFSv2, `AUTH_SYS`, handles
   and the crate diagram.
+- 2026-12-23 — Set-group-ID directories (`nerofs-vfs`, `nerofs-nfs`): new files, directories, symlinks and special files
+  take the group of a set-group-ID directory, and new directories the bit too, as on Linux. Someone outside that group
+  cannot create a set-group-ID program there. An owner or group in the attributes of an NFS CREATE, MKDIR or SYMLINK
+  counts for root only, as with the Linux server; before, naming a wrong one also lost the other attributes.
+- 2026-12-23 — Durability and erase (`nerofs-vfs`): a SETATTR that sets nothing no longer syncs the dataset. An empty write that
+  asks for `remote-durable` now uploads what came before it, or fails. If an erase cannot be sealed after it was
+  logged, the dataset stops answering until the next start, which finishes the seal.
+- 2026-12-23 — State manager (`nerofs-vfs`): locks and lease breaks are searched for expired ones only when one is due, not on
+  every operation. A second exclusive SMB lock over a lock of the same open is refused, as on Windows.

@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use nerofs_core::crypto::{
@@ -18,6 +19,12 @@ use nerofs_core::crypto::{
 use nerofs_core::id::{DatasetId, DomainId, KeyEpoch};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
+
+#[cfg(test)]
+thread_local! {
+    /// The next [`DatasetCrypto::seal_domains`] of this thread fails and leaves the keys usable.
+    pub(crate) static FAIL_SEAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Live domain subkeys, and the domains that left the namespace.
 struct DomainKeys {
@@ -36,6 +43,8 @@ pub struct DatasetCrypto {
     default_epoch: KeyEpoch,
     dataset_subkeys: DatasetSubkeys,
     domains: RwLock<DomainKeys>,
+    /// Set by [`Self::bar_all`].
+    all_barred: AtomicBool,
     rng: Mutex<Box<dyn Rng>>,
 }
 
@@ -80,6 +89,7 @@ impl DatasetCrypto {
                 sealed: BTreeSet::new(),
                 erased: BTreeSet::new(),
             }),
+            all_barred: AtomicBool::new(false),
             rng: Mutex::new(rng),
         })
     }
@@ -120,6 +130,7 @@ impl DatasetCrypto {
                 sealed: BTreeSet::new(),
                 erased,
             }),
+            all_barred: AtomicBool::new(false),
             rng: Mutex::new(rng),
         })
     }
@@ -182,6 +193,10 @@ impl DatasetCrypto {
     ///
     /// Returns [`ErrorKind::Io`] if the lock is poisoned.
     pub fn seal_domains(&self, domains: &[DomainId]) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_SEAL.take() {
+            return Err(Error::new(ErrorKind::Io, "injected seal failure"));
+        }
         self.domains
             .write()
             .map_err(|_| Error::new(ErrorKind::Io, "domain key map lock poisoned"))?
@@ -190,12 +205,24 @@ impl DatasetCrypto {
         Ok(())
     }
 
+    /// Bars every domain from every client operation, for the lifetime of this context: for a seal
+    /// that is in the journal but failed here. It cannot fail itself.
+    pub fn bar_all(&self) {
+        self.all_barred.store(true, Ordering::SeqCst);
+    }
+
     /// Whether `domain_id` was sealed for an erase or its key was erased.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Io`] if the lock is poisoned.
+    /// Returns [`ErrorKind::Io`] if the lock is poisoned, or after [`Self::bar_all`].
     pub fn is_domain_sealed(&self, domain_id: DomainId) -> Result<bool> {
+        if self.all_barred.load(Ordering::SeqCst) {
+            return Err(Error::new(
+                ErrorKind::Io,
+                "an erase could not be sealed; restart the server",
+            ));
+        }
         let map = self
             .domains
             .read()

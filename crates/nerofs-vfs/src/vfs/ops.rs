@@ -1011,11 +1011,12 @@ where
                 ),
             };
             let is_dir = file_type == FileType::Directory;
+            let (gid, mode) = perm::group_of_new(p, &parent, file_type, mode)?;
             let child = InodeRecord {
                 file_type,
                 mode,
                 uid: p.uid(),
-                gid: p.gid(),
+                gid,
                 size,
                 nlink: if is_dir { 2 } else { 1 },
                 generation: Generation::INITIAL,
@@ -1225,7 +1226,7 @@ where
 
     /// `write(p, ino, offset, data, class)` with `class` volatile (NFS UNSTABLE) or
     /// `local-durable`. A write of zero bytes logs nothing (with `local-durable`, earlier records
-    /// are synced first, §6). A write by a caller other than uid 0 clears the set-user-id and
+    /// are synced first, §6, and with `remote-durable` they are drained as well). A write by a caller other than uid 0 clears the set-user-id and
     /// set-group-id bits of the file.
     ///
     /// # Errors
@@ -1357,15 +1358,14 @@ where
                 self.make_durable()?;
             }
             Durability::RemoteDurable => {
-                if written > 0 {
-                    self.make_durable()?;
-                    let drained = self.drain_remote()?;
-                    if drained < write_lsn {
-                        return Err(Error::new(
-                            ErrorKind::Unavailable,
-                            "remote drain did not reach the acknowledged write LSN",
-                        ));
-                    }
+                // An empty write too: the reply claims the class for all that came before it.
+                self.make_durable()?;
+                let drained = self.drain_remote()?;
+                if drained < write_lsn {
+                    return Err(Error::new(
+                        ErrorKind::Unavailable,
+                        "remote drain did not reach the acknowledged write LSN",
+                    ));
                 }
             }
             Durability::ReplicatedDurable => {}
@@ -1377,7 +1377,8 @@ where
     }
 
     /// `setattr(p, ino, set)`: size (truncate or extend with zeros), mode, owner, group, atime,
-    /// mtime; acknowledged `local-durable`. Setting no field logs nothing. The rules are
+    /// mtime; acknowledged `local-durable`. Setting no field logs nothing and syncs nothing: it is
+    /// a `getattr` that a failed dataset refuses. The rules are
     /// R-MB3-11: `_POSIX_CHOWN_RESTRICTED`, and a caller other than uid 0 clears the set-id
     /// bits on a size or owner change and the set-group-id bit of a mode it sets when the file's
     /// group is not one of its own.
@@ -1520,7 +1521,10 @@ where
                 self.attr(ino, &image)
             }
         };
-        self.make_durable()?;
+        // R-MB3-32: a call that changed nothing has nothing to make durable.
+        if set != SetAttr::default() {
+            self.make_durable()?;
+        }
         Ok(attr)
     }
 

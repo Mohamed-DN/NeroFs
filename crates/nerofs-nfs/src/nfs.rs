@@ -1107,11 +1107,19 @@ impl Program for NfsProgram {
 /// Applies what a `sattr3` carries beyond the mode to an object just created. Because the create
 /// is already committed in the VFS, a refused post-create attribute (for instance `chown` by an
 /// unprivileged caller) leaves the object as created and returns its real attributes (N-2).
+///
+/// Only uid 0 may name an owner or a group here (R-MB2-53, as `nfsd_create_setattr` of Linux): for
+/// everyone else both are ignored, so the group stays the one the directory or the caller gave, and
+/// the other attributes still apply.
 fn apply_rest(ds: &dyn Dataset, who: &Principal, created: Attr, sattr: Sattr) -> Attr {
-    let rest = Sattr {
+    let mut rest = Sattr {
         mode: None,
         ..sattr
     };
+    if !who.is_root() {
+        rest.uid = None;
+        rest.gid = None;
+    }
     if !rest.has_more_than_mode() {
         return created;
     }
