@@ -490,7 +490,8 @@ page https://localhost:9443/sign-in > /dev/null
 door=/run/nerofs-public/console.sock
 [[ "$(stat -c '%U:%G %a' $door)" == "nerofs-console:nerofs-public 660" ]] || die "wrong rights on the public door"
 tunnel() { runuser -u nobody -g nerofs-public -- curl -sS -o /dev/null -w '%{http_code}' --unix-socket $door "$@" http://nerofs.example.org/sign-in; }
-[[ "$(tunnel -H 'CF-Connecting-IP: 203.0.113.7')" == 200 ]] || die "the tunnel is not answered"
+[[ "$(tunnel -H 'CF-Connecting-IP: 203.0.113.7' -H 'Cf-Access-Jwt-Assertion: x')" == 200 ]] || die "the tunnel is not answered"
+[[ "$(tunnel -H 'CF-Connecting-IP: 203.0.113.7')" == 403 ]] || die "a tunnel without its gate is answered"
 [[ "$(tunnel)" == 403 ]] || die "a visitor without an address is answered"
 ! runuser -u nobody -- curl -sS --unix-socket $door http://nerofs.example.org/sign-in 2>/dev/null || die "anybody here can be the tunnel"
 same_tree first

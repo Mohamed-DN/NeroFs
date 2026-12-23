@@ -622,19 +622,25 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
             h.arrive(Arrival::Public, r).await
         };
     let visitor = ("cf-connecting-ip", "203.0.113.7");
-    let good = [("host", NAME), visitor];
+    let gate = ("cf-access-jwt-assertion", "x");
+    let good = [("host", NAME), visitor, gate];
     // A session works only at the door where it began.
     let got = ask("GET", "/", &at_home, &good, "").await;
     assert_eq!(got.location, "/sign-in");
+    // Somebody knows the password and guesses codes, each time from another address.
+    for n in 1..=5 {
+        let from = format!("198.51.100.{n}");
+        let headers = [("host", NAME), gate, ("cf-connecting-ip", &from)];
+        let form = format!("name=Ada&password={PASSWORD}&code=1");
+        let got = ask("POST", "/sign-in", "", &headers, &form).await;
+        assert_eq!(got.status, 403);
+    }
     let six = app(&key, 1);
     let form = format!("name=Ada&password={PASSWORD}&code={six}");
     let got = ask("POST", "/sign-in", "", &good, &form).await;
-    assert_eq!(
-        (got.status, got.location.as_str()),
-        (303, "/"),
-        "{}",
-        got.body
-    );
+    // Ada comes in and hears of it before anything else.
+    assert_eq!(got.status, 200);
+    assert!(got.body.contains("Does somebody know your password?"));
     let ada = token(&got);
     assert_eq!(h.get("/", &ada).await.location, "/sign-in");
     assert_eq!(ask("GET", "/", &ada, &good, "").await.status, 200);
@@ -643,13 +649,24 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
         (vec![("host", HOST), visitor], 421),
         (vec![("host", "nerofs.example.org:443"), visitor], 421),
         (vec![("host", NAME)], 403),
-        (vec![("host", NAME), visitor, visitor], 403),
+        // A gate that was forgotten lets nobody in, not even the owner.
+        (vec![("host", NAME), visitor], 403),
+        (vec![("host", NAME), visitor, (gate.0, "")], 403),
+        (vec![("host", NAME), visitor, gate, gate], 403),
+        (vec![("host", NAME), gate, visitor, visitor], 403),
         (
-            vec![("host", NAME), ("cf-connecting-ip", "1.2.3.4, 5.6.7.8")],
+            vec![
+                ("host", NAME),
+                gate,
+                ("cf-connecting-ip", "1.2.3.4, 5.6.7.8"),
+            ],
             403,
         ),
-        (vec![("host", NAME), ("cf-connecting-ip", "")], 403),
-        (vec![("host", NAME), ("x-forwarded-for", "1.2.3.4")], 403),
+        (vec![("host", NAME), gate, ("cf-connecting-ip", "")], 403),
+        (
+            vec![("host", NAME), gate, ("x-forwarded-for", "1.2.3.4")],
+            403,
+        ),
     ] {
         assert_eq!(
             ask("GET", "/", &ada, &headers, "").await.status,
@@ -703,7 +720,7 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
         assert_eq!(ask("POST", "/sign-in", "", &good, wrong).await.status, 403);
     }
     assert_eq!(ask("POST", "/sign-in", "", &good, wrong).await.status, 429);
-    let other = [("host", NAME), ("cf-connecting-ip", "2001:db8::1")];
+    let other = [("host", NAME), gate, ("cf-connecting-ip", "2001:db8::1")];
     assert_eq!(ask("POST", "/sign-in", "", &other, wrong).await.status, 403);
     assert_eq!(h.post("/sign-in", "", wrong).await.status, 403);
     assert!(
@@ -720,10 +737,14 @@ async fn from_the_internet_nobody_learns_that_there_is_no_owner_yet() {
     assert!(h.get("/sign-in", "").await.body.contains("--role owner"));
     let r = Request::get("/sign-in").header("host", NAME);
     let r = r.header("cf-connecting-ip", "203.0.113.7");
+    let r = r.header("cf-access-jwt-assertion", "x");
     let got = h
         .arrive(Arrival::Public, r.body(Full::default()).unwrap())
         .await;
     assert!(got.status == 200 && !got.body.contains("--role owner"));
+    // Nor how the machine is called.
+    let name = "p class=\"name\"";
+    assert!(!got.body.contains(name) && h.get("/sign-in", "").await.body.contains(name));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -752,7 +773,7 @@ async fn the_socket_of_the_tunnel_is_closed_to_others() {
     for _ in 0..200 {
         let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         let ask = format!(
-            "GET /sign-in HTTP/1.1\r\nHost: {NAME}\r\nCF-Connecting-IP: 203.0.113.7\r\n\r\n"
+            "GET /sign-in HTTP/1.1\r\nHost: {NAME}\r\nCF-Connecting-IP: 203.0.113.7\r\nCf-Access-Jwt-Assertion: x\r\n\r\n"
         );
         s.write_all(ask.as_bytes()).unwrap();
         let mut text = String::new();
@@ -764,7 +785,7 @@ async fn the_socket_of_the_tunnel_is_closed_to_others() {
         let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         write!(
             s,
-            "GET /sign-in HTTP/1.1\r\nHost: {NAME}\r\nCF-Connecting-IP: {from}\r\n\r\n"
+            "GET /sign-in HTTP/1.1\r\nHost: {NAME}\r\nCF-Connecting-IP: {from}\r\nCf-Access-Jwt-Assertion: x\r\n\r\n"
         )
         .unwrap();
         let mut text = String::new();
@@ -775,7 +796,7 @@ async fn the_socket_of_the_tunnel_is_closed_to_others() {
     let slow: Vec<_> = (0..32)
         .map(|_| {
             let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
-            write!(s, "POST /sign-in HTTP/1.1\r\nHost: {NAME}\r\nOrigin: https://{NAME}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nCF-Connecting-IP: 203.0.113.8\r\n\r\n").unwrap();
+            write!(s, "POST /sign-in HTTP/1.1\r\nHost: {NAME}\r\nOrigin: https://{NAME}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nCF-Connecting-IP: 203.0.113.8\r\nCf-Access-Jwt-Assertion: x\r\n\r\n").unwrap();
             s
         })
         .collect();

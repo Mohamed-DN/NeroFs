@@ -460,7 +460,14 @@ router is opened: `cloudflared` connects from the server to Cloudflare.
      - service: http_status:404
    ```
 
-5. Try it from outside in a private window: the page of Cloudflare must come first, then that of NeroFS.
+5. Try it from outside in a private window: the page of Cloudflare must come first, then that of NeroFS. *"This name must be guarded by Cloudflare
+   Access"* means that step 1 or 4 is missing. Without signing in to Cloudflare, no address of the name may show anything of NeroFS:
+
+   ```bash
+   for p in / /sign-in /pulse /assets/console.css; do curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' "https://nerofs.example.org$p"; done
+   ```
+
+   Each line must be a redirect to `YOUR-TEAM.cloudflareaccess.com`, or a refusal.
 
 From outside you can look, sign out, end sessions and take back an invitation. Who may come in is decided at home or through NeroNet: invitations,
 roles, removing somebody. You sign in apart at each of the two.

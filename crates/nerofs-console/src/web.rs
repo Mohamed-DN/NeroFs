@@ -27,7 +27,7 @@ use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::auth::{Denied, Door, Moment, Who, place};
+use crate::auth::{Came, Denied, Door, Moment, Who, place};
 use crate::config::Config;
 use crate::forms;
 use crate::model::{Role, View};
@@ -62,6 +62,9 @@ const ONLY_TLS: HeaderValue = HeaderValue::from_static("max-age=31536000");
 const PRIVATE: &str = "no-store, no-transform";
 /// In it Cloudflare writes who visits. A visitor cannot: it is replaced on the way.
 const VISITOR: HeaderName = HeaderName::from_static("cf-connecting-ip");
+/// In it Cloudflare Access says who passed its sign-in. `cloudflared` checks it. Here it only has to be there: that
+/// proves nothing, but without it the gate was forgotten, and then nobody gets in instead of everybody.
+const GATE: HeaderName = HeaderName::from_static("cf-access-jwt-assertion");
 /// Fields of a form.
 const MAX_FIELDS: usize = 16;
 /// The browser sends a cookie with this prefix only over TLS, and only to the name that set it.
@@ -335,6 +338,20 @@ impl Visit {
         )
     }
 
+    /// Before anything else, for somebody whose password is probably known.
+    fn known(&self) -> Reply {
+        let w = &self.words;
+        page(
+            StatusCode::OK,
+            forms::message(
+                w,
+                w.t("Qualcuno conosce la tua password?", "Does somebody know your password?"),
+                w.t("Da internet è stata scritta la tua password giusta con molti codici sbagliati. Se eri tu, non serve fare niente. Altrimenti cambiala: fatti invitare di nuovo da un proprietario con lo stesso nome, e scegline una nuova. Se sei l'unico proprietario, l'invito si fa con il comando sul server.", "Your right password was typed from the internet with many wrong codes. If it was you, there is nothing to do. Otherwise change it: let an owner invite you again under the same name, and choose a new one. If you are the only owner, the command on the server makes the invitation."),
+                Some(("/", w.t("Continua", "Continue"))),
+            ),
+        )
+    }
+
     /// Who may come in is decided at home: whoever stole a session on the way cannot use it to stay, or to put
     /// the others out.
     fn only_home(&self) -> Reply {
@@ -468,6 +485,15 @@ impl Site {
             );
         };
         let public = matches!(arrival, Arrival::Public);
+        if public && single(&head.headers, &GATE).is_none_or(str::is_empty) {
+            tracing::warn!(
+                "refused: {GATE} is missing: Cloudflare Access does not guard this name"
+            );
+            return plain(
+                StatusCode::FORBIDDEN,
+                "This name must be guarded by Cloudflare Access.\n",
+            );
+        }
         // Until this request is answered.
         let _seat = if public {
             let Some(seat) = Seat::take(&self.visitors, from, [MAX_VISITOR; 2]) else {
@@ -546,7 +572,9 @@ impl Site {
     /// From the internet it says nothing about how to begin.
     fn sign_in(&self, v: &Visit, trouble: Option<&str>) -> Html {
         let new = !v.moment.public && self.door.is_new();
-        forms::sign_in(&v.words, self.server(), new, trouble)
+        // Nor the name of the machine.
+        let server = if v.moment.public { "" } else { self.server() };
+        forms::sign_in(&v.words, server, new, trouble)
     }
 
     async fn show(&self, v: &Visit, path: &str, query: &str) -> Reply {
@@ -688,7 +716,10 @@ impl Site {
                 })
                 .await;
                 return match came {
-                    Ok(token) => with_cookie(go("/"), Some(&token)),
+                    Ok(Came { token, known }) => {
+                        let next = if known { v.known() } else { go("/") };
+                        with_cookie(next, Some(&token))
+                    }
                     Err(d) => {
                         let (status, text) = v.why(&d);
                         page(status, self.sign_in(v, Some(&text)))

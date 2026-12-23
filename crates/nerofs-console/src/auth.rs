@@ -43,6 +43,8 @@ const MAX_WAITING_OUTSIDE: usize = 2;
 /// Wrong codes with the right password at the public door before the account is closed there. Addresses are
 /// cheap on the internet, so there the brake alone does not stop somebody who knows a password.
 const MAX_WRONG_CODES: u32 = 10;
+/// So many of them, and the person hears of it when they come in.
+const WORTH_TELLING: u32 = 5;
 /// Failed sign-ins at the public door that the log takes in an hour; the others are only in the journal.
 /// Otherwise a stranger could push everything else out of it.
 const MAX_NOTED: u32 = 30;
@@ -95,6 +97,15 @@ pub struct Who {
     pub role: Role,
     /// Whose space is theirs.
     pub uid: Option<u32>,
+}
+
+/// Somebody who just signed in.
+#[derive(Debug)]
+pub struct Came {
+    /// The token for their cookie.
+    pub token: String,
+    /// Whether somebody seems to know their password: they had it right at the public door and guessed codes.
+    pub known: bool,
 }
 
 /// Who can come in and what happened, for an owner.
@@ -313,7 +324,7 @@ impl Door {
         Ok(out)
     }
 
-    /// Lets somebody in: the token for their cookie.
+    /// Lets somebody in.
     ///
     /// # Errors
     ///
@@ -324,7 +335,7 @@ impl Door {
         password: &str,
         code: &str,
         m: &Moment,
-    ) -> Result<String, Denied> {
+    ) -> Result<Came, Denied> {
         let attempt = self.try_from(m)?;
         let came = self.check(name, password, code, m, &attempt);
         if !matches!(came, Err(Denied::Wrong | Denied::OnlyHome)) {
@@ -340,7 +351,7 @@ impl Door {
         code: &str,
         m: &Moment,
         attempt: &Try<'_>,
-    ) -> Result<String, Denied> {
+    ) -> Result<Came, Denied> {
         let account = lock(&self.inside).store.account(name).cloned();
         let stored = account
             .as_ref()
@@ -350,8 +361,8 @@ impl Door {
         let step = account
             .as_ref()
             .and_then(|a| a.app.accepts(code, m.now, a.app_step));
-        if let (Some(a), true, true) = (&account, fits, m.public) {
-            lock(&self.inside).one_more_code(&a.name, step.is_some())?;
+        if let (Some(a), true) = (&account, fits) {
+            lock(&self.inside).password_was_right(&a.name, step.is_some(), attempt, m)?;
         }
         let (Some(account), true, Some(step)) = (&account, fits, step) else {
             let known = account.as_ref().map_or("", |a| a.name.as_str());
@@ -383,9 +394,12 @@ impl Door {
             Err(Refusal::Unknown) => return Err(Denied::Wrong),
             other => other?,
         }
-        inside.wrong_codes.remove(&account.name);
+        let wrong = inside.wrong_codes.remove(&account.name);
         inside.begin(&account.name, &token, m);
-        Ok(token)
+        Ok(Came {
+            token,
+            known: wrong.is_some_and(|n| n >= WORTH_TELLING),
+        })
     }
 
     /// Who has this token. `active` is false for a request that the page makes by itself: that does not
@@ -662,17 +676,33 @@ impl Inside {
         }
     }
 
-    /// Counts a wrong code at the public door for somebody whose password is right.
-    fn one_more_code(&mut self, name: &str, right: bool) -> Result<(), Denied> {
-        let wrong = self.wrong_codes.entry(name.to_owned()).or_insert(0);
+    /// What follows from a right password: a wrong code is always in the log, whatever strangers do, and too
+    /// many of them close the account at the public door.
+    fn password_was_right(
+        &mut self,
+        name: &str,
+        code_too: bool,
+        attempt: &Try<'_>,
+        m: &Moment,
+    ) -> Result<(), Denied> {
+        let wrong = self.wrong_codes.get(name).copied().unwrap_or(0);
         // Also for the right code: otherwise the answer would tell which one it is.
-        if *wrong >= MAX_WRONG_CODES {
+        if m.public && wrong >= MAX_WRONG_CODES {
+            tracing::warn!("\"{name}\" is closed to the internet: refused {}", m.from);
             return Err(Denied::OnlyHome);
         }
-        if !right {
-            *wrong += 1;
+        if code_too {
+            return Ok(());
         }
-        Ok(())
+        if m.public {
+            self.wrong_codes.insert(name.to_owned(), wrong + 1);
+        }
+        let mut note = |what| self.store.note(m.entry(name, what)).map_err(Refusal::Disk);
+        note(Event::WrongCode(attempt.mistakes()))?;
+        if m.public && wrong + 1 == MAX_WRONG_CODES {
+            note(Event::ClosedOutside)?;
+        }
+        Err(Denied::Wrong)
     }
 
     /// Whether the log takes one more failed sign-in at the public door.
@@ -792,7 +822,8 @@ mod tests {
         let token = h
             .door
             .sign_in("ada", PASSWORD, &h.code("Ada", &m), &m)
-            .unwrap();
+            .unwrap()
+            .token;
         let who = |s, active| h.door.who(&token, active, &h.at(s, "::1")).is_some();
         assert!(who(60 + 3500, true) && who(60 + 7000, false));
         assert!(!who(60 + 7200, true), "the page alone kept it");
@@ -802,7 +833,8 @@ mod tests {
         let token = h
             .door
             .sign_in("Ada", PASSWORD, &h.code("Ada", &m), &m)
-            .unwrap();
+            .unwrap()
+            .token;
         let mut last = 0;
         for s in (10_000..200_000).step_by(3000) {
             if h.door.who(&token, true, &h.at(s, "::1")).is_some() {
@@ -955,7 +987,8 @@ mod tests {
         let token = h
             .door
             .sign_in("Bob", PASSWORD, &h.code("Bob", &m), &m)
-            .unwrap();
+            .unwrap()
+            .token;
         h.door
             .set_role(&ada, "bob", Role::Person, Some(1001), &m)
             .unwrap();
@@ -1016,7 +1049,7 @@ mod tests {
             .sign_in("Ada", PASSWORD, &h.code("Ada", &m), &m)
             .unwrap();
         h.ada();
-        assert!(h.door.who(&old, true, &m).is_none());
+        assert!(h.door.who(&old.token, true, &m).is_none());
     }
 
     #[test]
@@ -1099,6 +1132,8 @@ mod tests {
             let got = h.door.sign_in("Ada", "wrong", "0", &outside(60, n));
             assert!(matches!(got, Err(Denied::Wrong)));
         }
+        // Strangers used up what the log takes of them; this it takes all the same.
+        lock(&h.door.inside).noted = Some((h.at(60, "::1").tick, MAX_NOTED));
         for n in 100..100 + MAX_WRONG_CODES {
             let got = h.door.sign_in("Ada", PASSWORD, "0", &outside(60, n));
             assert!(matches!(got, Err(Denied::Wrong)));
@@ -1109,15 +1144,27 @@ mod tests {
             let got = h.door.sign_in("Ada", PASSWORD, code, &m);
             assert!(matches!(got, Err(Denied::OnlyHome)));
         }
-        let home = h.at(60, "192.168.1.5");
-        h.door
-            .sign_in("Ada", PASSWORD, &h.code("Ada", &home), &home)
-            .unwrap();
+        let logged = |what: fn(&Event) -> bool| {
+            let inside = lock(&h.door.inside);
+            let all = inside.store.recent();
+            all.filter(|e| e.who == "Ada" && what(&e.what)).count()
+        };
+        let most = MAX_WRONG_CODES as usize;
+        assert_eq!(logged(|e| matches!(e, Event::WrongCode(_))), most);
+        assert_eq!(logged(|e| matches!(e, Event::ClosedOutside)), 1);
+        // It opens at home, and there the person hears of it, once.
+        let home = |s| {
+            let m = h.at(s, "192.168.1.5");
+            let came = h.door.sign_in("Ada", PASSWORD, &h.code("Ada", &m), &m);
+            came.unwrap().known
+        };
+        assert!(home(60) && !home(90));
         let m = outside(120, 201);
         let token = h
             .door
             .sign_in("Ada", PASSWORD, &h.code("Ada", &m), &m)
-            .unwrap();
+            .unwrap()
+            .token;
         // A session works at the door where it began.
         assert!(h.door.who(&token, true, &m).is_some());
         assert!(
