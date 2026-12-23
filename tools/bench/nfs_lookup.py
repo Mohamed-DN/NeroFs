@@ -312,6 +312,14 @@ def cmd_run(a):
     commit, dirty, source = phase2.commit_under_test()
     if commit is None:
         phase2.refuse("no commit: run from a git checkout or set NEROFS_COMMIT")
+    # Said now, not after an hour of measuring: a commit has only one measured run.
+    unfit = [why for why, bad in {
+        f"--server-commit is not {commit} (the full commit of this script)": a.server_commit != commit,
+        "the tree is not clean": dirty != "false",
+        "--allow-shared-disk": a.allow_shared_disk,
+        "--max-busy-cores is above 0.5": a.max_busy_cores > 0.5}.items() if bad]
+    if unfit and not a.smoke:
+        phase2.refuse("a measured run could give no verdict: " + "; ".join(unfit))
     server_cpus, client_cpus = split_cpus()
     stores = phase2.Stores(a)
     meta = {"schema": 1, "benchmark": "phase2-nfs-lookup", "settings": settings,
@@ -320,8 +328,7 @@ def cmd_run(a):
             "server_commit": a.server_commit, "server_sha256": digest(a.server_bin),
             "client_sha256": digest(a.client_bin), "server_cpus": server_cpus,
             "client_cpus": client_cpus, "port": a.port, "max_busy_cores": a.max_busy_cores,
-            "publishable": not a.smoke and dirty == "false" and not a.allow_shared_disk
-            and a.server_commit == commit and a.max_busy_cores <= 0.5}
+            "publishable": not a.smoke and not unfit}
     meta_path, csv_path = os.path.join(a.out, "meta.json"), os.path.join(a.out, "rounds.csv")
     if os.path.exists(meta_path):
         if phase2.read_json(meta_path) != meta:
@@ -336,19 +343,21 @@ def cmd_run(a):
     def finished():
         return all(judge(r, settings["looks"])[0] for r in ratios_of(rows).values())
 
-    if finished():
-        print("nfs_lookup: this run is complete; run the report")
-        return 0
     data = Data(stores, a.smoke)
     lock = open(data.lock, "w", encoding="utf-8")  # held until the program ends
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         phase2.refuse("another run uses these directories")
-    phase2.capture_session(a.out, stores, 0)
     log = os.path.join(a.out, "server.log")
     # One data set belongs to one --out, also when two have equal settings.
     own = hashlib.sha256(repr((os.path.realpath(a.out), sorted(meta.items()))).encode()).hexdigest()
+    if finished():
+        if data.marker() == own and not a.keep:
+            data.wipe()
+        print("nfs_lookup: this run is complete; run the report")
+        return 0
+    phase2.capture_session(a.out, stores, 0)
     if data.marker() != own:
         if rows:
             phase2.refuse("the data set of this run is gone; use a new --out and report both runs")
@@ -359,7 +368,7 @@ def cmd_run(a):
         with open(data.ready, "w", encoding="utf-8") as fh:
             fh.write(own)
 
-    slowest = 0.0
+    slowest = 180.0  # a guess until the first round of this window is over
     while not finished():
         t0 = time.monotonic()
         if t0 - started + slowest * 1.25 > a.window_min * 60:

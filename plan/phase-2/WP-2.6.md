@@ -100,6 +100,7 @@ name this point; **to be confirmed by the owner at the phase exit.** Until then 
   repeating a run until it passes would void the interval.
 - Limits: each run has one data set, so the interval covers the variation between rounds only. The warm-up looks
   up every file, but with 1M files the metadata may not fit redb's 256 MiB cache; the report prints the file sizes.
+  The two halves of the CPUs may be threads of the same cores: record `lscpu -e` of the lab beside the run.
 - The files are empty, because a lookup reads the directory entry and the attributes and no content.
 - It can fail too. Then T-B4 has failed, and the target is not moved a second time.
 
