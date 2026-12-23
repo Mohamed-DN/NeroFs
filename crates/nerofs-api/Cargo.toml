@@ -12,8 +12,6 @@ publish.workspace = true
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
 serde = { version = "1.0.229", features = ["derive"] }
-
-[dev-dependencies]
 serde_json = "1.0.157"
 
 [lints]

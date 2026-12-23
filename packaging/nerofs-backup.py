@@ -9,7 +9,7 @@ This tool copies the three while the server is stopped, so they belong to the sa
 
   nerofs-backup create  --to DIR [--config FILE] [--service UNIT] [--other-disk]
                         [--drill] [--workdir DIR] [--server PATH] [--owner USER]
-  nerofs-backup status  --in DIR [--max-age HOURS] [--metrics FILE]
+  nerofs-backup status  --in DIR [--max-age HOURS] [--metrics FILE] [--note FILE]
   nerofs-backup verify  --from BACKUP [--manifest-sha256 SUM]
   nerofs-backup drill   --from BACKUP [--workdir DIR] [--server PATH] [--owner USER] [--manifest-sha256 SUM]
   nerofs-backup restore --from BACKUP [--config FILE] [--dataset NAME] [--owner USER] [--manifest-sha256 SUM]
@@ -473,13 +473,15 @@ def create(args):
         raise Failure("; ".join(problems))
 
 
-def write_file(path, text, mode):
+def write_file(path, text, mode, group=None):
     """Replaces a file as a whole, so that no reader sees half of it."""
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with open(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
+            if group is not None:
+                os.fchown(f.fileno(), -1, group)
             os.fchmod(f.fileno(), mode)
             os.fsync(f.fileno())
         os.rename(temporary, path)
@@ -560,11 +562,32 @@ def proven(backup):
         return None
 
 
+def write_note(args, now, backups):
+    """Tells the server what the check found: times and names of datasets, for its alerts."""
+    datasets = {}
+    for made, passed, _, held, _ in backups:
+        for name in held:
+            proven_at = int(made.timestamp()) if passed else 0
+            datasets[name] = {"proven": max(proven_at, datasets.get(name, {"proven": 0})["proven"])}
+    newest = max(backups, key=lambda b: b[0], default=None)
+    note = {
+        "version": 1,
+        "checked": int(now.timestamp()),
+        "max_age": int(args.max_age * 3600),
+        "left_out": newest[4] if newest else [],
+        "datasets": datasets,
+    }
+    owner = owner_ids(args.owner)
+    write_file(args.note, json.dumps(note) + "\n", 0o640, owner and owner[1])
+
+
 def status(args):
     if not args.directory.is_dir():
+        if args.note is not None:
+            write_note(args, datetime.datetime.now(datetime.UTC), [])
         raise Failure(f"{args.directory}: not a directory; is the backup disk mounted?")
     now = datetime.datetime.now(datetime.UTC)
-    # (when it was made, when it passed its drill, where it is, the datasets it does not hold)
+    # (when it was made, when it passed its drill, where it is, the datasets it holds, those it does not)
     backups = []
     problems = []
     for path in sorted(args.directory.glob("nerofs-*")):
@@ -578,7 +601,10 @@ def status(args):
                 for part in PARTS:
                     if (path / parts[part]["file"]).stat().st_size != parts[part]["bytes"]:
                         raise ValueError(f"{parts[part]['file']} has the wrong size")
-            backups.append((read_time(manifest["created"]), proven(path), path, manifest.get("left_out", [])))
+            backups.append((
+                read_time(manifest["created"]), proven(path), path, list(manifest["datasets"]),
+                manifest.get("left_out", []),
+            ))
         except Failure as e:
             problems.append(str(e))
         except (OSError, ValueError) as e:
@@ -598,7 +624,9 @@ def status(args):
                 f"{metric} {int(moment.timestamp()) if moment else 0}",
             ]
         write_file(args.metrics, "\n".join(lines) + "\n", 0o644)
-    for _, passed, path, left_out in backups:
+    if args.note is not None:
+        write_note(args, now, backups)
+    for _, passed, path, _, left_out in backups:
         result = f"passed its drill on {passed:%Y-%m-%d %H:%M} UTC" if passed else "never passed a drill"
         say(f"{path.name}: {result}" + (f"; WITHOUT {', '.join(left_out)}" if left_out else ""))
     for path in sorted(args.directory.glob(".nerofs-*.partial")):
@@ -612,7 +640,7 @@ def status(args):
         elif now - moment > limit:
             age = int((now - moment).total_seconds() // 3600)
             problems.append(f"the newest {what} is {age} hours old, more than {args.max_age:g}")
-    for made, _, path, left_out in backups:
+    for made, _, path, _, left_out in backups:
         if made == newest and left_out:
             problems.append(f"{path.name} does not hold {', '.join(left_out)}: keep an older backup that does")
     if problems:
@@ -1193,6 +1221,8 @@ def main():
     p.add_argument("--in", type=filled_path, required=True, dest="directory")
     p.add_argument("--max-age", type=hours, default=26)
     p.add_argument("--metrics", type=filled_path)
+    p.add_argument("--note", type=filled_path)
+    p.add_argument("--owner", default="nerofs")
     p = commands.add_parser("verify")
     p.add_argument("--from", **source)
     p.add_argument("--manifest-sha256", **noted)

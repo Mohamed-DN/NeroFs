@@ -433,7 +433,7 @@ was off at 02:00 makes the backup when it starts again. The drill needs room for
 cut off; raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. `nerofs-backup-check.timer` runs `status`
 at 08:00, at 20:00 and an hour after a start (raise
 `NEROFS_BACKUP_MAX_AGE_HOURS` if a backup with its drill takes longer than six hours), so it also notices a backup that never started. A problem shows as a failed unit in `systemctl --failed` and in
-`journalctl -u nerofs-backup -u nerofs-backup-check`; NeroFS sends no message yet. For Prometheus, `status --metrics FILE`
+`journalctl -u nerofs-backup -u nerofs-backup-check`, and `sudo nerofs status` says for each dataset when its backup is late or could not save it; NeroFS sends no message yet. For Prometheus, `status --metrics FILE`
 writes `nerofs_backup_newest_timestamp_seconds` and `nerofs_backup_newest_proven_timestamp_seconds` for the text file
 collector of node_exporter; alert on their age.
 

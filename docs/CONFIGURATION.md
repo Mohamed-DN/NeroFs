@@ -206,6 +206,12 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `disk-errors` | A disk answers reads of file data, or the question about free space, with errors: again within 5 minutes, again without a good read between them, or 10 times within 15 seconds. It stays until a read succeeds, or nobody has read for an hour, and 5 minutes pass without a new error. The log line `file data cannot be read` has the reason. Look at the disk and its cables, and check your backup |
 | `disk-full` | A disk of the dataset has less than 2 % or 1 GiB free, whichever is less, or room for less than 1 % of its files, or so little of either that the server is about to refuse writes |
 | `disk-low` | Less than 10 % or 20 GiB, whichever is less; not shown while `disk-full` is |
+| `backup-late` | No backup of it that passed its drill is recent enough (the age in `/etc/nerofs/backup.env` and 6 hours more), the backups were not checked for 48 hours, or the note about them cannot be read. In the first 2 hours after a start only if the backup is older than a week |
+| `backup-incomplete` | The newest backup had to leave it out |
+| `backup-unknown` | A notice: the check of the backups was never set up ([how](OPERATIONS.md)), so the server knows of none |
+
+The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
+file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist.
 
 The list is looked at every 15 seconds, so when a disk fills very quickly the first refused write can come before the alert. The space alerts, `disk-hangs` and `disk-errors` stay for 5 minutes after the trouble is over, so that a disk
 around the limit does not report again and again. Under systemd the open alerts are kept in `/var/lib/nerofs/state/alerts.json`
