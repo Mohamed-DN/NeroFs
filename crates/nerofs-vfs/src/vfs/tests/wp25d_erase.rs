@@ -15,6 +15,7 @@ use nerofs_core::principal::{AccessFlags, AccessMask};
 use nerofs_core::rand::SeededRng;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::{Ace, AceFlags, AceMask, AceType, AceWho, Acl};
+use nerofs_metadata::cow::{CowTxn, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::{EraseJob, EraseOrigin, EraseState};
 use nerofs_metadata::mem::MemEngine;
@@ -32,7 +33,8 @@ use crate::state::{LockOwner, OpenId, ProtocolKind, ShareAccess, ShareMode};
 use crate::vfs::apply::apply_kvs;
 use crate::vfs::overlay::{effect_kvs, find_entry_of, get_domain};
 use crate::vfs::{
-    EraseOptions, EraseProgress, FailureCause, SetAttr, SetXattrFlags, SpecialFileKind, VfsOptions,
+    EraseOptions, EraseProgress, FailureCause, RestoreOptions, SetAttr, SetXattrFlags,
+    SpecialFileKind, VfsOptions,
 };
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -734,7 +736,7 @@ fn a_destroyed_key_that_is_back_is_damage() {
     v.advance_erases().unwrap();
     v.close().unwrap();
     let crypto = s.keys.crypto();
-    let mut w = s.s.engine.write().unwrap();
+    let mut w = CowTxn::new(s.s.engine.write().unwrap(), SnapshotSet::default());
     let mut row = get_domain(&w, t.domain, Some(&crypto)).unwrap().unwrap();
     row.state = DomainState::Destroyed;
     let effect = EngineEffect::PutDomain(t.domain, row.encode().to_vec());
@@ -1542,4 +1544,167 @@ fn an_old_backup_with_an_erase_and_a_profile_switch() {
     s.profile = SemanticProfile::Mixed;
     s.restored = false;
     s.open().close().unwrap();
+}
+
+/// A snapshot does not save what an erase takes: from the seal on its view shows nothing of the domain,
+/// not even the name of its root, before and after a restart. The rest of the snapshot, the collection
+/// and the deletion of the snapshot keep working.
+#[test]
+fn a_snapshot_does_not_show_a_sealed_domain() {
+    for profile in [SemanticProfile::Posix, SemanticProfile::Windows] {
+        let mut s = Setup::new(0x25D_0901);
+        s.profile = profile;
+        let v = s.open();
+        let r = root();
+        let public = mkdir(&v, ROOT, b"a public one");
+        let t = tree(&v);
+        let g = put_file(&v, ROOT, b"g", b"for all");
+        let snap = v.create_snapshot("s").unwrap().snapshot_id;
+        v.seal_snapshot(snap).unwrap();
+        // One file is held by the snapshot only.
+        v.unlink(&r, t.sub, b"file").unwrap();
+        v.checkpoint().unwrap();
+        let view = v.snapshot_view(snap).unwrap();
+        assert_eq!(view.lookup(&r, ROOT, b"secret").unwrap().ino, t.dir);
+        assert_eq!(view.read(&r, t.file, 0, 99).unwrap(), b"the secret");
+
+        let hidden = |v: &ObjVfs, when: &str| {
+            let view = v.snapshot_view(snap).unwrap();
+            let named = view.lookup(&r, ROOT, b"secret");
+            assert_eq!(kind(named), ErrorKind::NotFound, "{when}");
+            for ino in [t.dir, t.sub, t.file, t.link, t.inner] {
+                assert_eq!(kind(view.getattr(ino)), ErrorKind::Stale, "{when}");
+            }
+            assert_eq!(kind(view.read(&r, t.file, 0, 9)), ErrorKind::Stale);
+            assert_eq!(kind(view.readlink(t.link)), ErrorKind::Stale, "{when}");
+            assert_eq!(kind(view.listxattr(&r, t.file, USER)), ErrorKind::Stale);
+            assert_eq!(kind(view.readdir(&r, t.dir, 0, 0, 9)), ErrorKind::Stale);
+            // Page by page: one that would hold only the hidden name is not empty.
+            let mut names = Vec::new();
+            let mut cookie = 0;
+            loop {
+                let page = view.readdir(&r, ROOT, cookie, 0, 1).unwrap();
+                assert!(page.eof || !page.entries.is_empty(), "{when}");
+                for e in page.entries {
+                    cookie = e.cookie;
+                    names.push((e.name, e.ino));
+                }
+                if page.eof {
+                    break;
+                }
+            }
+            let want = [(b"a public one".to_vec(), public), (b"g".to_vec(), g)];
+            assert_eq!(names, want, "{when}");
+            assert_eq!(view.read(&r, g, 0, 99).unwrap(), b"for all", "{when}");
+            // Neither can start or end while the rows of the domain are still there.
+            let refused = v.create_snapshot("late").map(drop);
+            assert_eq!(kind(refused), ErrorKind::Unsupported, "{when}");
+            let report = v.verify_snapshot(snap, true).unwrap();
+            assert!(report.is_clean(), "{when}: {report:?}");
+            v.snapshot_space().unwrap();
+            v.run_gc(&super::wp25c::gc_now()).unwrap();
+            assert!(v.failures().is_empty(), "{when}");
+        };
+        seal(&v, t.domain);
+        hidden(&v, "sealed");
+        while !v.advance_erases().unwrap().moved.is_empty() {}
+        let gone = [DomainState::KeysDeleted, DomainState::Destroyed];
+        assert!(gone.contains(&state_of(&v, t.domain)));
+        hidden(&v, "keys deleted");
+        let refused = v.restore_snapshot(snap, RestoreOptions::default());
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        refused.dataset.unwrap().close().unwrap();
+
+        let v = s.open();
+        hidden(&v, "after a restart");
+        v.delete_snapshot(snap).unwrap();
+        v.finish_snapshot_cleanup().unwrap();
+        v.run_gc(&super::wp25c::gc_now()).unwrap();
+        assert_eq!(v.read(&r, g, 0, 99).unwrap(), b"for all");
+        v.close().unwrap();
+        s.open().close().unwrap();
+    }
+}
+
+/// Views and the deep check of a snapshot use keys too, so a seal waits for them as for any operation.
+#[test]
+fn a_seal_waits_for_readers_of_a_snapshot() {
+    let s = Setup::new(0x25D_0902);
+    let v = Arc::new(s.open());
+    let t = tree(&v);
+    let snap = v.create_snapshot("s").unwrap().snapshot_id;
+    let readers: [fn(&ObjVfs, u64, InodeId); 2] = [
+        |v, snap, file| {
+            let view = v.snapshot_view(snap).unwrap();
+            assert_eq!(view.read(&root(), file, 0, 99).unwrap(), b"the secret");
+        },
+        |v, snap, _| assert!(v.verify_snapshot(snap, true).unwrap().is_clean()),
+    ];
+    for reader in readers {
+        // As a seal takes it.
+        let sealing = v.inner.overlay.write().unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        let other = Arc::clone(&v);
+        let thread = std::thread::spawn(move || {
+            reader(&other, snap, t.file);
+            done.send(()).unwrap();
+        });
+        let early = ended.recv_timeout(Duration::from_millis(200));
+        assert!(early.is_err(), "a key was used without the lock");
+        drop(sealing);
+        thread.join().unwrap();
+    }
+
+    // The domain is sealed while the check runs: what it has not read yet is no damage.
+    let sealing = v.inner.overlay.write().unwrap();
+    let other = Arc::clone(&v);
+    let check = std::thread::spawn(move || other.verify_snapshot(snap, true).unwrap());
+    std::thread::sleep(Duration::from_millis(100));
+    let crypto = v.inner.crypto.as_deref().unwrap();
+    crypto.seal_domains(&[t.domain, t.nested]).unwrap();
+    crypto.erase_domain_keys(&[t.domain, t.nested]).unwrap();
+    drop(sealing);
+    assert!(check.join().unwrap().is_clean());
+}
+
+/// Metadata that was lost or is older than a snapshot or a restore in the journal is not rebuilt: the
+/// snapshot could lack content. The error says what to do.
+#[test]
+fn metadata_older_than_a_snapshot_is_refused() {
+    for restore in [false, true] {
+        for older in [false, true] {
+            let mut s = Setup::new(0x25D_0903);
+            let v = s.open();
+            let f = put_file(&v, ROOT, b"f", b"one");
+            let snap = restore.then(|| v.create_snapshot("s").unwrap().snapshot_id);
+            v.checkpoint().unwrap();
+            let copy = s.s.engine.crash(&mut SeededRng::new(6)).unwrap();
+            v.write(&root(), f, 0, b"two", Durability::LocalDurable)
+                .unwrap();
+            if let Some(snap) = snap {
+                let options = RestoreOptions {
+                    safety_snapshot: false,
+                    ..RestoreOptions::default()
+                };
+                v.restore_snapshot(snap, options).unwrap();
+            } else {
+                v.create_snapshot("s").unwrap();
+                drop(v);
+            }
+            let kept = std::mem::replace(
+                &mut s.s.engine,
+                Arc::new(if older { copy } else { MemEngine::new() }),
+            );
+            let e = s.try_open().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Corrupt);
+            assert!(e.to_string().contains("from the same backup"), "{e}");
+
+            // The refusal changed nothing: with its own metadata the dataset opens.
+            s.s.engine = kept;
+            let v = s.open();
+            let want: &[u8] = if restore { b"one" } else { b"two" };
+            assert_eq!(v.read(&root(), f, 0, 9).unwrap(), want);
+        }
+    }
 }

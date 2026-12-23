@@ -36,6 +36,8 @@ mod wp24b;
 mod wp24c;
 mod wp25a;
 mod wp25a_limits;
+mod wp25c;
+mod wp25c_space;
 mod wp25d;
 mod wp25d_crash;
 mod wp25d_domains;
