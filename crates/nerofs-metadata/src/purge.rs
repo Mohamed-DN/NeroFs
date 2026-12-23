@@ -35,11 +35,12 @@ use crate::snapshot::{
     preserved_key, protected_inode,
 };
 
-/// Rows fetched at once. Manifests may take 16 MiB each.
-const PAGE_ROWS: usize = 256;
-const MANIFEST_PAGE_ROWS: usize = 4;
+/// Rows fetched at once. Manifests may take 16 MiB each. In tests the pages are small, so that a few
+/// rows need several.
+const PAGE_ROWS: usize = if cfg!(test) { 3 } else { 256 };
+const MANIFEST_PAGE_ROWS: usize = if cfg!(test) { 2 } else { 4 };
 /// Keys of a root directory handled together; each is looked up in every snapshot.
-const ROOT_KEYS: usize = 16;
+const ROOT_KEYS: usize = if cfg!(test) { 1 } else { 16 };
 /// Rows and ranges a step may look at for each row that it may delete. Looking is cheaper, but the
 /// writers wait for it all the same.
 const LOOKS_PER_ROW: usize = 8;
@@ -415,7 +416,6 @@ fn delete_files<W: WriteTxn>(
         if rows.is_empty() {
             return Ok(None);
         }
-        let page = rows.len();
         for (at, (key, raw)) in rows.into_iter().enumerate() {
             let ino = inode_of(match epoch {
                 Some(_) => parse_preserved_key(&key)?.1,
@@ -437,9 +437,6 @@ fn delete_files<W: WriteTxn>(
                 };
                 from = next;
             }
-        }
-        if page < page_rows(prefix) {
-            return Ok(None);
         }
     }
     Ok(None)
@@ -477,18 +474,27 @@ impl Views {
                 Some(id) => preserved_rows_of(id, prefix, self.ino),
                 None => rows_of(prefix, self.ino),
             };
-            let start = match (after, epoch) {
+            let mut start = match (after, epoch) {
                 (None, _) => start,
                 (Some(key), Some(id)) => Bound::Excluded(preserved_key(id, key)),
                 (Some(key), None) => Bound::Excluded(key.to_vec()),
             };
-            budget.look(0);
-            for (key, value) in r.range(as_slice(&start), as_slice(&end), ROOT_KEYS)? {
-                budget.look(value.len());
-                keys.insert(match epoch {
-                    Some(_) => parse_preserved_key(&key)?.1.to_vec(),
-                    None => key,
-                });
+            let mut missing = ROOT_KEYS;
+            while missing > 0 {
+                budget.look(0);
+                let rows = r.range(as_slice(&start), as_slice(&end), missing)?;
+                let Some((last, _)) = rows.last() else {
+                    break;
+                };
+                start = Bound::Excluded(last.clone());
+                missing = missing.saturating_sub(rows.len());
+                for (key, value) in rows {
+                    budget.look(value.len());
+                    keys.insert(match epoch {
+                        Some(_) => parse_preserved_key(&key)?.1.to_vec(),
+                        None => key,
+                    });
+                }
             }
         }
         // A key beyond these may have others before it that did not fit in one of the pages.

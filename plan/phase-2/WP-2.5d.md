@@ -261,11 +261,12 @@ holder that cannot confirm. For a dataset erase it replaces the *Purge* step.
   Purge and snapshot cleanup exclude each other, because cleanup moves `H` rows between epochs.
 - A snapshot that is being deleted can hold `D`, `R`, `C`, `X`, `A` and `M` rows whose inode has no `I` row. No replay (§5.5)
   is known to leave any, but after one they are looked for too, as a precaution. That happens only after an erase that was rebuilt from the key store, or while an epoch is being
-  deleted, and only right after `run_checkpoint(true)` under the mutation lock. At any other moment the `M` row of a
+  deleted, and only right after `run_checkpoint(true)` under the mutation lock, for as long as reading all keys takes. At any other moment the `M` row of a
   file that was just reclaimed looks the same, although the data store is about to remove it itself.
 - A damaged `I` row does not stop the purge: one readable row of the inode, live or in a snapshot, tells its domain. If there
   is none, everything else is removed, the purge is not recorded, and the error names the inode. A restore is then
-  allowed all the same, because it may be the repair.
+  allowed all the same, because it may be the repair. While quotas are counted, any damaged live `I` row delays the
+  record of the purge, because usage cannot be counted again; until the repair the erased bytes stay charged.
 - A step is limited in the rows that it deletes and in those that it only looks at, because writers wait for it.
 - Quota usage: purge must not change usage rows outside the journal, because later `Charged` records state
   absolute values. A sealed domain stays counted until the purge, which then switches accounting on once more: that

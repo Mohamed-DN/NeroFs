@@ -813,7 +813,7 @@ where
     }
 
     /// Deletes the keys of the sealed `job` from the key store and from memory.
-    fn delete_keys(&self, job: &EraseJob) -> Result<EraseJob> {
+    pub(super) fn delete_keys(&self, job: &EraseJob) -> Result<EraseJob> {
         let (crypto, store) = self.domain_keys()?;
         // Recovery decodes every record after the last checkpoint. None of these may need the keys.
         if self.replay_floor()? < job.seal_lsn {

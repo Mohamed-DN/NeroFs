@@ -416,6 +416,12 @@ fn a_restore_waits_for_the_purge() {
     };
     let refused = v.restore_snapshot(snap, options).map(drop).unwrap_err();
     assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+    // The same when an error or a crash comes after the deletion of the keys.
+    let v = s.open();
+    let job = v.delete_keys(&job).unwrap();
+    assert_eq!(job.state, EraseState::KeysDeleted);
+    let refused = v.restore_snapshot(snap, options).map(drop).unwrap_err();
+    assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
     let v = s.open();
     assert_eq!(v.list_erases().unwrap()[0].state, job.state);
     assert_eq!(v.advance_erases().unwrap().failed, []);
@@ -763,10 +769,13 @@ fn a_purge_finds_rows_without_an_inode() {
 /// snapshot stops nothing. One without stops the purge from being recorded, but no restore.
 #[test]
 fn a_damaged_row_blocks_no_restore() {
-    for in_snapshot in [true, false] {
+    for (in_snapshot, quotas) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut s = Setup::new(0x25D_05B0);
         s.window = Duration::ZERO;
         let v = s.open();
+        if quotas {
+            v.set_quota_accounting(true).unwrap();
+        }
         let dir = mkdir(&v, ROOT, b"d");
         let domain = v.set_directory_domain(&admin(), dir).unwrap();
         put_file(&v, dir, b"f", b"secret");
@@ -776,7 +785,8 @@ fn a_damaged_row_blocks_no_restore() {
         let durable = Durability::LocalDurable;
         v.write(&root(), old, 0, b"late", durable).unwrap();
         v.checkpoint().unwrap();
-        let key = inode_key(if in_snapshot { old } else { new });
+        let damaged = if in_snapshot { old } else { new };
+        let key = inode_key(damaged);
         let mut bad = s.s.engine.read().unwrap().get(&key).unwrap().unwrap();
         *bad.last_mut().unwrap() ^= 1;
         let mut w = s.s.engine.write().unwrap();
@@ -785,7 +795,11 @@ fn a_damaged_row_blocks_no_restore() {
 
         seal(&v, domain);
         let progress = v.advance_erases().unwrap();
-        assert_eq!(progress.failed.is_empty(), in_snapshot, "{progress:?}");
+        // Usage cannot be counted again without that row, so with quotas the end waits either way.
+        let done = in_snapshot && !quotas;
+        assert_eq!(progress.failed.is_empty(), done, "{progress:?}");
+        let named = format!("inode {damaged}");
+        assert!(progress.failed.iter().all(|f| f.message.contains(&named)));
         let options = RestoreOptions {
             safety_snapshot: false,
             ..RestoreOptions::default()
@@ -798,6 +812,9 @@ fn a_damaged_row_blocks_no_restore() {
         assert_eq!(v.advance_erases().unwrap().failed, []);
         assert_eq!(state_of(&v, domain), DomainState::Purged);
         assert_nothing_left(&s, &v, &[domain]);
+        if quotas {
+            assert_eq!(v.verify_quotas().unwrap(), []);
+        }
         v.close().unwrap();
     }
 }

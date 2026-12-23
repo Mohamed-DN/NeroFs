@@ -836,7 +836,8 @@ mod tests {
         assert_eq!(first.lines().count(), 12);
         let more = second.strip_prefix(first).unwrap();
         assert!(more.starts_with("13. Snapshots") && more.contains("\n14. Recycle bins"));
-        assert_eq!(second.lines().count(), 14);
+        assert!(more.contains("\n15. This dataset: the encrypted chunks"));
+        assert_eq!(second.lines().count(), 15);
         assert_eq!(
             residual_table(3).unwrap_err().kind(),
             ErrorKind::UnsupportedFormat
