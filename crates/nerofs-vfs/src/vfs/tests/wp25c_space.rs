@@ -138,7 +138,11 @@ fn healthy(v: &SmallVfs, ctx: &str) {
 }
 
 fn small_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("NEROFS_VFS_SMALL_FS_DIR").map(Into::into)
+    let dir = std::env::var_os("NEROFS_VFS_SMALL_FS_DIR").map(Into::into);
+    if dir.is_none() {
+        println!("SKIPPED: NEROFS_VFS_SMALL_FS_DIR is not set");
+    }
+    dir
 }
 
 /// Whatever is changed while a snapshot is live, the copies end in `NoSpace` and not in a dataset
@@ -234,6 +238,39 @@ fn a_deleted_snapshot_hands_its_copies_on_without_room() {
     v.finish_snapshot_cleanup().unwrap();
     assert_eq!(Change::Chmod(0o600).until_refused(&v, 0..files), None);
     healthy(&v, "both deleted");
+}
+
+/// While something reads, the pages that a cleanup frees cannot be used again. On a nearly full file
+/// system it then waits for the reader and does not use up the last room.
+#[test]
+fn a_cleanup_waits_for_readers_when_room_is_short() {
+    let Some(base) = small_dir() else { return };
+    let disk = Disk::new(&base);
+    let (v, files) = disk.filled(20);
+    let old = v.create_snapshot("old").unwrap().snapshot_id;
+    v.create_snapshot("new").unwrap();
+    let refused = Change::Chmod(0o640).until_refused(&v, 0..files);
+    assert!(refused.is_some());
+    let new = v.list_snapshots().unwrap().last().unwrap().snapshot_id;
+    let room = || v.inner.engine.host_room().unwrap().unwrap();
+
+    let reader = v.inner.engine.read().unwrap();
+    v.delete_snapshot(new).unwrap();
+    v.finish_snapshot_cleanup().unwrap();
+    assert_eq!(v.list_snapshots().unwrap().len(), 2, "it did not wait");
+    // One step may go below the half where it stops.
+    let left = room();
+    assert!(left.avail_bytes > left.reserve_bytes() / 4, "{left:?}");
+    healthy(&v, "while it waits");
+    drop(reader);
+
+    v.finish_snapshot_cleanup().unwrap();
+    assert_eq!(v.list_snapshots().unwrap().len(), 1);
+    healthy(&v, "cleaned up");
+    drop(v);
+    let v = disk.open();
+    assert!(v.verify_snapshot(old, true).unwrap().is_clean());
+    healthy(&v, "opened again");
 }
 
 /// A restore that does not fit is refused before it starts and hands the dataset back unharmed; one
@@ -578,8 +615,14 @@ fn random_histories_with_little_room() {
                 _ => {
                     // Without closing it: what was not checkpointed is replayed.
                     v.sync().unwrap();
+                    let room = |v: &SmallVfs| v.inner.engine.host_room().unwrap().unwrap();
+                    let before = room(&v);
                     drop(v);
                     v = disk.open();
+                    // Opening may compact the metadata, which must not take the last room.
+                    let floor = before.avail_bytes.min(before.reserve_bytes() / 4) / 2;
+                    let left = room(&v).avail_bytes;
+                    assert!(left >= floor, "{ctx}: {left} bytes left of {before:?}");
                     ("restart", Ok(()))
                 }
             };

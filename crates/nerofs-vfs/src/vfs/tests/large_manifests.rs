@@ -242,45 +242,51 @@ fn small_writes_to_long_lists_never_fail_the_dataset() {
     assert!(outcomes.iter().all(|&n| n > 20), "{outcomes:?}");
 }
 
-/// A hole has an entry for each 4 GiB. A file that only grows gets a long list too.
+/// A hole has an entry for each 4 GiB. A file that only grows gets a long list too, and many files
+/// with short lists take as much as a few with long ones.
 #[test]
 fn files_that_grow_by_holes_never_fail_the_dataset() {
     let Some((_turn, small)) = medium_fs() else {
         return;
     };
-    let own = tempfile::tempdir_in(small).unwrap();
-    let meta = own.path().join("meta");
-    std::fs::create_dir(&meta).unwrap();
-    let (dir, packs) = (SimDir::new(), SimObject::new());
-    let su = Principal::root();
-    let v = open(&meta, &dir, &packs);
-    let file = |n: u32| v.create(&su, ROOT, format!("f{n}").as_bytes(), 0o600);
-    let ids: Vec<InodeId> = (0..1200).map(|n| file(n).unwrap().ino).collect();
-    v.checkpoint().unwrap();
-    let (free, reserve) = room(&v);
-    fill(own.path(), "other", free, reserve, 5);
-    let end = 16 << 40;
-    let mut accepted = Vec::new();
-    for (n, &f) in ids.iter().enumerate() {
-        let done = if n % 2 == 0 {
-            v.setattr(&su, f, size(end)).map(|_| ())
-        } else {
-            v.write(&su, f, end - 1, b"x", Durability::LocalDurable)
-                .map(|_| ())
-        };
-        match done {
-            Ok(()) => accepted.push(f),
-            Err(e) => assert_eq!(e.kind(), ErrorKind::NoSpace, "{e}"),
+    for (files, end, left) in [(1200, 16 << 40, 5), (20_000, 1200 << 30, 2)] {
+        let own = tempfile::tempdir_in(&small).unwrap();
+        let meta = own.path().join("meta");
+        std::fs::create_dir(&meta).unwrap();
+        let (dir, packs) = (SimDir::new(), SimObject::new());
+        let su = Principal::root();
+        let v = open(&meta, &dir, &packs);
+        let file = |n: u32| v.create(&su, ROOT, format!("f{n}").as_bytes(), 0o600);
+        let ids: Vec<InodeId> = (0..files).map(|n| file(n).unwrap().ino).collect();
+        v.checkpoint().unwrap();
+        let (free, reserve) = room(&v);
+        fill(own.path(), "other", free, reserve, left);
+        let mut accepted = Vec::new();
+        for (n, &f) in ids.iter().enumerate() {
+            let done = if n % 2 == 0 {
+                v.setattr(&su, f, size(end)).map(|_| ())
+            } else {
+                v.write(&su, f, end - 1, b"x", Durability::LocalDurable)
+                    .map(|_| ())
+            };
+            match done {
+                Ok(()) => accepted.push(f),
+                Err(e) => assert_eq!(e.kind(), ErrorKind::NoSpace, "{e}"),
+            }
         }
+        assert!(
+            (20..ids.len() - 200).contains(&accepted.len()),
+            "{}",
+            accepted.len()
+        );
+        assert!(v.failures().is_empty(), "{:?}", v.failures());
+        v.checkpoint().unwrap();
+        drop(v);
+        dir.crash(DirCrash::ProcessKill, &mut SeededRng::new(1))
+            .unwrap();
+        let v = open(&meta, &dir, &packs);
+        assert!(accepted.iter().all(|&f| v.getattr(f).unwrap().size == end));
     }
-    assert!((20..1000).contains(&accepted.len()), "{}", accepted.len());
-    assert!(v.failures().is_empty(), "{:?}", v.failures());
-    v.checkpoint().unwrap();
-    drop(v);
-    dir.crash(DirCrash::ProcessKill, &mut SeededRng::new(1))
-        .unwrap();
-    let v = open(&meta, &dir, &packs);
-    assert!(accepted.iter().all(|&f| v.getattr(f).unwrap().size == end));
 }
 
 /// A change that is refused is not logged, so its list does not count as paid for the next one.

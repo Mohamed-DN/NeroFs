@@ -141,6 +141,22 @@ pub(super) fn require_no_hold<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>)
     Ok(())
 }
 
+/// As [`step_limit`], for work that others may read beside; `None` if it has to wait for them.
+///
+/// Pages that a step frees are used again only when nobody reads an older state. Until then every
+/// step takes room, whatever it removes, so with little of it the steps end at half of the reserve.
+pub(super) fn step_limit_beside_readers<E: MetadataEngine>(
+    engine: &E,
+) -> Result<Option<(StepLimit, Commit)>> {
+    if let Some(h) = engine.host_room()?
+        && h.avail_bytes < h.reserve_bytes() / 2
+        && engine.has_readers()
+    {
+        return Ok(None);
+    }
+    step_limit(engine).map(Some)
+}
+
 /// How large a step of a cleanup or a restore may be, and how to commit it.
 ///
 /// The pages that lazy commits replace are free for reuse only after the next durable one. With
@@ -188,8 +204,11 @@ where
     if deleted.is_empty() {
         return Ok(false);
     }
+    let Some((limit, mode)) = step_limit_beside_readers(&*inner.engine)? else {
+        // Tried again with the next batch or tick.
+        return Ok(false);
+    };
     let step = |id| {
-        let (limit, mode) = step_limit(&*inner.engine)?;
         let mut w = CowTxn::new(inner.engine.write()?, st.snapshots.clone());
         let done = w.cleanup(id, limit)?;
         if !done.finished && done.moved + done.dropped == 0 {

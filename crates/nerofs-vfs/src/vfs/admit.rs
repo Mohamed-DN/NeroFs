@@ -788,7 +788,9 @@ where
                 } else {
                     0
                 };
-                (with_list(of(data, 0)), data > 0 || list > 0)
+                // Also a short list of holes takes a page.
+                let grows = grown > 0 && store.rewrites_chunks();
+                (with_list(of(data, 0)), data > 0 || list > 0 || grows)
             }
             Edit::Grow => {
                 let files = match rec {

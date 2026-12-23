@@ -27,7 +27,7 @@ use super::erase::EraseProgress;
 use super::erase_keys::retry_at;
 use super::ops::corrupt;
 use super::overlay::{get_domain_root, get_domains, get_erase_jobs, open_value};
-use super::snapshot::{load_snapshot_set, step_limit};
+use super::snapshot::{load_snapshot_set, step_limit_beside_readers};
 use super::{FailureCause, Inner, Vfs};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
@@ -257,7 +257,13 @@ where
                 st.purging,
                 "the cleanup of snapshots may run between two steps"
             );
-            let (mut limit, mode) = step_limit(&*self.inner.engine)?;
+            let Some((mut limit, mode)) = step_limit_beside_readers(&*self.inner.engine)? else {
+                // The rows that are left are found again by the next call.
+                return Err(Error::new(
+                    ErrorKind::NoSpace,
+                    "the metadata has too little room to remove erased rows while it is being read",
+                ));
+            };
             if cfg!(test) {
                 // The few rows of a test take several steps, so that a crash can fall between two.
                 limit.rows = limit.rows.min(5);

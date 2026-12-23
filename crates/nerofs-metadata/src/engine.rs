@@ -281,6 +281,13 @@ pub trait MetadataEngine: Send + Sync {
         Ok(None)
     }
 
+    /// Whether a snapshot of this engine is open. An engine that never changes a page in place keeps
+    /// what is replaced for as long as one is, so until then every commit takes room on the host,
+    /// also one that only removes rows. The default is for engines without a file.
+    fn has_readers(&self) -> bool {
+        false
+    }
+
     /// Bytes the engine holds on the host and can use again without asking for more, for example
     /// after many removals. This may read the whole engine and waits for the open write
     /// transaction: ask only when [`MetadataEngine::host_room`] is not enough.
