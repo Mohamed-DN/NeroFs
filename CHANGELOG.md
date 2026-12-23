@@ -427,6 +427,14 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   and `/metrics` (OpenMetrics) over HTTP/1 on hyper. Off by default, behind the network gate, trusted zones
   only, loopback unless the new listener key `allow_remote` is set; datasets appear by id only. New direct
   dependencies of the server: `hyper`, `hyper-util`, `http-body-util`, `prometheus-client`.
+- 2026-12-23 — Phase 2 WP-2.5d (erase domains, `ADR-0014`; library API, no configuration key yet): a directory of
+  an encrypted dataset, or the whole dataset, can be made unreadable for good.
+  - An erase is requested with a delay, sealed, loses its keys, and reaches `Destroyed` once the key holder has
+    confirmed that the old wrapping key is gone. The receipt names what is not proven.
+  - The purge removes the rows of the erased data, live and in every snapshot; garbage collection then frees the
+    chunks. Usage is counted again. A restore leaves out what was erased since the snapshot.
+  - Any hold on a snapshot refuses an erase. A restore waits for the purge of a running erase.
+  - Residual table version 2: snapshots, recycle bins outside the erased directory, and chunks until the next garbage collection.
 - 2026-12-23 — SMB bridge (`packaging/smb-bridge`, `docs/SMB_BRIDGE.md`): deleted files can be taken back for 30
   days. Each user finds only their own, in the share `NAME-deleted`; the oldest go earlier when the disk is nearly
   full. New commands `keep-deleted DAYS|off` and `empty-deleted NAME`. On by default, also after an upgrade once
@@ -447,3 +455,13 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   space, turns quotas on and off, sets limits for a user, a group or a dataset, and checks or repairs the counters, on a running server. It uses a
   Unix socket that answers only root and the server's own account (ADR-0020). New table `[admin]`: off without it, on in the packaged
   configuration. The service creates `/run/nerofs`. Changes are written to the audit log.
+- 2026-12-23 — A dataset with a missing directory is refused before anything is created (`nerofs-server`): no new
+  `dataset-id` and no empty directory in place of a disk that is not mounted. `/readyz` names such a dataset by the id
+  in its data directory, and `nerofs-server check` finds the case too.
+- 2026-12-23 — Plan 3A.4, first part (`nerofs-metadata`, `nerofs-vfs`): places in the disk format for later features
+  (`docs/METADATA_ENGINE_DESIGN.md` §3.7). Nothing new is written. A journal record with an unknown header flag is
+  now refused as a newer format and no longer as damage; tests check that the journal of a newer server stays as it is.
+- 2026-12-23 — Snapshots by schedule (`nerofs-vfs`, library only): `Vfs::run_snapshot_schedule` takes one snapshot an hour (or
+  day, week, month) if the dataset changed, and keeps the last one of each of the last N hours, days, weeks and
+  months. Clock errors do not use up the history, and
+  it never removes a snapshot that a person, a backup or a restore took. The server setting follows with object mode.

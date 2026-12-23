@@ -1520,9 +1520,11 @@ fn every_engine_writer_is_known() {
         ("apply.rs", 2),
         // Purge: deletes everything, snapshots included.
         ("gc.rs", 2),
+        // Purge of erased domains: goes past the rule on purpose, or each row would be kept again.
+        ("purge.rs", 1),
         // Replay, orphans and INIT share one wrapped helper; the boot counter only writes `E`.
         ("recovery.rs", 2),
-        // The restore steps are wrapped; the last commit only writes `S`.
+        // The restore steps and its last commit: wrapped.
         ("restore.rs", 2),
         // Cleanup is wrapped; the commit that makes it durable writes no row.
         ("snapshot.rs", 2),

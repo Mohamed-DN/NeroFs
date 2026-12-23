@@ -443,7 +443,10 @@ fn check_without_names<R: ReadTxn>(
     })
 }
 
-fn is_casefold_active<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<bool> {
+pub(super) fn is_casefold_active<R: ReadTxn>(
+    r: &R,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<bool> {
     let key = profile_key();
     let Some(raw) = r.get(&key)? else {
         return Ok(false);

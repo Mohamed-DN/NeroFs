@@ -1238,6 +1238,8 @@ where
             overlay: RwLock::new(Overlay::default()),
             pending_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
+            last_change: AtomicU64::new(last.get()),
+            schedule_lock: Mutex::new(()),
             failures: Failures::default(),
             applier: Mutex::new(ApplierState {
                 applied: last,
@@ -1249,6 +1251,8 @@ where
                 snapshots,
                 cleanup_uncommitted: false,
                 cleanup_waits: None,
+                purging: false,
+                purged_files: BTreeSet::new(),
             }),
             drain_lock: Mutex::new(()),
             erase_lock: Mutex::default(),
@@ -1416,6 +1420,8 @@ where
             overlay: RwLock::new(overlay),
             pending_bytes: AtomicU64::new(pending),
             last_lsn: AtomicU64::new(last.get()),
+            last_change: AtomicU64::new(last.get()),
+            schedule_lock: Mutex::new(()),
             failures,
             applier: Mutex::new(ApplierState {
                 applied: start.applied,
@@ -1427,6 +1433,8 @@ where
                 snapshots,
                 cleanup_uncommitted: false,
                 cleanup_waits: None,
+                purging: false,
+                purged_files: BTreeSet::new(),
             }),
             drain_lock: Mutex::new(()),
             erase_lock: Mutex::default(),
@@ -1442,6 +1450,7 @@ where
         };
         let vfs = Self::start(inner)?;
         vfs.inner.last_lsn.store(last.get(), Ordering::SeqCst);
+        vfs.inner.last_change.store(last.get(), Ordering::SeqCst);
         Ok(vfs)
     }
 }
