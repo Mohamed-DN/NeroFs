@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Writes every page with made-up data to a directory, to look at. It is not part of the product.
+//! Usage: `cargo run -p nerofs-console --example preview -- DIR`
+
+use nerofs_api::DatasetState;
+use nerofs_console::model::*;
+use nerofs_console::pages::{self, Me};
+use nerofs_console::text::{Lang, Words};
+
+const NOW: Time = 1_798_044_120; // 2026-12-23 17:42 in Rome
+const DAY: i64 = 86_400;
+const GB: u64 = 1_000_000_000;
+
+fn history(end: u64, daily: u64, wobble: u64) -> Vec<(Time, u64)> {
+    (0..=90u64)
+        .map(|i| {
+            let back = 90 - i;
+            let bump = [0, 3, 1, 5, 2, 7, 4][(i % 7) as usize] * wobble;
+            (
+                NOW - back as i64 * DAY,
+                end - back * daily - if back == 0 { 0 } else { bump },
+            )
+        })
+        .collect()
+}
+
+fn nights(missed: &[i64]) -> Vec<(Time, bool)> {
+    (0..30)
+        .map(|i| (NOW - (29 - i) * DAY - 55_680, !missed.contains(&(29 - i))))
+        .collect()
+}
+
+fn person(name: &str, uid: u32, gb: u64, limit: Option<u64>, files: u64) -> PersonUse {
+    PersonUse {
+        name: name.into(),
+        uid,
+        space: gb * GB + 300_000_000,
+        limit: limit.map(|l| l * GB),
+        files,
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::PathBuf::from(std::env::args().nth(1).ok_or("give a directory")?);
+    let home = Zone {
+        name: "casa".into(),
+        addresses: vec!["192.168.1.0/24".into()],
+        people: None,
+        served: true,
+    };
+    let mesh = Zone {
+        name: "neronet".into(),
+        addresses: vec!["100.64.0.0/10".into()],
+        people: Some(vec!["Anna".into(), "Marco".into()]),
+        served: true,
+    };
+    let room = |total: u64, free: u64| {
+        Some(Room {
+            total: total * GB,
+            free: free * GB,
+        })
+    };
+    let v = View {
+        server: "nero-casa".into(),
+        now: NOW,
+        alerts_checked_at: Some(NOW - 9),
+        datasets: vec![
+            Dataset {
+                name: "famiglia".into(),
+                state: DatasetState::Writable,
+                alerts: vec![],
+                journal: room(64, 51),
+                metadata: room(64, 47),
+                data: room(4000, 1384),
+                backup: Backup {
+                    proven: Some(NOW - 55_680),
+                    max_age: Some(2 * DAY),
+                    nights: nights(&[17]),
+                },
+                people: Some(vec![
+                    person("Anna", 1001, 1212, Some(2000), 184_220),
+                    person("Marco", 1002, 871, Some(1000), 96_412),
+                    person("Sara", 1003, 368, Some(400), 41_087),
+                    person("Nonna", 1004, 42, None, 3_911),
+                ]),
+                history: history(2616 * GB, 5 * GB, 2 * GB),
+            },
+            Dataset {
+                name: "lavoro".into(),
+                state: DatasetState::Writable,
+                alerts: vec![
+                    Alert {
+                        code: "disk-low".into(),
+                        severity: Severity::Warning,
+                        since: NOW - 2 * DAY - 9000,
+                        message: String::new(),
+                        next_step: String::new(),
+                    },
+                    Alert {
+                        code: "backup-late".into(),
+                        severity: Severity::Warning,
+                        since: NOW - 30_000,
+                        message: String::new(),
+                        next_step: String::new(),
+                    },
+                ],
+                journal: room(64, 51),
+                metadata: room(64, 47),
+                data: room(500, 19),
+                backup: Backup {
+                    proven: Some(NOW - 3 * DAY - 55_680),
+                    max_age: Some(2 * DAY),
+                    nights: nights(&[0, 1, 2]),
+                },
+                people: Some(vec![
+                    person("Marco", 1002, 402, None, 61_300),
+                    person("Anna", 1001, 71, Some(100), 8_204),
+                ]),
+                history: history(481 * GB, 700_000_000, 300_000_000),
+            },
+        ],
+        shares: vec![
+            Share {
+                name: "foto".into(),
+                dataset: "famiglia".into(),
+                path: "/foto".into(),
+                from: vec![home.clone(), mesh.clone()],
+                root_squash: true,
+                all_squash: false,
+            },
+            Share {
+                name: "documenti".into(),
+                dataset: "famiglia".into(),
+                path: "/documenti".into(),
+                from: vec![mesh.clone()],
+                root_squash: true,
+                all_squash: false,
+            },
+            Share {
+                name: "studio".into(),
+                dataset: "lavoro".into(),
+                path: "/".into(),
+                from: vec![home],
+                root_squash: true,
+                all_squash: false,
+            },
+        ],
+    };
+    let mut calm = v.clone();
+    calm.datasets.truncate(1);
+    calm.shares.truncate(2);
+    let accounts = [
+        Account {
+            name: "Mohamed".into(),
+            role: Role::Owner,
+            ways: vec![Way::Passkey, Way::PasswordAndCode],
+            last_seen: Some(NOW - 120),
+            sessions: 2,
+        },
+        Account {
+            name: "Marco".into(),
+            role: Role::Operator,
+            ways: vec![Way::NeroNet],
+            last_seen: Some(NOW - DAY - 20_000),
+            sessions: 1,
+        },
+        Account {
+            name: "Anna".into(),
+            role: Role::Person,
+            ways: vec![Way::NeroNet, Way::Passkey],
+            last_seen: Some(NOW - 5 * DAY),
+            sessions: 0,
+        },
+    ];
+    let invitations = [Invitation {
+        name: "Sara".into(),
+        role: Role::Person,
+        until: NOW + DAY - 6000,
+    }];
+    let log = [
+        Entry {
+            at: NOW - 120,
+            who: "Mohamed".into(),
+            what: Event::SignedIn(Way::Passkey),
+            from: "192.168.1.24".into(),
+        },
+        Entry {
+            at: NOW - 6000,
+            who: "Mohamed".into(),
+            what: Event::Invited("Sara".into(), Role::Person),
+            from: "192.168.1.24".into(),
+        },
+        Entry {
+            at: NOW - 31_000,
+            who: "Marco".into(),
+            what: Event::Failed(4),
+            from: "192.168.1.77".into(),
+        },
+        Entry {
+            at: NOW - DAY - 20_000,
+            who: "Marco".into(),
+            what: Event::SignedIn(Way::NeroNet),
+            from: "100.64.0.9".into(),
+        },
+        Entry {
+            at: NOW - 3 * DAY,
+            who: "Mohamed".into(),
+            what: Event::RoleChanged("Marco".into(), Role::Operator),
+            from: "192.168.1.24".into(),
+        },
+    ];
+    let me = Me {
+        name: "Mohamed".into(),
+        role: Role::Owner,
+    };
+    let anna = Me {
+        name: "Anna".into(),
+        role: Role::Person,
+    };
+    for (lang, code) in [(Lang::It, "it"), (Lang::En, "en")] {
+        let w = Words {
+            lang,
+            zone: jiff::tz::TimeZone::get("Europe/Rome")?,
+        };
+        let family = &v.datasets[0];
+        let own = &family.people.as_ref().ok_or("no people")?[0];
+        for (name, page) in [
+            ("today", pages::today(&w, &me, &v)),
+            ("calm", pages::today(&w, &me, &calm)),
+            ("space", pages::space(&w, &me, &v)),
+            ("shares", pages::shares(&w, &me, &v)),
+            ("copies", pages::copies(&w, &me, &v)),
+            (
+                "people",
+                pages::people(&w, &me, &v, &accounts, &invitations, &log),
+            ),
+            ("own", pages::own(&w, &anna, &v, family, own)),
+            ("sign-in", pages::sign_in(&w, &v.server)),
+        ] {
+            std::fs::write(dir.join(format!("{name}-{code}.html")), page.into_string())?;
+        }
+    }
+    Ok(())
+}

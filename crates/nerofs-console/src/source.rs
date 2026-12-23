@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! What the server says, over its view socket: a door that shows and changes nothing. One answer serves
+//! every browser for a few seconds, so many open pages ask the server as much as one.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::body::Bytes;
+use hyper::{Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
+use nerofs_api::{Overview, Quota, QuotaPage, Space, Subject};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::net::UnixStream;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
+
+use crate::model::{Alert, Backup, Dataset, PersonUse, Room, Severity, Share, Time, View, Zone};
+use crate::store;
+
+/// How long an answer serves.
+const FRESH: Duration = Duration::from_secs(5);
+/// How long the server may take for everything.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// Largest answer.
+const MAX_ANSWER: usize = 4 * 1024 * 1024;
+/// Pages of quotas for one dataset: a hundred thousand people.
+const MAX_PAGES: usize = 100;
+/// Days that are remembered.
+const MAX_DAYS: usize = 400;
+/// Nights that are shown.
+const NIGHTS: i32 = 30;
+
+/// Used space at the end of each day and the backups that were seen, by dataset.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct History {
+    datasets: BTreeMap<String, Past>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Past {
+    /// The last look at each day.
+    used: Vec<(Time, u64)>,
+    /// When each proven backup was made.
+    proven: Vec<Time>,
+}
+
+struct Kept {
+    asked: Option<Instant>,
+    answer: Result<Arc<View>, String>,
+    history: History,
+}
+
+/// The server, as this page knows it.
+pub struct Source {
+    socket: PathBuf,
+    server: String,
+    names: BTreeMap<u32, String>,
+    zone: TimeZone,
+    file: PathBuf,
+    kept: Mutex<Kept>,
+}
+
+impl Source {
+    /// Reads the history in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// If it is there and cannot be read.
+    pub fn open(
+        socket: &Path,
+        server: String,
+        names: BTreeMap<u32, String>,
+        zone: TimeZone,
+        dir: &Path,
+    ) -> io::Result<Self> {
+        let file = dir.join("history.json");
+        let history = store::read(&file)?.unwrap_or_default();
+        let kept = Mutex::new(Kept {
+            asked: None,
+            answer: Err(String::new()),
+            history,
+        });
+        Ok(Self {
+            socket: socket.to_owned(),
+            server,
+            names,
+            zone,
+            file,
+            kept,
+        })
+    }
+
+    /// The server now, or why it does not answer.
+    ///
+    /// # Errors
+    ///
+    /// A sentence for the log of this page.
+    pub async fn view(&self) -> Result<Arc<View>, String> {
+        let mut kept = self.kept.lock().await;
+        if kept.asked.is_some_and(|at| at.elapsed() < FRESH) {
+            return kept.answer.clone();
+        }
+        let now = Timestamp::now().as_second();
+        let asked = tokio::time::timeout(PATIENCE, self.ask()).await;
+        let answer = asked.unwrap_or_else(|_| Err("the server did not answer in time".to_owned()));
+        kept.answer = answer.map(|(overview, quotas)| {
+            Arc::new(self.build(overview, &quotas, &mut kept.history, now))
+        });
+        kept.asked = Some(Instant::now());
+        kept.answer.clone()
+    }
+
+    /// Looks, and writes the history to the disk. For a clock of this process, not for browsers.
+    pub async fn remember(&self) {
+        if let Err(e) = self.view().await {
+            tracing::warn!("{}: {e}", self.socket.display());
+            return;
+        }
+        let history = self.kept.lock().await.history.clone();
+        let file = self.file.clone();
+        match tokio::task::spawn_blocking(move || store::replace(&file, &history)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!("{}: {e}", self.file.display()),
+            Err(e) => tracing::error!("{e}"),
+        }
+    }
+
+    async fn ask(&self) -> Result<(Overview, BTreeMap<String, Vec<Quota>>), String> {
+        let overview: Overview = self.get("/v1/overview").await?;
+        let mut quotas = BTreeMap::new();
+        for d in overview
+            .status
+            .datasets
+            .iter()
+            .filter(|d| d.quota_accounting)
+        {
+            // The names in a configuration are plain (`nerofs-core`); anything else is not asked for.
+            if !d
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            {
+                continue;
+            }
+            // One dataset that cannot say who uses it does not hide the rest.
+            match self.quotas(&d.name).await {
+                Ok(list) => drop(quotas.insert(d.name.clone(), list)),
+                Err(e) => tracing::warn!("usage of {}: {e}", d.name),
+            }
+        }
+        Ok((overview, quotas))
+    }
+
+    async fn quotas(&self, dataset: &str) -> Result<Vec<Quota>, String> {
+        let (mut all, mut after) = (Vec::new(), String::new());
+        for _ in 0..MAX_PAGES {
+            let page: QuotaPage = self
+                .get(&format!("/v1/datasets/{dataset}/quotas{after}"))
+                .await?;
+            all.extend(page.quotas);
+            match page.next {
+                // Groups come after the users, and this page does not show them.
+                Some(next @ (Subject::User(_) | Subject::Dataset)) => {
+                    after = format!("?after={next}")
+                }
+                _ => return Ok(all),
+            }
+        }
+        Err("too many people".to_owned())
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        let stream = UnixStream::connect(&self.socket)
+            .await
+            .map_err(|e| format!("the server is not there: {e}"))?;
+        let text = |e: hyper::Error| e.to_string();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(text)?;
+        let running = tokio::spawn(connection);
+        let request = Request::get(path)
+            .header("host", "localhost")
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| e.to_string())?;
+        let answer = async {
+            let response = sender.send_request(request).await.map_err(text)?;
+            let status = response.status();
+            let body = Limited::new(response.into_body(), MAX_ANSWER)
+                .collect()
+                .await
+                .map_err(|e| e.to_string())?;
+            if status != StatusCode::OK {
+                return Err(format!("the server answered {status} to {path}"));
+            }
+            serde_json::from_slice(&body.to_bytes()).map_err(|e| format!("{path}: {e}"))
+        }
+        .await;
+        running.abort();
+        answer
+    }
+
+    fn name(&self, uid: u32) -> String {
+        self.names
+            .get(&uid)
+            .cloned()
+            .unwrap_or_else(|| uid.to_string())
+    }
+
+    fn build(
+        &self,
+        o: Overview,
+        quotas: &BTreeMap<String, Vec<Quota>>,
+        history: &mut History,
+        now: Time,
+    ) -> View {
+        let datasets = o.status.datasets.into_iter().map(|d| {
+            let places = o.places.iter().find(|p| p.dataset == d.name);
+            let data = places.and_then(|p| p.data).or(d.space).map(room);
+            let proven = places
+                .and_then(|p| p.backup)
+                .and_then(|b| b.proven_at)
+                .and_then(|t| Time::try_from(t).ok());
+            let past = history.datasets.entry(d.name.clone()).or_default();
+            past.note(data, proven, now, &self.zone);
+            Dataset {
+                state: d.state,
+                alerts: d.alerts.into_iter().map(alert).collect(),
+                journal: places.and_then(|p| p.journal).map(room),
+                metadata: places.and_then(|p| p.metadata).map(room),
+                data,
+                backup: Backup {
+                    proven,
+                    max_age: places
+                        .and_then(|p| p.backup)
+                        .and_then(|b| i64::try_from(b.max_age_seconds).ok()),
+                    nights: past.nights(now, &self.zone),
+                },
+                people: quotas.get(&d.name).map(|q| self.people(q)),
+                history: past.used.clone(),
+                name: d.name,
+            }
+        });
+        View {
+            server: self.server.clone(),
+            now,
+            alerts_checked_at: o.status.alerts_checked_at.filter(|t| *t > 0),
+            datasets: datasets.collect(),
+            shares: o
+                .shares
+                .into_iter()
+                .map(|s| Share {
+                    name: s.name,
+                    dataset: s.dataset,
+                    path: s.path,
+                    from: s
+                        .zones
+                        .into_iter()
+                        .map(|z| Zone {
+                            name: z.name,
+                            addresses: z.addresses,
+                            people: z
+                                .neronet_uids
+                                .map(|uids| uids.into_iter().map(|u| self.name(u)).collect()),
+                            served: z.served,
+                        })
+                        .collect(),
+                    root_squash: s.root_squash,
+                    all_squash: s.all_squash,
+                })
+                .collect(),
+        }
+    }
+
+    /// Those who have files or a limit, the largest first.
+    fn people(&self, quotas: &[Quota]) -> Vec<PersonUse> {
+        let mut people: Vec<PersonUse> = quotas
+            .iter()
+            .filter_map(|q| {
+                let Subject::User(uid) = q.subject else {
+                    return None;
+                };
+                (q.space_used.0 > 0 || q.files_used > 0 || q.space_limit.is_some()).then(|| {
+                    PersonUse {
+                        name: self.name(uid),
+                        uid,
+                        space: number(q.space_used.0),
+                        limit: q.space_limit.map(|l| number(l.0)),
+                        files: q.files_used,
+                    }
+                })
+            })
+            .collect();
+        people.sort_by(|a, b| b.space.cmp(&a.space).then(a.uid.cmp(&b.uid)));
+        people
+    }
+}
+
+fn number(n: u128) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+fn room(s: Space) -> Room {
+    Room {
+        total: number(s.total_bytes.0),
+        free: number(s.available_bytes.0),
+    }
+}
+
+fn alert(a: nerofs_api::Alert) -> Alert {
+    let severity = match a.severity.as_str() {
+        "notice" => Severity::Notice,
+        "warning" => Severity::Warning,
+        // Also what a newer server may say: rather too loud than not heard.
+        _ => Severity::Urgent,
+    };
+    Alert {
+        code: a.code,
+        severity,
+        since: a.since,
+        message: a.message,
+        next_step: a.next_step,
+    }
+}
+
+fn date(at: Time, zone: &TimeZone) -> Option<jiff::civil::Date> {
+    Timestamp::from_second(at)
+        .ok()
+        .map(|t| t.to_zoned_datetime(zone.clone()).date())
+}
+
+impl Past {
+    fn note(&mut self, data: Option<Room>, proven: Option<Time>, now: Time, zone: &TimeZone) {
+        if let Some(room) = data {
+            match self.used.last_mut() {
+                // The clock may have been wrong before; the newest look counts.
+                Some(last) if last.0 >= now || date(last.0, zone) == date(now, zone) => {
+                    *last = (now, room.used())
+                }
+                _ => self.used.push((now, room.used())),
+            }
+            let extra = self.used.len().saturating_sub(MAX_DAYS);
+            self.used.drain(..extra);
+        }
+        if let Some(at) = proven.filter(|at| !self.proven.contains(at)) {
+            self.proven.push(at);
+            self.proven.sort_unstable();
+            let extra = self.proven.len().saturating_sub(MAX_DAYS);
+            self.proven.drain(..extra);
+        }
+    }
+
+    /// The nights since this page first looked: what was before is not known and not shown. The last one is
+    /// not called missed as long as the day may still bring its backup.
+    fn nights(&self, now: Time, zone: &TimeZone) -> Vec<(Time, bool)> {
+        let (Some(first), Some(today)) = (
+            self.used.first().and_then(|u| date(u.0, zone)),
+            date(now, zone),
+        ) else {
+            return Vec::new();
+        };
+        let made: Vec<_> = self.proven.iter().filter_map(|t| date(*t, zone)).collect();
+        let nights = (0..NIGHTS).rev().filter_map(|back| {
+            let day = today.checked_sub(back.days()).ok()?;
+            let ok = made.contains(&day);
+            let known = day > first || ok;
+            let begins = day
+                .to_zoned_datetime(zone.clone())
+                .ok()?
+                .timestamp()
+                .as_second();
+            (known && (ok || back > 0)).then_some((begins, ok))
+        });
+        nights.collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nerofs_api::Bytes as Size;
+
+    use super::*;
+
+    const DAY: i64 = 86_400;
+
+    fn room_of(used: u64) -> Option<Room> {
+        Some(Room {
+            total: 1000,
+            free: 1000 - used,
+        })
+    }
+
+    #[test]
+    fn a_day_keeps_its_last_look_and_old_days_go() {
+        let (utc, mut p) = (TimeZone::UTC, Past::default());
+        p.note(room_of(1), None, 100, &utc);
+        p.note(room_of(2), None, 200, &utc);
+        p.note(None, None, DAY, &utc);
+        p.note(room_of(3), None, DAY + 5, &utc);
+        assert_eq!(p.used, [(200, 2), (DAY + 5, 3)]);
+        for d in 2..500 {
+            p.note(room_of(4), Some(d * DAY), d * DAY, &utc);
+            p.note(room_of(4), Some(d * DAY), d * DAY, &utc);
+        }
+        assert_eq!((p.used.len(), p.proven.len()), (MAX_DAYS, MAX_DAYS));
+        // A clock that was ahead does not leave days in the future behind for ever.
+        p.note(room_of(5), None, 499 * DAY - 7, &utc);
+        assert_eq!(p.used.last(), Some(&(499 * DAY - 7, 5)));
+    }
+
+    #[test]
+    fn a_night_is_missed_only_if_it_is_known_to_be() {
+        let (utc, mut p) = (TimeZone::UTC, Past::default());
+        assert!(p.nights(DAY, &utc).is_empty());
+        // First look on day 10; the backup it tells of was made on day 9.
+        p.note(room_of(1), Some(9 * DAY + 60), 10 * DAY + 5, &utc);
+        p.note(room_of(1), Some(11 * DAY + 60), 11 * DAY + 90, &utc);
+        let nights = |now| {
+            p.nights(now, &utc)
+                .into_iter()
+                .map(|(t, ok)| (t / DAY, ok))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(nights(11 * DAY + 100), [(9, true), (11, true)]);
+        assert_eq!(
+            nights(13 * DAY + 100),
+            [(9, true), (11, true), (12, false)],
+            "today may still bring one"
+        );
+    }
+
+    #[test]
+    fn people_are_named_and_counted_without_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = BTreeMap::from([(1000, "Anna".to_owned())]);
+        let s = Source::open(
+            Path::new("/nowhere"),
+            "home".into(),
+            names,
+            TimeZone::UTC,
+            dir.path(),
+        )
+        .unwrap();
+        let q = |subject, used, limit: Option<u128>| Quota {
+            subject,
+            space_used: Size(used),
+            space_limit: limit.map(Size),
+            files_used: 0,
+            files_limit: None,
+        };
+        let got = s.people(&[
+            q(Subject::Dataset, 99, None),
+            q(Subject::User(0), 0, None),
+            q(Subject::User(1000), 5, None),
+            q(Subject::User(1001), u128::MAX, Some(7)),
+            q(Subject::Group(1000), 5, None),
+        ]);
+        let got: Vec<_> = got
+            .iter()
+            .map(|p| (p.name.as_str(), p.space, p.limit))
+            .collect();
+        assert_eq!(got, [("1001", u64::MAX, Some(7)), ("Anna", 5, None)]);
+    }
+}

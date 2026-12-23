@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The configuration of the page, `/etc/nerofs/console.toml`. It holds no secret.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use jiff::tz::TimeZone;
+use serde::Deserialize;
+
+use crate::text::Lang;
+
+/// Largest file that is read.
+const MAX_BYTES: u64 = 256 * 1024;
+
+/// A validated configuration.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Where the page listens.
+    pub listen: SocketAddr,
+    /// The names and addresses under which browsers may ask for it, in lower case and without a port.
+    pub hosts: Vec<String>,
+    /// From where a browser may connect. Everybody else is closed before a byte is read.
+    pub networks: Vec<Network>,
+    /// The view socket of the server.
+    pub server: PathBuf,
+    /// Where the page keeps accounts, history and its log.
+    pub state_dir: PathBuf,
+    /// Certificate chain and key; without them the page makes its own.
+    pub tls: Option<(PathBuf, PathBuf)>,
+    /// The time zone of the clock on the page.
+    pub zone: TimeZone,
+    /// The language for a browser that asks for none of ours.
+    pub language: Lang,
+    /// Names of the people by uid.
+    pub names: BTreeMap<u32, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    listen: SocketAddr,
+    hosts: Vec<String>,
+    networks: Vec<String>,
+    #[serde(default = "server")]
+    server: PathBuf,
+    #[serde(default = "state_dir")]
+    state_dir: PathBuf,
+    certificate: Option<PathBuf>,
+    key: Option<PathBuf>,
+    time_zone: Option<String>,
+    language: Option<String>,
+    #[serde(default)]
+    names: BTreeMap<String, String>,
+}
+
+fn server() -> PathBuf {
+    "/run/nerofs-view/view.sock".into()
+}
+
+fn state_dir() -> PathBuf {
+    "/var/lib/nerofs-console".into()
+}
+
+/// An address prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Network {
+    base: IpAddr,
+    bits: u8,
+}
+
+/// The networks that are never on the internet: this machine, private and link-local ones, and the range
+/// that NeroNet and other overlays use.
+const PRIVATE: [(IpAddr, u8); 9] = [
+    (IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8),
+    (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
+    (IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
+    (IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
+    (IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)), 16),
+    (IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)), 10),
+    (IpAddr::V6(Ipv6Addr::LOCALHOST), 128),
+    (IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
+    (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10),
+];
+
+fn value(ip: IpAddr) -> (u128, u8) {
+    match ip {
+        IpAddr::V4(v4) => (u128::from(v4.to_bits()) << 96, 32),
+        IpAddr::V6(v6) => (v6.to_bits(), 128),
+    }
+}
+
+const fn mask(bits: u8) -> u128 {
+    if bits == 0 {
+        0
+    } else {
+        u128::MAX << (128 - bits as u32)
+    }
+}
+
+impl Network {
+    /// Whether `ip` is in it. An IPv4 address that arrives in IPv6 form counts as IPv4.
+    #[must_use]
+    pub fn contains(self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        let ((base, width), (ip, other)) = (value(self.base), value(ip));
+        width == other && (base ^ ip) & mask(self.bits) == 0
+    }
+}
+
+impl FromStr for Network {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("networks: \"{s}\" is not an address prefix such as 192.168.1.0/24");
+        let (base, bits) = s.split_once('/').ok_or_else(bad)?;
+        let base: IpAddr = base.parse().map_err(|_| bad())?;
+        let bits: u8 = bits.parse().map_err(|_| bad())?;
+        let (number, width) = value(base);
+        if bits > width || number & !mask(bits) != 0 {
+            return Err(bad());
+        }
+        let network = Self { base, bits };
+        let private = PRIVATE
+            .iter()
+            .any(|(p, n)| bits >= *n && Self { base: *p, bits: *n }.contains(base));
+        if !private {
+            return Err(format!(
+                "networks: {s} is not a private network, and this page must not be open to the internet. Reach it from \
+                 home or through NeroNet"
+            ));
+        }
+        Ok(network)
+    }
+}
+
+impl Config {
+    /// Reads and checks the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// A sentence for the administrator.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let size = std::fs::metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        if size > MAX_BYTES {
+            return Err(format!("{} is too long", path.display()));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Checks `text`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`].
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let f: File = toml::from_str(text).map_err(|e| e.to_string())?;
+        let networks: Vec<Network> = f
+            .networks
+            .iter()
+            .map(|n| n.parse())
+            .collect::<Result<_, _>>()?;
+        if networks.is_empty() {
+            return Err("networks: name at least one, or nobody can open the page".to_owned());
+        }
+        if f.hosts.is_empty() {
+            return Err(
+                "hosts: name what people type in the browser, such as \"nero-casa.local\""
+                    .to_owned(),
+            );
+        }
+        for host in &f.hosts {
+            let name = !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b));
+            if !name && host.parse::<IpAddr>().is_err() {
+                return Err(format!(
+                    "hosts: \"{host}\" is not a name or an address (leave the port out)"
+                ));
+            }
+        }
+        for (key, path) in [("server", &f.server), ("state_dir", &f.state_dir)] {
+            if !path.is_absolute() {
+                return Err(format!("{key} must be an absolute path"));
+            }
+        }
+        let tls = match (f.certificate, f.key) {
+            (Some(c), Some(k)) => Some((c, k)),
+            (None, None) => None,
+            _ => return Err("certificate and key belong together".to_owned()),
+        };
+        let language = match f.language.as_deref() {
+            None | Some("en") => Lang::En,
+            Some("it") => Lang::It,
+            Some(other) => {
+                return Err(format!(
+                    "language: \"{other}\" is not one of \"it\", \"en\""
+                ));
+            }
+        };
+        let zone = match f.time_zone {
+            None => TimeZone::system(),
+            Some(name) => TimeZone::get(&name).map_err(|e| format!("time_zone: {e}"))?,
+        };
+        let mut names = BTreeMap::new();
+        for (uid, name) in f.names {
+            let uid = uid
+                .parse()
+                .map_err(|_| format!("names: \"{uid}\" is not the number of a user"))?;
+            names.insert(uid, name);
+        }
+        Ok(Self {
+            listen: f.listen,
+            hosts: f.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+            networks,
+            server: f.server,
+            state_dir: f.state_dir,
+            tls,
+            zone,
+            language,
+            names,
+        })
+    }
+
+    /// Whether a browser at `ip` may connect.
+    #[must_use]
+    pub fn admits(&self, ip: IpAddr) -> bool {
+        self.networks.iter().any(|n| n.contains(ip))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOOD: &str = "listen = \"192.168.1.10:9470\"\nhosts = [\"Nero.local\", \"192.168.1.10\"]\nnetworks = [\"192.168.1.0/24\", \"100.64.0.0/10\"]\n";
+
+    #[test]
+    fn only_the_named_private_networks_come_in() {
+        let c = Config::parse(GOOD).unwrap();
+        assert_eq!(c.hosts, ["nero.local", "192.168.1.10"]);
+        for (ip, yes) in [
+            ("192.168.1.7", true),
+            ("::ffff:192.168.1.7", true),
+            ("192.168.2.7", false),
+            ("100.127.0.1", true),
+            ("100.128.0.1", false),
+            ("8.8.8.8", false),
+            ("::1", false),
+        ] {
+            assert_eq!(c.admits(ip.parse().unwrap()), yes, "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_configuration_that_would_open_the_page_to_the_internet_is_refused() {
+        for bad in [
+            "0.0.0.0/0",
+            "::/0",
+            "8.8.8.0/24",
+            "192.0.0.0/8",
+            "2001:db8::/32",
+            "172.0.0.0/8",
+            "fe00::/7",
+        ] {
+            let text = GOOD.replace("192.168.1.0/24", bad);
+            assert!(
+                Config::parse(&text).unwrap_err().contains("internet"),
+                "{bad}"
+            );
+        }
+        for (from, to) in [
+            ("192.168.1.0/24", "192.168.1.1/24"),
+            ("192.168.1.0/24", "192.168.1.0/33"),
+            ("192.168.1.0/24", "home"),
+            ("Nero.local", "nero.local:9470"),
+            ("Nero.local", ""),
+            ("hosts", "host"),
+            ("hosts", "certificate = \"/a\"\nhosts"),
+            ("hosts", "language = \"xx\"\nhosts"),
+            ("hosts", "state_dir = \"a\"\nhosts"),
+        ] {
+            assert!(Config::parse(&GOOD.replacen(from, to, 1)).is_err(), "{to}");
+        }
+    }
+}

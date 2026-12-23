@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! What the pages show. Whoever fills it leaves out what is not known: a page says "not known" and
+//! never guesses.
+
+use nerofs_api::DatasetState;
+use serde::{Deserialize, Serialize};
+
+/// Seconds since 1970.
+pub type Time = i64;
+
+/// One look at the server.
+#[derive(Debug, Clone)]
+pub struct View {
+    /// The name of the machine.
+    pub server: String,
+    /// When the answer came.
+    pub now: Time,
+    /// When the server last looked for alerts; `None` if it does not look.
+    pub alerts_checked_at: Option<Time>,
+    /// Its datasets, in the order of the configuration.
+    pub datasets: Vec<Dataset>,
+    /// What it offers on the network.
+    pub shares: Vec<Share>,
+}
+
+/// One dataset.
+#[derive(Debug, Clone)]
+pub struct Dataset {
+    /// Its configured name.
+    pub name: String,
+    /// Whether it works.
+    pub state: DatasetState,
+    /// What needs the owner.
+    pub alerts: Vec<Alert>,
+    /// Room where the journal is.
+    pub journal: Option<Room>,
+    /// Room where the metadata is.
+    pub metadata: Option<Room>,
+    /// Room where the files are.
+    pub data: Option<Room>,
+    /// The backup.
+    pub backup: Backup,
+    /// Who uses how much; `None` while usage is not counted.
+    pub people: Option<Vec<PersonUse>>,
+    /// Used bytes of the file disk, oldest first, one for each day.
+    pub history: Vec<(Time, u64)>,
+}
+
+/// An alert of the server (ADR-0021).
+#[derive(Debug, Clone)]
+pub struct Alert {
+    /// Stable code.
+    pub code: String,
+    /// How bad.
+    pub severity: Severity,
+    /// Since when.
+    pub since: Time,
+    /// The server's own words, for a code that this page does not know.
+    pub message: String,
+    /// The same, for what to do.
+    pub next_step: String,
+}
+
+/// How bad an alert is, the worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    /// Files cannot be written or may be lost.
+    Urgent,
+    /// It becomes urgent if nobody acts.
+    Warning,
+    /// Good to know.
+    Notice,
+}
+
+/// Room on a disk.
+#[derive(Debug, Clone, Copy)]
+pub struct Room {
+    /// Its size.
+    pub total: u64,
+    /// What NeroFS may still use.
+    pub free: u64,
+}
+
+impl Room {
+    /// What is not free.
+    #[must_use]
+    pub const fn used(self) -> u64 {
+        self.total.saturating_sub(self.free)
+    }
+    /// Free space at which the server warns: 10 % or 20 GiB, whichever is less (`ALERTS.md`).
+    #[must_use]
+    pub fn low_at(self) -> u64 {
+        (self.total / 10).min(20 << 30)
+    }
+}
+
+/// What is known about the backup of a dataset.
+#[derive(Debug, Clone, Default)]
+pub struct Backup {
+    /// When the newest one was made that was opened again and checked.
+    pub proven: Option<Time>,
+    /// How old it may be, in seconds.
+    pub max_age: Option<i64>,
+    /// The last nights, the oldest first: when each began, and whether a proven backup was made.
+    pub nights: Vec<(Time, bool)>,
+}
+
+/// One person and their files.
+#[derive(Debug, Clone)]
+pub struct PersonUse {
+    /// The name, or the number of the account if nobody gave it one.
+    pub name: String,
+    /// The uid.
+    pub uid: u32,
+    /// Size of their files.
+    pub space: u64,
+    /// `None` without a limit.
+    pub limit: Option<u64>,
+    /// Files, folders and links.
+    pub files: u64,
+}
+
+/// A shared folder.
+#[derive(Debug, Clone)]
+pub struct Share {
+    /// Its name on the network.
+    pub name: String,
+    /// The dataset behind it.
+    pub dataset: String,
+    /// The folder in the dataset.
+    pub path: String,
+    /// From where it can be reached.
+    pub from: Vec<Zone>,
+    /// Whether root of a client counts as nobody.
+    pub root_squash: bool,
+    /// Whether everybody counts as one account.
+    pub all_squash: bool,
+}
+
+/// A network from which a share can be reached.
+#[derive(Debug, Clone)]
+pub struct Zone {
+    /// Its configured name.
+    pub name: String,
+    /// Its addresses.
+    pub addresses: Vec<String>,
+    /// The people NeroNet may name there; `None` for a network where the device says who it is.
+    pub people: Option<Vec<String>>,
+    /// Whether the server listens there. Without it nobody can reach the share from this network.
+    pub served: bool,
+}
+
+/// What somebody may do on this page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Everything, and who comes in.
+    Owner,
+    /// Looks after the storage; not who comes in.
+    Operator,
+    /// Sees everything, changes nothing.
+    Viewer,
+    /// Sees their own space only.
+    Person,
+}
+
+/// Somebody who can sign in.
+#[derive(Debug, Clone)]
+pub struct Account {
+    /// How they are called.
+    pub name: String,
+    /// What they may do.
+    pub role: Role,
+    /// How they sign in.
+    pub ways: Vec<Way>,
+    /// Their last sign-in.
+    pub last_seen: Option<Time>,
+    /// Browsers that are signed in now.
+    pub sessions: usize,
+}
+
+/// A way to sign in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Way {
+    /// A passkey.
+    Passkey,
+    /// The person NeroNet names for the device.
+    NeroNet,
+    /// A password and a code from an app.
+    PasswordAndCode,
+}
+
+/// An invitation nobody has used yet.
+#[derive(Debug, Clone)]
+pub struct Invitation {
+    /// For whom.
+    pub name: String,
+    /// The role it gives.
+    pub role: Role,
+    /// When it stops working.
+    pub until: Time,
+}
+
+/// Something that happened on this page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entry {
+    /// When.
+    pub at: Time,
+    /// Who did it; empty if the page does not know them.
+    pub who: String,
+    /// What.
+    pub what: Event,
+    /// From which address.
+    pub from: String,
+}
+
+/// What happened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    /// Somebody signed in.
+    SignedIn(Way),
+    /// Sign-ins that failed one after the other.
+    Failed(u32),
+    /// Somebody was invited.
+    Invited(String, Role),
+    /// A role was changed.
+    RoleChanged(String, Role),
+    /// All sessions of somebody were ended.
+    SessionsEnded(String),
+    /// Somebody used an invitation.
+    Joined(Role),
+    /// An invitation was taken back.
+    InvitationCancelled(String),
+    /// Somebody can no longer sign in.
+    Removed(String),
+    /// Somebody signed out.
+    SignedOut,
+}
