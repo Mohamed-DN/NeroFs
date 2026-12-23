@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+[Unit]
+Description=NeroFS check of the backups, twice a day
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/OPERATIONS.md
+
+[Timer]
+OnCalendar=*-*-* 08,20:00:00
+# For a machine that is off at those times.
+OnBootSec=1h
+
+[Install]
+WantedBy=timers.target
