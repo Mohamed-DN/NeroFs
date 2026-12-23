@@ -73,8 +73,8 @@ pub(super) fn state_of(v: &ObjVfs, domain: DomainId) -> DomainState {
 }
 
 /// A protected tree with one inode of every kind that holds something.
-struct Tree {
-    domain: DomainId,
+pub(super) struct Tree {
+    pub(super) domain: DomainId,
     nested: DomainId,
     dir: InodeId,
     sub: InodeId,
@@ -83,7 +83,7 @@ struct Tree {
     link: InodeId,
 }
 
-fn tree(v: &ObjVfs) -> Tree {
+pub(super) fn tree(v: &ObjVfs) -> Tree {
     let r = root();
     let dir = mkdir(v, ROOT, b"secret");
     let domain = v.set_directory_domain(&admin(), dir).unwrap();

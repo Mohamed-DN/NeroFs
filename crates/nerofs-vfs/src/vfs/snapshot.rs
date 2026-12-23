@@ -115,11 +115,16 @@ pub(super) fn live_snapshot<R: ReadTxn>(
     }
 }
 
+/// Whether a domain is sealed and its keys are not deleted yet.
+pub(super) fn has_sealed_domain<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<bool> {
+    let mut table = get_domains(r, crypto)?.into_iter();
+    Ok(table.any(|(_, row)| row.state == DomainState::Sealed))
+}
+
 /// Refuses a new snapshot between the seal of a domain and the deletion of its keys, when it is neither
 /// there nor gone.
 fn require_no_sealed_domain<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>) -> Result<()> {
-    let mut table = get_domains(r, crypto)?.into_iter();
-    if table.any(|(_, row)| row.state == DomainState::Sealed) {
+    if has_sealed_domain(r, crypto)? {
         return Err(Error::new(
             ErrorKind::Unsupported,
             "no snapshot can be taken while a domain is being erased",
@@ -524,6 +529,16 @@ where
     ///
     /// `ReadOnly`; `NotFound`, `Stale` (already deleted); `NotPermitted` while it has a hold.
     pub fn delete_snapshot(&self, id: u64) -> Result<()> {
+        self.delete_snapshot_if(id, |_| Ok(true)).map(|_| ())
+    }
+
+    /// As [`Self::delete_snapshot`], if `still` agrees once no other change can come in between. Returns
+    /// whether it was deleted.
+    pub(super) fn delete_snapshot_if(
+        &self,
+        id: u64,
+        still: impl FnOnce(&SnapshotRecord) -> Result<bool>,
+    ) -> Result<bool> {
         self.require_snapshots()?;
         let lock = self.begin_long()?;
         let crypto = self.inner.crypto.as_deref();
@@ -534,6 +549,9 @@ where
                 "the snapshot has a hold and cannot be deleted",
             ));
         }
+        if !still(&stored)? {
+            return Ok(false);
+        }
         self.log(
             &lock,
             Record::SnapshotDelete(SnapshotRecord {
@@ -542,7 +560,8 @@ where
             }),
         )?;
         self.make_durable()?;
-        self.run_checkpoint(true)
+        self.run_checkpoint(true)?;
+        Ok(true)
     }
 
     /// Computes the Merkle root of snapshot `id` and stores it in the snapshot record (I-01).
