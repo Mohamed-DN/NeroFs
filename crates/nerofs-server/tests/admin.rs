@@ -32,6 +32,14 @@ use nerofs_vfs::vfs::{QuotaMismatch, QuotaStatus};
 use nerofs_vfs::{FailureCause, StatFs};
 use serde_json::{Value, json};
 
+/// A directory that only its owner can write to, whatever the umask: the server refuses others.
+fn private_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 fn config_text(root: &Path) -> String {
     let r = root.display();
     format!(
@@ -175,7 +183,7 @@ fn call(socket: &Path, method: &str, path: &str, body: &str) -> (u16, Value) {
 
 #[test]
 fn quotas_from_the_command_line_survive_a_restart() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let server = Server::start(dir.path());
 
     let text = server.run("status", 0);
@@ -276,7 +284,7 @@ fn rustix_uid() -> u32 {
 
 #[test]
 fn a_dataset_that_stopped_says_why_and_what_to_do() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     // Enough for the start; then the journal cannot grow.
     let server = Server::start_limited(dir.path(), "2048");
     server.run("quota on main --yes", 0);
@@ -309,7 +317,7 @@ fn a_dataset_that_stopped_says_why_and_what_to_do() {
 
 #[test]
 fn a_dataset_that_did_not_open_is_shown_with_the_reason() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let r = dir.path().display();
     std::fs::write(dir.path().join("file"), "x").unwrap();
     // Its journal directory is a file.
@@ -332,7 +340,7 @@ fn a_dataset_that_did_not_open_is_shown_with_the_reason() {
 
 #[test]
 fn without_a_server_the_command_says_what_to_check() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let socket = dir.path().join("admin.sock");
     let out = nerofs(&socket, "status");
     assert_eq!(out.status.code(), Some(3));
@@ -360,7 +368,7 @@ fn another_user_gets_nothing() {
         eprintln!("skipped: needs root");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let server = Server::start(dir.path());
     let as_nobody = |socket: &Path| {
         let script = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\n\
@@ -405,7 +413,7 @@ fn another_user_gets_nothing() {
 /// answering.
 #[test]
 fn hostile_callers_do_not_disturb_the_shares() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let nfs = "[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"127.0.0.0/8\"]\n\
          [[export]]\nname = \"main\"\ndataset = \"main\"\nzones = [\"lan\"]\n\
          [[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n";
@@ -565,7 +573,7 @@ struct Channel {
 
 impl Channel {
     fn start(datasets: Vec<Arc<dyn AdminDataset>>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let socket = dir.path().join("admin.sock");
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -770,10 +778,14 @@ fn a_command_that_loses_sight_of_its_work_says_so() {
         assert!(Instant::now() < end, "the work did not start");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Silent connections are thrown out after 10 seconds; the command gives up before.
-    let silent: Vec<_> = (0..16)
-        .map(|_| UnixStream::connect(&channel.socket).unwrap())
-        .collect();
+    // Silent connections take every place, and any that gets free, until the command gives up.
+    let mut silent = Vec::new();
+    let end = Instant::now() + Duration::from_secs(30);
+    while !command.is_finished() && Instant::now() < end {
+        silent.push(UnixStream::connect(&channel.socket).unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    slow.release();
     let out = command.join().unwrap();
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let text = String::from_utf8(out.stderr).unwrap();
@@ -782,8 +794,28 @@ fn a_command_that_loses_sight_of_its_work_says_so() {
         "{text}"
     );
     drop(silent);
-    slow.release();
     assert!(channel.stop(Duration::from_secs(5)));
+}
+
+#[test]
+fn a_command_cut_off_by_a_stop_says_what_happened() {
+    let slow = Slow::held();
+    let mut channel = Channel::slow(&slow);
+    let socket = channel.socket.clone();
+    let command = std::thread::spawn(move || nerofs(&socket, "quota on slow --yes"));
+    let end = Instant::now() + Duration::from_secs(5);
+    while channel.call("GET", "/v1/status", "").1["datasets"][0]["last_job"].is_null() {
+        assert!(Instant::now() < end, "the work did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!channel.stop(Duration::from_millis(50)));
+    let out = command.join().unwrap();
+    slow.release();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let text = String::from_utf8(out.stderr).unwrap();
+    for part in ["the server stopped", "files are not affected", "again"] {
+        assert!(text.contains(part), "{part} not in {text}");
+    }
 }
 
 #[test]
@@ -945,7 +977,7 @@ fn bad_requests_are_refused_and_do_no_harm() {
 /// channel does not keep the dataset from closing.
 #[test]
 fn a_limit_stops_a_writer_and_the_dataset_still_closes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let config = Config::from_toml_str(&config_text(dir.path())).unwrap();
     let stack = NfsStack::open(&config).unwrap();
     let mut channel = Channel::start(stack.admin_datasets());

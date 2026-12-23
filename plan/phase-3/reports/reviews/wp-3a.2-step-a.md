@@ -42,3 +42,13 @@ All findings fixed or listed as open, with small remainders; no critical or impo
 | N4 The package test read the log without waiting for it | Fixed: `journalctl --sync` |
 | N5 JSON errors keep four fields only | Documented |
 | N6 An unknown action shared the branch that turns quotas off | Fixed |
+
+## Lab run (2026-12-23, reported by the lab, `ef2b7dc` joined with PR 40 and 41)
+
+- Package test 25 of 25; `tests/admin.rs` as root 15 passed, none skipped.
+- Dataset of 200,000 files with a writer on a kernel NFS mount: `quota on` took 0.780 s, the writer waited at most 0.502 s, no errors, `status`
+  answered 12 times meanwhile (longest 0.017 s), `quota check` found no difference, all files read back whole.
+- `systemctl stop` 0.260 s after `quota repair` started: exit 0 in 0.129 s; correct counters after the start. Whether the count was still running
+  is not known. The command said "no NeroFS server answers"; it now says that the server stopped and what to do. Test.
+- 17 tests failed because the lab user has umask 002, which made their directories writable by the group, and the server refuses those. The tests now set the mode;
+  `nerofs-server` passes with umask 002 and 022.

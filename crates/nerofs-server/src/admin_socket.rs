@@ -170,7 +170,10 @@ mod tests {
 
     /// A private directory and the socket path in it.
     fn place() -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700)) // whatever the umask
+            .tempdir()
+            .unwrap();
         let path = dir.path().join("admin.sock");
         (dir, path)
     }

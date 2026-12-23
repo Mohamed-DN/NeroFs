@@ -540,6 +540,23 @@ impl Client {
                     failures += 1;
                     pause = LONGEST_PAUSE;
                 }
+                // Not there any more, or started again and without memory of this work.
+                Err(e)
+                    if matches!(
+                        e.error.code.as_str(),
+                        "unreachable" | "stopping" | "not_found"
+                    ) =>
+                {
+                    return Err(Failure::new(
+                        EXIT_UNREACHABLE,
+                        "server_stopped",
+                        "the server stopped before it said that this work was done",
+                        format!(
+                            "Your files are not affected. When the server runs again, look with \
+                             `sudo nerofs status {dataset}` and run this command again."
+                        ),
+                    ));
+                }
                 // What the last answer says about its own request must not sound like the work ended.
                 Err(e) if e.may_pass() => {
                     return Err(Failure::new(
