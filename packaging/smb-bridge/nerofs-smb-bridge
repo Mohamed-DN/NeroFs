@@ -85,12 +85,12 @@ TEXT
 [$user-deleted]
     path = $base/deleted/$user
     valid users = $user
-    read only = no
+    # Only for copying out. Whoever takes this for the ordinary folder would lose what they delete here.
+    read only = yes
+    preexec = timeout 10 $conf/nerosmb-deleted names $user
     guest ok = no
     browseable = no
     force user = nerosmb
-    create mask = 0600
-    directory mask = 0700
     follow symlinks = no
     wide links = no
     posix locking = no

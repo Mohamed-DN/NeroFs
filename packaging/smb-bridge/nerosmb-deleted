@@ -5,7 +5,7 @@
 """Deleted files of the SMB bridge (docs/SMB_BRIDGE.md, section 5): keeps them for some days, then removes them.
 
 Samba moves what a user deletes to .nerosmb-deleted/USER in the shared folder. Clients cannot see that place;
-each user has a share of their own, USER-deleted, that shows only their part of it.
+each user has a share of their own, USER-deleted, that shows only their part of it, and only for reading.
 
   nerosmb-deleted mount             root, from nerosmb-files.service: makes the folders of the users visible
   nerosmb-deleted umount
@@ -13,12 +13,14 @@ each user has a share of their own, USER-deleted, that shows only their part of 
                                     when the disk is nearly full
   nerosmb-deleted empty USER        user nerosmb: removes everything USER deleted, now
   nerosmb-deleted retire USER       user nerosmb: a later user of the same name must not find these files
+  nerosmb-deleted names USER        user nerosmb, from Samba when USER opens their share: makes hidden files visible
   nerosmb-deleted report            user nerosmb: who has how much
 
 NFS clients of the dataset can do anything to these folders. So one that cannot be read or removed is reported
 and skipped: it must not keep the bridge from starting, or the files of the others from being removed.
 """
 import argparse
+import contextlib
 import functools
 import grp
 import os
@@ -44,6 +46,11 @@ NEW_USERS = "/etc/nerosmb/new-users"
 NAME = r"[a-z][a-z0-9-]{1,30}"
 DAY = 86400
 GIB = 1024 ** 3
+# An Apple device gives a file that it still has open such a name before it deletes it, and shows none like it.
+HIDDEN = re.compile(r"(Copy #[0-9]+ of )?\.smbdelete")
+KINDS = ((0, b"\xff\xd8\xff", ".jpg"), (0, b"\x89PNG", ".png"), (0, b"GIF8", ".gif"), (0, b"%PDF", ".pdf"),
+         (0, b"PK\x03\x04", ".zip"), (4, b"ftyphei", ".heic"), (4, b"ftypmif1", ".heic"), (4, b"ftypqt", ".mov"),
+         (4, b"ftyp", ".mp4"))
 problems = 0
 
 
@@ -164,6 +171,47 @@ def remove(file):
         return False
 
 
+def show(file, used):
+    """Gives a hidden file a name that its owner can see. The original one is not known here.
+
+    used holds the last number for each name of this run: many files can have been deleted in the same second. The
+    change time starts again, so the file stays a little longer; the name keeps the time of the deletion.
+    """
+    changed, _, _, path = file
+    folder, name = os.path.split(path)
+    if not HIDDEN.match(name):
+        return
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return
+        start = b""
+        with contextlib.suppress(PermissionError):
+            handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                start = os.read(handle, 16)
+            finally:
+                os.close(handle)
+        kind = next((kind for at, magic, kind in KINDS if start[at:].startswith(magic)), "")
+        wanted = f"{folder}/Deleted {time.strftime('%Y-%m-%d %H.%M.%S', time.localtime(changed))}"
+        while True:
+            used[wanted] = number = used.get(wanted, 0) + 1
+            new = wanted + (f" ({number})" if number > 1 else "") + kind
+            try:
+                # Not rename: that replaces a file which another run gave this name just now.
+                os.link(path, new, follow_symlinks=False)
+                break
+            except FileExistsError:
+                continue
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            os.unlink(new)    # another run named it, or it is gone
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        problem(error)
+
+
 def expire(days, reserve, names):
     disk = os.statvfs(SHARE)
     missing = reserve - disk.f_bavail * disk.f_frsize
@@ -189,6 +237,10 @@ def expire(days, reserve, names):
         if remove(file):
             early += 1
             missing -= file[1]
+    used = {}
+    for _, kept in bins:
+        for file in kept:
+            show(file, used)
     # Unchanged for a day, that is, also not emptied just now: Samba may be about to put a file in one that is in use.
     for changed, _, _, path in reversed(folders):
         if changed < now - DAY:
@@ -235,6 +287,12 @@ def cmd_empty(args):
         if name == args.user or re.fullmatch(rf"\.{args.user}-[0-9]{{10,}}", name):
             count += sum(map(remove, walk(f"{BIN}/{name}")[0]))
     print(f"Removed {count} deleted files of {args.user}.")
+
+
+def cmd_names(args):
+    used = {}
+    for file in walk(f"{BIN}/{args.user}")[0]:
+        show(file, used)
 
 
 def cmd_retire(args):
@@ -309,10 +367,10 @@ def user_name(text):
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(required=True, metavar="COMMAND")
-    for name in ("mount", "umount", "expire", "empty", "retire", "report"):
+    for name in ("mount", "umount", "expire", "empty", "retire", "names", "report"):
         command = commands.add_parser(name)
         command.set_defaults(run=globals()["cmd_" + name])
-        if name in ("empty", "retire"):
+        if name in ("empty", "retire", "names"):
             command.add_argument("user", type=user_name)
         if name == "expire":
             command.add_argument("--timer", action="store_true")
