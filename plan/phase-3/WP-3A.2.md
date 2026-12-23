@@ -126,6 +126,8 @@ To settle before these steps:
   safety snapshot; the engine has to report it.
 - **D:** a client can rename a directory between the plan and the request, so an erase is bound to the domain id, and the path is only shown.
   `DomainInfo` has no path. File names are bytes, not text: JSON needs a fixed encoding for them, with control characters escaped by the server.
+  Two more rules: an erase is not offered for a directory that the SMB bridge shares until it also covers the bridge's recycle bin, which lies
+  outside protected directories; and a receipt that holds "until the next GC" is shown with exactly that limit.
 
 ## 7. Files
 
