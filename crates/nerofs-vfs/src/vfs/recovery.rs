@@ -775,7 +775,7 @@ fn check_data_accounted_for<E: MetadataEngine, S: DataStore>(
     }
     let stored = engine.read()?.get(&alloc_key())?;
     let stored = stored.map(|b| decode_limit(&b)).transpose()?.unwrap_or(0);
-    // The last block from before the range: a file there without a row was created by a record that is
+    // The newest block that the metadata has: a file there without a row was created by a record that is
     // lost, because a removal is durable before the checkpoint that forgets it. Objects have no files
     // apart from the metadata.
     if !metadata_lost && !data.uses_carve_cursor() {
@@ -788,8 +788,8 @@ fn check_data_accounted_for<E: MetadataEngine, S: DataStore>(
                 && data.size(id)?.is_some()
             {
                 return Err(foreign_data(format_args!(
-                    "neither the metadata nor the journal knows data file {id}, so they are older than it \
-                     or incomplete"
+                    "neither the metadata nor the journal knows data file {id}: they are older than it, \
+                     incomplete, or from another moment than the data"
                 )));
             }
         }

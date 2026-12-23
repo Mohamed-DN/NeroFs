@@ -369,7 +369,7 @@ fn an_old_file_far_above_the_reserved_ids_stops_new_files_not_the_start() {
 
 /// The lost records created files with ids that were reserved before the last checkpoint.
 #[test]
-fn files_newer_than_the_checkpoint_are_missed_in_its_block_of_ids() {
+fn files_newer_than_the_checkpoint_are_found_in_its_block_of_ids() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = config(dir.path());
     let at = |p: &str| dir.path().join(p);

@@ -237,7 +237,7 @@ zones = ["admin"]
 ```
 
 `curl http://127.0.0.1:9464/readyz` answers `200` while every dataset accepts writes, and `503` with the
-reason when one has become read-only or did not open at the start. Watch that, and that it answers at all. It has no login:
+reason when one has become read-only, did not open at the start or cannot take new files. Watch that, and that it answers at all. It has no login:
 [what it shows and what it cannot see](CONFIGURATION.md).
 
 ### 5.6 When a dataset does not open or the server refuses to start

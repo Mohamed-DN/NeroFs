@@ -655,16 +655,12 @@ where
                 .checked_add(ID_BLOCK)
                 .ok_or_else(|| Error::new(ErrorKind::NoSpace, "inode ids are exhausted"))?;
             let unused = check_ids_unused(&*self.inner.data, lock.limit, limit);
-            let before = self
-                .inner
-                .ids_refused
-                .swap(unused.is_err(), Ordering::Relaxed);
-            if let Err(e) = &unused
-                && !before
-            {
-                tracing::error!(error = %e, "no new file can be created");
+            // A file that could not be looked at says nothing about the others: only this call fails.
+            let refused = matches!(&unused, Err(e) if e.kind() == ErrorKind::Corrupt);
+            if refused || unused.is_ok() {
+                self.inner.ids_refused.store(refused, Ordering::Relaxed);
             }
-            unused?;
+            unused.inspect_err(|e| tracing::error!(error = %e, "no new file can be created"))?;
             self.log(lock, Record::Alloc { limit })?;
             // Durable before any id of the block is used: a new inode is visible to readers
             // before its record is durable, so a lost ALLOC must not let an id be reissued.
