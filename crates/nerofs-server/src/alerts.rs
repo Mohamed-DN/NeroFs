@@ -130,11 +130,13 @@ impl AlertCode {
             ),
             Self::DatasetNewerFormat => (
                 "a newer NeroFS wrote it; this version can only read it",
-                "Install the newer version again.",
+                "Install the newer version again and restart the server.",
             ),
             Self::NewFilesRefused => (
                 "nothing new can be created: the data directory holds files that the metadata does not know",
-                "Save what is new in it before you restart the server. Read docs/OPERATIONS.md, section 5.6",
+                "Copy what is new in it to another computer, through the share. Until then do not restart the \
+                 server and do not run nerofs-backup, which restarts it; if it runs by itself, first: \
+                 sudo systemctl disable --now nerofs-backup.timer. Then read docs/OPERATIONS.md, section 5.6",
             ),
             Self::DiskHangs => (
                 "one of its disks does not answer, or only after minutes",
@@ -549,11 +551,14 @@ impl Dir {
         }
     }
 
+    /// A question of this very look does not hide the answer to the one before: a disk that is always a
+    /// little late can be full too.
     fn answer(&self, now: Duration) -> SpaceAnswer {
-        self.question.waiting(now).map_or_else(
-            || self.last.map_or(SpaceAnswer::Unknown, SpaceAnswer::Known),
-            SpaceAnswer::Waiting,
-        )
+        match (self.question.waiting(now), self.last) {
+            (None | Some(Duration::ZERO), Some(space)) => SpaceAnswer::Known(space),
+            (None, None) => SpaceAnswer::Unknown,
+            (Some(waiting), _) => SpaceAnswer::Waiting(waiting),
+        }
     }
 
     fn hear(&mut self, answer: Option<std::io::Result<Option<Space>>>) {
@@ -619,8 +624,10 @@ impl Watched {
         let health = self.health.as_ref().and_then(|h| h.sample());
         let pieces = health.as_ref().map_or([None; 4], |h| {
             let [applying, changing, appending] = h.disk_work;
-            // Records that wait for the journal's disk count as one more piece.
-            let syncing = (h.last_lsn > h.durable_lsn).then_some(h.durable_lsn);
+            // Records that wait for the journal's disk count as one more piece. The applier syncs them
+            // when nobody asks for it, but only after its present work, so that moves this one too.
+            let syncing = (h.last_lsn > h.durable_lsn)
+                .then(|| h.durable_lsn.wrapping_add(applying.unwrap_or_default()));
             [applying, changing, appending, syncing]
         });
         for (work, piece) in self.work.iter_mut().zip(pieces) {
@@ -1179,6 +1186,16 @@ mod tests {
             w.tick(S(750), 0);
             assert_eq!(codes(&w.open), []);
         }
+        // While the applier is busy and moving, nobody syncs what no client asked to sync.
+        let (d, fake) = watched("d");
+        let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+        for n in 0..20 {
+            if let Some(h) = fake.1.lock().unwrap().as_mut() {
+                (h.last_lsn, h.durable_lsn, h.disk_work[0]) = (9, 5, Some(n));
+            }
+            w.tick(S(15 * n), 0);
+        }
+        assert_eq!(codes(&w.open), []);
         // A dataset that is closed for the shutdown is not a new alert.
         *fake.1.lock().unwrap() = None;
         w.tick(S(450), 0);
@@ -1452,6 +1469,32 @@ mod tests {
             std::thread::yield_now();
         };
         assert!(answer && aside.waiting(S(80)).is_none());
+    }
+
+    #[test]
+    fn a_disk_that_always_answers_late_can_be_full() {
+        let full = Space {
+            free: 0,
+            total: GIB,
+            free_files: 0,
+            total_files: 0,
+        };
+        let mut d = Dir {
+            path: PathBuf::new(),
+            question: Aside::new(),
+            last: None,
+            errors: (0, false),
+        };
+        let (_owed, blocked) = channel::<()>();
+        d.question.start(S(15), move || {
+            let _ = blocked.recv();
+            Ok(None)
+        });
+        assert_eq!(d.answer(S(15)), SpaceAnswer::Waiting(S(0)));
+        // The answer to the question before came just now, in time for this look and no other.
+        d.hear(Some(Ok(Some(full))));
+        assert_eq!(d.answer(S(15)), SpaceAnswer::Known(full));
+        assert_eq!(d.answer(S(30)), SpaceAnswer::Waiting(S(15)));
     }
 
     #[test]

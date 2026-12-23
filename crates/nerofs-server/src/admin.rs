@@ -18,7 +18,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes as Body, Incoming};
@@ -649,14 +649,19 @@ impl State {
         let open = self.alerts.get();
         for alert in open.map(OpenAlerts::get).iter().flat_map(|a| a.iter()) {
             if let Some(d) = datasets.iter_mut().find(|d| *d.name == *alert.dataset) {
-                let (message, next_step) = alert.code.explain();
-                d.alerts.push(nerofs_api::Alert {
-                    code: alert.code.as_str().to_owned(),
-                    severity: alert.code.severity().as_str().to_owned(),
-                    since: alert.since,
-                    message: message.to_owned(),
-                    next_step: next_step.to_owned(),
-                });
+                d.alerts.push(told(alert.code, alert.since));
+            }
+        }
+        // Asked directly as well: a missed one costs data, and the alert comes only with the next look.
+        for slot in &self.slots {
+            let code = AlertCode::NewFilesRefused;
+            if slot.dataset.refuses_new_files()
+                && let Some(d) = datasets.iter_mut().find(|d| d.name == slot.dataset.name())
+                && !d.alerts.iter().any(|a| a.code == code.as_str())
+            {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                let now = now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+                d.alerts.push(told(code, now));
             }
         }
         keep_from_restart(&mut datasets);
@@ -1007,8 +1012,20 @@ async fn read_bytes(caller: &Caller, body: Incoming) -> Answer<Body> {
     }
 }
 
+fn told(code: AlertCode, since: i64) -> nerofs_api::Alert {
+    let (message, next_step) = code.explain();
+    nerofs_api::Alert {
+        code: code.as_str().to_owned(),
+        severity: code.severity().as_str().to_owned(),
+        since,
+        message: message.to_owned(),
+        next_step: next_step.to_owned(),
+    }
+}
+
 /// A dataset that refuses new files opens no more after a restart. So that nobody restarts the server
-/// before saving what is new in it, every advice that ends with a restart begins with that.
+/// before saving what is new in it, every advice begins with that: a repair of a disk can end with a
+/// restart too.
 fn keep_from_restart(datasets: &mut [DatasetStatus]) {
     let refused = AlertCode::NewFilesRefused.as_str();
     let refusing = |d: &&DatasetStatus| d.alerts.iter().any(|a| a.code == refused);
@@ -1024,9 +1041,7 @@ fn keep_from_restart(datasets: &mut [DatasetStatus]) {
         let problems = d.problems.iter_mut().map(|p| &mut p.next_step);
         let alerts = d.alerts.iter_mut().filter(|a| a.code != refused);
         for step in problems.chain(alerts.map(|a| &mut a.next_step)) {
-            if step.contains("restart nerofs") {
-                step.insert_str(0, &first);
-            }
+            step.insert_str(0, &first);
         }
     }
 }
@@ -1064,7 +1079,7 @@ fn problem(cause: FailureCause) -> Problem {
             "Check the disk of data_dir and its free space. ",
         ),
         FailureCause::Engine => (
-            "writing the metadata failed",
+            "reading or writing the metadata failed",
             "Check the disk of metadata_dir and its free space. ",
         ),
         FailureCause::Precondition => (
@@ -1076,7 +1091,7 @@ fn problem(cause: FailureCause) -> Problem {
                 code: cause_label(cause).to_owned(),
                 message: "a newer NeroFS wrote this dataset; this version can only read it"
                     .to_owned(),
-                next_step: "Install the newer version again.".to_owned(),
+                next_step: "Install the newer version again and restart the server.".to_owned(),
             };
         }
     };
@@ -1165,7 +1180,8 @@ mod tests {
         for d in &all {
             let step = &d.problems.first().unwrap().next_step;
             assert!(step.starts_with("First save what is new in c:"), "{step}");
-            assert_eq!(d.alerts.first().unwrap().next_step, "x");
+            let step = &d.alerts.first().unwrap().next_step;
+            assert_eq!(step.starts_with("First save"), d.name != "c", "{step}");
         }
     }
 }

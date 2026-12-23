@@ -712,7 +712,7 @@ impl HealthSource for RealHealth {
     }
 }
 
-/// What the admin channel may do with a dataset. Every call except `failures` and
+/// What the admin channel may do with a dataset. Every call except `failures`, `refuses_new_files` and
 /// `quota_accounting` may wait for a disk or a lock, so it belongs on the blocking pool. After the
 /// dataset was closed the calls fail with `Unavailable`.
 pub trait AdminDataset: Send + Sync + 'static {
@@ -722,6 +722,8 @@ pub trait AdminDataset: Send + Sync + 'static {
     fn id(&self) -> DatasetId;
     /// Why it is read-only; empty while it is healthy, `None` once it is closed.
     fn failures(&self) -> Option<Vec<FailureCause>>;
+    /// See [`Vfs::refuses_new_files`]; `false` once it is closed.
+    fn refuses_new_files(&self) -> bool;
     /// Room on the file system of the data.
     ///
     /// # Errors
@@ -798,6 +800,12 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
 
     fn failures(&self) -> Option<Vec<FailureCause>> {
         self.vfs.upgrade().map(|vfs| vfs.failures())
+    }
+
+    fn refuses_new_files(&self) -> bool {
+        self.vfs
+            .upgrade()
+            .is_some_and(|vfs| vfs.refuses_new_files())
     }
 
     fn space(&self) -> Result<StatFs> {

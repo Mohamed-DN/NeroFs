@@ -485,6 +485,7 @@ struct Slow {
     wake: Condvar,
     on: std::sync::atomic::AtomicBool,
     hold_space: bool,
+    refuses: bool,
 }
 
 impl Slow {
@@ -517,6 +518,9 @@ impl AdminDataset for SlowDataset {
     }
     fn failures(&self) -> Option<Vec<FailureCause>> {
         Some(Vec::new())
+    }
+    fn refuses_new_files(&self) -> bool {
+        self.1.refuses
     }
     fn space(&self) -> Result<StatFs> {
         if self.1.hold_space {
@@ -628,6 +632,20 @@ impl Channel {
 }
 
 const ON: &str = "{\"enabled\": true}";
+
+/// After a restart such a dataset stays closed, so it must be told also when nobody looks for alerts.
+#[test]
+fn a_dataset_that_refuses_new_files_is_told_without_the_alerts() {
+    let mut channel = Channel::slow(&Arc::new(Slow {
+        refuses: true,
+        ..Slow::default()
+    }));
+    let (_, all) = channel.call("GET", "/v1/status", "");
+    assert_eq!(all["alerts_checked_at"], 0);
+    assert_eq!(all["datasets"][0]["alerts"][0]["code"], "new-files-refused");
+    assert_eq!(all["datasets"][1]["alerts"], json!([]));
+    assert!(channel.stop(Duration::from_secs(5)));
+}
 
 #[test]
 fn work_goes_on_without_its_caller_and_one_at_a_time() {

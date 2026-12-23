@@ -264,6 +264,8 @@ To repair it:
 
 1. If no dataset opened, stop the service, or systemd keeps trying again: `sudo systemctl stop nerofs`. Otherwise
    the others stay in service until step 5.
+   If `sudo nerofs status` says that nothing new can be created in one of them, save what is new in that one first: it
+   stays closed after the restart.
 2. **Do not delete or move single files** in the journal, metadata or data directories. They belong together (the only
    exception is `nfs-handle-keys`, section 7).
 3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
@@ -286,8 +288,9 @@ To repair it:
 "No new dataset was created", "incomplete", "cannot be rebuilt" and "older than it" mean that the data directory holds files that
 the metadata and the journal do not know: one of the three was lost, cut short, or comes from another date.
 The server does not go on, because it would empty or replace files. If it finds such files only later, it goes on with
-what it has but creates nothing new, and `/readyz` says `cannot create new files`. The next start then leaves the dataset closed, so save what is new in it
-before you restart, and restore a backup. It cannot notice every such case: after the
+what it has but creates nothing new, and `/readyz` says `cannot create new files`. The next start then leaves the dataset closed, so copy what is new in it
+to another computer, through the share, **before anything restarts the server**, and restore a backup. `nerofs-backup create --service nerofs` restarts it
+too, and so does its timer at night: `sudo systemctl disable --now nerofs-backup.timer`, and enable it again after the repair. It cannot notice every such case: after the
 metadata was lost or directories of different dates were mixed, compare important files with a backup even if it starts.
 
 "Not a redb database: magic number mismatch" on a dataset that never started before means that its very first start

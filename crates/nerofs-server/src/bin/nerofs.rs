@@ -679,6 +679,13 @@ fn nobody_looks(status: &Status, now: i64) -> bool {
         && status.uptime_seconds > ALERTS_TOO_OLD.unsigned_abs()
 }
 
+/// Whether `nerofs status` ends with [`EXIT_PROBLEM`].
+fn needs_somebody(status: &Status, now: i64) -> bool {
+    let bad =
+        |d: &DatasetStatus| d.state != DatasetState::Writable || d.alerts.iter().any(is_urgent);
+    status.datasets.iter().any(bad) || nobody_looks(status, now)
+}
+
 /// `now` is the time in seconds since 1970.
 fn status_text(status: &Status, now: i64) -> String {
     let mut out = format!(
@@ -695,7 +702,7 @@ fn status_text(status: &Status, now: i64) -> String {
     if nobody_looks(status, now) {
         out.push_str(
             "\nThe server has stopped looking for full or failing disks, so other alerts may be missing or old.\n  \
-             What to do: read the whole `nerofs status`. If no dataset says that nothing new can be created, run: \
+             What to do: read the whole `nerofs status`. If no dataset says that nothing new can be created, and this message is still there after a minute, run: \
              sudo systemctl restart nerofs\n",
         );
     }
@@ -949,14 +956,13 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
                     ));
                 }
             }
-            let bad = status
-                .datasets
-                .iter()
-                .any(|d| d.state != DatasetState::Writable || d.alerts.iter().any(is_urgent));
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now = now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-            let bad = bad || nobody_looks(&status, now);
-            Ok(Output::new(all, status_text(&status, now), bad))
+            Ok(Output::new(
+                all,
+                status_text(&status, now),
+                needs_somebody(&status, now),
+            ))
         }
         Action::QuotaList(dataset) => {
             let (mut known, mut all, mut next) = (Vec::new(), Vec::new(), None::<Subject>);
@@ -1130,8 +1136,8 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
 mod tests {
     use super::{
-        Action, Bytes, JobAction, LimitsPatch, Parsed, Status, Subject, clean, human, json, parse,
-        size, status_text,
+        Action, Bytes, DatasetState, JobAction, LimitsPatch, Parsed, Status, Subject, clean, human,
+        json, needs_somebody, parse, size, status_text,
     };
 
     fn args(line: &str) -> Parsed {
@@ -1268,6 +1274,14 @@ mod tests {
         assert!(text.contains("Problem: something new (for 0 s)."), "{text}");
         assert!(!text.contains("stopped looking"), "{text}");
         assert!(status_text(&status, 10_301).contains("stopped looking"));
+        assert!(needs_somebody(&status, 10_000));
+        let main = status.datasets.first_mut().unwrap();
+        main.state = DatasetState::Writable;
+        assert!(needs_somebody(&status, 10_000));
+        let main = status.datasets.first_mut().unwrap();
+        main.alerts.retain(|a| a.code == "disk-low");
+        assert!(!needs_somebody(&status, 10_000));
+        assert!(needs_somebody(&status, 10_301));
         status.uptime_seconds = 5;
         assert!(!status_text(&status, 10_301).contains("stopped looking"));
     }
