@@ -51,6 +51,7 @@ struct HoldsState {
     open_unlinked: BTreeMap<InodeId, BTreeSet<ChunkAddress>>,
     carve_chunks: BTreeMap<u64, BTreeSet<ChunkAddress>>,
     drain_packs: BTreeMap<u64, BTreeSet<u64>>,
+    repairs: BTreeMap<u64, (BTreeSet<ChunkAddress>, BTreeSet<u64>)>,
 }
 
 impl HoldsState {
@@ -132,22 +133,60 @@ impl GcHolds {
         }
     }
 
+    /// Pins the chunks and packs, source and target, of a repair until the returned guard drops.
+    /// Take it before any repair I/O and keep it until the result is committed (WP-2.5b §8).
+    pub fn pin_repair(
+        self: &Arc<Self>,
+        addresses: BTreeSet<ChunkAddress>,
+        packs: BTreeSet<u64>,
+    ) -> RepairHoldGuard {
+        let token = {
+            let mut s = self.lock();
+            let tok = s.alloc_token();
+            s.repairs.insert(tok, (addresses, packs));
+            tok
+        };
+        RepairHoldGuard {
+            holds: Arc::clone(self),
+            token,
+        }
+    }
+
     /// Returns the union of all chunks currently pinned by any hold.
     #[must_use]
     pub fn snapshot_held_chunks(&self) -> BTreeSet<ChunkAddress> {
+        self.held_chunks(true)
+    }
+
+    /// As [`Self::snapshot_held_chunks`] without the holds of repairs. A repair asks this whether a
+    /// chunk is still needed: its own hold must not answer yes.
+    #[must_use]
+    pub fn snapshot_referenced_chunks(&self) -> BTreeSet<ChunkAddress> {
+        self.held_chunks(false)
+    }
+
+    fn held_chunks(&self, with_repairs: bool) -> BTreeSet<ChunkAddress> {
         let mut out = BTreeSet::new();
         let s = self.lock();
         for set in s.open_unlinked.values().chain(s.carve_chunks.values()) {
             out.extend(set.iter().copied());
         }
+        for (set, _) in s.repairs.values().filter(|_| with_repairs) {
+            out.extend(set.iter().copied());
+        }
         out
     }
 
-    /// Returns the union of all pack ids currently pinned by in-flight drains.
+    /// Returns the union of all pack ids currently pinned by in-flight drains and repairs.
     #[must_use]
     pub fn snapshot_pinned_packs(&self) -> BTreeSet<u64> {
         let mut out = BTreeSet::new();
-        for set in self.lock().drain_packs.values() {
+        let s = self.lock();
+        for set in s
+            .drain_packs
+            .values()
+            .chain(s.repairs.values().map(|(_, p)| p))
+        {
             out.extend(set.iter().copied());
         }
         out
@@ -180,6 +219,22 @@ impl Drop for DrainHoldGuard {
     fn drop(&mut self) {
         if let Some(tok) = self.token.take() {
             self.holds.lock().drain_packs.remove(&tok);
+        }
+    }
+}
+
+/// RAII guard releasing the hold of [`GcHolds::pin_repair`] on drop.
+#[derive(Debug)]
+#[must_use = "the hold ends when the guard is dropped"]
+pub struct RepairHoldGuard {
+    holds: Arc<GcHolds>,
+    token: u64,
+}
+
+impl Drop for RepairHoldGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.holds.state.lock() {
+            s.repairs.remove(&self.token);
         }
     }
 }
@@ -330,6 +385,20 @@ mod tests {
         assert!(holds.snapshot_pinned_packs().is_empty());
 
         holds.remove_open_unlinked(ino);
+        assert!(holds.snapshot_held_chunks().is_empty());
+    }
+
+    #[test]
+    fn a_repair_hold_pins_chunks_and_packs() {
+        let holds = Arc::new(GcHolds::new());
+        let guard = holds.pin_repair(BTreeSet::from([addr(1)]), BTreeSet::from([4, 9]));
+        let second = holds.pin_repair(BTreeSet::from([addr(1)]), BTreeSet::new());
+        assert_eq!(holds.snapshot_pinned_packs(), BTreeSet::from([4, 9]));
+        drop(guard);
+        assert_eq!(holds.snapshot_held_chunks(), BTreeSet::from([addr(1)]));
+        assert!(holds.snapshot_referenced_chunks().is_empty());
+        assert!(holds.snapshot_pinned_packs().is_empty());
+        drop(second);
         assert!(holds.snapshot_held_chunks().is_empty());
     }
 

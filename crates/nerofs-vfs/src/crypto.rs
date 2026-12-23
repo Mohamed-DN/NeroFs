@@ -211,18 +211,38 @@ impl DatasetCrypto {
         self.all_barred.store(true, Ordering::SeqCst);
     }
 
+    fn check_not_all_barred(&self, kind: ErrorKind) -> Result<()> {
+        if self.all_barred.load(Ordering::SeqCst) {
+            return Err(Error::new(
+                kind,
+                "an erase could not be sealed; restart the server",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every domain that was sealed for an erase or whose key was erased.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors, or [`ErrorKind::Unavailable`] after [`Self::bar_all`]: nothing is known
+    /// about the data then, so a scrub must not count it as damage.
+    pub fn barred_domains(&self) -> Result<BTreeSet<DomainId>> {
+        self.check_not_all_barred(ErrorKind::Unavailable)?;
+        let map = self
+            .domains
+            .read()
+            .map_err(|_| Error::new(ErrorKind::Io, "domain key map lock poisoned"))?;
+        Ok(map.sealed.iter().chain(&map.erased).copied().collect())
+    }
+
     /// Whether `domain_id` was sealed for an erase or its key was erased.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::Io`] if the lock is poisoned, or after [`Self::bar_all`].
     pub fn is_domain_sealed(&self, domain_id: DomainId) -> Result<bool> {
-        if self.all_barred.load(Ordering::SeqCst) {
-            return Err(Error::new(
-                ErrorKind::Io,
-                "an erase could not be sealed; restart the server",
-            ));
-        }
+        self.check_not_all_barred(ErrorKind::Io)?;
         let map = self
             .domains
             .read()

@@ -460,35 +460,57 @@ fn value_limits<E: MetadataEngine>(e: &E) -> Check {
     })
 }
 
+/// How long the second writer is watched while the first is open.
+const BLOCKED_FOR: std::time::Duration = std::time::Duration::from_millis(200);
+/// Upper bound for the second writer to continue; only a failing engine waits this long.
+const RELEASED_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The second writer says that it is about to call `write` and, right after the call returned,
+/// that it holds the transaction. The first message must arrive and the second must not until the
+/// first writer commits (B-P2-11).
 fn single_writer<E: MetadataEngine>(e: &E) -> Check {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let committed = AtomicBool::new(false);
+    use std::sync::mpsc::{RecvTimeoutError, channel};
     let first = ok(e.write(), "write")?;
+    let (calling, called) = channel();
+    let (holding, held) = channel();
     std::thread::scope(|s| -> Check {
-        let second = s.spawn(|| -> Check {
+        // Dropped before the scope joins the second writer, also when a check below fails.
+        let mut first = first;
+        let second = s.spawn(move || -> Check {
+            let _ = calling.send(());
             let mut w = ok(e.write(), "second write")?;
-            ensure(committed.load(Ordering::SeqCst), || {
-                "a second writer started while the first was open".into()
-            })?;
+            let _ = holding.send(());
             ensure(ok(w.get(b"first"), "get")?.is_some(), || {
                 "second writer does not see the first commit".into()
             })?;
             ok(w.put(b"second", b"1"), "put")?;
             ok(w.commit(Commit::Lazy), "commit")
         });
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "conformance test helper waits for a blocked writer thread"
-        )]
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let mut first = first;
+        called
+            .recv()
+            .map_err(|_| "second writer thread never started".to_owned())?;
+        match held.recv_timeout(BLOCKED_FOR) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) => return Err("a second writer started while the first was open".into()),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("the second writer failed instead of waiting".into());
+            }
+        }
         ok(first.put(b"first", b"1"), "put")?;
-        committed.store(true, Ordering::SeqCst);
+        ensure(held.try_recv().is_err(), || {
+            "a second writer started while the first was writing".into()
+        })?;
         ok(first.commit(Commit::Lazy), "commit")?;
+        held.recv_timeout(RELEASED_WITHIN)
+            .map_err(|_| "the second writer did not continue after the commit".to_owned())?;
         second
             .join()
             .map_err(|_| "second writer thread failed".to_owned())?
-    })
+    })?;
+    ensure(
+        ok(ok(e.read(), "read")?.get(b"second"), "get")?.is_some(),
+        || "the second writer's commit is missing".into(),
+    )
 }
 
 fn paging<E: MetadataEngine>(e: &E) -> Check {

@@ -296,8 +296,8 @@ fn check(s: &Setup, world: &World) -> Seen {
         Ok(())
     };
     for_each_manifest(&r, &mut manifest).unwrap();
-    for_each_preserved_manifest(&r, |_, row| match row? {
-        (ino, Some(raw)) => manifest(ino, raw),
+    for_each_preserved_manifest(&r, |_, ino, row| match (ino, row?) {
+        (Some(ino), Some(raw)) => manifest(ino, raw),
         _ => Ok(()),
     })
     .unwrap();

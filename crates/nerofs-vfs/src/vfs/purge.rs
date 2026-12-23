@@ -159,8 +159,10 @@ where
                     .for_each(|ino| holds.remove_open_unlinked(*ino));
             }
         }
-        // Of snapshots deleted meanwhile.
-        self.inner.kick();
+        // The record of the purge must not outlive its rows: an engine that falls back to its older
+        // commit would bring them back, and nothing would look for them again. It also cleans up
+        // snapshots deleted meanwhile.
+        self.finish_snapshot_cleanup()?;
         if let Some(first) = unreadable.first() {
             return Err(corrupt(format!(
                 "everything readable of the erased data was removed, but {} damaged inode row(s) may \
@@ -267,8 +269,8 @@ where
             let mode = if done { Commit::Checkpoint } else { mode };
             w.commit(mode)
                 .inspect_err(|e| self.inner.fail(FailureCause::Engine, e))?;
-            // A commit that `finish_snapshot_cleanup` has to make durable before anything relies on it.
-            st.cleanup_uncommitted = mode == Commit::Lazy;
+            // `finish_snapshot_cleanup` has to protect it before anything relies on it.
+            st.cleanup_unprotected = true;
             if done {
                 return Ok(());
             }

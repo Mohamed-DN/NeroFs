@@ -29,6 +29,20 @@
 //! carries `known_durable_lsn >= corrupt_lsn`, recovery refuses with `ErrorKind::Corrupt` without
 //! truncating the segment.
 //!
+//! # A metadata engine that lost its newest commit (WP-2.5b §7.3)
+//!
+//! redb falls back to its older commit when the newest one is damaged. What each commit holds
+//! must then come from somewhere else:
+//!
+//! - *Applied records* and everything derived from them (rows, format flags such as the ACL bit,
+//!   the remote catalog, `W`): from the journal, which is only retired up to `min(K, V)`.
+//! - *Checkpoints* (`K`, `V`, manifests) and the *boot counter* `E`: `K` and `E` are not in the
+//!   journal, and data may be deleted because of a checkpoint. So both are committed into both
+//!   slots (`protect_checkpoint`) before anything relies on them; a fallback finds them again.
+//! - *Purge* leaves an empty journal, which step 4 refuses for a non-zero applied LSN.
+//!
+//! Domain keys, the owner of the data directory and the dataset id are not in the engine.
+//!
 //! # Replay and the host's file size limit (R-1.8-6)
 //!
 //! `write` and `setattr` refuse a size above the data store's `max_file_size` before logging, so
@@ -54,26 +68,30 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{GroupCommit, Journal, RecoveryReport};
 use nerofs_metadata::cow::{CowTxn, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
-use nerofs_metadata::manifest::join_manifests;
+use nerofs_metadata::manifest::join_readable_pieces;
 use nerofs_metadata::schema::{
-    FileType, FormatRecord, InodeRecord, KeyRange, Mode, PREFIX_COOKIE, PREFIX_MANIFEST,
-    PREFIX_REMOTE_PACK, ProfileRecord, RemotePackMeta, SemanticProfile, UNICODE_CASEFOLD_VERSION,
-    all_casefold_range, alloc_key, carved_key, casefold_key, checkpoint_key, decode_carved_lsn,
-    decode_data_lsn, decode_drained_lsn, decode_limit, drained_key, encode_limit,
-    encrypted_casefold_key, epoch_key, fold_name_bytes, format_key, inode_key, open_meta_value,
-    orphan_range, parse_cookie_key, parse_orphan_key, parse_remote_pack_key, profile_key,
+    FileType, FormatRecord, InodeRecord, KeyRange, Mode, PREFIX_COOKIE, PREFIX_INODE,
+    PREFIX_MANIFEST, PREFIX_REMOTE_PACK, ProfileRecord, RemotePackMeta, SemanticProfile,
+    UNICODE_CASEFOLD_VERSION, all_casefold_range, alloc_key, carved_key, casefold_key,
+    checkpoint_key, decode_carved_lsn, decode_data_lsn, decode_drained_lsn, decode_limit,
+    drained_key, encode_limit, encrypted_casefold_key, epoch_key, fold_name_bytes, format_key,
+    inode_key, open_meta_value, orphan_range, parse_cookie_key, parse_inode_key, parse_orphan_key,
+    parse_remote_pack_key, profile_key,
 };
 use nerofs_storage::object::gc::GcTracker;
 
 use super::admit::{metadata_room, reclaim_need};
 use super::apply::{
-    apply_data, apply_engine, check_preconditions, check_replayed, write_checkpoint_with_carve,
+    apply_data, apply_engine, check_preconditions, check_replayed, stored_manifest,
+    write_checkpoint_with_carve,
 };
 use super::overlay::{
     DataOp, Kv, Overlay, Pending, View, charged, data_ops, decode_cookie_entry, get_inode,
-    is_erased, live_inode, record_kvs, seal_casefold_name, sealed_domains, unreadable_leftovers,
+    get_inode_row, is_erased, live_inode, record_kvs, seal_casefold_name, sealed_domains,
+    unreadable_leftovers,
 };
 use super::restore::finish_restore;
+use super::scrub::ScrubRuntime;
 use super::snapshot::{load_snapshot_set, read_snapshot_global};
 use super::{
     Alloc, ApplierMode, ApplierState, Control, DiskWork, FailureCause, Failures, ID_BLOCK,
@@ -95,6 +113,13 @@ fn log_recovery(report: &RecoveryReport, applied: Lsn, journal_last: Lsn) {
             journal_last_lsn = journal_last.get(),
             "journal recovery cut bytes from the end of the last segment; \
              records in the cut part that were acknowledged local-durable are lost"
+        );
+    }
+    for name in &report.retired_damaged {
+        tracing::error!(
+            segment = name.as_str(),
+            "journal recovery removed a segment that is damaged or older than a damaged one; \
+             the last checkpoint already holds everything in it"
         );
     }
     if let Some(name) = &report.removed_segment {
@@ -285,13 +310,37 @@ fn rebuild_casefold_kvs<R: ReadTxn>(
     Ok(out)
 }
 
+/// Decodes one row of the remote catalog and checks it against its key.
+pub(super) fn decode_remote_pack_row(
+    key: &[u8],
+    value: &[u8],
+    crypto: Option<&DatasetCrypto>,
+) -> Result<RemotePackMeta> {
+    let meta = if let Some(c) = crypto {
+        RemotePackMeta::decode(&open_meta_value(
+            c.dataset_subkeys(),
+            c.dataset_id(),
+            key,
+            value,
+        )?)?
+    } else {
+        RemotePackMeta::decode(value)?
+    };
+    if meta.pack_id != parse_remote_pack_key(key)? {
+        return Err(corrupt(
+            "remote pack metadata pack_id disagrees with catalog key",
+        ));
+    }
+    Ok(meta)
+}
+
 fn load_manifests_from_engine<E: MetadataEngine, S: DataStore>(engine: &E, data: &S) -> Result<()> {
     let rows = engine.read()?.range(
         Bound::Included(&[PREFIX_MANIFEST][..]),
         Bound::Excluded(&[PREFIX_MANIFEST + 1][..]),
         usize::MAX,
     )?;
-    data.load_manifests(join_manifests(rows)?)
+    data.load_manifests(join_readable_pieces(rows)?)
 }
 
 fn load_remote_packs_from_engine<E: MetadataEngine, S: DataStore>(
@@ -308,22 +357,23 @@ fn load_remote_packs_from_engine<E: MetadataEngine, S: DataStore>(
         usize::MAX,
     )?;
     let mut packs = Vec::with_capacity(rows.len());
+    let mut damaged = BTreeSet::new();
+    let contained = data.scrub_data().is_some_and(|d| d.is_degraded_open());
     for (k, v) in rows {
-        let pack_id = parse_remote_pack_key(&k)?;
-        let plain = if let Some(c) = crypto {
-            open_meta_value(c.dataset_subkeys(), c.dataset_id(), &k, &v)?
-        } else {
-            v
-        };
-        let meta = RemotePackMeta::decode(&plain)?;
-        if meta.pack_id != pack_id {
-            return Err(corrupt(
-                "remote pack metadata pack_id disagrees with catalog key",
-            ));
+        match decode_remote_pack_row(&k, &v, crypto) {
+            Ok(meta) => packs.push(meta),
+            // Only this pack is out of reach (WP-2.5b §5.4). A newer format is no damage.
+            Err(e) if e.kind() == ErrorKind::Corrupt && contained => {
+                let pack_id = parse_remote_pack_key(&k)?;
+                tracing::error!(pack_id, error = %e, "a remote catalog row is damaged");
+                damaged.insert(pack_id);
+            }
+            Err(e) => return Err(e),
         }
-        packs.push(meta);
     }
-    data.load_remote_packs(packs)
+    data.load_remote_packs(packs)?;
+    data.scrub_data()
+        .map_or(Ok(()), |d| d.set_damaged_catalog_rows(damaged))
 }
 
 /// What pass 1 learns before anything is written.
@@ -489,7 +539,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             // journal is replayed from here until a recovery is complete.
             usage_lost = usage_lost || is_erased(crypto, record_domain(&r))?;
             check_replay_limit(data, lsn, &r)?;
-            replay_data(data, &r, mode, crypto)?;
+            replay_data(engine, data, lsn, &r, mode, crypto)?;
         } else {
             let mut w = match txn.take() {
                 Some(w) => w,
@@ -500,7 +550,7 @@ fn replay<E: MetadataEngine, D: JournalDir, S: DataStore>(
             // (Minor-5).
             check_replayed(&w, &r, lsn, crypto, &mut usage_lost)?;
             check_replay_limit(data, lsn, &r)?;
-            replay_data(data, &r, mode, crypto)?;
+            replay_data(engine, data, lsn, &r, mode, crypto)?;
             apply_engine(&mut w, &r, crypto)?;
             w.set_applied_lsn(lsn)?;
             in_txn += 1;
@@ -542,8 +592,14 @@ fn check_snapshot_replay(start: &EngineStart, r: &Record, lsn: Lsn) -> Result<()
 
 /// [`apply_data`], but of a file in an erased domain only its creation and removal: every other
 /// change needs the key, and the content is out of reach anyway.
-fn replay_data<S: DataStore + ?Sized>(
+///
+/// The same for a file whose manifest is lost, if the store contains such damage (WP-2.5b §5.4): there is
+/// nothing to apply the change to, and one file must not keep the dataset closed. Reading the file
+/// fails before and after, scrub reports it, and it can only be removed.
+fn replay_data<E: MetadataEngine, S: DataStore + ?Sized>(
+    engine: &E,
     data: &S,
+    lsn: Lsn,
     r: &Record,
     mode: impl Fn(InodeId) -> ApplyMode,
     crypto: Option<&DatasetCrypto>,
@@ -553,6 +609,29 @@ fn replay_data<S: DataStore + ?Sized>(
         .any(|op| !matches!(op, DataOp::Create(..) | DataOp::Remove(_)));
     if changes_content && is_erased(crypto, record_domain(r))? {
         return Ok(());
+    }
+    if changes_content && let Some(chunks) = data.scrub_data().filter(|d| d.is_degraded_open()) {
+        for id in data_ops(r).iter().map(DataOp::id) {
+            if chunks.check_edit(id).is_ok() {
+                continue;
+            }
+            // The change is given up for good, so be sure that the manifest is.
+            if let Some(raw) = stored_manifest(&engine.read()?, id)?
+                && chunks.check_manifest(id, &raw).is_ok()
+            {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!("two reads of the chunk manifest of file {id} differ; open again"),
+                ));
+            }
+            tracing::error!(
+                inode = id.get(),
+                lsn = lsn.get(),
+                "a change to a file with a lost chunk manifest cannot be applied and is lost too"
+            );
+            chunks.drop_unknown_manifest(id)?;
+            return Ok(());
+        }
     }
     apply_data(data, r, mode)?;
     // The size after the record is known, so whatever the host has behind it is wrong: it comes from
@@ -586,6 +665,61 @@ fn ends_of(r: &Record) -> Vec<(InodeId, u64)> {
         .into_iter()
         .filter_map(written_to_end(size))
         .collect()
+}
+
+/// Whether the engine has `ino` as a regular file, which needs a manifest in a data store that keeps
+/// them. A row that does not decode is the damage of that row, and does not count here. Nor does a
+/// file of a sealed domain: nobody can read it, and a purge takes its manifest before its inode row.
+pub(super) fn needs_manifest<R: ReadTxn>(
+    r: &R,
+    ino: InodeId,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<bool> {
+    match get_inode_row(r, ino, crypto) {
+        Ok(Some(row)) if row.file_type == FileType::Regular => match crypto {
+            Some(c) => Ok(!c.is_domain_sealed(row.domain_id)?),
+            None => Ok(true),
+        },
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == ErrorKind::Corrupt => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Finds the files that lost their manifest without a trace, before anything can take their chunks
+/// for garbage. A file in `created` has none yet: the replay creates it.
+fn note_missing_manifests<E: MetadataEngine, S: DataStore>(
+    engine: &E,
+    data: &S,
+    created: &BTreeMap<InodeId, u64>,
+    crypto: Option<&DatasetCrypto>,
+) -> Result<()> {
+    let Some(chunks) = data.scrub_data() else {
+        return Ok(());
+    };
+    let snap = engine.read()?;
+    let mut from = vec![PREFIX_INODE];
+    loop {
+        let rows = snap.range(
+            Bound::Included(&from),
+            Bound::Excluded(&[PREFIX_INODE + 1]),
+            1024,
+        )?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(());
+        };
+        from.clone_from(last);
+        from.push(0);
+        for (key, _) in rows {
+            let ino = parse_inode_key(&key)?;
+            if !created.contains_key(&ino)
+                && !chunks.has_file(ino)?
+                && needs_manifest(&snap, ino, crypto)?
+            {
+                chunks.note_missing_manifest(ino)?;
+            }
+        }
+    }
 }
 
 /// Refuses a record whose write end or size is above the data store's maximum file size before
@@ -756,7 +890,7 @@ fn checkpoint<E: MetadataEngine, S: DataStore>(
 ) -> Result<()> {
     let applied = engine.read()?.applied_lsn()?;
     data.sync_dirty()?;
-    write_checkpoint_with_carve(engine, data, applied, snapshots.clone())
+    write_checkpoint_with_carve(engine, data, applied, Vec::new(), snapshots.clone())
 }
 
 /// Counts the usage of the dataset anew, at open. `false` if an inode or attribute row is damaged, so
@@ -941,14 +1075,24 @@ fn read_boot<R: ReadTxn>(r: &R) -> Result<u64> {
 /// Increments the boot counter and commits it durably (`Commit::Checkpoint`, R-MB3-14). The
 /// applied LSN stays `applied`; no journal record is written, so the journal's LSN space is not
 /// touched. Returns the new value.
+///
+/// No replay could restore a lost value, and a boot counter must never repeat: the checkpoint is
+/// protected before the value is used, and a rolled back engine skips the value that a commit
+/// without that protection may have held.
 fn bump_boot<E: MetadataEngine>(engine: &E, applied: Lsn) -> Result<u64> {
     let mut w = engine.write()?;
+    let step = if engine.open_report().rolled_back {
+        2
+    } else {
+        1
+    };
     let next = read_boot(&w)?
-        .checked_add(1)
+        .checked_add(step)
         .ok_or_else(|| corrupt("boot counter overflow"))?;
     w.put(&epoch_key(), &encode_limit(next))?;
     w.set_applied_lsn(applied)?;
     w.commit(Commit::Checkpoint)?;
+    engine.protect_checkpoint()?;
     Ok(next)
 }
 
@@ -1070,10 +1214,30 @@ where
             .map(|f| f.default_domain)
             .or_else(|| crypto.as_ref().map(|c| c.default_domain()))
             .unwrap_or_else(|| DomainId::from_bytes([0u8; 16]));
-        let (mut journal, report) =
-            Journal::open(journal_dir, dataset, options.journal, start.applied)?;
-        log_recovery(&report, start.applied, journal.last_lsn());
         let replay_floor = start.checkpoint.min(start.carved);
+        let (mut journal, report) = Journal::open_covered(
+            journal_dir,
+            dataset,
+            options.journal,
+            start.applied,
+            replay_floor,
+        )?;
+        log_recovery(&report, start.applied, journal.last_lsn());
+        if engine.open_report().rolled_back {
+            tracing::error!(
+                applied_lsn = start.applied.get(),
+                checkpoint_lsn = start.checkpoint.get(),
+                journal_last_lsn = journal.last_lsn().get(),
+                "the metadata engine lost its newest commit and went back to an older one; \
+                 replaying the journal over it"
+            );
+            // Every commit after the format stamp follows a durable INIT record.
+            if journal.last_lsn() == Lsn::ZERO {
+                return Err(corrupt(
+                    "the metadata lost its newest commit and the journal that would restore it is empty",
+                ));
+            }
+        }
         if next(replay_floor) < journal.first_lsn() {
             if start.access.is_none() && !options.allow_create {
                 return Err(foreign_data(format_args!(
@@ -1161,6 +1325,7 @@ where
         if !(metadata_lost && journal.last_lsn() == Lsn::ZERO) {
             check_data_accounted_for(&*engine, &*data, &pass1, metadata_lost)?;
         }
+        note_missing_manifests(&*engine, &*data, &pass1.created, crypto.as_deref())?;
         let replayed = replay(
             &*engine,
             &journal,
@@ -1210,6 +1375,7 @@ where
         if finish_restore(&*engine, crypto.as_deref())? {
             tracing::warn!("completed a snapshot restore that was interrupted");
             load_manifests_from_engine(&*engine, &*data)?;
+            note_missing_manifests(&*engine, &*data, &BTreeMap::new(), crypto.as_deref())?;
         }
         if options.accept_restored_backup
             && let (Some(store), Some(c)) = (&options.key_store, &crypto)
@@ -1252,7 +1418,7 @@ where
         };
         if start.checkpoint != last || start.carved != last {
             data.sync_dirty()?;
-            write_checkpoint_with_carve(&*engine, &*data, last, snapshots.clone())?;
+            write_checkpoint_with_carve(&*engine, &*data, last, Vec::new(), snapshots.clone())?;
             let retire_floor = if options.retain_journal_until_drained {
                 last.min(drained)
             } else {
@@ -1279,6 +1445,7 @@ where
             }
         };
         let state = StateManager::new(Arc::clone(&clock), StateConfig::default());
+        let scrub = ScrubRuntime::load(&*engine, &*data, crypto.as_deref(), &report, &*clock)?;
         let quota = quota::is_counting(&engine.read()?)?;
         let inner = Inner {
             engine,
@@ -1312,7 +1479,7 @@ where
                 bytes_since_checkpoint: 0,
                 last_checkpoint: clock.monotonic(),
                 snapshots,
-                cleanup_uncommitted: false,
+                cleanup_unprotected: false,
                 cleanup_waits: None,
                 purging: false,
                 purged_files: BTreeSet::new(),
@@ -1327,6 +1494,7 @@ where
             served: Condvar::new(),
             checkpoints: AtomicU64::new(0),
             retired_segments: AtomicU64::new(0),
+            scrub,
             state,
         };
         Self::start(inner)
@@ -1466,6 +1634,7 @@ where
         // sets an unknown `ro_compat` bit, so the case cannot arise today.
         let boot = read_boot(&engine.read()?)?;
         let state = StateManager::new(Arc::clone(&clock), StateConfig::default());
+        let scrub = ScrubRuntime::load(&*engine, &*data, crypto.as_deref(), &report, &*clock)?;
         let inner = Inner {
             engine,
             journal: GroupCommit::new(journal),
@@ -1498,7 +1667,7 @@ where
                 bytes_since_checkpoint: 0,
                 last_checkpoint: clock.monotonic(),
                 snapshots,
-                cleanup_uncommitted: false,
+                cleanup_unprotected: false,
                 cleanup_waits: None,
                 purging: false,
                 purged_files: BTreeSet::new(),
@@ -1513,6 +1682,7 @@ where
             served: Condvar::new(),
             checkpoints: AtomicU64::new(0),
             retired_segments: AtomicU64::new(0),
+            scrub,
             state,
         };
         let vfs = Self::start(inner)?;

@@ -992,7 +992,7 @@ pub(crate) fn get_erase_job<R: ReadTxn>(
 }
 
 /// Opens the sealed name of an engine row with the domain key of the epoch it was sealed in.
-fn open_row_name(
+pub(crate) fn open_row_name(
     c: &DatasetCrypto,
     domain: DomainId,
     binding: NameBinding<'_>,

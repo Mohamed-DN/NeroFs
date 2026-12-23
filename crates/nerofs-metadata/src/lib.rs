@@ -10,6 +10,7 @@
 
 pub mod acl;
 pub mod batch;
+mod checked_backend;
 pub mod cow;
 pub mod engine;
 pub mod erase;
@@ -20,6 +21,7 @@ pub mod quota;
 pub mod redb_engine;
 pub mod schema;
 mod schema_crypto;
+pub mod scrub_rows;
 pub mod snapshot;
 pub mod snapshot_root;
 

@@ -30,9 +30,7 @@ None can lose acknowledged data except as stated. Nothing outside the tests call
 
 | ID | Severity | Point | Owner |
 |---|---|---|---|
-| I-5 | Important | A write can be acknowledged although the local tier has no room for it; the dataset then does not open until the capacity is raised | WP-2.5a |
-| N-1 | Important | Compaction whose pack id is taken by an uncommitted remote object ends the GC pass | WP-2.5b, before GC is scheduled |
-| N-2 | Important | One `Unavailable` discards the packs already uploaded in that drain; on a flaky remote, copies of damaged packs accumulate as orphans | WP-2.5b |
-| N-4 | Important | A read that races with pack removal can fail although the data is intact (older than these fixes) | WP-2.5b, before GC is scheduled |
-| N-5 | Minor | An object of ours that rots before the upload is retried is accepted by size and footer, and `W` moves over it (F6, older) | WP-2.5b |
-| N-3, M-2, R-4 | Minor | More than 64 leftover objects give `Corrupt` instead of `Unavailable`; an acknowledged overwrite of a damaged chunk is unreadable until the next checkpoint; drain cost grows with the number of live chunks | WP-2.5b |
+| M-2, R-4 | Minor | An acknowledged overwrite of a damaged chunk is unreadable until the next checkpoint; drain cost grows with the number of live chunks | Later |
+
+Closed since: I-5 by WP-2.5a (space is admitted before the acknowledgement); N-1 to N-5 by WP-2.5b. See
+`wp-2.5b-g2.md` for what that package leaves open.

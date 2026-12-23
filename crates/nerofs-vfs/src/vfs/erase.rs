@@ -822,6 +822,12 @@ where
                 return Err(corrupt("a checkpoint does not cover the seal of an erase"));
             }
         }
+        // Another thread may have committed that checkpoint and not protected it yet. Without that, a
+        // metadata engine that loses its newest commit would replay from before the seal.
+        self.inner
+            .engine
+            .protect_checkpoint()
+            .inspect_err(|e| self.inner.fail(FailureCause::Engine, e))?;
         store
             .lock_for_change()?
             .delete_domain_keys(&job.domains, job.seal_lsn, self.now_ns())?;

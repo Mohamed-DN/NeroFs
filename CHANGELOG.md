@@ -512,6 +512,16 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-23 — What a start logs itself (the first records of a new dataset, the removal of files that were unlinked while open) is
   checked against the metadata before it goes into the journal, as every operation already was. A record that could not be applied would
   have kept the dataset closed. An unlinked file whose rows are damaged stays in place, with an error in the log, and the dataset opens.
+- 2026-12-23 — **Fixed**, please update if the data is on ext4 (`nerofs-vfs`, `nerofs-storage`, `7f405d0`): after a
+  write error on the data disk and a restart, a part of a file written at that moment could show old contents of the
+  disk. Native mode only, all earlier builds; XFS did not show it, other file systems were not tested. A write into a
+  new block is now logged as whole blocks, so the restart can bring all of it back. Stop the service cleanly before
+  the update. An older build may refuse the journal of a new one. See
+  `docs/OPERATIONS.md` section 8 for what to check and what remains.
+- 2026-12-23 — WP-2.5b (`nerofs-vfs`, `nerofs-storage`, `nerofs-journal`, `nerofs-metadata`): scrub and repair, as a library that the
+  server does not start yet. Passes over packs, remote objects, manifests, the journal and the metadata find damage;
+  repair replaces it from a good second copy and never deletes the last one. The metadata file is checked at
+  every open and block by block while it runs. Tests damage every tier (`plan/phase-2/reports/e2-corruption.md`).
 - 2026-12-23 — Alerts, step 1 (`nerofs-server`, `plan/phase-3/ALERTS.md`, ADR-0021): the server keeps a list of what needs its
   owner now: a dataset that is closed, read-only, of a newer format or cannot take new files, and a disk that is low,
   full or does not answer. It is in the log and in the new metric `nerofs_alert_open`. Nothing is sent anywhere yet.
