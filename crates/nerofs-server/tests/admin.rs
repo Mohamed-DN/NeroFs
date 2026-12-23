@@ -86,6 +86,7 @@ impl Server {
             ))
             .arg(env!("CARGO_BIN_EXE_nerofs-server"))
             .arg(&config)
+            .env("STATE_DIRECTORY", root.join("own"))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -354,6 +355,68 @@ fn a_dataset_that_did_not_open_is_shown_with_the_reason() {
     assert_eq!(refused["error"]["code"], "dataset_not_open");
     server.run("status main", 0);
     assert_eq!(server.stop(), 0);
+}
+
+/// The whole way of the alerts to NeroNet, with a small node.
+#[test]
+fn alerts_go_to_neronet_when_somebody_turns_it_on() {
+    let dir = private_dir();
+    let server = Server::start(dir.path());
+    let text = server.run("alerts neronet", 0);
+    assert!(text.contains("do not go to NeroNet"), "{text}");
+
+    // Nobody there yet: it is on, and says what is missing.
+    let socket = dir.path().join("node.sock");
+    let on = format!("alerts neronet on --node-socket {}", socket.display());
+    let text = server.run(&on, 4);
+    assert!(text.contains("no NeroNet node listens"), "{text}");
+    let relative = server.run("alerts neronet on --node-socket node.sock", 1);
+    assert!(relative.contains("must begin with /"), "{relative}");
+
+    let node = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (lists, received) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in node.incoming() {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let _ = stream.write_all(b"{\"taken\":true}\n");
+            if lists.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let text = server.run("alerts neronet on", 0);
+    assert!(text.contains("It took the last list"), "{text}");
+    let line = received.recv_timeout(Duration::from_secs(20)).unwrap();
+    let list: Value = serde_json::from_str(&line).unwrap();
+    let state = server.json("alerts neronet", 0);
+    assert_eq!(state["socket"], socket.to_str().unwrap());
+    assert_eq!(state["datasets"][0]["name"], "main");
+    assert_eq!(list["server"], state["server"]);
+    assert!(list["open"].is_array() && list["at"].as_i64() > Some(0));
+    let root = dir.path().to_str().unwrap();
+    assert!(!line.contains("main") && !line.contains(root), "{line}");
+    assert_eq!(server.audit("alerts_neronet").len(), 6);
+
+    let text = server.run("alerts neronet off", 0);
+    assert!(text.contains("was told that no more come"), "{text}");
+    let end = received
+        .iter()
+        .take_while(|l| !l.contains("\"ends\""))
+        .count();
+    assert!(end < 100);
+    server.run("alerts neronet on", 0);
+    let (status, _) = call(
+        &server.socket,
+        "PUT",
+        "/v1/alerts/neronet",
+        "{\"enabled\":false,\"socket\":\"/x\"}",
+    );
+    assert_eq!(status, 400);
+    assert_eq!(server.stop(), 0);
+    let last = received.try_iter().last().unwrap();
+    assert!(last.contains("\"ends\":\"stopped\""), "{last}");
 }
 
 #[test]
@@ -1305,6 +1368,7 @@ fn the_view_shows_everything_and_changes_nothing() {
         ("POST", "/v1/datasets/main/quota-check", ""),
         ("POST", "/v1/datasets/main/quota-repair", ""),
         ("DELETE", "/v1/overview", ""),
+        ("PUT", "/v1/alerts/neronet", "{\"enabled\":false}"),
         ("HEAD", "/v1/status", ""),
     ] {
         // In one piece: the refusal does not wait for the body, and the connection closes after it.
@@ -1314,6 +1378,8 @@ fn the_view_shows_everything_and_changes_nothing() {
         );
         assert_eq!(raw(&view, &request).0, 403, "{method} {path}");
     }
+    // Where the alerts go is not for the page.
+    assert_eq!(call(&view, "GET", "/v1/alerts/neronet", "").0, 404);
     assert!(server.audit("admin_started").is_empty());
 
     let taken: Vec<_> = (0..64)

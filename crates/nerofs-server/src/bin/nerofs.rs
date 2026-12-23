@@ -17,8 +17,9 @@ use hyper::{Method, Request, header};
 use hyper_util::rt::TokioIo;
 use nerofs_api::{
     Alert, ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, Job,
-    JobAction, JobState, LimitsPatch, Quota, QuotaAccounting, QuotaChange, QuotaPage, Scrub,
-    ScrubActivity, ScrubCheck, ScrubResult, ScrubStart, Status, Subject, Usage,
+    JobAction, JobState, LimitsPatch, NeroNetAlerts, NeroNetSetting, Quota, QuotaAccounting,
+    QuotaChange, QuotaPage, Scrub, ScrubActivity, ScrubCheck, ScrubResult, ScrubStart, Status,
+    Subject, Usage,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -56,6 +57,7 @@ Usage: nerofs status [DATASET]
        nerofs scrub status [DATASET]
        nerofs scrub start DATASET [--s3-full]
        nerofs scrub stop DATASET
+       nerofs alerts neronet [on [--node-socket PATH] | off]
        nerofs --version | --help
 
 Commands:
@@ -73,12 +75,16 @@ Commands:
   scrub start   Check everything now, in the background and at the configured pace, or go
                 on with a check that was stopped
   scrub stop    Stop checking for a day, or until `scrub start`
+  alerts neronet
+                Whether what needs you also goes to the NeroNet node on this machine, which
+                can bring it to your phone. No names of files, folders or datasets go there
 
 Options:
   --total | --user UID | --group GID   The whole dataset, or a user or group by number
   --space SIZE     A number and a unit: 500GB (1000s) or 500GiB (1024s)
   --s3-full        Also read the whole copy in the S3 store, which may charge for it
   --yes            Do not ask before `quota on`, `quota repair` and `--s3-full`
+  --node-socket PATH   Where that node takes alerts (default /run/neronet/storage.sock)
   --output json    Print the server's answer as JSON
   --socket PATH    The admin socket (default /run/nerofs/admin.sock)
 
@@ -112,6 +118,7 @@ enum Action {
     ScrubStatus(Option<String>),
     ScrubStart(String, ScrubStart),
     ScrubStop(String),
+    NeroNet(Option<NeroNetSetting>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +145,7 @@ struct Options {
     subject: Option<Subject>,
     patch: LimitsPatch,
     socket: Option<PathBuf>,
+    node_socket: Option<String>,
     json: bool,
     yes: bool,
     s3_full: bool,
@@ -210,7 +218,7 @@ fn option<'a>(
     }
     if !matches!(
         name,
-        "--user" | "--group" | "--space" | "--files" | "--output" | "--socket"
+        "--user" | "--group" | "--space" | "--files" | "--output" | "--socket" | "--node-socket"
     ) {
         return Err(format!("unknown option: {}", clean(name)));
     }
@@ -256,6 +264,12 @@ fn option<'a>(
             }
             _ => Err("--output is `text` or `json`".to_owned()),
         },
+        "--node-socket" => {
+            if options.node_socket.replace(value.to_owned()).is_some() {
+                return twice();
+            }
+            Ok(())
+        }
         _ => {
             if options.socket.replace(value.into()).is_some() {
                 return twice();
@@ -381,7 +395,27 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         ["scrub", verb] | ["scrub", verb, _] if !matches!(*verb, "status" | "start" | "stop") => {
             return Err(format!("unknown command: scrub {}", clean(verb)));
         }
-        ["status" | "quota" | "scrub", ..] => return Err("too many words".to_owned()),
+        ["alerts", "neronet"] => Action::NeroNet(None),
+        ["alerts", "neronet", verb @ ("on" | "off")] => Action::NeroNet(Some(NeroNetSetting {
+            enabled: *verb == "on",
+            socket: options.node_socket.clone(),
+        })),
+        ["alerts"] => {
+            return Err(
+                "`nerofs status` shows the alerts; `nerofs alerts neronet` says whether they go to NeroNet"
+                    .to_owned(),
+            );
+        }
+        ["alerts", "neronet", verb] => {
+            return Err(format!(
+                "`alerts neronet` takes on or off, not {}",
+                clean(verb)
+            ));
+        }
+        ["alerts", other] => {
+            return Err(format!("unknown command: alerts {}", clean(other)));
+        }
+        ["status" | "quota" | "scrub" | "alerts", ..] => return Err("too many words".to_owned()),
         [other, ..] => return Err(format!("unknown command: {}", clean(other))),
     };
     // An option without effect is a misunderstanding, so it is an error.
@@ -395,6 +429,10 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
     }
     if options.s3_full && !matches!(action, Action::ScrubStart(..)) {
         return Err("--s3-full belongs to `scrub start`".to_owned());
+    }
+    let turns_on = matches!(&action, Action::NeroNet(Some(s)) if s.enabled);
+    if options.node_socket.is_some() && !turns_on {
+        return Err("--node-socket belongs to `alerts neronet on`".to_owned());
     }
     if has_limits && !matches!(action, Action::QuotaSet(..)) {
         return Err("--space and --files belong to `quota set`".to_owned());
@@ -935,6 +973,88 @@ fn job_text(dataset: &str, job: &Job) -> String {
     }
 }
 
+/// The setting is not known.
+const UNREAD: &str = "unread";
+
+fn neronet_text(state: &NeroNetAlerts, now: i64) -> String {
+    let ago = |at: i64| duration(now.saturating_sub(at).max(0).unsigned_abs());
+    let mut out = String::new();
+    if !state.enabled {
+        let _ = match (&state.problem, state.taken_at) {
+            (Some(p), _) if p.code == UNREAD => writeln!(
+                out,
+                "Alerts do not go to NeroNet now: {}.\n  What to do: {}",
+                p.message, p.next_step
+            ),
+            (Some(p), _) => writeln!(
+                out,
+                "Alerts do not go to NeroNet. It could not be told yet: {}.\nThe server keeps trying. Until \
+                 then NeroNet may say that this server does not answer.",
+                p.message
+            ),
+            (None, Some(_)) => writeln!(
+                out,
+                "Alerts do not go to NeroNet, and it was told that no more come."
+            ),
+            (None, None) => writeln!(out, "Alerts do not go to NeroNet."),
+        };
+        let _ = writeln!(out, "To turn it on: sudo nerofs alerts neronet on");
+        return out;
+    }
+    let _ = match (&state.problem, state.taken_at) {
+        (Some(p), at) => {
+            let last = at.map_or_else(
+                || "It has not taken a list yet.".to_owned(),
+                |at| format!("It took the last list {} ago.", ago(at)),
+            );
+            writeln!(
+                out,
+                "Alerts are to go to NeroNet, but the last try failed: {}. {last}\n  What to do: {}",
+                p.message, p.next_step
+            )
+        }
+        (None, Some(at)) => writeln!(
+            out,
+            "Alerts go to NeroNet. It took the last list {} ago.",
+            ago(at)
+        ),
+        (None, None) => writeln!(
+            out,
+            "Alerts are to go to NeroNet. Nothing was sent yet; look again in a minute."
+        ),
+    };
+    if let Some(socket) = &state.socket {
+        let _ = writeln!(out, "Its socket: {socket}");
+    }
+    if let Some(old) = &state.leaving {
+        let _ = writeln!(
+            out,
+            "The node of before, at {old}, could not be told yet that no more alerts come. The server keeps \
+             trying. Until then it may say that this server does not answer."
+        );
+    }
+    let _ = writeln!(
+        out,
+        "NeroNet gets no names. This is what it shows instead:\n  {}  this server",
+        state.server.as_deref().unwrap_or("?")
+    );
+    for d in &state.datasets {
+        let _ = writeln!(out, "  {}  dataset {}", d.id, d.name);
+    }
+    let _ = writeln!(
+        out,
+        "If NeroNet hears nothing for 5 minutes, it says that this server does not answer. After you or the \
+         backup stopped the server in order, it waits 2 hours.\nTo turn it off: sudo nerofs alerts neronet off"
+    );
+    out
+}
+
+/// Seconds since 1970.
+fn now() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
 /// Asks before writers have to wait. `Err` if nobody can be asked.
 fn agreed(dataset: &str) -> Result<bool, Failure> {
     ask(
@@ -1042,6 +1162,20 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
             let change: Reply<QuotaChange> = client.call(Method::PATCH, &path, Some(patch)).await?;
             let text = change_text(dataset, &change.known, patch);
             Ok(Output::new(change.all, text, false))
+        }
+        Action::NeroNet(setting) => {
+            let path = "/v1/alerts/neronet";
+            let state: Reply<NeroNetAlerts> = match setting {
+                None => client.get(path).await?,
+                Some(setting) => client.call(Method::PUT, path, Some(setting)).await?,
+            };
+            let text = neronet_text(&state.known, now());
+            let problem = state
+                .known
+                .problem
+                .as_ref()
+                .is_some_and(|p| state.known.enabled || p.code == UNREAD);
+            Ok(Output::new(state.all, text, problem))
         }
         Action::QuotaJob(dataset, action) => quota_job(&client, dataset, *action, invocation).await,
         Action::ScrubStatus(only) => scrub_status(&client, only.as_deref()).await,
@@ -1260,12 +1394,6 @@ fn check_text(c: &ScrubCheck, activity: ScrubActivity, now: i64) -> String {
     }
 }
 
-/// Seconds since 1970.
-fn now() -> i64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
-
 async fn quota_job(
     client: &Client,
     dataset: &str,
@@ -1403,9 +1531,9 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
 mod tests {
     use super::{
-        Action, Bytes, DatasetState, JobAction, LimitsPatch, Parsed, Scrub, ScrubActivity,
-        ScrubStart, Status, Subject, clean, human, json, needs_somebody, parse, scrub_text, size,
-        status_text,
+        Action, Bytes, DatasetState, JobAction, LimitsPatch, NeroNetSetting, Parsed, Scrub,
+        ScrubActivity, ScrubStart, Status, Subject, clean, human, json, needs_somebody, parse,
+        scrub_text, size, status_text,
     };
 
     fn args(line: &str) -> Parsed {
@@ -1449,6 +1577,18 @@ mod tests {
             action("quota check main"),
             Action::QuotaJob("main".into(), JobAction::QuotaCheck)
         );
+        assert_eq!(action("alerts neronet"), Action::NeroNet(None));
+        let setting = |enabled, socket: Option<&str>| {
+            Action::NeroNet(Some(NeroNetSetting {
+                enabled,
+                socket: socket.map(str::to_owned),
+            }))
+        };
+        assert_eq!(action("alerts neronet off"), setting(false, None));
+        assert_eq!(
+            action("alerts neronet --node-socket=/x on"),
+            setting(true, Some("/x"))
+        );
         match args("status --socket /x --output json") {
             Parsed::Run(i) => assert!(i.json && i.socket.as_os_str() == "/x"),
             other => panic_with("status", &other),
@@ -1480,6 +1620,12 @@ mod tests {
             ("status --yes=1", "takes no value"),
             ("status --frob", "unknown option: --frob"),
             ("status --output xml", "text"),
+            ("alerts", "nerofs status"),
+            ("alerts mail", "unknown command: alerts mail"),
+            ("alerts neronet maybe", "on or off"),
+            ("alerts neronet on now", "too many words"),
+            ("alerts neronet off --node-socket /x", "belongs to"),
+            ("status --node-socket /x", "belongs to"),
         ] {
             match args(line) {
                 Parsed::Invalid(m) => assert!(m.contains(why), "{line}: {m}"),
