@@ -19,6 +19,7 @@ use nerofs_nfs::{
     BlockingGate, ConnContext, Dataset, ExportTable, MountProgram, MountTable, NfsEndpoint,
     NfsProgram, PortTable, RpcService, RpcbindProgram,
 };
+use nerofs_security::Identity;
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
 use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHandler};
@@ -65,17 +66,31 @@ impl ProtocolHandler for NfsHandler {
         Box::pin(async move {
             let shutdown = conn.shutdown_signal();
             let auth = conn.stream.auth_handle();
-            let ctx = Arc::new(ConnContext::new(
+            let mut ctx = ConnContext::new(
                 conn.peer,
                 conn.local,
                 Arc::clone(&conn.zone.name),
                 Arc::clone(&conn.listener),
                 move || auth.mark_authenticated(),
-            ));
+            );
+            if let Identity::Vouched(caller) = &conn.zone.identity {
+                ctx = ctx.with_identity(caller.uid, caller.gid, &caller.groups);
+            }
+            let ctx = Arc::new(ctx);
+            let withdrawn = conn.withdrawn_signal();
             // Small replies should not wait for a full segment.
             let _ = conn.stream.set_nodelay(true);
             let peer = conn.peer.ip();
-            let reason = serve_connection(conn.stream, ctx, service, options, shutdown).await;
+            let serving =
+                serve_connection(conn.stream, Arc::clone(&ctx), service, options, shutdown);
+            tokio::pin!(serving, withdrawn);
+            let reason = tokio::select! {
+                reason = &mut serving => reason,
+                () = &mut withdrawn => {
+                    ctx.withdraw();
+                    serving.await
+                }
+            };
             match reason {
                 CloseReason::PeerClosed | CloseReason::Shutdown => {
                     tracing::debug!(%peer, ?reason, "RPC connection closed");

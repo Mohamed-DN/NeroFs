@@ -190,6 +190,8 @@ pub enum CloseReason {
     WriteError,
     /// A read failed (including the pre-authentication idle timeout of the stream).
     ReadError(io::ErrorKind),
+    /// The network no longer vouches for the peer.
+    Withdrawn,
     /// A message that cannot be answered and leaves the stream suspect.
     Protocol,
     /// A request task failed (panicked).
@@ -302,6 +304,7 @@ where
                     Err(_) => break 'conn CloseReason::TaskFailed,
                 },
                 () = &mut shutdown => break 'conn CloseReason::Shutdown,
+                () = ctx.withdrawn() => break 'conn CloseReason::Withdrawn,
                 () = closing.notified() => break 'conn CloseReason::Protocol,
                 end = &mut writer => {
                     let end = end.unwrap_or(WriteEnd::Error);
@@ -360,6 +363,7 @@ where
         let read = tokio::select! {
             r = read_some(&mut reader, &mut chunk, limit.map(|(d, _)| d)) => r,
             () = &mut shutdown => break CloseReason::Shutdown,
+            () = ctx.withdrawn() => break CloseReason::Withdrawn,
             () = closing.notified() => break CloseReason::Protocol,
             // A request just authenticated the connection: the idle limit now applies.
             () = ctx.authenticated(), if !ctx.is_authenticated() => continue,
@@ -383,6 +387,7 @@ where
                     let fits = tokio::select! {
                         ok = hold.take(n, opts.record_timeout) => ok,
                         () = &mut shutdown => break CloseReason::Shutdown,
+                        () = ctx.withdrawn() => break CloseReason::Withdrawn,
                     };
                     if !fits {
                         service.protocol_error(&ctx, "pre-authentication budget exhausted");
@@ -403,6 +408,7 @@ where
     };
 
     let graceful = matches!(reason, CloseReason::PeerClosed | CloseReason::Shutdown);
+    let mut reader = Some(reader);
     if !graceful {
         // Nobody reads the replies any more, but the requests are not cancelled: a VFS call that
         // started cannot be stopped, and its request must still record the reply for a client that
@@ -410,14 +416,31 @@ where
         writer.abort();
         // With the reading half gone too the socket closes now, so the peer can reconnect while a
         // slow request still runs.
-        drop(reader);
+        drop(reader.take());
     }
     drop(tx);
-    while tasks.join_next().await.is_some() {}
-    let end = match writer_end {
-        Some(end) => end,
-        None if graceful => (&mut writer).await.unwrap_or(WriteEnd::Error),
-        None => WriteEnd::Done,
+    let answered = async {
+        while tasks.join_next().await.is_some() {}
+        match writer_end {
+            Some(end) => end,
+            None if graceful => (&mut writer).await.unwrap_or(WriteEnd::Error),
+            None => WriteEnd::Done,
+        }
+    };
+    // A peer that closed its side may take minutes to read its last answers: it loses them too when
+    // the network stops vouching for it.
+    let end = {
+        let mut answered = std::pin::pin!(answered);
+        tokio::select! {
+            end = &mut answered => Some(end),
+            () = ctx.withdrawn(), if graceful => None,
+        }
+    };
+    let Some(end) = end else {
+        writer.abort();
+        drop(reader.take());
+        while tasks.join_next().await.is_some() {}
+        return CloseReason::Withdrawn;
     };
     if graceful && end != WriteEnd::Done {
         return write_reason(end);

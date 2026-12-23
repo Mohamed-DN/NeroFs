@@ -14,13 +14,14 @@ use nerofs_core::config::{Config, ListenerConfig};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_nfs::audit::LogLimiter;
 use nerofs_security::{
-    Admission, DenyReason, ListenerBinding, NetworkGate, PeerInfo, StaticFabric,
+    Admission, DenyReason, Fabric, Identity, ListenerBinding, NetworkGate, PeerInfo, StaticFabric,
 };
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::conn::{AcceptedConnection, ConnStream, HandlerRegistry, ProtocolHandler};
+use crate::listen::ListenSocket;
+use crate::neronet::NeroNetFabric;
 
 /// How long [`Server::run`] waits for handlers after shutdown is requested before it aborts them
 /// (R-MB1-12).
@@ -60,6 +61,7 @@ pub struct GateStats {
     accepted: AtomicU64,
     denied_unknown: AtomicU64,
     denied_unbound: AtomicU64,
+    denied_not_vouched: AtomicU64,
     limited: AtomicU64,
     handled: AtomicU64,
 }
@@ -74,6 +76,8 @@ pub struct StatsSnapshot {
     pub denied_unknown: u64,
     /// Closed because the peer's zone is not bound to the listener (or not trusted for NFS).
     pub denied_unbound: u64,
+    /// Closed because the zone's network does not say who the peer is.
+    pub denied_not_vouched: u64,
     /// Closed at a connection limit.
     pub limited: u64,
     /// Handed to a protocol handler.
@@ -88,6 +92,7 @@ impl GateStats {
             accepted: self.accepted.load(Ordering::Relaxed),
             denied_unknown: self.denied_unknown.load(Ordering::Relaxed),
             denied_unbound: self.denied_unbound.load(Ordering::Relaxed),
+            denied_not_vouched: self.denied_not_vouched.load(Ordering::Relaxed),
             limited: self.limited.load(Ordering::Relaxed),
             handled: self.handled.load(Ordering::Relaxed),
         }
@@ -114,7 +119,7 @@ pub struct DrainReport {
 }
 
 struct ReadyListener {
-    tcp: TcpListener,
+    socket: ListenSocket,
     name: Arc<str>,
     local: SocketAddr,
     binding: ListenerBinding,
@@ -129,6 +134,7 @@ struct ReadyListener {
 pub struct Server {
     listeners: Vec<ReadyListener>,
     gate: NetworkGate,
+    fabric: Arc<dyn Fabric>,
     stats: Arc<GateStats>,
     shutdown: Arc<watch::Sender<bool>>,
     options: ServerOptions,
@@ -158,9 +164,13 @@ impl Server {
         options: ServerOptions,
     ) -> Result<Self> {
         config.validate()?;
-        let fabric = StaticFabric::new(&config.zones)
+        let zones = StaticFabric::new(&config.zones)
             .map_err(|e| Error::new(ErrorKind::InvalidConfig, e.to_string()))?;
-        let gate = NetworkGate::new(Arc::new(fabric));
+        let fabric: Arc<dyn Fabric> = match &config.neronet {
+            Some(neronet) => Arc::new(NeroNetFabric::start(zones, neronet)?),
+            None => Arc::new(zones),
+        };
+        let gate = NetworkGate::new(Arc::clone(&fabric));
 
         // Everything that can be refused is refused before the first socket opens.
         let mut planned = Vec::new();
@@ -182,12 +192,18 @@ impl Server {
 
         let mut listeners = Vec::new();
         for (l, handler, binding) in planned {
-            listeners.push(bind(l, handler, binding).await?);
+            let interface = config
+                .neronet
+                .as_ref()
+                .filter(|n| l.zones.contains(&n.zone))
+                .map(|n| Arc::from(n.interface.as_str()));
+            listeners.push(bind(l, handler, binding, interface)?);
         }
         let (shutdown, _) = watch::channel(false);
         Ok(Self {
             listeners,
             gate,
+            fabric,
             stats: Arc::new(GateStats::default()),
             shutdown: Arc::new(shutdown),
             options,
@@ -224,6 +240,7 @@ impl Server {
             tasks.spawn(accept_loop(
                 listener,
                 self.gate.clone(),
+                Arc::clone(&self.fabric),
                 Arc::clone(&self.stats),
                 self.shutdown.subscribe(),
                 self.options.drain_timeout,
@@ -245,30 +262,28 @@ impl Server {
     }
 }
 
-async fn bind(
+fn bind(
     l: &ListenerConfig,
     handler: Arc<dyn ProtocolHandler>,
     binding: ListenerBinding,
+    interface: Option<Arc<str>>,
 ) -> Result<ReadyListener> {
-    let tcp = TcpListener::bind(SocketAddr::new(l.address, l.port))
-        .await
-        .map_err(|e| {
+    let on = interface
+        .as_ref()
+        .map(|i| format!(" on interface {i}"))
+        .unwrap_or_default();
+    let socket =
+        ListenSocket::bind(SocketAddr::new(l.address, l.port), interface).map_err(|e| {
             Error::new(
                 ErrorKind::Io,
                 format!(
-                    "listener \"{}\": cannot bind {}:{}: {e}",
+                    "listener \"{}\": cannot bind {}:{}{on}: {e}",
                     l.name, l.address, l.port
                 ),
             )
             .with_source(e)
         })?;
-    let local = tcp.local_addr().map_err(|e| {
-        Error::new(
-            ErrorKind::Io,
-            format!("listener \"{}\": no local address: {e}", l.name),
-        )
-        .with_source(e)
-    })?;
+    let local = socket.local_addr();
     tracing::info!(
         listener = %l.name,
         protocol = %l.protocol,
@@ -277,6 +292,7 @@ async fn bind(
         max_connections = l.max_connections,
         max_connections_per_peer = l.max_connections_per_peer,
         pre_auth_idle_timeout_secs = l.pre_auth_idle_timeout_secs,
+        open = socket.is_open(),
         "listening"
     );
     if l.allow_remote && !nerofs_core::net::canonical(l.address).is_loopback() {
@@ -287,7 +303,7 @@ async fn bind(
         );
     }
     Ok(ReadyListener {
-        tcp,
+        socket,
         name: Arc::from(l.name.as_str()),
         local,
         binding,
@@ -378,8 +394,9 @@ fn is_per_connection_error(e: &std::io::Error) -> bool {
 
 /// Runs one listener until shutdown, then drains; returns how many connections were aborted.
 async fn accept_loop(
-    listener: ReadyListener,
+    mut listener: ReadyListener,
     gate: NetworkGate,
+    fabric: Arc<dyn Fabric>,
     stats: Arc<GateStats>,
     mut shutdown: watch::Receiver<bool>,
     drain_timeout: Duration,
@@ -396,10 +413,12 @@ async fn accept_loop(
                     tracing::error!(listener = %listener.name, "a connection handler panicked");
                 }
             }
-            accepted = listener.tcp.accept() => match accepted {
+            accepted = listener.socket.accept(&listener.name) => match accepted {
                 Ok((stream, peer)) => {
                     stats.accepted.fetch_add(1, Ordering::Relaxed);
-                    admit(&listener, &gate, &stats, &shutdown, &mut tasks, stream, peer);
+                    admit(
+                        &listener, &gate, &*fabric, &stats, &shutdown, &mut tasks, stream, peer,
+                    );
                 }
                 Err(e) => {
                     if is_per_connection_error(&e) {
@@ -433,9 +452,14 @@ async fn accept_loop(
 
 /// The gate decision and the hand-over for one accepted connection. Synchronous on purpose: it
 /// never reads from the stream.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the state of the accept loop, used once"
+)]
 fn admit(
     listener: &ReadyListener,
     gate: &NetworkGate,
+    fabric: &dyn Fabric,
     stats: &GateStats,
     shutdown: &watch::Receiver<bool>,
     tasks: &mut JoinSet<()>,
@@ -449,10 +473,10 @@ fn admit(
     let zone = match gate.admit(&listener.binding, &info) {
         Admission::Allow(zone) => zone,
         Admission::Deny { reason, .. } => {
-            let counter = if reason == DenyReason::UnknownZone {
-                &stats.denied_unknown
-            } else {
-                &stats.denied_unbound
+            let counter = match reason {
+                DenyReason::UnknownZone => &stats.denied_unknown,
+                DenyReason::NotVouched(_) => &stats.denied_not_vouched,
+                DenyReason::ZoneNotBound | DenyReason::ZoneNotTrusted => &stats.denied_unbound,
             };
             counter.fetch_add(1, Ordering::Relaxed);
             // Dropping the stream closes it; it was never read.
@@ -490,18 +514,41 @@ fn admit(
             }
         };
     stats.handled.fetch_add(1, Ordering::Relaxed);
+    let gone = fabric.withdrawn(&info, &zone);
+    let caller = match &zone.identity {
+        Identity::Vouched(caller) => Some(Arc::clone(caller)),
+        _ => None,
+    };
+    let (withdraw, withdrawn) = watch::channel(false);
     let conn = AcceptedConnection {
-        stream: ConnStream::new(stream, listener.idle),
+        stream: ConnStream::new(stream, listener.idle, withdrawn.clone()),
         peer,
         local,
         zone,
         listener: Arc::clone(&listener.name),
         shutdown: shutdown.clone(),
+        withdrawn,
     };
     let handler = Arc::clone(&listener.handler);
+    let name = Arc::clone(&listener.name);
     tasks.spawn(async move {
         let _slot = slot;
-        handler.serve(conn).await;
+        let mut serving = handler.serve(conn);
+        tokio::select! {
+            () = &mut serving => return,
+            () = gone => {}
+        }
+        tracing::warn!(
+            target: "audit",
+            event = "caller_withdrawn",
+            listener = %name,
+            peer = %ip,
+            person = caller.as_ref().map(|c| &*c.person),
+            device = caller.as_ref().map(|c| &*c.device),
+            "the network no longer vouches for this peer; its connection is closed"
+        );
+        withdraw.send_replace(true);
+        serving.await;
     });
 }
 

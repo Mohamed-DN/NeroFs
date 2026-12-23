@@ -1,9 +1,8 @@
 # NeroFS — NeroNet Integration
 
-> Status: **Proposed, blocked on input** (Phase 0, 2026-11-29). No NeroNet repository, API or
-> interface documentation was provided. **No NeroNet API is assumed or invented here.** This
-> document defines what NeroFS needs from any network fabric and the adapter boundary; the NeroNet
-> implementation of that boundary is written only after the owner provides NeroNet's interface docs.
+> Status: **identity and removal implemented** (2026-12-22, `[neronet]` in `CONFIGURATION.md`); discovery, automount,
+> path and trust level are not. The interface is NeroNet's whois socket, `docs/WHOIS.md` in
+> <https://github.com/Mohamed-DN/neronet-proxy>, protocol version 1. NeroNet's CI runs both programs together.
 
 ## 1. Principles
 
@@ -45,8 +44,14 @@ pub struct Classification {
 
 **As built in the mini-beta lane (WP-MB1 R-MB1-6, R-MB1-27): `nerofs_security::Fabric` is the synchronous classification seam, `fn classify(&self, conn: &PeerInfo) -> ZoneInfo`, where `PeerInfo { local, peer }` holds both socket addresses of the accepted connection (peer scope id included) and nothing else, so an implementation cannot read the stream. `StaticFabric` implements it today. The asynchronous `NetworkFabric` above (events, advertise, device identity, path, epoch) is the Phase 4 adapter that wraps a `Fabric`; `Classification` fields beyond the zone are added to `ZoneInfo` or a defaulted method then.**
 
+**As built for NeroNet (2026-12-22):** `ZoneInfo` carries an `Identity` (claimed, vouched for a `Caller`, or refused with
+a reason) and `Fabric` has a second method, `withdrawn(conn, zone)`, a future that completes when the answer stops being
+true. `nerofs-server/src/neronet.rs` implements both over a table that one task keeps from the node's socket, so the
+accept path does no I/O. The network gate refuses, `ConnContext::with_identity` replaces the ids of every call, and the
+connection driver closes on withdrawal. What a device is remembered by is its public key, not its address.
+
 Implementations: `StaticFabric` (config-only CIDR rules; Phase 3, before the first protocol listener, ADR-0008),
-`NeroNetFabric` (Phase 4, after interface docs), and possibly adapters for other fabrics (WireGuard config, Tailscale/Headscale, NetBird) if
+`NeroNetFabric` (above), and possibly adapters for other fabrics (WireGuard config, Tailscale/Headscale, NetBird) if
 the owner wants NeroFS usable outside the Nero ecosystem.
 
 ## 4. Behaviors to implement
@@ -63,7 +68,11 @@ the owner wants NeroFS usable outside the Nero ecosystem.
 | Leaving all authorized networks | server side: sessions from that device end on event or idle timeout; client side: agent unmounts/hides (limits in `CROSS_PLATFORM_STRATEGY.md`) | events |
 | Interrupted writes | durable handles (SMB), NFSv4 state reclaim within grace, NFSv3 COMMIT/verifier semantics; no partial-write visibility beyond protocol rules | — |
 
-## 5. Questions for the owner (blocking Phase 4)
+## 5. Questions of Phase 0
+
+Answered by NeroNet's whois socket: 1 (a local socket with the table of devices, keyed by public key), 3 (a new table
+after each change, about 1 to 3 s after it was made) and 6 (the repository above, by the same owner). Open: 2 for the
+trust level, 4 and 5.
 
 1. Does NeroNet expose a local API (socket, gRPC, REST) to query peer identity for an inbound
    connection? If not, can it place identity in the transport (e.g. mTLS certs, WireGuard keys)?

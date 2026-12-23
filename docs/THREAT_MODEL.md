@@ -163,7 +163,10 @@ Notes on the partly built rows:
 - **TM-MP-02:** memory after authentication is bounded per connection, not for the whole server.
 - **TM-MP-05, TM-XT-04:** the metrics listener is the only HTTP service. It has no login and no TLS, and binds
   loopback unless `allow_remote` is set.
-- **TM-NW-01, 03:** the zone comes from the peer address only, and `address` has no loopback default.
+- **TM-NW-01, 03:** the zone comes from the peer address only, and `address` has no loopback default. In the
+  `[neronet]` zone the listener accepts from the tunnel's interface only and the node on the host says who the device
+  is (`crates/nerofs-server/tests/neronet.rs`); what remains is trust in that node, in its socket's directory and in
+  NeroNet's control plane, and for a device behind a NeroNet gateway, in the gateway.
 - **TM-PA-01:** the write verifier changes at every start; the partition test named in the row does not exist.
 - **TM-PA-04:** the zone is checked when a connection opens.
 - **TM-PE-05, TM-PT-05:** rules exist in the VFS; the server configuration cannot select a profile yet.

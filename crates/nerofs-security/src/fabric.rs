@@ -6,11 +6,76 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use nerofs_core::config::{UNKNOWN_ZONE, ZoneConfig};
 use nerofs_core::net::{Cidr, canonical};
+
+/// The person behind a connection, as the network vouches for them: whatever ids the client sends
+/// in its requests are replaced by these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    /// The person's id in the network's own records.
+    pub person: Arc<str>,
+    /// The device they are using (a readable id, for the log).
+    pub device: Arc<str>,
+    /// The device's public key. This, not the address, is what identifies the device.
+    pub device_key: Arc<str>,
+    /// The uid the person has here.
+    pub uid: u32,
+    /// Their gid.
+    pub gid: u32,
+    /// Their supplementary gids.
+    pub groups: Arc<[u32]>,
+}
+
+/// Why the network does not vouch for a peer in a zone that needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CallerRefusal {
+    /// The network's local service does not answer.
+    NoAnswer,
+    /// It answers, but has not been able to confirm its own information lately.
+    Stale,
+    /// It does not know this address.
+    UnknownDevice,
+    /// The device carries other machines' traffic, so the address says nothing about who calls.
+    Forwards,
+    /// The device stands for nobody: a server, a shared device or one not assigned yet.
+    NoPerson,
+    /// The person has no ids in the configuration.
+    UnmappedPerson,
+}
+
+impl CallerRefusal {
+    /// The value written in the audit event.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoAnswer => "identity_no_answer",
+            Self::Stale => "identity_stale",
+            Self::UnknownDevice => "unknown_device",
+            Self::Forwards => "device_forwards_traffic",
+            Self::NoPerson => "device_without_person",
+            Self::UnmappedPerson => "person_not_configured",
+        }
+    }
+}
+
+/// What a zone knows about who its peers are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Identity {
+    /// The zone goes by address only; the client's own claims are used (`AUTH_SYS`).
+    #[default]
+    Claimed,
+    /// The network vouches for this person.
+    Vouched(Arc<Caller>),
+    /// The zone needs a person and the network does not name one: the peer is refused.
+    Refused(CallerRefusal),
+}
 
 /// The zone a peer belongs to and whether the admin marked it trusted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +84,8 @@ pub struct ZoneInfo {
     pub name: Arc<str>,
     /// Whether the admin marked the zone trusted (never true for `unknown`).
     pub trusted: bool,
+    /// Who the peer is, where the zone's network can tell.
+    pub identity: Identity,
 }
 
 impl ZoneInfo {
@@ -28,6 +95,7 @@ impl ZoneInfo {
         Self {
             name: Arc::from(UNKNOWN_ZONE),
             trusted: false,
+            identity: Identity::Claimed,
         }
     }
 
@@ -75,13 +143,25 @@ impl PeerInfo {
 
 /// Classifies the address of a connecting peer into a zone.
 ///
-/// The one seam between the network gate and a fabric: `StaticFabric` (config-only CIDR rules)
-/// today, `NeroNetFabric` in Phase 4 (`docs/NERONET_INTEGRATION.md`). It takes the two socket
+/// The one seam between the network gate and a fabric: `StaticFabric` (config-only CIDR rules) and,
+/// in the server, the NeroNet client on top of it (`docs/NERONET_INTEGRATION.md`). It takes the two socket
 /// addresses and nothing else, so an implementation cannot read from the connection; it must answer without
 /// blocking (no I/O on the accept path).
 pub trait Fabric: Send + Sync + fmt::Debug {
     /// The zone of `peer`. An address the fabric cannot place is [`ZoneInfo::unknown`].
     fn classify(&self, conn: &PeerInfo) -> ZoneInfo;
+
+    /// Completes when `zone`, given by [`Fabric::classify`] for `conn`, stops being true: the device
+    /// was removed or now stands for somebody else. The connection is then closed. Never, for a
+    /// fabric that goes by address only.
+    fn withdrawn(
+        &self,
+        conn: &PeerInfo,
+        zone: &ZoneInfo,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let _ = (conn, zone);
+        Box::pin(std::future::pending())
+    }
 }
 
 /// Why a [`StaticFabric`] could not be built.
@@ -158,6 +238,7 @@ impl StaticFabric {
             let info = ZoneInfo {
                 name: Arc::from(zone.name.as_str()),
                 trusted: zone.trusted,
+                identity: Identity::Claimed,
             };
             for cidr in &zone.cidrs {
                 let key = (cidr.is_ipv4(), cidr.addr(), cidr.prefix_len());

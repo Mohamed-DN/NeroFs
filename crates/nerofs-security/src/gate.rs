@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use nerofs_core::config::UNKNOWN_ZONE;
 
-use crate::fabric::{Fabric, FabricError, PeerInfo, ZoneInfo};
+use crate::fabric::{CallerRefusal, Fabric, FabricError, Identity, PeerInfo, ZoneInfo};
 
 /// The zones one listener serves.
 #[derive(Debug, Clone)]
@@ -64,6 +64,8 @@ pub enum DenyReason {
     ZoneNotBound,
     /// The listener's protocol needs a trusted zone and the peer's is not.
     ZoneNotTrusted,
+    /// The zone's network does not say who the peer is.
+    NotVouched(CallerRefusal),
 }
 
 impl DenyReason {
@@ -74,6 +76,7 @@ impl DenyReason {
             Self::UnknownZone => "unknown_zone",
             Self::ZoneNotBound => "zone_not_bound",
             Self::ZoneNotTrusted => "zone_not_trusted",
+            Self::NotVouched(why) => why.as_str(),
         }
     }
 }
@@ -204,6 +207,8 @@ impl NetworkGate {
             Some(DenyReason::ZoneNotBound)
         } else if listener.require_trusted && !zone.trusted {
             Some(DenyReason::ZoneNotTrusted)
+        } else if let Identity::Refused(why) = zone.identity {
+            Some(DenyReason::NotVouched(why))
         } else {
             None
         };
@@ -225,6 +230,10 @@ impl NetworkGate {
             );
             Admission::Deny { reason, zone }
         } else {
+            let caller = match &zone.identity {
+                Identity::Vouched(caller) => Some(caller),
+                _ => None,
+            };
             tracing::info!(
                 target: "audit",
                 event = "zone_classified",
@@ -232,6 +241,8 @@ impl NetworkGate {
                 peer = %peer,
                 zone = %zone.name,
                 trusted = zone.trusted,
+                person = caller.map(|c| &*c.person),
+                device = caller.map(|c| &*c.device),
                 decision = "allow",
                 "zone classification"
             );
