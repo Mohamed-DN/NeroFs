@@ -2012,17 +2012,44 @@ fn error_writes_latch_then_recover_keeps_every_acknowledged_operation() {
         let mut done = Vec::<Lsn>::new();
         let mut acked = last_acked;
         // One operation; false once the dataset has failed.
-        let mut step = |acked: &mut Lsn| -> bool {
+        let mut step = |acked: &mut Lsn, injected: bool| -> bool {
             wall += WALL_STEP;
             model_clock.set_wall(wall);
             vfs_clock.wall.store(wall, Ordering::SeqCst);
             let call = plan_op(&mut rng, &ahead, &mut fresh);
             let want = model::apply(&mut ahead, &call, &model_clock);
             assert_ne!(want, Outcome::ModelLimit);
+            let before = v.last_lsn();
             let got = run_vfs(&v, &call);
             let end = v.last_lsn();
             let acks = acks_durably(&call, &want);
             let ok = got == want;
+            if injected
+                && got == Outcome::Err(nerofs_core::ErrorKind::Io)
+                && v.failures().is_empty()
+            {
+                // A file system that has given up its journal answers every call with an I/O error,
+                // which can be a moment before the write or sync that made it do so returns to the
+                // applier. An operation can meet that where it asks the host before it logs
+                // anything: a read, the block of a write, the free space. The error is honest if
+                // nothing was logged (a new block of inode ids shows nowhere), and the dataset must
+                // fail right after it.
+                let ids = matches!(
+                    call.op,
+                    Op::Create { .. }
+                        | Op::CreateExcl { .. }
+                        | Op::Mkdir { .. }
+                        | Op::Symlink { .. }
+                );
+                assert!(
+                    end.get() <= before.get() + u64::from(ids),
+                    "{ctx}: {call:?} was refused, but the journal went from {before} to {end}"
+                );
+                let deadline = Instant::now() + LATCH_TIMEOUT;
+                while v.failures().is_empty() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
             assert!(
                 ok || (matches!(got, Outcome::Err(_)) && !v.failures().is_empty()),
                 "{ctx}: {call:?} ended with {got:?}, the model says {want:?}, failures {:?}",
@@ -2046,7 +2073,10 @@ fn error_writes_latch_then_recover_keeps_every_acknowledged_operation() {
         // 1. Acknowledge some operations.
         let mut left = 1 + SeededRng::new(seed ^ attempts).next_u64().unwrap() % 200;
         while left > 0 || acked == last_acked {
-            assert!(step(&mut acked), "{ctx}: failed before the injection");
+            assert!(
+                step(&mut acked, false),
+                "{ctx}: failed before the injection"
+            );
             left = left.saturating_sub(1);
         }
         // 2. Inject, and go on until the dataset fails.
@@ -2054,7 +2084,7 @@ fn error_writes_latch_then_recover_keeps_every_acknowledged_operation() {
         let deadline = Instant::now() + LATCH_TIMEOUT;
         let mut latched = false;
         while !latched && Instant::now() < deadline {
-            latched = !step(&mut acked);
+            latched = !step(&mut acked, true);
         }
         // 3. Did the kernel report an error?
         let injected = error_writes_hook("NEROFS_TK3_CHECK_CMD", attempts) == 0;

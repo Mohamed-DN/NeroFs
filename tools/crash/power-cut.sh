@@ -25,6 +25,7 @@
 # BACKING_DIR holds the loop files, the mount points and the helper scripts. SEED is a
 # decimal u64 (default: the test's own). Optional environment:
 #   NEROFS_PC_PREFIX     device name prefix (default nerofs-pc; devices <prefix>-journal, ...)
+#   NEROFS_PC_DATA_FS    file system of the data device: ext4 (default) or xfs
 #   NEROFS_PC_SIZE_MIB   size of each loop file in MiB (default 2048; sparse)
 #   NEROFS_PC_KEEP_IMAGES=1  keep the loop files after the run (after a failure they hold the dataset)
 # Every other NEROFS_VFS_KILL_* variable (for example NEROFS_VFS_KILL_EPOCH) is passed through.
@@ -77,6 +78,8 @@ if [[ -n $error_dev ]]; then
 fi
 prefix=${NEROFS_PC_PREFIX:-nerofs-pc}
 [[ $prefix =~ ^[A-Za-z0-9_.-]+$ ]] || die "NEROFS_PC_PREFIX may hold only letters, digits, '_', '.', '-'"
+data_fs=${NEROFS_PC_DATA_FS:-ext4}
+[[ $data_fs == ext4 || $data_fs == xfs ]] || die "NEROFS_PC_DATA_FS must be ext4 or xfs"
 size_mib=${NEROFS_PC_SIZE_MIB:-2048}
 if ! [[ $size_mib =~ ^[0-9]+$ ]] || ((size_mib < 64)); then
     die "NEROFS_PC_SIZE_MIB must be a number of at least 64"
@@ -176,7 +179,11 @@ for s in "${stores[@]}"; do
     error_table[$s]="0 $sectors flakey $loop 0 0 180 1 error_writes"
     dmsetup create "$prefix-$s" --table "${up_table[$s]}"
     created_devs+=("$prefix-$s")
-    mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 "/dev/mapper/$prefix-$s"
+    if [[ $s == data && $data_fs == xfs ]]; then
+        mkfs.xfs -q -f "/dev/mapper/$prefix-$s"
+    else
+        mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 "/dev/mapper/$prefix-$s"
+    fi
     mkdir -p "$backing/mnt/$s"
     mount "/dev/mapper/$prefix-$s" "$backing/mnt/$s"
 done
@@ -315,7 +322,10 @@ EOF
             printf 'unmount %q\n' "$backing/mnt/$s"
             printf 'blockdev --flushbufs %q\n' "/dev/mapper/$prefix-$s"
             # Exit status 1: errors were corrected, such as the error flag the failed writes set.
-            printf 'e2fsck -p %q || (($? == 1))\n' "/dev/mapper/$prefix-$s"
+            # XFS recovers its log at the mount and has no such flag.
+            if [[ $s != data || $data_fs != xfs ]]; then
+                printf 'e2fsck -p %q || (($? == 1))\n' "/dev/mapper/$prefix-$s"
+            fi
             printf 'mount %q %q\n' "/dev/mapper/$prefix-$s" "$backing/mnt/$s"
         done
     } >"$backing/remount.sh"
