@@ -533,6 +533,8 @@ struct ApplierState {
     cleanup_unprotected: bool,
     /// With these snapshots every row that is left to clean up is too large for the room there is.
     cleanup_waits: Option<SnapshotSet>,
+    /// The log says that it waits for readers; not again until it has ended.
+    cleanup_waits_for_readers: bool,
     /// A purge of erased domains is under way: no row may move between snapshots (`WP-2.5d`).
     purging: bool,
     /// Files whose rows a purge removes; the data store forgets them once that is durable.

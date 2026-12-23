@@ -37,9 +37,8 @@ use std::io;
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use nerofs_core::format::{FormatStamp, FormatSupport};
 use nerofs_core::id::Lsn;
@@ -186,6 +185,7 @@ pub struct RedbBackend {
     report: OpenReport,
     health: Arc<Health>,
     file: Arc<dyn Upkeep>,
+    readers: Mutex<Generations>,
     /// Latched by a failed commit: later applies are refused (R-1.3-8).
     failed: AtomicBool,
     /// [`ROLLED_BACK_KEY`] is stored.
@@ -415,6 +415,21 @@ fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// About where a file with `used` bytes ends after a compaction, rather too far: pages that find no
+/// gap of their size stay where they are. Never behind its end now: a compaction makes no file longer.
+fn compacted_end(used: u64, reserve: u64, file_bytes: u64) -> u64 {
+    let end = used.saturating_add(used / 8).saturating_add(reserve / 2);
+    end.min(file_bytes)
+}
+
+/// Whether a compaction can end. It moves pages to the lowest free places, and the file may have
+/// `unbacked` bytes there that were never written: they take room before the end of the file gives any
+/// back. A compaction that fails keeps that room, so the dataset would be left with none at all. Without
+/// such gaps it works on a full disk too, and is then the only way to get the room back.
+const fn compaction_fits(avail: u64, reserve: u64, unbacked: u64) -> bool {
+    unbacked == 0 || avail >= unbacked.saturating_add(reserve / 8)
+}
+
 fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
     create_file(dir)?;
     let path = dir.join(FILE_NAME);
@@ -456,6 +471,7 @@ fn open_on<M: Medium>(
             report,
             health,
             file,
+            readers: Mutex::default(),
             failed: AtomicBool::new(false),
             rollback_open: AtomicBool::new(report.rolled_back),
             shared: RwLock::default(),
@@ -736,6 +752,32 @@ pub struct RedbSnap {
 struct Tables {
     kv: ReadOnlyTable<&'static [u8], &'static [u8]>,
     meta: ReadOnlyTable<&'static str, &'static [u8]>,
+    /// The last field, so that the transaction has ended when it goes.
+    _generation: Arc<()>,
+}
+
+/// Which read transactions are from before the last commit.
+#[derive(Default)]
+struct Generations {
+    /// Held by every transaction that began since the last commit.
+    current: Arc<()>,
+    /// Those of earlier commits that were still held.
+    older: Vec<Weak<()>>,
+}
+
+impl Generations {
+    /// After a commit.
+    fn turn(&mut self) {
+        let last = std::mem::take(&mut self.current);
+        self.older.push(Arc::downgrade(&last));
+        drop(last);
+        self.has_older();
+    }
+
+    fn has_older(&mut self) -> bool {
+        self.older.retain(|g| g.strong_count() > 0);
+        !self.older.is_empty()
+    }
 }
 
 impl std::fmt::Debug for RedbSnap {
@@ -796,6 +838,10 @@ impl Snapshot for RedbSnap {
 }
 
 impl RedbBackend {
+    fn generations(&self) -> MutexGuard<'_, Generations> {
+        self.readers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn db(&self) -> Result<&Database> {
         self.db
             .as_ref()
@@ -846,11 +892,22 @@ impl RedbBackend {
         if enough(file_bytes) {
             return Ok(true);
         }
-        let reusable = self.reusable_bytes()?;
+        let (used, reusable) = self.used_and_reusable_bytes()?;
         if reusable < reserve || enough(reusable) {
             return Ok(true);
         }
         let file = path.display();
+        let end = compacted_end(used, reserve, file_bytes);
+        let unbacked = self.file.unbacked_bytes(end);
+        if !compaction_fits(room.avail_bytes, reserve, unbacked) {
+            tracing::warn!(
+                %file,
+                available_bytes = room.avail_bytes,
+                reusable_bytes = reusable,
+                "the metadata file is not compacted: there is too little room even for that"
+            );
+            return Ok(true);
+        }
         tracing::info!(
             %file,
             available_bytes = room.avail_bytes,
@@ -880,6 +937,38 @@ impl RedbBackend {
         })
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps, reason = "as on Linux")]
+    fn used_and_reusable_bytes(&self) -> Result<(u64, u64)> {
+        Ok((0, 0))
+    }
+
+    /// Bytes of the pages in use, and of the host blocks of the file that none of them needs. Parts of
+    /// the file that were never written have no blocks and are not counted. Walks every page.
+    #[cfg(target_os = "linux")]
+    fn used_and_reusable_bytes(&self) -> Result<(u64, u64)> {
+        /// `st_blocks` counts these whatever the block size is.
+        const STAT_BLOCK: u64 = 512;
+        let Some(path) = &self.path else {
+            return Ok((0, 0));
+        };
+        let stats = self.health.guarded(|| {
+            self.check_running()?;
+            let tx = self.db()?.begin_write().map_err(map)?;
+            let stats = tx.stats().map_err(map)?;
+            tx.abort().map_err(map)?;
+            Ok(stats)
+        })?;
+        let file = rustix::fs::stat(path).map_err(io)?;
+        let held = u64::try_from(file.st_blocks)
+            .unwrap_or(0)
+            .saturating_mul(STAT_BLOCK);
+        let used = stats
+            .allocated_pages()
+            .saturating_mul(stats.page_size() as u64);
+        Ok((used, held.saturating_sub(used)))
+    }
+
     /// Fail-stop on a redb error inside `apply` (commit or any mid-batch operation).
     fn stop(&self, e: impl Into<redb::Error>) -> Error {
         self.latch(map(e))
@@ -898,10 +987,13 @@ impl Backend for RedbBackend {
             tables
         } else {
             let tables = self.health.guarded(|| {
+                // Before the transaction begins: a commit between the two makes it look older, no newer.
+                let generation = Arc::clone(&self.generations().current);
                 let tx = self.db()?.begin_read().map_err(map)?;
                 Ok(Arc::new(Tables {
                     kv: tx.open_table(KV).map_err(map)?,
                     meta: tx.open_table(META).map_err(map)?,
+                    _generation: generation,
                 }))
             })?;
             let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
@@ -954,7 +1046,9 @@ impl Backend for RedbBackend {
             // Dropping an uncommitted transaction aborts it, so an error above leaves nothing. A
             // failed commit may still have made the batch durable, so it stops the engine
             // (R-1.3-8).
-            tx.commit().map_err(|e| self.stop(e))
+            tx.commit().map_err(|e| self.stop(e))?;
+            self.generations().turn();
+            Ok(())
         })
     }
 
@@ -991,7 +1085,9 @@ impl Backend for RedbBackend {
                 tx.commit().map_err(|e| self.stop(e))?;
                 self.rollback_open.store(false, Ordering::Release);
             }
-            begin()?.commit().map_err(|e| self.stop(e))
+            begin()?.commit().map_err(|e| self.stop(e))?;
+            self.generations().turn();
+            Ok(())
         })
     }
 
@@ -1018,30 +1114,12 @@ impl Backend for RedbBackend {
         }))
     }
 
-    /// The host blocks of the file that no page in use needs. Parts of the file that were never
-    /// written have no blocks and are not counted. Walks every page.
-    #[cfg(target_os = "linux")]
+    fn has_older_readers(&self) -> bool {
+        self.generations().has_older()
+    }
+
     fn reusable_bytes(&self) -> Result<u64> {
-        /// `st_blocks` counts these whatever the block size is.
-        const STAT_BLOCK: u64 = 512;
-        let Some(path) = &self.path else {
-            return Ok(0);
-        };
-        let stats = self.health.guarded(|| {
-            self.check_running()?;
-            let tx = self.db()?.begin_write().map_err(map)?;
-            let stats = tx.stats().map_err(map)?;
-            tx.abort().map_err(map)?;
-            Ok(stats)
-        })?;
-        let file = rustix::fs::stat(path).map_err(io)?;
-        let held = u64::try_from(file.st_blocks)
-            .unwrap_or(0)
-            .saturating_mul(STAT_BLOCK);
-        let used = stats
-            .allocated_pages()
-            .saturating_mul(stats.page_size() as u64);
-        Ok(held.saturating_sub(used))
+        self.used_and_reusable_bytes().map(|(_, reusable)| reusable)
     }
 }
 
@@ -1737,6 +1815,53 @@ mod tests {
         }
         open(d.path()).unwrap().protect_checkpoint().unwrap();
         assert!(!open(d.path()).unwrap().open_report().rolled_back);
+    }
+
+    /// Figures of a file system of 16 MiB: both compactions were measured, the first ended without a
+    /// byte left and the second gave room back.
+    #[test]
+    fn a_compaction_needs_room_for_the_gaps_it_fills() {
+        const KIB: u64 = 1024;
+        let reserve = 1024 * KIB;
+        assert!(!super::compaction_fits(476 * KIB, reserve, 1372 * KIB));
+        assert!(super::compaction_fits(428 * KIB, reserve, 0));
+        assert!(super::compaction_fits(0, reserve, 0));
+        assert!(!super::compaction_fits(100 * KIB, reserve, 4 * KIB));
+        assert!(!super::compaction_fits(u64::MAX - 1, reserve, u64::MAX));
+        assert_eq!(super::compacted_end(8000, 0, u64::MAX), 9000);
+        // A large file without gaps: nothing behind its end counts as one.
+        let (used, file) = (2048 * 1024 * KIB, 2176 * 1024 * KIB);
+        assert_eq!(super::compacted_end(used, 64 * 1024 * KIB, file), file);
+    }
+
+    /// Only a snapshot from before the last commit keeps pages from being used again.
+    #[test]
+    fn snapshots_from_before_a_commit_are_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let e = open(d.path()).unwrap();
+        let commit = |n| {
+            let mut w = e.write().unwrap();
+            w.set_applied_lsn(Lsn::new(n)).unwrap();
+            w.commit(Commit::Lazy).unwrap();
+        };
+        // The transaction that the snapshots share is not held over a commit.
+        drop(e.read().unwrap());
+        commit(1);
+        assert!(!e.has_older_readers());
+        let (a, b) = (e.read().unwrap(), e.read().unwrap());
+        assert!(!e.has_older_readers());
+        commit(2);
+        let c = e.read().unwrap();
+        drop(a);
+        assert!(e.has_older_readers());
+        drop(b);
+        assert!(!e.has_older_readers(), "only the new one is open");
+        e.protect_checkpoint().unwrap();
+        assert!(e.has_older_readers());
+        commit(3);
+        assert!(e.has_older_readers(), "two commits ago");
+        drop(c);
+        assert!(!e.has_older_readers());
     }
 
     /// A protected checkpoint is in both commit slots: losing either one loses nothing.

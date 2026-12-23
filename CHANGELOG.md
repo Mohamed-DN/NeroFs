@@ -538,3 +538,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   engine that stopped at a read error makes the dataset read-only at once, and no longer only at the next write.
 - 2026-12-23 — Alerts in `nerofs status` (`nerofs-server`, `nerofs-api`): each dataset shows what needs its owner, since when and
   what to do. The exit status is 4 also when an urgent alert is open.
+- 2026-12-23 — **Fixed** (`nerofs-metadata`, `nerofs-vfs`): on a nearly full metadata disk, cleaning up deleted snapshots while
+  something reads, or opening the dataset, could use up the last free bytes, and the dataset then became read-only. The
+  cleanup now waits for the readers, and the metadata file is compacted only when the disk has the room for it.
