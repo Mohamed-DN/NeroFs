@@ -121,11 +121,18 @@ The Files app has no "Recently Deleted" for a file server. The bridge keeps what
 
 1. In Files, use **Connect to Server** again, with your own name in the address: `smb://192.168.1.10/anna-deleted`
    for the user `anna`, with the same password.
-2. The file is in the folder where it was. Copy or move it back to the ordinary share.
+2. The file is in the folder where it was. Touch and hold it, choose **Copy**, go to the ordinary share `NeroFS`, touch
+   and hold an empty place, and choose **Paste**.
 
-Two deleted files with the same name are both kept, one as `Copy #1 of ...`. Each user finds only their own. Deleting
-something *there* is final. If somebody else has the file open at that moment, for example a video that is playing, it
-goes to the bin of the one who closes it last.
+This share is only for looking and copying out: nothing can be put, moved or deleted there, so nothing gets lost by
+mistake. The deleted copy stays until its time is over or its room is needed. To try the bin, delete a file in `NeroFS`,
+not here.
+
+Two deleted files with the same name are both kept, one as `Copy #1 of ...`. Each user finds only their own. If somebody
+else has the file open at that moment, for example a video that is playing, it goes to the bin of the one who closes it
+last. If it is still open on your own Apple device, the device changes its name before it deletes it; the bin then calls
+it `Deleted`, with the date and time, for example `Deleted 2026-12-23 10.49.55.jpg`. The ending is a guess from the
+content: a Word file becomes `.zip`. If such a file is not there yet, disconnect from `anna-deleted` and connect again.
 
 **A deleted file is not gone, and still uses space**, until the 30 days are over. When less than a tenth of the disk (at
 most 20 GiB) is free, deleted files go earlier, to make room: the oldest of the user with the most in the bin first. The
@@ -191,7 +198,7 @@ When the phone moves between Wi-Fi and mobile data, an open copy may stop. Start
 | One address cannot use up all the connections | At most 32 of 256 from one address; dead ones are closed after about two minutes |
 | A hole in Samba does not give the machine away | Samba runs as `nerosmb`, not as root, with one capability (port 445) and a read-only system, cannot open network connections and does not see D-Bus or the name service |
 | A link planted in the dataset does not lead out of it | Samba follows no links, and the shared folder and the folder of the tags are attached so that the kernel follows none either |
-| Nobody sees what another user deleted | The place is hidden from the shared folder, and each user's share of deleted files admits only that user. The exception: a file goes to the user who had it open last |
+| Nobody sees what another user deleted | The place is hidden from the shared folder, and each user's share of deleted files admits only that user, and only for reading. The exception: a file goes to the user who had it open last |
 | ... nor the other NeroFS datasets | The NFS listener is on 127.0.0.1, takes root-only ports, and its export maps every request to one user in one dataset. Another program that took NeroFS's port while it is stopped would not be heard |
 | You can see who came in | `journalctl -u nerosmb --grep Auth`: every login, accepted or refused, with name and address |
 
@@ -207,8 +214,13 @@ What remains:
   `sudo nft list table inet nerosmb` shows them; `sudo nerofs-smb-bridge start` loads them again.
 
 Files are stored unencrypted on the server's disk, as everywhere in NeroFS today. Whoever
-has a phone that remembers the password has the share, so keep the phone locked. Samba is updated by your
-distribution, but the bridge uses a new version only after `sudo systemctl restart nerosmb`.
+has a phone that remembers the password has the share, so keep the phone locked.
+
+**Keep Samba up to date.** Your distribution updates it, but the bridge uses a new version only after
+`sudo systemctl restart nerosmb`; `sudo nerofs-smb-bridge status` says when that is still to do. Have at least
+`2:4.22.11+dfsg-0+deb13u3` on Debian 13 or `2:4.19.5+dfsg-4ubuntu9.12` on Ubuntu 24.04 (`dpkg -l samba`): they fix,
+among others, CVE-2026-120972, with which somebody inside your network could act as another user. The settings of the
+bridge make that harder, but do not prevent it.
 
 Names and passwords live in `/etc/nerosmb/private` and are **not** part of `nerofs-backup`. After a
 restore on a new machine, install the bridge and add the users again. The files, with their tags, are in
@@ -263,8 +275,8 @@ permission did not reach the bridge, and a revoked one was cut off during a copy
 almost stopped until the profile said `MTU = 1200`. This shows nothing about the Files app, the WireGuard app or real
 mobile data.
 
-**The bin for deleted files** was added after those runs, on 2026-12-23. `bridge_test.py` (5 more tests) and
-`confinement-test.sh` (4 more) cover it: files, folders and files that somebody still has open come back whole; nobody
+**The bin for deleted files** was added after those runs, on 2026-12-23. `bridge_test.py` (7 more tests) and
+`confinement-test.sh` (5 more) cover it: files, folders and files that somebody still has open come back whole; nobody
 sees what another user deleted; old files go, and the oldest first when room is needed; folders damaged over NFS stop
 nothing; it can be switched off. Not tried with an iPhone.
 
