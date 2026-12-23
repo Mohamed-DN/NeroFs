@@ -22,9 +22,14 @@ default = ["s3"]
 # S3 copies of object-mode datasets (`[[s3]]`). Without it such a dataset is refused at start.
 s3 = ["nerofs-storage/s3"]
 
+[[bin]]
+name = "nerofs"
+path = "src/bin/nerofs.rs"
+
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
 nerofs-core = { path = "../nerofs-core" }
+nerofs-api = { path = "../nerofs-api" }
 nerofs-security = { path = "../nerofs-security" }
 nerofs-nfs = { path = "../nerofs-nfs" }
 nerofs-vfs = { path = "../nerofs-vfs" }
@@ -40,12 +45,13 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std", "ansi", "json"] }
 # ADR-0003: Tokio runs the protocol servers. Only the features the listeners use.
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros", "io-util"] }
-# The metrics endpoint: hyper is the one HTTP stack (THREAT_MODEL.md TM-MP-05). HTTP/1 server only.
-hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }
+# The metrics endpoint: hyper is the one HTTP stack (THREAT_MODEL.md TM-MP-05). HTTP/1 only. The client is for
+# `nerofs`, which talks to the server's own admin socket.
+hyper = { version = "1.13.1", default-features = false, features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 http-body-util = "0.1.5"
 prometheus-client = "=0.26.0"
-# The lines of the NeroNet node's whois socket. Same requirements as nerofs-security.
+# The admin channel, and the lines of the NeroNet node's whois socket. Same requirements as nerofs-security.
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 

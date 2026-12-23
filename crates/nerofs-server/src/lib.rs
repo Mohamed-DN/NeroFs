@@ -20,6 +20,8 @@
 //! 4. Only now is the stream wrapped in a [`ConnStream`] (pre-authentication idle timeout) and
 //!    given to the protocol handler.
 
+mod admin;
+mod admin_socket;
 mod conn;
 mod datasets;
 mod hardening;
@@ -33,12 +35,13 @@ mod server;
 mod storage;
 mod verify_copy;
 
+pub use admin::AdminChannel;
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };
 pub use datasets::{
-    DATASET_ID_FILE, FailedDataset, ObjectVfs, OpenDataset, RealEngine, RealVfs, check_datasets,
-    semantic_profile,
+    AdminDataset, DATASET_ID_FILE, FailedDataset, ObjectVfs, OpenDataset, RealEngine, RealVfs,
+    check_datasets, semantic_profile,
 };
 pub use hardening::harden_process;
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};

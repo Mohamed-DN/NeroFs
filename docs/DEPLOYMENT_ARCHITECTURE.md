@@ -55,7 +55,7 @@ The layout is the same on every systemd-based target. Containers mount the same 
   data/                                 Virtual Object Mode local chunk tier and cache; own disk
   catalog/                              control-plane catalog (shares, users, policies, backends); on metadata disk
 /var/log/nerofs/                        log files if not using journald only (nerofs:nerofs 0750)
-/run/nerofs/                            runtime: pid/ready socket, admin socket (tmpfs, nerofs:nerofs 0750)
+/run/nerofs/                            runtime: admin socket and its lock (tmpfs, nerofs:nerofs 0700, ADR-0020)
 ```
 
 ### 2.1 Ownership and separation rules

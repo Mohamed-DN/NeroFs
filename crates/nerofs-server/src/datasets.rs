@@ -36,7 +36,8 @@ use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::redb_engine::{self, RedbBackend};
 use nerofs_metadata::schema::{
-    InodeRecord, PREFIX_INODE, PREFIX_MANIFEST, SemanticProfile, format_key,
+    InodeRecord, PREFIX_INODE, PREFIX_MANIFEST, QuotaLimits, QuotaSubject, SemanticProfile,
+    format_key,
 };
 use nerofs_nfs::export::CREATE_VERIFIER_LEN;
 use nerofs_nfs::handle::{HandleKeys, KEY_FILE_NAME, load_keys, load_or_create_keys};
@@ -53,8 +54,10 @@ use nerofs_storage::object::tier::{
 use nerofs_vfs::data::DataStore;
 use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
+use nerofs_vfs::vfs::{QuotaMismatch, QuotaStatus};
 use nerofs_vfs::{
-    Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions, WriteReply,
+    Attr, DirPage, FailureCause, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions,
+    WriteReply,
 };
 
 use crate::maintenance::{Maintenance, Schedule};
@@ -1071,6 +1074,24 @@ impl OpenDataset {
         }
     }
 
+    /// The view of the dataset for the admin channel. It does not keep the dataset open.
+    #[must_use]
+    pub fn admin(&self) -> Arc<dyn AdminDataset> {
+        match &self.plane {
+            Plane::Native(vfs) => self.admin_of(vfs),
+            Plane::Object(vfs) => self.admin_of(vfs),
+        }
+    }
+
+    fn admin_of<S: DataStore + 'static>(&self, vfs: &Arc<AnyVfs<S>>) -> Arc<dyn AdminDataset> {
+        Arc::new(VfsAdmin {
+            name: self.name.clone(),
+            id: self.id,
+            vfs: Arc::downgrade(vfs),
+            data_lock: Arc::downgrade(&self.data_lock),
+        })
+    }
+
     /// Clean shutdown: journal sync, apply, checkpoint (`Vfs::close`). Every other holder of
     /// the VFS (handlers, connection tasks) must be gone.
     ///
@@ -1145,12 +1166,130 @@ impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
         let stats = vfs.stats();
         Some(DatasetSample {
             failures: vfs.failures(),
+            refuses_new_files: vfs.refuses_new_files(),
             last_lsn: vfs.last_lsn().get(),
             durable_lsn: vfs.durable_lsn().get(),
             checkpoints: stats.checkpoints,
             retired_segments: stats.retired_segments,
             recovery_truncated_bytes: vfs.recovery_report().truncated_bytes,
         })
+    }
+}
+
+/// What the admin channel may do with a dataset. Every call except `failures` and
+/// `quota_accounting` may wait for a disk or a lock, so it belongs on the blocking pool. After the
+/// dataset was closed the calls fail with `Unavailable`.
+pub trait AdminDataset: Send + Sync + 'static {
+    /// The configured name.
+    fn name(&self) -> &str;
+    /// The dataset identity.
+    fn id(&self) -> DatasetId;
+    /// Why it is read-only; empty while it is healthy, `None` once it is closed.
+    fn failures(&self) -> Option<Vec<FailureCause>>;
+    /// Room on the file system of the data.
+    ///
+    /// # Errors
+    ///
+    /// `Io`.
+    fn space(&self) -> Result<StatFs>;
+    /// See [`Vfs::quota_accounting`].
+    ///
+    /// # Errors
+    ///
+    /// Only `Unavailable`.
+    fn quota_accounting(&self) -> Result<bool>;
+    /// See [`Vfs::set_quota_accounting`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn set_quota_accounting(&self, on: bool) -> Result<()>;
+    /// See [`Vfs::quota`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn quota(&self, subject: QuotaSubject) -> Result<QuotaStatus>;
+    /// See [`Vfs::list_quotas`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn list_quotas(&self, after: Option<QuotaSubject>, limit: usize) -> Result<Vec<QuotaStatus>>;
+    /// See [`Vfs::set_quota`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn set_quota(&self, subject: QuotaSubject, limits: QuotaLimits) -> Result<()>;
+    /// See [`Vfs::verify_quotas`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn verify_quotas(&self) -> Result<Vec<QuotaMismatch>>;
+}
+
+struct VfsAdmin<S: DataStore + 'static> {
+    name: String,
+    id: DatasetId,
+    vfs: Weak<AnyVfs<S>>,
+    data_lock: Weak<File>,
+}
+
+impl<S: DataStore + 'static> VfsAdmin<S> {
+    /// Runs `f` on the open dataset. While it runs, the data directory stays locked for other
+    /// processes, also when the rest of the server has given the dataset up.
+    fn with<T>(&self, f: impl FnOnce(&AnyVfs<S>) -> Result<T>) -> Result<T> {
+        let (Some(_lock), Some(vfs)) = (self.data_lock.upgrade(), self.vfs.upgrade()) else {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                "the dataset is closed because the server stops",
+            ));
+        };
+        f(&vfs)
+    }
+}
+
+impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn id(&self) -> DatasetId {
+        self.id
+    }
+
+    fn failures(&self) -> Option<Vec<FailureCause>> {
+        self.vfs.upgrade().map(|vfs| vfs.failures())
+    }
+
+    fn space(&self) -> Result<StatFs> {
+        self.with(|vfs| vfs.statfs())
+    }
+
+    fn quota_accounting(&self) -> Result<bool> {
+        self.with(|vfs| Ok(vfs.quota_accounting()))
+    }
+
+    fn set_quota_accounting(&self, on: bool) -> Result<()> {
+        self.with(|vfs| vfs.set_quota_accounting(on))
+    }
+
+    fn quota(&self, subject: QuotaSubject) -> Result<QuotaStatus> {
+        self.with(|vfs| vfs.quota(subject))
+    }
+
+    fn list_quotas(&self, after: Option<QuotaSubject>, limit: usize) -> Result<Vec<QuotaStatus>> {
+        self.with(|vfs| vfs.list_quotas(after, limit))
+    }
+
+    fn set_quota(&self, subject: QuotaSubject, limits: QuotaLimits) -> Result<()> {
+        self.with(|vfs| vfs.set_quota(subject, limits))
+    }
+
+    fn verify_quotas(&self) -> Result<Vec<QuotaMismatch>> {
+        self.with(|vfs| vfs.verify_quotas())
     }
 }
 

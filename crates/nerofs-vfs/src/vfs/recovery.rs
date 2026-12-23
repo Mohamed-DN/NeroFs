@@ -60,8 +60,8 @@ use nerofs_metadata::schema::{
     PREFIX_REMOTE_PACK, ProfileRecord, RemotePackMeta, SemanticProfile, UNICODE_CASEFOLD_VERSION,
     all_casefold_range, alloc_key, carved_key, casefold_key, checkpoint_key, decode_carved_lsn,
     decode_data_lsn, decode_drained_lsn, decode_limit, drained_key, encode_limit,
-    encrypted_casefold_key, epoch_key, fold_name_bytes, format_key, open_meta_value, orphan_range,
-    parse_cookie_key, parse_orphan_key, parse_remote_pack_key, profile_key,
+    encrypted_casefold_key, epoch_key, fold_name_bytes, format_key, inode_key, open_meta_value,
+    orphan_range, parse_cookie_key, parse_orphan_key, parse_remote_pack_key, profile_key,
 };
 use nerofs_storage::object::gc::GcTracker;
 
@@ -561,7 +561,38 @@ fn replay_data<S: DataStore + ?Sized>(
     if changes_content && is_erased(crypto, record_domain(r))? {
         return Ok(());
     }
-    apply_data(data, r, mode)
+    apply_data(data, r, mode)?;
+    // The size after the record is known, so whatever the host has behind it is wrong: it comes from
+    // a later record, or from a write that failed (see `data_native`). Cutting it is safe because
+    // every later record is replayed too. A crash in here only leaves more behind the end, for the
+    // next replay.
+    if data.exposed_block().is_some() {
+        for (id, size) in ends_of(r) {
+            data.settle_end(id, size)?;
+        }
+    }
+    Ok(())
+}
+
+/// The files that end where `r` changed them, with their size.
+fn ends_of(r: &Record) -> Vec<(InodeId, u64)> {
+    let written_to_end = |size: u64| {
+        move |op: DataOp<'_>| match op {
+            DataOp::Write(id, off, bytes) if off.saturating_add(bytes.len() as u64) == size => {
+                Some((id, size))
+            }
+            DataOp::Truncate(id, size) => Some((id, size)),
+            _ => None,
+        }
+    };
+    let size = match r.inner() {
+        Record::Write(w) => w.inode.size,
+        _ => 0,
+    };
+    data_ops(r)
+        .into_iter()
+        .filter_map(written_to_end(size))
+        .collect()
 }
 
 /// Refuses a record whose write end or size is above the data store's maximum file size before
@@ -782,6 +813,25 @@ fn check_data_accounted_for<E: MetadataEngine, S: DataStore>(
     }
     let stored = engine.read()?.get(&alloc_key())?;
     let stored = stored.map(|b| decode_limit(&b)).transpose()?.unwrap_or(0);
+    // The newest block that the metadata has: a file there without a row was created by a record that is
+    // lost, because a removal is durable before the checkpoint that forgets it. Objects have no files
+    // apart from the metadata.
+    if !metadata_lost && !data.uses_carve_cursor() {
+        let r = engine.read()?;
+        let first = stored.saturating_sub(ID_BLOCK).max(INIT_LIMIT);
+        for id in (first..stored).filter_map(InodeId::new) {
+            if !pass1.created.contains_key(&id)
+                && !pass1.removed.contains_key(&id)
+                && r.get(&inode_key(id))?.is_none()
+                && data.size(id)?.is_some()
+            {
+                return Err(foreign_data(format_args!(
+                    "neither the metadata nor the journal knows data file {id}: they are older than it, \
+                     incomplete, or from another moment than the data"
+                )));
+            }
+        }
+    }
     let limit = stored.max(reserved);
     check_ids_unused(data, limit, limit.saturating_add(ID_BLOCK))
 }
@@ -1305,6 +1355,7 @@ where
             pending_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(last.get()),
+            ids_refused: AtomicBool::new(false),
             schedule_lock: Mutex::new(()),
             failures: Failures::default(),
             applier: Mutex::new(ApplierState {
@@ -1488,6 +1539,7 @@ where
             pending_bytes: AtomicU64::new(pending),
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(last.get()),
+            ids_refused: AtomicBool::new(false),
             schedule_lock: Mutex::new(()),
             failures,
             applier: Mutex::new(ApplierState {

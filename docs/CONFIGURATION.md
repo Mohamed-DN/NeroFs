@@ -8,7 +8,7 @@
 One declarative TOML file, `/etc/nerofs/nerofs.toml` by convention (`DEPLOYMENT_ARCHITECTURE.md`
 §2.2). A complete example with every default is in
 [`config/nerofs.example.toml`](../config/nerofs.example.toml); as shipped it opens **no** network
-listener.
+listener. The one thing it turns on is the local socket of [`[admin]`](#admin-optional-one).
 
 ## Rules
 
@@ -19,7 +19,7 @@ listener.
   newer schema is refused with an upgrade message before any schema check, so its new keys are not
   reported as typos.
 - **Schema 1 files keep loading.** Schema 1 is exactly `config_version` and `[log]`, which are also
-  schema-2 keys with the same meaning. A schema-1 file that contains `[[zone]]`, `[[listener]]`, `[[export]]`,
+  schema-2 keys with the same meaning. A schema-1 file that contains `[admin]`, `[[zone]]`, `[[listener]]`, `[[export]]`,
   `[[dataset]]`, `[[key_holder]]` or `[[s3]]` is refused with "need config_version = 2".
 - **`config_version` is an integer in every schema.** The version probe reads it as an integer
   before any schema check, so a binary that meets a newer schema can say "newer than this binary
@@ -41,6 +41,9 @@ listener.
 | `nerofs-server keygen --out <path>` | Creates the root key file of a `local-file` key holder: 64 random hex digits, mode 0600. Never overwrites. The directory must exist | 0 created · 1 the file exists or cannot be written · 2 usage error |
 | `nerofs-server switch-profile --config <path> --dataset <name> --to <profile>` | Changes the file name rules of a dataset to `posix`, `windows` or `mixed` ("Changing the profile" below). The server must be stopped | 0 switched · 1 refused, nothing changed · 2 usage error |
 | `nerofs-server verify-copy --config <path>` | For restored copies only, refused for a configuration with a `[[listener]]`: opens every dataset (replaying its journal, creating none), reads the last byte of every regular file (in object mode the whole file, from `data_dir` alone: the S3 store and its credentials are not used, and data that only the store has counts as damaged), lists the first 20 files per dataset whose data is missing or short, and closes them | 0 nothing missing · 1 damage found, invalid config, or a dataset that is missing, in use or does not open · 2 usage error |
+
+The command `nerofs` manages a running server through the socket of `[admin]`; see
+[OPERATIONS.md](OPERATIONS.md#57-the-command-nerofs).
 
 A bare `nerofs-server --config <path>` is a usage error: only `serve` starts a network service.
 With no `[[listener]]` the server opens nothing, logs "no listener configured; nothing is served"
@@ -78,6 +81,18 @@ any user id; keep trusted zones to networks you control. The one exception is th
 | `config_version` | integer | required | Schema version; `1` or `2` |
 | `log.level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | `info` | Most verbose level written |
 | `log.format` | `text` \| `json` | `text` | Log format on standard error; `json` writes one object per line |
+
+### `[admin]` (optional, one)
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `socket` | absolute path, at most 107 bytes | required | The Unix socket the server creates for the command `nerofs` (ADR-0020). Without the table there is none |
+
+The socket is never on the network, and only uid 0 and the account the server runs as get an answer; the kernel says who
+calls. Its directory must exist, belong to root or to that account, and not be writable by group or others: the packaged service
+creates `/run/nerofs` with mode 0700. The server creates `<socket>.lock` beside it. Everything the socket can do, root can already do with the files of the
+datasets, so it gives nobody new rights. A change made through it is logged with target `audit` as `admin_started`, then `admin_done` or `admin_failed`; a
+refused caller is `admin_refused`.
 
 ### `[[zone]]` (repeatable, at most 64)
 
@@ -128,7 +143,7 @@ machine prefer a tunnel or a local agent to `allow_remote = true`.
 | Request | Answer |
 |---|---|
 | `GET /healthz` | `200` while the process answers. It says nothing about the datasets |
-| `GET /readyz` | `200` when every dataset accepts writes. Otherwise `503`, one line per reason, for example `dataset <id>: read-only (journal)` or `dataset <id>: not open` |
+| `GET /readyz` | `200` when every dataset accepts writes. Otherwise `503`, one line per reason, for example `dataset <id>: read-only (journal)`, `dataset <id>: not open` or `dataset <id>: cannot create new files` |
 | `GET /metrics` | The metrics below in OpenMetrics text format |
 
 A dataset turns read-only when its journal, data directory or metadata engine fails or an internal check does,
@@ -146,6 +161,7 @@ so then nothing answers: alert on that too.
 | `nerofs_dataset_writable` | `dataset` | 1 while the dataset accepts writes, else 0. **Alert on 0** |
 | `nerofs_datasets_not_open` | | Datasets that did not open at the start, also those whose id cannot be read. **Alert above 0** |
 | `nerofs_dataset_failure` | `dataset`, `cause` | 1 for each cause: `journal`, `data_plane`, `engine`, `precondition`, `read_only_format` |
+| `nerofs_dataset_refuses_new_files` | `dataset` | 1 while nothing new can be created, because the data directory holds files that the metadata does not know and a new file would replace one ([what to do](OPERATIONS.md)). Noticed at the first new entry that needs a new block of ids. **Alert above 0** |
 | `nerofs_dataset_journal_last_lsn`, `nerofs_dataset_journal_durable_lsn` | `dataset` | Last journal record, and the last one known to be on stable storage |
 | `nerofs_dataset_journal_recovery_truncated_bytes` | `dataset` | Bytes cut from the end of the journal at the last start |
 | `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
@@ -164,6 +180,8 @@ release. A Prometheus rule for the cases that matter (use your own job name):
   expr: nerofs_dataset_writable == 0
 - alert: NeroFSDatasetNotOpen
   expr: nerofs_datasets_not_open > 0
+- alert: NeroFSRefusesNewFiles
+  expr: nerofs_dataset_refuses_new_files > 0
 - alert: NeroFSDown
   expr: up{job="nerofs"} == 0
 ```

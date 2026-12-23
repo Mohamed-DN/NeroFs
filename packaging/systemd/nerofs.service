@@ -34,10 +34,13 @@ LimitNOFILE=65536
 LimitCORE=0
 UMask=0077
 
-# /var/lib/nerofs is created on the first start and is the only writable place. For datasets
+# /var/lib/nerofs is created on the first start and is the only place for data. For datasets
 # elsewhere add ReadWritePaths= in a drop-in.
 StateDirectory=nerofs
 StateDirectoryMode=0700
+# The socket for the command `nerofs`. Only this user and root can reach it.
+RuntimeDirectory=nerofs
+RuntimeDirectoryMode=0700
 
 # Ports 2049 and above need no capability. The optional rpcbind listener on port 111 does; see
 # docs/OPERATIONS.md for the drop-in.

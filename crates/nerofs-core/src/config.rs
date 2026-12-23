@@ -113,6 +113,9 @@ pub struct Config {
     /// Logging (`[log]`).
     #[serde(default)]
     pub log: LogConfig,
+    /// The local admin channel (`[admin]`), schema 2. None by default: no socket exists.
+    #[serde(default)]
+    pub admin: Option<AdminConfig>,
     /// Network zones (`[[zone]]`), schema 2.
     #[serde(default, rename = "zone")]
     pub zones: Vec<ZoneConfig>,
@@ -141,6 +144,7 @@ impl Default for Config {
         Self {
             config_version: CONFIG_VERSION,
             log: LogConfig::default(),
+            admin: None,
             zones: Vec::new(),
             listeners: Vec::new(),
             datasets: Vec::new(),
@@ -185,6 +189,16 @@ pub struct PersonConfig {
     /// Their supplementary gids (at most [`MAX_PERSON_GROUPS`], none 0).
     #[serde(default)]
     pub groups: Vec<u32>,
+}
+
+/// The `[admin]` table: the local channel that `nerofs` talks to (ADR-0020). It is a path, so no
+/// configuration can put the channel on the network.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AdminConfig {
+    /// The Unix socket the server creates.
+    pub socket: PathBuf,
 }
 
 /// A `[[zone]]` table: a named set of network prefixes (ADR-0008).
@@ -838,6 +852,7 @@ struct ConfigV1 {
 /// The schema-2 tables, detected in a file that declares schema 1.
 #[derive(Deserialize)]
 struct V2Tables {
+    admin: Option<toml::Value>,
     zone: Option<toml::Value>,
     listener: Option<toml::Value>,
     dataset: Option<toml::Value>,
@@ -926,7 +941,8 @@ impl Config {
             Err(e) => {
                 // A schema-2 table in a schema-1 file is a missing version bump, not a typo.
                 if let Ok(t) = toml::from_str::<V2Tables>(text)
-                    && (t.zone.is_some()
+                    && (t.admin.is_some()
+                        || t.zone.is_some()
                         || t.listener.is_some()
                         || t.dataset.is_some()
                         || t.export.is_some()
@@ -937,7 +953,7 @@ impl Config {
                     return Err(ConfigError::at(
                         text,
                         at,
-                        "[[zone]], [[listener]], [[dataset]], [[export]], [[key_holder]], [[s3]] and [neronet] need config_version = 2",
+                        "[admin], [[zone]], [[listener]], [[dataset]], [[export]], [[key_holder]], [[s3]] and [neronet] need config_version = 2",
                     ));
                 }
                 Err(from_toml_error(text, &e))
@@ -959,6 +975,7 @@ impl Config {
     /// or in a zone that is not trusted; a `[neronet]` zone that does not exist or shares a
     /// listener with another zone, or a person with no id, an id used twice, or root's ids.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_admin(self.admin.as_ref())?;
         validate_zones(&self.zones)?;
         validate_listeners(&self.listeners, &self.zones)?;
         validate_datasets(&self.datasets)?;
@@ -971,6 +988,30 @@ impl Config {
             None => Ok(()),
         }
     }
+}
+
+/// Longest path that fits in a Unix socket address (108 bytes with the final zero).
+const MAX_SOCKET_PATH_BYTES: usize = 107;
+
+fn validate_admin(admin: Option<&AdminConfig>) -> Result<(), ConfigError> {
+    let Some(AdminConfig { socket }) = admin else {
+        return Ok(());
+    };
+    let problem = if !socket.is_absolute() {
+        "must be an absolute path"
+    } else if socket
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        "must not contain `..`"
+    } else if socket.file_name().is_none() {
+        "must name a file"
+    } else if socket.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
+        "is longer than the 107 bytes that a socket path may have"
+    } else {
+        return Ok(());
+    };
+    Err(ConfigError::new(format!("[admin] socket {problem}")))
 }
 
 fn check_size(len: usize) -> Result<(), ConfigError> {
@@ -1714,7 +1755,10 @@ mod tests {
 
     #[test]
     fn example_file_decodes_to_the_defaults() {
-        let c = Config::from_toml_str(EXAMPLE).unwrap();
+        let mut c = Config::from_toml_str(EXAMPLE).unwrap();
+        // The one key that is on in the packaged file and off without it.
+        let socket = c.admin.take().unwrap().socket;
+        assert_eq!(socket, std::path::Path::new("/run/nerofs/admin.sock"));
         assert_eq!(c, Config::default());
         assert_eq!(c.config_version, CONFIG_VERSION);
     }
@@ -2590,5 +2634,35 @@ cidrs = [\"{cidr}\"]
             let text = base.replacen("bucket =", &format!("{inline} = \"x\"\nbucket ="), 1);
             assert!(Config::from_toml_str(&text).is_err(), "{inline}");
         }
+    }
+
+    #[test]
+    fn the_admin_channel_is_off_by_default_and_only_ever_a_path() {
+        let decode = |rest: &str| Config::from_toml_str(&format!("config_version = 2\n{rest}"));
+        assert_eq!(decode("").unwrap().admin, None);
+        let on = decode("[admin]\nsocket = \"/run/nerofs/admin.sock\"").unwrap();
+        assert_eq!(
+            on.admin.unwrap().socket,
+            std::path::Path::new("/run/nerofs/admin.sock")
+        );
+        for (table, why) in [
+            ("[admin]", "missing field `socket`"),
+            ("[admin]\nsocket = \"admin.sock\"", "absolute"),
+            ("[admin]\nsocket = \"127.0.0.1:9000\"", "absolute"),
+            ("[admin]\nsocket = \"/run/../etc/x\"", "`..`"),
+            ("[admin]\nsocket = \"/\"", "name a file"),
+            (
+                "[admin]\nsocket = \"/a\"\naddress = \"0.0.0.0\"",
+                "unknown field",
+            ),
+        ] {
+            let e = decode(table).unwrap_err();
+            assert!(e.message().contains(why), "{table}: {e}");
+        }
+        let long = format!("[admin]\nsocket = \"/{}\"", "a".repeat(107));
+        assert!(decode(&long).unwrap_err().message().contains("107"));
+        let old = "config_version = 1\n[admin]\nsocket = \"/a\"";
+        let e = Config::from_toml_str(old).unwrap_err();
+        assert!(e.message().contains("need config_version = 2"), "{e}");
     }
 }

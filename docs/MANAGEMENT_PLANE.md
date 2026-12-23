@@ -6,6 +6,9 @@
 > (RBAC roles, audit), `ROADMAP.md` (Phase 4 management, Phase 6 CSI/Operator), `BACKLOG.md` I-24.
 > Details that need measurement or an ADR are marked `UNVERIFIED` or listed in section 8.
 
+> **First part (ADR-0020, stage 3A.2):** a local socket for root with the command `nerofs`, before the API of this document. There the path is `/v1/`,
+> the command is built with the server, and destructive actions ask for the name of the thing instead of `--yes`. See `plan/phase-3/WP-3A.2.md`.
+
 ## 1. Scope and principles
 
 The management plane is everything an administrator or automation does to configure and observe NeroFS:

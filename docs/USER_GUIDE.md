@@ -17,13 +17,13 @@ explains mounting, everyday use, security and troubleshooting for both.
 >   Binding beyond a lab network needs the owner's approval (MB-Q4); do not do it on your own.
 > - **What works:** NFSv3 over TCP, all 22 procedures except `MKNOD`; MOUNT v3; an optional minimal
 >   rpcbind; network zones with a deny-by-default gate; root squash; writes that are durable
->   once acknowledged (see section 10); a clean shutdown on SIGTERM.
+>   once acknowledged (see section 10); quotas and a status command for the owner; a clean shutdown on SIGTERM.
 > - **Experimental:** object mode, encryption, S3 copies and garbage collection (section 13), and names
 >   that are not case-sensitive (`profile`). Off unless you configure them.
 > - **What does not:** file locking (no NLM/NSM, so clients mount with `nolock`), NFSv4, SMB, WebDAV,
 >   SFTP, serving files over the S3 protocol, snapshots, a management UI. Section 10 has the
 >   full list.
-> - **In the code, but not reachable from the server yet:** ACLs, extended attributes and quotas. No
+> - **In the code, but not reachable from the server yet:** ACLs and extended attributes. No
 >   configuration key turns them on.
 
 ## Contents
@@ -459,8 +459,8 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
 - **Write durability.** `UNSTABLE` writes are acknowledged before they reach the disk; `COMMIT`,
   `fsync` and synchronous writes make them durable. After a server restart clients resend writes
   they had not committed.
-- **No setting for quotas or snapshots.** The file system layer can count and limit the space of a dataset,
-  a user or a group, and take snapshots, but no configuration key turns that on yet. ACLs and extended
+- **No snapshots yet.** The file system layer can take them, but only in object mode, which no configuration key
+  turns on. Quotas work: see [the command `nerofs`](OPERATIONS.md#57-the-command-nerofs). ACLs and extended
   attributes are not reachable over NFSv3.
 - **For developers who take snapshots through the library:** while a snapshot exists and the metadata disk
   is nearly full, any change can fail with "no space left on device", even deleting a file, because the

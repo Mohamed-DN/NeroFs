@@ -391,6 +391,19 @@ impl DataStore for CrashData {
         self.inner.space()
     }
 
+    fn exposed_block(&self) -> Option<u64> {
+        self.inner.exposed_block()
+    }
+
+    fn has_data(&self, id: InodeId, off: u64, len: u64) -> Result<bool> {
+        self.inner.has_data(id, off, len)
+    }
+
+    fn settle_end(&self, id: InodeId, size: u64) -> Result<()> {
+        self.cd.tick(Io::Data)?;
+        self.inner.settle_end(id, size)
+    }
+
     fn sync_dirty(&self) -> Result<()> {
         self.cd.tick(Io::Data)?;
         let name = std::thread::current()
@@ -445,9 +458,11 @@ impl Stack {
 
     pub(crate) fn new() -> Self {
         let cd = Arc::new(Countdown::default());
+        let data = SimData::new();
+        data.expose_old_blocks().unwrap();
         Self {
             dir: SimDir::new(),
-            data: SimData::new(),
+            data,
             engine: Arc::new(CrashEngine::new(MemEngine::new(), Arc::clone(&cd))),
             cd,
             clock: clock(),

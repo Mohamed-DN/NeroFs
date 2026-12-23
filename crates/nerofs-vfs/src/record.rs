@@ -195,6 +195,11 @@ pub const MAX_REMOTE_GC_REMOVED: usize = 4096;
 
 /// Largest data length of one `read` or `write` call (8 MiB).
 pub const MAX_IO: usize = 8 * 1024 * 1024;
+/// Largest data of a WRITE record: a write of [`MAX_IO`] bytes and what pads it to whole blocks of the
+/// host at both ends (see `data_native`).
+pub const MAX_WRITE_DATA: usize = MAX_IO + 2 * MAX_BLOCK;
+/// Largest host block a write is padded to.
+pub const MAX_BLOCK: usize = 64 * 1024;
 /// Largest file size and largest `offset + len` of a write: 2^63 - 1.
 pub const MAX_FILE_SIZE: u64 = u64::MAX >> 1;
 /// Largest link count of a file (R-MB3-6).
@@ -343,7 +348,7 @@ pub struct Write {
     pub offset: u64,
     /// Inode record after the write (a regular file whose size covers the written range).
     pub inode: InodeRecord,
-    /// The bytes (at most [`MAX_IO`]; `offset + len` at most [`MAX_FILE_SIZE`]).
+    /// The bytes (at most [`MAX_WRITE_DATA`]; `offset + len` at most [`MAX_FILE_SIZE`]).
     pub data: Vec<u8>,
 }
 
@@ -1792,7 +1797,7 @@ fn decode_write_outer(
     lsn: Lsn,
     crypto: Option<&DatasetCrypto>,
 ) -> Result<Write> {
-    const MAX_WRITE_ENVELOPE: usize = MAX_IO + 256;
+    const MAX_WRITE_ENVELOPE: usize = MAX_WRITE_DATA + 256;
     let mut outer = Reader { buf };
     let (id, offset, inode, address, env_bytes) = if let Some(c) = crypto {
         let sealed_meta = read_bytes_u32(&mut outer, 64 * 1024, "WRITE metadata blob too large")?;
@@ -1870,8 +1875,8 @@ fn decode_write_outer(
         o
     };
     check(
-        opened.plaintext.len() <= MAX_IO,
-        "WRITE data exceeds MAX_IO",
+        opened.plaintext.len() <= MAX_WRITE_DATA,
+        "WRITE data exceeds MAX_WRITE_DATA",
     )?;
     Ok(Write {
         id,
@@ -2160,7 +2165,10 @@ fn validate(record: &Record) -> Result<()> {
         Record::Rename(e) => validate_rename(e),
         Record::Setattr(e) => validate_setattr(e),
         Record::Write(e) => {
-            check(e.data.len() <= MAX_IO, "WRITE data exceeds MAX_IO")?;
+            check(
+                e.data.len() <= MAX_WRITE_DATA,
+                "WRITE data exceeds MAX_WRITE_DATA",
+            )?;
             check_image(&e.inode)?;
             check(
                 e.inode.file_type == FileType::Regular,

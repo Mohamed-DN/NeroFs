@@ -281,8 +281,11 @@ fn sigkill_while_the_engine_is_created_leaves_a_directory_that_opens() {
         child.wait().unwrap();
         (dir, done, took)
     };
-    // Spread the kills over the time that a whole creation takes here.
-    let whole = (0..5).map(|i| run(i, None).2).max().unwrap();
+    // Spread the kills over the time that a whole creation takes here. The median, because after one
+    // slow sync in the longest run nearly every kill would come too late.
+    let mut times: Vec<Duration> = (0..5).map(|i| run(i, None).2).collect();
+    times.sort_unstable();
+    let whole = times[times.len() / 2];
     let (mut cut, mut half_made) = (0, 0);
     for i in 0..kills {
         let wait = whole.mul_f64(i as f64 / kills as f64);

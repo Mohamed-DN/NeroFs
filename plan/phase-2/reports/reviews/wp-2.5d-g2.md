@@ -288,3 +288,12 @@ At `329e615` one more is alive, with the same answer in the end: a restore that 
 
 Checks by the author, in a cloud container and not on the lab VM, at `329e615`: `cargo test --workspace` 1294 passed, 0 failed,
 3 ignored; the three crash matrices with 1000 seeds in a release build passed.
+
+### Lab run and merge of steps 8 and 9
+
+Merged as `42fcfc5`. On the lab VM, on exactly that tree: `cargo test --workspace` 1316 passed, 0 failed, 3 ignored; release
+`nerofs-vfs` 493 passed; the crash matrices with 1000 seeds, 3 passed.
+
+By the author, in a cloud container: `cargo fuzz run` for 600 s each, without a crash: `erase_record` 94,978,279 runs,
+`key_store_record` 125,810,788, `vfs_record_v2_decode` 7,280,694. A roll of the key store with 4 096 domains took at most 26 ms in
+five runs with the sealed key file. The same two checks on the lab VM (T-F1, T-B7) are still owed.
