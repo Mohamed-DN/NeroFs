@@ -50,7 +50,7 @@ pub struct HolderAnswer {
 }
 
 /// A roll that took effect.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct KeyRoll {
     /// Wrapping epoch that was current before.
     pub old_epoch: WekEpoch,
@@ -58,7 +58,10 @@ pub struct KeyRoll {
     pub new_epoch: WekEpoch,
     /// What the holder said about the old ones. It proves nothing by itself: only
     /// [`DomainKeyStore::status`] tells whether a key is destroyed.
-    pub answer: HolderAnswer,
+    ///
+    /// An error as of [`DomainKeyStore::retry_destroy`], which has to be called again then. The roll
+    /// itself stands.
+    pub answer: Result<HolderAnswer>,
 }
 
 /// The keys of one encrypted dataset, with the holder of its wrapping keys.
@@ -142,6 +145,13 @@ pub trait DomainKeyStore: Send {
     /// again.
     fn interrupted_epochs(&self) -> Vec<WekEpoch>;
 
+    /// Whether so many rolls were interrupted that another one is refused until [`Self::confirm_live`].
+    fn refuses_rolls(&self) -> bool;
+
+    /// Whether older wrapping epochs are left and the holder has not answered for them: it was not
+    /// asked since this value exists, or its last answer was an error.
+    fn destruction_pending(&self) -> bool;
+
     /// Whether an earlier failure makes the store refuse changes until [`Self::reopen`].
     fn needs_reopen(&self) -> bool;
 
@@ -152,11 +162,25 @@ pub trait DomainKeyStore: Send {
     /// [`crate::ErrorKind::Corrupt`] if the store was replaced meanwhile. Holder and I/O errors; the store then still refuses changes.
     fn reopen(&mut self) -> Result<()>;
 
+    /// Saves a copy of the store elsewhere, unless [`Self::copy_saved`], or no place for copies is known.
+    ///
+    /// [`Self::roll`], [`Self::retry_destroy`] and [`Self::confirm_live`] do this by themselves before
+    /// they make older copies useless.
+    ///
+    /// # Errors
+    ///
+    /// Errors while saving.
+    fn save_copy(&mut self) -> Result<()>;
+
+    /// Whether this value has saved a copy with the current wrapping epoch and every domain.
+    fn copy_saved(&self) -> bool;
+
     /// Asks the holder again for the confirmations that are missing.
     ///
     /// # Errors
     ///
-    /// Holder errors, after the confirmations that did arrive were recorded.
+    /// Errors while saving a copy (see [`Self::save_copy`]), before anything is destroyed. Holder
+    /// errors, after the confirmations that did arrive were recorded.
     fn retry_destroy(&mut self) -> Result<HolderAnswer>;
 
     /// Destroys the wrapping epochs of interrupted rolls. The caller states that this store is the

@@ -399,7 +399,8 @@ on every later start: `dataset-id` (the dataset's random identity; if it is lost
 the metadata stamp and the start is refused) and `nfs-handle-keys` (up to four lines `<key id 1-255> <64 hex digits>`;
 the first line signs new file handles and every line verifies; to rotate, add a line at the top).
 Both files are created atomically (temporary file, sync, link, directory sync). At every start the file must be a regular file (not a symlink) owned by the user running the server, with no group or other permission bits, in a directory that group and others cannot write, and the key file must parse; otherwise the start is refused with a message naming the rule. The `export` names also give the handles their export id: two export names whose ids collide (a 1 in 4 billion chance per pair) stop the start, rename one.
-Back both files up with the metadata directory: handles signed with a lost key are refused.
+Back up `dataset-id` with the metadata directory. Handles signed with a lost key are refused; `nerofs-backup restore` leaves
+`nfs-handle-keys` out on purpose (`OPERATIONS.md`, section 7), and with it any keys added by rotation.
 
 `data_dir` holds a file `.nerofs-dataset` with the id of the dataset that owns it. A start is refused when
 it names another dataset, when another server process uses the directory, or when a new dataset would be

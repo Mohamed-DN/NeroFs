@@ -29,3 +29,6 @@ Thumbs.db
 # Benchmark harness output (raw results are scrubbed before they are committed)
 /bench-results/
 **/bench-results/
+
+# Python
+__pycache__/

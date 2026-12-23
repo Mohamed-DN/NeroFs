@@ -43,6 +43,7 @@ FORMAT = 1
 MANIFEST = "manifest.json"
 CONFIG_COPY = "nerofs.toml"
 METADATA_FILE = "metadata.redb"
+HANDLE_KEYS = "nfs-handle-keys"
 # Not every Python build exports the constant; the value is the same on every Linux architecture.
 F_OFD_SETLK = getattr(fcntl, "F_OFD_SETLK", 37)
 # metadata last: while it is missing, a restore is visibly unfinished.
@@ -341,9 +342,13 @@ def restore_into(source, datasets, owner):
             staging = target.with_name(f".{target.name}.restoring")
             if staging.exists():
                 raise Failure(f"{staging} is left over from an interrupted restore; remove it first")
-            moves.append((source / f"{d['name']}.{part}.tar", staging, target))
+            # Files created after the backup give their ids to other files after a restore. Without the
+            # old keys the server makes new ones, so a handle that a client still holds is refused
+            # instead of reaching another file.
+            skip = ["--anchored", f"--exclude=./{HANDLE_KEYS}"] if part == "metadata" else []
+            moves.append((source / f"{d['name']}.{part}.tar", staging, target, skip))
     try:
-        for tarball, staging, target in moves:
+        for tarball, staging, target, skip in moves:
             say(f"restoring {target}")
             make_parents(target, owner)
             staging.mkdir(mode=0o700)
@@ -352,7 +357,7 @@ def restore_into(source, datasets, owner):
             # Unpacked as the user the files will belong to, never as root in that user's directory.
             command = [
                 "tar", "--extract", "--preserve-permissions", "--no-same-owner",
-                "--directory", str(staging), "--file=-",
+                *skip, "--directory", str(staging), "--file=-",
             ]
             with open(tarball, "rb") as f:
                 if subprocess.run(command, stdin=f, check=False, **run_as(owner)).returncode != 0:
@@ -360,10 +365,10 @@ def restore_into(source, datasets, owner):
             if subprocess.run(["sync", "--file-system", str(staging)], check=False).returncode != 0:
                 raise Failure(f"cannot write {target} to disk")
     except BaseException:
-        for _, staging, _ in moves:
+        for _, staging, _, _ in moves:
             shutil.rmtree(staging, ignore_errors=True)
         raise
-    for _, staging, target in moves:
+    for _, staging, target, _ in moves:
         staging.rename(target)
         fsync_dir(target.parent)
 
@@ -381,6 +386,7 @@ def restore(args):
             raise Failure(f"{args.source}: no dataset \"{d['name']}\" in this backup")
     restore_into(args.source, datasets, owner)
     say("done; the configuration file was not changed (the backup holds a copy of the old one)")
+    say("clients that had the share mounted must unmount it and mount it again")
 
 
 def drill(args):

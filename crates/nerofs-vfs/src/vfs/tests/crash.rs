@@ -42,11 +42,12 @@ use crate::model::{self, Call, Model, Op, Outcome};
 use crate::vfs::{Vfs, VfsOptions};
 
 /// Which component an I/O call belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Io {
     Journal,
     Engine,
     Data,
+    Keys,
     /// Local pack files of the object data plane (`object_crash`).
     Pack,
     /// Mutating requests to the remote object store (`object_crash`).
@@ -60,6 +61,7 @@ struct CdState {
     fired: bool,
     /// Name of the call that fired.
     fired_at: Option<&'static str>,
+    fired_io: Option<Io>,
     calls: u64,
 }
 
@@ -76,7 +78,7 @@ fn crashed() -> Error {
 }
 
 impl Countdown {
-    fn tick(&self, io: Io) -> Result<()> {
+    pub(super) fn tick(&self, io: Io) -> Result<()> {
         self.tick_as(io, "")
     }
 
@@ -95,6 +97,7 @@ impl Countdown {
             if *n == 0 {
                 s.fired = true;
                 s.fired_at = Some(what);
+                s.fired_io = Some(io);
                 s.left = None;
                 return Err(crashed());
             }
@@ -109,6 +112,7 @@ impl Countdown {
         s.only = only;
         s.fired = false;
         s.fired_at = None;
+        s.fired_io = None;
     }
 
     pub(crate) fn disarm(&self) {
@@ -128,6 +132,11 @@ impl Countdown {
         self.state.lock().unwrap().fired_at
     }
 
+    /// The kind of the call that fired, if one did since `arm`.
+    pub(super) fn fired_io(&self) -> Option<Io> {
+        self.state.lock().unwrap().fired_io
+    }
+
     pub(crate) fn calls(&self) -> u64 {
         self.state.lock().unwrap().calls
     }
@@ -139,6 +148,16 @@ pub(crate) struct CrashDir {
     pub(crate) inner: SimDir,
     pub(crate) cd: Arc<Countdown>,
     pub(crate) disk: Option<(u64, SimData)>,
+}
+
+impl CrashDir {
+    pub(super) fn new(inner: SimDir, cd: Arc<Countdown>) -> Self {
+        Self {
+            inner,
+            cd,
+            disk: None,
+        }
+    }
 }
 
 pub(crate) struct CrashFile {
@@ -237,6 +256,17 @@ pub(crate) struct CrashEngine {
     pub(crate) fail_next_commit: AtomicBool,
     /// One-shot panic inside the next commit (R-1.5-23 injection).
     pub(crate) panic_next_commit: AtomicBool,
+}
+
+impl CrashEngine {
+    pub(super) fn new(inner: MemEngine, cd: Arc<Countdown>) -> Self {
+        Self {
+            inner,
+            cd,
+            fail_next_commit: AtomicBool::new(false),
+            panic_next_commit: AtomicBool::new(false),
+        }
+    }
 }
 
 pub(crate) struct CrashWrite<'a> {

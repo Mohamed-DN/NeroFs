@@ -17,11 +17,19 @@ use nerofs_core::rand::Rng;
 use crate::keyholder::KeyHolder;
 use crate::keystore::{FlatKeyStore, RetiredWekOutcome};
 
+/// Stores a copy of the key store file somewhere else, durably.
+pub type SaveCopy = Box<dyn FnMut(&[u8]) -> Result<()> + Send>;
+
 /// A [`FlatKeyStore`] with the [`KeyHolder`] of its wrapping keys.
 pub struct HeldKeyStore {
     store: FlatKeyStore,
     holder: Arc<dyn KeyHolder>,
     rng: Box<dyn Rng + Send>,
+    save_copy: Option<SaveCopy>,
+    /// The wrapping epoch of the last copy that this value saved.
+    saved: Option<WekEpoch>,
+    /// The holder has not answered since it was last asked, or never was.
+    unanswered: bool,
 }
 
 impl fmt::Debug for HeldKeyStore {
@@ -37,7 +45,29 @@ impl HeldKeyStore {
     /// Joins an open `store` with the `holder` it was opened with.
     #[must_use]
     pub fn new(store: FlatKeyStore, holder: Arc<dyn KeyHolder>, rng: Box<dyn Rng + Send>) -> Self {
-        Self { store, holder, rng }
+        Self {
+            store,
+            holder,
+            rng,
+            save_copy: None,
+            saved: None,
+            unanswered: true,
+        }
+    }
+
+    /// Has `save` store a copy whenever older wrapping epochs are about to be destroyed.
+    ///
+    /// Their destruction makes every older copy useless. Without this, the file of the store is the only
+    /// way to the dataset until somebody copies it. While `save` fails, no epoch is destroyed. A domain
+    /// that is created later is not in the copy, which then does not open the dataset: until the next
+    /// one, [`DomainKeyStore::copy_saved`] is false.
+    ///
+    /// `save` runs while the file system holds its locks for erases: it must not call back into it, or
+    /// it waits for itself, and it must not panic. Its errors are shown to whoever advances the erases.
+    #[must_use]
+    pub fn with_copies(mut self, save: SaveCopy) -> Self {
+        self.save_copy = Some(save);
+        self
     }
 
     /// The key store itself.
@@ -59,10 +89,6 @@ impl HeldKeyStore {
             })
             .collect::<Vec<_>>()
             .join("; ");
-        self.answer_text(detail)
-    }
-
-    fn answer_text(&self, detail: String) -> HolderAnswer {
         HolderAnswer {
             holder_kind: self.holder.capabilities().kind.to_owned(),
             detail,
@@ -92,6 +118,8 @@ impl DomainKeyStore for HeldKeyStore {
     }
 
     fn create_domain(&mut self, domain: DomainId) -> Result<KeyEpoch> {
+        // The dataset does not open with a copy that lacks one of its domains.
+        self.saved = None;
         self.store
             .create_domain(domain, &*self.holder, &mut *self.rng)
     }
@@ -119,20 +147,26 @@ impl DomainKeyStore for HeldKeyStore {
     }
 
     fn roll(&mut self) -> Result<KeyRoll> {
-        let done = self.store.roll_wek(&*self.holder, &mut *self.rng)?;
-        let answer = match &done.destruction {
-            Ok(outcomes) => self.answer(outcomes),
-            Err(e) => self.answer_text(format!("the old epochs are not all destroyed yet: {e}")),
-        };
+        self.unanswered = true;
+        let (old_epoch, new_epoch) = self.store.replace_wek(&*self.holder, &mut *self.rng)?;
+        let answer = self.retry_destroy();
         Ok(KeyRoll {
-            old_epoch: done.old_epoch,
-            new_epoch: done.new_epoch,
+            old_epoch,
+            new_epoch,
             answer,
         })
     }
 
     fn interrupted_epochs(&self) -> Vec<WekEpoch> {
         self.store.interrupted_epochs().iter().copied().collect()
+    }
+
+    fn refuses_rolls(&self) -> bool {
+        self.store.refuses_rolls(&*self.holder)
+    }
+
+    fn destruction_pending(&self) -> bool {
+        self.unanswered && self.store.has_outstanding_epoch()
     }
 
     fn needs_reopen(&self) -> bool {
@@ -143,13 +177,36 @@ impl DomainKeyStore for HeldKeyStore {
         self.store.reopen(&*self.holder)
     }
 
+    fn save_copy(&mut self) -> Result<()> {
+        let epoch = self.store.current_epoch();
+        if let Some(save) = &mut self.save_copy
+            && self.saved != Some(epoch)
+        {
+            save(&self.store.encode_snapshot()?)?;
+            self.saved = Some(epoch);
+        }
+        Ok(())
+    }
+
+    fn copy_saved(&self) -> bool {
+        self.saved == Some(self.store.current_epoch())
+    }
+
     fn retry_destroy(&mut self) -> Result<HolderAnswer> {
+        self.unanswered = true;
+        if self.store.has_outstanding_epoch() {
+            self.save_copy()?;
+        }
         let outcomes = self.store.destroy_retired_weks(&*self.holder)?;
+        self.unanswered = false;
         Ok(self.answer(&outcomes))
     }
 
     fn confirm_live(&mut self) -> Result<HolderAnswer> {
+        self.unanswered = true;
+        self.save_copy()?;
         let outcomes = self.store.destroy_interrupted_weks(&*self.holder)?;
+        self.unanswered = false;
         Ok(self.answer(&outcomes))
     }
 }
@@ -213,8 +270,9 @@ mod tests {
             (roll.old_epoch, roll.new_epoch),
             (first, keys.current_epoch())
         );
-        assert!(!roll.answer.holder_kind.is_empty());
-        assert!(roll.answer.detail.contains(": destroyed: "));
+        let answer = roll.answer.unwrap();
+        assert!(!answer.holder_kind.is_empty());
+        assert!(answer.detail.contains(": destroyed: "));
         assert_eq!(keys.status(DOM_A), DomainKeyStatus::Destroyed);
         assert_eq!(
             keys.domain_key(DOM_A).unwrap_err().kind(),
@@ -295,6 +353,115 @@ mod tests {
         assert!(keys.interrupted_epochs().is_empty());
     }
 
+    /// A failed destruction stays pending until the holder has answered, whoever asked.
+    #[test]
+    fn a_failed_destruction_is_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let holder = Arc::new(DiesOnce(MemoryKeyHolder::new(), 0.into()));
+        let mut keys = held(private_dir(tmp.path(), "keys"), Arc::clone(&holder) as _);
+        let die = |times| holder.1.store(times, std::sync::atomic::Ordering::SeqCst);
+        keys.create_domain(DOM_A).unwrap();
+        keys.roll().unwrap();
+        assert!(!keys.destruction_pending());
+        // One failure for the wrap, one for the cleanup: the epoch stays and needs a decision.
+        die(2);
+        assert!(keys.roll().is_err());
+        keys.roll().unwrap();
+        for ask in [
+            |keys: &mut dyn DomainKeyStore| keys.confirm_live(),
+            |keys: &mut dyn DomainKeyStore| keys.retry_destroy(),
+        ] {
+            die(1);
+            assert!(ask(&mut *keys).is_err());
+            assert!(keys.destruction_pending());
+        }
+        keys.retry_destroy().unwrap();
+        assert!(!keys.destruction_pending());
+    }
+
+    /// Between the new epoch and the end of the old one, a copy goes out. As long as that fails, the
+    /// older copies stay usable.
+    #[test]
+    fn no_epoch_is_destroyed_before_a_copy_is_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let holder = Arc::new(MemoryKeyHolder::new());
+        let mut rng = SeededRng::new(1);
+        let dir = private_dir(tmp.path(), "keys");
+        let store = FlatKeyStore::init(DS, &*holder, &dir, &mut rng).unwrap();
+        let first = store.current_epoch();
+        let copies = Arc::new(std::sync::Mutex::new((true, Vec::new())));
+        let (out, there) = (Arc::clone(&copies), Arc::clone(&holder));
+        let save = move |copy: &[u8]| {
+            let (broken, saved) = &mut *out.lock().unwrap();
+            if *broken {
+                return Err(nerofs_core::Error::new(
+                    ErrorKind::NoSpace,
+                    "backup is full",
+                ));
+            }
+            let in_time = !saved.is_empty() || there.wek_exists(DS, first).unwrap();
+            assert!(in_time, "too late for a copy");
+            saved.push(copy.to_vec());
+            Ok(())
+        };
+        let keys = HeldKeyStore::new(store, Arc::clone(&holder) as _, Box::new(rng));
+        let mut keys = keys.with_copies(Box::new(save));
+        assert!(!keys.copy_saved());
+        keys.create_domain(DOM_A).unwrap();
+        keys.create_domain(DOM_B).unwrap();
+        keys.delete_domain_keys(&[DOM_A], Lsn::new(9), 77).unwrap();
+        // Nothing to destroy, nothing to save.
+        keys.retry_destroy().unwrap();
+
+        let roll = keys.roll().unwrap();
+        assert_eq!(roll.answer.unwrap_err().kind(), ErrorKind::NoSpace);
+        assert!(holder.wek_exists(DS, first).unwrap());
+        assert_eq!(keys.status(DOM_A), DomainKeyStatus::KeysDeleted);
+        assert!(keys.retry_destroy().is_err());
+        assert!(keys.confirm_live().is_err());
+        assert!(holder.wek_exists(DS, first).unwrap());
+
+        copies.lock().unwrap().0 = false;
+        keys.retry_destroy().unwrap();
+        assert_eq!(keys.status(DOM_A), DomainKeyStatus::Destroyed);
+        assert!(!holder.wek_exists(DS, first).unwrap());
+        keys.confirm_live().unwrap();
+        keys.save_copy().unwrap();
+        assert!(keys.copy_saved());
+        let saved = copies.lock().unwrap().1.clone();
+        assert_eq!(saved.len(), 1, "one copy for each epoch");
+        // Nor does one that lacks a domain.
+        assert!(keys.copy_saved());
+        keys.create_domain(DomainId::from_bytes([0x77; 16]))
+            .unwrap();
+        assert!(!keys.copy_saved());
+        keys.save_copy().unwrap();
+        assert!(keys.copy_saved());
+        // A copy from before the next roll does not count after it.
+        copies.lock().unwrap().0 = true;
+        assert!(!keys.destruction_pending());
+        assert!(keys.roll().unwrap().answer.is_err());
+        assert!(keys.destruction_pending());
+        assert!(!keys.copy_saved());
+
+        // The copy is a complete store.
+        let survivor = keys.domain_key(DOM_B).unwrap();
+        drop(keys);
+        let restored = private_dir(tmp.path(), "restored");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.metadata().unwrap().len() > 0 {
+                let to = restored.join(entry.file_name());
+                std::fs::copy(entry.path(), &to).unwrap();
+                std::fs::write(&to, &saved[0]).unwrap();
+            }
+        }
+        let copy = FlatKeyStore::open(DS, restored, &*holder).unwrap();
+        let key = copy.unwrap_domain_key(DOM_B, &*holder).unwrap();
+        assert_eq!(key.secret().as_bytes(), survivor.secret().as_bytes());
+        assert_eq!(copy.domain_key_status(DOM_A), DomainKeyStatus::KeysDeleted);
+    }
+
     #[test]
     fn a_holder_that_cannot_confirm_says_so() {
         let tmp = tempfile::tempdir().unwrap();
@@ -308,8 +475,10 @@ mod tests {
         keys.create_domain(DOM_A).unwrap();
         keys.delete_domain_keys(&[DOM_A], Lsn::new(9), 77).unwrap();
         let roll = keys.roll().unwrap();
-        assert!(roll.answer.detail.contains("not confirmed"));
+        assert!(roll.answer.unwrap().detail.contains("not confirmed"));
         assert_eq!(keys.status(DOM_A), DomainKeyStatus::KeysDeleted);
+        // It answered, although the epoch counts as outstanding for ever.
+        assert!(!keys.destruction_pending());
         keys.retry_destroy().unwrap();
         keys.confirm_live().unwrap();
         assert_eq!(keys.status(DOM_A), DomainKeyStatus::KeysDeleted);

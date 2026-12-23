@@ -426,8 +426,9 @@ sudo mount -t nfs -o vers=3,resvport nas.example:/proj /Volumes/nerofs
 - **The handle key file.** `<metadata_dir>/nfs-handle-keys` holds the key that signs file handles,
   so a client cannot invent a handle for a file it has not been given. It is created with mode
   600, must stay mode 600 and owned by the server user, and must not be a symlink; otherwise the
-  server refuses to start. Never copy or share it. **Back it up with the metadata directory:**
-  if it is lost, existing handles stop working and clients see stale handles until they remount.
+  server refuses to start. Never share it. If it is lost, the server makes a new one, existing
+  handles are refused and clients must remount. After going back to a backup that is intended: `nerofs-backup restore` leaves
+  the file out, because an old handle could reach a different file (`OPERATIONS.md`, section 7).
   To rotate, add a new line `<id 1-255> <64 hex digits>` at the top and keep the old lines until
   clients remount.
 - **Keep the server off untrusted networks.** Do not bind `0.0.0.0` on a machine with a public

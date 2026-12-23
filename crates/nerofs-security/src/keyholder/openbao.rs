@@ -1024,6 +1024,14 @@ impl KeyHolder for OpenBaoTransitKeyHolder {
             })
             .map_err(|e| Error::new(ErrorKind::Io, format!("serialize encrypt req: {e}")))?,
         );
+        // OpenBao creates a missing key when the token may, and what a lost key had wrapped would be lost
+        // without a word.
+        if !self.key_exists(&name)? {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("OpenBao WEK {name} not found"),
+            ));
+        }
         let resp = self.call("POST", &format!("/v1/{mount}/encrypt/{name}"), Some(&body))?;
         if resp.status == 404 {
             return Err(Error::new(
@@ -1831,6 +1839,9 @@ mod tests {
                 .kind(),
             ErrorKind::NotFound
         );
+        let wrap = holder.wrap(ds, ep, b"aad-x", b"secret-kd-32", &mut rng);
+        assert_eq!(wrap.unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(keys.lock().unwrap().archive.is_empty());
         drop(holder);
         drop(handle);
     }
@@ -1868,8 +1879,10 @@ mod tests {
             };
         }
         if let Some(name) = path.strip_prefix("/v1/transit/encrypt/") {
+            // Like OpenBao for a token that may create keys.
             if !map.policy.contains_key(name) {
-                return (400, String::new());
+                map.policy.insert(name.to_owned(), false);
+                map.archive.insert(name.to_owned());
             }
             let v: serde_json::Value = serde_json::from_str(body).unwrap();
             let pt = v["plaintext"].as_str().unwrap();
