@@ -92,7 +92,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -708,6 +708,107 @@ fn real_stack_agrees_with_the_model_and_recovers() {
     drop(v);
     let v = open_real(&layout, dyn_clock, ApplierMode::Manual);
     assert_eq!(vfs_state(&v).unwrap(), model_state(&m));
+}
+
+/// Metadata reads share a transaction between commits. While the applier commits and prunes the
+/// overlay all the time, nobody may see a state older than a change that was already confirmed to
+/// anyone, and the pages of old states must be used again. `NEROFS_VFS_READ_ROUNDS` sets the length.
+#[test]
+fn no_reader_sees_a_state_older_than_a_confirmed_change() {
+    /// A writer that ends, also by a failed check, lets the readers end.
+    struct Running<'a>(&'a AtomicU64);
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    const WRITERS: usize = 4;
+    let rounds = env_count("NEROFS_VFS_READ_ROUNDS", 1000);
+    let tmp = match std::env::var_os("NEROFS_VFS_KILL_DIR") {
+        Some(b) => tempfile::tempdir_in(b).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let layout = Layout::under(tmp.path());
+    prepare(&layout);
+    let options = VfsOptions {
+        checkpoint_interval: Duration::from_millis(5),
+        ..real_options(ApplierMode::Thread)
+    };
+    let (v, _engine) = open_with(&layout, Arc::new(SystemClock::new()), options);
+    let su = Principal::root();
+    let file_len = || {
+        std::fs::metadata(layout.meta.join(redb_engine::FILE_NAME))
+            .unwrap()
+            .len()
+    };
+    let dirs: Vec<InodeId> = (0..WRITERS)
+        .map(|w| {
+            let name = format!("d{w}");
+            v.mkdir(&su, InodeId::ROOT, name.as_bytes(), 0o755)
+                .unwrap()
+                .ino
+        })
+        .collect();
+    let grown: Vec<(InodeId, AtomicU64)> = dirs
+        .iter()
+        .map(|&d| {
+            let ino = v.create(&su, d, b"grows", 0o644).unwrap().ino;
+            (ino, AtomicU64::new(0))
+        })
+        .collect();
+    let running = AtomicU64::new(WRITERS as u64);
+    let reads = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for (&dir, (grows, size)) in dirs.iter().zip(&grown) {
+            let (v, su, running) = (&v, &su, &running);
+            s.spawn(move || {
+                let _running = Running(running);
+                let missing = |name: &[u8]| {
+                    let e = v.lookup(su, dir, name).unwrap_err();
+                    assert_eq!(e.kind(), nerofs_core::ErrorKind::NotFound);
+                };
+                for n in 1..=rounds {
+                    let ino = v.create(su, dir, b"a", 0o644).unwrap().ino;
+                    assert_eq!(v.lookup(su, dir, b"a").unwrap().ino, ino, "round {n}");
+                    v.write(su, *grows, n - 1, b"x", Durability::Volatile)
+                        .unwrap();
+                    size.store(n, Ordering::SeqCst);
+                    v.rename(su, dir, b"a", dir, b"b").unwrap();
+                    missing(b"a");
+                    assert_eq!(v.lookup(su, dir, b"b").unwrap().ino, ino, "round {n}");
+                    v.unlink(su, dir, b"b").unwrap();
+                    missing(b"b");
+                }
+            });
+        }
+        for r in 0..3 {
+            let (v, grown, running, reads) = (&v, &grown, &running, &reads);
+            s.spawn(move || {
+                let mut last = [0; WRITERS];
+                let mut turn = r;
+                while running.load(Ordering::SeqCst) > 0 {
+                    turn = (turn + 1) % WRITERS;
+                    let (ino, size) = &grown[turn];
+                    let confirmed = size.load(Ordering::SeqCst).max(last[turn]);
+                    let seen = v.getattr(*ino).unwrap().size;
+                    assert!(seen >= confirmed, "{seen} bytes after {confirmed}");
+                    last[turn] = seen;
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let counters = v.stats();
+    println!(
+        "{} reads beside {} checkpoints, metadata file {} KiB",
+        reads.into_inner(),
+        counters.checkpoints,
+        file_len() / 1024
+    );
+    assert!(counters.checkpoints > 5, "too few commits to test anything");
+    // The live rows need a few pages; without reuse every checkpoint would add some.
+    assert!(file_len() < 16 << 20, "the metadata file grew");
+    v.close().unwrap();
 }
 
 /// A dataset that counts usage lost its metadata. A complete journal builds it again, counters
