@@ -207,8 +207,13 @@ What remains:
   `sudo nft list table inet nerosmb` shows them; `sudo nerofs-smb-bridge start` loads them again.
 
 Files are stored unencrypted on the server's disk, as everywhere in NeroFS today. Whoever
-has a phone that remembers the password has the share, so keep the phone locked. Samba is updated by your
-distribution, but the bridge uses a new version only after `sudo systemctl restart nerosmb`.
+has a phone that remembers the password has the share, so keep the phone locked.
+
+**Keep Samba up to date.** Your distribution updates it, but the bridge uses a new version only after
+`sudo systemctl restart nerosmb`; `sudo nerofs-smb-bridge status` says when that is still to do. Have at least
+`2:4.22.11+dfsg-0+deb13u3` on Debian 13 or `2:4.19.5+dfsg-4ubuntu9.12` on Ubuntu 24.04 (`dpkg -l samba`): they fix,
+among others, CVE-2026-120972, with which somebody inside your network could act as another user. The settings of the
+bridge make that harder, but do not prevent it.
 
 Names and passwords live in `/etc/nerosmb/private` and are **not** part of `nerofs-backup`. After a
 restore on a new machine, install the bridge and add the users again. The files, with their tags, are in

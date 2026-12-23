@@ -223,6 +223,15 @@ deleted_files_expire() {
     [[ -z "$(client "$user" list "$name-deleted")" && "$(find "$streams" -type f | wc -l)" == "$before" ]] || return 1
     systemctl start nerosmb-deleted.service && systemctl --quiet is-active nerosmb-deleted.timer
 }
+old_samba_is_noticed() { # as after an update of the distribution
+    local status
+    status="$("$bridge" status)"
+    [[ "$status" != *"NOT IN USE"* ]] || return 1
+    cp -p /usr/sbin/smbd /usr/sbin/smbd.new && mv /usr/sbin/smbd.new /usr/sbin/smbd
+    status="$("$bridge" status)"
+    [[ "$status" == *"NOT IN USE"* ]] || return 1
+    "$bridge" start && status="$("$bridge" status)" && [[ "$status" != *"NOT IN USE"* ]]
+}
 deleted_files_setting() {
     local user name was
     user="$(sed -n 1p "$users")" name="$(sed -n 1p "$users" | cut -d: -f1)" was="$(cat /etc/nerosmb/keep-deleted)"
@@ -325,6 +334,7 @@ check 'deleted files go when they are old, and the oldest first when the disk is
 check 'keeping deleted files can be changed and switched off' deleted_files_setting
 check 'nobody inherits the deleted files of a removed user' deleted_files_of_a_removed_user
 check 'damaged folders of deleted files stop neither the bridge nor the expiry' damaged_bin
+check 'status tells that an updated Samba is not in use yet' old_samba_is_noticed
 check 'one address cannot take every session' crowd
 sleep 2
 check 'both users still get in' login "$(sed -n 1p "$users")"

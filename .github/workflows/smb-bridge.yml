@@ -95,7 +95,7 @@ jobs:
           sudo chown -R "$USER" vm && cp "$RUNNER_TEMP/key" vm/key
           sudo chmod 666 /dev/kvm
           packaging/smb-bridge/test/run-vm.sh vm kvm
-          vm/ssh 'cat /etc/debian_version; smbd --version; uname -r; cat /sys/module/apparmor/parameters/enabled; systemctl --failed --no-pager'
+          vm/ssh 'cat /etc/debian_version; dpkg-query -W samba; uname -r; cat /sys/module/apparmor/parameters/enabled; systemctl --failed --no-pager'
           vm/ssh 'python3 -m venv /root/venv && /root/venv/bin/pip install --quiet smbprotocol==1.17.0'
       - name: behaviour tests
         run: |
