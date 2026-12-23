@@ -523,8 +523,8 @@ struct ApplierState {
     last_checkpoint: MonoInstant,
     /// The snapshots stored in the engine (`WP-2.5c`).
     snapshots: SnapshotSet,
-    /// Cleanup of a deleted snapshot was committed lazily and may still be lost.
-    cleanup_uncommitted: bool,
+    /// Steps of a cleanup were committed that an engine which falls back to its older commit would lose.
+    cleanup_unprotected: bool,
     /// With these snapshots every row that is left to clean up is too large for the room there is.
     cleanup_waits: Option<SnapshotSet>,
 }

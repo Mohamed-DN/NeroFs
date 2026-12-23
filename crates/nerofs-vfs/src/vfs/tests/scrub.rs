@@ -2086,6 +2086,96 @@ fn a_manifest_lost_while_running_is_found_by_the_pass() {
     env.check_files(&v, "after the pass");
 }
 
+/// The manifests that snapshots preserved may use up a whole step; the files after them are still
+/// looked at.
+#[test]
+fn a_lost_manifest_is_found_behind_those_of_a_snapshot() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let (victim, _) = env.add(&v, "victim", 9000);
+    let (kept, _) = env.add(&v, "kept", 9000);
+    env.keep_only_in_snapshot(&v, "kept", kept);
+    env.files.remove(&victim);
+    v.inner.data.load_manifests(Vec::new()).unwrap();
+    env.edit_rows(PREFIX_MANIFEST, |k, row| {
+        (k != manifest_key(victim, 0)).then_some(row)
+    });
+    env.clock.advance(Duration::from_secs(60));
+    let clock = Arc::clone(&env.clock);
+    let mut policy = ScrubPolicy::new(Arc::new(move |d| {
+        clock.advance(d);
+        true
+    }));
+    policy.step.max_bytes = 1;
+    let report = v.scrub_pass(ScrubTarget::Manifests, &policy).unwrap();
+    assert_eq!(report.outcome, ScrubOutcome::Damaged);
+    assert_eq!(found(&v)[0].0, FindingItem::Manifest(victim));
+}
+
+/// What an erase has sealed is no damage of a snapshot, also after its chunks are gone.
+#[test]
+fn erased_files_are_no_damage_of_a_snapshot() {
+    let mut env = Env::new(true, true);
+    env.keys = Some(SimKeys::new(0x33));
+    let v = env.open().unwrap();
+    let dir = mkdir(&v, ROOT, b"secret");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    put_file(&v, dir, b"f", &[7; 9000]);
+    flush(&v);
+    let secret = env.packs.list_packs().unwrap();
+    let snap = v.create_snapshot("s").unwrap().snapshot_id;
+    let options = EraseOptions {
+        delay: Duration::ZERO,
+    };
+    v.request_erase(&admin(), domain, options).unwrap();
+    assert_eq!(v.advance_erases().unwrap().moved.len(), 1);
+    flush(&v);
+    for p in secret {
+        let len = usize::try_from(env.packs.pack_len(p).unwrap()).unwrap();
+        env.damage(p, FIRST_CHUNK);
+        env.damage(p, len - PACK_FOOTER_LEN);
+    }
+    v.drain_remote().unwrap();
+    env.scrub(&v, ScrubTarget::LocalPacks);
+    assert_eq!(repair(&v).unrepairable, 0);
+    for deep in [false, true] {
+        let report = v.verify_snapshot(snap, deep).unwrap();
+        assert!(report.damaged_files.is_empty(), "deep={deep}: {report:?}");
+    }
+}
+
+/// A damaged catalog row of a pack that nothing needs, whose object is lost too, goes away.
+#[test]
+fn a_damaged_catalog_row_of_a_dead_pack_is_dropped() {
+    let mut env = Env::new(false, true);
+    let v = env.open().unwrap();
+    let (dead, pack) = env.add(&v, "dead", 9000);
+    env.add(&v, "other", 9000);
+    v.drain_remote().unwrap();
+    v.unlink(&root(), ROOT, b"dead").unwrap();
+    flush(&v);
+    env.files.remove(&dead);
+    let key = nerofs_metadata::schema::remote_pack_key(pack);
+    env.edit_rows(PREFIX_REMOTE_PACK, |k, mut row| {
+        if k == key {
+            row.truncate(row.len() - 3);
+        }
+        Some(row)
+    });
+    let sim = env.remote.clone().unwrap();
+    sim.delete_raw(&remote_object_key(DATASET, pack)).unwrap();
+    env.scrub(&v, ScrubTarget::Manifests);
+    assert_eq!(repair(&v).repaired, 1);
+    let left = rows(&env.engine, PREFIX_REMOTE_PACK);
+    assert!(left.iter().all(|(k, _)| *k != key));
+    v.run_gc(&eager()).unwrap();
+    assert_eq!(
+        env.scrub(&v, ScrubTarget::Manifests).outcome,
+        ScrubOutcome::Clean
+    );
+    env.check_files(&v, "dead pack");
+}
+
 /// Repair and drain make no new copy of what an erase has sealed, on either tier.
 #[test]
 fn erased_data_is_not_copied_again() {

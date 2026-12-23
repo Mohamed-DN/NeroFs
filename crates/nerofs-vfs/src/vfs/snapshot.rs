@@ -191,17 +191,17 @@ where
         let left = w.snapshots().clone();
         w.set_applied_lsn(st.applied)?;
         w.commit(mode)?;
-        Ok(Some((left, mode == Commit::Lazy)))
+        Ok(Some(left))
     };
     for id in deleted {
         let done = step(id).inspect_err(|e| inner.fail(FailureCause::Engine, e))?;
-        if let Some((left, lazy)) = done {
+        if let Some(left) = done {
             let more = left
                 .epochs()
                 .iter()
                 .any(|e| e.state == SnapshotState::Deleting);
             inner.set_snapshots(st, left)?;
-            st.cleanup_uncommitted = lazy;
+            st.cleanup_unprotected = true;
             return Ok(more);
         }
     }
@@ -586,11 +586,19 @@ where
         };
         let chunks = ChunkIndex::new(data)?;
         let mut damaged_files = Vec::new();
+        let is_sealed = |ino| match (crypto, get_inode_row(&view, ino, crypto)?) {
+            (Some(c), Some(inode)) => c.is_domain_sealed(inode.domain_id),
+            _ => Ok(false),
+        };
         for_each_manifest(&view, |ino, manifest| {
             let reads_back = || -> Result<bool> {
                 let inode = get_inode_row(&view, ino, crypto)?;
                 self.file_reads_back(ino, manifest, inode.map(|i| i.domain_id))
             };
+            if is_sealed(ino)? {
+                // Repair and GC drop chunks that nobody can read any more.
+                return Ok(());
+            }
             if !chunks.has_all(&data.manifest_chunk_addresses(ino, manifest)?)
                 || (deep && !reads_back()?)
             {
@@ -754,7 +762,7 @@ where
             if cleanup_once(&self.inner, &mut st)? {
                 continue;
             }
-            if st.cleanup_uncommitted {
+            if st.cleanup_unprotected {
                 let commit = || {
                     let mut w = self.inner.engine.write()?;
                     w.set_applied_lsn(st.applied)?;
@@ -763,7 +771,7 @@ where
                     self.inner.engine.protect_checkpoint()
                 };
                 commit().inspect_err(|e| self.inner.fail(FailureCause::Engine, e))?;
-                st.cleanup_uncommitted = false;
+                st.cleanup_unprotected = false;
             }
             return Ok(());
         }

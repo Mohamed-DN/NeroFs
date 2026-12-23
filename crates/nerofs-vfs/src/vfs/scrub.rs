@@ -1018,6 +1018,8 @@ where
             for ino in data.unreadable()?.manifests {
                 out.find(FindingItem::Manifest(ino), FindingClass::Damaged);
             }
+            // They may have used up the step.
+            out.next = Some(StoredCursor::Inode(1));
         }
         let crypto = self.inner.crypto.as_deref();
         let mut from = InodeId::new(from).map_or_else(|| vec![PREFIX_INODE], inode_key);

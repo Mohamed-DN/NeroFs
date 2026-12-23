@@ -506,11 +506,16 @@ where
                     None => false,
                 };
                 if listed {
-                    let done = self.repair_remote(data, pack_id)?;
-                    if matches!(done, Verdict::Repaired(..)) {
-                        self.forget_catalog_row(data, pack_id)?;
+                    match self.repair_remote(data, pack_id)? {
+                        // Nothing in it is live, so its row can go like that of an unknown pack.
+                        Verdict::Gone => {}
+                        done => {
+                            if matches!(done, Verdict::Repaired(..)) {
+                                self.forget_catalog_row(data, pack_id)?;
+                            }
+                            return Ok(done);
+                        }
                     }
-                    return Ok(done);
                 }
                 let lock = self.begin()?;
                 self.sync()?;
