@@ -144,9 +144,10 @@ An export accepts only clients that connect from a port below 1024 (`require_res
 that by default. For clients that cannot, and for `all_squash`, which gives every client user the same
 identity, see the [export options](CONFIGURATION.md).
 
-**Not selectable from the server yet:** encryption, object mode and the S3 remote tier. They exist in
-the code, but no configuration key turns them on. This guide and `CONFIGURATION.md` will describe
-them when one does.
+**Experimental:** encryption, object mode and S3 copies are off unless you configure them
+([user guide, section 13](USER_GUIDE.md#13-encrypted-datasets-and-s3-copies-experimental)).
+`nerofs-backup` leaves out a dataset with any of those settings, because it does not know about the key
+holder and the store. It saves the others and then fails, so the alert about it stays. Back it up as described there.
 
 ## 5. Run the service
 
@@ -246,7 +247,7 @@ reason when one has become read-only, did not open at the start or cannot take n
 ### 5.6 When a dataset does not open or the server refuses to start
 
 The server does not guess when a dataset is damaged, incomplete or on the wrong disk: it leaves that
-dataset closed and serves the others. **The service then looks healthy to systemd**, so watch `/readyz`
+dataset closed and serves the others. The same goes for one whose key holder or S3 settings are refused. **The service then looks healthy to systemd**, so watch `/readyz`
 (section 5.5) or the log. `sudo nerofs status`, or `journalctl -u nerofs | grep 'dataset not opened'`, shows which one and why. With
 no dataset left to serve, the server does not start. Datasets are opened one after the other, before anything is
 served, so a disk that hangs without an error at that moment still holds up all of them. One that hangs later stops only its own
@@ -373,6 +374,7 @@ sudo nerofs alerts neronet off
   be able to enter the directory of the socket. For another path add `--node-socket PATH`, not below `/tmp` or `/home`, which the server cannot see.
 - Only the node's account may write to that directory. Whoever puts a socket there gets the lists and can say "taken", so you would hear nothing.
 - Only what is wrong, how much it matters and since when goes there, with made-up ids. Names, paths and addresses do not.
+- A phone rings at most once in 10 minutes; what comes up in between is told together after that. Alerts that are only good to know never ring.
 - If NeroNet hears nothing for 5 minutes, it says that this server does not answer: the machine died, or the server did.
 - When the server is stopped in order, by you or by the nightly backup, it tells NeroNet, which then waits 2 hours. A backup that copies for
   longer raises that alert although all is well; it ends when the server is back.
@@ -393,6 +395,108 @@ socket = "/run/nerofs/admin.sock"
 ```
 
 Snapshots, secure erase and checking the stored data have no command yet, because the server cannot offer them yet.
+
+### 5.8 The web console
+
+A page for the browser of a computer or a phone: what needs you, who uses how much, what is shared with whom, and night by night whether
+a proven backup was made. This version **only shows**; it changes nothing in the storage. It is off until you switch it on, answers only
+private networks, and runs as a user that cannot reach your files or keys.
+
+1. In `/etc/nerofs/nerofs.toml`, under `[admin]`, open the door that only shows, then restart the server at a quiet time:
+
+   ```toml
+   view_socket = "/run/nerofs-view/view.sock"
+   ```
+
+2. Copy the example and set the address of the server, the names people type, and your network:
+
+   ```sh
+   sudo cp /usr/share/doc/nerofs/console.example.toml /etc/nerofs/console.toml
+   sudoedit /etc/nerofs/console.toml
+   sudo systemctl enable --now nerofs-console
+   ```
+
+3. Let yourself in. The command prints a code that works once, for 24 hours:
+
+   ```sh
+   sudo -u nerofs-console nerofs-console invite --role owner --name NAME
+   ```
+
+4. Open `https://<server>:9443/welcome`. The page made its own certificate, so the browser warns once. Compare the fingerprint that the browser
+   shows with the one of the server before you go on:
+
+   ```sh
+   sudo -u nerofs-console nerofs-console fingerprint
+   ```
+
+5. Type the code, scan the QR code with an app for one-time codes, and choose a password.
+
+Changed `hosts` later? Restart the console: it makes a certificate for the new names, and browsers ask once more.
+
+Invite others from the page, under *People*. An **owner** sees everything and decides who comes in. A **viewer** sees everything. Somebody with
+**own space only** sees how much they use, and the time of the last backup. These roles are about the page; who opens which file is decided by the shares and their permissions.
+
+- **You lost the password or the phone:** run step 3 again with the same name. The old password, code and sessions end when the new code is used.
+- **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
+- **Never forward this port from the internet.** From outside, use NeroNet or another VPN, or a public name as in section 5.9.
+- *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
+- *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
+- Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *People*.
+
+### 5.9 The web console on a public name
+
+Only if you want the page without NeroNet or a VPN. Cloudflare then sees what the page shows and what you type into it. No port of your
+router is opened: `cloudflared` connects from the server to Cloudflare.
+
+1. **First the gate.** In Cloudflare Zero Trust make an Access application for the name, with a policy that lets in only the people you name.
+   Note its audience tag. For this name turn off what changes pages: Rocket Loader, email obfuscation, automatic analytics.
+   Send `http://` to `https://` with a redirect rule for this name (*Always Use HTTPS* is one switch for all your names).
+   Protect the Cloudflare account with two-factor sign-in: whoever takes it can send the tunnel other rules, without the check of step 4.
+2. Open the second door, in `/etc/nerofs/console.toml`, and restart the console:
+
+   ```toml
+   [public]
+   host = "nerofs.example.org"
+   ```
+
+3. Let `cloudflared` reach it: `sudo systemctl edit cloudflared`, then restart it after step 4.
+
+   ```ini
+   [Service]
+   SupplementaryGroups=nerofs-public
+   ```
+
+4. In the configuration file of the tunnel. `access` is not optional: without it only the password and the code protect the page. A tunnel that
+   is managed in Cloudflare's dashboard ignores this file: set the same there (*Protect with Access*).
+
+   ```yaml
+   ingress:
+     - hostname: nerofs.example.org
+       service: unix:/run/nerofs-public/console.sock
+       originRequest:
+         access:
+           required: true
+           teamName: YOUR-TEAM
+           audTag: ["AUDIENCE-TAG"]
+     - service: http_status:404
+   ```
+
+5. Try it from outside in a private window: the page of Cloudflare must come first, then that of NeroFS. *"This name must be guarded by Cloudflare
+   Access"* means that step 1 or 4 is missing. Without signing in to Cloudflare, no address of the name may show anything of NeroFS:
+
+   ```bash
+   for p in / /sign-in /pulse /assets/console.css; do curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' "https://nerofs.example.org$p"; done
+   ```
+
+   Each line must be a redirect to `YOUR-TEAM.cloudflareaccess.com`, or a refusal.
+
+From outside you can look, sign out, end sessions and take back an invitation. Who may come in is decided at home or through NeroNet: invitations,
+roles, removing somebody. You sign in apart at each of the two.
+
+*"From the internet this account is closed"*: somebody typed 10 wrong codes with the right password. Sign in once at home and it opens again. If it
+was not you, your password is known: end all sessions, remove the account and invite it again.
+
+To close the door, remove `[public]` and restart the console.
 
 ## 6. Backup
 
@@ -491,8 +595,8 @@ sudo rm -f /var/lib/nerofs-backup/status.json
 Old backups are not deleted. When the disk is full, the next backup is refused and the check fails a day later: delete old
 ones yourself, never the newest that passed. If one of your datasets was left out of that one, keep the newest that passed and holds it too.
 
-The tool refuses a dataset with configuration keys it does not know, because part of such a dataset
-could be somewhere it does not look.
+The tool leaves out a dataset with configuration keys it does not know, because part of such a dataset
+could be somewhere it does not look. It saves the other datasets, names the one it left out and fails.
 
 ## 7. Restore
 
@@ -512,6 +616,10 @@ On a new machine, install the package first and copy `nerofs.toml` from the back
 `/etc/nerofs/`, changing addresses if they are different. The dataset names must match those in the
 backup; the directories may be elsewhere. `--dataset NAME` restores one dataset, and `--owner USER`
 is for a server that does not run as `nerofs`.
+
+If one of your datasets is encrypted, in object mode or copied to S3, the backup does not hold it and the command above is refused. Do
+not move the whole `/var/lib/nerofs` away then: move only the directories of the datasets that you restore, and restore
+them one by one with `--dataset NAME`. A dataset whose directories are missing at the start of the server begins again as an empty one.
 
 Everything written after the backup is gone. Clients must mount the share again: `nerofs-backup restore` leaves
 out the file `nfs-handle-keys`, so the server refuses every file handle from before the restore, and a client that stayed
@@ -575,7 +683,7 @@ To go back: stop the service, remove settings the old version does not know from
 
 ```sh
 sudo apt remove nerofs      # stops the service; keeps configuration and data
-sudo apt purge nerofs       # also removes /etc/nerofs/nerofs.toml; still keeps the data
+sudo apt purge nerofs       # also removes /etc/nerofs/nerofs.toml and the web console's accounts; still keeps the data
 ```
 
 Neither deletes a dataset. When you are sure, delete `/var/lib/nerofs` yourself.

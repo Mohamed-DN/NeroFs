@@ -214,7 +214,10 @@ impl MountProgram {
         };
         let zone: &str = &ctx.conn.zone;
         let Some(name) = export_name_of(path) else {
-            self.audit_mount(ctx, path, false, "not_an_export_path", None);
+            // A path below an export may hold file names, which are not for the log.
+            let end = path.iter().skip(1).position(|&b| b == b'/');
+            let start = end.and_then(|n| path.get(..n + 2)).unwrap_or(path);
+            self.audit_mount(ctx, start, false, "not_an_export_path", None);
             return status_only(stat::NOENT);
         };
         if self.exports.is_not_open(zone, name) {

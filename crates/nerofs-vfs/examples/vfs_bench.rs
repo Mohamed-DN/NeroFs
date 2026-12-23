@@ -1181,6 +1181,7 @@ mod s3 {
             allow_insecure_http_lab: true,
             force_path_style: true,
             request_timeout: Duration::from_secs(60),
+            ca_pem: None,
         })?;
         Ok(Arc::new(RemoteBridge::new(
             Arc::new(store),

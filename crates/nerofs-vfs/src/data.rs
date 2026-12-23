@@ -71,8 +71,8 @@ use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::RemotePackMeta;
 use nerofs_storage::object::gc::GcHolds;
-use nerofs_storage::object::remote_tier::RemoteBridge;
-use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary};
+use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, RemoteBridge};
+use nerofs_storage::object::tier::{CompactionOutcome, LocalPackSummary};
 
 use crate::crypto::DatasetCrypto;
 use crate::data_scrub::ScrubData;
@@ -93,16 +93,6 @@ pub enum ApplyMode {
     /// file is created by `write_at` and `truncate`, and `remove` of a missing file succeeds.
     /// Never use it for an id without that reason.
     Recovery,
-}
-
-/// Result of [`DataStore::drain_remote`].
-#[derive(Debug, Default)]
-pub struct RemoteDrain {
-    /// Packs uploaded and verified, ready for `Record::RemoteCommit`.
-    pub packs: Vec<RemotePackMeta>,
-    /// Why some live data could not be uploaded. `packs` may be committed even so, but cursor `W`
-    /// must not advance (`INV-5`).
-    pub incomplete: Option<Error>,
 }
 
 /// Host storage for file contents, keyed by inode id.
@@ -245,6 +235,23 @@ pub trait DataStore: Send + Sync {
         edit.payload
     }
 
+    /// What the metadata engine may need to store the list of the chunks of file `id` again, up to
+    /// `size`: every checkpoint after a change of the file does that (OQ-5). 0 for a short list, and for
+    /// a store that has none.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    fn chunk_list_room(&self, _id: InodeId, _size: u64) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// What the metadata engine may need for the entries of a hole of `len` bytes at the end of a file. 0 for
+    /// a short list, and for a store that has none.
+    fn hole_list_room(&self, _len: u64) -> u64 {
+        0
+    }
+
     /// The most file slots of the host a new file takes, with the directories it may need.
     fn files_per_create(&self) -> u64 {
         0
@@ -298,6 +305,13 @@ pub trait DataStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Whether this store protects file data exactly as a dataset with `crypto` promises: sealed
+    /// with those keys, or in clear for `None`. [`crate::Vfs::open`] refuses the store otherwise,
+    /// so a dataset stamped as encrypted never holds readable data.
+    fn matches_crypto(&self, crypto: Option<&Arc<crate::DatasetCrypto>>) -> bool {
+        crypto.is_none()
+    }
+
     /// Whether this store has an attached remote object tier supporting `Durability::RemoteDurable`
     /// (`WP-2.2a`).
     fn supports_remote_durable(&self) -> bool {
@@ -328,17 +342,39 @@ pub trait DataStore: Send + Sync {
         Ok(())
     }
 
-    /// Uploads and verifies the chunks of `in_use` that the remote tier does not hold yet (`WP-2.2a`,
-    /// `INV-5`). `in_use` must name every chunk of the live files and of what snapshots preserved:
-    /// cursor `W` may advance once all of them are covered. Returns newly verified
-    /// [`RemotePackMeta`] records ready for `Record::RemoteCommit`.
+    /// Uploads and verifies the next chunks of `backlog` to the remote tier (`WP-2.2a`, `INV-5`).
+    /// Returns newly verified [`RemotePackMeta`] records ready for `Record::RemoteCommit`, with the
+    /// failure that kept others back. While chunks are missing after the last batch, cursor `W` must
+    /// not advance.
     ///
     /// # Errors
     ///
-    /// `Unavailable` if the remote tier is offline or suffers a transient failure (does not trip
-    /// the local sticky failure latch); `Corrupt` if remote verification fails.
-    fn drain_remote(&self, _in_use: &BTreeSet<ChunkAddress>) -> Result<RemoteDrain> {
-        Ok(RemoteDrain::default())
+    /// Lock errors. A failed upload does not trip the local sticky failure latch.
+    fn drain_remote(&self, _backlog: &mut DrainBacklog) -> Result<DrainBatch<RemotePackMeta>> {
+        Ok(DrainBatch::default())
+    }
+
+    /// Leaves out `used` ids, which objects in the store already have, for later local packs.
+    ///
+    /// # Errors
+    ///
+    /// Lock errors.
+    fn skip_pack_ids(&self, _used: &[u64]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Local packs outside `keep` whose chunks in `live` all have a verified copy elsewhere, each
+    /// with its chunks that have none.
+    ///
+    /// # Errors
+    ///
+    /// Lock errors.
+    fn spare_local_packs(
+        &self,
+        _keep: &BTreeSet<u64>,
+        _live: &BTreeSet<ChunkAddress>,
+    ) -> Result<Vec<(u64, BTreeSet<ChunkAddress>)>> {
+        Ok(Vec::new())
     }
 
     /// Applies GC/compaction updates to the in-memory remote catalog strictly AFTER
@@ -370,6 +406,16 @@ pub trait DataStore: Send + Sync {
         Ok(BTreeSet::new())
     }
 
+    /// Those of `addrs` that committed manifests refer to. Unlike
+    /// [`DataStore::live_chunk_addresses`] it builds no set of all chunks.
+    ///
+    /// # Errors
+    ///
+    /// As [`DataStore::live_chunk_addresses`].
+    fn live_among(&self, _addrs: &BTreeSet<ChunkAddress>) -> Result<BTreeSet<ChunkAddress>> {
+        Ok(BTreeSet::new())
+    }
+
     /// Scrub and repair, or `None` for a store that keeps no checksums to compare (WP-2.5b).
     fn scrub_data(&self) -> Option<&dyn ScrubData> {
         None
@@ -393,18 +439,22 @@ pub trait DataStore: Send + Sync {
         &self,
         _source_pack_ids: &[u64],
         _live_chunks: &BTreeSet<ChunkAddress>,
-    ) -> Result<Option<CompactedLocalPack>> {
-        Ok(None)
+    ) -> Result<CompactionOutcome> {
+        Ok(CompactionOutcome::default())
     }
 
-    /// Uploads and `INV-5`-verifies a single sealed local pack to the remote tier (`WP-2.2b`).
+    /// Uploads verified copies of some of `chunks`, from any tier, as one new remote pack. `choose` is
+    /// told which of them have no readable copy, and says which others to upload; there is no pack if
+    /// it wants none.
     ///
     /// # Errors
     ///
-    /// `Unsupported` when no remote tier is attached; `AlreadyExists` if a different object has the id
-    /// of this pack (the next compacted pack gets one that is free); `Unavailable` or `Corrupt` on
-    /// failure.
-    fn upload_remote_pack(&self, _pack_id: u64) -> Result<RemotePackMeta> {
+    /// `Unsupported` without a remote tier; `Unavailable` if it cannot be reached.
+    fn upload_chunks(
+        &self,
+        _chunks: &BTreeSet<ChunkAddress>,
+        _choose: &mut dyn FnMut(&BTreeSet<ChunkAddress>) -> BTreeSet<ChunkAddress>,
+    ) -> Result<Option<RemotePackMeta>> {
         Err(Error::new(
             ErrorKind::Unsupported,
             "remote tier is not configured",
@@ -1143,6 +1193,11 @@ mod sim {
     }
 
     impl DataStore for SimData {
+        fn matches_crypto(&self, _crypto: Option<&Arc<crate::DatasetCrypto>>) -> bool {
+            // A model of the calls; nothing is stored.
+            true
+        }
+
         fn max_file_size(&self) -> u64 {
             MAX_FILE as u64
         }

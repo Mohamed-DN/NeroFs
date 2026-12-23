@@ -186,7 +186,8 @@ decompress; check `keyed_tag(plaintext) == inner.tag == manifest.tag` (end to en
 
 ### D6. Names and other metadata (metadata schema v2)
 
-- A directory entry key is `parent id ‖ BLAKE3-keyed(K_d.name, name)`. The value holds the child,
+- A directory entry key is `parent id ‖ BLAKE3-keyed(K_d.name, "D" ‖ parent id ‖ name)`. The place is part
+  of the hash, so equal names in two directories do not look equal (addendum A2). The value holds the child,
   the type and the AEAD-encrypted name, padded to a 32-byte bucket. The casefold index uses a keyed
   hash of the casefolded name. Readdir order becomes keyed-hash order; it is still stable, and no
   protocol needs name order.
@@ -243,7 +244,7 @@ volumes. Keyed tags and ciphertext addresses cannot be linked to a candidate pla
 | 4 | Parent domain's directory | The **domain root's own name** (its entry in the parent directory) | It lives in the parent domain, under the parent's key | **Not covered.** Give domain roots neutral names, or erase the parent | covered by the row 1 test |
 | 5 | Remnants: flash, old object versions, Object Lock, backups | The ciphertext bytes themselves | Physical deletion cannot reach these | **Covered cryptographically**, not physically. `Purged` deletes what it can | `erase_key_reachability` (below) |
 | 6 | NFS and SMB client caches, Offline Files, agent caches, copies users made (including the `EXDEV` copy fallback into another domain) | Plaintext | Outside the server (TM-CX-04) | **Not covered.** Revocation stops *new* access only | `erase_client_cache_documented` (lab, per OS, Phase 3) |
-| 7 | Server process memory, host swap, hibernation image, core dumps, kernel socket buffers, CPU registers | Plaintext and keys | The allocator and the kernel do not wipe freed memory (fscrypt says the same for its caches) | Best effort: keys and chunk-cache buffers zeroized on drop; key pages `mlock`ed (goes to the unsafe inventory); core dumps off; encrypted swap or no swap recommended (TM-CX-06). **Not covered** | `erase_cache_evicted` (with the first plaintext cache; there is none yet); `erase_lab_swap_scan` (lab, documents the host setting) |
+| 7 | Server process memory, host swap, hibernation image, core dumps, kernel socket buffers, CPU registers | Plaintext and keys | The allocator and the kernel do not wipe freed memory (fscrypt says the same for its caches) | Best effort: keys and chunk-cache buffers zeroized on drop, except copies inside libraries; key pages are **not** `mlock`ed (it needs `unsafe`; deferred since WP-2.1a); core dumps off; encrypted swap or no swap recommended (TM-CX-06). **Not covered** | `erase_cache_evicted` (with the first plaintext cache; there is none yet); `erase_lab_swap_scan` (lab, documents the host setting) |
 | 8 | OS page cache | Only ciphertext for encrypted VOM datasets | Virtual Object Mode never writes plaintext to a file | Covered | `erase_marker_scan` on a raw image |
 | 9 | Logs, traces, metrics, audit or change-feed records already exported (syslog, OTLP, external consumers, external search indexes) | Whatever left the system | Outside NeroFS | **Not covered.** Rule: no names or content in logs at `info` and above for encrypted datasets; exports carry ids or encrypted names (owner question 8) | `erase_log_redaction` |
 | 10 | Key holder (KMS, HSM) | WEK_n during the holder's pending-deletion window, and in the holder's own backups or replicas | Outside NeroFS | The receipt reports the holder's destroy status and time. **Trust in the key holder is assumed** | `erase_key_holder_destroy_confirmed` (against a dev Vault/OpenBao in the lab) |
@@ -422,3 +423,15 @@ the step 2.6 report, not here.
    - The tests named in the D9 rows.
 3. Each D9 row has a test or is marked "Phase 3" or "Phase 6" in that test list. CI fails if a
    new persisted structure has no row in D9: the ledger check of R2-01.
+
+## Addendum A2 (2026-12-23): where a name is, is part of its hash
+
+Rows are looked up by a keyed hash of the name. The hash used to cover the name alone, so someone who copied the
+metadata could see that two directories hold the same name, or that two files have the same extended attribute. It now
+covers the start of the row key as well: `D ‖ parent` for a directory entry, `C ‖ parent` for the case-insensitive index
+and `X ‖ inode ‖ namespace` for an extended attribute. No released version wrote encrypted datasets, so there is no
+conversion and no new format number: a dataset made by a development build before this change does not find its names
+and must be created again.
+
+Still visible in a copy: the number of rows and their places in the tree, the lengths of names rounded up to 32 bytes, and
+the lengths of link targets and attribute values.

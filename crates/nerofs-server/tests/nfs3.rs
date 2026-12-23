@@ -116,7 +116,12 @@ struct Running {
 async fn start(config: &Config) -> Running {
     let stack = NfsStack::open(config).expect("open datasets");
     {
-        let tank = stack.dataset("tank").expect("tank").vfs().clone();
+        let tank = stack
+            .dataset("tank")
+            .expect("tank")
+            .vfs()
+            .expect("native")
+            .clone();
         let root = Principal::root();
         for name in [&b"proj"[..], b"other"] {
             if tank.lookup(&root, InodeId::ROOT, name).is_err() {
@@ -131,6 +136,7 @@ async fn start(config: &Config) -> Running {
                 ..nerofs_vfs::SetAttr::default()
             };
             two.vfs()
+                .expect("native")
                 .setattr(&root, InodeId::ROOT, open)
                 .expect("chmod");
         }
@@ -833,7 +839,13 @@ async fn dotdot_from_a_directory_that_left_the_export_is_stale() {
     let sub = c.mkdir(&root, "sub", 0o755).await.1.unwrap();
     let deep = c.mkdir(&sub, "deep", 0o755).await.1.unwrap();
     // Moved out of /proj on the server, as another export of the dataset could do.
-    let tank = running.stack.dataset("tank").unwrap().vfs().clone();
+    let tank = running
+        .stack
+        .dataset("tank")
+        .unwrap()
+        .vfs()
+        .expect("native")
+        .clone();
     let admin = Principal::root();
     let ino = |name: &[u8]| tank.lookup(&admin, InodeId::ROOT, name).unwrap().ino;
     let (proj, other) = (ino(b"proj"), ino(b"other"));
@@ -1340,6 +1352,17 @@ fn two_names_for_one_directory_are_refused_by_serve() {
     assert!(e.contains("resolves to the same path"), "{e}");
     let e = nerofs_server::check_datasets(&config).unwrap_err();
     assert!(e.to_string().contains("resolves to the same path"), "{e}");
+    // Also while one of the two cannot be opened, here for want of its root key.
+    let sealed = "[[dataset]]\nmode = \"object\"\nlocal_capacity_gib = 1\nkey_holder = \"h\"\n";
+    let text = format!(
+        "{}\n[[key_holder]]\nname = \"h\"\nkind = \"local-file\"\ndir = {:?}\nkek_file = {:?}\n",
+        text.replacen("[[dataset]]\n", sealed, 1),
+        dir.path().join("holder"),
+        dir.path().join("none"),
+    );
+    let config = Config::from_toml_bytes(text.as_bytes()).expect("config");
+    let e = NfsStack::open(&config).unwrap_err().to_string();
+    assert!(e.contains("resolves to the same path"), "{e}");
     assert!(!dir.path().join("real/x").exists(), "nothing was created");
 }
 
@@ -1590,7 +1613,7 @@ async fn a_quota_answers_dquot() {
     use nerofs_metadata::schema::{QuotaLimits, QuotaSubject};
     let (_dir, config) = tempconfig();
     let running = start(&config).await;
-    let vfs = running.stack.dataset("tank").unwrap().vfs().clone();
+    let vfs = std::sync::Arc::clone(running.stack.dataset("tank").unwrap().vfs().unwrap());
     vfs.set_quota_accounting(true).unwrap();
     let limits = QuotaLimits {
         bytes: Some(1000),
@@ -2166,7 +2189,13 @@ async fn a_writer_can_commit_after_the_file_changed_owner_and_mode() {
     let root = c.mount("proj").await;
     let file = c.create(&root, "file", 0o644).await.1.unwrap();
     assert_eq!(c.write(&file, 0, UNSTABLE, b"x").await.0, OK);
-    let vfs = running.stack.dataset("tank").unwrap().vfs().clone();
+    let vfs = running
+        .stack
+        .dataset("tank")
+        .unwrap()
+        .vfs()
+        .unwrap()
+        .clone();
     let admin = Principal::root();
     let proj = vfs.lookup(&admin, InodeId::ROOT, b"proj").unwrap().ino;
     let ino = vfs.lookup(&admin, proj, b"file").unwrap().ino;
@@ -2201,7 +2230,13 @@ async fn handles_keep_working_after_a_move_out_of_the_export() {
     let root = c.mount("proj").await;
     let sub = c.mkdir(&root, "sub", 0o755).await.1.unwrap();
     let file = c.create(&sub, "file", 0o644).await.1.unwrap();
-    let vfs = running.stack.dataset("tank").unwrap().vfs().clone();
+    let vfs = running
+        .stack
+        .dataset("tank")
+        .unwrap()
+        .vfs()
+        .unwrap()
+        .clone();
     let admin = Principal::root();
     let ino = |name: &[u8]| vfs.lookup(&admin, InodeId::ROOT, name).unwrap().ino;
     let (proj, other) = (ino(b"proj"), ino(b"other"));
@@ -2377,7 +2412,13 @@ async fn a_frozen_disk_is_an_alert_for_its_own_dataset() {
 async fn a_setgid_directory_gives_its_group_over_nfs() {
     let (_dir, config) = tempconfig();
     let running = start(&config).await;
-    let vfs = running.stack.dataset("tank").unwrap().vfs().clone();
+    let vfs = running
+        .stack
+        .dataset("tank")
+        .unwrap()
+        .vfs()
+        .unwrap()
+        .clone();
     let su = Principal::root();
     let proj = vfs.lookup(&su, InodeId::ROOT, b"proj").unwrap().ino;
     let team = vfs.mkdir(&su, proj, b"team", 0o777).unwrap().ino;

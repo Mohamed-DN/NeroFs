@@ -1,0 +1,814 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The site as a browser meets it: who gets which page, and which forms count.
+#![allow(clippy::unwrap_used, reason = "a failure is a failed test")]
+
+use std::convert::Infallible;
+use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use nerofs_api::{
+    Bytes as Size, DatasetState, DatasetStatus, Overview, Quota, QuotaPage, Share, Space, Status,
+    Subject,
+};
+use nerofs_console::auth::{Door, invitation};
+use nerofs_console::config::Config;
+use nerofs_console::model::Role;
+use nerofs_console::source::Source;
+use nerofs_console::store::leave_invitation;
+use nerofs_console::web::{Arrival, Site, open_public, serve_public};
+use tokio::net::UnixListener;
+
+const HOST: &str = "nero.local:9470";
+const PASSWORD: &str = "a+long%26enough%3Done";
+
+/// What the second person uses when the disk with that number hangs.
+const HANGS: u64 = 1;
+
+/// What a server with two people says. A name in it tries to be HTML.
+fn answer(path: &str, marco: u128) -> String {
+    let quota = |uid, used| Quota {
+        subject: Subject::User(uid),
+        space_used: Size(used),
+        space_limit: None,
+        files_used: 3,
+        files_limit: None,
+    };
+    if path.ends_with("/quotas") {
+        let quotas = vec![quota(1000, 5_000_000_000), quota(1001, marco)];
+        return serde_json::to_string(&QuotaPage { quotas, next: None }).unwrap();
+    }
+    let space = Some(Space {
+        total_bytes: Size(100_000_000_000),
+        available_bytes: Size(60_000_000_000),
+    });
+    let dataset = DatasetStatus {
+        name: "family".into(),
+        id: None,
+        state: DatasetState::Writable,
+        problems: vec![],
+        space,
+        quota_accounting: true,
+        last_job: None,
+        alerts: vec![nerofs_api::Alert {
+            code: "from-the-future".into(),
+            severity: "warning".into(),
+            since: 5,
+            message: "<script>alert(1)</script>".into(),
+            next_step: "\"><img src=x>".into(),
+        }],
+    };
+    let share = Share {
+        name: "secretplans".into(),
+        dataset: "family".into(),
+        path: "/".into(),
+        zones: vec![],
+        root_squash: true,
+        all_squash: false,
+    };
+    let status = Status {
+        version: "1".into(),
+        uptime_seconds: 1,
+        datasets: vec![dataset],
+        alerts_checked_at: Some(1),
+    };
+    serde_json::to_string(&Overview {
+        status,
+        places: vec![],
+        shares: vec![share],
+    })
+    .unwrap()
+}
+
+fn server(socket: &Path, marco: &Arc<AtomicU64>) {
+    let marco = Arc::clone(marco);
+    let listener = UnixListener::bind(socket).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let marco = Arc::clone(&marco);
+            let service = service_fn(move |r: Request<hyper::body::Incoming>| {
+                let used = marco.load(Ordering::Relaxed);
+                let hangs = used == HANGS && r.uri().path().ends_with("/quotas");
+                let text = answer(r.uri().path(), used.into());
+                async move {
+                    if hangs {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(text))))
+                }
+            });
+            tokio::spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service),
+            );
+        }
+    });
+}
+
+struct Home {
+    site: Site,
+    dir: tempfile::TempDir,
+    /// What the second person uses.
+    marco: Arc<AtomicU64>,
+    /// The key in the app of whoever came last.
+    key: Mutex<String>,
+}
+
+struct Got {
+    status: u16,
+    body: String,
+    location: String,
+    cookie: Option<String>,
+    headers: hyper::HeaderMap,
+}
+
+impl Home {
+    fn new(with_server: bool) -> Self {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let socket = dir.path().join("view.sock");
+        let marco = Arc::new(AtomicU64::new(7_000_000_000));
+        if with_server {
+            server(&socket, &marco);
+        }
+        let text = format!(
+            "listen = \"127.0.0.1:0\"\nhosts = [\"nero.local\"]\nnetworks = [\"127.0.0.0/8\"]\ntime_zone = \"UTC\"\nserver = {socket:?}\nstate_dir = {:?}\n[public]\nhost = \"nerofs.example.org\"\n[names]\n1000 = \"Anna\"\n1001 = \"Marco\"\n",
+            dir.path()
+        );
+        let config = Config::parse(&text).unwrap();
+        let source = Source::open(
+            &socket,
+            "nero".into(),
+            config.names.clone(),
+            config.zone.clone(),
+            dir.path(),
+        )
+        .unwrap();
+        Self {
+            site: Site::new(config, Door::open(dir.path()).unwrap(), source),
+            dir,
+            marco,
+            key: Mutex::default(),
+        }
+    }
+
+    async fn send(&self, request: Request<Full<Bytes>>) -> Got {
+        let home = "127.0.0.1".parse::<IpAddr>().unwrap();
+        self.arrive(Arrival::Home(home), request).await
+    }
+
+    async fn arrive(&self, arrival: Arrival, request: Request<Full<Bytes>>) -> Got {
+        let r = self.site.answer(arrival, request).await;
+        let (head, body) = r.into_parts();
+        let text = |name: &str| {
+            head.headers
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        Got {
+            status: head.status.as_u16(),
+            body: String::from_utf8_lossy(&body.collect().await.unwrap().to_bytes()).into_owned(),
+            location: text("location").unwrap_or_default(),
+            cookie: text("set-cookie"),
+            headers: head.headers,
+        }
+    }
+
+    async fn get(&self, path: &str, token: &str) -> Got {
+        let r = Request::get(path)
+            .header("host", HOST)
+            .header("cookie", format!("__Host-nerofs={token}"));
+        self.send(r.body(Full::default()).unwrap()).await
+    }
+
+    async fn post(&self, path: &str, token: &str, form: &str) -> Got {
+        let r = Request::post(path)
+            .header("host", HOST)
+            .header("cookie", format!("__Host-nerofs={token}"))
+            .header("sec-fetch-site", "same-origin")
+            .header("content-type", "application/x-www-form-urlencoded");
+        self.send(r.body(Full::from(form.to_owned())).unwrap())
+            .await
+    }
+
+    /// Uses an invitation in the browser, as a person does, with an app that knows the standard.
+    async fn come(&self, code: &str) -> String {
+        let page = self
+            .post("/welcome", "", &format!("invitation={code}"))
+            .await;
+        assert_eq!(page.status, 200, "{}", page.body);
+        let key = page
+            .body
+            .split("Type this key into the app:")
+            .nth(1)
+            .unwrap();
+        let key = key
+            .split("<code>")
+            .nth(1)
+            .unwrap()
+            .split('<')
+            .next()
+            .unwrap();
+        *self.key.lock().unwrap() = key.to_owned();
+        let six = app(key, 0);
+        let came = self
+            .post(
+                "/join",
+                "",
+                &format!("invitation={code}&password={PASSWORD}&code={six}&name=x"),
+            )
+            .await;
+        assert_eq!(
+            (came.status, came.location.as_str()),
+            (303, "/"),
+            "{}",
+            came.body
+        );
+        token(&came)
+    }
+
+    async fn owner(&self) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (code, i) = invitation("Ada", Role::Owner, None, i64::try_from(now).unwrap()).unwrap();
+        leave_invitation(self.dir.path(), &i).unwrap();
+        self.come(&code).await
+    }
+
+    async fn invited(&self, owner: &str, form: &str) -> String {
+        let page = self.post("/people/invite", owner, form).await;
+        assert_eq!(page.status, 200, "{}", page.body);
+        let code = page
+            .body
+            .split("class=\"big\">")
+            .nth(1)
+            .unwrap()
+            .split('<')
+            .next()
+            .unwrap()
+            .to_owned();
+        self.come(&code).await
+    }
+}
+
+fn token(g: &Got) -> String {
+    let c = g.cookie.as_ref().unwrap();
+    assert!(
+        c.ends_with("; Path=/; Secure; HttpOnly; SameSite=Strict"),
+        "{c}"
+    );
+    c.strip_prefix("__Host-nerofs=")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+/// An authenticator app (RFC 6238), written apart from the code under test.
+/// `ahead`: how many codes after the one of now.
+fn app(key: &str, ahead: u64) -> String {
+    let (mut bits, mut n, mut secret) = (0_u64, 0, Vec::new());
+    for c in key.bytes() {
+        let v = if c.is_ascii_uppercase() {
+            c - b'A'
+        } else {
+            c - b'2' + 26
+        };
+        bits = (bits << 5) | u64::from(v);
+        n += 5;
+        if n >= 8 {
+            n -= 8;
+            secret.push(u8::try_from((bits >> n) & 0xff).unwrap());
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &secret);
+    let mac = aws_lc_rs::hmac::sign(&key, &(now / 30 + ahead).to_be_bytes());
+    let at = usize::from(mac.as_ref()[19] & 15);
+    let four = u32::from_be_bytes(mac.as_ref()[at..at + 4].try_into().unwrap()) & 0x7fff_ffff;
+    format!("{:06}", four % 1_000_000)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_role_sees_its_pages_and_no_more() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let vera = h.invited(&ada, "name=Vera&role=viewer&uid=").await;
+    let anna = h.invited(&ada, "name=Anna&role=person&uid=1000").await;
+    // Owner, viewer, person, nobody.
+    for (path, want) in [
+        ("/", [200, 200, 200, 303]),
+        ("/space", [200, 200, 403, 303]),
+        ("/shares", [200, 200, 403, 303]),
+        ("/copies", [200, 200, 403, 303]),
+        ("/people", [200, 403, 403, 303]),
+        ("/people/invite", [200, 403, 403, 303]),
+        ("/person?name=Anna", [200, 403, 403, 303]),
+        ("/me", [200, 200, 200, 303]),
+        ("/pulse", [200, 200, 200, 403]),
+        ("/nothing", [404, 404, 404, 303]),
+    ] {
+        for (token, want) in [&ada, &vera, &anna, "nobody"].into_iter().zip(want) {
+            let got = h.get(path, token).await;
+            assert_eq!(got.status, want, "{path} {}", got.body);
+        }
+    }
+    let own = h.get("/", &anna).await.body;
+    assert!(
+        own.contains("5\u{a0}GB")
+            && !own.contains("7\u{a0}GB")
+            && !own.contains("Marco")
+            && !own.contains("secretplans"),
+        "{own}"
+    );
+    for path in [
+        "/people/invite",
+        "/people/cancel",
+        "/people/role",
+        "/people/sessions",
+        "/people/remove",
+    ] {
+        for token in [&vera, &anna] {
+            let got = h
+                .post(path, token, "name=Ada&role=owner&uid=&sure=yes")
+                .await;
+            assert_eq!(got.status, 403, "{path}");
+        }
+        assert_eq!(
+            h.post(path, "nobody", "name=Ada&role=owner&uid=&sure=yes")
+                .await
+                .location,
+            "/sign-in"
+        );
+    }
+    // The only owner stays one, and says why.
+    let got = h.post("/people/remove", &ada, "name=Ada&sure=yes").await;
+    assert!(
+        got.status == 409 && got.body.contains("the only owner"),
+        "{}",
+        got.body
+    );
+    // The role that has no use yet cannot be given.
+    assert_eq!(
+        h.post("/people/role", &ada, "name=Vera&role=operator&uid=")
+            .await
+            .status,
+        400
+    );
+    // Whoever goes is out at once.
+    assert_eq!(
+        h.post("/people/remove", &ada, "name=Vera&sure=yes")
+            .await
+            .location,
+        "/people"
+    );
+    assert_eq!(h.get("/", &vera).await.location, "/sign-in");
+    let out = h.post("/sign-out", &anna, "").await;
+    assert!(out.cookie.unwrap().contains("Max-Age=0"));
+    assert_eq!(h.get("/", &anna).await.location, "/sign-in");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_server_says_is_text_and_every_page_is_closed() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let page = h.get("/", &ada).await;
+    assert!(
+        page.body.contains("&lt;script&gt;alert(1)")
+            && !page.body.contains("<script>alert")
+            && !page.body.contains("<img"),
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("style="), "the policy forbids it");
+    for path in ["/", "/sign-in", "/assets/console.css", "/nothing"] {
+        let r = h.get(path, &ada).await.headers;
+        let policy = r["content-security-policy"].to_str().unwrap();
+        assert!(
+            policy.starts_with("default-src 'none'")
+                && policy.contains("frame-ancestors 'none'")
+                && !policy.contains("unsafe")
+        );
+        assert_eq!(r["x-content-type-options"], "nosniff");
+        // With `no-referrer` a browser sends `Origin: null`, and no form would ever be accepted.
+        assert_eq!(r["referrer-policy"], "same-origin");
+        assert_eq!(
+            r["cache-control"] == "no-store, no-transform",
+            !path.starts_with("/assets")
+        );
+    }
+    let person = h.get("/person?name=%3Cb%3E", &ada).await;
+    assert!(person.status == 404 && !person.body.contains("<b>"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dataset_without_a_backup_is_never_passed_over() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    // The server of this test says nothing about backups.
+    let page = h.get("/", &ada).await.body;
+    assert!(page.contains("Nobody checks the backups"), "{page}");
+    let page = h.get("/copies", &ada).await.body;
+    assert!(
+        page.contains("No proven backup") && !page.contains("on time"),
+        "{page}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn colours_are_chosen_from_a_list() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    for (sent, kept) in [
+        ("dark", "dark"),
+        ("light", "light"),
+        ("%22%3E%3Cb%3E%0D%0Ax", "device"),
+    ] {
+        let got = h.post("/me/colours", &ada, &format!("theme={sent}")).await;
+        let cookie = got.cookie.unwrap();
+        assert!(
+            cookie.starts_with(&format!("__Host-nerofs-theme={kept}; ")),
+            "{cookie}"
+        );
+        let page = h
+            .get("/me", &format!("{ada}; __Host-nerofs-theme={kept}"))
+            .await;
+        assert!(page.status == 200 && page.body.contains(&format!("data-theme=\"{kept}\"")));
+    }
+    assert_eq!(
+        h.post("/me/colours", "nobody", "theme=dark").await.location,
+        "/sign-in"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_is_not_for_us_or_not_from_us_is_refused() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let request = |method: &str, uri: &str, headers: &[(&str, &str)]| {
+        let mut r = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("cookie", format!("__Host-nerofs={ada}"));
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        r.body(Full::from("name=Eve&role=owner&uid=")).unwrap()
+    };
+    let form = ("content-type", "application/x-www-form-urlencoded");
+    for (r, want) in [
+        (request("GET", "/", &[("host", "evil.example")]), 421),
+        (request("GET", "/", &[]), 421),
+        (
+            request("GET", "/", &[("host", HOST), ("host", "evil.example")]),
+            421,
+        ),
+        (
+            request("GET", "http://nero.local:9470/", &[("host", HOST)]),
+            421,
+        ),
+        (request("DELETE", "/", &[("host", HOST)]), 405),
+        (
+            request("POST", "/people/invite", &[("host", HOST), form]),
+            403,
+        ),
+        (
+            request(
+                "POST",
+                "/people/invite",
+                &[("host", HOST), form, ("sec-fetch-site", "cross-site")],
+            ),
+            403,
+        ),
+        (
+            request(
+                "POST",
+                "/people/invite",
+                &[("host", HOST), form, ("origin", "https://evil.example")],
+            ),
+            403,
+        ),
+        (
+            request(
+                "POST",
+                "/people/invite",
+                &[
+                    ("host", HOST),
+                    ("content-type", "text/plain"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+            ),
+            400,
+        ),
+    ] {
+        assert_eq!(h.send(r).await.status, want);
+    }
+    assert_eq!(
+        h.post("/people/invite", &ada, &"x".repeat(9000))
+            .await
+            .status,
+        400
+    );
+    assert!(!h.get("/people", &ada).await.body.contains("Eve"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_server_people_still_come_in_and_nothing_old_is_shown() {
+    let h = Home::new(false);
+    let first = h.get("/sign-in", "").await.body;
+    assert!(
+        first.contains("nerofs-console invite --role owner"),
+        "{first}"
+    );
+    let ada = h.owner().await;
+    assert!(
+        !h.get("/sign-in", "")
+            .await
+            .body
+            .contains("invite --role owner")
+    );
+    let page = h.get("/", &ada).await;
+    assert!(
+        page.status == 502 && page.body.contains("does not answer"),
+        "{}",
+        page.body
+    );
+    assert_eq!(h.get("/pulse", &ada).await.status, 502);
+    assert_eq!(h.get("/people", &ada).await.status, 200);
+    let wrong = h
+        .post("/sign-in", "", "name=Ada&password=wrong&code=1")
+        .await;
+    assert!(wrong.status == 403 && wrong.cookie.is_none() && !wrong.body.contains("value=\"wrong"));
+}
+
+/// Else every open page would load itself again and again, and tell somebody what others do.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_page_loads_again_only_for_what_it_shows() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let anna = h.invited(&ada, "name=Anna&role=person&uid=1000").await;
+    let both = async || {
+        (
+            h.get("/pulse", &ada).await.body,
+            h.get("/pulse", &anna).await.body,
+        )
+    };
+    let before = both().await;
+    // Longer than an answer of the server is kept.
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    assert_eq!(both().await, before, "nothing happened");
+    h.marco.store(8_000_000_000, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    let after = both().await;
+    assert_ne!(after.0, before.0);
+    assert_eq!(after.1, before.1, "somebody else's files");
+}
+
+/// The alert about the disk is on the page when it is needed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_hangs_does_not_hide_the_alerts() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    h.marco.store(HANGS, Ordering::Relaxed);
+    let page = h.get("/", &ada).await;
+    assert!(
+        page.status == 200 && page.body.contains("&lt;script&gt;alert(1)"),
+        "{}",
+        page.body
+    );
+    let page = h.get("/space", &ada).await.body;
+    assert!(page.contains("did not say who uses how much"), "{page}");
+}
+
+const NAME: &str = "nerofs.example.org";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
+    let h = Home::new(true);
+    let at_home = h.owner().await;
+    let key = h.key.lock().unwrap().clone();
+    let ask =
+        async |method: &str, path: &str, token: &str, headers: &[(&str, &str)], form: &str| {
+            let mut r = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", format!("__Host-nerofs={token}"))
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/x-www-form-urlencoded");
+            for (k, v) in headers {
+                r = r.header(*k, *v);
+            }
+            let r = r.body(Full::from(form.to_owned())).unwrap();
+            h.arrive(Arrival::Public, r).await
+        };
+    let visitor = ("cf-connecting-ip", "203.0.113.7");
+    let gate = ("cf-access-jwt-assertion", "x");
+    let good = [("host", NAME), visitor, gate];
+    // A session works only at the door where it began.
+    let got = ask("GET", "/", &at_home, &good, "").await;
+    assert_eq!(got.location, "/sign-in");
+    // Somebody knows the password and guesses codes, each time from another address.
+    for n in 1..=5 {
+        let from = format!("198.51.100.{n}");
+        let headers = [("host", NAME), gate, ("cf-connecting-ip", &from)];
+        let form = format!("name=Ada&password={PASSWORD}&code=1");
+        let got = ask("POST", "/sign-in", "", &headers, &form).await;
+        assert_eq!(got.status, 403);
+    }
+    let six = app(&key, 1);
+    let form = format!("name=Ada&password={PASSWORD}&code={six}");
+    let got = ask("POST", "/sign-in", "", &good, &form).await;
+    // Ada comes in and hears of it before anything else.
+    assert_eq!(got.status, 200);
+    assert!(got.body.contains("Does somebody know your password?"));
+    let ada = token(&got);
+    assert_eq!(h.get("/", &ada).await.location, "/sign-in");
+    assert_eq!(ask("GET", "/", &ada, &good, "").await.status, 200);
+    // Each name has one door, and the visitor is named once.
+    for (headers, want) in [
+        (vec![("host", HOST), visitor], 421),
+        (vec![("host", "nerofs.example.org:443"), visitor], 421),
+        (vec![("host", NAME)], 403),
+        // A gate that was forgotten lets nobody in, not even the owner.
+        (vec![("host", NAME), visitor], 403),
+        (vec![("host", NAME), visitor, (gate.0, "")], 403),
+        (vec![("host", NAME), visitor, gate, gate], 403),
+        (vec![("host", NAME), gate, visitor, visitor], 403),
+        (
+            vec![
+                ("host", NAME),
+                gate,
+                ("cf-connecting-ip", "1.2.3.4, 5.6.7.8"),
+            ],
+            403,
+        ),
+        (vec![("host", NAME), gate, ("cf-connecting-ip", "")], 403),
+        (
+            vec![("host", NAME), gate, ("x-forwarded-for", "1.2.3.4")],
+            403,
+        ),
+    ] {
+        assert_eq!(
+            ask("GET", "/", &ada, &headers, "").await.status,
+            want,
+            "{headers:?}"
+        );
+    }
+    let r = Request::get("/").header("host", HOST);
+    let r = r
+        .header(visitor.0, visitor.1)
+        .body(Full::default())
+        .unwrap();
+    assert_eq!(h.send(r).await.status, 403, "a tunnel to the wrong door");
+    let r = Request::get("/").header("host", NAME);
+    assert_eq!(h.send(r.body(Full::default()).unwrap()).await.status, 421);
+
+    // An owner from outside looks and closes, and lets nobody in.
+    let bob = "name=Bob&role=owner&uid=";
+    for path in [
+        "/people/invite",
+        "/people/role",
+        "/people/remove",
+        "/welcome",
+        "/join",
+    ] {
+        let got = ask("POST", path, &ada, &good, bob).await;
+        assert!(
+            got.status == 403 && got.body.contains("Only at home"),
+            "{path}"
+        );
+    }
+    for path in ["/people/invite", "/welcome"] {
+        assert_eq!(
+            ask("GET", path, &ada, &good, "").await.status,
+            403,
+            "{path}"
+        );
+    }
+    let vera = h.invited(&at_home, "name=Vera&role=viewer&uid=").await;
+    assert_eq!(
+        ask("POST", "/people/sessions", &ada, &good, "name=Vera")
+            .await
+            .location,
+        "/people"
+    );
+    assert_eq!(h.get("/", &vera).await.location, "/sign-in");
+
+    // The brake holds up one visitor, not the others, and the log knows the address.
+    let wrong = "name=Ada&password=wrong&code=1";
+    for _ in 0..5 {
+        assert_eq!(ask("POST", "/sign-in", "", &good, wrong).await.status, 403);
+    }
+    assert_eq!(ask("POST", "/sign-in", "", &good, wrong).await.status, 429);
+    let other = [("host", NAME), gate, ("cf-connecting-ip", "2001:db8::1")];
+    assert_eq!(ask("POST", "/sign-in", "", &other, wrong).await.status, 403);
+    assert_eq!(h.post("/sign-in", "", wrong).await.status, 403);
+    assert!(
+        h.get("/people", &at_home)
+            .await
+            .body
+            .contains("203.0.113.7")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn from_the_internet_nobody_learns_that_there_is_no_owner_yet() {
+    let h = Home::new(true);
+    assert!(h.get("/sign-in", "").await.body.contains("--role owner"));
+    let r = Request::get("/sign-in").header("host", NAME);
+    let r = r.header("cf-connecting-ip", "203.0.113.7");
+    let r = r.header("cf-access-jwt-assertion", "x");
+    let got = h
+        .arrive(Arrival::Public, r.body(Full::default()).unwrap())
+        .await;
+    assert!(got.status == 200 && !got.body.contains("--role owner"));
+    // Nor how the machine is called.
+    let name = "p class=\"name\"";
+    assert!(!got.body.contains(name) && h.get("/sign-in", "").await.body.contains(name));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_socket_of_the_tunnel_is_closed_to_others() {
+    use std::io::{Read, Write};
+    let h = Home::new(true);
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("console.sock");
+    let mode =
+        |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+    for open in [0o755, 0o770, 0o751] {
+        mode(open);
+        assert!(open_public(&socket).is_err(), "{open:o}");
+    }
+    mode(0o750);
+    drop(open_public(&socket).unwrap());
+    // What an earlier run left is no reason to stop; a running page or another file is.
+    let listener = open_public(&socket).unwrap();
+    assert!(open_public(&socket).is_err());
+    std::fs::write(dir.path().join("file"), "x").unwrap();
+    assert!(open_public(&dir.path().join("file")).is_err());
+    let rights = std::fs::metadata(&socket).unwrap().permissions().mode();
+    assert_eq!(rights & 0o777, 0o660);
+    let Home { site, .. } = h;
+    tokio::spawn(serve_public(Arc::new(site), listener));
+    for _ in 0..200 {
+        let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let ask = format!(
+            "GET /sign-in HTTP/1.1\r\nHost: {NAME}\r\nCF-Connecting-IP: 203.0.113.7\r\nCf-Access-Jwt-Assertion: x\r\n\r\n"
+        );
+        s.write_all(ask.as_bytes()).unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    }
+    // One visitor who sends forms slowly does not hold every place.
+    let ask = |from: &str| {
+        let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        write!(
+            s,
+            "GET /sign-in HTTP/1.1\r\nHost: {NAME}\r\nCF-Connecting-IP: {from}\r\nCf-Access-Jwt-Assertion: x\r\n\r\n"
+        )
+        .unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        text
+    };
+    // More than the 16 places, because a question below may take one before the last of them does.
+    let slow: Vec<_> = (0..32)
+        .map(|_| {
+            let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            write!(s, "POST /sign-in HTTP/1.1\r\nHost: {NAME}\r\nOrigin: https://{NAME}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nCF-Connecting-IP: 203.0.113.8\r\nCf-Access-Jwt-Assertion: x\r\n\r\n").unwrap();
+            s
+        })
+        .collect();
+    let began = std::time::Instant::now();
+    while !ask("203.0.113.8").starts_with("HTTP/1.1 429") {
+        assert!(
+            began.elapsed().as_secs() < 5,
+            "one visitor takes all places"
+        );
+    }
+    let other = ask("203.0.113.9");
+    assert!(other.starts_with("HTTP/1.1 200"), "{other}");
+    assert!(other.contains("strict-transport-security: max-age="));
+    drop(slow);
+}

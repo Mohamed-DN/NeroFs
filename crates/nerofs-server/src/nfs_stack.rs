@@ -26,6 +26,7 @@ use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHa
 use crate::datasets::{AdminDataset, FailedDataset, OpenDataset, open_each};
 use crate::hardening::dirty_files_per_dataset;
 use crate::metrics::HealthSource;
+use crate::storage::StorageServices;
 
 /// Serves RPC on accepted connections (the adapter between the handler seam and the driver).
 pub struct NfsHandler {
@@ -104,6 +105,8 @@ impl ProtocolHandler for NfsHandler {
 /// Everything MB-2 puts behind the `nfs` and `rpcbind` protocols.
 pub struct NfsStack {
     datasets: Vec<OpenDataset>,
+    /// Held while the datasets are open: it owns the locks on key holder directories.
+    _services: StorageServices,
     failed: Vec<FailedDataset>,
     nfs: Arc<NfsHandler>,
     rpcbind: Arc<NfsHandler>,
@@ -133,21 +136,26 @@ impl NfsStack {
     /// No dataset opens, two datasets share a directory, or an export names a dataset that is not
     /// configured. The datasets already opened are closed again.
     pub fn open(config: &Config) -> Result<Self> {
+        let services = StorageServices::open(config)?;
         let max_dirty_files = dirty_files_per_dataset(config);
-        let (datasets, mut failed) = open_each(config, |cfg| {
-            // A pool of its own (4 threads): on a shared one, four calls stuck on a disk that hangs
-            // would stop every dataset. 64 datasets have 256 such threads.
-            let backend: Arc<dyn IoBackend> =
-                Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
-            OpenDataset::open(cfg, &backend, max_dirty_files)
-        })?;
+        let (datasets, mut failed) = open_each(
+            config,
+            |cfg| services.check(cfg),
+            |cfg| {
+                // A pool of its own (4 threads): on a shared one, four calls stuck on a disk that hangs
+                // would stop every dataset. 64 datasets have 256 such threads.
+                let backend: Arc<dyn IoBackend> =
+                    Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
+                OpenDataset::open(cfg, &backend, &services, max_dirty_files)
+            },
+        )?;
         for f in &failed {
             tracing::error!(dataset = %f.name, error = %f.error, "dataset not opened; it is not served");
         }
         if datasets.is_empty() && !failed.is_empty() {
             return Err(failed.remove(0).error);
         }
-        match Self::build(config, datasets, failed) {
+        match Self::build(config, datasets, failed, services) {
             Ok(stack) => Ok(stack),
             Err((e, datasets)) => {
                 close_all(datasets);
@@ -160,6 +168,7 @@ impl NfsStack {
         config: &Config,
         datasets: Vec<OpenDataset>,
         failed: Vec<FailedDataset>,
+        services: StorageServices,
     ) -> std::result::Result<Self, (Error, Vec<OpenDataset>)> {
         let mut by_name: HashMap<String, Arc<dyn Dataset>> = HashMap::new();
         let mut handles = HandleRegistry::new();
@@ -211,6 +220,7 @@ impl NfsStack {
             .collect();
         Ok(Self {
             datasets,
+            _services: services,
             failed,
             nfs: Arc::new(NfsHandler::new(nfs_service).with_options(options.clone())),
             rpcbind: Arc::new(NfsHandler::new(rpcbind_service).with_options(options)),
@@ -290,6 +300,8 @@ impl NfsStack {
         } = self;
         drop(nfs);
         drop(rpcbind);
+        // All at once, so that several slow uploads end together and not one after the other.
+        datasets.iter().for_each(OpenDataset::request_stop);
         let mut first: Option<Error> = None;
         for d in datasets {
             if let Err(e) = d.close() {
@@ -302,6 +314,7 @@ impl NfsStack {
 }
 
 fn close_all(datasets: Vec<OpenDataset>) {
+    datasets.iter().for_each(OpenDataset::request_stop);
     for d in datasets {
         if let Err(e) = d.close() {
             tracing::error!(error = %e, "dataset not closed cleanly");

@@ -1460,6 +1460,8 @@ impl CookieEntry {
 
 #[cfg(test)]
 mod tests {
+    use nerofs_core::crypto::SecretKey;
+
     use super::*;
     use crate::engine::{bounds_valid, in_bounds};
 
@@ -1602,6 +1604,30 @@ mod tests {
         );
         assert_eq!(dirent_key(id(1), &[b'x'; 255]).unwrap().len(), 264);
         assert_eq!(dirent_key(id(1), b"x").unwrap().len(), 10);
+    }
+
+    /// A copy of the metadata does not show where the same name is used again.
+    #[test]
+    fn equal_names_in_two_places_have_different_hashes() {
+        let key = SecretKey::from_bytes([3; 32]);
+        let (a, b) = (InodeId::new(5).unwrap(), InodeId::new(6).unwrap());
+        let mut hashes = std::collections::BTreeSet::new();
+        for row in [
+            encrypted_dirent_key(a, &key, b"name"),
+            encrypted_dirent_key(b, &key, b"name"),
+            encrypted_dirent_key(a, &key, b"other"),
+            encrypted_casefold_key(a, &key, b"name"),
+            encrypted_casefold_key(b, &key, b"name"),
+            encrypted_xattr_key(a, 1, &key, b"name"),
+            encrypted_xattr_key(a, 2, &key, b"name"),
+            encrypted_xattr_key(b, 1, &key, b"name"),
+        ] {
+            assert!(hashes.insert(row[row.len() - 32..].to_vec()));
+        }
+        assert_eq!(
+            encrypted_dirent_key(a, &key, b"name"),
+            encrypted_dirent_key(a, &key, b"name")
+        );
     }
 
     #[test]

@@ -21,7 +21,7 @@ use nerofs_core::principal::Principal;
 use nerofs_metadata::engine::{Commit, MetadataEngine, WriteTxn};
 use nerofs_metadata::redb_engine;
 use nerofs_metadata::schema::{CookieEntry, cookie_key};
-use nerofs_server::{OpenDataset, verify_copies};
+use nerofs_server::{OpenDataset, StorageServices, verify_copies};
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use nerofs_vfs::FileType;
 
@@ -43,35 +43,41 @@ fn dataset(root: &Path) -> Config {
     let config = config(root);
     let backend: Arc<dyn IoBackend> =
         Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
-    let d = OpenDataset::open(&config.datasets[0], &backend, 64).unwrap();
+    let services = StorageServices::open(&config).unwrap();
+    let d = OpenDataset::open(&config.datasets[0], &backend, &services, 64).unwrap();
+    let vfs = d.vfs().unwrap();
     let p = Principal::root();
-    let dir = d.vfs().mkdir(&p, InodeId::ROOT, b"dir", 0o755).unwrap().ino;
+    let dir = vfs.mkdir(&p, InodeId::ROOT, b"dir", 0o755).unwrap().ino;
     for i in 0..600 {
         let name = format!("file{i}");
-        let f = d.vfs().create(&p, dir, name.as_bytes(), 0o644).unwrap();
-        d.vfs()
-            .write(&p, f.ino, 0, b"content", Durability::Volatile)
+        let f = vfs.create(&p, dir, name.as_bytes(), 0o644).unwrap();
+        vfs.write(&p, f.ino, 0, b"content", Durability::Volatile)
             .unwrap();
     }
-    d.vfs().create(&p, dir, b"empty", 0o644).unwrap();
-    d.vfs().symlink(&p, dir, b"link", b"nowhere").unwrap();
+    vfs.create(&p, dir, b"empty", 0o644).unwrap();
+    vfs.symlink(&p, dir, b"link", b"nowhere").unwrap();
     d.close().unwrap();
     config
 }
 
-/// Every file with content below the data directory.
-fn data_files(dir: &Path) -> Vec<PathBuf> {
+fn all_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
-        let meta = entry.metadata().unwrap();
-        if meta.is_dir() {
-            out.extend(data_files(&entry.path()));
-        } else if meta.len() == 7 {
+        if entry.metadata().unwrap().is_dir() {
+            out.extend(all_files(&entry.path()));
+        } else {
             out.push(entry.path());
         }
     }
     out
+}
+
+/// Every file with content below the data directory.
+fn data_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = all_files(dir);
+    files.retain(|p| std::fs::metadata(p).unwrap().len() == 7);
+    files
 }
 
 fn run(root: &Path) -> Output {
@@ -122,12 +128,23 @@ fn a_directory_inside_itself_or_with_two_entries_is_damage_and_the_check_ends() 
     let config = dataset(t.path());
     let backend: Arc<dyn IoBackend> =
         Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
-    let d = OpenDataset::open(&config.datasets[0], &backend, 64).unwrap();
+    let services = StorageServices::open(&config).unwrap();
+    let d = OpenDataset::open(&config.datasets[0], &backend, &services, 64).unwrap();
     let p = Principal::root();
-    let dir = d.vfs().lookup(&p, InodeId::ROOT, b"dir").unwrap().ino;
-    let sub = d.vfs().mkdir(&p, dir, b"sub", 0o755).unwrap().ino;
-    let last = d.vfs().mkdir(&p, dir, b"visited", 0o755).unwrap().ino;
-    d.vfs().create(&p, last, b"file", 0o644).unwrap();
+    let dir = d
+        .vfs()
+        .unwrap()
+        .lookup(&p, InodeId::ROOT, b"dir")
+        .unwrap()
+        .ino;
+    let sub = d.vfs().unwrap().mkdir(&p, dir, b"sub", 0o755).unwrap().ino;
+    let last = d
+        .vfs()
+        .unwrap()
+        .mkdir(&p, dir, b"visited", 0o755)
+        .unwrap()
+        .ino;
+    d.vfs().unwrap().create(&p, last, b"file", 0o644).unwrap();
     d.close().unwrap();
     let engine = redb_engine::open(&t.path().join("m")).unwrap();
     let mut w = engine.write().unwrap();
@@ -204,4 +221,49 @@ fn a_live_configuration_is_refused() {
     let live = Config::from_toml_bytes(text.as_bytes()).unwrap();
     let e = verify_copies(&live).unwrap_err();
     assert!(e.to_string().contains("only for restored copies"), "{e}");
+}
+
+/// In object mode the pieces of a file are in packs, and files share them.
+#[test]
+fn an_object_dataset_is_read_whole() {
+    let t = tempfile::tempdir().unwrap();
+    let text =
+        config_text(t.path()) + "mode = \"object\"\nencryption = false\nlocal_capacity_gib = 1\n";
+    let config = Config::from_toml_bytes(text.as_bytes()).unwrap();
+    let backend: Arc<dyn IoBackend> =
+        Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
+    let services = StorageServices::open(&config).unwrap();
+    let d = OpenDataset::open(&config.datasets[0], &backend, &services, 64).unwrap();
+    let vfs = d.object_vfs().unwrap();
+    let p = Principal::root();
+    for (name, len) in [("large", 3 << 20), ("small", 100)] {
+        let f = vfs
+            .create(&p, InodeId::ROOT, name.as_bytes(), 0o644)
+            .unwrap();
+        let body: Vec<u8> = (0..len as u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        for (i, part) in body.chunks(1 << 20).enumerate() {
+            vfs.write(&p, f.ino, (i as u64) << 20, part, Durability::Volatile)
+                .unwrap();
+        }
+        // One pack for each file.
+        vfs.checkpoint().unwrap();
+    }
+    d.close().unwrap();
+    let reports = verify_copies(&config).unwrap();
+    assert_eq!((reports[0].files, reports[0].damaged), (2, 0));
+
+    // One byte in the first half of the largest pack: not at the end of the file.
+    let mut packs = all_files(&t.path().join("d"));
+    packs.sort_by_key(|p| std::fs::metadata(p).unwrap().len());
+    let largest = packs.last().unwrap();
+    let mut bytes = std::fs::read(largest).unwrap();
+    assert!(bytes.len() > 1 << 20);
+    let at = bytes.len() / 3;
+    bytes[at] ^= 1;
+    std::fs::write(largest, bytes).unwrap();
+    let reports = verify_copies(&config).unwrap();
+    assert_eq!(reports[0].damaged, 1, "{:?}", reports[0].listed);
+    assert!(reports[0].listed[0].contains("/large"));
 }

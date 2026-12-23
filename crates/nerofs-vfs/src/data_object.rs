@@ -39,26 +39,43 @@ use nerofs_metadata::schema::{
 };
 use nerofs_storage::object::cdc::{ChunkPolicy, FastCdc};
 use nerofs_storage::object::gc::{CarveHoldGuard, GcHolds};
-use nerofs_storage::object::manifest::{ChunkRef, Extent, ExtentKind, Manifest, ReadSpan};
+use nerofs_storage::object::manifest::{
+    ChunkRef, Extent, ExtentKind, HOLE_EXTENT_LEN, MANIFEST_HEADER_LEN, MAX_EXTENT_LEN, Manifest,
+    ReadSpan,
+};
 use nerofs_storage::object::pack::{PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN};
-use nerofs_storage::object::remote_tier::{DrainedPack, RemoteBridge};
-use nerofs_storage::object::tier::{CompactedLocalPack, LocalPackSummary, LocalTier, PackBackend};
+use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, DrainedPack, RemoteBridge};
+use nerofs_storage::object::tier::{CompactionOutcome, LocalPackSummary, LocalTier, PackBackend};
 
 use crate::crypto::DatasetCrypto;
-use crate::data::{ApplyMode, DataEdit, DataSpace, DataStore, MAX_IO, RemoteDrain};
+use crate::data::{ApplyMode, DataEdit, DataSpace, DataStore, MAX_IO};
 use crate::data_scrub::{ScrubData, Unreadable};
+use crate::vfs::manifest_room;
 
 mod scrub;
 
 /// Default maximum logical file size for the object plane (16 TiB, matching ext4).
 pub const DEFAULT_OBJECT_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024 * 1024;
-/// A file with this many extents takes no more edits. Each edit walks all of them when it is carved,
-/// also after a crash, and the manifest is in memory several times (up to 90 MB each) while it is
-/// written. As each write is carved on its own, this also bounds the size of a file: about 1 TiB in
+/// Attempts of a read that changes of the file and collections overtake.
+const MAX_OVERTAKEN_READS: u32 = 16;
+/// A file with this many extents takes no more edits. Each checkpoint writes all of them again, and
+/// the manifest is in memory several times (up to 90 MB each) while it is written. As each write is carved on its own, this also bounds the size of a file: about 1 TiB in
 /// writes of 1 MiB, 4 GiB in writes of 4 KiB.
 const MAX_EDITABLE_EXTENTS: usize = 1 << 20;
 /// Fixed file-slot count reported in `DataSpace`.
 const REPORTED_FILE_SLOTS: u64 = 1 << 24;
+
+/// Whether nothing replaced the manifest `b` that was read.
+fn same(a: Option<&Arc<Manifest>>, b: Option<&Arc<Manifest>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// Chunks that one checkpoint found unreadable in a file. They count as unreadable until it is
+/// done, so that all edits beside such a chunk are treated alike, and it is asked for only once.
+type Lost = BTreeSet<nerofs_core::id::ChunkAddress>;
 
 #[derive(Debug, Clone)]
 enum PendingEdit {
@@ -68,7 +85,7 @@ enum PendingEdit {
     },
     Write {
         offset: u64,
-        bytes: Vec<u8>,
+        bytes: Arc<[u8]>,
     },
     Truncate {
         size: u64,
@@ -82,7 +99,7 @@ enum PendingEdit {
 #[derive(Debug, Default)]
 struct State {
     /// Committed manifests (loaded at open and updated after each `sync_dirty` carve).
-    committed: BTreeMap<InodeId, Manifest>,
+    committed: BTreeMap<InodeId, Arc<Manifest>>,
     /// Uncommitted edits since the last `sync_dirty` carve.
     staged: BTreeMap<InodeId, Vec<PendingEdit>>,
     /// Inodes deleted since the last `sync_dirty` carve.
@@ -200,34 +217,25 @@ impl<B: PackBackend> ObjectData<B> {
         }
     }
 
+    /// The next `count` chunks after file offset `at`, without holes.
     fn collect_prefetch_addrs(
         manifest: &Manifest,
-        after_addr: nerofs_core::id::ChunkAddress,
+        at: u64,
         count: usize,
     ) -> Vec<nerofs_core::id::ChunkAddress> {
         if count == 0 {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(count);
+        let next = manifest.extents.partition_point(|e| e.file_offset <= at);
         let mut seen = BTreeSet::new();
-        let mut found = false;
-        for ext in &manifest.extents {
-            if let Some(ChunkRef { address, .. }) = ext.chunk_ref() {
-                if !found {
-                    if address == after_addr {
-                        found = true;
-                    }
-                    continue;
-                }
-                if seen.insert(address) {
-                    out.push(address);
-                    if out.len() >= count {
-                        break;
-                    }
-                }
-            }
-        }
-        out
+        manifest
+            .extents
+            .iter()
+            .skip(next)
+            .filter_map(|ext| ext.chunk_ref().map(|c| c.address))
+            .filter(|address| seen.insert(*address))
+            .take(count)
+            .collect()
     }
 
     /// Borrows the underlying local pack tier (for capacity inspection and `T-K1` smoke tests).
@@ -242,7 +250,7 @@ impl<B: PackBackend> ObjectData<B> {
     ///
     /// Lock poison errors.
     pub fn committed_manifest(&self, id: InodeId) -> Result<Option<Manifest>> {
-        Ok(self.lock()?.committed.get(&id).cloned())
+        Ok(self.lock()?.committed.get(&id).map(|m| (**m).clone()))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
@@ -359,7 +367,11 @@ impl<B: PackBackend> ObjectData<B> {
                     chunk_offset,
                     slice_len,
                 } => {
-                    let prefetch = Self::collect_prefetch_addrs(manifest, address, prefetch_count);
+                    let prefetch = Self::collect_prefetch_addrs(
+                        manifest,
+                        off.saturating_add(out.len() as u64),
+                        prefetch_count,
+                    );
                     let env = self.fetch_envelope(address, &prefetch)?;
                     let opened = if let Some(c) = &self.crypto {
                         let sub = c.domain_subkeys(manifest.domain_id, key_epoch)?;
@@ -564,6 +576,7 @@ impl<B: PackBackend> ObjectData<B> {
         ino: InodeId,
         domain: DomainId,
         ext: &Extent,
+        lost: &mut Lost,
     ) -> Result<Option<Vec<u8>>> {
         let c = ext.chunk_ref().ok_or_else(|| {
             Error::new(
@@ -571,6 +584,9 @@ impl<B: PackBackend> ObjectData<B> {
                 "extent is not backed by a chunk",
             )
         })?;
+        if lost.contains(&c.address) {
+            return Ok(None);
+        }
         let mut res = self.read_verified_full_chunk(domain, c.key_epoch, c.address, c.tag);
         if matches!(&res, Err(e) if matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::Io)) {
             // Rule out a transient bad read before giving up on merging.
@@ -607,6 +623,7 @@ impl<B: PackBackend> ObjectData<B> {
             kind = ?err.kind(),
             "edit overlaps an unreadable chunk; its untouched bytes are kept by reference"
         );
+        lost.insert(c.address);
         Ok(None)
     }
 
@@ -641,6 +658,7 @@ impl<B: PackBackend> ObjectData<B> {
         m: &mut Manifest,
         edit: &PendingEdit,
         pin_guards: &mut Vec<CarveHoldGuard>,
+        lost: &mut Lost,
     ) -> Result<()> {
         let domain = m.domain_id;
         let epoch = self.write_epoch(domain);
@@ -657,7 +675,7 @@ impl<B: PackBackend> ObjectData<B> {
                 }
                 // Check if `new_size` cuts inside an existing chunk extent.
                 let mut split: Option<Extent> = None;
-                for ext in &m.extents {
+                for ext in m.overlapping(new_size, new_size + 1) {
                     let ext_end = ext
                         .end()
                         .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
@@ -670,7 +688,7 @@ impl<B: PackBackend> ObjectData<B> {
                     return m.splice_truncate(new_size);
                 };
                 let start = ext.file_offset;
-                let plain = self.read_extent_for_carve(m.inode, domain, &ext)?;
+                let plain = self.read_extent_for_carve(m.inode, domain, &ext, lost)?;
                 let kept = self.keep_part(
                     domain,
                     &ext,
@@ -698,11 +716,11 @@ impl<B: PackBackend> ObjectData<B> {
                 let mut r_end = p_end;
                 let mut repl = Vec::new();
                 let mut right = Vec::new();
-                for ext in &m.extents {
+                for ext in m.overlapping(p_start, p_end) {
                     let ext_end = ext
                         .end()
                         .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
-                    if ext_end <= p_start || ext.file_offset >= p_end || ext.chunk_ref().is_none() {
+                    if ext.chunk_ref().is_none() {
                         continue;
                     }
                     let need_left = ext.file_offset < p_start;
@@ -710,7 +728,7 @@ impl<B: PackBackend> ObjectData<B> {
                     if !need_left && !need_right {
                         continue;
                     }
-                    let plain = self.read_extent_for_carve(m.inode, domain, ext)?;
+                    let plain = self.read_extent_for_carve(m.inode, domain, ext, lost)?;
                     if need_left {
                         r_start = ext.file_offset;
                         repl = self.keep_part(
@@ -767,11 +785,11 @@ impl<B: PackBackend> ObjectData<B> {
                 let mut loaded: Vec<(u64, Vec<u8>)> = Vec::new();
                 let mut kept_left: Option<Extent> = None;
                 let mut kept_right: Option<Extent> = None;
-                for ext in &m.extents {
+                for ext in m.overlapping(w_start, w_end) {
                     let ext_end = ext
                         .end()
                         .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
-                    if ext_end <= w_start || ext.file_offset >= w_end || ext.chunk_ref().is_none() {
+                    if ext.chunk_ref().is_none() {
                         continue;
                     }
                     let need_left = ext.file_offset < w_start;
@@ -779,7 +797,7 @@ impl<B: PackBackend> ObjectData<B> {
                     if !need_left && !need_right {
                         continue;
                     }
-                    if let Some(pt) = self.read_extent_for_carve(m.inode, domain, ext)? {
+                    if let Some(pt) = self.read_extent_for_carve(m.inode, domain, ext, lost)? {
                         r_start = r_start.min(ext.file_offset);
                         r_end = r_end.max(ext_end);
                         loaded.push((ext.file_offset, pt));
@@ -874,6 +892,7 @@ impl<B: PackBackend> ObjectData<B> {
         m: &mut Manifest,
         edits: &[PendingEdit],
         pin_guards: &mut Vec<CarveHoldGuard>,
+        lost: &mut Lost,
     ) -> Result<()> {
         let both_write = |a: &PendingEdit, b: &PendingEdit| {
             matches!(
@@ -882,7 +901,7 @@ impl<B: PackBackend> ObjectData<B> {
             )
         };
         for run in edits.chunk_by(both_write) {
-            self.apply_run(m, run, pin_guards)?;
+            self.apply_run(m, run, pin_guards, lost)?;
         }
         Ok(())
     }
@@ -892,17 +911,18 @@ impl<B: PackBackend> ObjectData<B> {
         m: &mut Manifest,
         run: &[PendingEdit],
         pin_guards: &mut Vec<CarveHoldGuard>,
+        lost: &mut Lost,
     ) -> Result<()> {
         if run.len() < 2 {
             for edit in run {
-                self.apply_edit_to_manifest(m, edit, pin_guards)?;
+                self.apply_edit_to_manifest(m, edit, pin_guards, lost)?;
             }
             return Ok(());
         }
         let groups = group_writes(m, run)?;
         for group in groups.into_iter().flat_map(WriteGroup::windows) {
-            for edit in self.merge_writes(m, &group)? {
-                self.apply_edit_to_manifest(m, &edit, pin_guards)?;
+            for edit in self.merge_writes(m, &group, lost)? {
+                self.apply_edit_to_manifest(m, &edit, pin_guards, lost)?;
             }
         }
         Ok(())
@@ -914,11 +934,16 @@ impl<B: PackBackend> ObjectData<B> {
     /// Between chunks that cannot be read now there is one write, so each readable chunk is made
     /// again once. Over an unreadable chunk only the written bytes are joined, which needs no read;
     /// the rest of that chunk is kept by reference.
-    fn merge_writes(&self, m: &Manifest, group: &WriteGroup<'_>) -> Result<Vec<PendingEdit>> {
+    fn merge_writes(
+        &self,
+        m: &Manifest,
+        group: &WriteGroup<'_>,
+        lost: &mut Lost,
+    ) -> Result<Vec<PendingEdit>> {
         if let [(offset, bytes)] = group.writes[..] {
             return Ok(vec![PendingEdit::Write {
                 offset,
-                bytes: bytes.to_vec(),
+                bytes: bytes.into(),
             }]);
         }
         let written: Vec<(u64, u64)> = touching(&group.writes)
@@ -926,17 +951,13 @@ impl<B: PackBackend> ObjectData<B> {
             .filter_map(|parts| range_of(parts))
             .collect();
         let mut chunks = Vec::new();
-        for ext in &m.extents {
+        for ext in m.overlapping(group.start, group.end) {
             let end = ext
                 .end()
                 .ok_or_else(|| Error::new(ErrorKind::Corrupt, "extent overflow"))?;
             // Nothing is left of what the writes cover completely, so it is neither read nor a border.
-            if end > group.start
-                && ext.file_offset < group.end
-                && ext.chunk_ref().is_some()
-                && !group.covers(&written, ext.file_offset, end)
-            {
-                let plain = self.read_extent_for_carve(m.inode, m.domain_id, ext)?;
+            if ext.chunk_ref().is_some() && !group.covers(&written, ext.file_offset, end) {
+                let plain = self.read_extent_for_carve(m.inode, m.domain_id, ext, lost)?;
                 chunks.push((ext.file_offset, end, plain));
             }
         }
@@ -951,6 +972,118 @@ impl<B: PackBackend> ObjectData<B> {
         }
         edits.extend(merge_parts(&group.within(from, group.end), &chunks)?);
         Ok(edits)
+    }
+
+    /// The bytes of a file in the state `base` with `edits` on top.
+    fn read_from(
+        &self,
+        base_opt: Option<&Manifest>,
+        edits: Option<&[PendingEdit]>,
+        off: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let Some(edits) = edits else {
+            let manifest = base_opt.ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    "live object inode has no manifest (INV-3)",
+                )
+            })?;
+            return self.read_manifest_slice(manifest, off, len);
+        };
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        // Compute effective logical size and apply staged edits over the requested read window.
+        let mut eff_size = base_opt.as_ref().map_or(0, |m| m.file_size);
+        let mut base_valid_end = eff_size;
+        let mut base_reset = base_opt.is_none();
+        for e in edits {
+            match e {
+                PendingEdit::CreateEmpty { .. } => {
+                    eff_size = 0;
+                    base_valid_end = 0;
+                    base_reset = true;
+                }
+                PendingEdit::Truncate { size } => {
+                    eff_size = *size;
+                    base_valid_end = base_valid_end.min(*size);
+                }
+                PendingEdit::Write { offset, bytes } => {
+                    eff_size = eff_size.max(offset.saturating_add(bytes.len() as u64));
+                }
+                PendingEdit::PunchHole { .. } => {}
+            }
+        }
+        if off >= eff_size {
+            return Ok(Vec::new());
+        }
+        let read_end = off.saturating_add(len as u64).min(eff_size);
+        let out_len = usize::try_from(read_end - off)
+            .map_err(|_| Error::new(ErrorKind::InvalidArgument, "read window overflows usize"))?;
+        let mut out = vec![0u8; out_len];
+
+        // Fill committed verified bytes for the portion still surviving before `base_valid_end`.
+        if !base_reset
+            && off < base_valid_end
+            && let Some(manifest) = base_opt
+        {
+            let take_end = read_end.min(base_valid_end);
+            let take_len = usize::try_from(take_end - off).unwrap_or(0);
+            let committed_slice = self.read_manifest_slice(manifest, off, take_len)?;
+            if let Some(dst) = out.get_mut(..committed_slice.len()) {
+                dst.copy_from_slice(&committed_slice);
+            }
+        }
+        // Replay staged edits onto `out` (handling truncate-then-extend zeroing accurately).
+        let mut cur_len = base_opt.as_ref().map_or(0, |m| m.file_size);
+        for e in edits {
+            match e {
+                PendingEdit::CreateEmpty { .. } => {
+                    out.fill(0);
+                    cur_len = 0;
+                }
+                PendingEdit::Truncate { size } => {
+                    if *size < cur_len && *size < read_end {
+                        let clear_from = usize::try_from(size.saturating_sub(off)).unwrap_or(0);
+                        if let Some(tail) = out.get_mut(clear_from..) {
+                            tail.fill(0);
+                        }
+                    }
+                    cur_len = *size;
+                }
+                PendingEdit::Write { offset, bytes } => {
+                    let w_end = offset.saturating_add(bytes.len() as u64);
+                    if w_end > off && *offset < read_end {
+                        let c_start = (*offset).max(off);
+                        let c_end = w_end.min(read_end);
+                        let src_off = usize::try_from(c_start - *offset).unwrap_or(0);
+                        let dst_off = usize::try_from(c_start - off).unwrap_or(0);
+                        let count = usize::try_from(c_end - c_start).unwrap_or(0);
+                        if let (Some(dst), Some(src)) = (
+                            out.get_mut(dst_off..dst_off + count),
+                            bytes.get(src_off..src_off + count),
+                        ) {
+                            dst.copy_from_slice(src);
+                        }
+                    }
+                    cur_len = cur_len.max(w_end);
+                }
+                PendingEdit::PunchHole { offset, len } => {
+                    let p_end = offset.saturating_add(*len).min(cur_len);
+                    if p_end > off && *offset < read_end && p_end > *offset {
+                        let c_start = (*offset).max(off);
+                        let c_end = p_end.min(read_end);
+                        let dst_off = usize::try_from(c_start - off).unwrap_or(0);
+                        let count = usize::try_from(c_end - c_start).unwrap_or(0);
+                        if let Some(dst) = out.get_mut(dst_off..dst_off + count) {
+                            dst.fill(0);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn encode_manifest_for_kv(&self, ino: InodeId, manifest: &Manifest) -> Result<Vec<u8>> {
@@ -1100,7 +1233,7 @@ fn merge_parts(parts: &[Part<'_>], chunks: &[ChunkBytes]) -> Result<Option<Pendi
     }
     Ok(Some(PendingEdit::Write {
         offset: start,
-        bytes: merged,
+        bytes: merged.into(),
     }))
 }
 
@@ -1111,13 +1244,6 @@ type SeqWrite<'a> = (usize, u64, &'a [u8]);
 /// not matter.
 fn group_writes<'a>(m: &Manifest, run: &'a [PendingEdit]) -> Result<Vec<WriteGroup<'a>>> {
     let overflow = || Error::new(ErrorKind::Corrupt, "extent overflow");
-    // Disjoint chunk extents in file order.
-    let mut chunks = Vec::with_capacity(m.extents.len());
-    for ext in &m.extents {
-        if !matches!(ext.kind, ExtentKind::Hole) {
-            chunks.push((ext.file_offset, ext.end().ok_or_else(overflow)?));
-        }
-    }
     let mut parts = Vec::with_capacity(run.len());
     for (seq, edit) in run.iter().enumerate() {
         let PendingEdit::Write { offset, bytes } = edit else {
@@ -1129,12 +1255,16 @@ fn group_writes<'a>(m: &Manifest, run: &'a [PendingEdit]) -> Result<Vec<WriteGro
         let end = offset
             .checked_add(bytes.len() as u64)
             .ok_or_else(overflow)?;
-        let first = chunks.partition_point(|c| c.1 <= *offset);
-        let after = chunks.partition_point(|c| c.0 < end);
-        let cut = chunks.get(first..after).unwrap_or(&[]);
-        let start = cut.first().map_or(*offset, |c| c.0.min(*offset));
-        let end = cut.last().map_or(end, |c| c.1.max(end));
-        parts.push((start, end, seq, *offset, bytes.as_slice()));
+        let chunk = |e: &&Extent| e.kind != ExtentKind::Hole;
+        let cut = m.overlapping(*offset, end);
+        let first = cut.iter().find(chunk);
+        let start = first.map_or(*offset, |e| e.file_offset.min(*offset));
+        let last = cut.iter().rfind(chunk);
+        let end = match last {
+            Some(e) => e.end().ok_or_else(overflow)?.max(end),
+            None => end,
+        };
+        parts.push((start, end, seq, *offset, &**bytes));
     }
     parts.sort_unstable_by_key(|p| (p.0, p.2));
     let mut groups: Vec<(u64, u64, Vec<SeqWrite<'_>>)> = Vec::new();
@@ -1185,7 +1315,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         for (ino, raw) in manifests {
             match self.open_manifest(ino, &raw) {
                 Ok(m) => {
-                    st.committed.insert(ino, m);
+                    st.committed.insert(ino, Arc::new(m));
                 }
                 // Damage in one manifest keeps one file unreadable, not the dataset closed (WP-2.5b
                 // §5.4). A newer format is no damage and still refuses the open.
@@ -1222,6 +1352,14 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         Ok(std::mem::take(&mut st.manifest_updates)
             .into_iter()
             .collect())
+    }
+
+    fn matches_crypto(&self, crypto: Option<&Arc<DatasetCrypto>>) -> bool {
+        match (&self.crypto, crypto) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     fn supports_remote_durable(&self) -> bool {
@@ -1281,10 +1419,19 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         remote.commit_catalog(converted)
     }
 
-    fn drain_remote(
+    fn skip_pack_ids(&self, used: &[u64]) -> Result<()> {
+        self.tier.skip_pack_ids(used)
+    }
+
+    fn spare_local_packs(
         &self,
-        in_use: &BTreeSet<nerofs_core::id::ChunkAddress>,
-    ) -> Result<RemoteDrain> {
+        keep: &BTreeSet<u64>,
+        live: &BTreeSet<nerofs_core::id::ChunkAddress>,
+    ) -> Result<Vec<(u64, BTreeSet<nerofs_core::id::ChunkAddress>)>> {
+        self.tier.spare_packs(keep, live)
+    }
+
+    fn drain_remote(&self, backlog: &mut DrainBacklog) -> Result<DrainBatch<RemotePackMeta>> {
         let Some(remote) = &self.remote else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -1293,20 +1440,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         };
         let pinned: BTreeSet<u64> = self.tier.pack_ids()?.into_iter().collect();
         let _guard = self.holds.pin_drain_packs(pinned);
-        let drained = remote.drain_sealed_packs(&self.tier, self.dataset_id, in_use)?;
-        let incomplete = (!drained.blocked.is_empty()).then(|| {
-            Error::new(
-                ErrorKind::Corrupt,
-                format!(
-                    "{} chunks of files or snapshots have no verified copy to upload; remote \
-                     durability is on hold",
-                    drained.blocked.len()
-                ),
-            )
-        });
-        Ok(RemoteDrain {
-            packs: drained.packs.into_iter().map(drained_to_meta).collect(),
-            incomplete: drained.interrupted.or(incomplete),
+        let batch = remote.drain_sealed_packs(&self.tier, self.dataset_id, backlog)?;
+        Ok(DrainBatch {
+            packs: batch.packs.into_iter().map(drained_to_meta).collect(),
+            more: batch.more,
+            error: batch.error,
         })
     }
 
@@ -1332,7 +1470,29 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     fn live_chunk_addresses(&self) -> Result<BTreeSet<nerofs_core::id::ChunkAddress>> {
         let st = self.lock()?;
         st.check_references_known()?;
-        Ok(st.committed.values().flat_map(chunk_addresses).collect())
+        Ok(st
+            .committed
+            .values()
+            .flat_map(|m| chunk_addresses(m))
+            .collect())
+    }
+
+    fn live_among(
+        &self,
+        addrs: &BTreeSet<nerofs_core::id::ChunkAddress>,
+    ) -> Result<BTreeSet<nerofs_core::id::ChunkAddress>> {
+        if addrs.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let st = self.lock()?;
+        st.check_references_known()?;
+        Ok(st
+            .committed
+            .values()
+            .flat_map(|m| &m.extents)
+            .filter_map(|ext| ext.chunk_ref().map(|c| c.address))
+            .filter(|address| addrs.contains(address))
+            .collect())
     }
 
     fn scrub_data(&self) -> Option<&dyn ScrubData> {
@@ -1347,28 +1507,25 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         &self,
         source_pack_ids: &[u64],
         live_chunks: &BTreeSet<nerofs_core::id::ChunkAddress>,
-    ) -> Result<Option<CompactedLocalPack>> {
-        self.tier.stage_compacted_pack(source_pack_ids, live_chunks)
+    ) -> Result<CompactionOutcome> {
+        self.tier.compact_packs(source_pack_ids, live_chunks)
     }
 
-    fn upload_remote_pack(&self, pack_id: u64) -> Result<RemotePackMeta> {
+    fn upload_chunks(
+        &self,
+        chunks: &BTreeSet<nerofs_core::id::ChunkAddress>,
+        choose: &mut dyn FnMut(
+            &BTreeSet<nerofs_core::id::ChunkAddress>,
+        ) -> BTreeSet<nerofs_core::id::ChunkAddress>,
+    ) -> Result<Option<RemotePackMeta>> {
         let Some(remote) = &self.remote else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "remote tier is not configured",
             ));
         };
-        let _guard = self.holds.pin_drain_packs(BTreeSet::from([pack_id]));
-        let bytes = self.tier.read_raw_pack(pack_id)?;
-        let drained = remote
-            .upload_and_verify_pack(self.dataset_id, pack_id, &bytes)
-            .or_else(|e| {
-                if e.kind() == ErrorKind::AlreadyExists {
-                    remote.skip_taken_pack_ids(&self.tier, self.dataset_id)?;
-                }
-                Err(e)
-            })?;
-        Ok(drained_to_meta(drained))
+        let pack = remote.upload_chunks(&self.tier, self.dataset_id, chunks, choose)?;
+        Ok(pack.map(drained_to_meta))
     }
 
     fn remove_local_packs(&self, pack_ids: &[u64]) -> Result<u64> {
@@ -1528,7 +1685,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             .committed
             .get(&id)
             .into_iter()
-            .flat_map(chunk_addresses)
+            .flat_map(|m| chunk_addresses(m))
             .collect())
     }
 
@@ -1587,7 +1744,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         st.staged_bytes = st.staged_bytes.saturating_add(bytes.len() as u64);
         st.staged.entry(id).or_default().push(PendingEdit::Write {
             offset: off,
-            bytes: bytes.to_vec(),
+            bytes: bytes.into(),
         });
         Ok(())
     }
@@ -1633,118 +1790,29 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 "read length exceeds MAX_IO",
             ));
         }
-        let (base_opt, edits) = {
-            let st = self.lock()?;
-            if Self::is_unknown(&st, id) {
-                return Err(Self::unknown_manifest());
-            }
-            if !Self::is_live(&st, id) {
-                return Err(Error::new(ErrorKind::NotFound, "object inode not found"));
-            }
-            (st.committed.get(&id).cloned(), st.staged.get(&id).cloned())
-        };
-        let Some(edits) = edits else {
-            let manifest = base_opt.ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Corrupt,
-                    "live object inode has no manifest (INV-3)",
-                )
-            })?;
-            return self.read_manifest_slice(&manifest, off, len);
-        };
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        // Compute effective logical size and apply staged edits over the requested read window.
-        let mut eff_size = base_opt.as_ref().map_or(0, |m| m.file_size);
-        let mut base_valid_end = eff_size;
-        let mut base_reset = base_opt.is_none();
-        for e in &edits {
-            match e {
-                PendingEdit::CreateEmpty { .. } => {
-                    eff_size = 0;
-                    base_valid_end = 0;
-                    base_reset = true;
+        // The chunks are read without the lock. If the file has changed since, a collection may have
+        // removed the ones it had: the new state is read then.
+        let mut attempts = 0;
+        loop {
+            let (base, edits) = {
+                let st = self.lock()?;
+                if Self::is_unknown(&st, id) {
+                    return Err(Self::unknown_manifest());
                 }
-                PendingEdit::Truncate { size } => {
-                    eff_size = *size;
-                    base_valid_end = base_valid_end.min(*size);
+                if !Self::is_live(&st, id) {
+                    return Err(Error::new(ErrorKind::NotFound, "object inode not found"));
                 }
-                PendingEdit::Write { offset, bytes } => {
-                    eff_size = eff_size.max(offset.saturating_add(bytes.len() as u64));
-                }
-                PendingEdit::PunchHole { .. } => {}
+                (st.committed.get(&id).cloned(), st.staged.get(&id).cloned())
+            };
+            attempts += 1;
+            match self.read_from(base.as_deref(), edits.as_deref(), off, len) {
+                Err(e)
+                    if attempts < MAX_OVERTAKEN_READS
+                        && matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::NotFound)
+                        && !same(self.lock()?.committed.get(&id), base.as_ref()) => {}
+                other => return other,
             }
         }
-        if off >= eff_size {
-            return Ok(Vec::new());
-        }
-        let read_end = off.saturating_add(len as u64).min(eff_size);
-        let out_len = usize::try_from(read_end - off)
-            .map_err(|_| Error::new(ErrorKind::InvalidArgument, "read window overflows usize"))?;
-        let mut out = vec![0u8; out_len];
-
-        // Fill committed verified bytes for the portion still surviving before `base_valid_end`.
-        if !base_reset
-            && off < base_valid_end
-            && let Some(manifest) = &base_opt
-        {
-            let take_end = read_end.min(base_valid_end);
-            let take_len = usize::try_from(take_end - off).unwrap_or(0);
-            let committed_slice = self.read_manifest_slice(manifest, off, take_len)?;
-            if let Some(dst) = out.get_mut(..committed_slice.len()) {
-                dst.copy_from_slice(&committed_slice);
-            }
-        }
-        // Replay staged edits onto `out` (handling truncate-then-extend zeroing accurately).
-        let mut cur_len = base_opt.as_ref().map_or(0, |m| m.file_size);
-        for e in &edits {
-            match e {
-                PendingEdit::CreateEmpty { .. } => {
-                    out.fill(0);
-                    cur_len = 0;
-                }
-                PendingEdit::Truncate { size } => {
-                    if *size < cur_len && *size < read_end {
-                        let clear_from = usize::try_from(size.saturating_sub(off)).unwrap_or(0);
-                        if let Some(tail) = out.get_mut(clear_from..) {
-                            tail.fill(0);
-                        }
-                    }
-                    cur_len = *size;
-                }
-                PendingEdit::Write { offset, bytes } => {
-                    let w_end = offset.saturating_add(bytes.len() as u64);
-                    if w_end > off && *offset < read_end {
-                        let c_start = (*offset).max(off);
-                        let c_end = w_end.min(read_end);
-                        let src_off = usize::try_from(c_start - *offset).unwrap_or(0);
-                        let dst_off = usize::try_from(c_start - off).unwrap_or(0);
-                        let count = usize::try_from(c_end - c_start).unwrap_or(0);
-                        if let (Some(dst), Some(src)) = (
-                            out.get_mut(dst_off..dst_off + count),
-                            bytes.get(src_off..src_off + count),
-                        ) {
-                            dst.copy_from_slice(src);
-                        }
-                    }
-                    cur_len = cur_len.max(w_end);
-                }
-                PendingEdit::PunchHole { offset, len } => {
-                    let p_end = offset.saturating_add(*len).min(cur_len);
-                    if p_end > off && *offset < read_end && p_end > *offset {
-                        let c_start = (*offset).max(off);
-                        let c_end = p_end.min(read_end);
-                        let dst_off = usize::try_from(c_start - off).unwrap_or(0);
-                        let count = usize::try_from(c_end - c_start).unwrap_or(0);
-                        if let Some(dst) = out.get_mut(dst_off..dst_off + count) {
-                            dst.fill(0);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(out)
     }
 
     fn size(&self, id: InodeId) -> Result<Option<u64>> {
@@ -1768,7 +1836,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 .map(|(&id, ops)| (id, ops.clone()))
                 .collect();
             let removed: Vec<InodeId> = st.removed.iter().copied().collect();
-            let bases: BTreeMap<InodeId, Manifest> = dirty
+            let bases: BTreeMap<InodeId, Arc<Manifest>> = dirty
                 .iter()
                 .filter_map(|(id, _)| st.committed.get(id).cloned().map(|m| (*id, m)))
                 .collect();
@@ -1798,15 +1866,20 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 ));
                 break;
             }
-            let mut m = base_manifests.get(ino).cloned().unwrap_or_else(|| {
-                Manifest::empty(
-                    *ino,
-                    Generation::INITIAL,
-                    self.default_domain(),
-                    self.policy.id(),
-                )
-            });
-            if let Err(e) = self.apply_edits_to_manifest(&mut m, edits, &mut pin_guards) {
+            let mut m = base_manifests.get(ino).map_or_else(
+                || {
+                    Manifest::empty(
+                        *ino,
+                        Generation::INITIAL,
+                        self.default_domain(),
+                        self.policy.id(),
+                    )
+                },
+                |m| (**m).clone(),
+            );
+            if let Err(e) =
+                self.apply_edits_to_manifest(&mut m, edits, &mut pin_guards, &mut Lost::new())
+            {
                 staged_res = Err(e);
             }
             if staged_res.is_ok() {
@@ -1855,7 +1928,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             st.manifest_updates.insert(ino, None);
         }
         for (ino, m, encoded) in new_manifests {
-            st.committed.insert(ino, m);
+            st.committed.insert(ino, Arc::new(m));
             st.unreadable.manifests.remove(&ino);
             st.unreadable.stored_manifests.remove(&ino);
             st.manifest_updates.insert(ino, Some(encoded));
@@ -1872,6 +1945,22 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn rewrites_chunks(&self) -> bool {
         true
+    }
+
+    fn chunk_list_room(&self, id: InodeId, size: u64) -> Result<u64> {
+        let extents = {
+            let st = self.lock()?;
+            let list = st.committed.get(&id);
+            list.map_or(0, |m| m.extents.partition_point(|e| e.file_offset < size))
+        };
+        let bytes = (extents as u64).saturating_mul(MAX_EXTENT_LEN as u64);
+        Ok(manifest_room(
+            bytes.saturating_add(MANIFEST_HEADER_LEN as u64),
+        ))
+    }
+
+    fn hole_list_room(&self, len: u64) -> u64 {
+        manifest_room((len / u64::from(u32::MAX)).saturating_mul(HOLE_EXTENT_LEN as u64))
     }
 
     /// A chunk is never changed in place: an edit seals its new bytes together with what stays of
@@ -1898,7 +1987,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             .tier
             .used_bytes()?
             .saturating_add(self.lock()?.staged_bytes);
-        let free = total.saturating_sub(used);
+        let mut free = total.saturating_sub(used);
+        // The host file system may have less room than the configured limit.
+        if let Some(host) = self.tier.host_room()? {
+            free = free.min(host.avail_bytes);
+        }
         let files = self.lock()?.committed.len() as u64;
         Ok(DataSpace {
             total_bytes: total,

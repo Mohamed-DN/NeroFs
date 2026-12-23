@@ -33,6 +33,6 @@ pub use state::{
     StateManager, StateSnapshot,
 };
 pub use vfs::{
-    ApplierMode, Attr, DirEntry, DirPage, FailureCause, FileType, Limits, PathConf, SetAttr,
-    SetTime, StatFs, Vfs, VfsOptions, VfsStats, WriteReply,
+    ApplierMode, Attr, DirEntry, DirPage, DrainReport, FailureCause, FileType, Limits, PathConf,
+    SetAttr, SetTime, StatFs, Vfs, VfsOptions, VfsStats, WriteReply,
 };

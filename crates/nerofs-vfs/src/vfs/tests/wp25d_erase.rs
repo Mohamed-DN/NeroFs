@@ -487,7 +487,7 @@ fn a_profile_switch_skips_sealed_domains() {
 /// A read-only open shows the state of the journal, the seal included.
 #[test]
 fn a_read_only_open_honours_an_unapplied_seal() {
-    let s = Setup::new(0x25D_0270);
+    let mut s = Setup::new(0x25D_0270);
     let v = s.open();
     let t = tree(&v);
     put_file(&v, ROOT, b"open", b"public");
@@ -496,7 +496,7 @@ fn a_read_only_open_honours_an_unapplied_seal() {
     v.checkpoint().unwrap();
     seal(&v, t.domain);
     let mut format = s.format();
-    log_profile_switch(&s, &v);
+    log_profile_switch(&mut s, &v);
     drop(v);
     format.stamp.ro_compat |= 1 << 7;
     let mut w = s.s.engine.write().unwrap();
@@ -1178,7 +1178,7 @@ fn a_new_domain_in_an_old_backup_starts_without_old_names() {
         let live = v.set_directory_domain(&admin(), dir).unwrap();
         put_file(&v, dir, b"g", b"y");
         if switch {
-            log_profile_switch(&s, &v);
+            log_profile_switch(&mut s, &v);
         }
         drop(v);
         if read_only {
@@ -1485,7 +1485,7 @@ fn directories_removed_in_an_old_backup_leave_no_names() {
             v.rmdir(&r, t.sub, b"gone").unwrap();
         }
         if switch == 1 {
-            log_profile_switch(&s, &v);
+            log_profile_switch(&mut s, &v);
         }
         drop(v);
         if read_only {
@@ -1511,7 +1511,9 @@ fn directories_removed_in_an_old_backup_leave_no_names() {
 }
 
 /// A switch that a crash stopped between its record and the rebuild of the index.
-fn log_profile_switch(s: &Setup, v: &ObjVfs) {
+/// Logs a switch to `Mixed` that the next open has to replay, and has the setup open with it.
+fn log_profile_switch(s: &mut Setup, v: &ObjVfs) {
+    s.profile = SemanticProfile::Mixed;
     let switch = Record::SetProfile {
         profile: SemanticProfile::Mixed,
         unicode_version: UNICODE_CASEFOLD_VERSION,
@@ -1533,7 +1535,7 @@ fn an_old_backup_with_an_erase_and_a_profile_switch() {
     v.create(&root(), t.sub, b"FILE", 0o600).unwrap();
     v.checkpoint().unwrap();
     let first = seal(&v, t.nested);
-    log_profile_switch(&s, &v);
+    log_profile_switch(&mut s, &v);
     drop(v);
     let mut keys = s.keys.clone();
     keys.delete_domain_keys(&[t.nested], first.seal_lsn, 1)
@@ -1549,7 +1551,6 @@ fn an_old_backup_with_an_erase_and_a_profile_switch() {
     assert_out_of_reach(&v, &t);
     assert_eq!(v.advance_erases().unwrap().moved.len(), 2);
     v.close().unwrap();
-    s.profile = SemanticProfile::Mixed;
     s.restored = false;
     s.open().close().unwrap();
 }

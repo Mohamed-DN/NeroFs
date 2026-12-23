@@ -18,6 +18,8 @@ format = "text"
 # table there is no socket.
 [admin]
 socket = "/run/nerofs/admin.sock"
+# A second socket that only shows, for the web console (docs/OPERATIONS.md section 5.8).
+# view_socket = "/run/nerofs-view/view.sock"
 
 # --- Network gate (ADR-0008): deny by default -------------------------------------------------
 # A connection is accepted only from a zone that is bound to the listener it reached. The peer is
@@ -48,6 +50,8 @@ socket = "/run/nerofs/admin.sock"
 # root_uid = 0                          # applied once when created; ignored afterwards
 # root_gid = 0                          # applied once when created; ignored afterwards
 # root_mode = "0755"                    # octal permission bits only; ignored afterwards
+# profile = "posix"                     # file name rules: posix | windows | mixed; changed later
+#                                       # only with `nerofs-server switch-profile`
 #
 # [[export]]                            # a directory of a dataset offered to NFS clients
 # name = "projects"                     # clients mount /projects
@@ -79,3 +83,49 @@ socket = "/run/nerofs/admin.sock"
 # port = 9464
 # zones = ["admin"]
 # allow_remote = false                  # default
+
+# --- Object mode, encryption and S3 copies: EXPERIMENTAL ----------------------------------------
+# Keep another copy of the data. Read docs/USER_GUIDE.md section 13 first: without its keys an
+# encrypted dataset is lost for ever. This file never holds a secret, only the paths of secret files
+# (owner, mode and directory rules: docs/CONFIGURATION.md, "Secret files").
+#
+# [[key_holder]]                        # holds the keys that open encrypted datasets
+# name = "disk"
+# kind = "local-file"                   # or "openbao", below
+# dir = "/var/lib/nerofs/key-holder"    # created on first start; outside every dataset
+# kek_file = "/etc/nerofs/secrets/nerofs.kek" # nerofs-server keygen --out <PATH>; not inside dir
+#
+# [[key_holder]]
+# name = "bao"
+# kind = "openbao"
+# url = "https://bao.example:8200"      # https://host[:port], no path
+# mount = "transit"                     # default; mount path of the transit engine
+# token_file = "/etc/nerofs/secrets/openbao.token"
+# ca_file = "/etc/nerofs/openbao-ca.pem" # optional: the only CA to trust; default: the system's
+#
+# [[s3]]                                # a store that receives a second copy of file data
+# name = "offsite"
+# endpoint = "https://s3.example"
+# bucket = "nerofs"
+# region = "us-east-1"                  # default
+# prefix = ""                           # default: the top of the bucket
+# credentials_file = "/etc/nerofs/secrets/offsite.s3"
+# ca_file = "/etc/nerofs/s3-ca.pem"     # optional: the only CA to trust; default: the system's
+# path_style = true                     # default; false addresses the bucket as bucket.endpoint
+# request_timeout_secs = 30             # default
+#
+# [[dataset]]
+# name = "vault"
+# journal_dir = "/var/lib/nerofs/vault/journal"
+# metadata_dir = "/var/lib/nerofs/vault/metadata"
+# data_dir = "/var/lib/nerofs/vault/data"
+# mode = "object"                       # default "native"; fixed when the dataset is created
+# encryption = true                     # default in object mode; fixed when the dataset is created
+# key_holder = "disk"                   # required when encrypted
+# local_capacity_gib = 100              # required; unused data counts until collected
+# chunking = "small"                    # default; "large" for big files written once
+# gc_interval_secs = 3600               # default; 0 = never
+# gc_grace_secs = 3600                  # default
+# s3 = "offsite"                        # optional; may be added later
+# drain_interval_secs = 60              # default; only with s3
+# allow_unencrypted_s3 = false          # default; true = the store may hold readable data

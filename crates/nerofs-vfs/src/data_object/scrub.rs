@@ -41,7 +41,7 @@ impl State {
         self.committed
             .iter()
             .filter(|(_, m)| !barred.contains(&m.domain_id))
-            .flat_map(uses_in)
+            .flat_map(|(ino, m)| uses_in((ino, m)))
     }
 
     /// Refuses while anything is unreadable: what it refers to would look dead (rule 8).

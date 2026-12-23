@@ -136,6 +136,7 @@ impl Stack {
                     hydrate_local: false,
                     offline_threshold: 1,
                     offline_cooldown: Duration::from_secs(1),
+                    allow_plaintext: true,
                 },
             )));
         }
@@ -1001,7 +1002,6 @@ fn gc_leaves_no_copy_behind_while_the_remote_is_offline() {
     v.drain_remote().unwrap();
     v.unlink(&root(), ROOT, b"b").unwrap();
     flush(&v).unwrap();
-    let before = s.packs.list_packs().unwrap();
     let remote = s.remote.as_ref().unwrap();
     remote.set_offline(true).unwrap();
     for _ in 0..3 {
@@ -1009,17 +1009,22 @@ fn gc_leaves_no_copy_behind_while_the_remote_is_offline() {
             v.run_gc(&eager_gc()).unwrap_err().kind(),
             ErrorKind::Unavailable
         );
-        assert_eq!(s.packs.list_packs().unwrap(), before);
+        // Space here does not wait for the store: the pack was rewritten once, and only once.
+        assert_eq!(s.packs.list_packs().unwrap(), [2]);
         assert_eq!(v.read(&root(), a, 0, 3000).unwrap(), noise(1, 3000));
     }
     remote.set_offline(false).unwrap();
     s.clock.advance(Duration::from_secs(2));
+    // The object still holds the dead chunk; now it is rewritten too.
+    let bridge = v.inner.data.remote().unwrap();
+    let object = bridge.catalog().pack_ids().unwrap();
+    let r = v.run_gc(&eager_gc()).unwrap();
     assert_eq!(
-        v.run_gc(&eager_gc())
-            .unwrap()
-            .compacted_source_packs_removed,
-        1
+        (r.compacted_packs_created, r.remote_packs_compacted),
+        (0, 1)
     );
+    let rewritten = bridge.catalog().pack_ids().unwrap();
+    assert!(rewritten.len() == 1 && rewritten != object, "{rewritten:?}");
     assert_eq!(s.packs.list_packs().unwrap().len(), 1);
     assert_eq!(v.read(&root(), a, 0, 3000).unwrap(), noise(1, 3000));
     v.close().unwrap();

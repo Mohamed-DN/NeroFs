@@ -390,6 +390,50 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   directory entry names are bound to their child, type and cookie (`NFDV` 2), and every encrypted journal
   record to its LSN, with WRITE data bound to its inode and offset (record payload 4, encrypted only).
   Unencrypted formats are unchanged. Older encrypted values are refused as unsupported.
+- 2026-12-22 — Phase 2 WP-2.2c (object mode, encryption, S3 copies, garbage collection and name
+  profiles in the server; **Experimental**, not yet run on the lab VM):
+  - `nerofs-core`: additive schema 2 keys: `[[key_holder]]`, `[[s3]]`, and in `[[dataset]]` `mode`,
+    `encryption`, `key_holder`, `s3`, `allow_unencrypted_s3`, `profile`, `local_capacity_gib`,
+    `chunking`, `gc_interval_secs`, `gc_grace_secs`, `drain_interval_secs`. Existing files keep their
+    meaning; the default is still an unencrypted native dataset.
+  - `nerofs-server`: secret files with owner, mode and directory checks; keys created only for a dataset
+    that never held data; `data-plane` and `remote-target` files that refuse a changed mode or
+    store; a dataset that was restored only in part is refused; one maintenance thread per object dataset
+    for uploads and garbage collection, which carries on after errors and damaged packs; commands `keygen` and `switch-profile`; `check`
+    also reads the secret files in use. Cargo feature `s3`, on by default.
+  - `nerofs-security`: TLS transport for the OpenBao key holder, with an optional private CA and no
+    switch to skip the certificate check.
+  - `nerofs-storage`, `nerofs-vfs`: uploads are committed in batches; the store is listed page by page, in
+    order and with a limit, before writers are stopped; compaction works in bounded groups and removes its new
+    pack when the upload fails; private CA for S3; a data plane that does not encrypt as the
+    dataset requires is refused, and so is a remote store on an unencrypted dataset without an opt-in.
+  - S3 requests run side by side, and readers of the store no longer hold up writers.
+  - Garbage collection goes on past leftover objects in the store, objects with a planted name and damaged
+    packs, never takes the room of accepted writes, and removes what a crash left. A read that a collection
+    overtakes is repeated.
+  - Uploads: what was uploaded before an outage counts; ids that are taken in the store are passed over.
+  - Local space is freed while the store is down; remote packs are compacted on their own.
+  - A first start or a `switch-profile` that is interrupted leaves the dataset with the old or the new name
+    rules, never with others than the server says.
+  - `verify-copy` also checks object datasets, and reads their files whole, without using the store.
+  - **Changed format of encrypted datasets** (no released version wrote any): the hash of a name covers its
+    directory, or its inode for an extended attribute, so equal names in two places do not look equal on disk.
+  - The space admission also counts the chunk lists that a checkpoint writes, in pieces of 1 MiB; a nearly full
+    metadata disk refuses a write instead of failing the dataset later.
+  - The store holds each chunk once. Objects that are missing in the store are uploaded again. Datasets that share a
+    store take turns in order, and local space is freed without waiting for one.
+  - S3: `ca_file` is the only CA trusted for the store, as for OpenBao; credential and certificate errors are named; an
+    answer longer than what was asked for is cut off, error answers and listings too.
+  - Together with snapshots: uploads and garbage collection count what snapshots keep, and the space admission the
+    lists they copy. A key holder or store that is refused closes only the datasets that name it.
+  - The directory of a `ca_file`, and of the file it links to, is checked like that of a secret.
+  - `verify-copy` and `switch-profile` create nothing for a dataset that was never started.
+  - Older servers refuse an object dataset with a chunk list above 1 MiB as damaged.
+  - If the disk of a key holder is not mounted, its encrypted datasets stay closed; no new key file is started for a
+    dataset that has its keys there. A key file that a newer version changed is refused, not rewritten.
+  - `nerofs-backup` leaves out only the datasets it cannot save (encrypted, object mode, S3). It saves the others and then
+    fails; before, it saved none.
+  - Docs: `CONFIGURATION.md`, `USER_GUIDE.md` §13, `config/nerofs.example.toml`, `THREAT_MODEL.md`.
 - 2026-12-22 — Installable package and operations guide:
   - `packaging/`: Debian package and archive for amd64 and arm64 (built against glibc 2.36), sandboxed
     systemd unit, `nerofs` service user, license texts of all linked crates.
@@ -542,9 +586,19 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   engine that stopped at a read error makes the dataset read-only at once, and no longer only at the next write.
 - 2026-12-23 — Alerts in `nerofs status` (`nerofs-server`, `nerofs-api`): each dataset shows what needs its owner, since when and
   what to do. The exit status is 4 also when an urgent alert is open.
+- 2026-12-23 — **Fixed** (`nerofs-metadata`, `nerofs-vfs`): on a nearly full metadata disk, cleaning up deleted snapshots while
+  something reads, or opening the dataset, could use up the last free bytes, and the dataset then became read-only. The
+  cleanup now waits for the readers, and the metadata file is compacted only when the disk has the room for it.
 - 2026-12-23 — Alerts about backups (`nerofs-server`, `nerofs-backup`): `nerofs status` says when a dataset has no recent backup
   that passed its drill, when the newest backup had to leave it out, and when nobody checks the backups at all. The units of the
   package tell the server by themselves (`nerofs-backup status --note`).
+- 2026-12-23 — Web console (`nerofs-console`, ADR-0022): a page for the browser that shows what needs the owner, who uses how much, what is
+  shared with whom, and night by night whether a proven backup was made. Several people with roles, invited with a code; password and
+  one-time code. It changes nothing in the storage, is off by default and accepts private networks only.
+- 2026-12-23 — `[admin] view_socket` (`nerofs-server`): a second local socket that only shows. `GET /v1/overview` gives the status,
+  the room on the three disks, the state of the backups and the shares.
+- 2026-12-23 — Web console on a public name (`nerofs-console`, `[public]` in `console.toml`): a second door for a Cloudflare tunnel, off
+  unless asked for. From outside nobody can invite, change roles or remove somebody.
 - 2026-12-23 — Alerts through NeroNet (`nerofs-server`, `nerofs-api`): `sudo nerofs alerts neronet on` sends the list of what needs the
   owner to the NeroNet node on the same machine, at each change and once a minute. Off until somebody turns it on. Names do not
   leave the server; the command shows which made-up id stands for which dataset.

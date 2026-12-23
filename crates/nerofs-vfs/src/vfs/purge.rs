@@ -13,6 +13,7 @@
 //! An erase of the whole dataset is not purged here. [`Vfs::purge`] removes such a dataset.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use nerofs_core::id::{DomainId, InodeId};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -27,13 +28,18 @@ use super::erase::EraseProgress;
 use super::erase_keys::retry_at;
 use super::ops::corrupt;
 use super::overlay::{get_domain_root, get_domains, get_erase_jobs, open_value};
-use super::snapshot::{load_snapshot_set, step_limit};
-use super::{FailureCause, Inner, Vfs};
+use super::snapshot::{load_snapshot_set, step_limit_beside_readers};
+use super::{FailureCause, Inner, Vfs, poisoned};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
 
 /// Scans of one purge. The second one finds nothing unless something is wrong.
 const MAX_ROUNDS: usize = 4;
+/// How long a step waits for the reads that keep its room, how often, and how often all steps of one
+/// call do together: the call holds up other work on erase domains.
+const WAIT: Duration = Duration::from_millis(10);
+const MAX_WAITS: u32 = 100;
+const MAX_WAITS_OF_CALL: u32 = 1000;
 
 /// Keeps the cleanup of deleted snapshots away, which would move rows between epochs.
 pub(super) struct NoCleanup<'a, E: MetadataEngine, D: JournalDir, S: DataStore>(&'a Inner<E, D, S>);
@@ -248,16 +254,33 @@ where
             .lock_applier()?
             .purged_files
             .extend(purge.files());
+        let (mut waited, mut waited_in_all) = (0, 0);
         loop {
             // With the mutation lock, garbage collection never sees rows that a crash brings back as
             // gone. It is free again after each step.
-            let _lock = self.begin_long()?;
+            let lock = self.begin_long()?;
             let mut st = self.inner.lock_applier()?;
             debug_assert!(
                 st.purging,
                 "the cleanup of snapshots may run between two steps"
             );
-            let (mut limit, mode) = step_limit(&*self.inner.engine)?;
+            let Some((mut limit, mode)) = step_limit_beside_readers(&*self.inner.engine)? else {
+                drop((st, lock));
+                // Most reads are short, and the next call may come a minute later.
+                if waited == MAX_WAITS || waited_in_all == MAX_WAITS_OF_CALL {
+                    // The rows that are left are found again by then.
+                    return Err(Error::new(
+                        ErrorKind::NoSpace,
+                        "the metadata has too little room to remove erased rows while it is being read",
+                    ));
+                }
+                waited += 1;
+                waited_in_all += 1;
+                let control = self.inner.lock_control()?;
+                let woken = self.inner.served.wait_timeout(control, WAIT);
+                drop(woken.map_err(|_| poisoned("applier control"))?);
+                continue;
+            };
             if cfg!(test) {
                 // The few rows of a test take several steps, so that a crash can fall between two.
                 limit.rows = limit.rows.min(5);
@@ -271,6 +294,7 @@ where
                 .inspect_err(|e| self.inner.fail(FailureCause::Engine, e))?;
             // `finish_snapshot_cleanup` has to protect it before anything relies on it.
             st.cleanup_unprotected = true;
+            waited = 0;
             if done {
                 return Ok(());
             }

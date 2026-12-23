@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use nerofs_core::id::{InodeId, Lsn};
@@ -264,6 +265,9 @@ pub(crate) struct SpaceBudget {
     asked: Option<MonoInstant>,
     /// Admitted since the stores last held everything logged.
     unsettled: Need,
+    /// For copies that are being written ([`Vfs::hold_space`]). Until a copy is complete, what of
+    /// it is written already is counted twice.
+    held: Need,
     /// Bytes taken from the reserve since then.
     overdraft: u64,
     /// The last search for reusable space in the metadata engine.
@@ -274,26 +278,34 @@ pub(crate) struct SpaceBudget {
     /// of one checkpoint are merged, so together they keep at most the whole file once; twice
     /// is counted, because records logged before a checkpoint may be applied after it.
     kept: HashMap<InodeId, u64>,
+    /// Per file, how often its list of chunks was counted. A checkpoint writes it again as a whole, once
+    /// for all changes of the file since the last one. Twice is counted here as well: a change that is
+    /// logged while a checkpoint runs is written by the next one.
+    listed: HashMap<InodeId, u8>,
     /// Files whose manifest was counted as a copy for a snapshot since then: it can be large, and
     /// every write to the file would count it again.
     copied: HashSet<InodeId>,
-    /// The checkpoint count `kept` and `copied` belong to.
+    /// The checkpoint count `kept`, `listed` and `copied` belong to.
     checkpoints: u64,
 }
 
 impl SpaceBudget {
-    /// Forgets what was counted before the last checkpoint.
-    fn start_checkpoint(&mut self, checkpoints: u64) {
+    /// Starts to count anew after a checkpoint.
+    fn see_checkpoints(&mut self, checkpoints: u64) {
         if self.checkpoints != checkpoints {
             self.checkpoints = checkpoints;
-            self.kept.clear();
-            self.copied.clear();
+            self.start_counting();
         }
     }
 
+    fn start_counting(&mut self) {
+        self.kept.clear();
+        self.listed.clear();
+        self.copied.clear();
+    }
+
     /// The part of `cost` for kept bytes that was not counted since the last checkpoint.
-    fn new_kept(&mut self, id: InodeId, cost: u64, file: u64, checkpoints: u64) -> u64 {
-        self.start_checkpoint(checkpoints);
+    fn new_kept(&mut self, id: InodeId, cost: u64, file: u64) -> u64 {
         let counted = self.kept.entry(id).or_default();
         let new = cost.min(file.saturating_sub(*counted));
         *counted = counted.saturating_add(new);
@@ -308,6 +320,22 @@ struct Look {
     took: Duration,
     /// What was then counted on.
     found: u64,
+}
+
+/// Room set aside by [`Vfs::hold_space`].
+pub(super) struct SpaceHold<'a> {
+    space: &'a Mutex<SpaceBudget>,
+    need: Need,
+}
+
+impl Drop for SpaceHold<'_> {
+    fn drop(&mut self) {
+        let mut budget = self.space.lock().unwrap_or_else(PoisonError::into_inner);
+        budget.held.host = budget.held.host.saturating_sub(self.need.host);
+        budget.held.files = budget.held.files.saturating_sub(self.need.files);
+        // The stores know now what was written.
+        budget.asked = None;
+    }
 }
 
 /// Rows that a record makes the engine copy for the newest snapshot (`WP-2.5c` §2.2).
@@ -564,8 +592,7 @@ where
             self.settle(budget.room.reserve())?;
             budget.unsettled = Need::default();
             budget.overdraft = 0;
-            budget.kept.clear();
-            budget.copied.clear();
+            budget.start_counting();
             budget.room = self.room(&budget, Need::default())?;
             // A change that waited may have made the copy already.
             copies = self.copies(record, kvs, &mut budget)?;
@@ -578,6 +605,15 @@ where
             admitted = budget.room.take(need);
         }
         if !admitted && refusable {
+            // Nothing of it is logged, so nothing of it counts for the next one.
+            let resized = match edit_of(record.inner()) {
+                Edit::Resize(id, _) => Some(id),
+                _ => None,
+            };
+            if let Some(id) = edited_inode(record.inner()).or(resized) {
+                budget.kept.remove(&id);
+                budget.listed.remove(&id);
+            }
             return Err(Error::new(
                 ErrorKind::NoSpace,
                 "the stores have no room for this change",
@@ -596,11 +632,53 @@ where
         if set.newest_live().is_none() {
             return Ok(Copies::default());
         }
-        budget.start_checkpoint(self.inner.checkpoints.load(Ordering::SeqCst));
+        budget.see_checkpoints(self.inner.checkpoints.load(Ordering::SeqCst));
         let r = self.inner.engine.read()?;
         let crypto = self.inner.crypto.as_deref();
         Copies::of(&r, &set, record, kvs, crypto, |id| {
             budget.copied.contains(&id)
+        })
+    }
+
+    /// Sets room for a new pack of about `bytes` aside until the guard is dropped, which has to
+    /// happen after the pack is written. Accepted writes keep the room they were promised.
+    ///
+    /// # Errors
+    ///
+    /// `NoSpace` if there is not enough; as a mutation otherwise.
+    pub(super) fn hold_space(&self, bytes: u64) -> Result<SpaceHold<'_>> {
+        let _mutation = self.begin()?;
+        let mut budget = self
+            .inner
+            .space
+            .lock()
+            .map_err(|_| poisoned("space budget"))?;
+        // The index, and whole blocks.
+        let need = Need {
+            host: bytes.saturating_add(bytes / 16).saturating_add(64 << 10),
+            files: 1,
+            ..Need::default()
+        };
+        budget.room = self.room(&budget, budget.unsettled)?;
+        if self.inner.options.space_admission && !budget.room.take(need) {
+            if !budget.room.exhausted() {
+                self.settle(budget.room.reserve())?;
+                budget.unsettled = Need::default();
+                budget.overdraft = 0;
+                budget.start_counting();
+                budget.room = self.room(&budget, Need::default())?;
+            }
+            if !budget.room.take(need) {
+                return Err(Error::new(
+                    ErrorKind::NoSpace,
+                    "the host file system has no room for a copy of a pack",
+                ));
+            }
+        }
+        budget.held = budget.held.and(need);
+        Ok(SpaceHold {
+            space: &self.inner.space,
+            need,
         })
     }
 
@@ -640,7 +718,33 @@ where
             meta: meta(payload).0,
             rows: meta(payload).1,
         };
-        let old = edited_inode(rec).map(old_size).transpose()?.unwrap_or(0);
+        budget.see_checkpoints(self.inner.checkpoints.load(Ordering::SeqCst));
+        // The list of a file cut to `size` is shorter.
+        let mut list = |id: InodeId, size: u64| {
+            let room = store.chunk_list_room(id, size)?;
+            let times = budget.listed.entry(id).or_default();
+            *times = times.saturating_add(u8::from(room > 0));
+            Ok::<_, Error>(if *times <= 2 { room } else { 0 })
+        };
+        let list = match (edit_of(rec), edited_inode(rec)) {
+            (Edit::Write(_) | Edit::Shrink(_), Some(id)) => list(id, u64::MAX)?,
+            (Edit::Resize(id, image), _) => list(id, image.size)?,
+            _ => 0,
+        };
+        // A file that grows gets holes, each an entry of a list that the store does not have yet. The
+        // first two checkpoints may write them, as above.
+        let (edited, end) = match edit_of(rec) {
+            Edit::Write(e) => (edited_inode(rec), e.end),
+            Edit::Resize(id, image) => (Some(id), image.size),
+            _ => (edited_inode(rec), 0),
+        };
+        let old = edited.map(old_size).transpose()?.unwrap_or(0);
+        let grown = end.saturating_sub(old);
+        let list = list.saturating_add(store.hole_list_room(grown).saturating_mul(2));
+        let with_list = |need: Need| Need {
+            rows: need.rows.saturating_add(list),
+            ..need
+        };
         Ok(match edit_of(rec) {
             Edit::Write(edit) => {
                 let edit = DataEdit {
@@ -652,17 +756,14 @@ where
                     ..edit
                 });
                 let kept = store.edit_cost(&edit).saturating_sub(plain);
-                let checkpoints = self.inner.checkpoints.load(Ordering::SeqCst);
                 let kept = match edited_inode(rec) {
-                    Some(id) if kept > 0 => {
-                        budget.new_kept(id, kept, old.saturating_mul(2), checkpoints)
-                    }
+                    Some(id) if kept > 0 => budget.new_kept(id, kept, old.saturating_mul(2)),
                     _ => kept,
                 };
                 let data = plain
                     .saturating_add(kept)
                     .saturating_add(bytes.saturating_sub(edit.payload));
-                (of(data, edit.payload), true)
+                (with_list(of(data, edit.payload)), true)
             }
             Edit::Shrink(edit) => {
                 // It ends the run of writes that are merged.
@@ -673,14 +774,13 @@ where
                     old_size: old,
                     ..edit
                 });
-                (of(data, 0), data > 0)
+                (with_list(of(data, 0)), data > 0 || list > 0)
             }
             Edit::Resize(id, image) => {
                 budget.kept.remove(&id);
-                let old_size = old_size(id)?;
-                let data = if image.size < old_size {
+                let data = if image.size < old {
                     store.edit_cost(&DataEdit {
-                        old_size,
+                        old_size: old,
                         start: image.size,
                         end: u64::MAX,
                         payload: 0,
@@ -688,7 +788,9 @@ where
                 } else {
                     0
                 };
-                (of(data, 0), data > 0)
+                // Also a short list of holes takes a page.
+                let grows = grown > 0 && store.rewrites_chunks();
+                (with_list(of(data, 0)), data > 0 || list > 0 || grows)
             }
             Edit::Grow => {
                 let files = match rec {
@@ -720,7 +822,7 @@ where
             meta: Side::new(meta),
             inside: if usable { budget.room.inside } else { 0 },
         };
-        Ok(room.without(unsettled))
+        Ok(room.without(unsettled.and(budget.held)))
     }
 
     /// Counts what the metadata engine can use again without taking more from its file system: its
@@ -780,5 +882,89 @@ where
             j.retire_before(next)
         })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nerofs_metadata::manifest::{MANIFEST_PIECE, MANIFEST_RUN};
+
+    use super::*;
+    use crate::vfs::apply::{SMALL_MANIFEST, manifest_room};
+
+    /// What was counted once per checkpoint counts again after the next one.
+    #[test]
+    fn a_checkpoint_starts_the_count_anew() {
+        let mut budget = SpaceBudget::default();
+        let id = InodeId::ROOT;
+        budget.see_checkpoints(1);
+        for _ in 0..2 {
+            budget.kept.insert(id, 1);
+            budget.listed.insert(id, 2);
+            budget.copied.insert(id);
+            budget.see_checkpoints(budget.checkpoints);
+            assert_eq!((budget.kept.len(), budget.listed.len()), (1, 1));
+            budget.see_checkpoints(budget.checkpoints + 1);
+            assert!(budget.kept.is_empty() && budget.listed.is_empty());
+            assert!(budget.copied.is_empty());
+        }
+    }
+
+    /// The engine rounds each row up to a power of two of pages, with what else is in the page.
+    #[test]
+    fn a_list_is_charged_for_whole_runs_of_pages() {
+        let run = |bytes: u64| (bytes + PAGE).next_power_of_two();
+        let (piece, full) = (MANIFEST_PIECE as u64, MANIFEST_RUN as u64);
+        assert_eq!(run(piece), full);
+        for len in [
+            SMALL_MANIFEST + 1,
+            600 << 10,
+            piece - 1,
+            piece,
+            piece + 1,
+            5 * piece + (300 << 10),
+        ] {
+            let rest = len % piece;
+            let takes = len / piece * full + if rest > 0 { run(rest) } else { 0 };
+            let room = manifest_room(len);
+            assert!(
+                (takes..=takes + 2 * full).contains(&room),
+                "{len}: {room} for {takes}"
+            );
+        }
+        assert_eq!(manifest_room(SMALL_MANIFEST), 0);
+    }
+
+    /// A row of several pages needs them in one piece, and free pages inside the file may not be.
+    #[test]
+    fn long_rows_do_not_count_on_the_room_inside_the_engine() {
+        let host = HostRoom {
+            total_bytes: 1 << 40,
+            avail_bytes: 1 << 30,
+            block_bytes: 4096,
+            total_files: 1 << 20,
+            avail_files: 1 << 20,
+            device: 1,
+        };
+        let mut room = Room {
+            data: u64::MAX,
+            meta: Side::new(Some(host)),
+            inside: 1 << 40,
+            ..Room::default()
+        };
+        let left = room.meta.bytes;
+        assert!(room.take(Need {
+            meta: left + 1,
+            ..Need::default()
+        }));
+        assert_eq!(room.meta.bytes, left);
+        assert!(!room.take(Need {
+            rows: left + 1,
+            ..Need::default()
+        }));
+        assert!(room.take(Need {
+            rows: left,
+            ..Need::default()
+        }));
     }
 }

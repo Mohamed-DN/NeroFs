@@ -150,7 +150,7 @@ async fn rig() -> Rig {
     .unwrap();
     let whois = UnixListener::bind(dir.path().join("whois.sock")).unwrap();
     let stack = NfsStack::open(&config).unwrap();
-    let vfs = stack.dataset("tank").unwrap().vfs().clone();
+    let vfs = stack.dataset("tank").unwrap().vfs().unwrap().clone();
     let open = nerofs_vfs::SetAttr {
         mode: Some(0o777),
         ..nerofs_vfs::SetAttr::default()

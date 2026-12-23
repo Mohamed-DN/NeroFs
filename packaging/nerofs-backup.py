@@ -17,8 +17,8 @@ This tool copies the three while the server is stopped, so they belong to the sa
 create   writes a new directory below DIR. With --service it stops that systemd unit first and
          starts it again afterwards, also when the backup fails. With --drill it then runs the drill
          on the new backup. --other-disk refuses a DIR on the system disk or on the disk of a
-         dataset, for example because the backup disk is not mounted. A dataset that cannot be read
-         is left out, and the command fails after it saved the others.
+         dataset, for example because the backup disk is not mounted. A dataset that cannot be read,
+         or has settings this tool does not know (encryption, object mode, S3), is left out, and the command fails after it saved the others.
 status   says when the last backup was made and when one last passed its drill, and fails when the
          newest backup, or the newest one that passed, is older than --max-age.
 verify   checks every archive against the checksums in the backup, and that it holds only what a dataset
@@ -83,7 +83,10 @@ PARTS = ("journal", "data", "metadata")
 # holder, for example) may keep part of its state elsewhere, so it is refused, not half saved.
 DATASET_KEYS = {
     "name", "journal_dir", "metadata_dir", "data_dir", "root_uid", "root_gid", "root_mode",
+    "profile", "mode", "encryption",
 }
+# Any other value of these keys keeps a part of the dataset in another place.
+ONLY_VALUE = {"mode": "native", "encryption": False}
 
 
 class Failure(Exception):
@@ -139,20 +142,25 @@ def load_config(path, checksum=None):
         if name in names:
             raise Failure(f"{path}: the dataset name \"{name}\" is used twice")
         names.add(name)
-        unknown = sorted(set(d) - DATASET_KEYS)
-        if unknown:
-            raise Failure(
-                f"{path}: dataset \"{d.get('name')}\" uses {', '.join(unknown)}, which this tool "
-                "cannot back up or restore completely"
-            )
         for part in PARTS:
             directory = d.get(f"{part}_dir")
             if not isinstance(directory, str) or not os.path.isabs(directory):
                 raise Failure(f"{path}: dataset \"{name}\": {part}_dir must be an absolute path")
         for key, value in d.items():
-            if not isinstance(value, (str, int)):
+            if key in DATASET_KEYS and not isinstance(value, (str, int)):
                 raise Failure(f"{path}: dataset \"{name}\": {key} must be a text or a whole number")
     return datasets
+
+
+def check_supported(path, dataset):
+    """A dataset with other settings may keep a part of itself where this tool does not look."""
+    changed = {key for key, value in ONLY_VALUE.items() if dataset.get(key, value) != value}
+    unknown = sorted(set(dataset) - DATASET_KEYS | changed)
+    if unknown:
+        raise Failure(
+            f"{path}: dataset \"{dataset['name']}\" uses {', '.join(unknown)}, which this tool "
+            "cannot back up or restore completely"
+        )
 
 
 def need_space(directory, size, what):
@@ -380,6 +388,7 @@ def create(args):
     datasets, size, left_out = [], 0, {}
     for d in configured:
         try:
+            check_supported(args.config, d)
             size += readable_size(d)
             datasets.append(d)
         except Failure as e:
@@ -1071,6 +1080,8 @@ def restore(args):
         datasets = [d for d in datasets if d["name"] == args.dataset]
         if not datasets:
             raise Failure(f"{args.config}: no dataset \"{args.dataset}\"")
+    for d in datasets:
+        check_supported(args.config, d)
     owner = owner_ids(args.owner)
     manifest = verify(args.source, args.manifest_sha256)
     for d in datasets:
@@ -1144,6 +1155,8 @@ def run_drill(source, args):
     saved = [d for d in configured if d["name"] in manifest["datasets"]]
     if len(saved) != len(manifest["datasets"]):
         raise Failure(f"{source}: its configuration does not name the datasets it holds")
+    for d in saved:
+        check_supported(source / CONFIG_COPY, d)
     missing = {d["name"] for d in configured} - set(manifest["datasets"]) - set(left_out)
     if missing:
         raise Failure(

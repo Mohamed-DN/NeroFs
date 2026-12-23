@@ -89,6 +89,23 @@ const MAX_INTERFACE_BYTES: usize = 15;
 /// Default `anon_uid` and `anon_gid` of an export (`nobody`).
 pub const DEFAULT_ANON_ID: u32 = 65534;
 
+/// Most `[[key_holder]]` tables.
+pub const MAX_KEY_HOLDERS: usize = 16;
+/// Most `[[s3]]` tables.
+pub const MAX_S3_REMOTES: usize = 16;
+/// Default `gc_interval_secs` of an object-mode dataset (one hour).
+pub const DEFAULT_GC_INTERVAL_SECS: u32 = 3600;
+/// Default `gc_grace_secs` of an object-mode dataset (one hour).
+pub const DEFAULT_GC_GRACE_SECS: u32 = 3600;
+/// Default `drain_interval_secs` of a dataset with an S3 copy.
+pub const DEFAULT_DRAIN_INTERVAL_SECS: u32 = 60;
+/// Largest accepted maintenance interval or grace period (30 days).
+pub const MAX_MAINTENANCE_SECS: u32 = 30 * 24 * 3600;
+/// Largest accepted `local_capacity_gib` (1 PiB).
+pub const MAX_LOCAL_CAPACITY_GIB: u64 = 1024 * 1024;
+/// Default `request_timeout_secs` of an `[[s3]]` table.
+pub const DEFAULT_S3_TIMEOUT_SECS: u32 = 30;
+
 /// A validated server configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +131,12 @@ pub struct Config {
     /// NFS exports (`[[export]]`), schema 2 (WP-MB2, R-MB2-13).
     #[serde(default, rename = "export")]
     pub exports: Vec<ExportConfig>,
+    /// Key holders for encrypted datasets (`[[key_holder]]`), schema 2 (ADR-0014 D2).
+    #[serde(default, rename = "key_holder")]
+    pub key_holders: Vec<KeyHolderConfig>,
+    /// S3-compatible object stores (`[[s3]]`), schema 2 (WP-2.2a).
+    #[serde(default, rename = "s3")]
+    pub s3: Vec<S3RemoteConfig>,
     /// NeroNet as the source of who is calling (`[neronet]`), schema 2. Off when absent.
     #[serde(default)]
     pub neronet: Option<NeroNetConfig>,
@@ -129,6 +152,8 @@ impl Default for Config {
             listeners: Vec::new(),
             datasets: Vec::new(),
             exports: Vec::new(),
+            key_holders: Vec::new(),
+            s3: Vec::new(),
             neronet: None,
         }
     }
@@ -177,6 +202,10 @@ pub struct PersonConfig {
 pub struct AdminConfig {
     /// The Unix socket the server creates.
     pub socket: PathBuf,
+    /// A second socket that only shows and changes nothing, for the group of its directory: the owner's web
+    /// page (ADR-0022). None by default.
+    #[serde(default)]
+    pub view_socket: Option<PathBuf>,
 }
 
 /// A `[[zone]]` table: a named set of network prefixes (ADR-0008).
@@ -318,6 +347,268 @@ pub struct DatasetConfig {
     /// ignored afterwards, R-MB2-45).
     #[serde(default = "default_root_mode")]
     pub root_mode: String,
+    /// How file data is stored. Fixed when the dataset is created.
+    #[serde(default)]
+    pub mode: DataMode,
+    /// Encryption at rest, object mode only. Fixed when the dataset is created; on unless switched
+    /// off (Q2-13). Read it with [`DatasetConfig::encrypted`].
+    #[serde(default)]
+    pub encryption: Option<bool>,
+    /// The `[[key_holder]]` that protects the keys of an encrypted dataset.
+    #[serde(default)]
+    pub key_holder: Option<String>,
+    /// The `[[s3]]` store that receives a copy of every pack (object mode only).
+    #[serde(default)]
+    pub s3: Option<String>,
+    /// Allows `s3` on a dataset that is not encrypted: the store then holds readable data.
+    #[serde(default)]
+    pub allow_unencrypted_s3: bool,
+    /// File name rules (Q2-17). Changed later only with `nerofs-server switch-profile`.
+    #[serde(default)]
+    pub profile: ProfileConfig,
+    /// Most local space for file data, in GiB. Required in object mode.
+    #[serde(default)]
+    pub local_capacity_gib: Option<u64>,
+    /// How files are cut into chunks (object mode only; default [`ChunkingConfig::Small`]).
+    #[serde(default)]
+    pub chunking: Option<ChunkingConfig>,
+    /// Seconds between garbage collections, 0 for never (object mode only; default 3600).
+    #[serde(default)]
+    pub gc_interval_secs: Option<u32>,
+    /// Seconds unreferenced data is kept before it is deleted (object mode only; default 3600).
+    #[serde(default)]
+    pub gc_grace_secs: Option<u32>,
+    /// Seconds between uploads to the S3 store (only with `s3`; default 60).
+    #[serde(default)]
+    pub drain_interval_secs: Option<u32>,
+}
+
+/// How a dataset stores file data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum DataMode {
+    /// One host file per file (Native File Mode).
+    #[default]
+    Native,
+    /// Verified chunks in pack files (Virtual Object Mode): needed for encryption and S3.
+    Object,
+}
+
+impl DataMode {
+    /// The name used in the config file and in logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Object => "object",
+        }
+    }
+}
+
+/// File name rules of a dataset (ADR-0006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ProfileConfig {
+    /// Case-sensitive, any byte except `/` and NUL.
+    #[default]
+    Posix,
+    /// Case-insensitive, case-preserving; names Windows cannot represent are refused.
+    Windows,
+    /// Case-insensitive, case-preserving; names Windows cannot represent are allowed.
+    Mixed,
+}
+
+/// Chunk sizes of an object-mode dataset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ChunkingConfig {
+    /// Content-defined, about 256 KiB: a small change rewrites little.
+    #[default]
+    Small,
+    /// Content-defined, about 4 MiB: less metadata, for large files written once.
+    Large,
+}
+
+/// A `[[key_holder]]` table: where the wrapping keys of encrypted datasets live (ADR-0014 D2).
+/// It names files that hold secrets; it never holds one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct KeyHolderConfig {
+    /// Name (same syntax as zone names; unique).
+    pub name: String,
+    /// Kind of holder; decides which of the other keys are required.
+    pub kind: KeyHolderKind,
+    /// `local-file`: directory of the sealed key file (absolute, outside every dataset).
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// `local-file`: file with the root key, 64 hex digits (absolute, outside every dataset).
+    #[serde(default)]
+    pub kek_file: Option<PathBuf>,
+    /// `openbao`: server URL.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// `openbao`: mount path of the transit engine (default `transit`).
+    #[serde(default)]
+    pub mount: Option<String>,
+    /// `openbao`: file with the access token (absolute).
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// `openbao`: PEM file with the only CA to trust (default: the system's trust store).
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// `openbao`: allow a plain `http://` URL. For a lab only: keys cross the network in clear.
+    #[serde(default)]
+    pub allow_insecure_http_lab: bool,
+}
+
+/// Kinds of key holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum KeyHolderKind {
+    /// A sealed file on this machine.
+    LocalFile,
+    /// The transit engine of an OpenBao server.
+    Openbao,
+}
+
+/// A [`KeyHolderConfig`] with the keys its kind needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyHolderBackend<'a> {
+    /// [`KeyHolderKind::LocalFile`].
+    LocalFile {
+        /// Directory of the sealed key file.
+        dir: &'a Path,
+        /// Root key file.
+        kek_file: &'a Path,
+    },
+    /// [`KeyHolderKind::Openbao`].
+    OpenBao {
+        /// Server URL.
+        url: &'a str,
+        /// Transit mount path.
+        mount: &'a str,
+        /// Token file.
+        token_file: &'a Path,
+        /// Private CA bundle.
+        ca_file: Option<&'a Path>,
+        /// Whether `http://` is allowed.
+        allow_insecure_http_lab: bool,
+    },
+}
+
+impl KeyHolderConfig {
+    /// The keys that belong to this table's `kind`.
+    ///
+    /// # Errors
+    ///
+    /// A [`ConfigError`] when a required key is missing or a key of another kind is set.
+    pub fn backend(&self) -> Result<KeyHolderBackend<'_>, ConfigError> {
+        let missing = |key: &str| {
+            ConfigError::new(format!(
+                "key_holder \"{}\": {key} is required for this kind",
+                self.name
+            ))
+        };
+        let foreign = |key: &str| {
+            ConfigError::new(format!(
+                "key_holder \"{}\": {key} does not apply to this kind",
+                self.name
+            ))
+        };
+        match self.kind {
+            KeyHolderKind::LocalFile => {
+                for (key, set) in [
+                    ("url", self.url.is_some()),
+                    ("mount", self.mount.is_some()),
+                    ("token_file", self.token_file.is_some()),
+                    ("ca_file", self.ca_file.is_some()),
+                    ("allow_insecure_http_lab", self.allow_insecure_http_lab),
+                ] {
+                    if set {
+                        return Err(foreign(key));
+                    }
+                }
+                Ok(KeyHolderBackend::LocalFile {
+                    dir: self.dir.as_deref().ok_or_else(|| missing("dir"))?,
+                    kek_file: self
+                        .kek_file
+                        .as_deref()
+                        .ok_or_else(|| missing("kek_file"))?,
+                })
+            }
+            KeyHolderKind::Openbao => {
+                for (key, set) in [
+                    ("dir", self.dir.is_some()),
+                    ("kek_file", self.kek_file.is_some()),
+                ] {
+                    if set {
+                        return Err(foreign(key));
+                    }
+                }
+                Ok(KeyHolderBackend::OpenBao {
+                    url: self.url.as_deref().ok_or_else(|| missing("url"))?,
+                    mount: self.mount.as_deref().unwrap_or("transit"),
+                    token_file: self
+                        .token_file
+                        .as_deref()
+                        .ok_or_else(|| missing("token_file"))?,
+                    ca_file: self.ca_file.as_deref(),
+                    allow_insecure_http_lab: self.allow_insecure_http_lab,
+                })
+            }
+        }
+    }
+}
+
+/// An `[[s3]]` table: one S3-compatible object store. The credentials stay in their own file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct S3RemoteConfig {
+    /// Name (same syntax as zone names; unique).
+    pub name: String,
+    /// Endpoint URL (`https://`).
+    pub endpoint: String,
+    /// Bucket name.
+    pub bucket: String,
+    /// Region (default `us-east-1`, which most compatible servers accept).
+    #[serde(default = "default_s3_region")]
+    pub region: String,
+    /// Key prefix inside the bucket (default none).
+    #[serde(default)]
+    pub prefix: String,
+    /// File with the credentials (absolute; see `docs/CONFIGURATION.md`).
+    pub credentials_file: PathBuf,
+    /// PEM file with the certificate authority of a private store (default: the system's).
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// Address the bucket as `endpoint/bucket` instead of `bucket.endpoint` (default `true`).
+    #[serde(default = "default_path_style")]
+    pub path_style: bool,
+    /// Seconds one request may take (default 30).
+    #[serde(default = "default_s3_timeout_secs")]
+    pub request_timeout_secs: u32,
+    /// Allow a plain `http://` endpoint. For a lab only.
+    #[serde(default)]
+    pub allow_insecure_http_lab: bool,
+}
+
+fn default_s3_region() -> String {
+    "us-east-1".to_owned()
+}
+
+const fn default_path_style() -> bool {
+    true
+}
+
+const fn default_s3_timeout_secs() -> u32 {
+    DEFAULT_S3_TIMEOUT_SECS
 }
 
 impl DatasetConfig {
@@ -326,6 +617,31 @@ impl DatasetConfig {
     #[must_use]
     pub fn root_mode_bits(&self) -> u32 {
         parse_root_mode(&self.root_mode).unwrap_or(DEFAULT_ROOT_MODE)
+    }
+
+    /// Whether the dataset is encrypted: object mode is, unless `encryption = false` (Q2-13).
+    #[must_use]
+    pub fn encrypted(&self) -> bool {
+        self.mode == DataMode::Object && self.encryption.unwrap_or(true)
+    }
+
+    /// `gc_interval_secs` with its default; 0 means no scheduled garbage collection.
+    #[must_use]
+    pub fn gc_interval(&self) -> u32 {
+        self.gc_interval_secs.unwrap_or(DEFAULT_GC_INTERVAL_SECS)
+    }
+
+    /// `gc_grace_secs` with its default.
+    #[must_use]
+    pub fn gc_grace(&self) -> u32 {
+        self.gc_grace_secs.unwrap_or(DEFAULT_GC_GRACE_SECS)
+    }
+
+    /// `drain_interval_secs` with its default.
+    #[must_use]
+    pub fn drain_interval(&self) -> u32 {
+        self.drain_interval_secs
+            .unwrap_or(DEFAULT_DRAIN_INTERVAL_SECS)
     }
 }
 
@@ -548,6 +864,8 @@ struct V2Tables {
     listener: Option<toml::Value>,
     dataset: Option<toml::Value>,
     export: Option<toml::Value>,
+    key_holder: Option<toml::Value>,
+    s3: Option<toml::Value>,
     neronet: Option<toml::Value>,
 }
 
@@ -635,12 +953,14 @@ impl Config {
                         || t.listener.is_some()
                         || t.dataset.is_some()
                         || t.export.is_some()
+                        || t.key_holder.is_some()
+                        || t.s3.is_some()
                         || t.neronet.is_some())
                 {
                     return Err(ConfigError::at(
                         text,
                         at,
-                        "[admin], [[zone]], [[listener]], [[dataset]], [[export]] and [neronet] need config_version = 2",
+                        "[admin], [[zone]], [[listener]], [[dataset]], [[export]], [[key_holder]], [[s3]] and [neronet] need config_version = 2",
                     ));
                 }
                 Err(from_toml_error(text, &e))
@@ -666,6 +986,9 @@ impl Config {
         validate_zones(&self.zones)?;
         validate_listeners(&self.listeners, &self.zones)?;
         validate_datasets(&self.datasets)?;
+        validate_key_holders(&self.key_holders, &self.datasets)?;
+        validate_s3(&self.s3, &self.datasets)?;
+        validate_storage_options(self)?;
         validate_exports(&self.exports, &self.zones, &self.datasets)?;
         match &self.neronet {
             Some(n) => validate_neronet(n, &self.zones, &self.listeners),
@@ -678,9 +1001,24 @@ impl Config {
 const MAX_SOCKET_PATH_BYTES: usize = 107;
 
 fn validate_admin(admin: Option<&AdminConfig>) -> Result<(), ConfigError> {
-    let Some(AdminConfig { socket }) = admin else {
+    let Some(admin) = admin else {
         return Ok(());
     };
+    validate_socket("socket", &admin.socket)?;
+    let Some(view) = &admin.view_socket else {
+        return Ok(());
+    };
+    validate_socket("view_socket", view)?;
+    // The directory of the view is open to a group, and that of the other socket must not be.
+    if view.parent() == admin.socket.parent() {
+        return Err(ConfigError::new(
+            "[admin] view_socket must be in another directory than socket",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_socket(key: &str, socket: &std::path::Path) -> Result<(), ConfigError> {
     let problem = if !socket.is_absolute() {
         "must be an absolute path"
     } else if socket
@@ -695,7 +1033,7 @@ fn validate_admin(admin: Option<&AdminConfig>) -> Result<(), ConfigError> {
     } else {
         return Ok(());
     };
-    Err(ConfigError::new(format!("[admin] socket {problem}")))
+    Err(ConfigError::new(format!("[admin] {key} {problem}")))
 }
 
 fn check_size(len: usize) -> Result<(), ConfigError> {
@@ -993,6 +1331,225 @@ fn validate_datasets(datasets: &[DatasetConfig]) -> Result<(), ConfigError> {
         }
         parse_root_mode(&d.root_mode)
             .map_err(|e| ConfigError::new(format!("dataset \"{}\": {}", d.name, e.message())))?;
+    }
+    Ok(())
+}
+
+/// A path to a secret or to key material: absolute, without `..`, and outside every dataset
+/// directory (a key stored with the data it protects protects nothing).
+fn check_secret_path(
+    owner: &str,
+    key: &str,
+    path: &Path,
+    datasets: &[DatasetConfig],
+) -> Result<(), ConfigError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(ConfigError::new(format!(
+            "{owner}: {key} must be an absolute path without `..`"
+        )));
+    }
+    for d in datasets {
+        for dir in [&d.journal_dir, &d.metadata_dir, &d.data_dir] {
+            if overlaps(path, dir) {
+                return Err(ConfigError::new(format!(
+                    "{owner}: {key} must be outside the directories of dataset \"{}\"",
+                    d.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A server URL: `https://host[:port]`, or `http://` with the lab switch, and never user
+/// information (this file must not hold a secret). The message does not repeat the URL.
+fn check_url(owner: &str, key: &str, url: &str, insecure: bool) -> Result<(), ConfigError> {
+    let fail = |why: &str| Err(ConfigError::new(format!("{owner}: {key} {why}")));
+    let rest = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(rest), _) => rest,
+        (None, Some(rest)) if insecure => rest,
+        (None, Some(_)) => {
+            return fail(
+                "uses http://; use https:// (allow_insecure_http_lab = true is for a lab)",
+            );
+        }
+        (None, None) => return fail("must start with https://"),
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() {
+        return fail("has no host");
+    }
+    if url.contains('@') {
+        return fail("must not contain user information; credentials go in their own file");
+    }
+    if url.contains(['?', '#']) || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return fail("must not contain a query, a fragment or white space");
+    }
+    Ok(())
+}
+
+fn validate_key_holders(
+    holders: &[KeyHolderConfig],
+    datasets: &[DatasetConfig],
+) -> Result<(), ConfigError> {
+    check_count("key_holder", holders.len(), MAX_KEY_HOLDERS)?;
+    let mut names = BTreeSet::new();
+    let mut dirs: Vec<(&str, &Path)> = Vec::new();
+    for h in holders {
+        check_name("key_holder", &h.name)?;
+        if !names.insert(h.name.as_str()) {
+            return Err(ConfigError::new(format!(
+                "[[key_holder]] name \"{}\" is used twice",
+                h.name
+            )));
+        }
+        let owner = format!("key_holder \"{}\"", h.name);
+        match h.backend()? {
+            KeyHolderBackend::LocalFile { dir, kek_file } => {
+                check_secret_path(&owner, "dir", dir, datasets)?;
+                check_secret_path(&owner, "kek_file", kek_file, datasets)?;
+                if kek_file.starts_with(dir) {
+                    return Err(ConfigError::new(format!(
+                        "{owner}: kek_file must not be inside dir (a copy of dir would carry the key that opens it)"
+                    )));
+                }
+                if let Some((other, _)) = dirs.iter().find(|(_, d)| *d == dir) {
+                    return Err(ConfigError::new(format!(
+                        "{owner}: dir is already used by key_holder \"{other}\""
+                    )));
+                }
+                dirs.push((&h.name, dir));
+            }
+            KeyHolderBackend::OpenBao {
+                url,
+                token_file,
+                ca_file,
+                allow_insecure_http_lab,
+                ..
+            } => {
+                check_url(&owner, "url", url, allow_insecure_http_lab)?;
+                check_secret_path(&owner, "token_file", token_file, datasets)?;
+                if let Some(ca) = ca_file {
+                    check_secret_path(&owner, "ca_file", ca, datasets)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_s3(remotes: &[S3RemoteConfig], datasets: &[DatasetConfig]) -> Result<(), ConfigError> {
+    check_count("s3", remotes.len(), MAX_S3_REMOTES)?;
+    let mut names = BTreeSet::new();
+    for r in remotes {
+        check_name("s3", &r.name)?;
+        if !names.insert(r.name.as_str()) {
+            return Err(ConfigError::new(format!(
+                "[[s3]] name \"{}\" is used twice",
+                r.name
+            )));
+        }
+        let owner = format!("s3 \"{}\"", r.name);
+        check_url(&owner, "endpoint", &r.endpoint, r.allow_insecure_http_lab)?;
+        check_secret_path(&owner, "credentials_file", &r.credentials_file, datasets)?;
+        if r.ca_file.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(ConfigError::new(format!(
+                "{owner}: ca_file must be absolute"
+            )));
+        }
+        if r.bucket.is_empty() || r.region.is_empty() {
+            return Err(ConfigError::new(format!(
+                "{owner}: bucket and region must not be empty"
+            )));
+        }
+        if !(1..=3600).contains(&r.request_timeout_secs) {
+            return Err(ConfigError::new(format!(
+                "{owner}: request_timeout_secs must be 1 to 3600"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rules of the storage keys of each `[[dataset]]`: which need object mode, and references.
+fn validate_storage_options(config: &Config) -> Result<(), ConfigError> {
+    for d in &config.datasets {
+        let fail = |why: String| Err(ConfigError::new(format!("dataset \"{}\": {why}", d.name)));
+        if d.mode == DataMode::Native {
+            for (key, set) in [
+                ("encryption", d.encryption == Some(true)),
+                ("key_holder", d.key_holder.is_some()),
+                ("s3", d.s3.is_some()),
+                ("allow_unencrypted_s3", d.allow_unencrypted_s3),
+                ("local_capacity_gib", d.local_capacity_gib.is_some()),
+                ("chunking", d.chunking.is_some()),
+                ("gc_interval_secs", d.gc_interval_secs.is_some()),
+                ("gc_grace_secs", d.gc_grace_secs.is_some()),
+                ("drain_interval_secs", d.drain_interval_secs.is_some()),
+            ] {
+                if set {
+                    return fail(format!("{key} needs mode = \"object\""));
+                }
+            }
+            continue;
+        }
+        match d.local_capacity_gib {
+            None => {
+                return fail(
+                    "object mode needs local_capacity_gib, the most local space for file data"
+                        .to_owned(),
+                );
+            }
+            Some(n) if !(1..=MAX_LOCAL_CAPACITY_GIB).contains(&n) => {
+                return fail(format!(
+                    "local_capacity_gib must be 1 to {MAX_LOCAL_CAPACITY_GIB}"
+                ));
+            }
+            Some(_) => {}
+        }
+        match (&d.key_holder, d.encrypted()) {
+            (None, true) => {
+                return fail(
+                    "object mode is encrypted by default and needs key_holder (or encryption = false, which cannot be changed later)"
+                        .to_owned(),
+                );
+            }
+            (Some(_), false) => return fail("key_holder is set but encryption = false".to_owned()),
+            (Some(name), true) if !config.key_holders.iter().any(|h| &h.name == name) => {
+                return fail(format!(
+                    "unknown key_holder \"{name}\" (define it with [[key_holder]])"
+                ));
+            }
+            _ => {}
+        }
+        match &d.s3 {
+            None if d.drain_interval_secs.is_some() => {
+                return fail("drain_interval_secs needs s3".to_owned());
+            }
+            Some(name) if !config.s3.iter().any(|r| &r.name == name) => {
+                return fail(format!("unknown s3 \"{name}\" (define it with [[s3]])"));
+            }
+            Some(_) if !d.encrypted() && !d.allow_unencrypted_s3 => {
+                return fail(
+                    "s3 on a dataset with encryption = false stores readable data there; set allow_unencrypted_s3 = true to accept that"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+        for (key, value, min) in [
+            ("gc_interval_secs", d.gc_interval(), 0),
+            ("gc_grace_secs", d.gc_grace(), 0),
+            ("drain_interval_secs", d.drain_interval(), 1),
+        ] {
+            if !(min..=MAX_MAINTENANCE_SECS).contains(&value) {
+                return fail(format!("{key} must be {min} to {MAX_MAINTENANCE_SECS}"));
+            }
+        }
     }
     Ok(())
 }
@@ -2036,6 +2593,121 @@ cidrs = [\"{cidr}\"]
         assert!(e.message().contains("need config_version = 2"), "{e}");
     }
 
+    /// A dataset in object mode with `extra` keys, one holder of each kind and one S3 store.
+    fn storage_config(extra: &str) -> String {
+        format!(
+            "config_version = 2\n\
+             [[key_holder]]\nname = \"disk\"\nkind = \"local-file\"\ndir = \"/k/h\"\nkek_file = \"/k/kek\"\n\
+             [[key_holder]]\nname = \"bao\"\nkind = \"openbao\"\nurl = \"https://bao:8200\"\ntoken_file = \"/k/token\"\n\
+             [[s3]]\nname = \"far\"\nendpoint = \"https://s3.example\"\nbucket = \"b\"\ncredentials_file = \"/k/s3\"\n\
+             [[dataset]]\nname = \"tank\"\njournal_dir = \"/d/j\"\nmetadata_dir = \"/d/m\"\ndata_dir = \"/d/d\"\n{extra}"
+        )
+    }
+
+    #[test]
+    fn storage_keys_are_read_with_their_defaults() {
+        use super::{ChunkingConfig, DataMode, KeyHolderBackend, ProfileConfig};
+        let c = Config::from_toml_str(&storage_config("")).unwrap();
+        assert_eq!(c.datasets[0].mode, DataMode::Native);
+        assert!(!c.datasets[0].encrypted());
+        assert_eq!(c.datasets[0].profile, ProfileConfig::Posix);
+
+        let c = Config::from_toml_str(&storage_config(
+            "mode = \"object\"\nlocal_capacity_gib = 5\nkey_holder = \"bao\"\ns3 = \"far\"\nprofile = \"mixed\"\nchunking = \"large\"\n",
+        ))
+        .unwrap();
+        let d = &c.datasets[0];
+        assert!(d.encrypted(), "object mode is encrypted by default (Q2-13)");
+        assert_eq!(
+            (d.gc_interval(), d.gc_grace(), d.drain_interval()),
+            (3600, 3600, 60)
+        );
+        assert_eq!(d.profile, ProfileConfig::Mixed);
+        assert_eq!(d.chunking, Some(ChunkingConfig::Large));
+        assert!(matches!(
+            c.key_holders[1].backend().unwrap(),
+            KeyHolderBackend::OpenBao {
+                mount: "transit",
+                ca_file: None,
+                ..
+            }
+        ));
+        assert!(c.s3[0].path_style);
+    }
+
+    #[test]
+    fn storage_rules_name_the_problem() {
+        let object = "mode = \"object\"\nlocal_capacity_gib = 5\n";
+        for (extra, want) in [
+            ("encryption = true\n".to_owned(), "encryption needs mode"),
+            ("s3 = \"far\"\n".to_owned(), "s3 needs mode"),
+            ("mode = \"object\"\n".to_owned(), "local_capacity_gib"),
+            (object.to_owned(), "needs key_holder"),
+            (
+                format!("{object}encryption = false\nkey_holder = \"disk\"\n"),
+                "encryption = false",
+            ),
+            (
+                format!("{object}key_holder = \"nope\"\n"),
+                "unknown key_holder",
+            ),
+            (
+                format!("{object}key_holder = \"disk\"\ns3 = \"nope\"\n"),
+                "unknown s3",
+            ),
+            (
+                format!("{object}encryption = false\ns3 = \"far\"\n"),
+                "allow_unencrypted_s3",
+            ),
+            (
+                format!("{object}key_holder = \"disk\"\ndrain_interval_secs = 5\n"),
+                "needs s3",
+            ),
+            (
+                format!("{object}key_holder = \"disk\"\ns3 = \"far\"\ndrain_interval_secs = 0\n"),
+                "drain_interval_secs must be",
+            ),
+        ] {
+            let e = Config::from_toml_str(&storage_config(&extra)).unwrap_err();
+            assert!(e.message().contains(want), "{extra:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn secrets_and_keys_stay_out_of_the_file_and_the_datasets() {
+        let base = storage_config("");
+        for (from, to, want) in [
+            ("\"/k/kek\"", "\"/d/m/kek\"", "outside the directories"),
+            ("\"/k/h\"", "\"/d/d\"", "outside the directories"),
+            ("\"/k/kek\"", "\"/k/h/kek\"", "must not be inside dir"),
+            ("\"/k/token\"", "\"token\"", "absolute"),
+            ("https://bao:8200", "http://bao:8200", "http://"),
+            ("https://s3.example", "http://s3.example", "http://"),
+            (
+                "https://s3.example",
+                "https://id:hunter2@s3.example",
+                "user information",
+            ),
+            (
+                "kind = \"openbao\"",
+                "kind = \"local-file\"",
+                "does not apply",
+            ),
+            ("dir = \"/k/h\"\n", "", "dir is required"),
+        ] {
+            let text = base.replacen(from, to, 1);
+            assert_ne!(text, base);
+            let e = Config::from_toml_str(&text).unwrap_err();
+            assert!(e.message().contains(want), "{to:?}: {e}");
+            assert!(!e.message().contains("hunter2"), "{e}");
+        }
+        // There is no key that takes a secret itself.
+        for inline in ["secret_access_key", "access_key_id"] {
+            let text = base.replacen("bucket =", &format!("{inline} = \"x\"\nbucket ="), 1);
+            assert!(Config::from_toml_str(&text).is_err(), "{inline}");
+        }
+    }
+
     #[test]
     fn the_admin_channel_is_off_by_default_and_only_ever_a_path() {
         let decode = |rest: &str| Config::from_toml_str(&format!("config_version = 2\n{rest}"));
@@ -2051,6 +2723,14 @@ cidrs = [\"{cidr}\"]
             ("[admin]\nsocket = \"127.0.0.1:9000\"", "absolute"),
             ("[admin]\nsocket = \"/run/../etc/x\"", "`..`"),
             ("[admin]\nsocket = \"/\"", "name a file"),
+            (
+                "[admin]\nsocket = \"/a/s\"\nview_socket = \"v\"",
+                "view_socket must be an absolute",
+            ),
+            (
+                "[admin]\nsocket = \"/a/s\"\nview_socket = \"/a/v\"",
+                "another directory",
+            ),
             (
                 "[admin]\nsocket = \"/a\"\naddress = \"0.0.0.0\"",
                 "unknown field",

@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard, RwLockReadGuard};
+use std::sync::{Arc, MutexGuard, PoisonError, RwLockReadGuard};
 use std::time::Duration;
 
 use nerofs_core::durability::Durability;
@@ -30,6 +30,8 @@ use nerofs_metadata::schema::{
     SmbNameCheck, inode_key, is_smb_representable, validate_name,
 };
 
+use nerofs_storage::object::remote_tier::DrainBacklog;
+
 use super::apply::check_operation;
 use super::erase::is_domain_root;
 use super::overlay::{
@@ -44,13 +46,21 @@ use super::{
     XattrBridge, perm, poisoned,
 };
 use crate::crypto::DatasetCrypto;
-use crate::data::{DataStore, MAX_IO, RemoteDrain};
+use crate::data::{DataStore, MAX_IO};
 use crate::record::{
     self, CreateAclKind, CreateWithAcl, LINK_MAX, Link, MAX_FILE_SIZE, MAX_REMOTE_COMMIT_BYTES,
     MAX_REMOTE_COMMIT_PACKS, MIN_COOKIE, NewEntry, OrphanUnlink, Record, Removal, Rename, Replaced,
     Setattr, SetattrAcl, Unlink, Write,
 };
 use crate::state::{ByteRange, IoMode, ProtocolKind};
+
+// What the store may answer is what the metadata can hold.
+const _: () = assert!(
+    nerofs_storage::object::remote_tier::MAX_ETAG_LEN == nerofs_metadata::schema::MAX_ETAG_LEN
+);
+
+/// Attempts of a read that changes of the file overtake, before it makes writers wait.
+const MAX_READ_ATTEMPTS: u32 = 8;
 
 pub(super) fn map_state_conflict(c: &crate::state::StateConflict) -> Error {
     Error::new(ErrorKind::PermissionDenied, c.to_string())
@@ -1270,9 +1280,77 @@ where
         if n == 0 {
             return Ok(Vec::new());
         }
-        let result = rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n);
+        if !self.inner.data.uses_carve_cursor() || ov.data_of(ino).is_some() {
+            let result = rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n);
+            self.inner.note_read(&result);
+            return result;
+        }
+        // The data may have to come from the remote store, and writers must not wait for it.
+        // Everything acknowledged for this file is in the data store already, which answers from one
+        // state of the file.
+        drop(v);
+        drop(ov);
+        let result = self.read_unlocked(ino, offset, len, inode.size);
         self.inner.note_read(&result);
         result
+    }
+
+    /// The bytes of a file whose access was checked and which had `size` bytes. If the data store
+    /// has a newer state that does not fit `size` (the file was cut or removed meanwhile), the read
+    /// is done again.
+    fn read_unlocked(
+        &self,
+        ino: InodeId,
+        offset: u64,
+        len: usize,
+        mut size: u64,
+    ) -> Result<Vec<u8>> {
+        let mut attempts = 0;
+        loop {
+            let n = usize::try_from(size.saturating_sub(offset))
+                .unwrap_or(usize::MAX)
+                .min(len);
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            let got = self.inner.data.read_at(ino, offset, n);
+            if let Ok(bytes) = &got
+                && bytes.len() == n
+            {
+                return got;
+            }
+            let ov = self.overlay_read()?;
+            let now = {
+                let v = View {
+                    overlay: &ov,
+                    snap: self.inner.snapshot()?,
+                };
+                let crypto = self.inner.crypto.as_deref();
+                live_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?.size
+            };
+            attempts += 1;
+            // Only a file that changes all the time, or has writes that the data store does not
+            // know yet, is read while writers wait.
+            if ov.data_of(ino).is_some() || (now != size && attempts >= MAX_READ_ATTEMPTS) {
+                let n = usize::try_from(now.saturating_sub(offset))
+                    .unwrap_or(usize::MAX)
+                    .min(len);
+                if n == 0 {
+                    return Ok(Vec::new());
+                }
+                return rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n);
+            }
+            if now == size && (got.is_err() || attempts >= MAX_READ_ATTEMPTS) {
+                // Nothing has changed: asking again would give the same answer.
+                return got.and_then(|_| {
+                    Err(Error::new(
+                        ErrorKind::Corrupt,
+                        "the data store has less of the file than its size",
+                    ))
+                });
+            }
+            size = now;
+        }
     }
 
     /// `write(p, ino, offset, data, class)` with `class` volatile (NFS UNSTABLE) or
@@ -2176,16 +2254,33 @@ where
     /// `Unsupported` if no remote tier is configured; `ReadOnly` if failed; `Unavailable` if the
     /// remote tier is offline or transient upload/verify failed; `Corrupt` on verification mismatch.
     pub fn drain_remote(&self) -> Result<Lsn> {
+        self.drain_remote_counted().map(|r| r.drained)
+    }
+
+    /// As [`Vfs::drain_remote`], with what the drain did.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::drain_remote`].
+    pub fn drain_remote_counted(&self) -> Result<super::DrainReport> {
+        self.drain_remote_until(&|| false)
+    }
+
+    /// As [`Vfs::drain_remote_counted`], but `stop` is asked between batches (about a minute each)
+    /// and ends the drain early: other work, such as garbage collection, waits for it. What was
+    /// uploaded is kept; the report then has `complete == false`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::drain_remote`]. Packs that were uploaded before a failure, or in spite of one
+    /// (a damaged pack does not keep the others back), are committed.
+    pub fn drain_remote_until(&self, stop: &dyn Fn() -> bool) -> Result<super::DrainReport> {
         let _drain_guard = self
             .inner
             .drain_lock
             .lock()
-            .map_err(|_| poisoned("drain"))?;
+            .unwrap_or_else(PoisonError::into_inner);
         let remote_bridge = self.inner.data.remote_bridge();
-        let _remote_guard = remote_bridge
-            .as_ref()
-            .map(|r| r.lock_remote_ops())
-            .transpose()?;
         self.inner.failures.check_mutable()?;
         if !self.inner.data.supports_remote_durable() {
             return Err(Error::new(
@@ -2196,39 +2291,61 @@ where
         self.sync()?;
         self.run_checkpoint(true)?;
         let target = self.carved_lsn()?;
+        // Taken once: what clients write during a long upload is not needed for `target`, and without
+        // this bound W would never move under a constant load.
         let (in_use, unread) = self.chunks_in_use()?;
-        let RemoteDrain { packs, incomplete } = self.inner.data.drain_remote(&in_use)?;
-        let incomplete = incomplete.or(unread);
-        let current_drained = self.drained_lsn()?;
-        // What was uploaded is recorded either way; `W` moves only if nothing is missing (INV-5).
-        let target = if incomplete.is_some() {
-            current_drained
-        } else {
-            target
-        };
-        if packs.is_empty() && target <= current_drained {
-            return incomplete.map_or(Ok(current_drained), Err);
-        }
-        let mut batches = remote_commit_batches(packs)?.into_iter().peekable();
-        while let Some(packs) = batches.next() {
-            // Only the last record moves `W`: recovery may keep a prefix of them.
-            let drained_lsn = if batches.peek().is_none() {
-                target
+        let mut backlog = DrainBacklog::new(in_use);
+        let mut report = super::DrainReport::default();
+        let mut error: Option<Error> = unread;
+        loop {
+            // Taken for each batch: datasets that share the store take turns.
+            let _remote_guard = remote_bridge.as_ref().map(|r| r.lock_remote_ops());
+            let batch = self.inner.data.drain_remote(&mut backlog)?;
+            report.packs += batch.packs.len();
+            if let Some(e) = batch.error {
+                error.get_or_insert(e);
+            }
+            let last = !batch.more;
+            if last && error.is_none() && !backlog.missing().is_empty() {
+                error = Some(Error::new(
+                    ErrorKind::Corrupt,
+                    format!(
+                        "{} chunks of files or snapshots have no verified copy to upload; remote \
+                         durability is on hold",
+                        backlog.missing().len()
+                    ),
+                ));
+            }
+            let current_drained = self.drained_lsn()?;
+            // What was uploaded is recorded either way. Only the end of the backlog moves W: before
+            // it, or if something was left out, data below `target` may still be local only (INV-5).
+            let drained_lsn = if last && error.is_none() {
+                target.max(current_drained)
             } else {
                 current_drained
             };
-            let lock = self.begin()?;
-            self.log(
-                &lock,
-                Record::RemoteCommit(crate::record::RemoteCommit { drained_lsn, packs }),
-            )?;
+            if !batch.packs.is_empty() || drained_lsn > current_drained {
+                for commit in remote_commits(batch.packs, current_drained, drained_lsn)? {
+                    let lock = self.begin()?;
+                    self.log(&lock, Record::RemoteCommit(commit))?;
+                    report.commits += 1;
+                }
+                self.make_durable()?;
+                self.run_checkpoint(true)?;
+            }
+            if last {
+                if let Some(e) = error {
+                    return Err(e);
+                }
+                report.drained = self.drained_lsn()?;
+                report.complete = true;
+                return Ok(report);
+            }
+            if stop() {
+                report.drained = self.drained_lsn()?;
+                return error.map_or(Ok(report), Err);
+            }
         }
-        self.make_durable()?;
-        self.run_checkpoint(true)?;
-        if let Some(e) = incomplete {
-            return Err(e);
-        }
-        self.drained_lsn()
     }
 
     /// Chunks of the live files and of everything snapshots preserved. `W` covers both. Those of sealed
@@ -2247,6 +2364,26 @@ where
             None => Ok((self.inner.data.live_chunk_addresses()?, None)),
         }
     }
+}
+
+/// The records of one batch of uploads. Only the last one moves `W` from `before` to `after`:
+/// recovery may keep a prefix of them.
+fn remote_commits(
+    packs: Vec<RemotePackMeta>,
+    before: Lsn,
+    after: Lsn,
+) -> Result<Vec<crate::record::RemoteCommit>> {
+    let mut commits: Vec<_> = remote_commit_batches(packs)?
+        .into_iter()
+        .map(|packs| crate::record::RemoteCommit {
+            drained_lsn: before,
+            packs,
+        })
+        .collect();
+    if let Some(last) = commits.last_mut() {
+        last.drained_lsn = after;
+    }
+    Ok(commits)
 }
 
 /// Splits drained packs into groups that each fit one [`Record::RemoteCommit`]; always at least one
@@ -2291,6 +2428,18 @@ mod tests {
                 chunks
             ],
         }
+    }
+
+    #[test]
+    fn only_the_last_record_of_a_batch_moves_the_drained_lsn() {
+        let (before, after) = (Lsn::new(5), Lsn::new(9));
+        let packs = (1..=2 * MAX_REMOTE_COMMIT_PACKS as u64 + 1).map(|id| pack(id, 0));
+        let commits = remote_commits(packs.collect(), before, after).unwrap();
+        let lsns: Vec<Lsn> = commits.iter().map(|c| c.drained_lsn).collect();
+        assert_eq!(lsns, [before, before, after]);
+        let commits = remote_commits(Vec::new(), before, after).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].drained_lsn, after);
     }
 
     #[test]

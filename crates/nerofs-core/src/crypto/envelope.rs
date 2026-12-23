@@ -21,6 +21,8 @@
 //! inner    = tag [32] | plain_len u32 | chunk_policy_id u16 | plaintext[plain_len]
 //! ```
 
+use std::fmt;
+
 use zeroize::{Zeroize, Zeroizing};
 
 use super::ct_eq;
@@ -159,8 +161,8 @@ pub struct SealChunkParams<'a> {
     pub subkeys: Option<&'a DomainSubkeys>,
 }
 
-/// Verified contents returned by [`open_chunk`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Verified contents returned by [`open_chunk`]. `Debug` leaves the plaintext out.
+#[derive(Clone, PartialEq, Eq)]
 pub struct OpenedChunk {
     /// Parsed header.
     pub header: EnvelopeHeader,
@@ -170,6 +172,16 @@ pub struct OpenedChunk {
     pub tag: KeyedTag,
     /// Verified plaintext bytes.
     pub plaintext: Vec<u8>,
+}
+
+impl fmt::Debug for OpenedChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedChunk")
+            .field("header", &self.header)
+            .field("chunk_policy_id", &self.chunk_policy_id)
+            .field("plaintext_len", &self.plaintext.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Computes the keyless ciphertext content address `BLAKE3-256(envelope)`.
@@ -561,6 +573,25 @@ mod tests {
         let key = DomainKey::random(&mut rng).unwrap();
         let sk = derive_domain_subkeys(&key, dom, KeyEpoch::INITIAL).unwrap();
         (ds, dom, sk)
+    }
+
+    /// Error messages and logs may carry the `Debug` form.
+    #[test]
+    fn debug_does_not_show_the_plaintext() {
+        let (ds, dom, _) = fixture();
+        let params = SealChunkParams {
+            dataset_id: ds,
+            domain_id: dom,
+            key_epoch: KeyEpoch::INITIAL,
+            chunk_policy_id: 1,
+            aead_alg: AeadAlg::None,
+            subkeys: None,
+        };
+        let (envelope, ..) = seal_chunk(params, &[0xAB; 7], &mut SeededRng::new(1)).unwrap();
+        let opened = open_chunk(&envelope, ds, dom, None, None, None).unwrap();
+        let shown = format!("{opened:?}");
+        assert!(shown.contains("plaintext_len: 7"), "{shown}");
+        assert!(!shown.contains("171, 171"), "{shown}");
     }
 
     #[test]

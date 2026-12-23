@@ -35,7 +35,7 @@ pub use gate::{
 pub use held_store::{HeldKeyStore, SaveCopy};
 pub use keyholder::{
     DestroyReceipt, KeyHolder, KeyHolderCaps, LocalSealedKeyHolder, MemoryKeyHolder, OpenBaoConfig,
-    OpenBaoTransitKeyHolder, OpenBaoTransport,
+    OpenBaoTransitKeyHolder, OpenBaoTransport, TlsHttpTransport,
 };
 pub use keystore::{
     DomainKeyStatus, FlatKeyStore, MAX_INTERRUPTED_ROLLS, MAX_LIVE_DOMAINS, RetiredWekOutcome,

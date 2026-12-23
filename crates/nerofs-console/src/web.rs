@@ -1,0 +1,1133 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The web server. In this order: the network of the browser, TLS, the name it asked for, for a form the
+//! page it came from, who it is, and what they may see. The first "no" ends it.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Body, Bytes};
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use jiff::Timestamp;
+use maud::Html;
+use rustls::ServerConfig;
+use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
+
+use crate::auth::{Came, Denied, Door, Moment, Who, place};
+use crate::config::Config;
+use crate::forms;
+use crate::model::{Role, View};
+use crate::pages::{self, Me};
+use crate::secret;
+use crate::source::Source;
+use crate::store::Refusal;
+use crate::text::{Lang, Theme, Words};
+
+/// Browsers at one time.
+const MAX_CONNECTIONS: usize = 256;
+/// Connections of one address at one time.
+const MAX_FROM_ONE: usize = 32;
+/// Connections of one /64 at one time.
+const MAX_FROM_NETWORK: usize = 128;
+/// Time for the handshake, for a request head, for a body, and between two requests.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// Time for a whole connection.
+const LONGEST: Duration = Duration::from_secs(300);
+/// Largest request head.
+const MAX_HEAD: usize = 16 * 1024;
+/// Largest form.
+const MAX_FORM: usize = 8 * 1024;
+/// Requests through the public door at one time; the others wait. They have seats of their own, so nobody on
+/// the internet takes those of home.
+const MAX_PUBLIC: usize = 64;
+/// Those of one visitor, or of one /64.
+const MAX_VISITOR: usize = 16;
+/// The public name is asked for only over TLS, for a year from the last visit.
+const ONLY_TLS: HeaderValue = HeaderValue::from_static("max-age=31536000");
+/// Nobody keeps a page, and nobody on the way changes it.
+const PRIVATE: &str = "no-store, no-transform";
+/// In it Cloudflare writes who visits. A visitor cannot: it is replaced on the way.
+const VISITOR: HeaderName = HeaderName::from_static("cf-connecting-ip");
+/// In it Cloudflare Access says who passed its sign-in. `cloudflared` checks it. Here it only has to be there: that
+/// proves nothing, but without it the gate was forgotten, and then nobody gets in instead of everybody.
+const GATE: HeaderName = HeaderName::from_static("cf-access-jwt-assertion");
+/// Fields of a form.
+const MAX_FIELDS: usize = 16;
+/// The browser sends a cookie with this prefix only over TLS, and only to the name that set it.
+const COOKIE: &str = "__Host-nerofs";
+/// The cookie of the colours.
+const THEME: &str = "__Host-nerofs-theme";
+/// The browser runs our own files and nothing else.
+const POLICY: &str = "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+
+type Reply = Response<Full<Bytes>>;
+type Form = HashMap<String, String>;
+
+/// Everything a request needs.
+pub struct Site {
+    config: Config,
+    door: Arc<Door>,
+    source: Source,
+    /// The requests of each visitor from the internet.
+    visitors: Counts,
+}
+
+/// Through which door a request comes.
+#[derive(Debug, Clone, Copy)]
+pub enum Arrival {
+    /// The port at home and in NeroNet, from this address.
+    Home(IpAddr),
+    /// The socket of the tunnel. Who visits stands in a header.
+    Public,
+}
+
+/// One request, once its name is known to be ours.
+struct Visit {
+    words: Words,
+    host: String,
+    moment: Moment,
+    token: Option<String>,
+}
+
+fn reply(
+    status: StatusCode,
+    kind: &'static str,
+    cache: &'static str,
+    body: impl Into<Bytes>,
+) -> Reply {
+    let mut r = Response::new(Full::new(body.into()));
+    *r.status_mut() = status;
+    let fixed: [(HeaderName, &'static str); 8] = [
+        (header::CONTENT_TYPE, kind),
+        (header::CACHE_CONTROL, cache),
+        (header::CONTENT_SECURITY_POLICY, POLICY),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        // Not `no-referrer`: with it browsers send `Origin: null` with our own forms, and `ours` refuses them.
+        (header::REFERRER_POLICY, "same-origin"),
+        (
+            HeaderName::from_static("cross-origin-opener-policy"),
+            "same-origin",
+        ),
+        (
+            HeaderName::from_static("cross-origin-resource-policy"),
+            "same-origin",
+        ),
+        (
+            HeaderName::from_static("permissions-policy"),
+            "camera=(), microphone=(), geolocation=()",
+        ),
+    ];
+    for (name, value) in fixed {
+        r.headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    r
+}
+
+fn page(status: StatusCode, html: Html) -> Reply {
+    reply(
+        status,
+        "text/html; charset=utf-8",
+        PRIVATE,
+        html.into_string(),
+    )
+}
+
+fn plain(status: StatusCode, text: &'static str) -> Reply {
+    reply(status, "text/plain; charset=utf-8", PRIVATE, text)
+}
+
+fn go(to: &'static str) -> Reply {
+    let mut r = reply(
+        StatusCode::SEE_OTHER,
+        "text/plain; charset=utf-8",
+        PRIVATE,
+        "",
+    );
+    r.headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static(to));
+    r
+}
+
+/// With the cookie for `token`, or without any for `None`.
+fn with_cookie(mut r: Reply, token: Option<&str>) -> Reply {
+    let rest = "Path=/; Secure; HttpOnly; SameSite=Strict";
+    let cookie = token.map_or_else(
+        || format!("{COOKIE}=; Max-Age=0; {rest}"),
+        |t| format!("{COOKIE}={t}; {rest}"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        r.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    r
+}
+
+/// The colours somebody chose in this browser. The cookie holds nothing else, and any other text in it means
+/// the colours of the device.
+fn theme(headers: &HeaderMap) -> Theme {
+    let all = headers.get_all(header::COOKIE).iter();
+    let chosen = all
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(THEME)?.strip_prefix('='));
+    Theme::named(chosen.unwrap_or_default())
+}
+
+fn with_theme(mut r: Reply, t: Theme) -> Reply {
+    let cookie = format!(
+        "{THEME}={}; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Strict",
+        t.name()
+    );
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        r.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    r
+}
+
+fn asset(path: &str) -> Option<Reply> {
+    const DAY: &str = "public, max-age=600, no-transform";
+    let (kind, body): (_, &'static [u8]) = match path {
+        "console.css" => (
+            "text/css; charset=utf-8",
+            include_bytes!("../assets/console.css"),
+        ),
+        "console.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../assets/console.js"),
+        ),
+        "icon.svg" => ("image/svg+xml", include_bytes!("../assets/icon.svg")),
+        "familjen.woff2" => ("font/woff2", include_bytes!("../assets/familjen.woff2")),
+        _ => return None,
+    };
+    Some(reply(StatusCode::OK, kind, DAY, body))
+}
+
+/// `a=b&c=d` as a browser sends it. `None` if it is not that.
+fn fields(text: &str) -> Option<Form> {
+    let mut form = Form::new();
+    for pair in text.split('&').filter(|p| !p.is_empty()) {
+        let (name, value) = pair.split_once('=')?;
+        // A name twice could be read in two ways.
+        if form.len() == MAX_FIELDS || form.insert(decoded(name)?, decoded(value)?).is_some() {
+            return None;
+        }
+    }
+    Some(form)
+}
+
+fn decoded(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'+' => b' ',
+            b'%' => {
+                let digit = |b: Option<u8>| char::from(b?).to_digit(16);
+                u8::try_from(digit(bytes.next())? * 16 + digit(bytes.next())?).ok()?
+            }
+            b => b,
+        });
+    }
+    String::from_utf8(out).ok()
+}
+
+fn single<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
+    let mut all = headers.get_all(name).iter();
+    let first = all.next()?.to_str().ok()?;
+    all.next().is_none().then_some(first)
+}
+
+/// The host without its port, in lower case.
+fn bare(host: &str) -> String {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    name.to_ascii_lowercase()
+}
+
+/// Whether a form comes from one of our own pages. The browser says so, and a page of somebody else
+/// cannot make it lie. A request that says nothing about it is refused.
+fn from_our_page(headers: &HeaderMap, host: &str) -> bool {
+    let site = headers.get("sec-fetch-site").map(|v| v == "same-origin");
+    let origin = headers.get(header::ORIGIN).map(|v| {
+        v.to_str()
+            .is_ok_and(|o| o.eq_ignore_ascii_case(&format!("https://{host}")))
+    });
+    site != Some(false) && origin != Some(false) && (site.is_some() || origin.is_some())
+}
+
+fn language(headers: &HeaderMap, otherwise: Lang) -> Lang {
+    let asked = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let mut ours = asked.split(',').filter_map(|l| match l.trim().get(..2)? {
+        "it" => Some(Lang::It),
+        "en" => Some(Lang::En),
+        _ => None,
+    });
+    ours.next().unwrap_or(otherwise)
+}
+
+fn cookie(headers: &HeaderMap) -> Option<String> {
+    let all = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok());
+    let found = all
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))?;
+    Some(found.to_owned())
+}
+
+impl Visit {
+    fn why(&self, d: &Denied) -> (StatusCode, String) {
+        let w = &self.words;
+        let (status, text) = match d {
+            Denied::Wrong => (StatusCode::FORBIDDEN, w.t("Nome, password o codice non vanno bene.", "Name, password or code are wrong.")),
+            Denied::Wait(d) => {
+                let minutes = d.as_secs().div_ceil(60);
+                let text = if minutes <= 1 {
+                    w.t("Troppi tentativi. Riprova tra un minuto.", "Too many attempts. Try again in a minute.").to_owned()
+                } else {
+                    format!("{} {minutes} {}", w.t("Troppi tentativi. Riprova tra", "Too many attempts. Try again in"), w.t("minuti.", "minutes."))
+                };
+                return (StatusCode::TOO_MANY_REQUESTS, text);
+            }
+            Denied::Busy => (StatusCode::SERVICE_UNAVAILABLE, w.t("Troppi accessi insieme. Riprova tra poco.", "Too many sign-ins at once. Try again soon.")),
+            Denied::OnlyHome => (StatusCode::FORBIDDEN, w.t("Da internet questo accesso è chiuso: troppi codici sbagliati con la password giusta. Entra una volta da casa e si riapre. Se non eri tu, qualcuno conosce la tua password.", "From the internet this account is closed: too many wrong codes with the right password. Sign in once at home to open it again. If it was not you, somebody knows your password.")),
+            Denied::NotAllowed => (StatusCode::FORBIDDEN, w.t("Solo un proprietario può farlo.", "Only an owner can do this.")),
+            Denied::NoInvitation => (StatusCode::FORBIDDEN, w.t("Questo invito non vale: è già stato usato, è scaduto o il codice è sbagliato.", "This invitation does not work: it was used, it is too old, or the code is wrong.")),
+            Denied::Password => (StatusCode::BAD_REQUEST, w.t("La password deve avere almeno 12 caratteri.", "The password needs at least 12 characters.")),
+            Denied::Name => (StatusCode::BAD_REQUEST, w.t("Serve un nome, e per chi vede solo il suo spazio anche il numero dell'utente.", "A name is needed, and for whoever sees only their own space the number of the user too.")),
+            Denied::Refused(Refusal::Taken) => (StatusCode::CONFLICT, w.t("Questo nome c'è già.", "This name exists already.")),
+            Denied::Refused(Refusal::Unknown) => (StatusCode::NOT_FOUND, w.t("Questa persona non c'è.", "There is no such person.")),
+            Denied::Refused(Refusal::LastOwner) => (StatusCode::CONFLICT, w.t("È l'unico proprietario. Prima fai proprietario qualcun altro.", "This is the only owner. Make somebody else an owner first.")),
+            Denied::Refused(Refusal::Full) => (StatusCode::CONFLICT, w.t("Ci sono troppe persone.", "There are too many people.")),
+            Denied::Refused(Refusal::Disk(_)) | Denied::Failed => (StatusCode::INTERNAL_SERVER_ERROR, w.t("Non è stato salvato. Il motivo è nel registro del server.", "It was not saved. The log of the server says why.")),
+        };
+        (status, text.to_owned())
+    }
+
+    fn refused(&self, d: &Denied) -> Reply {
+        let (status, text) = self.why(d);
+        let w = &self.words;
+        page(
+            status,
+            forms::message(
+                w,
+                w.t("Non si può", "Not possible"),
+                &text,
+                Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+            ),
+        )
+    }
+
+    /// Before anything else, for somebody whose password is probably known.
+    fn known(&self) -> Reply {
+        let w = &self.words;
+        page(
+            StatusCode::OK,
+            forms::message(
+                w,
+                w.t("Qualcuno conosce la tua password?", "Does somebody know your password?"),
+                w.t("Da internet è stata scritta la tua password giusta con molti codici sbagliati. Se eri tu, non serve fare niente. Altrimenti cambiala: fatti invitare di nuovo da un proprietario con lo stesso nome, e scegline una nuova. Se sei l'unico proprietario, l'invito si fa con il comando sul server.", "Your right password was typed from the internet with many wrong codes. If it was you, there is nothing to do. Otherwise change it: let an owner invite you again under the same name, and choose a new one. If you are the only owner, the command on the server makes the invitation."),
+                Some(("/", w.t("Continua", "Continue"))),
+            ),
+        )
+    }
+
+    /// Who may come in is decided at home: whoever stole a session on the way cannot use it to stay, or to put
+    /// the others out.
+    fn only_home(&self) -> Reply {
+        let w = &self.words;
+        page(
+            StatusCode::FORBIDDEN,
+            forms::message(
+                w,
+                w.t("Solo da casa", "Only at home"),
+                w.t("Chi può entrare si decide da casa o con NeroNet, non da internet. Da qui puoi chiudere gli accessi aperti di una persona.", "Who may come in is decided at home or through NeroNet, not from the internet. From here you can end the sessions of a person."),
+                Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+            ),
+        )
+    }
+
+    fn missing(&self) -> Reply {
+        let w = &self.words;
+        let text = w.t("Questa pagina non esiste.", "This page does not exist.");
+        page(
+            StatusCode::NOT_FOUND,
+            forms::message(
+                w,
+                w.t("Non trovata", "Not found"),
+                text,
+                Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+            ),
+        )
+    }
+}
+
+/// A field, or nothing.
+fn field<'a>(form: &'a Form, name: &str) -> &'a str {
+    form.get(name).map_or("", String::as_str)
+}
+
+fn role_and_uid(form: &Form) -> Result<(Role, Option<u32>), Denied> {
+    let role = pages::OFFERED
+        .into_iter()
+        .find(|r| forms::role_value(*r) == field(form, "role"))
+        .ok_or(Denied::Name)?;
+    let uid = match field(form, "uid").trim() {
+        "" => None,
+        text => Some(text.parse().map_err(|_| Denied::Name)?),
+    };
+    Ok((role, uid))
+}
+
+/// Runs what hashes or waits for the disk where that is allowed.
+async fn apart<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, Denied> + Send + 'static,
+) -> Result<T, Denied> {
+    let done = tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or(Err(Denied::Failed));
+    if let Err(Denied::Refused(Refusal::Disk(e))) = &done {
+        tracing::error!("the state cannot be saved: {e}");
+    }
+    done
+}
+
+impl Site {
+    /// Puts the parts together.
+    #[must_use]
+    pub fn new(config: Config, door: Door, source: Source) -> Self {
+        Self {
+            config,
+            door: Arc::new(door),
+            source,
+            visitors: Counts::default(),
+        }
+    }
+
+    /// The server, as this page knows it.
+    #[must_use]
+    pub const fn source(&self) -> &Source {
+        &self.source
+    }
+
+    fn server(&self) -> &str {
+        self.source.server()
+    }
+
+    /// Answers one request.
+    pub async fn answer<B>(&self, arrival: Arrival, request: Request<B>) -> Reply
+    where
+        B: Body<Data = Bytes> + Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let mut r = self.answered(arrival, request).await;
+        if matches!(arrival, Arrival::Public) {
+            r.headers_mut()
+                .insert(header::STRICT_TRANSPORT_SECURITY, ONLY_TLS);
+        }
+        r
+    }
+
+    async fn answered<B>(&self, arrival: Arrival, request: Request<B>) -> Reply
+    where
+        B: Body<Data = Bytes> + Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let (head, body) = request.into_parts();
+        // A page of a stranger whose name points here must not be able to talk to us.
+        let host = single(&head.headers, &header::HOST).filter(|h| match arrival {
+            Arrival::Home(_) => self.config.hosts.contains(&bare(h)),
+            Arrival::Public => {
+                let public = self.config.public.as_ref();
+                public.is_some_and(|p| h.eq_ignore_ascii_case(&p.host))
+            }
+        });
+        let (Some(host), None) = (host, head.uri.authority()) else {
+            return plain(
+                StatusCode::MISDIRECTED_REQUEST,
+                "This name is not in `hosts` of console.toml.\n",
+            );
+        };
+        let from = match arrival {
+            // Behind a tunnel to this port everybody would have the address of the tunnel, and the brake would
+            // hold up all together.
+            Arrival::Home(_) if head.headers.contains_key(&VISITOR) => None,
+            Arrival::Home(ip) => Some(ip),
+            Arrival::Public => single(&head.headers, &VISITOR).and_then(|ip| ip.parse().ok()),
+        };
+        let Some(from) = from else {
+            tracing::warn!(
+                "refused: {VISITOR} is missing, or a tunnel leads to `listen` instead of [public]"
+            );
+            return plain(
+                StatusCode::FORBIDDEN,
+                "A tunnel must lead to the socket of [public] in console.toml and say who visits.\n",
+            );
+        };
+        let public = matches!(arrival, Arrival::Public);
+        if public && single(&head.headers, &GATE).is_none_or(str::is_empty) {
+            tracing::warn!(
+                "refused: {GATE} is missing: Cloudflare Access does not guard this name"
+            );
+            return plain(
+                StatusCode::FORBIDDEN,
+                "This name must be guarded by Cloudflare Access.\n",
+            );
+        }
+        // Until this request is answered.
+        let _seat = if public {
+            let Some(seat) = Seat::take(&self.visitors, from, [MAX_VISITOR; 2]) else {
+                return plain(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many requests at once.\n",
+                );
+            };
+            Some(seat)
+        } else {
+            None
+        };
+        let visit = Visit {
+            words: Words {
+                lang: language(&head.headers, self.config.language),
+                zone: self.config.zone.clone(),
+                theme: theme(&head.headers),
+            },
+            host: host.to_owned(),
+            moment: Moment {
+                from,
+                public,
+                now: Timestamp::now().as_second(),
+                tick: Instant::now(),
+            },
+            token: cookie(&head.headers),
+        };
+        let path = head.uri.path();
+        if head.method == Method::GET {
+            return match path.strip_prefix("/assets/") {
+                Some(name) => asset(name).unwrap_or_else(|| visit.missing()),
+                None => {
+                    self.show(&visit, path, head.uri.query().unwrap_or_default())
+                        .await
+                }
+            };
+        }
+        if head.method != Method::POST {
+            return plain(StatusCode::METHOD_NOT_ALLOWED, "GET or POST.\n");
+        }
+        if !from_our_page(&head.headers, host) {
+            return plain(
+                StatusCode::FORBIDDEN,
+                "This form does not come from this page.\n",
+            );
+        }
+        let body = tokio::time::timeout(PATIENCE, Limited::new(body, MAX_FORM).collect()).await;
+        let Ok(Ok(body)) = body else {
+            return plain(
+                StatusCode::BAD_REQUEST,
+                "The form is too long or came too slowly.\n",
+            );
+        };
+        let kind = head.headers.get(header::CONTENT_TYPE).is_some_and(|k| {
+            k.as_bytes()
+                .starts_with(b"application/x-www-form-urlencoded")
+        });
+        let form = std::str::from_utf8(&body.to_bytes())
+            .ok()
+            .filter(|_| kind)
+            .and_then(fields);
+        match form {
+            Some(form) => self.act(&visit, path, form).await,
+            None => plain(StatusCode::BAD_REQUEST, "This is not a form.\n"),
+        }
+    }
+
+    async fn who(&self, v: &Visit, active: bool) -> Option<Who> {
+        let (door, token, m) = (Arc::clone(&self.door), v.token.clone()?, v.moment);
+        apart(move || Ok(door.who(&token, active, &m)))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// From the internet it says nothing about how to begin.
+    fn sign_in(&self, v: &Visit, trouble: Option<&str>) -> Html {
+        let new = !v.moment.public && self.door.is_new();
+        // Nor the name of the machine.
+        let server = if v.moment.public { "" } else { self.server() };
+        forms::sign_in(&v.words, server, new, trouble)
+    }
+
+    async fn show(&self, v: &Visit, path: &str, query: &str) -> Reply {
+        let w = &v.words;
+        match path {
+            "/welcome" | "/people/invite" if v.moment.public => return v.only_home(),
+            "/sign-in" => return page(StatusCode::OK, self.sign_in(v, None)),
+            "/welcome" => return page(StatusCode::OK, forms::welcome(w, self.server(), None)),
+            _ => {}
+        }
+        // `look`: the script loads the page again (console.js).
+        let active = path != "/pulse" && query != "look";
+        let Some(who) = self.who(v, active).await else {
+            return if path == "/pulse" {
+                plain(StatusCode::FORBIDDEN, "")
+            } else {
+                go("/sign-in")
+            };
+        };
+        let me = Me {
+            name: who.name.clone(),
+            role: who.role,
+        };
+        let seen = |all: bool| who.role != Role::Person || !all;
+        match path {
+            "/me" => page(StatusCode::OK, forms::account(w, &me, self.server())),
+            "/people/invite" if who.role == Role::Owner => {
+                page(StatusCode::OK, forms::invite(w, &me, self.server(), None))
+            }
+            "/person" if who.role == Role::Owner => {
+                let name = fields(query)
+                    .and_then(|mut f| f.remove("name"))
+                    .unwrap_or_default();
+                self.person(v, &who, &me, &name, StatusCode::OK, None).await
+            }
+            "/people" if who.role == Role::Owner => {
+                let (door, moment, by) = (Arc::clone(&self.door), v.moment, who.clone());
+                match apart(move || door.people(&by, &moment)).await {
+                    Ok(p) => page(
+                        StatusCode::OK,
+                        pages::people(
+                            w,
+                            &me,
+                            self.server(),
+                            v.moment.now,
+                            &p.accounts,
+                            &p.open,
+                            &p.log,
+                        ),
+                    ),
+                    Err(d) => v.refused(&d),
+                }
+            }
+            "/people" | "/people/invite" | "/person" => v.refused(&Denied::NotAllowed),
+            "/" | "/space" | "/shares" | "/copies" | "/pulse" => {
+                let view = self.source.view().await;
+                if path == "/pulse" {
+                    return pulse(view.ok().map(|v| {
+                        if seen(true) {
+                            news(&v)
+                        } else {
+                            // Not a word about others, not even that something changed.
+                            pages::own(w, &me, &v, who.uid).into_string()
+                        }
+                    }));
+                }
+                let view = match view {
+                    Ok(view) => view,
+                    Err(e) => {
+                        tracing::warn!("no answer from the server: {e}");
+                        return page(
+                            StatusCode::BAD_GATEWAY,
+                            pages::silent(w, &me, self.server()),
+                        );
+                    }
+                };
+                if !seen(true) {
+                    // Only ever their own numbers, whatever they ask for.
+                    return if path == "/" {
+                        page(StatusCode::OK, pages::own(w, &me, &view, who.uid))
+                    } else {
+                        v.refused(&Denied::NotAllowed)
+                    };
+                }
+                let html = match path {
+                    "/" => pages::today(w, &me, &view),
+                    "/space" => pages::space(w, &me, &view),
+                    "/shares" => pages::shares(w, &me, &view),
+                    _ => pages::copies(w, &me, &view),
+                };
+                page(StatusCode::OK, html)
+            }
+            _ => v.missing(),
+        }
+    }
+
+    async fn person(
+        &self,
+        v: &Visit,
+        who: &Who,
+        me: &Me,
+        name: &str,
+        status: StatusCode,
+        trouble: Option<&str>,
+    ) -> Reply {
+        let (door, moment, by) = (Arc::clone(&self.door), v.moment, who.clone());
+        let people = match apart(move || door.people(&by, &moment)).await {
+            Ok(p) => p,
+            Err(d) => return v.refused(&d),
+        };
+        match people.accounts.iter().find(|a| a.name == name) {
+            Some(a) => page(
+                status,
+                forms::person(&v.words, me, self.server(), a, a.uid, v.moment.now, trouble),
+            ),
+            None => v.refused(&Denied::Refused(Refusal::Unknown)),
+        }
+    }
+
+    async fn act(&self, v: &Visit, path: &str, form: Form) -> Reply {
+        let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
+        if v.moment.public
+            && matches!(
+                path,
+                "/welcome" | "/join" | "/people/invite" | "/people/role" | "/people/remove"
+            )
+        {
+            return v.only_home();
+        }
+        match path {
+            "/sign-in" => {
+                let came = apart(move || {
+                    door.sign_in(
+                        field(&form, "name").trim(),
+                        field(&form, "password"),
+                        field(&form, "code"),
+                        &m,
+                    )
+                })
+                .await;
+                return match came {
+                    Ok(Came { token, known }) => {
+                        let next = if known { v.known() } else { go("/") };
+                        with_cookie(next, Some(&token))
+                    }
+                    Err(d) => {
+                        let (status, text) = v.why(&d);
+                        page(status, self.sign_in(v, Some(&text)))
+                    }
+                };
+            }
+            "/welcome" => {
+                let code = secret::tidy_code(field(&form, "invitation"));
+                let typed = code.clone();
+                return match apart(move || door.welcome(&typed, &m)).await {
+                    Ok((i, app)) => page(
+                        StatusCode::OK,
+                        forms::join(w, self.server(), &code, &i, &app, None),
+                    ),
+                    Err(d) => {
+                        let (status, text) = v.why(&d);
+                        page(status, forms::welcome(w, self.server(), Some(&text)))
+                    }
+                };
+            }
+            "/join" => return self.join(v, form).await,
+            _ => {}
+        }
+        let Some(who) = self.who(v, true).await else {
+            return go("/sign-in");
+        };
+        let me = Me {
+            name: who.name.clone(),
+            role: who.role,
+        };
+        let name = field(&form, "name").to_owned();
+        let (by, about) = (who.clone(), name.clone());
+        let done = match path {
+            "/sign-out" => {
+                let token = v.token.clone().unwrap_or_default();
+                let _ = apart(move || {
+                    door.sign_out(&token, &m);
+                    Ok(())
+                })
+                .await;
+                return with_cookie(go("/sign-in"), None);
+            }
+            "/me/colours" => return with_theme(go("/me"), Theme::named(field(&form, "theme"))),
+            "/me/sessions" => {
+                let own = who.name.clone();
+                return match apart(move || door.end_sessions(&by, &own, &m)).await {
+                    Ok(()) => with_cookie(go("/sign-in"), None),
+                    Err(d) => v.refused(&d),
+                };
+            }
+            "/people/invite" => {
+                let made = match role_and_uid(&form) {
+                    Ok((role, uid)) => {
+                        apart(move || door.invite(&by, about.trim(), role, uid, &m)).await
+                    }
+                    Err(d) => Err(d),
+                };
+                return match made {
+                    Ok(code) => page(
+                        StatusCode::OK,
+                        forms::invited(w, &me, self.server(), &v.host, name.trim(), &code),
+                    ),
+                    Err(d @ Denied::NotAllowed) => v.refused(&d),
+                    Err(d) => {
+                        let (status, text) = v.why(&d);
+                        page(status, forms::invite(w, &me, self.server(), Some(&text)))
+                    }
+                };
+            }
+            "/people/cancel" => apart(move || door.cancel(&by, &about, &m)).await,
+            "/people/role" => match role_and_uid(&form) {
+                Ok((role, uid)) => apart(move || door.set_role(&by, &about, role, uid, &m)).await,
+                Err(d) => Err(d),
+            },
+            "/people/sessions" => apart(move || door.end_sessions(&by, &about, &m)).await,
+            "/people/remove" if field(&form, "sure") == "yes" => {
+                apart(move || door.remove(&by, &about, &m)).await
+            }
+            _ => return v.missing(),
+        };
+        match done {
+            Ok(()) => go("/people"),
+            Err(d @ (Denied::Name | Denied::Refused(Refusal::LastOwner))) => {
+                let (status, text) = v.why(&d);
+                self.person(v, &who, &me, &name, status, Some(&text)).await
+            }
+            Err(d) => v.refused(&d),
+        }
+    }
+
+    async fn join(&self, v: &Visit, form: Form) -> Reply {
+        let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
+        let code = secret::tidy_code(field(&form, "invitation"));
+        let typed = code.clone();
+        let came =
+            apart(move || door.join(&typed, field(&form, "password"), field(&form, "code"), &m))
+                .await;
+        let d = match came {
+            Ok(token) => return with_cookie(go("/"), Some(&token)),
+            Err(d) => d,
+        };
+        let (status, mut text) = v.why(&d);
+        if matches!(d, Denied::Wrong) {
+            w.t(
+                "Le sei cifre non vanno bene. Usa quelle che l'app mostra adesso.",
+                "The six digits are wrong. Use those that the app shows now.",
+            )
+            .clone_into(&mut text);
+        }
+        if matches!(d, Denied::Wrong | Denied::Password) {
+            let (door, again) = (Arc::clone(&self.door), code.clone());
+            if let Ok((i, app)) = apart(move || door.welcome(&again, &m)).await {
+                return page(
+                    status,
+                    forms::join(w, self.server(), &code, &i, &app, Some(&text)),
+                );
+            }
+        }
+        page(status, forms::welcome(w, self.server(), Some(&text)))
+    }
+}
+
+/// A short text that changes when a page would, for the script: it asks this often and loads a page only
+/// if there is something new.
+fn pulse(shown: Option<String>) -> Reply {
+    let Some(shown) = shown else {
+        return plain(StatusCode::BAD_GATEWAY, "");
+    };
+    let mut r = plain(StatusCode::OK, "");
+    *r.body_mut() = Full::new(secret::fingerprint(shown.as_bytes()).into());
+    r
+}
+
+/// What a page shows, without the time of the look.
+fn news(v: &View) -> String {
+    let mut v = v.clone();
+    let looks = v.alerts_checked_at.is_some_and(|at| v.now - at < 120);
+    v.alerts_checked_at = looks.then_some(0);
+    v.now = 0;
+    for d in &mut v.datasets {
+        if let Some(last) = d.history.last_mut() {
+            last.0 = 0;
+        }
+        if let Some(last) = d.days.last_mut() {
+            last.at = 0;
+        }
+    }
+    format!("{v:?}")
+}
+
+/// How many connections each address has, and with `true` each /64.
+type Counts = Arc<Mutex<HashMap<(IpAddr, bool), usize>>>;
+
+/// One connection or request of an address, for as long as it lasts.
+struct Seat(Counts, IpAddr);
+
+impl Seat {
+    /// One device can take many addresses of its /64, so that has a limit too.
+    const fn keys(ip: IpAddr, network: IpAddr) -> [(IpAddr, bool); 2] {
+        [(ip, false), (network, true)]
+    }
+
+    /// `most`: of the address and of its /64.
+    fn take(counts: &Counts, ip: IpAddr, most: [usize; 2]) -> Option<Self> {
+        let keys = Self::keys(ip, place(ip));
+        let mut all = counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let full = |(key, most)| all.get(key).is_some_and(|n| *n >= most);
+        if keys.iter().zip(most).any(full) {
+            return None;
+        }
+        for key in keys {
+            *all.entry(key).or_insert(0) += 1;
+        }
+        Some(Self(Arc::clone(counts), ip))
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for key in Self::keys(self.1, place(self.1)) {
+            if let Some(n) = all.get_mut(&key) {
+                *n -= 1;
+                if *n == 0 {
+                    all.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// Serves until `stop` ends.
+///
+/// # Errors
+///
+/// If the address of the listener cannot be read.
+pub async fn serve(
+    site: Arc<Site>,
+    listener: TcpListener,
+    tls: Arc<ServerConfig>,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let acceptor = TlsAcceptor::from(tls);
+    let (free, counts) = (Arc::new(Semaphore::new(MAX_CONNECTIONS)), Counts::default());
+    tracing::info!("listening on https://{}", listener.local_addr()?);
+    tokio::pin!(stop);
+    loop {
+        let (stream, peer) = tokio::select! {
+            () = &mut stop => return Ok(()),
+            accepted = listener.accept() => match accepted {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::warn!("accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+        };
+        let ip = peer.ip().to_canonical();
+        // Closed before a byte is read.
+        if !site.config.admits(ip) {
+            tracing::debug!("refused {ip}: not in `networks`");
+            continue;
+        }
+        let (Ok(permit), Some(seat)) = (
+            Arc::clone(&free).try_acquire_owned(),
+            Seat::take(&counts, ip, [MAX_FROM_ONE, MAX_FROM_NETWORK]),
+        ) else {
+            continue;
+        };
+        let (site, acceptor) = (Arc::clone(&site), acceptor.clone());
+        tokio::spawn(async move {
+            let _held = (permit, seat);
+            let _ = tokio::time::timeout(LONGEST, connection(site, acceptor, stream, peer)).await;
+        });
+    }
+}
+
+async fn connection(site: Arc<Site>, acceptor: TlsAcceptor, stream: TcpStream, peer: SocketAddr) {
+    let Ok(Ok(stream)) = tokio::time::timeout(PATIENCE, acceptor.accept(stream)).await else {
+        return;
+    };
+    let service = service_fn(move |request| {
+        let site = Arc::clone(&site);
+        async move { Ok::<_, Infallible>(site.answer(Arrival::Home(peer.ip()), request).await) }
+    });
+    let served = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(PATIENCE)
+        .max_buf_size(MAX_HEAD)
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
+    if let Err(e) = served {
+        tracing::debug!("{}: {e}", peer.ip());
+    }
+}
+
+/// Opens the socket for the tunnel in a directory that only the tunnel can enter.
+///
+/// # Errors
+///
+/// If the directory is open to others, or another page listens there.
+pub fn open_public(path: &Path) -> io::Result<UnixListener> {
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    let md = std::fs::symlink_metadata(dir)?;
+    let me = rustix::process::geteuid().as_raw();
+    if !md.is_dir() || md.uid() != me || md.mode() & 0o027 != 0 {
+        return Err(io::Error::other(format!(
+            "{} must be a directory of the user that runs this (uid {me}) that its group may enter and nobody else (mode 2750)",
+            dir.display()
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if !md.file_type().is_socket() => {
+            return Err(io::Error::other(format!("{} is no socket", path.display())));
+        }
+        Ok(_) if std::os::unix::net::UnixStream::connect(path).is_ok() => {
+            return Err(io::Error::other(format!("{} is in use", path.display())));
+        }
+        // What an earlier run left.
+        Ok(_) => std::fs::remove_file(path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(listener)
+}
+
+/// Serves the tunnel until it is dropped.
+pub async fn serve_public(site: Arc<Site>, listener: UnixListener) {
+    let free = Arc::new(Semaphore::new(MAX_PUBLIC));
+    loop {
+        let Ok(permit) = Arc::clone(&free).acquire_owned().await else {
+            return;
+        };
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                tracing::warn!("accept: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let site = Arc::clone(&site);
+        tokio::spawn(async move {
+            let _held = permit;
+            let service = service_fn(move |request| {
+                let site = Arc::clone(&site);
+                async move { Ok::<_, Infallible>(site.answer(Arrival::Public, request).await) }
+            });
+            // One request each: a connection that is closed while the tunnel sends the next form would lose it.
+            let served = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(PATIENCE)
+                .max_buf_size(MAX_HEAD)
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service);
+            if let Ok(Err(e)) = tokio::time::timeout(LONGEST, served).await {
+                tracing::debug!("tunnel: {e}");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_form_is_read_in_one_way_only() {
+        let f = fields("name=Anna+Rossi&password=a%26b%3D%C3%A8&empty=").unwrap();
+        assert_eq!(
+            (
+                field(&f, "name"),
+                field(&f, "password"),
+                field(&f, "empty"),
+                field(&f, "no")
+            ),
+            ("Anna Rossi", "a&b=è", "", "")
+        );
+        let many = (0..17)
+            .map(|i| format!("a{i}="))
+            .collect::<Vec<_>>()
+            .join("&");
+        for bad in [
+            "a", "a=1&a=2", "a=%", "a=%4", "a=%zz", "a=%ff", "a=%+1", &many,
+        ] {
+            assert!(fields(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_form_of_another_page_is_refused() {
+        let ours = |pairs: &[(&'static str, &'static str)]| {
+            let h = pairs
+                .iter()
+                .map(|(k, v)| (HeaderName::from_static(k), HeaderValue::from_static(v)))
+                .collect();
+            from_our_page(&h, "nero.local:9470")
+        };
+        assert!(ours(&[
+            ("sec-fetch-site", "same-origin"),
+            ("origin", "https://nero.local:9470")
+        ]));
+        assert!(
+            ours(&[("sec-fetch-site", "same-origin")])
+                && ours(&[("origin", "https://NERO.local:9470")])
+        );
+        for bad in [
+            &[][..],
+            &[("sec-fetch-site", "same-site")],
+            &[("sec-fetch-site", "none")],
+            &[("origin", "null")],
+            &[("origin", "http://nero.local:9470")],
+            &[("origin", "https://nero.local")],
+            &[("origin", "https://nero.local:9470.evil.example")],
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "https://nero.local:9470"),
+            ],
+            &[
+                ("sec-fetch-site", "same-origin"),
+                ("origin", "https://evil.example"),
+            ],
+        ] {
+            assert!(!ours(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hosts_and_cookies_are_read_exactly() {
+        for (host, name) in [
+            ("Nero.Local:9470", "nero.local"),
+            ("[fd00::1]:9470", "fd00::1"),
+            ("10.0.0.1", "10.0.0.1"),
+            ("", ""),
+        ] {
+            assert_eq!(bare(host), name);
+        }
+        let h = |v| HeaderMap::from_iter([(header::COOKIE, HeaderValue::from_static(v))]);
+        assert_eq!(
+            cookie(&h("a=b; __Host-nerofs=xyz; c=d")).as_deref(),
+            Some("xyz")
+        );
+        assert_eq!(
+            cookie(&h("nerofs=1; __Host-nerofs2=2; x__Host-nerofs=3")),
+            None
+        );
+    }
+}

@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nerofs_core::durability::Durability;
@@ -92,6 +93,14 @@ impl Disk {
             v.checkpoint().unwrap();
         }
     }
+
+    /// Something else on the file system leaves a little less than half of the reserve.
+    fn short_of_room(&self, v: &SmallVfs) {
+        let room = v.inner.engine.host_room().unwrap().unwrap();
+        let left = room.reserve_bytes() / 16 * 7;
+        let other = vec![1; usize::try_from(room.avail_bytes - left).unwrap()];
+        std::fs::write(self.tmp.path().join("other"), other).unwrap();
+    }
 }
 
 fn name(n: usize) -> Vec<u8> {
@@ -138,7 +147,11 @@ fn healthy(v: &SmallVfs, ctx: &str) {
 }
 
 fn small_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("NEROFS_VFS_SMALL_FS_DIR").map(Into::into)
+    let dir = std::env::var_os("NEROFS_VFS_SMALL_FS_DIR").map(Into::into);
+    if dir.is_none() {
+        println!("SKIPPED: NEROFS_VFS_SMALL_FS_DIR is not set");
+    }
+    dir
 }
 
 /// Whatever is changed while a snapshot is live, the copies end in `NoSpace` and not in a dataset
@@ -200,13 +213,58 @@ fn an_erase_needs_no_room() {
     healthy(&v, "erased");
     let e = v.lookup(&root(), ROOT, b"secret").unwrap_err();
     assert_eq!(e.kind(), ErrorKind::NotFound);
-    // Ordinary changes are still refused.
-    let again = Change::Chmod(0o640).until_refused(&v, stopped.unwrap()..files);
-    assert_eq!(again, stopped);
+    // Ordinary changes are still refused, and do not take the reserve that the erase used. How much
+    // can be used again inside the metadata file is counted only now and then, so after a while one
+    // or two find room there.
+    let mut stopped = stopped.unwrap();
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(100));
+        let again = Change::Chmod(0o640).until_refused(&v, stopped..files);
+        let again = again.unwrap();
+        assert!(again < stopped + 4, "{again} after {stopped}");
+        stopped = again;
+        let left = v.inner.engine.host_room().unwrap().unwrap();
+        assert!(left.avail_bytes > left.reserve_bytes() / 8 * 7, "{left:?}");
+    }
     drop(v);
     let v = disk.open();
     assert!(v.verify_snapshot(snap, true).unwrap().is_clean());
     healthy(&v, "opened again");
+}
+
+/// The rows of an erase go only while the pages they free can be used again.
+#[test]
+fn a_purge_waits_for_readers_when_room_is_short() {
+    let Some(base) = small_dir() else { return };
+    let mut disk = Disk::new(&base);
+    disk.keys = Some(SimKeys::new(0x25C_5002));
+    let v = disk.open();
+    let secret = v.mkdir(&root(), ROOT, b"secret", 0o700).unwrap().ino;
+    let domain = v.set_directory_domain(&admin(), secret).unwrap();
+    for n in 0..500 {
+        v.create(&root(), secret, &name(n), 0o600).unwrap();
+    }
+    v.checkpoint().unwrap();
+    let delay = Duration::ZERO;
+    let job = v.request_erase(&admin(), domain, EraseOptions { delay });
+    v.seal_erase(job.unwrap().id).unwrap().unwrap();
+    v.checkpoint().unwrap();
+    disk.short_of_room(&v);
+
+    let reader = v.inner.engine.read().unwrap();
+    let purged = |v: &SmallVfs| v.list_erases().unwrap()[0].purged_at_ns != 0;
+    for _ in 0..3 {
+        v.advance_erases().unwrap();
+    }
+    assert!(!purged(&v), "it did not wait");
+    let left = v.inner.engine.host_room().unwrap().unwrap();
+    assert!(left.avail_bytes > left.reserve_bytes() / 4, "{left:?}");
+    drop(reader);
+    for _ in 0..3 {
+        v.advance_erases().unwrap();
+    }
+    assert!(purged(&v));
+    healthy(&v, "erased");
 }
 
 /// Deleting the newer of two snapshots hands its copies to the older one. That is done on a full
@@ -234,6 +292,81 @@ fn a_deleted_snapshot_hands_its_copies_on_without_room() {
     v.finish_snapshot_cleanup().unwrap();
     assert_eq!(Change::Chmod(0o600).until_refused(&v, 0..files), None);
     healthy(&v, "both deleted");
+}
+
+/// While something reads, the pages that a cleanup frees cannot be used again. On a nearly full file
+/// system it then waits for the reader and does not use up the last room.
+#[test]
+fn a_cleanup_waits_for_readers_when_room_is_short() {
+    let Some(base) = small_dir() else { return };
+    let disk = Disk::new(&base);
+    let (v, files) = disk.filled(20);
+    let old = v.create_snapshot("old").unwrap().snapshot_id;
+    v.create_snapshot("new").unwrap();
+    let refused = Change::Chmod(0o640).until_refused(&v, 0..files);
+    assert!(refused.is_some());
+    let new = v.list_snapshots().unwrap().last().unwrap().snapshot_id;
+    let room = || v.inner.engine.host_room().unwrap().unwrap();
+
+    let reader = v.inner.engine.read().unwrap();
+    v.delete_snapshot(new).unwrap();
+    v.finish_snapshot_cleanup().unwrap();
+    assert_eq!(v.list_snapshots().unwrap().len(), 2, "it did not wait");
+    // One step may go below the half where it stops.
+    let left = room();
+    assert!(left.avail_bytes > left.reserve_bytes() / 4, "{left:?}");
+    healthy(&v, "while it waits");
+    drop(reader);
+
+    v.finish_snapshot_cleanup().unwrap();
+    assert_eq!(v.list_snapshots().unwrap().len(), 1);
+    healthy(&v, "cleaned up");
+    drop(v);
+    let v = disk.open();
+    assert!(v.verify_snapshot(old, true).unwrap().is_clean());
+    healthy(&v, "opened again");
+}
+
+/// Reads that come and go keep nothing for long, so the cleanup goes on beside them however little
+/// room there is.
+#[test]
+fn a_cleanup_goes_on_beside_short_reads() {
+    let Some(base) = small_dir() else { return };
+    let disk = Disk::new(&base);
+    let (v, files) = disk.filled(20);
+    let old = v.create_snapshot("old").unwrap().snapshot_id;
+    let new = v.create_snapshot("new").unwrap().snapshot_id;
+    assert!(Change::Chmod(0o640).until_refused(&v, 0..files).is_some());
+    disk.short_of_room(&v);
+
+    let done = AtomicBool::new(false);
+    let finished = std::thread::scope(|s| {
+        for t in 0..4 {
+            let (v, done) = (&v, &done);
+            s.spawn(move || {
+                for n in (0..files).cycle().skip(t * 100) {
+                    if done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    v.lookup(&root(), ROOT, &name(n)).unwrap();
+                }
+            });
+        }
+        v.delete_snapshot(new).unwrap();
+        let finished = (0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            v.finish_snapshot_cleanup().unwrap();
+            v.list_snapshots().unwrap().len() == 1
+        });
+        done.store(true, Ordering::SeqCst);
+        finished
+    });
+    assert!(
+        finished,
+        "it waited for reads that had not ended all at once"
+    );
+    healthy(&v, "cleaned up");
+    assert!(v.verify_snapshot(old, true).unwrap().is_clean());
 }
 
 /// A restore that does not fit is refused before it starts and hands the dataset back unharmed; one
@@ -578,8 +711,14 @@ fn random_histories_with_little_room() {
                 _ => {
                     // Without closing it: what was not checkpointed is replayed.
                     v.sync().unwrap();
+                    let room = |v: &SmallVfs| v.inner.engine.host_room().unwrap().unwrap();
+                    let before = room(&v);
                     drop(v);
                     v = disk.open();
+                    // Opening may compact the metadata, which must not take the last room.
+                    let floor = before.avail_bytes.min(before.reserve_bytes() / 4) / 2;
+                    let left = room(&v).avail_bytes;
+                    assert!(left >= floor, "{ctx}: {left} bytes left of {before:?}");
                     ("restart", Ok(()))
                 }
             };

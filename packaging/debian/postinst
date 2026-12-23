@@ -6,12 +6,15 @@ set -e
 
 if [ "$1" = configure ]; then
     systemd-sysusers /usr/lib/sysusers.d/nerofs.conf
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/nerofs.conf
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
         # Never restarted here: the operator takes a backup first (docs/OPERATIONS.md, Upgrade).
         if systemctl is-active --quiet nerofs.service; then
             echo "nerofs: the old version is still running. Without a backup made before this upgrade, make one now with 'nerofs-backup create'; then run 'systemctl restart nerofs'."
         fi
+        # Nothing is written through the web console, so it can start again at once.
+        systemctl try-restart nerofs-console.service || true
         # The server learns from the check what it knows of the backups; the next one may be hours away.
         if systemctl is-active --quiet nerofs-backup-check.timer; then
             systemctl start --no-block nerofs-backup-check.service || true

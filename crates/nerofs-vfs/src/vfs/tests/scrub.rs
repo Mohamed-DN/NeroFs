@@ -148,6 +148,7 @@ impl Env {
                     cache_bytes: 0,
                     prefetch_chunks: 0,
                     hydrate_local: false,
+                    allow_plaintext: true,
                     offline_threshold: 1,
                     offline_cooldown: Duration::from_secs(1),
                 },

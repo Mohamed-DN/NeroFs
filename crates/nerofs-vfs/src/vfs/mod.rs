@@ -82,6 +82,7 @@ use nerofs_metadata::engine::MetadataEngine;
 use nerofs_metadata::schema::InodeRecord;
 use nerofs_storage::object::gc::GcTracker;
 
+pub(crate) use apply::manifest_room;
 pub use erase::{
     DomainInfo, EraseCapability, EraseFailure, EraseOptions, EraseProgress, KeyStoreHandle,
 };
@@ -229,6 +230,19 @@ impl Default for VfsOptions {
             applier: ApplierMode::Thread,
         }
     }
+}
+
+/// What one [`Vfs::drain_remote_counted`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrainReport {
+    /// Cursor W after the drain.
+    pub drained: Lsn,
+    /// Records the drain itself logged, so that a caller can tell them from client work.
+    pub commits: u64,
+    /// Packs uploaded and verified.
+    pub packs: usize,
+    /// Everything that was stored when the drain began is uploaded.
+    pub complete: bool,
 }
 
 /// Why a dataset has failed (§4.6). Several causes can hold at once.
@@ -535,6 +549,8 @@ struct ApplierState {
     cleanup_unprotected: bool,
     /// With these snapshots every row that is left to clean up is too large for the room there is.
     cleanup_waits: Option<SnapshotSet>,
+    /// The log says that it waits for readers; not again until it has ended.
+    cleanup_waits_for_readers: bool,
     /// A purge of erased domains is under way: no row may move between snapshots (`WP-2.5d`).
     purging: bool,
     /// Files whose rows a purge removes; the data store forgets them once that is durable.

@@ -9,9 +9,9 @@ promise for every acknowledged write.
 
 > **Status: beta, Phase 2 (filesystem core) in progress. Not for the only copy of your data.**
 >
-> | You can use it today | In the code and tested, but the server cannot turn it on yet | Not written yet |
-> |---|---|---|
-> | NFSv3 server for Linux clients, network zones that deny by default, crash-tested journal, offline backup and restore, health checks and metrics | Encryption, object mode with an S3 remote tier, garbage collection, access control lists (ACLs), extended attributes, case-insensitive names, file locks | NFSv4, SMB, an S3 server, WebDAV, SFTP, web interface, users and groups, high availability |
+> | You can use it today | Experimental: off unless you configure it | In the code and tested, but the server cannot turn it on yet | Not written yet |
+> |---|---|---|---|
+> | NFSv3 server for Linux clients, network zones that deny by default, crash-tested journal, offline backup and restore, health checks and metrics | Encryption, object mode with copies in S3, garbage collection, case-insensitive names ([guide](docs/USER_GUIDE.md#13-encrypted-datasets-and-s3-copies-experimental)) | Access control lists (ACLs), extended attributes, file locks | NFSv4, SMB, an S3 server, WebDAV, SFTP, web interface, users and groups, high availability |
 >
 > There is no release yet, and the on-disk format may still change without a converter
 > ([upgrade policy](docs/OPERATIONS.md#8-upgrade)).
@@ -237,6 +237,10 @@ they were. Always back up the journal, metadata and data together
 ([how](docs/OPERATIONS.md#6-backup)). Serving a directory tree that already exists, in place, is
 planned for Phase 5.
 
+The table shows the design. Today the server's default is Native File Mode; object mode is Experimental
+and has checksums, encryption and an S3 copy of file data, but no compression, dedup or snapshots yet, and it
+never frees local space by moving data to S3.
+
 Details: [storage engine](docs/STORAGE_ENGINE_DESIGN.md) · [metadata engine](docs/METADATA_ENGINE_DESIGN.md).
 
 ## 7. Durability: what an "OK" means
@@ -271,7 +275,8 @@ flowchart LR
 - **Deny by default**, authentication and authorization are separate steps.
 - **Transport:** SMB 3.1.1 with pre-auth integrity, signing and encryption (3.0.x and 2.1 only by explicit per-share opt-in), NFS with
   Kerberos or NFS-over-TLS outside trusted zones, TLS 1.3 for HTTP.
-- **At rest:** per-dataset encryption of journal, metadata and every data tier; crypto-erase on delete.
+- **At rest:** per-dataset encryption of journal, metadata and every data tier (Experimental, object mode
+  only; a native dataset is not encrypted); crypto-erase on delete (Planned).
 - **NFS file handles are signed** (keyed MAC), so they cannot be guessed or forged.
 - **Ransomware:** time-locked immutable snapshots, then detection signals (Phase 6).
 - **Supply chain:** `cargo deny`, SBOM, signed releases.

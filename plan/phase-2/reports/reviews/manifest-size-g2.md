@@ -32,3 +32,8 @@ round approved the changes made after the first.
 
 **Runs (cloud container, not the lab):** `cargo test --workspace --locked`: 1008 passed, 0 failed, 1 ignored.
 Clippy with warnings denied: clean.
+
+**Note, 2026-12-23 (WP-2.2c).** Pieces are now 1 MiB − 8 KiB, because the space admission has to charge what one database
+value really takes. Values written in pieces of 16 MiB are read and replaced at the next change. Edits find their
+place by binary search instead of walking the list, so the 48 minutes above no longer apply; the measurements are in
+`wp-2.2c-g2.md`.

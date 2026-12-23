@@ -86,6 +86,8 @@ A failure blocks the release; it is never waived for performance.
   nothing without a small file system of their own (about 24 MiB) in
   `NEROFS_VFS_SMALL_FS_DIR`; the second also takes one with about 2 000 inodes in `NEROFS_VFS_FEW_FILES_DIR`.
   They leave the file system empty.
+  `small_writes_to_long_lists_never_fail_the_dataset` wants one of about 512 MiB in
+  `NEROFS_VFS_MEDIUM_FS_DIR`.
 
 **Object data plane (Implemented).** `object_crash.rs` fails the n-th I/O call of a GC pass, a drain
 or a scripted operation, for every n, and runs random sequences against the reference model with GC

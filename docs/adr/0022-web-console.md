@@ -1,0 +1,86 @@
+# ADR-0022: The web console
+
+- Status: Proposed (2026-12-23)
+- Deciders: owner (Mohamed-DN)
+- Phase: 3 (roadmap review, item 8); before the dashboard of Phase 4 (`MANAGEMENT_PLANE.md` §7)
+
+## Context
+An owner who does not live in a terminal cannot see whether the storage works, and cannot let somebody else look. The owner asked for a page in the browser
+with rules for several people, in Rust, fast, and with substance instead of decoration.
+
+Web consoles are where storage products get broken into. In 2026 alone: a login page that ran commands of whoever reached it
+([Cockpit, CVE-2026-4631](https://openwall.com/lists/oss-security/2026/04/10/5)), requests without a login that ran as root
+([Unraid, ZDI-26-172](https://www.zerodayinitiative.com/advisories/ZDI-26-172/)), and
+[Synology-SA-26:06](https://www.synology.com/security/advisory/Synology_SA_26_06). The common cause is one: the page has the rights of the storage.
+
+## Options considered
+1. **Pages inside `nerofs-server`.** No second process. An error in a login form is then an error in the process that holds the files and the keys.
+2. **A process of its own that uses the admin socket** (ADR-0020). Separate memory, but the socket can do everything, so whoever takes the page has the storage.
+3. **A process of its own that uses a socket which can only show.** Taking the page gives what the page shows.
+
+For the page itself: a program in the browser (WebAssembly or JavaScript) against HTML made on the server. The first needs an API for the browser, a
+second build and far more bytes before the first word is readable. The pages here change a few times a minute.
+
+## Decision
+Option 3, with HTML made on the server.
+
+1. **A process of its own.** `nerofs-console` runs as the user `nerofs-console`. It links no crate of the storage stack, and systemd hides the directories of
+   NeroFS from it and limits its memory and processor. The server opens `view_socket` for it: reading only, every other method refused before the path is looked at.
+2. **This version changes nothing in the storage.** Buttons that do will get a door of their own, action by action, each with its own review.
+3. **Never on the internet.** The configuration accepts only private prefixes and NeroNet's; a peer outside them is closed before TLS begins. TLS 1.3 only. Without a
+   certificate the page makes its own, and prints the fingerprint on the server for comparison.
+   *Exception, only if the administrator asks for it with `[public]`:* one public name behind a Cloudflare tunnel, see "A public name" below.
+4. **Who comes in.** Password (Argon2id, 64 MiB, one at a time) and a one-time code (RFC 6238) that counts once. There is no first password and no open setup page: the first
+   owner needs an invitation made on the server by whoever runs it. Others are invited from the page. An invitation is 100 random bits, works once, for 24 hours; its hash is stored. Failed
+   sign-ins slow down their address, not the account. An address is a whole /64 in IPv6, because one device can take any address of it: so a hostile device on
+   the same IPv6 network can make the others there wait, up to 15 minutes; they still get in over IPv4, or from another network.
+5. **What the browser may do.** A list of names (against DNS rebinding), forms only from our own page, a `__Host-` cookie with `SameSite=Strict`, a content policy without any inline
+   script or style, no resource of anybody else. Sessions live in memory: 256 random bits, one hour idle, one day at most. An open page asks every 30 seconds whether
+   something changed, and loads again if so; neither keeps the session alive.
+6. **Roles.** Owner, viewer, and own space only. The role is read again at each request, so a change counts at once. An operator role exists in the model and is offered when there is
+   something it may do. The last owner cannot be removed. No role reads files.
+7. **The page never claims more than is known.** Unknown is shown as unknown (also a night of which no later check of the backups was seen), a dataset without a proven backup or one that does not work is always something to do, and a silent server is said to be silent instead of
+   showing its last numbers. It does not say that all files are intact, and it does not promise a single file back, because `nerofs-backup restore` restores a dataset.
+8. **History belongs to the page**: used space of each day for 400 days, the largest twenty users of each of the last 30 days, and the backups it has seen. What was before its first look is empty.
+
+### A public name
+The owner wants the page on a name on the internet too. `[public]` opens a second door for exactly one name. It is off without the table.
+
+- **A Unix socket, not a port.** The visitor's address comes in a header (`CF-Connecting-IP`), and the brake on guessing depends on it. On a loopback port every program of the machine
+  could send that header. The socket is in a directory that only the group `nerofs-public` can enter, and the tunnel is its only member.
+- **Each door has its names.** The port at home refuses the public name, and every request that carries the header of the tunnel, so a tunnel to the wrong door fails instead of
+  making all visitors one address. The public door refuses a request without exactly one address.
+  One mistake cannot be seen: a tunnel that leads raw connections (`tcp://`, or a private network) to the port at home carries no header and looks like a visitor there.
+- **Cloudflare Access comes first.** `cloudflared` checks its token (`access.required`), and refuses if it is missing. The page does not check the signature again: it would need the internet and keys that change.
+  It refuses a request without the token (`Cf-Access-Jwt-Assertion`). That proves nothing, but a gate that was forgotten then keeps out the owner too, instead of letting everybody in unseen.
+  It keeps its own password and one-time code behind it.
+- **Who may come in is not decided from outside.** Invitations, joining, roles and removing somebody are refused there. Looking, signing out, ending sessions and taking back an invitation work.
+- **A session works only at the door where it began.** What is stolen on the way is worth nothing at home.
+- **Guessing.** Addresses are cheap on the internet, so the brake per address does not stop somebody who knows a password from trying codes from many. After 10 wrong codes with the right
+  password the account is closed at the public door, until its owner signs in at home. Wrong passwords do not count, or every stranger could close it. A right password with a wrong code is always in the log, and so is the closing; after 5 of them the person
+  is told at their next sign-in and advised to change the password. The count is in memory: a restart begins it again.
+- **Home comes first.** Connections, and the queue for checking passwords, are apart, so a crowd outside keeps nobody at home from signing in. The log takes 30 other failed sign-ins an hour from outside; the
+  others are only in the journal, so that strangers do not push the rest out of it.
+- **The list of networks is for the port at home.** The public door has none: Cloudflare Access takes its place.
+- **Cloudflare reads along.** It ends the TLS of the browser, so it sees what the page shows, and the password while it is typed. Whoever does not want that leaves `[public]` out and uses NeroNet.
+
+### Look
+The first page shows each dataset as a cloth. Its height is the disk, a coloured thread is a piece of somebody's space, time runs to the right, and the nightly backup weaves the threads
+together. A night without one leaves them loose. Orange dots mean "look here", with numbers that stand both in the text and on the cloth, and are used for nothing else. The colours are calm
+on purpose; those of the threads, with the orange, were checked in pairs for colour-blind readers, and a name always stands beside them. Dark and light theme.
+
+## Consequences
+- Two processes and two configuration files instead of one. A guided setup is a later step.
+- A certificate made at home gives one warning in each browser. NeroNet names with a trusted certificate remove it; passkeys need such a name and come with it.
+- Whoever takes over the page can lie to the owner about the state of the storage, but not change it.
+- Accounts of the page are not accounts of the file shares.
+- The page knows who may come in over NFS, not who comes in through the SMB bridge, and says so.
+- The threads that read who uses how much are those that serve files. The server lets one reading of a dataset run at one time for each of its two sockets, so a disk that hangs cannot use them up.
+
+## Acceptance criteria
+- Every route is tried by an owner, a viewer, a person and a stranger (test).
+- A foreign name, a foreign form, a second `Host` and a name full of HTML are refused or shown as text (tests).
+- The server keeps its speed for files with the page open. Measured on 2026-12-23 in a container with 4 cores, release build, one NFS client,
+  four runs of 1.5 s each, median per second without and with an open page: synced writes of 64 KiB 600 and 614, reads of 64 KiB 1535 and 1569,
+  attributes 5336 and 5332. With about 185 questions a second at the view: 596, 1241, 5267.
+- The page works with a real server in a real browser, and says so when that server stops.

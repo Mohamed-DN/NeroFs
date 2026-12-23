@@ -25,7 +25,7 @@ use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::GcPolicy;
 use nerofs_storage::object::remote::{PutOpts, RemoteFault, RemoteStore, SimRemote};
 use nerofs_storage::object::remote_object::remote_object_key;
-use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
+use nerofs_storage::object::remote_tier::{DrainBacklog, RemoteBridge, RemoteTierConfig};
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
 use super::{DATASET, dyn_clock, manual_options};
@@ -76,7 +76,8 @@ struct RemoteStack {
 }
 
 impl RemoteStack {
-    fn new(cap_bytes: u64, cfg: RemoteTierConfig) -> Self {
+    fn new(cap_bytes: u64, mut cfg: RemoteTierConfig) -> Self {
+        cfg.allow_plaintext = true;
         Self {
             engine: Arc::new(MemEngine::new()),
             dir: SimDir::new(),
@@ -247,6 +248,7 @@ fn remote_offline_mode_jukebox_backpressure_and_journal_truncation() {
         hydrate_local: false,
         offline_threshold: 1,
         offline_cooldown: Duration::from_secs(10),
+        allow_plaintext: true,
     };
     let mut s = RemoteStack::new(20 << 10, cfg);
     s.segment_bytes = 4096;
@@ -330,6 +332,7 @@ fn remote_read_cache_sequential_prefetch_hydration_and_rollback_detection() {
         hydrate_local: true,
         offline_threshold: 1,
         offline_cooldown: Duration::from_secs(5),
+        allow_plaintext: true,
     };
     let s = RemoteStack::new(16 << 20, cfg);
     let (v, _bridge, _d) = s.open_with_bridge(None).unwrap();
@@ -412,6 +415,7 @@ fn remote_drain_faults_and_crashes_tc5() {
         hydrate_local: false,
         offline_threshold: 1,
         offline_cooldown: Duration::from_secs(0),
+        allow_plaintext: true,
     };
     let reclaim = GcPolicy {
         grace_period: Duration::ZERO,
@@ -532,6 +536,7 @@ fn remote_drain_faults_and_crashes_tc5() {
 fn multi_pack_partial_drain_failure_never_drops_first_pack() {
     let cfg = RemoteTierConfig {
         offline_cooldown: Duration::from_secs(0),
+        allow_plaintext: true,
         ..RemoteTierConfig::default()
     };
     let s = RemoteStack::new(16 << 20, cfg);
@@ -556,10 +561,12 @@ fn multi_pack_partial_drain_failure_never_drops_first_pack() {
 
     // Critical #1 direct proof: even after drain_sealed_packs uploads & verifies BOTH packs,
     // the in-memory catalog MUST stay empty until Record::RemoteCommit is durably applied!
-    let live = d.live_chunk_addresses().unwrap();
-    let verified = bridge.drain_sealed_packs(d.tier(), DATASET, &live).unwrap();
+    let mut backlog = DrainBacklog::new(d.live_chunk_addresses().unwrap());
+    let verified = bridge
+        .drain_sealed_packs(d.tier(), DATASET, &mut backlog)
+        .unwrap();
     assert_eq!(verified.packs.len(), 2);
-    assert!(verified.blocked.is_empty());
+    assert!(backlog.missing().is_empty());
     assert!(bridge.catalog().pack_ids().unwrap().is_empty());
 
     // Fail pack 1's HEAD after AlreadyExists -> drain_remote fails, catalog MUST remain empty.
@@ -722,7 +729,7 @@ fn compaction_takes_a_free_id_and_gc_reclaims_the_orphans() {
 #[test]
 fn failed_compaction_does_not_stop_orphan_reclaim() {
     let s = RemoteStack::new(16 << 20, instant_retry());
-    let (v, _bridge, _d) = s.open_with_bridge(None).unwrap();
+    let (v, bridge, _d) = s.open_with_bridge(None).unwrap();
     let a = v.create(&root(), ROOT, b"a", 0o644).unwrap().ino;
     v.write(&root(), a, 0, &[7; 900], Durability::LocalDurable)
         .unwrap();
@@ -742,16 +749,18 @@ fn failed_compaction_does_not_stop_orphan_reclaim() {
         ErrorKind::Unavailable,
         "the failure is still reported"
     );
-    assert_eq!(s.pack_backend.list_packs().unwrap(), packs, "no copy left");
+    let local = s.pack_backend.list_packs().unwrap();
+    assert!(
+        local.len() == 1 && local != packs,
+        "the local compaction does not need the store"
+    );
+    assert!(bridge.catalog().contains_pack(packs[0]).unwrap());
     assert_eq!(s.remote.list_objects("", None, 100).unwrap().len(), 1);
     assert!(v.failures().is_empty());
     assert_eq!(v.read(&root(), a, 0, 900).unwrap(), [7; 900]);
-    assert_eq!(
-        v.run_gc(&eager_gc())
-            .unwrap()
-            .compacted_source_packs_removed,
-        1
-    );
+    v.run_gc(&eager_gc()).unwrap();
+    assert!(!bridge.catalog().contains_pack(packs[0]).unwrap());
+    assert_eq!(s.remote.list_objects("", None, 100).unwrap().len(), 1);
     v.close().unwrap();
 }
 

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 # Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
-"""Writes the license texts of every crate linked into nerofs-server.
+"""Writes the license texts of every crate linked into the programs of the package.
 
 A binary package must carry the notices of the code compiled into it. The crate list comes from
 `cargo metadata` (normal dependencies only, for the build host), the texts from the crate sources
@@ -34,7 +34,7 @@ def main() -> int:
     )
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-    todo = [i for i, p in packages.items() if p["name"] == "nerofs-server"]
+    todo = [i for i, p in packages.items() if p["name"] in ("nerofs-server", "nerofs-console")]
     linked = set()
     while todo:
         current = todo.pop()
@@ -45,7 +45,7 @@ def main() -> int:
             if any(kind["kind"] is None for kind in dep["dep_kinds"]):
                 todo.append(dep["pkg"])
 
-    out = ["Third-party crates compiled into nerofs-server, with their license texts.\n"]
+    out = ["Third-party crates compiled into nerofs-server, nerofs and nerofs-console, with their license texts.\n"]
     missing = []
     crates = sorted(
         (packages[i] for i in linked if packages[i]["source"]), key=lambda p: (p["name"], p["version"])

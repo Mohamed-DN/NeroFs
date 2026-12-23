@@ -22,6 +22,7 @@ use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
 use nerofs_metadata::cow::{CowTxn, RestoreCursor, SnapRead, for_each_preserved, restore_step};
 use nerofs_metadata::engine::{Commit, Entry, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::manifest::MANIFEST_PIECE;
 use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::schema::{
     DomainRecord, DomainState, FormatRecord, PREFIX_MANIFEST, PREFIX_SNAPSHOT, domain_key,
@@ -1624,7 +1625,7 @@ fn a_manifest_in_two_rows_is_kept_whole() {
     for crypto in [None, Some(make_crypto(0x25C_2001))] {
         let ctx = format!("encrypted={}", crypto.is_some());
         let s = ObjStack::new(64 << 20, ChunkPolicy::TestSmallFastCdc);
-        let (f, step, size) = manifest_at_the_limit(&s, crypto.as_ref());
+        let (f, step, size) = manifest_at_the_limit(&s, crypto.as_ref(), MANIFEST_PIECE);
         let open = || s.open_with_data(crypto.clone(), u64::MAX).unwrap().0;
         let write = |v: &ObjVfs, at: u64, data: &[u8]| {
             v.write(&root(), f, at, data, Durability::LocalDurable)
@@ -1723,7 +1724,7 @@ fn a_restore_stopped_within_a_manifest_is_completed() {
     let v = open(&s).unwrap();
     let empty = v.create_snapshot("empty").unwrap().snapshot_id;
     v.close().unwrap();
-    let (f, step, _) = manifest_at_the_limit(&s, None);
+    let (f, step, _) = manifest_at_the_limit(&s, None, MANIFEST_PIECE);
     let v = open(&s).unwrap();
     let fill = |holes: std::ops::Range<u64>| {
         for i in holes {

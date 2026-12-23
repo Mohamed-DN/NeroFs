@@ -11,7 +11,7 @@
 //! key holder wraps or unwraps key material.
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::format::{FormatStamp, FormatSupport};
+use crate::format::{Access, FormatStamp, FormatSupport};
 use crate::id::{DatasetId, DomainId, KeyEpoch, Lsn, WekEpoch};
 
 /// Magic bytes for key-store records (`NFKS` = NeroFS Key Store).
@@ -313,7 +313,13 @@ pub fn decode_key_record(bytes: &[u8]) -> Result<KeyStoreRecord> {
         ));
     }
     let stamp = FormatStamp::decode(&bytes[4..4 + FormatStamp::ENCODED_LEN])?;
-    let _access = stamp.check(STAMP_SUPPORT)?;
+    // The store writes its records anew, without a feature that this build does not know.
+    if stamp.check(STAMP_SUPPORT)? != Access::ReadWrite {
+        return Err(Error::new(
+            ErrorKind::UnsupportedFormat,
+            "a newer version of NeroFS has written this key-store record; upgrade NeroFS",
+        ));
+    }
     let mut pos = 4 + FormatStamp::ENCODED_LEN;
     let kind = KeyRecordKind::from_u8(bytes[pos])?;
     pos += 1;

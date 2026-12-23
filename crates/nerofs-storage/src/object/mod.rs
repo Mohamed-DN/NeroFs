@@ -76,7 +76,7 @@ pub use remote_object::{
 pub use remote_repair::{RemoteRepair, RemoteRepairSource};
 pub use remote_tier::{
     DEFAULT_OFFLINE_COOLDOWN, DrainedPack, HealthGate, MAX_PACK_CHUNKS, RemoteBridge,
-    RemoteCatalog, RemoteChunkEntry, RemoteTierConfig, SealedDrain,
+    RemoteCatalog, RemoteChunkEntry, RemoteTierConfig,
 };
 pub use repair::{
     LiveNow, NoRepairSource, PackEvacuation, RepairSource, RepairedPack, ReservedBytes,

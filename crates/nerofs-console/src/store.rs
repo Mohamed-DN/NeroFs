@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! What the page remembers: who may sign in, who is invited, and what happened. Nothing here opens a
+//! file of the storage; whoever steals it gets hashes, and the secrets of the authenticator apps.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Entry, Role, Time};
+use crate::secret::{AppSecret, fingerprint};
+
+/// Most accounts, and most open invitations.
+const MOST: usize = 200;
+/// Entries of the log that are kept at hand for the page.
+const RECENT: usize = 100;
+/// The log begins a new file at this size, and keeps one old file.
+const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest file that is read.
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Somebody who can sign in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Account {
+    /// Unique, as typed at the sign-in.
+    pub name: String,
+    /// What they may do.
+    pub role: Role,
+    /// Whose space is theirs.
+    pub uid: Option<u32>,
+    /// The stored form of the password.
+    pub password: String,
+    /// The secret of the authenticator app.
+    pub app: AppSecret,
+    /// The last code that counted.
+    pub app_step: i64,
+    /// Their last sign-in.
+    pub last_seen: Option<Time>,
+}
+
+/// An invitation that nobody has used yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Invitation {
+    /// For whom. If the name has an account, that one gets a new password and app.
+    pub name: String,
+    /// The role it gives.
+    pub role: Role,
+    /// Whose space is theirs.
+    pub uid: Option<u32>,
+    /// SHA-256 of the code.
+    pub code: String,
+    /// When it stops working.
+    pub until: Time,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Everything {
+    version: u32,
+    accounts: Vec<Account>,
+    invitations: Vec<Invitation>,
+}
+
+/// Why a change was not made.
+#[derive(Debug)]
+pub enum Refusal {
+    /// There is nobody with that name, or no such invitation.
+    Unknown,
+    /// Somebody has the name already.
+    Taken,
+    /// The page would have no owner.
+    LastOwner,
+    /// Too many.
+    Full,
+    /// The disk did not take it.
+    Disk(io::Error),
+}
+
+impl From<io::Error> for Refusal {
+    fn from(e: io::Error) -> Self {
+        Self::Disk(e)
+    }
+}
+
+/// The accounts, the invitations and the log.
+#[derive(Debug)]
+pub struct Store {
+    dir: PathBuf,
+    all: Everything,
+    log: File,
+    recent: Vec<Entry>,
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Reads a file of ours; `None` if there is none.
+pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if file.metadata()?.len() > MAX_BYTES {
+        return Err(io::Error::other(format!("{} is too long", path.display())));
+    }
+    serde_json::from_reader(BufReader::new(file))
+        .map(Some)
+        .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
+}
+
+/// Replaces a file of ours whole, or not at all.
+pub(crate) fn replace<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let new = path.with_extension("new");
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&new)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
+    file.sync_all()?;
+    std::fs::rename(&new, path)?;
+    path.parent()
+        .map_or(Ok(()), |dir| File::open(dir)?.sync_all())
+}
+
+/// Refuses a directory that somebody else could change.
+///
+/// # Errors
+///
+/// A sentence for the administrator.
+pub fn check_dir(dir: &Path) -> io::Result<()> {
+    let md = std::fs::symlink_metadata(dir)?;
+    let me = rustix::process::geteuid().as_raw();
+    if !md.is_dir() || md.uid() != me || md.mode() & 0o077 != 0 {
+        return Err(io::Error::other(format!(
+            "{} must be a directory of the user that runs this (uid {me}), closed to everybody else (mode 0700)",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn open_log(dir: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(dir.join("log.jsonl"))
+}
+
+impl Store {
+    /// Opens what is in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// If the directory is not private, or a file cannot be read: then nobody signs in, rather than
+    /// everybody being forgotten.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        check_dir(dir)?;
+        let all: Everything = read(&dir.join("accounts.json"))?.unwrap_or_default();
+        if all.version > 1 {
+            return Err(io::Error::other(
+                "accounts.json was written by a newer version",
+            ));
+        }
+        let mut recent: Vec<Entry> = Vec::new();
+        for name in ["log.old.jsonl", "log.jsonl"] {
+            let Ok(file) = File::open(dir.join(name)) else {
+                continue;
+            };
+            for line in BufReader::new(file).split(b'\n') {
+                // A power cut can leave half a line at the end, also half a letter.
+                if let Ok(entry) = serde_json::from_slice(&line?) {
+                    recent.push(entry);
+                    if recent.len() > 2 * RECENT {
+                        recent.drain(..RECENT);
+                    }
+                }
+            }
+        }
+        // Whatever is written next starts on a line of its own.
+        let mut log = open_log(dir)?;
+        if log.metadata()?.len() > 0 {
+            log.write_all(b"\n")?;
+        }
+        Ok(Self {
+            dir: dir.to_owned(),
+            all,
+            log,
+            recent,
+        })
+    }
+
+    /// Everybody, in the order in which they came.
+    #[must_use]
+    pub fn accounts(&self) -> &[Account] {
+        &self.all.accounts
+    }
+
+    /// The account with that name; capitals do not count.
+    #[must_use]
+    pub fn account(&self, name: &str) -> Option<&Account> {
+        self.all.accounts.iter().find(|a| same(&a.name, name))
+    }
+
+    /// Invitations that still work at `now`.
+    pub fn invitations(&self, now: Time) -> impl Iterator<Item = &Invitation> {
+        self.all.invitations.iter().filter(move |i| i.until > now)
+    }
+
+    /// The same, and those that the command on the server made.
+    #[must_use]
+    pub fn open_invitations(&self, now: Time) -> Vec<Invitation> {
+        let made = self.commanded(now).into_iter().map(|(_, i)| i);
+        let ours = self.invitations(now).cloned();
+        ours.chain(made).collect()
+    }
+
+    /// The invitations of the command on the server that still work, and their files. The others go.
+    fn commanded(&self, now: Time) -> Vec<(PathBuf, Invitation)> {
+        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        files
+            .filter(|f| {
+                let name = f.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("invitation-") && name.ends_with(".json")
+            })
+            .filter_map(|f| Some((f.path(), read(&f.path()).ok().flatten()?)))
+            .filter(|(file, i): &(PathBuf, Invitation)| {
+                if i.until <= now
+                    && let Err(e) = std::fs::remove_file(file)
+                {
+                    tracing::warn!("{}: {e}", file.display());
+                }
+                i.until > now
+            })
+            .take(MOST)
+            .collect()
+    }
+
+    /// The newest entries of the log, the newest first.
+    pub fn recent(&self) -> impl Iterator<Item = &Entry> {
+        self.recent.iter().rev().take(RECENT)
+    }
+
+    /// Writes `entry` to the disk. A change comes after its entry, so that none is without one.
+    ///
+    /// # Errors
+    ///
+    /// If the disk does not take it.
+    pub fn note(&mut self, entry: Entry) -> io::Result<()> {
+        if self.log.metadata()?.len() > MAX_LOG_BYTES {
+            std::fs::rename(self.dir.join("log.jsonl"), self.dir.join("log.old.jsonl"))?;
+            self.log = open_log(&self.dir)?;
+        }
+        let mut line = serde_json::to_vec(&entry)?;
+        line.push(b'\n');
+        self.log.write_all(&line)?;
+        self.log.sync_data()?;
+        self.recent.push(entry);
+        if self.recent.len() > 2 * RECENT {
+            self.recent.drain(..RECENT);
+        }
+        Ok(())
+    }
+
+    /// Writes `entry`, applies `f` to a copy, and keeps the copy once it is on the disk.
+    fn change(
+        &mut self,
+        entry: Entry,
+        f: impl FnOnce(&mut Everything) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let mut next = Everything {
+            version: 1,
+            accounts: self.all.accounts.clone(),
+            invitations: self.all.invitations.clone(),
+        };
+        f(&mut next)?;
+        let owned = |e: &Everything| e.accounts.iter().any(|a| a.role == Role::Owner);
+        if owned(&self.all) && !owned(&next) {
+            return Err(Refusal::LastOwner);
+        }
+        self.note(entry)?;
+        replace(&self.dir.join("accounts.json"), &next)?;
+        self.all = next;
+        Ok(())
+    }
+
+    /// Adds an invitation.
+    ///
+    /// # Errors
+    ///
+    /// `Taken` if the name has an account or an invitation, `Full`, `Disk`.
+    pub fn invite(&mut self, invitation: Invitation, entry: Entry) -> Result<(), Refusal> {
+        if self.account(&invitation.name).is_some()
+            || self
+                .invitations(entry.at)
+                .any(|i| same(&i.name, &invitation.name))
+        {
+            return Err(Refusal::Taken);
+        }
+        let now = entry.at;
+        self.change(entry, |all| {
+            all.invitations.retain(|i| i.until > now);
+            if all.invitations.len() >= MOST || all.accounts.len() >= MOST {
+                return Err(Refusal::Full);
+            }
+            all.invitations.push(invitation);
+            Ok(())
+        })
+    }
+
+    /// Takes an invitation back.
+    ///
+    /// # Errors
+    ///
+    /// `Unknown`, `Disk`.
+    pub fn cancel(&mut self, name: &str, entry: Entry) -> Result<(), Refusal> {
+        let made = self.commanded(entry.at);
+        let files: Vec<_> = made.iter().filter(|(_, i)| same(&i.name, name)).collect();
+        for (file, _) in &files {
+            std::fs::remove_file(file)?;
+        }
+        self.change(entry, |all| {
+            let before = all.invitations.len();
+            all.invitations.retain(|i| !same(&i.name, name));
+            if all.invitations.len() == before && files.is_empty() {
+                Err(Refusal::Unknown)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// The invitation to which `code` belongs, also one that was made with the command on the server.
+    #[must_use]
+    pub fn invitation(&self, code: &str, now: Time) -> Option<Invitation> {
+        let hash = fingerprint(code.as_bytes());
+        let ours = self.invitations(now).find(|i| i.code == hash).cloned();
+        ours.or_else(|| {
+            // The name of the file is made of the hash, never of what somebody typed.
+            let made: Invitation = read(&command_file(&self.dir, &hash)).ok().flatten()?;
+            (made.code == hash && made.until > now).then_some(made)
+        })
+    }
+
+    /// Uses an invitation: `account` gets in, in place of an earlier one with the same name.
+    ///
+    /// # Errors
+    ///
+    /// `Unknown` if the invitation is gone, `Taken` if somebody took the name since, `Disk`.
+    pub fn join(
+        &mut self,
+        invitation: &Invitation,
+        account: Account,
+        entry: Entry,
+    ) -> Result<(), Refusal> {
+        let now = entry.at;
+        let listed = self.invitations(now).any(|i| i.code == invitation.code);
+        let file = command_file(&self.dir, &invitation.code);
+        if !listed && !file.exists() {
+            return Err(Refusal::Unknown);
+        }
+        // Only the command on the server may replace an account.
+        if listed && self.account(&account.name).is_some() {
+            return Err(Refusal::Taken);
+        }
+        let others = |a: &Account| a.role == Role::Owner && !same(&a.name, &account.name);
+        if account.role != Role::Owner
+            && self
+                .account(&account.name)
+                .is_some_and(|a| a.role == Role::Owner)
+            && !self.accounts().iter().any(others)
+        {
+            return Err(Refusal::LastOwner);
+        }
+        if !listed {
+            // First, so that it cannot be used twice.
+            std::fs::remove_file(&file)?;
+        }
+        self.change(entry, |all| {
+            all.invitations.retain(|i| i.code != invitation.code);
+            all.accounts.retain(|a| !same(&a.name, &account.name));
+            all.accounts.push(account);
+            Ok(())
+        })
+    }
+
+    /// Notes a sign-in, and the code that must not count again.
+    ///
+    /// # Errors
+    ///
+    /// `Unknown`, `Disk`.
+    pub fn signed_in(&mut self, name: &str, step: i64, entry: Entry) -> Result<(), Refusal> {
+        let at = entry.at;
+        self.change(entry, |all| {
+            let a = all
+                .accounts
+                .iter_mut()
+                .find(|a| same(&a.name, name))
+                .ok_or(Refusal::Unknown)?;
+            if step <= a.app_step {
+                return Err(Refusal::Unknown);
+            }
+            a.app_step = step;
+            a.last_seen = Some(at);
+            Ok(())
+        })
+    }
+
+    /// Gives somebody another role.
+    ///
+    /// # Errors
+    ///
+    /// `Unknown`, `LastOwner`, `Disk`.
+    pub fn set_role(
+        &mut self,
+        name: &str,
+        role: Role,
+        uid: Option<u32>,
+        entry: Entry,
+    ) -> Result<(), Refusal> {
+        self.change(entry, |all| {
+            let a = all
+                .accounts
+                .iter_mut()
+                .find(|a| same(&a.name, name))
+                .ok_or(Refusal::Unknown)?;
+            a.role = role;
+            a.uid = uid;
+            Ok(())
+        })
+    }
+
+    /// Removes somebody.
+    ///
+    /// # Errors
+    ///
+    /// `Unknown`, `LastOwner`, `Disk`.
+    pub fn remove(&mut self, name: &str, entry: Entry) -> Result<(), Refusal> {
+        self.change(entry, |all| {
+            let before = all.accounts.len();
+            all.accounts.retain(|a| !same(&a.name, name));
+            if all.accounts.len() == before {
+                Err(Refusal::Unknown)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+fn command_file(dir: &Path, hash: &str) -> PathBuf {
+    dir.join(format!("invitation-{hash}.json"))
+}
+
+/// Leaves an invitation for the running page. For the command on the server.
+///
+/// # Errors
+///
+/// If the directory is not ours, or the disk does not take it.
+pub fn leave_invitation(dir: &Path, invitation: &Invitation) -> io::Result<()> {
+    check_dir(dir)?;
+    replace(&command_file(dir, &invitation.code), invitation)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::model::Event;
+
+    fn dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    fn entry(at: Time) -> Entry {
+        Entry {
+            at,
+            who: "x".into(),
+            what: Event::SignedOut,
+            from: "::1".into(),
+        }
+    }
+
+    fn invitation(name: &str, role: Role) -> Invitation {
+        Invitation {
+            name: name.into(),
+            role,
+            uid: None,
+            code: fingerprint(name.as_bytes()),
+            until: 100,
+        }
+    }
+
+    fn account(name: &str, role: Role) -> Account {
+        Account {
+            name: name.into(),
+            role,
+            uid: None,
+            password: "p".into(),
+            app: AppSecret::new().unwrap(),
+            app_step: 0,
+            last_seen: None,
+        }
+    }
+
+    fn with_owner(dir: &Path) -> Store {
+        leave_invitation(dir, &invitation("Ada", Role::Owner)).unwrap();
+        let mut s = Store::open(dir).unwrap();
+        let i = s.invitation("Ada", 1).unwrap();
+        s.join(&i, account("Ada", Role::Owner), entry(1)).unwrap();
+        s
+    }
+
+    #[test]
+    fn an_invitation_works_once_and_until_its_end() {
+        let d = dir();
+        let mut s = with_owner(d.path());
+        assert!(s.invitation("Ada", 1).is_none(), "used");
+        s.invite(invitation("Bob", Role::Viewer), entry(2)).unwrap();
+        assert!(matches!(
+            s.invite(invitation("BOB", Role::Owner), entry(2)),
+            Err(Refusal::Taken)
+        ));
+        assert!(matches!(
+            s.invite(invitation("ada", Role::Owner), entry(2)),
+            Err(Refusal::Taken)
+        ));
+        assert!(s.invitation("Bob", 100).is_none(), "too late");
+        assert!(s.invitation("bob", 3).is_none() && s.invitation("../accounts", 3).is_none());
+        let i = s.invitation("Bob", 3).unwrap();
+        s.join(&i, account("Bob", Role::Viewer), entry(3)).unwrap();
+        assert!(matches!(
+            s.join(&i, account("Bob", Role::Viewer), entry(3)),
+            Err(Refusal::Unknown)
+        ));
+        // All of it is there after a restart.
+        let s = Store::open(d.path()).unwrap();
+        assert_eq!(s.accounts().len(), 2);
+        assert_eq!(s.recent().count(), 3);
+    }
+
+    #[test]
+    fn the_command_on_the_server_lets_a_locked_out_owner_in_again() {
+        let d = dir();
+        let mut s = with_owner(d.path());
+        let again = Invitation {
+            code: fingerprint(b"again"),
+            ..invitation("Ada", Role::Owner)
+        };
+        leave_invitation(d.path(), &again).unwrap();
+        let i = s.invitation("again", 5).unwrap();
+        let new = Account {
+            password: "new".into(),
+            ..account("Ada", Role::Owner)
+        };
+        s.join(&i, new, entry(5)).unwrap();
+        assert_eq!(s.accounts().len(), 1);
+        assert_eq!(s.account("ADA").unwrap().password, "new");
+    }
+
+    #[test]
+    fn there_is_always_an_owner() {
+        let d = dir();
+        let mut s = with_owner(d.path());
+        assert!(matches!(s.remove("Ada", entry(2)), Err(Refusal::LastOwner)));
+        assert!(matches!(
+            s.set_role("ada", Role::Viewer, None, entry(2)),
+            Err(Refusal::LastOwner)
+        ));
+        assert_eq!(
+            s.recent().count(),
+            1,
+            "a refused change is not in the log as done"
+        );
+        assert_eq!(
+            Store::open(d.path()).unwrap().account("Ada").unwrap().role,
+            Role::Owner
+        );
+    }
+
+    #[test]
+    fn a_code_of_the_app_does_not_count_twice_even_at_the_same_time() {
+        let d = dir();
+        let mut s = with_owner(d.path());
+        s.signed_in("Ada", 7, entry(2)).unwrap();
+        assert!(matches!(
+            s.signed_in("Ada", 7, entry(2)),
+            Err(Refusal::Unknown)
+        ));
+        assert!(matches!(
+            s.signed_in("Eve", 8, entry(2)),
+            Err(Refusal::Unknown)
+        ));
+    }
+
+    #[test]
+    fn damaged_or_open_files_stop_the_page_instead_of_forgetting_everybody() {
+        let d = dir();
+        drop(with_owner(d.path()));
+        // Half a line at the end of the log is what a power cut leaves; that is no reason to stop.
+        let mut log = OpenOptions::new()
+            .append(true)
+            .open(d.path().join("log.jsonl"))
+            .unwrap();
+        log.write_all(
+            "{\"at\": 5, \"who\": \"Niccol\u{f2}"
+                .as_bytes()
+                .split_last()
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        let mut s = Store::open(d.path()).unwrap();
+        s.note(entry(9)).unwrap();
+        assert_eq!(Store::open(d.path()).unwrap().recent().count(), 2);
+        let mode = std::fs::metadata(d.path().join("accounts.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(Store::open(d.path()).is_err());
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(d.path().join("accounts.json"), "{").unwrap();
+        assert!(Store::open(d.path()).is_err());
+    }
+}

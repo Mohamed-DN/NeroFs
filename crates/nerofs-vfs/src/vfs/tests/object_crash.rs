@@ -245,6 +245,7 @@ impl ObjStack {
                 hydrate_local: false,
                 offline_threshold: 1,
                 offline_cooldown: Duration::ZERO,
+                allow_plaintext: true,
             },
         ));
         let data = ObjectData::new(

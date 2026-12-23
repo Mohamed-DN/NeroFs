@@ -199,11 +199,13 @@ impl AlertCode {
             Self::BackupIncomplete => (
                 "the newest backup could not save it",
                 "Keep the older backups, which hold it. This says why it was left out: \
-                 journalctl -u nerofs-backup",
+                 journalctl -u nerofs-backup. It cannot save a dataset that is encrypted, in object mode or \
+                 copied to S3: docs/USER_GUIDE.md, section 13.4",
             ),
             Self::BackupUnknown => (
                 "the server knows of no backup of it",
-                "Turn on the backup of every night: docs/OPERATIONS.md, section 6. If you save this dataset in \
+                "Turn on the backup of every night: docs/OPERATIONS.md, section 6. It cannot save a dataset that is \
+                 encrypted, in object mode or copied to S3: section 13.4 of docs/USER_GUIDE.md. If you save this dataset in \
                  another way, there is nothing to do.",
             ),
         }
@@ -818,10 +820,32 @@ pub struct OpenAlerts(Arc<Mutex<Look>>);
 #[derive(Clone, Default)]
 struct Look {
     alerts: Arc<[Alert]>,
+    facts: Arc<[Facts]>,
     /// By the wall clock; 0 before the first look.
     at: i64,
     /// Not everything has been asked yet: what an earlier run knew may be missing.
     early: bool,
+}
+
+/// What a look learned about a dataset besides its alerts, for whoever shows it.
+#[derive(Debug, Clone)]
+pub(crate) struct Facts {
+    /// The configured name.
+    pub(crate) dataset: Arc<str>,
+    /// Size and free bytes where the journal, the metadata and the files are; `None` if the disk has
+    /// not said. Empty for a dataset that is closed.
+    pub(crate) rooms: Vec<Option<(u64, u64)>>,
+    /// Its backup; `None` if nothing is known about backups.
+    pub(crate) backup: Option<BackupFacts>,
+}
+
+/// What the note of the backup tool says about a dataset, in seconds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BackupFacts {
+    pub(crate) checked: u64,
+    pub(crate) max_age: u64,
+    /// `None` if no backup of it was ever proven.
+    pub(crate) proven: Option<u64>,
 }
 
 impl fmt::Debug for OpenAlerts {
@@ -858,14 +882,24 @@ impl OpenAlerts {
             .clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set(&self, alerts: Vec<Alert>, at: i64) {
-        self.publish(alerts, at, false);
+    /// What the last look learned besides. Waits for no disk.
+    pub(crate) fn facts(&self) -> Arc<[Facts]> {
+        self.look().facts
     }
 
-    fn publish(&self, alerts: Vec<Alert>, at: i64, early: bool) {
-        let alerts = alerts.into();
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Look { alerts, at, early };
+    #[cfg(test)]
+    pub(crate) fn set(&self, alerts: Vec<Alert>, at: i64) {
+        self.publish(alerts, Vec::new(), at, false);
+    }
+
+    fn publish(&self, alerts: Vec<Alert>, facts: Vec<Facts>, at: i64, early: bool) {
+        let look = Look {
+            alerts: alerts.into(),
+            facts: facts.into(),
+            at,
+            early,
+        };
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = look;
     }
 }
 
@@ -1035,7 +1069,31 @@ impl Watcher {
                 since: entry.since,
             })
             .collect();
-        self.open.publish(alerts, wall, self.early(now));
+        let facts = self.datasets.iter().map(|d| Facts {
+            dataset: Arc::clone(&d.name),
+            rooms: d
+                .dirs
+                .iter()
+                .map(|dir| match dir.answer(now) {
+                    SpaceAnswer::Known(s) => Some((s.total, s.free)),
+                    SpaceAnswer::Waiting(_) | SpaceAnswer::Unknown => None,
+                })
+                .collect(),
+            backup: match &self.backups {
+                Backups::Note(note) => Some(BackupFacts {
+                    checked: note.checked,
+                    max_age: note.max_age,
+                    proven: note
+                        .datasets
+                        .get(&*d.name)
+                        .map(|b| b.proven)
+                        .filter(|t| *t > 0),
+                }),
+                _ => None,
+            },
+        });
+        self.open
+            .publish(alerts, facts.collect(), wall, self.early(now));
     }
 
     fn save(&mut self, now: Duration) {
@@ -1553,7 +1611,7 @@ mod tests {
         let name: Arc<str> = "d".into();
         for code in [AlertCode::DiskLow, AlertCode::DiskFull] {
             w.list.apply(&name, code, Sign::On, S(0), 5);
-            w.publish(Duration::ZERO, 9);
+            w.publish(S(0), 9);
             assert_eq!(codes(&open), [code]);
         }
     }
