@@ -278,6 +278,7 @@ write_error_helpers() {
         echo '#!/usr/bin/env bash'
         echo '# From here on every write to the device fails.'
         echo 'set -euo pipefail'
+        # shellcheck disable=SC2016 # expanded by the script written here, when it runs
         printf 'echo %q"${NEROFS_TK3_RUN:?}." >/dev/kmsg\n' "$marker "
         switch_table "${error_table[$error_dev]}" 'error_writes'
     } >"$backing/inject.sh"
@@ -285,6 +286,7 @@ write_error_helpers() {
         echo '#!/usr/bin/env bash'
         echo '# Was an error injected since inject.sh of this run? 0: yes, 3: the log shows none.'
         echo 'set -euo pipefail'
+        # shellcheck disable=SC2016 # expanded by the script written here, when it runs
         printf 'marker=%q"${NEROFS_TK3_RUN:?}."\n' "$marker "
         printf 'name=%q\nresults=%q\n' "$kernel_name" "$backing/injected.log"
         cat <<'EOF'
