@@ -106,7 +106,7 @@ pub(crate) trait Chunks {
     /// Plaintext length of a chunk that is in the local tier, `None` if it is not.
     fn local_len(&self, address: ChunkAddress) -> Option<u64>;
 
-    /// Bytes the local tier can take beyond all that was admitted.
+    /// Bytes the local tier can take beyond all that was promised to others.
     fn free(&self) -> u64;
 
     /// With less than this free, the local tier counts as nearly full.
@@ -119,6 +119,8 @@ pub(crate) struct Plan<'a> {
     pub(crate) domain: DomainId,
     pub(crate) grain: Grain,
     pub(crate) parts: Vec<Part<'a>>,
+    /// What it stores beyond the new bytes.
+    pub(crate) optional: u64,
 }
 
 fn overflow() -> Error {
@@ -464,10 +466,16 @@ pub(crate) fn plan<'a>(
         }
         parts = split_parts(&pieces, &join(rewrite))?;
     }
+    let optional = parts
+        .iter()
+        .filter(|p| p.rewrite && matches!(p.piece.source, Source::Base(_)))
+        .map(|p| p.piece.end - p.piece.start + PIECE_COST)
+        .sum();
     Ok(Plan {
         domain,
         grain,
         parts,
+        optional,
     })
 }
 

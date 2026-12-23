@@ -1,6 +1,6 @@
 # Review: small writes in the object data plane
 
-Object data plane only. The server does not offer it yet.
+Object data plane only. In the server, object mode is Experimental.
 
 **Problem.** Each edit stored the whole chunk it touched again, so a 4 KiB overwrite stored about 1 MiB,
 and every edit walked the whole manifest.
@@ -9,7 +9,7 @@ and every edit walked the whole manifest.
 64 KiB block. The rest of an old chunk stays a slice of it until the file uses less than half of it.
 The rules are in `STORAGE_ENGINE_DESIGN.md` ("Carve pass" and "Known limits of object mode").
 
-**Independent review:** six rounds, approved, the last one on the merge with the encryption and S3 work. No round found wrong bytes, a lost chunk or a key
+**Independent review:** six rounds before the encryption and S3 work was on main, and one on the result of the rebase (I-7). No round found wrong bytes, a lost chunk or a key
 error, in random edits with collections, damaged and remote chunks and crashes. All Important findings
 were about space, each reproduced by the reviewer and then fixed.
 
@@ -21,6 +21,7 @@ were about space, each reproduced by the reviewer and then fixed.
 | I-4 | The framing of new pieces was not counted | Counted, with a margin for other files |
 | I-5 | Punches cost nothing at admission, but cut admitted writes into pieces | Counted, never refused |
 | I-6 | The room on the host did not include the pack still in memory | Taken off |
+| I-7 | With many acknowledged writes waiting on a nearly full disk, a checkpoint used their room for optional bytes; the dataset turned read-only until space was freed. No data was lost | The checkpoint leaves room for waiting changes, for copies of packs and for `min_free_bytes`, and takes at most half of the rest. Admission sees what a checkpoint is about to write |
 
 The Minor findings are fixed, except that a tier nearly full of live data still fills up under small
 overwrites; writes are then refused (`NoSpace`) and the dataset stays usable. This is a known limit in

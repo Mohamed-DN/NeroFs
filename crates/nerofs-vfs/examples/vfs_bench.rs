@@ -831,7 +831,7 @@ const GC_MARGIN: Duration = Duration::from_secs(2);
 /// `Vfs::run_gc` holds the mutation lock for the whole pass, so writers wait for it. The rows:
 /// `gc-pass` (`bytes` = reclaimed), `paced-write-idle` and `paced-write-during-gc` (writes that
 /// overlap the pass; `max_us` is the longest pause). The writer has a 4 KiB file of its own: a
-/// write into the large file would rewrite a whole chunk and hide the wait. CPU and disk counters
+/// write into the large file would add the cost of its chunks and hide the wait. CPU and disk counters
 /// are in the `gc-pass` row and cover the writer too.
 fn gc_pause<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
     let p = Principal::root();

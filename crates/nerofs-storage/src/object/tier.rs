@@ -925,14 +925,13 @@ impl TierState {
 
     fn unwritten_bytes(&self) -> u64 {
         if self.pending.is_empty() {
-            return self.repair_bytes;
+            return 0;
         }
         let framing = (PACK_HEADER_LEN + PACK_FOOTER_LEN + 4) as u64;
         let entries = (self.pending.len() as u64).saturating_mul(PACK_ENTRY_LEN as u64);
         framing
             .saturating_add(entries)
             .saturating_add(self.pending_bytes)
-            .saturating_add(self.repair_bytes)
     }
 }
 
@@ -1405,11 +1404,13 @@ impl<B: PackBackend> LocalTier<B> {
     /// Lock poison errors.
     pub fn used_bytes(&self) -> Result<u64> {
         let st = self.lock()?;
-        Ok(st.sealed_bytes.saturating_add(st.unwritten_bytes()))
+        Ok(st
+            .sealed_bytes
+            .saturating_add(st.repair_bytes)
+            .saturating_add(st.unwritten_bytes()))
     }
 
-    /// The part of [`Self::used_bytes`] that the host may not hold yet: the pending pack and what
-    /// repairs set aside.
+    /// The part of [`Self::used_bytes`] in the pending pack, which the host does not hold yet.
     ///
     /// # Errors
     ///

@@ -15,16 +15,17 @@ use nerofs_core::principal::Principal;
 use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_journal::sim::SimDir;
+use nerofs_metadata::mem::MemEngine;
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::GcPolicy;
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject};
 
 use super::object::{ObjStack, ObjVfs, make_crypto};
 use super::{DATASET, dyn_clock, manual_options};
-use crate::carve::Chunks;
 use crate::data::{ApplyMode, DataStore};
 use crate::data_object::ObjectData;
-use crate::vfs::{SetAttr, Vfs};
+use crate::vfs::{SetAttr, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 const KIB: u64 = 1 << 10;
@@ -412,6 +413,136 @@ fn many_files_share_the_room_of_a_nearly_full_disk() {
     assert!(host.avail_bytes >= host.reserve_bytes(), "{host:?}");
 }
 
+/// Sixty files whose chunks are used to two thirds on a disk with `room` above its reserve, and one small
+/// write to each. `then` gets the open dataset, a file for its own use and the disk.
+fn with_optional_work(
+    room: u64,
+    options: VfsOptions,
+    then: impl FnOnce(&Vfs<MemEngine, SimDir, ObjectData<Disk>>, InodeId, &Disk),
+) {
+    let mut rng = SeededRng::new(12);
+    let s = ObjStack::new(1 << 40, ChunkPolicy::DefaultFastCdc);
+    let open = |disk: &Disk, options: VfsOptions| {
+        let tier = LocalTier::open(disk.clone(), DATASET, 1 << 40, 4 << 20).unwrap();
+        let policy = ChunkPolicy::DefaultFastCdc;
+        let data = Arc::new(ObjectData::new(tier, DATASET, None, policy, 1 << 40));
+        let (engine, dir) = (Arc::clone(&s.engine), s.dir.clone());
+        Vfs::open(engine, dir, data, DATASET, dyn_clock(&s.clock), options).unwrap()
+    };
+    let packs = SimObject::new();
+    let v = open(
+        &Disk::with_room(packs.clone(), 1 << 40, 1 << 30),
+        manual_options(),
+    );
+    let files: Vec<_> = (0..60)
+        .map(|i| {
+            let name = format!("f{i}");
+            let f = v.create(&root(), ROOT, name.as_bytes(), 0o600).unwrap().ino;
+            v.write(
+                &root(),
+                f,
+                0,
+                &noise(&mut rng, MIB),
+                Durability::LocalDurable,
+            )
+            .unwrap();
+            f
+        })
+        .collect();
+    let other = v.create(&root(), ROOT, b"other", 0o600).unwrap().ino;
+    v.checkpoint().unwrap();
+    for f in &files {
+        v.punch_hole(&root(), *f, 0, 320 * KIB).unwrap();
+    }
+    v.checkpoint().unwrap();
+    drop(v);
+
+    let disk = Disk::with_room(packs, 256 * MIB, room);
+    let v = open(&disk, options.clone());
+    for f in &files {
+        v.write(&root(), *f, 900_000, b"x", Durability::LocalDurable)
+            .unwrap();
+    }
+    then(&v, other, &disk);
+    assert!(v.failures().is_empty(), "{:?}", v.failures());
+    drop(v);
+    let v = open(&disk, options);
+    for f in &files {
+        assert_eq!(v.read(&root(), *f, 900_000, 1).unwrap(), b"x");
+    }
+}
+
+/// A checkpoint runs while acknowledged writes wait to be applied. What it stores beyond the new bytes
+/// does not take their room.
+#[test]
+fn a_checkpoint_leaves_the_room_of_waiting_writes() {
+    let options = VfsOptions {
+        // The small writes are applied, and a checkpoint follows before anything else is.
+        batch_records: 60,
+        checkpoint_bytes: 1,
+        ..manual_options()
+    };
+    with_optional_work(70 * MIB, options, |v, f, disk| {
+        // Equal chunks would be stored once.
+        let bytes = |i: u64| noise(&mut SeededRng::new(1000 + i), MIB);
+        let mut written = 0;
+        loop {
+            if written == 64 {
+                v.apply_pending().unwrap();
+            }
+            match v.write(
+                &root(),
+                f,
+                written * MIB,
+                &bytes(written),
+                Durability::LocalDurable,
+            ) {
+                Ok(_) => written += 1,
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::NoSpace);
+                    break;
+                }
+            }
+        }
+        assert!(written >= 64, "{written}");
+        let host = disk.host_room().unwrap().unwrap();
+        assert!(host.avail_bytes >= host.reserve_bytes(), "{host:?}");
+        for i in 0..written {
+            assert!(v.read(&root(), f, i * MIB, 1 << 20).unwrap() == bytes(i));
+        }
+    });
+}
+
+/// What the options keep free for others is not used for what can wait, nor is the room of a copy that
+/// is being written.
+#[test]
+fn a_checkpoint_leaves_what_is_kept_for_others() {
+    let kept = 45 * MIB;
+    let options = VfsOptions {
+        min_free_bytes: kept,
+        ..manual_options()
+    };
+    with_optional_work(50 * MIB, options, |v, _, disk| {
+        v.checkpoint().unwrap();
+        let host = disk.host_room().unwrap().unwrap();
+        assert!(host.avail_bytes >= kept + host.reserve_bytes(), "{host:?}");
+    });
+    with_optional_work(50 * MIB, manual_options(), |v, _, disk| {
+        let copy = v.hold_space(40 * MIB).unwrap();
+        v.checkpoint().unwrap();
+        let host = disk.host_room().unwrap().unwrap();
+        assert!(host.avail_bytes >= 40 * MIB + host.reserve_bytes());
+        drop(copy);
+    });
+    // Without either there is room for some of it.
+    with_optional_work(50 * MIB, manual_options(), |v, _, disk| {
+        let before = disk.host_room().unwrap().unwrap().avail_bytes;
+        v.checkpoint().unwrap();
+        let after = disk.host_room().unwrap().unwrap().avail_bytes;
+        assert!(before - after > 5 * MIB, "{before} {after}");
+    });
+}
+
 /// Punches are never refused, and each can cut a write that was admitted as one piece. On a nearly
 /// full disk they are carved before they add up.
 #[test]
@@ -663,7 +794,7 @@ fn edits_around_an_unreadable_chunk_are_kept() {
     }
     data.sync_dirty().unwrap();
     // Not tried again at each checkpoint.
-    assert!(data.local_len(damaged).is_none());
+    assert!(data.usable_len(damaged).is_none());
     let lost = [(MIB + 5_000, MIB + 200_000), (MIB + 900_000, 2 * MIB)];
     let mut from = 0;
     for (start, end) in lost.into_iter().chain([(3 * MIB, 3 * MIB)]) {

@@ -83,7 +83,7 @@ flowchart LR
 | Verification (`INV-6`) | Keyless (scrub/GC/pack read): `BLAKE3(envelope) == address` + pack hashes + manifest `merkle_root`. With key (`ObjectData::read_at`): AEAD open + `(dataset_id, domain_id, key_epoch)` AAD + `keyed_tag(pt) == inner.tag == manifest.tag` + `plain_len`. Always fails closed (`Corrupt`, never zero-fill) | Always on |
 | Recovery cursors | Three cursors: `applied`, `K` (checkpoint), and `V` (carved, `PREFIX_CARVED = b'V'`). Checkpoint carves and fsyncs packs **before** committing manifests + `V` (`INV-5`). Recovery replays from `min(K, V) + 1`; journal retires strictly below `min(K, V) + 1` | Always on |
 
-**Known limits of object mode** (for the user guide and the release notes once the server offers it):
+**Known limits of object mode:**
 
 - A file of 2^20 extents or more takes no more edits (`FileTooLarge`). In practice only files made of
   very many small pieces with holes between them get there.
@@ -227,7 +227,8 @@ and not yet applied.
 - Each file system under a store keeps a reserve of 1/16 of its size, at most 64 MiB, and 1/16 of
   its file slots, at most 1 024. Removals and most attribute changes are never refused and may use it.
 - In Virtual Object Mode a write needs room for its new bytes and their framing. What the carve pass
-  stores beyond that has to fit when it runs, and leaves the reserve alone. The configured limit of
+  stores beyond that has to fit when it runs: it takes at most half of what the host has left after the
+  reserve, `min_free_bytes`, all changes that wait to be applied, and copies of packs under way. The configured limit of
   the local tier is checked at this point only; data that was acknowledged is always stored, also
   above the limit.
 - Free space is asked from the host at least once a second, and for every change below 1 GiB. Other

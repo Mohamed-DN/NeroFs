@@ -1493,7 +1493,7 @@ where
     };
     inner
         .data
-        .sync_dirty()
+        .sync_dirty_beside(&|| Ok(inner.promised_bytes()))
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
     let scrub_rows = inner.scrub.take_rows(inner.crypto.as_deref());
     let snapshots = st.snapshots.clone();

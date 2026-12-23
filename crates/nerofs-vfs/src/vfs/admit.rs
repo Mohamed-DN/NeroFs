@@ -21,7 +21,7 @@
 //! only through what they have already written: `min_free_bytes` keeps more room for them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -326,6 +326,19 @@ struct Look {
 pub(super) struct SpaceHold<'a> {
     space: &'a Mutex<SpaceBudget>,
     need: Need,
+    _shown: Shown<'a>,
+}
+
+/// Shows a hold to the checkpoint, which cannot wait for the lock of the budget.
+struct Shown<'a> {
+    total: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl Drop for Shown<'_> {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
 }
 
 impl Drop for SpaceHold<'_> {
@@ -666,6 +679,13 @@ where
             files: 1,
             ..Need::default()
         };
+        // Before the stores are asked: then either they show what a checkpoint is about to write, or
+        // it sees this.
+        self.inner.held_bytes.fetch_add(need.host, Ordering::SeqCst);
+        let shown = Shown {
+            total: &self.inner.held_bytes,
+            bytes: need.host,
+        };
         budget.room = self.room(&budget, budget.unsettled)?;
         if self.inner.options.space_admission && !budget.room.take(need) {
             if !budget.room.exhausted() {
@@ -686,6 +706,7 @@ where
         Ok(SpaceHold {
             space: &self.inner.space,
             need,
+            _shown: shown,
         })
     }
 
@@ -788,6 +809,10 @@ where
 
     /// Asks the stores; `unsettled` may or may not be in their figures yet.
     fn room(&self, budget: &SpaceBudget, unsettled: Need) -> Result<Room> {
+        let unwritten = Need {
+            host: self.inner.data.unwritten_bytes()?,
+            ..Need::default()
+        };
         let data = self.inner.data.space()?.avail_bytes;
         let meta = self.inner.engine.host_room()?;
         // The file may grow although there is room inside it, so that room counts only while the host
@@ -800,7 +825,7 @@ where
             meta: Side::new(meta),
             inside: if usable { budget.room.inside } else { 0 },
         };
-        Ok(room.without(unsettled.and(budget.held)))
+        Ok(room.without(unsettled.and(budget.held).and(unwritten)))
     }
 
     /// Counts what the metadata engine can use again without taking more from its file system: its

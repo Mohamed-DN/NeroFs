@@ -23,6 +23,7 @@
 //!   `keyed_tag(plaintext) == inner.tag == manifest.tag`, and `plain_len`. Unproven or damaged
 //!   ranges always return `ErrorKind::Corrupt` (never silent zero-fill).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -45,6 +46,7 @@ use nerofs_storage::object::manifest::{
 };
 use nerofs_storage::object::pack::{PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN};
 use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, DrainedPack, RemoteBridge};
+use nerofs_storage::object::repair::ReservedBytes;
 use nerofs_storage::object::tier::{CompactionOutcome, LocalPackSummary, LocalTier, PackBackend};
 
 use crate::carve::{self, Source};
@@ -160,8 +162,8 @@ pub struct ObjectData<B: PackBackend> {
     any_unreadable: AtomicBool,
     /// Chunks the carve pass found damaged. It does not try them again before the next open.
     damaged: Mutex<BTreeSet<ChunkAddress>>,
-    /// The most bytes that compactions under way may still write.
-    compacting: AtomicU64,
+    /// See [`Announced`].
+    announced: AtomicU64,
 }
 
 impl<B: PackBackend> ObjectData<B> {
@@ -186,7 +188,7 @@ impl<B: PackBackend> ObjectData<B> {
             state: Mutex::new(State::default()),
             any_unreadable: AtomicBool::new(false),
             damaged: Mutex::default(),
-            compacting: AtomicU64::new(0),
+            announced: AtomicU64::new(0),
         }
     }
 
@@ -616,15 +618,27 @@ impl<B: PackBackend> ObjectData<B> {
         Ok(m)
     }
 
+    /// Plaintext length of a chunk that is in the local tier and not known to be damaged.
+    pub(crate) fn usable_len(&self, address: ChunkAddress) -> Option<u64> {
+        if self.damaged.lock().is_ok_and(|set| set.contains(&address)) {
+            return None;
+        }
+        let framing = (HEADER_LEN + INNER_HEADER_LEN + AEAD_TAG_LEN) as u64;
+        self.tier
+            .chunk_len(address)
+            .map(|len| u64::from(len).saturating_sub(framing))
+    }
+
     /// Writes the new version of a file: `base` after `edits`, see [`carve`]. At most one
     /// [`carve::Grain::window`] of plaintext is held, and the last two chunks that were read.
     fn carve_file(
         &self,
         base: &Manifest,
         edits: &[PendingEdit],
+        pass: &CarvePass<'_, B>,
         pin_guards: &mut Vec<CarveHoldGuard>,
     ) -> Result<Manifest> {
-        let plan = carve::plan(base, edits, self)?;
+        let (plan, _announced) = pass.plan(base, edits)?;
         let epoch = self.write_epoch(plan.domain);
         let window = plan.grain.window;
         let mut extents: Vec<Extent> = Vec::with_capacity(plan.parts.len());
@@ -855,41 +869,125 @@ const CHUNK_FRAMING: u64 = (HEADER_LEN
     + PACK_FOOTER_LEN
     + 4) as u64;
 
-impl<B: PackBackend> carve::Chunks for ObjectData<B> {
-    fn local_len(&self, address: ChunkAddress) -> Option<u64> {
-        if self.damaged.lock().is_ok_and(|set| set.contains(&address)) {
-            return None;
-        }
-        let framing = (HEADER_LEN + INNER_HEADER_LEN + AEAD_TAG_LEN) as u64;
-        self.tier
-            .chunk_len(address)
-            .map(|len| u64::from(len).saturating_sub(framing))
+/// The view of one carve pass on the store, see [`carve::Chunks`].
+struct CarvePass<'a, B: PackBackend> {
+    data: &'a ObjectData<B>,
+    promised: &'a ReservedBytes<'a>,
+    /// Room on the host for what is optional in this pass. Half of what there is: the metadata of the
+    /// checkpoint may need the same room.
+    host_share: u64,
+    /// What the files so far took of it.
+    spent: Cell<u64>,
+}
+
+impl<'a, B: PackBackend> CarvePass<'a, B> {
+    fn new(data: &'a ObjectData<B>, promised: &'a ReservedBytes<'a>) -> Self {
+        let mut pass = Self {
+            data,
+            promised,
+            host_share: 0,
+            spent: Cell::new(0),
+        };
+        pass.host_share = pass.host_free() / 2;
+        pass
     }
 
-    fn free(&self) -> u64 {
-        // Unknown is taken as full: what is asked for here can wait.
-        let used = self.tier.used_bytes().unwrap_or(u64::MAX);
-        let staged = self.lock().map_or(u64::MAX, |st| st.staged_bytes);
-        let tier = self.tier.capacity_bytes().saturating_sub(used);
-        // Half of the host's room: the metadata of this checkpoint may need the same room.
-        let host = match self.tier.host_room() {
+    /// What acknowledged changes and copies of packs may still need. Unknown is taken as everything:
+    /// what is optional can wait.
+    fn promised(&self) -> u64 {
+        let staged = self.data.lock().map_or(u64::MAX, |st| st.staged_bytes);
+        staged.saturating_add((self.promised)().unwrap_or(u64::MAX))
+    }
+
+    fn host_free(&self) -> u64 {
+        match self.data.tier.host_room() {
             Ok(Some(h)) => {
-                let unwritten = self.tier.unwritten_bytes().unwrap_or(u64::MAX);
-                let copy = self.compacting.load(Ordering::SeqCst);
-                let kept = h.reserve_bytes().saturating_add(unwritten);
-                let kept = kept.saturating_add(copy);
-                h.avail_bytes.saturating_sub(kept) / 2
+                let unwritten = self.data.tier.unwritten_bytes().unwrap_or(u64::MAX);
+                h.avail_bytes
+                    .saturating_sub(h.reserve_bytes())
+                    .saturating_sub(unwritten)
+                    .saturating_sub(self.promised())
             }
             Ok(None) => u64::MAX,
             Err(_) => 0,
-        };
-        tier.min(host).saturating_sub(staged)
+        }
+    }
+
+    /// Plans a file. What the plan stores beyond the new bytes shows in
+    /// [`DataStore::unwritten_bytes`] until the guard is dropped.
+    fn plan<'e>(
+        &self,
+        base: &Manifest,
+        edits: &'e [PendingEdit],
+    ) -> Result<(carve::Plan<'e>, Announced<'a>)> {
+        let plan = carve::plan(base, edits, self)?;
+        let announced = Announced::new(&self.data.announced, plan.optional);
+        // A change or a copy that was admitted meanwhile did not see it.
+        if plan.optional <= carve::Chunks::free(self) {
+            self.spent
+                .set(self.spent.get().saturating_add(plan.optional));
+            return Ok((plan, announced));
+        }
+        drop(announced);
+        let plan = carve::plan(base, edits, &NothingOptional)?;
+        Ok((plan, Announced::new(&self.data.announced, 0)))
+    }
+}
+
+impl<B: PackBackend> carve::Chunks for CarvePass<'_, B> {
+    fn local_len(&self, address: ChunkAddress) -> Option<u64> {
+        self.data.usable_len(address)
+    }
+
+    fn free(&self) -> u64 {
+        let tier = &self.data.tier;
+        let used = tier.used_bytes().unwrap_or(u64::MAX);
+        let free = tier.capacity_bytes().saturating_sub(used);
+        free.saturating_sub(self.promised())
+            .min(self.host_free())
+            .min(self.host_share.saturating_sub(self.spent.get()))
     }
 
     fn reserve(&self) -> u64 {
-        let host = self.tier.host_room().ok().flatten();
+        let host = self.data.tier.host_room().ok().flatten();
         let total = host.map_or(u64::MAX, |h| h.total_bytes);
-        self.tier.capacity_bytes().min(total) / CARVE_RESERVE_PART
+        self.data.tier.capacity_bytes().min(total) / CARVE_RESERVE_PART
+    }
+}
+
+/// Without local chunks nothing is written that does not have to be.
+struct NothingOptional;
+
+impl carve::Chunks for NothingOptional {
+    fn local_len(&self, _: ChunkAddress) -> Option<u64> {
+        None
+    }
+
+    fn free(&self) -> u64 {
+        0
+    }
+
+    fn reserve(&self) -> u64 {
+        0
+    }
+}
+
+/// Bytes that are about to be stored although nobody admitted them.
+struct Announced<'a> {
+    total: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl<'a> Announced<'a> {
+    fn new(total: &'a AtomicU64, bytes: u64) -> Self {
+        total.fetch_add(bytes, Ordering::SeqCst);
+        Self { total, bytes }
+    }
+}
+
+impl Drop for Announced<'_> {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::SeqCst);
     }
 }
 
@@ -1102,15 +1200,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         source_pack_ids: &[u64],
         live_chunks: &BTreeSet<nerofs_core::id::ChunkAddress>,
     ) -> Result<CompactionOutcome> {
-        let packs = self.tier.pack_summaries()?;
-        let sources = packs
-            .iter()
-            .filter(|p| source_pack_ids.contains(&p.pack_id));
-        let most = sources.map(|p| p.byte_len).sum();
-        self.compacting.fetch_add(most, Ordering::SeqCst);
-        let staged = self.tier.compact_packs(source_pack_ids, live_chunks);
-        self.compacting.fetch_sub(most, Ordering::SeqCst);
-        staged
+        self.tier.compact_packs(source_pack_ids, live_chunks)
     }
 
     fn upload_chunks(
@@ -1426,6 +1516,10 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     }
 
     fn sync_dirty(&self) -> Result<()> {
+        self.sync_dirty_beside(&|| Ok(0))
+    }
+
+    fn sync_dirty_beside(&self, promised: &ReservedBytes<'_>) -> Result<()> {
         let (dirty_inodes, removed_inodes, base_manifests) = {
             let st = self.lock()?;
             Self::writable(&st)?;
@@ -1452,6 +1546,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut carved_addrs = BTreeSet::new();
         let mut pin_guards: Vec<CarveHoldGuard> = Vec::new();
         let mut staged_res: Result<()> = Ok(());
+        let pass = CarvePass::new(self, promised);
         for (ino, edits) in &dirty_inodes {
             if self.crypto.is_some()
                 && !base_manifests.contains_key(ino)
@@ -1476,7 +1571,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                     self.policy.id(),
                 ))
             });
-            let m = match self.carve_file(&base, edits, &mut pin_guards) {
+            let m = match self.carve_file(&base, edits, &pass, &mut pin_guards) {
                 Ok(m) => m,
                 Err(e) => {
                     staged_res = Err(e);
@@ -1536,6 +1631,12 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn host_room(&self) -> Result<Option<HostRoom>> {
         self.tier.host_room()
+    }
+
+    fn unwritten_bytes(&self) -> Result<u64> {
+        // In this order: what is announced goes to the open pack.
+        let announced = self.announced.load(Ordering::SeqCst);
+        Ok(announced.saturating_add(self.tier.unwritten_bytes()?))
     }
 
     fn rewrites_chunks(&self) -> bool {

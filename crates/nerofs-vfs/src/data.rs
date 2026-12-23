@@ -72,6 +72,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::RemotePackMeta;
 use nerofs_storage::object::gc::GcHolds;
 use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, RemoteBridge};
+use nerofs_storage::object::repair::ReservedBytes;
 use nerofs_storage::object::tier::{CompactionOutcome, LocalPackSummary};
 
 use crate::crypto::DatasetCrypto;
@@ -172,6 +173,26 @@ pub trait DataStore: Send + Sync {
     ///
     /// `ReadOnly` if the store has failed; `Io` (and the store fails) if the sync fails.
     fn sync_dirty(&self) -> Result<()>;
+
+    /// [`DataStore::sync_dirty`] while other changes wait: `promised` tells how much room the store must
+    /// leave for them if it writes more than it has to.
+    ///
+    /// # Errors
+    ///
+    /// As [`DataStore::sync_dirty`].
+    fn sync_dirty_beside(&self, promised: &ReservedBytes<'_>) -> Result<()> {
+        let _ = promised;
+        self.sync_dirty()
+    }
+
+    /// Bytes that `sync_dirty` is going to write and [`DataStore::host_room`] does not show yet.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    fn unwritten_bytes(&self) -> Result<u64> {
+        Ok(0)
+    }
 
     /// How many files and directories `sync_dirty` has synced since the start: a long call moves it. Must not wait.
     fn files_synced(&self) -> u64 {
