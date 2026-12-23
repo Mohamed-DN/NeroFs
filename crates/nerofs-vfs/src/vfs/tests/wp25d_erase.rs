@@ -28,6 +28,7 @@ use super::manual_options;
 use super::object::ObjVfs;
 use super::sim_keys::{DEFAULT, Fault};
 use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file, root};
+use super::wp25d_purge::assert_nothing_left;
 use crate::record::{EngineEffect, Record};
 use crate::state::{LockOwner, OpenId, ProtocolKind, ShareAccess, ShareMode};
 use crate::vfs::apply::apply_kvs;
@@ -450,6 +451,10 @@ fn an_orphan_of_a_sealed_domain_is_left_to_the_purge() {
     let v = s.open();
     assert_eq!(v.last_lsn().get(), last.get() + 1, "only the plain one");
     assert!(marked(t.file) && !marked(plain));
+    assert_counted(&v, true);
+    assert_eq!(v.advance_erases().unwrap().failed, []);
+    assert!(!marked(t.file));
+    assert_nothing_left(&s, &v, &[t.domain, t.nested]);
     assert_counted(&v, true);
     v.close().unwrap();
 }
@@ -962,6 +967,8 @@ fn an_old_backup_does_not_bring_erased_data_back() {
             assert_eq!(v.list_erases().unwrap(), moved);
             assert_counted(&v, quotas);
             assert_out_of_reach(&v, &t);
+            assert_nothing_left(&s, &v, &erased);
+            assert_eq!(entries(&v).len(), before.len() + 1);
             v.close().unwrap();
         }
     }

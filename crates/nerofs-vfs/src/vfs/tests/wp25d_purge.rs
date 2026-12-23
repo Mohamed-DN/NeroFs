@@ -15,6 +15,7 @@ use nerofs_core::rand::SeededRng;
 use nerofs_core::time::Timestamp;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::erase::EraseState;
+use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::schema::{DomainState, InodeRecord, SemanticProfile, inode_key, snapshot_key};
 use nerofs_metadata::snapshot::{
     HoldMode, PREFIX_PRESERVED, SnapshotRecord, decode_preserved, parse_preserved_key,
@@ -23,7 +24,7 @@ use nerofs_metadata::snapshot::{
 use nerofs_storage::object::gc::GcPolicy;
 
 use super::object::ObjVfs;
-use super::sim_keys::{DEFAULT, Holder};
+use super::sim_keys::{DEFAULT, Holder, SimKeys};
 use super::wp25d::pack_keys;
 use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file, root};
 use super::wp25d_erase::{busy_history, open_handle, seal, state_of};
@@ -33,7 +34,7 @@ use crate::vfs::{EraseGap, EraseOptions, SnapshotState};
 const ROOT: InodeId = InodeId::ROOT;
 
 /// Collects at once, and rewrites every pack with something dead in it.
-fn gc_everything() -> GcPolicy {
+pub(super) fn gc_everything() -> GcPolicy {
     GcPolicy {
         grace_period: Duration::ZERO,
         compaction_dead_ratio_pct: 0,
@@ -42,8 +43,8 @@ fn gc_everything() -> GcPolicy {
 }
 
 /// Every stored row that belongs to an inode, live (epoch 0) or preserved in an epoch.
-fn inode_rows(s: &Setup) -> BTreeMap<(u64, Vec<u8>), Option<Vec<u8>>> {
-    let r = s.s.engine.read().unwrap();
+fn inode_rows(engine: &MemEngine) -> BTreeMap<(u64, Vec<u8>), Option<Vec<u8>>> {
+    let r = engine.read().unwrap();
     let all = r
         .range(
             std::ops::Bound::Unbounded,
@@ -69,10 +70,10 @@ fn ino_of(key: &[u8]) -> InodeId {
 }
 
 /// The domain that each stored inode row names, by epoch and inode.
-fn domains_of(s: &Setup) -> BTreeMap<(u64, InodeId), DomainId> {
-    let crypto = s.keys.crypto();
+fn domains_of(engine: &MemEngine, keys: &SimKeys) -> BTreeMap<(u64, InodeId), DomainId> {
+    let crypto = keys.crypto();
     let mut out = BTreeMap::new();
-    for ((epoch, key), value) in inode_rows(s) {
+    for ((epoch, key), value) in inode_rows(engine) {
         let ino = ino_of(&key);
         if let (true, Some(raw)) = (key == inode_key(ino), value) {
             let plain = open_value(Some(&crypto), &key, raw).unwrap();
@@ -129,17 +130,22 @@ fn everything(v: &ObjVfs) -> Vec<Listing> {
     out
 }
 
-/// Nothing of `erased` is stored any more, in no row and in no chunk.
-fn assert_nothing_left(s: &Setup, v: &ObjVfs, erased: &[DomainId]) {
-    v.checkpoint().unwrap();
-    let domains = domains_of(s);
+/// No row of `erased` is stored any more, and none without its inode.
+pub(super) fn assert_no_rows(engine: &MemEngine, keys: &SimKeys, erased: &[DomainId]) {
+    let domains = domains_of(engine, keys);
     let left: Vec<_> = domains.iter().filter(|(_, d)| erased.contains(d)).collect();
     assert!(left.is_empty(), "{left:?}");
     let known: BTreeSet<InodeId> = domains.keys().map(|(_, ino)| *ino).collect();
-    for (epoch, key) in inode_rows(s).into_keys() {
+    for (epoch, key) in inode_rows(engine).into_keys() {
         let ino = ino_of(&key);
         assert!(known.contains(&ino), "row {key:?} of epoch {epoch} is left");
     }
+}
+
+/// Nothing of `erased` is stored any more, in no row and in no chunk.
+pub(super) fn assert_nothing_left(s: &Setup, v: &ObjVfs, erased: &[DomainId]) {
+    v.checkpoint().unwrap();
+    assert_no_rows(&s.s.engine, &s.keys, erased);
     v.run_gc(&gc_everything()).unwrap();
     v.run_gc(&gc_everything()).unwrap();
     let kept: Vec<_> = pack_keys(&s.s)
@@ -176,7 +182,7 @@ fn a_purge_removes_the_erased_tree_everywhere() {
         let mut snapshot = |v: &ObjVfs, at: u64| {
             if at < snapshots {
                 let id = v.create_snapshot(&format!("s{at}")).unwrap().snapshot_id;
-                if at % 2 == 0 {
+                if at.is_multiple_of(2) {
                     v.seal_snapshot(id).unwrap();
                 }
                 taken.push(id);
@@ -201,8 +207,8 @@ fn a_purge_removes_the_erased_tree_everywhere() {
 
         let erased = seal(&v, domain).domains;
         v.checkpoint().unwrap();
-        let mut before = inode_rows(&s);
-        let domains = domains_of(&s);
+        let mut before = inode_rows(&s.s.engine);
+        let domains = domains_of(&s.s.engine, &s.keys);
         assert!(
             snapshots == 0
                 || domains
@@ -225,7 +231,7 @@ fn a_purge_removes_the_erased_tree_everywhere() {
         assert!(job.purged_at_ns >= job.keys_deleted_at_ns && job.keys_deleted_at_ns > 0);
         assert_eq!(state_of(&v, domain), DomainState::Purged);
         v.checkpoint().unwrap();
-        let mut after = inode_rows(&s);
+        let mut after = inode_rows(&s.s.engine);
         before.retain(|(_, key), _| !gone.contains(&ino_of(key)));
         // Its rows in the plain view may have moved to another epoch; the view is compared below.
         after.retain(|(_, key), _| ino_of(key) != secret);
@@ -264,7 +270,7 @@ fn a_purge_removes_the_erased_tree_everywhere() {
             v.delete_snapshot(*id).unwrap();
         }
         v.finish_snapshot_cleanup().unwrap();
-        assert!(inode_rows(&s).keys().all(|(epoch, _)| *epoch == 0));
+        assert!(inode_rows(&s.s.engine).keys().all(|(epoch, _)| *epoch == 0));
         assert_eq!(everything(&v), seen[..1]);
         v.close().unwrap();
         s.open().close().unwrap();
@@ -457,7 +463,11 @@ fn a_dataset_goes_only_with_its_final_receipts() {
         assert_nothing_left(&s, &v, &first.domains);
         let receipt = v.erase_receipt(job.id).unwrap();
         assert!(receipt.gaps.contains(&EraseGap::NotPurged));
-        assert!(domains_of(&s).values().any(|d| *d == DEFAULT));
+        assert!(
+            domains_of(&s.s.engine, &s.keys)
+                .values()
+                .any(|d| *d == DEFAULT)
+        );
         v.close().unwrap();
         let v = s.open();
         let report = v.purge();

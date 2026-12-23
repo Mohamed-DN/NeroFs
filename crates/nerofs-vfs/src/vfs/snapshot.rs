@@ -349,7 +349,8 @@ pub struct SnapshotVerifyReport {
     pub root_matches: Option<bool>,
     /// The root of the rows as they are now.
     pub computed: nerofs_metadata::snapshot::SnapshotRoot,
-    /// Files with a missing chunk, or with `deep` also with a damaged one, ascending.
+    /// Files with a missing chunk, or with `deep` also with a damaged one, ascending. Files of an
+    /// erased domain are left out: nobody can read them anyway.
     pub damaged_files: Vec<InodeId>,
 }
 
@@ -635,11 +636,14 @@ where
             .transpose()?;
         let chunks = ChunkIndex::new(data)?;
         let mut damaged_files = Vec::new();
+        // A purge under way may have taken a part of an erased file, which nobody can read anyway.
+        let is_unreadable = |d: Option<DomainId>| d.map_or(Ok(false), |d| is_erased(crypto, d));
         for_each_manifest(&view, |ino, manifest| {
-            let reads_back = || -> Result<bool> {
-                let inode = get_inode_row(&view, ino, crypto)?;
-                self.file_reads_back(ino, manifest, inode.map(|i| i.domain_id))
-            };
+            let domain = get_inode_row(&view, ino, crypto)?.map(|i| i.domain_id);
+            if is_unreadable(domain)? {
+                return Ok(());
+            }
+            let reads_back = || self.file_reads_back(ino, manifest, domain);
             if !chunks.has_all(&data.manifest_chunk_addresses(ino, manifest)?)
                 || (deep && !reads_back()?)
             {
@@ -652,6 +656,7 @@ where
             let inode = InodeRecord::decode(&open_value(crypto, key, raw.to_vec())?)?;
             if let Some(ino) = protected_inode(key).and_then(InodeId::new)
                 && needs_manifest(&inode)
+                && !is_unreadable(Some(inode.domain_id))?
                 && view.get(&manifest_key(ino, 0))?.is_none()
             {
                 damaged_files.push(ino);

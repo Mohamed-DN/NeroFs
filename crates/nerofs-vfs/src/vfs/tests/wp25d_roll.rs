@@ -358,9 +358,9 @@ fn the_receipt_never_claims_too_much() {
     let at = |what: &str| text.find(what).unwrap();
     assert!(at("KeysDeleted") < at("Open: older copies"));
     assert!(at("Open: older copies") < at("Time requested"));
-    assert!(at("Time keys deleted") < at("Never removed (table 1)"));
+    assert!(at("Time keys deleted") < at("Never removed (table 2)"));
     assert!(text.contains(&domain.to_string()));
-    assert!((1..=12).all(|n| text.contains(&format!("\n{n}. "))));
+    assert!((1..=14).all(|n| text.contains(&format!("\n{n}. "))));
     assert!(!text.contains("Time destroyed") && !text.contains("private"));
     s.s.clock.advance(24 * HOUR);
     v.advance_erases().unwrap();

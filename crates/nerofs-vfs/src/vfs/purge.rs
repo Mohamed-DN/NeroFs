@@ -209,7 +209,11 @@ where
             // gone. It is free again after each step.
             let _lock = self.begin()?;
             let mut st = self.inner.lock_applier()?;
-            let (limit, mode) = step_limit(&*self.inner.engine)?;
+            let (mut limit, mode) = step_limit(&*self.inner.engine)?;
+            if cfg!(test) {
+                // The few rows of a test take several steps, so that a crash can fall between two.
+                limit.rows = limit.rows.min(5);
+            }
             let mut w = self.inner.engine.write()?;
             let erased = |ino, raw: &[u8]| is_in(domains, crypto, ino, raw);
             let done = purge.step(&mut w, &st.snapshots, limit, erased)?;
