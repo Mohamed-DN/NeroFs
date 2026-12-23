@@ -275,6 +275,9 @@ deferred to Phase 5. Per **Q2-12**, compression implementation is deferred to Ph
 stays `0`). File domains need only policy and API work on the same format; `STORAGE_ENGINE_DESIGN.md`
 §4 places per-file keys in Phase 6. I-31 stays Phase 4–5 under the D5 rule.
 
+State on 2026-12-23: WP-2.5d implements the dataset domain, directory domains and the whole state machine, `Purged` included, as a
+library API. `prop_dedup_never_crosses_domains` comes with dedup, `erase_audit_chain_verifies` with the audit chain.
+
 ## Consequences
 
 - Dedup across erase domains is given up. With the default single dataset domain, the dedup ratio
