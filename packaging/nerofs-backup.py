@@ -402,10 +402,11 @@ def create(args):
     need_space(parent, size, "this backup")
     if args.drill:
         find_server(args.server)
-        owner_ids(args.owner)
+        owner = owner_ids(args.owner)
         workdir = scratch_parent(args.workdir)
         both = workdir.stat().st_dev == parent.stat().st_dev
         try:
+            check_workdir(workdir, owner)
             need_space(workdir, 2 * size if both else size, "this backup with its drill" if both else "the drill")
         except Failure as e:
             # A backup without a proof is better than none; the drill reports the failure in the end.
@@ -1064,6 +1065,15 @@ def scratch_parent(workdir):
     return parent
 
 
+def check_workdir(workdir, owner):
+    """Refuses a place for a drill where the user of the server could exchange the copy of root."""
+    if owner is None:
+        return
+    with tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=workdir) as scratch:
+        if controls(owner, scratch):
+            raise Failure(f"{workdir}: the user of the server can change it; name a --workdir that only root can change")
+
+
 def prove(source, args):
     """Runs the drill, notes in the backup that it passed and returns the datasets it does not hold."""
     # Whatever an earlier drill found, only this one counts now.
@@ -1081,6 +1091,8 @@ def prove(source, args):
 def run_drill(source, args):
     server = find_server(args.server)
     workdir = scratch_parent(args.workdir)
+    owner = owner_ids(args.owner)
+    check_workdir(workdir, owner)
     checksum = getattr(args, "manifest_sha256", None) or manifest_checksum(source)
     manifest = verify(source, checksum)
     left_out = manifest.get("left_out", [])
@@ -1104,7 +1116,6 @@ def run_drill(source, args):
             d.update({f"{part}_dir": f"{scratch}/{number}/{part}" for part in PARTS})
             # A JSON string or integer is also a TOML string or integer.
             lines += [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in d.items()]
-        owner = owner_ids(args.owner)
         if owner is not None:
             # Root keeps the directory that holds the configuration; the owner only passes through.
             os.chmod(scratch, 0o711)

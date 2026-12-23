@@ -361,6 +361,24 @@ class BackupTest(unittest.TestCase):
                     self.assertNotEqual(self.directory("main", part, "restored").stat().st_uid, 0)
                 self.assertEqual((base / "main").stat().st_uid == 0, not theirs)
 
+    @unittest.skipUnless(os.geteuid() == 0, "only root acts for another user")
+    def test_a_drill_refuses_a_workdir_of_the_user_and_says_so(self):
+        theirs, sticky = self.work / "theirs", self.work / "sticky"
+        theirs.mkdir()
+        shutil.chown(theirs, "nobody")
+        sticky.mkdir()
+        sticky.chmod(0o1777)
+        options = ("--drill", "--owner", "nobody", "--server", self.server, "--workdir")
+        create = ("create", "--to", self.work / "backups", "--config", self.config, *options)
+        # The backup itself is still made.
+        self.refused(self.tool(*create, theirs), "name a --workdir that only root can change")
+        backup = next((self.work / "backups").iterdir())
+        self.assertEqual(self.tool("verify", "--from", backup).returncode, 0)
+        drill = ("drill", "--from", backup, *options[1:])
+        self.refused(self.tool(*drill, theirs), "name a --workdir that only root can change")
+        self.assertEqual(list(theirs.iterdir()), [])
+        self.assertEqual(self.tool(*drill, sticky).returncode, 0)
+
     # ---- S2: the manifest and the names in it ----------------------------------------------------
 
     def test_a_malformed_manifest_is_an_error_and_not_a_traceback(self):

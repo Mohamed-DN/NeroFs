@@ -389,7 +389,7 @@ sudo nerofs-backup drill --from /mnt/backup/nerofs-20260101T020000Z --workdir /m
 ```
 
 The drill checks all checksums, restores into a temporary directory below `--workdir` (which needs
-room for a full copy and must be reachable by the user `nerofs`; without the option it is `/var/tmp`), opens every dataset there, checks
+room for a full copy and must be reachable by the user `nerofs`; without the option it is `/var/tmp`; a directory that this user can change is refused), opens every dataset there, checks
 that every file still has its data to the end, and removes the copy. **Never delete older backups
 before the newest one has passed its drill:** `create` copies a dataset as it is, also one that has
 already lost files, for example because the data disk was not mounted. The drill cannot find bytes
