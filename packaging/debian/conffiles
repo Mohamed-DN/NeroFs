@@ -1,2 +1,3 @@
 /etc/nerofs/nerofs.toml
+/etc/nerofs/backup.env
 /etc/needrestart/conf.d/nerofs.conf

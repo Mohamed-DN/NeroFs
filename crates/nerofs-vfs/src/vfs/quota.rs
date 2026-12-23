@@ -234,6 +234,10 @@ pub(crate) fn charge_delta<R: ReadTxn>(
             // An ACL is bounded per inode and not counted (rule Q6).
             | EngineEffect::PutAcl(..)
             | EngineEffect::DeleteAcl(_)
+            // Nobody is charged for what snapshots hold (`WP-2.5a` §9).
+            | EngineEffect::PutSnapshot(_)
+            | EngineEffect::PutSnapshotGlobal(_)
+            | EngineEffect::PutSnapshotDomain(..)
             // The counters themselves; a recount defines them anew.
             | EngineEffect::PutQuotaUsage(..)
             | EngineEffect::DeleteQuotaUsage(_)

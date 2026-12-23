@@ -55,11 +55,11 @@ backup/restore and corrected docs are in PR 5). Sizes are relative (S, M, L), no
 | 3A.1 Dataset options | Config keys and server wiring for object mode, encryption with a key holder, S3 tier, profile | Started | M | Each option works over an NFS mount with restart and kill tests; an unsupported combination fails in `check` |
 | 3A.2 Operator commands | `status`, offline data check, scrub, snapshot, quota, GC, key roll. Local only, no network API | New | M | Every Phase 2 feature can be used without writing Rust; each command has a test on a real dataset |
 | 3A.3 Health and metrics | The Prometheus endpoint left over from step 3.0, on the management zone; a signal when a dataset turns read-only | New | S | A failed journal raises an alert without reading logs |
-| 3A.4 Format promise | Freeze formats after WP-2.5d; one golden dataset per release in CI; a written compatibility policy | New | M | CI opens every golden dataset; an unknown format is refused clearly and never damaged |
+| 3A.4 Format promise | Freeze formats after WP-2.5d; one golden dataset per release in CI; a written compatibility policy; the fields of `../ROADMAP-REVIEW-2026-12.md`, section 4 | New | M | CI opens every golden dataset; an unknown format is refused clearly and never damaged |
 | 3A.5 Multi-protocol seam | Move the `Dataset` trait out of `nerofs-nfs`; pass protocol, owner and open id through every VFS call; release-by-client; a distinct "locked" error | New | M | No `ProtocolKind::NfsV3` literal remains in `vfs/ops.rs` or `vfs/ext.rs`; NFSv3 behaves as before |
 | 3A.6 Evidence gaps | Fuzz NFS, RPC and MOUNT decoders and run the S3 tests in CI; prove that `gc_sigkill` kills during GC; finish the 24 h pre-auth fuzz run (T-L2) | Started | S | CI shows each; the GC test counts kills that landed inside a GC pass |
 | 3A.7 First beta | Package, guide, backup drill, private vulnerability reporting, a "how durability is tested" page, issue templates | Started | S | A person outside the project installs it, stores data, restarts, backs up and restores using the docs alone |
-| 3A.8 Way back after a failure | **Proposed.** Never start empty beside existing data; one bad dataset does not stop the others; a restore invalidates old file handles; a lost file costs one file; offline check | New | M | Tests of `IMPROVEMENTS-2026-12.md`, section 2, items 1, 2, 3, 5 and 6. Items 1 to 4 come before 3A.7 |
+| 3A.8 Way back after a failure | **Proposed**; item 1 is done (PR 17). Never start empty beside existing data; one bad dataset does not stop the others; a restore invalidates old file handles; a lost file costs one file; offline check | New | M | Tests of `IMPROVEMENTS-2026-12.md`, section 2, items 1, 2, 3, 5 and 6. Items 1 to 4 come before 3A.7 |
 
 Two reasons for 3A.5 now: the read path passes no lock owner and no open id to `check_io` (`vfs/ops.rs`)
 [V], so a stateful client could be blocked by its own lock; and `map_state_conflict` turns every conflict into
@@ -128,8 +128,9 @@ Before SMB or NFS show snapshots, file handles also need a snapshot id. The hand
 
 | Item | Why not now |
 |---|---|
-| S3, WebDAV, SFTP front ends | Garage, RustFS, SeaweedFS and versitygw already serve S3 users |
-| Web interface | A command line covers the need; no evidence of stronger demand was found |
+| WebDAV and SFTP front ends; S3 access beyond a first part beside 3C | Others already serve S3 users; order in `../ROADMAP-REVIEW-2026-12.md` |
+| iPhone app | Postponed without a date by the owner (R-3.0-3); the design is kept |
+| Full web interface | A small page for the owner comes first; order in `../ROADMAP-REVIEW-2026-12.md` |
 | HA, replication, CSI driver | One node must be trusted first (challenge C3 in `PRODUCT_VISION.md`) |
 | More encryption, dedup or AI features | None removes a reason why people cannot use NeroFS today |
 

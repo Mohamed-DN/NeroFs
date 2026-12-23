@@ -62,23 +62,7 @@ where
     /// `Stale`; `PermissionDenied` when a stored ACL does not grant `READ_ACL` to a caller that is
     /// neither the owner nor uid 0; engine errors.
     pub fn getacl(&self, p: &Principal, ino: InodeId) -> Result<(Acl, AclFidelity)> {
-        let (inode, acl) = self.inode_and_acl(ino)?;
-        let Some(acl) = acl else {
-            let is_dir = inode.file_type == FileType::Directory;
-            return Ok(Acl::mode_view(inode.mode.get(), is_dir));
-        };
-        if perm::owner_or_root(p, &inode)
-            || perm::decide(p, &inode, &acl)
-                .allowed
-                .contains(AceMask::READ_ACL)
-        {
-            Ok((acl, AclFidelity::Exact))
-        } else {
-            Err(Error::new(
-                ErrorKind::PermissionDenied,
-                "the ACL does not grant READ_ACL",
-            ))
-        }
+        self.with_view(|v| self.reader().getacl(v, p, ino))
     }
 
     /// Sets or replaces the ACL of `ino`; the nine permission bits become its summary (RFC 7530
@@ -135,7 +119,7 @@ where
             image.mode = mode;
             image.ctime = self.inner.clock.now();
             bump(&mut image)?;
-            let attr = Attr::new(ino, &image);
+            let attr = self.attr(ino, &image);
             self.log(
                 &lock,
                 match new {

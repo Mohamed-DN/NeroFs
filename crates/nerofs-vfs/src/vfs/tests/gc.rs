@@ -24,8 +24,10 @@ use nerofs_core::time::ManualClock;
 use nerofs_journal::JournalOptions;
 use nerofs_journal::dir::JournalDir;
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
-use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
+use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::MemEngine;
+use nerofs_metadata::schema::manifest_key;
+use nerofs_metadata::snapshot::{decode_preserved, encode_preserved, preserved_key};
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::{DEFAULT_GC_GRACE, GcPolicy};
 use nerofs_storage::object::manifest::ExtentKind;
@@ -34,8 +36,9 @@ use nerofs_storage::object::remote_object::{remote_dataset_prefix, remote_object
 use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
-use super::{DATASET, dyn_clock, manual_options};
+use super::{DATASET, dyn_clock, kind, manual_options};
 use crate::crypto::DatasetCrypto;
+use crate::data::DataStore;
 use crate::data_object::ObjectData;
 use crate::record::{self, Record};
 use crate::vfs::{Vfs, VfsOptions};
@@ -62,6 +65,33 @@ fn make_crypto(ds: DatasetId, seed: u64) -> Arc<DatasetCrypto> {
         )
         .unwrap(),
     )
+}
+
+/// Preserves the stored manifest of `ino` for snapshot `sid`, as the copy-before-write rule does.
+fn preserve_manifest(engine: &MemEngine, sid: u64, ino: InodeId) {
+    let key = manifest_key(ino, 0);
+    let mut w = engine.write().unwrap();
+    let raw = w.get(&key).unwrap().expect("committed manifest");
+    w.put(&preserved_key(sid, &key), &encode_preserved(Some(&raw)))
+        .unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+}
+
+fn preserved_manifest(engine: &MemEngine, sid: u64, ino: InodeId) -> Vec<u8> {
+    let raw = engine
+        .read()
+        .unwrap()
+        .get(&preserved_key(sid, &manifest_key(ino, 0)))
+        .unwrap()
+        .unwrap();
+    decode_preserved(&raw).unwrap().unwrap().to_vec()
+}
+
+fn drop_preserved(engine: &MemEngine, sid: u64, ino: InodeId) {
+    let mut w = engine.write().unwrap();
+    w.delete(&preserved_key(sid, &manifest_key(ino, 0)))
+        .unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
 }
 
 struct GcStack {
@@ -283,7 +313,7 @@ fn gc_holds_protect_open_unlinked_snapshot_and_inflight() {
 
     // Register holds before unlinking both files.
     holds.add_open_unlinked(f1.ino, c1.clone());
-    holds.add_snapshot(1, c2.clone());
+    preserve_manifest(&stack.engine, 1, f2.ino);
     vfs.unlink(&root(), ROOT, b"open-unlinked").unwrap();
     vfs.unlink(&root(), ROOT, b"snap-file").unwrap();
 
@@ -318,9 +348,20 @@ fn gc_holds_protect_open_unlinked_snapshot_and_inflight() {
     for &addr in &c2 {
         assert!(data.tier().has_chunk(addr) || bridge.catalog().contains_chunk(addr).unwrap());
     }
+    assert_eq!(kind(vfs.getattr(f2.ino)), ErrorKind::Stale);
+    let old = preserved_manifest(&stack.engine, 1, f2.ino);
+    assert_eq!(
+        data.read_manifest(f2.ino, &old, 0, 4096).unwrap(),
+        vec![0x22; 2048]
+    );
+    // The manifest of one inode is not accepted for another.
+    assert_eq!(
+        kind(data.read_manifest(f1.ino, &old, 0, 1)),
+        ErrorKind::Corrupt
+    );
 
     // Release snapshot hold -> everything sweeps cleanly.
-    holds.remove_snapshot(1);
+    drop_preserved(&stack.engine, 1, f2.ino);
     let r3 = vfs.run_gc(&policy).unwrap();
     assert!(r3.local_packs_swept >= 1 || r3.remote_packs_swept >= 1);
     assert!(stack.pack_backend.list_packs().unwrap().is_empty());
@@ -576,11 +617,11 @@ fn gc_never_deletes_referenced_t_p5() {
 
     let stack = GcStack::new(DATASET);
     let (vfs, _bridge, data) = stack.open(None).unwrap();
-    let holds = vfs.gc_holds().unwrap();
     let mut model: BTreeMap<Vec<u8>, (InodeId, Vec<u8>)> = BTreeMap::new();
-    let mut held_files: Vec<(u64, InodeId, BTreeSet<_>)> = Vec::new();
+    let mut held_files: Vec<(u64, InodeId, Vec<u8>)> = Vec::new();
     let mut seq_id = 0u64;
     let mut ever_reclaimed = false;
+    let mut held_checks = 0usize;
 
     for i in 0..SEQUENCES {
         let op = next_u64() % 10;
@@ -629,23 +670,13 @@ fn gc_never_deletes_referenced_t_p5() {
             4..=5 => {
                 // Unlink a file (sometimes placing a snapshot hold first).
                 if let Some(name) = model.keys().next().cloned() {
-                    let (ino, _) = model.remove(&name).unwrap();
+                    let (ino, expected) = model.remove(&name).unwrap();
                     if next_u64() % 4 == 0 {
                         vfs.checkpoint().unwrap();
-                        if let Some(m) = data.committed_manifest(ino).unwrap() {
-                            let addrs: BTreeSet<_> = m
-                                .extents
-                                .iter()
-                                .filter_map(|e| match e.kind {
-                                    ExtentKind::Chunk { address, .. } => Some(address),
-                                    ExtentKind::Hole | ExtentKind::Slice { .. } => None,
-                                })
-                                .collect();
-                            if !addrs.is_empty() {
-                                seq_id += 1;
-                                holds.add_snapshot(seq_id, addrs.clone());
-                                held_files.push((seq_id, ino, addrs));
-                            }
+                        if data.committed_manifest(ino).unwrap().is_some() {
+                            seq_id += 1;
+                            preserve_manifest(&stack.engine, seq_id, ino);
+                            held_files.push((seq_id, ino, expected));
                         }
                     }
                     vfs.unlink(&root(), ROOT, &name).unwrap();
@@ -654,8 +685,8 @@ fn gc_never_deletes_referenced_t_p5() {
             6 => {
                 // Release an older hold.
                 if !held_files.is_empty() {
-                    let (sid, _, _) = held_files.remove(0);
-                    holds.remove_snapshot(sid);
+                    let (sid, ino, _) = held_files.remove(0);
+                    drop_preserved(&stack.engine, sid, ino);
                 }
             }
             7 => {
@@ -682,6 +713,17 @@ fn gc_never_deletes_referenced_t_p5() {
                         "data mismatch at seq {i}"
                     );
                 }
+                // Deleted files that a snapshot still holds read back too.
+                for (sid, ino, expected) in &held_files {
+                    let old = preserved_manifest(&stack.engine, *sid, *ino);
+                    assert_eq!(
+                        data.read_manifest(*ino, &old, 0, expected.len() + 1)
+                            .unwrap(),
+                        *expected,
+                        "snapshot {sid} at seq {i}"
+                    );
+                    held_checks += 1;
+                }
             }
             _ => {
                 vfs.checkpoint().unwrap();
@@ -696,6 +738,7 @@ fn gc_never_deletes_referenced_t_p5() {
         ever_reclaimed,
         "GC should reclaim at least one pack during T-P5"
     );
+    assert!(held_checks > 0, "no held file was ever checked");
     vfs.close().unwrap();
 }
 
@@ -831,4 +874,162 @@ fn gc_crash_during_mark_sweep_and_compaction_t_c1() {
         "expected >= 50 RemoteGc crash points in debug, got {remote_gc_in_flight}"
     );
     eprintln!("T-C1 PASS: {CRASH_POINTS} crash points, {remote_gc_in_flight} with RemoteGc");
+}
+
+/// Snapshots under everything that runs at once in production: the applier thread, writers, drain
+/// to the remote tier, GC with compaction, create, seal, deep verify, delete and restore.
+fn snapshots_under_load<E: MetadataEngine + 'static>(engine: &Arc<E>, seed: u64, encrypted: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use nerofs_core::rand::Rng as _;
+
+    use crate::vfs::{ApplierMode, RestoreOptions, SnapshotState};
+
+    let stack = GcStack::new(DATASET);
+    let crypto = encrypted.then(|| make_crypto(DATASET, seed));
+    let open = || {
+        let tier =
+            LocalTier::open(stack.pack_backend.clone(), stack.ds, 256 << 20, 16 << 10).unwrap();
+        let bridge = RemoteBridge::new(
+            Arc::new(stack.remote.clone()),
+            dyn_clock(&stack.clock),
+            stack.cfg,
+        )
+        .with_remote_lock(Arc::clone(&stack.remote_lock));
+        let data = ObjectData::new(tier, stack.ds, crypto.clone(), stack.policy, 64 << 20)
+            .with_remote(Arc::new(bridge));
+        let options = VfsOptions {
+            crypto: crypto.clone(),
+            retain_journal_until_drained: true,
+            checkpoint_bytes: 32 << 10,
+            applier: ApplierMode::Thread,
+            ..manual_options()
+        };
+        Vfs::open(
+            Arc::clone(engine),
+            stack.dir.clone(),
+            Arc::new(data),
+            stack.ds,
+            dyn_clock(&stack.clock),
+            options,
+        )
+        .unwrap()
+    };
+    let policy = GcPolicy {
+        grace_period: Duration::ZERO,
+        compaction_dead_ratio_pct: 20,
+        ..GcPolicy::default()
+    };
+    let mut vfs = open();
+    let files: Vec<InodeId> = (0..6)
+        .map(|i| {
+            vfs.create(&root(), ROOT, format!("f{i}").as_bytes(), 0o644)
+                .unwrap()
+                .ino
+        })
+        .collect();
+    let mut kept: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
+    for cycle in 0..3u64 {
+        let stop = AtomicBool::new(false);
+        let running = || !stop.load(Ordering::SeqCst);
+        // Ends the background threads if an assertion below fails, so that the test does not hang.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        std::thread::scope(|sc| {
+            let _stop = Stop(&stop);
+            let (vfs, files, policy, running) = (&vfs, &files, &policy, &running);
+            let view = |id: u64| -> Vec<Vec<u8>> {
+                let v = vfs.snapshot_view(id).unwrap();
+                files
+                    .iter()
+                    .map(|&f| v.read(&root(), f, 0, 64 << 10).unwrap())
+                    .collect()
+            };
+            for t in 0..2u64 {
+                sc.spawn(move || {
+                    let mut rng = SeededRng::new(seed + cycle * 10 + t);
+                    let mut data = vec![0u8; 3000];
+                    for n in 0u64.. {
+                        if !running() {
+                            break;
+                        }
+                        rng.fill_bytes(&mut data).unwrap();
+                        let f = files[usize::try_from(t * 3 + n % 3).unwrap()];
+                        vfs.write(&root(), f, n % 5 * 1700, &data, Durability::Volatile)
+                            .unwrap();
+                        if n % 7 == 6 {
+                            let name = format!("t{cycle}-{t}");
+                            vfs.create(&root(), ROOT, name.as_bytes(), 0o600).unwrap();
+                            vfs.unlink(&root(), ROOT, name.as_bytes()).unwrap();
+                        }
+                    }
+                });
+            }
+            sc.spawn(move || {
+                while running() {
+                    vfs.drain_remote().unwrap();
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            });
+            sc.spawn(move || {
+                while running() {
+                    vfs.run_gc(policy).unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            for i in 0..15usize {
+                let name = format!("c{cycle}-{i}");
+                let id = vfs.create_snapshot(&name).unwrap().snapshot_id;
+                kept.push((id, view(id)));
+                if i % 3 == 0 {
+                    vfs.seal_snapshot(id).unwrap();
+                }
+                assert!(vfs.verify_snapshot(id, true).unwrap().is_clean());
+                if kept.len() > 6 {
+                    let (old, _) = kept.remove(i * 7 % kept.len());
+                    vfs.delete_snapshot(old).unwrap();
+                }
+                for (id, want) in &kept {
+                    assert!(view(*id) == *want, "snapshot {id} changed");
+                }
+            }
+        });
+        let (id, want) = kept[usize::try_from(cycle).unwrap() * 3 % kept.len()].clone();
+        let done = vfs.restore_snapshot(id, RestoreOptions::default()).unwrap();
+        vfs = open();
+        for (&f, want) in files.iter().zip(&want) {
+            assert!(vfs.read(&root(), f, 0, 64 << 10).unwrap() == *want);
+        }
+        vfs.delete_snapshot(done.safety_snapshot.unwrap()).unwrap();
+        vfs.run_gc(&policy).unwrap();
+        for s in vfs.list_snapshots().unwrap() {
+            assert_eq!(s.state, SnapshotState::Live);
+            assert!(vfs.verify_snapshot(s.snapshot_id, true).unwrap().is_clean());
+        }
+        for (id, want) in &kept {
+            let v = vfs.snapshot_view(*id).unwrap();
+            for (&f, want) in files.iter().zip(want) {
+                assert!(v.read(&root(), f, 0, 64 << 10).unwrap() == *want);
+            }
+        }
+    }
+}
+
+#[test]
+fn snapshots_under_load_in_memory() {
+    snapshots_under_load(&Arc::new(MemEngine::new()), 7, false);
+    snapshots_under_load(&Arc::new(MemEngine::new()), 8, true);
+}
+
+#[test]
+fn snapshots_under_load_on_redb() {
+    for (seed, encrypted) in [(17, false), (18, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = nerofs_metadata::redb_engine::open(dir.path()).unwrap();
+        snapshots_under_load(&Arc::new(engine), seed, encrypted);
+    }
 }

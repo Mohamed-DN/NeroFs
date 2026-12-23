@@ -60,6 +60,7 @@ pub use crate::schema_crypto::{
     seal_domain_symlink, seal_domain_xattr, seal_meta_value, snapshot_key, validate_nfdv_header,
     xattr_key, xattr_range, xattr_row_charge,
 };
+use crate::snapshot::RO_COMPAT_SNAPSHOTS;
 
 /// Key prefix of the schema stamp.
 pub const PREFIX_FORMAT: u8 = b'F';
@@ -105,7 +106,7 @@ pub const INCOMPAT_ERASE_DOMAINS: u64 = 1 << 5;
 pub const SCHEMA_FORMAT: FormatSupport = FormatSupport {
     min_version: 2,
     max_version: 2,
-    known_ro_compat: 0,
+    known_ro_compat: RO_COMPAT_SNAPSHOTS,
     known_incompat: INCOMPAT_ENCRYPTED_META
         | INCOMPAT_NAMES_ENCRYPTED
         | INCOMPAT_CASEFOLD_INDEX
@@ -1542,7 +1543,7 @@ mod tests {
         assert_eq!(sample_inode_bytes().len(), INODE_RECORD_LEN);
         assert_eq!(SCHEMA_FORMAT.min_version, 2);
         assert_eq!(SCHEMA_FORMAT.max_version, 2);
-        assert_eq!(SCHEMA_FORMAT.known_ro_compat, 0);
+        assert_eq!(SCHEMA_FORMAT.known_ro_compat, RO_COMPAT_SNAPSHOTS);
         assert_eq!(
             SCHEMA_FORMAT.known_incompat,
             INCOMPAT_ENCRYPTED_META
@@ -1901,7 +1902,7 @@ mod tests {
         });
         assert_eq!(kind(incompat.check(ds)), ErrorKind::UnsupportedFormat);
         let ro = with(FormatStamp {
-            ro_compat: 1,
+            ro_compat: 1 << 40,
             ..base.stamp
         });
         assert_eq!(ro.check(ds).unwrap(), Access::ReadOnly);
