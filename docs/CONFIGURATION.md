@@ -220,6 +220,7 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `backup-late` | No backup of it that passed its drill is recent enough (the age in `/etc/nerofs/backup.env` and 6 hours more), the backups were not checked for 48 hours, or the note about them cannot be read. In the first 6 hours after a start or a sleep of the machine only if the backup is older than a week |
 | `backup-incomplete` | The newest backup had to leave it out |
 | `backup-unknown` | A notice: the check of the backups was never set up ([how](OPERATIONS.md)), so the server knows of none |
+| `snapshots-stopped` | The snapshot schedule has not done its work for a day, or the dataset has 256 snapshots and none of them may go, which is told at once. Also when new ones are taken and only the removal of old ones is stuck. `sudo nerofs status` names the reason: full list, wrong date, no room, an unfinished erase, or the log. It ends when the schedule has done all it had to |
 
 The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
 file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist.
@@ -315,6 +316,7 @@ expire = true      # optional; false: take new ones, remove none
   numbers make room, but slowly: they need a restart, an hour after it the first two go, and only if removal is allowed.
 - A snapshot can be late: it waits for a collection, and up to about half an hour for an upload to the S3 store before it interrupts it. If the
   store hangs, or another dataset collects in the same store, it waits longer.
+- If it has not worked for a day, or there is no place for another snapshot, the alert `snapshots-stopped` says so ("Health and metrics" above).
 
 **Uploads.** They run in batches of about a minute and make way for a collection that is due. A damaged
 pack is not uploaded as it is, but its readable data is. While some data has no readable copy, every

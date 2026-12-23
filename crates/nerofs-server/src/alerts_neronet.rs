@@ -1336,6 +1336,7 @@ mod tests {
             AlertCode::BackupLate,
             AlertCode::BackupIncomplete,
             AlertCode::BackupUnknown,
+            AlertCode::SnapshotsStopped,
         ];
         let names: Vec<_> = (0..60).map(|n| format!("set-{n}")).collect();
         let mut setting = Setting {

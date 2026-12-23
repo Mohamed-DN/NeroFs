@@ -52,6 +52,7 @@ use crate::datasets::{AdminDataset, FailedDataset};
 use crate::logging::AUDIT_TARGET;
 use crate::metrics::cause_label;
 use crate::server::wait_for_shutdown;
+use crate::snapshots::{SnapshotSample, SnapshotTrouble};
 
 /// Connections at one time.
 const MAX_CONNECTIONS: usize = 16;
@@ -859,9 +860,17 @@ impl State {
         }
         datasets.extend(self.not_open.iter().cloned());
         let open = self.alerts.get();
+        let facts = open.map(OpenAlerts::facts);
+        let snapshots = |name: &str| {
+            let mut facts = facts.iter().flat_map(|f| f.iter());
+            facts
+                .find(|f| *f.dataset == *name)
+                .and_then(|f| f.snapshots.as_ref())
+        };
         for alert in open.map(OpenAlerts::get).iter().flat_map(|a| a.iter()) {
             if let Some(d) = datasets.iter_mut().find(|d| *d.name == *alert.dataset) {
-                d.alerts.push(told(alert.code, alert.since));
+                let snapshots = snapshots(&alert.dataset);
+                d.alerts.push(told(alert.code, alert.since, snapshots));
             }
         }
         // Asked directly as well: a missed one costs data, and the alert comes only with the next look.
@@ -873,7 +882,7 @@ impl State {
             {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH);
                 let now = now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-                d.alerts.push(told(code, now));
+                d.alerts.push(told(code, now, None));
             }
         }
         keep_from_restart(&mut datasets);
@@ -1326,14 +1335,49 @@ async fn read_bytes(caller: &Caller, body: Incoming) -> Answer<Body> {
     }
 }
 
-fn told(code: AlertCode, since: i64) -> nerofs_api::Alert {
-    let (message, next_step) = code.explain();
+/// `snapshots`: the schedule of the dataset, if it has one.
+fn told(code: AlertCode, since: i64, snapshots: Option<&SnapshotSample>) -> nerofs_api::Alert {
+    let (mut message, next_step) = code.explain();
+    let mut next_step = next_step.to_owned();
+    if let Some(s) = snapshots {
+        match code {
+            AlertCode::SnapshotsStopped => {
+                if let Some(trouble) = s.trouble {
+                    (message, next_step) = trouble.explain(s.dated.as_deref());
+                } else if s.quiet >= Duration::from_secs(3600) {
+                    message = "its snapshots by schedule wait for other work that does not end";
+                    "An upload to the S3 store or a collection of unused data goes on for very long, or hangs. Look at \
+                     the store and the disks (dmesg shows errors), and at the server's log: journalctl -u nerofs"
+                        .clone_into(&mut next_step);
+                }
+            }
+            AlertCode::DiskFull | AlertCode::DiskLow => {
+                use SnapshotTrouble::{FullWrongDate, WrongDate};
+                next_step.push_str(match s.trouble {
+                    _ if !s.expires => {
+                        " What you delete frees no room while a snapshot holds it, and removing snapshots is switched \
+                         off: docs/CONFIGURATION.md, Snapshots."
+                    }
+                    Some(WrongDate | FullWrongDate) => {
+                        " What you delete frees no room while a snapshot holds it, and none is removed because one is \
+                         dated in the future: docs/CONFIGURATION.md, Snapshots."
+                    }
+                    _ => {
+                        " What you delete frees its room only when the last snapshot that holds it is gone. Lower \
+                         numbers under [dataset.snapshots] and a restart make that sooner, but slowly: two go an hour, \
+                         from an hour after the restart on. The earlier versions in them are then lost for good."
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
     nerofs_api::Alert {
         code: code.as_str().to_owned(),
         severity: code.severity().as_str().to_owned(),
         since,
         message: message.to_owned(),
-        next_step: next_step.to_owned(),
+        next_step,
     }
 }
 
@@ -1464,7 +1508,60 @@ fn shown(limits: QuotaLimits) -> String {
 mod tests {
     use nerofs_api::{Alert, DatasetState, DatasetStatus};
 
-    use super::{FailureCause, keep_from_restart, problem};
+    use super::{AlertCode, FailureCause, SnapshotSample, keep_from_restart, problem, told};
+
+    #[test]
+    fn an_alert_says_what_is_in_the_way_of_the_snapshots() {
+        use crate::snapshots::SnapshotTrouble::*;
+
+        let sample = |trouble, expires| SnapshotSample {
+            trouble,
+            dated: Some("auto-2031-01-01-0400Z".into()),
+            expires,
+            ..SnapshotSample::default()
+        };
+        let stopped = |s: Option<&SnapshotSample>| told(AlertCode::SnapshotsStopped, 5, s);
+        let general = stopped(None);
+        assert_eq!(
+            (&*general.code, &*general.severity, general.since),
+            ("snapshots-stopped", "warning", 5)
+        );
+        assert_eq!(stopped(Some(&sample(None, true))), general);
+        let silent = SnapshotSample {
+            quiet: std::time::Duration::from_secs(9 * 3600),
+            ..sample(None, true)
+        };
+        assert!(stopped(Some(&silent)).next_step.contains("S3 store"));
+        let mut said = vec![general.message];
+        for (trouble, step) in [
+            (FullPaused, "expire = true"),
+            (FullWrongDate, "auto-2031-01-01-0400Z"),
+            (FullForNow, "journalctl"),
+            (Full, "lower numbers"),
+            (TooSoon, "timedatectl"),
+            (Erasing, "journalctl"),
+            (WrongDate, "auto-2031-01-01-0400Z"),
+            (NoRoom, "local_capacity_gib"),
+            (Failed, "journalctl"),
+        ] {
+            let alert = stopped(Some(&sample(Some(trouble), true)));
+            assert!(alert.next_step.contains(step), "{alert:?}");
+            // No command can delete one yet.
+            assert!(!alert.next_step.contains("nerofs snapshot"), "{alert:?}");
+            assert!(!said.contains(&alert.message), "{alert:?}");
+            said.push(alert.message);
+        }
+        for code in [AlertCode::DiskLow, AlertCode::DiskFull] {
+            let step = |s: Option<&SnapshotSample>| told(code, 0, s).next_step;
+            assert!(!step(None).contains("snapshot"));
+            assert!(step(Some(&sample(None, true))).contains("Lower numbers"));
+            assert!(step(Some(&sample(None, false))).contains("switched off"));
+            let wrong_date = step(Some(&sample(Some(WrongDate), true)));
+            assert!(wrong_date.contains("future") && !wrong_date.contains("Lower numbers"));
+        }
+        let other = told(AlertCode::BackupLate, 0, Some(&sample(None, true)));
+        assert!(!other.next_step.contains("[dataset.snapshots]"));
+    }
 
     #[test]
     fn nobody_is_sent_to_a_restart_before_saving_what_is_new() {

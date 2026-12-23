@@ -739,6 +739,7 @@ mod tests {
         let (text, id) = with(Some(SnapshotSample {
             last_success: Some(1234),
             counts: [1, 54, 0, 0, 2],
+            ..SnapshotSample::default()
         }));
         for line in [
             format!("nerofs_dataset_snapshots{{dataset=\"{id}\",origin=\"schedule\"}} 54"),

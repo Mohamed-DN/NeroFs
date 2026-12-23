@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use nerofs_core::config::{MAX_SCHEDULED_SNAPSHOTS, SnapshotsConfig};
 use nerofs_core::time::{Clock, MonoInstant};
-use nerofs_core::{Error, Result};
+use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_vfs::vfs::{
     Expired, Expiry, MAX_LIVE_SNAPSHOTS, ScheduleReport, SnapshotOrigin, SnapshotSchedule,
     SnapshotState, Taken,
@@ -38,6 +38,14 @@ pub struct SnapshotSample {
     pub last_success: Option<i64>,
     /// The usable snapshots, by who took them: a person, the schedule, an alarm, a backup, a restore.
     pub counts: [u64; 5],
+    /// How long ago that success was, or the start if there was none, by a clock that nobody sets.
+    pub quiet: Duration,
+    /// What the last run could not do; `None` if it was good, or none has ended yet.
+    pub trouble: Option<SnapshotTrouble>,
+    /// With a wrong date, the snapshot that has the latest one.
+    pub dated: Option<Arc<str>>,
+    /// Whether old ones are removed at all.
+    pub expires: bool,
 }
 
 /// The place where the thread leaves its results. Whoever reads them waits for no disk.
@@ -45,26 +53,42 @@ pub struct SnapshotSample {
 pub(crate) struct Shown {
     results: Arc<Mutex<Results>>,
     clock: Arc<dyn Clock>,
+    start: MonoInstant,
+    expires: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Results {
     /// By the clock that nobody sets: a wrong date must not look like a success in the future.
     success: Option<MonoInstant>,
     counts: [u64; 5],
+    trouble: Option<SnapshotTrouble>,
+    dated: Option<Arc<str>>,
 }
 
 impl Shown {
     pub(crate) fn get(&self) -> SnapshotSample {
-        let Results { success, counts } = *self.lock();
-        let last_success = success.map(|then| {
-            let ago = self.clock.monotonic().saturating_duration_since(then);
-            let ago = i64::try_from(ago.as_secs()).unwrap_or(i64::MAX);
+        let Results {
+            success,
+            counts,
+            trouble,
+            dated,
+        } = self.lock().clone();
+        let quiet = self
+            .clock
+            .monotonic()
+            .saturating_duration_since(success.unwrap_or(self.start));
+        let last_success = success.map(|_| {
+            let ago = i64::try_from(quiet.as_secs()).unwrap_or(i64::MAX);
             self.clock.now().secs().saturating_sub(ago)
         });
         SnapshotSample {
             last_success,
             counts,
+            quiet,
+            trouble,
+            dated,
+            expires: self.expires,
         }
     }
 
@@ -82,8 +106,8 @@ pub(crate) struct Snapshots {
     /// The first run says what is there.
     announced: bool,
     /// The obstacle in the log, until it is gone.
-    obstacle: Option<&'static str>,
-    /// When the next one is due at the earliest.
+    obstacle: Option<SnapshotTrouble>,
+    /// When the next one is due at the earliest, or somebody should look again.
     next: Option<MonoInstant>,
 }
 
@@ -99,43 +123,162 @@ pub(crate) enum Ran {
 /// If one is due and cannot be taken, it is not worth interrupting anything for it again
 /// before this time.
 const NOT_NOW: Duration = Duration::from_secs(3600);
+/// An upload of days makes way this often even if none is due, for example with daily ones only. Otherwise nobody
+/// could tell it from a schedule that has stopped.
+const LOOK_AGAIN: Duration = Duration::from_secs(6 * 3600);
+
+/// Why the last run did not do all that it had to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotTrouble {
+    /// There is no place for a new one, and removing old ones is paused.
+    FullPaused,
+    /// There is no place, and none is removed because one is dated in the future.
+    FullWrongDate,
+    /// There is no place, but old ones go soon.
+    FullForNow,
+    /// There is no place, and the schedule needs all of its own.
+    Full,
+    /// Two were taken in the last hour already.
+    TooSoon,
+    /// A directory is being erased.
+    Erasing,
+    /// None is removed because one is dated in the future.
+    WrongDate,
+    /// A disk had no room.
+    NoRoom,
+    /// Something else, which the log says.
+    Failed,
+}
+
+impl SnapshotTrouble {
+    /// Whether it does not pass by itself, so that nobody has to wait to know.
+    pub(crate) const fn stays(self) -> bool {
+        matches!(self, Self::FullPaused | Self::FullWrongDate | Self::Full)
+    }
+
+    /// For the log.
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::FullPaused => {
+                "the dataset has as many snapshots as it can have, and removing old ones is paused"
+            }
+            Self::FullWrongDate => {
+                "the dataset has as many snapshots as it can have, and none is removed because one is dated in the \
+                 future; is the clock of this machine right?"
+            }
+            Self::FullForNow => {
+                "the dataset has as many snapshots as it can have; old ones go from an hour after the start on, two an \
+                 hour"
+            }
+            Self::Full => {
+                "the dataset has as many snapshots as it can have, and the schedule needs all of its own"
+            }
+            Self::TooSoon => {
+                "one is due, but two were taken in the last hour already; is the clock of this machine right?"
+            }
+            Self::Erasing => {
+                "one is due, but a directory is being erased; it goes on when its keys are deleted"
+            }
+            Self::WrongDate => {
+                "none is removed, because one is dated in the future; is the clock of this machine right?"
+            }
+            Self::NoRoom => "a disk has no room for it",
+            Self::Failed => "it failed",
+        }
+    }
+
+    fn of(e: &Error) -> Self {
+        match e.kind() {
+            ErrorKind::NoSpace => Self::NoRoom,
+            _ => Self::Failed,
+        }
+    }
+
+    /// For the owner, in the place of what the alert says in general: what is wrong and what to do.
+    /// `dated` is the snapshot with the latest date.
+    pub(crate) fn explain(self, dated: Option<&str>) -> (&'static str, String) {
+        const LOG: &str = "Read why in the server's log: journalctl -u nerofs";
+        let clock = || {
+            let which = dated.map_or_else(String::new, |name| {
+                format!(" The latest date is that of {name} (UTC).")
+            });
+            format!(
+                "Check date and time of this machine (timedatectl).{which} If they are right, that snapshot was \
+                 taken while they were wrong, and removal goes on when its date has come: \
+                 docs/CONFIGURATION.md, Snapshots"
+            )
+        };
+        match self {
+            Self::FullPaused => (
+                "it has as many snapshots as it can have, so no new one is taken, and removing old ones is \
+                 switched off",
+                "Look at the dataset in the server's configuration. With expire = true under [dataset.snapshots] and \
+                 gc_interval_secs above 0 old ones go for good, two an hour, from an hour after the restart on. If \
+                 you switched this off after restoring a backup, first check that your files are all there"
+                    .to_owned(),
+            ),
+            Self::FullWrongDate => (
+                "it has as many snapshots as it can have, so no new one is taken, and no old one is removed \
+                 because one is dated in the future",
+                clock(),
+            ),
+            Self::Full => (
+                "it has as many snapshots as it can have, so no new one is taken",
+                "Set lower numbers under [dataset.snapshots] in the server's configuration and restart the server. \
+                 Old ones then go for good, two an hour, from an hour after the restart on"
+                    .to_owned(),
+            ),
+            Self::FullForNow => (
+                "it has as many snapshots as it can have, so no new one is taken until an old one is removed",
+                "Wait: old ones go from an hour after the start of the server on, two an hour. If nothing has \
+                 changed two hours after the start, read the server's log: journalctl -u nerofs"
+                    .to_owned(),
+            ),
+            Self::TooSoon => (
+                "snapshots are due far too often, as with a clock that jumps",
+                "Check date and time of this machine (timedatectl)".to_owned(),
+            ),
+            Self::Erasing => (
+                "no snapshot is taken, because a secure erase is not finished",
+                format!("It goes on by itself unless something is in its way. {LOG}"),
+            ),
+            Self::WrongDate => (
+                "new snapshots are taken, but no old one is removed, because one is dated in the future",
+                clock(),
+            ),
+            Self::NoRoom => (
+                "snapshots cannot be taken or removed, because there is no room",
+                "df shows whether a disk is full: that of journal_dir, metadata_dir or data_dir. Enlarge it, or \
+                 remove other things on it. Never delete anything inside these directories by hand. If none is, \
+                 look at local_capacity_gib in the server's configuration"
+                    .to_owned(),
+            ),
+            Self::Failed => ("snapshots cannot be taken or removed", LOG.to_owned()),
+        }
+    }
+}
 
 /// What a report means.
 #[derive(Debug)]
 enum Verdict {
     Good,
     /// Something is in the way that the next run may find gone.
-    Obstacle(&'static str),
+    Obstacle(SnapshotTrouble),
     Failed(Error),
 }
 
 /// `spare`: the schedule has snapshots that it does not need.
 fn judge(taken: Taken, expired: Expired, spare: bool) -> Verdict {
+    use SnapshotTrouble as Why;
     match (taken, expired) {
         (Taken::Failed(e), _) | (_, Expired::Failed(e)) => Verdict::Failed(e),
-        (Taken::ListFull, Expired::Paused) => Verdict::Obstacle(
-            "the dataset has as many snapshots as it can have, and removing old ones is paused",
-        ),
-        (Taken::ListFull, Expired::WrongClock) => Verdict::Obstacle(
-            "the dataset has as many snapshots as it can have, and none is removed because one is dated in the \
-             future; is the clock of this machine right?",
-        ),
-        (Taken::ListFull, _) if spare => Verdict::Obstacle(
-            "the dataset has as many snapshots as it can have; old ones go from an hour after the start on, two an \
-             hour",
-        ),
-        (Taken::ListFull, _) => Verdict::Obstacle(
-            "the dataset has as many snapshots as it can have, and the schedule needs all of its own",
-        ),
-        (Taken::TooSoon, _) => Verdict::Obstacle(
-            "one is due, but two were taken in the last hour already; is the clock of this machine right?",
-        ),
-        (Taken::Erasing, _) => Verdict::Obstacle(
-            "one is due, but a directory is being erased; it goes on when its keys are deleted",
-        ),
-        (_, Expired::WrongClock) => Verdict::Obstacle(
-            "none is removed, because one is dated in the future; is the clock of this machine right?",
-        ),
+        (Taken::ListFull, Expired::Paused) if spare => Verdict::Obstacle(Why::FullPaused),
+        (Taken::ListFull, Expired::WrongClock) => Verdict::Obstacle(Why::FullWrongDate),
+        (Taken::ListFull, _) if spare => Verdict::Obstacle(Why::FullForNow),
+        (Taken::ListFull, _) => Verdict::Obstacle(Why::Full),
+        (Taken::TooSoon, _) => Verdict::Obstacle(Why::TooSoon),
+        (Taken::Erasing, _) => Verdict::Obstacle(Why::Erasing),
+        (_, Expired::WrongClock) => Verdict::Obstacle(Why::WrongDate),
         (Taken::New(_) | Taken::NotDue | Taken::Unchanged, Expired::Done | Expired::Paused) => {
             Verdict::Good
         }
@@ -146,6 +289,7 @@ impl Snapshots {
     /// Removal is paused while the collection of unused data is off: that is how a restored backup is
     /// opened for the first time.
     pub(crate) fn new(config: &SnapshotsConfig, collects: bool, clock: Arc<dyn Clock>) -> Self {
+        let expires = config.expire && collects;
         Self {
             schedule: SnapshotSchedule {
                 hourly: config.hourly,
@@ -153,14 +297,16 @@ impl Snapshots {
                 weekly: config.weekly,
                 monthly: config.monthly,
             },
-            expiry: if config.expire && collects {
+            expiry: if expires {
                 Expiry::Allowed
             } else {
                 Expiry::Paused
             },
             shown: Shown {
                 results: Arc::default(),
+                start: clock.monotonic(),
                 clock,
+                expires,
             },
             announced: false,
             obstacle: None,
@@ -172,7 +318,7 @@ impl Snapshots {
         self.shown.clone()
     }
 
-    /// Whether a snapshot has been due for `patience`, so that an upload should make way.
+    /// Whether a snapshot, or a look whether one is due, has waited for `patience`, so that an upload should make way.
     pub(crate) fn overdue(&self, patience: Duration) -> bool {
         self.next
             .and_then(|next| next.checked_add(patience))
@@ -185,7 +331,13 @@ impl Snapshots {
         // again soon, and an obstacle that is still there is logged again.
         self.next = self.shown.clock.monotonic().checked_add(NOT_NOW);
         let before = self.obstacle.take();
-        self.run_once(dataset, vfs, before)
+        let result = self.run_once(dataset, vfs, before);
+        if let Err(e) = &result {
+            let mut shown = self.shown.lock();
+            shown.trouble = Some(SnapshotTrouble::of(e));
+            shown.dated = None;
+        }
+        result
     }
 
     /// How long until the next one is due, seen after this run.
@@ -207,7 +359,7 @@ impl Snapshots {
         &mut self,
         dataset: &str,
         vfs: &ObjectVfs,
-        before: Option<&'static str>,
+        before: Option<SnapshotTrouble>,
     ) -> Result<Ran> {
         if !self.announced {
             self.announce(dataset, vfs)?;
@@ -228,11 +380,20 @@ impl Snapshots {
         let spare =
             matches!(taken, Taken::ListFull) && !vfs.expired_snapshots(&self.schedule)?.is_empty();
         let wait = self.wait(matches!(taken, Taken::Unchanged), vfs)?;
-        self.next = self.shown.clock.monotonic().checked_add(wait);
+        self.next = self
+            .shown
+            .clock
+            .monotonic()
+            .checked_add(wait.min(LOOK_AGAIN));
         let wrong_date = matches!(expired, Expired::WrongClock);
         match judge(taken, expired, spare) {
             Verdict::Good => {
-                self.shown.lock().success = Some(self.shown.clock.monotonic());
+                let now = self.shown.clock.monotonic();
+                let mut shown = self.shown.lock();
+                shown.success = Some(now);
+                shown.trouble = None;
+                shown.dated = None;
+                drop(shown);
                 if before.is_some() {
                     tracing::info!(
                         dataset,
@@ -242,16 +403,20 @@ impl Snapshots {
                 Ok(Ran::Good)
             }
             Verdict::Obstacle(why) => {
+                let latest = if wrong_date { latest_date(vfs)? } else { None };
                 if before != Some(why) {
-                    let newest = if wrong_date { latest_date(vfs)? } else { None };
                     tracing::warn!(
                         dataset,
-                        reason = why,
-                        dated_in_the_future = newest,
+                        reason = why.reason(),
+                        dated_in_the_future = latest,
                         "the snapshot schedule cannot do its work"
                     );
                 }
                 self.obstacle = Some(why);
+                let mut shown = self.shown.lock();
+                shown.trouble = Some(why);
+                shown.dated = latest.map(Into::into);
+                drop(shown);
                 Ok(Ran::Obstacle)
             }
             Verdict::Failed(e) => Err(e),
@@ -371,13 +536,48 @@ mod tests {
             assert!(matches!(judge(taken, expired, false), Verdict::Failed(_)));
         }
         let why = |e, spare| match judge(Taken::ListFull, e, spare) {
-            Verdict::Obstacle(why) => why,
+            Verdict::Obstacle(why) => why.reason(),
             _ => "",
         };
         assert!(why(Expired::Paused, true).contains("paused"));
         assert!(why(Expired::WrongClock, true).contains("future"));
         assert!(why(Expired::Done, true).contains("two an hour"));
         assert!(why(Expired::Done, false).contains("needs all"));
+        assert!(why(Expired::Paused, false).contains("needs all"));
+        assert_eq!(SnapshotTrouble::of(&failed()), SnapshotTrouble::NoRoom);
+        let corrupt = Error::new(ErrorKind::Corrupt, "damaged");
+        assert_eq!(SnapshotTrouble::of(&corrupt), SnapshotTrouble::Failed);
+    }
+
+    /// Otherwise an upload of days looks like a schedule that hangs.
+    #[test]
+    fn a_daily_schedule_is_looked_at_more_than_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        // Right after midnight, so that the next one is due in nearly a day.
+        let clock = Arc::new(ManualClock::new(20_000 * 86_400 * 1_000_000_000));
+        let vfs = dataset(dir.path(), &clock);
+        vfs.mkdir(&Principal::root(), InodeId::ROOT, b"f", 0o755)
+            .unwrap();
+        let daily = SnapshotsConfig {
+            hourly: 0,
+            daily: 2,
+            ..config(true)
+        };
+        let mut snapshots = Snapshots::new(&daily, true, Arc::clone(&clock) as Arc<dyn Clock>);
+        for _ in 0..3 {
+            assert_eq!(snapshots.run("d", &vfs).unwrap(), Ran::Good);
+            clock.advance(LOOK_AGAIN - HOUR);
+            assert!(!snapshots.overdue(Duration::ZERO));
+            clock.advance(HOUR);
+            assert!(snapshots.overdue(Duration::ZERO));
+        }
+        assert_eq!(snapshots.shown().get().counts, [0, 1, 0, 0, 0]);
+        // An error is a trouble too. The configuration allows no such number.
+        snapshots.schedule.daily = u16::MAX;
+        assert!(snapshots.run("d", &vfs).is_err());
+        let trouble = snapshots.shown().get().trouble;
+        assert_eq!(trouble, Some(SnapshotTrouble::Failed));
+        vfs.close().unwrap();
     }
 
     #[test]
@@ -435,7 +635,11 @@ mod tests {
         let mut snapshots =
             Snapshots::new(&config(true), true, Arc::clone(&clock) as Arc<dyn Clock>);
         let shown = snapshots.shown();
-        assert_eq!(shown.get(), SnapshotSample::default());
+        let nothing = SnapshotSample {
+            expires: true,
+            ..SnapshotSample::default()
+        };
+        assert_eq!(shown.get(), nothing);
         let change = |n: u32| {
             let name = format!("f{n}");
             let root = Principal::root();
@@ -472,7 +676,11 @@ mod tests {
             clock.advance(HOUR);
             assert_eq!(snapshots.run("d", &vfs).unwrap(), Ran::Obstacle);
         }
-        assert!(snapshots.obstacle.unwrap().contains("future"));
+        assert_eq!(snapshots.obstacle, Some(SnapshotTrouble::WrongDate));
+        let sample = shown.get();
+        assert_eq!(sample.trouble, Some(SnapshotTrouble::WrongDate));
+        assert_eq!(sample.quiet, 3 * HOUR);
+        assert_eq!(sample.dated, latest_date(&vfs).unwrap().map(Into::into));
         assert_eq!(shown.get().last_success, Some(now), "not in the future");
         let wrong = latest_date(&vfs).unwrap().unwrap();
         let all = vfs.list_snapshots().unwrap();
@@ -484,7 +692,10 @@ mod tests {
         clock.advance(HOUR);
         assert_eq!(snapshots.run("d", &vfs).unwrap(), Ran::Good);
         assert_eq!(snapshots.obstacle, None);
-        assert_eq!(shown.get().counts[0], 1);
+        let sample = shown.get();
+        assert_eq!(sample.counts[0], 1);
+        assert_eq!((sample.trouble, sample.dated), (None, None));
+        assert_eq!(sample.quiet, Duration::ZERO);
         vfs.close().unwrap();
     }
 }
