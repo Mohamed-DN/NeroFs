@@ -36,7 +36,7 @@ mod server;
 mod storage;
 mod verify_copy;
 
-pub use admin::AdminChannel;
+pub use admin::{AdminChannel, shares};
 pub use alerts::{Alert, AlertCode, AlertFiles, Alerts, OpenAlerts, Severity};
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,

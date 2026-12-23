@@ -459,6 +459,32 @@ curl -fsS http://127.0.0.1:9464/readyz || die "not ready after the repair"
 same_tree first
 ok "one dataset is restored while the other stays in service"
 
+step "web console"
+sed -i 's,^socket = "/run/nerofs/admin.sock"$,&\nview_socket = "/run/nerofs-view/view.sock",' /etc/nerofs/nerofs.toml
+systemctl reset-failed nerofs
+systemctl restart nerofs
+wait_ready
+[[ "$(stat -c '%U:%G %a' /run/nerofs-view/view.sock)" == "nerofs:nerofs-view 660" ]] || die "wrong rights on the view socket: $(stat -c '%U:%G %a' /run/nerofs-view/view.sock)"
+sed -e 's,^listen = .*,listen = "127.0.0.1:9443",' -e 's/^hosts = .*/hosts = ["localhost"]/' \
+    -e 's,^networks = .*,networks = ["127.0.0.0/8"],' /usr/share/doc/nerofs/console.example.toml > /etc/nerofs/console.toml
+systemctl enable --now nerofs-console
+page() { curl -ksS --retry 20 --retry-connrefused --retry-delay 1 "$@"; }
+grep -q 'nerofs-console invite --role owner' <<< "$(page https://localhost:9443/sign-in)" || die "the page does not say how to let the first owner in"
+[[ "$(page -o /dev/null -w '%{http_code}' https://localhost:9443/)" == 303 ]] || die "the first page is open without a sign-in"
+[[ "$(page -o /dev/null -w '%{http_code}' -H 'Host: evil.example' https://localhost:9443/sign-in)" == 421 ]] || die "a foreign name is answered"
+invitation="$(runuser -u nerofs-console -- nerofs-console invite --role owner --name Ada | head -n 1)"
+joining="$(page -H 'Sec-Fetch-Site: same-origin' --data-urlencode "invitation=$invitation" https://localhost:9443/welcome)"
+grep -q 'action="/join"' <<< "$joining" || die "the invitation is not accepted"
+shown="$(page --unix-socket /run/nerofs-view/view.sock http://localhost/v1/overview)"
+grep -q '"name":"share"' <<< "$shown" || die "the view does not show the share: $shown"
+for path in /var/lib/nerofs /run/nerofs/admin.sock; do
+    ! runuser -u nerofs-console -- test -r "$path" || die "the user of the console can read $path"
+done
+runuser -u nerofs-console -- test -w /run/nerofs-view/view.sock || die "the user of the console cannot use the view"
+! client curl -sS --unix-socket /run/nerofs-view/view.sock http://localhost/v1/overview 2>/dev/null || die "anybody can use the view"
+same_tree first
+ok "the web console runs as its own user, reaches only what the server shows, and lets nobody in without an invitation"
+
 step "upgrade"
 old_pid="$(systemctl show --property=MainPID --value nerofs)"
 apt-get install -y "$newer"
@@ -475,6 +501,7 @@ apt-get remove -y nerofs
 ! systemctl is-active --quiet nerofs-backup.timer || die "remove left the backup timer running"
 [[ ! -e /var/lib/nerofs-backup ]] || die "remove left the note about the backups"
 ! systemctl is-active --quiet nerofs || die "still running after removal"
+! systemctl is-active --quiet nerofs-console || die "remove left the web console running"
 [[ -s /var/lib/nerofs/metadata/main/metadata.redb ]] || die "removal deleted the dataset"
 apt-get install -y "$newer"
 systemctl enable --now nerofs
@@ -483,6 +510,7 @@ same_tree first
 ok "removal keeps the data, and a reinstalled package serves it again"
 apt-get purge -y nerofs
 [[ ! -e /etc/nerofs/nerofs.toml ]] || die "purge left the configuration"
+[[ ! -e /var/lib/nerofs-console && ! -e /etc/nerofs/console.toml ]] || die "purge left the accounts of the web console"
 [[ -s /var/lib/nerofs/metadata/main/metadata.redb ]] || die "purge deleted the dataset"
 ok "purge removes the configuration and keeps the data"
 

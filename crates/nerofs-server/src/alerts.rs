@@ -815,8 +815,30 @@ pub struct OpenAlerts(Arc<Mutex<Look>>);
 #[derive(Clone, Default)]
 struct Look {
     alerts: Arc<[Alert]>,
+    facts: Arc<[Facts]>,
     /// By the wall clock; 0 before the first look.
     at: i64,
+}
+
+/// What a look learned about a dataset besides its alerts, for whoever shows it.
+#[derive(Debug, Clone)]
+pub(crate) struct Facts {
+    /// The configured name.
+    pub(crate) dataset: Arc<str>,
+    /// Size and free bytes where the journal, the metadata and the files are; `None` if the disk has
+    /// not said. Empty for a dataset that is closed.
+    pub(crate) rooms: Vec<Option<(u64, u64)>>,
+    /// Its backup; `None` if nothing is known about backups.
+    pub(crate) backup: Option<BackupFacts>,
+}
+
+/// What the note of the backup tool says about a dataset, in seconds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BackupFacts {
+    pub(crate) checked: u64,
+    pub(crate) max_age: u64,
+    /// `None` if no backup of it was ever proven.
+    pub(crate) proven: Option<u64>,
 }
 
 impl fmt::Debug for OpenAlerts {
@@ -846,9 +868,23 @@ impl OpenAlerts {
             .clone()
     }
 
+    /// What the last look learned besides. Waits for no disk.
+    pub(crate) fn facts(&self) -> Arc<[Facts]> {
+        self.look().facts
+    }
+
+    #[cfg(test)]
     pub(crate) fn set(&self, alerts: Vec<Alert>, at: i64) {
-        let alerts = alerts.into();
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Look { alerts, at };
+        self.publish(alerts, Vec::new(), at);
+    }
+
+    fn publish(&self, alerts: Vec<Alert>, facts: Vec<Facts>, at: i64) {
+        let look = Look {
+            alerts: alerts.into(),
+            facts: facts.into(),
+            at,
+        };
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = look;
     }
 }
 
@@ -979,7 +1015,7 @@ impl Watcher {
                 self.unsaved = true;
             }
         }
-        self.publish(wall);
+        self.publish(now, wall);
         self.save(now);
     }
 
@@ -990,7 +1026,7 @@ impl Watcher {
         self.backups = backups;
     }
 
-    fn publish(&self, wall: i64) {
+    fn publish(&self, now: Duration, wall: i64) {
         let ids: HashMap<_, _> = self.datasets.iter().map(|d| (&d.name, d.id)).collect();
         let full = |dataset: &Arc<str>| {
             let key = (Arc::clone(dataset), AlertCode::DiskFull);
@@ -1009,7 +1045,30 @@ impl Watcher {
                 since: entry.since,
             })
             .collect();
-        self.open.set(alerts, wall);
+        let facts = self.datasets.iter().map(|d| Facts {
+            dataset: Arc::clone(&d.name),
+            rooms: d
+                .dirs
+                .iter()
+                .map(|dir| match dir.answer(now) {
+                    SpaceAnswer::Known(s) => Some((s.total, s.free)),
+                    SpaceAnswer::Waiting(_) | SpaceAnswer::Unknown => None,
+                })
+                .collect(),
+            backup: match &self.backups {
+                Backups::Note(note) => Some(BackupFacts {
+                    checked: note.checked,
+                    max_age: note.max_age,
+                    proven: note
+                        .datasets
+                        .get(&*d.name)
+                        .map(|b| b.proven)
+                        .filter(|t| *t > 0),
+                }),
+                _ => None,
+            },
+        });
+        self.open.publish(alerts, facts.collect(), wall);
     }
 
     fn save(&mut self, now: Duration) {
@@ -1526,7 +1585,7 @@ mod tests {
         let name: Arc<str> = "d".into();
         for code in [AlertCode::DiskLow, AlertCode::DiskFull] {
             w.list.apply(&name, code, Sign::On, S(0), 5);
-            w.publish(9);
+            w.publish(S(0), 9);
             assert_eq!(codes(&open), [code]);
         }
     }

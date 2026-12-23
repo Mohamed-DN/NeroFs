@@ -14,5 +14,5 @@ if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
         systemctl --no-reload disable --now nerosmb.service nerosmb-deleted.timer || true
         systemctl stop nerosmb-files.service var-lib-nerosmb-share.mount || true
     fi
-    systemctl --no-reload disable --now nerofs.service
+    systemctl --no-reload disable --now nerofs-console.service nerofs.service
 fi

@@ -21,6 +21,7 @@ declare -A allowed=(
     [nerofs-advisor]="nerofs-core"
     [nerofs-nfs]="nerofs-core nerofs-vfs nerofs-security"
     [nerofs-api]="nerofs-core nerofs-vfs nerofs-security nerofs-metadata"
+    [nerofs-console]="nerofs-api"
     [nerofs-server]="nerofs-core nerofs-journal nerofs-metadata nerofs-storage nerofs-vfs nerofs-security nerofs-nfs nerofs-api"
 )
 

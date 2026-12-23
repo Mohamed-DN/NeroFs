@@ -376,6 +376,53 @@ socket = "/run/nerofs/admin.sock"
 
 Snapshots, secure erase and checking the stored data have no command yet, because the server cannot offer them yet.
 
+### 5.8 The web console
+
+A page for the browser of a computer or a phone: what needs you, who uses how much, what is shared with whom, and night by night whether
+a proven backup was made. This version **only shows**; it changes nothing in the storage. It is off until you switch it on, answers only
+private networks, and runs as a user that cannot reach your files or keys.
+
+1. In `/etc/nerofs/nerofs.toml`, under `[admin]`, open the door that only shows, then restart the server at a quiet time:
+
+   ```toml
+   view_socket = "/run/nerofs-view/view.sock"
+   ```
+
+2. Copy the example and set the address of the server, the names people type, and your network:
+
+   ```sh
+   sudo cp /usr/share/doc/nerofs/console.example.toml /etc/nerofs/console.toml
+   sudoedit /etc/nerofs/console.toml
+   sudo systemctl enable --now nerofs-console
+   ```
+
+3. Let yourself in. The command prints a code that works once, for 24 hours:
+
+   ```sh
+   sudo -u nerofs-console nerofs-console invite --role owner --name NAME
+   ```
+
+4. Open `https://<server>:9443/welcome`. The page made its own certificate, so the browser warns once. Compare the fingerprint that the browser
+   shows with the one of the server before you go on:
+
+   ```sh
+   sudo -u nerofs-console nerofs-console fingerprint
+   ```
+
+5. Type the code, scan the QR code with an app for one-time codes, and choose a password.
+
+Changed `hosts` later? Restart the console: it makes a certificate for the new names, and browsers ask once more.
+
+Invite others from the page, under *People*. An **owner** sees everything and decides who comes in. A **viewer** sees everything. Somebody with
+**own space only** sees how much they use, and the time of the last backup. These roles are about the page; who opens which file is decided by the shares and their permissions.
+
+- **You lost the password or the phone:** run step 3 again with the same name. The old password, code and sessions end when the new code is used.
+- **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
+- **Never forward this port from the internet.** From outside, use NeroNet or another VPN.
+- *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
+- *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
+- Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *People*.
+
 ## 6. Backup
 
 A dataset is its journal, metadata and data **together**. File names, folders and permissions exist
@@ -561,7 +608,7 @@ To go back: stop the service, remove settings the old version does not know from
 
 ```sh
 sudo apt remove nerofs      # stops the service; keeps configuration and data
-sudo apt purge nerofs       # also removes /etc/nerofs/nerofs.toml; still keeps the data
+sudo apt purge nerofs       # also removes /etc/nerofs/nerofs.toml and the web console's accounts; still keeps the data
 ```
 
 Neither deletes a dataset. When you are sure, delete `/var/lib/nerofs` yourself.

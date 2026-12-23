@@ -23,7 +23,7 @@ use nerofs_core::config::{
 use nerofs_server::{
     AdminChannel, AlertFiles, Alerts, DRAIN_TIMEOUT, HandlerRegistry, MetricsHandler, NfsStack,
     OpenDataset, Server, ServerOptions, StorageServices, check_datasets, generate_kek_file,
-    harden_process, log_filter, semantic_profile, verify_copies,
+    harden_process, log_filter, semantic_profile, shares, verify_copies,
 };
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use nerofs_vfs::data_native::MAX_DIRTY_FILES;
@@ -212,7 +212,14 @@ async fn serve_async(config: Config) -> Result<(), String> {
         let admin = config
             .admin
             .as_ref()
-            .map(|a| AdminChannel::start(&a.socket, stack.admin_datasets(), stack.failed()))
+            .map(|a| {
+                let datasets = stack.admin_datasets();
+                let mut channel = AdminChannel::start(&a.socket, datasets, stack.failed())?;
+                if let Some(view) = &a.view_socket {
+                    channel.open_view(view, shares(&config))?;
+                }
+                Ok::<_, nerofs_core::Error>(channel)
+            })
             .transpose()?;
         Ok((server, admin))
     };

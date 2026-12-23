@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! The socket file of the admin channel (ADR-0020): made in a directory that no other user can
-//! change, with mode 0600, and only by one server at a time.
+//! The socket files of the admin channel (ADR-0020) and of the view (ADR-0022): made in a directory that
+//! no other user can change, and only by one server at a time.
 
 use std::fs::File;
 use std::io;
@@ -45,6 +45,20 @@ impl AdminSocket {
     /// `InvalidConfig` if the directory belongs to another user or others may write to it, if
     /// another server uses the path, or if a file is there that is not a socket; `Io` for the rest.
     pub(crate) fn bind(path: &Path) -> Result<(Self, UnixListener)> {
+        Self::bind_with(path, 0o600)
+    }
+
+    /// As [`Self::bind`], and the group of the file may connect too. In a directory with the set-group-id
+    /// bit that is the group of the directory.
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    pub(crate) fn bind_for_group(path: &Path) -> Result<(Self, UnixListener)> {
+        Self::bind_with(path, 0o660)
+    }
+
+    fn bind_with(path: &Path, mode: u32) -> Result<(Self, UnixListener)> {
         let dir = path
             .parent()
             .ok_or_else(|| refused(format!("{} has no directory", path.display())))?;
@@ -65,8 +79,8 @@ impl AdminSocket {
             Err(e) => return Err(failed("cannot inspect", path, e)),
         }
         let listener = UnixListener::bind(path).map_err(|e| failed("cannot create", path, e))?;
-        // The umask of the server gives this already. Each caller is checked as well.
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        // The umask of the server keeps everybody else out until here.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
             .map_err(|e| failed("cannot protect", path, e))?;
         listener
             .set_nonblocking(true)

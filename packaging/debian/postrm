@@ -13,6 +13,10 @@ if [ "$1" = remove ] || [ "$1" = purge ]; then
     rmdir /var/lib/nerofs-backup 2>/dev/null || true
 fi
 if [ "$1" = purge ]; then
+    # Who may open the web console, with their secrets. It is no user data, and nobody could use it any more.
+    rm -rf /var/lib/nerofs-console
+    rm -f /etc/nerofs/console.toml
+    rmdir /etc/nerofs 2>/dev/null || true
     # User data is never deleted by the package, and the user that owns it stays.
     echo "nerofs: datasets (by default in /var/lib/nerofs) and the user 'nerofs' were kept."
 fi

@@ -514,6 +514,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   day, week, month) if the dataset changed, and keeps the last one of each of the last N hours, days, weeks and
   months. Clock errors do not use up the history, and
   it never removes a snapshot that a person, a backup or a restore took. The server setting follows with object mode.
+- 2026-12-23 — Snapshots by schedule (`nerofs-vfs`, library only), safer removal: at most two are taken and two removed in an
+  hour, by a clock that nobody sets, and none is removed in the first hour after an open, while a snapshot is dated in the
+  future, or before the new one exists. An unchanged dataset no longer gets a new snapshot at each restart. Removal can be
+  paused (`Expiry::Paused`), `Vfs::expired_snapshots` tells what would go, and the report names the cause when nothing was done.
 - 2026-12-23 — Files that the metadata does not know (`nerofs-vfs`, `nerofs-server`): the start now also looks for them among
   the ids that were reserved before the last checkpoint, and refuses the dataset instead of opening it without them.
   When they are found only later, so that nothing new can be created, `/readyz` answers 503 with `cannot create new
@@ -588,3 +592,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-23 — Alerts about backups (`nerofs-server`, `nerofs-backup`): `nerofs status` says when a dataset has no recent backup
   that passed its drill, when the newest backup had to leave it out, and when nobody checks the backups at all. The units of the
   package tell the server by themselves (`nerofs-backup status --note`).
+- 2026-12-23 — Web console (`nerofs-console`, ADR-0022): a page for the browser that shows what needs the owner, who uses how much, what is
+  shared with whom, and night by night whether a proven backup was made. Several people with roles, invited with a code; password and
+  one-time code. It changes nothing in the storage, is off by default and accepts private networks only.
+- 2026-12-23 — `[admin] view_socket` (`nerofs-server`): a second local socket that only shows. `GET /v1/overview` gives the status,
+  the room on the three disks, the state of the backups and the shares.
