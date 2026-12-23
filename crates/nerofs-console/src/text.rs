@@ -5,8 +5,8 @@
 //! Words, dates and sizes in the languages of the page. Both texts stand side by side in the code, so
 //! that one is never changed without the other.
 
-use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
 
 use crate::model::Time;
 
@@ -48,17 +48,70 @@ const MONTHS_EN: [&str; 12] = [
     "December",
 ];
 
-/// A language and the time zone of the server.
+/// The colours of a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Theme {
+    /// As the device is set.
+    Device,
+    /// Always dark.
+    Dark,
+    /// Always light.
+    Light,
+}
+
+impl Theme {
+    /// Its name in a form, in the cookie and in the page.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    /// The theme with this name; the one of the device for any other text.
+    #[must_use]
+    pub fn named(name: &str) -> Self {
+        [Self::Dark, Self::Light]
+            .into_iter()
+            .find(|t| t.name() == name)
+            .unwrap_or(Self::Device)
+    }
+}
+
+/// How a page speaks and looks: its language, the time zone of the server and the colours.
 #[derive(Debug, Clone)]
 pub struct Words {
     /// The language.
     pub lang: Lang,
     /// Where the clock on the page is.
     pub zone: TimeZone,
+    /// The colours.
+    pub theme: Theme,
 }
 
 const fn rounded(n: u128, by: u128) -> u128 {
     (n + by / 2) / by
+}
+
+/// When each of the last `n` days began in `zone`, the oldest first, today included.
+#[must_use]
+pub fn days_back(now: Time, zone: &TimeZone, n: usize) -> Vec<Time> {
+    let today = Timestamp::from_second(now)
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+        .to_zoned_datetime(zone.clone())
+        .date();
+    let begins = |back: usize| {
+        let day = today.checked_sub(i64::try_from(back).ok()?.days()).ok()?;
+        Some(
+            day.to_zoned_datetime(zone.clone())
+                .ok()?
+                .timestamp()
+                .as_second(),
+        )
+    };
+    (0..n).rev().filter_map(begins).collect()
 }
 
 impl Words {
@@ -80,7 +133,7 @@ impl Words {
         }
     }
 
-    /// A size as people say it, in powers of ten like the label of a disk.
+    /// A size as people say it, in powers of ten like the label of a disk. The number and its unit stay on one line.
     #[must_use]
     pub fn size(&self, bytes: u64) -> String {
         const UNITS: [&str; 6] = ["byte", "kB", "MB", "GB", "TB", "PB"];
@@ -95,9 +148,14 @@ impl Words {
         tenths = rounded(tenths, scale);
         let name = UNITS.get(unit).copied().unwrap_or_default();
         if tenths >= 1000 || tenths.is_multiple_of(10) {
-            return format!("{} {name}", rounded(tenths, 10));
+            return format!("{}\u{a0}{name}", rounded(tenths, 10));
         }
-        format!("{}{}{} {name}", tenths / 10, self.t(",", "."), tenths % 10)
+        format!(
+            "{}{}{}\u{a0}{name}",
+            tenths / 10,
+            self.t(",", "."),
+            tenths % 10
+        )
     }
 
     /// A count with its thousands apart.
@@ -142,6 +200,12 @@ impl Words {
         } else {
             format!("{day} {}", d.year())
         }
+    }
+
+    /// When each of the last `n` days began, the oldest first, today included.
+    #[must_use]
+    pub fn days_back(&self, now: Time, n: usize) -> Vec<Time> {
+        days_back(now, &self.zone, n)
     }
 
     /// `17:42`.

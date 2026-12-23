@@ -9,10 +9,10 @@ use maud::{Html, html};
 use qrcodegen::{QrCode, QrCodeEcc};
 
 use crate::model::{Account, Role, Time};
-use crate::pages::{Me, OFFERED, Page, document, role, shell};
+use crate::pages::{MARK, Me, OFFERED, Page, document, role, shell};
 use crate::secret::{AppSecret, MIN_PASSWORD};
 use crate::store::Invitation;
-use crate::text::Words;
+use crate::text::{Theme, Words};
 
 /// What went wrong with the last form, in words for whoever filled it in.
 pub type Trouble<'a> = Option<&'a str>;
@@ -26,7 +26,7 @@ fn door(w: &Words, server: &str, title: &str, body: Html) -> Html {
         w,
         title,
         "out",
-        html! { main.door { p.name { (server) } (body) } },
+        html! { main #main.door { p.word { (MARK) "NeroFS" } p.name { (server) } (body) } },
     )
 }
 
@@ -42,7 +42,7 @@ pub fn sign_in(w: &Words, server: &str, new: bool, t: Trouble<'_>) -> Html {
             label { (w.t("Nome", "Name")) input name="name" autocomplete="username" autocapitalize="none" maxlength="64" required; }
             label { "Password" input name="password" type="password" autocomplete="current-password" required; }
             label { (w.t("Codice dell'app", "Code from the app")) input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required; }
-            button type="submit" { (title) }
+            button.go type="submit" { (title) }
         }
         p { a href="/welcome" { (w.t("Ho un invito", "I have an invitation")) } }
     };
@@ -61,7 +61,7 @@ pub fn welcome(w: &Words, server: &str, t: Trouble<'_>) -> Html {
             h1 { (title) }
             (trouble(t))
             label { (w.t("Codice dell'invito", "Code of the invitation")) input name="invitation" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="40" required; }
-            button type="submit" { (w.t("Avanti", "Next")) }
+            button.go type="submit" { (w.t("Avanti", "Next")) }
         }
     };
     door(w, server, title, body)
@@ -108,7 +108,7 @@ pub fn join(
             details { summary { (w.t("Non riesci a inquadrarlo?", "Cannot scan it?")) } p { (w.t("Scrivi nell'app questa chiave:", "Type this key into the app:")) " " code { (app.text()) } } }
             label { (w.t("Le sei cifre che l'app mostra", "The six digits that the app shows")) input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required; }
             label { (w.t("Una password nuova, almeno 12 caratteri", "A new password, at least 12 characters")) input name="password" type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" required; }
-            button type="submit" { (w.t("Entra", "Sign in")) }
+            button.go type="submit" { (w.t("Entra", "Sign in")) }
         }
     };
     door(w, server, &title, body)
@@ -253,6 +253,14 @@ pub fn person(
 pub fn account(w: &Words, me: &Me, server: &str) -> Html {
     let body = html! {
         p { (role(w, me.role)) ": " (what(w, me.role)) }
+        form method="post" action="/me/colours" {
+            fieldset { legend { (w.t("Colori", "Colours")) }
+                @for (t, name) in [(Theme::Device, w.t("Come il dispositivo", "Like the device")), (Theme::Dark, w.t("Nero", "Black")), (Theme::Light, w.t("Bianco", "White"))] {
+                    label.choice { input type="radio" name="theme" value=(t.name()) checked[t == w.theme] required; span { (name) } }
+                }
+            }
+            button type="submit" { (w.t("Usa questi", "Use these")) }
+        }
         form method="post" action="/sign-out" { button type="submit" { (w.t("Esci", "Sign out")) } }
         form method="post" action="/me/sessions" {
             p { (w.t("Hai perso un telefono o un computer?", "Lost a phone or a computer?")) }
@@ -278,6 +286,6 @@ pub fn message(w: &Words, title: &str, text: &str, back: Option<(&str, &str)>) -
         w,
         title,
         "out",
-        html! { main.door { h1 { (title) } p { (text) } @if let Some((href, name)) = back { p { a href=(href) { (name) } } } } },
+        html! { main #main.door { p.word { (MARK) "NeroFS" } h1 { (title) } p { (text) } @if let Some((href, name)) = back { p { a href=(href) { (name) } } } } },
     )
 }

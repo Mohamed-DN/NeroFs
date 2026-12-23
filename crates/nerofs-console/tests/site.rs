@@ -310,8 +310,8 @@ async fn each_role_sees_its_pages_and_no_more() {
     }
     let own = h.get("/", &anna).await.body;
     assert!(
-        own.contains("5 GB")
-            && !own.contains("7 GB")
+        own.contains("5\u{a0}GB")
+            && !own.contains("7\u{a0}GB")
             && !own.contains("Marco")
             && !own.contains("secretplans"),
         "{own}"
@@ -394,6 +394,46 @@ async fn what_the_server_says_is_text_and_every_page_is_closed() {
     }
     let person = h.get("/person?name=%3Cb%3E", &ada).await;
     assert!(person.status == 404 && !person.body.contains("<b>"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dataset_without_a_backup_is_never_passed_over() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    // The server of this test says nothing about backups.
+    let page = h.get("/", &ada).await.body;
+    assert!(page.contains("Nobody checks the backups"), "{page}");
+    let page = h.get("/copies", &ada).await.body;
+    assert!(
+        page.contains("No proven backup") && !page.contains("on time"),
+        "{page}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn colours_are_chosen_from_a_list() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    for (sent, kept) in [
+        ("dark", "dark"),
+        ("light", "light"),
+        ("%22%3E%3Cb%3E%0D%0Ax", "device"),
+    ] {
+        let got = h.post("/me/colours", &ada, &format!("theme={sent}")).await;
+        let cookie = got.cookie.unwrap();
+        assert!(
+            cookie.starts_with(&format!("__Host-nerofs-theme={kept}; ")),
+            "{cookie}"
+        );
+        let page = h
+            .get("/me", &format!("{ada}; __Host-nerofs-theme={kept}"))
+            .await;
+        assert!(page.status == 200 && page.body.contains(&format!("data-theme=\"{kept}\"")));
+    }
+    assert_eq!(
+        h.post("/me/colours", "nobody", "theme=dark").await.location,
+        "/sign-in"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

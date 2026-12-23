@@ -47,6 +47,17 @@ pub struct Dataset {
     pub people: Option<Vec<PersonUse>>,
     /// Used bytes of the file disk, oldest first, one for each day.
     pub history: Vec<(Time, u64)>,
+    /// Who used how much at the end of each of the last days, oldest first.
+    pub days: Vec<Day>,
+}
+
+/// The largest users at the end of a day.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Day {
+    /// The last look at that day.
+    pub at: Time,
+    /// Their uid and the size of their files.
+    pub people: Vec<(u32, u64)>,
 }
 
 /// An alert of the server (ADR-0021).

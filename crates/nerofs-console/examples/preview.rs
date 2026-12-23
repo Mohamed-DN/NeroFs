@@ -8,7 +8,7 @@
 use nerofs_api::DatasetState;
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
-use nerofs_console::text::{Lang, Words};
+use nerofs_console::text::{Lang, Theme, Words};
 
 const NOW: Time = 1_798_044_120; // 2026-12-23 17:42 in Rome
 const DAY: i64 = 86_400;
@@ -27,9 +27,23 @@ fn history(end: u64, daily: u64, wobble: u64) -> Vec<(Time, u64)> {
         .collect()
 }
 
+/// `(uid, GB now, MB more each day)`.
+fn days(people: &[(u32, u64, u64)]) -> Vec<Day> {
+    (0..30)
+        .map(|back| Day {
+            at: NOW - back * DAY,
+            people: people
+                .iter()
+                .map(|p| (p.0, p.1 * GB - p.2 * 1_000_000 * back as u64))
+                .collect(),
+        })
+        .rev()
+        .collect()
+}
+
 fn nights(missed: &[i64]) -> Vec<(Time, bool)> {
     (0..30)
-        .map(|i| (NOW - (29 - i) * DAY - 55_680, !missed.contains(&(29 - i))))
+        .map(|i| (NOW - (29 - i) * DAY - 63_720, !missed.contains(&(29 - i))))
         .collect()
 }
 
@@ -87,6 +101,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     person("Nonna", 1004, 42, None, 3_911),
                 ]),
                 history: history(2616 * GB, 5 * GB, 2 * GB),
+                days: days(&[
+                    (1001, 1212, 3600),
+                    (1002, 871, 1300),
+                    (1003, 368, 1600),
+                    (1004, 42, 30),
+                ]),
             },
             Dataset {
                 name: "lavoro".into(),
@@ -120,6 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     person("Anna", 1001, 71, Some(100), 8_204),
                 ]),
                 history: history(481 * GB, 700_000_000, 300_000_000),
+                days: days(&[(1002, 402, 2300), (1001, 71, 700)]),
             },
         ],
         shares: vec![
@@ -157,15 +178,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             name: "Mohamed".into(),
             role: Role::Owner,
             uid: None,
-            ways: vec![Way::Passkey, Way::PasswordAndCode],
+            ways: vec![Way::PasswordAndCode],
             last_seen: Some(NOW - 120),
             sessions: 2,
         },
         Account {
             name: "Marco".into(),
-            role: Role::Operator,
+            role: Role::Viewer,
             uid: None,
-            ways: vec![Way::NeroNet],
+            ways: vec![Way::PasswordAndCode],
             last_seen: Some(NOW - DAY - 20_000),
             sessions: 1,
         },
@@ -173,7 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             name: "Anna".into(),
             role: Role::Person,
             uid: None,
-            ways: vec![Way::NeroNet, Way::Passkey],
+            ways: vec![Way::PasswordAndCode],
             last_seen: Some(NOW - 5 * DAY),
             sessions: 0,
         },
@@ -187,7 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Entry {
             at: NOW - 120,
             who: "Mohamed".into(),
-            what: Event::SignedIn(Way::Passkey),
+            what: Event::SignedIn(Way::PasswordAndCode),
             from: "192.168.1.24".into(),
         },
         Entry {
@@ -205,13 +226,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Entry {
             at: NOW - DAY - 20_000,
             who: "Marco".into(),
-            what: Event::SignedIn(Way::NeroNet),
+            what: Event::SignedIn(Way::PasswordAndCode),
             from: "100.64.0.9".into(),
         },
         Entry {
             at: NOW - 3 * DAY,
             who: "Mohamed".into(),
-            what: Event::RoleChanged("Marco".into(), Role::Operator),
+            what: Event::RoleChanged("Marco".into(), Role::Viewer),
             from: "192.168.1.24".into(),
         },
     ];
@@ -227,6 +248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let w = Words {
             lang,
             zone: jiff::tz::TimeZone::get("Europe/Rome")?,
+            theme: Theme::Device,
         };
         let family = &v.datasets[0];
         let own = &family.people.as_ref().ok_or("no people")?[0];

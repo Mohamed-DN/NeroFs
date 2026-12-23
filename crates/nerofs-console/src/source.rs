@@ -15,8 +15,8 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ToSpan};
 use nerofs_api::{Overview, Quota, QuotaPage, Space, Subject};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,11 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use crate::model::{Alert, Backup, Dataset, PersonUse, Room, Severity, Share, Time, View, Zone};
+use crate::model::{
+    Alert, Backup, Dataset, Day, PersonUse, Room, Severity, Share, Time, View, Zone,
+};
 use crate::store;
+use crate::text::days_back;
 
 /// How long an answer serves.
 const FRESH: Duration = Duration::from_secs(5);
@@ -37,8 +40,10 @@ const MAX_ANSWER: usize = 4 * 1024 * 1024;
 const MAX_PAGES: usize = 100;
 /// Days that are remembered.
 const MAX_DAYS: usize = 400;
+/// People that are remembered for each day; the cloth names five.
+const MAX_PEOPLE: usize = 20;
 /// Nights that are shown.
-const NIGHTS: i32 = 30;
+const NIGHTS: usize = 30;
 
 /// Used space at the end of each day and the backups that were seen, by dataset.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +57,9 @@ struct Past {
     used: Vec<(Time, u64)>,
     /// When each proven backup was made.
     proven: Vec<Time>,
+    /// The largest users of each day.
+    #[serde(default)]
+    days: Vec<Day>,
 }
 
 struct Kept {
@@ -238,6 +246,10 @@ impl Source {
                 .and_then(|t| Time::try_from(t).ok());
             let past = history.datasets.entry(d.name.clone()).or_default();
             past.note(data, proven, now, &self.zone);
+            let people = quotas.get(&d.name).map(|q| self.people(q));
+            if let Some(people) = &people {
+                past.note_people(people, now, &self.zone);
+            }
             Dataset {
                 state: d.state,
                 alerts: d.alerts.into_iter().map(alert).collect(),
@@ -251,8 +263,9 @@ impl Source {
                         .and_then(|b| i64::try_from(b.max_age_seconds).ok()),
                     nights: past.nights(now, &self.zone),
                 },
-                people: quotas.get(&d.name).map(|q| self.people(q)),
+                people,
                 history: past.used.clone(),
+                days: past.days.clone(),
                 name: d.name,
             }
         });
@@ -365,6 +378,22 @@ impl Past {
         }
     }
 
+    fn note_people(&mut self, people: &[PersonUse], now: Time, zone: &TimeZone) {
+        let mut largest: Vec<_> = people.iter().map(|p| (p.uid, p.space)).collect();
+        largest.sort_by_key(|p| (std::cmp::Reverse(p.1), p.0));
+        largest.truncate(MAX_PEOPLE);
+        let day = Day {
+            at: now,
+            people: largest,
+        };
+        match self.days.last_mut() {
+            Some(last) if last.at >= now || date(last.at, zone) == date(now, zone) => *last = day,
+            _ => self.days.push(day),
+        }
+        let extra = self.days.len().saturating_sub(NIGHTS);
+        self.days.drain(..extra);
+    }
+
     /// The nights since this page first looked: what was before is not known and not shown. The last one is
     /// not called missed as long as the day may still bring its backup.
     fn nights(&self, now: Time, zone: &TimeZone) -> Vec<(Time, bool)> {
@@ -375,17 +404,14 @@ impl Past {
             return Vec::new();
         };
         let made: Vec<_> = self.proven.iter().filter_map(|t| date(*t, zone)).collect();
-        let nights = (0..NIGHTS).rev().filter_map(|back| {
-            let day = today.checked_sub(back.days()).ok()?;
-            let ok = made.contains(&day);
-            let known = day > first || ok;
-            let begins = day
-                .to_zoned_datetime(zone.clone())
-                .ok()?
-                .timestamp()
-                .as_second();
-            (known && (ok || back > 0)).then_some((begins, ok))
-        });
+        let nights = days_back(now, zone, NIGHTS)
+            .into_iter()
+            .filter_map(|begins| {
+                let day = date(begins, zone)?;
+                let ok = made.contains(&day);
+                let known = day > first || ok;
+                (known && (ok || day < today)).then_some((begins, ok))
+            });
         nights.collect()
     }
 }
@@ -421,6 +447,31 @@ mod tests {
         // A clock that was ahead does not leave days in the future behind for ever.
         p.note(room_of(5), None, 499 * DAY - 7, &utc);
         assert_eq!(p.used.last(), Some(&(499 * DAY - 7, 5)));
+    }
+
+    #[test]
+    fn a_day_keeps_its_largest_users() {
+        let (utc, mut p) = (TimeZone::UTC, Past::default());
+        let people: Vec<_> = (0..50)
+            .map(|uid| PersonUse {
+                name: String::new(),
+                uid,
+                space: u64::from(uid),
+                limit: None,
+                files: 0,
+            })
+            .collect();
+        for d in 0..40 {
+            p.note_people(&people[..10], d * DAY, &utc);
+            p.note_people(&people, d * DAY + 9, &utc);
+        }
+        assert_eq!(p.days.len(), NIGHTS);
+        let last = p.days.last().unwrap();
+        assert_eq!((last.at, last.people.len()), (39 * DAY + 9, MAX_PEOPLE));
+        assert_eq!(last.people[0], (49, 49));
+        // A history of an older version has no days yet.
+        let old: Past = serde_json::from_str(r#"{"used":[[1,2]],"proven":[]}"#).unwrap();
+        assert!(old.days.is_empty());
     }
 
     #[test]

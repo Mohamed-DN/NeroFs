@@ -33,7 +33,7 @@ use crate::pages::{self, Me};
 use crate::secret;
 use crate::source::Source;
 use crate::store::Refusal;
-use crate::text::{Lang, Words};
+use crate::text::{Lang, Theme, Words};
 
 /// Browsers at one time.
 const MAX_CONNECTIONS: usize = 256;
@@ -51,6 +51,8 @@ const MAX_FORM: usize = 8 * 1024;
 const MAX_FIELDS: usize = 16;
 /// The browser sends a cookie with this prefix only over TLS, and only to the name that set it.
 const COOKIE: &str = "__Host-nerofs";
+/// The cookie of the colours.
+const THEME: &str = "__Host-nerofs-theme";
 /// The browser runs our own files and nothing else.
 const POLICY: &str = "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
 
@@ -145,6 +147,28 @@ fn with_cookie(mut r: Reply, token: Option<&str>) -> Reply {
     r
 }
 
+/// The colours somebody chose in this browser. The cookie holds nothing else, and any other text in it means
+/// the colours of the device.
+fn theme(headers: &HeaderMap) -> Theme {
+    let all = headers.get_all(header::COOKIE).iter();
+    let chosen = all
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(THEME)?.strip_prefix('='));
+    Theme::named(chosen.unwrap_or_default())
+}
+
+fn with_theme(mut r: Reply, t: Theme) -> Reply {
+    let cookie = format!(
+        "{THEME}={}; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Strict",
+        t.name()
+    );
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        r.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    r
+}
+
 fn asset(path: &str) -> Option<Reply> {
     const DAY: &str = "public, max-age=600";
     let (kind, body): (_, &'static [u8]) = match path {
@@ -157,7 +181,7 @@ fn asset(path: &str) -> Option<Reply> {
             include_bytes!("../assets/console.js"),
         ),
         "icon.svg" => ("image/svg+xml", include_bytes!("../assets/icon.svg")),
-        "overpass.woff2" => ("font/woff2", include_bytes!("../assets/overpass.woff2")),
+        "familjen.woff2" => ("font/woff2", include_bytes!("../assets/familjen.woff2")),
         _ => return None,
     };
     Some(reply(StatusCode::OK, kind, DAY, body))
@@ -370,6 +394,7 @@ impl Site {
             words: Words {
                 lang: language(&head.headers, self.config.language),
                 zone: self.config.zone.clone(),
+                theme: theme(&head.headers),
             },
             host: host.to_owned(),
             moment: Moment {
@@ -599,6 +624,7 @@ impl Site {
                 .await;
                 return with_cookie(go("/sign-in"), None);
             }
+            "/me/colours" => return with_theme(go("/me"), Theme::named(field(&form, "theme"))),
             "/me/sessions" => {
                 let own = who.name.clone();
                 return match apart(move || door.end_sessions(&by, &own, &m)).await {

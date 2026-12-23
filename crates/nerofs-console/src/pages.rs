@@ -8,6 +8,7 @@
 use maud::{DOCTYPE, Html, html};
 use nerofs_api::DatasetState;
 
+use crate::cloth::{self, Spot};
 use crate::model::{
     Account, Alert, Dataset, Entry, Event, Invitation, PersonUse, Role, Room, Severity, Share,
     Time, View, Way,
@@ -45,25 +46,28 @@ pub struct Me {
     pub role: Role,
 }
 
-const MARK: Html = Html::from_already_escaped_const(
-    r##"<svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><path d="M12 39V13l24 24V9" fill="none" stroke="currentColor" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="36" cy="9" r="5" fill="#FFCC00" stroke="currentColor" stroke-width="2.6"/></svg>"##,
+pub(crate) const MARK: Html = Html::from_already_escaped_const(
+    r##"<svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><mask id="cut"><rect width="48" height="48" fill="#fff"/><circle cx="24" cy="24" r="9.4"/></mask><path mask="url(#cut)" fill="currentColor" d="M4 45V3h9.4L35 32.6V3h9v42h-9.4L13 15.4V45z"/><circle class="dot" cx="24" cy="24" r="6.6"/></svg>"##,
 );
 
 pub(crate) fn document(w: &Words, title: &str, class: &str, body: Html) -> Html {
     html! {
         (DOCTYPE)
-        html lang=(w.code()) {
+        html lang=(w.code()) data-theme=(w.theme.name()) {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="color-scheme" content="light dark";
                 title { (title) " · NeroFS" }
                 link rel="icon" href="/assets/icon.svg" type="image/svg+xml";
-                link rel="preload" href="/assets/overpass.woff2" as="font" type="font/woff2" crossorigin;
+                link rel="preload" href="/assets/familjen.woff2" as="font" type="font/woff2" crossorigin;
                 link rel="stylesheet" href="/assets/console.css";
                 script src="/assets/console.js" defer {}
             }
-            body class=(class) { (body) }
+            body class=(class) data-live[matches!(class, "today" | "space" | "shares" | "copies" | "own" | "silent")] {
+                (body)
+                p #stale role="status" hidden { (w.t("La console non risponde: quello che vedi può essere vecchio.", "The console does not answer: what you see may be old.")) }
+            }
         }
     }
 }
@@ -84,30 +88,40 @@ pub(crate) fn shell(
         (Page::Copies, "/copies", w.t("Copie", "Backups")),
         (Page::People, "/people", w.t("Persone", "People")),
     ];
-    document(
-        w,
-        title,
-        "",
-        html! {
-            a.skip href="#main" { (w.t("Vai al contenuto", "Skip to content")) }
-            header.enamel {
-                div.wide {
-                    a.word href="/" { (MARK) "NeroFS" }
-                    nav aria-label=(w.t("Pagine", "Pages")) {
-                        @for (page, href, name) in pages {
-                            a href=(href) aria-current=[(page == active).then_some("page")] { (name) }
-                        }
-                    }
-                    a.me href="/me" {
-                        span.server { (server) }
-                        span.who { (me.name) }
-                    }
+    let class = match active {
+        Page::Today => "today",
+        Page::Space => "space",
+        Page::Shares => "shares",
+        Page::Copies => "copies",
+        Page::People | Page::Me => "people",
+    };
+    let body = html! {
+        (top(w, me, server, Some(active), &pages))
+        main #main { div.head { (head) } div.body { (body) } }
+    };
+    document(w, title, class, body)
+}
+
+fn top(
+    w: &Words,
+    me: &Me,
+    server: &str,
+    active: Option<Page>,
+    pages: &[(Page, &str, &str)],
+) -> Html {
+    html! {
+        a.skip href="#main" { (w.t("Vai al contenuto", "Skip to content")) }
+        header {
+            a.word href="/" { (MARK) "NeroFS" }
+            nav aria-label=(w.t("Pagine", "Pages")) {
+                // Who comes in is for owners; the door behind it checks that again.
+                @for (page, href, name) in pages.iter().filter(|p| p.0 != Page::People || me.role == Role::Owner) {
+                    a href=(href) aria-current=[(Some(*page) == active).then_some("page")] { (name) }
                 }
             }
-            div.band { div.wide { (head) } }
-            main #main.wide { (body) }
-        },
-    )
+            a.me href="/me" title=(server) aria-current=[(active == Some(Page::Me)).then_some("page")] { (me.name) }
+        }
+    }
 }
 
 /// The sign for a state: a shape for each, so that nobody has to tell colours apart.
@@ -125,14 +139,6 @@ fn sign(kind: &str) -> Html {
         _ => r#"<circle class="dash" cx="12" cy="12" r="8.5"/>"#,
     };
     html! { svg class={ "sign " (kind) } viewBox="0 0 24 24" aria-hidden="true" { (Html::from_already_escaped_const(inside)) } }
-}
-
-const fn severity(s: Severity) -> &'static str {
-    match s {
-        Severity::Urgent => "urgent",
-        Severity::Warning => "warning",
-        Severity::Notice => "notice",
-    }
 }
 
 /// What an alert means and what to do: title, meaning, next step.
@@ -343,38 +349,86 @@ fn looked(w: &Words, v: &View) -> Html {
     }
 }
 
-/// The first page: what to do, then the way of a change through each dataset.
+/// What the first page asks for: the alerts of the server, and what it does not say by itself. A dataset
+/// without a proven backup is never passed over in silence.
+fn to_do(v: &View) -> Vec<(&Dataset, Alert)> {
+    let mut all: Vec<(&Dataset, Alert)> =
+        worst(v).into_iter().map(|(d, a)| (d, a.clone())).collect();
+    for d in &v.datasets {
+        if d.backup.proven.is_none() && !d.alerts.iter().any(|a| a.code.starts_with("backup-")) {
+            let unknown = Alert {
+                code: "backup-unknown".to_owned(),
+                severity: Severity::Warning,
+                since: v.now,
+                message: String::new(),
+                next_step: String::new(),
+            };
+            all.push((d, unknown));
+        }
+    }
+    all.sort_by_key(|(_, a)| a.severity);
+    all
+}
+
+/// The first page: what to do, and the cloth of each dataset. The numbers stand on both.
 #[must_use]
 pub fn today(w: &Words, me: &Me, v: &View) -> Html {
-    let alerts = worst(v);
-    let title = match alerts
+    let list = to_do(v);
+    let count = list
         .iter()
         .filter(|(_, a)| a.severity != Severity::Notice)
-        .count()
-    {
-        0 => w.t("Niente da fare", "Nothing to do").to_owned(),
-        1 => w.t("Una cosa da fare", "One thing to do").to_owned(),
-        n => format!("{n} {}", w.t("cose da fare", "things to do")),
+        .count();
+    let looks = v.alerts_checked_at.is_some_and(|at| v.now - at < 120);
+    let one = match list.first() {
+        Some((d, _)) if v.datasets.len() > 1 && list.iter().all(|x| x.0.name == d.name) => {
+            format!(" {} {}", w.t("in", "in"), d.name)
+        }
+        _ => String::new(),
     };
-    let head = html! { h1 { (title) } p { (looked(w, v)) } };
-    let body = html! {
-        @if !alerts.is_empty() {
-            section.todo aria-label=(w.t("Da fare", "To do")) {
-                @for (d, a) in &alerts {
+    let title = match count {
+        // Nothing heard is not the same as nothing wrong.
+        0 if !looks => w
+            .t(
+                "Non so se c'è qualcosa da fare",
+                "I cannot tell if there is anything to do",
+            )
+            .to_owned(),
+        0 => w.t("Niente da fare", "Nothing to do").to_owned(),
+        1 => format!("{}{one}", w.t("Una cosa da fare", "One thing to do")),
+        2 => format!("{}{one}", w.t("Due cose da fare", "Two things to do")),
+        n => format!("{n} {}{one}", w.t("cose da fare", "things to do")),
+    };
+    let head = html! {
+        h1 { (title) }
+        @if !list.is_empty() {
+            ol.todo {
+                @for (i, (d, a)) in list.iter().enumerate() {
                     @let (title, meaning, next) = explain(w, a, d);
-                    article class={ "alert " (severity(a.severity)) } {
-                        (sign(severity(a.severity)))
+                    li {
+                        span.number { (i + 1) }
                         div {
-                            h2 { (title) }
-                            p.meta { (d.name) ", " (w.since(a.since, v.now)) }
-                            @if !meaning.is_empty() { p { (meaning) } }
+                            h2 { @if a.severity == Severity::Urgent { strong { (w.t("Subito:", "At once:")) } " " } (title) }
+                            @if one.is_empty() && v.datasets.len() > 1 { p.where { (d.name) } }
+                            p { (meaning) @if !meaning.is_empty() { " " } (next) }
                         }
-                        p.next { strong { (w.t("Cosa fare", "What to do")) } (next) }
                     }
                 }
             }
         }
-        @for d in &v.datasets { (way(w, v, d)) }
+        p.looked { (looked(w, v)) }
+    };
+    let colours = cloth::colours(v);
+    let body = html! {
+        @for (id, d) in v.datasets.iter().enumerate() {
+            @let marks: Vec<_> = list.iter().enumerate().filter(|(_, (of, _))| of.name == d.name).filter_map(|(i, (_, a))| Some((i + 1, spot(a)?))).collect();
+            section.dataset {
+                div.top { h2 { (d.name) } p { (state(w, v, d)) } }
+                (cloth::cloth(w, v, d, id, &colours, &marks))
+            }
+        }
+        @if !v.datasets.is_empty() {
+            p.key { (w.t("Ogni notte la copia tesse i fili insieme. Dove manca, i fili restano sciolti.", "Every night the backup weaves the threads together. Where it is missing they hang loose.")) }
+        }
     };
     shell(
         w,
@@ -387,124 +441,39 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
     )
 }
 
-/// One stop on the way of a change.
-struct Stop {
-    name: &'static str,
-    what: &'static str,
-    state: &'static str,
-    fact: String,
-}
-
-fn room_stop(w: &Words, r: Option<Room>, broken: bool) -> (&'static str, String) {
-    let Some(r) = r else {
-        return (
-            "unknown",
-            w.t("il disco non ha risposto", "the disk did not answer")
-                .to_owned(),
-        );
-    };
-    let fact = format!("{} {}", w.size(r.free), w.t("liberi", "free"));
-    match () {
-        () if broken => (
-            "urgent",
-            w.t("fermo per un errore", "stopped by an error").to_owned(),
-        ),
-        () if r.free < r.low_at() => ("warning", fact),
-        () => ("good", fact),
+/// Where the number of an alert stands on the cloth, if it is about something that is drawn there.
+fn spot(a: &Alert) -> Option<Spot> {
+    match a.code.as_str() {
+        "disk-low" | "disk-full" => Some(Spot::Room),
+        "backup-late" | "backup-incomplete" | "backup-unknown" => Some(Spot::Backup),
+        _ => None,
     }
 }
 
-/// The way of a change: from the network to the backup, stop by stop.
-fn way(w: &Words, v: &View, d: &Dataset) -> Html {
-    let closed = matches!(d.state, DatasetState::NotOpen | DatasetState::Closed);
-    let stuck = d.state == DatasetState::ReadOnly;
-    let shares: Vec<_> = v
-        .shares
-        .iter()
-        .filter(|s| s.dataset == d.name)
-        .map(|s| s.name.as_str())
-        .collect();
-    let (journal, metadata, data) = (
-        room_stop(w, d.journal, stuck),
-        room_stop(w, d.metadata, stuck),
-        room_stop(w, d.data, stuck),
-    );
-    let late = d.alerts.iter().any(|a| a.code.starts_with("backup-"));
-    let copy = match d.backup.proven {
-        Some(at) => (if late { "warning" } else { "good" }, w.moment(at, v.now)),
-        None => (
-            "unknown",
-            w.t("nessuna copia controllata", "no proven backup")
-                .to_owned(),
-        ),
-    };
-    let stops = [
-        Stop {
-            name: w.t("Rete", "Network"),
-            what: w.t("da dove arrivano i file", "where files come from"),
-            state: if closed {
-                "urgent"
-            } else if shares.is_empty() {
-                "unknown"
-            } else {
-                "good"
-            },
-            fact: if shares.is_empty() {
-                w.t("non condiviso", "not shared").to_owned()
-            } else {
-                shares.join(", ")
-            },
-        },
-        Stop {
-            name: w.t("Diario", "Journal"),
-            what: w.t(
-                "ogni modifica, per prima cosa",
-                "every change, first of all",
-            ),
-            state: journal.0,
-            fact: journal.1,
-        },
-        Stop {
-            name: w.t("Catalogo", "Catalogue"),
-            what: w.t("nomi, date e permessi", "names, dates and permissions"),
-            state: metadata.0,
-            fact: metadata.1,
-        },
-        Stop {
-            name: w.t("File", "Files"),
-            what: w.t("il contenuto", "what is in them"),
-            state: data.0,
-            fact: data.1,
-        },
-        Stop {
-            name: w.t("Copia", "Backup"),
-            what: w.t("su un altro disco", "on another disk"),
-            state: copy.0,
-            fact: copy.1,
-        },
-    ];
-    html! {
-        section.plate {
-            div.top {
-                h2 { (d.name) }
-                @if let Some(r) = d.data {
-                    p { (w.size(r.used())) " " (w.t("usati su", "used of")) " " (w.size(r.total)) }
-                }
-            }
-            ol.way {
-                @for s in stops {
-                    li class=(s.state) {
-                        (sign(s.state))
-                        div {
-                            strong { (s.name) }
-                            span.fact { (s.fact) }
-                            span.what { (s.what) }
-                        }
-                    }
-                }
-            }
+/// One line about a dataset.
+fn state(w: &Words, v: &View, d: &Dataset) -> String {
+    let room = d
+        .data
+        .map(|r| format!("{} {}", w.size(r.free), w.t("liberi", "free")));
+    let works = match d.state {
+        DatasetState::NotOpen | DatasetState::Closed => {
+            Some(w.t("non si è aperto", "did not open").to_owned())
         }
-    }
+        DatasetState::ReadOnly => Some(w.t("si legge soltanto", "read only").to_owned()),
+        _ => None,
+    };
+    let copy = d.backup.proven.map(|at| {
+        format!(
+            "{} {}",
+            w.t("ultima copia", "last backup"),
+            w.moment(at, v.now)
+        )
+    });
+    [works, room, copy]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn percent(part: u64, whole: u64) -> f64 {
@@ -533,7 +502,8 @@ pub fn space(w: &Words, me: &Me, v: &View) -> Html {
         h1 { (w.size(free)) " " (w.t("liberi", "free")) }
         p { (w.t("su", "of")) " " (w.size(total)) ", " (w.t("in", "in")) " " (v.datasets.len()) " " (w.t("archivi", "datasets")) }
     };
-    let body = html! { @for d in &v.datasets { (dataset_space(w, v, d)) } };
+    let colours = cloth::colours(v);
+    let body = html! { @for d in &v.datasets { (dataset_space(w, v, d, &colours)) } };
     shell(
         w,
         me,
@@ -545,16 +515,15 @@ pub fn space(w: &Words, me: &Me, v: &View) -> Html {
     )
 }
 
-fn dataset_space(w: &Words, v: &View, d: &Dataset) -> Html {
+fn dataset_space(w: &Words, v: &View, d: &Dataset, colours: &[u32]) -> Html {
     let mut people: Vec<&PersonUse> = d.people.iter().flatten().collect();
     people.sort_by_key(|p| std::cmp::Reverse(p.space));
     html! {
-        section.plate {
+        section {
             div.top {
                 h2 { (d.name) }
                 @if let Some(r) = d.data { p { (w.size(r.free)) " " (w.t("liberi", "free")) } }
             }
-            @if let Some(r) = d.data { (platform(w, r, &people)) }
             @if d.history.len() > 1 && let Some(r) = d.data { (growth(w, v.now, d, r)) }
             @if people.is_empty() {
                 p.empty { (w.t("Lo spazio per persona non viene contato. Si accende con", "Usage for each person is not counted. Turn it on with")) " " code { "nerofs quota on " (d.name) } "." }
@@ -567,9 +536,9 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset) -> Html {
                         th.n { (w.t("File e cartelle", "Files and folders")) }
                     } }
                     tbody {
-                        @for (i, p) in people.iter().enumerate() {
+                        @for p in &people {
                             tr {
-                                th scope="row" { span class={ "key k" (i.min(5)) } {} (p.name) }
+                                th scope="row" { span class={ "key k" (cloth::colour(colours, p.uid)) } {} (p.name) }
                                 td.n { (w.size(p.space)) }
                                 td.meter {
                                     @if let Some(limit) = p.limit {
@@ -591,38 +560,20 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset) -> Html {
                     "For each person the size of the files counts. On the disk they may take a little more or less.",
                 )) }
             }
+            p.rooms {
+                (w.t("NeroFS usa altri due posti:", "NeroFS uses two more places:")) " "
+                (w.t("il diario delle modifiche", "the journal of changes")) " (" (room(w, d.journal)) ") "
+                (w.t("e il catalogo dei nomi", "and the catalogue of names")) " (" (room(w, d.metadata)) ")."
+            }
         }
     }
 }
 
-/// The disk as one long platform: who stands where, and where the server warns.
-fn platform(w: &Words, r: Room, people: &[&PersonUse]) -> Html {
-    let counted: u64 = people.iter().map(|p| p.space).sum();
-    let mut parts: Vec<(usize, u64)> = people.iter().take(5).map(|p| p.space).enumerate().collect();
-    parts.push((
-        5,
-        r.used().max(counted) - parts.iter().map(|p| p.1).sum::<u64>(),
-    ));
-    let mut from = 0;
-    let warn = percent(r.total - r.low_at(), r.total);
-    html! {
-        figure.platform {
-            svg role="img" aria-label=(format!("{} {} {}", w.size(r.used()), w.t("usati su", "used of"), w.size(r.total))) {
-                rect.rail y="0" width="100%" height="44" {}
-                @for (i, bytes) in parts {
-                    @if bytes > 0 {
-                        rect class={ "k" (i) } x=(at(percent(from, r.total))) y="0" width=(at(percent(bytes, r.total))) height="44" {}
-                    }
-                    @let () = from += bytes;
-                }
-                line.limit x1=(at(warn)) x2=(at(warn)) y1="0" y2="54" {}
-            }
-            figcaption {
-                span { "0" }
-                span { (w.t("avviso a", "warning at")) " " (w.size(r.low_at())) " " (w.t("liberi", "free")) }
-            }
-        }
-    }
+fn room(w: &Words, r: Option<Room>) -> String {
+    r.map_or_else(
+        || w.t("non ha risposto", "did not answer").to_owned(),
+        |r| format!("{} {}", w.size(r.free), w.t("liberi", "free")),
+    )
 }
 
 /// Ninety days of used space, and where the last thirty lead.
@@ -708,7 +659,7 @@ pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
     };
     let body = html! {
     @for s in &v.shares { (share(w, v, s)) }
-    section.plate { ul.arrivals { li.stop {
+    section { ul.arrivals { li.stop {
                        div.from { strong { (w.t("Tutto il resto", "Everything else")) } span { (w.t("Internet compreso", "the internet too")) } }
                        (rail(false))
                        div.to { strong { (w.t("Non entra", "Kept out")) } span { (w.t("chiuso prima di leggere un solo byte", "closed before a single byte is read")) } }
@@ -728,7 +679,7 @@ pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
 
 fn share(w: &Words, v: &View, s: &Share) -> Html {
     html! {
-        section.plate {
+        section {
             div.top {
                 h2 { (s.name) }
                 p { (s.dataset) (s.path) }
@@ -780,24 +731,31 @@ fn rail(arrives: bool) -> Html {
     }
 }
 
-/// Whether there is no backup, or an older one than allowed.
+/// Whether the newest proven backup is older than allowed.
 fn is_behind(d: &Dataset, now: Time) -> bool {
     let alert = d
         .alerts
         .iter()
         .any(|a| matches!(a.code.as_str(), "backup-late" | "backup-incomplete"));
     let old = |at: Time| d.backup.max_age.is_some_and(|max| now - at > max);
-    alert || d.backup.proven.is_none_or(old)
+    alert || d.backup.proven.is_some_and(old)
 }
 
 /// Backups: how old the newest is, and night by night.
 #[must_use]
 pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
     let behind = v.datasets.iter().filter(|d| is_behind(d, v.now)).count();
+    let unknown = v
+        .datasets
+        .iter()
+        .filter(|d| d.backup.proven.is_none())
+        .count();
     let head = html! {
         h1 {
             @match (behind, v.datasets.len()) {
                 (_, 0) => { (w.t("Niente da copiare", "Nothing to back up")) }
+                (0, n) if unknown == n => { (w.t("Nessuna copia controllata", "No proven backup")) }
+                (0, _) if unknown > 0 => { (w.t("Manca una copia controllata", "A proven backup is missing")) }
                 (0, _) => { (w.t("Le copie sono in orario", "The backups are on time")) }
                 (1, 1) => { (w.t("La copia è in ritardo", "The backup is late")) }
                 (1, _) => { (w.t("Una copia è in ritardo", "One backup is late")) }
@@ -808,7 +766,7 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
     };
     let body = html! {
         @for d in &v.datasets {
-            section.plate {
+            section {
                 div.top {
                     h2 { (d.name) }
                     p { @if let Some(at) = d.backup.proven { (w.moment(at, v.now)) } @else { (w.t("mai", "never")) } }
@@ -834,7 +792,7 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
                 }
             }
         }
-        section.plate {
+        section {
             h2 { (w.t("Tornare a una copia", "Going back to a backup")) }
             p.lead { (w.t(
                 "Si torna indietro con tutto l'archivio, non con un file solo: quello che è arrivato dopo la copia si perde. Si fa dal server.",
@@ -887,7 +845,7 @@ pub fn people(
     log: &[Entry],
 ) -> Html {
     let head = html! {
-        h1 { (accounts.len()) " " (w.t("persone possono entrare", "people can sign in")) }
+        h1 { @if accounts.len() == 1 { (w.t("Una persona può entrare", "One person can sign in")) } @else { (accounts.len()) " " (w.t("persone possono entrare", "people can sign in")) } }
         p { (w.t("Qui decidi chi apre questa pagina. Chi apre i file lo decidono le cartelle.", "Here you decide who opens this page. Who opens files is decided by the shares.")) }
     };
     let rights: [(&str, [bool; 3]); 4] = [
@@ -918,7 +876,7 @@ pub fn people(
         ),
     ];
     let body = html! {
-        section.plate {
+        section {
             div.top {
                 h2 { (w.t("Chi entra", "Who comes in")) }
                 @if me.role == Role::Owner { a.button href="/people/invite" { (w.t("Invita una persona", "Invite somebody")) } }
@@ -946,20 +904,20 @@ pub fn people(
                 }
             }
         }
-        section.plate {
+        section {
             h2 { (w.t("Cosa può fare ogni ruolo", "What each role may do")) }
              table.rights {
                 thead { tr { td {} @for r in OFFERED { th scope="col" { (role(w, r)) } } } }
                 tbody { @for (what, who) in rights { tr data-none=(w.t("nessuno", "nobody")) {
                     th scope="row" { (what) }
                     @for (r, yes) in OFFERED.into_iter().zip(who) { td {
-                        @if yes { (sign("good")) span.hidden { (w.t("sì", "yes")) } span.as aria-hidden="true" { (role(w, r)) } }
+                        @if yes { span.yes { (w.t("sì", "yes")) } span.as aria-hidden="true" { (role(w, r)) } }
                         @else { span.no { (w.t("no", "no")) } }
                     } }
                 } } }
             }
         }
-        section.plate {
+        section {
             h2 { (w.t("Cosa è successo", "What happened")) }
             ol.log {
                 @for e in log {
@@ -1035,14 +993,13 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>) -> Html {
         .collect();
     let used = mine.iter().map(|(_, p)| p.space).sum();
     let body = html! {
-        header.enamel { div.wide { a.word href="/" { (MARK) "NeroFS" } a.me href="/me" { span.who { (me.name) } } } }
-        div.band { div.wide {
+        (top(w, me, &v.server, None, &[]))
+        main #main { div.head {
             h1 { @if mine.is_empty() { (w.t("Non hai ancora file qui", "You have no files here yet")) } @else { (w.size(used)) " " (w.t("usati", "used")) } }
             p { (w.t("il tuo spazio su", "your space on")) " " (v.server) }
-        } }
-        main #main.wide {
+        } div.body {
             @for (d, p) in &mine {
-                section.plate {
+                section {
                     h2 { (d.name) }
                     @if let Some(l) = p.limit {
                         @let s = percent(p.space, l);
@@ -1054,7 +1011,7 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>) -> Html {
                 }
             }
             p.note { (w.t("La copia salva tutto l'archivio, se il disco si rompe. Per un file cancellato per sbaglio chiedi subito al proprietario.", "The backup saves the whole dataset if the disk breaks. For a file deleted by mistake ask the owner at once.")) }
-        }
+        } }
     };
     document(w, w.t("Il tuo spazio", "Your space"), "own", body)
 }
