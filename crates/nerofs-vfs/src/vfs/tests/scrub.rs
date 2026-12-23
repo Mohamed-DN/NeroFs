@@ -3014,3 +3014,172 @@ fn a_pass_is_stored_only_together_with_its_findings() {
     assert_eq!(rest[1], ScrubKey::State(ScrubTarget::LocalPacks));
     assert_eq!(take(u64::MAX, true), []);
 }
+
+/// A disk that dies after it answered some reads: only what was damaged before is a finding, and the pass
+/// goes on at the first item without an answer.
+#[test]
+fn a_disk_that_dies_during_a_step_is_not_damage_either() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let (_, bad) = env.add(&v, "f0", 3000);
+    for i in 1..20 {
+        env.add(&v, &format!("f{i}"), 3000);
+    }
+    env.damage(bad, FIRST_CHUNK);
+    let schedule = ScrubSchedule::default();
+    let health = |v: &ObjVfs| v.scrub_health(&schedule).unwrap();
+    let one = ScrubBudget {
+        max_bytes: 1,
+        ..ScrubBudget::default()
+    };
+    let step = |budget| {
+        env.clock.advance(DAY);
+        v.scrub_step(ScrubTarget::LocalPacks, budget)
+    };
+    while step(one).unwrap().new_findings == 0 {}
+    for good_first in [false, true] {
+        // One read is answered, or none.
+        if good_first {
+            for _ in 0..3 {
+                let nothing = SimReadFault::FlipByte { offset: 0, xor: 0 };
+                env.packs.queue_read_fault(nothing).unwrap();
+            }
+        }
+        for _ in 0..500 {
+            env.packs.queue_read_fault(SimReadFault::Io).unwrap();
+        }
+        let e = step(ScrubBudget::default()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert!(health(&v).disk_silent);
+        assert_eq!(health(&v).open_damage, 1, "good_first={good_first}");
+        env.packs.crash(SimObjectCrashMode::ProcessKill).unwrap();
+    }
+    while step(ScrubBudget::default()).unwrap().complete.is_none() {}
+    assert!(!health(&v).disk_silent);
+    assert_eq!(health(&v).open_damage, 1);
+}
+
+/// An unfinished full read of the S3 store ends with the wish for it, because it can cost money.
+#[test]
+fn an_unfinished_remote_pass_needs_the_schedule_or_the_owner() {
+    let mut env = Env::new(false, true);
+    let v = env.open().unwrap();
+    for i in 0..3 {
+        env.add(&v, &format!("f{i}"), 3000);
+    }
+    v.drain_remote().unwrap();
+    let one = ScrubBudget {
+        max_bytes: 1,
+        max_objects: 1,
+    };
+    let deep = |v: &ObjVfs, schedule: &ScrubSchedule| {
+        let status = v.scrub_status(schedule).unwrap();
+        let s = status
+            .into_iter()
+            .find(|s| s.target == ScrubTarget::RemoteDeep);
+        let s = s.unwrap();
+        (s.in_progress, s.due)
+    };
+    let never = ScrubSchedule::NEVER;
+    v.request_scrub(true).unwrap();
+    v.scrub_step(ScrubTarget::RemoteDeep, one).unwrap();
+    assert_eq!(deep(&v, &never), (true, true));
+    v.cancel_remote_deep().unwrap();
+    assert_eq!(deep(&v, &never), (true, false));
+    v.request_scrub(false).unwrap();
+    assert_eq!(deep(&v, &never), (true, false));
+    assert_eq!(deep(&v, &ScrubSchedule::default()), (true, true));
+    v.request_scrub(true).unwrap();
+    v.checkpoint().unwrap();
+    drop(v);
+    let v = env.open().unwrap();
+    assert_eq!(
+        deep(&v, &never),
+        (true, false),
+        "nobody asks after a restart"
+    );
+    v.request_scrub(true).unwrap();
+    assert!(run_due(&v, &env.clock, &never).is_empty());
+    assert_eq!(deep(&v, &never), (false, false));
+}
+
+/// What it finds could not be stored, so a restart would read and pay again.
+#[test]
+fn a_full_remote_read_waits_while_findings_have_no_room() {
+    let mut env = Env::new(false, true);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 3000);
+    v.drain_remote().unwrap();
+    v.pretend_damage(1).unwrap();
+    let take = |findings| {
+        let room = RowRoom {
+            findings,
+            state: true,
+        };
+        v.inner.scrub.take_rows(None, room);
+    };
+    let deep = || v.scrub_step(ScrubTarget::RemoteDeep, ScrubBudget::default());
+    take(0);
+    let step = deep().unwrap();
+    assert!(step.retry_after.is_some() && step.bytes_read == 0);
+    take(1 << 20);
+    assert!(deep().unwrap().complete.is_some());
+}
+
+/// Damage seen by a clock that was ahead must not stay when it is gone.
+#[test]
+fn a_finding_of_a_clock_that_was_ahead_ends_with_the_damage() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let (_, pack) = env.add(&v, "f", 3000);
+    let year = 365 * 24 * 3600 * 1_000_000_000;
+    let set = |by: i128| {
+        let at = env.clock.now().as_unix_nanos() + by;
+        env.clock.set_wall(at.try_into().unwrap());
+    };
+    set(year);
+    env.damage(pack, FIRST_CHUNK);
+    env.scrub(&v, ScrubTarget::LocalPacks);
+    set(-year);
+    assert_eq!(env.scrub(&v, ScrubTarget::LocalPacks).open_findings, 1);
+    // The same change again puts the byte right.
+    env.damage(pack, FIRST_CHUNK);
+    assert_eq!(env.scrub(&v, ScrubTarget::LocalPacks).open_findings, 0);
+}
+
+#[test]
+fn a_clock_that_is_not_set_makes_no_check_late() {
+    let env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let real = env.clock.now();
+    let schedule = ScrubSchedule::default();
+    env.clock.set_wall(0);
+    v.watch_scrub(true, false).unwrap();
+    env.clock.set_wall(real.as_unix_nanos().try_into().unwrap());
+    let health = v.scrub_health(&schedule).unwrap();
+    assert!(health.late_at.unwrap() > env.clock.now());
+    v.watch_scrub(true, false).unwrap();
+    let health = v.scrub_health(&schedule).unwrap();
+    assert!(health.enabled_since >= Some(real));
+}
+
+/// The way of docs/OPERATIONS.md, section 5.10, until the server repairs the index by itself.
+#[test]
+fn a_switch_of_the_profile_and_back_puts_the_name_index_right() {
+    let mut env = Env::new(false, false);
+    env.profile = SemanticProfile::Mixed;
+    let v = env.open().unwrap();
+    for name in ["Alpha", "Beta"] {
+        env.add(&v, name, 100);
+    }
+    let mut n = 0;
+    env.edit_rows(PREFIX_CASEFOLD, |_, row| {
+        n += 1;
+        (n > 1).then_some(row)
+    });
+    assert_eq!(env.scrub(&v, ScrubTarget::NameIndex).open_findings, 1);
+    v.switch_profile(SemanticProfile::Posix).unwrap();
+    v.switch_profile(SemanticProfile::Mixed).unwrap();
+    assert_eq!(env.scrub(&v, ScrubTarget::NameIndex).open_findings, 0);
+    assert!(v.lookup(&root(), ROOT, b"alpha").is_ok());
+}

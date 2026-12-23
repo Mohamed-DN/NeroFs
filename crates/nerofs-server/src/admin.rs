@@ -1060,6 +1060,7 @@ fn scrub(view: &ScrubView) -> Scrub {
         completed_at: secs(t.completed),
         result: t.outcome.map(|o| match o {
             ScrubOutcome::Clean => ScrubResult::Intact,
+            ScrubOutcome::Damaged if t.open_findings == 0 => ScrubResult::Repaired,
             ScrubOutcome::Damaged => ScrubResult::Damaged,
             ScrubOutcome::Inconclusive => ScrubResult::Unclear,
             ScrubOutcome::Unverifiable => ScrubResult::NotCheckable,

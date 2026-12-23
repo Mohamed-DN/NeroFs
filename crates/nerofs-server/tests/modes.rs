@@ -1200,10 +1200,10 @@ fn damage_in_a_pack_is_found_by_a_check_on_request() {
             String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap(),
         )
     };
-    wait_until("a pack", || !packs().is_empty());
     drop(c);
-    // Chunks that are not in a pack yet are not checked.
+    // Chunks that are not in a pack yet are not checked. The stop writes them.
     s.term();
+    assert!(!packs().is_empty());
     let s = lab.start(&config);
 
     let check = || {
@@ -1232,6 +1232,12 @@ fn damage_in_a_pack_is_found_by_a_check_on_request() {
     assert_eq!(code, Some(4), "{text}");
     assert!(text.contains("DAMAGE FOUND"), "{text}");
     assert!(text.contains("damaged and not repaired: 1."), "{text}");
+    let log = s.output();
+    let line = log.lines().find(|l| l.contains("scrub finding")).unwrap();
+    assert!(
+        line.contains("tank") && line.contains("in pack 1"),
+        "{line}"
+    );
     s.term();
 }
 

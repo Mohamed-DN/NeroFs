@@ -1155,7 +1155,12 @@ fn scrub_text(out: &mut String, dataset: &str, s: &Scrub, now: i64) {
         );
     }
     for c in &s.checks {
-        let _ = writeln!(out, "  {:<32} {}", part(&c.part), check_text(c, now));
+        let _ = writeln!(
+            out,
+            "  {:<32} {}",
+            part(&c.part),
+            check_text(c, s.activity, now)
+        );
     }
     if !s.contents_checked {
         out.push_str(
@@ -1220,10 +1225,11 @@ fn ago(at: i64, now: i64) -> String {
     duration(now.saturating_sub(at).max(0).unsigned_abs())
 }
 
-fn check_text(c: &ScrubCheck, now: i64) -> String {
+fn check_text(c: &ScrubCheck, activity: ScrubActivity, now: i64) -> String {
     let result = match c.result {
         Some(ScrubResult::Intact) => "intact",
         Some(ScrubResult::Damaged) => "DAMAGE FOUND",
+        Some(ScrubResult::Repaired) => "damage found and repaired",
         Some(ScrubResult::Unclear) => {
             "no damage found, but not everything could be read from the disk itself"
         }
@@ -1233,12 +1239,16 @@ fn check_text(c: &ScrubCheck, now: i64) -> String {
     };
     match (c.running, c.started_at, c.completed_at) {
         (true, Some(began), _) => {
-            let so_far = if c.result == Some(ScrubResult::Damaged) {
-                "DAMAGE FOUND"
-            } else {
-                "nothing found so far"
+            let so_far = match c.result {
+                Some(ScrubResult::Damaged | ScrubResult::Repaired) => result,
+                _ => "nothing found so far",
             };
-            format!("running for {}, {so_far}", ago(began, now))
+            let begun = ago(began, now);
+            if activity == ScrubActivity::Running {
+                format!("running for {begun}, {so_far}")
+            } else {
+                format!("not finished, begun {begun} ago, {so_far}")
+            }
         }
         (_, _, Some(ended)) if c.result != Some(ScrubResult::NotCheckable) => {
             format!("{result}, {} ago", ago(ended, now))

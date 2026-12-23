@@ -181,8 +181,8 @@ so then nothing answers: alert on that too.
 | `nerofs_dataset_scrub_findings_lost` | `dataset` | 1 while more is damaged than the server can note. **Alert on 1** |
 | `nerofs_dataset_scrub_disk_silent` | `dataset` | 1 while the disk of `data_dir` answers no read of the check. **Alert on 1** |
 | `nerofs_dataset_scrub_unclear` | `dataset` | Parts that could not be judged, because reads failed or gave different answers |
-| `nerofs_dataset_scrub_last_complete_timestamp_seconds` | `dataset`, `check` | When the last complete check of `data`, `s3`, `s3_full`, `file_lists`, `journal`, `metadata` or `name_index` ended; absent before the first |
-| `nerofs_dataset_scrub_read_bytes_total`, `nerofs_dataset_scrub_repaired_total` | `dataset` | Bytes read by the check and damage repaired, since the start |
+| `nerofs_dataset_scrub_last_complete_timestamp_seconds` | `dataset`, `check` | When the last complete check of `data`, `s3`, `s3_full`, `file_lists`, `journal`, `metadata` or `name_index` ended; absent before the first, and for what cannot be checked |
+| `nerofs_dataset_scrub_read_bytes_total`, `nerofs_dataset_scrub_repaired_total` | `dataset` | Bytes read by the check (for names an estimate) and damage repaired, since the start |
 | `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
 | `nerofs_connections_accepted_total`, `nerofs_connections_served_total` | | Connections of all listeners before and after the network gate and limits |
 | `nerofs_connections_refused_total` | `reason` | `unknown_zone`, `zone_not_allowed`, `not_vouched`, `connection_limit` |
@@ -262,11 +262,11 @@ the defaults apply. The command `nerofs scrub` shows the results (`OPERATIONS.md
 | `interval_days` | integer 1-365 | `30` | Everything on the local disks once in this time |
 | `max_mib_per_second` | integer 1-4096 | `32` | Never read faster than this. At 32, 4 TB take about 33 hours |
 | `remote_interval_days` | integer 0-365 | `7` | Only with an S3 store: ask for each object whether it is there, with the right size and end. At least one request for each object. `0` is never |
-| `remote_full_interval_days` | integer 0-365 | `0` | Only with an S3 store: read the objects completely. **The store may charge for it.** `0` is never by itself; `nerofs scrub start DATASET --s3-full` does it once |
+| `remote_full_interval_days` | integer 0-365 | `0` | Only with an S3 store: read the objects completely. **The store may charge for it.** Never faster than 8 MiB per second. `0` is never by itself; `nerofs scrub start DATASET --s3-full` does it once |
 
 With `mode = "native"` the journal, the metadata and the name index are checked, but **not the contents of the files**: a plain file has no
-checksum to compare with. With `mode = "object"` the contents are checked too. Damage is reported. Only the journal and the metadata are
-put right by themselves, where what is known otherwise is enough.
+checksum to compare with. With `mode = "object"` the contents are checked too. Damage is reported. Only the
+journal is put right by itself. Damage in the metadata makes the dataset read-only at once.
 
 Peers that are IPv4-compatible (`::a.b.c.d`) or NAT64 (`64:ff9b::/96`) addresses are classified as IPv6 and so never match an IPv4 rule (fail closed).
 

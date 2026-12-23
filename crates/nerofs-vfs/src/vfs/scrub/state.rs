@@ -8,6 +8,7 @@
 //! last changes in a crash costs a repeated scan, never data.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -80,6 +81,9 @@ impl Pace {
     }
 }
 
+/// Failed steps in a row, and when the next one may be tried.
+type Failures = (u32, MonoInstant);
+
 /// Position of a check of the casefold index. Not stored: the keys hold names.
 #[derive(Debug, Clone)]
 pub(super) enum NamePosition {
@@ -105,7 +109,7 @@ pub(super) struct ScrubState {
     pub(super) watch: WatchRow,
     /// Repair is not left to the owner: new damage has a while before it counts.
     pub(super) auto_repair: bool,
-    /// Asked for by the owner, whatever the schedule says.
+    /// Asked for by the owner, whatever the schedule says, and not completed yet.
     pub(super) requested: BTreeSet<ScrubTarget>,
     /// Targets whose findings may be among those that did not fit.
     lost: BTreeSet<ScrubTarget>,
@@ -121,14 +125,59 @@ pub(super) struct ScrubState {
     pub(super) metrics: ScrubMetrics,
     pub(super) rates: ScrubRates,
     /// Failed steps in a row, and when the next one may be tried.
-    failed: BTreeMap<ScrubTarget, (u32, MonoInstant)>,
+    failed: BTreeMap<ScrubTarget, Failures>,
     running: BTreeSet<ScrubTarget>,
     local_pace: Pace,
     remote_pace: Pace,
     /// Rows to write or delete with the next checkpoint.
     changed: BTreeSet<ScrubKey>,
     /// Findings waited for room at the last checkpoint.
-    short_of_room: bool,
+    pub(super) short_of_room: bool,
+    /// New findings to log once the lock is free; without a class, the first that did not fit.
+    news: Vec<(FindingId, Option<FindingClass>)>,
+}
+
+/// A finding for the log: ids and addresses only, no name.
+struct Part(FindingId);
+
+impl fmt::Display for Part {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let place = match self.0.target {
+            ScrubTarget::LocalPacks => "data",
+            ScrubTarget::RemoteShallow | ScrubTarget::RemoteDeep => "S3",
+            ScrubTarget::Manifests => "file lists",
+            ScrubTarget::Journal => "journal",
+            ScrubTarget::Metadata => "metadata",
+            ScrubTarget::NameIndex => "name index",
+        };
+        write!(f, "{place}: ")?;
+        match self.0.item {
+            FindingItem::Pack(pack) => write!(f, "pack {pack}"),
+            FindingItem::Chunk(pack, address) => write!(f, "chunk {address} in pack {pack}"),
+            FindingItem::Manifest(ino) => write!(f, "file {}", ino.get()),
+            FindingItem::SnapshotManifest(snapshot, ino) => {
+                write!(f, "file {} in snapshot {snapshot}", ino.get())
+            }
+            FindingItem::CatalogRow(pack) => write!(f, "S3 record of pack {pack}"),
+            FindingItem::Segment(lsn) => write!(f, "segment from LSN {}", lsn.get()),
+            FindingItem::Block(offset) => write!(f, "block at byte {offset}"),
+            FindingItem::MetadataFile => f.write_str("the file as a whole"),
+            FindingItem::NameIndex => f.write_str("a name"),
+        }
+    }
+}
+
+fn log_news(news: Vec<(FindingId, Option<FindingClass>)>) {
+    for (id, class) in news {
+        let part = Part(id);
+        match class {
+            Some(class) => tracing::warn!(%part, ?class, "scrub finding"),
+            None => tracing::error!(
+                %part,
+                "scrub finding: more is damaged than the list holds; from here on it is only counted"
+            ),
+        }
+    }
 }
 
 const fn is_remote(target: ScrubTarget) -> bool {
@@ -173,6 +222,18 @@ impl ScrubState {
         *times = times.saturating_add(1);
     }
 
+    /// Takes a [`Self::note_step`] back: the step did nothing.
+    pub(super) fn unnote_step(&mut self, target: ScrubTarget, before: Option<Failures>) {
+        match before {
+            Some(before) => self.failed.insert(target, before),
+            None => self.failed.remove(&target),
+        };
+    }
+
+    pub(super) fn failures(&self, target: ScrubTarget) -> Option<Failures> {
+        self.failed.get(&target).copied()
+    }
+
     /// The owner does not want to wait.
     pub(super) fn retry_now(&mut self) {
         self.failed.clear();
@@ -215,7 +276,9 @@ impl ScrubState {
         } else if self.findings.len() >= MAX_FINDINGS {
             self.repair.overflow = self.repair.overflow.saturating_add(1);
             self.lost.insert(id.target);
-            self.losing.insert(id.target);
+            if self.losing.insert(id.target) {
+                self.news.push((id, None));
+            }
             self.touch(ScrubKey::Repair);
             return true;
         } else {
@@ -234,6 +297,7 @@ impl ScrubState {
         };
         self.touch(ScrubKey::Finding(id));
         if new {
+            self.news.push((id, Some(class)));
             let m = &mut self.metrics;
             match class {
                 FindingClass::Unstable => m.unstable = m.unstable.saturating_add(1),
@@ -256,8 +320,17 @@ impl ScrubState {
     /// A new pass of `target` begins.
     pub(super) fn begin(&mut self, target: ScrubTarget, at: StoredCursor, now: Timestamp) {
         self.pass_bytes.remove(&target);
-        self.requested.remove(&target);
         self.losing.remove(&target);
+        // This pass has seen nothing yet. After a clock that was ahead some rows say otherwise, and they
+        // would stay for as long as it was ahead.
+        let before = now.as_unix_nanos().saturating_sub(1);
+        let before = Timestamp::from_unix_nanos(i64::try_from(before).unwrap_or(0));
+        for (&id, row) in &mut self.findings {
+            if id.target == target && row.last_seen >= now {
+                row.last_seen = before;
+                self.changed.insert(ScrubKey::Finding(id));
+            }
+        }
         let row = self.target(target);
         row.cursor = Some(at);
         row.started = Some(now);
@@ -487,6 +560,7 @@ impl<D: JournalDir> ScrubRuntime<D> {
                 now,
             );
         }
+        log_news(std::mem::take(&mut st.news));
         let dirty = AtomicBool::new(!st.changed.is_empty());
         let mut classes = st.findings.values();
         let replaying = classes.any(|row| {
@@ -529,6 +603,9 @@ impl<D: JournalDir> ScrubRuntime<D> {
         if !st.changed.is_empty() {
             self.dirty.store(true, Ordering::SeqCst);
         }
+        let news = std::mem::take(&mut st.news);
+        drop(st);
+        log_news(news);
         Ok(out)
     }
 

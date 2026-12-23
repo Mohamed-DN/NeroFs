@@ -870,6 +870,8 @@ impl OpenDataset {
             ..VfsOptions::default()
         };
         let mut maintenance = None;
+        // What the open finds is logged with the name.
+        let opening = tracing::error_span!("open", dataset = %cfg.name).entered();
         let plane = if object {
             let (vfs, stopping) = Self::open_object(cfg, id, engine, services, options, fresh)?;
             if background {
@@ -905,6 +907,7 @@ impl OpenDataset {
         if object {
             storage::end_first_start(&cfg.metadata_dir)?;
         }
+        drop(opening);
         tracing::info!(
             dataset = %cfg.name,
             id = %id,
@@ -1394,10 +1397,7 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
     }
 
     fn pause_scrub(&self) -> Result<()> {
-        self.with_scrub(|_, scrub| {
-            scrub.pause();
-            Ok(())
-        })
+        self.with_scrub(|vfs, scrub| scrub.pause(vfs))
     }
 }
 

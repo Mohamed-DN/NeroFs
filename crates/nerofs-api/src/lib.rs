@@ -443,8 +443,10 @@ pub struct ScrubCheck {
 pub enum ScrubResult {
     /// Everything was read and is intact.
     Intact,
-    /// Damage was found. It may be repaired by now.
+    /// Damage was found.
     Damaged,
+    /// Damage was found and is repaired by now.
+    Repaired,
     /// No damage was found, but not everything could be judged.
     Unclear,
     /// There is nothing to compare with.

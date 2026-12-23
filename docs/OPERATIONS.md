@@ -494,19 +494,45 @@ sudo nerofs scrub stop main         # stop for a day, for example while a disk i
   It checks its own journal, metadata and name index. Your protection for the files is a backup that passed its drill (section 6).
 - `stop` lasts a day, or until `start` or a restart of the server. The check goes on from where it was.
 - `start --s3-full` also reads every object in S3 completely. The command says how much that is and asks, because the store may charge for it.
-- A check never makes the server unable to write: the list of what it found leaves the last room on the metadata disk alone.
+  After `stop` or a restart this part goes on only when you ask for it again, from where it was, or when `remote_full_interval_days` is set.
+- What a check finds is stored only while the metadata disk has room to spare. Until then it is in memory, and after a restart it is found again.
+- **Damage in the metadata makes the dataset read-only at once**, before a wrong page is copied into new ones. This is meant so; what to do is below.
 
 **If something is damaged**, `scrub status` says so and its exit status is 4. The log names each part:
 `journalctl -u nerofs --grep 'scrub finding'`.
 
-1. Look at the disk first: `sudo smartctl -a /dev/...`, `journalctl -k`, its cable. One damaged part is often the first of several.
-2. Check that you have a backup that passed its drill, and keep it: `sudo nerofs-backup status`. Do not delete older ones now.
-3. *Metadata*: the dataset becomes read-only when the server cannot trust it. Follow section 5.6, step 4.
-4. *Data* or *S3* (object mode): the damaged chunks belong to one or more files, and reading such a file gives an error. Restore these files from the backup,
-   then delete the damaged ones. The server does not name the files yet.
-5. Run `sudo nerofs scrub start main` again after the repair. A part that is no longer damaged leaves the list.
+Start with two things, whatever it is. Look at the disk: `sudo smartctl -a /dev/...`, `journalctl -k`, its cable; one damaged part is often the
+first of several. And check that you have a backup that passed its drill: `sudo nerofs-backup status`. Do not delete older ones now.
 
-*Journal* and *name index* need nothing from you: the server writes the data again from what it knows, and `scrub status` says when something was last repaired.
+**Metadata.** The dataset is read-only, and every change that was confirmed is still in the metadata or the journal. Often only a page is damaged that is not
+needed any more, so try a restart before a backup:
+
+1. Copy what is newer than the backup to another computer, through the share. Reading works now, and after the restart the dataset may not open.
+2. If the disk gives errors, replace it before anything else, and go on with step 4 of section 5.6.
+3. `sudo systemctl restart nerofs`, then `sudo nerofs status`. If the dataset does not open, go on with step 4 of section 5.6.
+4. If it opens, run `sudo nerofs scrub start main` at once and look at the result. **The server does not remember this damage after a restart**, because it
+   could not write it down.
+
+**Data** or **S3** (object mode). The damaged chunks belong to one or more files, and reading such a file gives an error. Restore these files from the backup,
+then delete the damaged ones. The server does not name the files yet. Then run `sudo nerofs scrub start main`: a part that is no longer damaged leaves the list.
+
+**File lists** (object mode). The content of the file with the number in the log cannot be found any more. Restore it from the backup.
+
+**Name index** (only with `profile = "windows"` or `"mixed"`). A file may not be found when its name is typed with other capitals. The files are not
+affected, and the server can build the index again while it is stopped:
+
+```sh
+sudo systemctl stop nerofs
+sudo -u nerofs nerofs-server switch-profile --config /etc/nerofs/nerofs.toml --dataset main --to posix
+# The second command needs a file that says "posix"; the real one stays as it is.
+sed 's/^\( *profile *= *\).*/\1"posix"/' /etc/nerofs/nerofs.toml | sudo tee /etc/nerofs/index-repair.toml >/dev/null
+sudo -u nerofs nerofs-server switch-profile --config /etc/nerofs/index-repair.toml --dataset main --to mixed   # or windows, as it was
+sudo rm /etc/nerofs/index-repair.toml
+sudo systemctl start nerofs
+sudo nerofs scrub start main
+```
+
+**Journal.** Nothing to do. The server has stored what it describes elsewhere and removes the damaged part. `scrub status` says when something was last repaired.
 
 *"the disk of data_dir answers no read"* is about the disk or its cable, not about single files, so no file is reported as damaged. The check goes on when the
 disk answers again.

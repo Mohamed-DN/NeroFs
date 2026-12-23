@@ -175,14 +175,19 @@ Steps 1 to 3 already help every owner of today. `findings` with paths is built i
 
 ## 11. What step 1 changed
 
-- **No key `repair` yet.** It would promise something the server does not do. Until step 4 it is an unknown key and refused. Repair of the journal and the
-  metadata, which needs no second copy, happens inside the pass.
+- **No key `repair` yet.** It would promise something the server does not do. Until step 4 it is an unknown key and refused. Only damage in the
+  journal is put right inside the pass. The name index needs no second copy either, but its rebuild holds up all writes, so it waits for step 4;
+  `OPERATIONS.md` 5.10 has the way by hand.
 - **Object mode is checked from the start**, because the server can open such datasets since PR 60. Damage is reported and counts in `scrub_health()`.
 - `scrub stop` lasts a day, or until `start` or a restart. A stop without an end would be forgotten.
 - The check does not wait for a quota count or a restore. Both hold the same lock as a step, so a step waits by itself, and the pace is the protection.
 - `scrub_health()` also returns `late_at`, the moment from which `check-late` holds, and `unclear`, the findings without a proof.
 - The two stored times are a new key under the prefix `B` and not a new version of the existing rows, so that older rows stay readable.
-- A disk that answers nothing is recognised by a probe of other packs before a finding is written.
+- A disk that answers nothing any more, also in the middle of a step, is recognised by a probe of other packs before a finding is written.
+- An unfinished full read of S3 goes on only while the schedule or the owner asks for it: not after `stop`, a restart or a changed setting.
+- Damage in the metadata cannot be stored, because the dataset stops at once. After a restart nothing tells of it. A note outside the metadata file, for the
+  alert `damage-found`, belongs to step 2.
 - **R3-2 was a real defect:** 65,536 findings on a 24 MiB disk with 20 % free ended in "No space left on device", and the dataset stopped. The rows now count in the space
-  that is kept free, and a pass that has no room for its findings waits at its place (`findings_never_fill_the_metadata`).
+  that is kept free, and the place of a pass is not stored before its findings, so a restart sees them again (`findings_never_fill_the_metadata`). The full read of S3 waits
+  meanwhile, because it would pay twice.
 - `RolledBack` ends as repaired once a checkpoint covers what the journal brought back.

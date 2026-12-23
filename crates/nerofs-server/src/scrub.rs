@@ -104,6 +104,10 @@ struct Control {
     paused_until: Option<Instant>,
     /// Asked for by the owner, and not done yet.
     asked: bool,
+    /// Counts the requests, so that one during a step is not taken for done.
+    requests: u64,
+    /// Before this moment only what is asked for is checked.
+    quiet_until: Option<Instant>,
     /// Do not wait any longer.
     hurry: bool,
 }
@@ -182,7 +186,9 @@ impl Scrub {
                 _ if c.ended || c.finished => ScrubActivity::Ended,
                 Some(left) => ScrubActivity::Paused(left),
                 None if !self.config.enabled && !c.asked => ScrubActivity::Off,
-                None if c.asked || targets.iter().any(|t| t.in_progress) => ScrubActivity::Running,
+                None if c.asked => ScrubActivity::Running,
+                None if c.quiet_until.is_some_and(|at| Instant::now() < at) => ScrubActivity::Idle,
+                None if targets.iter().any(|t| t.in_progress && t.due) => ScrubActivity::Running,
                 None => ScrubActivity::Idle,
             }
         };
@@ -213,14 +219,27 @@ impl Scrub {
         let mut c = self.control();
         c.paused_until = None;
         c.asked = true;
+        c.requests = c.requests.wrapping_add(1);
         c.hurry = true;
         drop(c);
         self.changed.notify_all();
         Ok(())
     }
 
-    /// Stops the check for [`PAUSE`]. The step that runs ends first.
-    pub(crate) fn pause(&self) {
+    /// Stops the check for [`PAUSE`]. The step that runs ends first. A full read of the S3 store that was
+    /// asked for does not go on by itself, because it can cost money.
+    pub(crate) fn pause<E, D, S>(&self, vfs: &Vfs<E, D, S>) -> Result<()>
+    where
+        E: MetadataEngine + 'static,
+        D: JournalDir + 'static,
+        S: DataStore + 'static,
+    {
+        vfs.cancel_remote_deep()?;
+        self.pause_thread();
+        Ok(())
+    }
+
+    fn pause_thread(&self) {
         let mut c = self.control();
         c.asked = false;
         // Switched off, it stays stopped for good.
@@ -312,6 +331,13 @@ where
     })?;
     // Repair is left to the owner until its open points are settled (WP-3-SCRUB, step 4).
     vfs.watch_scrub(config.enabled, false)?;
+    if config.enabled && config.remote_interval() > 0 && config.remote_full_interval() == 0 {
+        tracing::info!(
+            dataset,
+            "the objects in the S3 store are never read completely by itself, because that can cost money \
+             (remote_full_interval_days)"
+        );
+    }
     scrub.publish(vfs)?;
     let spread = Duration::from_secs(rng.next_u64()? % SPREAD.as_secs());
     let name = dataset.to_owned();
@@ -341,6 +367,7 @@ fn run<E, D, S, L>(
     S: DataStore + 'static,
 {
     let begin = Instant::now() + first;
+    scrub.control().quiet_until = Some(begin);
     let mut published = Instant::now();
     let mut wait = first.min(IDLE);
     loop {
@@ -385,12 +412,19 @@ where
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
+    let _span = tracing::error_span!("scrub", dataset).entered();
+    let requests = scrub.control().requests;
     let work = || vfs.scrub_due_step(&scrub.schedule, ScrubBudget::default());
     let done = std::panic::catch_unwind(AssertUnwindSafe(work));
     match done {
         Ok(Ok(None)) => {
-            scrub.control().asked = false;
-            IDLE
+            let mut c = scrub.control();
+            if c.requests == requests {
+                c.asked = false;
+                IDLE
+            } else {
+                Duration::ZERO
+            }
         }
         Ok(Ok(Some(done))) => {
             report(dataset, &done);
@@ -465,7 +499,7 @@ mod tests {
     fn a_pause_ends_by_itself_and_off_waits_for_the_owner() {
         let scrub = Scrub::new(&config(""));
         assert!(scrub.may_run());
-        scrub.pause();
+        scrub.pause_thread();
         assert!(!scrub.may_run());
         scrub.control().paused_until = Some(Instant::now());
         assert!(scrub.may_run());
@@ -474,7 +508,7 @@ mod tests {
         assert!(!off.may_run());
         off.control().asked = true;
         assert!(off.may_run());
-        off.pause();
+        off.pause_thread();
         assert!(!off.may_run());
         assert_eq!(off.control().paused_until, None);
     }

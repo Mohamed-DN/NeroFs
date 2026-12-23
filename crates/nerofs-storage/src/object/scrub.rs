@@ -149,8 +149,8 @@ pub struct ScrubStep {
     /// Whether every local read bypassed the page cache as far as the backend can tell. If not, the
     /// medium itself was not checked.
     pub cache_bypassed: bool,
-    /// The disk of the local packs answers no read at all, so the errors say nothing about single packs.
-    /// The cursor did not move and there are no findings.
+    /// The disk of the local packs answers no read any more, so the errors say nothing about single packs.
+    /// The cursor stands at the first item that was not answered, and there is no finding from there on.
     pub disk_silent: bool,
     /// Items that were read and are intact.
     pub intact: u64,
@@ -280,6 +280,8 @@ struct LocalReads<'a, B> {
     bytes: Cell<u64>,
     bypassed: Cell<bool>,
     intact: Cell<u64>,
+    /// The first item with a finding because of an I/O error, and the number of findings before it.
+    unanswered: Cell<Option<(u64, u64, usize)>>,
 }
 
 impl<B: PackBackend> LocalReads<'_, B> {
@@ -340,6 +342,7 @@ impl<B: PackBackend> LocalTier<B> {
             bytes: Cell::new(0),
             bypassed: Cell::new(true),
             intact: Cell::new(0),
+            unanswered: Cell::new(None),
         };
         while let Some(at) = step.cursor {
             let Some(stored) = self.stored_pack(at.next_pack_id, at.last_pack_id)? else {
@@ -380,10 +383,16 @@ impl<B: PackBackend> LocalTier<B> {
         step.bytes_read = reads.bytes.get();
         step.cache_bypassed = reads.bypassed.get();
         step.intact = reads.intact.get();
-        let failed = step.findings.iter().any(|f| f.cause == ErrorKind::Io);
-        if failed && step.intact == 0 && !self.disk_answers(cursor.next_pack_id)? {
-            step.cursor = Some(cursor);
-            step.findings.clear();
+        // The disk may also have died after it answered some reads of this step.
+        if let Some((next_pack_id, next_item, before)) = reads.unanswered.get()
+            && !self.disk_answers(next_pack_id)?
+        {
+            step.cursor = Some(ScrubCursor {
+                next_pack_id,
+                next_item,
+                ..cursor
+            });
+            step.findings.truncate(before);
             step.disk_silent = true;
         }
         Ok(step)
@@ -456,6 +465,10 @@ impl<B: PackBackend> LocalTier<B> {
             if self.sealed_pack(pack.pack_id)?.is_none() {
                 // GC or compaction removed the pack while it was being read.
                 return Ok(None);
+            }
+            if failure.cause == ErrorKind::Io && reads.unanswered.get().is_none() {
+                let place = (pack.pack_id, item, findings.len());
+                reads.unanswered.set(Some(place));
             }
             findings.push(ScrubFinding {
                 tier: ScrubTier::Local,
