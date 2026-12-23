@@ -362,9 +362,29 @@ sudo nerofs quota check main        # count again and compare; changes nothing
 - `quota set` prints the command that puts the old limits back. `quota off` needs all limits removed first.
 - Every change is in the log, with the number of the user who asked: `journalctl -u nerofs --grep admin_`.
 
+**Alerts on your phone through NeroNet.** If a NeroNet node runs on the same machine, it can bring the alerts of `nerofs status` to you:
+
+```sh
+sudo nerofs alerts neronet on       # turn it on; says at once whether NeroNet took the list
+sudo nerofs alerts neronet          # how it goes, and which id stands for which dataset
+sudo nerofs alerts neronet off
+```
+
+- Allow alerts from NeroFS in NeroNet: its node needs `-storage-socket /run/neronet/storage.sock` and `-whois-group nerofs`, and that group must
+  be able to enter the directory of the socket. For another path add `--node-socket PATH`, not below `/tmp` or `/home`, which the server cannot see.
+- Only the node's account may write to that directory. Whoever puts a socket there gets the lists and can say "taken", so you would hear nothing.
+- Only what is wrong, how much it matters and since when goes there, with made-up ids. Names, paths and addresses do not.
+- A phone rings at most once in 10 minutes; what comes up in between is told together after that. Alerts that are only good to know never ring.
+- If NeroNet hears nothing for 5 minutes, it says that this server does not answer: the machine died, or the server did.
+- When the server is stopped in order, by you or by the nightly backup, it tells NeroNet, which then waits 2 hours. A backup that copies for
+  longer raises that alert although all is well; it ends when the server is back.
+  And if the server does not start again after it was stopped, you hear of it only after those 2 hours.
+- `off` tells NeroNet too, so it does not wait for this server any more. If NeroNet is not running then, the server tells it later.
+- The setting is kept in `/var/lib/nerofs/state/alerts-neronet.json` and survives restarts.
+
 For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,
 1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable or has an urgent alert, or the server no longer looks for alerts, `quota check`
-when numbers are wrong).
+when numbers are wrong, `alerts neronet` when it is on and NeroNet does not take the list).
 
 *"no NeroFS server answers"* although the service runs: either the service was not restarted since an upgrade, or
 the configuration comes from an older package and does not have the socket. Add this and restart:
@@ -561,7 +581,7 @@ was off at 02:00 makes the backup when it starts again. The drill needs room for
 cut off; raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. `nerofs-backup-check.timer` runs `status`
 at 08:00, at 20:00 and an hour after a start (raise
 `NEROFS_BACKUP_MAX_AGE_HOURS` if a backup with its drill takes longer than six hours), so it also notices a backup that never started. A problem shows as a failed unit in `systemctl --failed` and in
-`journalctl -u nerofs-backup -u nerofs-backup-check`, and `sudo nerofs status` says for each dataset when its backup is late or could not save it; NeroFS sends no message yet. For Prometheus, `status --metrics FILE`
+`journalctl -u nerofs-backup -u nerofs-backup-check`, and `sudo nerofs status` says for each dataset when its backup is late or could not save it. To hear of it on a phone, see "Alerts on your phone through NeroNet" above. For Prometheus, `status --metrics FILE`
 writes `nerofs_backup_newest_timestamp_seconds` and `nerofs_backup_newest_proven_timestamp_seconds` for the text file
 collector of node_exporter; alert on their age.
 
