@@ -96,9 +96,9 @@ pub enum XattrBridge {
     Ea,
 }
 
-const EA_BRIDGE_PREFIX: &[u8] = b"nerofs.ea.";
+pub(super) const EA_BRIDGE_PREFIX: &[u8] = b"nerofs.ea.";
 
-fn resolve_xattr_target(
+pub(super) fn resolve_xattr_target(
     bridge: XattrBridge,
     ns: XattrNamespace,
     raw_name: &[u8],
@@ -115,7 +115,7 @@ fn resolve_xattr_target(
     Ok((ns, canonical_xattr_name(ns, raw_name)?))
 }
 
-fn xattr_storage_key(
+pub(super) fn xattr_storage_key(
     ino: InodeId,
     inode: &InodeRecord,
     ns: XattrNamespace,
@@ -130,7 +130,7 @@ fn xattr_storage_key(
     }
 }
 
-fn decode_xattr_row(
+pub(super) fn decode_xattr_row(
     ino: InodeId,
     inode: &InodeRecord,
     ns_byte: u8,
@@ -157,7 +157,7 @@ fn decode_xattr_row(
     XattrValue::decode(&plain)
 }
 
-fn range_bounds(b: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> (Bound<&[u8]>, Bound<&[u8]>) {
+pub(super) fn range_bounds(b: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> (Bound<&[u8]>, Bound<&[u8]>) {
     let s = match &b.0 {
         Bound::Included(v) => Bound::Included(v.as_slice()),
         Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
@@ -320,7 +320,7 @@ where
                 cookie,
             };
             self.log_creation(&mut lock, entry, parent_acl.as_ref())?;
-            Attr::new(id, &child)
+            self.attr(id, &child)
         };
         self.make_durable()?;
         Ok(attr)
@@ -434,27 +434,7 @@ where
         name: &[u8],
     ) -> Result<Vec<u8>> {
         let (ns, canon_name) = resolve_xattr_target(self.inner.options.xattr_bridge, ns, name)?;
-        let crypto = self.inner.crypto.as_deref();
-        self.with_view(|v| {
-            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
-            let acl = get_acl(v, ino, crypto)?;
-            perm::require_xattr(
-                p,
-                &inode,
-                acl.as_ref(),
-                perm::R,
-                "read permission denied for getxattr",
-            )?;
-            let key = xattr_storage_key(ino, &inode, ns, &canon_name, crypto)?;
-            let raw = v
-                .get(&key)?
-                .ok_or_else(|| Error::new(ErrorKind::NotFound, "xattr not found"))?;
-            let xv = decode_xattr_row(ino, &inode, ns.as_u8(), &raw, crypto)?;
-            if xv.name != canon_name {
-                return Err(corrupt("xattr value name does not match requested name"));
-            }
-            Ok(xv.value)
-        })
+        self.with_view(|v| self.reader().getxattr(v, p, ino, ns, &canon_name))
     }
 
     /// Lists canonical extended attribute names belonging to `ns` on `ino` (`PC-50`).
@@ -471,42 +451,7 @@ where
         ino: InodeId,
         ns: XattrNamespace,
     ) -> Result<Vec<Vec<u8>>> {
-        let crypto = self.inner.crypto.as_deref();
-        let bridge_ea = self.inner.options.xattr_bridge == XattrBridge::Ea;
-        self.with_view(|v| {
-            let inode = live_inode(v, ino, crypto)?.ok_or_else(|| stale(ino))?;
-            let acl = get_acl(v, ino, crypto)?;
-            perm::require_xattr(
-                p,
-                &inode,
-                acl.as_ref(),
-                perm::R,
-                "read permission denied for listxattr",
-            )?;
-            let range = xattr_range(ino);
-            let (s, e) = range_bounds(&range);
-            let rows = v.range(s, e, MAX_XATTR_COUNT_PER_INODE.saturating_add(1))?;
-            let mut names = Vec::new();
-            for (k, raw) in rows {
-                let (_, row_ns, _) = parse_xattr_key(&k)?;
-                if row_ns == ns.as_u8() {
-                    let xv = decode_xattr_row(ino, &inode, row_ns, &raw, crypto)?;
-                    names.push(xv.name);
-                } else if bridge_ea
-                    && ns == XattrNamespace::User
-                    && row_ns == XattrNamespace::Ea.as_u8()
-                {
-                    let xv = decode_xattr_row(ino, &inode, row_ns, &raw, crypto)?;
-                    let mut bridged = Vec::with_capacity(EA_BRIDGE_PREFIX.len() + xv.name.len());
-                    bridged.extend_from_slice(EA_BRIDGE_PREFIX);
-                    bridged.extend_from_slice(&xv.name);
-                    names.push(bridged);
-                }
-            }
-            names.sort();
-            names.dedup();
-            Ok(names)
-        })
+        self.with_view(|v| self.reader().listxattr(v, p, ino, ns))
     }
 
     /// Removes an extended attribute (`PC-50`).
@@ -613,7 +558,7 @@ where
                     inode: image.clone(),
                 }),
             )?;
-            Attr::new(ino, &image)
+            self.attr(ino, &image)
         };
         self.make_durable()?;
         Ok(attr)
@@ -653,7 +598,7 @@ where
                 ));
             }
             if end <= inode.size {
-                (Attr::new(ino, &inode), false)
+                (self.attr(ino, &inode), false)
             } else {
                 self.inner
                     .state
@@ -683,7 +628,7 @@ where
                         size_changed: true,
                     }),
                 )?;
-                (Attr::new(ino, &image), true)
+                (self.attr(ino, &image), true)
             }
         };
         if extended {
@@ -828,11 +773,22 @@ where
                             live_inode(v, outcome.inode, crypto)?.is_some(),
                         ))
                     })?;
+                    let mut left_in_place = false;
                     // No record may touch a sealed domain: its orphans go with the purge.
                     if is_orphan && live {
-                        self.log(&lock, Record::ReclaimOrphan { id: outcome.inode })?;
+                        match self.log(&lock, Record::ReclaimOrphan { id: outcome.inode }) {
+                            Ok(_) => {}
+                            // A snapshot keeps rows of the file and there is no room to copy them.
+                            // The close stands; the next open of the dataset tries again.
+                            Err(e) if e.kind() == ErrorKind::NoSpace => {
+                                tracing::warn!(inode = outcome.inode.get(), error = %e,
+                                    "removed file left in place");
+                                left_in_place = true;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
-                    reclaimed = is_orphan;
+                    reclaimed = is_orphan && !left_in_place;
                 }
             }
             if reclaimed {

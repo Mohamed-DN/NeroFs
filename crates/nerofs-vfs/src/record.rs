@@ -43,6 +43,10 @@ use nerofs_metadata::schema::{
     open_domain_symlink, open_domain_xattr, open_meta_value, seal_domain_name, seal_domain_symlink,
     seal_domain_xattr, seal_meta_value,
 };
+use nerofs_metadata::snapshot::{
+    HoldMode, MAX_SNAPSHOT_NAME, SNAPSHOT_DOMAIN_LEN, SNAPSHOT_RECORD_LEN, SnapshotDomainRoot,
+    SnapshotGlobal, SnapshotRecord, SnapshotState,
+};
 
 use crate::crypto::DatasetCrypto;
 
@@ -133,6 +137,18 @@ pub const KIND_WP25A_END: u16 = 0x014F;
 pub const KIND_WP25C_START: u16 = 0x0150;
 /// End of WP-2.5c kind range.
 pub const KIND_WP25C_END: u16 = 0x015F;
+/// Take a metadata snapshot (`WP-2.5c`, `ADR-0016`).
+pub const KIND_SNAPSHOT_CREATE: u16 = 0x0150;
+/// Delete a metadata snapshot; its rows are cleaned up later (`WP-2.5c`).
+pub const KIND_SNAPSHOT_DELETE: u16 = 0x0151;
+/// Begin the restore of a metadata snapshot (`WP-2.5c`).
+pub const KIND_SNAPSHOT_RESTORE: u16 = 0x0152;
+/// Store the Merkle root of a metadata snapshot (`WP-2.5c`, I-01).
+pub const KIND_SNAPSHOT_SEAL: u16 = 0x0153;
+/// Largest restore epoch: it is the upper 16 bits of the reported change attribute.
+pub const MAX_RESTORE_EPOCH: u32 = 0xFFFF;
+/// Largest number of erase domains one [`SnapshotSeal`] can hold.
+pub const MAX_SNAPSHOT_DOMAINS: usize = 65_536;
 /// Reserved kind range for WP-2.5d (erase domains).
 pub const KIND_WP25D_START: u16 = 0x0160;
 /// End of WP-2.5d kind range.
@@ -599,6 +615,19 @@ pub enum Record {
     SetattrAcl(SetattrAcl),
     /// Create an inode with an inherited ACL (`WP-2.4c`, `PC-43`).
     CreateWithAcl(CreateWithAcl),
+    /// Take a snapshot; `snapshot_id` is the LSN of this record (`WP-2.5c`, `ADR-0016`).
+    SnapshotCreate(SnapshotRecord),
+    /// Post-image of a snapshot record in state `Deleting` (`WP-2.5c`).
+    SnapshotDelete(SnapshotRecord),
+    /// Begin a restore; it is the last record until the restore is finished (`WP-2.5c`).
+    SnapshotRestore {
+        /// The snapshot the dataset goes back to.
+        snapshot_id: u64,
+        /// The restore epoch from now on: the previous one plus 1.
+        new_restore_epoch: u32,
+    },
+    /// Store the Merkle root of a snapshot (`WP-2.5c`, I-01).
+    SnapshotSeal(SnapshotSeal),
     /// Turn quota accounting on or off (`WP-2.5a`). `on` while it is on recounts the usage.
     SetQuotaAccounting {
         /// Whether usage is counted afterwards.
@@ -633,6 +662,15 @@ pub enum Record {
     EraseProgress(EraseStep),
 }
 
+/// SNAPSHOT_SEAL payload: the snapshot record with its root, and the subtree root per domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotSeal {
+    /// Post-image of the snapshot record; `sealed` is always set.
+    pub record: SnapshotRecord,
+    /// Subtree roots in strictly ascending domain order.
+    pub domains: Vec<(DomainId, SnapshotDomainRoot)>,
+}
+
 /// One blind write to the metadata engine (schema v2 keys, `WP-2.1b`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEffect {
@@ -654,6 +692,12 @@ pub enum EngineEffect {
     PutCheckpoint(u64),
     /// Put key `W`: remote-drained LSN (`WP-2.2a`).
     PutDrained(u64),
+    /// Put key `S` + snapshot id (`WP-2.5c`).
+    PutSnapshot(SnapshotRecord),
+    /// Put key `S`: dataset-wide snapshot state (`WP-2.5c`).
+    PutSnapshotGlobal(SnapshotGlobal),
+    /// Put key `S` + snapshot id + domain id: subtree root (`WP-2.5c`).
+    PutSnapshotDomain(u64, DomainId, SnapshotDomainRoot),
     /// Put key `O` + pack id: verified [`RemotePackMeta`] (`WP-2.2a`).
     PutRemotePack(RemotePackMeta),
     /// Delete key `O` + pack id (`WP-2.2b`).
@@ -906,6 +950,10 @@ fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
         | Record::SetQuota { .. }
         | Record::RemoteCommit(_)
         | Record::RemoteGc(_)
+        | Record::SnapshotCreate(_)
+        | Record::SnapshotDelete(_)
+        | Record::SnapshotRestore { .. }
+        | Record::SnapshotSeal(_)
         | Record::ReclaimOrphan { .. }
         | Record::SetDomain(_)
         | Record::EraseRequest(_)
@@ -1085,6 +1133,36 @@ fn read_acl(r: &mut Reader<'_>) -> Result<Acl> {
     )?)
 }
 
+fn put_snapshot(out: &mut Vec<u8>, record: &SnapshotRecord) -> Result<()> {
+    put_bytes_u32(out, &record.encode()?)
+}
+
+fn read_snapshot(r: &mut Reader<'_>) -> Result<SnapshotRecord> {
+    SnapshotRecord::decode(read_bytes_u32(
+        r,
+        SNAPSHOT_RECORD_LEN + MAX_SNAPSHOT_NAME,
+        "snapshot record in a VFS record is too long",
+    )?)
+}
+
+fn decode_snapshot_seal(r: &mut Reader<'_>) -> Result<SnapshotSeal> {
+    let record = read_snapshot(r)?;
+    let count = usize::try_from(r.u32()?).map_err(|_| corrupt("SNAPSHOT_SEAL domain count"))?;
+    check(
+        count <= MAX_SNAPSHOT_DOMAINS,
+        "SNAPSHOT_SEAL has too many domains",
+    )?;
+    let mut domains = Vec::new();
+    for _ in 0..count {
+        let domain = DomainId::from_bytes(r.array::<16>()?);
+        domains.push((
+            domain,
+            SnapshotDomainRoot::decode(r.take(SNAPSHOT_DOMAIN_LEN)?)?,
+        ));
+    }
+    Ok(SnapshotSeal { record, domains })
+}
+
 /// Decodes the payload of the VFS record at `lsn` (payload version 3, or 4 when encrypted).
 ///
 /// # Errors
@@ -1106,6 +1184,7 @@ pub fn decode(
     if !(KIND_INIT..=KIND_LINK).contains(&kind)
         && !(KIND_MKNOD..=KIND_RECLAIM_ORPHAN).contains(&kind)
         && !(KIND_SET_ACL..=KIND_CREATE_WITH_ACL).contains(&kind)
+        && !(KIND_SNAPSHOT_CREATE..=KIND_SNAPSHOT_SEAL).contains(&kind)
         && !(KIND_SET_QUOTA_ACCOUNTING..=KIND_CHARGED).contains(&kind)
         && !(KIND_SET_DOMAIN..=KIND_ERASE_PROGRESS).contains(&kind)
         && kind != KIND_SET_PROFILE
@@ -1293,6 +1372,13 @@ pub fn decode(
                 })
             }
             KIND_RECLAIM_ORPHAN => Record::ReclaimOrphan { id: r.id()? },
+            KIND_SNAPSHOT_CREATE => Record::SnapshotCreate(read_snapshot(&mut r)?),
+            KIND_SNAPSHOT_DELETE => Record::SnapshotDelete(read_snapshot(&mut r)?),
+            KIND_SNAPSHOT_RESTORE => Record::SnapshotRestore {
+                snapshot_id: r.u64()?,
+                new_restore_epoch: r.u32()?,
+            },
+            KIND_SNAPSHOT_SEAL => Record::SnapshotSeal(decode_snapshot_seal(&mut r)?),
             KIND_SET_PROFILE => {
                 let profile = SemanticProfile::from_u8(r.u8()?)?;
                 let unicode_version = r.u16()?;
@@ -1980,6 +2066,22 @@ fn validate(record: &Record) -> Result<()> {
         Record::ReclaimOrphan { id } => {
             check(*id != InodeId::ROOT, "RECLAIM_ORPHAN cannot remove root")
         }
+        Record::SnapshotCreate(s) => check(
+            s.state == SnapshotState::Live && s.sealed.is_none(),
+            "SNAPSHOT_CREATE of a deleted or sealed snapshot",
+        ),
+        Record::SnapshotDelete(s) => check(
+            s.state == SnapshotState::Deleting && s.hold_mode == HoldMode::None,
+            "SNAPSHOT_DELETE leaves the snapshot live or ignores a hold",
+        ),
+        Record::SnapshotRestore {
+            snapshot_id,
+            new_restore_epoch,
+        } => check(
+            *snapshot_id != 0 && (1..=MAX_RESTORE_EPOCH).contains(new_restore_epoch),
+            "SNAPSHOT_RESTORE id or epoch out of range",
+        ),
+        Record::SnapshotSeal(e) => validate_snapshot_seal(e),
         Record::SetProfile {
             profile,
             unicode_version,
@@ -2069,6 +2171,37 @@ fn validate(record: &Record) -> Result<()> {
             )
         }
     }
+}
+
+fn validate_snapshot_seal(e: &SnapshotSeal) -> Result<()> {
+    check(
+        e.record.state == SnapshotState::Live,
+        "SNAPSHOT_SEAL of a deleted snapshot",
+    )?;
+    let root = e
+        .record
+        .sealed
+        .ok_or_else(|| corrupt("SNAPSHOT_SEAL without a root"))?;
+    check(
+        e.domains.len() <= MAX_SNAPSHOT_DOMAINS
+            && u32::try_from(e.domains.len()) == Ok(root.domain_count),
+        "SNAPSHOT_SEAL domain count contradicts its root",
+    )?;
+    check(
+        e.domains.windows(2).all(|p| match p {
+            [(a, _), (b, _)] => a.to_bytes() < b.to_bytes(),
+            _ => true,
+        }),
+        "SNAPSHOT_SEAL domains are not in ascending order",
+    )?;
+    let inodes = e
+        .domains
+        .iter()
+        .try_fold(0u64, |n, (_, d)| n.checked_add(d.inode_count));
+    check(
+        inodes == Some(root.inode_count),
+        "SNAPSHOT_SEAL inode counts contradict its root",
+    )
 }
 
 fn validate_set_domain(e: &SetDomain) -> Result<()> {
@@ -2700,6 +2833,33 @@ fn encode_unchecked(
             put_id(&mut body, *id);
             KIND_RECLAIM_ORPHAN
         }
+        Record::SnapshotCreate(s) => {
+            put_snapshot(&mut body, s)?;
+            KIND_SNAPSHOT_CREATE
+        }
+        Record::SnapshotDelete(s) => {
+            put_snapshot(&mut body, s)?;
+            KIND_SNAPSHOT_DELETE
+        }
+        Record::SnapshotRestore {
+            snapshot_id,
+            new_restore_epoch,
+        } => {
+            body.extend_from_slice(&snapshot_id.to_be_bytes());
+            body.extend_from_slice(&new_restore_epoch.to_be_bytes());
+            KIND_SNAPSHOT_RESTORE
+        }
+        Record::SnapshotSeal(e) => {
+            put_snapshot(&mut body, &e.record)?;
+            let count = u32::try_from(e.domains.len())
+                .map_err(|_| corrupt("SNAPSHOT_SEAL domain count"))?;
+            body.extend_from_slice(&count.to_be_bytes());
+            for (domain, root) in &e.domains {
+                body.extend_from_slice(&domain.to_bytes());
+                body.extend_from_slice(&root.encode());
+            }
+            KIND_SNAPSHOT_SEAL
+        }
         Record::SetProfile {
             profile,
             unicode_version,
@@ -3045,6 +3205,28 @@ pub fn effects(record: &Record) -> Effects {
             fx.engine.push(EngineEffect::DeleteInode(*id));
             fx.data.push(DataEffect::Remove(*id));
         }
+        Record::SnapshotCreate(s) | Record::SnapshotDelete(s) => {
+            fx.engine.push(EngineEffect::PutSnapshot(s.clone()));
+        }
+        Record::SnapshotRestore {
+            snapshot_id,
+            new_restore_epoch,
+        } => fx
+            .engine
+            .push(EngineEffect::PutSnapshotGlobal(SnapshotGlobal {
+                restore_epoch: *new_restore_epoch,
+                restoring_id: Some(*snapshot_id),
+            })),
+        Record::SnapshotSeal(e) => {
+            fx.engine.push(EngineEffect::PutSnapshot(e.record.clone()));
+            for (domain, root) in &e.domains {
+                fx.engine.push(EngineEffect::PutSnapshotDomain(
+                    e.record.snapshot_id,
+                    *domain,
+                    *root,
+                ));
+            }
+        }
         Record::SetProfile {
             profile,
             unicode_version,
@@ -3341,6 +3523,7 @@ mod tests {
     use nerofs_core::rand::{Rng, SeededRng};
     use nerofs_core::time::Timestamp;
     use nerofs_metadata::schema::{FormatRecord, Mode};
+    use nerofs_metadata::snapshot::SnapshotRoot;
 
     use super::*;
 
@@ -3529,6 +3712,13 @@ mod tests {
             with_acl(CreateAclKind::Mkdir, dir(0, 1, 1)),
             with_acl(CreateAclKind::Symlink, symlink_ino(b"t")),
             with_acl(CreateAclKind::Mknod, base(FileType::Fifo, 0, 1, 1)),
+            Record::SnapshotCreate(snapshot(SnapshotState::Live, None)),
+            Record::SnapshotDelete(snapshot(SnapshotState::Deleting, Some(ROOT_OF_TWO))),
+            Record::SnapshotRestore {
+                snapshot_id: 41,
+                new_restore_epoch: 1,
+            },
+            Record::SnapshotSeal(seal()),
             Record::SetQuotaAccounting {
                 on: true,
                 format: fmt.with_quota(true),
@@ -3617,6 +3807,85 @@ mod tests {
             Record::EraseProgress(erase_step(deleted.clone())),
             Record::EraseProgress(erase_step(deleted.purged(1_300).unwrap())),
         ]
+    }
+
+    const ROOT_OF_TWO: SnapshotRoot = SnapshotRoot {
+        root: [0xAB; 32],
+        inode_count: 5,
+        row_count: 17,
+        domain_count: 2,
+    };
+
+    fn snapshot(state: SnapshotState, sealed: Option<SnapshotRoot>) -> SnapshotRecord {
+        SnapshotRecord {
+            state,
+            origin: nerofs_metadata::snapshot::SnapshotOrigin::Alarm,
+            keep_until: Timestamp::new(9, 0),
+            snapshot_id: 41,
+            alloc_next: 12,
+            created: Timestamp::UNIX_EPOCH,
+            hold_mode: HoldMode::None,
+            hold_until: None,
+            profile: SemanticProfile::Posix,
+            sealed,
+            name: "daily".to_owned(),
+        }
+    }
+
+    fn seal() -> SnapshotSeal {
+        let sub = |inode_count, b| SnapshotDomainRoot {
+            inode_count,
+            subroot: [b; 32],
+        };
+        SnapshotSeal {
+            record: snapshot(SnapshotState::Live, Some(ROOT_OF_TWO)),
+            domains: vec![
+                (DomainId::from_bytes([1; 16]), sub(2, 1)),
+                (DomainId::from_bytes([2; 16]), sub(3, 2)),
+            ],
+        }
+    }
+
+    #[test]
+    fn snapshot_records_refuse_contradictions() {
+        let refused = |rec: &Record| {
+            assert_eq!(encode(rec, None).unwrap_err().kind(), ErrorKind::Corrupt);
+            let (k, p) = encode_unchecked(rec, LSN, None).unwrap();
+            assert_eq!(decode(k, &p, None).unwrap_err().kind(), ErrorKind::Corrupt);
+        };
+        let live = snapshot(SnapshotState::Live, None);
+        refused(&Record::SnapshotCreate(snapshot(
+            SnapshotState::Deleting,
+            None,
+        )));
+        refused(&Record::SnapshotCreate(snapshot(
+            SnapshotState::Live,
+            Some(ROOT_OF_TWO),
+        )));
+        refused(&Record::SnapshotDelete(live.clone()));
+        refused(&Record::SnapshotDelete(SnapshotRecord {
+            hold_mode: HoldMode::Governance,
+            hold_until: Some(Timestamp::from_unix_nanos(9)),
+            state: SnapshotState::Deleting,
+            ..live.clone()
+        }));
+        for (snapshot_id, new_restore_epoch) in [(0, 1), (41, 0), (41, MAX_RESTORE_EPOCH + 1)] {
+            refused(&Record::SnapshotRestore {
+                snapshot_id,
+                new_restore_epoch,
+            });
+        }
+        let bad_seal = |f: &dyn Fn(&mut SnapshotSeal)| {
+            let mut e = seal();
+            f(&mut e);
+            refused(&Record::SnapshotSeal(e));
+        };
+        bad_seal(&|e| e.record.sealed = None);
+        bad_seal(&|e| e.record.state = SnapshotState::Deleting);
+        bad_seal(&|e| e.domains.reverse());
+        bad_seal(&|e| e.domains.truncate(1));
+        bad_seal(&|e| e.domains[0].1.inode_count = 1);
+        bad_seal(&|e| e.domains[1].0 = e.domains[0].0);
     }
 
     fn some_limits() -> QuotaLimits {
@@ -3881,7 +4150,8 @@ mod tests {
             KIND_WP24B_START + 2,
             KIND_WP24C_START + 4,
             KIND_WP25A_START + 3,
-            KIND_WP25C_START,
+            KIND_SNAPSHOT_SEAL + 1,
+            KIND_WP25C_END,
             KIND_ERASE_PROGRESS + 1,
             KIND_WP25D_END,
             KIND_WP22_START + 2,
