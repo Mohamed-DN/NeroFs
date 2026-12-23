@@ -350,6 +350,12 @@ impl HandleRegistry {
         self.by_dataset.insert(dataset, keys);
     }
 
+    /// Whether the registry has keys of `dataset`.
+    #[must_use]
+    pub fn contains(&self, dataset: DatasetId) -> bool {
+        self.by_dataset.contains_key(&dataset)
+    }
+
     /// Encodes a handle with its dataset's signing key.
     ///
     /// # Errors

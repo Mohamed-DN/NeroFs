@@ -220,6 +220,10 @@ impl MountProgram {
             self.audit_mount(ctx, start, false, "not_an_export_path", None);
             return status_only(stat::NOENT);
         };
+        if self.exports.is_not_open(zone, name) {
+            self.audit_mount(ctx, path, false, "dataset_not_open", None);
+            return status_only(stat::SERVERFAULT);
+        }
         let Some(export) = self.exports.find_visible(zone, name) else {
             // The same answer whether the export is missing or hidden from this zone.
             let reason = if self.exports.exists(name) {
@@ -343,7 +347,7 @@ impl Program for MountProgram {
                     }
                     let zone: &str = &ctx.conn.zone;
                     ProcOutcome::Results(encode_exports(
-                        self.exports.visible(zone).map(|e| e.name.as_str()),
+                        self.exports.visible_names(zone).into_iter(),
                     ))
                 }
                 _ => ProcOutcome::ProcUnavail,

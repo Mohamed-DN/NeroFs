@@ -6,9 +6,12 @@ set -e
 
 # On an upgrade the running server is left alone (see postinst).
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    # The backup first: it would start the server again when it ends.
+    systemctl --no-reload disable --now nerofs-backup.timer nerofs-backup-check.timer
+    systemctl stop nerofs-backup.service
     # The SMB bridge is installed on request, not by this package, but cannot work without it.
     if [ -e /etc/systemd/system/nerosmb.service ]; then
-        systemctl --no-reload disable --now nerosmb.service || true
+        systemctl --no-reload disable --now nerosmb.service nerosmb-deleted.timer || true
         systemctl stop nerosmb-files.service var-lib-nerosmb-share.mount || true
     fi
     systemctl --no-reload disable --now nerofs.service

@@ -193,12 +193,15 @@ async fn serve_async(config: Config) -> Result<(), String> {
     // Signal handlers first: a SIGTERM during a long journal replay is then kept and acted on
     // once the datasets are open, instead of killing the process mid-recovery (I-1).
     let signal = shutdown_signal().map_err(|e| format!("cannot install signal handlers: {e}"))?;
-    // Datasets open (and recover) before any listener binds: a dataset that does not open is a
-    // startup failure, not a half-running server.
+    // Datasets open (and recover) before any listener binds. One that does not open is reported in
+    // the log and by the metrics endpoint, and the others are served.
     let stack = NfsStack::open(&config).map_err(|e| e.to_string())?;
     let mut handlers = HandlerRegistry::new();
     stack.register(&mut handlers);
-    let metrics = MetricsHandler::new(stack.health_sources());
+    let metrics = MetricsHandler::new(
+        stack.health_sources(),
+        stack.failed().iter().map(|f| f.id).collect(),
+    );
     handlers.register(Protocol::Metrics, Arc::new(metrics.clone()));
     let started = Server::start(&config, &handlers, ServerOptions::default())
         .await
@@ -355,7 +358,7 @@ fn switch_profile(path: &Path, dataset: &str, to: ProfileConfig) -> Result<(), S
     let run = || -> nerofs_core::Result<()> {
         let backend: Arc<dyn IoBackend> =
             Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
-        let services = StorageServices::open(&config)?;
+        let services = StorageServices::open_offline(&config, cfg)?;
         let open = OpenDataset::open_offline(cfg, &backend, &services, MAX_DIRTY_FILES)?;
         let switched = open.switch_profile(semantic_profile(to));
         let closed = open.close();

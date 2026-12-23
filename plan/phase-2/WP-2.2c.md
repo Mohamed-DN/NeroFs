@@ -6,7 +6,7 @@
 - Depends on: WP-2.1a, WP-2.1b, WP-2.1c, WP-2.2a, WP-2.2b, WP-2.4b
 - Rules bound here: `Q2-07`, `Q2-12`, `Q2-13`, `Q2-17`, `INV-5`, `INV-6`, `R-1.1-3`, `ADR-0014` D1/D2/D7, `TM-CR-05`, `TM-CR-08`,
   `TM-CX-02`, `TM-CX-03`
-- Status: **Experimental**. The first two G2 reviews asked for changes, which are made; the third is open. Nothing has run
+- Status: **Experimental**. The first five G2 reviews asked for changes, which are made; the sixth is open. Nothing has run
   on the lab VM.
 
 ## 1. Goal
@@ -80,6 +80,10 @@ None is met until its evidence is linked here.
 - Metadata restored over newer data makes the newer packs look unused. Documented (`gc_interval_secs = 0` after a restore), not
   detected.
 - The support of the store for a conditional `PUT` is assumed, not tested at the start.
+- One pass over the listing of the store has a limit of entries, not of time: a store that answers slowly, but in
+  time for each request, holds up the collection and the uploads of the datasets that share it.
+- A preserved row of a snapshot that cannot be read stops every collection of that dataset and holds back
+  `remote-durable`, until no snapshot needs that row (`WP-2.5c` §8).
 - The lookup of the OpenBao host name has no time limit of its own, only the resolver's.
 - A small overwrite rewrites whole chunks. Truncating inside a chunk may be refused on a full dataset.
 - A checkpoint that needs a chunk which is only in the store may wait for the store, and writers with it. So may

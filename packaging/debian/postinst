@@ -17,7 +17,7 @@ if [ "$1" = configure ]; then
         for file in /usr/lib/nerofs/smb-bridge/*; do
             case "$file" in
                 */nerofs-smb-bridge | */share.conf) continue ;;
-                *.service | *.mount) installed="/etc/systemd/system/${file##*/}" ;;
+                *.service | *.timer | *.mount) installed="/etc/systemd/system/${file##*/}" ;;
                 *) installed="/etc/nerosmb/${file##*/}" ;;
             esac
             if ! cmp -s "$file" "$installed"; then

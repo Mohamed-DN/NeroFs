@@ -16,7 +16,9 @@ use nerofs_core::id::{ChunkAddress, DatasetId};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::manifest::for_each_preserved_manifest;
 use nerofs_metadata::schema::RemotePackMeta;
+use nerofs_metadata::snapshot::HoldMode;
 use nerofs_storage::object::gc::{
     GcCandidate, GcHolds, GcPolicy, GcReport, GcTracker, PurgeReport, ReconcileReport,
 };
@@ -79,8 +81,8 @@ where
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
-    /// Returns the dataset's shared [`GcHolds`] registry for open-unlinked (`WP-2.4a`) and
-    /// snapshot (`WP-2.5c`) hooks, or `None` on non-object data planes.
+    /// Returns the dataset's shared [`GcHolds`] registry for open-unlinked files
+    /// (`WP-2.4a`) and in-flight carves and drains, or `None` on non-object data planes.
     #[must_use]
     pub fn gc_holds(&self) -> Option<Arc<GcHolds>> {
         self.inner.data.gc_holds()
@@ -116,6 +118,7 @@ where
         }
 
         let mut report = GcReport::default();
+        let _new_chunks = self.inner.data.gc_holds().map(|h| h.keep_new_chunks());
         let mark_set = self.mark()?;
         // The local tier first, whole dead packs before others: it needs nothing from the store, so
         // a store that is slow, down, full of strange objects or busy with another dataset does not
@@ -140,14 +143,52 @@ where
         Ok(report)
     }
 
-    /// The chunks that a manifest or a hold refers to.
+    /// The chunks that a manifest, one that a snapshot preserved, or a hold refers to.
     fn mark(&self) -> Result<BTreeSet<ChunkAddress>> {
-        let _mutation = self.quiesce()?;
-        let mut live = self.inner.data.live_chunk_addresses()?;
-        if let Some(holds) = self.inner.data.gc_holds() {
-            live.extend(holds.snapshot_held_chunks());
+        self.finish_snapshot_cleanup()?;
+        let (mut live, r) = {
+            let _mutation = self.quiesce()?;
+            // Again, for snapshots deleted since; none can be deleted while the lock is held.
+            self.finish_snapshot_cleanup()?;
+            let mut live = self.inner.data.live_chunk_addresses()?;
+            if let Some(holds) = self.inner.data.gc_holds() {
+                live.extend(holds.snapshot_held_chunks());
+            }
+            (live, self.inner.engine.read()?)
+        };
+        // Writers go on: what a snapshot preserves from now on was live above, or is new.
+        match self.add_preserved_chunks(&r, &mut live)? {
+            Some(e) => Err(e),
+            None => Ok(live),
         }
-        Ok(live)
+    }
+
+    /// Adds the chunks of every manifest that a snapshot preserved (`WP-2.5c`), read from the engine
+    /// each time: an in-memory list would be empty after a restart, and one missed refill would
+    /// delete data. A damaged row is left out and the first such error returned as the value; then,
+    /// and on an error, `out` is incomplete and nothing may be deleted by it.
+    pub(super) fn add_preserved_chunks(
+        &self,
+        r: &impl ReadTxn,
+        out: &mut BTreeSet<ChunkAddress>,
+    ) -> Result<Option<Error>> {
+        let mut damaged = None;
+        for_each_preserved_manifest(r, |_, manifest| {
+            let add = || -> Result<()> {
+                if let (ino, Some(manifest)) = manifest? {
+                    out.extend(self.inner.data.manifest_chunk_addresses(ino, manifest)?);
+                }
+                Ok(())
+            };
+            match add() {
+                Err(e) if e.kind() == ErrorKind::Corrupt => {
+                    damaged.get_or_insert(e);
+                    Ok(())
+                }
+                res => res,
+            }
+        })?;
+        Ok(damaged)
     }
 
     /// Commits every write into manifests and returns with `mutation` held, so nothing changes
@@ -170,8 +211,12 @@ where
             .unwrap_or_default()
     }
 
-    /// Those of `addrs` that a manifest or a hold refers to now. Meaningful only after
-    /// [`Vfs::quiesce`], while its guard is held.
+    /// Those of `addrs`, dead when [`Vfs::mark`] looked, that a manifest or a hold refers to now.
+    /// Meaningful only after [`Vfs::quiesce`], while its guard is held.
+    ///
+    /// Manifests that snapshots preserved are not read again. All they can have gained since are
+    /// chunks that were live then, or that were written since: a hold keeps those (see
+    /// [`GcHolds::keep_new_chunks`]).
     fn in_use(&self, addrs: &BTreeSet<ChunkAddress>) -> Result<BTreeSet<ChunkAddress>> {
         let mut live = self.inner.data.live_among(addrs)?;
         if let Some(holds) = self.inner.data.gc_holds() {
@@ -709,9 +754,20 @@ where
     ///
     /// # Errors
     ///
+    /// `NotPermitted` while a snapshot has a hold;
     /// `Unavailable` if the remote tier is offline (local state stays intact); I/O or engine
     /// errors from subsequent purge steps.
     pub fn purge(mut self) -> Result<PurgeReport> {
+        if self
+            .snapshot_records()?
+            .iter()
+            .any(|s| s.hold_mode != HoldMode::None)
+        {
+            return Err(Error::new(
+                ErrorKind::NotPermitted,
+                "a snapshot of this dataset has a hold; the dataset cannot be purged",
+            ));
+        }
         self.stop_thread();
         let remote_objects_deleted = {
             let remote = self.inner.data.remote_bridge();

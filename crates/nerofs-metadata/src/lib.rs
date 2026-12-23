@@ -10,13 +10,17 @@
 
 pub mod acl;
 pub mod batch;
+pub mod cow;
 pub mod engine;
 pub mod erase;
+pub mod manifest;
 pub mod profile;
 pub mod quota;
 pub mod redb_engine;
 pub mod schema;
 mod schema_crypto;
+pub mod snapshot;
+pub mod snapshot_root;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod conformance;

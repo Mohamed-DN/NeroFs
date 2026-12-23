@@ -125,8 +125,11 @@ verify and reclaim storage cleanly. *(Residual limits are tracked in `ADR-0014`.
 
 ## 6. Snapshots, versioning, recycle bin
 
-- Virtual Object Mode: snapshots are metadata-level (copy-on-write manifests + a snapshot epoch);
-  chunk references are held by GC. Optional immutability: a snapshot can be time-locked (cannot be
+- Virtual Object Mode: snapshots are metadata-level (ADR-0016, WP-2.5c): the first change of a row
+  after a snapshot keeps its old bytes under `H`, and GC marks the chunks of the kept manifests. The
+  remote drain covers those chunks too: cursor `W` stays back while one has no verified copy.
+  Create, list, read-only view, verify, delete and whole-dataset restore exist as a library API;
+  no protocol or CLI exposes them yet. Optional immutability: a snapshot can be time-locked (cannot be
   deleted before T, even by admins, unless the dataset key-holder quorum agrees — Phase 6).
 - File versioning and recycle bin reuse the same mechanism (per-file version chain, trash
   directory per share with retention policy).
@@ -141,8 +144,10 @@ verify and reclaim storage cleanly. *(Residual limits are tracked in `ADR-0014`.
     `Record::RemoteGc` (`0x0171`) is committed (`INV-7`), so writers do not wait for copies or the store.
     The local tier is swept and compacted first and needs nothing from the store (`WP-2.2c`).
   - Shared `GcHolds` registry (`crates/nerofs-storage/src/object/gc.rs`): open-unlinked hook
-    (`WP-2.4a`), snapshot hook (`WP-2.5c`), and RAII `CarveHoldGuard` / `DrainHoldGuard` (per-chunk
+    (`WP-2.4a`), chunks written while a collection runs, and RAII `CarveHoldGuard` / `DrainHoldGuard` (per-chunk
     carve guards acquired before `LocalTier::stage_chunk`).
+  - Chunks that snapshots keep are read from the engine once per mark (`WP-2.5c` §8). What a snapshot adds after it
+    was live at the mark, or was written since, so the checks before a deletion need not read them again.
   - Monotonic grace period (`T-O6`, `DEFAULT_GC_GRACE = 3600 s`) via `Clock::monotonic()`,
     conservatively reset on dataset reopen; `GcTracker::retain_orphans` clears disappeared or
     pinned orphan timestamps.

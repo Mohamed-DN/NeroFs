@@ -46,6 +46,7 @@ use nerofs_vfs::vfs::KeyStoreHandle;
 use zeroize::Zeroizing;
 
 use crate::datasets::private_dir;
+use crate::verify_copy::require_existing;
 
 /// Marks an object-mode dataset inside `metadata_dir`.
 pub(crate) const DATA_PLANE_FILE: &str = "data-plane";
@@ -87,7 +88,7 @@ fn context(who: &str, e: Error) -> Error {
     Error::new(e.kind(), format!("{who}: {}", e.message())).with_source(e)
 }
 
-/// Checks the directories above the secret `path`: whoever can write to one of them can put
+/// Checks the directories above `path`, a secret or a CA file: whoever can write to one of them can put
 /// another file in its place. A directory such as `/tmp`, where only the owner of an entry can
 /// replace it (sticky bit), may be further up.
 fn check_secret_dir(path: &Path) -> Result<()> {
@@ -107,7 +108,7 @@ fn check_secret_dir(path: &Path) -> Result<()> {
         let sticky = i > 0 && md.mode() & 0o1000 != 0;
         if (md.uid() != 0 && md.uid() != euid) || (md.mode() & 0o022 != 0 && !sticky) {
             return Err(invalid(format!(
-                "{}: the directory of a secret, here {}, must belong to root or the server's user and not be writable by group or others",
+                "{}: the directory of a secret or CA file, here {}, must belong to root or the server's user and not be writable by group or others",
                 path.display(),
                 d.display()
             )));
@@ -223,6 +224,12 @@ fn parse_kek(path: &Path) -> Result<SecretKey> {
 fn read_ca(path: &Path) -> Result<Vec<u8>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+    // Of the name that is configured, and of the file if that is a link.
+    check_secret_dir(path)?;
+    let real = path
+        .canonicalize()
+        .map_err(|e| io("cannot open", path, e))?;
+    check_secret_dir(&real)?;
     // NONBLOCK: as for a secret file.
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -292,11 +299,29 @@ pub(crate) struct SharedRemote {
     pub(crate) target: String,
 }
 
-/// The key holders and S3 stores the configured datasets use.
+/// The key holders and S3 stores the configured datasets use. One that is refused concerns the
+/// datasets that name it: they get the reason when they are opened, and the others open.
 #[derive(Default)]
 pub struct StorageServices {
-    holders: HashMap<String, Arc<dyn KeyHolder>>,
-    remotes: HashMap<String, SharedRemote>,
+    holders: HashMap<String, Opened<Arc<dyn KeyHolder>>>,
+    remotes: HashMap<String, Opened<SharedRemote>>,
+}
+
+/// A service, or why it did not open.
+type Opened<T> = std::result::Result<T, (ErrorKind, String)>;
+
+/// `opened` with the table it belongs to in the message of its error.
+fn remember<T>(opened: Result<T>, who: &str) -> Opened<T> {
+    opened.map_err(|e| {
+        let e = context(who, e);
+        (e.kind(), e.to_string())
+    })
+}
+
+fn recall<T: Clone>(opened: &Opened<T>) -> Result<T> {
+    opened
+        .clone()
+        .map_err(|(kind, message)| Error::new(kind, message))
 }
 
 impl std::fmt::Debug for StorageServices {
@@ -328,12 +353,14 @@ fn real_path(path: &Path) -> Result<PathBuf> {
 
 /// Refuses a secret inside a directory whose copies would then carry it: the directories of any
 /// dataset, and the sealed keys of any holder. The configuration check compares the paths as they
-/// are written; this one follows symlinks.
+/// are written; this one follows symlinks. A path that cannot be resolved is taken as it is written: it
+/// cannot be used either, and that is an error of the datasets that need it, not of the others.
 fn check_secret_places(config: &Config) -> Result<()> {
+    let real_path = |path: &Path| real_path(path).unwrap_or_else(|_| path.to_owned());
     let mut dirs = Vec::new();
     for d in &config.datasets {
         for dir in [&d.journal_dir, &d.metadata_dir, &d.data_dir] {
-            dirs.push((format!("dataset \"{}\"", d.name), real_path(dir)?));
+            dirs.push((format!("dataset \"{}\"", d.name), real_path(dir)));
         }
     }
     let mut secrets: Vec<(String, &Path)> = Vec::new();
@@ -342,7 +369,7 @@ fn check_secret_places(config: &Config) -> Result<()> {
         let owner = format!("key_holder \"{}\"", h.name);
         match h.backend()? {
             KeyHolderBackend::LocalFile { dir, kek_file } => {
-                let dir = real_path(dir)?;
+                let dir = real_path(dir);
                 if let Some((other, _)) = dirs
                     .iter()
                     .find(|(_, d)| dir.starts_with(d) || d.starts_with(&dir))
@@ -368,7 +395,7 @@ fn check_secret_places(config: &Config) -> Result<()> {
     }
     dirs.append(&mut holders);
     for (what, path) in secrets {
-        let path = real_path(path)?;
+        let path = real_path(path);
         if let Some((owner, _)) = dirs.iter().find(|(_, d)| path.starts_with(d)) {
             return Err(invalid(format!(
                 "{what} is inside a directory of {owner} (after following symlinks): a copy of it would carry the secret"
@@ -384,59 +411,77 @@ impl StorageServices {
     ///
     /// # Errors
     ///
-    /// A secret file, holder or store that is refused, with its table named.
+    /// `InvalidConfig` for a secret in a place whose copies would carry it. A secret file, holder or
+    /// store that is refused is the error of the datasets that name it.
     pub fn open(config: &Config) -> Result<Self> {
-        Self::open_with(config, s3::open)
+        Self::open_with(config, &config.datasets, true, s3::open)
+    }
+
+    /// As [`StorageServices::open`] for an offline command on one dataset, which must exist. No new
+    /// key file is started.
+    ///
+    /// # Errors
+    ///
+    /// As [`StorageServices::open`]; `NotFound` if there is no such dataset yet.
+    pub fn open_offline(config: &Config, dataset: &DatasetConfig) -> Result<Self> {
+        require_existing(dataset)?;
+        Self::open_with(config, std::slice::from_ref(dataset), false, s3::open)
     }
 
     /// As [`StorageServices::open`] for work on a copy of the datasets: every S3 store is
     /// unreachable. Its credentials are not read and nothing is sent, so the copy cannot change what
-    /// belongs to the original, and data that only the store has is missed.
+    /// belongs to the original, and data that only the store has is missed. All datasets must exist,
+    /// and no new key file is started.
     ///
     /// # Errors
     ///
-    /// As [`StorageServices::open`].
+    /// As [`StorageServices::open`]; `NotFound` if a dataset does not exist.
     pub fn open_without_stores(config: &Config) -> Result<Self> {
-        Self::open_with(config, |cfg| {
-            Ok(SharedRemote {
-                store: Arc::new(NoStore),
-                turns: Arc::default(),
-                target: remote_target(cfg),
-            })
-        })
+        config.datasets.iter().try_for_each(require_existing)?;
+        Self::open_with(config, &config.datasets, false, unreachable_store)
     }
 
+    /// `create`: a `local-file` holder without a key file starts one.
     fn open_with(
         config: &Config,
+        datasets: &[DatasetConfig],
+        create: bool,
         open_store: impl Fn(&S3RemoteConfig) -> Result<SharedRemote>,
     ) -> Result<Self> {
         check_secret_places(config)?;
         let mut out = Self::default();
-        for d in &config.datasets {
+        for d in datasets {
             if let Some(name) = d.key_holder.as_ref().filter(|_| d.encrypted())
                 && !out.holders.contains_key(name)
                 && let Some(cfg) = config.key_holders.iter().find(|h| &h.name == name)
             {
-                let holder = Self::open_holder(cfg)
-                    .map_err(|e| context(&format!("key_holder \"{name}\""), e))?;
+                let holder = Self::open_holder(cfg, create);
+                let holder = remember(holder, &format!("key_holder \"{name}\""));
                 out.holders.insert(name.clone(), holder);
             }
             if let Some(name) = &d.s3
                 && !out.remotes.contains_key(name)
                 && let Some(cfg) = config.s3.iter().find(|r| &r.name == name)
             {
-                let remote = open_store(cfg).map_err(|e| context(&format!("s3 \"{name}\""), e))?;
+                let remote = remember(open_store(cfg), &format!("s3 \"{name}\""));
                 out.remotes.insert(name.clone(), remote);
             }
         }
         Ok(out)
     }
 
-    fn open_holder(cfg: &KeyHolderConfig) -> Result<Arc<dyn KeyHolder>> {
+    fn open_holder(cfg: &KeyHolderConfig, create: bool) -> Result<Arc<dyn KeyHolder>> {
         match cfg.backend()? {
             KeyHolderBackend::LocalFile { dir, kek_file } => {
                 let kek = parse_kek(kek_file)?;
-                if !exists(&dir.join(SEALED_KEYS_FILE))? {
+                let sealed = dir.join(SEALED_KEYS_FILE);
+                if !exists(&sealed)? {
+                    if !create {
+                        return Err(Error::new(
+                            ErrorKind::NotFound,
+                            format!("{} is missing", sealed.display()),
+                        ));
+                    }
                     tracing::warn!(
                         dir = %dir.display(),
                         "no sealed keys here: a new key file is started. If the keys should be here already, for example on a disk that is not mounted, stop and check"
@@ -474,12 +519,20 @@ impl StorageServices {
         }
     }
 
+    /// Whether what `cfg` names did open.
+    pub(crate) fn check(&self, cfg: &DatasetConfig) -> Result<()> {
+        if cfg.encrypted() {
+            self.holder(cfg)?;
+        }
+        self.remote(cfg).map(drop)
+    }
+
     pub(crate) fn holder(&self, cfg: &DatasetConfig) -> Result<Arc<dyn KeyHolder>> {
         cfg.key_holder
             .as_ref()
             .and_then(|n| self.holders.get(n))
-            .cloned()
             .ok_or_else(|| invalid("the dataset is encrypted but has no key_holder".to_owned()))
+            .and_then(recall)
     }
 
     pub(crate) fn remote(&self, cfg: &DatasetConfig) -> Result<Option<SharedRemote>> {
@@ -488,8 +541,8 @@ impl StorageServices {
             .map(|n| {
                 self.remotes
                     .get(n)
-                    .cloned()
                     .ok_or_else(|| invalid(format!("unknown s3 \"{n}\"")))
+                    .and_then(recall)
             })
             .transpose()
     }
@@ -814,6 +867,16 @@ fn remote_target(cfg: &S3RemoteConfig) -> String {
         cfg.bucket,
         cfg.prefix.trim_matches('/')
     )
+}
+
+/// Stands in for the store `cfg` names.
+#[expect(clippy::unnecessary_wraps, reason = "it takes the place of `s3::open`")]
+fn unreachable_store(cfg: &S3RemoteConfig) -> Result<SharedRemote> {
+    Ok(SharedRemote {
+        store: Arc::new(NoStore),
+        turns: Arc::default(),
+        target: remote_target(cfg),
+    })
 }
 
 /// The store of [`StorageServices::open_without_stores`].
@@ -1164,13 +1227,23 @@ mod tests {
         .unwrap();
         read_ca(&pipe).unwrap_err();
         // Whoever can write to it chooses the server that gets the token.
-        let ca = p("open/ca.pem");
+        let ca = p("own.pem");
         std::fs::write(&ca, "x").unwrap();
         for (mode, good) in [(0o644, true), (0o664, false), (0o646, false)] {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&ca, std::fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(read_ca(&ca).is_ok(), good, "{mode:o}");
+            std::fs::set_permissions(&ca, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
+        // So does whoever can replace it, or the link to it.
+        std::fs::write(p("open/ca.pem"), "x").unwrap();
+        std::os::unix::fs::symlink(p("open/ca.pem"), p("link.pem")).unwrap();
+        std::os::unix::fs::symlink(&ca, p("open/link.pem")).unwrap();
+        std::os::unix::fs::symlink(&ca, p("good.pem")).unwrap();
+        for open in ["open/ca.pem", "link.pem", "open/link.pem"] {
+            read_ca(&p(open)).unwrap_err();
+        }
+        read_ca(&p("good.pem")).unwrap();
     }
 
     /// Members of the group could put another file in the place of the secret.
@@ -1230,7 +1303,8 @@ mod tests {
             let config = Config::from_toml_str(&text).unwrap();
             // Both users of the check ask before they read a secret or create anything.
             for refused in [
-                StorageServices::open(&config).map(|_| ()),
+                StorageServices::open(&config)
+                    .and_then(|s| s.holder(&config.datasets[0]).map(drop)),
                 check_services(&config),
             ] {
                 let e = refused.unwrap_err();
@@ -1247,6 +1321,66 @@ mod tests {
         check(p("elsewhere/kek"), p("link/keys")).unwrap_err();
         std::os::unix::fs::symlink(p("elsewhere"), p("keys2")).unwrap();
         check(p("elsewhere/kek"), p("keys2")).unwrap_err();
+    }
+
+    /// A key holder or store that is refused is the error of the datasets that name it.
+    #[test]
+    fn a_refused_service_concerns_only_its_datasets() {
+        let root = tempfile::tempdir().unwrap();
+        let p = |n: &str| root.path().join(n);
+        generate_kek_file(&p("kek")).unwrap();
+        let mut text = String::from("config_version = 2\n");
+        for (name, holder, store) in [
+            ("a", "good", ""),
+            ("b", "bad", ""),
+            ("c", "good", "s3 = \"x\"\n"),
+        ] {
+            text += &format!(
+                "[[dataset]]\nname = \"{name}\"\nmode = \"object\"\nencryption = true\n\
+                 key_holder = \"{holder}\"\nlocal_capacity_gib = 1\n{store}\
+                 journal_dir = {:?}\nmetadata_dir = {:?}\ndata_dir = {:?}\n",
+                p(&format!("{name}/j")),
+                p(&format!("{name}/m")),
+                p(&format!("{name}/d")),
+            );
+        }
+        for (name, kek) in [("good", "kek"), ("bad", "none")] {
+            text += &format!(
+                "[[key_holder]]\nname = \"{name}\"\nkind = \"local-file\"\ndir = {:?}\nkek_file = {:?}\n",
+                p(name),
+                p(kek),
+            );
+        }
+        text += &format!(
+            "[[s3]]\nname = \"x\"\nendpoint = \"https://s3.example\"\nbucket = \"x\"\ncredentials_file = {:?}\n",
+            p("none")
+        );
+        let config = Config::from_toml_str(&text).unwrap();
+        // Offline commands start neither a dataset nor a key file.
+        for refused in [
+            StorageServices::open_without_stores(&config),
+            StorageServices::open_offline(&config, &config.datasets[0]),
+        ] {
+            assert_eq!(refused.unwrap_err().kind(), ErrorKind::NotFound);
+        }
+        assert!(!p("good").exists() && !p("a").exists());
+        let one = std::slice::from_ref(&config.datasets[0]);
+        let services = StorageServices::open_with(&config, one, false, s3::open).unwrap();
+        let e = services.holder(&config.datasets[0]).err().unwrap();
+        assert!(e.message().contains("weks.sealed is missing"), "{e}");
+        assert!(!p("good").exists());
+
+        let services = StorageServices::open(&config).unwrap();
+        let [a, b, c] = &config.datasets[..] else {
+            unreachable!()
+        };
+        services.holder(a).unwrap();
+        services.holder(c).unwrap();
+        let e = services.holder(b).err().unwrap();
+        assert!(e.message().contains("key_holder \"bad\""), "{e}");
+        assert!(services.remote(a).unwrap().is_none());
+        let e = services.remote(c).err().unwrap();
+        assert!(e.message().contains("s3 \"x\""), "{e}");
     }
 
     /// Datasets with one store must take turns: a collection lists what an upload adds.
@@ -1267,7 +1401,9 @@ mod tests {
             );
         }
         let config = Config::from_toml_str(&text).unwrap();
-        let services = StorageServices::open_without_stores(&config).unwrap();
+        let services =
+            StorageServices::open_with(&config, &config.datasets, false, unreachable_store)
+                .unwrap();
         let turns: Vec<_> = config
             .datasets
             .iter()

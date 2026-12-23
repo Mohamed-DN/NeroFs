@@ -448,12 +448,7 @@ impl Stack {
         Self {
             dir: SimDir::new(),
             data: SimData::new(),
-            engine: Arc::new(CrashEngine {
-                inner: MemEngine::new(),
-                cd: Arc::clone(&cd),
-                fail_next_commit: AtomicBool::new(false),
-                panic_next_commit: AtomicBool::new(false),
-            }),
+            engine: Arc::new(CrashEngine::new(MemEngine::new(), Arc::clone(&cd))),
             cd,
             clock: clock(),
             disk: None,
@@ -490,12 +485,7 @@ impl Stack {
     pub(crate) fn crash(&mut self, power: bool, rng: &mut SeededRng) {
         let engine = self.engine.inner.crash(rng).unwrap();
         self.crash_keep_engine(power, power, rng);
-        self.engine = Arc::new(CrashEngine {
-            inner: engine,
-            cd: Arc::clone(&self.cd),
-            fail_next_commit: AtomicBool::new(false),
-            panic_next_commit: AtomicBool::new(false),
-        });
+        self.engine = Arc::new(CrashEngine::new(engine, Arc::clone(&self.cd)));
     }
 
     /// Crashes the journal and the data plane; the engine keeps its newest commit (a kept lazy

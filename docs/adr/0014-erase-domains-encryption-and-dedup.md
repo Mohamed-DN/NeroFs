@@ -250,6 +250,7 @@ volumes. Keyed tags and ciphertext addresses cannot be linked to a candidate pla
 | 10 | Key holder (KMS, HSM) | WEK_n during the holder's pending-deletion window, and in the holder's own backups or replicas | Outside NeroFS | The receipt reports the holder's destroy status and time. **Trust in the key holder is assumed** | `erase_key_holder_destroy_confirmed` (against a dev Vault/OpenBao in the lab) |
 | 11 | Replicas (Phase 6) | Live K_d on a partitioned replica | Replication lag | `Destroyed` waits for every replica's acknowledgement | Phase 6 |
 | 12 | The domain, before the erase | Same-domain dedup oracle through coarse physical-space numbers | Dedup scope = domain (D5) | Accepted. No write-path dedup, logical quotas, no index queries | `dedup_no_write_timing_oracle`, `dedup_quota_logical` |
+| 13 | Metadata snapshots (`S` and `H` rows, WP-2.5c) | Snapshot names and times; the shape of the tree, inode attributes and ACLs as they were | Old rows are kept as stored, under the same keys as the live ones | **Not covered** until the snapshot is deleted. Names, xattrs and content of the domain follow the domain key, like the live rows | WP-2.5d |
 
 ### D10. Format-versioning hooks (all present from step 2.1)
 

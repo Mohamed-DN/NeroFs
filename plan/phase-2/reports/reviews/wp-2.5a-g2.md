@@ -77,3 +77,13 @@ main bring nothing that breaks the quotas.
   model runs on the native plane only. Corrected in the evidence report.
 - X-2 (Minor): the io_uring lab commands did not select the io_uring backend. Corrected.
 - X-3 (Minor): no log was kept of the fuzz and small file system runs. The lab run keeps them.
+
+## Round 11 (tests of the object plane)
+
+Mergeable: 0 Critical, 0 Important, 3 Minor. The reviewer broke the code in three ways; the new tests failed each
+time.
+
+- Y-1 (Minor): the crash sweep could fail by chance at 1,000 points, for want of a crash inside an `rmdir`. The
+  kinds are now required from 20,000 points on.
+- Y-2 (Minor): the lab commands left the new tests out. Added.
+- Y-3 (Minor): two limits of the new tests were not stated. Added to the evidence report.

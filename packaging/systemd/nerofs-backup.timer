@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+[Unit]
+Description=NeroFS backup every night; the share is unavailable during the copy
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/OPERATIONS.md
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+# A machine that was off at that time makes its backup when it is back.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

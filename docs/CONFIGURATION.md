@@ -37,7 +37,7 @@ listener.
 | Command | Effect | Exit status |
 |---|---|---|
 | `nerofs-server check --config <path>` | Validates the file (all rules below), the dataset directories that exist and the secret files that a dataset uses, and prints `configuration is valid`. Creates nothing and uses no network. It does not open a dataset, so a changed `mode`, `encryption`, `profile` or `s3` target is found only by `serve`. Run it as the server's user | 0 valid · 1 invalid or unreadable · 2 usage error |
-| `nerofs-server serve --config <path>` | Validates the file, starts logging, binds the configured listeners and serves until SIGTERM or SIGINT; then stops accepting, drains (up to 30 s, then aborts what is left) and exits 0 | 0 clean stop · 1 invalid config or the server could not start (a bind failed, or no handler exists for a listener's protocol) · 2 usage error |
+| `nerofs-server serve --config <path>` | Validates the file, starts logging, binds the configured listeners and serves until SIGTERM or SIGINT; then stops accepting, drains (up to 30 s, then aborts what is left) and exits 0 | 0 clean stop · 1 invalid config or the server could not start (a bind failed, no dataset opened, or no handler exists for a listener's protocol) · 2 usage error |
 | `nerofs-server keygen --out <path>` | Creates the root key file of a `local-file` key holder: 64 random hex digits, mode 0600. Never overwrites. The directory must exist | 0 created · 1 the file exists or cannot be written · 2 usage error |
 | `nerofs-server switch-profile --config <path> --dataset <name> --to <profile>` | Changes the file name rules of a dataset to `posix`, `windows` or `mixed` ("Changing the profile" below). The server must be stopped | 0 switched · 1 refused, nothing changed · 2 usage error |
 | `nerofs-server verify-copy --config <path>` | For restored copies only, refused for a configuration with a `[[listener]]`: opens every dataset (replaying its journal, creating none), reads the last byte of every regular file (in object mode the whole file, from `data_dir` alone: the S3 store and its credentials are not used, and data that only the store has counts as damaged), lists the first 20 files per dataset whose data is missing or short, and closes them | 0 nothing missing · 1 damage found, invalid config, or a dataset that is missing, in use or does not open · 2 usage error |
@@ -63,13 +63,13 @@ A connection is served only if the peer's zone is bound to the listener it reach
 4. Every decision is logged as a structured event with target `audit`, message
    `zone classification` and the fields `event` (`zone_classified`), `listener`, `peer`, `zone`,
    `trusted`, `decision` (`allow` or `deny`) and, for a deny, `reason` (`unknown_zone`,
-   `zone_not_bound`, `zone_not_trusted`). Allow is level `info`, deny is `warn`. The `audit` target is always written at `info` and above, whatever `log.level` is; deny events are rate limited (20 in a burst, then 10 per second) and each carries `suppressed_before`, the number of denials left out since the previous one. A connection closed at a limit is its own event: `event` `connection_limited`, `decision` `deny`, `reason` `per_peer_limit` or `listener_limit`. (This is the
+   `zone_not_bound`, `zone_not_trusted`, or one of the `[neronet]` reasons below). An allowed peer of the `[neronet]` zone also has `person` and `device`. Allow is level `info`, deny is `warn`. The `audit` target is always written at `info` and above, whatever `log.level` is; deny events are rate limited (20 in a burst, then 10 per second) and each carries `suppressed_before`, the number of denials left out since the previous one. A connection closed at a limit is its own event: `event` `connection_limited`, `decision` `deny`, `reason` `per_peer_limit` or `listener_limit`. (This is the
    interim audit record; the hash-chained audit stream replaces it later.)
 5. Only then are the per-listener connection limits checked, and the stream handed to the protocol.
 
 Zone membership alone never grants access to data: it only decides whether a listener talks to
 the peer (TM-NW-04). NFS with `AUTH_SYS` trusts the network, so any host in a trusted zone can claim
-any user id; keep trusted zones to networks you control.
+any user id; keep trusted zones to networks you control. The one exception is the `[neronet]` zone below.
 
 ## Keys (schema version 2)
 
@@ -128,7 +128,7 @@ machine prefer a tunnel or a local agent to `allow_remote = true`.
 | Request | Answer |
 |---|---|
 | `GET /healthz` | `200` while the process answers. It says nothing about the datasets |
-| `GET /readyz` | `200` when every dataset accepts writes. Otherwise `503`, one line per reason, for example `dataset <id>: read-only (journal)` |
+| `GET /readyz` | `200` when every dataset accepts writes. Otherwise `503`, one line per reason, for example `dataset <id>: read-only (journal)` or `dataset <id>: not open` |
 | `GET /metrics` | The metrics below in OpenMetrics text format |
 
 A dataset turns read-only when its journal, data directory or metadata engine fails or an internal check does,
@@ -137,28 +137,33 @@ server). The failure shows here as soon as the server itself has noticed it. The
 own, so it cannot report a disk that broke while nothing uses it, nor one that hangs without returning an
 error; a sign of the latter is `last_lsn` staying above a `durable_lsn` that no longer moves. While
 the server stops, new connections are refused. A dataset that
-cannot be opened at start stops the server, so then nothing answers: alert on that too.
+does not open at the start is not served, while the others are ([what to do](OPERATIONS.md)): it shows here as `not open`
+until a restart opens it, and the log gives its name and the reason. If no dataset opens the server does not start,
+so then nothing answers: alert on that too.
 
 | Metric | Labels | Meaning |
 |---|---|---|
 | `nerofs_dataset_writable` | `dataset` | 1 while the dataset accepts writes, else 0. **Alert on 0** |
+| `nerofs_datasets_not_open` | | Datasets that did not open at the start, also those whose id cannot be read. **Alert above 0** |
 | `nerofs_dataset_failure` | `dataset`, `cause` | 1 for each cause: `journal`, `data_plane`, `engine`, `precondition`, `read_only_format` |
 | `nerofs_dataset_journal_last_lsn`, `nerofs_dataset_journal_durable_lsn` | `dataset` | Last journal record, and the last one known to be on stable storage |
 | `nerofs_dataset_journal_recovery_truncated_bytes` | `dataset` | Bytes cut from the end of the journal at the last start |
 | `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
 | `nerofs_connections_accepted_total`, `nerofs_connections_served_total` | | Connections of all listeners before and after the network gate and limits |
-| `nerofs_connections_refused_total` | `reason` | `unknown_zone`, `zone_not_allowed`, `connection_limit` |
+| `nerofs_connections_refused_total` | `reason` | `unknown_zone`, `zone_not_allowed`, `not_vouched`, `connection_limit` |
 | `nerofs_build_info` | `version` | Always 1 |
 
 Each connection carries one request and has 10 seconds in all. The `Host` header must be an IP
 address or `localhost` (a DNS name gets `421`), so that a web page cannot read the endpoint through a browser on
 the same machine; configure the scraper with the address, not a host name. Each scrape is a connection
 and writes the usual `zone classification` audit line. Metric names may still change before the first
-release. A Prometheus rule for the two cases that matter (use your own job name):
+release. A Prometheus rule for the cases that matter (use your own job name):
 
 ```yaml
 - alert: NeroFSDatasetReadOnly
   expr: nerofs_dataset_writable == 0
+- alert: NeroFSDatasetNotOpen
+  expr: nerofs_datasets_not_open > 0
 - alert: NeroFSDown
   expr: up{job="nerofs"} == 0
 ```
@@ -296,7 +301,7 @@ that no dataset names is not opened.
 | `url` | URL | required | `https://host[:port]`, without a path |
 | `mount` | string | `transit` | Mount path of the transit engine |
 | `token_file` | absolute path | required | File that holds only the access token. The server does not renew it |
-| `ca_file` | absolute path | the system's CAs | PEM file. When set, these are the **only** CAs trusted for this server |
+| `ca_file` | absolute path | the system's CAs | PEM file. When set, these are the **only** CAs trusted for this server. Only root or the server's user may be able to change it or its directories |
 | `allow_insecure_http_lab` | boolean | `false` | Accepts an `http://` URL. For a lab only: keys and token cross the network in clear |
 
 The server offers the post-quantum key exchange `X25519MLKEM768` first. An OpenBao server that does not know it
@@ -329,7 +334,7 @@ one wait for the other.
 | `region` | string | `us-east-1` | Region |
 | `prefix` | string | empty | Key prefix inside the bucket, no empty or `..` part |
 | `credentials_file` | absolute path | required | Credentials file (format below). Outside every dataset directory, no `..` |
-| `ca_file` | absolute path | none | PEM file with the CA of a private store. When set, these are the **only** CAs trusted for this store |
+| `ca_file` | absolute path | none | PEM file with the CA of a private store. When set, these are the **only** CAs trusted for this store. Same rule for who may change it |
 | `path_style` | boolean | `true` | `true`: `endpoint/bucket/key`. `false`: `bucket.endpoint/key` |
 | `request_timeout_secs` | integer 1-3600 | `30` | Longest time for one request. A stop of the server may wait that long. Keep it well below the time after which systemd kills the server (120 s in the packaged unit) |
 | `allow_insecure_http_lab` | boolean | `false` | Accepts an `http://` endpoint. For a lab only |
@@ -433,6 +438,56 @@ key files and the dataset id file are created with a temporary file and a link (
 without them, such as some network mounts, makes the start fail with a message naming the file).
 Renaming an `export` makes its old handles stale; giving a later export the old name makes those
 handles valid again under the new export's policy (R-MB2-20, `PROTOCOL_COMPATIBILITY.md` 1.2.0).
+
+### `[neronet]` (optional, one)
+
+In one zone, the NeroNet node on this host says which person a device stands for. Every request from that device
+is then theirs, with the ids given here: the uid, gid and groups the client sends are ignored, root included.
+The export's `all_squash` still applies.
+
+```toml
+[[zone]]
+name = "neronet"
+trusted = true
+cidrs = ["100.64.0.0/10"]
+
+[neronet]
+zone = "neronet"
+socket = "/run/neronet/whois.sock"
+interface = "nero0"
+
+[[neronet.person]]
+id = "usr-7"
+uid = 1000
+gid = 1000
+groups = [100]
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `zone` | zone name | required | Its `nfs` and `rpcbind` listeners serve no other zone; `metrics` is not served there |
+| `socket` | absolute path | required | The node's `-whois-socket`. The NeroFS account needs access (`-whois-group`); only the node's account may write to its directory, because whoever owns the socket decides who everybody is |
+| `interface` | string | required | The node's tunnel. The zone's listeners accept from it only, so a source address made up on another network does not count. Linux only |
+| `person.id` | string | required | The person's id in NeroNet; unique |
+| `person.uid`, `person.gid` | integer | required | Their ids here; not 0. Two people cannot share a uid |
+| `person.groups` | array of integers | `[]` | At most 15, none 0 |
+
+A connection is refused, with this `reason`, when the node does not answer (`identity_no_answer`: closed socket or
+6 s of silence), has not been able to confirm its list for 45 s (`identity_stale`), does not know the address
+(`unknown_device`), says the device carries other machines' traffic (`device_forwards_traffic`) or stands for nobody
+(`device_without_person`), or when the person is not listed here (`person_not_configured`). The metric
+`nerofs_connections_refused_total` counts them as `not_vouched`.
+
+An open connection is closed as soon as the node reports that the device is gone or stands for somebody else
+(audit event `caller_withdrawn`), and after 30 s without a word from the node. Requests already being carried out
+finish; nothing more is read or answered, and answers not yet delivered are thrown away. While the node's list is stale, open connections stay and new ones are
+refused.
+
+The node may start after NeroFS and restart at any time: the zone's listeners open within about 2 s of its interface
+being there (with `port = 0` it must be there first). Programs on the NeroFS host itself
+that use its listening address are refused in this zone.
+A device is one person: whoever can use its network, any account on it, acts as them. A server or a shared device
+has no person and cannot connect in this zone.
 
 ### Not in schema 2 yet
 

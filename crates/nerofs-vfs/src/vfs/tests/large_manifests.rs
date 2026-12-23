@@ -8,7 +8,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nerofs_core::durability::Durability;
 use nerofs_core::id::InodeId;
@@ -18,6 +18,7 @@ use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
 use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::engine::{Commit, MetadataEngine, WriteTxn};
+use nerofs_metadata::manifest::MANIFEST_PIECE;
 use nerofs_metadata::redb_engine::{self, RedbBackend};
 use nerofs_metadata::schema::manifest_key;
 use nerofs_storage::object::cdc::ChunkPolicy;
@@ -26,7 +27,6 @@ use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject};
 
 use super::{DATASET, clock, dyn_clock, manual_options};
 use crate::data_object::ObjectData;
-use crate::vfs::apply::MANIFEST_PIECE;
 use crate::vfs::{SetAttr, Vfs};
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -80,14 +80,15 @@ fn size(n: u64) -> SetAttr {
 }
 
 /// A file system of its own of about 512 MiB. Without it the tests of this file do nothing, and say so past
-/// the capture of the test output.
-fn medium_fs() -> Option<std::ffi::OsString> {
+/// the capture of the test output. One test at a time has it: they fill it.
+fn medium_fs() -> Option<(MutexGuard<'static, ()>, std::ffi::OsString)> {
+    static TURN: Mutex<()> = Mutex::new(());
     let dir = std::env::var_os("NEROFS_VFS_MEDIUM_FS_DIR");
     if dir.is_none() {
         let note = "SKIPPED: set NEROFS_VFS_MEDIUM_FS_DIR to a file system of 512 MiB";
         writeln!(std::io::stderr(), "{note}").unwrap();
     }
-    dir
+    Some((TURN.lock().unwrap_or_else(PoisonError::into_inner), dir?))
 }
 
 /// Files whose chunk lists look as many separate small writes would leave them.
@@ -164,7 +165,7 @@ fn lists_of(
 /// test does nothing.
 #[test]
 fn small_writes_to_long_lists_never_fail_the_dataset() {
-    let Some(small) = medium_fs() else {
+    let Some((_turn, small)) = medium_fs() else {
         return;
     };
     let su = Principal::root();
@@ -233,7 +234,7 @@ fn small_writes_to_long_lists_never_fail_the_dataset() {
 /// A hole has an entry for each 4 GiB. A file that only grows gets a long list too.
 #[test]
 fn files_that_grow_by_holes_never_fail_the_dataset() {
-    let Some(small) = medium_fs() else {
+    let Some((_turn, small)) = medium_fs() else {
         return;
     };
     let own = tempfile::tempdir_in(small).unwrap();
@@ -274,7 +275,7 @@ fn files_that_grow_by_holes_never_fail_the_dataset() {
 /// A change that is refused is not logged, so its list does not count as paid for the next one.
 #[test]
 fn a_refused_change_does_not_pay_for_the_next_one() {
-    let Some(small) = medium_fs() else {
+    let Some((_turn, small)) = medium_fs() else {
         return;
     };
     let holes = 300_000;
@@ -360,7 +361,7 @@ impl PackBackend for Hooked {
 /// What is logged while a checkpoint runs is written by the next one, which writes the lists again.
 #[test]
 fn writes_during_a_checkpoint_pay_for_the_next_one() {
-    let Some(small) = medium_fs() else {
+    let Some((_turn, small)) = medium_fs() else {
         return;
     };
     let last = |i: u64| i * STEP - 1;

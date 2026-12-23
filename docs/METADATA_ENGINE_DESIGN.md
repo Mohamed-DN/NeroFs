@@ -9,7 +9,8 @@
 > envelopes, keyed-hash `D` keys, domain table `T`, casefold index `C`, xattrs `X`, ACLs `A`, and reserved
 > prefixes `M`/`S`/`Q`/`P`/`U`).
 > **Implemented in WP-2.5a:** usage counters and limits (`Q`, §3.6).
-> **Not implemented:** the catalog, `backup_to`, snapshots, chunk locators.
+> Snapshots (rows `S` and `H`, WP-2.5c) are implemented for the object plane as a library API.
+> **Not implemented:** the catalog, `backup_to`, chunk locators.
 > The trait sketch in §2 is superseded by the implemented contract.
 
 ## 1. What metadata holds
@@ -78,14 +79,16 @@ there is no in-place upgrade (`Q2-15`).
 | `X` | `ino[8]` ‖ `ns[1]` ‖ `name` or `BLAKE3-keyed(K_d.name, "X" ‖ ino ‖ ns ‖ name)[32]` | xattr value (bounded per inode) | Active (WP-2.4a) |
 | `A` | `ino[8]` | ACL v1 (NFSv4 ACE list, ≤ 128 ACEs, `crates/nerofs-metadata/src/acl.rs`), sealed as `NFMV` on encrypted datasets; the first row sets `INCOMPAT_ACL = 1 << 3` in `F` | Active (WP-2.4c) |
 | `M` | `ino[8]` ‖ `offset[8]` | one piece of the manifest of the file, `offset` counted in the stored value (Virtual Object Mode) | Active (WP-2.1c) |
-| `S` | `snapshot_id[8]` | snapshot epoch and holds | Reserved (WP-2.5c) |
+| `S` | (none), or `snapshot_id[8]`, with a sub-row per erase domain | restore state; snapshot record with hold fields; domain roots (`crates/nerofs-metadata/src/snapshot.rs`) | Active (WP-2.5c) |
+| `H` | `snapshot_id[8]` ‖ original key | stored bytes of that key before its first change after the snapshot, or an "absent" marker; never re-sealed (ADR-0016) | Active (WP-2.5c) |
 | `Q` | `row_kind[1]` ‖ `subject_id[8]` | `QuotaUsage` or `QuotaLimits` (32 bytes each, `crates/nerofs-metadata/src/quota.rs`), sealed as `NFMV` on encrypted datasets; `INCOMPAT_QUOTA = 1 << 4` in `F` while accounting is on (§3.6) | Active (WP-2.5a) |
 | `P` | `protocol_kind[1]` ‖ `key` | persisted protocol state (durable handles, NFSv4 clients) | Reserved (Phase 3/5) |
 | `U` | `domain_id[16]` ‖ `tag[32]` | domain-scoped dedup index (`ADR-0014` D5, `Q2-07`) | Reserved (WP-2.1c/2.2) |
 
 ### 3.2 Format stamp and feature bits
 
-- `SCHEMA_FORMAT`: `min_version = 2`, `max_version = 2`, `known_ro_compat = 0`,
+- `SCHEMA_FORMAT`: `min_version = 2`, `max_version = 2`,
+  `known_ro_compat = RO_COMPAT_SNAPSHOTS (1 << 0)`, set by the first snapshot and never cleared,
   `known_incompat = INCOMPAT_ENCRYPTED_META (1 << 0) | INCOMPAT_NAMES_ENCRYPTED (1 << 1)`.
 - `INCOMPAT_NAMES_ENCRYPTED` without `INCOMPAT_ENCRYPTED_META` is rejected as `Corrupt`.
 - Unknown `incompat` bits refuse open (`UnsupportedFormat`); unknown `ro_compat` bits force

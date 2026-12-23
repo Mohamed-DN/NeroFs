@@ -46,13 +46,16 @@ tree="$work/tree"
 
 install -D -m 0755 "$binary" "$tree/usr/bin/nerofs-server"
 install -D -m 0755 "$root/packaging/nerofs-backup.py" "$tree/usr/sbin/nerofs-backup"
-install -D -m 0644 "$root/packaging/systemd/nerofs.service" "$tree/usr/lib/systemd/system/nerofs.service"
+for unit in nerofs.service nerofs-backup.service nerofs-backup.timer nerofs-backup-check.service nerofs-backup-check.timer; do
+    install -D -m 0644 "$root/packaging/systemd/$unit" "$tree/usr/lib/systemd/system/$unit"
+done
+install -D -m 0644 "$root/packaging/backup.env" "$tree/etc/nerofs/backup.env"
 install -D -m 0644 "$root/packaging/sysusers.d/nerofs.conf" "$tree/usr/lib/sysusers.d/nerofs.conf"
 install -D -m 0644 "$root/config/nerofs.example.toml" "$tree/etc/nerofs/nerofs.toml"
 install -D -m 0644 "$root/packaging/needrestart.conf" "$tree/etc/needrestart/conf.d/nerofs.conf"
 # The SMB bridge (docs/SMB_BRIDGE.md) is only copied here; nerofs-smb-bridge installs it on request.
-install -D -m 0755 -t "$tree/usr/lib/nerofs/smb-bridge" "$root/packaging/smb-bridge/nerofs-smb-bridge"
-install -m 0644 -t "$tree/usr/lib/nerofs/smb-bridge" "$root"/packaging/smb-bridge/{smb.conf,share.conf,admin.conf,firewall.nft,nerosmb.service,nerosmb-files.service,nerosmb-firewall.service,nerosmb-firewall-again.service,var-lib-nerosmb-share.mount}
+install -D -m 0755 -t "$tree/usr/lib/nerofs/smb-bridge" "$root"/packaging/smb-bridge/{nerofs-smb-bridge,nerosmb-deleted}
+install -m 0644 -t "$tree/usr/lib/nerofs/smb-bridge" "$root"/packaging/smb-bridge/{smb.conf,share.conf,admin.conf,firewall.nft,nerosmb.service,nerosmb-files.service,nerosmb-firewall.service,nerosmb-firewall-again.service,nerosmb-deleted.service,nerosmb-deleted.timer,var-lib-nerosmb-share.mount}
 ln -s ../lib/nerofs/smb-bridge/nerofs-smb-bridge "$tree/usr/sbin/nerofs-smb-bridge"
 doc="$tree/usr/share/doc/nerofs"
 install -d "$doc"

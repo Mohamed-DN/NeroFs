@@ -17,6 +17,8 @@
 //! - `drain_crash_at_every_io_call`: every call of one drain (`T-C5`, INV-5).
 //! - `object_model_crash_sweep`: random operations, checkpoints, GC passes and drains against the
 //!   reference model, crashed at a random call.
+//! - `object_crashes_keep_the_quota_counters`: the same with accounting on: after every recovery the
+//!   counters equal a recount (E5).
 //! - `extended_ops_crash_at_every_io_call`: every call of a script of the `WP-2.4a`/`WP-2.4b`
 //!   operations the model does not know (xattrs, holes, special files, open-unlinked files,
 //!   casefold renames, profile switches).
@@ -39,7 +41,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
 use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::profile::SemanticProfile;
-use nerofs_metadata::schema::{FileType, XattrNamespace};
+use nerofs_metadata::schema::{FileType, QuotaLimits, QuotaSubject, XattrNamespace};
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::GcPolicy;
 use nerofs_storage::object::remote::{
@@ -52,7 +54,7 @@ use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectC
 use super::crash::{Countdown, CrashDir, CrashEngine, Io};
 use super::{
     DATASET, State, clock, dyn_clock, engine_counts, env_count, manual_options, model_state, root,
-    run_vfs, vfs_state,
+    run_vfs, variant_of, vfs_state,
 };
 use crate::crypto::DatasetCrypto;
 use crate::data_object::ObjectData;
@@ -64,7 +66,7 @@ const ROOT: InodeId = InodeId::ROOT;
 
 /// `SimObject` behind the countdown.
 #[derive(Debug, Clone)]
-struct CrashPacks {
+pub(super) struct CrashPacks {
     inner: SimObject,
     cd: Arc<Countdown>,
 }
@@ -152,11 +154,11 @@ impl RemoteStore for CrashRemote {
     }
 }
 
-type ObjVfs = Vfs<CrashEngine, CrashDir, ObjectData<CrashPacks>>;
+pub(super) type ObjVfs = Vfs<CrashEngine, CrashDir, ObjectData<CrashPacks>>;
 
 /// How the process ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Death {
+pub(super) enum Death {
     /// `SIGKILL`: the page cache survives.
     Kill,
     /// Power loss: everything unsynced is gone.
@@ -168,16 +170,16 @@ enum Death {
 const DEATHS: [Death; 3] = [Death::Kill, Death::Power, Death::PowerReordered];
 
 /// The four simulated stores, their countdown and a clock: one dataset across crashes.
-struct ObjStack {
+pub(super) struct ObjStack {
     dir: SimDir,
-    engine: Arc<CrashEngine>,
+    pub(super) engine: Arc<CrashEngine>,
     packs: SimObject,
     remote: SimRemote,
     cd: Arc<Countdown>,
-    clock: Arc<ManualClock>,
-    crypto: Option<Arc<DatasetCrypto>>,
+    pub(super) clock: Arc<ManualClock>,
+    pub(super) crypto: Option<Arc<DatasetCrypto>>,
     /// Keep the journal until its records are drained (`VfsOptions`).
-    retain_journal: bool,
+    pub(super) retain_journal: bool,
 }
 
 fn crash_engine(inner: MemEngine, cd: &Arc<Countdown>) -> Arc<CrashEngine> {
@@ -206,7 +208,7 @@ fn make_crypto(seed: u64) -> Arc<DatasetCrypto> {
 }
 
 impl ObjStack {
-    fn new(seed: u64, encrypted: bool) -> Self {
+    pub(super) fn new(seed: u64, encrypted: bool) -> Self {
         let cd = Arc::new(Countdown::default());
         Self {
             dir: SimDir::new(),
@@ -220,7 +222,7 @@ impl ObjStack {
         }
     }
 
-    fn open(&self) -> Result<(ObjVfs, Arc<RemoteBridge>)> {
+    pub(super) fn open(&self) -> Result<(ObjVfs, Arc<RemoteBridge>)> {
         self.open_as(SemanticProfile::Posix)
     }
 
@@ -276,7 +278,7 @@ impl ObjStack {
     }
 
     /// Kills the three local stores. The remote store lives on.
-    fn crash(&mut self, death: Death, rng: &mut SeededRng) {
+    pub(super) fn crash(&mut self, death: Death, rng: &mut SeededRng) {
         self.cd.disarm();
         self.engine = crash_engine(self.engine.inner.crash(rng).unwrap(), &self.cd);
         let dir = match death {
@@ -333,7 +335,7 @@ fn blob(rng: &mut SeededRng, len: usize) -> Vec<u8> {
     out
 }
 
-fn eager_gc() -> GcPolicy {
+pub(super) fn eager_gc() -> GcPolicy {
     GcPolicy {
         grace_period: Duration::ZERO,
         compaction_dead_ratio_pct: 50,
@@ -725,6 +727,8 @@ fn drain_crash_at_every_io_call() {
 struct ModelRun {
     allowed: Vec<State>,
     crashed_at: Option<&'static str>,
+    /// The record variant of the operation that the crash interrupted.
+    inside: Option<&'static str>,
 }
 
 /// Random operations with applier steps, checkpoints, GC passes and drains between them. Every
@@ -739,6 +743,7 @@ fn drive_model(s: &ObjStack, v: &ObjVfs, seed: u64, ops: u64) -> ModelRun {
             *class = Durability::LocalDurable;
         }
         let before = m.clone();
+        let variant = variant_of(&m, &call);
         let want = model::apply(&mut m, &call, &*s.clock);
         if want == Outcome::ModelLimit {
             m = before;
@@ -757,6 +762,7 @@ fn drive_model(s: &ObjStack, v: &ObjVfs, seed: u64, ops: u64) -> ModelRun {
             return ModelRun {
                 allowed,
                 crashed_at: Some(at),
+                inside: variant.filter(|_| !matches!(want, Outcome::Err(_))),
             };
         }
         assert_eq!(got, want, "seed {seed} step {step}: {call:?}");
@@ -772,6 +778,7 @@ fn drive_model(s: &ObjStack, v: &ObjVfs, seed: u64, ops: u64) -> ModelRun {
             return ModelRun {
                 allowed: vec![model_state(&m)],
                 crashed_at: Some(at),
+                inside: None,
             };
         }
         done.unwrap_or_else(|e| panic!("seed {seed} step {step}: maintenance: {e}"));
@@ -779,10 +786,40 @@ fn drive_model(s: &ObjStack, v: &ObjVfs, seed: u64, ops: u64) -> ModelRun {
     ModelRun {
         allowed: vec![model_state(&m)],
         crashed_at: None,
+        inside: None,
     }
 }
 
-fn model_point(seed: u64, ops: u64) -> Option<&'static str> {
+/// Far above what a model run stores: it must survive, not refuse.
+const FAR_LIMIT: QuotaLimits = QuotaLimits {
+    bytes: Some(1 << 60),
+    inodes: Some(1 << 40),
+};
+
+fn count_space(v: &ObjVfs) {
+    v.set_quota_accounting(true).unwrap();
+    v.set_quota(QuotaSubject::Dataset, FAR_LIMIT).unwrap();
+}
+
+fn assert_counted(v: &ObjVfs, ctx: &str) {
+    assert!(v.quota_accounting(), "{ctx}");
+    assert_eq!(v.verify_quotas().unwrap(), [], "{ctx}");
+    let limits = v.quota(QuotaSubject::Dataset).unwrap().limits;
+    assert_eq!(limits, FAR_LIMIT, "{ctx}");
+}
+
+/// With `quotas`, accounting is on and every recovered state is recounted.
+fn model_point(seed: u64, ops: u64, quotas: bool) -> ModelRun {
+    let setup = |v: &ObjVfs| {
+        if quotas {
+            count_space(v);
+        }
+    };
+    let check = |v: &ObjVfs, ctx: &str| {
+        if quotas {
+            assert_counted(v, ctx);
+        }
+    };
     let encrypted = seed.is_multiple_of(2);
     // Without retention a replay cannot hide what the packs lost.
     let retain_journal = seed % 4 < 2;
@@ -791,6 +828,7 @@ fn model_point(seed: u64, ops: u64) -> Option<&'static str> {
         let mut s = ObjStack::new(seed, encrypted);
         s.retain_journal = retain_journal;
         let (v, _bridge) = s.open().unwrap();
+        setup(&v);
         let start = s.cd.calls();
         let run = drive_model(&s, &v, seed, ops);
         let total = s.cd.calls() - start;
@@ -800,6 +838,7 @@ fn model_point(seed: u64, ops: u64) -> Option<&'static str> {
             vfs_state(&v).unwrap() == run.allowed[0],
             "seed {seed}: state after a clean reopen differs from the model"
         );
+        check(&v, &format!("seed {seed}, clean reopen"));
         total
     };
 
@@ -809,6 +848,7 @@ fn model_point(seed: u64, ops: u64) -> Option<&'static str> {
     let mut s = ObjStack::new(seed, encrypted);
     s.retain_journal = retain_journal;
     let (v, bridge) = s.open().unwrap();
+    setup(&v);
     s.cd.arm(point, None);
     let run = drive_model(&s, &v, seed, ops);
     drop((v, bridge));
@@ -823,6 +863,7 @@ fn model_point(seed: u64, ops: u64) -> Option<&'static str> {
     let (v, bridge) = s
         .open()
         .unwrap_or_else(|e| panic!("{ctx}: reopen after the crash: {e}"));
+    check(&v, &ctx);
     let got = vfs_state(&v).unwrap_or_else(|e| panic!("{ctx}: state unreadable: {e}"));
     assert!(
         run.allowed.contains(&got),
@@ -837,6 +878,7 @@ fn model_point(seed: u64, ops: u64) -> Option<&'static str> {
         .unwrap_or_else(|e| panic!("{ctx}: GC after recovery: {e}"));
     v.drain_remote()
         .unwrap_or_else(|e| panic!("{ctx}: drain after recovery: {e}"));
+    check(&v, &format!("{ctx}, after maintenance"));
     let (inodes, dirents, cookies) = engine_counts(&s.engine.inner);
     let entries: usize = got.dirs.values().map(Vec::len).sum();
     assert_eq!(
@@ -854,7 +896,8 @@ fn model_point(seed: u64, ops: u64) -> Option<&'static str> {
         vfs_state(&v).unwrap_or_else(|e| panic!("{ctx}: unreadable from the remote: {e}")) == got,
         "{ctx}: state served by the remote tier differs"
     );
-    run.crashed_at
+    check(&v, &format!("{ctx}, local packs lost"));
+    run
 }
 
 #[test]
@@ -864,7 +907,7 @@ fn object_model_crash_sweep() {
     let ops = env_count("NEROFS_OBJ_MODEL_CRASH_OPS", 40);
     let mut landed = Landed::default();
     for seed in base..base + points {
-        if let Some(at) = model_point(seed, ops) {
+        if let Some(at) = model_point(seed, ops, false).crashed_at {
             landed.add(at);
         }
     }
@@ -892,6 +935,40 @@ fn object_model_crash_sweep() {
         recovery_crashes(),
         landed.0
     );
+}
+
+#[test]
+fn object_crashes_keep_the_quota_counters() {
+    let points = env_count("NEROFS_OBJ_QUOTA_CRASH_POINTS", 60);
+    let base = env_count("NEROFS_OBJ_QUOTA_CRASH_SEED", 0x9a_0000);
+    let ops = env_count("NEROFS_OBJ_QUOTA_CRASH_OPS", 40);
+    let (mut landed, mut inside) = (Landed::default(), Landed::default());
+    for seed in base..base + points {
+        let run = model_point(seed, ops, true);
+        run.crashed_at.into_iter().for_each(|at| landed.add(at));
+        run.inside.into_iter().for_each(|at| inside.add(at));
+    }
+    println!(
+        "object quota crash sweep: {} crashes in {points} sequences of {ops} operations, {:?}; inside an operation {:?}",
+        landed.total(),
+        landed.0,
+        inside.0
+    );
+    assert!(
+        landed.total() * 10 >= points * 9,
+        "only {} of {points} crashes fired",
+        landed.total()
+    );
+    // A crash inside an `rmdir` comes about once in 1,000 points.
+    if points >= 20_000 {
+        landed.require(&[
+            "journal_write",
+            "journal_sync",
+            "engine_commit",
+            "pack_write",
+        ]);
+        inside.require(&["create", "mkdir", "unlink_last", "rmdir", "chown", "write"]);
+    }
 }
 
 /// Everything a client can see, as text: names, attributes, xattrs, contents, link targets.

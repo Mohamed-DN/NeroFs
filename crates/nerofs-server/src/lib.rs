@@ -23,9 +23,11 @@
 mod conn;
 mod datasets;
 mod hardening;
+mod listen;
 mod logging;
 mod maintenance;
 mod metrics;
+mod neronet;
 mod nfs_stack;
 mod server;
 mod storage;
@@ -35,7 +37,8 @@ pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };
 pub use datasets::{
-    DATASET_ID_FILE, ObjectVfs, OpenDataset, RealEngine, RealVfs, check_datasets, semantic_profile,
+    DATASET_ID_FILE, FailedDataset, ObjectVfs, OpenDataset, RealEngine, RealVfs, check_datasets,
+    semantic_profile,
 };
 pub use hardening::harden_process;
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};

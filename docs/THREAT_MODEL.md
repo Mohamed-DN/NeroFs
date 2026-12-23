@@ -163,7 +163,10 @@ Notes on the partly built rows:
 - **TM-MP-02:** memory after authentication is bounded per connection, not for the whole server.
 - **TM-MP-05, TM-XT-04:** the metrics listener is the only HTTP service. It has no login and no TLS, and binds
   loopback unless `allow_remote` is set.
-- **TM-NW-01, 03:** the zone comes from the peer address only, and `address` has no loopback default.
+- **TM-NW-01, 03:** the zone comes from the peer address only, and `address` has no loopback default. In the
+  `[neronet]` zone the listener accepts from the tunnel's interface only and the node on the host says who the device
+  is (`crates/nerofs-server/tests/neronet.rs`); what remains is trust in that node, in its socket's directory and in
+  NeroNet's control plane, and for a device behind a NeroNet gateway, in the gateway.
 - **TM-PA-01:** the write verifier changes at every start; the partition test named in the row does not exist.
 - **TM-PA-04:** the zone is checked when a connection opens.
 - **TM-PE-05, TM-PT-05:** rules exist in the VFS, and `profile` in the configuration selects them (Experimental with the rest of WP-2.2c).
@@ -259,7 +262,8 @@ Notes on the partly built rows:
 
 | ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
 |---|---|---|---|---|---|---|---|---|
-| TM-RW-01 | A1 | X9 | Client encrypts/overwrites/deletes everything its user can write, through any protocol | H | H | **Recovery, not prevention, is the guarantee**: Virtual Object Mode versioning and snapshots (read-only, not deletable by data-plane principals; deletion requires separate role and optional delay); immutable snapshots/object lock on remote tier (S3 Object Lock, https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html); Phase-7 feature, so **Planned** | `rw_restore_after_mass_encrypt`: simulate bulk overwrite, restore from snapshot, verify hashes | Window between last snapshot and attack; Native File Mode has only host-FS snapshots (ARCH §4.1) |
+| TM-RW-01 | A1 | X9 | Client encrypts/overwrites/deletes everything its user can write, through any protocol | H | H | **Recovery, not prevention, is the guarantee**: Virtual Object Mode versioning and snapshots (read-only, not deletable by data-plane principals; deletion requires separate role and optional delay); immutable snapshots/object lock on remote tier (S3 Object Lock, https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html); Phase-7 feature, so **Planned** | `rw_restore_after_mass_encrypt`: simulate bulk overwrite, restore from snapshot, verify hashes | Window between last snapshot and attack; Native File Mode has only host-FS snapshots (ARCH §4.1). WP-2.5c implements snapshots and restore as a library API only: no schedule, role check or protocol access yet, and whoever holds the administrative API can delete a snapshot, because holds cannot be set before Phase 6 |
+| TM-RW-05 | A1 | X9, X2 | Read through a snapshot a file whose permissions were tightened after it was taken: the view applies the owner, mode and ACL stored at that time (ADR-0016) | M | M | The view is an administrative library call; no protocol exposes snapshots. Phase 5 must decide how users reach them before it does | `view_uses_the_permissions_of_the_snapshot` (part of the WP-2.5c suite) | An administrator can read old versions |
 | TM-RW-02 | A1 | X9 | Evade detection by slow encryption | M | M | Detection heuristics (write-rate, entropy of written blocks, extension churn) raise alerts and optionally throttle/suspend the principal's sessions; policy action is operator-chosen; heuristics are **Planned/UNVERIFIED** effectiveness | `rw_detect_corpus` with public ransomware behavior traces (source UNVERIFIED) | False positives/negatives; detection is advisory |
 | TM-RW-03 | A1 | X9, X3 | Attacker deletes snapshots/backups with stolen admin credentials | M | H | Snapshot delete needs separate role + MFA (OIDC) + retention lock; backups on a separate credential domain; audit | `sec_snapshot_delete_authz` | Compromised owner with all roles |
 | TM-RW-04 | A1 | X9 | Server-side recycle bin or trash emptied by the same principal | M | M | Trash is policy-retained, emptying obeys retention minimum | `rw_trash_retention` | — |
@@ -402,7 +406,7 @@ Notes on the partly built rows:
 | Symlink attacks | TM-PT-02, -03, -07 |
 | Cross-tenant leakage | TM-XT-01..05 |
 | Malicious protocol requests | TM-MP-01..06 |
-| Ransomware | TM-RW-01..04 |
+| Ransomware | TM-RW-01..05 |
 | Cache exposure | TM-CX-01..06 |
 | Metadata corruption | TM-MC-01..08 |
 | Replay | TM-RP-01..03, TM-CR-02, -03 |

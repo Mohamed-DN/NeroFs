@@ -2043,6 +2043,59 @@ fn a_copy_made_during_the_first_start_harms_neither_the_key_nor_the_store() {
     }
 }
 
+/// An offline command works on what is there: no dataset, no key file and no directory is made.
+#[test]
+fn an_offline_command_starts_nothing() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let config = lab.config("", &[OBJECT, SEALED, NO_GC].concat(), DISK);
+    let switch = |needle: &str| {
+        let file = config.to_str().unwrap();
+        let (code, text) = lab.run(&[
+            "switch-profile",
+            "--config",
+            file,
+            "--dataset",
+            "tank",
+            "--to",
+            "windows",
+        ]);
+        assert!(code == Some(1) && text.contains(needle), "{text}");
+    };
+    switch("cannot inspect");
+    for dir in ["holder", "j", "m", "d"] {
+        assert!(!lab.path(dir).exists(), "{dir}");
+    }
+
+    // A first start that stopped after it chose the id.
+    std::fs::create_dir(lab.path("m")).unwrap();
+    std::fs::set_permissions(lab.path("m"), PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::create_dir(lab.path("m/remote-target")).unwrap();
+    let warning = "a new key file is started";
+    lab.refused(&config, warning);
+    lab.refused(&config, "remote-target");
+    std::fs::remove_dir(lab.path("m/remote-target")).unwrap();
+    assert!(lab.path("m/first-start").exists());
+    switch("has never been started");
+    assert!(lab.path("m/first-start").exists());
+
+    let s = lab.start(&config);
+    // The keys are held as long as the dataset is open.
+    let keys = std::fs::File::open(lab.path("m/keystore/keystore.lock")).unwrap();
+    keys.try_lock().unwrap_err();
+    s.term();
+    keys.try_lock().unwrap();
+    drop(keys);
+    let s = lab.start(&config);
+    assert!(!s.output().contains(warning), "{}", s.output());
+    s.term();
+
+    // The disk of the key holder is not mounted.
+    std::fs::rename(lab.path("holder"), lab.path("away")).unwrap();
+    switch("weks.sealed is missing");
+    assert!(!lab.path("holder").exists());
+}
+
 /// Without encryption nothing but the id ties a dataset to its objects in the store.
 #[test]
 fn a_dataset_of_which_only_the_id_is_left_does_not_start_as_a_new_one() {

@@ -202,6 +202,37 @@ pub fn unkeyed_tag(plaintext: &[u8]) -> KeyedTag {
     KeyedTag::from_bytes(*blake3::hash(plaintext).as_bytes())
 }
 
+/// Streaming form of [`unkeyed_tag`]: plain BLAKE3-256 over input supplied in pieces.
+///
+/// It detects damage only; without a key it proves nothing about who produced the input.
+#[derive(Clone, Default)]
+pub struct UnkeyedHasher(blake3::Hasher);
+
+impl UnkeyedHasher {
+    /// A hasher over the empty input.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends `bytes` to the hashed input.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// The BLAKE3-256 digest of everything supplied so far; more input may follow.
+    #[must_use]
+    pub fn finalize(&self) -> [u8; 32] {
+        *self.0.finalize().as_bytes()
+    }
+}
+
+impl std::fmt::Debug for UnkeyedHasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnkeyedHasher").finish_non_exhaustive()
+    }
+}
+
 /// Parses and validates an 84-byte envelope header and exact envelope framing.
 ///
 /// # Errors
@@ -544,6 +575,25 @@ mod tests {
         (ds, dom, sk)
     }
 
+    /// Error messages and logs may carry the `Debug` form.
+    #[test]
+    fn debug_does_not_show_the_plaintext() {
+        let (ds, dom, _) = fixture();
+        let params = SealChunkParams {
+            dataset_id: ds,
+            domain_id: dom,
+            key_epoch: KeyEpoch::INITIAL,
+            chunk_policy_id: 1,
+            aead_alg: AeadAlg::None,
+            subkeys: None,
+        };
+        let (envelope, ..) = seal_chunk(params, &[0xAB; 7], &mut SeededRng::new(1)).unwrap();
+        let opened = open_chunk(&envelope, ds, dom, None, None, None).unwrap();
+        let shown = format!("{opened:?}");
+        assert!(shown.contains("plaintext_len: 7"), "{shown}");
+        assert!(!shown.contains("171, 171"), "{shown}");
+    }
+
     #[test]
     fn golden_header_layout_is_84_bytes() {
         let hdr = EnvelopeHeader {
@@ -781,5 +831,26 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert!(a.iter().any(|&v| v != 0));
+    }
+
+    #[test]
+    fn unkeyed_hasher_chunks_equal_one_shot_tag() {
+        let data: Vec<u8> = (0..5000u32).map(|i| i.to_le_bytes()[0] ^ 0x5A).collect();
+        for chunk in [1, 7, 64, 1024, 1025, 5000] {
+            let mut h = UnkeyedHasher::new();
+            for part in data.chunks(chunk) {
+                h.update(part);
+            }
+            h.update(&[]);
+            assert_eq!(&h.finalize(), unkeyed_tag(&data).as_bytes());
+        }
+        assert_eq!(
+            &UnkeyedHasher::default().finalize(),
+            unkeyed_tag(b"").as_bytes()
+        );
+        assert_eq!(
+            format!("{:?}", UnkeyedHasher::new()),
+            "UnkeyedHasher { .. }"
+        );
     }
 }

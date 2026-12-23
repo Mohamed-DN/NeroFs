@@ -926,6 +926,7 @@ mod tests {
         let mut config = config("http://127.0.0.1:1".to_owned());
         config.bucket = "certificates".to_owned();
         config.request_timeout = Duration::from_secs(2);
+        #[expect(clippy::disallowed_methods, reason = "it times a real connection")]
         let start = std::time::Instant::now();
         let store = S3RemoteStore::open(&config).unwrap();
         let e = store.get_range("k", 0, 4).unwrap_err();

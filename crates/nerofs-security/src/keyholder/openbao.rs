@@ -1255,6 +1255,17 @@ mod tests {
         assert!(base64_decode("ab=d").is_err());
     }
 
+    /// The body of an answer may hold an unwrapped key.
+    #[test]
+    fn debug_does_not_show_the_body() {
+        let answer = HttpResponse {
+            status: 200,
+            body: vec![0xAB; 7],
+        };
+        let shown = format!("{answer:?}");
+        assert_eq!(shown, "HttpResponse { status: 200, body_len: 7 }");
+    }
+
     #[test]
     fn refuses_plain_http_without_lab_flag_and_redacts_token() {
         let cfg = OpenBaoConfig {

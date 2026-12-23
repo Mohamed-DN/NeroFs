@@ -44,6 +44,7 @@ finish() {
     local status=$?
     if (( status != 0 )); then
         journalctl -u nerofs --no-pager -n 60 || true
+        journalctl -u nerofs-backup -u nerofs-backup-check --no-pager -n 40 || true
         umount -f -l "$mnt" 2>/dev/null || true
     fi
     exit "$status"
@@ -186,11 +187,73 @@ nerofs-backup drill --from "$backup" --workdir "$work"
 (( $(stat -c '%b * %B' "$backup/main.data.tar") < 500 * 1024 * 1024 )) || die "holes were not kept"
 ok "a backup with --service verifies, passes the drill and leaves the service running"
 
-step "an interrupted backup"
+step "a backup that proves itself"
+old_pid="$(systemctl show --property=MainPID --value nerofs)"
+refused "is the backup disk mounted?" nerofs-backup create --to /var/tmp --service nerofs --other-disk
+mkdir "$work/disk"
+mount -t tmpfs -o size=1m tmpfs "$work/disk"
+refused "MiB are free" nerofs-backup create --to "$work/disk" --service nerofs --other-disk
+umount "$work/disk"
+refused "the path is empty" nerofs-backup create --to "" --service nerofs
+refused "not found" nerofs-backup create --to "$work/backups" --service nerofs --drill --server /nonexistent
+[[ "$(systemctl show --property=MainPID --value nerofs)" == "$old_pid" ]] || die "a refused backup stopped the service"
+ok "a missing or full backup disk is refused before the service stops"
+mkdir "$work/unproven"
+mount -t tmpfs -o size=1m tmpfs "$work/disk"
+refused "this drill needs about" nerofs-backup create --to "$work/unproven" --service nerofs --drill --workdir "$work/disk"
+umount "$work/disk"
+wait_ready
+nerofs-backup verify --from "$work"/unproven/nerofs-*
+refused "there is no backup that passed its drill" nerofs-backup status --in "$work/unproven"
+old_pid="$(systemctl show --property=MainPID --value nerofs)"
+ok "a drill without room fails, and the backup is kept"
+nerofs-backup status --in "$work/backups" --metrics "$work/nerofs.prom"
+grep -Eq '^nerofs_backup_newest_proven_timestamp_seconds [1-9][0-9]+$' "$work/nerofs.prom" || die "no metric"
+refused "hours old, more than 0" nerofs-backup status --in "$work/backups" --max-age 0
+cp -a "$work/backups" "$work/tampered"
+echo >> "$(find "$work/tampered" -name manifest.json)"
+refused "there is no backup that passed its drill" nerofs-backup status --in "$work/tampered"
+rm "$(find "$work/tampered" -name main.data.tar)"
+refused "not a complete backup" nerofs-backup status --in "$work/tampered"
+if systemctl start nerofs-backup.service; then die "a backup without a directory reported success"; fi
+[[ "$(systemctl show --property=MainPID --value nerofs)" == "$old_pid" ]] || die "it stopped the service"
+mount -t tmpfs -o size=2g tmpfs "$work/disk"
+sed -i "s|^NEROFS_BACKUP_DIR=.*|NEROFS_BACKUP_DIR=$work/disk|" /etc/nerofs/backup.env
+if systemctl start nerofs-backup-check.service; then die "the check passed without a backup"; fi
+systemctl start nerofs-backup.service || { journalctl -u nerofs-backup --no-pager -n 40; die "the backup unit failed"; }
+systemctl start nerofs-backup-check.service || die "the check failed after a proven backup"
+wait_ready
+same_tree first
+systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
+ok "the timer's backup passes its drill, and the check fails without one"
 # A slow tar keeps the copy running while it is interrupted.
 mkdir "$work/slow"
 printf '#!/bin/sh\nsleep 5\nexec /usr/bin/tar "$@"\n' > "$work/slow/tar"
 chmod +x "$work/slow/tar"
+dropin=/run/systemd/system/nerofs-backup.service.d
+mkdir -p "$dropin"
+printf '[Service]\nEnvironment=PATH=%s:%s\n' "$work/slow" "$PATH" > "$dropin/slow.conf"
+systemctl daemon-reload
+for how in "kill --signal=KILL" stop; do
+    systemctl start --no-block nerofs-backup.service
+    for (( i = 0; i < 200; i++ )); do
+        if [[ -e /run/nerofs-backup/stopped ]] && ! systemctl is-active --quiet nerofs; then break; fi
+        sleep 0.05
+    done
+    (( i < 200 )) || die "the backup unit did not stop the service"
+    # shellcheck disable=SC2086
+    timeout 60 systemctl $how nerofs-backup.service || die "'$how' of the backup unit did not end"
+    wait_ready
+    while systemctl is-active --quiet nerofs-backup || [[ -e /run/nerofs-backup ]]; do sleep 0.2; done
+    # A backup is named after the second it starts in, and the killed one left its directory behind.
+    sleep 1
+done
+rm -r "$dropin"
+systemctl daemon-reload
+umount "$work/disk"
+ok "the service comes back when the backup is killed or stopped"
+
+step "an interrupted backup"
 mkdir "$work/interrupted"
 PATH="$work/slow:$PATH" nerofs-backup create --to "$work/interrupted" --service nerofs &
 tool=$!
@@ -217,6 +280,9 @@ refused "only for restored copies" nerofs-server verify-copy --config /etc/nerof
 mkdir "$work/incomplete"
 nerofs-backup create --to "$work/incomplete"
 refused "DRILL FAILED" nerofs-backup drill --from "$work"/incomplete/nerofs-*
+rm -r "$work"/incomplete/*
+refused "DRILL FAILED" nerofs-backup create --to "$work/incomplete" --drill --workdir "$work"
+refused "there is no backup that passed its drill" nerofs-backup status --in "$work/incomplete"
 rm -r /var/lib/nerofs/data/main/*
 rm -r "$work"/incomplete/*
 nerofs-backup create --to "$work/incomplete"
@@ -281,6 +347,43 @@ sed 's/^name = "main"$/&\nfuture_setting = true/' /etc/nerofs/nerofs.toml > "$wo
 refused "future_setting" nerofs-backup create --to "$work/backups" --config "$work/future.toml"
 ok "a dataset with unknown settings is refused instead of half saved"
 
+step "one damaged dataset of two"
+cat >> /etc/nerofs/nerofs.toml <<TOML
+
+[[dataset]]
+name = "extra"
+journal_dir = "/var/lib/nerofs/journal/extra"
+metadata_dir = "/var/lib/nerofs/metadata/extra"
+data_dir = "/var/lib/nerofs/data/extra"
+TOML
+systemctl restart nerofs
+wait_ready
+mkdir "$work/two"
+nerofs-backup create --to "$work/two" --service nerofs --drill --workdir "$work"
+both="$(find "$work/two" -mindepth 1 -maxdepth 1)"
+systemctl stop nerofs
+mv /var/lib/nerofs/metadata/extra "$work/extra-metadata"
+start_service
+wait_ready
+[[ "$(curl -sS http://127.0.0.1:9464/readyz)" == *": not open" ]] || die "readyz does not say it"
+journalctl -u nerofs --no-pager -o cat | grep 'dataset not opened' | grep -q extra || die "the log does not say it"
+same_tree first
+ok "the other dataset is served, and the damaged one is reported"
+refused 'dataset "extra" was not backed up' \
+    nerofs-backup create --to "$work/two" --service nerofs --drill --workdir "$work"
+wait_ready
+partial="$(find "$work/two" -mindepth 1 -maxdepth 1 -newer "$both/manifest.json" ! -path "$both")"
+[[ -s "$partial/main.data.tar" && -e "$partial/drill-passed.json" ]] || die "the other dataset was not saved"
+refused "does not hold extra" nerofs-backup status --in "$work/two"
+ok "a backup saves the other dataset and says which one is missing"
+for part in journal metadata data; do mv "/var/lib/nerofs/$part/extra" "$work/extra-$part.damaged"; done
+nerofs-backup restore --from "$both" --dataset extra
+systemctl restart nerofs
+wait_ready
+curl -fsS http://127.0.0.1:9464/readyz || die "not ready after the repair"
+same_tree first
+ok "one dataset is restored while the other stays in service"
+
 step "upgrade"
 old_pid="$(systemctl show --property=MainPID --value nerofs)"
 apt-get install -y "$newer"
@@ -294,6 +397,7 @@ ok "a package upgrade keeps the configuration and leaves the restart to the oper
 
 step "remove and purge"
 apt-get remove -y nerofs
+! systemctl is-active --quiet nerofs-backup.timer || die "remove left the backup timer running"
 ! systemctl is-active --quiet nerofs || die "still running after removal"
 [[ -s /var/lib/nerofs/metadata/main/metadata.redb ]] || die "removal deleted the dataset"
 apt-get install -y "$newer"
